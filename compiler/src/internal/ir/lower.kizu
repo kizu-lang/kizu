@@ -20,8 +20,8 @@ pub fn (self: &var Lowerer) lower(
     std_errors: &project::StdErrorCodes,
     sources: &source::SourceMap
 ) -> !?diagnostic::Diagnostic {
-    if try self.lower_module(tree, program, std_errors, sources) |failed| {
-        return move failed;
+    if try self.lower_module(tree, program, std_errors, sources) {
+        return self.take_failure();
     }
     return verify(self.allocator, &self.module);
 }
@@ -239,7 +239,8 @@ pub struct Lowerer {
     tests: array::Array<TestFacts>,
     current_test_module: Name,
     signature_nodes: arena::Arena<Signature>,
-    signatures: map::Map<i64, SignatureHandle>,
+    signatures_by_id: array::Array<SignatureHandle>,
+    has_signature_id: array::Array<bool>,
     signature_names: array::Array<Name>,
     method_signatures: map::Map<[]u8, array::Array<SignatureHandle>>,
     current: Function,
@@ -249,7 +250,16 @@ pub struct Lowerer {
     next_value: i64,
     next_block: i64,
     loops: array::Array<LoopContext>,
-    defer_frames: array::Array<array::Array<Cleanup>>,
+    defer_cleanups: array::Array<Cleanup>,
+    defer_frame_starts: array::Array<i64>,
+    saved_bindings: array::Array<ScopedBinding>,
+    call_args_buf: array::Array<Value>,
+    field_args_buf: array::Array<FieldArg>,
+    struct_field_starts: array::Array<i64>,
+    struct_field_lens: array::Array<i64>,
+    struct_fields_flat: array::Array<Field>,
+    type_kind_by_id: array::Array<u8>,
+    failure: array::Array<diagnostic::Diagnostic>,
     generic_args: arena::Arena<GenericArgs>,
     current_args: ?GenericArgsHandle,
     instantiated: array::Array<bool>,
@@ -409,7 +419,8 @@ pub fn new_lowerer_for_target(
         tests: array::new<TestFacts>(allocator),
         current_test_module: empty_name(),
         signature_nodes: move signature_nodes,
-        signatures: map::new<i64, SignatureHandle>(allocator),
+        signatures_by_id: array::new<SignatureHandle>(allocator),
+        has_signature_id: array::new<bool>(allocator),
         signature_names: array::new<Name>(allocator),
         method_signatures: map::new<[]u8, array::Array<SignatureHandle>>(allocator),
         current: scratch_function,
@@ -419,7 +430,16 @@ pub fn new_lowerer_for_target(
         next_value: 0,
         next_block: 0,
         loops: array::new<LoopContext>(allocator),
-        defer_frames: array::new<array::Array<Cleanup>>(allocator),
+        defer_cleanups: array::new<Cleanup>(allocator),
+        defer_frame_starts: array::new<i64>(allocator),
+        saved_bindings: array::new<ScopedBinding>(allocator),
+        call_args_buf: array::new<Value>(allocator),
+        field_args_buf: array::new<FieldArg>(allocator),
+        struct_field_starts: array::new<i64>(allocator),
+        struct_field_lens: array::new<i64>(allocator),
+        struct_fields_flat: array::new<Field>(allocator),
+        type_kind_by_id: array::new<u8>(allocator),
+        failure: array::new<diagnostic::Diagnostic>(allocator),
         generic_args: move generic_args,
         current_args: null,
         instantiated: array::new<bool>(allocator),
@@ -682,9 +702,9 @@ fn (self: &var Lowerer) lower_module(
     program: &ast::Program,
     std_errors: &project::StdErrorCodes,
     sources: &source::SourceMap
-) -> !?diagnostic::Diagnostic {
-    if try self.collect_decls(tree, program, std_errors) |failed| {
-        return move failed;
+) -> !bool {
+    if try self.collect_decls(tree, program, std_errors) {
+        return true;
     }
     var std = map::new<i64, FactsHandle>(self.allocator);
     defer std.deinit(self.allocator);
@@ -696,16 +716,16 @@ fn (self: &var Lowerer) lower_module(
             continue;
         }
         let name = facts.name;
-        if self.module.names.starts_with(name, "std::") {
+        if self.module.names.is_std_prefix(name) {
             try std.insert(self.allocator, name_id(name), handle);
             continue;
         }
-        if try self.lower_function_named(tree, handle, name) |failed| {
-            return move failed;
+        if try self.lower_function_named(tree, handle, name) {
+            return true;
         }
     }
-    if try self.lower_tests(tree, sources) |failed| {
-        return move failed;
+    if try self.lower_tests(tree, sources) {
+        return true;
     }
     return self.lower_reached(tree, &var std);
 }
@@ -713,7 +733,7 @@ fn (self: &var Lowerer) lower_module(
 fn (self: &var Lowerer) lower_reached(
     tree: &var ast::Ast,
     std: &var map::Map<i64, FactsHandle>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var scanned = 0;
     var queue = array::new<FactsHandle>(self.allocator);
     defer queue.deinit(self.allocator);
@@ -732,20 +752,20 @@ fn (self: &var Lowerer) lower_reached(
             next = next + 1;
             let facts = self.decl_facts.at(handle.node);
             let name = facts.name;
-            if try self.lower_function_named(tree, handle, name) |failed| {
-                return move failed;
+            if try self.lower_function_named(tree, handle, name) {
+                return true;
             }
             continue;
         }
         if self.pending_next < self.pending.len() {
-            if try self.lower_pending_generics(tree) |failed| {
-                return move failed;
+            if try self.lower_pending_generics(tree) {
+                return true;
             }
             continue;
         }
-        return null;
+        return false;
     }
-    return null;
+    return false;
 }
 
 fn (self: &Lowerer) queue_reached_std(
@@ -788,7 +808,7 @@ fn (self: &Lowerer) queue_reached_std(
 fn (self: &var Lowerer) lower_tests(
     tree: &var ast::Ast,
     sources: &source::SourceMap
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     while self.tests.get(index) |test| {
         index = index + 1;
@@ -811,13 +831,13 @@ fn (self: &var Lowerer) lower_tests(
         };
         self.current_test_module = test.module;
         let handle = FactsHandle { node: try self.decl_facts.add(self.allocator, move facts) };
-        if try self.lower_function_named(tree, handle, test.symbol) |failed| {
-            return move failed;
+        if try self.lower_function_named(tree, handle, test.symbol) {
+            return true;
         }
         self.test_name = empty_name();
         self.test_file = empty_name();
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) test_file_name(
@@ -860,7 +880,7 @@ fn (self: &var Lowerer) collect_decls(
     tree: &var ast::Ast,
     program: &ast::Program,
     std_errors: &project::StdErrorCodes
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     var combined = array::new<ast::Declaration>(self.allocator);
     errdefer combined.deinit(self.allocator);
@@ -902,7 +922,7 @@ fn (self: &var Lowerer) collect_decls(
         }
     }
     try self.index_method_signatures();
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) index_method_signatures() -> !void {
@@ -918,7 +938,7 @@ fn (self: &var Lowerer) index_method_signatures() -> !void {
         let key = retained.as_bytes();
         if stdmethod::split_method_name(key) |parts| {
             try method.append_bytes(self.allocator, parts.method);
-            if self.signatures.get(name_id(name)) |handle| {
+            if self.signature_named(name) |handle| {
                 signature = handle;
                 found = true;
             }
@@ -978,13 +998,69 @@ fn (self: &Lowerer) method_signature_at(method: []u8, position: i64) -> ?Signatu
 }
 
 fn (self: &var Lowerer) record_signature(name: Name, signature: SignatureHandle) -> !void {
-    let key = name_id(name);
-    if self.signatures.at_mut(key) |slot| {
-        slot.* = signature;
-        return;
+    let id = name_id(name);
+    while self.has_signature_id.len() <= id {
+        try self.has_signature_id.append(self.allocator, false);
+        try self.signatures_by_id.append(self.allocator, self.scratch_signature);
     }
-    try self.signature_names.append(self.allocator, name);
-    return self.signatures.insert(self.allocator, key, signature);
+    if !self.has_signature_id.get_or_panic(id) {
+        try self.signature_names.append(self.allocator, name);
+        try self.has_signature_id.set(id, true);
+    }
+    return self.signatures_by_id.set(id, signature);
+}
+
+fn (self: &var Lowerer) set_type_kind(name: Name, bit: u8) -> !void {
+    let id = name_id(name);
+    while self.type_kind_by_id.len() <= id {
+        try self.type_kind_by_id.append(self.allocator, cast<u8>(0));
+    }
+    let current = self.type_kind_by_id.get_or_panic(id);
+    return self.type_kind_by_id.set(id, current | bit);
+}
+
+fn (self: &Lowerer) has_type_kind(name: Name, bit: u8) -> bool {
+    let id = name_id(name);
+    if id <= 0 or id >= self.type_kind_by_id.len() {
+        return false;
+    }
+    return (self.type_kind_by_id.get_or_panic(id) & bit) != cast<u8>(0);
+}
+
+fn (self: &Lowerer) has_struct(name: Name) -> bool {
+    return self.has_type_kind(name, cast<u8>(1));
+}
+
+fn (self: &Lowerer) has_error_set(name: Name) -> bool {
+    return self.has_type_kind(name, cast<u8>(4));
+}
+
+fn (self: &Lowerer) has_union(name: Name) -> bool {
+    return self.has_type_kind(name, cast<u8>(8));
+}
+
+fn (self: &Lowerer) has_enum_or_error_set(name: Name) -> bool {
+    return self.has_type_kind(name, cast<u8>(6));
+}
+
+fn (self: &Lowerer) struct_field_type(struct_name: Name, field_name: Name) -> Name {
+    let id = name_id(struct_name);
+    if id > 0 and id < self.struct_field_starts.len() {
+        let start = self.struct_field_starts.get_or_panic(id);
+        if start >= 0 {
+            let count = self.struct_field_lens.get_or_panic(id);
+            let end = start + count;
+            var pos = start;
+            while pos < end {
+                let field = self.struct_fields_flat.get_or_panic(pos);
+                if same_name(field.name, field_name) {
+                    return field.type_name;
+                }
+                pos = pos + 1;
+            }
+        }
+    }
+    return self.common.unknown;
 }
 
 fn (self: &var Lowerer) record_extern_decl(name: Name, declared: ExternDecl) -> !void {
@@ -1036,6 +1112,7 @@ fn (self: &var Lowerer) lower_union(allocator: Allocator, tree: &ast::Ast, decla
         index = index + 1;
     }
     let name = try self.module.names.intern_text(tree, declared.name);
+    try self.set_type_kind(name, cast<u8>(8));
     let retained = name_text(&self.module.names, name);
     let name_bytes = retained.as_bytes();
     return self.module.unions.insert(allocator, name_bytes, Union { name: name, variants: move variants });
@@ -1052,6 +1129,7 @@ fn (self: &var Lowerer) lower_enum(allocator: Allocator, tree: &ast::Ast, declar
         index = index + 1;
     }
     let name = try self.module.names.intern_text(tree, declared.name);
+    try self.set_type_kind(name, cast<u8>(2));
     let retained = name_text(&self.module.names, name);
     let name_bytes = retained.as_bytes();
     return self.module.enums.insert(allocator, name_bytes, Enum {
@@ -1068,6 +1146,7 @@ fn (self: &var Lowerer) lower_error_set(
     std_errors: &project::StdErrorCodes
 ) -> !void {
     let name = try self.module.names.intern_text(tree, declared.name);
+    try self.set_type_kind(name, cast<u8>(4));
     var members = map::new<[]u8, i64>(self.allocator);
     errdefer members.deinit(self.allocator);
     let retained = name_text(&self.module.names, name);
@@ -1196,6 +1275,7 @@ fn (self: &var Lowerer) lower_combined_error_set(
             return;
         },
     }
+    try self.set_type_kind(name, cast<u8>(4));
     let retained = name_text(&self.module.names, name);
     let name_bytes = retained.as_bytes();
     try self.module.error_sets.insert(allocator, name_bytes, Enum {
@@ -1210,15 +1290,26 @@ fn (self: &var Lowerer) lower_combined_error_set(
 fn (self: &var Lowerer) lower_struct(tree: &ast::Ast, declared: &ast::StructDecl) -> !void {
     var fields = array::new<Field>(self.allocator);
     errdefer fields.deinit(self.allocator);
+    let flat_start = self.struct_fields_flat.len();
     var index = 0;
     while declared.fields.at(index) |field| {
         index = index + 1;
-        try fields.append(self.allocator, Field {
+        let lowered = Field {
             name: try self.module.names.intern_text(tree, field.name),
             type_name: try self.resolve_element_forms(tree, field.type_name)
-        });
+        };
+        try fields.append(self.allocator, lowered);
+        try self.struct_fields_flat.append(self.allocator, lowered);
     }
     let name = try self.module.names.intern_text(tree, declared.name);
+    try self.set_type_kind(name, cast<u8>(1));
+    let id = name_id(name);
+    while self.struct_field_starts.len() <= id {
+        try self.struct_field_starts.append(self.allocator, -1);
+        try self.struct_field_lens.append(self.allocator, 0);
+    }
+    try self.struct_field_starts.set(id, flat_start);
+    try self.struct_field_lens.set(id, fields.len());
     let retained = name_text(&self.module.names, name);
     let name_bytes = retained.as_bytes();
     return self.module.structs.insert(self.allocator, name_bytes, Struct { name: name, fields: move fields });
@@ -1491,11 +1582,16 @@ fn (self: &var Lowerer) function_pointer_type(signature: SignatureHandle) -> !Na
 }
 
 fn (self: &Lowerer) signature_named(name: Name) -> ?SignatureHandle {
-    return self.signatures.get(name_id(name));
+    let id = name_id(name);
+    if id <= 0 or id >= self.has_signature_id.len() or !self.has_signature_id.get_or_panic(id) {
+        return null;
+    }
+    return self.signatures_by_id.get_or_panic(id);
 }
 
 fn (self: &Lowerer) has_signature(name: Name) -> bool {
-    return self.signatures.contains(name_id(name));
+    let id = name_id(name);
+    return id > 0 and id < self.has_signature_id.len() and self.has_signature_id.get_or_panic(id);
 }
 
 fn (self: &var Lowerer) bind_param_read_storage(decl: FactsHandle, signature: SignatureHandle) -> !void {
@@ -1521,7 +1617,7 @@ fn (self: &var Lowerer) lower_function_named(
     tree: &var ast::Ast,
     decl: FactsHandle,
     name: Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var signature = self.scratch_signature;
     var reused = false;
     if self.current_args |_| {} else {
@@ -1562,18 +1658,21 @@ fn (self: &var Lowerer) lower_function_named(
         })
     };
     try self.module.functions.append(self.allocator, self.current);
+    self.envs.reset();
     self.env = try self.envs.new_env();
-    if try self.mutably_borrowed_locals(tree, decl) |failed| {
-        return move failed;
+    if try self.mutably_borrowed_locals(tree, decl) {
+        return true;
     }
     self.next_value = 0;
     self.next_block = 0;
     while self.loops.pop() |loop| {
         loop.deinit(self.allocator);
     }
-    while self.defer_frames.pop() |frame| {
-        frame.deinit(self.allocator);
-    }
+    self.defer_cleanups.clear(self.allocator);
+    self.defer_frame_starts.clear(self.allocator);
+    self.saved_bindings.clear(self.allocator);
+    self.call_args_buf.clear(self.allocator);
+    self.field_args_buf.clear(self.allocator);
     var value_slots = array::new<Name>(self.allocator);
     defer value_slots.deinit(self.allocator);
     index = 0;
@@ -1610,15 +1709,15 @@ fn (self: &var Lowerer) lower_function_named(
         try self.emit_test_begin();
     }
     if self.decl_body(decl) |body| {
-        if try self.lower_block(tree, body) |failed| {
-            return move failed;
+        if try self.lower_block(tree, body) {
+            return true;
         }
     }
     if !self.terminated() {
         let value = try self.return_void_value();
         self.terminate(return_terminator(value));
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) lower_param(facts: ParamFacts) -> !Param {
@@ -1645,12 +1744,12 @@ fn (self: &var Lowerer) borrow_ir_param(param: Param, elem: Name, mutable: bool)
 
 fn (self: &var Lowerer) borrow_ir_type(elem: Name, mutable: bool) -> !Name {
     if mutable {
-        if self.module.names.starts_with(elem, "[]") {
+        if self.module.names.is_slice_type(elem) {
             return elem;
         }
         return self.module.names.prefixed("&var ", elem);
     }
-    if self.module.has_union(elem) {
+    if self.has_union(elem) {
         return self.module.names.prefixed("&", elem);
     }
     if self.is_owner_type(elem) {
@@ -1664,12 +1763,12 @@ fn (self: &var Lowerer) borrow_ir_type(elem: Name, mutable: bool) -> !Name {
 
 fn (self: &Lowerer) borrow_passing(elem: Name, mutable: bool) -> Passing {
     if mutable {
-        if self.module.names.starts_with(elem, "[]") {
+        if self.module.names.is_slice_type(elem) {
             return Passing::Value;
         }
         return Passing::CallerStorage;
     }
-    if self.module.has_union(elem) {
+    if self.has_union(elem) {
         return Passing::CopyAddress;
     }
     if self.is_owner_type(elem) {
@@ -1713,6 +1812,13 @@ fn (self: &var Lowerer) parse_type(name: Name) -> !typ::Type {
 }
 
 fn (self: &var Lowerer) resolve_bound_type(name: Name) -> !Name {
+    if self.current_args |_| {} else {
+        if self.static_current |_| {} else {
+            if !self.module.names.has_meta_form(name) {
+                return name;
+            }
+        }
+    }
     let resolved = try self.resolve_meta_type_deep(name);
     let args = self.current_args orelse return self.bind_static_lengths(resolved);
     if self.bound_type(args, resolved) |bound| {

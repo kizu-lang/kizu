@@ -1,43 +1,42 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
 import compiler::internal::ownership;
 import compiler::internal::typ;
 import std::arena;
 import std::array;
 
 fn (self: &var Lowerer) push_defer_frame() -> !i64 {
-    try self.defer_frames.append(self.allocator, array::new<Cleanup>(self.allocator));
-    return self.defer_frames.len() - 1;
+    let frame = self.defer_frame_starts.len();
+    try self.defer_frame_starts.append(self.allocator, self.defer_cleanups.len());
+    return frame;
 }
 
 fn (self: &var Lowerer) pop_defer_frame() -> void {
-    if self.defer_frames.pop() |frame| {
-        frame.deinit(self.allocator);
+    if self.defer_frame_starts.pop() |start| {
+        while self.defer_cleanups.len() > start {
+            let _ = self.defer_cleanups.pop();
+        }
     }
     return;
 }
 
-fn (self: &var Lowerer) lower_defer_stmt(tree: &var ast::Ast, statement: ast::DeferStmt) -> !?diagnostic::Diagnostic {
+fn (self: &var Lowerer) lower_defer_stmt(tree: &var ast::Ast, statement: ast::DeferStmt) -> !bool {
     return self.record_cleanup(tree, statement.expr, false);
 }
 
-fn (self: &var Lowerer) lower_err_defer_stmt(tree: &var ast::Ast, statement: ast::ErrDeferStmt) -> !?diagnostic::Diagnostic {
+fn (self: &var Lowerer) lower_err_defer_stmt(tree: &var ast::Ast, statement: ast::ErrDeferStmt) -> !bool {
     return self.record_cleanup(tree, statement.expr, true);
 }
 
-fn (self: &var Lowerer) record_cleanup(tree: &var ast::Ast, expression: ast::Expression, on_error: bool) -> !?diagnostic::Diagnostic {
+fn (self: &var Lowerer) record_cleanup(tree: &var ast::Ast, expression: ast::Expression, on_error: bool) -> !bool {
     let allocator = self.allocator;
     var cleanup = empty_cleanup();
-    if try self.cleanup_from_expr(tree, expression, &var cleanup) |failed| {
-        return move failed;
+    if try self.cleanup_from_expr(tree, expression, &var cleanup) {
+        return true;
     }
     cleanup.on_error = on_error;
     cleanup.receiver = cleanup_receiver(tree, expression);
-    let frame = self.defer_frames.len() - 1;
-    if self.defer_frames.at_mut(frame) |entries| {
-        try entries.append(allocator, cleanup);
-    }
-    return null;
+    try self.defer_cleanups.append(allocator, cleanup);
+    return false;
 }
 
 fn cleanup_receiver(tree: &ast::Ast, expression: ast::Expression) -> ?arena::Handle<ast::ExpressionNode> {
@@ -69,16 +68,16 @@ fn (self: &var Lowerer) cleanup_from_expr(
     tree: &var ast::Ast,
     expression: ast::Expression,
     out: &var Cleanup
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let call = ownership::call_expr(tree, deferred_call_expr(tree, expression)) orelse
-        return try self.fail0("ir error: defer expects a void call");
+        return self.fail0("ir error: defer expects a void call");
     if ownership::field_expr(tree, call.callee) |field| {
         if !field.namespace {
             let ident = ownership::ident_expr(tree, field.receiver) orelse
-                return try self.fail0("ir error: defer method receiver must be a local");
+                return self.fail0("ir error: defer method receiver must be a local");
             let name = try self.text_name(tree, ident.name);
             let receiver = self.envs.get(self.env, name) orelse
-                return try self.fail1(tree, "ir error: undefined defer receiver `%s`", Arg::Str(name));
+                return self.fail1(tree, "ir error: undefined defer receiver `%s`", Arg::Str(name));
             let method = try self.text_name(tree, field.name);
             var params = no_params();
             if try self.impl_method_callee_name(receiver.type_name, method) |method_name| {
@@ -89,21 +88,26 @@ fn (self: &var Lowerer) cleanup_from_expr(
             var args = array::new<Value>(self.allocator);
             defer args.deinit(self.allocator);
             try args.append(self.allocator, receiver);
-            if try self.lower_cleanup_args(tree, params, call.args, &var args) |failed| {
-                return move failed;
+            if try self.lower_cleanup_args(tree, params, call.args, &var args) {
+                return true;
             }
             return self.cleanup_from_method(tree, receiver, method, &args, out);
         }
     }
-    let name = try self.function_callee_name(tree, call.callee) orelse
-        return try self.fail1(tree, "ir error: unsupported defer callee `%s`", Arg::Str(try self.callee_name_text(tree, call.callee)));
+    var name = empty_name();
+    if try self.function_callee_name(tree, call.callee) |found| {
+        name = found;
+    } else {
+        let callee_text = try self.callee_name_text(tree, call.callee);
+        return self.fail1(tree, "ir error: unsupported defer callee `%s`", Arg::Str(callee_text));
+    }
     let signature = self.signature_named(name) orelse
-        return try self.fail1(tree, "ir error: unsupported defer callee `%s`", Arg::Str(name));
+        return self.fail1(tree, "ir error: unsupported defer callee `%s`", Arg::Str(name));
     var args = array::new<Value>(self.allocator);
     defer args.deinit(self.allocator);
     let passed = try self.variadic_call_signature(tree, signature, call.args);
-    if try self.lower_cleanup_args(tree, params_of(passed), call.args, &var args) |failed| {
-        return move failed;
+    if try self.lower_cleanup_args(tree, params_of(passed), call.args, &var args) {
+        return true;
     }
     return self.cleanup_from_function(tree, name, passed, &args, out);
 }
@@ -118,7 +122,7 @@ fn (self: &var Lowerer) lower_cleanup_args(
     params: ParamsView,
     args: ast::ExpressionList,
     out: &var array::Array<Value>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     while ownership::arg_at(tree, args, index) |arg| {
         let position = index;
@@ -137,12 +141,12 @@ fn (self: &var Lowerer) lower_cleanup_args(
             want = param.type_name;
         }
         var value = empty_value();
-        if try self.lower_contextual_expr(tree, arg, want, &var value) |failed| {
-            return move failed;
+        if try self.lower_contextual_expr(tree, arg, want, &var value) {
+            return true;
         }
         try out.append(self.allocator, value);
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) cleanup_from_function(
@@ -151,12 +155,12 @@ fn (self: &var Lowerer) cleanup_from_function(
     passed: ?SignatureHandle,
     args: &array::Array<Value>,
     out: &var Cleanup
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let signature = self.signature_named(name) orelse
-        return try self.fail1(tree, "ir error: unsupported defer callee `%s`", Arg::Str(name));
+        return self.fail1(tree, "ir error: unsupported defer callee `%s`", Arg::Str(name));
     let returned = self.signature_return(signature);
-    if !self.name_is(returned, "void") {
-        return try self.fail1(tree, "ir error: defer call must return void, got %s", Arg::Str(returned));
+    if !self.module.names.is_void_type(returned) {
+        return self.fail1(tree, "ir error: defer call must return void, got %s", Arg::Str(returned));
     }
     let lowered_at = passed orelse signature;
     var cleanup = try self.cleanup_of(Op::Call, name, args, self.owner_loads(args, params_of(lowered_at)));
@@ -176,7 +180,7 @@ fn (self: &var Lowerer) cleanup_from_function(
         cleanup.extern_name = external.name;
     }
     out.* = cleanup;
-    return null;
+    return false;
 }
 
 fn (self: &Lowerer) owner_loads(args: &array::Array<Value>, params: ParamsView) -> i64 {
@@ -187,7 +191,7 @@ fn (self: &Lowerer) owner_loads(args: &array::Array<Value>, params: ParamsView) 
         var load = self.is_mutable_reference_type(arg.type_name);
         if load {
             if self.view_param(params, index) |param| {
-                if self.module.names.starts_with(param.type_name, "&") {
+                if self.is_reference_type(param.type_name) {
                     load = false;
                 }
             }
@@ -239,7 +243,7 @@ fn (self: &var Lowerer) std_container_cleanup(receiver_type: Name) -> !?Containe
         };
     }
     let elem = try self.arena_element_type(receiver_type);
-    if !self.name_is(elem, "unknown") {
+    if !same_name(elem, self.common.unknown) {
         return ContainerCleanup {
             name: "std::arena::Arena",
             shallow_op: Op::ArenaDeinit,
@@ -279,7 +283,7 @@ fn (self: &var Lowerer) cleanup_from_method(
     method: Name,
     args: &array::Array<Value>,
     out: &var Cleanup
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let receiver_type = try self.deref_type(receiver.type_name);
     if try self.std_container_cleanup(receiver_type) |container| {
         if self.name_is(method, typ::cleanup_method()) {
@@ -295,21 +299,21 @@ fn (self: &var Lowerer) cleanup_from_method(
                     }
                 }
                 out.* = try self.cleanup_of(container.shallow_op, empty_name(), &carried, self.owner_loads(&carried, no_params()));
-                return null;
+                return false;
             }
             let container_name = container.name;
             var resolved = self.cleanup_call_op_slot();
-            if try self.std_container_call_op(tree, container_name, method, container.type_arg, &var resolved) |failed| {
-                return move failed;
+            if try self.std_container_call_op(tree, container_name, method, container.type_arg, &var resolved) {
+                return true;
             }
             out.* = try self.cleanup_of(Op::Call, resolved.symbol, args, self.owner_loads(args, no_params()));
-            return null;
+            return false;
         }
     }
     if try self.impl_method_callee_name(receiver.type_name, method) |method_name| {
         return self.cleanup_from_function(tree, method_name, null, args, out);
     }
-    return try self.fail1(tree, "ir error: unknown cleanup method `%s`", Arg::Str(method));
+    return self.fail1(tree, "ir error: unknown cleanup method `%s`", Arg::Str(method));
 }
 
 fn (self: &var Lowerer) error_cleanups(out: &var array::Array<Cleanup>) -> !void {
@@ -321,26 +325,32 @@ fn (self: &var Lowerer) normal_cleanups(out: &var array::Array<Cleanup>) -> !voi
 }
 
 fn (self: &var Lowerer) cleanups_from(depth: i64, include_error: bool, out: &var array::Array<Cleanup>) -> !void {
-    var frame = self.defer_frames.len();
-    while frame > depth {
-        frame = frame - 1;
-        if self.defer_frames.at(frame) |entries| {
-            var index = entries.len();
-            while index > 0 {
-                index = index - 1;
-                if entries.get(index) |cleanup| {
-                    if cleanup.on_error and !include_error {
-                        continue;
-                    }
-                    try out.append(self.allocator, cleanup);
-                }
-            }
+    if self.defer_cleanups.len() == 0 {
+        return;
+    }
+    var floor = 0;
+    if depth >= self.defer_frame_starts.len() {
+        return;
+    }
+    if depth > 0 {
+        floor = self.defer_frame_starts.get_or_panic(depth);
+    }
+    var index = self.defer_cleanups.len();
+    while index > floor {
+        index = index - 1;
+        let cleanup = self.defer_cleanups.get_or_panic(index);
+        if cleanup.on_error and !include_error {
+            continue;
         }
+        try out.append(self.allocator, cleanup);
     }
     return;
 }
 
 fn (self: &var Lowerer) emit_normal_cleanups() -> !void {
+    if self.defer_cleanups.len() == 0 {
+        return;
+    }
     var cleanups = array::new<Cleanup>(self.allocator);
     defer cleanups.deinit(self.allocator);
     try self.normal_cleanups(&var cleanups);
@@ -348,6 +358,9 @@ fn (self: &var Lowerer) emit_normal_cleanups() -> !void {
 }
 
 fn (self: &var Lowerer) emit_error_cleanups_for_return(statement: ast::Statement) -> !void {
+    if self.defer_cleanups.len() == 0 {
+        return;
+    }
     var cleanups = array::new<Cleanup>(self.allocator);
     defer cleanups.deinit(self.allocator);
     try self.error_cleanups(&var cleanups);
@@ -397,19 +410,24 @@ fn (self: &Lowerer) retire_cleanups(exit: CleanupExit, cleanups: &var array::Arr
 }
 
 fn (self: &var Lowerer) emit_cleanup_frame(frame: i64) -> !void {
+    let total = self.defer_cleanups.len();
+    if total == 0 {
+        return;
+    }
+    let start = self.defer_frame_starts.get(frame) orelse return;
+    if start >= total {
+        return;
+    }
     var cleanups = array::new<Cleanup>(self.allocator);
     defer cleanups.deinit(self.allocator);
-    if self.defer_frames.at(frame) |entries| {
-        var index = entries.len();
-        while index > 0 {
-            index = index - 1;
-            if entries.get(index) |cleanup| {
-                if cleanup.on_error {
-                    continue;
-                }
-                try cleanups.append(self.allocator, cleanup);
-            }
+    var index = total;
+    while index > start {
+        index = index - 1;
+        let cleanup = self.defer_cleanups.get_or_panic(index);
+        if cleanup.on_error {
+            continue;
         }
+        try cleanups.append(self.allocator, cleanup);
     }
     return self.emit_cleanups(&cleanups);
 }

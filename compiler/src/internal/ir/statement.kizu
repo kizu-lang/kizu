@@ -1,5 +1,4 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
 import compiler::internal::ownership;
 import std::array;
 
@@ -11,8 +10,7 @@ pub struct ScopedBinding {
 
 fn (self: &var Lowerer) scope_block_bindings(
     tree: &ast::Ast,
-    block: ast::Block,
-    saved: &var array::Array<ScopedBinding>
+    block: ast::Block
 ) -> !void {
     var index = 0;
     while ownership::block_statement_at(tree, block, index) |statement| {
@@ -20,30 +18,27 @@ fn (self: &var Lowerer) scope_block_bindings(
         let declaration = ownership::let_stmt(tree, statement) orelse continue;
         let name = try self.text_name(tree, declaration.name);
         if self.envs.get(self.env, name) |previous| {
-            try saved.append(self.allocator, ScopedBinding { name: name, value: previous, bound: true });
+            try self.saved_bindings.append(self.allocator, ScopedBinding { name: name, value: previous, bound: true });
         } else {
-            try saved.append(self.allocator, ScopedBinding { name: name, value: empty_value(), bound: false });
+            try self.saved_bindings.append(self.allocator, ScopedBinding { name: name, value: empty_value(), bound: false });
         }
     }
     return;
 }
 
-fn (self: &var Lowerer) restore_block_bindings(saved: &array::Array<ScopedBinding>) -> !void {
-    var index = saved.len();
-    while index > 0 {
-        index = index - 1;
-        if saved.get(index) |binding| {
-            if binding.bound {
-                try self.envs.bind(self.allocator, self.env, binding.name, binding.value);
-            } else {
-                try self.envs.unbind(self.env, binding.name);
-            }
+fn (self: &var Lowerer) restore_block_bindings(base: i64) -> !void {
+    while self.saved_bindings.len() > base {
+        let binding = self.saved_bindings.pop_or_panic();
+        if binding.bound {
+            try self.envs.bind(self.allocator, self.env, binding.name, binding.value);
+        } else {
+            try self.envs.unbind(self.env, binding.name);
         }
     }
     return;
 }
 
-fn (self: &var Lowerer) lower_block(tree: &var ast::Ast, block: ast::Block) -> !?diagnostic::Diagnostic {
+fn (self: &var Lowerer) lower_block(tree: &var ast::Ast, block: ast::Block) -> !bool {
     var ignored = empty_value();
     return self.lower_block_body(tree, block, false, &var ignored);
 }
@@ -83,7 +78,7 @@ fn (self: &var Lowerer) lower_trailing_value(
     tree: &var ast::Ast,
     value: TrailingValue,
     out: &var Value
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     match value {
         Expression(expression) => return self.lower_expr(tree, expression, out),
         If(branch) => return self.lower_if_expr(tree, branch, out),
@@ -96,20 +91,14 @@ fn (self: &var Lowerer) lower_block_body(
     block: ast::Block,
     want_value: bool,
     out: &var Value
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let frame = try self.push_defer_frame();
-    var saved = array::new<ScopedBinding>(self.allocator);
-    defer saved.deinit(self.allocator);
-    try self.scope_block_bindings(tree, block, &var saved);
-    if try self.lower_block_statements(tree, block, want_value, frame, out) |failed| {
-        errdefer failed.deinit(self.allocator);
-        self.pop_defer_frame();
-        try self.restore_block_bindings(&saved);
-        return move failed;
-    }
+    let saved_base = self.saved_bindings.len();
+    try self.scope_block_bindings(tree, block);
+    let failed = try self.lower_block_statements(tree, block, want_value, frame, out);
     self.pop_defer_frame();
-    try self.restore_block_bindings(&saved);
-    return null;
+    try self.restore_block_bindings(saved_base);
+    return failed;
 }
 
 fn (self: &var Lowerer) lower_block_statements(
@@ -118,7 +107,7 @@ fn (self: &var Lowerer) lower_block_statements(
     want_value: bool,
     frame: i64,
     out: &var Value
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var count = ownership::block_len(tree, block);
     var trailing: ?TrailingValue = null;
     if want_value {
@@ -126,7 +115,7 @@ fn (self: &var Lowerer) lower_block_statements(
             trailing = found;
             count = count - 1;
         } else {
-            return try self.fail0("ir error: a branch used as a value must end in an expression");
+            return self.fail0("ir error: a branch used as a value must end in an expression");
         }
     }
     var index = 0;
@@ -134,38 +123,38 @@ fn (self: &var Lowerer) lower_block_statements(
         let statement = ownership::block_statement_at(tree, block, index) orelse break;
         index = index + 1;
         if self.terminated() {
-            return null;
+            return false;
         }
         if ownership::defer_stmt(tree, statement) |deferred| {
-            if try self.lower_defer_stmt(tree, deferred) |failed| {
-                return move failed;
+            if try self.lower_defer_stmt(tree, deferred) {
+                return true;
             }
             continue;
         }
         if ownership::errdefer_stmt(tree, statement) |deferred| {
-            if try self.lower_err_defer_stmt(tree, deferred) |failed| {
-                return move failed;
+            if try self.lower_err_defer_stmt(tree, deferred) {
+                return true;
             }
             continue;
         }
         if !is_empty(self.test_name) {
             try self.emit_test_mark(tree, statement);
         }
-        if try self.lower_stmt(tree, statement) |failed| {
-            return move failed;
+        if try self.lower_stmt(tree, statement) {
+            return true;
         }
     }
     if trailing |found| {
         if !self.terminated() {
-            if try self.lower_trailing_value(tree, found, out) |failed| {
-                return move failed;
+            if try self.lower_trailing_value(tree, found, out) {
+                return true;
             }
         }
     }
     if !self.terminated() {
         try self.emit_cleanup_frame(frame);
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) emit_test_mark(tree: &ast::Ast, statement: ast::Statement) -> !void {
@@ -238,7 +227,7 @@ fn first_span(first: ast::Span, second: ast::Span) -> ast::Span {
     return second;
 }
 
-fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statement) -> !?diagnostic::Diagnostic {
+fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statement) -> !bool {
     match tree.statements.at(statement.node) {
         Let(value) => {
             let copied = ast::LetStmt {
@@ -254,8 +243,8 @@ fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statemen
             let rhs = value.value;
             let want = try self.assign_target_type(tree, target);
             var lowered = empty_value();
-            if try self.lower_contextual_expr(tree, rhs, want, &var lowered) |failed| {
-                return move failed;
+            if try self.lower_contextual_expr(tree, rhs, want, &var lowered) {
+                return true;
             }
             return self.lower_assign_target(tree, target, lowered);
         },
@@ -263,8 +252,8 @@ fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statemen
             let copied = ast::ReturnStmt { value: value.value };
             return self.lower_return_stmt(tree, statement, copied);
         },
-        Defer(_) => return try self.fail0("ir error: defer statement must appear directly in a block"),
-        ErrDefer(_) => return try self.fail0("ir error: defer statement must appear directly in a block"),
+        Defer(_) => return self.fail0("ir error: defer statement must appear directly in a block"),
+        ErrDefer(_) => return self.fail0("ir error: defer statement must appear directly in a block"),
         Expr(value) => {
             let expr = value.expr;
             var ignored = empty_value();
@@ -336,7 +325,7 @@ fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statemen
         },
         Recovered(_) => {
             let kind = try self.name(statement_go_type(tree, statement));
-            return try self.fail1(tree, "ir error: unsupported statement %s", Arg::Str(kind));
+            return self.fail1(tree, "ir error: unsupported statement %s", Arg::Str(kind));
         },
     }
 }
@@ -363,104 +352,111 @@ fn statement_go_type(tree: &ast::Ast, statement: ast::Statement) -> []u8 {
     }
 }
 
-fn (self: &var Lowerer) lower_let_stmt(tree: &var ast::Ast, statement: ast::LetStmt) -> !?diagnostic::Diagnostic {
+fn (self: &var Lowerer) lower_let_stmt(tree: &var ast::Ast, statement: ast::LetStmt) -> !bool {
     var value = empty_value();
     if statement.type_name |declared| {
         let want = try self.intern_type(tree, declared);
-        if try self.lower_contextual_expr(tree, statement.value, want, &var value) |failed| {
-            return move failed;
+        if try self.lower_contextual_expr(tree, statement.value, want, &var value) {
+            return true;
         }
     } else {
-        if try self.lower_expr(tree, statement.value, &var value) |failed| {
-            return move failed;
+        if try self.lower_expr(tree, statement.value, &var value) {
+            return true;
         }
     }
     let name = try self.text_name(tree, statement.name);
     try self.bind_local(name, value);
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) assign_target_type(tree: &ast::Ast, target: ast::Expression) -> !Name {
-    if ownership::ident_expr(tree, target) |ident| {
-        let name = try self.text_name(tree, ident.name);
-        let value = self.envs.get(self.env, name) orelse return empty_name();
-        return self.deref_type(value.type_name);
-    }
-    if ownership::field_expr(tree, target) |field| {
-        let receiver = try self.assign_target_type(tree, field.receiver);
-        if is_empty(receiver) {
+    match tree.expressions.at(target.node) {
+        Ident(ident) => {
+            let name = try self.text_name(tree, ident.name);
+            let value = self.envs.get(self.env, name) orelse return empty_name();
+            return self.deref_type(value.type_name);
+        },
+        Field(field) => {
+            let receiver_expr = field.receiver;
+            let field_text = field.name;
+            let receiver = try self.assign_target_type(tree, receiver_expr);
+            if is_empty(receiver) {
+                return empty_name();
+            }
+            let field_name = try self.text_name(tree, field_text);
+            return self.field_type(receiver, field_name);
+        },
+        Deref(deref) => {
+            let receiver_expr = deref.receiver;
+            let receiver = try self.assign_target_type(tree, receiver_expr);
+            if try self.raw_pointer_elem(receiver) |elem| {
+                return elem;
+            }
+            return receiver;
+        },
+        Unsafe(marked) => {
+            let inner = marked.value;
+            return self.assign_target_type(tree, inner);
+        },
+        Index(index) => {
+            if !index.slice {
+                let target_expr = index.target;
+                let container = try self.assign_target_type(tree, target_expr);
+                if self.module.names.is_slice_type(container) {
+                    return try self.module.names.view_elem(container);
+                }
+                if self.module.names.is_buffer_type(container) {
+                    return try self.module.names.buffer_elem(container);
+                }
+            }
             return empty_name();
-        }
-        let field_name = try self.text_name(tree, field.name);
-        return self.field_type(receiver, field_name);
+        },
+        _ => return empty_name(),
     }
-    if ownership::deref_expr(tree, target) |deref| {
-        let receiver = try self.assign_target_type(tree, deref.receiver);
-        if try self.raw_pointer_elem(receiver) |elem| {
-            return elem;
-        }
-        return receiver;
-    }
-    if ownership::unsafe_expr(tree, target) |marked| {
-        return self.assign_target_type(tree, marked.value);
-    }
-    if ownership::index_expr(tree, target) |index| {
-        if !index.slice {
-            let container = try self.assign_target_type(tree, index.target);
-            if self.module.names.starts_with(container, "[]") {
-                return try self.module.names.view_elem(container);
-            }
-            if !is_empty(container) and self.module.names.is_buffer_type(container) {
-                return try self.module.names.buffer_elem(container);
-            }
-        }
-        return empty_name();
-    }
-    return empty_name();
 }
 
 fn (self: &var Lowerer) lower_assign_target(
     tree: &var ast::Ast,
     target: ast::Expression,
     value: Value
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if ownership::unsafe_expr(tree, target) |marked| {
         return self.lower_assign_target(tree, marked.value, value);
     }
     if ownership::ident_expr(tree, target) |ident| {
         let name = try self.text_name(tree, ident.name);
-        if try self.slot_pointer(tree, target) |slot| {
+        if self.named_storage(name) |slot| {
             let _ = try self.emit2(Op::RefStore, self.common.void_type, slot, value);
-            return null;
+            return false;
         }
         try self.envs.bind(self.allocator, self.env, name, value);
-        return null;
+        return false;
     }
     if ownership::field_expr(tree, target) |field| {
         let field_name = try self.text_name(tree, field.name);
         if try self.lower_field_storage(tree, field.receiver) |storage| {
             if self.is_mutable_reference_type(storage.type_name) {
                 let _ = try self.emit_op2(Op::FieldRefSet, field_name, self.common.void_type, storage, value);
-                return null;
+                return false;
             }
         }
         if ownership::index_expr(tree, field.receiver) |index| {
             if try self.in_place_element(tree, field.receiver) {
                 var element = empty_value();
-                if try self.lower_array_element_address(tree, index, &var element) |failed| {
-                    return move failed;
+                if try self.lower_array_element_address(tree, index, &var element) {
+                    return true;
                 }
                 let _ = try self.emit_op2(Op::FieldRefSet, field_name, self.common.void_type, element, value);
-                return null;
+                return false;
             }
         }
         var receiver = empty_value();
-        if try self.lower_receiver_address(tree, field.receiver, &var receiver) |failed| {
-            return move failed;
+        if try self.lower_receiver_address(tree, field.receiver, &var receiver) {
+            return true;
         }
         if self.is_reference_type(receiver.type_name) {
             let _ = try self.emit_op2(Op::FieldRefSet, field_name, self.common.void_type, receiver, value);
-            return null;
+            return false;
         }
         let updated = try self.emit_op2(Op::FieldSet, field_name, receiver.type_name, receiver, value);
         return self.lower_assign_target(tree, field.receiver, updated);
@@ -473,14 +469,14 @@ fn (self: &var Lowerer) lower_assign_target(
             }
         }
         var receiver = empty_value();
-        if try self.lower_expr(tree, deref.receiver, &var receiver) |failed| {
-            return move failed;
+        if try self.lower_expr(tree, deref.receiver, &var receiver) {
+            return true;
         }
         let raw = try self.raw_pointer_elem(receiver.type_name);
         if raw |_| {} else {
             if !self.is_reference_type(receiver.type_name) {
                 let rendered = try self.expression_name(tree, target);
-                return try self.fail1(
+                return self.fail1(
                     tree,
                     "ir error: dereference assignment target `%s` is not a borrow or raw pointer",
                     Arg::Str(rendered)
@@ -488,19 +484,19 @@ fn (self: &var Lowerer) lower_assign_target(
             }
         }
         let _ = try self.emit2(Op::RefStore, self.common.void_type, receiver, value);
-        return null;
+        return false;
     }
     if ownership::index_expr(tree, target) |index| {
         if !index.slice {
             let container = try self.assign_target_type(tree, index.target);
-            if !is_empty(container) and self.module.names.is_buffer_type(container) {
+            if self.module.names.is_buffer_type(container) {
                 return self.lower_array_element_assign(tree, target, value);
             }
         }
         return self.lower_index_assign(tree, target, index, value);
     }
     let rendered = try self.expression_name(tree, target);
-    return try self.fail1(tree, "ir error: unsupported assignment target `%s`", Arg::Str(rendered));
+    return self.fail1(tree, "ir error: unsupported assignment target `%s`", Arg::Str(rendered));
 }
 
 fn (self: &var Lowerer) lower_index_assign(
@@ -508,54 +504,54 @@ fn (self: &var Lowerer) lower_index_assign(
     target: ast::Expression,
     index: ast::IndexExpr,
     value: Value
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if index.slice {
         let rendered = try self.expression_name(tree, target);
-        return try self.fail1(tree, "ir error: unsupported assignment target `%s`", Arg::Str(rendered));
+        return self.fail1(tree, "ir error: unsupported assignment target `%s`", Arg::Str(rendered));
     }
     var slice = empty_value();
-    if try self.lower_expr(tree, index.target, &var slice) |failed| {
-        return move failed;
+    if try self.lower_expr(tree, index.target, &var slice) {
+        return true;
     }
     var position = empty_value();
-    let index_expr = index.index orelse return try self.fail0("ir error: unsupported assignment target");
-    if try self.lower_expr(tree, index_expr, &var position) |failed| {
-        return move failed;
+    let index_expr = index.index orelse return self.fail0("ir error: unsupported assignment target");
+    if try self.lower_expr(tree, index_expr, &var position) {
+        return true;
     }
     let length = try self.emit1(Op::SliceLen, self.common.i64_type, slice);
     let bounds = try self.name("bounds");
     try self.check_index_in_range(index.span, position, length, bounds);
     let _ = try self.emit3(Op::SliceStore, self.common.void_type, slice, position, value);
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) lower_return_stmt(
     tree: &var ast::Ast,
     statement: ast::Statement,
     returned: ast::ReturnStmt
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let returned_value = returned.value orelse return self.lower_void_return();
     let want = try self.return_value_type();
     var value = empty_value();
-    if try self.lower_contextual_expr(tree, returned_value, want, &var value) |failed| {
-        return move failed;
+    if try self.lower_contextual_expr(tree, returned_value, want, &var value) {
+        return true;
     }
     if try self.propagate_returned_failure(statement, value) |succeeded| {
         try self.emit_normal_cleanups();
         self.terminate(return_terminator(succeeded));
-        return null;
+        return false;
     }
     var error_return = self.produces_error_value(value);
     let current_return = self.module.function_return(self.current);
     if try self.error_union_parts(current_return) |parts| {
         if same_name(value.type_name, parts.success) {
-            if self.name_is(parts.success, "void") {
+            if self.module.names.is_void_type(parts.success) {
                 value = try self.emit0(Op::ErrorOk, current_return);
             } else {
                 value = try self.emit1(Op::ErrorOk, current_return, value);
             }
         } else {
-            if self.module.has_error_set(value.type_name) {
+            if self.has_error_set(value.type_name) {
                 value = try self.emit1(Op::ErrorError, current_return, value);
                 error_return = true;
             }
@@ -567,7 +563,7 @@ fn (self: &var Lowerer) lower_return_stmt(
         try self.emit_normal_cleanups();
     }
     self.terminate(return_terminator(value));
-    return null;
+    return false;
 }
 
 fn (self: &var Lowerer) propagate_returned_failure(statement: ast::Statement, value: Value) -> !?Value {
@@ -577,6 +573,16 @@ fn (self: &var Lowerer) propagate_returned_failure(statement: ast::Statement, va
         return null;
     }
     let given = try self.error_union_parts(value.type_name) orelse return null;
+    if self.defer_cleanups.len() == 0 {
+        if same_name(value.type_name, current_return) or is_empty(returns.err) {
+            return null;
+        }
+        let unwrapped = try self.emit1(Op::ErrorTry, given.success, value);
+        if self.module.names.is_void_type(given.success) {
+            return try self.emit0(Op::ErrorOk, current_return);
+        }
+        return try self.emit1(Op::ErrorOk, current_return, unwrapped);
+    }
     var cleanups = array::new<Cleanup>(self.allocator);
     defer cleanups.deinit(self.allocator);
     try self.error_cleanups(&var cleanups);
@@ -608,17 +614,17 @@ fn (self: &var Lowerer) propagate_returned_failure(statement: ast::Statement, va
             try self.module.add_cleanup(self.allocator, instr, cleanup);
         }
     }
-    if self.name_is(given.success, "void") {
+    if self.module.names.is_void_type(given.success) {
         return try self.emit0(Op::ErrorOk, current_return);
     }
     return try self.emit1(Op::ErrorOk, current_return, unwrapped);
 }
 
-fn (self: &var Lowerer) lower_void_return() -> !?diagnostic::Diagnostic {
+fn (self: &var Lowerer) lower_void_return() -> !bool {
     try self.emit_normal_cleanups();
     let value = try self.return_void_value();
     self.terminate(return_terminator(value));
-    return null;
+    return false;
 }
 
 fn (self: &Lowerer) produces_error_value(value: Value) -> bool {
@@ -647,7 +653,7 @@ fn (self: &var Lowerer) return_value_type() -> !Name {
 fn (self: &var Lowerer) return_void_value() -> !Value {
     let current_return = self.module.function_return(self.current);
     if try self.error_union_success_type(current_return) |success| {
-        if self.name_is(success, "void") {
+        if self.module.names.is_void_type(success) {
             return self.emit0(Op::ErrorOk, current_return);
         }
     }
