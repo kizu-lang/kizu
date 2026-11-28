@@ -1,3 +1,4 @@
+import compiler::internal::ir;
 import std::mem;
 import std::testing;
 
@@ -341,5 +342,292 @@ test "cse_local does not rename loop-carried vreg read before its definition" {
         testing::expect_equal<i64>(r2, block.insts.get_or_panic(1).rd);
     } else {
         testing::expect(false);
+    }
+}
+
+fn f_load_idx_inst(rd: i64, rn: i64, rm: i64, shift: i64, disp: i64, width: i64) -> MInst {
+    var inst = blank(MOp::LoadIdx);
+    inst.rd = rd;
+    inst.rn = rn;
+    inst.rm = rm;
+    inst.imm = shift;
+    inst.disp = disp;
+    inst.width = width;
+    return inst;
+}
+
+fn fbin_inst(kind: i64, width: i64, rd: i64, rn: i64, rm: i64) -> MInst {
+    var inst = blank(MOp::FBin);
+    inst.imm = kind;
+    inst.width = width;
+    inst.rd = rd;
+    inst.rn = rn;
+    inst.rm = rm;
+    return inst;
+}
+
+test "fold_float_loads folds base, indexed, frame, inarg, and commutative loads on amd64" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let slot = try func.add_slot(allocator, 16, 8);
+    let b = try func.add_block(allocator);
+    let p0 = func.new_vreg();
+    let p1 = func.new_vreg();
+    let idx = func.new_vreg();
+    let a = func.new_vreg();
+    let b_ld = func.new_vreg();
+    let sub_r = func.new_vreg();
+    let lhs_ld = func.new_vreg();
+    let vx_ld = func.new_vreg();
+    let mul_r = func.new_vreg();
+    let add_r = func.new_vreg();
+    let idx_ld = func.new_vreg();
+    let div_r = func.new_vreg();
+    let frame_ld = func.new_vreg();
+    let frame_r = func.new_vreg();
+    let inarg_ld = func.new_vreg();
+    let inarg_r = func.new_vreg();
+    try func.emit(allocator, b, load_inst(a, p0, 0, 8, false));
+    try func.emit(allocator, b, load_inst(b_ld, p1, 8, 8, false));
+    let b_copy = func.new_vreg();
+    var b_mv = blank(MOp::Mov);
+    b_mv.rd = b_copy;
+    b_mv.rn = b_ld;
+    try func.emit(allocator, b, b_mv);
+    try func.emit(allocator, b, fbin_inst(float_sub(), 8, sub_r, a, b_copy));
+    try func.emit(allocator, b, load_inst(lhs_ld, p0, 16, 8, false));
+    try func.emit(allocator, b, load_inst(vx_ld, p0, 24, 8, false));
+    try func.emit(allocator, b, fbin_inst(float_mul(), 8, mul_r, sub_r, vx_ld));
+    try func.emit(allocator, b, fbin_inst(float_add(), 8, add_r, lhs_ld, mul_r));
+    try func.emit(allocator, b, f_load_idx_inst(idx_ld, p1, idx, 3, 1600, 8));
+    try func.emit(allocator, b, fbin_inst(float_div(), 8, div_r, add_r, idx_ld));
+    var f_load = load_inst(frame_ld, reg_frame(), 8, 8, false);
+    f_load.slot = slot;
+    try func.emit(allocator, b, f_load);
+    try func.emit(allocator, b, fbin_inst(float_add(), 8, frame_r, div_r, frame_ld));
+    try func.emit(allocator, b, load_inst(inarg_ld, reg_inarg(), 0, 4, false));
+    try func.emit(allocator, b, fbin_inst(float_mul(), 4, inarg_r, frame_r, inarg_ld));
+    try func.emit(allocator, b, store_inst(inarg_r, p0, 0, 4));
+    func.end(b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(try fold_float_loads(allocator, &var func));
+    try remove_dead(allocator, &var func);
+    testing::expect(func.reads_inarg());
+    if func.blocks.at(b) |block| {
+        testing::expect_equal<i64>(8, block.insts.len());
+        let i0 = block.insts.get_or_panic(0);
+        let i1 = block.insts.get_or_panic(1);
+        let i2 = block.insts.get_or_panic(2);
+        let i3 = block.insts.get_or_panic(3);
+        let i4 = block.insts.get_or_panic(4);
+        let i5 = block.insts.get_or_panic(5);
+        let i6 = block.insts.get_or_panic(6);
+        let i7 = block.insts.get_or_panic(7);
+        testing::expect(i0.op == MOp::Load);
+        testing::expect(i1.op == MOp::FBinMem);
+        testing::expect_equal<i64>(float_sub(), i1.imm);
+        testing::expect_equal<i64>(a, i1.rn);
+        testing::expect_equal<i64>(p1, i1.rm);
+        testing::expect_equal<i64>(8, i1.disp);
+        testing::expect(i2.op == MOp::FBinMem);
+        testing::expect_equal<i64>(float_mul(), i2.imm);
+        testing::expect_equal<i64>(sub_r, i2.rn);
+        testing::expect_equal<i64>(p0, i2.rm);
+        testing::expect_equal<i64>(24, i2.disp);
+        testing::expect(i3.op == MOp::FBinMem);
+        testing::expect_equal<i64>(float_add(), i3.imm);
+        testing::expect_equal<i64>(mul_r, i3.rn);
+        testing::expect_equal<i64>(p0, i3.rm);
+        testing::expect_equal<i64>(16, i3.disp);
+        testing::expect(i4.op == MOp::FBinMemIdx);
+        testing::expect_equal<i64>(float_div(), i4.imm);
+        testing::expect_equal<i64>(add_r, i4.rn);
+        testing::expect_equal<i64>(p1, i4.rm);
+        testing::expect_equal<i64>(idx, i4.ra);
+        testing::expect_equal<i64>(3, i4.vec);
+        testing::expect_equal<i64>(1600, i4.disp);
+        testing::expect(i5.op == MOp::FBinMem);
+        testing::expect_equal<i64>(reg_frame(), i5.rm);
+        testing::expect_equal<i64>(slot, i5.slot);
+        testing::expect_equal<i64>(8, i5.disp);
+        testing::expect(i6.op == MOp::FBinMem);
+        testing::expect_equal<i64>(reg_inarg(), i6.rm);
+        testing::expect_equal<i64>(4, i6.width);
+        testing::expect(i7.op == MOp::Store);
+    } else {
+        testing::expect(false);
+    }
+    var func_arm = new_function(allocator);
+    defer func_arm.deinit(allocator);
+    let ba = try func_arm.add_block(allocator);
+    let ap = func_arm.new_vreg();
+    let ax = func_arm.new_vreg();
+    let al = func_arm.new_vreg();
+    let ar = func_arm.new_vreg();
+    try func_arm.emit(allocator, ba, load_inst(al, ap, 8, 8, false));
+    try func_arm.emit(allocator, ba, fbin_inst(float_add(), 8, ar, ax, al));
+    try func_arm.emit(allocator, ba, store_inst(ar, ap, 0, 8));
+    func_arm.end(ba, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    try run_passes(allocator, &var func_arm, Arch::Arm64);
+    if func_arm.blocks.at(ba) |blk_arm| {
+        testing::expect_equal<i64>(3, blk_arm.insts.len());
+        testing::expect(blk_arm.insts.get_or_panic(0).op == MOp::Load);
+        testing::expect(blk_arm.insts.get_or_panic(1).op == MOp::FBin);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "fold_float_loads preserves safety on aliasing, non-commutative lhs, reuse, mutation, shift, and width" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    let b1 = try func.add_block(allocator);
+    let base = func.new_vreg();
+    let idx = func.new_vreg();
+    let x = func.new_vreg();
+    let l_sub = func.new_vreg();
+    let r_sub = func.new_vreg();
+    let l_div = func.new_vreg();
+    let r_div = func.new_vreg();
+    let l_store = func.new_vreg();
+    let r_store = func.new_vreg();
+    let l_call = func.new_vreg();
+    let r_call = func.new_vreg();
+    let l_mut = func.new_vreg();
+    let r_mut = func.new_vreg();
+    let l_multi = func.new_vreg();
+    let r_multi1 = func.new_vreg();
+    let r_multi2 = func.new_vreg();
+    let l_sq = func.new_vreg();
+    let r_sq = func.new_vreg();
+    let l_shift = func.new_vreg();
+    let r_shift = func.new_vreg();
+    let l_w = func.new_vreg();
+    let r_w = func.new_vreg();
+    let l_sp = func.new_vreg();
+    let r_sp = func.new_vreg();
+    let l_cross = func.new_vreg();
+    let r_cross = func.new_vreg();
+    try func.emit(allocator, b0, load_inst(l_sub, base, 0, 8, false));
+    try func.emit(allocator, b0, fbin_inst(float_sub(), 8, r_sub, l_sub, x));
+    try func.emit(allocator, b0, load_inst(l_div, base, 8, 8, false));
+    try func.emit(allocator, b0, fbin_inst(float_div(), 8, r_div, l_div, x));
+    try func.emit(allocator, b0, load_inst(l_store, base, 16, 8, false));
+    try func.emit(allocator, b0, store_inst(r_sub, base, 16, 8));
+    try func.emit(allocator, b0, fbin_inst(float_add(), 8, r_store, x, l_store));
+    try func.emit(allocator, b0, load_inst(l_call, base, 24, 8, false));
+    try func.emit(allocator, b0, blank(MOp::Call));
+    try func.emit(allocator, b0, fbin_inst(float_add(), 8, r_call, x, l_call));
+    try func.emit(allocator, b0, load_inst(l_mut, base, 32, 8, false));
+    try func.emit(allocator, b0, add_imm_inst(base, base, 8));
+    try func.emit(allocator, b0, fbin_inst(float_add(), 8, r_mut, x, l_mut));
+    try func.emit(allocator, b0, load_inst(l_multi, base, 40, 8, false));
+    try func.emit(allocator, b0, fbin_inst(float_add(), 8, r_multi1, x, l_multi));
+    try func.emit(allocator, b0, fbin_inst(float_mul(), 8, r_multi2, x, l_multi));
+    try func.emit(allocator, b0, load_inst(l_sq, base, 48, 8, false));
+    try func.emit(allocator, b0, fbin_inst(float_mul(), 8, r_sq, l_sq, l_sq));
+    try func.emit(allocator, b0, f_load_idx_inst(l_shift, base, idx, 4, 0, 8));
+    try func.emit(allocator, b0, fbin_inst(float_add(), 8, r_shift, x, l_shift));
+    try func.emit(allocator, b0, load_inst(l_w, base, 56, 4, false));
+    try func.emit(allocator, b0, fbin_inst(float_add(), 8, r_w, x, l_w));
+    try func.emit(allocator, b0, load_inst(l_sp, reg_sp(), 0, 8, false));
+    try func.emit(allocator, b0, fbin_inst(float_add(), 8, r_sp, x, l_sp));
+    try func.emit(allocator, b0, store_inst(r_div, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_store, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_call, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_mut, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_multi1, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_multi2, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_sq, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_shift, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_w, base, 0, 8));
+    try func.emit(allocator, b0, store_inst(r_sp, base, 0, 8));
+    try func.emit(allocator, b0, load_inst(l_cross, base, 64, 8, false));
+    func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, 0 - 1);
+    try func.emit(allocator, b1, fbin_inst(float_add(), 8, r_cross, x, l_cross));
+    try func.emit(allocator, b1, store_inst(r_cross, base, 0, 8));
+    func.end(b1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(!try fold_float_loads(allocator, &var func));
+    if func.blocks.at(b0) |blk0| {
+        var i = 0;
+        while blk0.insts.at(i) |inst| {
+            i = i + 1;
+            testing::expect(inst.op != MOp::FBinMem);
+            testing::expect(inst.op != MOp::FBinMemIdx);
+        }
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b1) |blk1| {
+        testing::expect(blk1.insts.get_or_panic(0).op == MOp::FBin);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "fold_float_loads lowers cleanly through amd64, win64, and arm64 allocation and codegen" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let b = try func.add_block(allocator);
+        let p0 = func.new_vreg();
+        let p1 = func.new_vreg();
+        let idx = func.new_vreg();
+        let acc = func.new_vreg();
+        let a = func.new_vreg();
+        let b_ld = func.new_vreg();
+        let prod = func.new_vreg();
+        let sum = func.new_vreg();
+        let keep_a = func.new_vreg();
+        var m0 = blank(MOp::Mov);
+        m0.rd = p0;
+        m0.rn = 0;
+        var m1 = blank(MOp::Mov);
+        m1.rd = p1;
+        m1.rn = 1;
+        var m2 = blank(MOp::Mov);
+        m2.rd = idx;
+        m2.rn = 2;
+        try func.emit(allocator, b, m0);
+        try func.emit(allocator, b, m1);
+        try func.emit(allocator, b, m2);
+        try func.emit(allocator, b, load_inst(acc, p0, 0, 8, false));
+        try func.emit(allocator, b, f_load_idx_inst(a, p0, idx, 3, 8, 8));
+        try func.emit(allocator, b, f_load_idx_inst(b_ld, p1, idx, 3, 1600, 8));
+        try func.emit(allocator, b, fbin_inst(float_mul(), 8, prod, a, b_ld));
+        try func.emit(allocator, b, fbin_inst(float_add(), 8, sum, acc, prod));
+        try func.emit(allocator, b, fbin_inst(float_mul(), 8, keep_a, a, sum));
+        try func.emit(allocator, b, store_inst(a, p0, 8, 8));
+        try func.emit(allocator, b, store_inst(keep_a, p0, 0, 8));
+        func.end(b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_fbin_mem");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
     }
 }
