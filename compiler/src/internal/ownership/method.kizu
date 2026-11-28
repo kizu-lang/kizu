@@ -1,27 +1,26 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
-import compiler::internal::typ;
 import std::array;
 
 fn (self: &var Checker) check_consuming_receiver_owned(
     tree: &var ast::Ast,
     env: ScopeHandle,
     field: ast::FieldExpr
-) -> !?diagnostic::Diagnostic {
-    let value = self.lookup_ident(tree, env, field.receiver) orelse return null;
-    if !(self.binding(value).borrowed_param or self.binding(value).local_borrow) or self.binding(value).owns_tied {
-        return null;
+) -> !bool {
+    let value = self.lookup_ident(tree, env, field.receiver) orelse return false;
+    if !(self.store.binding_borrowed_param(value) or self.store.binding_local_borrow(value)) or
+        self.store.binding_owns_tied(value) {
+        return false;
     }
-    let receiver_type = try self.names.generic_base_or_self(self.binding(value).type_name);
-    let method = self.impl_method_text(receiver_type, tree, field.name) orelse return null;
+    let receiver_type = try self.names.generic_base_or_self(self.store.binding_type(value));
+    let method = self.impl_method_text(receiver_type, tree, field.name) orelse return false;
     if !self.function_consumes_receiver(method) {
-        return null;
+        return false;
     }
     let label = try self.names.after_last_path_separator(receiver_type);
-    return try self.error4(
+    return self.fail4(
         tree, field.span,
         "move error: `%s.%s` requires owned %s receiver; `%s` is a borrow",
-        Arg::Str(label), Arg::Text(field.name), Arg::Str(label), Arg::Str(self.binding(value).name)
+        Arg::Str(label), Arg::Text(field.name), Arg::Str(label), Arg::Str(self.store.binding_name(value))
     );
 }
 
@@ -32,19 +31,19 @@ fn (self: &var Checker) check_method_call_expr(
     field: ast::FieldExpr,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let outer = self.method_call;
     let outer_key = self.method_call_key;
     self.method_call = callee;
     self.method_call_key = method_call_key(tree, callee);
-    if try self.dispatch_method_call(tree, env, field, args, out) |failed| {
+    if try self.dispatch_method_call(tree, env, field, args, out) {
         self.method_call = outer;
         self.method_call_key = outer_key;
-        return move failed;
+        return true;
     }
     self.method_call = outer;
     self.method_call_key = outer_key;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) claim_method_callee(callee: Name) -> !void {
@@ -82,42 +81,42 @@ fn (self: &var Checker) dispatch_method_call(
     field: ast::FieldExpr,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
-    if try self.check_consuming_receiver_owned(tree, env, field) |failed| {
-        return move failed;
+) -> !bool {
+    if try self.check_consuming_receiver_owned(tree, env, field) {
+        return true;
     }
     var handled = false;
-    if try self.check_arena_at_receiver_method(tree, env, field, args, &var handled, out) |failed| {
-        return move failed;
+    if try self.check_arena_at_receiver_method(tree, env, field, args, &var handled, out) {
+        return true;
     }
     if handled {
-        return null;
+        return false;
     }
-    if try self.check_direct_field_receiver_method(tree, env, field, args, &var handled, out) |failed| {
-        return move failed;
+    if try self.check_direct_field_receiver_method(tree, env, field, args, &var handled, out) {
+        return true;
     }
     if handled {
-        return null;
+        return false;
     }
     var receiver_type = empty_name();
-    if try self.read_expr(tree, env, field.receiver, &var receiver_type) |failed| {
+    if try self.read_expr(tree, env, field.receiver, &var receiver_type) {
         if call_expr(tree, field.receiver) |_call| {
-            return move failed;
+            return true;
         }
-        failed.deinit(self.allocator);
+        self.clear_failure();
         return self.check_local_receiver_method(tree, env, field, args, out);
     }
-    if try self.check_box_receiver_expr(tree, env, field, receiver_type, args, &var handled, out) |failed| {
-        return move failed;
+    if try self.check_box_receiver_expr(tree, env, field, receiver_type, args, &var handled, out) {
+        return true;
     }
     if handled {
-        return null;
+        return false;
     }
-    if try self.check_copy_temporary_receiver_method(tree, env, field, receiver_type, args, &var handled, out) |failed| {
-        return move failed;
+    if try self.check_copy_temporary_receiver_method(tree, env, field, receiver_type, args, &var handled, out) {
+        return true;
     }
     if handled {
-        return null;
+        return false;
     }
     return self.check_local_receiver_method(tree, env, field, args, out);
 }
@@ -130,26 +129,26 @@ fn (self: &var Checker) check_copy_temporary_receiver_method(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
     if call_expr(tree, field.receiver) |_call| {
         let copy = try self.is_copy_type(receiver_type);
         if !copy {
-            return null;
+            return false;
         }
         let method = try self.names.intern_text(tree, field.name);
-        let method_fn = self.impl_method(receiver_type, method) orelse return null;
-        let first = self.param_at(method_fn, 0) orelse return null;
+        let method_fn = self.impl_method(receiver_type, method) orelse return false;
+        let first = self.param_at(method_fn, 0) orelse return false;
         if first.borrow or first.mut_borrow {
-            return null;
+            return false;
         }
         handled.* = true;
         let receiver_name = try self.names.intern_expression(tree, field.receiver);
         let value = self.store.new_binding(receiver_name, receiver_type);
-        let receiver = try self.store.retain(move value);
+        let receiver = try self.store.retain(value);
         return self.check_non_arena_method(tree, env, receiver, method, args, out);
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_arena_at_receiver_method(
@@ -159,17 +158,17 @@ fn (self: &var Checker) check_arena_at_receiver_method(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
     var source = ArenaAtSource { target: null, field: empty_name(), elem: empty_name() };
-    if try self.arena_at_borrow_source(tree, env, field.receiver, &var source) |failed| {
+    if try self.arena_at_borrow_source(tree, env, field.receiver, &var source) {
         handled.* = true;
-        return move failed;
+        return true;
     }
-    let target = source.target orelse return null;
+    let target = source.target orelse return false;
     handled.* = true;
-    if try self.check_borrow_conflict_for_field(tree, env, target, source.field, false) |failed| {
-        return move failed;
+    if try self.check_borrow_conflict_for_field(tree, env, target, source.field, false) {
+        return true;
     }
     try self.activate_borrow(target, source.field, false);
     let borrow = TemporaryBorrow { value: target, field: source.field, mutable: false };
@@ -177,15 +176,14 @@ fn (self: &var Checker) check_arena_at_receiver_method(
     var value = self.store.new_binding(receiver_name, source.elem);
     value.borrowed_param = true;
     value.local_borrow = true;
-    let receiver = try self.store.retain(move value);
+    let receiver = try self.store.retain(value);
     let method = try self.names.intern_text(tree, field.name);
-    if try self.check_direct_field_receiver_by_type(tree, env, receiver, method, args, out) |failed| {
-        errdefer failed.deinit(self.allocator);
+    if try self.check_direct_field_receiver_by_type(tree, env, receiver, method, args, out) {
         try self.release_temporary_borrow(borrow);
-        return move failed;
+        return true;
     }
     try self.release_temporary_borrow(borrow);
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_local_receiver_method(
@@ -194,24 +192,24 @@ fn (self: &var Checker) check_local_receiver_method(
     field: ast::FieldExpr,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let receiver = ident_expr(tree, field.receiver) orelse
-        return try self.error0(field.span, "move error: method receiver must be a local binding or a field path");
+        return self.fail0(field.span, "move error: method receiver must be a local binding or a field path");
     let arena = self.lookup_text(tree, env, receiver.name) orelse
-        return try self.error1(tree, receiver.span, "arena error: undefined arena `%s`", Arg::Text(receiver.name));
-    if self.binding(arena).deinitialized {
-        return try self.error1(
+        return self.fail1(tree, receiver.span, "arena error: undefined arena `%s`", Arg::Text(receiver.name));
+    if self.store.binding_deinitialized(arena) {
+        return self.fail1(
             tree, receiver.span, "arena error: arena `%s` was deinitialized", Arg::Text(receiver.name)
         );
     }
-    if self.binding(arena).moved {
-        let problem = try self.error1(
+    if self.store.binding_moved(arena) {
+        let _ = try self.fail1(
             tree, receiver.span, "move error: moved value `%s` was used", Arg::Text(receiver.name)
         );
-        return try self.with_move(tree, move problem, arena);
+        return self.attach_move(tree, arena);
     }
     let method = try self.names.intern_text(tree, field.name);
-    if try self.std_container_base(self.binding(arena).type_name) |base| {
+    if try self.std_container_base(self.store.binding_type(arena)) |base| {
         return self.check_std_method_call(tree, env, arena, base, method, args, out);
     }
     return self.check_non_arena_method(tree, env, arena, method, args, out);
@@ -224,16 +222,16 @@ fn (self: &var Checker) check_non_arena_method(
     method: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
-    if try self.std_container_base(self.binding(value).type_name) |base| {
+) -> !bool {
+    if try self.std_container_base(self.store.binding_type(value)) |base| {
         return self.check_std_method_call(tree, env, value, base, method, args, out);
     }
     var handled = false;
-    if try self.check_impl_method_call(tree, env, value, method, args, &var handled, out) |failed| {
-        return move failed;
+    if try self.check_impl_method_call(tree, env, value, method, args, &var handled, out) {
+        return true;
     }
     if handled {
-        return null;
+        return false;
     }
     return self.check_plain_method_args(tree, env, args, out);
 }
@@ -245,29 +243,29 @@ fn (self: &var Checker) check_direct_field_receiver_method(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
-    let receiver_expr = field_expr(tree, field.receiver) orelse return null;
+    let receiver_expr = field_expr(tree, field.receiver) orelse return false;
     handled.* = true;
     var receiver = self.empty_direct_field_receiver();
-    if try self.direct_field_receiver(tree, env, receiver_expr, &var receiver) |failed| {
-        return move failed;
+    if try self.direct_field_receiver(tree, env, receiver_expr, &var receiver) {
+        return true;
     }
     let method = try self.names.intern_text(tree, field.name);
     if self.names.generic_base_is(receiver.type_name, "std::mem::Box") and self.names.is(method, "take") {
-        return try self.error0(ast::zero_span(), "box error: `Box.take` requires local Box receiver");
+        return self.fail0(ast::zero_span(), "box error: `Box.take` requires local Box receiver");
     }
-    let cleanup = self.names.is(method, typ::cleanup_method());
+    let cleanup = same_name(method, self.common.deinit_name);
     if cleanup {
         if self.names.contains_byte(receiver.field, cast<u8>(46)) {
-            return try self.error2(
+            return self.fail2(
                 tree, ast::zero_span(),
                 "move error: field cleanup `%s.%s` is only allowed on one direct field",
                 Arg::Str(receiver.path), Arg::Str(method)
             );
         }
-        if !self.allows_direct_field_cleanup(receiver) {
-            return try self.error2(
+        if !try self.allows_direct_field_cleanup(receiver) {
+            return self.fail2(
                 tree, ast::zero_span(),
                 "move error: field cleanup `%s.%s` is only allowed inside owner deinit",
                 Arg::Str(receiver.path), Arg::Str(method)
@@ -275,13 +273,13 @@ fn (self: &var Checker) check_direct_field_receiver_method(
         }
     }
     let value = try self.binding_for_direct_field_receiver(receiver);
-    if try self.check_direct_field_receiver_by_type(tree, env, value, method, args, out) |failed| {
-        return move failed;
+    if try self.check_direct_field_receiver_by_type(tree, env, value, method, args, out) {
+        return true;
     }
     if cleanup {
         try self.mark_field_deinit(receiver.owner, receiver.field);
     }
-    return null;
+    return false;
 }
 
 struct MethodReceiverPath {
@@ -312,50 +310,48 @@ fn (self: &var Checker) direct_field_receiver(
     env: ScopeHandle,
     field: ast::FieldExpr,
     out: &var DirectFieldReceiver
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let receiver = try self.receiver_field_path(tree, field) orelse
-        return try self.error0(field.span, "move error: field method receiver must be a field path on a local binding");
+        return self.fail0(field.span, "move error: field method receiver must be a field path on a local binding");
     let owner_ident = receiver.root;
     let owner = self.lookup_text(tree, env, owner_ident.name) orelse
-        return try self.error1(tree, owner_ident.span, "move error: undefined variable `%s`", Arg::Text(owner_ident.name));
-    if try self.check_deinitialized_use(tree, env, owner_ident.name, owner, owner_ident.span) |failed| {
-        return move failed;
+        return self.fail1(tree, owner_ident.span, "move error: undefined variable `%s`", Arg::Text(owner_ident.name));
+    if try self.check_deinitialized_use(tree, env, owner_ident.name, owner, owner_ident.span) {
+        return true;
     }
-    if self.binding(owner).moved {
-        let problem = try self.error1(
+    if self.store.binding_moved(owner) {
+        let _ = try self.fail1(
             tree, owner_ident.span, "move error: moved value `%s` was used", Arg::Text(owner_ident.name)
         );
-        return try self.with_move(tree, move problem, owner);
+        return self.attach_move(tree, owner);
     }
     var type_name = empty_name();
-    if try self.read_field_expr(tree, env, field, &var type_name) |failed| {
-        return move failed;
+    if try self.read_field_expr(tree, env, field, &var type_name) {
+        return true;
     }
     let owner_name = try self.names.intern_text(tree, owner_ident.name);
     out.owner = owner;
     out.field = receiver.path;
     out.type_name = type_name;
     out.path = try self.names.format("%s.%s", owner_name, receiver.path, empty_name());
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) binding_for_direct_field_receiver(receiver: DirectFieldReceiver) -> !BindingHandle {
     var value = self.store.blank_binding(0, receiver.path, receiver.type_name);
-    errdefer value.deinit(self.allocator);
     value.mutable = self.mutable_place(receiver.owner);
-    let owner = self.binding(receiver.owner);
-    value.borrowed_param = owner.borrowed_param;
-    value.mut_borrow = owner.mut_borrow;
-    value.active_borrows = owner.active_borrows +
+    value.borrowed_param = self.store.binding_borrowed_param(receiver.owner);
+    value.mut_borrow = self.store.binding_mut_borrow(receiver.owner);
+    value.active_borrows = self.store.binding_active_borrows(receiver.owner) +
         self.overlapping_field_borrows(receiver.owner, receiver.field, false);
-    value.active_mut_borrows = owner.active_mut_borrows +
+    value.active_mut_borrows = self.store.binding_active_mut_borrows(receiver.owner) +
         self.overlapping_field_borrows(receiver.owner, receiver.field, true);
     value.field_owner = receiver.owner;
     value.field_owner_name = receiver.field;
     if self.names.generic_base_is(receiver.type_name, "std::arena::Arena") {
         value.arena_id = try self.direct_field_arena_id(receiver);
     }
-    return self.store.retain(move value);
+    return self.store.retain(value);
 }
 
 fn (self: &var Checker) check_direct_field_receiver_by_type(
@@ -365,7 +361,7 @@ fn (self: &var Checker) check_direct_field_receiver_by_type(
     method: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     return self.check_non_arena_method(tree, env, value, method, args, out);
 }
 
@@ -377,31 +373,30 @@ fn (self: &var Checker) check_box_receiver_expr(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
     if !self.names.generic_base_is(type_name, "std::mem::Box") {
-        return null;
+        return false;
     }
     handled.* = true;
     var target = self.new_borrow_target();
-    if try self.borrow_target(tree, env, field.receiver, &var target) |failed| {
-        return move failed;
+    if try self.borrow_target(tree, env, field.receiver, &var target) {
+        return true;
     }
     let method = try self.names.intern_text(tree, field.name);
-    if (self.names.is(method, "take") or self.names.is(method, typ::cleanup_method())) and
+    if (self.names.is(method, "take") or same_name(method, self.common.deinit_name)) and
         !is_empty(target.field) {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "box error: `Box.%s` requires local Box receiver", Arg::Str(method)
         );
     }
     var receiver = target.value;
     if !is_empty(target.field) {
-        let path = try self.names.format("%s.%s", self.binding(target.value).name, target.field, empty_name());
+        let path = try self.names.format("%s.%s", self.store.binding_name(target.value), target.field, empty_name());
         let projected = DirectFieldReceiver {
             owner: target.value, field: target.field, type_name: type_name, path: path
         };
         receiver = try self.binding_for_direct_field_receiver(projected);
     }
-    let base = try self.names.intern("std::mem::Box");
-    return self.check_std_method_call(tree, env, receiver, base, method, args, out);
+    return self.check_std_method_call(tree, env, receiver, self.common.box_base_name, method, args, out);
 }

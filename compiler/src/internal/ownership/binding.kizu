@@ -1,21 +1,74 @@
 import compiler::internal::ast;
-import std::arena;
 import std::array;
 import std::map;
 import std::mem;
 import std::string;
 
 pub struct BindingHandle {
-    node: arena::Handle<Binding>,
+    index: i64,
+}
+
+pub fn same_binding(left: BindingHandle, right: BindingHandle) -> bool {
+    return left.index == right.index;
 }
 
 pub struct ScopeHandle {
-    node: arena::Handle<Scope>,
+    index: i64,
 }
 
 pub struct BorrowSource {
     pub target: BindingHandle,
     pub field: Name,
+}
+
+struct FieldCountEntry {
+    field: Name,
+    count: i64,
+}
+
+struct FieldFlagEntry {
+    field: Name,
+    flag: bool,
+}
+
+struct BindingFieldState {
+    field_borrows: array::Array<FieldCountEntry>,
+    field_mut_borrows: array::Array<FieldCountEntry>,
+    field_deinit: array::Array<FieldFlagEntry>,
+    field_arena_ids: array::Array<FieldCountEntry>,
+}
+
+fn new_binding_field_state(allocator: Allocator) -> BindingFieldState {
+    return BindingFieldState {
+        field_borrows: array::new<FieldCountEntry>(allocator),
+        field_mut_borrows: array::new<FieldCountEntry>(allocator),
+        field_deinit: array::new<FieldFlagEntry>(allocator),
+        field_arena_ids: array::new<FieldCountEntry>(allocator)
+    };
+}
+
+fn (self: BindingFieldState) deinit(allocator: Allocator) -> void {
+    self.field_borrows.deinit(allocator);
+    self.field_mut_borrows.deinit(allocator);
+    self.field_deinit.deinit(allocator);
+    self.field_arena_ids.deinit(allocator);
+    return;
+}
+
+fn (self: &BindingFieldState) clone_state(allocator: Allocator) -> !BindingFieldState {
+    var field_borrows = try self.field_borrows.clone(allocator);
+    errdefer field_borrows.deinit(allocator);
+    var field_mut_borrows = try self.field_mut_borrows.clone(allocator);
+    errdefer field_mut_borrows.deinit(allocator);
+    var field_deinit = try self.field_deinit.clone(allocator);
+    errdefer field_deinit.deinit(allocator);
+    let field_arena_ids = try self.field_arena_ids.clone(allocator);
+    return BindingFieldState {
+        field_borrows: move field_borrows,
+        field_mut_borrows: move field_mut_borrows,
+        field_deinit: move field_deinit,
+        field_arena_ids: move field_arena_ids
+    };
 }
 
 pub struct Binding {
@@ -26,15 +79,10 @@ pub struct Binding {
     pub moved: bool,
     pub borrowed_param: bool,
     pub local_borrow: bool,
-    pub borrow_targets: array::Array<BorrowSource>,
     pub mut_borrow: bool,
     pub active_borrows: i64,
     pub active_mut_borrows: i64,
     pub reservations: i64,
-    pub field_borrows: map::Map<[]u8, i64>,
-    pub field_mut_borrows: map::Map<[]u8, i64>,
-    pub field_deinit: map::Map<[]u8, bool>,
-    pub field_arena_ids: map::Map<[]u8, i64>,
     pub arena_id: i64,
     pub handle_arena_id: i64,
     pub deinitialized: bool,
@@ -46,36 +94,99 @@ pub struct Binding {
     pub field_owner: ?BindingHandle,
     pub field_owner_name: Name,
     pub owner_type: bool,
+    borrow_targets_idx: i64,
+    field_state_idx: i64,
+    undo_gen: i64,
 }
 
-fn (self: Binding) deinit(allocator: Allocator) -> void {
-    self.borrow_targets.deinit(allocator);
-    self.field_borrows.deinit(allocator);
-    self.field_mut_borrows.deinit(allocator);
-    self.field_deinit.deinit(allocator);
-    self.field_arena_ids.deinit(allocator);
-    return;
+struct ScopeEntry {
+    name_id: i64,
+    name_start: i64,
+    name_len: i64,
+    first_byte: u8,
+    prev: i64,
+    handle: BindingHandle,
 }
 
 struct Scope {
     parent: ?ScopeHandle,
-    values: map::Map<[]u8, BindingHandle>,
-    borrowers: array::Array<BindingHandle>,
-    owners: array::Array<BindingHandle>,
+    head: i64,
+    count: i64,
+    index_map: i64,
+    borrowers_idx: i64,
+    owners_idx: i64,
+    any_owners_in_chain: bool,
+}
+
+struct UndoEntry {
+    handle: BindingHandle,
+    saved: Binding,
+}
+
+struct Checkpoint {
+    prev_checkpoint: i64,
+    prev_gen: i64,
+    prev_binding_limit: i64,
+    gen: i64,
+    binding_limit: i64,
+    scope_limit: i64,
+    entry_limit: i64,
+    index_map_limit: i64,
+    borrower_list_limit: i64,
+    owner_list_limit: i64,
+    borrow_target_list_limit: i64,
+    field_state_limit: i64,
+    undo_start: i64,
+}
+
+pub struct BindingDelta {
+    pub handle: BindingHandle,
+    pub moved: bool,
+    pub moved_at: ?ast::Expression,
+    pub deinitialized: bool,
+    pub field_changed: bool,
+    pub fields_start: i64,
+    pub fields_len: i64,
 }
 
 pub struct ScopeStore {
     allocator: Allocator,
-    bindings: arena::Arena<Binding>,
-    scopes: arena::Arena<Scope>,
+    bindings: array::Array<Binding>,
+    scopes: array::Array<Scope>,
+    entries: array::Array<ScopeEntry>,
+    key_bytes: string::String,
+    index_maps: array::Array<map::Map<[]u8, i64>>,
+    borrower_lists: array::Array<array::Array<BindingHandle>>,
+    owner_lists: array::Array<array::Array<BindingHandle>>,
+    borrow_target_lists: array::Array<array::Array<BorrowSource>>,
+    field_states: array::Array<BindingFieldState>,
+    undo_log: array::Array<UndoEntry>,
+    checkpoints: array::Array<Checkpoint>,
+    active_checkpoint: i64,
+    active_gen: i64,
+    binding_limit: i64,
+    next_gen: i64,
     next_id: i64,
 }
 
 pub fn new_scope_store(allocator: Allocator) -> ScopeStore {
     return ScopeStore {
         allocator: allocator,
-        bindings: arena::new<Binding>(allocator),
-        scopes: arena::new<Scope>(allocator),
+        bindings: array::new<Binding>(allocator),
+        scopes: array::new<Scope>(allocator),
+        entries: array::new<ScopeEntry>(allocator),
+        key_bytes: string::new(allocator),
+        index_maps: array::new<map::Map<[]u8, i64>>(allocator),
+        borrower_lists: array::new<array::Array<BindingHandle>>(allocator),
+        owner_lists: array::new<array::Array<BindingHandle>>(allocator),
+        borrow_target_lists: array::new<array::Array<BorrowSource>>(allocator),
+        field_states: array::new<BindingFieldState>(allocator),
+        undo_log: array::new<UndoEntry>(allocator),
+        checkpoints: array::new<Checkpoint>(allocator),
+        active_checkpoint: -1,
+        active_gen: 0,
+        binding_limit: 0,
+        next_gen: 1,
         next_id: 0
     };
 }
@@ -83,6 +194,36 @@ pub fn new_scope_store(allocator: Allocator) -> ScopeStore {
 fn (self: ScopeStore) deinit(allocator: Allocator) -> void {
     self.bindings.deinit(allocator);
     self.scopes.deinit(allocator);
+    self.entries.deinit(allocator);
+    self.key_bytes.deinit(allocator);
+    self.index_maps.deinit(allocator);
+    self.borrower_lists.deinit(allocator);
+    self.owner_lists.deinit(allocator);
+    self.borrow_target_lists.deinit(allocator);
+    self.field_states.deinit(allocator);
+    self.undo_log.deinit(allocator);
+    self.checkpoints.deinit(allocator);
+    return;
+}
+
+fn (self: &var ScopeStore) reset_keep_scratch() -> void {
+    while self.bindings.len() > 1 {
+        let _ = self.bindings.pop();
+    }
+    self.scopes.clear(self.allocator);
+    self.entries.clear(self.allocator);
+    self.key_bytes.clear();
+    self.index_maps.clear(self.allocator);
+    self.borrower_lists.clear(self.allocator);
+    self.owner_lists.clear(self.allocator);
+    self.borrow_target_lists.clear(self.allocator);
+    self.field_states.clear(self.allocator);
+    self.undo_log.clear(self.allocator);
+    self.checkpoints.clear(self.allocator);
+    self.active_checkpoint = -1;
+    self.active_gen = 0;
+    self.binding_limit = 0;
+    self.next_gen = 1;
     return;
 }
 
@@ -100,15 +241,10 @@ fn (self: &ScopeStore) blank_binding(id: i64, name: Name, type_name: Name) -> Bi
         moved: false,
         borrowed_param: false,
         local_borrow: false,
-        borrow_targets: array::new<BorrowSource>(self.allocator),
         mut_borrow: false,
         active_borrows: 0,
         active_mut_borrows: 0,
         reservations: 0,
-        field_borrows: map::new<[]u8, i64>(self.allocator),
-        field_mut_borrows: map::new<[]u8, i64>(self.allocator),
-        field_deinit: map::new<[]u8, bool>(self.allocator),
-        field_arena_ids: map::new<[]u8, i64>(self.allocator),
         arena_id: 0,
         handle_arena_id: 0,
         deinitialized: false,
@@ -119,7 +255,10 @@ fn (self: &ScopeStore) blank_binding(id: i64, name: Name, type_name: Name) -> Bi
         moved_at: null,
         field_owner: null,
         field_owner_name: empty_name(),
-        owner_type: false
+        owner_type: false,
+        borrow_targets_idx: -1,
+        field_state_idx: -1,
+        undo_gen: 0
     };
 }
 
@@ -133,113 +272,875 @@ fn (self: &ScopeStore) id_mark() -> i64 {
 }
 
 fn (self: &var ScopeStore) retain(value: Binding) -> !BindingHandle {
-    return BindingHandle { node: try self.bindings.add(self.allocator, move value) };
+    let idx = self.bindings.len();
+    try self.bindings.append(self.allocator, value);
+    return BindingHandle { index: idx };
 }
 
-fn (self: &ScopeStore) at(handle: BindingHandle) -> &Binding {
-    return self.bindings.at(handle.node);
+fn (self: &ScopeStore) at(handle: BindingHandle) -> ?&Binding {
+    return self.bindings.at(handle.index);
 }
 
-fn (self: &var ScopeStore) binding_mut(handle: BindingHandle) -> ?&var Binding {
-    return self.bindings.at_mut(handle.node);
+fn (self: &ScopeStore) binding_id(handle: BindingHandle) -> i64 {
+    if self.bindings.at(handle.index) |value| {
+        return value.id;
+    }
+    return 0;
+}
+
+fn (self: &ScopeStore) binding_name(handle: BindingHandle) -> Name {
+    if self.bindings.at(handle.index) |value| {
+        return value.name;
+    }
+    return empty_name();
+}
+
+fn (self: &ScopeStore) binding_type(handle: BindingHandle) -> Name {
+    if self.bindings.at(handle.index) |value| {
+        return value.type_name;
+    }
+    return empty_name();
+}
+
+fn (self: &ScopeStore) binding_moved(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.moved;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_moved_at(handle: BindingHandle) -> ?ast::Expression {
+    if self.bindings.at(handle.index) |value| {
+        return value.moved_at;
+    }
+    return null;
+}
+
+fn (self: &ScopeStore) binding_mutable(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.mutable;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_borrowed_param(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.borrowed_param;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_local_borrow(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.local_borrow;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_mut_borrow(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.mut_borrow;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_deinitialized(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.deinitialized;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_defer_cleanup(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.defer_cleanup;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_consume_exempt(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.consume_exempt;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_owns_tied(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.owns_tied;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_owner_type(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.owner_type;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) binding_active_borrows(handle: BindingHandle) -> i64 {
+    if self.bindings.at(handle.index) |value| {
+        return value.active_borrows;
+    }
+    return 0;
+}
+
+fn (self: &ScopeStore) binding_active_mut_borrows(handle: BindingHandle) -> i64 {
+    if self.bindings.at(handle.index) |value| {
+        return value.active_mut_borrows;
+    }
+    return 0;
+}
+
+fn (self: &ScopeStore) binding_reservations(handle: BindingHandle) -> i64 {
+    if self.bindings.at(handle.index) |value| {
+        return value.reservations;
+    }
+    return 0;
+}
+
+fn (self: &ScopeStore) binding_arena_id(handle: BindingHandle) -> i64 {
+    if self.bindings.at(handle.index) |value| {
+        return value.arena_id;
+    }
+    return 0;
+}
+
+fn (self: &ScopeStore) binding_handle_arena_id(handle: BindingHandle) -> i64 {
+    if self.bindings.at(handle.index) |value| {
+        return value.handle_arena_id;
+    }
+    return 0;
+}
+
+fn (self: &ScopeStore) binding_decl_span(handle: BindingHandle) -> ast::Span {
+    if self.bindings.at(handle.index) |value| {
+        return value.decl_span;
+    }
+    return ast::zero_span();
+}
+
+fn (self: &ScopeStore) binding_field_owner(handle: BindingHandle) -> ?BindingHandle {
+    if self.bindings.at(handle.index) |value| {
+        return value.field_owner;
+    }
+    return null;
+}
+
+fn (self: &ScopeStore) binding_field_owner_name(handle: BindingHandle) -> Name {
+    if self.bindings.at(handle.index) |value| {
+        return value.field_owner_name;
+    }
+    return empty_name();
+}
+
+fn (self: &ScopeStore) binding_has_field_state(handle: BindingHandle) -> bool {
+    if self.bindings.at(handle.index) |value| {
+        return value.field_state_idx >= 0;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) has_borrow_targets(handle: BindingHandle) -> bool {
+    var bt_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        bt_idx = value.borrow_targets_idx;
+    }
+    if bt_idx < 0 {
+        return false;
+    }
+    if self.borrow_target_lists.at(bt_idx) |list| {
+        return list.len() > 0;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) borrow_target_at(handle: BindingHandle, index: i64) -> ?BorrowSource {
+    var bt_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        bt_idx = value.borrow_targets_idx;
+    }
+    if bt_idx < 0 {
+        return null;
+    }
+    if self.borrow_target_lists.at(bt_idx) |list| {
+        return list.get(index);
+    }
+    return null;
+}
+
+fn (self: &ScopeStore) borrow_target_len(handle: BindingHandle) -> i64 {
+    var bt_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        bt_idx = value.borrow_targets_idx;
+    }
+    if bt_idx < 0 {
+        return 0;
+    }
+    if self.borrow_target_lists.at(bt_idx) |list| {
+        return list.len();
+    }
+    return 0;
+}
+
+fn (self: &ScopeStore) borrows_target(handle: BindingHandle, target: BindingHandle) -> bool {
+    var bt_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        bt_idx = value.borrow_targets_idx;
+    }
+    if bt_idx < 0 {
+        return false;
+    }
+    if self.borrow_target_lists.at(bt_idx) |list| {
+        var index = 0;
+        while list.get(index) |source| {
+            if source.target.index == target.index {
+                return true;
+            }
+            index = index + 1;
+        }
+    }
+    return false;
+}
+
+fn (self: &var ScopeStore) clone_borrow_target_list(src_idx: i64) -> !i64 {
+    var copied = array::new<BorrowSource>(self.allocator);
+    errdefer copied.deinit(self.allocator);
+    if self.borrow_target_lists.at(src_idx) |src| {
+        let length = src.len();
+        if length > 0 {
+            try copied.reserve(self.allocator, length);
+            var index = 0;
+            while index < length {
+                try copied.append(self.allocator, src.get_or_panic(index));
+                index = index + 1;
+            }
+        }
+    }
+    let idx = self.borrow_target_lists.len();
+    try self.borrow_target_lists.append(self.allocator, move copied);
+    return idx;
+}
+
+fn (self: &ScopeStore) clone_field_state_copy(src_idx: i64) -> !BindingFieldState {
+    if self.field_states.at(src_idx) |src| {
+        return src.clone_state(self.allocator);
+    }
+    return new_binding_field_state(self.allocator);
+}
+
+fn (self: &var ScopeStore) clone_field_state(src_idx: i64) -> !i64 {
+    let copied = try self.clone_field_state_copy(src_idx);
+    let idx = self.field_states.len();
+    try self.field_states.append(self.allocator, move copied);
+    return idx;
+}
+
+fn (self: &var ScopeStore) ensure_undo(handle: BindingHandle) -> !void {
+    if self.active_checkpoint < 0 or handle.index >= self.binding_limit {
+        return;
+    }
+    let current = self.bindings.get_or_panic(handle.index);
+    if current.undo_gen == self.active_gen {
+        return;
+    }
+    try self.undo_log.append(self.allocator, UndoEntry { handle: handle, saved: current });
+    var new_bt = current.borrow_targets_idx;
+    if new_bt >= 0 {
+        new_bt = try self.clone_borrow_target_list(new_bt);
+    }
+    var new_fs = current.field_state_idx;
+    if new_fs >= 0 {
+        new_fs = try self.clone_field_state(new_fs);
+    }
+    if self.bindings.at_mut(handle.index) |slot| {
+        slot.borrow_targets_idx = new_bt;
+        slot.field_state_idx = new_fs;
+        slot.undo_gen = self.active_gen;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) ensure_field_state(handle: BindingHandle) -> !i64 {
+    try self.ensure_undo(handle);
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
+    }
+    if fs_idx >= 0 {
+        return fs_idx;
+    }
+    let created = self.field_states.len();
+    try self.field_states.append(self.allocator, new_binding_field_state(self.allocator));
+    if self.bindings.at_mut(handle.index) |slot| {
+        slot.field_state_idx = created;
+    }
+    return created;
+}
+
+fn (self: &var ScopeStore) append_borrow_target(handle: BindingHandle, source: BorrowSource) -> !void {
+    try self.ensure_undo(handle);
+    var bt_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        bt_idx = value.borrow_targets_idx;
+    }
+    if bt_idx < 0 {
+        bt_idx = self.borrow_target_lists.len();
+        try self.borrow_target_lists.append(self.allocator, array::new<BorrowSource>(self.allocator));
+        if self.bindings.at_mut(handle.index) |slot| {
+            slot.borrow_targets_idx = bt_idx;
+        }
+    }
+    if self.borrow_target_lists.at_mut(bt_idx) |list| {
+        try list.append(self.allocator, source);
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) take_borrow_targets(handle: BindingHandle, out: &var array::Array<BorrowSource>) -> !void {
+    if !self.has_borrow_targets(handle) {
+        return;
+    }
+    try self.ensure_undo(handle);
+    var bt_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        bt_idx = value.borrow_targets_idx;
+    }
+    if bt_idx < 0 {
+        return;
+    }
+    if self.borrow_target_lists.at_mut(bt_idx) |list| {
+        while list.pop() |source| {
+            try out.append(self.allocator, source);
+        }
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) clear_borrow_targets(handle: BindingHandle) -> !void {
+    if !self.has_borrow_targets(handle) {
+        return;
+    }
+    try self.ensure_undo(handle);
+    var bt_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        bt_idx = value.borrow_targets_idx;
+    }
+    if bt_idx < 0 {
+        return;
+    }
+    if self.borrow_target_lists.at_mut(bt_idx) |list| {
+        while list.pop() |_| {}
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_moved(handle: BindingHandle, moved: bool) -> !void {
+    if self.binding_moved(handle) == moved {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.moved = moved;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_moved_at(handle: BindingHandle, place: ast::Expression) -> !void {
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.moved_at = place;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_deinitialized(handle: BindingHandle, deinitialized: bool) -> !void {
+    if self.binding_deinitialized(handle) == deinitialized {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.deinitialized = deinitialized;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_defer_cleanup(handle: BindingHandle, flag: bool) -> !void {
+    if self.binding_defer_cleanup(handle) == flag {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.defer_cleanup = flag;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_decl_span(handle: BindingHandle, span: ast::Span) -> !void {
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.decl_span = span;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_arena_id(handle: BindingHandle, id: i64) -> !void {
+    if self.binding_arena_id(handle) == id {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.arena_id = id;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_handle_arena_id(handle: BindingHandle, id: i64) -> !void {
+    if self.binding_handle_arena_id(handle) == id {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.handle_arena_id = id;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) set_owner_type(handle: BindingHandle, flag: bool) -> !void {
+    if self.binding_owner_type(handle) == flag {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.owner_type = flag;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) reset_assigned_binding(handle: BindingHandle) -> !void {
+    var clean = true;
+    if self.bindings.at(handle.index) |value| {
+        if value.moved or value.deinitialized or value.arena_id != 0 or value.handle_arena_id != 0 {
+            clean = false;
+        }
+    }
+    if clean {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.moved = false;
+        value.deinitialized = false;
+        value.arena_id = 0;
+        value.handle_arena_id = 0;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) adjust_active_mut_borrows(handle: BindingHandle, delta: i64) -> !void {
+    if delta == 0 {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.active_mut_borrows = value.active_mut_borrows + delta;
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) adjust_reservations(handle: BindingHandle, delta: i64) -> !void {
+    if delta == 0 {
+        return;
+    }
+    try self.ensure_undo(handle);
+    if self.bindings.at_mut(handle.index) |value| {
+        value.reservations = value.reservations + delta;
+    }
+    return;
 }
 
 fn (self: &var ScopeStore) new_scope(parent: ?ScopeHandle) -> !ScopeHandle {
-    return ScopeHandle {
-        node: try self.scopes.add(self.allocator, Scope {
-            parent: parent,
-            values: map::new<[]u8, BindingHandle>(self.allocator),
-            borrowers: array::new<BindingHandle>(self.allocator),
-            owners: array::new<BindingHandle>(self.allocator)
-        })
-    };
+    var any_owners = false;
+    if parent |parent_handle| {
+        if self.scopes.at(parent_handle.index) |retained| {
+            any_owners = retained.any_owners_in_chain;
+        }
+    }
+    let idx = self.scopes.len();
+    try self.scopes.append(self.allocator, Scope {
+        parent: parent,
+        head: -1,
+        count: 0,
+        index_map: -1,
+        borrowers_idx: -1,
+        owners_idx: -1,
+        any_owners_in_chain: any_owners
+    });
+    return ScopeHandle { index: idx };
 }
 
 fn (self: &var ScopeStore) child(parent: ScopeHandle) -> !ScopeHandle {
     return self.new_scope(parent);
 }
 
+fn (self: &ScopeStore) find_entry_in_scope(scope_idx: i64, name: []u8) -> i64 {
+    var cursor = -1;
+    var map_idx = -1;
+    if self.scopes.at(scope_idx) |retained| {
+        if retained.count == 0 {
+            return -1;
+        }
+        cursor = retained.head;
+        map_idx = retained.index_map;
+    } else {
+        return -1;
+    }
+    if map_idx >= 0 {
+        if self.index_maps.at(map_idx) |index_map| {
+            return index_map.get(name) orelse -1;
+        }
+        return -1;
+    }
+    let name_len = mem::len(name);
+    var first = cast<u8>(0);
+    if name_len > 0 {
+        first = name[0];
+    }
+    let keys = self.key_bytes.as_bytes();
+    while cursor >= 0 {
+        if self.entries.at(cursor) |entry| {
+            if entry.name_len == name_len and entry.first_byte == first {
+                if name_len <= 1 or mem::equal_bytes(keys[entry.name_start..entry.name_start + name_len], name) {
+                    return cursor;
+                }
+            }
+            cursor = entry.prev;
+        } else {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+fn (self: &ScopeStore) find_entry_in_scope_by_name(
+    scope_idx: i64,
+    name: Name,
+    names: &NameTable
+) -> i64 {
+    var cursor = -1;
+    var map_idx = -1;
+    if self.scopes.at(scope_idx) |retained| {
+        if retained.count == 0 {
+            return -1;
+        }
+        cursor = retained.head;
+        map_idx = retained.index_map;
+    } else {
+        return -1;
+    }
+    if map_idx >= 0 {
+        let retained_text = name_text(names, name);
+        let bytes = retained_text.as_bytes();
+        if self.index_maps.at(map_idx) |index_map| {
+            return index_map.get(bytes) orelse -1;
+        }
+        return -1;
+    }
+    let target_id = name_id(name);
+    while cursor >= 0 {
+        if self.entries.at(cursor) |entry| {
+            if entry.name_id == target_id {
+                return cursor;
+            }
+            cursor = entry.prev;
+        } else {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+fn (self: &var ScopeStore) promote_index_map(scope_idx: i64) -> !void {
+    var cursor = -1;
+    if self.scopes.at(scope_idx) |retained| {
+        cursor = retained.head;
+    } else {
+        return;
+    }
+    var index_map = map::new<[]u8, i64>(self.allocator);
+    errdefer index_map.deinit(self.allocator);
+    let keys = self.key_bytes.as_bytes();
+    while cursor >= 0 {
+        if self.entries.at(cursor) |entry| {
+            let name = keys[entry.name_start..entry.name_start + entry.name_len];
+            try index_map.insert(self.allocator, name, cursor);
+            cursor = entry.prev;
+        } else {
+            break;
+        }
+    }
+    let map_idx = self.index_maps.len();
+    try self.index_maps.append(self.allocator, move index_map);
+    if self.scopes.at_mut(scope_idx) |slot| {
+        slot.index_map = map_idx;
+    }
+    return;
+}
+
 fn (self: &var ScopeStore) define(scope: ScopeHandle, name: []u8, value: Binding) -> !BindingHandle {
-    let handle = try self.retain(move value);
-    try self.define_handle(self.allocator, scope, name, handle);
+    let handle = try self.retain(value);
+    try self.define_handle(scope, name, handle);
     return handle;
 }
 
-fn (self: &var ScopeStore) define_handle(allocator: Allocator, scope: ScopeHandle, name: []u8, handle: BindingHandle) -> !void {
-    let record = self.at(handle);
-    let borrows = record.borrow_targets.len() > 0;
-    let owner_type = record.owner_type;
+fn (self: &var ScopeStore) define_handle(scope: ScopeHandle, name: []u8, handle: BindingHandle) -> !void {
+    let borrows = self.has_borrow_targets(handle);
+    let owner_type = self.binding_owner_type(handle);
+    let bind_name_id = name_id(self.binding_name(handle));
+    let existing_idx = self.find_entry_in_scope(scope.index, name);
     var previous = none_binding();
-    let target = self.scopes.at(scope.node);
-    if target.values.get(name) |found| {
-        if self.at(found).owner_type {
-            previous = found;
-        }
-    }
-    if self.scopes.at_mut(scope.node) |current| {
-        if previous |replaced| {
-            var index = 0;
-            while current.owners.get(index) |owner| {
-                if owner.node == replaced.node {
-                    let _ = try current.owners.remove(index);
-                    break;
-                }
-                index = index + 1;
+    if existing_idx >= 0 {
+        if self.entries.at(existing_idx) |entry| {
+            if self.binding_owner_type(entry.handle) {
+                previous = entry.handle;
             }
         }
-        if borrows {
-            try current.borrowers.append(allocator, handle);
+    }
+    if previous |replaced| {
+        var owners_idx = -1;
+        if self.scopes.at(scope.index) |retained| {
+            owners_idx = retained.owners_idx;
         }
-        if owner_type {
-            try current.owners.append(allocator, handle);
+        if owners_idx >= 0 {
+            if self.owner_lists.at_mut(owners_idx) |owners| {
+                var index = 0;
+                while owners.get(index) |owner| {
+                    if owner.index == replaced.index {
+                        let _ = try owners.remove(index);
+                        break;
+                    }
+                    index = index + 1;
+                }
+            }
         }
-        if current.values.at_mut(name) |slot| {
-            slot.* = handle;
-            return;
+    }
+    if borrows {
+        var b_idx = -1;
+        if self.scopes.at(scope.index) |retained| {
+            b_idx = retained.borrowers_idx;
         }
-        return current.values.insert(allocator, name, handle);
+        if b_idx < 0 {
+            b_idx = self.borrower_lists.len();
+            try self.borrower_lists.append(self.allocator, array::new<BindingHandle>(self.allocator));
+            if self.scopes.at_mut(scope.index) |slot| {
+                slot.borrowers_idx = b_idx;
+            }
+        }
+        if self.borrower_lists.at_mut(b_idx) |borrowers| {
+            try borrowers.append(self.allocator, handle);
+        }
+    }
+    if owner_type {
+        var o_idx = -1;
+        if self.scopes.at(scope.index) |retained| {
+            o_idx = retained.owners_idx;
+        }
+        if o_idx < 0 {
+            o_idx = self.owner_lists.len();
+            try self.owner_lists.append(self.allocator, array::new<BindingHandle>(self.allocator));
+            if self.scopes.at_mut(scope.index) |slot| {
+                slot.owners_idx = o_idx;
+            }
+        }
+        if self.owner_lists.at_mut(o_idx) |owners| {
+            try owners.append(self.allocator, handle);
+        }
+        if self.scopes.at_mut(scope.index) |slot| {
+            slot.any_owners_in_chain = true;
+        }
+    }
+    if existing_idx >= 0 {
+        if self.entries.at_mut(existing_idx) |entry| {
+            entry.handle = handle;
+            entry.name_id = bind_name_id;
+        }
+        return;
+    }
+    let name_len = mem::len(name);
+    var first = cast<u8>(0);
+    if name_len > 0 {
+        first = name[0];
+    }
+    let name_start = self.key_bytes.len();
+    try self.key_bytes.append_bytes(self.allocator, name);
+    var prev_head = -1;
+    var map_idx = -1;
+    var next_count = 0;
+    if self.scopes.at(scope.index) |retained| {
+        prev_head = retained.head;
+        map_idx = retained.index_map;
+        next_count = retained.count + 1;
+    }
+    let entry_idx = self.entries.len();
+    try self.entries.append(self.allocator, ScopeEntry {
+        name_id: bind_name_id,
+        name_start: name_start,
+        name_len: name_len,
+        first_byte: first,
+        prev: prev_head,
+        handle: handle
+    });
+    if self.scopes.at_mut(scope.index) |slot| {
+        slot.head = entry_idx;
+        slot.count = next_count;
+    }
+    if map_idx >= 0 {
+        if self.index_maps.at_mut(map_idx) |index_map| {
+            try index_map.insert(self.allocator, name, entry_idx);
+        }
+        return;
+    }
+    if next_count >= 20 {
+        try self.promote_index_map(scope.index);
     }
     return;
+}
+
+fn (self: &ScopeStore) scope_has_borrowers(scope: ScopeHandle) -> bool {
+    var b_idx = -1;
+    if self.scopes.at(scope.index) |retained| {
+        b_idx = retained.borrowers_idx;
+    }
+    if b_idx < 0 {
+        return false;
+    }
+    if self.borrower_lists.at(b_idx) |list| {
+        return list.len() > 0;
+    }
+    return false;
 }
 
 fn (self: &ScopeStore) scope_borrower_at(scope: ScopeHandle, index: i64) -> ?BindingHandle {
-    let retained = self.scopes.at(scope.node);
-    return retained.borrowers.get(index);
+    var b_idx = -1;
+    if self.scopes.at(scope.index) |retained| {
+        b_idx = retained.borrowers_idx;
+    }
+    if b_idx < 0 {
+        return null;
+    }
+    if self.borrower_lists.at(b_idx) |list| {
+        return list.get(index);
+    }
+    return null;
 }
 
-fn (self: &var ScopeStore) retain_scope_borrowers(scope: ScopeHandle, keep: &array::Array<bool>) -> !void {
-    if self.scopes.at_mut(scope.node) |current| {
-        var kept = 0;
-        var index = 0;
-        while current.borrowers.get(index) |value| {
-            if keep.get(index) orelse false {
-                try current.borrowers.set(kept, value);
-                kept = kept + 1;
-            }
-            index = index + 1;
+fn (self: &var ScopeStore) compact_scope_borrowers(scope: ScopeHandle, names: &NameTable) -> !void {
+    var b_idx = -1;
+    if self.scopes.at(scope.index) |retained| {
+        b_idx = retained.borrowers_idx;
+    }
+    if b_idx < 0 {
+        return;
+    }
+    var count = 0;
+    if self.borrower_lists.at(b_idx) |list| {
+        count = list.len();
+    }
+    var kept = 0;
+    var index = 0;
+    while index < count {
+        var value = BindingHandle { index: 0 };
+        if self.borrower_lists.at(b_idx) |list| {
+            value = list.get_or_panic(index);
         }
-        while current.borrowers.len() > kept {
-            let _ = current.borrowers.pop();
+        var keep = false;
+        if self.has_borrow_targets(value) {
+            if self.lookup_local_name(scope, self.binding_name(value), names) |held| {
+                keep = held.index == value.index;
+            }
+        }
+        if keep {
+            if kept != index {
+                if self.borrower_lists.at_mut(b_idx) |list| {
+                    try list.set(kept, value);
+                }
+            }
+            kept = kept + 1;
+        }
+        index = index + 1;
+    }
+    if kept < count {
+        if self.borrower_lists.at_mut(b_idx) |list| {
+            while list.len() > kept {
+                let _ = list.pop();
+            }
         }
     }
     return;
+}
+
+fn (self: &ScopeStore) scope_has_owners_in_chain(scope: ScopeHandle) -> bool {
+    if self.scopes.at(scope.index) |retained| {
+        return retained.any_owners_in_chain;
+    }
+    return false;
 }
 
 fn (self: &ScopeStore) resolve(scope: ScopeHandle, name: []u8) -> ?BindingHandle {
     var current = optional_scope(scope);
     while current |handle| {
-        let retained = self.scopes.at(handle.node);
-        if retained.values.get(name) |value| {
-            return value;
+        let idx = self.find_entry_in_scope(handle.index, name);
+        if idx >= 0 {
+            if self.entries.at(idx) |entry| {
+                return entry.handle;
+            }
         }
-        current = retained.parent;
+        if self.scopes.at(handle.index) |retained| {
+            current = retained.parent;
+        } else {
+            return null;
+        }
+    }
+    return null;
+}
+
+fn (self: &ScopeStore) resolve_name(scope: ScopeHandle, name: Name, names: &NameTable) -> ?BindingHandle {
+    var current = optional_scope(scope);
+    while current |handle| {
+        let idx = self.find_entry_in_scope_by_name(handle.index, name, names);
+        if idx >= 0 {
+            if self.entries.at(idx) |entry| {
+                return entry.handle;
+            }
+        }
+        if self.scopes.at(handle.index) |retained| {
+            current = retained.parent;
+        } else {
+            return null;
+        }
     }
     return null;
 }
 
 fn (self: &ScopeStore) lookup_local(scope: ScopeHandle, name: []u8) -> ?BindingHandle {
-    let retained = self.scopes.at(scope.node);
-    return retained.values.get(name);
+    let idx = self.find_entry_in_scope(scope.index, name);
+    if idx >= 0 {
+        if self.entries.at(idx) |entry| {
+            return entry.handle;
+        }
+    }
+    return null;
+}
+
+fn (self: &ScopeStore) lookup_local_name(scope: ScopeHandle, name: Name, names: &NameTable) -> ?BindingHandle {
+    let idx = self.find_entry_in_scope_by_name(scope.index, name, names);
+    if idx >= 0 {
+        if self.entries.at(idx) |entry| {
+            return entry.handle;
+        }
+    }
+    return null;
 }
 
 fn optional_scope(scope: ScopeHandle) -> ?ScopeHandle {
@@ -248,22 +1149,37 @@ fn optional_scope(scope: ScopeHandle) -> ?ScopeHandle {
 
 pub struct Walker {
     current: ?ScopeHandle,
-    index: i64,
+    cursor: i64,
+    started: bool,
 }
 
 fn (self: &ScopeStore) walk(scope: ScopeHandle) -> Walker {
-    return Walker { current: scope, index: 0 };
+    return Walker { current: scope, cursor: -1, started: false };
 }
 
 fn (self: &var Walker) next(store: &ScopeStore) -> ?BindingHandle {
     while self.current |handle| {
-        let retained = store.scopes.at(handle.node);
-        if retained.values.key_at(self.index) |name| {
-            self.index = self.index + 1;
-            return retained.values.get(name);
+        if !self.started {
+            self.started = true;
+            if store.scopes.at(handle.index) |retained| {
+                self.cursor = retained.head;
+            } else {
+                self.cursor = -1;
+            }
         }
-        self.current = retained.parent;
-        self.index = 0;
+        if self.cursor >= 0 {
+            if store.entries.at(self.cursor) |entry| {
+                self.cursor = entry.prev;
+                return entry.handle;
+            }
+        }
+        if store.scopes.at(handle.index) |retained| {
+            self.current = retained.parent;
+        } else {
+            self.current = null;
+        }
+        self.started = false;
+        self.cursor = -1;
     }
     return null;
 }
@@ -279,27 +1195,53 @@ fn (self: &ScopeStore) walk_owners(scope: ScopeHandle) -> OwnerWalker {
 
 fn (self: &var OwnerWalker) next(store: &ScopeStore) -> ?BindingHandle {
     while self.current |handle| {
-        let retained = store.scopes.at(handle.node);
-        if retained.owners.get(self.index) |owner| {
-            self.index = self.index + 1;
-            return owner;
+        var o_idx = -1;
+        var parent: ?ScopeHandle = null;
+        var has_any = false;
+        if store.scopes.at(handle.index) |retained| {
+            has_any = retained.any_owners_in_chain;
+            o_idx = retained.owners_idx;
+            parent = retained.parent;
         }
-        self.current = retained.parent;
+        if !has_any {
+            self.current = null;
+            return null;
+        }
+        if o_idx >= 0 {
+            if store.owner_lists.at(o_idx) |owners| {
+                if owners.get(self.index) |owner| {
+                    self.index = self.index + 1;
+                    return owner;
+                }
+            }
+        }
+        self.current = parent;
         self.index = 0;
     }
     return null;
 }
 
-fn (self: &ScopeStore) find_named_id(scope: ScopeHandle, name: []u8, id: i64) -> ?BindingHandle {
+fn (self: &ScopeStore) find_named_id(
+    scope: ScopeHandle,
+    name: Name,
+    id: i64,
+    names: &NameTable
+) -> ?BindingHandle {
     var current = optional_scope(scope);
     while current |handle| {
-        let retained = self.scopes.at(handle.node);
-        if retained.values.get(name) |value| {
-            if self.at(value).id == id {
-                return value;
+        let idx = self.find_entry_in_scope_by_name(handle.index, name, names);
+        if idx >= 0 {
+            if self.entries.at(idx) |entry| {
+                if self.binding_id(entry.handle) == id {
+                    return entry.handle;
+                }
             }
         }
-        current = retained.parent;
+        if self.scopes.at(handle.index) |retained| {
+            current = retained.parent;
+        } else {
+            return null;
+        }
     }
     return null;
 }
@@ -309,7 +1251,7 @@ fn (self: &ScopeStore) bindings_by_id(scope: ScopeHandle) -> !map::Map<i64, Bind
     errdefer out.deinit(self.allocator);
     var walker = self.walk(scope);
     while walker.next(self) |handle| {
-        let id = self.at(handle).id;
+        let id = self.binding_id(handle);
         if !out.contains(id) {
             try out.insert(self.allocator, id, handle);
         }
@@ -328,15 +1270,21 @@ fn (self: &ScopeStore) field_arena_owner(scope: ScopeHandle, arena_id: i64) -> ?
 }
 
 fn (self: &ScopeStore) holds_field_arena(handle: BindingHandle, arena_id: i64) -> bool {
-    let value = self.at(handle);
-    var index = 0;
-    while value.field_arena_ids.key_at(index) |field| {
-        if value.field_arena_ids.get(field) |id| {
-            if id == arena_id {
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
+    }
+    if fs_idx < 0 {
+        return false;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        var index = 0;
+        while state.field_arena_ids.get(index) |entry| {
+            if entry.count == arena_id {
                 return true;
             }
+            index = index + 1;
         }
-        index = index + 1;
     }
     return false;
 }
@@ -344,7 +1292,7 @@ fn (self: &ScopeStore) holds_field_arena(handle: BindingHandle, arena_id: i64) -
 fn (self: &ScopeStore) lookup_arena_id(scope: ScopeHandle, arena_id: i64) -> ?BindingHandle {
     var walker = self.walk(scope);
     while walker.next(self) |handle| {
-        if self.at(handle).arena_id == arena_id {
+        if self.binding_arena_id(handle) == arena_id {
             return handle;
         }
     }
@@ -352,38 +1300,95 @@ fn (self: &ScopeStore) lookup_arena_id(scope: ScopeHandle, arena_id: i64) -> ?Bi
 }
 
 fn (self: &ScopeStore) has_any_borrow(handle: BindingHandle) -> bool {
-    let value = self.at(handle);
-    return value.active_borrows > 0 or value.active_mut_borrows > 0 or
-        any_positive(&value.field_borrows) or any_positive(&value.field_mut_borrows);
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        if value.active_borrows > 0 or value.active_mut_borrows > 0 {
+            return true;
+        }
+        fs_idx = value.field_state_idx;
+    }
+    if fs_idx < 0 {
+        return false;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        return any_positive_counts(&state.field_borrows) or any_positive_counts(&state.field_mut_borrows);
+    }
+    return false;
 }
 
 fn (self: &ScopeStore) has_field_borrows(handle: BindingHandle, mutable: bool) -> bool {
-    let value = self.at(handle);
-    if mutable {
-        return any_positive(&value.field_mut_borrows);
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
     }
-    return any_positive(&value.field_borrows);
+    if fs_idx < 0 {
+        return false;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        if mutable {
+            return any_positive_counts(&state.field_mut_borrows);
+        }
+        return any_positive_counts(&state.field_borrows);
+    }
+    return false;
 }
 
-fn any_positive(counts: &map::Map<[]u8, i64>) -> bool {
+fn any_positive_counts(counts: &array::Array<FieldCountEntry>) -> bool {
     var index = 0;
-    while counts.key_at(index) |field| {
-        if counts.get(field) |count| {
-            if count > 0 {
-                return true;
-            }
+    while counts.get(index) |entry| {
+        if entry.count > 0 {
+            return true;
         }
         index = index + 1;
     }
     return false;
 }
 
-fn overlapping_field_count(counts: &map::Map<[]u8, i64>, path: []u8) -> i64 {
+fn (self: &ScopeStore) overlapping_field_borrows(
+    handle: BindingHandle,
+    path: Name,
+    mutable: bool,
+    names: &NameTable
+) -> i64 {
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
+    }
+    if fs_idx < 0 {
+        return 0;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        if mutable {
+            return overlapping_count_entries(&state.field_mut_borrows, path, names);
+        }
+        return overlapping_count_entries(&state.field_borrows, path, names);
+    }
+    return 0;
+}
+
+fn overlapping_count_entries(
+    counts: &array::Array<FieldCountEntry>,
+    path: Name,
+    names: &NameTable
+) -> i64 {
+    if counts.len() == 0 {
+        return 0;
+    }
+    let path_text = name_text(names, path);
+    let path_bytes = path_text.as_bytes();
     var total = 0;
     var index = 0;
-    while counts.key_at(index) |key| {
-        if field_paths_overlap(key, path) {
-            total = total + (counts.get(key) orelse 0);
+    while counts.get(index) |entry| {
+        if entry.count > 0 {
+            if same_name(entry.field, path) {
+                total = total + entry.count;
+            } else {
+                let key_text = name_text(names, entry.field);
+                let key_bytes = key_text.as_bytes();
+                if field_paths_overlap(key_bytes, path_bytes) {
+                    total = total + entry.count;
+                }
+            }
         }
         index = index + 1;
     }
@@ -400,227 +1405,585 @@ pub fn field_paths_overlap(left: []u8, right: []u8) -> bool {
     return mem::len(left) == mem::len(right) or right[mem::len(left)] == cast<u8>(46);
 }
 
-fn (self: &ScopeStore) field_deinit(handle: BindingHandle, field: []u8) -> bool {
-    let value = self.at(handle);
-    return value.field_deinit.get(field) orelse false;
+fn (self: &ScopeStore) field_deinit(handle: BindingHandle, field: Name) -> bool {
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
+    }
+    if fs_idx < 0 {
+        return false;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        return get_flag_entry(&state.field_deinit, field);
+    }
+    return false;
+}
+
+fn get_flag_entry(flags: &array::Array<FieldFlagEntry>, field: Name) -> bool {
+    var index = 0;
+    while flags.get(index) |entry| {
+        if same_name(entry.field, field) {
+            return entry.flag;
+        }
+        index = index + 1;
+    }
+    return false;
 }
 
 fn (self: &ScopeStore) has_field_deinit(handle: BindingHandle) -> bool {
-    if self.partially_consumed_field_index(handle) |_| {
+    if self.partially_consumed_field(handle) |_| {
         return true;
     }
     return false;
 }
 
-fn (self: &ScopeStore) partially_consumed_field_index(handle: BindingHandle) -> ?i64 {
-    let value = self.at(handle);
-    var index = 0;
-    while value.field_deinit.key_at(index) |field| {
-        if value.field_deinit.get(field) orelse false {
-            return index;
+fn (self: &ScopeStore) partially_consumed_field(handle: BindingHandle) -> ?Name {
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
+    }
+    if fs_idx < 0 {
+        return null;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        var index = 0;
+        while state.field_deinit.get(index) |entry| {
+            if entry.flag {
+                return entry.field;
+            }
+            index = index + 1;
         }
-        index = index + 1;
     }
     return null;
 }
 
-fn (self: &var ScopeStore) mark_field_deinit(handle: BindingHandle, field: []u8) -> !void {
-    let allocator = self.allocator;
-    if self.binding_mut(handle) |value| {
-        return put_bool(allocator, &var value.field_deinit, field, true);
+fn (self: &ScopeStore) overlapping_field_deinit(
+    handle: BindingHandle,
+    path: Name,
+    names: &NameTable
+) -> ?Name {
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
     }
-    return;
-}
-
-fn (self: &var ScopeStore) clear_field_deinit(handle: BindingHandle, field: []u8) -> !void {
-    if self.binding_mut(handle) |value| {
-        if value.field_deinit.at_mut(field) |slot| {
-            slot.* = false;
+    if fs_idx < 0 {
+        return null;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        if state.field_deinit.len() == 0 {
+            return null;
+        }
+        let path_text = name_text(names, path);
+        let path_bytes = path_text.as_bytes();
+        var index = 0;
+        while state.field_deinit.get(index) |entry| {
+            if entry.flag {
+                if same_name(entry.field, path) {
+                    return entry.field;
+                }
+                let key_text = name_text(names, entry.field);
+                let key_bytes = key_text.as_bytes();
+                if field_paths_overlap(key_bytes, path_bytes) {
+                    return entry.field;
+                }
+            }
+            index = index + 1;
         }
     }
+    return null;
+}
+
+fn (self: &ScopeStore) field_arena_id(handle: BindingHandle, field: Name) -> i64 {
+    var fs_idx = -1;
+    if self.bindings.at(handle.index) |value| {
+        fs_idx = value.field_state_idx;
+    }
+    if fs_idx < 0 {
+        return 0;
+    }
+    if self.field_states.at(fs_idx) |state| {
+        var index = 0;
+        while state.field_arena_ids.get(index) |entry| {
+            if same_name(entry.field, field) {
+                return entry.count;
+            }
+            index = index + 1;
+        }
+    }
+    return 0;
+}
+
+fn (self: &var ScopeStore) set_field_arena_id(handle: BindingHandle, field: Name, id: i64) -> !void {
+    let fs_idx = try self.ensure_field_state(handle);
+    if self.field_states.at_mut(fs_idx) |state| {
+        try set_count_entry(self.allocator, &var state.field_arena_ids, field, id);
+    }
     return;
 }
 
-fn put_bool(allocator: Allocator, values: &var map::Map<[]u8, bool>, key: []u8, flag: bool) -> !void {
-    if values.at_mut(key) |slot| {
-        slot.* = flag;
+fn (self: &var ScopeStore) mark_field_deinit(handle: BindingHandle, field: Name) -> !void {
+    if self.field_deinit(handle, field) {
         return;
     }
-    return values.insert(allocator, key, flag);
+    let fs_idx = try self.ensure_field_state(handle);
+    if self.field_states.at_mut(fs_idx) |state| {
+        try put_flag_entry(self.allocator, &var state.field_deinit, field, true);
+    }
+    return;
 }
 
-fn add_count(allocator: Allocator, counts: &var map::Map<[]u8, i64>, key: []u8, delta: i64) -> !void {
-    if counts.at_mut(key) |slot| {
-        slot.* = slot.* + delta;
+fn (self: &var ScopeStore) clear_field_deinit(handle: BindingHandle, field: Name) -> !void {
+    if !self.field_deinit(handle, field) {
         return;
     }
-    return counts.insert(allocator, key, delta);
+    let fs_idx = try self.ensure_field_state(handle);
+    if self.field_states.at_mut(fs_idx) |state| {
+        try put_flag_entry(self.allocator, &var state.field_deinit, field, false);
+    }
+    return;
 }
 
-fn (self: &var ScopeStore) activate_borrow(target: BindingHandle, field: []u8, mutable: bool) -> !void {
-    let allocator = self.allocator;
-    if self.binding_mut(target) |value| {
-        if mem::len(field) == 0 {
+fn put_flag_entry(
+    allocator: Allocator,
+    values: &var array::Array<FieldFlagEntry>,
+    field: Name,
+    flag: bool
+) -> !void {
+    var index = 0;
+    while values.at_mut(index) |slot| {
+        if same_name(slot.field, field) {
+            slot.flag = flag;
+            return;
+        }
+        index = index + 1;
+    }
+    return values.append(allocator, FieldFlagEntry { field: field, flag: flag });
+}
+
+fn set_count_entry(
+    allocator: Allocator,
+    counts: &var array::Array<FieldCountEntry>,
+    field: Name,
+    value: i64
+) -> !void {
+    var index = 0;
+    while counts.at_mut(index) |slot| {
+        if same_name(slot.field, field) {
+            slot.count = value;
+            return;
+        }
+        index = index + 1;
+    }
+    return counts.append(allocator, FieldCountEntry { field: field, count: value });
+}
+
+fn add_count_entry(
+    allocator: Allocator,
+    counts: &var array::Array<FieldCountEntry>,
+    field: Name,
+    delta: i64
+) -> !void {
+    var index = 0;
+    while counts.at_mut(index) |slot| {
+        if same_name(slot.field, field) {
+            slot.count = slot.count + delta;
+            return;
+        }
+        index = index + 1;
+    }
+    return counts.append(allocator, FieldCountEntry { field: field, count: delta });
+}
+
+fn release_count_entry(counts: &var array::Array<FieldCountEntry>, field: Name) -> void {
+    var index = 0;
+    while counts.at_mut(index) |slot| {
+        if same_name(slot.field, field) {
+            if slot.count > 0 {
+                slot.count = slot.count - 1;
+            }
+            return;
+        }
+        index = index + 1;
+    }
+    return;
+}
+
+fn get_count_entry(counts: &array::Array<FieldCountEntry>, field: Name) -> i64 {
+    var index = 0;
+    while counts.get(index) |entry| {
+        if same_name(entry.field, field) {
+            return entry.count;
+        }
+        index = index + 1;
+    }
+    return 0;
+}
+
+fn (self: &var ScopeStore) activate_borrow(target: BindingHandle, field: Name, mutable: bool) -> !void {
+    if is_empty(field) {
+        try self.ensure_undo(target);
+        if self.bindings.at_mut(target.index) |value| {
             if mutable {
                 value.active_mut_borrows = value.active_mut_borrows + 1;
             } else {
                 value.active_borrows = value.active_borrows + 1;
             }
-            return;
         }
+        return;
+    }
+    let fs_idx = try self.ensure_field_state(target);
+    if self.field_states.at_mut(fs_idx) |state| {
         if mutable {
-            return add_count(allocator, &var value.field_mut_borrows, field, 1);
+            try add_count_entry(self.allocator, &var state.field_mut_borrows, field, 1);
+        } else {
+            try add_count_entry(self.allocator, &var state.field_borrows, field, 1);
         }
-        return add_count(allocator, &var value.field_borrows, field, 1);
     }
     return;
 }
 
-fn (self: &var ScopeStore) release_temporary_borrow(target: BindingHandle, field: []u8, mutable: bool) -> !void {
-    if self.binding_mut(target) |value| {
-        if mem::len(field) == 0 {
+fn (self: &var ScopeStore) release_temporary_borrow(target: BindingHandle, field: Name, mutable: bool) -> !void {
+    if is_empty(field) {
+        var needs = false;
+        if self.bindings.at(target.index) |value| {
+            if mutable and value.active_mut_borrows > 0 {
+                needs = true;
+            } else if !mutable and value.active_borrows > 0 {
+                needs = true;
+            }
+        }
+        if !needs {
+            return;
+        }
+        try self.ensure_undo(target);
+        if self.bindings.at_mut(target.index) |value| {
             if mutable and value.active_mut_borrows > 0 {
                 value.active_mut_borrows = value.active_mut_borrows - 1;
-            } else {
-                if !mutable and value.active_borrows > 0 {
-                    value.active_borrows = value.active_borrows - 1;
-                }
+            } else if !mutable and value.active_borrows > 0 {
+                value.active_borrows = value.active_borrows - 1;
             }
+        }
+        return;
+    }
+    if !self.binding_has_field_state(target) {
+        return;
+    }
+    let fs_idx = try self.ensure_field_state(target);
+    if self.field_states.at_mut(fs_idx) |state| {
+        if mutable {
+            release_count_entry(&var state.field_mut_borrows, field);
+        } else {
+            release_count_entry(&var state.field_borrows, field);
+        }
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) release_borrow_source(mutable: bool, target: BindingHandle, field: Name) -> !void {
+    if is_empty(field) {
+        var needs = false;
+        if self.bindings.at(target.index) |value| {
+            if (mutable and value.active_mut_borrows > 0) or value.active_borrows > 0 {
+                needs = true;
+            }
+        }
+        if !needs {
             return;
         }
-        if mutable {
-            return release_count(&var value.field_mut_borrows, field);
-        }
-        return release_count(&var value.field_borrows, field);
-    }
-    return;
-}
-
-fn release_count(counts: &var map::Map<[]u8, i64>, key: []u8) -> !void {
-    if counts.at_mut(key) |slot| {
-        let count = slot.*;
-        if count > 0 {
-            slot.* = count - 1;
-        }
-    }
-    return;
-}
-
-fn (self: &var ScopeStore) release_borrow_source(mutable: bool, target: BindingHandle, field: []u8) -> !void {
-    if self.binding_mut(target) |value| {
-        if mem::len(field) == 0 {
+        try self.ensure_undo(target);
+        if self.bindings.at_mut(target.index) |value| {
             if mutable and value.active_mut_borrows > 0 {
                 value.active_mut_borrows = value.active_mut_borrows - 1;
-            } else {
-                if value.active_borrows > 0 {
-                    value.active_borrows = value.active_borrows - 1;
-                }
+            } else if value.active_borrows > 0 {
+                value.active_borrows = value.active_borrows - 1;
             }
-            return;
         }
-        if mutable and (value.field_mut_borrows.get(field) orelse 0) > 0 {
-            return release_count(&var value.field_mut_borrows, field);
+        return;
+    }
+    if !self.binding_has_field_state(target) {
+        return;
+    }
+    let fs_idx = try self.ensure_field_state(target);
+    if self.field_states.at_mut(fs_idx) |state| {
+        if mutable and get_count_entry(&state.field_mut_borrows, field) > 0 {
+            release_count_entry(&var state.field_mut_borrows, field);
+        } else {
+            release_count_entry(&var state.field_borrows, field);
         }
-        return release_count(&var value.field_borrows, field);
     }
     return;
+}
+
+fn (self: &var ScopeStore) begin_checkpoint() -> !i64 {
+    let gen = self.next_gen;
+    self.next_gen = self.next_gen + 1;
+    let cp_idx = self.checkpoints.len();
+    try self.checkpoints.append(self.allocator, Checkpoint {
+        prev_checkpoint: self.active_checkpoint,
+        prev_gen: self.active_gen,
+        prev_binding_limit: self.binding_limit,
+        gen: gen,
+        binding_limit: self.bindings.len(),
+        scope_limit: self.scopes.len(),
+        entry_limit: self.entries.len(),
+        index_map_limit: self.index_maps.len(),
+        borrower_list_limit: self.borrower_lists.len(),
+        owner_list_limit: self.owner_lists.len(),
+        borrow_target_list_limit: self.borrow_target_lists.len(),
+        field_state_limit: self.field_states.len(),
+        undo_start: self.undo_log.len()
+    });
+    self.active_checkpoint = cp_idx;
+    self.active_gen = gen;
+    self.binding_limit = self.bindings.len();
+    return cp_idx;
+}
+
+fn (self: &ScopeStore) checkpoint_has_mutations(cp_idx: i64) -> bool {
+    if self.checkpoints.at(cp_idx) |cp| {
+        return self.undo_log.len() > cp.undo_start;
+    }
+    return false;
+}
+
+fn (self: &ScopeStore) field_deinit_states_equal(saved_fs: i64, after_fs: i64) -> bool {
+    if saved_fs == after_fs {
+        return true;
+    }
+    if saved_fs < 0 {
+        if self.field_states.at(after_fs) |after_state| {
+            var index = 0;
+            while after_state.field_deinit.get(index) |entry| {
+                if entry.flag {
+                    return false;
+                }
+                index = index + 1;
+            }
+        }
+        return true;
+    }
+    if after_fs < 0 {
+        if self.field_states.at(saved_fs) |saved_state| {
+            var index = 0;
+            while saved_state.field_deinit.get(index) |entry| {
+                if entry.flag {
+                    return false;
+                }
+                index = index + 1;
+            }
+        }
+        return true;
+    }
+    if self.field_states.at(saved_fs) |saved_state| {
+        if self.field_states.at(after_fs) |after_state| {
+            var index = 0;
+            while saved_state.field_deinit.get(index) |entry| {
+                if entry.flag != get_flag_entry(&after_state.field_deinit, entry.field) {
+                    return false;
+                }
+                index = index + 1;
+            }
+            index = 0;
+            while after_state.field_deinit.get(index) |entry| {
+                if entry.flag != get_flag_entry(&saved_state.field_deinit, entry.field) {
+                    return false;
+                }
+                index = index + 1;
+            }
+        }
+    }
+    return true;
+}
+
+fn (self: &ScopeStore) extract_branch_delta(
+    cp_idx: i64,
+    deltas: &var array::Array<BindingDelta>,
+    delta_fields: &var array::Array<FieldFlagEntry>
+) -> !void {
+    let cp = self.checkpoints.get_or_panic(cp_idx);
+    var index = cp.undo_start;
+    let total = self.undo_log.len();
+    while index < total {
+        let entry = self.undo_log.get_or_panic(index);
+        index = index + 1;
+        let after = self.bindings.get_or_panic(entry.handle.index);
+        let moved_changed = after.moved != entry.saved.moved;
+        let deinit_changed = after.deinitialized != entry.saved.deinitialized;
+        let field_changed = !self.field_deinit_states_equal(entry.saved.field_state_idx, after.field_state_idx);
+        if !moved_changed and !deinit_changed and !field_changed {
+            continue;
+        }
+        let fields_start = delta_fields.len();
+        if after.field_state_idx >= 0 {
+            if self.field_states.at(after.field_state_idx) |state| {
+                var fi = 0;
+                while state.field_deinit.get(fi) |fe| {
+                    if fe.flag {
+                        try delta_fields.append(self.allocator, fe);
+                    }
+                    fi = fi + 1;
+                }
+            }
+        }
+        let fields_len = delta_fields.len() - fields_start;
+        try deltas.append(self.allocator, BindingDelta {
+            handle: entry.handle,
+            moved: after.moved,
+            moved_at: after.moved_at,
+            deinitialized: after.deinitialized,
+            field_changed: field_changed,
+            fields_start: fields_start,
+            fields_len: fields_len
+        });
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) undo_checkpoint(cp_idx: i64) -> void {
+    let cp = self.checkpoints.get_or_panic(cp_idx);
+    while self.undo_log.len() > cp.undo_start {
+        let entry = self.undo_log.pop_or_panic();
+        if self.bindings.at_mut(entry.handle.index) |slot| {
+            slot.* = entry.saved;
+        }
+    }
+    self.active_checkpoint = cp.prev_checkpoint;
+    self.active_gen = cp.prev_gen;
+    self.binding_limit = cp.prev_binding_limit;
+    while self.checkpoints.len() > cp_idx {
+        let _ = self.checkpoints.pop();
+    }
+    while self.bindings.len() > cp.binding_limit {
+        let _ = self.bindings.pop();
+    }
+    while self.scopes.len() > cp.scope_limit {
+        let _ = self.scopes.pop();
+    }
+    while self.entries.len() > cp.entry_limit {
+        let _ = self.entries.pop();
+    }
+    while self.index_maps.len() > cp.index_map_limit {
+        let item = self.index_maps.pop_or_panic();
+        item.deinit(self.allocator);
+    }
+    while self.borrower_lists.len() > cp.borrower_list_limit {
+        let item = self.borrower_lists.pop_or_panic();
+        item.deinit(self.allocator);
+    }
+    while self.owner_lists.len() > cp.owner_list_limit {
+        let item = self.owner_lists.pop_or_panic();
+        item.deinit(self.allocator);
+    }
+    while self.borrow_target_lists.len() > cp.borrow_target_list_limit {
+        let item = self.borrow_target_lists.pop_or_panic();
+        item.deinit(self.allocator);
+    }
+    while self.field_states.len() > cp.field_state_limit {
+        let item = self.field_states.pop_or_panic();
+        item.deinit(self.allocator);
+    }
+    return;
+}
+
+fn (self: &var ScopeStore) apply_branch_delta(
+    deltas: &array::Array<BindingDelta>,
+    start: i64,
+    len: i64,
+    delta_fields: &array::Array<FieldFlagEntry>
+) -> !void {
+    var index = 0;
+    while index < len {
+        let delta = deltas.get_or_panic(start + index);
+        index = index + 1;
+        if delta.moved {
+            try self.set_moved(delta.handle, true);
+            if self.binding_moved_at(delta.handle) |_| {} else if delta.moved_at |place| {
+                try self.set_moved_at(delta.handle, place);
+            }
+        }
+        if delta.deinitialized {
+            try self.set_deinitialized(delta.handle, true);
+        }
+        var fi = 0;
+        while fi < delta.fields_len {
+            let fe = delta_fields.get_or_panic(delta.fields_start + fi);
+            if fe.flag {
+                try self.mark_field_deinit(delta.handle, fe.field);
+            }
+            fi = fi + 1;
+        }
+    }
+    return;
+}
+
+fn delta_has_field(
+    delta: BindingDelta,
+    delta_fields: &array::Array<FieldFlagEntry>,
+    field: Name
+) -> bool {
+    var fi = 0;
+    while fi < delta.fields_len {
+        let fe = delta_fields.get_or_panic(delta.fields_start + fi);
+        if fe.flag and same_name(fe.field, field) {
+            return true;
+        }
+        fi = fi + 1;
+    }
+    return false;
 }
 
 fn (self: &var ScopeStore) clone_scope(scope: ScopeHandle) -> !ScopeHandle {
-    var parent = self.scopes.at(scope.node).parent;
+    var parent: ?ScopeHandle = null;
+    if self.scopes.at(scope.index) |retained| {
+        parent = retained.parent;
+    }
     if parent |parent_handle| {
         parent = try self.clone_scope(parent_handle);
     }
     let cloned = try self.new_scope(parent);
-    var index = 0;
-    while self.scope_value_at(scope, index) |value| {
-        let name = try self.scope_key_copy(scope, index);
-        defer name.deinit(self.allocator);
-        let copied = try self.clone_binding(value);
-        let handle = try self.retain(move copied);
-        let name_bytes = name.as_bytes();
-        try self.define_handle(self.allocator, cloned, name_bytes, handle);
-        index = index + 1;
+    var entry_indices = array::new<i64>(self.allocator);
+    defer entry_indices.deinit(self.allocator);
+    var cursor = -1;
+    if self.scopes.at(scope.index) |retained| {
+        cursor = retained.head;
+    }
+    while cursor >= 0 {
+        try entry_indices.append(self.allocator, cursor);
+        if self.entries.at(cursor) |entry| {
+            cursor = entry.prev;
+        } else {
+            break;
+        }
+    }
+    var pos = entry_indices.len();
+    while pos > 0 {
+        pos = pos - 1;
+        let eidx = entry_indices.get_or_panic(pos);
+        let entry = self.entries.get_or_panic(eidx);
+        let copied_handle = try self.clone_binding_handle(entry.handle);
+        let key_copy = try self.entry_key_copy(entry.name_start, entry.name_len);
+        defer key_copy.deinit(self.allocator);
+        let name_bytes = key_copy.as_bytes();
+        try self.define_handle(cloned, name_bytes, copied_handle);
     }
     return cloned;
 }
 
-fn (self: &ScopeStore) scope_value_at(scope: ScopeHandle, index: i64) -> ?BindingHandle {
-    let retained = self.scopes.at(scope.node);
-    let name = retained.values.key_at(index) orelse return null;
-    return retained.values.get(name);
+fn (self: &ScopeStore) entry_key_copy(start: i64, length: i64) -> !string::String {
+    let keys = self.key_bytes.as_bytes();
+    return string::from_bytes(self.allocator, keys[start..start + length]);
 }
 
-fn (self: &ScopeStore) scope_key_copy(scope: ScopeHandle, index: i64) -> !string::String {
-    let retained = self.scopes.at(scope.node);
-    if retained.values.key_at(index) |name| {
-        return string::from_bytes(self.allocator, name);
+fn (self: &var ScopeStore) clone_binding_handle(handle: BindingHandle) -> !BindingHandle {
+    var copied = self.bindings.get_or_panic(handle.index);
+    if copied.borrow_targets_idx >= 0 {
+        copied.borrow_targets_idx = try self.clone_borrow_target_list(copied.borrow_targets_idx);
     }
-    return string::new(self.allocator);
-}
-
-fn (self: &ScopeStore) clone_binding(handle: BindingHandle) -> !Binding {
-    let value = self.at(handle);
-    var borrow_targets = try value.borrow_targets.clone(self.allocator);
-    errdefer borrow_targets.deinit(self.allocator);
-    var field_borrows = try copy_int_map(self.allocator, &value.field_borrows);
-    errdefer field_borrows.deinit(self.allocator);
-    var field_mut_borrows = try copy_int_map(self.allocator, &value.field_mut_borrows);
-    errdefer field_mut_borrows.deinit(self.allocator);
-    var field_deinit = try copy_bool_map(self.allocator, &value.field_deinit);
-    errdefer field_deinit.deinit(self.allocator);
-    let field_arena_ids = try copy_int_map(self.allocator, &value.field_arena_ids);
-    return Binding {
-        id: value.id,
-        name: value.name,
-        type_name: value.type_name,
-        mutable: value.mutable,
-        moved: value.moved,
-        borrowed_param: value.borrowed_param,
-        local_borrow: value.local_borrow,
-        borrow_targets: move borrow_targets,
-        mut_borrow: value.mut_borrow,
-        active_borrows: value.active_borrows,
-        active_mut_borrows: value.active_mut_borrows,
-        reservations: value.reservations,
-        field_borrows: move field_borrows,
-        field_mut_borrows: move field_mut_borrows,
-        field_deinit: move field_deinit,
-        field_arena_ids: move field_arena_ids,
-        arena_id: value.arena_id,
-        handle_arena_id: value.handle_arena_id,
-        deinitialized: value.deinitialized,
-        consume_exempt: value.consume_exempt,
-        owns_tied: value.owns_tied,
-        defer_cleanup: value.defer_cleanup,
-        decl_span: value.decl_span,
-        moved_at: value.moved_at,
-        field_owner: value.field_owner,
-        field_owner_name: value.field_owner_name,
-        owner_type: value.owner_type
-    };
-}
-
-fn copy_int_map(allocator: Allocator, source: &map::Map<[]u8, i64>) -> !map::Map<[]u8, i64> {
-    var out = map::new<[]u8, i64>(allocator);
-    errdefer out.deinit(allocator);
-    var index = 0;
-    while source.key_at(index) |key| {
-        try out.insert(allocator, key, source.get(key) orelse 0);
-        index = index + 1;
+    if copied.field_state_idx >= 0 {
+        copied.field_state_idx = try self.clone_field_state(copied.field_state_idx);
     }
-    return move out;
-}
-
-fn copy_bool_map(allocator: Allocator, source: &map::Map<[]u8, bool>) -> !map::Map<[]u8, bool> {
-    var out = map::new<[]u8, bool>(allocator);
-    errdefer out.deinit(allocator);
-    var index = 0;
-    while source.key_at(index) |key| {
-        try out.insert(allocator, key, source.get(key) orelse false);
-        index = index + 1;
-    }
-    return move out;
+    copied.undo_gen = 0;
+    return self.retain(copied);
 }
 
 fn (self: &var ScopeStore) merge_moved_from(scope: ScopeHandle, other: ScopeHandle) -> !void {
@@ -628,7 +1991,7 @@ fn (self: &var ScopeStore) merge_moved_from(scope: ScopeHandle, other: ScopeHand
     defer targets.deinit(self.allocator);
     var walker = self.walk(other);
     while walker.next(self) |value| {
-        let id = self.at(value).id;
+        let id = self.binding_id(value);
         if targets.get(id) |target| {
             try self.merge_binding(target, value);
         }
@@ -637,63 +2000,40 @@ fn (self: &var ScopeStore) merge_moved_from(scope: ScopeHandle, other: ScopeHand
 }
 
 fn (self: &var ScopeStore) merge_binding(target: BindingHandle, value: BindingHandle) -> !void {
-    let moved = self.at(value).moved;
-    let moved_at = self.at(value).moved_at;
-    let deinitialized = self.at(value).deinitialized;
+    let moved = self.binding_moved(value);
+    let moved_at = self.binding_moved_at(value);
+    let deinitialized = self.binding_deinitialized(value);
     if moved {
         try self.set_moved(target, true);
-        if self.at(target).moved_at |_| {} else if moved_at |place| {
+        if self.binding_moved_at(target) |_| {} else if moved_at |place| {
             try self.set_moved_at(target, place);
         }
     }
     if deinitialized {
         try self.set_deinitialized(target, true);
     }
-    var index = 0;
-    while self.cleaned_field_at(value, index) |field_index| {
-        try self.mark_field_deinit_from(target, value, field_index);
-        index = field_index + 1;
+    var src_fs = -1;
+    if self.bindings.at(value.index) |record| {
+        src_fs = record.field_state_idx;
     }
-    return;
-}
-
-fn (self: &ScopeStore) cleaned_field_at(handle: BindingHandle, index: i64) -> ?i64 {
-    let value = self.at(handle);
-    var current = index;
-    while value.field_deinit.key_at(current) |field| {
-        if value.field_deinit.get(field) orelse false {
-            return current;
+    if src_fs < 0 {
+        return;
+    }
+    var fields = array::new<Name>(self.allocator);
+    defer fields.deinit(self.allocator);
+    if self.field_states.at(src_fs) |state| {
+        var index = 0;
+        while state.field_deinit.get(index) |entry| {
+            if entry.flag {
+                try fields.append(self.allocator, entry.field);
+            }
+            index = index + 1;
         }
-        current = current + 1;
     }
-    return null;
-}
-
-fn (self: &var ScopeStore) mark_field_deinit_from(target: BindingHandle, source: BindingHandle, field_index: i64) -> !void {
-    let value = self.at(source);
-    if value.field_deinit.key_at(field_index) |field| {
-        return self.mark_field_deinit(target, field);
-    }
-    return;
-}
-
-fn (self: &var ScopeStore) set_moved(handle: BindingHandle, moved: bool) -> !void {
-    if self.binding_mut(handle) |value| {
-        value.moved = moved;
-    }
-    return;
-}
-
-fn (self: &var ScopeStore) set_moved_at(handle: BindingHandle, place: ast::Expression) -> !void {
-    if self.binding_mut(handle) |value| {
-        value.moved_at = place;
-    }
-    return;
-}
-
-fn (self: &var ScopeStore) set_deinitialized(handle: BindingHandle, deinitialized: bool) -> !void {
-    if self.binding_mut(handle) |value| {
-        value.deinitialized = deinitialized;
+    var index = 0;
+    while fields.get(index) |field| {
+        try self.mark_field_deinit(target, field);
+        index = index + 1;
     }
     return;
 }
