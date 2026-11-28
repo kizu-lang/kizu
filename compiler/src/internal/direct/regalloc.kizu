@@ -558,6 +558,9 @@ fn fold_indexed_addresses(allocator: Allocator, func: &var MFunction, arch: Arch
             if earlier.op != MOp::AddShift and earlier.op != MOp::Add {
                 continue;
             }
+            if earlier.disp != 0 and (!is_x86(arch) or !fits_i32(earlier.disp)) {
+                continue;
+            }
             var shift = 0;
             if earlier.op == MOp::AddShift {
                 shift = earlier.imm;
@@ -594,6 +597,7 @@ fn fold_indexed_addresses(allocator: Allocator, func: &var MFunction, arch: Arch
             folded.rn = earlier.rn;
             folded.rm = earlier.rm;
             folded.imm = shift;
+            folded.disp = earlier.disp;
             try block.insts.set(inst_index - 1, folded);
             try use_count.set(id, 0);
         }
@@ -608,6 +612,7 @@ struct CseEntry {
     rm: i64,
     ra: i64,
     imm: i64,
+    disp: i64,
     slot: i64,
     width: i64,
     signed: bool,
@@ -843,8 +848,8 @@ fn cse_local(allocator: Allocator, func: &var MFunction) -> !bool {
                     while entries.get(index) |entry| {
                         index = index + 1;
                         if entry.op == inst.op and entry.rn == rn and entry.rm == rm and entry.ra == ra and
-                            entry.imm == inst.imm and entry.slot == inst.slot and entry.width == inst.width and
-                            entry.signed == inst.signed {
+                            entry.imm == inst.imm and entry.disp == inst.disp and entry.slot == inst.slot and
+                            entry.width == inst.width and entry.signed == inst.signed {
                             found = entry.rd;
                             break;
                         }
@@ -860,6 +865,7 @@ fn cse_local(allocator: Allocator, func: &var MFunction) -> !bool {
                         rm: rm,
                         ra: ra,
                         imm: inst.imm,
+                        disp: inst.disp,
                         slot: inst.slot,
                         width: inst.width,
                         signed: inst.signed,
@@ -2002,6 +2008,11 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
     fold_constant_branches(func);
     thread_empty_jumps(func);
     try fuse_zero_tests(allocator, func);
+    if is_x86(arch) {
+        if try fold_lea_displacements(allocator, func) {
+            try remove_dead(allocator, func);
+        }
+    }
     try fold_increments(allocator, func);
     try fuse_multiply_adds(allocator, func);
     try fold_frame_addresses(allocator, func);
@@ -2029,6 +2040,398 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
         if try fold_float_loads(allocator, func) {
             try remove_dead(allocator, func);
         }
+        try sink_lea_to_csel(allocator, func);
+    }
+    return;
+}
+
+fn valid_lea_base(reg: i64) -> bool {
+    return is_vreg(reg) or reg == reg_zr() or (reg >= 0 and reg < 31);
+}
+
+fn valid_lea_index(reg: i64) -> bool {
+    return is_vreg(reg) or (reg >= 0 and reg < 31);
+}
+
+fn lea_imm_delta(inst: &MInst) -> ?i64 {
+    if inst.op == MOp::AddImm and fits_i32(inst.imm) {
+        return inst.imm;
+    }
+    if inst.op == MOp::SubImm and inst.imm > 0 - 2147483648 and inst.imm <= 2147483647 {
+        return 0 - inst.imm;
+    }
+    return null;
+}
+
+fn has_lea_disp_candidate(func: &MFunction) -> bool {
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        var has_add = false;
+        var q = 0;
+        while block.insts.at(q) |inst| {
+            if (inst.op == MOp::AddShift and inst.imm >= 0 and inst.imm <= 3) or inst.op == MOp::Add {
+                has_add = true;
+            } else if has_add and is_vreg(inst.rn) {
+                if lea_imm_delta(inst) |_| {
+                    var p = q - 1;
+                    while p >= 0 {
+                        let earlier = block.insts.get_or_panic(p);
+                        if earlier.op == MOp::ParCopy or earlier.op == MOp::Call or earlier.op == MOp::CallReg {
+                            break;
+                        }
+                        if writes_rd(earlier.op) and earlier.rd == inst.rn {
+                            if (earlier.op == MOp::AddShift and earlier.imm >= 0 and earlier.imm <= 3) or
+                                earlier.op == MOp::Add {
+                                return true;
+                            }
+                            break;
+                        }
+                        p = p - 1;
+                    }
+                }
+            }
+            q = q + 1;
+        }
+    }
+    return false;
+}
+
+fn fold_lea_displacements(allocator: Allocator, func: &var MFunction) -> !bool {
+    let nv = func.vregs;
+    if nv <= 0 or !has_lea_disp_candidate(func) {
+        return false;
+    }
+    var reads_buf = array::new<i64>(allocator);
+    defer reads_buf.deinit(allocator);
+    var use_count = array::new<i64>(allocator);
+    defer use_count.deinit(allocator);
+    var def_count = array::new<i64>(allocator);
+    defer def_count.deinit(allocator);
+    var def_block = array::new<i64>(allocator);
+    defer def_block.deinit(allocator);
+    var def_pos = array::new<i64>(allocator);
+    defer def_pos.deinit(allocator);
+    for 0..nv |_index| {
+        try use_count.append(allocator, 0);
+        try def_count.append(allocator, 0);
+        try def_block.append(allocator, 0 - 1);
+        try def_pos.append(allocator, 0 - 1);
+    }
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            try reads(inst, &var reads_buf, allocator, &func.copies);
+            var read_index = 0;
+            while reads_buf.get(read_index) |reg| {
+                read_index = read_index + 1;
+                if is_vreg(reg) {
+                    try bump(&var use_count, reg - first_vreg());
+                }
+            }
+            if writes_rd(inst.op) and is_vreg(inst.rd) {
+                let id = inst.rd - first_vreg();
+                try bump(&var def_count, id);
+                try def_block.set(id, block_id);
+                try def_pos.set(id, inst_index);
+            }
+            if inst.op == MOp::ParCopy {
+                var index = 0;
+                while index < inst.imm {
+                    let copy = func.copies.get_or_panic(inst.slot + index);
+                    index = index + 1;
+                    if is_vreg(copy.dst) {
+                        try bump(&var def_count, copy.dst - first_vreg());
+                    }
+                }
+            }
+            inst_index = inst_index + 1;
+        }
+        if is_vreg(block.treg) {
+            try bump(&var use_count, block.treg - first_vreg());
+        }
+        block_id = block_id + 1;
+    }
+    var changed = false;
+    block_id = 0;
+    while func.blocks.at_mut(block_id) |block| {
+        var q = 0;
+        while q < block.insts.len() {
+            let inst = block.insts.get_or_panic(q);
+            q = q + 1;
+            let delta = lea_imm_delta(&inst) orelse continue;
+            if !is_vreg(inst.rn) {
+                continue;
+            }
+            let id = inst.rn - first_vreg();
+            if def_count.get_or_panic(id) != 1 or use_count.get_or_panic(id) != 1 {
+                continue;
+            }
+            if def_block.get_or_panic(id) != block_id {
+                continue;
+            }
+            let p = def_pos.get_or_panic(id);
+            if p < 0 or p >= q - 1 {
+                continue;
+            }
+            let earlier = block.insts.get_or_panic(p);
+            var shift = 0;
+            if earlier.op == MOp::AddShift {
+                if earlier.imm < 0 or earlier.imm > 3 or !fits_i32(earlier.disp) or
+                    !valid_lea_base(earlier.rn) or !valid_lea_index(earlier.rm) {
+                    continue;
+                }
+                shift = earlier.imm;
+            } else if earlier.op == MOp::Add {
+                if earlier.disp != 0 or !valid_lea_index(earlier.rn) or !valid_lea_index(earlier.rm) {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            let new_disp = earlier.disp + delta;
+            if !fits_i32(new_disp) {
+                continue;
+            }
+            var clean = true;
+            var k = p + 1;
+            while k < q - 1 {
+                let mid = block.insts.get_or_panic(k);
+                k = k + 1;
+                if mid.op == MOp::ParCopy or mid.op == MOp::Call or mid.op == MOp::CallReg {
+                    clean = false;
+                    break;
+                }
+                if inst_writes_reg(&mid, &func.copies, earlier.rn) or inst_writes_reg(&mid, &func.copies, earlier.rm) {
+                    clean = false;
+                    break;
+                }
+            }
+            if !clean {
+                continue;
+            }
+            var folded = earlier;
+            folded.op = MOp::AddShift;
+            folded.rd = inst.rd;
+            folded.imm = shift;
+            folded.disp = new_disp;
+            try block.insts.set(q - 1, folded);
+            try use_count.set(id, 0);
+            changed = true;
+        }
+        block_id = block_id + 1;
+    }
+    return changed;
+}
+
+fn is_sinkable_x86_lea(inst: &MInst) -> bool {
+    if inst.op == MOp::AddShift {
+        return inst.imm >= 0 and inst.imm <= 3 and fits_i32(inst.disp) and
+            (is_vreg(inst.rn) or inst.rn == reg_zr()) and is_vreg(inst.rm);
+    }
+    if inst.op == MOp::Add {
+        return inst.disp == 0 and is_vreg(inst.rn) and is_vreg(inst.rm);
+    }
+    if inst.op == MOp::AddImm {
+        return fits_i32(inst.imm) and (is_vreg(inst.rn) or inst.rn == reg_zr());
+    }
+    if inst.op == MOp::SubImm {
+        return inst.imm > 0 - 2147483648 and inst.imm <= 2147483647 and (is_vreg(inst.rn) or inst.rn == reg_zr());
+    }
+    return false;
+}
+
+fn has_csel_sink_candidate(func: &MFunction) -> bool {
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        if block.insts.len() < 3 {
+            continue;
+        }
+        var q = 2;
+        while block.insts.at(q) |inst| {
+            if inst.op == MOp::CSel and (is_vreg(inst.rm) or is_vreg(inst.rn)) {
+                var low = q - 8;
+                if low < 0 {
+                    low = 0;
+                }
+                var saw_flag = false;
+                var p = q - 1;
+                while p >= low {
+                    let cand = block.insts.get_or_panic(p);
+                    if saw_flag and is_sinkable_x86_lea(&cand) and (cand.rd == inst.rm or cand.rd == inst.rn) {
+                        return true;
+                    }
+                    if cand.op == MOp::Call or cand.op == MOp::CallReg or cand.op == MOp::ParCopy or
+                        cand.op == MOp::Trap or is_vector(cand.op) {
+                        break;
+                    }
+                    if sets_flags(cand.op) {
+                        saw_flag = true;
+                    }
+                    p = p - 1;
+                }
+            }
+            q = q + 1;
+        }
+    }
+    return false;
+}
+
+fn sink_lea_to_csel(allocator: Allocator, func: &var MFunction) -> !void {
+    let nv = func.vregs;
+    if nv <= 0 or !has_csel_sink_candidate(func) {
+        return;
+    }
+    var reads_buf = array::new<i64>(allocator);
+    defer reads_buf.deinit(allocator);
+    var use_count = array::new<i64>(allocator);
+    defer use_count.deinit(allocator);
+    var def_count = array::new<i64>(allocator);
+    defer def_count.deinit(allocator);
+    var def_block = array::new<i64>(allocator);
+    defer def_block.deinit(allocator);
+    var def_pos = array::new<i64>(allocator);
+    defer def_pos.deinit(allocator);
+    for 0..nv |_index| {
+        try use_count.append(allocator, 0);
+        try def_count.append(allocator, 0);
+        try def_block.append(allocator, 0 - 1);
+        try def_pos.append(allocator, 0 - 1);
+    }
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            try reads(inst, &var reads_buf, allocator, &func.copies);
+            var read_index = 0;
+            while reads_buf.get(read_index) |reg| {
+                read_index = read_index + 1;
+                if is_vreg(reg) {
+                    try bump(&var use_count, reg - first_vreg());
+                }
+            }
+            if writes_rd(inst.op) and is_vreg(inst.rd) {
+                let id = inst.rd - first_vreg();
+                try bump(&var def_count, id);
+                try def_block.set(id, block_id);
+                try def_pos.set(id, inst_index);
+            }
+            if inst.op == MOp::ParCopy {
+                var index = 0;
+                while index < inst.imm {
+                    let copy = func.copies.get_or_panic(inst.slot + index);
+                    index = index + 1;
+                    if is_vreg(copy.dst) {
+                        try bump(&var def_count, copy.dst - first_vreg());
+                    }
+                }
+            }
+            inst_index = inst_index + 1;
+        }
+        if is_vreg(block.treg) {
+            try bump(&var use_count, block.treg - first_vreg());
+        }
+        block_id = block_id + 1;
+    }
+    block_id = 0;
+    while func.blocks.at_mut(block_id) |block| {
+        var q = 2;
+        while q < block.insts.len() {
+            let inst = block.insts.get_or_panic(q);
+            if inst.op != MOp::CSel {
+                q = q + 1;
+                continue;
+            }
+            for 0..2 |side| {
+                var cand_reg = inst.rm;
+                if side == 1 {
+                    cand_reg = inst.rn;
+                }
+                if !is_vreg(cand_reg) {
+                    continue;
+                }
+                let id = cand_reg - first_vreg();
+                if def_count.get_or_panic(id) != 1 or use_count.get_or_panic(id) != 1 {
+                    continue;
+                }
+                if def_block.get_or_panic(id) != block_id {
+                    continue;
+                }
+                let p = def_pos.get_or_panic(id);
+                if p < 0 or p >= q - 1 or q - p > 8 {
+                    continue;
+                }
+                let cand = block.insts.get_or_panic(p);
+                if !is_sinkable_x86_lea(&cand) {
+                    continue;
+                }
+                let has_rm = cand.op == MOp::AddShift or cand.op == MOp::Add;
+                var rn_read = !is_vreg(cand.rn);
+                var rm_read = !has_rm or !is_vreg(cand.rm) or cand.rm == cand.rn;
+                var saw_flag_set = false;
+                var clean = true;
+                var k = p + 1;
+                while k < q {
+                    let mid = block.insts.get_or_panic(k);
+                    k = k + 1;
+                    if mid.op == MOp::Call or mid.op == MOp::CallReg or mid.op == MOp::ParCopy or
+                        mid.op == MOp::Trap or is_vector(mid.op) {
+                        clean = false;
+                        break;
+                    }
+                    if inst_writes_reg(&mid, &func.copies, cand.rd) {
+                        clean = false;
+                        break;
+                    }
+                    if is_vreg(cand.rn) and inst_writes_reg(&mid, &func.copies, cand.rn) {
+                        clean = false;
+                        break;
+                    }
+                    if has_rm and is_vreg(cand.rm) and inst_writes_reg(&mid, &func.copies, cand.rm) {
+                        clean = false;
+                        break;
+                    }
+                    if sets_flags(mid.op) {
+                        saw_flag_set = true;
+                    }
+                    if !rn_read or !rm_read {
+                        try reads(&mid, &var reads_buf, allocator, &func.copies);
+                        var ri = 0;
+                        while reads_buf.get(ri) |r| {
+                            ri = ri + 1;
+                            if r == cand.rn {
+                                rn_read = true;
+                            }
+                            if has_rm and r == cand.rm {
+                                rm_read = true;
+                            }
+                        }
+                    }
+                }
+                if !clean or !saw_flag_set or !rn_read or !rm_read {
+                    continue;
+                }
+                var s = p;
+                while s < q - 1 {
+                    let moved = block.insts.get_or_panic(s + 1);
+                    try block.insts.set(s, moved);
+                    if writes_rd(moved.op) and is_vreg(moved.rd) {
+                        let mid_id = moved.rd - first_vreg();
+                        if def_count.get_or_panic(mid_id) == 1 and def_block.get_or_panic(mid_id) == block_id {
+                            try def_pos.set(mid_id, s);
+                        }
+                    }
+                    s = s + 1;
+                }
+                try block.insts.set(q - 1, cand);
+                try def_pos.set(id, q - 1);
+                break;
+            }
+            q = q + 1;
+        }
+        block_id = block_id + 1;
     }
     return;
 }
@@ -2811,7 +3214,7 @@ fn allocate_laid_out(
         try shunned.append(allocator, 0 - 1);
     }
     if is_x86(arch) {
-        try note_tied(func, float, &var tied, &var tied2, &var shunned);
+        try note_tied(func, float, &var tied, &var tied2, &var shunned, &var sink);
     }
     var order_back = order.len() - 1;
     while order_back >= 0 {
@@ -3139,14 +3542,14 @@ fn allocate_laid_out(
             }
         }
         let tie = tied.get_or_panic(v);
-        if wants_float and tie >= 0 {
+        if tie >= 0 {
             let tie_reg = phys.get_or_panic(tie - first_vreg());
             if tie_reg >= 0 {
                 try candidates.append(allocator, tie_reg);
             }
         }
         let tie2 = tied2.get_or_panic(v);
-        if wants_float and tie2 >= 0 {
+        if tie2 >= 0 {
             let tie2_reg = phys.get_or_panic(tie2 - first_vreg());
             if tie2_reg >= 0 {
                 try candidates.append(allocator, tie2_reg);
@@ -3511,7 +3914,8 @@ fn note_tied(
     float: &array::Array<bool>,
     tied: &var array::Array<i64>,
     tied2: &var array::Array<i64>,
-    shunned: &var array::Array<i64>
+    shunned: &var array::Array<i64>,
+    sink: &var array::Array<i64>
 ) -> !void {
     var block_id = 0;
     while func.blocks.at(block_id) |block| {
@@ -3519,6 +3923,30 @@ fn note_tied(
         var inst_index = 0;
         while block.insts.at(inst_index) |inst| {
             inst_index = inst_index + 1;
+            if inst.op == MOp::CSel {
+                if !is_vreg(inst.rd) or float.get_or_panic(inst.rd - first_vreg()) {
+                    continue;
+                }
+                let id = inst.rd - first_vreg();
+                if is_vreg(inst.rm) {
+                    try tied.set(id, inst.rm);
+                    if sink.get_or_panic(inst.rm - first_vreg()) < 0 {
+                        try sink.set(inst.rm - first_vreg(), inst.rd);
+                    }
+                    if is_vreg(inst.rn) and inst.rn != inst.rm {
+                        try tied2.set(id, inst.rn);
+                        if sink.get_or_panic(inst.rn - first_vreg()) < 0 {
+                            try sink.set(inst.rn - first_vreg(), inst.rd);
+                        }
+                    }
+                } else if is_vreg(inst.rn) {
+                    try tied.set(id, inst.rn);
+                    if sink.get_or_panic(inst.rn - first_vreg()) < 0 {
+                        try sink.set(inst.rn - first_vreg(), inst.rd);
+                    }
+                }
+                continue;
+            }
             if inst.op != MOp::FBin and inst.op != MOp::FBinMem and inst.op != MOp::FBinMemIdx and inst.op != MOp::FUn and
                 inst.op != MOp::FCvt {
                 continue;
