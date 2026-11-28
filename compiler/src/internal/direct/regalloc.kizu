@@ -1095,7 +1095,7 @@ fn hoist_constants(allocator: Allocator, func: &var MFunction, arch: Arch) -> !v
 }
 
 fn computes_float(op: MOp) -> bool {
-    return op == MOp::FBin or op == MOp::FUn or op == MOp::FMAdd or op == MOp::FCmp or op == MOp::FCvt;
+    return op == MOp::FBin or op == MOp::FBinMem or op == MOp::FBinMemIdx or op == MOp::FUn or op == MOp::FMAdd or op == MOp::FCmp or op == MOp::FCvt;
 }
 
 fn place_float_constants(allocator: Allocator, func: &var MFunction) -> !void {
@@ -2021,7 +2021,235 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
     if try unroll_loops(allocator, func, arch) {
         try remove_dead(allocator, func);
     }
+    if is_x86(arch) {
+        if try fold_float_loads(allocator, func) {
+            try remove_dead(allocator, func);
+        }
+    }
     return;
+}
+
+fn has_fbin_candidate(func: &MFunction) -> bool {
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        var has_load = false;
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            inst_index = inst_index + 1;
+            if inst.op == MOp::Load or inst.op == MOp::LoadIdx {
+                if (inst.width == 4 or inst.width == 8) and !inst.signed and is_vreg(inst.rd) {
+                    has_load = true;
+                }
+            } else if inst.op == MOp::FBin and has_load {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn valid_fold_idx_reg(reg: i64) -> bool {
+    return is_vreg(reg) or (reg >= 0 and reg < 30);
+}
+
+fn valid_fold_base(reg: i64) -> bool {
+    return is_vreg(reg) or (reg >= 0 and reg < 30) or reg == reg_inarg();
+}
+
+fn load_foldable(load: &MInst, width: i64, slot_count: i64) -> bool {
+    if load.width != width or load.signed {
+        return false;
+    }
+    if load.op == MOp::Load {
+        if !fits_i32(load.imm) {
+            return false;
+        }
+        if load.rn == reg_frame() {
+            return load.slot >= 0 and load.slot < slot_count;
+        }
+        if load.slot >= 0 {
+            return false;
+        }
+        return valid_fold_base(load.rn);
+    }
+    if load.op == MOp::LoadIdx {
+        return load.slot < 0 and load.imm >= 0 and load.imm <= 3 and fits_i32(load.disp) and
+            valid_fold_idx_reg(load.rn) and valid_fold_idx_reg(load.rm);
+    }
+    return false;
+}
+
+fn is_load_sink_barrier_free(op: MOp) -> bool {
+    return match op {
+        Store => false,
+        StoreIdx => false,
+        Call => false,
+        CallReg => false,
+        Trap => false,
+        ParCopy => false,
+        SDiv => false,
+        UDiv => false,
+        FArg => false,
+        FRet => false,
+        _ => !is_vector(op),
+    };
+}
+
+fn find_foldable_load(
+    block: &MBlock,
+    q: i64,
+    target: i64,
+    width: i64,
+    slot_count: i64,
+    def_count: &array::Array<i64>,
+    use_count: &array::Array<i64>
+) -> i64 {
+    if !is_vreg(target) {
+        return 0 - 1;
+    }
+    let tid = target - first_vreg();
+    if def_count.get_or_panic(tid) != 1 or use_count.get_or_panic(tid) != 1 {
+        return 0 - 1;
+    }
+    var low = q - 24;
+    if low < 0 {
+        low = 0;
+    }
+    var cur = target;
+    var p = q - 1;
+    while p >= low {
+        let cand = block.insts.get_or_panic(p);
+        if writes_rd(cand.op) and cand.rd == cur {
+            if cand.op == MOp::Mov and is_vreg(cand.rn) {
+                let next_id = cand.rn - first_vreg();
+                if def_count.get_or_panic(next_id) == 1 and use_count.get_or_panic(next_id) == 1 {
+                    cur = cand.rn;
+                    p = p - 1;
+                    continue;
+                }
+                return 0 - 1;
+            }
+            if (cand.op != MOp::Load and cand.op != MOp::LoadIdx) or !load_foldable(&cand, width, slot_count) {
+                return 0 - 1;
+            }
+            var k = p + 1;
+            while k < q {
+                let mid = block.insts.get_or_panic(k);
+                k = k + 1;
+                if writes_rd(mid.op) and (mid.rd == cand.rn or (cand.op == MOp::LoadIdx and mid.rd == cand.rm)) {
+                    return 0 - 1;
+                }
+            }
+            return p;
+        }
+        if !is_load_sink_barrier_free(cand.op) {
+            return 0 - 1;
+        }
+        p = p - 1;
+    }
+    return 0 - 1;
+}
+
+fn fold_float_loads(allocator: Allocator, func: &var MFunction) -> !bool {
+    let nv = func.vregs;
+    if nv <= 0 or !has_fbin_candidate(func) {
+        return false;
+    }
+    var def_count = array::new<i64>(allocator);
+    defer def_count.deinit(allocator);
+    var use_count = array::new<i64>(allocator);
+    defer use_count.deinit(allocator);
+    for 0..nv |_index| {
+        try def_count.append(allocator, 0);
+        try use_count.append(allocator, 0);
+    }
+    var reads_buf = array::new<i64>(allocator);
+    defer reads_buf.deinit(allocator);
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            inst_index = inst_index + 1;
+            try reads(inst, &var reads_buf, allocator, &func.copies);
+            var read_index = 0;
+            while reads_buf.get(read_index) |reg| {
+                read_index = read_index + 1;
+                if is_vreg(reg) {
+                    try add_to(&var use_count, reg - first_vreg(), 1);
+                }
+            }
+            if writes_rd(inst.op) and is_vreg(inst.rd) {
+                try add_to(&var def_count, inst.rd - first_vreg(), 1);
+            }
+            if inst.op == MOp::ParCopy {
+                var index = 0;
+                while index < inst.imm {
+                    let copy = func.copies.get_or_panic(inst.slot + index);
+                    index = index + 1;
+                    if is_vreg(copy.dst) {
+                        try add_to(&var def_count, copy.dst - first_vreg(), 1);
+                    }
+                }
+            }
+        }
+        if is_vreg(block.treg) {
+            try add_to(&var use_count, block.treg - first_vreg(), 1);
+        }
+    }
+    let slot_count = func.slots.len();
+    var changed = false;
+    block_id = 0;
+    while func.blocks.at_mut(block_id) |block| {
+        block_id = block_id + 1;
+        var q = 0;
+        while q < block.insts.len() {
+            let fbin = block.insts.get_or_panic(q);
+            q = q + 1;
+            if fbin.op != MOp::FBin {
+                continue;
+            }
+            if (fbin.width != 4 and fbin.width != 8) or fbin.imm < float_add() or fbin.imm > float_div() {
+                continue;
+            }
+            if fbin.rn == fbin.rm {
+                continue;
+            }
+            var target = fbin.rm;
+            var other = fbin.rn;
+            var p = find_foldable_load(block, q - 1, target, fbin.width, slot_count, &def_count, &use_count);
+            if p < 0 and (fbin.imm == float_add() or fbin.imm == float_mul()) {
+                target = fbin.rn;
+                other = fbin.rm;
+                p = find_foldable_load(block, q - 1, target, fbin.width, slot_count, &def_count, &use_count);
+            }
+            if p < 0 {
+                continue;
+            }
+            let load = block.insts.get_or_panic(p);
+            var folded = blank(MOp::FBinMem);
+            if load.op == MOp::LoadIdx {
+                folded.op = MOp::FBinMemIdx;
+                folded.ra = load.rm;
+                folded.vec = load.imm;
+                folded.disp = load.disp;
+                folded.slot = 0 - 1;
+            } else {
+                folded.disp = load.imm;
+                folded.slot = load.slot;
+            }
+            folded.rd = fbin.rd;
+            folded.rn = other;
+            folded.rm = load.rn;
+            folded.imm = fbin.imm;
+            folded.width = fbin.width;
+            try block.insts.set(q - 1, folded);
+            try use_count.set(target - first_vreg(), 0);
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 fn store_immediates(allocator: Allocator, func: &var MFunction) -> !void {
@@ -2303,6 +2531,8 @@ fn allocate_laid_out(
     defer sink.deinit(allocator);
     var tied = array::new<i64>(allocator);
     defer tied.deinit(allocator);
+    var tied2 = array::new<i64>(allocator);
+    defer tied2.deinit(allocator);
     var shunned = array::new<i64>(allocator);
     defer shunned.deinit(allocator);
     for 0..nv |_index| {
@@ -2310,10 +2540,11 @@ fn allocate_laid_out(
         try partner.append(allocator, 0 - 1);
         try sink.append(allocator, 0 - 1);
         try tied.append(allocator, 0 - 1);
+        try tied2.append(allocator, 0 - 1);
         try shunned.append(allocator, 0 - 1);
     }
     if is_x86(arch) {
-        try note_tied(func, float, &var tied, &var shunned);
+        try note_tied(func, float, &var tied, &var tied2, &var shunned);
     }
     var order_back = order.len() - 1;
     while order_back >= 0 {
@@ -2645,6 +2876,13 @@ fn allocate_laid_out(
             let tie_reg = phys.get_or_panic(tie - first_vreg());
             if tie_reg >= 0 {
                 try candidates.append(allocator, tie_reg);
+            }
+        }
+        let tie2 = tied2.get_or_panic(v);
+        if wants_float and tie2 >= 0 {
+            let tie2_reg = phys.get_or_panic(tie2 - first_vreg());
+            if tie2_reg >= 0 {
+                try candidates.append(allocator, tie2_reg);
             }
         }
         var drain = sink.get_or_panic(v);
@@ -3001,14 +3239,21 @@ fn names_float_args(op: MOp) -> bool {
     return op == MOp::Call or op == MOp::CallReg or op == MOp::FArg or op == MOp::FRet;
 }
 
-fn note_tied(func: &MFunction, float: &array::Array<bool>, tied: &var array::Array<i64>, shunned: &var array::Array<i64>) -> !void {
+fn note_tied(
+    func: &MFunction,
+    float: &array::Array<bool>,
+    tied: &var array::Array<i64>,
+    tied2: &var array::Array<i64>,
+    shunned: &var array::Array<i64>
+) -> !void {
     var block_id = 0;
     while func.blocks.at(block_id) |block| {
         block_id = block_id + 1;
         var inst_index = 0;
         while block.insts.at(inst_index) |inst| {
             inst_index = inst_index + 1;
-            if inst.op != MOp::FBin and inst.op != MOp::FUn and inst.op != MOp::FCvt {
+            if inst.op != MOp::FBin and inst.op != MOp::FBinMem and inst.op != MOp::FBinMemIdx and inst.op != MOp::FUn and
+                inst.op != MOp::FCvt {
                 continue;
             }
             if !is_vreg(inst.rd) or !float.get_or_panic(inst.rd - first_vreg()) {
@@ -3018,7 +3263,11 @@ fn note_tied(func: &MFunction, float: &array::Array<bool>, tied: &var array::Arr
                 try tied.set(inst.rd - first_vreg(), inst.rn);
             }
             if inst.op == MOp::FBin and is_vreg(inst.rm) and inst.rm != inst.rn {
-                try shunned.set(inst.rd - first_vreg(), inst.rm);
+                if inst.imm == float_add() or inst.imm == float_mul() {
+                    try tied2.set(inst.rd - first_vreg(), inst.rm);
+                } else {
+                    try shunned.set(inst.rd - first_vreg(), inst.rm);
+                }
             }
         }
     }
