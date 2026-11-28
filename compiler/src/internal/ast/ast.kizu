@@ -17,6 +17,16 @@ pub struct ExpressionList {
     pub node: arena::Handle<array::Array<Expression>>,
 }
 
+struct TextCacheSlot {
+    hash: u64,
+    node: arena::Handle<string::String>,
+}
+
+struct SmallIntSlot {
+    valid: bool,
+    node: arena::Handle<string::String>,
+}
+
 pub struct Ast {
     allocator: Allocator,
     pub types: typ::Table,
@@ -28,6 +38,10 @@ pub struct Ast {
     pub spans: arena::Arena<Span>,
     block_count: i64,
     empty_text: ?Text,
+    empty_expr_list: ?ExpressionList,
+    text_cache: array::Array<TextCacheSlot>,
+    small_ints: array::Array<SmallIntSlot>,
+    op_texts: array::Array<SmallIntSlot>,
     pub locate_names: bool,
     pub uses_print: bool,
     pub type_sites: array::Array<Span>,
@@ -617,6 +631,10 @@ pub fn new(allocator: Allocator) -> Ast {
         spans: arena::new<Span>(allocator),
         block_count: 0,
         empty_text: null,
+        empty_expr_list: null,
+        text_cache: array::new<TextCacheSlot>(allocator),
+        small_ints: array::new<SmallIntSlot>(allocator),
+        op_texts: array::new<SmallIntSlot>(allocator),
         locate_names: false,
         uses_print: false,
         type_sites: array::new<Span>(allocator),
@@ -667,6 +685,192 @@ fn (self: &var Ast) add_text_from_bytes(
 ) -> !Text {
     let value = try string::from_bytes(self.allocator, bytes);
     return try self.add_text(move value);
+}
+
+fn text_cache_hash(bytes: []u8) -> u64 {
+    var h = cast<u64>(2166136261);
+    var index = 0;
+    let length = mem::len(bytes);
+    while index < length {
+        h = (h ^ cast<u64>(bytes[index])) * cast<u64>(1099511628211);
+        index = index + 1;
+    }
+    if h == cast<u64>(0) {
+        return cast<u64>(1);
+    }
+    return h;
+}
+
+fn (self: &var Ast) ensure_text_cache() -> !void {
+    if self.text_cache.len() > 0 {
+        return;
+    }
+    let empty = try self.add_empty_text();
+    try self.text_cache.reserve(self.allocator, 2048);
+    var index = 0;
+    while index < 2048 {
+        try self.text_cache.append(self.allocator, TextCacheSlot {
+            hash: cast<u64>(0),
+            node: empty.node
+        });
+        index = index + 1;
+    }
+    return;
+}
+
+pub fn (self: &var Ast) intern_text_from_bytes(
+    bytes: []u8
+) -> !Text {
+    let length = mem::len(bytes);
+    if length == 0 {
+        return self.add_empty_text();
+    }
+    if length > 64 {
+        return self.add_text_from_bytes(bytes);
+    }
+    try self.ensure_text_cache();
+    let h = text_cache_hash(bytes);
+    let slot_index = cast<i64>(h & cast<u64>(2047));
+    if self.text_cache.at(slot_index) |slot| {
+        if slot.hash == h {
+            let existing = self.texts.at(slot.node);
+            let existing_bytes = existing.as_bytes();
+            if mem::equal_bytes(existing_bytes, bytes) {
+                return Text { node: slot.node, location: null };
+            }
+        }
+    }
+    let retained = try self.add_text_from_bytes(bytes);
+    if self.text_cache.at_mut(slot_index) |slot| {
+        slot.hash = h;
+        slot.node = retained.node;
+    }
+    return retained;
+}
+
+pub fn (self: &var Ast) intern_located_text_from_bytes(
+    bytes: []u8,
+    location: ?arena::Handle<Span>
+) -> !Text {
+    var retained = try self.intern_text_from_bytes(bytes);
+    retained.location = location;
+    return retained;
+}
+
+pub fn (self: &var Ast) small_int_text(value: i64) -> !Text {
+    if value < 0 or value >= 128 {
+        var text = string::new(self.allocator);
+        errdefer text.deinit(self.allocator);
+        try fmt::append_i64(self.allocator, &var text, value);
+        return self.add_text(move text);
+    }
+    if self.small_ints.len() == 0 {
+        let empty = try self.add_empty_text();
+        try self.small_ints.reserve(self.allocator, 128);
+        var index = 0;
+        while index < 128 {
+            try self.small_ints.append(self.allocator, SmallIntSlot {
+                valid: false,
+                node: empty.node
+            });
+            index = index + 1;
+        }
+    }
+    if self.small_ints.at(value) |slot| {
+        if slot.valid {
+            return Text { node: slot.node, location: null };
+        }
+    }
+    var buf = [3]u8{};
+    let writable = buf.as_mut_bytes();
+    var count = 0;
+    if value >= 100 {
+        writable[0] = cast<u8>(48 + value / 100);
+        writable[1] = cast<u8>(48 + (value / 10) % 10);
+        writable[2] = cast<u8>(48 + value % 10);
+        count = 3;
+    } else if value >= 10 {
+        writable[0] = cast<u8>(48 + value / 10);
+        writable[1] = cast<u8>(48 + value % 10);
+        count = 2;
+    } else {
+        writable[0] = cast<u8>(48 + value);
+        count = 1;
+    }
+    let all_bytes = buf.as_bytes();
+    let slice = all_bytes[0..count];
+    let retained = try self.intern_text_from_bytes(slice);
+    if self.small_ints.at_mut(value) |slot| {
+        slot.valid = true;
+        slot.node = retained.node;
+    }
+    return retained;
+}
+
+pub fn (self: &var Ast) cached_operator_text(slot_index: i64, bytes: []u8) -> !Text {
+    if slot_index < 0 or slot_index >= 24 {
+        return self.intern_text_from_bytes(bytes);
+    }
+    if self.op_texts.len() == 0 {
+        let empty = try self.add_empty_text();
+        try self.op_texts.reserve(self.allocator, 24);
+        var index = 0;
+        while index < 24 {
+            try self.op_texts.append(self.allocator, SmallIntSlot {
+                valid: false,
+                node: empty.node
+            });
+            index = index + 1;
+        }
+    }
+    if self.op_texts.at(slot_index) |slot| {
+        if slot.valid {
+            return Text { node: slot.node, location: null };
+        }
+    }
+    let retained = try self.intern_text_from_bytes(bytes);
+    if self.op_texts.at_mut(slot_index) |slot| {
+        slot.valid = true;
+        slot.node = retained.node;
+    }
+    return retained;
+}
+
+pub fn (self: &var Ast) add_empty_expression_list() -> !ExpressionList {
+    if self.empty_expr_list |cached| {
+        return cached;
+    }
+    let list = ExpressionList {
+        node: try self.expression_lists.add(self.allocator, array::new<Expression>(self.allocator))
+    };
+    self.empty_expr_list = list;
+    return list;
+}
+
+pub fn (self: &var Ast) add_non_ident_expression(node: ExpressionNode) -> !Expression {
+    let handle = try self.expressions.add(self.allocator, move node);
+    return Expression {
+        node: handle,
+        location: null
+    };
+}
+
+pub fn (self: &var Ast) add_ident_expression(name: Text, span: Span) -> !Expression {
+    if !self.uses_print {
+        let text = self.texts.at(name.node);
+        let bytes = text.as_bytes();
+        if mem::len(bytes) == 5 and bytes[0] == cast<u8>(112) and mem::equal_bytes(bytes, "print") {
+            self.uses_print = true;
+        }
+    }
+    let handle = try self.expressions.add(
+        self.allocator,
+        ExpressionNode::Ident(IdentExpr { name: name, span: span })
+    );
+    return Expression {
+        node: handle,
+        location: null
+    };
 }
 
 fn (self: &var Ast) add_expression_list(
@@ -720,7 +924,7 @@ fn (self: &var Ast) add_expression(node: ExpressionNode) -> !Expression {
             Ident(value) => {
                 let text = self.texts.at(value.name.node);
                 let bytes = text.as_bytes();
-                if mem::equal_bytes(bytes, "print") {
+                if mem::len(bytes) == 5 and bytes[0] == cast<u8>(112) and mem::equal_bytes(bytes, "print") {
                     self.uses_print = true;
                 }
             },

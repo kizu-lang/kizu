@@ -444,6 +444,8 @@ struct ModuleGroup {
     pkg: string::String,
     files: array::Array<arena::Handle<ModuleFile>>,
     imports: map::Map<[]u8, string::String>,
+    has_consts: bool,
+    module_path_text: ?ast::Text,
 }
 
 struct ModuleFile {
@@ -474,6 +476,12 @@ pub struct Loader {
     consts: map::Map<[]u8, ConstEntry>,
     last_source: ?source::SourceId,
     current_decl_span: ast::Span,
+    failure: array::Array<diagnostic::Diagnostic>,
+    qual_buf: string::String,
+    stmt_scratch: array::Array<ast::Statement>,
+    expr_scratch: array::Array<ast::Expression>,
+    any_primitive_type_shadow: bool,
+    current_has_consts: bool,
     pub sources: source::SourceMap,
     pub parse_diagnostics: array::Array<diagnostic::Diagnostic>,
     pub embedded_inputs: bool,
@@ -500,12 +508,76 @@ pub fn new_loader(io: Io, allocator: Allocator, lib_dir: []u8) -> !Loader {
         consts: map::new<[]u8, ConstEntry>(allocator),
         last_source: null,
         current_decl_span: ast::zero_span(),
+        failure: array::new<diagnostic::Diagnostic>(allocator),
+        qual_buf: string::new(allocator),
+        stmt_scratch: array::new<ast::Statement>(allocator),
+        expr_scratch: array::new<ast::Expression>(allocator),
+        any_primitive_type_shadow: false,
+        current_has_consts: false,
         sources: source::new(allocator),
         parse_diagnostics: array::new<diagnostic::Diagnostic>(allocator),
         embedded_inputs: false,
         std_signatures_only: false,
         inputs: buildplan::new_log(allocator, false)
     };
+}
+
+fn (self: &var Loader) set_failure(problem: diagnostic::Diagnostic) -> !void {
+    errdefer problem.deinit(self.allocator);
+    while self.failure.pop() |old| {
+        old.deinit(self.allocator);
+    }
+    try self.failure.append(self.allocator, move problem);
+    return;
+}
+
+fn (self: &var Loader) take_failure() -> ?diagnostic::Diagnostic {
+    return self.failure.pop();
+}
+
+fn (self: &var Loader) locate_failure(span: ast::Span) -> !void {
+    if self.failure.pop() |problem| {
+        let located = diagnostic::locate(move problem, span);
+        try self.failure.append(self.allocator, move located);
+    }
+    return;
+}
+
+fn (self: &var Loader) fill_qual_buf(
+    group: arena::Handle<ModuleGroup>,
+    name: []u8
+) -> !void {
+    self.qual_buf.clear();
+    let entry = self.groups.at(group);
+    if entry.path.len() > 0 {
+        try self.qual_buf.append_string(self.allocator, &entry.path);
+        try self.qual_buf.append_bytes(self.allocator, "::");
+    }
+    try self.qual_buf.append_bytes(self.allocator, name);
+    return;
+}
+
+fn (self: &var Loader) fill_qual_buf_in(
+    file: arena::Handle<ModuleFile>,
+    name: []u8
+) -> !void {
+    let group = self.files.at(file).group;
+    return self.fill_qual_buf(group, name);
+}
+
+fn (self: &var Loader) cached_module_path_text(
+    tree: &var ast::Ast,
+    file: arena::Handle<ModuleFile>
+) -> !ast::Text {
+    let group = self.files.at(file).group;
+    if self.groups.at(group).module_path_text |cached| {
+        return cached;
+    }
+    let text = try self.module_path_text(tree, file);
+    if self.groups.at_mut(group) |entry| {
+        entry.module_path_text = text;
+    }
+    return text;
 }
 
 pub fn (self: &var Loader) load_source(
@@ -684,7 +756,9 @@ fn (self: &var Loader) load_package(
             path: move path,
             pkg: try copy_string(allocator, &graph.package_name),
             files: array::new<arena::Handle<ModuleFile>>(allocator),
-            imports: map::new<[]u8, string::String>(allocator)
+            imports: map::new<[]u8, string::String>(allocator),
+            has_consts: false,
+            module_path_text: null
         });
         var file_index = 0;
         let skip_bodies = std and self.std_signatures_only and !tree.locate_names;

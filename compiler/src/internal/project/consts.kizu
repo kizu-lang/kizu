@@ -70,6 +70,10 @@ fn (self: &var Loader) add_const(
         resolved: value,
         used: false
     });
+    let group = self.files.at(file).group;
+    if self.groups.at_mut(group) |entry| {
+        entry.has_consts = true;
+    }
     return null;
 }
 
@@ -84,7 +88,8 @@ fn (self: &Loader) const_key(
 }
 
 fn (self: &Loader) names_const(tree: &ast::Ast, file: arena::Handle<ModuleFile>, name: ast::Text) -> !bool {
-    if self.consts.len() == 0 {
+    let group = self.files.at(file).group;
+    if !self.groups.at(group).has_consts {
         return false;
     }
     let key = try self.const_key(tree, file, name);
@@ -94,7 +99,8 @@ fn (self: &Loader) names_const(tree: &ast::Ast, file: arena::Handle<ModuleFile>,
 }
 
 fn (self: &Loader) names_const_text(file: arena::Handle<ModuleFile>, name: []u8) -> !bool {
-    if self.consts.len() == 0 {
+    let group = self.files.at(file).group;
+    if !self.groups.at(group).has_consts {
         return false;
     }
     let key = try self.qualify_in(file, name);
@@ -130,9 +136,13 @@ fn (self: &var Loader) qualify_const_ident(
     file: arena::Handle<ModuleFile>,
     expr: ast::Expression,
     node: ast::IdentExpr
-) -> !ExpressionResult {
+) -> !?ast::Expression {
+    let group = self.files.at(file).group;
+    if !self.groups.at(group).has_consts {
+        return expr;
+    }
     if !try self.names_const(tree, file, node.name) {
-        return ExpressionResult::Expression(expr);
+        return expr;
     }
     let key = try self.const_key(tree, file, node.name);
     defer key.deinit(self.allocator);
@@ -148,38 +158,47 @@ fn (self: &var Loader) const_value(
     key: []u8,
     name: ast::Text,
     span: ast::Span
-) -> !ExpressionResult {
-    var entry = self.consts.get(key) orelse return ExpressionResult::Failed(
-        try const_error(self.allocator, span, tree, name, "` is not a const")
-    );
-    entry.used = true;
-    match entry.state {
-        Resolved => {
-            try self.consts.insert(self.allocator, key, entry);
-            return ExpressionResult::Expression(entry.resolved);
-        },
-        Resolving => return ExpressionResult::Failed(
-            try const_error(self.allocator, span, tree, name, "` depends on itself")
-        ),
-        Pending => {},
-    }
-    if !try self.is_const_form(tree, entry.file, entry.value) {
-        return ExpressionResult::Failed(
-            try const_error(self.allocator, entry.span, tree, name, "` is not known at compile time; a const holds literals, other consts, and operators on them")
-        );
-    }
-    entry.state = ConstState::Resolving;
-    try self.consts.insert(self.allocator, key, entry);
-    let outcome = try self.qualify_expr(tree, entry.file, entry.value);
-    match outcome {
-        Expression(qualified) => {
+) -> !?ast::Expression {
+    if self.consts.get(key) |found| {
+        var entry = found;
+        entry.used = true;
+        match entry.state {
+            Resolved => {
+                try self.consts.insert(self.allocator, key, entry);
+                return entry.resolved;
+            },
+            Resolving => {
+                try self.set_failure(try const_error(self.allocator, span, tree, name, "` depends on itself"));
+                return null;
+            },
+            Pending => {},
+        }
+        if !try self.is_const_form(tree, entry.file, entry.value) {
+            try self.set_failure(try const_error(
+                self.allocator,
+                entry.span,
+                tree,
+                name,
+                "` is not known at compile time; a const holds literals, other consts, and operators on them"
+            ));
+            return null;
+        }
+        entry.state = ConstState::Resolving;
+        try self.consts.insert(self.allocator, key, entry);
+        let saved_has_consts = self.current_has_consts;
+        self.current_has_consts = true;
+        let qualified_opt = try self.qualify_expr(tree, entry.file, entry.value);
+        self.current_has_consts = saved_has_consts;
+        if qualified_opt |qualified| {
             entry.resolved = try default_typed(tree, qualified);
             entry.state = ConstState::Resolved;
             try self.consts.insert(self.allocator, key, entry);
-            return ExpressionResult::Expression(entry.resolved);
-        },
-        Failed(failed) => return ExpressionResult::Failed(move failed),
+            return entry.resolved;
+        }
+        return null;
     }
+    try self.set_failure(try const_error(self.allocator, span, tree, name, "` is not a const"));
+    return null;
 }
 
 fn default_typed(tree: &var ast::Ast, value: ast::Expression) -> !ast::Expression {
@@ -271,10 +290,11 @@ fn (self: &var Loader) const_integer(
         try tree.record_name_reference(ref_span, key_bytes);
     }
     let text = try tree.add_text(try string::from_bytes(self.allocator, name));
-    let outcome = try self.const_value(tree, key_bytes, text, span);
-    match outcome {
-        Expression(_) => {},
-        Failed(failed) => return ConstIntegerResult::Failed(move failed),
+    if try self.const_value(tree, key_bytes, text, span) |_| {} else {
+        if self.take_failure() |failed| {
+            return ConstIntegerResult::Failed(move failed);
+        }
+        return ConstIntegerResult::Missing;
     }
     var rendered = string::new(self.allocator);
     defer rendered.deinit(self.allocator);
