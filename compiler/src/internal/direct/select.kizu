@@ -130,6 +130,7 @@ pub struct Selector {
     pub stacks_variadics: bool,
     fn_name: ir::Name,
     callees: array::Array<i64>,
+    address_taken: array::Array<bool>,
     shapes: Shapes,
     pub arch: Arch,
 }
@@ -179,6 +180,7 @@ pub fn new_selector(allocator: Allocator, arch: Arch) -> !Selector {
         stacks_variadics: true,
         fn_name: ir::empty_name(),
         callees: array::new<i64>(allocator),
+        address_taken: array::new<bool>(allocator),
         shapes: new_shapes(allocator),
         arch: arch
     };
@@ -186,6 +188,7 @@ pub fn new_selector(allocator: Allocator, arch: Arch) -> !Selector {
 
 pub fn (self: &var Selector) index_functions(module: &ir::Module) -> !void {
     self.callees.clear(self.allocator);
+    self.address_taken.clear(self.allocator);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
@@ -194,8 +197,30 @@ pub fn (self: &var Selector) index_functions(module: &ir::Module) -> !void {
         if self.callees.get_or_panic(id) == 0 {
             try self.callees.set(id, index);
         }
+        let fn_node = module.function_nodes.at(function.node);
+        var block_index = 0;
+        while fn_node.blocks.get(block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let instr_node = module.instrs.at(instr.node);
+                if instr_node.op == ir::Op::FuncAddr and !module.names.is(instr_node.extern_abi, "c") {
+                    let target_id = ir::name_id(instr_node.operand);
+                    while self.address_taken.len() <= target_id {
+                        try self.address_taken.append(self.allocator, false);
+                    }
+                    try self.address_taken.set(target_id, true);
+                }
+            }
+        }
     }
     return;
+}
+
+fn (self: &Selector) is_address_taken(name: ir::Name) -> bool {
+    return self.address_taken.get(ir::name_id(name)) orelse false;
 }
 
 pub fn (self: &Selector) callee_index(name: ir::Name) -> i64 {
@@ -765,6 +790,23 @@ pub fn (self: &var Selector) select_function(module: &ir::Module, function: ir::
             return move failed;
         }
         self.exports_c = true;
+    }
+    let direct_c = (self.exports_c and !self.export_has_thunk(module, node)) or self.is_address_taken(node.name);
+    if self.is_main {
+        self.func.ret_words = 1;
+        self.func.c_return = true;
+    } else if self.ret.class == Class::Void {
+        self.func.ret_words = 0;
+        self.func.c_return = direct_c;
+    } else if is_slice(module, self.ret_type) {
+        self.func.ret_words = 2;
+        self.func.c_return = self.is_address_taken(node.name);
+    } else if self.ret.class == Class::Aggregate {
+        self.func.ret_words = 0;
+        self.func.c_return = false;
+    } else {
+        self.func.ret_words = 1;
+        self.func.c_return = direct_c;
     }
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
@@ -1579,18 +1621,23 @@ pub fn (self: &var Selector) select_export_thunk(module: &ir::Module, node: &ir:
     let body = try self.function_symbol(module, node.name);
     try self.call_sym(body, count, reg_none());
     let ret = shape_of(module, node.return_type);
+    self.func.c_return = true;
     if ret.class != Class::Void {
         let result = self.func.new_vreg();
         try self.mov(result, 0);
         if ret.class == Class::Float {
+            self.func.ret_words = 0;
             var inst = blank(MOp::FArg);
             inst.rn = result;
             inst.imm = 0;
             inst.width = ret.size;
             try self.inst(inst);
         } else {
+            self.func.ret_words = 1;
             try self.mov(0, result);
         }
+    } else {
+        self.func.ret_words = 0;
     }
     self.func.end(self.current, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
     return;
@@ -1800,6 +1847,8 @@ pub fn (self: &var Selector) select_thread_invoke(shared: bool, states: bool, ki
     self.entry_reg.clear(self.allocator);
     self.is_main = false;
     self.func.is_main = false;
+    self.func.ret_words = 1;
+    self.func.c_return = true;
     self.fn_name = ir::empty_name();
     let entry = try self.func.add_block(self.allocator);
     try self.cold.append(self.allocator, false);
@@ -1895,6 +1944,8 @@ pub fn (self: &var Selector) select_task_invoke(module: &ir::Module, state_type:
     self.entry_reg.clear(self.allocator);
     self.is_main = false;
     self.func.is_main = false;
+    self.func.ret_words = 0;
+    self.func.c_return = true;
     self.fn_name = ir::empty_name();
     let entry = try self.func.add_block(self.allocator);
     try self.cold.append(self.allocator, false);
@@ -1951,6 +2002,8 @@ pub fn (self: &var Selector) select_main_wrapper(module: &ir::Module, ret_type: 
     self.ir_blocks.clear(self.allocator);
     self.is_main = true;
     self.func.is_main = true;
+    self.func.ret_words = 1;
+    self.func.c_return = true;
     self.fn_name = ir::empty_name();
     let entry = try self.func.add_block(self.allocator);
     try self.cold.append(self.allocator, false);

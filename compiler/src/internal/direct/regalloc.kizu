@@ -1717,7 +1717,8 @@ fn fuse_zero_tests(allocator: Allocator, func: &var MFunction) -> !void {
     return;
 }
 
-fn fold_constant_branches(func: &var MFunction) -> void {
+fn fold_constant_branches(func: &var MFunction) -> bool {
+    var folded = false;
     var block_id = 0;
     while func.blocks.at_mut(block_id) |block| {
         block_id = block_id + 1;
@@ -1727,6 +1728,7 @@ fn fold_constant_branches(func: &var MFunction) -> void {
         if !is_vreg(block.treg) {
             continue;
         }
+        var target = block.treg;
         var index = block.insts.len() - 1;
         while index >= 0 {
             let inst = block.insts.get_or_panic(index);
@@ -1734,8 +1736,25 @@ fn fold_constant_branches(func: &var MFunction) -> void {
             if inst.op == MOp::ParCopy or inst.op == MOp::Call or inst.op == MOp::CallReg {
                 break;
             }
-            if !writes_rd(inst.op) or inst.rd != block.treg {
+            if !writes_rd(inst.op) or inst.rd != target {
                 continue;
+            }
+            if inst.op == MOp::Mov {
+                if inst.rn == reg_zr() {
+                    let taken = block.term == Term::Zero;
+                    if !taken {
+                        block.succ0 = block.succ1;
+                    }
+                    block.term = Term::Jump;
+                    block.succ1 = 0 - 1;
+                    block.treg = reg_none();
+                    folded = true;
+                    break;
+                }
+                if is_vreg(inst.rn) {
+                    target = inst.rn;
+                    continue;
+                }
             }
             if inst.op == MOp::MovImm {
                 let zero = inst.imm == 0;
@@ -1746,17 +1765,56 @@ fn fold_constant_branches(func: &var MFunction) -> void {
                 block.term = Term::Jump;
                 block.succ1 = 0 - 1;
                 block.treg = reg_none();
+                folded = true;
             }
             break;
+        }
+    }
+    return folded;
+}
+
+fn clear_unreachable(allocator: Allocator, func: &var MFunction) -> !void {
+    let nb = func.blocks.len();
+    if nb == 0 {
+        return;
+    }
+    var seen = array::new<bool>(allocator);
+    defer seen.deinit(allocator);
+    for 0..nb |_index| {
+        try seen.append(allocator, false);
+    }
+    var stack = array::new<i64>(allocator);
+    defer stack.deinit(allocator);
+    try seen.set(0, true);
+    try stack.append(allocator, 0);
+    while stack.pop() |b| {
+        for 0..2 |pos| {
+            let succ = func.successor(b, pos);
+            if succ >= 0 and succ < nb and !seen.get_or_panic(succ) {
+                try seen.set(succ, true);
+                try stack.append(allocator, succ);
+            }
+        }
+    }
+    for 0..nb |b| {
+        if seen.get_or_panic(b) {
+            continue;
+        }
+        if func.blocks.at_mut(b) |block| {
+            block.insts.clear(allocator);
+            block.term = Term::Stop;
+            block.treg = reg_none();
+            block.succ0 = 0 - 1;
+            block.succ1 = 0 - 1;
         }
     }
     return;
 }
 
-fn promote_slots(allocator: Allocator, func: &var MFunction) -> !void {
+fn promote_slots(allocator: Allocator, func: &var MFunction) -> !bool {
     let slots = func.slots.len();
     if slots == 0 {
-        return;
+        return false;
     }
     var promotable = array::new<bool>(allocator);
     defer promotable.deinit(allocator);
@@ -1794,6 +1852,7 @@ fn promote_slots(allocator: Allocator, func: &var MFunction) -> !void {
             }
         }
     }
+    var promoted_any = false;
     var slot_index = 0;
     while slot_index < slots {
         let here = slot_index;
@@ -1809,6 +1868,7 @@ fn promote_slots(allocator: Allocator, func: &var MFunction) -> !void {
         if !promotable.get_or_panic(here) {
             continue;
         }
+        promoted_any = true;
         let size = func.slots.get_or_panic(here).size;
         let first = func.vregs;
         func.vregs = func.vregs + (size + 7) / 8;
@@ -1817,6 +1877,9 @@ fn promote_slots(allocator: Allocator, func: &var MFunction) -> !void {
             slot.size = 0;
             slot.align = 1;
         }
+    }
+    if !promoted_any {
+        return false;
     }
     block_id = 0;
     while func.blocks.at_mut(block_id) |block| {
@@ -1843,7 +1906,7 @@ fn promote_slots(allocator: Allocator, func: &var MFunction) -> !void {
             try block.insts.set(inst_index - 1, moved);
         }
     }
-    return;
+    return true;
 }
 
 fn layout(allocator: Allocator, func: &MFunction, cold: &array::Array<bool>, order: &var array::Array<i64>) -> !void {
@@ -2133,7 +2196,9 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
     }
     thread_empty_jumps(func);
     try duplicate_tails(allocator, func);
-    fold_constant_branches(func);
+    if fold_constant_branches(func) {
+        try clear_unreachable(allocator, func);
+    }
     thread_empty_jumps(func);
     try fuse_zero_tests(allocator, func);
     if is_x86(arch) {
@@ -2146,7 +2211,12 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
     try fold_frame_addresses(allocator, func);
     try fold_indexed_addresses(allocator, func, arch);
     try remove_dead(allocator, func);
-    try promote_slots(allocator, func);
+    if try promote_slots(allocator, func) {
+        if fold_constant_branches(func) {
+            try clear_unreachable(allocator, func);
+        }
+        thread_empty_jumps(func);
+    }
     if is_x86(arch) {
         try store_immediates(allocator, func);
     }
@@ -3344,6 +3414,11 @@ fn allocate_laid_out(
     if is_x86(arch) {
         try note_tied(func, float, &var tied, &var tied2, &var shunned, &var sink);
     }
+    var dead = array::new<bool>(allocator);
+    defer dead.deinit(allocator);
+    for 0..count + 1 |_index| {
+        try dead.append(allocator, false);
+    }
     var order_back = order.len() - 1;
     while order_back >= 0 {
         let b = order.get_or_panic(order_back);
@@ -3371,6 +3446,12 @@ fn allocate_laid_out(
                 let inst = block.insts.get_or_panic(inst_index);
                 let k = block_first.get_or_panic(b) + inst_index;
                 inst_index = inst_index - 1;
+                if writes_rd(inst.op) and !has_effect(inst.op) and is_vreg(inst.rd) {
+                    if !ranges.covers(inst.rd - first_vreg(), 2 * k + 2) {
+                        try dead.set(k, true);
+                        continue;
+                    }
+                }
                 try defs(&inst, &var defs_buf, allocator, &func.copies);
                 var def_index = 0;
                 while defs_buf.get(def_index) |reg| {
@@ -3418,7 +3499,11 @@ fn allocate_laid_out(
         if func.blocks.at(b) |block| {
             var inst_index = 0;
             while block.insts.at(inst_index) |inst| {
+                let k = block_first.get_or_panic(b) + inst_index;
                 inst_index = inst_index + 1;
+                if dead.get_or_panic(k) {
+                    continue;
+                }
                 try reads(inst, &var reads_buf, allocator, &func.copies);
                 var read_index = 0;
                 while reads_buf.get(read_index) |reg| {
@@ -3499,6 +3584,9 @@ fn allocate_laid_out(
             while block.insts.at(inst_index) |inst| {
                 let k = block_first.get_or_panic(b) + inst_index;
                 inst_index = inst_index + 1;
+                if dead.get_or_panic(k) {
+                    continue;
+                }
                 try defs(inst, &var defs_buf, allocator, &func.copies);
                 var def_index = 0;
                 while defs_buf.get(def_index) |reg| {
@@ -3818,27 +3906,6 @@ fn allocate_laid_out(
     defer save_slots.deinit(allocator);
     for 0..first_vreg() |_index| {
         try save_slots.append(allocator, 0 - 1);
-    }
-    var dead = array::new<bool>(allocator);
-    defer dead.deinit(allocator);
-    for 0..count + 1 |_index| {
-        try dead.append(allocator, false);
-    }
-    order_index = 0;
-    while order.get(order_index) |b| {
-        order_index = order_index + 1;
-        if func.blocks.at(b) |block| {
-            var inst_index = 0;
-            while block.insts.at(inst_index) |inst| {
-                let k = block_first.get_or_panic(b) + inst_index;
-                inst_index = inst_index + 1;
-                if writes_rd(inst.op) and !has_effect(inst.op) and is_vreg(inst.rd) {
-                    if !ranges.covers(inst.rd - first_vreg(), 2 * k + 2) {
-                        try dead.set(k, true);
-                    }
-                }
-            }
-        }
     }
     try rewrite(allocator, func, &order, &phys, &spill, &remat, &cold_saves, &var save_slots, &dead);
     var saved = array::new<i64>(allocator);

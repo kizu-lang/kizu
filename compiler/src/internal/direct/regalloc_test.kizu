@@ -1907,3 +1907,580 @@ test "direct sret construction eliminates temp slots for nested StructNew in Err
         testing::expect(sel.func.slots.len() > 0);
     }
 }
+
+test "x86_64 Return omits redundant ABI moves for internal functions and respects ret_words" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        var reg0_num = 7;
+        var reg1_num = 6;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+            reg0_num = 1;
+            reg1_num = 2;
+        }
+        for 0..2 |c_i| {
+            let c_ret = c_i == 1;
+            for 0..3 |words| {
+                var func = new_function(allocator);
+                defer func.deinit(allocator);
+                func.ret_words = words;
+                func.c_return = c_ret;
+                let b0 = try func.add_block(allocator);
+                func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+                var order = array::new<i64>(allocator);
+                errdefer order.deinit(allocator);
+                try order.append(allocator, b0);
+                let allocation = Allocation { order: move order, saved: array::new<i64>(allocator) };
+                defer allocation.deinit(allocator);
+                var out = new_out(allocator, format);
+                defer out.deinit(allocator);
+                out.obj.x86 = true;
+                var syms = try ir::new_name_table(allocator);
+                defer syms.deinit(allocator);
+                try out.obj.enter(allocator, &var syms, SectionKind::Text);
+                let name = try syms.intern("_test_ret_abi");
+                try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+                try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+                try out.obj.end_function(allocator);
+                testing::expect_equal<i64>(0, out.obj.failure.len());
+
+                var expected = new_out(allocator, format);
+                defer expected.deinit(allocator);
+                expected.obj.x86 = true;
+                try expected.obj.enter(allocator, &var syms, SectionKind::Text);
+                if c_ret {
+                    if words >= 1 {
+                        try expected.obj.x86_rr(allocator, "movq", reg0_num, 8, 0, 8);
+                    }
+                    if words >= 2 and arch == Arch::Amd64 {
+                        try expected.obj.x86_rr(allocator, "movq", reg1_num, 8, 2, 8);
+                    }
+                }
+                try expected.obj.x86_bare(allocator, "ret");
+                if out.obj.sections.at(0) |got_sec| {
+                    if expected.obj.sections.at(0) |want_sec| {
+                        let got_bytes = got_sec.bytes.as_bytes();
+                        let want_bytes = want_sec.bytes.as_bytes();
+                        testing::expect(mem::equal_bytes(got_bytes, want_bytes));
+                    } else {
+                        testing::expect(false);
+                    }
+                } else {
+                    testing::expect(false);
+                }
+            }
+        }
+    }
+}
+
+test "x86_64 CallReg omits return register copies for internal indirect calls" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        var reg0_num = 7;
+        var reg1_num = 6;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+            reg0_num = 1;
+            reg1_num = 2;
+        }
+        for 0..2 |c_i| {
+            let is_c = c_i == 1;
+            var func = new_function(allocator);
+            defer func.deinit(allocator);
+            let b0 = try func.add_block(allocator);
+            var call = blank(MOp::CallReg);
+            call.rn = 19;
+            call.signed = is_c;
+            try func.emit(allocator, b0, call);
+            func.end(b0, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+            var order = array::new<i64>(allocator);
+            errdefer order.deinit(allocator);
+            try order.append(allocator, b0);
+            let allocation = Allocation { order: move order, saved: array::new<i64>(allocator) };
+            defer allocation.deinit(allocator);
+            var out = new_out(allocator, format);
+            defer out.deinit(allocator);
+            out.obj.x86 = true;
+            var syms = try ir::new_name_table(allocator);
+            defer syms.deinit(allocator);
+            try out.obj.enter(allocator, &var syms, SectionKind::Text);
+            let name = try syms.intern("_test_callreg_abi");
+            try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+            try out.obj.end_function(allocator);
+            testing::expect_equal<i64>(0, out.obj.failure.len());
+
+            var expected = new_out(allocator, format);
+            defer expected.deinit(allocator);
+            expected.obj.x86 = true;
+            try expected.obj.enter(allocator, &var syms, SectionKind::Text);
+            var below = 8;
+            if arch == Arch::Amd64Windows {
+                below = 40;
+            }
+            try expected.obj.x86_ir(allocator, "subq", below, 4, 8);
+            try expected.obj.x86_call_reg(allocator, 3);
+            if is_c {
+                try expected.obj.x86_rr(allocator, "movq", 0, 8, reg0_num, 8);
+                if arch == Arch::Amd64 {
+                    try expected.obj.x86_rr(allocator, "movq", 2, 8, reg1_num, 8);
+                }
+            }
+            if out.obj.sections.at(0) |got_sec| {
+                if expected.obj.sections.at(0) |want_sec| {
+                    let got_bytes = got_sec.bytes.as_bytes();
+                    let want_bytes = want_sec.bytes.as_bytes();
+                    testing::expect(mem::equal_bytes(got_bytes, want_bytes));
+                } else {
+                    testing::expect(false);
+                }
+            } else {
+                testing::expect(false);
+            }
+        }
+    }
+}
+
+test "x86_64 term_uses tracks ret_words for Return liveness" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    if func.blocks.at(b0) |blk| {
+        func.ret_words = 0;
+        testing::expect_equal<i64>(0, term_uses(&func, blk));
+        func.ret_words = 1;
+        testing::expect_equal<i64>(reg_bit(0), term_uses(&func, blk));
+        func.ret_words = 2;
+        testing::expect_equal<i64>(reg_bit(0) | reg_bit(1), term_uses(&func, blk));
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "fold_constant_branches traces Mov chains and zero-register moves safely" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b_nz_imm = try func.add_block(allocator);
+    let b_nz_zr = try func.add_block(allocator);
+    let b_z_zr = try func.add_block(allocator);
+    let b_over = try func.add_block(allocator);
+    let b_call = try func.add_block(allocator);
+    let b_phys = try func.add_block(allocator);
+    let b_t = try func.add_block(allocator);
+    let b_f = try func.add_block(allocator);
+
+    let a0 = func.new_vreg();
+    let a1 = func.new_vreg();
+    let a2 = func.new_vreg();
+    try func.emit(allocator, b_nz_imm, mov_imm_inst(a0, 73));
+    try func.emit(allocator, b_nz_imm, mov_reg_inst(a1, a0));
+    try func.emit(allocator, b_nz_imm, mov_reg_inst(a2, a1));
+    func.end(b_nz_imm, Term::NonZero, Cond::Ne, a2, b_t, b_f);
+
+    let z0 = func.new_vreg();
+    let z1 = func.new_vreg();
+    try func.emit(allocator, b_nz_zr, mov_reg_inst(z0, reg_zr()));
+    try func.emit(allocator, b_nz_zr, mov_reg_inst(z1, z0));
+    func.end(b_nz_zr, Term::NonZero, Cond::Ne, z1, b_t, b_f);
+
+    let q0 = func.new_vreg();
+    try func.emit(allocator, b_z_zr, mov_reg_inst(q0, reg_zr()));
+    func.end(b_z_zr, Term::Zero, Cond::Eq, q0, b_t, b_f);
+
+    let o0 = func.new_vreg();
+    let o1 = func.new_vreg();
+    try func.emit(allocator, b_over, mov_imm_inst(o0, 0));
+    try func.emit(allocator, b_over, mov_reg_inst(o1, o0));
+    try func.emit(allocator, b_over, load_inst(o1, 0, 0, 8, false));
+    func.end(b_over, Term::NonZero, Cond::Ne, o1, b_t, b_f);
+
+    let c0 = func.new_vreg();
+    let c1 = func.new_vreg();
+    try func.emit(allocator, b_call, mov_imm_inst(c0, 0));
+    try func.emit(allocator, b_call, blank(MOp::Call));
+    try func.emit(allocator, b_call, mov_reg_inst(c1, c0));
+    func.end(b_call, Term::NonZero, Cond::Ne, c1, b_t, b_f);
+
+    let p0 = func.new_vreg();
+    try func.emit(allocator, b_phys, mov_reg_inst(p0, 0));
+    func.end(b_phys, Term::NonZero, Cond::Ne, p0, b_t, b_f);
+
+    func.end(b_t, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    func.end(b_f, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+    testing::expect(fold_constant_branches(&var func));
+
+    if func.blocks.at(b_nz_imm) |blk| {
+        testing::expect(blk.term == Term::Jump);
+        testing::expect_equal<i64>(b_t, blk.succ0);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b_nz_zr) |blk| {
+        testing::expect(blk.term == Term::Jump);
+        testing::expect_equal<i64>(b_f, blk.succ0);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b_z_zr) |blk| {
+        testing::expect(blk.term == Term::Jump);
+        testing::expect_equal<i64>(b_t, blk.succ0);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b_over) |blk| {
+        testing::expect(blk.term == Term::NonZero);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b_call) |blk| {
+        testing::expect(blk.term == Term::NonZero);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b_phys) |blk| {
+        testing::expect(blk.term == Term::NonZero);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "promoted allocation OOM diamond folds branch and eliminates dead tag moves" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let slot = try func.add_slot(allocator, 16, 8);
+        let b_entry = try func.add_block(allocator);
+        let b_oom = try func.add_block(allocator);
+        let b_fill = try func.add_block(allocator);
+        let b_join = try func.add_block(allocator);
+        let b_fail = try func.add_block(allocator);
+        let b_cont = try func.add_block(allocator);
+        if func.blocks.at_mut(b_oom) |blk| {
+            blk.cold = true;
+        }
+        if func.blocks.at_mut(b_fail) |blk| {
+            blk.cold = true;
+        }
+        let sret = func.new_vreg();
+        let val = func.new_vreg();
+        let cell = func.new_vreg();
+        let addr = func.new_vreg();
+        let fail_imm = func.new_vreg();
+        let code = func.new_vreg();
+        let out_box = func.new_vreg();
+
+        try func.emit(allocator, b_entry, mov_reg_inst(sret, 8));
+        try func.emit(allocator, b_entry, mov_reg_inst(val, 1));
+        try func.emit(allocator, b_entry, mov_reg_inst(cell, 0));
+        try func.emit(allocator, b_entry, frame_addr_inst(addr, slot, 0));
+        func.end(b_entry, Term::NonZero, Cond::Ne, cell, b_fill, b_oom);
+
+        try func.emit(allocator, b_oom, mov_imm_inst(fail_imm, 73));
+        try func.emit(allocator, b_oom, store_inst(fail_imm, addr, 0, 8));
+        try func.emit(allocator, b_oom, store_inst(reg_zr(), addr, 8, 8));
+        func.end(b_oom, Term::Jump, Cond::Eq, reg_none(), b_join, 0 - 1);
+
+        try func.emit(allocator, b_fill, store_inst(val, cell, 0, 8));
+        try func.emit(allocator, b_fill, store_inst(reg_zr(), addr, 0, 8));
+        try func.emit(allocator, b_fill, store_inst(cell, addr, 8, 8));
+        func.end(b_fill, Term::Jump, Cond::Eq, reg_none(), b_join, 0 - 1);
+
+        try func.emit(allocator, b_join, load_inst(code, addr, 0, 8, true));
+        func.end(b_join, Term::NonZero, Cond::Ne, code, b_fail, b_cont);
+
+        try func.emit(allocator, b_fail, store_inst(reg_zr(), sret, 8, 8));
+        try func.emit(allocator, b_fail, store_inst(code, sret, 0, 8));
+        func.end(b_fail, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        try func.emit(allocator, b_cont, load_inst(out_box, addr, 8, 8, false));
+        try func.emit(allocator, b_cont, store_inst(reg_zr(), sret, 0, 8));
+        try func.emit(allocator, b_cont, store_inst(out_box, sret, 8, 8));
+        func.end(b_cont, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        testing::expect(!func.has_live_slots());
+        if func.blocks.at(b_fill) |fill_blk| {
+            testing::expect(fill_blk.term == Term::Jump);
+            testing::expect_equal<i64>(b_cont, fill_blk.succ0);
+            var idx = 0;
+            while fill_blk.insts.at(idx) |inst| {
+                idx = idx + 1;
+                testing::expect(!(inst.op == MOp::Mov and inst.rn == reg_zr()));
+            }
+        } else {
+            testing::expect(false);
+        }
+        if func.blocks.at(b_oom) |oom_blk| {
+            testing::expect(oom_blk.term == Term::Jump);
+            testing::expect_equal<i64>(b_fail, oom_blk.succ0);
+        } else {
+            testing::expect(false);
+        }
+        if func.blocks.at(b_join) |join_blk| {
+            testing::expect(join_blk.term == Term::Stop);
+            testing::expect_equal<i64>(0, join_blk.insts.len());
+        } else {
+            testing::expect(false);
+        }
+
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_box_oom_fold");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+test "select_function sets ret_words and c_return across return classes and C exports" {
+    let allocator = mem::page_allocator();
+    var module = try ir::new_module(allocator);
+    defer module.deinit(allocator);
+    let entry_name = try module.names.intern("entry");
+    let void_name = try module.names.intern("void");
+    let i64_name = try module.names.intern("i64");
+    let f64_name = try module.names.intern("f64");
+    let slice_name = try module.names.intern("[]u8");
+    let pair_name = try module.names.intern("Pair");
+    let a_name = try module.names.intern("a");
+    let b_name = try module.names.intern("b");
+    let c_abi = try module.names.intern("c");
+    let px = try module.names.intern("%x");
+
+    var fields = array::new<ir::Field>(allocator);
+    errdefer fields.deinit(allocator);
+    try fields.append(allocator, ir::Field { name: a_name, type_name: i64_name });
+    try fields.append(allocator, ir::Field { name: b_name, type_name: i64_name });
+    try module.structs.insert(allocator, "Pair", ir::Struct { name: pair_name, fields: move fields });
+
+    let f_void_name = try module.names.intern("f_void");
+    let f_void = ir::Function {
+        node: try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f_void_name,
+            params: array::new<ir::Param>(allocator),
+            return_type: void_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        })
+    };
+    try module.functions.append(allocator, f_void);
+    let bv = try module.add_block(f_void, entry_name);
+    module.set_terminator(bv, ir::return_terminator(ir::Value { name: void_name, type_name: void_name }));
+
+    let f_i64_name = try module.names.intern("f_i64");
+    var p1 = array::new<ir::Param>(allocator);
+    errdefer p1.deinit(allocator);
+    try p1.append(allocator, ir::Param { name: px, type_name: i64_name, passing: ir::Passing::Value });
+    let f_i64 = ir::Function {
+        node: try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f_i64_name,
+            params: move p1,
+            return_type: i64_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        })
+    };
+    try module.functions.append(allocator, f_i64);
+    let bi = try module.add_block(f_i64, entry_name);
+    module.set_terminator(bi, ir::return_terminator(ir::Value { name: px, type_name: i64_name }));
+
+    let f_slice_name = try module.names.intern("f_slice");
+    var p2 = array::new<ir::Param>(allocator);
+    errdefer p2.deinit(allocator);
+    try p2.append(allocator, ir::Param { name: px, type_name: slice_name, passing: ir::Passing::Value });
+    let f_slice = ir::Function {
+        node: try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f_slice_name,
+            params: move p2,
+            return_type: slice_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        })
+    };
+    try module.functions.append(allocator, f_slice);
+    let bs = try module.add_block(f_slice, entry_name);
+    module.set_terminator(bs, ir::return_terminator(ir::Value { name: px, type_name: slice_name }));
+
+    let f_agg_name = try module.names.intern("f_agg");
+    var p3 = array::new<ir::Param>(allocator);
+    errdefer p3.deinit(allocator);
+    try p3.append(allocator, ir::Param { name: px, type_name: pair_name, passing: ir::Passing::Value });
+    let f_agg = ir::Function {
+        node: try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f_agg_name,
+            params: move p3,
+            return_type: pair_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        })
+    };
+    try module.functions.append(allocator, f_agg);
+    let ba = try module.add_block(f_agg, entry_name);
+    module.set_terminator(ba, ir::return_terminator(ir::Value { name: px, type_name: pair_name }));
+
+    let f_ci64_name = try module.names.intern("f_ci64");
+    var p4 = array::new<ir::Param>(allocator);
+    errdefer p4.deinit(allocator);
+    try p4.append(allocator, ir::Param { name: px, type_name: i64_name, passing: ir::Passing::Value });
+    let f_ci64 = ir::Function {
+        node: try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f_ci64_name,
+            params: move p4,
+            return_type: i64_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: c_abi,
+            export_name: f_ci64_name,
+            module: ir::empty_name(),
+            instance: false
+        })
+    };
+    try module.functions.append(allocator, f_ci64);
+    let bci = try module.add_block(f_ci64, entry_name);
+    module.set_terminator(bci, ir::return_terminator(ir::Value { name: px, type_name: i64_name }));
+
+    let f_cf64_name = try module.names.intern("f_cf64");
+    var p5 = array::new<ir::Param>(allocator);
+    errdefer p5.deinit(allocator);
+    try p5.append(allocator, ir::Param { name: px, type_name: f64_name, passing: ir::Passing::Value });
+    let f_cf64 = ir::Function {
+        node: try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f_cf64_name,
+            params: move p5,
+            return_type: f64_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: c_abi,
+            export_name: f_cf64_name,
+            module: ir::empty_name(),
+            instance: false
+        })
+    };
+    try module.functions.append(allocator, f_cf64);
+    let bcf = try module.add_block(f_cf64, entry_name);
+    module.set_terminator(bcf, ir::return_terminator(ir::Value { name: px, type_name: f64_name }));
+
+    let f_cb_name = try module.names.intern("f_cb");
+    var p6 = array::new<ir::Param>(allocator);
+    errdefer p6.deinit(allocator);
+    try p6.append(allocator, ir::Param { name: px, type_name: i64_name, passing: ir::Passing::Value });
+    let f_cb = ir::Function {
+        node: try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f_cb_name,
+            params: move p6,
+            return_type: i64_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        })
+    };
+    try module.functions.append(allocator, f_cb);
+    let bcb = try module.add_block(f_cb, entry_name);
+    module.set_terminator(bcb, ir::return_terminator(ir::Value { name: px, type_name: i64_name }));
+
+    let fn_ptr_name = try module.names.intern("%fp");
+    let fn_ptr_type = try module.names.intern("fn(i64) -> i64");
+    let take_cb = module.blank_instr(ir::Value { name: fn_ptr_name, type_name: fn_ptr_type }, ir::Op::FuncAddr, f_cb_name, ir::empty_name());
+    errdefer take_cb.deinit(allocator);
+    let _ = try module.add_instr(allocator, bv, move take_cb);
+
+    var sel = try new_selector(allocator, Arch::Amd64);
+    defer sel.deinit(allocator);
+    try sel.index_functions(&module);
+    try sel.shapes.cover(allocator, &module);
+
+    if try sel.select_function(&module, f_void) |failed| {
+        failed.deinit(allocator);
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(0, sel.func.ret_words);
+    testing::expect(!sel.func.c_return);
+
+    if try sel.select_function(&module, f_i64) |failed| {
+        failed.deinit(allocator);
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(1, sel.func.ret_words);
+    testing::expect(!sel.func.c_return);
+
+    if try sel.select_function(&module, f_slice) |failed| {
+        failed.deinit(allocator);
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(2, sel.func.ret_words);
+    testing::expect(!sel.func.c_return);
+
+    if try sel.select_function(&module, f_agg) |failed| {
+        failed.deinit(allocator);
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(0, sel.func.ret_words);
+    testing::expect(!sel.func.c_return);
+
+    if try sel.select_function(&module, f_ci64) |failed| {
+        failed.deinit(allocator);
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(1, sel.func.ret_words);
+    testing::expect(sel.func.c_return);
+
+    if try sel.select_function(&module, f_cf64) |failed| {
+        failed.deinit(allocator);
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(1, sel.func.ret_words);
+    testing::expect(!sel.func.c_return);
+
+    try sel.select_export_thunk(&module, module.function_nodes.at(f_cf64.node));
+    testing::expect_equal<i64>(0, sel.func.ret_words);
+    testing::expect(sel.func.c_return);
+
+    if try sel.select_function(&module, f_cb) |failed| {
+        failed.deinit(allocator);
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(1, sel.func.ret_words);
+    testing::expect(sel.func.c_return);
+}
