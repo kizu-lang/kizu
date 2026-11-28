@@ -1,5 +1,4 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
 import compiler::internal::typ;
 import std::arena;
 import std::array;
@@ -37,38 +36,52 @@ fn (self: &var Checker) direct_field_root(
     env: ScopeHandle,
     expression: ast::Expression
 ) -> !?DirectFieldRoot {
-    if ident_text(tree, expression) |text| {
-        let root = self.lookup_text(tree, env, text) orelse return null;
-        return DirectFieldRoot { root: root, path: empty_name() };
+    match tree.expressions.at(expression.node) {
+        Ident(ident) => {
+            let root = self.lookup_text(tree, env, ident.name) orelse return null;
+            return DirectFieldRoot { root: root, path: empty_name() };
+        },
+        Field(field) => {
+            if field.namespace {
+                return null;
+            }
+            if ident_expr(tree, field.receiver) |ident| {
+                let root = self.lookup_text(tree, env, ident.name) orelse return null;
+                let path = try self.names.intern_text(tree, field.name);
+                return DirectFieldRoot { root: root, path: path };
+            }
+            let field_path = try ast::field_path_root(self.allocator, tree, expression) orelse return null;
+            let path = try self.names.intern_owned(move field_path.path);
+            let root = self.lookup_text(tree, env, field_path.root.name) orelse return null;
+            return DirectFieldRoot { root: root, path: path };
+        },
+        _ => return null,
     }
-    let field_path = try ast::field_path_root(self.allocator, tree, expression) orelse return null;
-    let path = try self.names.intern_owned(move field_path.path);
-    let root = self.lookup_text(tree, env, field_path.root.name) orelse return null;
-    return DirectFieldRoot { root: root, path: path };
 }
 
 fn (self: &Checker) binding_consumed(value: BindingHandle) -> bool {
-    let record = self.binding(value);
-    return record.moved or record.deinitialized;
+    return self.store.binding_moved(value) or self.store.binding_deinitialized(value);
 }
 
 fn (self: &Checker) mutable_place(value: BindingHandle) -> bool {
-    let record = self.binding(value);
-    return record.mutable or record.mut_borrow;
+    return self.store.binding_mutable(value) or self.store.binding_mut_borrow(value);
 }
 
 fn (self: &Checker) alloc_tied(value: BindingHandle) -> bool {
-    if self.binding(value).borrowed_param {
+    if self.store.binding_borrowed_param(value) {
         return false;
     }
     return self.has_tied_allocator_source(value);
 }
 
 fn (self: &Checker) has_tied_allocator_source(value: BindingHandle) -> bool {
+    if !self.store.has_borrow_targets(value) {
+        return false;
+    }
     var index = 0;
     while self.borrow_target_at(value, index) |source| {
         index = index + 1;
-        if self.names.is(self.binding(source.target).type_name, "Allocator") {
+        if same_name(self.store.binding_type(source.target), self.common.allocator_name) {
             return true;
         }
     }
@@ -76,8 +89,8 @@ fn (self: &Checker) has_tied_allocator_source(value: BindingHandle) -> bool {
 }
 
 fn (self: &Checker) is_mut_borrow_param(value: BindingHandle) -> bool {
-    let record = self.binding(value);
-    return record.borrowed_param and !record.local_borrow and record.mut_borrow;
+    return self.store.binding_borrowed_param(value) and !self.store.binding_local_borrow(value) and
+        self.store.binding_mut_borrow(value);
 }
 
 fn (self: &var Checker) set_arena_provenance(
@@ -87,23 +100,17 @@ fn (self: &var Checker) set_arena_provenance(
     expression: ast::Expression
 ) -> !void {
     if try self.is_arena_constructor_expr(tree, expression) {
-        let id = self.binding(value).id;
-        if self.store.binding_mut(value) |record| {
-            record.arena_id = id;
-        }
+        let id = self.store.binding_id(value);
+        try self.store.set_arena_id(value, id);
         return;
     }
     if try self.arena_add_receiver(tree, env, expression) |arena| {
-        let arena_id = self.binding(arena).arena_id;
-        if self.store.binding_mut(value) |record| {
-            record.handle_arena_id = arena_id;
-        }
+        let arena_id = self.store.binding_arena_id(arena);
+        try self.store.set_handle_arena_id(value, arena_id);
         return;
     }
     let provenance = self.known_handle_provenance(tree, env, expression);
-    if self.store.binding_mut(value) |record| {
-        record.handle_arena_id = provenance;
-    }
+    try self.store.set_handle_arena_id(value, provenance);
     return;
 }
 
@@ -116,7 +123,7 @@ fn (self: &var Checker) is_arena_constructor_expr(tree: &ast::Ast, expression: a
 
 fn (self: &Checker) arena_outlives_frame(arena_id: i64, env: ScopeHandle) -> bool {
     let owner = self.store.field_arena_owner(env, arena_id) orelse return false;
-    return self.binding(owner).borrowed_param;
+    return self.store.binding_borrowed_param(owner);
 }
 
 fn (self: &var Checker) direct_field_arena_id(receiver: DirectFieldReceiver) -> !i64 {
@@ -125,20 +132,19 @@ fn (self: &var Checker) direct_field_arena_id(receiver: DirectFieldReceiver) -> 
         return known;
     }
     let id = self.store.next_binding_id();
-    try self.set_field_arena_id(self.allocator, receiver.owner, receiver.field, id);
+    try self.set_field_arena_id(receiver.owner, receiver.field, id);
     return id;
 }
 
-fn (self: &Checker) allows_direct_field_cleanup(receiver: DirectFieldReceiver) -> bool {
+fn (self: &var Checker) allows_direct_field_cleanup(receiver: DirectFieldReceiver) -> !bool {
     return self.allows_owner_field_cleanup(receiver.owner);
 }
 
-fn (self: &Checker) allows_owner_field_cleanup(owner: BindingHandle) -> bool {
-    let record = self.binding(owner);
-    if record.borrowed_param or record.local_borrow {
+fn (self: &var Checker) allows_owner_field_cleanup(owner: BindingHandle) -> !bool {
+    if self.store.binding_borrowed_param(owner) or self.store.binding_local_borrow(owner) {
         return false;
     }
-    if !self.declares_deinit(record.type_name) {
+    if !try self.declares_deinit(self.store.binding_type(owner)) {
         return true;
     }
     return self.inside_deinit_of(owner);
@@ -150,36 +156,21 @@ fn (self: &Checker) inside_deinit_of(owner: BindingHandle) -> bool {
         return false;
     }
     let first = self.param_at(function, 0) orelse return false;
-    if !same_name(first.name, self.binding(owner).name) {
+    if !same_name(first.name, self.store.binding_name(owner)) {
         return false;
     }
     if first.borrow or first.mut_borrow {
         return false;
     }
-    return same_name(first.type_name, self.binding(owner).type_name);
+    return same_name(first.type_name, self.store.binding_type(owner));
 }
 
 fn (self: &Checker) current_is_void_deinit(function: FunctionHandle) -> bool {
-    let info = self.functions.at(function.index);
-    if !self.call_name_is(info.name, "deinit") {
-        return false;
-    }
-    return is_empty(info.return_type) or self.names.is(info.return_type, "void");
+    return self.functions.at(function.index).is_void_deinit;
 }
 
 fn (self: &Checker) function_consumes_receiver(function: FunctionHandle) -> bool {
-    let info = self.functions.at(function.index);
-    if !info.receiver {
-        return false;
-    }
-    let first = self.param_at(function, 0) orelse return false;
-    if first.borrow or first.mut_borrow {
-        return false;
-    }
-    if self.current_is_void_deinit(function) {
-        return true;
-    }
-    return info.std and !self.names.starts_with(info.return_type, "&");
+    return self.functions.at(function.index).consumes_receiver;
 }
 
 fn (self: &Checker) call_name_is(name: Name, want: []u8) -> bool {
@@ -217,30 +208,31 @@ fn (self: &var Checker) arena_add_receiver(
     env: ScopeHandle,
     expression: ast::Expression
 ) -> !?BindingHandle {
-    if try_expr(tree, expression) |wrapped| {
-        return self.arena_add_receiver(tree, env, wrapped.value);
+    match tree.expressions.at(expression.node) {
+        Try(wrapped) => return self.arena_add_receiver(tree, env, wrapped.value),
+        Unsafe(marked) => return self.arena_add_receiver(tree, env, marked.value),
+        Prefix(prefix) => return self.arena_add_receiver(tree, env, prefix.right),
+        Call(call) => {
+            let field = field_expr(tree, call.callee) orelse return null;
+            if !text_equals(tree, field.name, "add") {
+                return null;
+            }
+            if ident_text(tree, field.receiver) |text| {
+                return self.lookup_text(tree, env, text);
+            }
+            let field_receiver = field_expr(tree, field.receiver) orelse return null;
+            var direct = self.empty_direct_field_receiver();
+            if try self.direct_field_receiver(tree, env, field_receiver, &var direct) {
+                self.clear_failure();
+                return null;
+            }
+            if !self.names.generic_base_is(direct.type_name, "std::arena::Arena") {
+                return null;
+            }
+            return try self.binding_for_direct_field_receiver(direct);
+        },
+        _ => return null,
     }
-    if transparent_expr_value(tree, expression) |inner| {
-        return self.arena_add_receiver(tree, env, inner);
-    }
-    let call = call_expr(tree, expression) orelse return null;
-    let field = field_expr(tree, call.callee) orelse return null;
-    if !text_equals(tree, field.name, "add") {
-        return null;
-    }
-    if ident_text(tree, field.receiver) |text| {
-        return self.lookup_text(tree, env, text);
-    }
-    let field_receiver = field_expr(tree, field.receiver) orelse return null;
-    var direct = self.empty_direct_field_receiver();
-    if try self.direct_field_receiver(tree, env, field_receiver, &var direct) |failed| {
-        failed.deinit(self.allocator);
-        return null;
-    }
-    if !self.names.generic_base_is(direct.type_name, "std::arena::Arena") {
-        return null;
-    }
-    return try self.binding_for_direct_field_receiver(direct);
 }
 
 fn (self: &var Checker) is_arena_at_expr(tree: &var ast::Ast, env: ScopeHandle, expression: ast::Expression) -> !bool {
@@ -250,49 +242,43 @@ fn (self: &var Checker) is_arena_at_expr(tree: &var ast::Ast, env: ScopeHandle, 
         return false;
     }
     var receiver = empty_name();
-    if try self.read_expr(tree, env, field.receiver, &var receiver) |failed| {
-        failed.deinit(self.allocator);
+    if try self.read_expr(tree, env, field.receiver, &var receiver) {
+        self.clear_failure();
         return false;
     }
     return self.names.generic_base_is(receiver, "std::arena::Arena");
 }
 
 fn (self: &var Checker) contains_arena_at(tree: &var ast::Ast, env: ScopeHandle, expression: ast::Expression) -> !bool {
-    if transparent_expr_value(tree, expression) |inner| {
-        return self.contains_arena_at(tree, env, inner);
-    }
-    if call_expr(tree, expression) |call| {
-        if try self.is_arena_at_expr(tree, env, expression) {
-            return true;
-        }
-        var index = 0;
-        while arg_at(tree, call.args, index) |arg| {
-            if try self.contains_arena_at(tree, env, arg) {
+    match tree.expressions.at(expression.node) {
+        Unsafe(inner) => return self.contains_arena_at(tree, env, inner.value),
+        Prefix(inner) => return self.contains_arena_at(tree, env, inner.right),
+        Call(call) => {
+            if try self.is_arena_at_expr(tree, env, expression) {
                 return true;
             }
-            index = index + 1;
-        }
-        return false;
+            let args = call.args;
+            var index = 0;
+            while arg_at(tree, args, index) |arg| {
+                if try self.contains_arena_at(tree, env, arg) {
+                    return true;
+                }
+                index = index + 1;
+            }
+            return false;
+        },
+        Field(field) => return self.contains_arena_at(tree, env, field.receiver),
+        Binary(binary) => {
+            if try self.contains_arena_at(tree, env, binary.left) {
+                return true;
+            }
+            return self.contains_arena_at(tree, env, binary.right);
+        },
+        Cast(cast) => return self.contains_arena_at(tree, env, cast.value),
+        Try(tried) => return self.contains_arena_at(tree, env, tried.value),
+        Comptime(wrapped) => return self.contains_arena_at(tree, env, wrapped.expr),
+        _ => return false,
     }
-    if field_expr(tree, expression) |field| {
-        return self.contains_arena_at(tree, env, field.receiver);
-    }
-    if binary_expr(tree, expression) |binary| {
-        if try self.contains_arena_at(tree, env, binary.left) {
-            return true;
-        }
-        return self.contains_arena_at(tree, env, binary.right);
-    }
-    if cast_expr(tree, expression) |cast| {
-        return self.contains_arena_at(tree, env, cast.value);
-    }
-    if try_expr(tree, expression) |tried| {
-        return self.contains_arena_at(tree, env, tried.value);
-    }
-    if comptime_expr(tree, expression) |wrapped| {
-        return self.contains_arena_at(tree, env, wrapped.expr);
-    }
-    return false;
 }
 
 fn (self: &var Checker) read_ident(
@@ -300,7 +286,7 @@ fn (self: &var Checker) read_ident(
     env: ScopeHandle,
     ident: ast::IdentExpr,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     return self.read_ident_aliasing(tree, env, ident, empty_name(), out);
 }
 
@@ -310,40 +296,42 @@ fn (self: &var Checker) read_ident_aliasing(
     ident: ast::IdentExpr,
     path: Name,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if self.lookup_text(tree, env, ident.name) |value| {
-        if try self.check_deinitialized_use(tree, env, ident.name, value, ident.span) |failed| {
-            return move failed;
+        if try self.check_deinitialized_use(tree, env, ident.name, value, ident.span) {
+            return true;
         }
-        if self.binding(value).moved {
-            let problem = try self.error1(tree, ident.span, "move error: moved value `%s` was used", Arg::Text(ident.name));
-            return try self.with_move(tree, move problem, value);
+        if self.store.binding_moved(value) {
+            let _ = try self.fail1(tree, ident.span, "move error: moved value `%s` was used", Arg::Text(ident.name));
+            return self.attach_move(tree, value);
         }
-        var blocked = self.binding(value).active_mut_borrows > 0;
-        if is_empty(path) {
-            blocked = blocked or self.store.has_field_borrows(value, true);
-        } else {
-            blocked = blocked or self.overlapping_field_borrows(value, path, true) > 0;
+        var blocked = self.store.binding_active_mut_borrows(value) > 0;
+        if !blocked and self.store.binding_has_field_state(value) {
+            if is_empty(path) {
+                blocked = self.store.has_field_borrows(value, true);
+            } else {
+                blocked = self.overlapping_field_borrows(value, path, true) > 0;
+            }
         }
         if blocked {
-            let problem = try self.error1(
+            let _ = try self.fail1(
                 tree, ident.span, "borrow error: value `%s` cannot be read while mutably borrowed",
                 Arg::Text(ident.name)
             );
-            return try self.with_borrower(move problem, env, value);
+            return self.attach_borrower(env, value);
         }
-        out.* = self.binding(value).type_name;
-        return null;
+        out.* = self.store.binding_type(value);
+        return false;
     }
     if text_equals(tree, ident.name, "void") {
-        return try self.error0(ident.span, "move error: void is not a value");
+        return self.fail0(ident.span, "move error: void is not a value");
     }
     let candidate = try self.names.intern_text(tree, ident.name);
     if try self.function_pointer_name(candidate) |pointer| {
         out.* = pointer;
-        return null;
+        return false;
     }
-    return try self.error1(tree, ident.span, "move error: undefined variable `%s`", Arg::Text(ident.name));
+    return self.fail1(tree, ident.span, "move error: undefined variable `%s`", Arg::Text(ident.name));
 }
 
 fn (self: &var Checker) function_by_value_name(name: Name) -> !?FunctionHandle {
@@ -408,12 +396,10 @@ fn (self: &var Checker) function_pointer_name(name: Name) -> !?Name {
         try params.append(self.allocator, param.type_name);
         if param.mut_borrow {
             try borrows.append(self.allocator, 2);
+        } else if param.borrow {
+            try borrows.append(self.allocator, 1);
         } else {
-            if param.borrow {
-                try borrows.append(self.allocator, 1);
-            } else {
-                try borrows.append(self.allocator, 0);
-            }
+            try borrows.append(self.allocator, 0);
         }
         collected = collected + 1;
     }
@@ -449,167 +435,188 @@ fn (self: &var Checker) function_pointer_name(name: Name) -> !?Name {
     return try self.names.intern(text_bytes);
 }
 
-fn (self: &Checker) check_deinitialized_use(
+fn (self: &var Checker) check_deinitialized_use(
     tree: &ast::Ast,
     env: ScopeHandle,
     name: ast::Text,
     value: BindingHandle,
     span: ast::Span
-) -> !?diagnostic::Diagnostic {
-    if self.binding(value).deinitialized {
-        return try self.error1(tree, span, "arena error: arena `%s` was deinitialized", Arg::Text(name));
+) -> !bool {
+    if self.store.binding_deinitialized(value) {
+        return self.fail1(tree, span, "arena error: arena `%s` was deinitialized", Arg::Text(name));
     }
-    let handle_arena_id = self.binding(value).handle_arena_id;
+    let handle_arena_id = self.store.binding_handle_arena_id(value);
     if handle_arena_id == 0 {
-        return null;
+        return false;
     }
-    let arena = self.store.lookup_arena_id(env, handle_arena_id) orelse return null;
-    if self.binding(arena).deinitialized {
-        return try self.error2(
+    let arena = self.store.lookup_arena_id(env, handle_arena_id) orelse return false;
+    if self.store.binding_deinitialized(arena) {
+        return self.fail2(
             tree, span, "arena error: handle `%s` cannot be used after arena `%s` deinit",
-            Arg::Text(name), Arg::Str(self.binding(arena).name)
+            Arg::Text(name), Arg::Str(self.store.binding_name(arena))
         );
     }
-    return null;
+    return false;
 }
 
-fn (self: &Checker) check_deinitialized_borrow(
+fn (self: &var Checker) check_deinitialized_borrow(
     tree: &ast::Ast,
     name: ast::Text,
     value: BindingHandle,
     span: ast::Span
-) -> !?diagnostic::Diagnostic {
-    if self.binding(value).deinitialized {
-        return try self.error1(tree, span, "arena error: arena `%s` was deinitialized", Arg::Text(name));
+) -> !bool {
+    if self.store.binding_deinitialized(value) {
+        return self.fail1(tree, span, "arena error: arena `%s` was deinitialized", Arg::Text(name));
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) is_copy_type(type_name: Name) -> !bool {
-    if self.names.is_view_type(type_name) {
+    if self.names.is_trivial_copy(type_name) {
         return true;
     }
-    let text = name_text(&self.names, type_name);
-    let text_bytes = text.as_bytes();
-    if typ::is_vector(text_bytes) {
+    let bits = self.type_prop_bits(type_name);
+    if (bits & (tp_is_enum() | tp_is_error_set())) != 0 {
         return true;
     }
-    if self.names.is_raw_pointer(type_name) {
-        return true;
+    if (bits & tp_copy_known()) != 0 {
+        return (bits & tp_copy_yes()) != 0;
     }
-    if self.is_error_set(type_name) {
-        return true;
+    var copy = false;
+    if self.names.is(type_name, "std::fs::Metadata") {
+        copy = true;
+    } else {
+        copy = try self.is_plain_data_type(type_name);
     }
-    if self.is_enum(type_name) {
-        return true;
+    if self.plain_data_ready {
+        var mask = tp_copy_known();
+        if copy {
+            mask = mask | tp_copy_yes();
+        }
+        try self.set_type_prop_bit(type_name, mask);
     }
-    if self.names.is_scalar_type(type_name) or self.names.is(type_name, "Io") or
-        self.names.is(type_name, "Allocator") or self.names.is(type_name, "std::fs::Metadata") {
-        return true;
-    }
-    return self.is_plain_data_type(type_name);
+    return copy;
 }
 
 fn (self: &var Checker) is_plain_data_type(type_name: Name) -> !bool {
-    var seen = map::new<[]u8, bool>(self.allocator);
+    if self.names.is_scalar_type(type_name) or self.names.is_function_pointer(type_name) or
+        self.names.is_arena_handle(type_name) {
+        return true;
+    }
+    let bits = self.type_prop_bits(type_name);
+    if (bits & (tp_is_enum() | tp_is_error_set())) != 0 {
+        return true;
+    }
+    if (bits & tp_plain_known()) != 0 {
+        return (bits & tp_plain_yes()) != 0;
+    }
+    var seen = map::new<i64, bool>(self.allocator);
     defer seen.deinit(self.allocator);
     return self.is_plain_data(type_name, &var seen);
 }
 
-fn (self: &var Checker) is_plain_data(type_name: Name, seen: &var map::Map<[]u8, bool>) -> !bool {
+fn (self: &var Checker) is_plain_data(type_name: Name, seen: &var map::Map<i64, bool>) -> !bool {
     if try self.names.optional_elem(type_name) |inner| {
         return self.is_plain_data(inner, seen);
     }
-    if self.names.is_scalar_type(type_name) {
+    if self.names.is_scalar_type(type_name) or self.names.is_function_pointer(type_name) or
+        self.names.is_arena_handle(type_name) {
         return true;
     }
-    if self.names.is_function_pointer(type_name) {
-        return true;
-    }
-    if self.is_enum(type_name) or self.is_error_set(type_name) {
+    let bits = self.type_prop_bits(type_name);
+    if (bits & (tp_is_enum() | tp_is_error_set())) != 0 {
         return true;
     }
     if self.names.is_buffer_type(type_name) {
         let element = try self.names.buffer_elem(type_name);
         return self.is_plain_data(element, seen);
     }
-    if self.names.starts_with(type_name, "std::arena::Handle<") {
-        return true;
-    }
-    if self.seen_contains(seen, type_name) {
+    if seen.get(name_id(type_name)) orelse false {
         return false;
     }
     return self.is_plain_data_aggregate(type_name, seen);
 }
 
-fn (self: &Checker) seen_contains(seen: &map::Map<[]u8, bool>, type_name: Name) -> bool {
-    let retained = name_text(&self.names, type_name);
-    let bytes = retained.as_bytes();
-    return seen.get(bytes) orelse false;
-}
-
-fn (self: &Checker) mark_seen(allocator: Allocator, seen: &var map::Map<[]u8, bool>, type_name: Name, flag: bool) -> !void {
-    let retained = name_text(&self.names, type_name);
-    let bytes = retained.as_bytes();
-    if seen.at_mut(bytes) |slot| {
+fn mark_seen_id(allocator: Allocator, seen: &var map::Map<i64, bool>, type_name: Name, flag: bool) -> !void {
+    let key = name_id(type_name);
+    if seen.at_mut(key) |slot| {
         slot.* = flag;
         return;
     }
-    return seen.insert(allocator, bytes, flag);
+    return seen.insert(allocator, key, flag);
 }
 
-fn (self: &var Checker) is_plain_data_aggregate(type_name: Name, seen: &var map::Map<[]u8, bool>) -> !bool {
-    if self.known_plain_data(type_name) |known| {
-        return known;
+fn (self: &var Checker) is_plain_data_aggregate(type_name: Name, seen: &var map::Map<i64, bool>) -> !bool {
+    let bits = self.type_prop_bits(type_name);
+    if (bits & tp_plain_known()) != 0 {
+        return (bits & tp_plain_yes()) != 0;
     }
     let root = self.plain_data_depth == 0;
     self.plain_data_depth = self.plain_data_depth + 1;
     let plain = try self.walk_plain_data_aggregate(type_name, seen);
     self.plain_data_depth = self.plain_data_depth - 1;
     if self.plain_data_ready and (plain or root) {
-        let retained = name_text(&self.names, type_name);
-        let bytes = retained.as_bytes();
-        try self.plain_data.insert(self.allocator, bytes, plain);
+        var mask = tp_plain_known();
+        if plain {
+            mask = mask | tp_plain_yes();
+        }
+        try self.set_type_prop_bit(type_name, mask);
     }
     return plain;
 }
 
-fn (self: &Checker) known_plain_data(type_name: Name) -> ?bool {
-    let retained = name_text(&self.names, type_name);
-    let bytes = retained.as_bytes();
-    return self.plain_data.get(bytes);
-}
-
-fn (self: &var Checker) walk_plain_data_aggregate(type_name: Name, seen: &var map::Map<[]u8, bool>) -> !bool {
+fn (self: &var Checker) walk_plain_data_aggregate(type_name: Name, seen: &var map::Map<i64, bool>) -> !bool {
     let is_struct = self.is_struct(type_name);
     let is_union = self.is_union(type_name);
     if !is_struct and !is_union {
         return false;
     }
-    if self.impl_method_bytes_of(type_name, "deinit") |_| {
+    if self.impl_method(type_name, self.common.deinit_name) |_| {
         return false;
     }
-    try self.mark_seen(self.allocator, seen, type_name, true);
+    try mark_seen_id(self.allocator, seen, type_name, true);
     let plain = try self.is_plain_data_members(type_name, is_struct, seen);
-    try self.mark_seen(self.allocator, seen, type_name, false);
+    try mark_seen_id(self.allocator, seen, type_name, false);
     return plain;
 }
 
-fn (self: &var Checker) is_plain_data_members(type_name: Name, is_struct: bool, seen: &var map::Map<[]u8, bool>) -> !bool {
+fn (self: &var Checker) is_plain_data_members(type_name: Name, is_struct: bool, seen: &var map::Map<i64, bool>) -> !bool {
     var index = 0;
     if is_struct {
-        while self.struct_field_at(type_name, index) |field| {
+        let idx = self.struct_index(type_name);
+        if idx < 0 {
+            return true;
+        }
+        var count = 0;
+        if self.struct_list.at(idx) |info| {
+            count = info.entries.len();
+        }
+        while index < count {
+            var field_type = empty_name();
+            if self.struct_list.at(idx) |info| {
+                field_type = info.entries.get_or_panic(index).typ;
+            }
             index = index + 1;
-            let field_type = self.struct_field_type(type_name, field) orelse continue;
             if !try self.is_plain_data(field_type, seen) {
                 return false;
             }
         }
         return true;
     }
-    while self.union_variant_at(type_name, index) |variant| {
+    let idx = self.union_index(type_name);
+    if idx < 0 {
+        return true;
+    }
+    var count = 0;
+    if self.union_list.at(idx) |info| {
+        count = info.entries.len();
+    }
+    while index < count {
+        var payload = empty_name();
+        if self.union_list.at(idx) |info| {
+            payload = info.entries.get_or_panic(index).typ;
+        }
         index = index + 1;
-        let payload = self.union_variant_payload_name(type_name, variant) orelse continue;
         if !is_empty(payload) and !try self.is_plain_data(payload, seen) {
             return false;
         }
@@ -618,42 +625,83 @@ fn (self: &var Checker) is_plain_data_members(type_name: Name, is_struct: bool, 
 }
 
 fn (self: &Checker) union_variant_payload_name(union_name: Name, variant: Name) -> ?Name {
-    let retained = name_text(&self.names, variant);
-    let bytes = retained.as_bytes();
-    return self.union_variant_payload(union_name, bytes);
+    let idx = self.union_index(union_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.union_list.at(idx) |info| {
+        if info.variants.len() > 0 {
+            let retained = name_text(&self.names, variant);
+            let bytes = retained.as_bytes();
+            return info.variants.get(bytes);
+        }
+        let target_id = name_id(variant);
+        var pos = 0;
+        while info.entries.get(pos) |entry| {
+            if name_id(entry.name) == target_id {
+                return entry.typ;
+            }
+            pos = pos + 1;
+        }
+    }
+    return null;
 }
 
 fn (self: &var Checker) check_no_arg_ownership_call(
     tree: &ast::Ast,
     name: Name,
     args: ast::ExpressionList
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let count = arg_count(tree, args);
     if count != 0 {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "move error: `%s` expects 0 args, got %d",
             Arg::Str(name), Arg::Int(count)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) qualified_name(tree: &ast::Ast, expression: ast::Expression) -> !?Name {
     if !qualified_name_shape(tree, expression) {
         return null;
     }
-    return try self.names.intern_expression(tree, expression);
+    if ident_text(tree, expression) |text| {
+        return try self.names.intern_text(tree, text);
+    }
+    self.qual_buf.clear();
+    try self.append_qualified_name(tree, expression);
+    let bytes = self.qual_buf.as_bytes();
+    return try self.names.intern(bytes);
+}
+
+fn (self: &var Checker) append_qualified_name(tree: &ast::Ast, expression: ast::Expression) -> !void {
+    match tree.expressions.at(expression.node) {
+        Ident(value) => {
+            let retained = tree.texts.at(value.name.node);
+            return self.qual_buf.append_string(self.allocator, retained);
+        },
+        Field(field) => {
+            try self.append_qualified_name(tree, field.receiver);
+            try self.qual_buf.append_bytes(self.allocator, "::");
+            let retained = tree.texts.at(field.name.node);
+            return self.qual_buf.append_string(self.allocator, retained);
+        },
+        _ => return,
+    }
 }
 
 fn qualified_name_shape(tree: &ast::Ast, expression: ast::Expression) -> bool {
-    if ident_text(tree, expression) |_| {
-        return true;
+    match tree.expressions.at(expression.node) {
+        Ident(_) => return true,
+        Field(field) => {
+            if !field.namespace {
+                return false;
+            }
+            return qualified_name_shape(tree, field.receiver);
+        },
+        _ => return false,
     }
-    let field = field_expr(tree, expression) orelse return false;
-    if !field.namespace {
-        return false;
-    }
-    return qualified_name_shape(tree, field.receiver);
 }
 
 fn (self: &Checker) name_is_map_key(value: Name) -> bool {
@@ -662,31 +710,31 @@ fn (self: &Checker) name_is_map_key(value: Name) -> bool {
     return typ::is_map_key(bytes);
 }
 
-fn (self: &Checker) map_key_type_error() -> !diagnostic::Diagnostic {
+fn (self: &var Checker) fail_map_key_type() -> !bool {
     var message = string::new(self.allocator);
     errdefer message.deinit(self.allocator);
     try message.append_bytes(self.allocator, "map error: std::map::Map key type must be one of ");
     try message.append_bytes(self.allocator, typ::map_key_type_names());
-    return self.error_message(ast::zero_span(), move message);
+    return self.fail_message(ast::zero_span(), move message);
 }
 
 fn (self: &var Checker) checked_map_args(
     _tree: &ast::Ast,
     arg: Name,
     out: &var array::Array<Name>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let args = try self.names.split_generic_args(arg) orelse
-        return try self.error0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
+        return self.fail0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
     defer args.deinit(self.allocator);
     if args.len() != 2 {
-        return try self.error0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
+        return self.fail0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
     }
     if !self.name_is_map_key(args.get_or_panic(0)) {
-        return try self.map_key_type_error();
+        return self.fail_map_key_type();
     }
     try out.append(self.allocator, args.get_or_panic(0));
     try out.append(self.allocator, args.get_or_panic(1));
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) substitute_ownership_type(type_name: Name) -> !Name {
@@ -706,6 +754,9 @@ fn (self: &Checker) subst_replacement(handle: arena::Handle<Subst>, type_name: N
 }
 
 fn (self: &var Checker) substitute_with(type_name: Name, subst: &Subst) -> !Name {
+    if subst.by_name.len() == 0 {
+        return type_name;
+    }
     if self.subst_lookup(subst, type_name) |replacement| {
         return replacement;
     }

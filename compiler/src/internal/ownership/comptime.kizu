@@ -1,5 +1,4 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
 import compiler::internal::staticexpr;
 import compiler::internal::stdmath;
 import compiler::internal::stdmeta;
@@ -10,20 +9,20 @@ fn (self: &var Checker) check_comptime_if_stmt(
     tree: &var ast::Ast,
     env: ScopeHandle,
     statement: ast::ComptimeIfStmt
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var condition_type = empty_name();
-    if try self.read_comptime_only(tree, statement.condition, &var condition_type) |failed| {
-        return move failed;
+    if try self.read_comptime_only(tree, statement.condition, &var condition_type) {
+        return true;
     }
     if try self.comptime_bool(tree, statement.condition) |value| {
         if !value {
-            let alternative = statement.alternative orelse return null;
+            let alternative = statement.alternative orelse return false;
             let scope = try self.store.child(env);
             return self.check_block(tree, scope, alternative);
         }
     }
-    let scope = self.store.child(env);
-    return self.check_block(tree, try scope, statement.consequence);
+    let scope = try self.store.child(env);
+    return self.check_block(tree, scope, statement.consequence);
 }
 
 fn (self: &Checker) int_literal(tree: &ast::Ast, expression: ast::Expression) -> ?i64 {
@@ -110,45 +109,45 @@ fn (self: &var Checker) read_comptime_only(
     tree: &ast::Ast,
     expression: ast::Expression,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     match tree.expressions.at(expression.node) {
         Comptime(value) => return self.read_comptime_only(tree, value.expr, out),
         Int(_) => {
             out.* = self.common.i64_name;
-            return null;
+            return false;
         },
         Float(_) => {
             out.* = self.common.f64_name;
-            return null;
+            return false;
         },
         String(_) => {
             out.* = self.common.bytes_name;
-            return null;
+            return false;
         },
         Bool(_) => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         Type(_) => {
             out.* = self.common.type_value_name;
-            return null;
+            return false;
         },
         Ident(value) => {
             let retained = tree.texts.at(value.name.node);
             let bytes = retained.as_bytes();
             if self.type_arg_values.contains(bytes) {
                 out.* = self.common.type_value_name;
-                return null;
+                return false;
             }
             if self.comptime_values.get(bytes) |bound| {
                 if self.names.is(bound, "true") or self.names.is(bound, "false") {
                     out.* = self.common.bool_name;
-                    return null;
+                    return false;
                 }
                 out.* = self.common.i64_name;
-                return null;
+                return false;
             }
-            return try self.error0(
+            return self.fail0(
                 ast::zero_span(), "borrow error: runtime value cannot cross comptime boundary"
             );
         },
@@ -156,27 +155,27 @@ fn (self: &var Checker) read_comptime_only(
         Binary(value) => {
             let copied = value;
             var left = empty_name();
-            if try self.read_comptime_only(tree, copied.left, &var left) |failed| {
-                return move failed;
+            if try self.read_comptime_only(tree, copied.left, &var left) {
+                return true;
             }
             var right = empty_name();
-            if try self.read_comptime_only(tree, copied.right, &var right) |failed| {
-                return move failed;
+            if try self.read_comptime_only(tree, copied.right, &var right) {
+                return true;
             }
             out.* = left;
-            return null;
+            return false;
         },
         Cast(value) => {
             let copied = value;
             var inner = empty_name();
-            if try self.read_comptime_only(tree, copied.value, &var inner) |failed| {
-                return move failed;
+            if try self.read_comptime_only(tree, copied.value, &var inner) {
+                return true;
             }
             out.* = try self.names.intern_type(tree, copied.target_type);
-            return null;
+            return false;
         },
         Call(value) => return self.read_comptime_call(tree, value, out),
-        _ => return try self.error0(
+        _ => return self.fail0(
             ast::zero_span(), "borrow error: runtime value cannot cross comptime boundary"
         ),
     }
@@ -186,30 +185,30 @@ fn (self: &var Checker) read_comptime_call(
     tree: &ast::Ast,
     call: ast::CallExpr,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if try self.target_predicate_call(tree, call) |_| {
         out.* = self.common.bool_name;
-        return null;
+        return false;
     }
     if try self.meta_predicate_call(tree, call) |_| {
         out.* = self.common.bool_name;
-        return null;
+        return false;
     }
     if !try self.comptime_math_call(tree, call) {
-        return try self.error0(
+        return self.fail0(
             ast::zero_span(), "borrow error: runtime value cannot cross comptime boundary"
         );
     }
     var index = 0;
     while arg_at(tree, call.args, index) |argument| {
         var argument_type = empty_name();
-        if try self.read_comptime_only(tree, argument, &var argument_type) |failed| {
-            return move failed;
+        if try self.read_comptime_only(tree, argument, &var argument_type) {
+            return true;
         }
         index = index + 1;
     }
     out.* = self.common.f64_name;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) comptime_math_call(tree: &ast::Ast, call: ast::CallExpr) -> !bool {
@@ -231,7 +230,7 @@ fn (self: &var Checker) float_literal(tree: &ast::Ast, expression: ast::Expressi
     }
     if cast_expr(tree, expression) |converted| {
         let target = try self.names.intern_type(tree, converted.target_type);
-        if !self.names.is(target, "f64") {
+        if !same_name(target, self.common.f64_name) {
             return null;
         }
         if self.int_literal(tree, converted.value) |integer| {
@@ -322,8 +321,8 @@ fn (self: &var Checker) meta_predicate_call(tree: &ast::Ast, call: ast::CallExpr
             variant: false,
             origin: empty_name()
         };
-        if try self.meta_capture(tree, form, &args, &var variant) |failed| {
-            failed.deinit(self.allocator);
+        if try self.meta_capture(tree, form, &args, &var variant) {
+            self.clear_failure();
             return null;
         }
         return !is_empty(variant.typ);

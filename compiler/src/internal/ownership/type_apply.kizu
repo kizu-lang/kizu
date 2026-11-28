@@ -1,5 +1,4 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
 import compiler::internal::staticexpr;
 import compiler::internal::typ;
 import std::arena;
@@ -23,30 +22,30 @@ fn (self: &var Checker) check_array_constructor(
     elem: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if !self.names.is(elem, "T") {
-        if try self.reject_array_element_type(tree, elem) |failed| {
-            return move failed;
+        if try self.reject_array_element_type(tree, elem) {
+            return true;
         }
     }
     if arg_count(tree, args) != 1 {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "move error: `std::array::Array<%s>` expects allocator", Arg::Str(elem)
         );
     }
     let first = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, first, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, first, &var got) {
+        return true;
     }
-    if !self.names.is(got, "Allocator") {
-        return try self.error2(
+    if !same_name(got, self.common.allocator_name) {
+        return self.fail2(
             tree, ast::zero_span(), "move error: `std::array::Array<%s>` expects Allocator, got %s",
             Arg::Str(elem), Arg::Str(got)
         );
     }
     out.* = try self.names.format("std::array::Array<%s>", elem, empty_name(), empty_name());
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_map_constructor_allow_type_params(
@@ -55,71 +54,74 @@ fn (self: &var Checker) check_map_constructor_allow_type_params(
     args_text: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let map_args = try self.names.split_generic_args(args_text) orelse
-        return try self.error0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
+        return self.fail0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
     defer map_args.deinit(self.allocator);
     if map_args.len() != 2 {
-        return try self.error0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
+        return self.fail0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
     }
     if arg_count(tree, args) != 1 {
-        return try self.error0(ast::zero_span(), "map error: `std::map::Map` expects allocator");
+        return self.fail0(ast::zero_span(), "map error: `std::map::Map` expects allocator");
     }
     let first = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, first, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, first, &var got) {
+        return true;
     }
-    if !self.names.is(got, "Allocator") {
-        return try self.error1(
+    if !same_name(got, self.common.allocator_name) {
+        return self.fail1(
             tree, ast::zero_span(), "map error: `std::map::Map` expects Allocator, got %s", Arg::Str(got)
         );
     }
     let key_type = map_args.get_or_panic(0);
     let value_type = map_args.get_or_panic(1);
     out.* = try self.names.format("std::map::Map<%s, %s>", key_type, value_type, empty_name());
-    return null;
+    return false;
 }
 
-fn (self: &var Checker) reject_array_element_type(tree: &ast::Ast, elem: Name) -> !?diagnostic::Diagnostic {
-    var seen = map::new<[]u8, bool>(self.allocator);
+fn (self: &var Checker) reject_array_element_type(tree: &ast::Ast, elem: Name) -> !bool {
+    if self.names.is_scalar_type(elem) or self.names.is_view_type(elem) or self.names.is_arena_handle(elem) {
+        return false;
+    }
+    var seen = map::new<i64, bool>(self.allocator);
     defer seen.deinit(self.allocator);
-    if try self.reject_array_storage_type(tree, elem, &var seen) |failed| {
-        return try self.wrap_error(
-            tree, "array error: Array element is not safe: ", Arg::Int(0), Arg::Int(0), move failed
+    if try self.reject_array_storage_type(tree, elem, &var seen) {
+        return self.wrap_failure(
+            tree, "array error: Array element is not safe: ", Arg::Int(0), Arg::Int(0)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) reject_array_storage_type(
     tree: &ast::Ast,
     type_name: Name,
-    seen: &var map::Map<[]u8, bool>
-) -> !?diagnostic::Diagnostic {
-    if self.seen_contains(seen, type_name) {
-        return null;
+    seen: &var map::Map<i64, bool>
+) -> !bool {
+    if seen.get(name_id(type_name)) orelse false {
+        return false;
     }
-    try self.mark_seen(self.allocator, seen, type_name, true);
+    try mark_seen_id(self.allocator, seen, type_name, true);
     if self.names.is_raw_pointer(type_name) {
-        return try self.error0(ast::zero_span(), "array error: Array element cannot be raw pointer");
+        return self.fail0(ast::zero_span(), "array error: Array element cannot be raw pointer");
     }
     if try self.wrapped_payload_elem(type_name) |wrapped| {
         if wrapped.error_union and try self.value_type_needs_consume(self.allocator, wrapped.elem) {
-            return try self.error0(
+            return self.fail0(
                 ast::zero_span(), "array error: Array element cannot be an error union around an owner"
             );
         }
     }
     if try self.names.split_generic(type_name) |parts| {
         if self.names.is(parts.base, "option") {
-            if try self.reject_array_storage_type(tree, parts.args, seen) |failed| {
-                return move failed;
+            if try self.reject_array_storage_type(tree, parts.args, seen) {
+                return true;
             }
         }
     }
-    if try self.reject_array_storage_struct(tree, type_name, seen) |failed| {
-        return move failed;
+    if try self.reject_array_storage_struct(tree, type_name, seen) {
+        return true;
     }
     return self.reject_array_storage_union(tree, type_name, seen);
 }
@@ -127,27 +129,27 @@ fn (self: &var Checker) reject_array_storage_type(
 fn (self: &var Checker) reject_array_storage_struct(
     tree: &ast::Ast,
     type_name: Name,
-    seen: &var map::Map<[]u8, bool>
-) -> !?diagnostic::Diagnostic {
+    seen: &var map::Map<i64, bool>
+) -> !bool {
     var index = 0;
     while self.struct_field_at(type_name, index) |field| {
         index = index + 1;
         let field_type = self.struct_field_type(type_name, field) orelse continue;
-        if try self.reject_array_storage_type(tree, field_type, seen) |failed| {
-            return try self.wrap_error(
+        if try self.reject_array_storage_type(tree, field_type, seen) {
+            return self.wrap_failure(
                 tree, "array error: struct `%s.%s` cannot be Array element: ",
-                Arg::Str(type_name), Arg::Str(field), move failed
+                Arg::Str(type_name), Arg::Str(field)
             );
         }
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) reject_array_storage_union(
     tree: &ast::Ast,
     type_name: Name,
-    seen: &var map::Map<[]u8, bool>
-) -> !?diagnostic::Diagnostic {
+    seen: &var map::Map<i64, bool>
+) -> !bool {
     var index = 0;
     while self.union_variant_at(type_name, index) |variant| {
         index = index + 1;
@@ -155,28 +157,30 @@ fn (self: &var Checker) reject_array_storage_union(
         if is_empty(payload) {
             continue;
         }
-        if try self.reject_array_storage_type(tree, payload, seen) |failed| {
-            return try self.wrap_error(
+        if try self.reject_array_storage_type(tree, payload, seen) {
+            return self.wrap_failure(
                 tree, "array error: union `%s::%s` cannot be Array element: ",
-                Arg::Str(type_name), Arg::Str(variant), move failed
+                Arg::Str(type_name), Arg::Str(variant)
             );
         }
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) type_apply_target(
     tree: &ast::Ast,
     apply: ast::TypeApplyExpr,
     out: &var TypeApplyTarget
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let raw = try self.names.intern_text(tree, apply.type_arg);
     if try self.qualified_name(tree, apply.callee) |name| {
-        let owned = try self.names.copy(name);
-        defer owned.deinit(self.allocator);
-        let bytes = owned.as_bytes();
-        if try self.reject_unknown_builtin(tree, bytes) |failed| {
-            return move failed;
+        if self.names.is_builtin_prefix(name) {
+            let owned = try self.names.copy(name);
+            defer owned.deinit(self.allocator);
+            let bytes = owned.as_bytes();
+            if try self.reject_unknown_builtin(tree, bytes) {
+                return true;
+            }
         }
         out.name = name;
         if apply.resolved {
@@ -184,11 +188,11 @@ fn (self: &var Checker) type_apply_target(
         } else {
             out.type_arg = try self.instantiate_type_arg_text(raw);
         }
-        return null;
+        return false;
     }
     let callee = try self.names.intern_expression(tree, apply.callee);
     let rendered = try self.names.format("%s<%s>", callee, raw, empty_name());
-    return try self.error1(
+    return self.fail1(
         tree, ast::zero_span(), "move error: unsupported type application `%s`", Arg::Str(rendered)
     );
 }
@@ -200,71 +204,75 @@ fn (self: &var Checker) check_type_apply_call_expr(
     args: ast::ExpressionList,
     sanctioned: bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var target = empty_type_apply_target();
-    if try self.type_apply_target(tree, apply, &var target) |failed| {
-        return move failed;
+    if try self.type_apply_target(tree, apply, &var target) {
+        return true;
     }
     let name = target.name;
     let type_arg = target.type_arg;
     var handled = false;
-    if try self.check_meta_apply(tree, env, name, type_arg, args, &var handled, out) |failed| {
-        return move failed;
-    }
-    if handled {
-        return null;
+    if self.names.has_meta_form(name) {
+        if try self.check_meta_apply(tree, env, name, type_arg, args, &var handled, out) {
+            return true;
+        }
+        if handled {
+            return false;
+        }
     }
     if self.names.is(name, "ptr_from_int") or self.names.is(name, "int_from_ptr") {
         return self.check_pointer_int_cast_builtin(tree, env, type_arg, args, out);
     }
     if try self.check_generic_user_type_apply(
         tree, env, name, type_arg, apply.resolved, args, sanctioned, &var handled, out
-    ) |failed| {
-        return move failed;
+    ) {
+        return true;
     }
     if handled {
-        return null;
+        return false;
     }
-    if try self.check_builtin_map_type_apply(tree, env, name, type_arg, args, &var handled, out) |failed| {
-        return move failed;
-    }
-    if handled {
-        return null;
-    }
-    if try self.check_builtin_container_type_apply(
-        tree, env, name, type_arg, args, &var handled, out
-    ) |failed| {
-        return move failed;
-    }
-    if handled {
-        return null;
+    if self.names.is_builtin_prefix(name) {
+        if try self.check_builtin_map_type_apply(tree, env, name, type_arg, args, &var handled, out) {
+            return true;
+        }
+        if handled {
+            return false;
+        }
+        if try self.check_builtin_container_type_apply(
+            tree, env, name, type_arg, args, &var handled, out
+        ) {
+            return true;
+        }
+        if handled {
+            return false;
+        }
+        if self.names.is(name, "std::internal::builtin::mem_size_of") {
+            out.* = self.common.usize_name;
+            return false;
+        }
+        if self.names.is(name, "std::internal::builtin::mem_allocator_from") {
+            return self.check_allocator_from(tree, env, args, out);
+        }
+        if self.names.is(name, "std::internal::builtin::task_new") {
+            return self.check_task_new(tree, env, args, out);
+        }
+        if self.names.is(name, "std::internal::builtin::task_set_spawn") {
+            return self.check_task_set_spawn(tree, env, args, out);
+        }
+        if self.names.is(name, "std::internal::builtin::thread_pool_each") or
+            self.names.is(name, "std::internal::builtin::thread_pool_each_lane") {
+            return self.check_thread_pool_round(tree, env, args, type_arg, false, out);
+        }
+        if self.names.is(name, "std::internal::builtin::thread_pool_each_shared") or
+            self.names.is(name, "std::internal::builtin::thread_pool_each_lane_shared") {
+            return self.check_thread_pool_round(tree, env, args, type_arg, true, out);
+        }
     }
     if self.names.is(name, "std::gpu::group_array") {
         out.* = type_arg;
-        return null;
+        return false;
     }
-    if self.names.is(name, "std::internal::builtin::mem_size_of") {
-        out.* = try self.names.intern("usize");
-        return null;
-    }
-    if self.names.is(name, "std::internal::builtin::mem_allocator_from") {
-        return self.check_allocator_from(tree, env, args, out);
-    }
-    if self.names.is(name, "std::internal::builtin::task_new") {
-        return self.check_task_new(tree, env, args, out);
-    }
-    if self.names.is(name, "std::internal::builtin::task_set_spawn") {
-        return self.check_task_set_spawn(tree, env, args, out);
-    }
-    if self.names.is(name, "std::internal::builtin::thread_pool_each") or
-        self.names.is(name, "std::internal::builtin::thread_pool_each_lane") {
-        return self.check_thread_pool_round(tree, env, args, type_arg, false, out);
-    }
-    if self.names.is(name, "std::internal::builtin::thread_pool_each_shared") or
-        self.names.is(name, "std::internal::builtin::thread_pool_each_lane_shared") {
-        return self.check_thread_pool_round(tree, env, args, type_arg, true, out);
-    }
-    return try self.error1(
+    return self.fail1(
         tree, ast::zero_span(), "move error: `%s` does not take static arguments", Arg::Str(name)
     );
 }
@@ -274,17 +282,17 @@ fn (self: &var Checker) check_allocator_from(
     env: ScopeHandle,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     while arg_at(tree, args, index) |argument| {
-        var ignored = try self.names.intern("void");
-        if try self.read_expr(tree, env, argument, &var ignored) |failed| {
-            return move failed;
+        var ignored = self.common.void_name;
+        if try self.read_expr(tree, env, argument, &var ignored) {
+            return true;
         }
         index = index + 1;
     }
-    out.* = try self.names.intern("Allocator");
-    return null;
+    out.* = self.common.allocator_name;
+    return false;
 }
 
 fn (self: &var Checker) check_task_new(
@@ -292,17 +300,17 @@ fn (self: &var Checker) check_task_new(
     env: ScopeHandle,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     while arg_at(tree, args, index) |argument| {
-        var ignored = try self.names.intern("void");
-        if try self.read_expr(tree, env, argument, &var ignored) |failed| {
-            return move failed;
+        var ignored = self.common.void_name;
+        if try self.read_expr(tree, env, argument, &var ignored) {
+            return true;
         }
         index = index + 1;
     }
     out.* = try self.names.intern("std::io::Error!i64");
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_task_set_spawn(
@@ -310,23 +318,23 @@ fn (self: &var Checker) check_task_set_spawn(
     env: ScopeHandle,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     while arg_at(tree, args, index) |argument| {
         var ignored = empty_name();
         if index == 4 {
-            if try self.move_expr(tree, env, argument, &var ignored) |failed| {
-                return move failed;
+            if try self.move_expr(tree, env, argument, &var ignored) {
+                return true;
             }
         } else {
-            if try self.read_expr(tree, env, argument, &var ignored) |failed| {
-                return move failed;
+            if try self.read_expr(tree, env, argument, &var ignored) {
+                return true;
             }
         }
         index = index + 1;
     }
     out.* = try self.names.intern("std::io::Error!void");
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_thread_pool_round(
@@ -336,17 +344,17 @@ fn (self: &var Checker) check_thread_pool_round(
     type_arg: Name,
     shared: bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     while arg_at(tree, args, index) |argument| {
         var ignored = empty_name();
-        if try self.read_expr(tree, env, argument, &var ignored) |failed| {
-            return move failed;
+        if try self.read_expr(tree, env, argument, &var ignored) {
+            return true;
         }
         index = index + 1;
     }
     let parts = try self.names.split_generic_args(type_arg) orelse
-        return try self.error0(ast::zero_span(),
+        return self.fail0(ast::zero_span(),
         "move error: a pool round expects an element type, an optional state type and an error set");
     defer parts.deinit(self.allocator);
     let count = parts.len();
@@ -357,11 +365,11 @@ fn (self: &var Checker) check_thread_pool_round(
         max_count = 4;
     }
     if count < min_count or count > max_count {
-        return try self.error0(ast::zero_span(),
+        return self.fail0(ast::zero_span(),
             "move error: a pool round expects an element type, an optional state type and an error set");
     }
     out.* = try self.names.wrapped("", parts.get_or_panic(count - 1), "!void");
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_arena_type_apply(
@@ -370,33 +378,33 @@ fn (self: &var Checker) check_arena_type_apply(
     type_arg: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let parts = try self.names.split_generic_args(type_arg) orelse
-        return try self.error0(ast::zero_span(), "arena error: std::arena::new expects 1 type argument");
+        return self.fail0(ast::zero_span(), "arena error: std::arena::new expects 1 type argument");
     defer parts.deinit(self.allocator);
     if parts.len() != 1 {
-        return try self.error0(ast::zero_span(), "arena error: std::arena::new expects 1 type argument");
+        return self.fail0(ast::zero_span(), "arena error: std::arena::new expects 1 type argument");
     }
     let elem = parts.get_or_panic(0);
     if arg_count(tree, args) != 1 {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(),
             "arena error: `std::arena::new<%s>` expects exactly one allocator argument", Arg::Str(elem)
         );
     }
     let first = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, first, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, first, &var got) {
+        return true;
     }
-    if !self.names.is(got, "Allocator") {
-        return try self.error2(
+    if !same_name(got, self.common.allocator_name) {
+        return self.fail2(
             tree, ast::zero_span(), "arena error: `std::arena::new<%s>` expects Allocator, got %s",
             Arg::Str(elem), Arg::Str(got)
         );
     }
     out.* = try self.names.format("std::arena::Arena<%s>", elem, empty_name(), empty_name());
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_builtin_container_type_apply(
@@ -407,21 +415,21 @@ fn (self: &var Checker) check_builtin_container_type_apply(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if self.names.starts_with(name, "std::internal::builtin::arena") {
         return self.check_builtin_arena_type_apply(tree, env, name, type_arg, args, handled, out);
     }
-    if try self.check_builtin_box_type_apply(tree, env, name, type_arg, args, handled, out) |failed| {
-        return move failed;
+    if try self.check_builtin_box_type_apply(tree, env, name, type_arg, args, handled, out) {
+        return true;
     }
     if handled.* {
-        return null;
+        return false;
     }
-    if try self.check_builtin_array_type_apply(tree, env, name, type_arg, args, handled, out) |failed| {
-        return move failed;
+    if try self.check_builtin_array_type_apply(tree, env, name, type_arg, args, handled, out) {
+        return true;
     }
     if handled.* {
-        return null;
+        return false;
     }
     return self.check_builtin_testing_type_apply(tree, env, name, type_arg, args, handled, out);
 }
@@ -434,23 +442,23 @@ fn (self: &var Checker) check_builtin_arena_type_apply(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = true;
     if self.names.is(name, "std::internal::builtin::arena") {
         return self.check_arena_type_apply(tree, env, type_arg, args, out);
     }
     let receiver = try self.names.format("std::arena::Arena<%s>", type_arg, empty_name(), empty_name());
     let method = try self.names.trim_prefix(name, "std::internal::builtin::arena_");
-    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) |failed| {
-        return move failed;
+    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) {
+        return true;
     }
-    if self.names.is(method, "deinit") {
+    if same_name(method, self.common.deinit_name) {
         let label = try self.names.intern("Arena.deinit");
-        if try self.read_release_allocator(tree, env, label, null, args, 1) |failed| {
-            return move failed;
+        if try self.read_release_allocator(tree, env, label, null, args, 1) {
+            return true;
         }
         out.* = self.common.void_name;
-        return null;
+        return false;
     }
     let rest = try self.rest_args(tree, args, 1);
     if self.names.is(method, "add") {
@@ -458,32 +466,32 @@ fn (self: &var Checker) check_builtin_arena_type_apply(
     }
     if self.names.is(method, "at") or self.names.is(method, "at_mut") {
         let label = try self.names.format("Arena.%s", method, empty_name(), empty_name());
-        if try self.read_arena_primitive_handle(tree, env, label, type_arg, rest) |failed| {
-            return move failed;
+        if try self.read_arena_primitive_handle(tree, env, label, type_arg, rest) {
+            return true;
         }
         if self.names.is(method, "at") {
             out.* = try self.names.prefixed("&", type_arg);
-            return null;
+            return false;
         }
         out.* = try self.names.prefixed("?&var ", type_arg);
-        return null;
+        return false;
     }
     let count = arg_count(tree, rest);
     if count != 0 {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "arena error: `Arena.%s` expects 0 args, got %d",
             Arg::Str(method), Arg::Int(count)
         );
     }
     if self.names.is(method, "len") {
         out.* = self.common.i64_name;
-        return null;
+        return false;
     }
     if self.names.is(method, "pop_or_panic") {
         out.* = type_arg;
-        return null;
+        return false;
     }
-    return try self.error1(
+    return self.fail1(
         tree, ast::zero_span(), "arena error: Arena has no storage primitive `%s`", Arg::Str(method)
     );
 }
@@ -494,33 +502,33 @@ fn (self: &var Checker) read_arena_primitive_add(
     elem: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let count = arg_count(tree, args);
     if count != 2 {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "arena error: `Arena.add` expects 2 args, got %d",
             Arg::Int(count)
         );
     }
     let allocator_arg = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, allocator_arg, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, allocator_arg, &var got) {
+        return true;
     }
-    if !self.names.is(got, "Allocator") {
-        return try self.error1(
+    if !same_name(got, self.common.allocator_name) {
+        return self.fail1(
             tree, ast::zero_span(), "arena error: `Arena.add` expects Allocator, got %s",
             Arg::Str(got)
         );
     }
     let element_arg = args.get_or_panic(tree, 1);
     var value = empty_name();
-    if try self.read_expr(tree, env, element_arg, &var value) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, element_arg, &var value) {
+        return true;
     }
     out.* = try self.names.format(
         "std::mem::Error!std::arena::Handle<%s>", elem, empty_name(), empty_name());
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) read_arena_primitive_handle(
@@ -529,28 +537,28 @@ fn (self: &var Checker) read_arena_primitive_handle(
     what: Name,
     elem: Name,
     args: ast::ExpressionList
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let count = arg_count(tree, args);
     if count != 1 {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "arena error: `%s` expects 1 arg, got %d",
             Arg::Str(what), Arg::Int(count)
         );
     }
     let handle_arg = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, handle_arg, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, handle_arg, &var got) {
+        return true;
     }
     let want = try self.names.format(
         "std::arena::Handle<%s>", elem, empty_name(), empty_name());
     if !same_name(got, want) {
-        return try self.error3(
+        return self.fail3(
             tree, ast::zero_span(), "arena error: `%s` expects %s, got %s",
             Arg::Str(what), Arg::Str(want), Arg::Str(got)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_builtin_testing_type_apply(
@@ -561,10 +569,10 @@ fn (self: &var Checker) check_builtin_testing_type_apply(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if !self.names.is(name, "std::internal::builtin::test_fail_equal") {
         handled.* = false;
-        return null;
+        return false;
     }
     handled.* = true;
     return self.check_builtin_test_fail_equal(tree, env, type_arg, args, out);
@@ -576,9 +584,9 @@ fn (self: &var Checker) check_builtin_test_fail_equal(
     type_arg: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if arg_count(tree, args) != 2 {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "move error: `std::testing::expect_equal<%s>` expects 2 args",
             Arg::Str(type_arg)
         );
@@ -586,11 +594,11 @@ fn (self: &var Checker) check_builtin_test_fail_equal(
     var index = 0;
     while arg_at(tree, args, index) |arg| {
         var got = empty_name();
-        if try self.read_contextual_expr(tree, env, arg, type_arg, &var got) |failed| {
-            return move failed;
+        if try self.read_contextual_expr(tree, env, arg, type_arg, &var got) {
+            return true;
         }
         if !same_name(got, type_arg) {
-            return try self.error4(
+            return self.fail4(
                 tree, ast::zero_span(),
                 "move error: arg %d of `std::testing::expect_equal<%s>` expects %s, got %s",
                 Arg::Int(index + 1), Arg::Str(type_arg), Arg::Str(type_arg), Arg::Str(got)
@@ -599,7 +607,7 @@ fn (self: &var Checker) check_builtin_test_fail_equal(
         index = index + 1;
     }
     out.* = self.common.void_name;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_builtin_array_type_apply(
@@ -610,7 +618,7 @@ fn (self: &var Checker) check_builtin_array_type_apply(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if self.names.is(name, "std::internal::builtin::array") {
         handled.* = true;
         return self.check_array_constructor(tree, env, type_arg, args, out);
@@ -619,7 +627,7 @@ fn (self: &var Checker) check_builtin_array_type_apply(
         return self.check_builtin_array_method(tree, env, name, type_arg, args, handled, out);
     }
     handled.* = false;
-    return null;
+    return false;
 }
 
 fn (self: &Checker) is_builtin_array_primitive(name: Name) -> bool {
@@ -648,7 +656,7 @@ fn (self: &var Checker) check_builtin_box_type_apply(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if self.names.is(name, "std::internal::builtin::box") {
         handled.* = true;
         return self.check_box_constructor(tree, env, type_arg, args, out);
@@ -660,7 +668,7 @@ fn (self: &var Checker) check_builtin_box_type_apply(
         return self.check_builtin_box_method(tree, env, name, type_arg, args, handled, out);
     }
     handled.* = false;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_box_constructor(
@@ -669,36 +677,36 @@ fn (self: &var Checker) check_box_constructor(
     elem: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if arg_count(tree, args) != 2 {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "box error: `std::mem::Box<%s>` expects allocator and value",
             Arg::Str(elem)
         );
     }
     let first = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, first, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, first, &var got) {
+        return true;
     }
-    if !self.names.is(got, "Allocator") {
-        return try self.error2(
+    if !same_name(got, self.common.allocator_name) {
+        return self.fail2(
             tree, ast::zero_span(), "box error: `std::mem::Box<%s>` expects Allocator, got %s",
             Arg::Str(elem), Arg::Str(got)
         );
     }
     let second = args.get_or_panic(tree, 1);
-    if try self.move_contextual_expr(tree, env, second, elem, &var got) |failed| {
-        return move failed;
+    if try self.move_contextual_expr(tree, env, second, elem, &var got) {
+        return true;
     }
     if !same_name(got, elem) {
-        return try self.error3(
+        return self.fail3(
             tree, ast::zero_span(), "box error: `std::mem::Box<%s>` expects %s value, got %s",
             Arg::Str(elem), Arg::Str(elem), Arg::Str(got)
         );
     }
     out.* = try self.names.format("!std::mem::Box<%s>", elem, empty_name(), empty_name());
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_builtin_box_method(
@@ -709,24 +717,24 @@ fn (self: &var Checker) check_builtin_box_method(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = true;
     let method = try self.names.trim_prefix(name, "std::internal::builtin::box_");
     let receiver = try self.names.format("std::mem::Box<%s>", type_arg, empty_name(), empty_name());
-    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) |failed| {
-        return move failed;
+    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) {
+        return true;
     }
-    if self.names.is(method, "deinit") or self.names.is(method, "take") {
+    if same_name(method, self.common.deinit_name) or self.names.is(method, "take") {
         let release_label = try self.names.format(
             "Box.%s", method, empty_name(), empty_name());
-        if try self.read_release_allocator(tree, env, release_label, null, args, 1) |failed| {
-            return move failed;
+        if try self.read_release_allocator(tree, env, release_label, null, args, 1) {
+            return true;
         }
     } else {
         let rest = try self.rest_args(tree, args, 1);
         let count = arg_count(tree, rest);
         if count != 0 {
-            return try self.error2(
+            return self.fail2(
                 tree, ast::zero_span(), "box error: `Box.%s` expects 0 args, got %d",
                 Arg::Str(method), Arg::Int(count)
             );
@@ -734,21 +742,21 @@ fn (self: &var Checker) check_builtin_box_method(
     }
     if self.names.is(method, "borrow") {
         out.* = try self.names.prefixed("&", type_arg);
-        return null;
+        return false;
     }
     if self.names.is(method, "borrow_mut") {
         out.* = try self.names.prefixed("&var ", type_arg);
-        return null;
+        return false;
     }
-    if self.names.is(method, "deinit") {
+    if same_name(method, self.common.deinit_name) {
         out.* = self.common.void_name;
-        return null;
+        return false;
     }
     if self.names.is(method, "take") {
         out.* = type_arg;
-        return null;
+        return false;
     }
-    return try self.error1(tree, ast::zero_span(), "box error: Box has no method `%s`", Arg::Str(method));
+    return self.fail1(tree, ast::zero_span(), "box error: Box has no method `%s`", Arg::Str(method));
 }
 
 fn (self: &var Checker) check_builtin_array_method(
@@ -759,12 +767,12 @@ fn (self: &var Checker) check_builtin_array_method(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = true;
     let method = try self.names.trim_prefix(name, "std::internal::builtin::array_");
     let receiver = try self.names.format("std::array::Array<%s>", type_arg, empty_name(), empty_name());
-    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) |failed| {
-        return move failed;
+    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) {
+        return true;
     }
     let rest = try self.rest_args(tree, args, 1);
     return self.check_array_primitive_call(tree, env, type_arg, method, rest, out);
@@ -776,22 +784,22 @@ fn (self: &var Checker) check_builtin_receiver_method(
     name: Name,
     receiver: Name,
     args: ast::ExpressionList
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if arg_count(tree, args) == 0 {
-        return try self.error1(tree, ast::zero_span(), "move error: `%s` expects receiver", Arg::Str(name));
+        return self.fail1(tree, ast::zero_span(), "move error: `%s` expects receiver", Arg::Str(name));
     }
     let first = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, first, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, first, &var got) {
+        return true;
     }
     if !same_name(got, receiver) {
-        return try self.error3(
+        return self.fail3(
             tree, ast::zero_span(), "move error: `%s` expects %s receiver, got %s",
             Arg::Str(name), Arg::Str(receiver), Arg::Str(got)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &Checker) rest_args(
@@ -816,21 +824,21 @@ fn (self: &var Checker) check_array_primitive_call(
     method: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var ignored = empty_name();
     if self.names.is(method, "at") {
-        if try self.check_one_i64_arg(tree, env, "Array.at", args, &var ignored) |failed| {
-            return move failed;
+        if try self.check_one_i64_arg(tree, env, "Array.at", args, &var ignored) {
+            return true;
         }
         out.* = try self.names.prefixed("?&", elem);
-        return null;
+        return false;
     }
     if self.names.is(method, "at_mut") {
-        if try self.check_one_i64_arg(tree, env, "Array.at_mut", args, &var ignored) |failed| {
-            return move failed;
+        if try self.check_one_i64_arg(tree, env, "Array.at_mut", args, &var ignored) {
+            return true;
         }
         out.* = try self.names.prefixed("?&var ", elem);
-        return null;
+        return false;
     }
     if self.names.is(method, "get") or self.names.is(method, "get_or_panic") {
         return self.check_array_primitive_get(tree, env, elem, method, args, out);
@@ -838,19 +846,18 @@ fn (self: &var Checker) check_array_primitive_call(
     if self.names.is(method, "truncate") or self.names.is(method, "clear") {
         return self.check_array_primitive_shrink(tree, env, method, args, out);
     }
-    if self.names.is(method, "deinit") {
+    if same_name(method, self.common.deinit_name) {
         let release_label = try self.names.intern("Array.deinit");
-        if try self.read_release_allocator(tree, env, release_label, null, args, 0) |failed| {
-            return move failed;
+        if try self.read_release_allocator(tree, env, release_label, null, args, 0) {
+            return true;
         }
         out.* = self.common.void_name;
-        return null;
+        return false;
     }
     let array_type = try self.names.format("std::array::Array<%s>", elem, empty_name(), empty_name());
     let blank = self.store.blank_binding(0, empty_name(), array_type);
-    let array = try self.store.retain(move blank);
-    let base = try self.names.intern("std::array::Array");
-    return self.check_std_method_call(tree, env, array, base, method, args, out);
+    let array = try self.store.retain(blank);
+    return self.check_std_method_call(tree, env, array, self.common.array_base_name, method, args, out);
 }
 
 fn (self: &var Checker) check_array_primitive_get(
@@ -860,37 +867,37 @@ fn (self: &var Checker) check_array_primitive_get(
     method: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let count = arg_count(tree, args);
     if count != 1 {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "array error: `Array.%s` expects 1 arg, got %d",
             Arg::Str(method), Arg::Int(count)
         );
     }
     let first = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, first, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, first, &var got) {
+        return true;
     }
-    if !self.names.is(got, "i64") {
-        return try self.error2(
+    if !same_name(got, self.common.i64_name) {
+        return self.fail2(
             tree, ast::zero_span(), "array error: `Array.%s` expects i64 index, got %s",
             Arg::Str(method), Arg::Str(got)
         );
     }
     if !self.names.is_generic_param_name(elem) and !try self.is_copy_type(elem) {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "array error: `Array.%s` requires copy element",
             Arg::Str(method)
         );
     }
     if self.names.is(method, "get") {
         out.* = try self.names.prefixed("?", elem);
-        return null;
+        return false;
     }
     out.* = elem;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_array_primitive_shrink(
@@ -899,25 +906,25 @@ fn (self: &var Checker) check_array_primitive_shrink(
     method: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if self.names.is(method, "truncate") {
         var ignored = empty_name();
         if try self.check_one_i64_arg(
-            tree, env, "Array.truncate", args, &var ignored) |failed| {
-            return move failed;
+            tree, env, "Array.truncate", args, &var ignored) {
+            return true;
         }
         out.* = self.common.array_error_void_name;
-        return null;
+        return false;
     }
     let count = arg_count(tree, args);
     if count != 0 {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "array error: `Array.clear` expects 0 args, got %d",
             Arg::Int(count)
         );
     }
     out.* = self.common.void_name;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_builtin_map_type_apply(
@@ -928,13 +935,13 @@ fn (self: &var Checker) check_builtin_map_type_apply(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if self.names.starts_with(name, "std::internal::builtin::map_") {
         return self.check_builtin_map_method(tree, env, name, type_arg, args, handled, out);
     }
     if !self.names.is(name, "std::internal::builtin::map") {
         handled.* = false;
-        return null;
+        return false;
     }
     handled.* = true;
     return self.check_map_constructor_allow_type_params(tree, env, type_arg, args, out);
@@ -948,23 +955,23 @@ fn (self: &var Checker) check_builtin_map_method(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = true;
     var map_args = array::new<Name>(self.allocator);
     defer map_args.deinit(self.allocator);
-    if try self.checked_map_args_allow_type_params(tree, type_arg, &var map_args) |failed| {
-        return move failed;
+    if try self.checked_map_args_allow_type_params(tree, type_arg, &var map_args) {
+        return true;
     }
     let key_type = map_args.get_or_panic(0);
     let value_type = map_args.get_or_panic(1);
     let receiver = try self.names.format("std::map::Map<%s, %s>", key_type, value_type, empty_name());
     let method = try self.names.trim_prefix(name, "std::internal::builtin::map_");
-    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) |failed| {
-        return move failed;
+    if try self.check_builtin_receiver_method(tree, env, name, receiver, args) {
+        return true;
     }
     let rest = try self.rest_args(tree, args, 1);
     let blank = self.store.blank_binding(0, empty_name(), receiver);
-    let map_value = try self.store.retain(move blank);
+    let map_value = try self.store.retain(blank);
     return self.check_map_primitive_method(tree, env, map_value, key_type, value_type, method, rest, out);
 }
 
@@ -977,30 +984,29 @@ fn (self: &var Checker) check_map_primitive_method(
     method: Name,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if self.names.is(method, "at") {
-        if try self.check_map_primitive_key_arg(tree, env, method, key_type, args) |failed| {
-            return move failed;
+        if try self.check_map_primitive_key_arg(tree, env, method, key_type, args) {
+            return true;
         }
         out.* = try self.names.prefixed("?&", value_type);
-        return null;
+        return false;
     }
     if self.names.is(method, "at_mut") {
-        if try self.check_map_primitive_key_arg(tree, env, method, key_type, args) |failed| {
-            return move failed;
+        if try self.check_map_primitive_key_arg(tree, env, method, key_type, args) {
+            return true;
         }
         out.* = try self.names.prefixed("?&var ", value_type);
-        return null;
+        return false;
     }
     if self.names.is(method, "take_value_at") {
-        if try self.check_map_index_arg(tree, env, method, args) |failed| {
-            return move failed;
+        if try self.check_map_index_arg(tree, env, method, args) {
+            return true;
         }
         out.* = value_type;
-        return null;
+        return false;
     }
-    let base = try self.names.intern("std::map::Map");
-    return self.check_std_method_call(tree, env, map_value, base, method, args, out);
+    return self.check_std_method_call(tree, env, map_value, self.common.map_base_name, method, args, out);
 }
 
 fn (self: &var Checker) check_map_primitive_key_arg(
@@ -1009,45 +1015,45 @@ fn (self: &var Checker) check_map_primitive_key_arg(
     method: Name,
     key_type: Name,
     args: ast::ExpressionList
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let count = arg_count(tree, args);
     if count != 1 {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "map error: `Map.%s` expects 1 arg, got %d",
             Arg::Str(method), Arg::Int(count)
         );
     }
     let first = args.get_or_panic(tree, 0);
     var got = empty_name();
-    if try self.read_expr(tree, env, first, &var got) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, first, &var got) {
+        return true;
     }
     if !same_name(got, key_type) {
-        return try self.error3(
+        return self.fail3(
             tree, ast::zero_span(), "map error: `Map.%s` expects %s key, got %s",
             Arg::Str(method), Arg::Str(key_type), Arg::Str(got)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) checked_map_args_allow_type_params(
     tree: &ast::Ast,
     arg: Name,
     out: &var array::Array<Name>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let args = try self.names.split_generic_args(arg) orelse
-        return try self.error0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
+        return self.fail0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
     defer args.deinit(self.allocator);
     if args.len() != 2 {
-        return try self.error0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
+        return self.fail0(ast::zero_span(), "map error: std::map::Map expects 2 static arguments");
     }
     let key_type = args.get_or_panic(0);
     let value_type = args.get_or_panic(1);
     if self.names.is_generic_param_name(key_type) or self.names.is_generic_param_name(value_type) {
         try out.append(self.allocator, key_type);
         try out.append(self.allocator, value_type);
-        return null;
+        return false;
     }
     return self.checked_map_args(tree, arg, out);
 }
@@ -1062,44 +1068,44 @@ fn (self: &var Checker) check_generic_user_type_apply(
     sanctioned: bool,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
-    let function = self.function_named(name) orelse return null;
+    let function = self.function_named(name) orelse return false;
     if self.static_param_count(function) == 0 {
-        return null;
+        return false;
     }
     handled.* = true;
     let param_count = self.param_count(function);
     let count = arg_count(tree, args);
     if count != param_count {
-        return try self.error3(
+        return self.fail3(
             tree, ast::zero_span(), "move error: `%s` expects %d args, got %d",
             Arg::Str(name), Arg::Int(param_count), Arg::Int(count)
         );
     }
     var subst = self.empty_subst();
     errdefer subst.deinit(self.allocator);
-    if try self.generic_call_subst(tree, name, function, type_arg, &var subst) |failed| {
+    if try self.generic_call_subst(tree, name, function, type_arg, &var subst) {
         subst.deinit(self.allocator);
-        return move failed;
+        return true;
     }
     let values = try self.generic_call_values(function, type_arg);
     defer values.deinit(self.allocator);
     let instantiated = try self.instantiate_function_info(function, &subst, &values);
-    if try self.check_callable_call(tree, env, name, instantiated, args, sanctioned, out) |failed| {
+    if try self.check_callable_call(tree, env, name, instantiated, args, sanctioned, out) {
         subst.deinit(self.allocator);
-        return move failed;
+        return true;
     }
     let restore = try self.bind_generic_call_fields(tree, function, type_arg, resolved);
     let restore_functions = try self.bind_generic_call_functions(function, type_arg);
-    if try self.check_generic_instantiation(tree, function, move subst, &values) |failed| {
+    if try self.check_generic_instantiation(tree, function, move subst, &values) {
         self.function_bindings.restore(restore_functions);
         self.meta_fields.restore(restore);
-        return move failed;
+        return true;
     }
     self.function_bindings.restore(restore_functions);
     self.meta_fields.restore(restore);
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) instantiate_function_info(
@@ -1131,31 +1137,32 @@ fn (self: &var Checker) instantiate_function_info(
     let substituted_return = try self.substitute_with(self.return_type_name(function), subst);
     let return_type = try self.bind_value_lengths(substituted_return, function, values);
     let declared = self.functions.at(function.index);
-    let info = FunctionInfo {
-        name: declared.name,
-        receiver: declared.receiver,
-        has_extern_abi: declared.has_extern_abi,
-        c_abi: declared.c_abi,
-        variadic: declared.variadic,
-        requires_unsafe: declared.requires_unsafe,
-        std: declared.std,
-        static_params: move static_params,
-        params: move params,
-        return_type: return_type,
-        body: declared.body
-    };
-    return FunctionHandle { index: try self.functions.add(self.allocator, move info) };
+    let declared_name = declared.name;
+    let declared_receiver = declared.receiver;
+    let declared_extern = declared.has_extern_abi;
+    let declared_c_abi = declared.c_abi;
+    let declared_variadic = declared.variadic;
+    let declared_unsafe = declared.requires_unsafe;
+    let declared_std = declared.std;
+    let declared_body = declared.body;
+    let info = try self.compute_function_info(
+        declared_name,
+        declared_receiver,
+        declared_extern,
+        declared_c_abi,
+        declared_variadic,
+        declared_unsafe,
+        declared_std,
+        move static_params,
+        move params,
+        return_type,
+        declared_body
+    );
+    return self.add_function_info(move info);
 }
 
 fn (self: &Checker) has_value_static_param(function: FunctionHandle) -> bool {
-    var index = 0;
-    while self.static_param_at(function, index) |param| {
-        index = index + 1;
-        if !param.is_type {
-            return true;
-        }
-    }
-    return false;
+    return self.functions.at(function.index).has_value_static_param;
 }
 
 fn (self: &var Checker) generic_call_values(
@@ -1376,13 +1383,19 @@ fn (self: &var Checker) generic_call_subst(
     function: FunctionHandle,
     type_arg: Name,
     out: &var Subst
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let static_count = self.static_param_count(function);
     let static_args = try self.names.split_generic_args(type_arg) orelse
-        return try self.static_args_count_error(tree, name, static_count);
+        return self.fail2(
+        tree, ast::zero_span(), "move error: `%s` expects %d static arguments",
+        Arg::Str(name), Arg::Int(static_count)
+    );
     defer static_args.deinit(self.allocator);
     if static_args.len() != static_count {
-        return try self.static_args_count_error(tree, name, static_count);
+        return self.fail2(
+            tree, ast::zero_span(), "move error: `%s` expects %d static arguments",
+            Arg::Str(name), Arg::Int(static_count)
+        );
     }
     var type_args = array::new<Name>(self.allocator);
     defer type_args.deinit(self.allocator);
@@ -1393,8 +1406,8 @@ fn (self: &var Checker) generic_call_subst(
         }
         index = index + 1;
     }
-    if try self.check_generic_wrapper_type_args(tree, name, &type_args) |failed| {
-        return move failed;
+    if try self.check_generic_wrapper_type_args(tree, name, &type_args) {
+        return true;
     }
     index = 0;
     var type_index = 0;
@@ -1406,18 +1419,7 @@ fn (self: &var Checker) generic_call_subst(
         try self.bind_subst_param(out, param.name, type_args.get_or_panic(type_index));
         type_index = type_index + 1;
     }
-    return null;
-}
-
-fn (self: &Checker) static_args_count_error(
-    tree: &ast::Ast,
-    name: Name,
-    count: i64
-) -> !diagnostic::Diagnostic {
-    return self.error2(
-        tree, ast::zero_span(), "move error: `%s` expects %d static arguments",
-        Arg::Str(name), Arg::Int(count)
-    );
+    return false;
 }
 
 fn (self: &Checker) bind_subst_param(out: &var Subst, param: Name, replacement: Name) -> !void {
@@ -1471,8 +1473,8 @@ fn (self: &var Checker) bind_generic_call_fields(
         }
         var owned = array::new<MetaField>(self.allocator);
         defer owned.deinit(self.allocator);
-        if try self.public_fields(tree, owner, &var owned) |failed| {
-            failed.deinit(self.allocator);
+        if try self.public_fields(tree, owner, &var owned) {
+            self.clear_failure();
             continue;
         }
         var field_index = 0;
@@ -1510,39 +1512,39 @@ fn (self: &var Checker) check_generic_instantiation(
     function: FunctionHandle,
     subst: Subst,
     values: &array::Array<Name>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     errdefer subst.deinit(self.allocator);
     var done = false;
-    if try self.enter_instantiation(tree, function, &subst, values, &var done) |failed| {
+    if try self.enter_instantiation(tree, function, &subst, values, &var done) {
         subst.deinit(self.allocator);
-        return move failed;
+        return true;
     }
     if done {
         subst.deinit(self.allocator);
-        return null;
+        return false;
     }
     let env = try self.store.new_scope(null);
     let previous = try self.enter_function(function, move subst);
     let previous_values = try self.enter_comptime_values(function, values);
-    if try self.define_params(tree, function, env, true) |failed| {
+    if try self.define_params(tree, function, env, true) {
         self.comptime_values.restore(previous_values);
         self.restore_function(previous);
         self.instantiation_depth = self.instantiation_depth - 1;
-        return move failed;
+        return true;
     }
     let body = self.functions.at(function.index).body;
     if body |block| {
-        if try self.check_block(tree, env, block) |failed| {
+        if try self.check_block(tree, env, block) {
             self.comptime_values.restore(previous_values);
             self.restore_function(previous);
             self.instantiation_depth = self.instantiation_depth - 1;
-            return move failed;
+            return true;
         }
     }
     self.comptime_values.restore(previous_values);
     self.restore_function(previous);
     self.instantiation_depth = self.instantiation_depth - 1;
-    return null;
+    return false;
 }
 
 fn max_instantiation_depth() -> i64 {
@@ -1555,7 +1557,7 @@ fn (self: &var Checker) enter_instantiation(
     subst: &Subst,
     values: &array::Array<Name>,
     done: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     done.* = false;
     let name = self.functions.at(function.index).name;
     var key = try self.names.copy(name);
@@ -1609,43 +1611,43 @@ fn (self: &var Checker) enter_instantiation(
     let key_bytes = key.as_bytes();
     if self.checked_instances.get(key_bytes) orelse false {
         done.* = true;
-        return null;
+        return false;
     }
     let allocator = self.allocator;
     if self.instantiation_depth >= max_instantiation_depth() {
         done.* = true;
         let key_name = try self.names.intern(key_bytes);
         let elided = try self.names.elide(key_name);
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "move error: generic instantiation nested deeper than %d at `%s`",
             Arg::Int(max_instantiation_depth()), Arg::Str(elided)
         );
     }
     try put_flag(allocator, &var self.checked_instances, key_bytes, true);
     self.instantiation_depth = self.instantiation_depth + 1;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_generic_wrapper_type_args(
     tree: &ast::Ast,
     name: Name,
     type_args: &array::Array<Name>
-) -> !?diagnostic::Diagnostic {
-    if self.names.is(name, "std::array::Array") {
+) -> !bool {
+    if same_name(name, self.common.array_base_name) {
         return self.reject_array_element_type(tree, type_args.get_or_panic(0));
     }
-    if self.names.is(name, "std::map::Map") {
+    if same_name(name, self.common.map_base_name) {
         let joined = try self.join_type_args(type_args);
         var ignored = array::new<Name>(self.allocator);
         defer ignored.deinit(self.allocator);
-        if try self.checked_map_args(tree, joined, &var ignored) |failed| {
-            return move failed;
+        if try self.checked_map_args(tree, joined, &var ignored) {
+            return true;
         }
     }
     if self.names.is(name, "std::io::spawn") {
         let state = type_args.get_or_panic(0);
         if try self.view_carrying_type(state) or try self.capability_carrying_type(state) {
-            return try self.error1(
+            return self.fail1(
                 tree, ast::zero_span(),
                 "borrow error: `std::io::spawn` state `%s` must own its data and contain no Io or Allocator",
                 Arg::Str(state)
@@ -1656,36 +1658,36 @@ fn (self: &var Checker) check_generic_wrapper_type_args(
         return self.check_thread_round_type_arg(tree, name, "element", type_args.get_or_panic(0));
     }
     if self.names.is(name, "std::thread::each_with") or self.names.is(name, "std::thread::each_lane_with") {
-        if try self.check_thread_round_type_arg(tree, name, "element", type_args.get_or_panic(0)) |failed| {
-            return move failed;
+        if try self.check_thread_round_type_arg(tree, name, "element", type_args.get_or_panic(0)) {
+            return true;
         }
         return self.check_thread_round_type_arg(tree, name, "state", type_args.get_or_panic(1));
     }
     if self.names.is(name, "std::thread::each_shared") or self.names.is(name, "std::thread::each_lane_shared") {
-        if try self.check_thread_round_type_arg(tree, name, "element", type_args.get_or_panic(0)) |failed| {
-            return move failed;
+        if try self.check_thread_round_type_arg(tree, name, "element", type_args.get_or_panic(0)) {
+            return true;
         }
         return self.check_thread_shared_context_type_arg(tree, name, type_args.get_or_panic(1));
     }
     if self.names.is(name, "std::thread::each_with_shared") or self.names.is(name, "std::thread::each_lane_with_shared") {
-        if try self.check_thread_round_type_arg(tree, name, "element", type_args.get_or_panic(0)) |failed| {
-            return move failed;
+        if try self.check_thread_round_type_arg(tree, name, "element", type_args.get_or_panic(0)) {
+            return true;
         }
-        if try self.check_thread_shared_context_type_arg(tree, name, type_args.get_or_panic(1)) |failed| {
-            return move failed;
+        if try self.check_thread_shared_context_type_arg(tree, name, type_args.get_or_panic(1)) {
+            return true;
         }
         return self.check_thread_round_type_arg(tree, name, "state", type_args.get_or_panic(2));
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_thread_shared_context_type_arg(
     tree: &ast::Ast,
     name: Name,
     type_arg: Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if try self.borrow_carrying_type(type_arg) or try self.capability_carrying_type(type_arg) {
-        return try self.error2(
+        return self.fail2(
             tree,
             ast::zero_span(),
             "borrow error: `%s` context `%s` must contain no borrow, Io or Allocator",
@@ -1693,7 +1695,7 @@ fn (self: &var Checker) check_thread_shared_context_type_arg(
             Arg::Str(type_arg)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_thread_round_type_arg(
@@ -1701,16 +1703,16 @@ fn (self: &var Checker) check_thread_round_type_arg(
     name: Name,
     role: []u8,
     type_arg: Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if try self.view_carrying_type(type_arg) or try self.capability_carrying_type(type_arg) {
         var message = try string::from_bytes(self.allocator, "borrow error: `%s` ");
         defer message.deinit(self.allocator);
         try message.append_bytes(self.allocator, role);
         try message.append_bytes(self.allocator, " `%s` must own its data and contain no Io or Allocator");
         let format = message.as_bytes();
-        return try self.error2(tree, ast::zero_span(), format, Arg::Str(name), Arg::Str(type_arg));
+        return self.fail2(tree, ast::zero_span(), format, Arg::Str(name), Arg::Str(type_arg));
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) join_type_args(type_args: &array::Array<Name>) -> !Name {

@@ -1,6 +1,4 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
-import std::array;
 
 pub struct ArenaAtSource {
     pub target: ?BindingHandle,
@@ -17,96 +15,178 @@ fn (self: &var Checker) check_let_stmt(
     tree: &var ast::Ast,
     env: ScopeHandle,
     statement: ast::LetStmt
-) -> !?diagnostic::Diagnostic {
-    if try self.check_let_stmt_form(tree, env, statement) |failed| {
-        return move failed;
+) -> !bool {
+    if try self.check_let_stmt_form(tree, env, statement) {
+        return true;
     }
     let retained = tree.texts.at(statement.name.node);
     let name = retained.as_bytes();
     if self.store.lookup_local(env, name) |handle| {
-        let known = self.binding(handle).decl_span;
+        let known = self.store.binding_decl_span(handle);
         if known.is_zero() {
-            let span = expression_span(tree, statement.value);
-            if self.store.binding_mut(handle) |value| {
-                value.decl_span = span;
-            }
+            try self.store.set_decl_span(handle, expression_span(tree, statement.value));
         }
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_let_stmt_form(
     tree: &var ast::Ast,
     env: ScopeHandle,
     statement: ast::LetStmt
-) -> !?diagnostic::Diagnostic {
-    if borrow_prefix(tree, statement.value) |borrow| {
-        return self.check_borrow_let_stmt(tree, env, statement, borrow);
+) -> !bool {
+    match tree.expressions.at(statement.value.node) {
+        Int(_) => return self.check_plain_let_stmt(tree, env, statement),
+        Float(_) => return self.check_plain_let_stmt(tree, env, statement),
+        String(_) => return self.check_plain_let_stmt(tree, env, statement),
+        CString(_) => return self.check_plain_let_stmt(tree, env, statement),
+        Bool(_) => return self.check_plain_let_stmt(tree, env, statement),
+        Null(_) => return self.check_plain_let_stmt(tree, env, statement),
+        Cast(_) => return self.check_plain_let_stmt(tree, env, statement),
+        VectorLiteral(_) => return self.check_plain_let_stmt(tree, env, statement),
+        BufferLiteral(_) => return self.check_plain_let_stmt(tree, env, statement),
+        Move(_) => return self.check_plain_let_stmt(tree, env, statement),
+        Comptime(_) => return self.check_plain_let_stmt(tree, env, statement),
+        Prefix(prefix) => {
+            if text_equals(tree, prefix.operator, "&") or text_equals(tree, prefix.operator, "&var") {
+                let copied = prefix;
+                return self.check_borrow_let_stmt(tree, env, statement, copied);
+            }
+            return self.check_plain_let_stmt(tree, env, statement);
+        },
+        _ => {},
     }
-    var box = self.new_box_borrow();
     var handled = false;
-    if try self.box_borrow_initializer(tree, env, statement.value, &var box, &var handled) |failed| {
-        return move failed;
+    match tree.expressions.at(statement.value.node) {
+        Call(_) => {
+            var box = self.new_box_borrow();
+            if try self.box_borrow_initializer(tree, env, statement.value, &var box, &var handled) {
+                return true;
+            }
+            if handled {
+                return self.check_box_borrow_let_stmt(tree, env, statement, box);
+            }
+            var view = self.new_string_view();
+            if try self.string_view_initializer(tree, env, statement.value, &var view) {
+                return self.check_string_view_let_stmt(tree, env, statement, view);
+            }
+            if try self.check_raw_view_let_stmt(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+            if try self.check_explicit_borrow_result_let_stmt(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+            if try self.check_returned_borrow_let_dispatch(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+            return self.check_plain_let_stmt(tree, env, statement);
+        },
+        Unsafe(_) => {
+            if try self.check_raw_pointer_borrow_let_stmt(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+            if try self.check_raw_view_let_stmt(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+        },
+        Try(_) => {
+            if try self.check_raw_pointer_borrow_let_stmt(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+            if try self.check_raw_view_let_stmt(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+            if try self.check_returned_borrow_let_dispatch(tree, env, statement, &var handled) {
+                return true;
+            }
+            if handled {
+                return false;
+            }
+        },
+        _ => {},
+    }
+    if try self.check_capture_let_stmt(tree, env, statement, &var handled) {
+        return true;
     }
     if handled {
-        return self.check_box_borrow_let_stmt(tree, env, statement, box);
+        return false;
     }
-    var view = self.new_string_view();
-    if try self.string_view_initializer(tree, env, statement.value, &var view) {
-        return self.check_string_view_let_stmt(tree, env, statement, view);
-    }
-    if try self.check_raw_pointer_borrow_let_stmt(tree, env, statement, &var handled) |failed| {
-        return move failed;
-    }
-    if handled {
-        return null;
-    }
-    if try self.check_raw_view_let_stmt(tree, env, statement, &var handled) |failed| {
-        return move failed;
-    }
-    if handled {
-        return null;
-    }
-    if try self.check_explicit_borrow_result_let_stmt(tree, env, statement, &var handled) |failed| {
-        return move failed;
-    }
-    if handled {
-        return null;
-    }
-    var sources = array::new<BorrowSource>(self.allocator);
-    defer sources.deinit(self.allocator);
+    return self.check_plain_let_stmt(tree, env, statement);
+}
+
+fn (self: &var Checker) check_returned_borrow_let_dispatch(
+    tree: &var ast::Ast,
+    env: ScopeHandle,
+    statement: ast::LetStmt,
+    handled: &var bool
+) -> !bool {
+    let base = self.borrow_sources_buf.len();
     var returned = ReturnedBorrow { elem: empty_name(), mutable: false };
-    if try self.returned_borrow_initializer(tree, env, statement.value, &var sources, &var returned, &var handled) |failed| {
-        return move failed;
+    if try self.returned_borrow_initializer(tree, env, statement.value, &var returned, handled) {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return true;
     }
-    if handled {
-        return self.check_returned_borrow_let_stmt(tree, env, statement, &sources, returned.elem, returned.mutable);
+    if handled.* {
+        let failed = try self.check_returned_borrow_let_stmt_range(
+            tree, env, statement, base, self.borrow_sources_buf.len(), returned.elem, returned.mutable
+        );
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return failed;
     }
-    if try self.check_capture_let_stmt(tree, env, statement, &var handled) |failed| {
-        return move failed;
+    while self.borrow_sources_buf.len() > base {
+        let _ = self.borrow_sources_buf.pop();
     }
-    if handled {
-        return null;
-    }
+    return false;
+}
+
+fn (self: &var Checker) check_plain_let_stmt(
+    tree: &var ast::Ast,
+    env: ScopeHandle,
+    statement: ast::LetStmt
+) -> !bool {
     var type_name = empty_name();
-    if try self.move_expr(tree, env, statement.value, &var type_name) |failed| {
-        return move failed;
+    if try self.move_expr(tree, env, statement.value, &var type_name) {
+        return true;
     }
     if statement.type_name |declared| {
         type_name = try self.names.intern_type(tree, declared);
     }
-    if try self.reject_stored_optional(tree, type_name) |failed| {
-        return move failed;
+    if try self.reject_stored_optional(tree, type_name) {
+        return true;
     }
     let name = try self.names.intern_text(tree, statement.name);
     var value = self.store.new_binding(name, type_name);
-    errdefer value.deinit(self.allocator);
     value.mutable = statement.mutable;
     value.decl_span = expression_span(tree, statement.value);
-    let handle = try self.store.retain(move value);
+    let handle = try self.store.retain(value);
     try self.set_arena_provenance(tree, env, handle, statement.value);
-    if try self.attach_alloc_provenance(tree, handle) |failed| {
-        return move failed;
+    if try self.attach_alloc_provenance(tree, handle) {
+        return true;
     }
     return self.define_retained(env, handle);
 }
@@ -116,49 +196,64 @@ fn (self: &var Checker) check_explicit_borrow_result_let_stmt(
     env: ScopeHandle,
     statement: ast::LetStmt,
     handled: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = true;
     var source = ArenaAtSource { target: null, field: empty_name(), elem: empty_name() };
-    if try self.arena_at_borrow_source(tree, env, statement.value, &var source) |failed| {
-        return move failed;
+    if try self.arena_at_borrow_source(tree, env, statement.value, &var source) {
+        return true;
     }
     if source.target |target| {
-        var sources = array::new<BorrowSource>(self.allocator);
-        defer sources.deinit(self.allocator);
-        try sources.append(self.allocator, BorrowSource { target: target, field: source.field });
-        return self.check_explicit_returned_borrow_let_stmt(tree, env, statement, &sources, source.elem, false);
+        let base = self.borrow_sources_buf.len();
+        try self.borrow_sources_buf.append(self.allocator, BorrowSource { target: target, field: source.field });
+        let failed = try self.check_explicit_returned_borrow_let_stmt_range(
+            tree, env, statement, base, self.borrow_sources_buf.len(), source.elem, false
+        );
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return failed;
     }
-    var sources = array::new<BorrowSource>(self.allocator);
-    defer sources.deinit(self.allocator);
+    let base = self.borrow_sources_buf.len();
     var returned = ReturnedBorrow { elem: empty_name(), mutable: false };
     var recognized = false;
     if try self.explicit_returned_borrow_initializer(
-        tree, env, statement.value, &var sources, &var returned, &var recognized
-    ) |failed| {
-        return move failed;
+        tree, env, statement.value, &var returned, &var recognized
+    ) {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return true;
     }
     if !recognized {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
         handled.* = false;
-        return null;
+        return false;
     }
-    return self.check_explicit_returned_borrow_let_stmt(tree, env, statement, &sources, returned.elem, returned.mutable);
+    let failed = try self.check_explicit_returned_borrow_let_stmt_range(
+        tree, env, statement, base, self.borrow_sources_buf.len(), returned.elem, returned.mutable
+    );
+    while self.borrow_sources_buf.len() > base {
+        let _ = self.borrow_sources_buf.pop();
+    }
+    return failed;
 }
 
 fn (self: &var Checker) explicit_returned_borrow_initializer(
     tree: &var ast::Ast,
     env: ScopeHandle,
     expression: ast::Expression,
-    sources: &var array::Array<BorrowSource>,
     returned: &var ReturnedBorrow,
     recognized: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     recognized.* = false;
-    let call = call_expr(tree, expression) orelse return null;
-    let called = try self.called_user_function(tree, env, call.callee) orelse return null;
+    let call = call_expr(tree, expression) orelse return false;
+    let called = try self.called_user_function(tree, env, call.callee) orelse return false;
     if !self.names.is_explicit_borrow(self.return_type_name(called.function)) {
-        return null;
+        return false;
     }
-    return self.returned_borrow_initializer(tree, env, expression, sources, returned, recognized);
+    return self.returned_borrow_initializer(tree, env, expression, returned, recognized);
 }
 
 fn (self: &var Checker) arena_at_borrow_source(
@@ -166,30 +261,30 @@ fn (self: &var Checker) arena_at_borrow_source(
     env: ScopeHandle,
     expression: ast::Expression,
     out: &var ArenaAtSource
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     out.target = null;
-    let call = call_expr(tree, expression) orelse return null;
-    let field = field_expr(tree, call.callee) orelse return null;
+    let call = call_expr(tree, expression) orelse return false;
+    let field = field_expr(tree, call.callee) orelse return false;
     if field.namespace or !text_equals(tree, field.name, "at") {
-        return null;
+        return false;
     }
     var receiver_type = empty_name();
-    if try self.read_expr(tree, env, field.receiver, &var receiver_type) |failed| {
-        failed.deinit(self.allocator);
-        return null;
+    if try self.read_expr(tree, env, field.receiver, &var receiver_type) {
+        self.clear_failure();
+        return false;
     }
     let borrowed = try self.names.borrowed_value(receiver_type);
-    let parts = try self.names.split_generic(borrowed) orelse return null;
+    let parts = try self.names.split_generic(borrowed) orelse return false;
     if !self.names.is(parts.base, "std::arena::Arena") {
-        return null;
+        return false;
     }
     var target = self.new_borrow_target();
-    if try self.borrow_target(tree, env, field.receiver, &var target) |failed| {
-        return move failed;
+    if try self.borrow_target(tree, env, field.receiver, &var target) {
+        return true;
     }
     var result = empty_name();
-    if try self.read_expr(tree, env, expression, &var result) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, expression, &var result) {
+        return true;
     }
     let result_parts = try self.names.explicit_borrow(result);
     var accepted = false;
@@ -197,7 +292,7 @@ fn (self: &var Checker) arena_at_borrow_source(
         accepted = !borrow.mutable and same_name(borrow.inner, parts.args);
     }
     if !accepted {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "arena error: Arena.at must return &%s, got %s",
             Arg::Str(parts.args), Arg::Str(result)
         );
@@ -205,7 +300,7 @@ fn (self: &var Checker) arena_at_borrow_source(
     out.target = target.value;
     out.field = target.field;
     out.elem = parts.args;
-    return null;
+    return false;
 }
 
 pub struct WrappedPayload {
@@ -213,25 +308,25 @@ pub struct WrappedPayload {
     pub error_union: bool,
 }
 
-fn (self: &var Checker) reject_stored_optional(tree: &ast::Ast, type_name: Name) -> !?diagnostic::Diagnostic {
-    let wrapped = try self.wrapped_payload_elem(type_name) orelse return null;
+fn (self: &var Checker) reject_stored_optional(tree: &ast::Ast, type_name: Name) -> !bool {
+    let wrapped = try self.wrapped_payload_elem(type_name) orelse return false;
     let elem = wrapped.elem;
-    if self.names.starts_with(elem, "&") or try self.view_carrying_type(elem) or
+    if self.names.is_explicit_borrow(elem) or try self.view_carrying_type(elem) or
         try self.value_type_needs_consume(self.allocator, elem) {
         if wrapped.error_union {
-            return try self.error1(
+            return self.fail1(
                 tree, ast::zero_span(),
                 "move error: error union `%s` must be consumed where it is produced (capture, catch, or try)",
                 Arg::Str(type_name)
             );
         }
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(),
             "move error: optional `%s` must be consumed where it is produced (capture or orelse)",
             Arg::Str(type_name)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) wrapped_payload_elem(type_name: Name) -> !?WrappedPayload {
@@ -250,43 +345,62 @@ fn (self: &var Checker) check_capture_let_stmt(
     env: ScopeHandle,
     statement: ast::LetStmt,
     handled: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = true;
-    var sources = array::new<BorrowSource>(self.allocator);
-    defer sources.deinit(self.allocator);
+    let base = self.borrow_sources_buf.len();
     var elem = empty_name();
     var recognized = false;
-    if try self.struct_capture_initializer(tree, env, statement.value, &var sources, &var elem, &var recognized) |failed| {
-        return move failed;
+    if try self.struct_capture_initializer(tree, env, statement.value, &var elem, &var recognized) {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return true;
     }
     if recognized {
-        return self.check_returned_borrow_let_stmt(tree, env, statement, &sources, elem, false);
+        let failed = try self.check_returned_borrow_let_stmt_range(
+            tree, env, statement, base, self.borrow_sources_buf.len(), elem, false
+        );
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return failed;
     }
     var found = false;
     var view_type = empty_name();
-    if try self.view_initializer(tree, env, statement.value, &var sources, &var view_type, &var found) |failed| {
-        return move failed;
+    if try self.view_initializer(tree, env, statement.value, &var view_type, &var found) {
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return true;
     }
     if found {
-        return self.check_returned_borrow_let_stmt(tree, env, statement, &sources, view_type, false);
+        let failed = try self.check_returned_borrow_let_stmt_range(
+            tree, env, statement, base, self.borrow_sources_buf.len(), view_type, false
+        );
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        return failed;
+    }
+    while self.borrow_sources_buf.len() > base {
+        let _ = self.borrow_sources_buf.pop();
     }
     handled.* = false;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) struct_capture_initializer(
     tree: &var ast::Ast,
     env: ScopeHandle,
     expression: ast::Expression,
-    sources: &var array::Array<BorrowSource>,
     elem: &var Name,
     recognized: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     recognized.* = false;
-    let head = struct_literal_head(tree, expression) orelse return null;
+    let head = struct_literal_head(tree, expression) orelse return false;
     let type_name = try self.names.intern_text(tree, head.type_name);
     if !try self.view_capture_struct_type(type_name) {
-        return null;
+        return false;
     }
     var captures = false;
     var index = 0;
@@ -297,7 +411,7 @@ fn (self: &var Checker) struct_capture_initializer(
         index = index + 1;
     }
     if !captures {
-        return null;
+        return false;
     }
     recognized.* = true;
     var ignored = empty_name();
@@ -305,103 +419,113 @@ fn (self: &var Checker) struct_capture_initializer(
     while struct_literal_field_at(tree, expression, index) |field| {
         index = index + 1;
         if try self.borrow_class_view_root(tree, env, field.value) |view| {
-            if try self.read_expr(tree, env, field.value, &var ignored) |failed| {
-                return move failed;
+            if try self.read_expr(tree, env, field.value, &var ignored) {
+                return true;
             }
-            try sources.append(self.allocator, BorrowSource { target: view, field: empty_name() });
+            try self.borrow_sources_buf.append(self.allocator, BorrowSource { target: view, field: empty_name() });
             continue;
         }
-        if try self.move_expr(tree, env, field.value, &var ignored) |failed| {
-            return move failed;
+        if try self.move_expr(tree, env, field.value, &var ignored) {
+            return true;
         }
     }
     elem.* = type_name;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) view_initializer(
     tree: &var ast::Ast,
     env: ScopeHandle,
     expression: ast::Expression,
-    sources: &var array::Array<BorrowSource>,
     view_type: &var Name,
     found: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     found.* = false;
-    var roots = array::new<BindingHandle>(self.allocator);
-    defer roots.deinit(self.allocator);
-    try self.borrow_class_view_roots(tree, env, expression, &var roots);
-    if roots.len() == 0 {
-        return null;
+    let roots_base = self.view_roots_buf.len();
+    try self.borrow_class_view_roots(tree, env, expression);
+    if self.view_roots_buf.len() == roots_base {
+        return false;
     }
-    if try self.read_expr(tree, env, expression, view_type) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, expression, view_type) {
+        while self.view_roots_buf.len() > roots_base {
+            let _ = self.view_roots_buf.pop();
+        }
+        return true;
     }
-    var index = 0;
-    while roots.get(index) |root| {
+    var index = roots_base;
+    let total = self.view_roots_buf.len();
+    while index < total {
+        let root = self.view_roots_buf.get_or_panic(index);
         index = index + 1;
-        try sources.append(self.allocator, BorrowSource { target: root, field: empty_name() });
+        try self.borrow_sources_buf.append(self.allocator, BorrowSource { target: root, field: empty_name() });
+    }
+    while self.view_roots_buf.len() > roots_base {
+        let _ = self.view_roots_buf.pop();
     }
     found.* = true;
-    return null;
+    return false;
 }
 
-fn (self: &var Checker) attach_alloc_provenance(tree: &ast::Ast, value: BindingHandle) -> !?diagnostic::Diagnostic {
+fn (self: &var Checker) attach_alloc_provenance(tree: &ast::Ast, value: BindingHandle) -> !bool {
     if self.pending_alloc_taints.len() == 0 {
-        return null;
+        return false;
     }
-    var sources = array::new<BorrowSource>(self.allocator);
-    defer sources.deinit(self.allocator);
+    let base = self.borrow_sources_buf.len();
     while self.pending_alloc_taints.pop() |taint| {
-        try sources.append(self.allocator, BorrowSource { target: taint.alloc, field: empty_name() });
+        try self.borrow_sources_buf.append(self.allocator, BorrowSource { target: taint.alloc, field: empty_name() });
     }
-    var index = 0;
-    var last = sources.len() - 1;
+    var index = base;
+    var last = self.borrow_sources_buf.len() - 1;
     while index < last {
-        try sources.swap(index, last);
+        try self.borrow_sources_buf.swap(index, last);
         index = index + 1;
         last = last - 1;
     }
-    return self.bind_borrow_sources(tree, value, &sources, false);
+    let failed = try self.bind_borrow_sources_range(tree, value, base, self.borrow_sources_buf.len(), false);
+    while self.borrow_sources_buf.len() > base {
+        let _ = self.borrow_sources_buf.pop();
+    }
+    return failed;
 }
 
-fn (self: &var Checker) bind_borrow_sources(
+fn (self: &var Checker) bind_borrow_sources_range(
     tree: &ast::Ast,
     value: BindingHandle,
-    sources: &array::Array<BorrowSource>,
+    start: i64,
+    end: i64,
     mutable: bool
-) -> !?diagnostic::Diagnostic {
-    var index = 0;
-    while sources.get(index) |source| {
-        if try self.check_borrow_conflict_for_field(tree, null, source.target, source.field, mutable) |failed| {
-            return move failed;
+) -> !bool {
+    var index = start;
+    while index < end {
+        let source = self.borrow_sources_buf.get_or_panic(index);
+        if try self.check_borrow_conflict_for_field(tree, null, source.target, source.field, mutable) {
+            return true;
         }
         try self.activate_borrow(source.target, source.field, mutable);
         try self.append_borrow_target(value, source);
         index = index + 1;
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) append_borrow_target(value: BindingHandle, source: BorrowSource) -> !void {
-    let allocator = self.allocator;
-    if self.store.binding_mut(value) |record| {
-        return record.borrow_targets.append(allocator, source);
+    if same_name(self.store.binding_type(value), self.common.allocator_name) {
+        self.func_has_tied_allocator = true;
     }
-    return;
+    return self.store.append_borrow_target(value, source);
 }
 
-fn (self: &var Checker) check_returned_borrow_let_stmt(
+fn (self: &var Checker) check_returned_borrow_let_stmt_range(
     tree: &var ast::Ast,
     env: ScopeHandle,
     statement: ast::LetStmt,
-    sources: &array::Array<BorrowSource>,
+    start: i64,
+    end: i64,
     elem: Name,
     mutable: bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let name = try self.names.intern_text(tree, statement.name);
     var value = self.store.new_binding(name, elem);
-    errdefer value.deinit(self.allocator);
     value.mutable = statement.mutable;
     value.decl_span = expression_span(tree, statement.value);
     value.mut_borrow = mutable;
@@ -409,49 +533,52 @@ fn (self: &var Checker) check_returned_borrow_let_stmt(
         value.borrowed_param = true;
         value.local_borrow = true;
     }
-    let handle = try self.store.retain(move value);
-    if try self.bind_borrow_sources(tree, handle, sources, mutable) |failed| {
-        return move failed;
+    let handle = try self.store.retain(value);
+    if try self.bind_borrow_sources_range(tree, handle, start, end, mutable) {
+        return true;
     }
-    if try self.attach_future_capability_provenance(tree, env, handle, statement.value) |failed| {
-        return move failed;
+    if try self.attach_future_capability_provenance(tree, env, handle, statement.value) {
+        return true;
     }
-    if try self.attach_alloc_provenance(tree, handle) |failed| {
-        return move failed;
+    if try self.attach_alloc_provenance(tree, handle) {
+        return true;
     }
     return self.define_retained(env, handle);
 }
 
-fn (self: &var Checker) define_retained(env: ScopeHandle, handle: BindingHandle) -> !?diagnostic::Diagnostic {
-    let owner_type = try self.value_type_needs_consume(self.allocator, self.binding(handle).type_name);
-    if self.store.binding_mut(handle) |record| {
-        record.owner_type = owner_type;
+fn (self: &var Checker) define_retained(env: ScopeHandle, handle: BindingHandle) -> !bool {
+    let type_name = self.store.binding_type(handle);
+    if same_name(type_name, self.common.allocator_name) and
+        self.store.binding_borrowed_param(handle) and self.has_borrow_targets(handle) {
+        self.func_has_tied_allocator = true;
     }
-    let retained = name_text(&self.names, self.binding(handle).name);
+    let owner_type = try self.value_type_needs_consume(self.allocator, type_name);
+    try self.store.set_owner_type(handle, owner_type);
+    let retained = name_text(&self.names, self.store.binding_name(handle));
     let bytes = retained.as_bytes();
-    try self.store.define_handle(self.allocator, env, bytes, handle);
-    return null;
+    try self.store.define_handle(env, bytes, handle);
+    return false;
 }
 
-fn (self: &var Checker) check_explicit_returned_borrow_let_stmt(
+fn (self: &var Checker) check_explicit_returned_borrow_let_stmt_range(
     tree: &var ast::Ast,
     env: ScopeHandle,
     statement: ast::LetStmt,
-    sources: &array::Array<BorrowSource>,
+    start: i64,
+    end: i64,
     elem: Name,
     mutable: bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let name = try self.names.intern_text(tree, statement.name);
     var value = self.store.new_binding(name, elem);
-    errdefer value.deinit(self.allocator);
     value.mutable = statement.mutable;
     value.decl_span = expression_span(tree, statement.value);
     value.borrowed_param = true;
     value.local_borrow = true;
     value.mut_borrow = mutable;
-    let handle = try self.store.retain(move value);
-    if try self.bind_borrow_sources(tree, handle, sources, mutable) |failed| {
-        return move failed;
+    let handle = try self.store.retain(value);
+    if try self.bind_borrow_sources_range(tree, handle, start, end, mutable) {
+        return true;
     }
     return self.define_retained(env, handle);
 }
@@ -465,17 +592,16 @@ fn (self: &var Checker) returned_borrow_initializer(
     tree: &var ast::Ast,
     env: ScopeHandle,
     expression: ast::Expression,
-    sources: &var array::Array<BorrowSource>,
     returned: &var ReturnedBorrow,
     recognized: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     recognized.* = false;
     if try_expr(tree, expression) |attempt| {
         return self.unwrapped_borrow_initializer(
-            tree, env, attempt.value, true, sources, returned, recognized);
+            tree, env, attempt.value, true, returned, recognized);
     }
     return self.unwrapped_borrow_initializer(
-        tree, env, expression, false, sources, returned, recognized);
+        tree, env, expression, false, returned, recognized);
 }
 
 fn (self: &var Checker) unwrapped_borrow_initializer(
@@ -483,12 +609,11 @@ fn (self: &var Checker) unwrapped_borrow_initializer(
     env: ScopeHandle,
     expression: ast::Expression,
     unwrapped: bool,
-    sources: &var array::Array<BorrowSource>,
     returned: &var ReturnedBorrow,
     recognized: &var bool
-) -> !?diagnostic::Diagnostic {
-    let call = call_expr(tree, expression) orelse return null;
-    let called = try self.called_user_function(tree, env, call.callee) orelse return null;
+) -> !bool {
+    let call = call_expr(tree, expression) orelse return false;
+    let called = try self.called_user_function(tree, env, call.callee) orelse return false;
     let ret_name = self.return_type_name(called.function);
     var payload = ret_name;
     if unwrapped {
@@ -502,49 +627,44 @@ fn (self: &var Checker) unwrapped_borrow_initializer(
     if try self.names.explicit_borrow(ret_name) |parts| {
         mutable = parts.mutable;
         elem = parts.inner;
+    } else if self.capability_return(ret_name) {
+        allocator_return = true;
+        mutable = !same_name(ret_name, self.common.io_name);
+        elem = ret_name;
+    } else if self.tied_struct_return(ret_name) {
+        tied_struct = true;
+        mutable = !self.task_set_return(ret_name);
+        allocator_return = self.task_set_return(ret_name);
+        elem = try self.view_carrier_payload(ret_name);
+    } else if self.names.is_view_type(payload) or try self.view_capture_struct_type(payload) {
+        view_return = true;
+        elem = payload;
     } else {
-        if self.capability_return(ret_name) {
-            allocator_return = true;
-            mutable = !self.names.is(ret_name, "Io");
-            elem = ret_name;
-        } else {
-            if self.tied_struct_return(ret_name) {
-                tied_struct = true;
-                mutable = !self.task_set_return(ret_name);
-                allocator_return = self.task_set_return(ret_name);
-                elem = try self.view_carrier_payload(ret_name);
-            } else {
-                if self.names.is_view_type(payload) or try self.view_capture_struct_type(payload) {
-                    view_return = true;
-                    elem = payload;
-                } else {
-                    return null;
-                }
-            }
-        }
+        return false;
     }
+    let before = self.borrow_sources_buf.len();
     if try self.call_borrow_return_sources(
-        tree, env, called.name, called.function, call, mutable, allocator_return, view_return, sources
-    ) |failed| {
-        return move failed;
+        tree, env, called.name, called.function, call, mutable, allocator_return, view_return
+    ) {
+        return true;
     }
-    if sources.len() == 0 {
+    if self.borrow_sources_buf.len() == before {
         if allocator_return or view_return or tied_struct {
-            return null;
+            return false;
         }
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "borrow error: `%s` borrowed return has no source parameter",
             Arg::Str(called.name)
         );
     }
     var ignored = empty_name();
-    if try self.check_tied_factory_call(tree, env, called.name, call, &var ignored) |failed| {
-        return move failed;
+    if try self.check_tied_factory_call(tree, env, called.name, call, &var ignored) {
+        return true;
     }
     returned.elem = elem;
     returned.mutable = mutable;
     recognized.* = true;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) attach_future_capability_provenance(
@@ -552,26 +672,29 @@ fn (self: &var Checker) attach_future_capability_provenance(
     env: ScopeHandle,
     value: BindingHandle,
     expression: ast::Expression
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if try_expr(tree, expression) |attempt| {
         return self.attach_future_capability_provenance(tree, env, value, attempt.value);
     }
-    let call = call_expr(tree, expression) orelse return null;
-    let called = try self.called_user_function(tree, env, call.callee) orelse return null;
+    let call = call_expr(tree, expression) orelse return false;
+    let called = try self.called_user_function(tree, env, call.callee) orelse return false;
     let ret_name = self.return_type_name(called.function);
     if !self.tied_struct_return(ret_name) or self.task_set_return(ret_name) {
-        return null;
+        return false;
     }
-    var sources = array::new<BorrowSource>(self.allocator);
-    defer sources.deinit(self.allocator);
+    let base = self.borrow_sources_buf.len();
     var index = 0;
     while arg_at(tree, call.args, index) |arg| {
         index = index + 1;
         let capability = self.tied_capability_arg(tree, env, arg) orelse continue;
-        try sources.append(
+        try self.borrow_sources_buf.append(
             self.allocator, BorrowSource { target: capability, field: empty_name() });
     }
-    return self.bind_borrow_sources(tree, value, &sources, false);
+    let failed = try self.bind_borrow_sources_range(tree, value, base, self.borrow_sources_buf.len(), false);
+    while self.borrow_sources_buf.len() > base {
+        let _ = self.borrow_sources_buf.pop();
+    }
+    return failed;
 }
 
 fn (self: &var Checker) check_tied_factory_call(
@@ -580,14 +703,14 @@ fn (self: &var Checker) check_tied_factory_call(
     name: Name,
     call: ast::CallExpr,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if type_apply_expr(tree, call.callee) |apply| {
         return self.check_type_apply_call_expr(tree, env, apply, call.args, true, out);
     }
     if ident_text(tree, call.callee) |text| {
         if self.lookup_text(tree, env, text) |value| {
-            let pointer = self.binding(value).type_name;
-            if self.name_is_function_pointer(pointer) {
+            let pointer = self.store.binding_type(value);
+            if self.names.is_function_pointer(pointer) {
                 return self.check_func_pointer_call(
                     tree, env, name, pointer, call.args, true, out);
             }
@@ -604,9 +727,8 @@ fn (self: &var Checker) call_borrow_return_sources(
     call: ast::CallExpr,
     mutable: bool,
     allocator_return: bool,
-    view_return: bool,
-    sources: &var array::Array<BorrowSource>
-) -> !?diagnostic::Diagnostic {
+    view_return: bool
+) -> !bool {
     var index = 0;
     while self.param_at(function, index) |param| {
         let position = index;
@@ -615,40 +737,40 @@ fn (self: &var Checker) call_borrow_return_sources(
         if !param.borrow or (mutable and !param.mut_borrow) {
             if allocator_return {
                 if self.tied_capability_arg(tree, env, arg) |alloc| {
-                    try sources.append(self.allocator, BorrowSource { target: alloc, field: empty_name() });
+                    try self.borrow_sources_buf.append(self.allocator, BorrowSource { target: alloc, field: empty_name() });
                 }
             }
             if view_return and self.names.is_view_type(param.type_name) {
                 if try self.borrow_class_view_root(tree, env, arg) |view| {
-                    try sources.append(self.allocator, BorrowSource { target: view, field: empty_name() });
+                    try self.borrow_sources_buf.append(self.allocator, BorrowSource { target: view, field: empty_name() });
                 }
             }
             continue;
         }
         var target = self.new_borrow_target();
         var found = false;
-        if try self.call_borrow_target(tree, env, arg, &var found, &var target) |failed| {
-            return move failed;
+        if try self.call_borrow_target(tree, env, arg, &var found, &var target) {
+            return true;
         }
         if found {
-            try sources.append(self.allocator, BorrowSource { target: target.value, field: target.field });
+            try self.borrow_sources_buf.append(self.allocator, BorrowSource { target: target.value, field: target.field });
             continue;
         }
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(),
             "borrow error: `%s` borrow source `%s` must be a local binding or direct field",
             Arg::Str(name), Arg::Str(param.name)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &Checker) tied_allocator_arg(tree: &ast::Ast, env: ScopeHandle, arg: ast::Expression) -> ?BindingHandle {
     let value = self.direct_assignment_root(tree, env, arg) orelse return null;
-    if !self.names.is(self.binding(value).type_name, "Allocator") {
+    if !same_name(self.store.binding_type(value), self.common.allocator_name) {
         return null;
     }
-    if !self.binding(value).borrowed_param or !self.has_borrow_targets(value) {
+    if !self.store.binding_borrowed_param(value) or !self.has_borrow_targets(value) {
         return null;
     }
     return value;
@@ -660,32 +782,25 @@ fn (self: &Checker) tied_capability_arg(
     arg: ast::Expression
 ) -> ?BindingHandle {
     let value = self.direct_assignment_root(tree, env, arg) orelse return null;
-    if !self.capability_return(self.binding(value).type_name) {
+    if !self.capability_return(self.store.binding_type(value)) {
         return null;
     }
-    if !self.binding(value).borrowed_param or !self.has_borrow_targets(value) {
+    if !self.store.binding_borrowed_param(value) or !self.has_borrow_targets(value) {
         return null;
     }
     return value;
 }
 
 pub fn (self: &Checker) capability_return(name: Name) -> bool {
-    return self.names.is(name, "Allocator") or self.names.is(name, "Io");
+    return self.names.is_capability(name);
 }
 
 pub fn (self: &Checker) tied_struct_return(name: Name) -> bool {
-    return self.names.is(name, "std::io::Future") or
-        self.names.is(name, "io::Future") or
-        self.names.ends_with(name, "!std::io::Future") or
-        self.names.ends_with(name, "!io::Future") or
-        self.task_set_return(name);
+    return self.names.is_tied_struct(name);
 }
 
 pub fn (self: &Checker) task_set_return(name: Name) -> bool {
-    return self.names.is(name, "std::io::TaskSet") or
-        self.names.is(name, "io::TaskSet") or
-        self.names.ends_with(name, "!std::io::TaskSet") or
-        self.names.ends_with(name, "!io::TaskSet");
+    return self.names.is_task_set(name);
 }
 
 fn (self: &var Checker) call_ties_allocator(
@@ -718,45 +833,49 @@ fn (self: &var Checker) called_user_function(
     env: ScopeHandle,
     callee: ast::Expression
 ) -> !?CalledFunction {
-    if ident_text(tree, callee) |text| {
-        let name = try self.names.intern_text(tree, text);
-        if self.lookup_text(tree, env, text) |value| {
-            let pointer = self.binding(value).type_name;
-            if self.name_is_function_pointer(pointer) {
-                let function = try self.function_pointer_handle(pointer) orelse return null;
-                return CalledFunction { name: name, function: function };
+    match tree.expressions.at(callee.node) {
+        Ident(ident) => {
+            if self.lookup_text(tree, env, ident.name) |value| {
+                let pointer = self.store.binding_type(value);
+                if self.names.is_function_pointer(pointer) {
+                    let function = try self.function_pointer_handle(pointer) orelse return null;
+                    let name = try self.names.intern_text(tree, ident.name);
+                    return CalledFunction { name: name, function: function };
+                }
             }
-        }
-        let function = self.function_for_text(tree, text) orelse return null;
-        return CalledFunction { name: name, function: function };
+            let function = self.function_for_text(tree, ident.name) orelse return null;
+            let name = self.functions.at(function.index).name;
+            return CalledFunction { name: name, function: function };
+        },
+        Field(_) => {
+            let name = try self.qualified_name(tree, callee) orelse return null;
+            let function = self.function_named(name) orelse return null;
+            return CalledFunction { name: name, function: function };
+        },
+        TypeApply(apply) => {
+            let copied = apply;
+            var target = empty_type_apply_target();
+            if try self.type_apply_target(tree, copied, &var target) {
+                self.clear_failure();
+                return null;
+            }
+            let function = self.function_named(target.name) orelse return null;
+            if self.static_param_count(function) == 0 {
+                return CalledFunction { name: target.name, function: function };
+            }
+            var subst = self.empty_subst();
+            defer subst.deinit(self.allocator);
+            if try self.generic_call_subst(tree, target.name, function, target.type_arg, &var subst) {
+                self.clear_failure();
+                return CalledFunction { name: target.name, function: function };
+            }
+            let values = try self.instance_values(function, target.type_arg);
+            defer values.deinit(self.allocator);
+            let instantiated = try self.instantiate_function_info(function, &subst, &values);
+            return CalledFunction { name: target.name, function: instantiated };
+        },
+        _ => return null,
     }
-    if field_expr(tree, callee) |_| {
-        let name = try self.qualified_name(tree, callee) orelse return null;
-        let function = self.function_named(name) orelse return null;
-        return CalledFunction { name: name, function: function };
-    }
-    if type_apply_expr(tree, callee) |apply| {
-        var target = empty_type_apply_target();
-        if try self.type_apply_target(tree, apply, &var target) |failed| {
-            failed.deinit(self.allocator);
-            return null;
-        }
-        let function = self.function_named(target.name) orelse return null;
-        if self.static_param_count(function) == 0 {
-            return CalledFunction { name: target.name, function: function };
-        }
-        var subst = self.empty_subst();
-        defer subst.deinit(self.allocator);
-        if try self.generic_call_subst(tree, target.name, function, target.type_arg, &var subst) |failed| {
-            failed.deinit(self.allocator);
-            return CalledFunction { name: target.name, function: function };
-        }
-        let values = try self.instance_values(function, target.type_arg);
-        defer values.deinit(self.allocator);
-        let instantiated = try self.instantiate_function_info(function, &subst, &values);
-        return CalledFunction { name: target.name, function: instantiated };
-    }
-    return null;
 }
 
 pub struct StringView {
@@ -775,21 +894,22 @@ fn (self: &var Checker) check_string_view_let_stmt(
     env: ScopeHandle,
     statement: ast::LetStmt,
     view: StringView
-) -> !?diagnostic::Diagnostic {
-    if try self.check_string_view_initializer_shape(tree, statement.value) |failed| {
-        return move failed;
+) -> !bool {
+    if try self.check_string_view_initializer_shape(tree, statement.value) {
+        return true;
     }
-    let target = self.binding(view.target);
-    var viewed = target.type_name;
+    let target_type = self.store.binding_type(view.target);
+    var viewed = target_type;
     if !is_empty(view.path) {
-        viewed = self.field_path_type(target.type_name, view.path) orelse target.type_name;
+        viewed = self.field_path_type(target_type, view.path) orelse target_type;
     }
-    if view.mutable and !target.mutable and !(target.borrowed_param and target.mut_borrow) {
+    if view.mutable and !self.store.binding_mutable(view.target) and
+        !(self.store.binding_borrowed_param(view.target) and self.store.binding_mut_borrow(view.target)) {
         var kind = "String";
-        if self.names.is_buffer_type(target.type_name) {
+        if self.names.is_buffer_type(target_type) {
             kind = "buffer";
         }
-        if self.names.is_array_type(target.type_name) {
+        if self.names.is_array_type(target_type) {
             kind = "Array";
         }
         let kind_name = try self.names.intern(kind);
@@ -798,25 +918,24 @@ fn (self: &var Checker) check_string_view_let_stmt(
             method_text = "as_mut_slice";
         }
         let method = try self.names.intern(method_text);
-        return try self.error3(
+        return self.fail3(
             tree, ast::zero_span(), "string error: `%s.%s` requires mutable %s binding",
             Arg::Str(kind_name), Arg::Str(method), Arg::Str(kind_name)
         );
     }
-    if try self.check_borrow_conflict_for_field(tree, env, view.target, view.path, view.mutable) |failed| {
-        return move failed;
+    if try self.check_borrow_conflict_for_field(tree, env, view.target, view.path, view.mutable) {
+        return true;
     }
     try self.activate_borrow(view.target, view.path, view.mutable);
     let name = try self.names.intern_text(tree, statement.name);
     let view_type = try self.names.view_of_type(viewed);
     var value = self.store.new_binding(name, view_type);
-    errdefer value.deinit(self.allocator);
     value.borrowed_param = true;
     value.local_borrow = true;
-    try value.borrow_targets.append(self.allocator, BorrowSource { target: view.target, field: view.path });
     value.mut_borrow = view.mutable;
-    let _ = try self.define(env, move value);
-    return null;
+    let handle = try self.store.retain(value);
+    try self.append_borrow_target(handle, BorrowSource { target: view.target, field: view.path });
+    return self.define_retained(env, handle);
 }
 
 fn (self: &var Checker) check_raw_pointer_borrow_let_stmt(
@@ -824,30 +943,29 @@ fn (self: &var Checker) check_raw_pointer_borrow_let_stmt(
     env: ScopeHandle,
     statement: ast::LetStmt,
     handled: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
-    let prefix = prefix_expr(tree, unwrap_expression_markers(tree, statement.value)) orelse return null;
+    let prefix = prefix_expr(tree, unwrap_expression_markers(tree, statement.value)) orelse return false;
     let is_mutable = text_equals(tree, prefix.operator, "&var");
     if !is_mutable and !text_equals(tree, prefix.operator, "&") {
-        return null;
+        return false;
     }
-    let deref = deref_expr(tree, prefix.right) orelse return null;
+    let deref = deref_expr(tree, prefix.right) orelse return false;
     var pointer_type = empty_name();
-    if try self.read_expr(tree, env, deref.receiver, &var pointer_type) |failed| {
+    if try self.read_expr(tree, env, deref.receiver, &var pointer_type) {
         handled.* = true;
-        return move failed;
+        return true;
     }
-    let element = try self.names.raw_pointer_element(pointer_type) orelse return null;
+    let element = try self.names.raw_pointer_element(pointer_type) orelse return false;
     handled.* = true;
     let pointee = try self.names.trim_prefix(element, "const ");
     let name = try self.names.intern_text(tree, statement.name);
     var value = self.store.new_binding(name, pointee);
-    errdefer value.deinit(self.allocator);
     value.borrowed_param = true;
     value.local_borrow = true;
     value.mut_borrow = is_mutable;
-    let _ = try self.define(env, move value);
-    return null;
+    let _ = try self.define(env, value);
+    return false;
 }
 
 fn (self: &var Checker) check_raw_view_let_stmt(
@@ -855,61 +973,60 @@ fn (self: &var Checker) check_raw_view_let_stmt(
     env: ScopeHandle,
     statement: ast::LetStmt,
     handled: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
-    let call = call_expr(tree, unwrap_expression_markers(tree, statement.value)) orelse return null;
-    let callee = ident_expr(tree, call.callee) orelse return null;
+    let call = call_expr(tree, unwrap_expression_markers(tree, statement.value)) orelse return false;
+    let callee = ident_expr(tree, call.callee) orelse return false;
     let is_mutable = text_equals(tree, callee.name, "mut_view_from_ptr");
     if !is_mutable and !text_equals(tree, callee.name, "view_from_ptr") {
-        return null;
+        return false;
     }
     handled.* = true;
     if arg_count(tree, call.args) != 2 {
         let spelled = try self.names.intern_text(tree, callee.name);
-        return try self.error1(tree, ast::zero_span(), "move error: `%s` expects 2 args", Arg::Str(spelled));
+        return self.fail1(tree, ast::zero_span(), "move error: `%s` expects 2 args", Arg::Str(spelled));
     }
-    let pointer = arg_at(tree, call.args, 0) orelse return null;
-    let count = arg_at(tree, call.args, 1) orelse return null;
+    let pointer = arg_at(tree, call.args, 0) orelse return false;
+    let count = arg_at(tree, call.args, 1) orelse return false;
     var pointer_type = empty_name();
-    if try self.read_expr(tree, env, pointer, &var pointer_type) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, pointer, &var pointer_type) {
+        return true;
     }
     var ignored = empty_name();
-    if try self.read_expr(tree, env, count, &var ignored) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, count, &var ignored) {
+        return true;
     }
     let element = try self.names.raw_pointer_element(pointer_type) orelse pointer_type;
     let elem = try self.names.trim_prefix(element, "const ");
     let view_type = try self.names.prefixed("[]", elem);
     let name = try self.names.intern_text(tree, statement.name);
     var value = self.store.new_binding(name, view_type);
-    errdefer value.deinit(self.allocator);
     value.borrowed_param = true;
     value.local_borrow = true;
     value.mut_borrow = is_mutable;
-    let _ = try self.define(env, move value);
-    return null;
+    let _ = try self.define(env, value);
+    return false;
 }
 
 fn (self: &var Checker) check_string_view_initializer_shape(
     tree: &ast::Ast,
     expression: ast::Expression
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let call = call_expr(tree, expression) orelse
-        return try self.error0(ast::zero_span(), "string error: String view initializer must call String.as_bytes");
+        return self.fail0(ast::zero_span(), "string error: String view initializer must call String.as_bytes");
     let field = field_expr(tree, call.callee) orelse
-        return try self.error0(ast::zero_span(), "string error: String view initializer must call String.as_bytes");
+        return self.fail0(ast::zero_span(), "string error: String view initializer must call String.as_bytes");
     if !is_view_method_name(tree, field.name) {
-        return try self.error0(ast::zero_span(), "string error: String view initializer must call String.as_bytes");
+        return self.fail0(ast::zero_span(), "string error: String view initializer must call String.as_bytes");
     }
     let count = arg_count(tree, call.args);
     if count != 0 {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "string error: `String.%s` expects 0 args, got %d",
             Arg::Text(field.name), Arg::Int(count)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) string_view_initializer(
@@ -925,16 +1042,16 @@ fn (self: &var Checker) string_view_initializer(
     }
     let receiver = try self.view_receiver_path(tree, env, field.receiver) orelse return false;
     let target = receiver.root;
-    if self.binding(target).moved {
+    if self.store.binding_moved(target) {
         return false;
     }
-    var viewed = self.binding(target).type_name;
+    var viewed = self.store.binding_type(target);
     if !is_empty(receiver.path) {
         viewed = self.field_path_type(viewed, receiver.path) orelse return false;
     }
     let slice = text_equals(tree, field.name, "as_slice") or
         text_equals(tree, field.name, "as_mut_slice");
-    if !self.names.is(viewed, "std::string::String") and !self.names.is_buffer_type(viewed) and
+    if !same_name(viewed, self.common.string_name) and !self.names.is_buffer_type(viewed) and
         !(self.names.is_array_type(viewed) and slice) {
         return false;
     }
@@ -975,54 +1092,50 @@ fn (self: &var Checker) check_box_borrow_let_stmt(
     env: ScopeHandle,
     statement: ast::LetStmt,
     box: BoxBorrow
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if box.mutable and !self.box_borrow_target_is_mutable(box.target, box.field) {
-        return try self.error0(ast::zero_span(), "box error: `Box.borrow_mut` requires mutable Box receiver");
+        return self.fail0(ast::zero_span(), "box error: `Box.borrow_mut` requires mutable Box receiver");
     }
-    if try self.check_box_borrow_initializer_shape(tree, statement.value) |failed| {
-        return move failed;
+    if try self.check_box_borrow_initializer_shape(tree, statement.value) {
+        return true;
     }
-    if try self.check_borrow_conflict_for_field(tree, env, box.target, box.field, box.mutable) |failed| {
-        return move failed;
+    if try self.check_borrow_conflict_for_field(tree, env, box.target, box.field, box.mutable) {
+        return true;
     }
     try self.activate_borrow(box.target, box.field, box.mutable);
     let name = try self.names.intern_text(tree, statement.name);
     var value = self.store.new_binding(name, box.elem);
-    errdefer value.deinit(self.allocator);
     value.borrowed_param = true;
     value.local_borrow = true;
-    try value.borrow_targets.append(self.allocator, BorrowSource { target: box.target, field: box.field });
     value.mut_borrow = box.mutable;
-    let _ = try self.define(env, move value);
-    return null;
+    let handle = try self.store.retain(value);
+    try self.append_borrow_target(handle, BorrowSource { target: box.target, field: box.field });
+    return self.define_retained(env, handle);
 }
 
-fn (self: &Checker) box_borrow_target_is_mutable(target: BindingHandle, field: Name) -> bool {
-    if !is_empty(field) {
-        return self.binding(target).mutable;
-    }
-    return self.binding(target).mutable;
+fn (self: &Checker) box_borrow_target_is_mutable(target: BindingHandle, _field: Name) -> bool {
+    return self.store.binding_mutable(target);
 }
 
 fn (self: &var Checker) check_box_borrow_initializer_shape(
     tree: &ast::Ast,
     expression: ast::Expression
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let call = call_expr(tree, expression) orelse
-        return try self.error0(ast::zero_span(), "box error: Box borrow initializer must call Box.borrow");
+        return self.fail0(ast::zero_span(), "box error: Box borrow initializer must call Box.borrow");
     let field = field_expr(tree, call.callee) orelse
-        return try self.error0(ast::zero_span(), "box error: Box borrow initializer must call Box.borrow");
+        return self.fail0(ast::zero_span(), "box error: Box borrow initializer must call Box.borrow");
     if !text_equals(tree, field.name, "borrow") and !text_equals(tree, field.name, "borrow_mut") {
-        return try self.error0(ast::zero_span(), "box error: Box borrow initializer must call Box.borrow");
+        return self.fail0(ast::zero_span(), "box error: Box borrow initializer must call Box.borrow");
     }
     let count = arg_count(tree, call.args);
     if count != 0 {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "box error: `Box.%s` expects 0 args, got %d",
             Arg::Text(field.name), Arg::Int(count)
         );
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) box_borrow_initializer(
@@ -1031,37 +1144,37 @@ fn (self: &var Checker) box_borrow_initializer(
     expression: ast::Expression,
     out: &var BoxBorrow,
     handled: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
-    let call = call_expr(tree, expression) orelse return null;
-    let field = field_expr(tree, call.callee) orelse return null;
+    let call = call_expr(tree, expression) orelse return false;
+    let field = field_expr(tree, call.callee) orelse return false;
     if !text_equals(tree, field.name, "borrow") and !text_equals(tree, field.name, "borrow_mut") {
-        return null;
+        return false;
     }
     var target = self.new_borrow_target();
-    if try self.borrow_target(tree, env, field.receiver, &var target) |failed| {
-        return move failed;
+    if try self.borrow_target(tree, env, field.receiver, &var target) {
+        return true;
     }
     var type_name = empty_name();
-    if try self.read_expr(tree, env, field.receiver, &var type_name) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, field.receiver, &var type_name) {
+        return true;
     }
     let parts = try self.names.split_generic(type_name);
     var elem = empty_name();
     var is_box = false;
     if parts |generic| {
-        is_box = self.names.is(generic.base, "std::mem::Box");
+        is_box = same_name(generic.base, self.common.box_base_name);
         elem = generic.args;
     }
     if !is_box {
-        return try self.error1(tree, ast::zero_span(), "box error: `Box.%s` expects Box receiver", Arg::Text(field.name));
+        return self.fail1(tree, ast::zero_span(), "box error: `Box.%s` expects Box receiver", Arg::Text(field.name));
     }
     out.target = target.value;
     out.field = target.field;
     out.elem = elem;
     out.mutable = text_equals(tree, field.name, "borrow_mut");
     handled.* = true;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_borrow_let_stmt(
@@ -1069,29 +1182,28 @@ fn (self: &var Checker) check_borrow_let_stmt(
     env: ScopeHandle,
     statement: ast::LetStmt,
     borrow: ast::PrefixExpr
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var target = self.new_borrow_target();
-    if try self.borrow_target(tree, env, borrow.right, &var target) |failed| {
-        return move failed;
+    if try self.borrow_target(tree, env, borrow.right, &var target) {
+        return true;
     }
     let mutable = text_equals(tree, borrow.operator, "&var");
-    if try self.check_borrow_conflict_for_field(tree, env, target.value, target.field, mutable) |failed| {
-        return move failed;
+    if try self.check_borrow_conflict_for_field(tree, env, target.value, target.field, mutable) {
+        return true;
     }
     var type_name = empty_name();
-    if try self.read_expr(tree, env, borrow.right, &var type_name) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, borrow.right, &var type_name) {
+        return true;
     }
     try self.activate_borrow(target.value, target.field, mutable);
     let name = try self.names.intern_text(tree, statement.name);
     var value = self.store.new_binding(name, type_name);
-    errdefer value.deinit(self.allocator);
     value.borrowed_param = true;
     value.local_borrow = true;
-    try value.borrow_targets.append(self.allocator, BorrowSource { target: target.value, field: target.field });
     value.mut_borrow = mutable;
-    let _ = try self.define(env, move value);
-    return null;
+    let handle = try self.store.retain(value);
+    try self.append_borrow_target(handle, BorrowSource { target: target.value, field: target.field });
+    return self.define_retained(env, handle);
 }
 
 pub struct BorrowTarget {
@@ -1108,46 +1220,72 @@ fn (self: &var Checker) borrow_target(
     env: ScopeHandle,
     expression: ast::Expression,
     out: &var BorrowTarget
-) -> !?diagnostic::Diagnostic {
-    if ident_expr(tree, expression) |ident| {
-        let value = self.lookup_text(tree, env, ident.name) orelse
-            return try self.error1(tree, ident.span, "borrow error: undefined variable `%s`", Arg::Text(ident.name));
-        if try self.check_deinitialized_borrow(tree, ident.name, value, ident.span) |failed| {
-            return move failed;
-        }
-        if self.binding(value).moved {
-            return try self.error1(tree, ident.span, "borrow error: moved value `%s` was borrowed", Arg::Text(ident.name));
-        }
-        out.value = value;
-        out.field = empty_name();
-        return null;
+) -> !bool {
+    match tree.expressions.at(expression.node) {
+        Ident(ident) => {
+            let copied = ident;
+            let value = self.lookup_text(tree, env, copied.name) orelse
+                return self.fail1(tree, copied.span, "borrow error: undefined variable `%s`", Arg::Text(copied.name));
+            if try self.check_deinitialized_borrow(tree, copied.name, value, copied.span) {
+                return true;
+            }
+            if self.store.binding_moved(value) {
+                return self.fail1(tree, copied.span, "borrow error: moved value `%s` was borrowed", Arg::Text(copied.name));
+            }
+            out.value = value;
+            out.field = empty_name();
+            return false;
+        },
+        Index(index) => {
+            let copied = index;
+            return self.slice_borrow_target(tree, env, copied, out);
+        },
+        Field(field) => {
+            let copied = field;
+            if ident_expr(tree, copied.receiver) |ident| {
+                let value = self.lookup_text(tree, env, ident.name) orelse
+                    return self.fail1(tree, ident.span, "borrow error: undefined variable `%s`", Arg::Text(ident.name));
+                if try self.check_deinitialized_borrow(tree, ident.name, value, ident.span) {
+                    return true;
+                }
+                if self.store.binding_moved(value) {
+                    return self.fail1(tree, ident.span, "borrow error: moved value `%s` was borrowed", Arg::Text(ident.name));
+                }
+                let path_name = try self.names.intern_text(tree, copied.name);
+                if self.overlapping_field_deinit(value, path_name) |deinit| {
+                    return self.fail2(
+                        tree, copied.span, "move error: field `%s.%s` was deinitialized",
+                        Arg::Text(ident.name), Arg::Str(deinit)
+                    );
+                }
+                out.value = value;
+                out.field = path_name;
+                return false;
+            }
+            let path = try ast::field_path_root(self.allocator, tree, expression) orelse
+                return self.fail0(copied.span, "borrow error: borrow target must be a local binding or field path");
+            let path_name = try self.names.intern_owned(move path.path);
+            let ident = path.root;
+            let value = self.lookup_text(tree, env, ident.name) orelse
+                return self.fail1(tree, ident.span, "borrow error: undefined variable `%s`", Arg::Text(ident.name));
+            if try self.check_deinitialized_borrow(tree, ident.name, value, ident.span) {
+                return true;
+            }
+            if self.store.binding_moved(value) {
+                return self.fail1(tree, ident.span, "borrow error: moved value `%s` was borrowed", Arg::Text(ident.name));
+            }
+            if self.overlapping_field_deinit(value, path_name) |deinit| {
+                return self.fail2(
+                    tree, copied.span, "move error: field `%s.%s` was deinitialized",
+                    Arg::Text(ident.name), Arg::Str(deinit)
+                );
+            }
+            out.value = value;
+            out.field = path_name;
+            return false;
+        },
+        _ => return self.fail0(ast::zero_span(), "borrow error: borrow target must be a local binding or field path"),
     }
-    if index_expr(tree, expression) |index| {
-        return self.slice_borrow_target(tree, env, index, out);
-    }
-    let field = field_expr(tree, expression) orelse
-        return try self.error0(ast::zero_span(), "borrow error: borrow target must be a local binding or field path");
-    let path = try ast::field_path_root(self.allocator, tree, expression) orelse
-        return try self.error0(field.span, "borrow error: borrow target must be a local binding or field path");
-    let path_name = try self.names.intern_owned(move path.path);
-    let ident = path.root;
-    let value = self.lookup_text(tree, env, ident.name) orelse
-        return try self.error1(tree, ident.span, "borrow error: undefined variable `%s`", Arg::Text(ident.name));
-    if try self.check_deinitialized_borrow(tree, ident.name, value, ident.span) |failed| {
-        return move failed;
-    }
-    if self.binding(value).moved {
-        return try self.error1(tree, ident.span, "borrow error: moved value `%s` was borrowed", Arg::Text(ident.name));
-    }
-    if try self.overlapping_field_deinit(value, path_name) |deinit| {
-        return try self.error2(
-            tree, field.span, "move error: field `%s.%s` was deinitialized",
-            Arg::Text(ident.name), Arg::Str(deinit)
-        );
-    }
-    out.value = value;
-    out.field = path_name;
-    return null;
 }
 
 fn (self: &var Checker) slice_borrow_target(
@@ -1155,23 +1293,23 @@ fn (self: &var Checker) slice_borrow_target(
     env: ScopeHandle,
     index: ast::IndexExpr,
     out: &var BorrowTarget
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if !index.slice {
-        return try self.error0(index.span, "borrow error: a borrowed range must be `v[a..b]` of a local view binding");
+        return self.fail0(index.span, "borrow error: a borrowed range must be `v[a..b]` of a local view binding");
     }
     let ident = ident_expr(tree, index.target) orelse
-        return try self.error0(index.span, "borrow error: a borrowed range must be `v[a..b]` of a local view binding");
+        return self.fail0(index.span, "borrow error: a borrowed range must be `v[a..b]` of a local view binding");
     let value = self.lookup_text(tree, env, ident.name) orelse
-        return try self.error1(tree, ident.span, "borrow error: undefined variable `%s`", Arg::Text(ident.name));
-    if !self.binding(value).mut_borrow or !self.names.starts_with(self.binding(value).type_name, "[]") {
-        return try self.error1(
+        return self.fail1(tree, ident.span, "borrow error: undefined variable `%s`", Arg::Text(ident.name));
+    if !self.store.binding_mut_borrow(value) or !self.names.is_view_type(self.store.binding_type(value)) {
+        return self.fail1(
             tree, index.span, "borrow error: `&var %s[..]` needs a writable view binding (`&var []T`)",
             Arg::Text(ident.name)
         );
     }
     out.value = value;
     out.field = empty_name();
-    return null;
+    return false;
 }
 
 pub fn borrow_prefix(tree: &ast::Ast, expression: ast::Expression) -> ?ast::PrefixExpr {

@@ -1,5 +1,4 @@
 import compiler::internal::ast;
-import std::array;
 import std::mem;
 import std::string;
 
@@ -10,7 +9,9 @@ pub struct CommonNames {
     pub i64_name: Name,
     pub f64_name: Name,
     pub u8_name: Name,
+    pub usize_name: Name,
     pub bytes_name: Name,
+    pub ptr_const_u8_name: Name,
     pub type_value_name: Name,
     pub null_name: Name,
     pub allocator_name: Name,
@@ -22,6 +23,13 @@ pub struct CommonNames {
     pub array_error_void_name: Name,
     pub string_error_void_name: Name,
     pub string_grow_void_name: Name,
+    pub orelse_name: Name,
+    pub catch_name: Name,
+    pub defer_name: Name,
+    pub errdefer_name: Name,
+    pub box_base_name: Name,
+    pub array_base_name: Name,
+    pub map_base_name: Name,
 }
 
 fn intern_common(names: &var NameTable) -> !CommonNames {
@@ -32,7 +40,9 @@ fn intern_common(names: &var NameTable) -> !CommonNames {
         i64_name: try names.intern("i64"),
         f64_name: try names.intern("f64"),
         u8_name: try names.intern("u8"),
+        usize_name: try names.intern("usize"),
         bytes_name: try names.intern("[]u8"),
+        ptr_const_u8_name: try names.intern("ptr<const u8>"),
         type_value_name: try names.intern("type"),
         null_name: try names.intern("null"),
         allocator_name: try names.intern("Allocator"),
@@ -43,17 +53,89 @@ fn intern_common(names: &var NameTable) -> !CommonNames {
         mem_error_void_name: try names.intern("std::mem::Error!void"),
         array_error_void_name: try names.intern("std::array::Error!void"),
         string_error_void_name: try names.intern("std::string::Error!void"),
-        string_grow_void_name: try names.intern("std::string::GrowError!void")
+        string_grow_void_name: try names.intern("std::string::GrowError!void"),
+        orelse_name: try names.intern("orelse"),
+        catch_name: try names.intern("catch"),
+        defer_name: try names.intern("defer"),
+        errdefer_name: try names.intern("errdefer"),
+        box_base_name: try names.intern("std::mem::Box"),
+        array_base_name: try names.intern("std::array::Array"),
+        map_base_name: try names.intern("std::map::Map")
     };
 }
 
+fn tp_consume_known() -> i64 {
+    return 1;
+}
+
+fn tp_consume_yes() -> i64 {
+    return 2;
+}
+
+fn tp_plain_known() -> i64 {
+    return 4;
+}
+
+fn tp_plain_yes() -> i64 {
+    return 8;
+}
+
+fn tp_copy_known() -> i64 {
+    return 16;
+}
+
+fn tp_copy_yes() -> i64 {
+    return 32;
+}
+
+fn tp_deinit_known() -> i64 {
+    return 64;
+}
+
+fn tp_deinit_yes() -> i64 {
+    return 128;
+}
+
+fn tp_view_carry_known() -> i64 {
+    return 256;
+}
+
+fn tp_view_carry_yes() -> i64 {
+    return 512;
+}
+
+fn tp_is_struct() -> i64 {
+    return 1024;
+}
+
+fn tp_is_enum() -> i64 {
+    return 2048;
+}
+
+fn tp_is_error_set() -> i64 {
+    return 4096;
+}
+
+fn tp_is_union() -> i64 {
+    return 8192;
+}
+
 fn (self: &Checker) function_named(name: Name) -> ?FunctionHandle {
-    let retained = name_text(&self.names, name);
-    let bytes = retained.as_bytes();
-    return self.functions_by_name.get(bytes);
+    let id = name_id(name);
+    if id <= 0 or id >= self.function_by_name_id.len() {
+        return null;
+    }
+    let fn_idx = self.function_by_name_id.get_or_panic(id);
+    if fn_idx < 0 {
+        return null;
+    }
+    return self.function_handles.get(fn_idx);
 }
 
 fn (self: &var Checker) resolve_called_function(name: Name) -> !Name {
+    if self.function_bindings.current |_| {} else {
+        return name;
+    }
     let retained = name_text(&self.names, name);
     let bytes = retained.as_bytes();
     var target = string::new(self.allocator);
@@ -73,16 +155,57 @@ fn (self: &Checker) function_for_text(tree: &ast::Ast, text: ast::Text) -> ?Func
     return self.functions_by_name.get(bytes);
 }
 
+fn (self: &Checker) impl_index(type_name: Name) -> i64 {
+    let id = name_id(type_name);
+    if id <= 0 or id >= self.impl_by_name_id.len() {
+        return -1;
+    }
+    return self.impl_by_name_id.get_or_panic(id);
+}
+
 fn (self: &Checker) impl_method(type_name: Name, method: Name) -> ?FunctionHandle {
-    let method_text = name_text(&self.names, method);
-    let method_bytes = method_text.as_bytes();
-    return self.impl_method_bytes_of(type_name, method_bytes);
+    let idx = self.impl_index(type_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.impl_list.at(idx) |table| {
+        if table.by_name.len() > 0 {
+            let method_text = name_text(&self.names, method);
+            let method_bytes = method_text.as_bytes();
+            return table.by_name.get(method_bytes);
+        }
+        let target_id = name_id(method);
+        var pos = 0;
+        while table.entries.get(pos) |entry| {
+            if name_id(entry.name) == target_id {
+                return entry.handle;
+            }
+            pos = pos + 1;
+        }
+    }
+    return null;
 }
 
 fn (self: &Checker) impl_method_bytes_of(type_name: Name, method: []u8) -> ?FunctionHandle {
-    let retained = name_text(&self.names, type_name);
-    let bytes = retained.as_bytes();
-    return self.impl_method_bytes(bytes, method);
+    let idx = self.impl_index(type_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.impl_list.at(idx) |table| {
+        if table.by_name.len() > 0 {
+            return table.by_name.get(method);
+        }
+        var pos = 0;
+        while table.entries.get(pos) |entry| {
+            let retained = name_text(&self.names, entry.name);
+            let bytes = retained.as_bytes();
+            if mem::equal_bytes(bytes, method) {
+                return entry.handle;
+            }
+            pos = pos + 1;
+        }
+    }
+    return null;
 }
 
 fn (self: &Checker) impl_method_text(type_name: Name, tree: &ast::Ast, method: ast::Text) -> ?FunctionHandle {
@@ -91,66 +214,113 @@ fn (self: &Checker) impl_method_text(type_name: Name, tree: &ast::Ast, method: a
     return self.impl_method_bytes_of(type_name, method_bytes);
 }
 
-fn (self: &Checker) impl_method_bytes(receiver: []u8, method: []u8) -> ?FunctionHandle {
-    if self.impls.at(receiver) |methods| {
-        return methods.get(method);
+fn (self: &Checker) struct_index(name: Name) -> i64 {
+    let id = name_id(name);
+    if id <= 0 or id >= self.struct_by_name_id.len() {
+        return -1;
+    }
+    return self.struct_by_name_id.get_or_panic(id);
+}
+
+fn (self: &Checker) enum_index(name: Name) -> i64 {
+    let id = name_id(name);
+    if id <= 0 or id >= self.enum_by_name_id.len() {
+        return -1;
+    }
+    return self.enum_by_name_id.get_or_panic(id);
+}
+
+fn (self: &Checker) error_set_index(name: Name) -> i64 {
+    let id = name_id(name);
+    if id <= 0 or id >= self.error_set_by_name_id.len() {
+        return -1;
+    }
+    return self.error_set_by_name_id.get_or_panic(id);
+}
+
+fn (self: &Checker) union_index(name: Name) -> i64 {
+    let id = name_id(name);
+    if id <= 0 or id >= self.union_by_name_id.len() {
+        return -1;
+    }
+    return self.union_by_name_id.get_or_panic(id);
+}
+
+fn (self: &Checker) is_struct(name: Name) -> bool {
+    return (self.type_prop_bits(name) & tp_is_struct()) != 0;
+}
+
+fn (self: &Checker) is_enum(name: Name) -> bool {
+    return (self.type_prop_bits(name) & tp_is_enum()) != 0;
+}
+
+fn (self: &Checker) is_error_set(name: Name) -> bool {
+    return (self.type_prop_bits(name) & tp_is_error_set()) != 0;
+}
+
+fn (self: &Checker) is_union(name: Name) -> bool {
+    return (self.type_prop_bits(name) & tp_is_union()) != 0;
+}
+
+fn (self: &Checker) text_namespace_kind(tree: &ast::Ast, text: ast::Text) -> i64 {
+    let retained = tree.texts.at(text.node);
+    let bytes = retained.as_bytes();
+    return self.namespace_kind_by_text.get(bytes) orelse 0;
+}
+
+fn (self: &Checker) text_is_enum(tree: &ast::Ast, text: ast::Text) -> bool {
+    return self.text_namespace_kind(tree, text) == 1;
+}
+
+fn (self: &Checker) text_is_error_set(tree: &ast::Ast, text: ast::Text) -> bool {
+    return self.text_namespace_kind(tree, text) == 2;
+}
+
+fn (self: &Checker) text_is_union(tree: &ast::Ast, text: ast::Text) -> bool {
+    return self.text_namespace_kind(tree, text) == 3;
+}
+
+fn (self: &Checker) struct_field_type(struct_name: Name, field: Name) -> ?Name {
+    let idx = self.struct_index(struct_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.struct_list.at(idx) |info| {
+        if info.fields.len() > 0 {
+            let field_text = name_text(&self.names, field);
+            let field_bytes = field_text.as_bytes();
+            return info.fields.get(field_bytes);
+        }
+        let target_id = name_id(field);
+        var pos = 0;
+        while info.entries.get(pos) |entry| {
+            if name_id(entry.name) == target_id {
+                return entry.typ;
+            }
+            pos = pos + 1;
+        }
     }
     return null;
 }
 
-fn (self: &Checker) is_struct(name: Name) -> bool {
-    let retained = name_text(&self.names, name);
-    let bytes = retained.as_bytes();
-    return self.structs.contains(bytes);
-}
-
-fn (self: &Checker) is_enum(name: Name) -> bool {
-    let retained = name_text(&self.names, name);
-    let bytes = retained.as_bytes();
-    return self.enums.contains(bytes);
-}
-
-fn (self: &Checker) is_error_set(name: Name) -> bool {
-    let retained = name_text(&self.names, name);
-    let bytes = retained.as_bytes();
-    return self.error_sets.contains(bytes);
-}
-
-fn (self: &Checker) is_union(name: Name) -> bool {
-    let retained = name_text(&self.names, name);
-    let bytes = retained.as_bytes();
-    return self.unions.contains(bytes);
-}
-
-fn (self: &Checker) text_is_enum(tree: &ast::Ast, text: ast::Text) -> bool {
-    let retained = tree.texts.at(text.node);
-    let bytes = retained.as_bytes();
-    return self.enums.contains(bytes);
-}
-
-fn (self: &Checker) text_is_error_set(tree: &ast::Ast, text: ast::Text) -> bool {
-    let retained = tree.texts.at(text.node);
-    let bytes = retained.as_bytes();
-    return self.error_sets.contains(bytes);
-}
-
-fn (self: &Checker) text_is_union(tree: &ast::Ast, text: ast::Text) -> bool {
-    let retained = tree.texts.at(text.node);
-    let bytes = retained.as_bytes();
-    return self.unions.contains(bytes);
-}
-
-fn (self: &Checker) struct_field_type(struct_name: Name, field: Name) -> ?Name {
-    let field_text = name_text(&self.names, field);
-    let field_bytes = field_text.as_bytes();
-    return self.struct_field_type_bytes(struct_name, field_bytes);
-}
-
 fn (self: &Checker) struct_field_type_bytes(struct_name: Name, field: []u8) -> ?Name {
-    let retained = name_text(&self.names, struct_name);
-    let bytes = retained.as_bytes();
-    if self.structs.at(bytes) |info| {
-        return info.fields.get(field);
+    let idx = self.struct_index(struct_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.struct_list.at(idx) |info| {
+        if info.fields.len() > 0 {
+            return info.fields.get(field);
+        }
+        var pos = 0;
+        while info.entries.get(pos) |entry| {
+            let retained = name_text(&self.names, entry.name);
+            let bytes = retained.as_bytes();
+            if mem::equal_bytes(bytes, field) {
+                return entry.typ;
+            }
+            pos = pos + 1;
+        }
     }
     return null;
 }
@@ -162,18 +332,22 @@ fn (self: &Checker) struct_field_type_text(struct_name: Name, tree: &ast::Ast, f
 }
 
 fn (self: &Checker) struct_field_at(struct_name: Name, index: i64) -> ?Name {
-    let retained = name_text(&self.names, struct_name);
-    let bytes = retained.as_bytes();
-    if self.structs.at(bytes) |info| {
+    let idx = self.struct_index(struct_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.struct_list.at(idx) |info| {
         return info.order.get(index);
     }
     return null;
 }
 
 fn (self: &Checker) struct_public_field_at(struct_name: Name, index: i64) -> ?Name {
-    let retained = name_text(&self.names, struct_name);
-    let bytes = retained.as_bytes();
-    if self.structs.at(bytes) |info| {
+    let idx = self.struct_index(struct_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.struct_list.at(idx) |info| {
         return info.public_order.get(index);
     }
     return null;
@@ -187,54 +361,84 @@ fn (self: &Checker) struct_has_public_fields(struct_name: Name) -> bool {
 }
 
 fn (self: &Checker) enum_has_tag(enum_name: Name, tag: []u8) -> bool {
-    let retained = name_text(&self.names, enum_name);
-    let bytes = retained.as_bytes();
-    if self.enums.at(bytes) |info| {
-        return info.tags.get(tag) orelse false;
+    let idx = self.enum_index(enum_name);
+    if idx < 0 {
+        return false;
+    }
+    if self.enum_list.at(idx) |info| {
+        if info.tags.len() > 0 {
+            return info.tags.get(tag) orelse false;
+        }
+        var pos = 0;
+        while info.order.get(pos) |entry| {
+            let retained = name_text(&self.names, entry);
+            let bytes = retained.as_bytes();
+            if mem::equal_bytes(bytes, tag) {
+                return true;
+            }
+            pos = pos + 1;
+        }
     }
     return false;
 }
 
 fn (self: &Checker) enum_tag_at(enum_name: Name, index: i64) -> ?Name {
-    let retained = name_text(&self.names, enum_name);
-    let bytes = retained.as_bytes();
-    if self.enums.at(bytes) |info| {
+    let idx = self.enum_index(enum_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.enum_list.at(idx) |info| {
         return info.order.get(index);
     }
     return null;
 }
 
 fn (self: &Checker) error_set_has(set_name: Name, member: []u8) -> bool {
-    let retained = name_text(&self.names, set_name);
-    let bytes = retained.as_bytes();
-    if self.error_sets.at(bytes) |members| {
-        return members.get(member) orelse false;
+    let idx = self.error_set_index(set_name);
+    if idx < 0 {
+        return false;
+    }
+    if self.error_set_list.at(idx) |info| {
+        return info.members.get(member) orelse false;
     }
     return false;
 }
 
 fn (self: &Checker) union_variant_payload(union_name: Name, variant: []u8) -> ?Name {
-    let retained = name_text(&self.names, union_name);
-    let bytes = retained.as_bytes();
-    if self.unions.at(bytes) |info| {
-        return info.variants.get(variant);
+    let idx = self.union_index(union_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.union_list.at(idx) |info| {
+        if info.variants.len() > 0 {
+            return info.variants.get(variant);
+        }
+        var pos = 0;
+        while info.entries.get(pos) |entry| {
+            let retained = name_text(&self.names, entry.name);
+            let bytes = retained.as_bytes();
+            if mem::equal_bytes(bytes, variant) {
+                return entry.typ;
+            }
+            pos = pos + 1;
+        }
     }
     return null;
 }
 
 fn (self: &Checker) union_variant_at(union_name: Name, index: i64) -> ?Name {
-    let retained = name_text(&self.names, union_name);
-    let bytes = retained.as_bytes();
-    if self.unions.at(bytes) |info| {
+    let idx = self.union_index(union_name);
+    if idx < 0 {
+        return null;
+    }
+    if self.union_list.at(idx) |info| {
         return info.order.get(index);
     }
     return null;
 }
 
 fn (self: &Checker) lookup_name(env: ScopeHandle, name: Name) -> ?BindingHandle {
-    let retained = name_text(&self.names, name);
-    let bytes = retained.as_bytes();
-    return self.store.resolve(env, bytes);
+    return self.store.resolve_name(env, name, &self.names);
 }
 
 fn (self: &Checker) lookup_text(tree: &ast::Ast, env: ScopeHandle, text: ast::Text) -> ?BindingHandle {
@@ -256,9 +460,7 @@ pub fn ident_text(tree: &ast::Ast, expression: ast::Expression) -> ?ast::Text {
 }
 
 fn (self: &Checker) lookup_local_name(env: ScopeHandle, name: Name) -> ?BindingHandle {
-    let retained = name_text(&self.names, name);
-    let bytes = retained.as_bytes();
-    return self.store.lookup_local(env, bytes);
+    return self.store.lookup_local_name(env, name, &self.names);
 }
 
 fn (self: &Checker) lookup_local_text(tree: &ast::Ast, env: ScopeHandle, text: ast::Text) -> ?BindingHandle {
@@ -268,91 +470,67 @@ fn (self: &Checker) lookup_local_text(tree: &ast::Ast, env: ScopeHandle, text: a
 }
 
 fn (self: &var Checker) define(env: ScopeHandle, value: Binding) -> !BindingHandle {
-    var record = move value;
-    errdefer record.deinit(self.allocator);
+    var record = value;
     record.owner_type = try self.value_type_needs_consume(self.allocator, record.type_name);
     let retained = name_text(&self.names, record.name);
     let bytes = retained.as_bytes();
-    return self.store.define(env, bytes, move record);
-}
-
-fn (self: &Checker) binding(handle: BindingHandle) -> &Binding {
-    return self.store.at(handle);
+    return self.store.define(env, bytes, record);
 }
 
 fn (self: &Checker) field_deinit_name(handle: BindingHandle, field: Name) -> bool {
-    let retained = name_text(&self.names, field);
-    let bytes = retained.as_bytes();
-    return self.store.field_deinit(handle, bytes);
+    return self.store.field_deinit(handle, field);
 }
 
 fn (self: &var Checker) mark_field_deinit(handle: BindingHandle, field: Name) -> !void {
-    let retained = name_text(&self.names, field);
-    let bytes = retained.as_bytes();
-    return self.store.mark_field_deinit(handle, bytes);
+    return self.store.mark_field_deinit(handle, field);
 }
 
 fn (self: &var Checker) clear_field_deinit(handle: BindingHandle, field: Name) -> !void {
-    let retained = name_text(&self.names, field);
-    let bytes = retained.as_bytes();
-    return self.store.clear_field_deinit(handle, bytes);
+    return self.store.clear_field_deinit(handle, field);
 }
 
-fn (self: &var Checker) partially_consumed_field(handle: BindingHandle) -> !?Name {
-    let index = self.store.partially_consumed_field_index(handle) orelse return null;
-    let copied = try self.field_deinit_key_copy(handle, index);
-    return try self.names.intern_owned(move copied);
-}
-
-fn (self: &Checker) field_deinit_key_copy(handle: BindingHandle, index: i64) -> !string::String {
-    let value = self.store.at(handle);
-    if value.field_deinit.key_at(index) |field| {
-        return string::from_bytes(self.allocator, field);
-    }
-    return string::new(self.allocator);
+fn (self: &Checker) partially_consumed_field(handle: BindingHandle) -> ?Name {
+    return self.store.partially_consumed_field(handle);
 }
 
 fn (self: &var Checker) activate_borrow(target: BindingHandle, field: Name, mutable: bool) -> !void {
-    let retained = name_text(&self.names, field);
-    let bytes = retained.as_bytes();
-    return self.store.activate_borrow(target, bytes, mutable);
+    return self.store.activate_borrow(target, field, mutable);
 }
 
 fn (self: &var Checker) release_temporary_borrow(borrow: TemporaryBorrow) -> !void {
-    let retained = name_text(&self.names, borrow.field);
-    let bytes = retained.as_bytes();
-    return self.store.release_temporary_borrow(borrow.value, bytes, borrow.mutable);
+    return self.store.release_temporary_borrow(borrow.value, borrow.field, borrow.mutable);
 }
 
-fn (self: &var Checker) release_temporary_borrows(values: &array::Array<TemporaryBorrow>) -> !void {
-    var index = 0;
-    while values.get(index) |borrow| {
+fn (self: &var Checker) release_temporary_borrows_from(base: i64) -> !void {
+    var index = base;
+    let total = self.temp_borrows_buf.len();
+    while index < total {
+        let borrow = self.temp_borrows_buf.get_or_panic(index);
         try self.release_temporary_borrow(borrow);
         index = index + 1;
+    }
+    while self.temp_borrows_buf.len() > base {
+        let _ = self.temp_borrows_buf.pop();
     }
     return;
 }
 
 fn (self: &var Checker) release_borrow(value: BindingHandle) -> !void {
-    let mutable = self.store.at(value).mut_borrow;
+    let mutable = self.store.binding_mut_borrow(value);
     var index = 0;
-    while self.borrow_target_at(value, index) |source| {
-        let retained = name_text(&self.names, source.field);
-        let bytes = retained.as_bytes();
-        try self.store.release_borrow_source(mutable, source.target, bytes);
+    while self.store.borrow_target_at(value, index) |source| {
+        try self.store.release_borrow_source(mutable, source.target, source.field);
         index = index + 1;
     }
     return;
 }
 
 fn (self: &Checker) borrow_target_at(value: BindingHandle, index: i64) -> ?BorrowSource {
-    let retained = self.store.at(value);
-    return retained.borrow_targets.get(index);
+    return self.store.borrow_target_at(value, index);
 }
 
 fn (self: &Checker) has_borrow_targets(value: BindingHandle) -> bool {
-    let retained = self.store.at(value);
-    return retained.borrow_targets.len() > 0;
+    return self.store.has_borrow_targets(value);
 }
 
 pub struct TemporaryBorrow {
@@ -362,53 +540,19 @@ pub struct TemporaryBorrow {
 }
 
 fn (self: &Checker) overlapping_field_borrows(handle: BindingHandle, field: Name, mutable: bool) -> i64 {
-    let retained = name_text(&self.names, field);
-    let bytes = retained.as_bytes();
-    let value = self.store.at(handle);
-    if mutable {
-        return overlapping_field_count(&value.field_mut_borrows, bytes);
-    }
-    return overlapping_field_count(&value.field_borrows, bytes);
+    return self.store.overlapping_field_borrows(handle, field, mutable, &self.names);
 }
 
-fn (self: &var Checker) overlapping_field_deinit(handle: BindingHandle, path: Name) -> !?Name {
-    let index = self.overlapping_field_deinit_index(handle, path) orelse return null;
-    let copied = try self.field_deinit_key_copy(handle, index);
-    return try self.names.intern_owned(move copied);
-}
-
-fn (self: &Checker) overlapping_field_deinit_index(handle: BindingHandle, path: Name) -> ?i64 {
-    let retained = name_text(&self.names, path);
-    let bytes = retained.as_bytes();
-    let value = self.store.at(handle);
-    var index = 0;
-    while value.field_deinit.key_at(index) |key| {
-        if (value.field_deinit.get(key) orelse false) and field_paths_overlap(key, bytes) {
-            return index;
-        }
-        index = index + 1;
-    }
-    return null;
+fn (self: &Checker) overlapping_field_deinit(handle: BindingHandle, path: Name) -> ?Name {
+    return self.store.overlapping_field_deinit(handle, path, &self.names);
 }
 
 fn (self: &Checker) field_arena_id(handle: BindingHandle, field: Name) -> i64 {
-    let retained = name_text(&self.names, field);
-    let bytes = retained.as_bytes();
-    let value = self.store.at(handle);
-    return value.field_arena_ids.get(bytes) orelse 0;
+    return self.store.field_arena_id(handle, field);
 }
 
-fn (self: &var Checker) set_field_arena_id(allocator: Allocator, handle: BindingHandle, field: Name, id: i64) -> !void {
-    let retained = name_text(&self.names, field);
-    let bytes = retained.as_bytes();
-    if self.store.binding_mut(handle) |value| {
-        if value.field_arena_ids.at_mut(bytes) |slot| {
-            slot.* = id;
-            return;
-        }
-        return value.field_arena_ids.insert(allocator, bytes, id);
-    }
-    return;
+fn (self: &var Checker) set_field_arena_id(handle: BindingHandle, field: Name, id: i64) -> !void {
+    return self.store.set_field_arena_id(handle, field, id);
 }
 
 fn (self: &Checker) field_path_type(type_name: Name, path: Name) -> ?Name {

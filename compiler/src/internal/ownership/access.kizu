@@ -1,5 +1,4 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
 import std::mem;
 import std::string;
 
@@ -8,49 +7,75 @@ fn (self: &var Checker) read_field_expr(
     env: ScopeHandle,
     field: ast::FieldExpr,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if field.namespace {
         return self.read_namespace_expr(tree, field, out);
     }
     if ident_expr(tree, field.receiver) |ident| {
-        if self.text_is_enum(tree, ident.name) {
-            return try self.error2(
+        let ns_kind = self.text_namespace_kind(tree, ident.name);
+        if ns_kind == 1 {
+            return self.fail2(
                 tree, field.span, "move error: enum tag `%s.%s` must use `::`",
                 Arg::Text(ident.name), Arg::Text(field.name)
             );
         }
-        if self.text_is_error_set(tree, ident.name) {
-            return try self.error2(
+        if ns_kind == 2 {
+            return self.fail2(
                 tree, field.span, "move error: error `%s.%s` must use `::`",
                 Arg::Text(ident.name), Arg::Text(field.name)
             );
         }
-        if self.text_is_union(tree, ident.name) {
-            return try self.error2(
+        if ns_kind == 3 {
+            return self.fail2(
                 tree, field.span, "move error: union variant `%s.%s` must use `::`",
                 Arg::Text(ident.name), Arg::Text(field.name)
             );
+        }
+        if self.lookup_text(tree, env, ident.name) |root| {
+            if !self.store.binding_has_field_state(root) {
+                var receiver_type = empty_name();
+                if try self.read_ident_aliasing(tree, env, ident, empty_name(), &var receiver_type) {
+                    return true;
+                }
+                receiver_type = try self.names.borrowed_value(receiver_type);
+                out.* = self.field_type_name(receiver_type, tree, field.name);
+                return false;
+            }
+            let path = try self.names.intern_text(tree, field.name);
+            if self.field_deinit_name(root, path) {
+                return self.fail2(
+                    tree, field.span, "move error: field `%s.%s` was deinitialized",
+                    Arg::Str(self.store.binding_name(root)), Arg::Str(path)
+                );
+            }
+            var receiver_type = empty_name();
+            if try self.read_ident_aliasing(tree, env, ident, path, &var receiver_type) {
+                return true;
+            }
+            receiver_type = try self.names.borrowed_value(receiver_type);
+            out.* = self.field_type_name(receiver_type, tree, field.name);
+            return false;
         }
     }
     var receiver_type = empty_name();
     if try self.direct_field_root_of_field(tree, env, field) |found| {
         if self.field_deinit_name(found.root, found.path) {
-            return try self.error2(
+            return self.fail2(
                 tree, field.span, "move error: field `%s.%s` was deinitialized",
-                Arg::Str(self.binding(found.root).name), Arg::Str(found.path)
+                Arg::Str(self.store.binding_name(found.root)), Arg::Str(found.path)
             );
         }
-        if try self.read_field_path_receiver(tree, env, field.receiver, found.path, &var receiver_type) |failed| {
-            return move failed;
+        if try self.read_field_path_receiver(tree, env, field.receiver, found.path, &var receiver_type) {
+            return true;
         }
     } else {
-        if try self.read_expr(tree, env, field.receiver, &var receiver_type) |failed| {
-            return move failed;
+        if try self.read_expr(tree, env, field.receiver, &var receiver_type) {
+            return true;
         }
     }
     receiver_type = try self.names.borrowed_value(receiver_type);
     out.* = self.field_type_name(receiver_type, tree, field.name);
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) read_field_path_receiver(
@@ -59,26 +84,26 @@ fn (self: &var Checker) read_field_path_receiver(
     receiver: ast::Expression,
     path: Name,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if ident_expr(tree, receiver) |ident| {
         return self.read_ident_aliasing(tree, env, ident, path, out);
     }
     if field_expr(tree, receiver) |inner| {
         if try self.direct_field_root_of_field(tree, env, inner) |found| {
             if self.field_deinit_name(found.root, found.path) {
-                return try self.error2(
+                return self.fail2(
                     tree, inner.span, "move error: field `%s.%s` was deinitialized",
-                    Arg::Str(self.binding(found.root).name), Arg::Str(found.path)
+                    Arg::Str(self.store.binding_name(found.root)), Arg::Str(found.path)
                 );
             }
         }
         var receiver_type = empty_name();
-        if try self.read_field_path_receiver(tree, env, inner.receiver, path, &var receiver_type) |failed| {
-            return move failed;
+        if try self.read_field_path_receiver(tree, env, inner.receiver, path, &var receiver_type) {
+            return true;
         }
         receiver_type = try self.names.borrowed_value(receiver_type);
         out.* = self.field_type_name(receiver_type, tree, inner.name);
-        return null;
+        return false;
     }
     return self.read_expr(tree, env, receiver, out);
 }
@@ -94,6 +119,9 @@ fn (self: &Checker) field_type_name(receiver_type: Name, tree: &ast::Ast, field:
 }
 
 fn (self: &Checker) read_fs_field_type(receiver_type: Name, tree: &ast::Ast, field: ast::Text) -> ?Name {
+    if !self.names.is_std_prefix(receiver_type) {
+        return null;
+    }
     if self.names.is(receiver_type, "std::fs::Metadata") {
         return self.read_fs_metadata_field_type(tree, field);
     }
@@ -123,55 +151,55 @@ fn (self: &Checker) read_fs_dir_entry_field_type(tree: &ast::Ast, field: ast::Te
     return null;
 }
 
-fn (self: &var Checker) read_namespace_expr(tree: &ast::Ast, field: ast::FieldExpr, out: &var Name) -> !?diagnostic::Diagnostic {
+fn (self: &var Checker) read_namespace_expr(tree: &ast::Ast, field: ast::FieldExpr, out: &var Name) -> !bool {
     var dotted = empty_name();
     if try self.qualified_name(tree, field.receiver) |found| {
         dotted = found;
     } else {
         let text = try self.field_expression_text(tree, field);
-        return try self.error1(tree, field.span, "move error: invalid namespace lookup `%s`", Arg::Str(text));
+        return self.fail1(tree, field.span, "move error: invalid namespace lookup `%s`", Arg::Str(text));
     }
     let name = try self.namespace_key(dotted);
     if self.is_enum(name) {
         if !self.enum_has_tag_text(name, tree, field.name) {
-            return try self.error2(
+            return self.fail2(
                 tree, field.span, "move error: unknown enum tag `%s::%s`",
                 Arg::Str(name), Arg::Text(field.name)
             );
         }
         out.* = name;
-        return null;
+        return false;
     }
     if self.is_error_set(name) {
         if !self.error_set_has_text(name, tree, field.name) {
-            return try self.error2(
+            return self.fail2(
                 tree, field.span, "move error: unknown error `%s::%s`",
                 Arg::Str(name), Arg::Text(field.name)
             );
         }
         out.* = name;
-        return null;
+        return false;
     }
     if self.is_union(name) {
         var payload = empty_name();
         if self.union_variant_payload_text(name, tree, field.name) |found| {
             payload = found;
         } else {
-            return try self.error2(
+            return self.fail2(
                 tree, field.span, "move error: unknown union variant `%s::%s`",
                 Arg::Str(name), Arg::Text(field.name)
             );
         }
         if !is_empty(payload) {
-            return try self.error2(
+            return self.fail2(
                 tree, field.span, "move error: union variant `%s::%s` expects payload",
                 Arg::Str(name), Arg::Text(field.name)
             );
         }
         out.* = name;
-        return null;
+        return false;
     }
-    return try self.error1(tree, field.span, "move error: unknown namespace `%s`", Arg::Str(name));
+    return self.fail1(tree, field.span, "move error: unknown namespace `%s`", Arg::Str(name));
 }
 
 fn (self: &var Checker) move_field_expr(
@@ -179,31 +207,31 @@ fn (self: &var Checker) move_field_expr(
     env: ScopeHandle,
     field: ast::FieldExpr,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
-    if try self.read_field_expr(tree, env, field, out) |failed| {
-        return move failed;
+) -> !bool {
+    if try self.read_field_expr(tree, env, field, out) {
+        return true;
     }
     if self.names.is_view_type(out.*) {
         if try self.borrow_class_view_root_of_field(tree, env, field) |_| {
             let text = try self.field_expression_text(tree, field);
-            return try self.error1(
+            return self.fail1(
                 tree, field.span, "borrow error: view field `%s` cannot escape its borrowed owner",
                 Arg::Str(text)
             );
         }
     }
     if try self.is_copy_type(out.*) {
-        return null;
+        return false;
     }
     if self.borrowed_field_root(tree, env, field.receiver) |name| {
         let text = try self.field_expression_text(tree, field);
-        return try self.error2(
+        return self.fail2(
             tree, field.span, "borrow error: field `%s` cannot be moved out of borrowed value `%s`",
             Arg::Str(text), Arg::Text(name)
         );
     }
     if try self.contains_arena_at(tree, env, field.receiver) {
-        return try self.error0(field.span, "arena error: Arena.at returns &T, so its fields cannot be moved");
+        return self.fail0(field.span, "arena error: Arena.at returns &T, so its fields cannot be moved");
     }
     return self.consume_owner_field(tree, env, field);
 }
@@ -212,7 +240,7 @@ fn (self: &var Checker) consume_owner_field(
     tree: &var ast::Ast,
     env: ScopeHandle,
     field: ast::FieldExpr
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var root = self.scratch_binding;
     var path = empty_name();
     var located = false;
@@ -223,7 +251,7 @@ fn (self: &var Checker) consume_owner_field(
     }
     if !located or is_empty(path) {
         let text = try self.field_expression_text(tree, field);
-        return try self.error1(
+        return self.fail1(
             tree, field.span, "move error: field `%s` cannot be moved out of aggregate", Arg::Str(text)
         );
     }
@@ -231,97 +259,101 @@ fn (self: &var Checker) consume_owner_field(
         let text = try self.field_expression_text(tree, field);
         let dot = self.names.last_index_of(path, cast<u8>(46));
         let owner = try self.names.intern_slice(path, 0, dot);
-        return try self.error2(
+        return self.fail2(
             tree, field.span, "move error: field `%s` belongs to `%s`; move that one out first",
             Arg::Str(text), Arg::Str(owner)
         );
     }
-    let root_type = self.binding(root).type_name;
-    if self.declares_deinit(root_type) {
+    let root_type = self.store.binding_type(root);
+    if try self.declares_deinit(root_type) {
         let text = try self.field_expression_text(tree, field);
-        return try self.error2(
+        return self.fail2(
             tree, field.span,
             "move error: `%s` declares its own deinit and is consumed whole, so field `%s` cannot be moved out",
             Arg::Str(root_type), Arg::Str(text)
         );
     }
-    if self.binding(root).moved or self.binding(root).deinitialized {
-        let problem = try self.error1(
-            tree, field.span, "move error: moved value `%s` was used", Arg::Str(self.binding(root).name)
+    if self.store.binding_moved(root) or self.store.binding_deinitialized(root) {
+        let _ = try self.fail1(
+            tree, field.span, "move error: moved value `%s` was used", Arg::Str(self.store.binding_name(root))
         );
-        return try self.with_move(tree, move problem, root);
+        return self.attach_move(tree, root);
     }
-    let field_path = try self.names.format("%s.%s", self.binding(root).name, path, empty_name());
-    if try self.check_lazy_default_consume(tree, field_path, "handed off", field.span) |failed| {
-        return move failed;
+    if !is_empty(self.lazy_default) {
+        let field_path = try self.names.format("%s.%s", self.store.binding_name(root), path, empty_name());
+        if try self.check_lazy_default_consume(tree, field_path, "handed off", field.span) {
+            return true;
+        }
     }
     if self.store.has_any_borrow(root) {
         let text = try self.field_expression_text(tree, field);
-        return try self.error2(
+        return self.fail2(
             tree, field.span, "borrow error: field `%s` cannot be moved while `%s` is borrowed",
-            Arg::Str(text), Arg::Str(self.binding(root).name)
+            Arg::Str(text), Arg::Str(self.store.binding_name(root))
         );
     }
     if self.field_deinit_name(root, path) {
         let text = try self.field_expression_text(tree, field);
-        return try self.error1(tree, field.span, "move error: field `%s` was already consumed", Arg::Str(text));
+        return self.fail1(tree, field.span, "move error: field `%s` was already consumed", Arg::Str(text));
     }
     try self.mark_field_deinit(root, path);
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_assignment_borrow_conflict(
     tree: &var ast::Ast,
     env: ScopeHandle,
     target: ast::Expression
-) -> !?diagnostic::Diagnostic {
-    let found = try self.direct_field_root(tree, env, target) orelse return null;
+) -> !bool {
+    let found = try self.direct_field_root(tree, env, target) orelse return false;
     if is_empty(found.path) {
         if self.store.has_any_borrow(found.root) {
-            let problem = try self.error1(
+            let _ = try self.fail1(
                 tree, ast::zero_span(), "borrow error: value `%s` cannot be assigned while borrowed",
-                Arg::Str(self.binding(found.root).name)
+                Arg::Str(self.store.binding_name(found.root))
             );
-            return try self.with_borrower(move problem, env, found.root);
+            return self.attach_borrower(env, found.root);
         }
-        return null;
+        return false;
     }
-    if self.binding(found.root).borrowed_param and !self.binding(found.root).mut_borrow {
-        return try self.error1(
+    if self.store.binding_borrowed_param(found.root) and !self.store.binding_mut_borrow(found.root) {
+        return self.fail1(
             tree, ast::zero_span(), "borrow error: cannot assign field through shared borrow `%s`",
-            Arg::Str(self.binding(found.root).name)
+            Arg::Str(self.store.binding_name(found.root))
         );
     }
-    if self.binding(found.root).active_borrows > 0 or self.binding(found.root).active_mut_borrows > 0 {
-        return try self.error2(
+    if self.store.binding_active_borrows(found.root) > 0 or self.store.binding_active_mut_borrows(found.root) > 0 {
+        return self.fail2(
             tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be assigned while value is borrowed",
-            Arg::Str(self.binding(found.root).name), Arg::Str(found.path)
+            Arg::Str(self.store.binding_name(found.root)), Arg::Str(found.path)
         );
     }
-    if self.overlapping_field_borrows(found.root, found.path, false) > 0 or
-        self.overlapping_field_borrows(found.root, found.path, true) > 0 {
-        let problem = try self.error2(
-            tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be assigned while borrowed",
-            Arg::Str(self.binding(found.root).name), Arg::Str(found.path)
-        );
-        return try self.with_borrower(move problem, env, found.root);
+    if self.store.binding_has_field_state(found.root) {
+        if self.overlapping_field_borrows(found.root, found.path, false) > 0 or
+            self.overlapping_field_borrows(found.root, found.path, true) > 0 {
+            let _ = try self.fail2(
+                tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be assigned while borrowed",
+                Arg::Str(self.store.binding_name(found.root)), Arg::Str(found.path)
+            );
+            return self.attach_borrower(env, found.root);
+        }
     }
-    return null;
+    return false;
 }
 
 fn (self: &Checker) borrowed_field_root(tree: &ast::Ast, env: ScopeHandle, expression: ast::Expression) -> ?ast::Text {
-    if field_expr(tree, expression) |field| {
-        return self.borrowed_field_root(tree, env, field.receiver);
+    match tree.expressions.at(expression.node) {
+        Field(field) => return self.borrowed_field_root(tree, env, field.receiver),
+        Deref(deref) => return self.borrowed_field_root(tree, env, deref.receiver),
+        Ident(ident) => {
+            let value = self.lookup_text(tree, env, ident.name) orelse return null;
+            if !self.store.binding_borrowed_param(value) {
+                return null;
+            }
+            return ident.name;
+        },
+        _ => return null,
     }
-    if deref_expr(tree, expression) |deref| {
-        return self.borrowed_field_root(tree, env, deref.receiver);
-    }
-    let ident = ident_expr(tree, expression) orelse return null;
-    let value = self.lookup_text(tree, env, ident.name) orelse return null;
-    if !self.binding(value).borrowed_param {
-        return null;
-    }
-    return ident.name;
 }
 
 fn (self: &var Checker) read_deref_expr(
@@ -329,36 +361,36 @@ fn (self: &var Checker) read_deref_expr(
     env: ScopeHandle,
     deref: ast::DerefExpr,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if ident_expr(tree, deref.receiver) |ident| {
         let value = self.lookup_text(tree, env, ident.name) orelse
-            return try self.error1(tree, ident.span, "move error: undefined variable `%s`", Arg::Text(ident.name));
-        if self.binding(value).borrowed_param {
-            out.* = self.binding(value).type_name;
-            return null;
+            return self.fail1(tree, ident.span, "move error: undefined variable `%s`", Arg::Text(ident.name));
+        if self.store.binding_borrowed_param(value) {
+            out.* = self.store.binding_type(value);
+            return false;
         }
     }
     var receiver_type = empty_name();
-    if try self.read_expr(tree, env, deref.receiver, &var receiver_type) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, deref.receiver, &var receiver_type) {
+        return true;
     }
     if try self.names.explicit_borrow(receiver_type) |parts| {
         out.* = parts.inner;
-        return null;
+        return false;
     }
     var handled = false;
-    if try self.raw_pointer_deref_expr_type(tree, env, deref, &var handled, out) |failed| {
-        return move failed;
+    if try self.raw_pointer_deref_expr_type(tree, env, deref, &var handled, out) {
+        return true;
     }
     if handled {
-        return null;
+        return false;
     }
     if ident_expr(tree, deref.receiver) |ident| {
-        return try self.error1(
+        return self.fail1(
             tree, ident.span, "borrow error: `%s` is not a borrow or raw pointer", Arg::Text(ident.name)
         );
     }
-    return try self.error0(deref.operator_span, "borrow error: dereference expects a local borrow or raw pointer");
+    return self.fail0(deref.operator_span, "borrow error: dereference expects a local borrow or raw pointer");
 }
 
 fn (self: &var Checker) raw_pointer_deref_expr_type(
@@ -367,56 +399,54 @@ fn (self: &var Checker) raw_pointer_deref_expr_type(
     deref: ast::DerefExpr,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
     if ident_expr(tree, deref.receiver) |ident| {
         if self.lookup_text(tree, env, ident.name) |value| {
-            if self.binding(value).borrowed_param {
-                return null;
+            if self.store.binding_borrowed_param(value) {
+                return false;
             }
         }
     }
     var receiver_type = empty_name();
-    if try self.read_expr(tree, env, deref.receiver, &var receiver_type) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, deref.receiver, &var receiver_type) {
+        return true;
     }
-    let elem = try self.names.raw_pointer_element(receiver_type) orelse return null;
+    let elem = try self.names.raw_pointer_element(receiver_type) orelse return false;
     if self.names.starts_with(receiver_type, "?") {
         handled.* = true;
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "borrow error: nullable raw pointer `%s` cannot be dereferenced",
             Arg::Str(receiver_type)
         );
     }
     out.* = try self.names.trim_prefix(elem, "const ");
     handled.* = true;
-    return null;
+    return false;
 }
 
 fn (self: &Checker) assignment_root(tree: &ast::Ast, env: ScopeHandle, expression: ast::Expression) -> ?BindingHandle {
-    if ident_expr(tree, expression) |ident| {
-        return self.lookup_text(tree, env, ident.name);
+    match tree.expressions.at(expression.node) {
+        Ident(ident) => return self.lookup_text(tree, env, ident.name),
+        Field(field) => return self.assignment_root(tree, env, field.receiver),
+        Deref(deref) => return self.assignment_root(tree, env, deref.receiver),
+        _ => return null,
     }
-    if field_expr(tree, expression) |field| {
-        return self.assignment_root(tree, env, field.receiver);
-    }
-    if deref_expr(tree, expression) |deref| {
-        return self.assignment_root(tree, env, deref.receiver);
-    }
-    return null;
 }
 
 fn (self: &Checker) direct_assignment_root(tree: &ast::Ast, env: ScopeHandle, expression: ast::Expression) -> ?BindingHandle {
-    if deref_expr(tree, expression) |deref| {
-        let ident = ident_expr(tree, deref.receiver) orelse return null;
-        let value = self.lookup_text(tree, env, ident.name) orelse return null;
-        if !self.is_mut_borrow_param(value) {
-            return null;
-        }
-        return value;
+    match tree.expressions.at(expression.node) {
+        Deref(deref) => {
+            let ident = ident_expr(tree, deref.receiver) orelse return null;
+            let value = self.lookup_text(tree, env, ident.name) orelse return null;
+            if !self.is_mut_borrow_param(value) {
+                return null;
+            }
+            return value;
+        },
+        Ident(ident) => return self.lookup_text(tree, env, ident.name),
+        _ => return null,
     }
-    let ident = ident_expr(tree, expression) orelse return null;
-    return self.lookup_text(tree, env, ident.name);
 }
 
 fn (self: &var Checker) check_union_constructor(
@@ -426,30 +456,29 @@ fn (self: &var Checker) check_union_constructor(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
+    let ident = ident_expr(tree, field.receiver) orelse return false;
+    let ns_kind = self.text_namespace_kind(tree, ident.name);
     if !field.namespace {
-        if ident_expr(tree, field.receiver) |ident| {
-            if self.text_is_enum(tree, ident.name) {
-                handled.* = true;
-                return try self.error2(
-                    tree, ast::zero_span(), "move error: enum tag `%s.%s` must use `::`",
-                    Arg::Text(ident.name), Arg::Text(field.name)
-                );
-            }
-            if self.text_is_union(tree, ident.name) {
-                handled.* = true;
-                return try self.error2(
-                    tree, ast::zero_span(), "move error: union variant `%s.%s` must use `::`",
-                    Arg::Text(ident.name), Arg::Text(field.name)
-                );
-            }
+        if ns_kind == 1 {
+            handled.* = true;
+            return self.fail2(
+                tree, ast::zero_span(), "move error: enum tag `%s.%s` must use `::`",
+                Arg::Text(ident.name), Arg::Text(field.name)
+            );
         }
-        return null;
+        if ns_kind == 3 {
+            handled.* = true;
+            return self.fail2(
+                tree, ast::zero_span(), "move error: union variant `%s.%s` must use `::`",
+                Arg::Text(ident.name), Arg::Text(field.name)
+            );
+        }
+        return false;
     }
-    let ident = ident_expr(tree, field.receiver) orelse return null;
-    if !self.text_is_union(tree, ident.name) {
-        return null;
+    if ns_kind != 3 {
+        return false;
     }
     let union_name = try self.names.intern_text(tree, ident.name);
     handled.* = true;
@@ -457,32 +486,32 @@ fn (self: &var Checker) check_union_constructor(
     if self.union_variant_payload_text(union_name, tree, field.name) |found| {
         payload = found;
     } else {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "move error: unknown union variant `%s::%s`",
             Arg::Text(ident.name), Arg::Text(field.name)
         );
     }
     if is_empty(payload) {
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "move error: union variant `%s::%s` expects 0 args",
             Arg::Text(ident.name), Arg::Text(field.name)
         );
     }
     let count = arg_count(tree, args);
     if count != 1 {
-        return try self.error3(
+        return self.fail3(
             tree, ast::zero_span(), "move error: union variant `%s::%s` expects 1 arg, got %d",
             Arg::Text(ident.name), Arg::Text(field.name), Arg::Int(count)
         );
     }
     var ignored = empty_name();
     if arg_at(tree, args, 0) |payload_arg| {
-        if try self.move_expr(tree, env, payload_arg, &var ignored) |failed| {
-            return move failed;
+        if try self.move_expr(tree, env, payload_arg, &var ignored) {
+            return true;
         }
     }
     out.* = union_name;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) field_expression_text(tree: &ast::Ast, field: ast::FieldExpr) -> !Name {
@@ -531,10 +560,10 @@ fn (self: &var Checker) borrow_class_view_root_of_field(
     field: ast::FieldExpr
 ) -> !?BindingHandle {
     let found = try self.direct_field_root_of_field(tree, env, field) orelse return null;
-    if !self.binding(found.root).local_borrow and !self.has_borrow_targets(found.root) {
+    if !self.store.binding_local_borrow(found.root) and !self.has_borrow_targets(found.root) {
         return null;
     }
-    let root_type = self.binding(found.root).type_name;
+    let root_type = self.store.binding_type(found.root);
     if is_empty(found.path) {
         if !self.names.is_view_type(root_type) {
             return null;
@@ -549,6 +578,9 @@ fn (self: &var Checker) borrow_class_view_root_of_field(
 }
 
 fn (self: &var Checker) namespace_key(dotted: Name) -> !Name {
+    if !self.names.contains_byte(dotted, cast<u8>(46)) {
+        return dotted;
+    }
     let replaced = try self.namespace_key_copy(dotted);
     return self.names.intern_owned(move replaced);
 }

@@ -1,5 +1,4 @@
 import compiler::internal::ast;
-import compiler::internal::diagnostic;
 import compiler::internal::stdmeta;
 import compiler::internal::typ;
 import std::array;
@@ -16,7 +15,7 @@ fn (self: &var Checker) check_comptime_for_stmt(
     tree: &var ast::Ast,
     env: ScopeHandle,
     statement: ast::ComptimeForStmt
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     match statement.iterable {
         List(list) => return self.check_comptime_for_list(tree, env, statement, list),
         Range(range) => return self.check_comptime_for_range(tree, env, statement, range),
@@ -28,11 +27,11 @@ fn (self: &var Checker) check_comptime_for_list(
     env: ScopeHandle,
     statement: ast::ComptimeForStmt,
     list: ast::Expression
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var fields = array::new<MetaField>(self.allocator);
     defer fields.deinit(self.allocator);
-    if try self.comptime_for_fields(tree, list, &var fields) |failed| {
-        return move failed;
+    if try self.comptime_for_fields(tree, list, &var fields) {
+        return true;
     }
     let retained = tree.texts.at(statement.name.node);
     let name_bytes = retained.as_bytes();
@@ -45,13 +44,13 @@ fn (self: &var Checker) check_comptime_for_list(
         let bytes = name.as_bytes();
         let _ = try self.meta_fields.bind(self.allocator, bytes, field);
         let child = try self.store.child(env);
-        if try self.check_block(tree, child, statement.body) |failed| {
+        if try self.check_block(tree, child, statement.body) {
             self.meta_fields.restore(previous);
-            return move failed;
+            return true;
         }
     }
     self.meta_fields.restore(previous);
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_comptime_for_range(
@@ -59,18 +58,18 @@ fn (self: &var Checker) check_comptime_for_range(
     env: ScopeHandle,
     statement: ast::ComptimeForStmt,
     range: ast::ComptimeForRange
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var ignored = empty_name();
-    if try self.read_comptime_only(tree, range.start, &var ignored) |failed| {
-        return move failed;
+    if try self.read_comptime_only(tree, range.start, &var ignored) {
+        return true;
     }
-    if try self.read_comptime_only(tree, range.end, &var ignored) |failed| {
-        return move failed;
+    if try self.read_comptime_only(tree, range.end, &var ignored) {
+        return true;
     }
-    let start = self.int_literal(tree, range.start) orelse return try self.error0(
+    let start = self.int_literal(tree, range.start) orelse return self.fail0(
         ast::zero_span(), "borrow error: comptime for range bounds must be comptime integers"
     );
-    let end = self.int_literal(tree, range.end) orelse return try self.error0(
+    let end = self.int_literal(tree, range.end) orelse return self.fail0(
         ast::zero_span(), "borrow error: comptime for range bounds must be comptime integers"
     );
     let retained = tree.texts.at(statement.name.node);
@@ -90,28 +89,27 @@ fn (self: &var Checker) check_comptime_for_range(
         let _ = try self.comptime_values.bind(bytes, spelled);
         let child = try self.store.child(env);
         let counter = self.store.new_binding(interned, self.common.i64_name);
-        errdefer counter.deinit(self.allocator);
-        let _ = try self.define(child, move counter);
-        if try self.check_block(tree, child, statement.body) |failed| {
+        let _ = try self.define(child, counter);
+        if try self.check_block(tree, child, statement.body) {
             self.comptime_values.restore(previous);
-            return move failed;
+            return true;
         }
         value = value + 1;
     }
     self.comptime_values.restore(previous);
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) comptime_for_fields(
     tree: &ast::Ast,
     list: ast::Expression,
     out: &var array::Array<MetaField>
-) -> !?diagnostic::Diagnostic {
-    let call = call_expr(tree, list) orelse return try self.comptime_for_list_error();
-    let apply = type_apply_expr(tree, call.callee) orelse return try self.comptime_for_list_error();
+) -> !bool {
+    let call = call_expr(tree, list) orelse return self.fail_comptime_for_list();
+    let apply = type_apply_expr(tree, call.callee) orelse return self.fail_comptime_for_list();
     let name = try self.qualified_name(tree, apply.callee) orelse
-        return try self.comptime_for_list_error();
-    let form = self.meta_form(name) orelse return try self.comptime_for_list_error();
+        return self.fail_comptime_for_list();
+    let form = self.meta_form(name) orelse return self.fail_comptime_for_list();
     let apply_arg = try self.names.intern_text(tree, apply.type_arg);
     match form {
         PublicFields => {
@@ -122,12 +120,12 @@ fn (self: &var Checker) comptime_for_fields(
             let type_arg = try self.instantiate_type_arg_text(apply_arg);
             return self.variants(tree, type_arg, out);
         },
-        _ => return try self.comptime_for_list_error(),
+        _ => return self.fail_comptime_for_list(),
     }
 }
 
-fn (self: &Checker) comptime_for_list_error() -> !diagnostic::Diagnostic {
-    return self.error0(
+fn (self: &var Checker) fail_comptime_for_list() -> !bool {
+    return self.fail0(
         ast::zero_span(),
         "move error: comptime for expects `std::meta::public_fields<T>()` or `std::meta::variants<T>()`"
     );
@@ -137,12 +135,12 @@ fn (self: &var Checker) variants(
     tree: &ast::Ast,
     type_arg: Name,
     out: &var array::Array<MetaField>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let args = try self.names.split_generic_args(type_arg) orelse
-        return try self.one_static_argument_error(tree, stdmeta::Form::Variants);
+        return self.fail_one_static_argument(tree, stdmeta::Form::Variants);
     defer args.deinit(self.allocator);
     if args.len() != 1 {
-        return try self.one_static_argument_error(tree, stdmeta::Form::Variants);
+        return self.fail_one_static_argument(tree, stdmeta::Form::Variants);
     }
     let owner = args.get_or_panic(0);
     if self.is_enum(owner) {
@@ -153,25 +151,26 @@ fn (self: &var Checker) variants(
                 owner: owner, name: tag, typ: empty_name(), variant: true, origin: empty_name()
             });
         }
-        return null;
+        return false;
     }
     if self.is_error_set(owner) {
-        let retained = name_text(&self.names, owner);
-        let bytes = retained.as_bytes();
-        if self.error_order.at(bytes) |members| {
-            var index = 0;
-            while members.get(index) |member| {
-                index = index + 1;
-                try out.append(self.allocator, MetaField {
-                    owner: owner, name: member.name, typ: empty_name(), variant: true, origin: member.origin
-                });
+        let idx = self.error_set_index(owner);
+        if idx >= 0 {
+            if self.error_set_list.at(idx) |info| {
+                var index = 0;
+                while info.order.get(index) |member| {
+                    index = index + 1;
+                    try out.append(self.allocator, MetaField {
+                        owner: owner, name: member.name, typ: empty_name(), variant: true, origin: member.origin
+                    });
+                }
             }
         }
-        return null;
+        return false;
     }
     if !self.is_union(owner) {
         let form_name = try self.form_name(stdmeta::Form::Variants);
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "move error: `%s` expects an enum, union, or error set, got %s",
             Arg::Str(form_name), Arg::Str(owner)
         );
@@ -184,24 +183,24 @@ fn (self: &var Checker) variants(
             owner: owner, name: name, typ: payload, variant: true, origin: empty_name()
         });
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) public_fields(
     tree: &ast::Ast,
     type_arg: Name,
     out: &var array::Array<MetaField>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     let args = try self.names.split_generic_args(type_arg) orelse
-        return try self.one_static_argument_error(tree, stdmeta::Form::PublicFields);
+        return self.fail_one_static_argument(tree, stdmeta::Form::PublicFields);
     defer args.deinit(self.allocator);
     if args.len() != 1 {
-        return try self.one_static_argument_error(tree, stdmeta::Form::PublicFields);
+        return self.fail_one_static_argument(tree, stdmeta::Form::PublicFields);
     }
     let owner = args.get_or_panic(0);
     if !self.is_struct(owner) {
         let form_name = try self.form_name(stdmeta::Form::PublicFields);
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "move error: `%s` expects a struct, got %s",
             Arg::Str(form_name), Arg::Str(owner)
         );
@@ -212,15 +211,15 @@ fn (self: &var Checker) public_fields(
         let field_type = self.struct_field_type(owner, name) orelse empty_name();
         try out.append(self.allocator, MetaField { owner: owner, name: name, typ: field_type, variant: false, origin: empty_name() });
     }
-    return null;
+    return false;
 }
 
-fn (self: &var Checker) one_static_argument_error(
+fn (self: &var Checker) fail_one_static_argument(
     tree: &ast::Ast,
     form: stdmeta::Form
-) -> !diagnostic::Diagnostic {
+) -> !bool {
     let form_name = try self.form_name(form);
-    return self.error1(
+    return self.fail1(
         tree, ast::zero_span(), "move error: `%s` expects 1 static argument", Arg::Str(form_name)
     );
 }
@@ -236,9 +235,7 @@ fn (self: &Checker) meta_field_named(name: Name) -> ?MetaField {
 }
 
 fn (self: &var Checker) resolve_meta_type_text(text: Name) -> !Name {
-    let written = name_text(&self.names, text);
-    let written_bytes = written.as_bytes();
-    if !stdmeta::mentions_form(written_bytes) {
+    if !self.names.has_meta_form(text) {
         return text;
     }
     let copied = try self.names.copy(text);
@@ -293,10 +290,10 @@ fn (self: &var Checker) meta_capture(
     form: stdmeta::Form,
     args: &array::Array<Name>,
     out: &var MetaField
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if args.len() != 2 {
         let form_name = try self.form_name(form);
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "move error: `%s` expects 2 static arguments",
             Arg::Str(form_name)
         );
@@ -306,20 +303,20 @@ fn (self: &var Checker) meta_capture(
     if self.meta_field_named(capture) |bound| {
         field = bound;
     } else {
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "move error: `%s` is not a comptime capture",
             Arg::Str(capture)
         );
     }
     if field.variant != stdmeta::variant_form(form) {
         let form_name = try self.form_name(form);
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "move error: `%s` is written against the wrong capture kind",
             Arg::Str(form_name)
         );
     }
     out.* = field;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_meta_apply(
@@ -330,69 +327,62 @@ fn (self: &var Checker) check_meta_apply(
     args: ast::ExpressionList,
     handled: &var bool,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     handled.* = false;
-    let form = self.meta_form(name) orelse return null;
+    let form = self.meta_form(name) orelse return false;
     handled.* = true;
     let static_args = try self.names.split_generic_args(type_arg) orelse
-        return try self.unreadable_static_arguments_error(tree, name);
+        return self.fail1(
+        tree, ast::zero_span(), "move error: `%s` has an unreadable static argument list",
+        Arg::Str(name)
+    );
     defer static_args.deinit(self.allocator);
     match form {
         FieldName => return self.check_meta_capture_name(tree, form, &static_args, out),
         VariantName => return self.check_meta_capture_name(tree, form, &static_args, out),
         IsStruct => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         IsEnum => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         IsUnion => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         IsOptional => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         IsOwner => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         IsError => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         TypeName => {
             out.* = self.common.bytes_name;
-            return null;
+            return false;
         },
         ReleaseNamesAllocator => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         HasPayload => {
             out.* = self.common.bool_name;
-            return null;
+            return false;
         },
         Field => return self.check_meta_field_borrow(tree, env, form, &static_args, args, out),
         Variant => return self.check_meta_variant(tree, env, form, &static_args, args, out),
         Construct => return self.check_meta_construct(tree, env, &static_args, args, out),
-        _ => return try self.error1(
+        _ => return self.fail1(
             tree, ast::zero_span(), "move error: `%s` cannot be called", Arg::Str(name)
         ),
     }
-}
-
-fn (self: &Checker) unreadable_static_arguments_error(
-    tree: &ast::Ast,
-    name: Name
-) -> !diagnostic::Diagnostic {
-    return self.error1(
-        tree, ast::zero_span(), "move error: `%s` has an unreadable static argument list",
-        Arg::Str(name)
-    );
 }
 
 fn (self: &var Checker) check_meta_capture_name(
@@ -400,13 +390,13 @@ fn (self: &var Checker) check_meta_capture_name(
     form: stdmeta::Form,
     static_args: &array::Array<Name>,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var field = empty_meta_field();
-    if try self.meta_capture(tree, form, static_args, &var field) |failed| {
-        return move failed;
+    if try self.meta_capture(tree, form, static_args, &var field) {
+        return true;
     }
     out.* = self.common.bytes_name;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_meta_construct(
@@ -415,10 +405,10 @@ fn (self: &var Checker) check_meta_construct(
     static_args: &array::Array<Name>,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if static_args.len() != 2 {
         let form_name = try self.form_name(stdmeta::Form::Construct);
-        return try self.error1(
+        return self.fail1(
             tree, ast::zero_span(), "move error: `%s` expects 2 static arguments",
             Arg::Str(form_name)
         );
@@ -426,26 +416,26 @@ fn (self: &var Checker) check_meta_construct(
     let owner = try self.resolve_meta_type_text(static_args.get_or_panic(0));
     var fields = array::new<MetaField>(self.allocator);
     defer fields.deinit(self.allocator);
-    if try self.public_fields(tree, owner, &var fields) |failed| {
-        return move failed;
+    if try self.public_fields(tree, owner, &var fields) {
+        return true;
     }
     let worker = static_args.get_or_panic(1);
     let expanded = try self.expand_meta_construct(tree, owner, worker, &fields, args);
     defer expanded.deinit(self.allocator);
     let scope = try self.store.child(env);
     let mark = self.live_err_defers.len();
-    if try self.check_construct_statements(tree, scope, &expanded.statements) |failed| {
+    if try self.check_construct_statements(tree, scope, &expanded.statements) {
         self.restore_err_defers(mark);
-        return move failed;
+        return true;
     }
     var built = empty_name();
-    if try self.move_expr(tree, scope, expanded.literal, &var built) |failed| {
+    if try self.move_expr(tree, scope, expanded.literal, &var built) {
         self.restore_err_defers(mark);
-        return move failed;
+        return true;
     }
     self.restore_err_defers(mark);
     out.* = try self.names.prefixed("!", built);
-    return null;
+    return false;
 }
 
 fn (self: &Checker) expand_meta_construct(
@@ -484,21 +474,21 @@ fn (self: &var Checker) check_construct_statements(
     tree: &var ast::Ast,
     scope: ScopeHandle,
     statements: &array::Array<ast::Statement>
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var index = 0;
     while statements.get(index) |statement| {
         index = index + 1;
         if errdefer_stmt(tree, statement) |deferred| {
-            if try self.check_err_defer_stmt(tree, scope, deferred) |failed| {
-                return move failed;
+            if try self.check_err_defer_stmt(tree, scope, deferred) {
+                return true;
             }
             continue;
         }
-        if try self.check_stmt(tree, scope, statement) |failed| {
-            return move failed;
+        if try self.check_stmt(tree, scope, statement) {
+            return true;
         }
     }
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_meta_variant(
@@ -508,10 +498,10 @@ fn (self: &var Checker) check_meta_variant(
     static_args: &array::Array<Name>,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var variant = empty_meta_field();
-    if try self.meta_capture(tree, form, static_args, &var variant) |failed| {
-        return move failed;
+    if try self.meta_capture(tree, form, static_args, &var variant) {
+        return true;
     }
     let owner_name = try self.names.copy(variant_owner(variant));
     defer owner_name.deinit(self.allocator);
@@ -527,18 +517,17 @@ fn (self: &var Checker) check_comptime_match_stmt(
     tree: &var ast::Ast,
     env: ScopeHandle,
     statement: ast::ComptimeMatchStmt
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var value_type = empty_name();
-    if try self.read_expr(tree, env, statement.value, &var value_type) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, statement.value, &var value_type) {
+        return true;
     }
-    let trimmed = try self.names.trim_prefix(value_type, "&var ");
-    let owner = try self.names.trim_prefix(trimmed, "&");
+    let owner = try self.names.borrowed_value(value_type);
     var variants = array::new<MetaField>(self.allocator);
     defer variants.deinit(self.allocator);
-    if try self.variants(tree, owner, &var variants) |failed| {
-        failed.deinit(self.allocator);
-        return try self.error1(
+    if try self.variants(tree, owner, &var variants) {
+        self.clear_failure();
+        return self.fail1(
             tree, ast::zero_span(), "move error: comptime match expects an enum, union, or error set, got %s",
             Arg::Str(value_type)
         );
@@ -588,17 +577,17 @@ fn (self: &var Checker) comptime_arm_variants(
     head: MatchHead,
     out: &var array::Array<MetaField>,
     has: &var bool
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     if text_empty(tree, head.meta_capture) {
         has.* = false;
-        return null;
+        return false;
     }
     let owner = try self.names.intern_text(tree, head.meta_owner);
-    if try self.variants(tree, owner, out) |failed| {
-        return move failed;
+    if try self.variants(tree, owner, out) {
+        return true;
     }
     has.* = true;
-    return null;
+    return false;
 }
 
 fn (self: &var Checker) check_meta_field_borrow(
@@ -608,15 +597,15 @@ fn (self: &var Checker) check_meta_field_borrow(
     static_args: &array::Array<Name>,
     args: ast::ExpressionList,
     out: &var Name
-) -> !?diagnostic::Diagnostic {
+) -> !bool {
     var field = empty_meta_field();
-    if try self.meta_capture(tree, form, static_args, &var field) |failed| {
-        return move failed;
+    if try self.meta_capture(tree, form, static_args, &var field) {
+        return true;
     }
     let count = arg_count(tree, args);
     if count != 1 {
         let form_name = try self.form_name(form);
-        return try self.error2(
+        return self.fail2(
             tree, ast::zero_span(), "move error: `%s` expects 1 argument, got %d",
             Arg::Str(form_name), Arg::Int(count)
         );
@@ -633,14 +622,17 @@ fn (self: &var Checker) check_meta_field_borrow(
         span: ast::zero_span()
     }));
     var ignored = empty_name();
-    if try self.read_expr(tree, env, path, &var ignored) |failed| {
-        return move failed;
+    if try self.read_expr(tree, env, path, &var ignored) {
+        return true;
     }
     out.* = field.typ;
-    return null;
+    return false;
 }
 
 fn (self: &Checker) meta_form(name: Name) -> ?stdmeta::Form {
+    if !self.names.has_meta_form(name) {
+        return null;
+    }
     let retained = name_text(&self.names, name);
     let bytes = retained.as_bytes();
     let identified = stdmeta::identify(bytes) orelse return null;
