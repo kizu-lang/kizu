@@ -1,9 +1,12 @@
 import compiler::internal::ast;
+import compiler::internal::diagnostic;
 import compiler::internal::lexer;
 import compiler::internal::token;
 import std::fs;
 import std::io;
+import std::map;
 import std::mem;
+import std::string;
 import std::testing;
 
 fn lexes_error(text: []u8) -> !bool {
@@ -184,6 +187,206 @@ test "std cache skips std::fmt without print and loads it when print is used" {
                     testing::expect(has_mem);
                     testing::expect(!has_http);
                 },
+            }
+        },
+    }
+    return;
+}
+
+fn collect_error_sets_reference(
+    allocator: Allocator,
+    file: []u8,
+    module_path: []u8,
+    bytes: []u8,
+    sets: &var map::Map<[]u8, map::Map<[]u8, i64>>,
+    code: &var i64
+) -> !?diagnostic::Diagnostic {
+    var scanner = lexer::new(allocator, bytes);
+    defer scanner.deinit(allocator);
+    var depth = 0;
+    while true {
+        let current = try scanner.next_lexeme();
+        if current.kind == token::Kind::Eof {
+            return null;
+        }
+        if current.kind == token::Kind::LBrace or
+            current.kind == token::Kind::LParen or
+            current.kind == token::Kind::LBracket {
+            depth = depth + 1;
+            continue;
+        }
+        if current.kind == token::Kind::RBrace or
+            current.kind == token::Kind::RParen or
+            current.kind == token::Kind::RBracket {
+            depth = depth - 1;
+            continue;
+        }
+        if depth != 0 or current.kind != token::Kind::Ident or
+            !mem::equal_bytes(bytes[current.start..current.end], "error") {
+            continue;
+        }
+        let name = try scanner.next_lexeme();
+        if name.kind != token::Kind::Ident {
+            continue;
+        }
+        let open = try scanner.next_lexeme();
+        if open.kind == token::Kind::Assign {
+            var empty_members = map::new<[]u8, i64>(allocator);
+            errdefer empty_members.deinit(allocator);
+            var qualified = try string::from_bytes(allocator, module_path);
+            defer qualified.deinit(allocator);
+            try qualified.append_bytes(allocator, "::");
+            try qualified.append_bytes(allocator, bytes[name.start..name.end]);
+            let qualified_bytes = qualified.as_bytes();
+            try sets.insert(allocator, qualified_bytes, move empty_members);
+            continue;
+        }
+        if open.kind != token::Kind::LBrace {
+            return try malformed_error_set(allocator, file, bytes[name.start..name.end]);
+        }
+        var members = map::new<[]u8, i64>(allocator);
+        errdefer members.deinit(allocator);
+        while true {
+            let member = try scanner.next_lexeme();
+            if member.kind == token::Kind::RBrace {
+                break;
+            }
+            if member.kind != token::Kind::Ident {
+                members.deinit(allocator);
+                return try malformed_error_set(allocator, file, bytes[name.start..name.end]);
+            }
+            try members.insert(allocator, bytes[member.start..member.end], code.*);
+            code.* = code.* + 1;
+            let sep = try scanner.next_lexeme();
+            if sep.kind == token::Kind::RBrace {
+                break;
+            }
+            if sep.kind != token::Kind::Comma {
+                members.deinit(allocator);
+                return try malformed_error_set(allocator, file, bytes[name.start..name.end]);
+            }
+        }
+        var qualified = try string::from_bytes(allocator, module_path);
+        defer qualified.deinit(allocator);
+        try qualified.append_bytes(allocator, "::");
+        try qualified.append_bytes(allocator, bytes[name.start..name.end]);
+        let qualified_bytes = qualified.as_bytes();
+        try sets.insert(allocator, qualified_bytes, move members);
+    }
+    return null;
+}
+
+fn expect_error_sets_parity(
+    allocator: Allocator,
+    file: []u8,
+    module_path: []u8,
+    bytes: []u8
+) -> !void {
+    var fast_sets = map::new<[]u8, map::Map<[]u8, i64>>(allocator);
+    defer fast_sets.deinit(allocator);
+    var ref_sets = map::new<[]u8, map::Map<[]u8, i64>>(allocator);
+    defer ref_sets.deinit(allocator);
+    var fast_code = 1;
+    var ref_code = 1;
+    if try collect_error_sets_from_bytes(
+        allocator, file, module_path, bytes, &var fast_sets, &var fast_code
+    ) |fe| {
+        defer fe.deinit(allocator);
+        if try collect_error_sets_reference(
+            allocator, file, module_path, bytes, &var ref_sets, &var ref_code
+        ) |re| {
+            defer re.deinit(allocator);
+            let fb = fe.message.as_bytes();
+            let rb = re.message.as_bytes();
+            testing::expect(mem::equal_bytes(fb, rb));
+            return;
+        }
+        testing::fail("fast scanner returned error when reference succeeded");
+        return;
+    }
+    if try collect_error_sets_reference(
+        allocator, file, module_path, bytes, &var ref_sets, &var ref_code
+    ) |re| {
+        defer re.deinit(allocator);
+        testing::fail("reference scanner returned error when fast scanner succeeded");
+        return;
+    }
+    testing::expect_equal<i64>(ref_code, fast_code);
+    testing::expect_equal<i64>(ref_sets.len(), fast_sets.len());
+    var idx = 0;
+    while ref_sets.key_at(idx) |set_name| {
+        idx = idx + 1;
+        if ref_sets.at(set_name) |ref_members| {
+            if fast_sets.at(set_name) |fast_members| {
+                testing::expect_equal<i64>(ref_members.len(), fast_members.len());
+                var m_idx = 0;
+                while ref_members.key_at(m_idx) |member| {
+                    m_idx = m_idx + 1;
+                    let want = ref_members.get(member) orelse -1;
+                    let got = fast_members.get(member) orelse -2;
+                    testing::expect_equal<i64>(want, got);
+                }
+            } else {
+                testing::fail("fast scanner missed error set");
+                return;
+            }
+        } else {
+            testing::fail("missing reference set");
+            return;
+        }
+    }
+    return;
+}
+
+test "collect_error_sets_from_bytes matches lexer reference across all std files and edge cases" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let edge_cases =
+        \\// error Commented { A }
+        \\fn body() {
+        \\    let s = "{ ( [ error InString { X }";
+        \\    let c = c"{ error InCString { Y }";
+        \\    let m =
+        \\        \\{ ( [ error InMultiline { Z }
+        \\    ;
+        \\    let nested = { error Inside { W } };
+        \\}
+        \\let n = 1error;
+        \\let h = 0xerror;
+        \\pub error Alias = Base or Extra;
+        \\pub error Real {
+        \\    /// doc
+        \\    First,
+        \\    // comment
+        \\    Second,
+        \\}
+    ;
+    try expect_error_sets_parity(allocator, "edge.kizu", "std::edge", edge_cases);
+    try expect_error_sets_parity(allocator, "bad.kizu", "std::bad", "error Broken { A B }");
+    try expect_error_sets_parity(allocator, "bad2.kizu", "std::bad", "error Broken ;");
+    var loader = try new_loader(io, allocator, "lib/kizu");
+    defer loader.deinit(allocator);
+    let outcome = try loader.read_std_graph();
+    match outcome {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("std graph did not resolve");
+        },
+        Graph(graph) => {
+            defer graph.deinit(allocator);
+            var index = 0;
+            while graph.modules.at(index) |module| {
+                index = index + 1;
+                let mod_path = module.path.as_bytes();
+                var file_index = 0;
+                while module.files.at(file_index) |file| {
+                    file_index = file_index + 1;
+                    let file_bytes = file.as_bytes();
+                    let text = try fs::read_file(io, allocator, file_bytes, mem::Limit::Unlimited);
+                    defer text.deinit(allocator);
+                    let bytes = text.as_bytes();
+                    try expect_error_sets_parity(allocator, file_bytes, mod_path, bytes);
+                }
             }
         },
     }

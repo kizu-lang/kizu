@@ -23,6 +23,11 @@ union TypeNodeResolution {
     Failed(diagnostic::Diagnostic),
 }
 
+struct ResolvedType {
+    value: typ::Type,
+    changed: bool,
+}
+
 struct NameRenames {
     resolved: map::Map<[]u8, string::String>,
 }
@@ -371,12 +376,145 @@ fn namespace_parts(allocator: Allocator, tree: &ast::Ast, expr: ast::Expression)
     }
 }
 
+fn is_simple_type_path(name: []u8) -> bool {
+    let length = mem::len(name);
+    if length == 0 {
+        return false;
+    }
+    var index = 0;
+    var seg_start = true;
+    while index < length {
+        let ch = name[index];
+        if seg_start {
+            if !((ch >= cast<u8>(97) and ch <= cast<u8>(122)) or
+                (ch >= cast<u8>(65) and ch <= cast<u8>(90)) or ch == cast<u8>(95)) {
+                return false;
+            }
+            seg_start = false;
+            index = index + 1;
+            continue;
+        }
+        if (ch >= cast<u8>(97) and ch <= cast<u8>(122)) or
+            (ch >= cast<u8>(65) and ch <= cast<u8>(90)) or
+            (ch >= cast<u8>(48) and ch <= cast<u8>(57)) or ch == cast<u8>(95) {
+            index = index + 1;
+            continue;
+        }
+        if ch == cast<u8>(58) and index + 1 < length and name[index + 1] == cast<u8>(58) {
+            seg_start = true;
+            index = index + 2;
+            continue;
+        }
+        return false;
+    }
+    return !seg_start;
+}
+
 fn (self: &var Loader) resolve_type(tree: &var ast::Ast, file: arena::Handle<ModuleFile>, name: []u8) -> !NameResolution {
+    if is_simple_type_path(name) {
+        return self.resolve_base(file, name);
+    }
     let parsed = try tree.types.parse(name);
     let outcome = try self.resolve_type_node(self.allocator, tree, file, parsed);
     match outcome {
         Type(resolved) => return NameResolution::Name(try typ::render(self.allocator, &tree.types, resolved)),
         Failed(failed) => return NameResolution::Failed(move failed),
+    }
+}
+
+fn (self: &var Loader) fast_single_type_name(
+    table: &typ::Table,
+    file: arena::Handle<ModuleFile>,
+    value: typ::Type
+) -> !i64 {
+    match typ::root_node(table, value) {
+        Name(node) => {
+            if node.args.len() == 0 and node.path.len() == 1 {
+                if node.path.at(0) |first| {
+                    let raw = first.as_bytes();
+                    if !self.any_primitive_type_shadow and is_primitive_type(raw) {
+                        return 0;
+                    }
+                    try self.fill_qual_buf_in(file, raw);
+                    let qualified = self.qual_buf.as_bytes();
+                    if self.types.contains(qualified) {
+                        return 1;
+                    }
+                    return 0;
+                }
+            }
+        },
+        _ => {},
+    }
+    return 2;
+}
+
+fn (self: &var Loader) resolve_type_node_fast(
+    allocator: Allocator,
+    tree: &var ast::Ast,
+    file: arena::Handle<ModuleFile>,
+    value: typ::Type
+) -> !?ResolvedType {
+    if !tree.locate_names {
+        let fast = try self.fast_single_type_name(&tree.types, file, value);
+        if fast == 0 {
+            return ResolvedType { value: value, changed: false };
+        }
+        if fast == 1 {
+            let qualified = self.qual_buf.as_bytes();
+            let resolved = try tree.types.parse(qualified);
+            return ResolvedType { value: resolved, changed: true };
+        }
+    }
+    var names = array::new<TypeNameUse>(self.allocator);
+    defer names.deinit(self.allocator);
+    try collect_type_names(self.allocator, &tree.types, value, &var names);
+    var renames = NameRenames { resolved: map::new<[]u8, string::String>(self.allocator) };
+    defer renames.deinit(self.allocator);
+    var any_changed = false;
+    var index = 0;
+    while names.at(index) |name| {
+        index = index + 1;
+        let name_bytes = name.name.as_bytes();
+        if !renames.resolved.contains(name_bytes) {
+            let outcome = try self.resolve_base(file, name_bytes);
+            match outcome {
+                Name(resolved) => {
+                    let resolved_bytes = resolved.as_bytes();
+                    if !mem::equal_bytes(resolved_bytes, name_bytes) {
+                        any_changed = true;
+                    }
+                    try renames.resolved.insert(allocator, name_bytes, move resolved);
+                },
+                Failed(failed) => {
+                    try self.set_failure(move failed);
+                    return null;
+                },
+            }
+        }
+        if tree.locate_names {
+            if tree.type_sites.get(name.source_site) |selection| {
+                if renames.resolved.at(name_bytes) |target| {
+                    let bytes = target.as_bytes();
+                    try tree.record_name_reference(selection, bytes);
+                }
+            }
+        }
+    }
+    var renamed = value;
+    if any_changed {
+        renamed = try typ::map_names<NameRenames>(&var tree.types, value, &var renames);
+    }
+    if self.consts.len() == 0 {
+        return ResolvedType { value: renamed, changed: any_changed };
+    }
+    let bound = try self.bind_const_lengths(tree, file, renamed);
+    match bound {
+        Type(final_type) => return ResolvedType { value: final_type, changed: true },
+        Failed(failed) => {
+            try self.set_failure(move failed);
+            return null;
+        },
     }
 }
 
@@ -386,31 +524,13 @@ fn (self: &var Loader) resolve_type_node(
     file: arena::Handle<ModuleFile>,
     value: typ::Type
 ) -> !TypeNodeResolution {
-    var names = array::new<TypeNameUse>(self.allocator);
-    defer names.deinit(self.allocator);
-    try collect_type_names(self.allocator, &tree.types, value, &var names);
-    var renames = NameRenames { resolved: map::new<[]u8, string::String>(self.allocator) };
-    defer renames.deinit(self.allocator);
-    var index = 0;
-    while names.at(index) |name| {
-        index = index + 1;
-        let name_bytes = name.name.as_bytes();
-        if !renames.resolved.contains(name_bytes) {
-            let outcome = try self.resolve_base(file, name_bytes);
-            match outcome {
-                Name(resolved) => try renames.resolved.insert(allocator, name_bytes, move resolved),
-                Failed(failed) => return TypeNodeResolution::Failed(move failed),
-            }
-        }
-        if tree.type_sites.get(name.source_site) |selection| {
-            if renames.resolved.at(name_bytes) |target| {
-                let bytes = target.as_bytes();
-                try tree.record_name_reference(selection, bytes);
-            }
-        }
+    if try self.resolve_type_node_fast(allocator, tree, file, value) |resolved| {
+        return TypeNodeResolution::Type(resolved.value);
     }
-    let renamed = try typ::map_names<NameRenames>(&var tree.types, value, &var renames);
-    return self.bind_const_lengths(tree, file, renamed);
+    if self.take_failure() |failed| {
+        return TypeNodeResolution::Failed(move failed);
+    }
+    return TypeNodeResolution::Type(value);
 }
 
 struct TypeNameUse {
@@ -490,14 +610,13 @@ fn (self: &var Loader) resolve_base(file: arena::Handle<ModuleFile>, name: []u8)
     if has_path_separator(name) {
         return self.resolve_qualified_base(file, name);
     }
-    let local = try self.qualify_in(file, name);
-    errdefer local.deinit(self.allocator);
-    if index_holds(&self.types, &local) {
-        return NameResolution::Name(move local);
-    }
-    local.deinit(self.allocator);
-    if is_primitive_type(name) {
+    if !self.any_primitive_type_shadow and is_primitive_type(name) {
         return NameResolution::Name(try string::from_bytes(self.allocator, name));
+    }
+    try self.fill_qual_buf_in(file, name);
+    let local_bytes = self.qual_buf.as_bytes();
+    if self.types.contains(local_bytes) {
+        return NameResolution::Name(try string::from_bytes(self.allocator, local_bytes));
     }
     return NameResolution::Name(try string::from_bytes(self.allocator, name));
 }
