@@ -984,3 +984,484 @@ test "fold_bool_conditions lowers cleanly through amd64, win64, and arm64 alloca
         testing::expect_equal<i64>(0, out.obj.failure.len());
     }
 }
+
+fn csel_inst(rd: i64, rn: i64, rm: i64, cond: Cond) -> MInst {
+    var inst = blank(MOp::CSel);
+    inst.rd = rd;
+    inst.rn = rn;
+    inst.rm = rm;
+    inst.cond = cond;
+    return inst;
+}
+
+fn csinc_inst(rd: i64, rn: i64, rm: i64, cond: Cond) -> MInst {
+    var inst = blank(MOp::CSInc);
+    inst.rd = rd;
+    inst.rn = rn;
+    inst.rm = rm;
+    inst.cond = cond;
+    return inst;
+}
+
+fn tst_imm_inst(rn: i64, imm: i64) -> MInst {
+    var inst = blank(MOp::TstImm);
+    inst.rn = rn;
+    inst.imm = imm;
+    return inst;
+}
+
+test "fold_lea_displacements folds AddShift and Add chains with AddImm and SubImm" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    let ptr = func.new_vreg();
+    let x = func.new_vreg();
+    let y = func.new_vreg();
+    let t1 = func.new_vreg();
+    let t2 = func.new_vreg();
+    let t3 = func.new_vreg();
+    let t4 = func.new_vreg();
+    let t5 = func.new_vreg();
+    let t6 = func.new_vreg();
+    let t7 = func.new_vreg();
+    try func.emit(allocator, b0, add_shift_inst(t1, x, x, 1));
+    try func.emit(allocator, b0, add_imm_inst(t2, t1, 1));
+    try func.emit(allocator, b0, sub_imm_inst(t3, t2, 5));
+    try func.emit(allocator, b0, store_inst(t3, ptr, 0, 8));
+    try func.emit(allocator, b0, add_inst(t4, x, y));
+    try func.emit(allocator, b0, add_imm_inst(t5, t4, 12));
+    try func.emit(allocator, b0, store_inst(t5, ptr, 8, 8));
+    try func.emit(allocator, b0, add_shift_inst(t6, reg_zr(), y, 2));
+    try func.emit(allocator, b0, sub_imm_inst(t7, t6, 0 - 2147483647));
+    try func.emit(allocator, b0, store_inst(t7, ptr, 16, 8));
+    func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(try fold_lea_displacements(allocator, &var func));
+    try remove_dead(allocator, &var func);
+    if func.blocks.at(b0) |blk| {
+        testing::expect_equal<i64>(6, blk.insts.len());
+        let i0 = blk.insts.get_or_panic(0);
+        testing::expect(i0.op == MOp::AddShift);
+        testing::expect_equal<i64>(t3, i0.rd);
+        testing::expect_equal<i64>(x, i0.rn);
+        testing::expect_equal<i64>(x, i0.rm);
+        testing::expect_equal<i64>(1, i0.imm);
+        testing::expect_equal<i64>(0 - 4, i0.disp);
+        let i2 = blk.insts.get_or_panic(2);
+        testing::expect(i2.op == MOp::AddShift);
+        testing::expect_equal<i64>(t5, i2.rd);
+        testing::expect_equal<i64>(x, i2.rn);
+        testing::expect_equal<i64>(y, i2.rm);
+        testing::expect_equal<i64>(0, i2.imm);
+        testing::expect_equal<i64>(12, i2.disp);
+        let i4 = blk.insts.get_or_panic(4);
+        testing::expect(i4.op == MOp::AddShift);
+        testing::expect_equal<i64>(t7, i4.rd);
+        testing::expect_equal<i64>(reg_zr(), i4.rn);
+        testing::expect_equal<i64>(y, i4.rm);
+        testing::expect_equal<i64>(2, i4.imm);
+        testing::expect_equal<i64>(2147483647, i4.disp);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "fold_lea_displacements preserves safety on shift cap, reuse, multi-def, overflow, mutation, call, and sp" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    let b1 = try func.add_block(allocator);
+    let ptr = func.new_vreg();
+    let x = func.new_vreg();
+    let y = func.new_vreg();
+    let big_shift = func.new_vreg();
+    let big_out = func.new_vreg();
+    let shared = func.new_vreg();
+    let shared_out = func.new_vreg();
+    let multi = func.new_vreg();
+    let multi_out = func.new_vreg();
+    let min_in = func.new_vreg();
+    let min_out = func.new_vreg();
+    let ovf_in = func.new_vreg();
+    let ovf_out = func.new_vreg();
+    let mut_in = func.new_vreg();
+    let mut_out = func.new_vreg();
+    let call_in = func.new_vreg();
+    let call_out = func.new_vreg();
+    let sp_in = func.new_vreg();
+    let sp_out = func.new_vreg();
+    try func.emit(allocator, b0, add_shift_inst(big_shift, x, y, 4));
+    try func.emit(allocator, b0, add_imm_inst(big_out, big_shift, 1));
+    try func.emit(allocator, b0, store_inst(big_out, ptr, 0, 8));
+    try func.emit(allocator, b0, add_shift_inst(shared, x, y, 1));
+    try func.emit(allocator, b0, add_imm_inst(shared_out, shared, 1));
+    try func.emit(allocator, b0, store_inst(shared, ptr, 8, 8));
+    try func.emit(allocator, b0, store_inst(shared_out, ptr, 16, 8));
+    try func.emit(allocator, b0, add_shift_inst(multi, x, y, 1));
+    func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, 0 - 1);
+    try func.emit(allocator, b1, add_shift_inst(multi, x, y, 2));
+    try func.emit(allocator, b1, add_imm_inst(multi_out, multi, 1));
+    try func.emit(allocator, b1, store_inst(multi_out, ptr, 24, 8));
+    try func.emit(allocator, b1, add_shift_inst(min_in, x, y, 1));
+    try func.emit(allocator, b1, sub_imm_inst(min_out, min_in, 0 - 2147483648));
+    try func.emit(allocator, b1, store_inst(min_out, ptr, 32, 8));
+    var huge = add_shift_inst(ovf_in, x, y, 1);
+    huge.disp = 2147483640;
+    try func.emit(allocator, b1, huge);
+    try func.emit(allocator, b1, add_imm_inst(ovf_out, ovf_in, 100));
+    try func.emit(allocator, b1, store_inst(ovf_out, ptr, 40, 8));
+    try func.emit(allocator, b1, add_shift_inst(mut_in, x, y, 1));
+    try func.emit(allocator, b1, add_imm_inst(y, y, 1));
+    try func.emit(allocator, b1, add_imm_inst(mut_out, mut_in, 1));
+    try func.emit(allocator, b1, store_inst(mut_out, ptr, 48, 8));
+    try func.emit(allocator, b1, add_shift_inst(call_in, x, y, 1));
+    try func.emit(allocator, b1, blank(MOp::Call));
+    try func.emit(allocator, b1, add_imm_inst(call_out, call_in, 1));
+    try func.emit(allocator, b1, store_inst(call_out, ptr, 56, 8));
+    try func.emit(allocator, b1, add_shift_inst(sp_in, reg_sp(), y, 1));
+    try func.emit(allocator, b1, add_imm_inst(sp_out, sp_in, 8));
+    try func.emit(allocator, b1, store_inst(sp_out, ptr, 64, 8));
+    func.end(b1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(!try fold_lea_displacements(allocator, &var func));
+}
+
+test "cse_local distinguishes AddShift disp and fold_indexed_addresses handles disp per arch" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    let ptr = func.new_vreg();
+    let x = func.new_vreg();
+    let a = func.new_vreg();
+    let b = func.new_vreg();
+    let c = func.new_vreg();
+    var i1 = add_shift_inst(a, x, x, 1);
+    i1.disp = 1;
+    var i2 = add_shift_inst(b, x, x, 1);
+    i2.disp = 2;
+    var i3 = add_shift_inst(c, x, x, 1);
+    i3.disp = 1;
+    try func.emit(allocator, b0, i1);
+    try func.emit(allocator, b0, i2);
+    try func.emit(allocator, b0, i3);
+    try func.emit(allocator, b0, store_inst(a, ptr, 0, 8));
+    try func.emit(allocator, b0, store_inst(b, ptr, 8, 8));
+    try func.emit(allocator, b0, store_inst(c, ptr, 16, 8));
+    func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(try cse_local(allocator, &var func));
+    try remove_dead(allocator, &var func);
+    if func.blocks.at(b0) |blk| {
+        testing::expect_equal<i64>(5, blk.insts.len());
+        testing::expect_equal<i64>(1, blk.insts.get_or_panic(0).disp);
+        testing::expect_equal<i64>(2, blk.insts.get_or_panic(1).disp);
+        testing::expect_equal<i64>(a, blk.insts.get_or_panic(4).rd);
+        testing::expect_equal<i64>(b, blk.insts.get_or_panic(3).rd);
+    } else {
+        testing::expect(false);
+    }
+    for 0..2 |arch_i| {
+        var arch = Arch::Amd64;
+        if arch_i == 1 {
+            arch = Arch::Arm64;
+        }
+        var f2 = new_function(allocator);
+        defer f2.deinit(allocator);
+        let blk = try f2.add_block(allocator);
+        let base = f2.new_vreg();
+        let idx = f2.new_vreg();
+        let addr = f2.new_vreg();
+        let loaded = f2.new_vreg();
+        var sh = add_shift_inst(addr, base, idx, 3);
+        sh.disp = 16;
+        try f2.emit(allocator, blk, sh);
+        try f2.emit(allocator, blk, load_inst(loaded, addr, 0, 8, false));
+        f2.end(blk, Term::Return, Cond::Eq, loaded, 0 - 1, 0 - 1);
+        try fold_indexed_addresses(allocator, &var f2, arch);
+        try remove_dead(allocator, &var f2);
+        if f2.blocks.at(blk) |block| {
+            if is_x86(arch) {
+                testing::expect_equal<i64>(1, block.insts.len());
+                testing::expect(block.insts.get_or_panic(0).op == MOp::LoadIdx);
+                testing::expect_equal<i64>(16, block.insts.get_or_panic(0).disp);
+            } else {
+                testing::expect_equal<i64>(2, block.insts.len());
+                testing::expect(block.insts.get_or_panic(0).op == MOp::AddShift);
+                testing::expect(block.insts.get_or_panic(1).op == MOp::Load);
+            }
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "sink_lea_to_csel sinks flag-preserving lea ops past flag setters and rejects unsafe cases" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    let b1 = try func.add_block(allocator);
+    let b2 = try func.add_block(allocator);
+    let b3 = try func.add_block(allocator);
+    let x = func.new_vreg();
+    let y = func.new_vreg();
+    let even = func.new_vreg();
+    let odd = func.new_vreg();
+    let picked = func.new_vreg();
+    let inc = func.new_vreg();
+    let picked2 = func.new_vreg();
+    let bad_sh = func.new_vreg();
+    let bad_sub = func.new_vreg();
+    let bad_mut = func.new_vreg();
+    let bad_unread = func.new_vreg();
+    let z = func.new_vreg();
+    let out1 = func.new_vreg();
+    let out2 = func.new_vreg();
+    let out3 = func.new_vreg();
+    let out4 = func.new_vreg();
+    var asr = blank(MOp::AsrImm);
+    asr.rd = even;
+    asr.rn = x;
+    asr.imm = 1;
+    var lea3 = add_shift_inst(odd, x, x, 1);
+    lea3.disp = 1;
+    try func.emit(allocator, b0, asr);
+    try func.emit(allocator, b0, lea3);
+    try func.emit(allocator, b0, tst_imm_inst(x, 1));
+    try func.emit(allocator, b0, csel_inst(picked, even, odd, Cond::Eq));
+    try func.emit(allocator, b0, add_imm_inst(inc, y, 7));
+    try func.emit(allocator, b0, bool_cmp_inst(y, picked));
+    try func.emit(allocator, b0, csel_inst(picked2, inc, picked, Cond::Lt));
+    func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, 0 - 1);
+    try func.emit(allocator, b1, add_shift_inst(bad_sh, x, x, 4));
+    try func.emit(allocator, b1, tst_imm_inst(x, 1));
+    try func.emit(allocator, b1, csel_inst(out1, even, bad_sh, Cond::Eq));
+    var sub_i = blank(MOp::Sub);
+    sub_i.rd = bad_sub;
+    sub_i.rn = x;
+    sub_i.rm = y;
+    try func.emit(allocator, b1, sub_i);
+    try func.emit(allocator, b1, bool_cmp_inst(x, y));
+    try func.emit(allocator, b1, csel_inst(out2, bad_sub, out1, Cond::Lt));
+    func.end(b1, Term::Jump, Cond::Eq, reg_none(), b2, 0 - 1);
+    try func.emit(allocator, b2, add_shift_inst(bad_mut, x, x, 1));
+    try func.emit(allocator, b2, add_imm_inst(x, x, 2));
+    try func.emit(allocator, b2, tst_imm_inst(x, 1));
+    try func.emit(allocator, b2, csel_inst(out3, out2, bad_mut, Cond::Eq));
+    func.end(b2, Term::Jump, Cond::Eq, reg_none(), b3, 0 - 1);
+    try func.emit(allocator, b3, add_inst(bad_unread, x, z));
+    try func.emit(allocator, b3, tst_imm_inst(x, 1));
+    try func.emit(allocator, b3, csel_inst(out4, out3, bad_unread, Cond::Eq));
+    func.end(b3, Term::Return, Cond::Eq, out4, 0 - 1, 0 - 1);
+    try sink_lea_to_csel(allocator, &var func);
+    if func.blocks.at(b0) |blk0| {
+        testing::expect(blk0.insts.get_or_panic(0).op == MOp::AsrImm);
+        testing::expect(blk0.insts.get_or_panic(1).op == MOp::TstImm);
+        testing::expect(blk0.insts.get_or_panic(2).op == MOp::AddShift);
+        testing::expect_equal<i64>(odd, blk0.insts.get_or_panic(2).rd);
+        testing::expect(blk0.insts.get_or_panic(3).op == MOp::CSel);
+        testing::expect(blk0.insts.get_or_panic(4).op == MOp::Cmp);
+        testing::expect(blk0.insts.get_or_panic(5).op == MOp::AddImm);
+        testing::expect_equal<i64>(inc, blk0.insts.get_or_panic(5).rd);
+        testing::expect(blk0.insts.get_or_panic(6).op == MOp::CSel);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b1) |blk1| {
+        testing::expect(blk1.insts.get_or_panic(0).op == MOp::AddShift);
+        testing::expect(blk1.insts.get_or_panic(1).op == MOp::TstImm);
+        testing::expect(blk1.insts.get_or_panic(3).op == MOp::Sub);
+        testing::expect(blk1.insts.get_or_panic(4).op == MOp::Cmp);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b2) |blk2| {
+        testing::expect(blk2.insts.get_or_panic(0).op == MOp::AddShift);
+        testing::expect(blk2.insts.get_or_panic(1).op == MOp::AddImm);
+        testing::expect(blk2.insts.get_or_panic(2).op == MOp::TstImm);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b3) |blk3| {
+        testing::expect(blk3.insts.get_or_panic(0).op == MOp::Add);
+        testing::expect(blk3.insts.get_or_panic(1).op == MOp::TstImm);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "x86_64 collatz loop folds lea disp, sinks past test, coalesces CSel, and lowers across all arches" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let b0 = try func.add_block(allocator);
+        let b1 = try func.add_block(allocator);
+        let b2 = try func.add_block(allocator);
+        let x = func.new_vreg();
+        let steps = func.new_vreg();
+        let even = func.new_vreg();
+        let mul3 = func.new_vreg();
+        let odd = func.new_vreg();
+        let picked = func.new_vreg();
+        var m0 = blank(MOp::Mov);
+        m0.rd = x;
+        m0.rn = 0;
+        try func.emit(allocator, b0, m0);
+        try func.emit(allocator, b0, mov_imm_inst(steps, 0));
+        func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, 0 - 1);
+        var asr = blank(MOp::AsrImm);
+        asr.rd = even;
+        asr.rn = x;
+        asr.imm = 1;
+        try func.emit(allocator, b1, asr);
+        try func.emit(allocator, b1, add_shift_inst(mul3, x, x, 1));
+        try func.emit(allocator, b1, add_imm_inst(odd, mul3, 1));
+        try func.emit(allocator, b1, tst_imm_inst(x, 1));
+        try func.emit(allocator, b1, csel_inst(picked, even, odd, Cond::Eq));
+        let copy_slot = func.copies.len();
+        try func.copies.append(allocator, Copy { dst: x, src: picked, imm: 0, src_imm: false });
+        var pc = blank(MOp::ParCopy);
+        pc.slot = copy_slot;
+        pc.imm = 1;
+        try func.emit(allocator, b1, pc);
+        try func.emit(allocator, b1, add_imm_inst(steps, steps, 1));
+        try func.emit(allocator, b1, bool_cmp_imm_inst(x, 1));
+        func.end(b1, Term::Flags, Cond::Ne, reg_none(), b1, b2);
+        var ret = blank(MOp::Mov);
+        ret.rd = 0;
+        ret.rn = steps;
+        try func.emit(allocator, b2, ret);
+        func.end(b2, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        if is_x86(arch) {
+            if func.blocks.at(b1) |loop_blk| {
+                testing::expect_equal<i64>(6, loop_blk.insts.len());
+                let i_tst = loop_blk.insts.get_or_panic(1);
+                let i_lea = loop_blk.insts.get_or_panic(2);
+                let i_sel = loop_blk.insts.get_or_panic(3);
+                testing::expect(i_tst.op == MOp::TstImm);
+                testing::expect(i_lea.op == MOp::AddShift);
+                testing::expect_equal<i64>(1, i_lea.disp);
+                testing::expect(i_sel.op == MOp::CSel);
+                testing::expect_equal<i64>(i_tst.rn, i_lea.rd);
+                testing::expect_equal<i64>(i_lea.rd, i_sel.rm);
+                testing::expect_equal<i64>(i_lea.rd, i_sel.rd);
+            } else {
+                testing::expect(false);
+            }
+        } else {
+            if func.blocks.at(b1) |loop_blk| {
+                testing::expect(loop_blk.insts.get_or_panic(3).op == MOp::CSInc);
+            } else {
+                testing::expect(false);
+            }
+        }
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_collatz_lea_csel");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+test "x86_64 CSInc lowers directly without rax temp copy across all operand shapes" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let b0 = try func.add_block(allocator);
+        try func.emit(allocator, b0, bool_cmp_imm_inst(0, 0));
+        try func.emit(allocator, b0, csinc_inst(0, 1, 2, Cond::Eq));
+        try func.emit(allocator, b0, csinc_inst(1, 1, 2, Cond::Ne));
+        try func.emit(allocator, b0, csinc_inst(2, 1, 2, Cond::Lt));
+        try func.emit(allocator, b0, csinc_inst(0, reg_zr(), reg_zr(), Cond::Eq));
+        try func.emit(allocator, b0, csinc_inst(0, reg_zr(), 2, Cond::Gt));
+        try func.emit(allocator, b0, csinc_inst(0, 1, reg_zr(), Cond::Ge));
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        var order = array::new<i64>(allocator);
+        errdefer order.deinit(allocator);
+        try order.append(allocator, b0);
+        let allocation = Allocation { order: move order, saved: array::new<i64>(allocator) };
+        defer allocation.deinit(allocator);
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = true;
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_csinc_direct");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+    var single = new_function(allocator);
+    defer single.deinit(allocator);
+    let sb0 = try single.add_block(allocator);
+    var disp_lea = add_shift_inst(0, 0, 0, 1);
+    disp_lea.disp = 1;
+    try single.emit(allocator, sb0, disp_lea);
+    try single.emit(allocator, sb0, csinc_inst(0, 1, 2, Cond::Eq));
+    single.end(sb0, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    var sorder = array::new<i64>(allocator);
+    errdefer sorder.deinit(allocator);
+    try sorder.append(allocator, sb0);
+    let salloc = Allocation { order: move sorder, saved: array::new<i64>(allocator) };
+    defer salloc.deinit(allocator);
+    var sout = new_out(allocator, Format::Elf);
+    defer sout.deinit(allocator);
+    sout.obj.x86 = true;
+    var ssyms = try ir::new_name_table(allocator);
+    defer ssyms.deinit(allocator);
+    try sout.obj.enter(allocator, &var ssyms, SectionKind::Text);
+    let sname = try ssyms.intern("_test_csinc_bytes");
+    try begin_symbol(allocator, &var sout, &single, sname, ir::empty_name(), &ssyms);
+    try amd64_print_function(allocator, &var sout, &var single, &salloc, &ssyms, Arch::Amd64, Format::Elf);
+    try sout.obj.end_function(allocator);
+    testing::expect_equal<i64>(0, sout.obj.failure.len());
+    var expected = new_out(allocator, Format::Elf);
+    defer expected.deinit(allocator);
+    expected.obj.x86 = true;
+    try expected.obj.enter(allocator, &var ssyms, SectionKind::Text);
+    try expected.obj.x86_mr(allocator, "leaq", 7, 7, 1, 1, 7);
+    try expected.obj.x86_mr(allocator, "leaq", 2, 0 - 1, 0, 1, 7);
+    try expected.obj.x86_cmov(allocator, x86_cc_code("e"), 6, 7);
+    if sout.obj.sections.at(0) |got_sec| {
+        if expected.obj.sections.at(0) |want_sec| {
+            let got_bytes = got_sec.bytes.as_bytes();
+            let want_bytes = want_sec.bytes.as_bytes();
+            testing::expect(mem::equal_bytes(got_bytes, want_bytes));
+        } else {
+            testing::expect(false);
+        }
+    } else {
+        testing::expect(false);
+    }
+}
