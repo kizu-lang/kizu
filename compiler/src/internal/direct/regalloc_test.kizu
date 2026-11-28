@@ -1,4 +1,5 @@
 import compiler::internal::ir;
+import std::array;
 import std::mem;
 import std::testing;
 
@@ -621,6 +622,358 @@ test "fold_float_loads lowers cleanly through amd64, win64, and arm64 allocation
         defer syms.deinit(allocator);
         try out.obj.enter(allocator, &var syms, SectionKind::Text);
         let name = try syms.intern("_test_fbin_mem");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+fn bool_cmp_inst(rn: i64, rm: i64) -> MInst {
+    var inst = blank(MOp::Cmp);
+    inst.rn = rn;
+    inst.rm = rm;
+    return inst;
+}
+
+fn bool_cmp_imm_inst(rn: i64, imm: i64) -> MInst {
+    var inst = blank(MOp::CmpImm);
+    inst.rn = rn;
+    inst.imm = imm;
+    return inst;
+}
+
+fn bool_cset_inst(rd: i64, cond: Cond) -> MInst {
+    var inst = blank(MOp::CSet);
+    inst.rd = rd;
+    inst.cond = cond;
+    return inst;
+}
+
+test "direct_bool_update lowers bool-gated add, sub, and pow2 shift updates across arm64 and amd64" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var sel = try new_selector(allocator, arch);
+        defer sel.deinit(allocator);
+        let entry = try sel.func.add_block(allocator);
+        sel.current = entry;
+        let base = sel.func.new_vreg();
+        let flag = sel.func.new_vreg();
+        let out_add = sel.func.new_vreg();
+        let out_sub = sel.func.new_vreg();
+        let out_sh3 = sel.func.new_vreg();
+        let out_sh4 = sel.func.new_vreg();
+        let out_sub4 = sel.func.new_vreg();
+        let out_zero = sel.func.new_vreg();
+        let out_three = sel.func.new_vreg();
+        var ops = array::new<MInst>(allocator);
+        defer ops.deinit(allocator);
+        var add1 = add_imm_inst(out_add, base, 1);
+        testing::expect(try sel.direct_bool_update(add1, base, flag, out_add, &var ops));
+        var sub1 = blank(MOp::SubImm);
+        sub1.rd = out_sub;
+        sub1.rn = base;
+        sub1.imm = 1;
+        testing::expect(try sel.direct_bool_update(sub1, base, flag, out_sub, &var ops));
+        var add8 = add_imm_inst(out_sh3, base, 8);
+        testing::expect(try sel.direct_bool_update(add8, base, flag, out_sh3, &var ops));
+        var add0 = add_imm_inst(out_zero, base, 0);
+        testing::expect(try sel.direct_bool_update(add0, base, flag, out_zero, &var ops));
+        var add3 = add_imm_inst(out_three, base, 3);
+        testing::expect(!try sel.direct_bool_update(add3, base, flag, out_three, &var ops));
+        testing::expect(!try sel.direct_bool_update(add1, base, reg_none(), out_add, &var ops));
+        testing::expect(!try sel.direct_bool_update(add1, base, reg_zr(), out_add, &var ops));
+        var add16 = add_imm_inst(out_sh4, base, 16);
+        let sh4_ok = try sel.direct_bool_update(add16, base, flag, out_sh4, &var ops);
+        var sub4 = blank(MOp::SubImm);
+        sub4.rd = out_sub4;
+        sub4.rn = base;
+        sub4.imm = 4;
+        let sub4_ok = try sel.direct_bool_update(sub4, base, flag, out_sub4, &var ops);
+        if is_x86(arch) {
+            testing::expect(!sh4_ok);
+            testing::expect(!sub4_ok);
+            testing::expect_equal<i64>(4, ops.len());
+        } else {
+            testing::expect(sh4_ok);
+            testing::expect(sub4_ok);
+            testing::expect_equal<i64>(6, ops.len());
+            testing::expect(ops.get_or_panic(4).op == MOp::AddShift);
+            testing::expect_equal<i64>(4, ops.get_or_panic(4).imm);
+            testing::expect(ops.get_or_panic(5).op == MOp::SubShift);
+            testing::expect_equal<i64>(2, ops.get_or_panic(5).imm);
+        }
+        testing::expect(ops.get_or_panic(0).op == MOp::Add);
+        testing::expect_equal<i64>(flag, ops.get_or_panic(0).rm);
+        testing::expect(ops.get_or_panic(1).op == MOp::Sub);
+        testing::expect_equal<i64>(flag, ops.get_or_panic(1).rm);
+        testing::expect(ops.get_or_panic(2).op == MOp::AddShift);
+        testing::expect_equal<i64>(3, ops.get_or_panic(2).imm);
+        testing::expect(ops.get_or_panic(3).op == MOp::Mov);
+        testing::expect_equal<i64>(base, ops.get_or_panic(3).rn);
+        var inv_ops = array::new<MInst>(allocator);
+        defer inv_ops.deinit(allocator);
+        let out_inv = sel.func.new_vreg();
+        try sel.conditional_update(add1, base, Cond::Lt, false, out_inv, &var inv_ops);
+        if sel.func.blocks.at(entry) |blk| {
+            testing::expect_equal<i64>(1, blk.insts.len());
+            let cset = blk.insts.get_or_panic(0);
+            testing::expect(cset.op == MOp::CSet);
+            testing::expect(cset.cond == Cond::Ge);
+        } else {
+            testing::expect(false);
+        }
+        testing::expect_equal<i64>(1, inv_ops.len());
+        testing::expect(inv_ops.get_or_panic(0).op == MOp::Add);
+    }
+}
+
+test "fold_bool_conditions eliminates redundant cmp-zero, cset negation chains, and branch tests" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    let b1 = try func.add_block(allocator);
+    let b2 = try func.add_block(allocator);
+    let b3 = try func.add_block(allocator);
+    let a = func.new_vreg();
+    let b = func.new_vreg();
+    let v1 = func.new_vreg();
+    let v2 = func.new_vreg();
+    let v3 = func.new_vreg();
+    let x = func.new_vreg();
+    let y = func.new_vreg();
+    let sel_r = func.new_vreg();
+    let cross_v = func.new_vreg();
+    let cross_out = func.new_vreg();
+    let f1 = func.new_vreg();
+    let f2 = func.new_vreg();
+    let fb = func.new_vreg();
+    try func.emit(allocator, b0, bool_cmp_inst(a, b));
+    try func.emit(allocator, b0, bool_cset_inst(v1, Cond::Lt));
+    try func.emit(allocator, b0, bool_cmp_imm_inst(v1, 0));
+    try func.emit(allocator, b0, bool_cset_inst(v2, Cond::Eq));
+    try func.emit(allocator, b0, bool_cmp_imm_inst(v2, 0));
+    try func.emit(allocator, b0, bool_cset_inst(v3, Cond::Eq));
+    try func.emit(allocator, b0, bool_cmp_imm_inst(v3, 0));
+    var csel = blank(MOp::CSel);
+    csel.rd = sel_r;
+    csel.rn = x;
+    csel.rm = y;
+    csel.cond = Cond::Eq;
+    try func.emit(allocator, b0, csel);
+    try func.emit(allocator, b0, bool_cset_inst(cross_v, Cond::Ne));
+    try func.emit(allocator, b0, add_imm_inst(x, x, 1));
+    func.end(b0, Term::NonZero, Cond::Ne, v3, b1, b2);
+    try func.emit(allocator, b1, bool_cmp_imm_inst(cross_v, 0));
+    try func.emit(allocator, b1, bool_cset_inst(cross_out, Cond::Ne));
+    try func.emit(allocator, b1, store_inst(cross_out, a, 0, 8));
+    try func.emit(allocator, b1, store_inst(sel_r, b, 0, 8));
+    func.end(b1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    var fcmp = blank(MOp::FCmp);
+    fcmp.rn = f1;
+    fcmp.rm = f2;
+    fcmp.width = 8;
+    try func.emit(allocator, b2, fcmp);
+    try func.emit(allocator, b2, bool_cset_inst(fb, Cond::Mi));
+    func.end(b2, Term::Zero, Cond::Eq, fb, b3, b1);
+    func.end(b3, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(try fold_bool_conditions(allocator, &var func));
+    try remove_dead(allocator, &var func);
+    try fuse_zero_tests(allocator, &var func);
+    if func.blocks.at(b0) |blk0| {
+        testing::expect(blk0.term == Term::Flags);
+        testing::expect(blk0.cond == Cond::Lt);
+        testing::expect_equal<i64>(4, blk0.insts.len());
+        testing::expect(blk0.insts.get_or_panic(0).op == MOp::Cmp);
+        testing::expect(blk0.insts.get_or_panic(1).op == MOp::CSel);
+        testing::expect(blk0.insts.get_or_panic(1).cond == Cond::Ge);
+        testing::expect(blk0.insts.get_or_panic(2).op == MOp::CSet);
+        testing::expect(blk0.insts.get_or_panic(2).cond == Cond::Lt);
+        testing::expect(blk0.insts.get_or_panic(3).op == MOp::AddImm);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b1) |blk1| {
+        testing::expect_equal<i64>(3, blk1.insts.len());
+        testing::expect(blk1.insts.get_or_panic(0).op == MOp::Mov);
+        testing::expect_equal<i64>(cross_out, blk1.insts.get_or_panic(0).rd);
+        testing::expect_equal<i64>(cross_v, blk1.insts.get_or_panic(0).rn);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b2) |blk2| {
+        testing::expect(blk2.term == Term::Flags);
+        testing::expect(blk2.cond == Cond::Pl);
+        testing::expect_equal<i64>(1, blk2.insts.len());
+        testing::expect(blk2.insts.get_or_panic(0).op == MOp::FCmp);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "fold_bool_conditions preserves safety on non-bool loads, multi-defs, flag clobbers, parcopy, and non-eq conds" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let b0 = try func.add_block(allocator);
+    let b1 = try func.add_block(allocator);
+    let b2 = try func.add_block(allocator);
+    let b3 = try func.add_block(allocator);
+    let b4 = try func.add_block(allocator);
+    let b5 = try func.add_block(allocator);
+    let ptr = func.new_vreg();
+    let raw_byte = func.new_vreg();
+    let norm_bool = func.new_vreg();
+    let multi = func.new_vreg();
+    let multi_out = func.new_vreg();
+    let a = func.new_vreg();
+    let b = func.new_vreg();
+    let clob_b = func.new_vreg();
+    let sub_r = func.new_vreg();
+    let pc_b = func.new_vreg();
+    let pc_src = func.new_vreg();
+    let gt_b = func.new_vreg();
+    let gt_out = func.new_vreg();
+    let livein_b = func.new_vreg();
+    try func.emit(allocator, b0, load_inst(raw_byte, ptr, 0, 1, false));
+    try func.emit(allocator, b0, bool_cmp_imm_inst(raw_byte, 0));
+    try func.emit(allocator, b0, bool_cset_inst(norm_bool, Cond::Ne));
+    try func.emit(allocator, b0, store_inst(norm_bool, ptr, 8, 8));
+    try func.emit(allocator, b0, bool_cmp_inst(a, b));
+    try func.emit(allocator, b0, bool_cset_inst(multi, Cond::Lt));
+    func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, 0 - 1);
+    try func.emit(allocator, b1, mov_imm_inst(multi, 7));
+    try func.emit(allocator, b1, bool_cmp_imm_inst(multi, 0));
+    try func.emit(allocator, b1, bool_cset_inst(multi_out, Cond::Ne));
+    try func.emit(allocator, b1, store_inst(multi_out, ptr, 16, 8));
+    func.end(b1, Term::Jump, Cond::Eq, reg_none(), b2, 0 - 1);
+    try func.emit(allocator, b2, bool_cmp_inst(a, b));
+    try func.emit(allocator, b2, bool_cset_inst(clob_b, Cond::Lt));
+    var sub_i = blank(MOp::Sub);
+    sub_i.rd = sub_r;
+    sub_i.rn = a;
+    sub_i.rm = b;
+    try func.emit(allocator, b2, sub_i);
+    try func.emit(allocator, b2, store_inst(sub_r, ptr, 24, 8));
+    func.end(b2, Term::NonZero, Cond::Ne, clob_b, b3, b4);
+    try func.emit(allocator, b3, bool_cmp_inst(a, b));
+    try func.emit(allocator, b3, bool_cset_inst(pc_b, Cond::Lt));
+    let copy_slot = func.copies.len();
+    try func.copies.append(allocator, Copy { dst: pc_b, src: pc_src, imm: 0, src_imm: false });
+    var pc = blank(MOp::ParCopy);
+    pc.slot = copy_slot;
+    pc.imm = 1;
+    try func.emit(allocator, b3, pc);
+    func.end(b3, Term::NonZero, Cond::Ne, pc_b, b4, b5);
+    try func.emit(allocator, b4, bool_cmp_inst(a, b));
+    try func.emit(allocator, b4, bool_cset_inst(gt_b, Cond::Lt));
+    try func.emit(allocator, b4, bool_cmp_imm_inst(gt_b, 0));
+    try func.emit(allocator, b4, bool_cset_inst(gt_out, Cond::Gt));
+    try func.emit(allocator, b4, store_inst(gt_out, ptr, 32, 8));
+    func.end(b4, Term::Jump, Cond::Eq, reg_none(), b5, 0 - 1);
+    try func.emit(allocator, b5, bool_cset_inst(livein_b, Cond::Eq));
+    func.end(b5, Term::NonZero, Cond::Ne, livein_b, b4, b1);
+    testing::expect(!try fold_bool_conditions(allocator, &var func));
+    if func.blocks.at(b0) |blk0| {
+        testing::expect(blk0.insts.get_or_panic(1).op == MOp::CmpImm);
+        testing::expect(blk0.insts.get_or_panic(2).op == MOp::CSet);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b1) |blk1| {
+        testing::expect(blk1.insts.get_or_panic(1).op == MOp::CmpImm);
+        testing::expect(blk1.insts.get_or_panic(2).op == MOp::CSet);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b2) |blk2| {
+        testing::expect(blk2.term == Term::NonZero);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b3) |blk3| {
+        testing::expect(blk3.term == Term::NonZero);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b4) |blk4| {
+        testing::expect(blk4.insts.get_or_panic(2).op == MOp::CmpImm);
+        testing::expect(blk4.insts.get_or_panic(3).op == MOp::CSet);
+        testing::expect(blk4.insts.get_or_panic(3).cond == Cond::Gt);
+    } else {
+        testing::expect(false);
+    }
+    if func.blocks.at(b5) |blk5| {
+        testing::expect(blk5.term == Term::NonZero);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "fold_bool_conditions lowers cleanly through amd64, win64, and arm64 allocation and codegen" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let b0 = try func.add_block(allocator);
+        let b1 = try func.add_block(allocator);
+        let b2 = try func.add_block(allocator);
+        let x = func.new_vreg();
+        let y = func.new_vreg();
+        let c1 = func.new_vreg();
+        let c2 = func.new_vreg();
+        let res = func.new_vreg();
+        var m0 = blank(MOp::Mov);
+        m0.rd = x;
+        m0.rn = 0;
+        var m1 = blank(MOp::Mov);
+        m1.rd = y;
+        m1.rn = 1;
+        try func.emit(allocator, b0, m0);
+        try func.emit(allocator, b0, m1);
+        try func.emit(allocator, b0, bool_cmp_inst(x, y));
+        try func.emit(allocator, b0, bool_cset_inst(c1, Cond::Lt));
+        try func.emit(allocator, b0, bool_cmp_imm_inst(c1, 0));
+        try func.emit(allocator, b0, bool_cset_inst(c2, Cond::Eq));
+        try func.emit(allocator, b0, add_imm_inst(res, x, 1));
+        func.end(b0, Term::NonZero, Cond::Ne, c2, b1, b2);
+        var ret1 = blank(MOp::Mov);
+        ret1.rd = 0;
+        ret1.rn = res;
+        try func.emit(allocator, b1, ret1);
+        func.end(b1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        var ret2 = blank(MOp::Mov);
+        ret2.rd = 0;
+        ret2.rn = y;
+        try func.emit(allocator, b2, ret2);
+        func.end(b2, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_bool_cond_fold");
         try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
         if is_x86(arch) {
             try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
