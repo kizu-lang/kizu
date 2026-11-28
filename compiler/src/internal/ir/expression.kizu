@@ -52,8 +52,8 @@ fn (self: &var Lowerer) lower_expr(
             return false;
         },
         Ident(ident) => {
-            let copied = ast::IdentExpr { name: ident.name, span: ident.span };
-            return self.lower_ident_expr(tree, copied, out);
+            let ident_name = ident.name;
+            return self.lower_ident_name(tree, ident_name, out);
         },
         Prefix(prefix) => {
             let copied = ast::PrefixExpr { operator: prefix.operator, right: prefix.right };
@@ -127,13 +127,10 @@ fn (self: &var Lowerer) lower_expr(
             return false;
         },
         Field(field) => {
-            let copied = ast::FieldExpr {
-                receiver: field.receiver,
-                name: field.name,
-                namespace: field.namespace,
-                span: field.span
-            };
-            return self.lower_field_expr(tree, copied, out);
+            let receiver = field.receiver;
+            let name = field.name;
+            let namespace = field.namespace;
+            return self.lower_field_access(tree, receiver, name, namespace, out);
         },
         Index(index) => {
             let copied = ast::IndexExpr {
@@ -304,7 +301,22 @@ fn (self: &var Lowerer) lower_contextual_expr(
     want_type: Name,
     out: &var Value
 ) -> !bool {
-    let want = try self.resolve_bound_type(want_type);
+    var want = want_type;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        want = try self.resolve_bound_type(want_type);
+    }
+    if self.module.names.is_plain_context_type(want) {
+        var value = empty_value();
+        if try self.lower_expr(tree, expression, &var value) {
+            return true;
+        }
+        if self.is_reference_type(value.type_name) {
+            out.* = try self.read_borrow_for_context(value, want);
+            return false;
+        }
+        out.* = value;
+        return false;
+    }
     if try self.optional_elem_type(want) |elem| {
         return self.lower_optional_context_expr(tree, expression, want, elem, out);
     }
@@ -329,7 +341,11 @@ fn (self: &var Lowerer) lower_contextual_expr(
             out.* = try self.emit_imm1(Op::Cast, want, want, value);
             return false;
         }
-        out.* = try self.read_borrow_for_context(value, want);
+        if self.is_reference_type(value.type_name) {
+            out.* = try self.read_borrow_for_context(value, want);
+            return false;
+        }
+        out.* = value;
         return false;
     }
     if ownership::int_expr(tree, expression) |literal| {
@@ -542,25 +558,29 @@ fn expression_go_type(tree: &ast::Ast, expression: ast::Expression) -> []u8 {
     }
 }
 
-fn (self: &var Lowerer) lower_ident_expr(
+fn (self: &var Lowerer) lower_ident_name(
     tree: &var ast::Ast,
-    ident: ast::IdentExpr,
+    ident_name: ast::Text,
     out: &var Value
 ) -> !bool {
-    let name = try self.text_name(tree, ident.name);
-    if self.named_storage(name) |slot| {
-        let elem = try self.deref_type(slot.type_name);
-        out.* = try self.emit1(Op::RefLoad, elem, slot);
-        return false;
+    let name = try self.text_name(tree, ident_name);
+    if self.has_any_storage {
+        if self.named_storage(name) |slot| {
+            let elem = try self.deref_type(slot.type_name);
+            out.* = try self.emit1(Op::RefLoad, elem, slot);
+            return false;
+        }
     }
     if self.envs.get(self.env, name) |value| {
         out.* = value;
         return false;
     }
-    if self.static_value(name) |static| {
-        if !self.name_is(static.typ, "Function") {
-            out.* = try self.emit_const(static.typ, static.text);
-            return false;
+    if self.has_type_bindings {
+        if self.static_value(name) |static| {
+            if !self.name_is(static.typ, "Function") {
+                out.* = try self.emit_const(static.typ, static.text);
+                return false;
+            }
         }
     }
     if self.module.names.is_void_type(name) {
@@ -569,9 +589,9 @@ fn (self: &var Lowerer) lower_ident_expr(
     }
     if try self.function_by_value_name(name) |resolved| {
         let pointer = try self.function_pointer_type(resolved.signature);
-        var none = array::new<Value>(self.allocator);
-        defer none.deinit(self.allocator);
-        out.* = try self.emit_with(Op::FuncAddr, resolved.name, pointer, empty_name(), &none);
+        let result = try self.next(pointer);
+        let _ = try self.module.emit_instr0(self.allocator, self.block, result, Op::FuncAddr, resolved.name, empty_name());
+        out.* = result;
         if self.extern_decl(resolved.name) |external| {
             if self.last_instr() |instr| {
                 self.module.set_extern_call(instr, external.abi, external.name);
@@ -713,17 +733,83 @@ fn (self: &var Lowerer) lower_binary_operands(
     left: &var Value,
     right: &var Value
 ) -> !bool {
-    let left_literal = is_scalar_literal(tree, binary.left);
-    let right_literal = is_scalar_literal(tree, binary.right);
-    if right_literal and !left_literal {
+    var left_int: ?ast::Text = null;
+    var left_scalar = false;
+    match tree.expressions.at(binary.left.node) {
+        Int(lit) => {
+            left_int = lit.value;
+            left_scalar = true;
+        },
+        Float(_) => {
+            left_scalar = true;
+        },
+        Prefix(prefix) => {
+            if text_is(tree, prefix.operator, "-") {
+                match tree.expressions.at(prefix.right.node) {
+                    Int(_) => {
+                        left_scalar = true;
+                    },
+                    Float(_) => {
+                        left_scalar = true;
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    var right_int: ?ast::Text = null;
+    var right_scalar = false;
+    match tree.expressions.at(binary.right.node) {
+        Int(lit) => {
+            right_int = lit.value;
+            right_scalar = true;
+        },
+        Float(_) => {
+            right_scalar = true;
+        },
+        Prefix(prefix) => {
+            if text_is(tree, prefix.operator, "-") {
+                match tree.expressions.at(prefix.right.node) {
+                    Int(_) => {
+                        right_scalar = true;
+                    },
+                    Float(_) => {
+                        right_scalar = true;
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    if right_scalar and !left_scalar {
         if try self.lower_expr(tree, binary.left, left) {
             return true;
         }
+        if right_int |lit_text| {
+            let immediate = try self.text_name(tree, lit_text);
+            var lit_type = self.common.i64_type;
+            if self.is_integer_type_name(left.type_name) {
+                lit_type = left.type_name;
+            }
+            right.* = try self.emit_const(lit_type, immediate);
+            return false;
+        }
         return self.lower_literal_operand(tree, binary.right, left.type_name, right);
     }
-    if left_literal and !right_literal {
+    if left_scalar and !right_scalar {
         if try self.lower_expr(tree, binary.right, right) {
             return true;
+        }
+        if left_int |lit_text| {
+            let immediate = try self.text_name(tree, lit_text);
+            var lit_type = self.common.i64_type;
+            if self.is_integer_type_name(right.type_name) {
+                lit_type = right.type_name;
+            }
+            left.* = try self.emit_const(lit_type, immediate);
+            return false;
         }
         return self.lower_literal_operand(tree, binary.left, right.type_name, left);
     }
@@ -823,9 +909,8 @@ fn (self: &var Lowerer) check_shift_amount(
         is_integer_literal(tree, binary.right) {
         return;
     }
-    let zero = try self.emit_const_text(amount.type_name, "0");
-    let kind = try self.module.names.intern("shift_negative");
-    return self.cond_fail0(binary.operator_span, "<", amount, zero, kind);
+    let zero = try self.emit_const(amount.type_name, self.common.zero_text);
+    return self.cond_fail0(binary.operator_span, "<", amount, zero, self.common.shift_negative_name);
 }
 
 fn (self: &var Lowerer) lower_struct_literal_expr(
@@ -840,7 +925,7 @@ fn (self: &var Lowerer) lower_struct_literal_expr(
     while ownership::struct_literal_field_at(tree, expression, index) |field| {
         index = index + 1;
         let field_name = try self.text_name(tree, field.name);
-        let want = try self.field_type(type_name, field_name);
+        let want = self.struct_field_type(type_name, field_name);
         var value = empty_value();
         if try self.lower_contextual_expr(tree, field.value, want, &var value) {
             while self.field_args_buf.len() > field_base {
@@ -852,31 +937,39 @@ fn (self: &var Lowerer) lower_struct_literal_expr(
     }
     let field_end = self.field_args_buf.len();
     let result = try self.next(type_name);
-    var instr = self.module.blank_instr(result, Op::StructNew, empty_name(), empty_name());
-    errdefer instr.deinit(self.allocator);
     let count = field_end - field_base;
+    var fields = array::new<FieldArg>(self.allocator);
+    errdefer fields.deinit(self.allocator);
     if count > 0 {
-        try instr.fields.reserve(self.allocator, count);
+        try fields.reserve(self.allocator, count);
         var pos = field_base;
         while pos < field_end {
-            try instr.fields.append(self.allocator, self.field_args_buf.get_or_panic(pos));
+            try fields.append(self.allocator, self.field_args_buf.get_or_panic(pos));
             pos = pos + 1;
         }
     }
     while self.field_args_buf.len() > field_base {
         let _ = self.field_args_buf.pop();
     }
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let _ = try self.module.emit_struct_new(self.allocator, self.block, result, move fields);
     out.* = result;
     return false;
 }
 
-fn (self: &var Lowerer) lower_field_expr(
+fn (self: &var Lowerer) lower_field_access(
     tree: &var ast::Ast,
-    field: ast::FieldExpr,
+    receiver_expr: ast::Expression,
+    field_text: ast::Text,
+    namespace: bool,
     out: &var Value
 ) -> !bool {
-    if field.namespace {
+    if namespace {
+        let field = ast::FieldExpr {
+            receiver: receiver_expr,
+            name: field_text,
+            namespace: true,
+            span: ast::zero_span()
+        };
         if try self.lower_enum_tag_expr(tree, field) |value| {
             out.* = value;
             return false;
@@ -887,20 +980,23 @@ fn (self: &var Lowerer) lower_field_expr(
         }
     }
     var receiver = empty_value();
-    if try self.lower_receiver_address(tree, field.receiver, &var receiver) {
-        return true;
+    if self.has_any_storage {
+        if try self.lower_receiver_address(tree, receiver_expr, &var receiver) {
+            return true;
+        }
+    } else {
+        if try self.lower_expr(tree, receiver_expr, &var receiver) {
+            return true;
+        }
     }
-    let field_name = try self.text_name(tree, field.name);
-    let is_ref = self.is_reference_type(receiver.type_name);
-    var receiver_type = receiver.type_name;
-    if is_ref {
-        receiver_type = try self.deref_type(receiver.type_name);
-    }
-    let field_type = try self.field_type(receiver_type, field_name);
-    if is_ref {
+    let field_name = try self.text_name(tree, field_text);
+    if self.is_reference_type(receiver.type_name) {
+        let receiver_type = try self.deref_type(receiver.type_name);
+        let field_type = self.struct_field_type(receiver_type, field_name);
         out.* = try self.emit_op1(Op::FieldRef, field_name, field_type, receiver);
         return false;
     }
+    let field_type = self.struct_field_type(receiver.type_name, field_name);
     out.* = try self.emit_op1(Op::Field, field_name, field_type, receiver);
     return false;
 }
@@ -1031,8 +1127,7 @@ fn (self: &var Lowerer) lower_index_expr(
             }
         }
         let length = try self.emit1(Op::SliceLen, self.common.i64_type, target);
-        let bounds = try self.name("bounds");
-        try self.check_index_in_range(index.span, position, length, bounds);
+        try self.check_index_in_range(index.span, position, length, self.common.bounds_name);
         let elem = try self.module.names.view_elem(target.type_name);
         out.* = try self.emit2(Op::SliceIndex, elem, target, position);
         return false;
@@ -1052,12 +1147,11 @@ fn (self: &var Lowerer) lower_index_expr(
         end = try self.emit1(Op::SliceLen, self.common.i64_type, target);
     }
     let length = try self.emit1(Op::SliceLen, self.common.i64_type, target);
-    let range = try self.name("range");
     let unsigned_start = try self.unsigned(start);
     let unsigned_end = try self.unsigned(end);
     let unsigned_length = try self.unsigned(length);
-    try self.cond_fail3(index.span, ">", unsigned_start, unsigned_end, range, start, end, length);
-    try self.cond_fail3(index.span, ">", unsigned_end, unsigned_length, range, start, end, length);
+    try self.cond_fail3(index.span, ">", unsigned_start, unsigned_end, self.common.range_name, start, end, length);
+    try self.cond_fail3(index.span, ">", unsigned_end, unsigned_length, self.common.range_name, start, end, length);
     out.* = try self.emit3(Op::SliceSlice, target.type_name, target, start, end);
     return false;
 }
@@ -1206,8 +1300,7 @@ fn (self: &var Lowerer) index_array_storage(
     let array = try self.deref_type(storage.type_name);
     let length_text = try self.module.names.buffer_length_text(array);
     let length = try self.emit_const(self.common.i64_type, length_text);
-    let bounds = try self.name("bounds");
-    try self.check_index_in_range(index.span, position, length, bounds);
+    try self.check_index_in_range(index.span, position, length, self.common.bounds_name);
     let elem = try self.module.names.buffer_elem(array);
     let address_type = try self.module.names.prefixed("&var ", elem);
     out.* = try self.emit2(Op::BufferAddr, address_type, storage, position);
@@ -1229,8 +1322,7 @@ fn (self: &var Lowerer) unsigned(value: Value) -> !Value {
     if !self.is_signed_integer_type_name(value.type_name) {
         return value;
     }
-    let u64_type = try self.module.names.intern("u64");
-    return self.emit_imm1(Op::Cast, u64_type, u64_type, value);
+    return self.emit_imm1(Op::Cast, self.common.u64_type, self.common.u64_type, value);
 }
 
 fn (self: &var Lowerer) cond_fail2(

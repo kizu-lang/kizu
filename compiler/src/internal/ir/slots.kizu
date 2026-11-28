@@ -6,14 +6,16 @@ import std::mem;
 import std::string;
 
 fn (self: &var Lowerer) mutably_borrowed_locals(tree: &var ast::Ast, decl: FactsHandle) -> !bool {
-    while self.slots.pop() |_| {}
-    while self.caller_storage_params.pop() |_| {}
-    while self.index_written.pop() |_| {}
-    while self.index_read.pop() |_| {}
-    while self.read_storage.pop() |_| {}
-    while self.place_slots.pop() |_| {}
-    while self.lent_places.pop() |_| {}
-    while self.for_indexes.pop() |_| {}
+    self.slots.clear(self.allocator);
+    self.caller_storage_params.clear(self.allocator);
+    self.index_written.clear(self.allocator);
+    self.index_read.clear(self.allocator);
+    self.read_storage.clear(self.allocator);
+    self.place_slots.clear(self.allocator);
+    self.lent_places.clear(self.allocator);
+    self.for_indexes.clear(self.allocator);
+    self.has_any_storage = false;
+    self.fn_has_stmt_expr = false;
     if self.decl_body(decl) |body| {
         if try self.collect_slots_stmt(tree, body.as_statement()) {
             return true;
@@ -23,32 +25,63 @@ fn (self: &var Lowerer) mutably_borrowed_locals(tree: &var ast::Ast, decl: Facts
 }
 
 fn (self: &var Lowerer) note_assign_index_write(tree: &ast::Ast, target: ast::Expression) -> !void {
-    var element = target;
-    while ownership::field_expr(tree, element) |field| {
-        if field.namespace {
-            break;
-        }
-        element = field.receiver;
+    match tree.expressions.at(target.node) {
+        Ident(_) => return,
+        _ => {},
     }
-    if ownership::index_expr(tree, element) |index| {
-        if !index.slice {
-            var root = element;
-            while ownership::index_expr(tree, root) |inner| {
-                root = inner.target;
-            }
-            while ownership::field_expr(tree, root) |field| {
+    var element = target;
+    while true {
+        match tree.expressions.at(element.node) {
+            Field(field) => {
                 if field.namespace {
                     break;
                 }
-                root = field.receiver;
-            }
-            if ownership::ident_expr(tree, root) |ident| {
-                let name = try self.text_name(tree, ident.name);
-                if !self.is_index_written(name) {
-                    try self.index_written.append(self.allocator, name);
+                element = field.receiver;
+            },
+            _ => {
+                break;
+            },
+        }
+    }
+    match tree.expressions.at(element.node) {
+        Index(index) => {
+            if !index.slice {
+                var root = index.target;
+                while true {
+                    match tree.expressions.at(root.node) {
+                        Index(inner) => {
+                            root = inner.target;
+                        },
+                        _ => {
+                            break;
+                        },
+                    }
+                }
+                while true {
+                    match tree.expressions.at(root.node) {
+                        Field(field) => {
+                            if field.namespace {
+                                break;
+                            }
+                            root = field.receiver;
+                        },
+                        _ => {
+                            break;
+                        },
+                    }
+                }
+                match tree.expressions.at(root.node) {
+                    Ident(ident) => {
+                        let name = try self.text_name(tree, ident.name);
+                        if !self.is_index_written(name) {
+                            try self.index_written.append(self.allocator, name);
+                        }
+                    },
+                    _ => {},
                 }
             }
-        }
+        },
+        _ => {},
     }
     return;
 }
@@ -209,6 +242,7 @@ fn (self: &var Lowerer) add_slot(name: Name) -> !void {
     if self.has_slot(name) {
         return;
     }
+    self.has_any_storage = true;
     return self.slots.append(self.allocator, name);
 }
 
@@ -593,6 +627,7 @@ fn (self: &var Lowerer) collect_slots_expr(tree: &var ast::Ast, expression: ast:
             return false;
         },
         If(branch) => {
+            self.fn_has_stmt_expr = true;
             let copied = ast::IfStmt {
                 condition: branch.condition,
                 consequence: branch.consequence,
@@ -603,6 +638,7 @@ fn (self: &var Lowerer) collect_slots_expr(tree: &var ast::Ast, expression: ast:
             return self.collect_slots_if(tree, copied);
         },
         Match(value) => {
+            self.fn_has_stmt_expr = true;
             let match_value = value.value;
             if try self.collect_slots_expr(tree, match_value) {
                 return true;
@@ -635,23 +671,72 @@ fn (self: &Lowerer) function_pointer_mutably_borrows(expression: ast::Expression
 }
 
 fn (self: &var Lowerer) mark_lent_args(tree: &var ast::Ast, call: ast::CallExpr) -> !void {
-    if ownership::field_expr(tree, call.callee) |field| {
+    var ident_name: ?ast::Text = null;
+    var field_copy: ?ast::FieldExpr = null;
+    var type_apply_copy: ?ast::TypeApplyExpr = null;
+    match tree.expressions.at(call.callee.node) {
+        Ident(ident) => {
+            ident_name = ident.name;
+        },
+        Field(field) => {
+            field_copy = ast::FieldExpr {
+                receiver: field.receiver,
+                name: field.name,
+                namespace: field.namespace,
+                span: field.span
+            };
+        },
+        TypeApply(type_apply) => {
+            type_apply_copy = ast::TypeApplyExpr {
+                callee: type_apply.callee,
+                type_arg: type_apply.type_arg,
+                resolved: type_apply.resolved
+            };
+        },
+        _ => return,
+    }
+    if ident_name |text| {
+        var name = try self.text_name(tree, text);
+        if self.has_type_bindings {
+            if self.function_static_value(name) |bound| {
+                name = bound;
+            }
+        }
+        let signature = self.signature_named(name) orelse return;
+        if !self.signature_nodes.at(signature.node).has_caller_storage {
+            return;
+        }
+        var index = 0;
+        while ownership::arg_at(tree, call.args, index) |arg| {
+            let param = self.signature_param(signature, index) orelse return;
+            index = index + 1;
+            if param.passing == Passing::CallerStorage {
+                try self.mark_if_name(tree, arg);
+            }
+        }
+        return;
+    }
+    if field_copy |field| {
         if !field.namespace {
             return self.mark_lent_method_args(tree, call.callee, field, call.args);
         }
-    }
-    if ownership::type_apply_expr(tree, call.callee) |type_apply| {
-        return self.mark_lent_generic_args(tree, type_apply, call.args);
-    }
-    let name = try self.function_callee_name(tree, call.callee) orelse return;
-    let signature = self.signature_named(name) orelse return;
-    var index = 0;
-    while ownership::arg_at(tree, call.args, index) |arg| {
-        let param = self.signature_param(signature, index) orelse return;
-        index = index + 1;
-        if param.passing == Passing::CallerStorage {
-            try self.mark_if_name(tree, arg);
+        let name = try self.qualified_callee_name(tree, call.callee) orelse return;
+        let signature = self.signature_named(name) orelse return;
+        if !self.signature_nodes.at(signature.node).has_caller_storage {
+            return;
         }
+        var index = 0;
+        while ownership::arg_at(tree, call.args, index) |arg| {
+            let param = self.signature_param(signature, index) orelse return;
+            index = index + 1;
+            if param.passing == Passing::CallerStorage {
+                try self.mark_if_name(tree, arg);
+            }
+        }
+        return;
+    }
+    if type_apply_copy |type_apply| {
+        return self.mark_lent_generic_args(tree, type_apply, call.args);
     }
     return;
 }
@@ -807,19 +892,31 @@ fn (self: &var Lowerer) mark_if_name(tree: &ast::Ast, expression: ast::Expressio
 }
 
 fn (self: &var Lowerer) bind_local(name: Name, value: Value) -> !void {
+    if !self.has_any_storage and self.index_written.len() == 0 and !self.is_mutable_reference_type(value.type_name) {
+        try self.envs.bind(self.allocator, self.env, name, value);
+        if self.index_read.len() > 0 {
+            return self.bind_read_storage(name, value);
+        }
+        return;
+    }
     if !self.has_slot(name) and self.is_index_written(name) and self.holds_array_place(value.type_name) {
         let place_type = try self.module.names.prefixed("&var ", value.type_name);
         let place = try self.emit1(Op::LocalSlot, place_type, value);
         try self.place_slots.append(self.allocator, place.name);
+        self.has_any_storage = true;
         return self.envs.bind(self.allocator, self.env, name, place);
     }
     if self.is_mutable_reference_type(value.type_name) {
         try self.lent_places.append(self.allocator, value.name);
+        self.has_any_storage = true;
         return self.envs.bind(self.allocator, self.env, name, value);
     }
     if !self.has_slot(name) {
         try self.envs.bind(self.allocator, self.env, name, value);
-        return self.bind_read_storage(name, value);
+        if self.index_read.len() > 0 {
+            return self.bind_read_storage(name, value);
+        }
+        return;
     }
     let slot_type = try self.module.names.prefixed("&var ", value.type_name);
     let slot = try self.emit1(Op::LocalSlot, slot_type, value);
@@ -877,7 +974,7 @@ fn (self: &Lowerer) is_storage_param(name: Name) -> bool {
 }
 
 fn (self: &var Lowerer) slot_pointer(tree: &ast::Ast, expression: ast::Expression) -> !?Value {
-    if self.slots.len() == 0 and self.place_slots.len() == 0 and self.lent_places.len() == 0 {
+    if !self.has_any_storage {
         return null;
     }
     let ident = ownership::ident_expr(tree, expression) orelse return null;
@@ -886,7 +983,7 @@ fn (self: &var Lowerer) slot_pointer(tree: &ast::Ast, expression: ast::Expressio
 }
 
 fn (self: &Lowerer) named_storage(name: Name) -> ?Value {
-    if self.slots.len() == 0 and self.place_slots.len() == 0 and self.lent_places.len() == 0 {
+    if !self.has_any_storage {
         return null;
     }
     let value = self.envs.get(self.env, name) orelse return null;
@@ -901,9 +998,11 @@ fn (self: &Lowerer) named_storage(name: Name) -> ?Value {
 }
 
 fn (self: &var Lowerer) lower_receiver_address(tree: &var ast::Ast, expression: ast::Expression, out: &var Value) -> !bool {
-    if try self.slot_pointer(tree, expression) |slot| {
-        out.* = slot;
-        return false;
+    if self.has_any_storage {
+        if try self.slot_pointer(tree, expression) |slot| {
+            out.* = slot;
+            return false;
+        }
     }
     return self.lower_expr(tree, expression, out);
 }
