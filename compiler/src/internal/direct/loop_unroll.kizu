@@ -1,0 +1,1383 @@
+import std::array;
+
+fn unroll_factor() -> i64 {
+    return 4;
+}
+
+fn unroll_max_body() -> i64 {
+    return 10;
+}
+
+fn unroll_max_phis() -> i64 {
+    return 8;
+}
+
+fn wrapping_add(a: i64, b: i64) -> i64 {
+    return cast<i64>(cast<u64>(a) + cast<u64>(b));
+}
+
+fn wrapping_sub(a: i64, b: i64) -> i64 {
+    return cast<i64>(cast<u64>(a) - cast<u64>(b));
+}
+
+fn is_relational_cond(cond: Cond) -> bool {
+    return match cond {
+        Lt => true,
+        Le => true,
+        Gt => true,
+        Ge => true,
+        Lo => true,
+        Ls => true,
+        Hi => true,
+        Hs => true,
+        _ => false,
+    };
+}
+
+fn is_monotone_bound_cond(cond: Cond) -> bool {
+    return match cond {
+        Lt => true,
+        Le => true,
+        Gt => true,
+        Ge => true,
+        Lo => true,
+        Ls => true,
+        _ => false,
+    };
+}
+
+fn is_upward_cond(cond: Cond) -> bool {
+    return cond == Cond::Lt or cond == Cond::Le or cond == Cond::Lo or cond == Cond::Ls;
+}
+
+fn is_unsigned_bound_cond(cond: Cond) -> bool {
+    return cond == Cond::Lo or cond == Cond::Ls;
+}
+
+fn cmp_imm_fits(arch: Arch, value: i64) -> bool {
+    if is_x86(arch) {
+        return value >= 0 - 2147483648 and value <= 2147483647;
+    }
+    return value >= 0 and value < 4096;
+}
+
+fn step_imm_fits(arch: Arch, delta: i64) -> bool {
+    if delta == 0 {
+        return false;
+    }
+    if is_x86(arch) {
+        return delta > 0 - 2147483648 and delta <= 2147483647;
+    }
+    return delta > 0 - 4096 and delta < 4096;
+}
+
+fn allowed_unroll_reg(reg: i64) -> bool {
+    if reg < 0 {
+        return true;
+    }
+    return is_vreg(reg) or reg == reg_zr() or reg == reg_frame() or reg == reg_imm();
+}
+
+fn forbidden_unroll_op(op: MOp) -> bool {
+    if is_vector(op) {
+        return true;
+    }
+    return match op {
+        Call => true,
+        CallReg => true,
+        Trap => true,
+        FArg => true,
+        FRet => true,
+        _ => false,
+    };
+}
+
+fn unroll_sets_flags(op: MOp) -> bool {
+    return match op {
+        Cmp => true,
+        CmpImm => true,
+        CmnImm => true,
+        TstImm => true,
+        FCmp => true,
+        _ => false,
+    };
+}
+
+fn unroll_reads_flags(op: MOp) -> bool {
+    return match op {
+        CSet => true,
+        CSel => true,
+        CSInc => true,
+        _ => false,
+    };
+}
+
+fn has_unroll_candidate(func: &MFunction) -> bool {
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        if block.cold or block.term != Term::Flags {
+            continue;
+        }
+        if !is_relational_cond(block.cond) and !is_relational_cond(invert(block.cond)) {
+            continue;
+        }
+        let n = block.insts.len();
+        if n < 2 {
+            continue;
+        }
+        let last = block.insts.get_or_panic(n - 1);
+        let prev = block.insts.get_or_panic(n - 2);
+        let pattern_a = prev.op == MOp::ParCopy and (last.op == MOp::Cmp or last.op == MOp::CmpImm);
+        let pattern_b = last.op == MOp::ParCopy and (prev.op == MOp::Cmp or prev.op == MOp::CmpImm);
+        if pattern_a or pattern_b {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn find_phi_index(phi_dsts: &array::Array<i64>, reg: i64) -> i64 {
+    var i = 0;
+    while phi_dsts.get(i) |dst| {
+        if dst == reg {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn find_in_list(list: &array::Array<i64>, val: i64) -> i64 {
+    var i = 0;
+    while list.get(i) |item| {
+        if item == val {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn emit_step_imm_inst(rd: i64, rn: i64, delta: i64) -> MInst {
+    var inst = blank(MOp::AddImm);
+    inst.rd = rd;
+    inst.rn = rn;
+    if delta > 0 {
+        inst.imm = delta;
+    } else {
+        inst.op = MOp::SubImm;
+        inst.imm = 0 - delta;
+    }
+    return inst;
+}
+
+fn emit_cmp_bound(allocator: Allocator, block: &var MBlock, iv: i64, is_imm: bool, imm_val: i64, limit_reg: i64) -> !void {
+    if is_imm {
+        var cmp = blank(MOp::CmpImm);
+        cmp.rn = iv;
+        cmp.imm = imm_val;
+        return block.insts.append(allocator, cmp);
+    }
+    var cmp = blank(MOp::Cmp);
+    cmp.rn = iv;
+    cmp.rm = limit_reg;
+    return block.insts.append(allocator, cmp);
+}
+
+fn unroll_lookup_reg(
+    reg: i64,
+    phi_dsts: &array::Array<i64>,
+    cur_phi: &array::Array<i64>,
+    def_vregs: &array::Array<i64>,
+    cur_defs: &array::Array<i64>
+) -> i64 {
+    if !is_vreg(reg) {
+        return reg;
+    }
+    let pi = find_phi_index(phi_dsts, reg);
+    if pi >= 0 {
+        return cur_phi.get_or_panic(pi);
+    }
+    let di = find_in_list(def_vregs, reg);
+    if di >= 0 {
+        return cur_defs.get_or_panic(di);
+    }
+    return reg;
+}
+
+fn add_unique_vreg(allocator: Allocator, list: &var array::Array<i64>, reg: i64) -> !void {
+    if !is_vreg(reg) {
+        return;
+    }
+    if find_in_list(list, reg) < 0 {
+        try list.append(allocator, reg);
+    }
+    return;
+}
+
+fn unroll_one_loop(
+    allocator: Allocator,
+    func: &var MFunction,
+    arch: Arch,
+    header: i64,
+    old_nb: i64,
+    old_nv: i64,
+    pred_start: &array::Array<i64>,
+    preds: &array::Array<i64>,
+    place: &array::Array<i64>,
+    is_header: &array::Array<bool>,
+    in_loop: &array::Array<bool>,
+    latches: &array::Array<i64>,
+    def_count: &array::Array<i64>,
+    early_read: &array::Array<bool>,
+    use_count: &array::Array<i64>,
+    const_valid: &array::Array<bool>,
+    const_val: &array::Array<i64>,
+    reads_buf: &var array::Array<i64>
+) -> !bool {
+    if latches.len() != 1 {
+        return false;
+    }
+    let latch = latches.get_or_panic(0);
+    var outside_preds = 0;
+    for pred_start.get_or_panic(header)..pred_start.get_or_panic(header + 1) |at| {
+        let p = preds.get_or_panic(at);
+        if p >= 0 and p < old_nb and place.get_or_panic(p) >= 0 and !in_loop.get_or_panic(p) {
+            outside_preds = outside_preds + 1;
+        }
+    }
+    if outside_preds == 0 {
+        return false;
+    }
+    var loop_block_count = 0;
+    for 0..old_nb |b| {
+        if !in_loop.get_or_panic(b) {
+            continue;
+        }
+        loop_block_count = loop_block_count + 1;
+        if b != header and is_header.get_or_panic(b) {
+            return false;
+        }
+    }
+    if loop_block_count > 4 {
+        return false;
+    }
+    var chain = array::new<i64>(allocator);
+    defer chain.deinit(allocator);
+    var cur = header;
+    while true {
+        try chain.append(allocator, cur);
+        if cur == latch {
+            break;
+        }
+        var next = 0 - 1;
+        if func.blocks.at(cur) |blk| {
+            if blk.cold or blk.term != Term::Jump {
+                return false;
+            }
+            next = blk.succ0;
+        }
+        if next < 0 or next >= old_nb or !in_loop.get_or_panic(next) or next == header {
+            return false;
+        }
+        if chain.len() >= loop_block_count {
+            return false;
+        }
+        var pcount = 0;
+        for pred_start.get_or_panic(next)..pred_start.get_or_panic(next + 1) |at| {
+            let p = preds.get_or_panic(at);
+            if p >= 0 and p < old_nb and place.get_or_panic(p) >= 0 {
+                pcount = pcount + 1;
+            }
+        }
+        if pcount != 1 {
+            return false;
+        }
+        cur = next;
+    }
+    if chain.len() != loop_block_count {
+        return false;
+    }
+    var latch_cold = false;
+    var latch_term = Term::Open;
+    var latch_cond = Cond::Eq;
+    var latch_s0 = 0 - 1;
+    var latch_s1 = 0 - 1;
+    var latch_len = 0;
+    var latch_pc_pos = 0 - 1;
+    var cmp_pos = 0 - 1;
+    var pattern_a = false;
+    if func.blocks.at(latch) |lblk| {
+        latch_cold = lblk.cold;
+        latch_term = lblk.term;
+        latch_cond = lblk.cond;
+        latch_s0 = lblk.succ0;
+        latch_s1 = lblk.succ1;
+        latch_len = lblk.insts.len();
+        if latch_len >= 2 {
+            let last = lblk.insts.get_or_panic(latch_len - 1);
+            let prev = lblk.insts.get_or_panic(latch_len - 2);
+            if prev.op == MOp::ParCopy and (last.op == MOp::Cmp or last.op == MOp::CmpImm) {
+                latch_pc_pos = latch_len - 2;
+                cmp_pos = latch_len - 1;
+                pattern_a = true;
+            } else if last.op == MOp::ParCopy and (prev.op == MOp::Cmp or prev.op == MOp::CmpImm) {
+                cmp_pos = latch_len - 2;
+                latch_pc_pos = latch_len - 1;
+                pattern_a = false;
+            }
+        }
+    }
+    if latch_cold or latch_term != Term::Flags or latch_pc_pos < 0 or cmp_pos < 0 {
+        return false;
+    }
+    var cont_cond = latch_cond;
+    var exit_block = 0 - 1;
+    if latch_s0 == header {
+        exit_block = latch_s1;
+    } else if latch_s1 == header {
+        cont_cond = invert(latch_cond);
+        exit_block = latch_s0;
+    } else {
+        return false;
+    }
+    if exit_block < 0 or exit_block == header or (exit_block < old_nb and in_loop.get_or_panic(exit_block)) {
+        return false;
+    }
+    if !is_relational_cond(cont_cond) {
+        return false;
+    }
+    var flat = array::new<MInst>(allocator);
+    defer flat.deinit(allocator);
+    var ci = 0;
+    while chain.get(ci) |b| {
+        ci = ci + 1;
+        if func.blocks.at(b) |blk| {
+            var end_i = blk.insts.len();
+            if b == latch {
+                end_i = latch_len - 2;
+            }
+            for 0..end_i |ii| {
+                try flat.append(allocator, blk.insts.get_or_panic(ii));
+            }
+        }
+    }
+    if flat.len() == 0 or flat.len() > unroll_max_body() {
+        return false;
+    }
+    var latch_pc = blank(MOp::ParCopy);
+    var cmp_inst = blank(MOp::Cmp);
+    if func.blocks.at(latch) |lblk| {
+        latch_pc = lblk.insts.get_or_panic(latch_pc_pos);
+        cmp_inst = lblk.insts.get_or_panic(cmp_pos);
+    }
+    if latch_pc.imm <= 0 or latch_pc.imm > unroll_max_phis() {
+        return false;
+    }
+    var phi_dsts = array::new<i64>(allocator);
+    defer phi_dsts.deinit(allocator);
+    var phi_srcs = array::new<i64>(allocator);
+    defer phi_srcs.deinit(allocator);
+    for 0..latch_pc.imm |pi| {
+        let copy = func.copies.get_or_panic(latch_pc.slot + pi);
+        if copy.src_imm or !is_vreg(copy.dst) or !is_vreg(copy.src) {
+            return false;
+        }
+        if copy.dst - first_vreg() >= old_nv or copy.src - first_vreg() >= old_nv {
+            return false;
+        }
+        if find_phi_index(&phi_dsts, copy.dst) >= 0 {
+            return false;
+        }
+        try phi_dsts.append(allocator, copy.dst);
+        try phi_srcs.append(allocator, copy.src);
+    }
+    var def_vregs = array::new<i64>(allocator);
+    defer def_vregs.deinit(allocator);
+    var def_flat_idx = array::new<i64>(allocator);
+    defer def_flat_idx.deinit(allocator);
+    var flags_defined = false;
+    var fi = 0;
+    while flat.at(fi) |inst| {
+        if forbidden_unroll_op(inst.op) {
+            return false;
+        }
+        if (inst.op == MOp::LoadIdx or inst.op == MOp::StoreIdx) and inst.disp != 0 {
+            return false;
+        }
+        if unroll_reads_flags(inst.op) and !flags_defined {
+            return false;
+        }
+        if unroll_sets_flags(inst.op) {
+            flags_defined = true;
+        }
+        if inst.op == MOp::ParCopy {
+            for 0..inst.imm |k| {
+                let copy = func.copies.get_or_panic(inst.slot + k);
+                if !is_vreg(copy.dst) or copy.dst - first_vreg() >= old_nv {
+                    return false;
+                }
+                if !copy.src_imm and !allowed_unroll_reg(copy.src) {
+                    return false;
+                }
+                if find_phi_index(&phi_dsts, copy.dst) >= 0 {
+                    return false;
+                }
+                if find_in_list(&def_vregs, copy.dst) >= 0 {
+                    return false;
+                }
+                let id = copy.dst - first_vreg();
+                if def_count.get_or_panic(id) != 1 or early_read.get_or_panic(id) {
+                    return false;
+                }
+                try def_vregs.append(allocator, copy.dst);
+                try def_flat_idx.append(allocator, fi);
+            }
+        } else {
+            if !allowed_unroll_reg(inst.rn) or !allowed_unroll_reg(inst.rm) or !allowed_unroll_reg(inst.ra) {
+                return false;
+            }
+            if inst.op == MOp::Store or inst.op == MOp::StoreIdx {
+                if !allowed_unroll_reg(inst.rd) {
+                    return false;
+                }
+            } else if writes_rd(inst.op) {
+                if !is_vreg(inst.rd) or inst.rd - first_vreg() >= old_nv {
+                    return false;
+                }
+                if find_phi_index(&phi_dsts, inst.rd) >= 0 {
+                    return false;
+                }
+                if find_in_list(&def_vregs, inst.rd) >= 0 {
+                    return false;
+                }
+                let id = inst.rd - first_vreg();
+                if def_count.get_or_panic(id) != 1 or early_read.get_or_panic(id) {
+                    return false;
+                }
+                try def_vregs.append(allocator, inst.rd);
+                try def_flat_idx.append(allocator, fi);
+            }
+        }
+        fi = fi + 1;
+    }
+    var def_loop_uses = array::new<i64>(allocator);
+    defer def_loop_uses.deinit(allocator);
+    for 0..def_vregs.len() |_i| {
+        try def_loop_uses.append(allocator, 0);
+    }
+    var inv_vregs = array::new<i64>(allocator);
+    defer inv_vregs.deinit(allocator);
+    fi = 0;
+    while flat.at(fi) |inst| {
+        fi = fi + 1;
+        try reads(inst, reads_buf, allocator, &func.copies);
+        var ri = 0;
+        while reads_buf.get(ri) |r| {
+            ri = ri + 1;
+            if is_vreg(r) {
+                let di = find_in_list(&def_vregs, r);
+                if di >= 0 {
+                    try bump(&var def_loop_uses, di);
+                } else if find_phi_index(&phi_dsts, r) < 0 {
+                    try add_unique_vreg(allocator, &var inv_vregs, r);
+                }
+            }
+        }
+    }
+    try reads(&latch_pc, reads_buf, allocator, &func.copies);
+    var ri = 0;
+    while reads_buf.get(ri) |r| {
+        ri = ri + 1;
+        if is_vreg(r) {
+            let di = find_in_list(&def_vregs, r);
+            if di >= 0 {
+                try bump(&var def_loop_uses, di);
+            } else if find_phi_index(&phi_dsts, r) < 0 {
+                try add_unique_vreg(allocator, &var inv_vregs, r);
+            }
+        }
+    }
+    try reads(&cmp_inst, reads_buf, allocator, &func.copies);
+    ri = 0;
+    while reads_buf.get(ri) |r| {
+        ri = ri + 1;
+        if is_vreg(r) {
+            let di = find_in_list(&def_vregs, r);
+            if di >= 0 {
+                try bump(&var def_loop_uses, di);
+            } else if find_phi_index(&phi_dsts, r) < 0 {
+                try add_unique_vreg(allocator, &var inv_vregs, r);
+            }
+        }
+    }
+    for 0..def_vregs.len() |di| {
+        let reg = def_vregs.get_or_panic(di);
+        if def_loop_uses.get_or_panic(di) != use_count.get_or_panic(reg - first_vreg()) {
+            return false;
+        }
+    }
+    var ctrl_phi = 0 - 1;
+    var norm_cond = cont_cond;
+    var limit_is_imm = false;
+    var limit_imm = 0;
+    var limit_reg = reg_none();
+    if cmp_inst.op == MOp::CmpImm {
+        var idx = 0 - 1;
+        if pattern_a {
+            idx = find_phi_index(&phi_dsts, cmp_inst.rn);
+        } else {
+            idx = find_in_list(&phi_srcs, cmp_inst.rn);
+        }
+        if idx < 0 {
+            return false;
+        }
+        ctrl_phi = idx;
+        limit_is_imm = true;
+        limit_imm = cmp_inst.imm;
+    } else if cmp_inst.op == MOp::Cmp {
+        if !allowed_unroll_reg(cmp_inst.rn) or !allowed_unroll_reg(cmp_inst.rm) {
+            return false;
+        }
+        var idx_l = 0 - 1;
+        var idx_r = 0 - 1;
+        if pattern_a {
+            idx_l = find_phi_index(&phi_dsts, cmp_inst.rn);
+            idx_r = find_phi_index(&phi_dsts, cmp_inst.rm);
+        } else {
+            idx_l = find_in_list(&phi_srcs, cmp_inst.rn);
+            idx_r = find_in_list(&phi_srcs, cmp_inst.rm);
+        }
+        if idx_l >= 0 and idx_r < 0 and find_in_list(&def_vregs, cmp_inst.rm) < 0 and find_phi_index(&phi_dsts, cmp_inst.rm) < 0 {
+            ctrl_phi = idx_l;
+            limit_reg = cmp_inst.rm;
+        } else if idx_r >= 0 and idx_l < 0 and find_in_list(&def_vregs, cmp_inst.rn) < 0 and find_phi_index(&phi_dsts, cmp_inst.rn) < 0 {
+            ctrl_phi = idx_r;
+            limit_reg = cmp_inst.rn;
+            norm_cond = swap_cond(cont_cond);
+        } else {
+            return false;
+        }
+        if limit_reg == reg_zr() {
+            limit_is_imm = true;
+            limit_imm = 0;
+            limit_reg = reg_none();
+        }
+    } else {
+        return false;
+    }
+    if !is_monotone_bound_cond(norm_cond) {
+        return false;
+    }
+    var phi_is_const_biv = array::new<bool>(allocator);
+    defer phi_is_const_biv.deinit(allocator);
+    var phi_step_imm = array::new<i64>(allocator);
+    defer phi_step_imm.deinit(allocator);
+    var phi_step_reg = array::new<i64>(allocator);
+    defer phi_step_reg.deinit(allocator);
+    var phi_step_flat = array::new<i64>(allocator);
+    defer phi_step_flat.deinit(allocator);
+    for 0..phi_dsts.len() |pi| {
+        let dst = phi_dsts.get_or_panic(pi);
+        let src = phi_srcs.get_or_panic(pi);
+        var is_const = false;
+        var s_imm = 0;
+        var s_reg = reg_none();
+        var s_flat = 0 - 1;
+        let di = find_in_list(&def_vregs, src);
+        if di >= 0 {
+            let at = def_flat_idx.get_or_panic(di);
+            let def_inst = flat.get_or_panic(at);
+            if def_inst.op == MOp::AddImm and def_inst.rn == dst and def_inst.imm != 0 {
+                is_const = true;
+                s_imm = def_inst.imm;
+                s_flat = at;
+            } else if def_inst.op == MOp::SubImm and def_inst.rn == dst and def_inst.imm != 0 and def_inst.imm != 0 - 9223372036854775807 - 1 {
+                is_const = true;
+                s_imm = 0 - def_inst.imm;
+                s_flat = at;
+            } else if def_inst.op == MOp::Add {
+                var other = reg_none();
+                if def_inst.rn == dst and def_inst.rm != dst {
+                    other = def_inst.rm;
+                } else if def_inst.rm == dst and def_inst.rn != dst {
+                    other = def_inst.rn;
+                }
+                if is_vreg(other) and find_phi_index(&phi_dsts, other) < 0 and find_in_list(&def_vregs, other) < 0 {
+                    let oid = other - first_vreg();
+                    if oid < old_nv and const_valid.get_or_panic(oid) and const_val.get_or_panic(oid) != 0 {
+                        is_const = true;
+                        s_imm = const_val.get_or_panic(oid);
+                        s_flat = at;
+                    } else {
+                        s_reg = other;
+                        s_flat = at;
+                    }
+                }
+            } else if def_inst.op == MOp::Sub and def_inst.rn == dst and is_vreg(def_inst.rm) and
+                find_phi_index(&phi_dsts, def_inst.rm) < 0 and find_in_list(&def_vregs, def_inst.rm) < 0 {
+                let oid = def_inst.rm - first_vreg();
+                if oid < old_nv and const_valid.get_or_panic(oid) {
+                    let cv = const_val.get_or_panic(oid);
+                    if cv != 0 and cv != 0 - 9223372036854775807 - 1 {
+                        is_const = true;
+                        s_imm = 0 - cv;
+                        s_flat = at;
+                    }
+                }
+            }
+        }
+        try phi_is_const_biv.append(allocator, is_const);
+        try phi_step_imm.append(allocator, s_imm);
+        try phi_step_reg.append(allocator, s_reg);
+        try phi_step_flat.append(allocator, s_flat);
+    }
+    let ctrl_is_const = phi_is_const_biv.get_or_panic(ctrl_phi);
+    let ctrl_step = phi_step_imm.get_or_panic(ctrl_phi);
+    let ctrl_step_reg = phi_step_reg.get_or_panic(ctrl_phi);
+    let upward = is_upward_cond(norm_cond);
+    let unsigned_bound = is_unsigned_bound_cond(norm_cond);
+    if upward {
+        if ctrl_is_const {
+            if ctrl_step <= 0 or ctrl_step > 1073741823 {
+                return false;
+            }
+        } else if ctrl_step_reg < 0 {
+            return false;
+        }
+    } else {
+        if !ctrl_is_const or ctrl_step >= 0 or ctrl_step < 0 - 1073741823 {
+            return false;
+        }
+    }
+    let k = unroll_factor();
+    var known_limit = limit_is_imm;
+    var known_limit_val = limit_imm;
+    if !limit_is_imm and is_vreg(limit_reg) {
+        let lid = limit_reg - first_vreg();
+        if lid < old_nv and const_valid.get_or_panic(lid) {
+            known_limit = true;
+            known_limit_val = const_val.get_or_panic(lid);
+        }
+    }
+    var u_is_imm = false;
+    var u_imm_val = 0;
+    var u_const_ok = false;
+    var u_const_val = 0;
+    var const_d = 0;
+    if ctrl_is_const {
+        if upward {
+            const_d = (k - 1) * ctrl_step;
+        } else {
+            const_d = (k - 1) * (0 - ctrl_step);
+        }
+        if known_limit {
+            if upward {
+                let candidate = wrapping_sub(known_limit_val, const_d);
+                if unsigned_bound {
+                    if cast<u64>(known_limit_val) < cast<u64>(const_d) {
+                        return false;
+                    }
+                } else if candidate >= known_limit_val {
+                    return false;
+                }
+                u_const_ok = true;
+                u_const_val = candidate;
+            } else {
+                let candidate = wrapping_add(known_limit_val, const_d);
+                if candidate <= known_limit_val {
+                    return false;
+                }
+                u_const_ok = true;
+                u_const_val = candidate;
+            }
+            if cmp_imm_fits(arch, u_const_val) {
+                u_is_imm = true;
+                u_imm_val = u_const_val;
+            }
+        }
+    }
+    var added_regs = 0;
+    if !u_is_imm {
+        added_regs = added_regs + 1;
+    }
+    let live_base = inv_vregs.len() + phi_dsts.len();
+    var max_live = 18;
+    if is_x86(arch) {
+        max_live = 10;
+    }
+    if live_base + added_regs > max_live {
+        return false;
+    }
+    var fold_mode = array::new<i64>(allocator);
+    defer fold_mode.deinit(allocator);
+    var fold_base = array::new<i64>(allocator);
+    defer fold_base.deinit(allocator);
+    var fold_shift = array::new<i64>(allocator);
+    defer fold_shift.deinit(allocator);
+    var fold_ptr_vreg = array::new<i64>(allocator);
+    defer fold_ptr_vreg.deinit(allocator);
+    var added_ptrs = 0;
+    for 0..phi_dsts.len() |pi| {
+        try fold_mode.append(allocator, 0);
+        try fold_base.append(allocator, reg_none());
+        try fold_shift.append(allocator, 0);
+        try fold_ptr_vreg.append(allocator, reg_none());
+        if !phi_is_const_biv.get_or_panic(pi) {
+            continue;
+        }
+        let biv = phi_dsts.get_or_panic(pi);
+        let biv_src = phi_srcs.get_or_panic(pi);
+        let step = phi_step_imm.get_or_panic(pi);
+        let step_at = phi_step_flat.get_or_panic(pi);
+        let total_step = wrapping_mul(k, step);
+        if !step_imm_fits(arch, total_step) {
+            continue;
+        }
+        let src_di = find_in_list(&def_vregs, biv_src);
+        var expected_src_uses = 1;
+        if !pattern_a and pi == ctrl_phi {
+            expected_src_uses = 2;
+        }
+        if src_di < 0 or def_loop_uses.get_or_panic(src_di) != expected_src_uses {
+            continue;
+        }
+        var other_phi_uses_biv = false;
+        for 0..phi_srcs.len() |pj| {
+            if pj != pi and (phi_srcs.get_or_panic(pj) == biv or phi_srcs.get_or_panic(pj) == biv_src) {
+                other_phi_uses_biv = true;
+                break;
+            }
+        }
+        if other_phi_uses_biv {
+            continue;
+        }
+        var can_fold = true;
+        var mem_uses = 0;
+        var common_base = reg_none();
+        var common_shift = 0 - 1;
+        var arm_ok = !is_x86(arch) and step > 0 and added_ptrs < 2 and live_base + added_regs + added_ptrs + 1 <= max_live;
+        fi = 0;
+        while flat.at(fi) |inst| {
+            if fi == step_at {
+                fi = fi + 1;
+                continue;
+            }
+            fi = fi + 1;
+            try reads(inst, reads_buf, allocator, &func.copies);
+            var uses_biv = false;
+            var rj = 0;
+            while reads_buf.get(rj) |r| {
+                rj = rj + 1;
+                if r == biv {
+                    uses_biv = true;
+                    break;
+                }
+            }
+            if !uses_biv {
+                continue;
+            }
+            if (inst.op != MOp::LoadIdx and inst.op != MOp::StoreIdx) or inst.rm != biv or inst.rn == biv or
+                inst.imm < 0 or inst.imm > 3 or (inst.op == MOp::StoreIdx and inst.rd == biv) {
+                can_fold = false;
+                break;
+            }
+            mem_uses = mem_uses + 1;
+            let stride = wrapping_mul(step, 1 << inst.imm);
+            if is_x86(arch) {
+                for 1..k |c| {
+                    let disp = wrapping_mul(c, stride);
+                    if disp < 0 - 2147483648 or disp > 2147483647 {
+                        can_fold = false;
+                        break;
+                    }
+                }
+                if !can_fold {
+                    break;
+                }
+            } else {
+                if !arm_ok or !is_vreg(inst.rn) or find_phi_index(&phi_dsts, inst.rn) >= 0 or find_in_list(&def_vregs, inst.rn) >= 0 {
+                    can_fold = false;
+                    break;
+                }
+                if common_base < 0 {
+                    common_base = inst.rn;
+                    common_shift = inst.imm;
+                } else if common_base != inst.rn or common_shift != inst.imm {
+                    can_fold = false;
+                    break;
+                }
+                let max_off = (k - 1) * stride;
+                let full_step = k * stride;
+                if stride <= 0 or max_off < 0 or stride % inst.width != 0 or max_off / inst.width >= 4096 or full_step >= 65536 {
+                    can_fold = false;
+                    break;
+                }
+            }
+        }
+        if can_fold and mem_uses > 0 {
+            if is_x86(arch) {
+                try fold_mode.set(pi, 1);
+            } else {
+                try fold_mode.set(pi, 2);
+                try fold_base.set(pi, common_base);
+                try fold_shift.set(pi, common_shift);
+                let ptr = func.new_vreg();
+                try fold_ptr_vreg.set(pi, ptr);
+                added_ptrs = added_ptrs + 1;
+            }
+        }
+    }
+    var header_cold = false;
+    if func.blocks.at(header) |hblk| {
+        header_cold = hblk.cold;
+    }
+    let ctrl_iv = phi_dsts.get_or_panic(ctrl_phi);
+    var u_reg = reg_none();
+    if !u_is_imm {
+        u_reg = func.new_vreg();
+    }
+    let preheader_entry = try func.add_block(allocator);
+    var cur_guard = preheader_entry;
+    if func.blocks.at_mut(cur_guard) |gblk| {
+        gblk.cold = header_cold;
+    }
+    if ctrl_is_const {
+        if u_is_imm {
+            if func.blocks.at_mut(cur_guard) |gblk| {
+                try emit_cmp_bound(allocator, gblk, ctrl_iv, true, u_imm_val, reg_none());
+            }
+        } else if u_const_ok {
+            if func.blocks.at_mut(cur_guard) |gblk| {
+                var mv = blank(MOp::MovImm);
+                mv.rd = u_reg;
+                mv.imm = u_const_val;
+                try gblk.insts.append(allocator, mv);
+                try emit_cmp_bound(allocator, gblk, ctrl_iv, false, 0, u_reg);
+            }
+        } else {
+            if func.blocks.at_mut(cur_guard) |gblk| {
+                if upward {
+                    try gblk.insts.append(allocator, emit_step_imm_inst(u_reg, limit_reg, 0 - const_d));
+                    var ov = blank(MOp::Cmp);
+                    ov.rn = u_reg;
+                    ov.rm = limit_reg;
+                    try gblk.insts.append(allocator, ov);
+                } else {
+                    try gblk.insts.append(allocator, emit_step_imm_inst(u_reg, limit_reg, const_d));
+                    var ov = blank(MOp::Cmp);
+                    ov.rn = u_reg;
+                    ov.rm = limit_reg;
+                    try gblk.insts.append(allocator, ov);
+                }
+            }
+            let guard2 = try func.add_block(allocator);
+            if func.blocks.at_mut(guard2) |g2| {
+                g2.cold = header_cold;
+                try emit_cmp_bound(allocator, g2, ctrl_iv, false, 0, u_reg);
+            }
+            var ok_ov_cond = Cond::Lt;
+            if upward {
+                if unsigned_bound {
+                    ok_ov_cond = Cond::Lo;
+                } else {
+                    ok_ov_cond = Cond::Lt;
+                }
+            } else {
+                ok_ov_cond = Cond::Gt;
+            }
+            func.end(cur_guard, Term::Flags, ok_ov_cond, reg_none(), guard2, header);
+            cur_guard = guard2;
+        }
+    } else {
+        if func.blocks.at_mut(cur_guard) |gblk| {
+            var pos_cmp = blank(MOp::CmpImm);
+            pos_cmp.rn = ctrl_step_reg;
+            pos_cmp.imm = 0;
+            try gblk.insts.append(allocator, pos_cmp);
+        }
+        let guard_hi = try func.add_block(allocator);
+        func.end(cur_guard, Term::Flags, Cond::Gt, reg_none(), guard_hi, header);
+        let shifted = func.new_vreg();
+        if func.blocks.at_mut(guard_hi) |gh| {
+            gh.cold = header_cold;
+            var asr = blank(MOp::AsrImm);
+            asr.rd = shifted;
+            asr.rn = ctrl_step_reg;
+            asr.imm = 60;
+            try gh.insts.append(allocator, asr);
+        }
+        let guard_sub = try func.add_block(allocator);
+        func.end(guard_hi, Term::Zero, Cond::Eq, shifted, guard_sub, header);
+        let d_reg = func.new_vreg();
+        var lim_v = limit_reg;
+        if limit_is_imm {
+            lim_v = func.new_vreg();
+        }
+        if func.blocks.at_mut(guard_sub) |gs| {
+            gs.cold = header_cold;
+            var mul3 = blank(MOp::AddShift);
+            mul3.rd = d_reg;
+            mul3.rn = ctrl_step_reg;
+            mul3.rm = ctrl_step_reg;
+            mul3.imm = 1;
+            try gs.insts.append(allocator, mul3);
+            if limit_is_imm {
+                var ml = blank(MOp::MovImm);
+                ml.rd = lim_v;
+                ml.imm = limit_imm;
+                try gs.insts.append(allocator, ml);
+            }
+            var sub = blank(MOp::Sub);
+            sub.rd = u_reg;
+            sub.rn = lim_v;
+            sub.rm = d_reg;
+            try gs.insts.append(allocator, sub);
+            var ov = blank(MOp::Cmp);
+            ov.rn = u_reg;
+            ov.rm = lim_v;
+            try gs.insts.append(allocator, ov);
+        }
+        let guard_iv = try func.add_block(allocator);
+        var ok_ov_cond = Cond::Lt;
+        if unsigned_bound {
+            ok_ov_cond = Cond::Lo;
+        }
+        func.end(guard_sub, Term::Flags, ok_ov_cond, reg_none(), guard_iv, header);
+        if func.blocks.at_mut(guard_iv) |gi| {
+            gi.cold = header_cold;
+            try emit_cmp_bound(allocator, gi, ctrl_iv, false, 0, u_reg);
+        }
+        cur_guard = guard_iv;
+    }
+    var unroll_entry = 0 - 1;
+    let unroll_blk = try func.add_block(allocator);
+    if added_ptrs > 0 {
+        let init_blk = try func.add_block(allocator);
+        if func.blocks.at_mut(init_blk) |iblk| {
+            iblk.cold = header_cold;
+            for 0..phi_dsts.len() |pi| {
+                if fold_mode.get_or_panic(pi) != 2 {
+                    continue;
+                }
+                let ptr = fold_ptr_vreg.get_or_panic(pi);
+                let base = fold_base.get_or_panic(pi);
+                let sh = fold_shift.get_or_panic(pi);
+                let biv = phi_dsts.get_or_panic(pi);
+                if sh == 0 {
+                    var add = blank(MOp::Add);
+                    add.rd = ptr;
+                    add.rn = base;
+                    add.rm = biv;
+                    try iblk.insts.append(allocator, add);
+                } else {
+                    var addsh = blank(MOp::AddShift);
+                    addsh.rd = ptr;
+                    addsh.rn = base;
+                    addsh.rm = biv;
+                    addsh.imm = sh;
+                    try iblk.insts.append(allocator, addsh);
+                }
+            }
+        }
+        func.end(init_blk, Term::Jump, Cond::Eq, reg_none(), unroll_blk, 0 - 1);
+        unroll_entry = init_blk;
+    } else {
+        unroll_entry = unroll_blk;
+    }
+    func.end(cur_guard, Term::Flags, norm_cond, reg_none(), unroll_entry, header);
+    let bridge_blk = try func.add_block(allocator);
+    if func.blocks.at_mut(bridge_blk) |bblk| {
+        bblk.cold = header_cold;
+        try emit_cmp_bound(allocator, bblk, ctrl_iv, limit_is_imm, limit_imm, limit_reg);
+    }
+    func.end(bridge_blk, Term::Flags, norm_cond, reg_none(), header, exit_block);
+    var cur_phi = array::new<i64>(allocator);
+    defer cur_phi.deinit(allocator);
+    var next_phi = array::new<i64>(allocator);
+    defer next_phi.deinit(allocator);
+    for 0..phi_dsts.len() |pi| {
+        try cur_phi.append(allocator, phi_dsts.get_or_panic(pi));
+        try next_phi.append(allocator, phi_dsts.get_or_panic(pi));
+    }
+    var cur_defs = array::new<i64>(allocator);
+    defer cur_defs.deinit(allocator);
+    for 0..def_vregs.len() |_i| {
+        try cur_defs.append(allocator, reg_none());
+    }
+    var unroll_insts = array::new<MInst>(allocator);
+    defer unroll_insts.deinit(allocator);
+    for 0..k |iter| {
+        for 0..def_vregs.len() |di| {
+            try cur_defs.set(di, func.new_vreg());
+        }
+        fi = 0;
+        while flat.get(fi) |orig| {
+            var skip = false;
+            for 0..phi_dsts.len() |pi| {
+                if fold_mode.get_or_panic(pi) != 0 and phi_step_flat.get_or_panic(pi) == fi {
+                    skip = true;
+                    break;
+                }
+            }
+            fi = fi + 1;
+            if skip {
+                continue;
+            }
+            if orig.op == MOp::ParCopy {
+                let start = func.copies.len();
+                for 0..orig.imm |cj| {
+                    let copy = func.copies.get_or_panic(orig.slot + cj);
+                    let new_dst = cur_defs.get_or_panic(find_in_list(&def_vregs, copy.dst));
+                    var new_src = copy.src;
+                    if !copy.src_imm {
+                        new_src = unroll_lookup_reg(copy.src, &phi_dsts, &cur_phi, &def_vregs, &cur_defs);
+                    }
+                    try func.copies.append(allocator, Copy { dst: new_dst, src: new_src, imm: copy.imm, src_imm: copy.src_imm });
+                }
+                var pc = blank(MOp::ParCopy);
+                pc.slot = start;
+                pc.imm = orig.imm;
+                try unroll_insts.append(allocator, pc);
+                continue;
+            }
+            var folded_pi = 0 - 1;
+            if orig.op == MOp::LoadIdx or orig.op == MOp::StoreIdx {
+                let pi = find_phi_index(&phi_dsts, orig.rm);
+                if pi >= 0 and fold_mode.get_or_panic(pi) != 0 {
+                    folded_pi = pi;
+                }
+            }
+            var cloned = orig;
+            if folded_pi >= 0 {
+                let mode = fold_mode.get_or_panic(folded_pi);
+                let step = phi_step_imm.get_or_panic(folded_pi);
+                let stride = wrapping_mul(step, 1 << orig.imm);
+                if mode == 1 {
+                    cloned.rn = unroll_lookup_reg(orig.rn, &phi_dsts, &cur_phi, &def_vregs, &cur_defs);
+                    cloned.rm = phi_dsts.get_or_panic(folded_pi);
+                    cloned.disp = wrapping_mul(iter, stride);
+                } else {
+                    if orig.op == MOp::LoadIdx {
+                        cloned.op = MOp::Load;
+                    } else {
+                        cloned.op = MOp::Store;
+                    }
+                    cloned.rn = fold_ptr_vreg.get_or_panic(folded_pi);
+                    cloned.rm = reg_none();
+                    cloned.imm = iter * stride;
+                    cloned.slot = 0 - 1;
+                    cloned.disp = 0;
+                }
+                if orig.op == MOp::StoreIdx {
+                    cloned.rd = unroll_lookup_reg(orig.rd, &phi_dsts, &cur_phi, &def_vregs, &cur_defs);
+                } else {
+                    cloned.rd = cur_defs.get_or_panic(find_in_list(&def_vregs, orig.rd));
+                }
+                try unroll_insts.append(allocator, cloned);
+                continue;
+            }
+            cloned.rn = unroll_lookup_reg(orig.rn, &phi_dsts, &cur_phi, &def_vregs, &cur_defs);
+            cloned.rm = unroll_lookup_reg(orig.rm, &phi_dsts, &cur_phi, &def_vregs, &cur_defs);
+            cloned.ra = unroll_lookup_reg(orig.ra, &phi_dsts, &cur_phi, &def_vregs, &cur_defs);
+            if orig.op == MOp::Store or orig.op == MOp::StoreIdx {
+                cloned.rd = unroll_lookup_reg(orig.rd, &phi_dsts, &cur_phi, &def_vregs, &cur_defs);
+            } else if writes_rd(orig.op) {
+                cloned.rd = cur_defs.get_or_panic(find_in_list(&def_vregs, orig.rd));
+            }
+            try unroll_insts.append(allocator, cloned);
+        }
+        for 0..phi_dsts.len() |pi| {
+            if fold_mode.get_or_panic(pi) != 0 {
+                try next_phi.set(pi, phi_dsts.get_or_panic(pi));
+            } else {
+                let src = phi_srcs.get_or_panic(pi);
+                try next_phi.set(pi, unroll_lookup_reg(src, &phi_dsts, &cur_phi, &def_vregs, &cur_defs));
+            }
+        }
+        for 0..phi_dsts.len() |pi| {
+            try cur_phi.set(pi, next_phi.get_or_panic(pi));
+        }
+    }
+    var ptr_next_regs = array::new<i64>(allocator);
+    defer ptr_next_regs.deinit(allocator);
+    for 0..phi_dsts.len() |pi| {
+        try ptr_next_regs.append(allocator, reg_none());
+        let mode = fold_mode.get_or_panic(pi);
+        if mode == 0 {
+            continue;
+        }
+        let biv = phi_dsts.get_or_panic(pi);
+        let step = phi_step_imm.get_or_panic(pi);
+        let biv_next = func.new_vreg();
+        try unroll_insts.append(allocator, emit_step_imm_inst(biv_next, biv, wrapping_mul(k, step)));
+        try cur_phi.set(pi, biv_next);
+        if mode == 2 {
+            let ptr = fold_ptr_vreg.get_or_panic(pi);
+            let sh = fold_shift.get_or_panic(pi);
+            let ptr_next = func.new_vreg();
+            let ptr_delta = wrapping_mul(k, wrapping_mul(step, 1 << sh));
+            try unroll_insts.append(allocator, emit_step_imm_inst(ptr_next, ptr, ptr_delta));
+            try ptr_next_regs.set(pi, ptr_next);
+        }
+    }
+    let pc_slot = func.copies.len();
+    var pc_count = 0;
+    for 0..phi_dsts.len() |pi| {
+        try func.copies.append(allocator, Copy {
+            dst: phi_dsts.get_or_panic(pi),
+            src: cur_phi.get_or_panic(pi),
+            imm: 0,
+            src_imm: false
+        });
+        pc_count = pc_count + 1;
+        if fold_mode.get_or_panic(pi) == 2 {
+            try func.copies.append(allocator, Copy {
+                dst: fold_ptr_vreg.get_or_panic(pi),
+                src: ptr_next_regs.get_or_panic(pi),
+                imm: 0,
+                src_imm: false
+            });
+            pc_count = pc_count + 1;
+        }
+    }
+    var unroll_pc = blank(MOp::ParCopy);
+    unroll_pc.slot = pc_slot;
+    unroll_pc.imm = pc_count;
+    try unroll_insts.append(allocator, unroll_pc);
+    if func.blocks.at_mut(unroll_blk) |ublk| {
+        ublk.cold = header_cold;
+        var ui = 0;
+        while unroll_insts.get(ui) |inst| {
+            ui = ui + 1;
+            try ublk.insts.append(allocator, inst);
+        }
+        try emit_cmp_bound(allocator, ublk, ctrl_iv, u_is_imm, u_imm_val, u_reg);
+    }
+    func.end(unroll_blk, Term::Flags, norm_cond, reg_none(), unroll_blk, bridge_blk);
+    for 0..old_nb |e| {
+        if in_loop.get_or_panic(e) {
+            continue;
+        }
+        if func.blocks.at_mut(e) |eblk| {
+            if eblk.succ0 == header {
+                eblk.succ0 = preheader_entry;
+            }
+            if (eblk.term == Term::Flags or eblk.term == Term::Zero or eblk.term == Term::NonZero) and eblk.succ1 == header {
+                eblk.succ1 = preheader_entry;
+            }
+        }
+    }
+    return true;
+}
+
+fn unroll_loops(allocator: Allocator, func: &var MFunction, arch: Arch) -> !bool {
+    let nb = func.blocks.len();
+    let nv = func.vregs;
+    if nb < 2 or nv <= 0 or !has_unroll_candidate(func) {
+        return false;
+    }
+    var order = array::new<i64>(allocator);
+    defer order.deinit(allocator);
+    try reverse_postorder(allocator, func, &var order);
+    if order.len() < 2 {
+        return false;
+    }
+    var place = array::new<i64>(allocator);
+    defer place.deinit(allocator);
+    for 0..nb |_i| {
+        try place.append(allocator, 0 - 1);
+    }
+    var oi = 0;
+    while order.get(oi) |b| {
+        try place.set(b, oi);
+        oi = oi + 1;
+    }
+    if !has_rpo_backedge(func, &order, &place) {
+        return false;
+    }
+    var idom = array::new<i64>(allocator);
+    defer idom.deinit(allocator);
+    var pred_start = array::new<i64>(allocator);
+    defer pred_start.deinit(allocator);
+    var preds = array::new<i64>(allocator);
+    defer preds.deinit(allocator);
+    try compute_idom_and_preds(allocator, func, &order, &place, &var pred_start, &var preds, &var idom);
+    let entry = order.get_or_panic(0);
+    var headers = array::new<i64>(allocator);
+    defer headers.deinit(allocator);
+    var is_header = array::new<bool>(allocator);
+    defer is_header.deinit(allocator);
+    for 0..nb |_i| {
+        try is_header.append(allocator, false);
+    }
+    oi = 0;
+    while order.get(oi) |b| {
+        oi = oi + 1;
+        for 0..2 |pos| {
+            let h = func.successor(b, pos);
+            if h > 0 and place.get_or_panic(h) >= 0 and dominates(&idom, entry, h, b) {
+                if !is_header.get_or_panic(h) {
+                    try is_header.set(h, true);
+                    try headers.append(allocator, h);
+                }
+            }
+        }
+    }
+    if headers.len() == 0 {
+        return false;
+    }
+    var reads_buf = array::new<i64>(allocator);
+    defer reads_buf.deinit(allocator);
+    var def_count = array::new<i64>(allocator);
+    defer def_count.deinit(allocator);
+    var def_block = array::new<i64>(allocator);
+    defer def_block.deinit(allocator);
+    var def_pos = array::new<i64>(allocator);
+    defer def_pos.deinit(allocator);
+    var early_read = array::new<bool>(allocator);
+    defer early_read.deinit(allocator);
+    var use_count = array::new<i64>(allocator);
+    defer use_count.deinit(allocator);
+    var const_valid = array::new<bool>(allocator);
+    defer const_valid.deinit(allocator);
+    var const_val = array::new<i64>(allocator);
+    defer const_val.deinit(allocator);
+    for 0..nv |_v| {
+        try def_count.append(allocator, 0);
+        try def_block.append(allocator, 0 - 1);
+        try def_pos.append(allocator, 0 - 1);
+        try early_read.append(allocator, false);
+        try use_count.append(allocator, 0);
+        try const_valid.append(allocator, false);
+        try const_val.append(allocator, 0);
+    }
+    var block_id = 0;
+    while block_id < nb {
+        if func.blocks.at(block_id) |block| {
+            var ii = 0;
+            while block.insts.at(ii) |inst| {
+                try reads(inst, &var reads_buf, allocator, &func.copies);
+                var ri = 0;
+                while reads_buf.get(ri) |r| {
+                    ri = ri + 1;
+                    if is_vreg(r) {
+                        let id = r - first_vreg();
+                        if id < nv {
+                            try bump(&var use_count, id);
+                        }
+                    }
+                }
+                if writes_rd(inst.op) and is_vreg(inst.rd) {
+                    let id = inst.rd - first_vreg();
+                    if id < nv {
+                        try bump(&var def_count, id);
+                        try def_block.set(id, block_id);
+                        try def_pos.set(id, ii);
+                        if inst.op == MOp::MovImm {
+                            try const_valid.set(id, true);
+                            try const_val.set(id, inst.imm);
+                        }
+                    }
+                }
+                if inst.op == MOp::ParCopy {
+                    for 0..inst.imm |ci| {
+                        let copy = func.copies.get_or_panic(inst.slot + ci);
+                        if is_vreg(copy.dst) {
+                            let id = copy.dst - first_vreg();
+                            if id < nv {
+                                try bump(&var def_count, id);
+                                try def_block.set(id, block_id);
+                                try def_pos.set(id, ii);
+                            }
+                        }
+                    }
+                }
+                ii = ii + 1;
+            }
+            if is_vreg(block.treg) {
+                let id = block.treg - first_vreg();
+                if id < nv {
+                    try bump(&var use_count, id);
+                }
+            }
+        }
+        block_id = block_id + 1;
+    }
+    for 0..nv |v| {
+        if def_count.get_or_panic(v) != 1 {
+            try const_valid.set(v, false);
+        }
+    }
+    block_id = 0;
+    while block_id < nb {
+        if func.blocks.at(block_id) |block| {
+            var ii = 0;
+            while block.insts.at(ii) |inst| {
+                try reads(inst, &var reads_buf, allocator, &func.copies);
+                var ri = 0;
+                while reads_buf.get(ri) |r| {
+                    ri = ri + 1;
+                    if is_vreg(r) {
+                        let id = r - first_vreg();
+                        if id < nv and def_block.get_or_panic(id) == block_id and ii <= def_pos.get_or_panic(id) {
+                            try early_read.set(id, true);
+                        }
+                    }
+                }
+                ii = ii + 1;
+            }
+        }
+        block_id = block_id + 1;
+    }
+    var in_loop = array::new<bool>(allocator);
+    defer in_loop.deinit(allocator);
+    var touched = array::new<bool>(allocator);
+    defer touched.deinit(allocator);
+    for 0..nb |_i| {
+        try in_loop.append(allocator, false);
+        try touched.append(allocator, false);
+    }
+    var latches = array::new<i64>(allocator);
+    defer latches.deinit(allocator);
+    var stack = array::new<i64>(allocator);
+    defer stack.deinit(allocator);
+    var any_changed = false;
+    var hi = 0;
+    while headers.get(hi) |h| {
+        hi = hi + 1;
+        if touched.get_or_panic(h) {
+            continue;
+        }
+        if func.blocks.at(h) |hblk| {
+            if hblk.cold {
+                continue;
+            }
+        }
+        try collect_loop(allocator, h, nb, entry, &place, &idom, &pred_start, &preds, &var in_loop, &var latches, &var stack);
+        var overlaps = false;
+        for 0..nb |b| {
+            if in_loop.get_or_panic(b) and touched.get_or_panic(b) {
+                overlaps = true;
+                break;
+            }
+        }
+        if overlaps {
+            continue;
+        }
+        let changed = try unroll_one_loop(
+            allocator, func, arch, h, nb, nv, &pred_start, &preds, &place, &is_header, &in_loop,
+            &latches, &def_count, &early_read, &use_count, &const_valid, &const_val, &var reads_buf
+        );
+        if changed {
+            any_changed = true;
+            for 0..nb |b| {
+                if in_loop.get_or_panic(b) {
+                    try touched.set(b, true);
+                }
+            }
+        }
+    }
+    return any_changed;
+}

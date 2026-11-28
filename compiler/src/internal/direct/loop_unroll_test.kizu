@@ -1,0 +1,475 @@
+import compiler::internal::ir;
+import std::mem;
+import std::testing;
+
+fn store_idx_inst(val: i64, rn: i64, rm: i64, shift: i64, width: i64) -> MInst {
+    var inst = blank(MOp::StoreIdx);
+    inst.rd = val;
+    inst.rn = rn;
+    inst.rm = rm;
+    inst.imm = shift;
+    inst.width = width;
+    return inst;
+}
+
+fn cmp_inst(rn: i64, rm: i64) -> MInst {
+    var inst = blank(MOp::Cmp);
+    inst.rn = rn;
+    inst.rm = rm;
+    return inst;
+}
+
+fn emit_parcopy2(
+    allocator: Allocator,
+    func: &var MFunction,
+    block: i64,
+    dst0: i64,
+    src0: i64,
+    dst1: i64,
+    src1: i64
+) -> !void {
+    let slot = func.copies.len();
+    try func.copies.append(allocator, Copy { dst: dst0, src: src0, imm: 0, src_imm: false });
+    try func.copies.append(allocator, Copy { dst: dst1, src: src1, imm: 0, src_imm: false });
+    var pc = blank(MOp::ParCopy);
+    pc.slot = slot;
+    pc.imm = 2;
+    return func.emit(allocator, block, pc);
+}
+
+test "unroll_loops unrolls constant-step indexed store loop on arm64 and amd64" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let entry = try func.add_block(allocator);
+        let body = try func.add_block(allocator);
+        let step_b = try func.add_block(allocator);
+        let exit_b = try func.add_block(allocator);
+        let base = func.new_vreg();
+        let val = func.new_vreg();
+        let limit = func.new_vreg();
+        let iv = func.new_vreg();
+        let iv_next = func.new_vreg();
+        try func.emit(allocator, entry, mov_imm_inst(val, 1));
+        try func.emit(allocator, entry, mov_imm_inst(limit, 1000));
+        try emit_parcopy1(allocator, &var func, entry, iv, reg_none(), 0, true);
+        try func.emit(allocator, entry, cmp_inst(iv, limit));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        try func.emit(allocator, body, store_idx_inst(val, base, iv, 0, 1));
+        func.end(body, Term::Jump, Cond::Eq, reg_none(), step_b, 0 - 1);
+        try func.emit(allocator, step_b, add_imm_inst(iv_next, iv, 1));
+        try emit_parcopy1(allocator, &var func, step_b, iv, iv_next, 0, false);
+        try func.emit(allocator, step_b, cmp_inst(iv, limit));
+        func.end(step_b, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(try unroll_loops(allocator, &var func, arch));
+        try remove_dead(allocator, &var func);
+        var found_unroll = false;
+        var bi = 0;
+        while func.blocks.at(bi) |blk| {
+            if blk.term == Term::Flags and blk.succ0 == bi {
+                found_unroll = true;
+                var mem_ops = 0;
+                var disp_sum = 0;
+                var step4 = false;
+                var ii = 0;
+                while blk.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    if arch == Arch::Amd64 and inst.op == MOp::StoreIdx {
+                        mem_ops = mem_ops + 1;
+                        disp_sum = disp_sum + inst.disp;
+                    }
+                    if arch == Arch::Arm64 and inst.op == MOp::Store {
+                        mem_ops = mem_ops + 1;
+                        disp_sum = disp_sum + inst.imm;
+                    }
+                    if inst.op == MOp::AddImm and inst.imm == 4 {
+                        step4 = true;
+                    }
+                }
+                testing::expect_equal<i64>(4, mem_ops);
+                testing::expect_equal<i64>(6, disp_sum);
+                testing::expect(step4);
+            }
+            bi = bi + 1;
+        }
+        testing::expect(found_unroll);
+    }
+}
+
+test "unroll_loops unrolls multi-BIV matmul-style loop and emits valid amd64 and arm64 code" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        var format = Format::MachO;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+            format = Format::Elf;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let entry = try func.add_block(allocator);
+        let body = try func.add_block(allocator);
+        let exit_b = try func.add_block(allocator);
+        let a_row = func.new_vreg();
+        let b_base = func.new_vreg();
+        let k = func.new_vreg();
+        let b_idx = func.new_vreg();
+        let sum = func.new_vreg();
+        let va = func.new_vreg();
+        let vb = func.new_vreg();
+        let prod = func.new_vreg();
+        let sum_next = func.new_vreg();
+        let k_next = func.new_vreg();
+        let b_next = func.new_vreg();
+        var mv_a = blank(MOp::Mov);
+        mv_a.rd = a_row;
+        mv_a.rn = 0;
+        var mv_b = blank(MOp::Mov);
+        mv_b.rd = b_base;
+        mv_b.rn = 1;
+        try func.emit(allocator, entry, mv_a);
+        try func.emit(allocator, entry, mv_b);
+        let init_slot = func.copies.len();
+        try func.copies.append(allocator, Copy { dst: k, src: reg_none(), imm: 0, src_imm: true });
+        try func.copies.append(allocator, Copy { dst: b_idx, src: reg_none(), imm: 0, src_imm: true });
+        try func.copies.append(allocator, Copy { dst: sum, src: reg_none(), imm: 0, src_imm: true });
+        var init_pc = blank(MOp::ParCopy);
+        init_pc.slot = init_slot;
+        init_pc.imm = 3;
+        try func.emit(allocator, entry, init_pc);
+        try func.emit(allocator, entry, cmp_imm_inst(k, 200));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        try func.emit(allocator, body, load_idx_inst(va, a_row, k, 3, 8));
+        try func.emit(allocator, body, load_idx_inst(vb, b_base, b_idx, 3, 8));
+        try func.emit(allocator, body, mul_inst(prod, va, vb));
+        try func.emit(allocator, body, add_inst(sum_next, sum, prod));
+        try func.emit(allocator, body, add_imm_inst(k_next, k, 1));
+        try func.emit(allocator, body, add_imm_inst(b_next, b_idx, 200));
+        let back_slot = func.copies.len();
+        try func.copies.append(allocator, Copy { dst: k, src: k_next, imm: 0, src_imm: false });
+        try func.copies.append(allocator, Copy { dst: b_idx, src: b_next, imm: 0, src_imm: false });
+        try func.copies.append(allocator, Copy { dst: sum, src: sum_next, imm: 0, src_imm: false });
+        var back_pc = blank(MOp::ParCopy);
+        back_pc.slot = back_slot;
+        back_pc.imm = 3;
+        try func.emit(allocator, body, back_pc);
+        try func.emit(allocator, body, cmp_imm_inst(k, 200));
+        func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        var ret_mv = blank(MOp::Mov);
+        ret_mv.rd = 0;
+        ret_mv.rn = sum;
+        try func.emit(allocator, exit_b, ret_mv);
+        func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_unroll");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+test "unroll_loops unrolls variable-step strided loop with runtime guards" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let entry = try func.add_block(allocator);
+        let body = try func.add_block(allocator);
+        let exit_b = try func.add_block(allocator);
+        let base = func.new_vreg();
+        let stride = func.new_vreg();
+        let limit = func.new_vreg();
+        let m = func.new_vreg();
+        let m_next = func.new_vreg();
+        try func.emit(allocator, entry, mov_imm_inst(limit, 2000000));
+        try emit_parcopy1(allocator, &var func, entry, m, reg_none(), 4, true);
+        try func.emit(allocator, entry, cmp_inst(m, limit));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        try func.emit(allocator, body, store_idx_inst(reg_zr(), base, m, 0, 1));
+        try func.emit(allocator, body, add_inst(m_next, m, stride));
+        try emit_parcopy1(allocator, &var func, body, m, m_next, 0, false);
+        try func.emit(allocator, body, cmp_inst(m, limit));
+        func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(try unroll_loops(allocator, &var func, arch));
+        var has_asr60 = false;
+        var has_unroll4 = false;
+        var bi = 0;
+        while func.blocks.at(bi) |blk| {
+            var stores = 0;
+            var ii = 0;
+            while blk.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst.op == MOp::AsrImm and inst.imm == 60 {
+                    has_asr60 = true;
+                }
+                if inst.op == MOp::StoreIdx {
+                    stores = stores + 1;
+                }
+            }
+            if blk.term == Term::Flags and blk.succ0 == bi and stores == 4 {
+                has_unroll4 = true;
+            }
+            bi = bi + 1;
+        }
+        testing::expect(has_asr60);
+        testing::expect(has_unroll4);
+    }
+}
+
+test "unroll_loops handles internal ParCopy with CmpImm and CSet" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let entry = try func.add_block(allocator);
+        let body = try func.add_block(allocator);
+        let step_b = try func.add_block(allocator);
+        let exit_b = try func.add_block(allocator);
+        let base = func.new_vreg();
+        let limit = func.new_vreg();
+        let count = func.new_vreg();
+        let iv = func.new_vreg();
+        let flag = func.new_vreg();
+        let bit = func.new_vreg();
+        let picked = func.new_vreg();
+        let joined = func.new_vreg();
+        let iv_next = func.new_vreg();
+        try func.emit(allocator, entry, mov_imm_inst(limit, 500));
+        let islot = func.copies.len();
+        try func.copies.append(allocator, Copy { dst: count, src: reg_none(), imm: 0, src_imm: true });
+        try func.copies.append(allocator, Copy { dst: iv, src: reg_none(), imm: 0, src_imm: true });
+        var ipc = blank(MOp::ParCopy);
+        ipc.slot = islot;
+        ipc.imm = 2;
+        try func.emit(allocator, entry, ipc);
+        try func.emit(allocator, entry, cmp_inst(iv, limit));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        try func.emit(allocator, body, load_idx_inst(flag, base, iv, 0, 1));
+        try func.emit(allocator, body, cmp_imm_inst(flag, 0));
+        var cset = blank(MOp::CSet);
+        cset.rd = bit;
+        cset.cond = Cond::Ne;
+        try func.emit(allocator, body, cset);
+        try func.emit(allocator, body, add_inst(picked, count, bit));
+        try emit_parcopy1(allocator, &var func, body, joined, picked, 0, false);
+        func.end(body, Term::Jump, Cond::Eq, reg_none(), step_b, 0 - 1);
+        try func.emit(allocator, step_b, add_imm_inst(iv_next, iv, 1));
+        try emit_parcopy2(allocator, &var func, step_b, count, joined, iv, iv_next);
+        try func.emit(allocator, step_b, cmp_inst(iv, limit));
+        func.end(step_b, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(try unroll_loops(allocator, &var func, arch));
+        var found = false;
+        var bi = 0;
+        while func.blocks.at(bi) |blk| {
+            if blk.term == Term::Flags and blk.succ0 == bi {
+                var csets = 0;
+                var ii = 0;
+                while blk.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    if inst.op == MOp::CSet {
+                        csets = csets + 1;
+                    }
+                }
+                testing::expect_equal<i64>(4, csets);
+                found = true;
+            }
+            bi = bi + 1;
+        }
+        testing::expect(found);
+    }
+}
+
+test "unroll_loops supports downward Gt loop, unsigned Lo loop, and swapped cmp" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var down = new_function(allocator);
+        defer down.deinit(allocator);
+        let e0 = try down.add_block(allocator);
+        let b0 = try down.add_block(allocator);
+        let x0 = try down.add_block(allocator);
+        let acc0 = down.new_vreg();
+        let iv0 = down.new_vreg();
+        let acc0_n = down.new_vreg();
+        let iv0_n = down.new_vreg();
+        try emit_parcopy1(allocator, &var down, e0, iv0, reg_none(), 100, true);
+        try down.emit(allocator, e0, cmp_imm_inst(iv0, 0));
+        down.end(e0, Term::Flags, Cond::Gt, reg_none(), b0, x0);
+        try down.emit(allocator, b0, add_inst(acc0_n, acc0, iv0));
+        try down.emit(allocator, b0, sub_imm_inst(iv0_n, iv0, 1));
+        try emit_parcopy2(allocator, &var down, b0, acc0, acc0_n, iv0, iv0_n);
+        try down.emit(allocator, b0, cmp_imm_inst(iv0, 0));
+        down.end(b0, Term::Flags, Cond::Gt, reg_none(), b0, x0);
+        down.end(x0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(try unroll_loops(allocator, &var down, arch));
+
+        var uns = new_function(allocator);
+        defer uns.deinit(allocator);
+        let e1 = try uns.add_block(allocator);
+        let b1 = try uns.add_block(allocator);
+        let x1 = try uns.add_block(allocator);
+        let lim1 = uns.new_vreg();
+        let acc1 = uns.new_vreg();
+        let iv1 = uns.new_vreg();
+        let acc1_n = uns.new_vreg();
+        let iv1_n = uns.new_vreg();
+        try emit_parcopy1(allocator, &var uns, e1, iv1, reg_none(), 0, true);
+        try uns.emit(allocator, e1, cmp_inst(lim1, iv1));
+        uns.end(e1, Term::Flags, Cond::Hi, reg_none(), b1, x1);
+        try uns.emit(allocator, b1, add_inst(acc1_n, acc1, iv1));
+        try uns.emit(allocator, b1, add_imm_inst(iv1_n, iv1, 1));
+        try emit_parcopy2(allocator, &var uns, b1, acc1, acc1_n, iv1, iv1_n);
+        try uns.emit(allocator, b1, cmp_inst(lim1, iv1));
+        uns.end(b1, Term::Flags, Cond::Hi, reg_none(), b1, x1);
+        uns.end(x1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(try unroll_loops(allocator, &var uns, arch));
+    }
+}
+
+test "unroll_loops rejects unsafe or ineligible loops" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var call_fn = new_function(allocator);
+        defer call_fn.deinit(allocator);
+        let e0 = try call_fn.add_block(allocator);
+        let b0 = try call_fn.add_block(allocator);
+        let x0 = try call_fn.add_block(allocator);
+        let iv0 = call_fn.new_vreg();
+        let iv0_n = call_fn.new_vreg();
+        try emit_parcopy1(allocator, &var call_fn, e0, iv0, reg_none(), 0, true);
+        call_fn.end(e0, Term::Jump, Cond::Eq, reg_none(), b0, 0 - 1);
+        try call_fn.emit(allocator, b0, blank(MOp::Call));
+        try call_fn.emit(allocator, b0, add_imm_inst(iv0_n, iv0, 1));
+        try emit_parcopy1(allocator, &var call_fn, b0, iv0, iv0_n, 0, false);
+        try call_fn.emit(allocator, b0, cmp_imm_inst(iv0, 100));
+        call_fn.end(b0, Term::Flags, Cond::Lt, reg_none(), b0, x0);
+        call_fn.end(x0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(!try unroll_loops(allocator, &var call_fn, arch));
+
+        var esc_fn = new_function(allocator);
+        defer esc_fn.deinit(allocator);
+        let e1 = try esc_fn.add_block(allocator);
+        let b1 = try esc_fn.add_block(allocator);
+        let x1 = try esc_fn.add_block(allocator);
+        let iv1 = esc_fn.new_vreg();
+        let iv1_n = esc_fn.new_vreg();
+        let tmp1 = esc_fn.new_vreg();
+        let out1 = esc_fn.new_vreg();
+        try emit_parcopy1(allocator, &var esc_fn, e1, iv1, reg_none(), 0, true);
+        esc_fn.end(e1, Term::Jump, Cond::Eq, reg_none(), b1, 0 - 1);
+        try esc_fn.emit(allocator, b1, add_imm_inst(tmp1, iv1, 7));
+        try esc_fn.emit(allocator, b1, add_imm_inst(iv1_n, iv1, 1));
+        try emit_parcopy1(allocator, &var esc_fn, b1, iv1, iv1_n, 0, false);
+        try esc_fn.emit(allocator, b1, cmp_imm_inst(iv1, 100));
+        esc_fn.end(b1, Term::Flags, Cond::Lt, reg_none(), b1, x1);
+        try esc_fn.emit(allocator, x1, add_imm_inst(out1, tmp1, 1));
+        esc_fn.end(x1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(!try unroll_loops(allocator, &var esc_fn, arch));
+
+        var dir_fn = new_function(allocator);
+        defer dir_fn.deinit(allocator);
+        let e2 = try dir_fn.add_block(allocator);
+        let b2 = try dir_fn.add_block(allocator);
+        let x2 = try dir_fn.add_block(allocator);
+        let iv2 = dir_fn.new_vreg();
+        let iv2_n = dir_fn.new_vreg();
+        try emit_parcopy1(allocator, &var dir_fn, e2, iv2, reg_none(), 100, true);
+        dir_fn.end(e2, Term::Jump, Cond::Eq, reg_none(), b2, 0 - 1);
+        try dir_fn.emit(allocator, b2, sub_imm_inst(iv2_n, iv2, 1));
+        try emit_parcopy1(allocator, &var dir_fn, b2, iv2, iv2_n, 0, false);
+        try dir_fn.emit(allocator, b2, cmp_imm_inst(iv2, 100));
+        dir_fn.end(b2, Term::Flags, Cond::Lt, reg_none(), b2, x2);
+        dir_fn.end(x2, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(!try unroll_loops(allocator, &var dir_fn, arch));
+
+        var ov_fn = new_function(allocator);
+        defer ov_fn.deinit(allocator);
+        let e3 = try ov_fn.add_block(allocator);
+        let b3 = try ov_fn.add_block(allocator);
+        let x3 = try ov_fn.add_block(allocator);
+        let lim3 = ov_fn.new_vreg();
+        let iv3 = ov_fn.new_vreg();
+        let iv3_n = ov_fn.new_vreg();
+        try ov_fn.emit(allocator, e3, mov_imm_inst(lim3, 0 - 9223372036854775807));
+        try emit_parcopy1(allocator, &var ov_fn, e3, iv3, reg_none(), 0 - 9223372036854775807 - 1, true);
+        ov_fn.end(e3, Term::Jump, Cond::Eq, reg_none(), b3, 0 - 1);
+        try ov_fn.emit(allocator, b3, add_imm_inst(iv3_n, iv3, 1));
+        try emit_parcopy1(allocator, &var ov_fn, b3, iv3, iv3_n, 0, false);
+        try ov_fn.emit(allocator, b3, cmp_inst(iv3, lim3));
+        ov_fn.end(b3, Term::Flags, Cond::Lt, reg_none(), b3, x3);
+        ov_fn.end(x3, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(!try unroll_loops(allocator, &var ov_fn, arch));
+
+        var flags_fn = new_function(allocator);
+        defer flags_fn.deinit(allocator);
+        let e4 = try flags_fn.add_block(allocator);
+        let b4 = try flags_fn.add_block(allocator);
+        let x4 = try flags_fn.add_block(allocator);
+        let iv4 = flags_fn.new_vreg();
+        let iv4_n = flags_fn.new_vreg();
+        let bit4 = flags_fn.new_vreg();
+        try emit_parcopy1(allocator, &var flags_fn, e4, iv4, reg_none(), 0, true);
+        flags_fn.end(e4, Term::Jump, Cond::Eq, reg_none(), b4, 0 - 1);
+        var bad_cset = blank(MOp::CSet);
+        bad_cset.rd = bit4;
+        bad_cset.cond = Cond::Eq;
+        try flags_fn.emit(allocator, b4, bad_cset);
+        try flags_fn.emit(allocator, b4, add_imm_inst(iv4_n, iv4, 1));
+        try emit_parcopy1(allocator, &var flags_fn, b4, iv4, iv4_n, 0, false);
+        try flags_fn.emit(allocator, b4, cmp_imm_inst(iv4, 100));
+        flags_fn.end(b4, Term::Flags, Cond::Lt, reg_none(), b4, x4);
+        flags_fn.end(x4, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(!try unroll_loops(allocator, &var flags_fn, arch));
+
+        var ne_fn = new_function(allocator);
+        defer ne_fn.deinit(allocator);
+        let e5 = try ne_fn.add_block(allocator);
+        let b5 = try ne_fn.add_block(allocator);
+        let x5 = try ne_fn.add_block(allocator);
+        let iv5 = ne_fn.new_vreg();
+        let iv5_n = ne_fn.new_vreg();
+        try emit_parcopy1(allocator, &var ne_fn, e5, iv5, reg_none(), 0, true);
+        ne_fn.end(e5, Term::Jump, Cond::Eq, reg_none(), b5, 0 - 1);
+        try ne_fn.emit(allocator, b5, add_imm_inst(iv5_n, iv5, 1));
+        try emit_parcopy1(allocator, &var ne_fn, b5, iv5, iv5_n, 0, false);
+        try ne_fn.emit(allocator, b5, cmp_imm_inst(iv5, 100));
+        ne_fn.end(b5, Term::Flags, Cond::Ne, reg_none(), b5, x5);
+        ne_fn.end(x5, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(!try unroll_loops(allocator, &var ne_fn, arch));
+    }
+}
