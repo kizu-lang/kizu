@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::stdmeta;
 import compiler::internal::typ;
 import std::arena;
 import std::array;
@@ -27,10 +28,178 @@ pub fn is_empty(name: Name) -> bool {
     return name.id == 0;
 }
 
+fn flag_ref() -> i64 {
+    return 1;
+}
+
+fn flag_mut_ref() -> i64 {
+    return 2;
+}
+
+fn flag_buffer() -> i64 {
+    return 4;
+}
+
+fn flag_slice() -> i64 {
+    return 8;
+}
+
+fn flag_optional() -> i64 {
+    return 16;
+}
+
+fn flag_nullable_ptr() -> i64 {
+    return 32;
+}
+
+fn flag_raw_ptr() -> i64 {
+    return 64;
+}
+
+fn flag_has_bang() -> i64 {
+    return 128;
+}
+
+fn flag_narrows_int() -> i64 {
+    return 256;
+}
+
+fn flag_signed_int() -> i64 {
+    return 512;
+}
+
+fn flag_is_int() -> i64 {
+    return 1024;
+}
+
+fn flag_is_f32() -> i64 {
+    return 2048;
+}
+
+fn flag_is_float() -> i64 {
+    return 4096;
+}
+
+fn flag_bool_binop() -> i64 {
+    return 8192;
+}
+
+fn flag_builtin_prefix() -> i64 {
+    return 16384;
+}
+
+fn flag_std_prefix() -> i64 {
+    return 32768;
+}
+
+fn flag_is_void() -> i64 {
+    return 65536;
+}
+
+fn flag_is_func_ptr() -> i64 {
+    return 131072;
+}
+
+fn flag_has_meta_form() -> i64 {
+    return 262144;
+}
+
+fn compute_name_flags(bytes: []u8) -> i64 {
+    let length = mem::len(bytes);
+    if length == 0 {
+        return 0;
+    }
+    var bits = 0;
+    let first = bytes[0];
+    if first == cast<u8>(38) {
+        bits = bits | flag_ref();
+        if mem::starts_with(bytes, "&var ") {
+            bits = bits | flag_mut_ref();
+        }
+    } else if first == cast<u8>(91) {
+        if length > 1 {
+            let second = bytes[1];
+            if second == cast<u8>(93) {
+                bits = bits | flag_slice();
+            } else if second >= cast<u8>(48) and second <= cast<u8>(57) {
+                bits = bits | flag_buffer();
+            }
+        }
+    } else if first == cast<u8>(63) {
+        if mem::starts_with(bytes, "?ptr<") {
+            bits = bits | flag_nullable_ptr();
+        } else {
+            bits = bits | flag_optional();
+        }
+    } else if first == cast<u8>(112) {
+        if mem::starts_with(bytes, "ptr<") and bytes[length - 1] == cast<u8>(62) {
+            bits = bits | flag_raw_ptr();
+        }
+    } else if first == cast<u8>(105) {
+        if mem::equal_bytes(bytes, "i64") {
+            bits = bits | flag_signed_int() | flag_is_int();
+        } else if mem::equal_bytes(bytes, "i8") or mem::equal_bytes(bytes, "i16") or
+            mem::equal_bytes(bytes, "i32") or mem::equal_bytes(bytes, "isize") {
+            bits = bits | flag_narrows_int() | flag_signed_int() | flag_is_int();
+        }
+    } else if first == cast<u8>(117) {
+        if mem::equal_bytes(bytes, "u8") or mem::equal_bytes(bytes, "u16") or
+            mem::equal_bytes(bytes, "u32") or mem::equal_bytes(bytes, "u64") or
+            mem::equal_bytes(bytes, "usize") {
+            bits = bits | flag_narrows_int() | flag_is_int();
+        } else if typ::is_func_spelling(bytes) {
+            bits = bits | flag_is_func_ptr();
+        }
+    } else if first == cast<u8>(102) {
+        if mem::equal_bytes(bytes, "f32") {
+            bits = bits | flag_is_f32() | flag_is_float();
+        } else if mem::equal_bytes(bytes, "f64") {
+            bits = bits | flag_is_float();
+        } else if typ::is_func_spelling(bytes) {
+            bits = bits | flag_is_func_ptr();
+        }
+    } else if first == cast<u8>(118) {
+        if mem::equal_bytes(bytes, "void") {
+            bits = bits | flag_is_void();
+        }
+    } else if first == cast<u8>(115) {
+        if mem::starts_with(bytes, "std::") {
+            bits = bits | flag_std_prefix();
+            if mem::starts_with(bytes, "std::internal::builtin::") {
+                bits = bits | flag_builtin_prefix();
+            }
+        }
+    } else if first == cast<u8>(101) {
+        if typ::is_func_spelling(bytes) {
+            bits = bits | flag_is_func_ptr();
+        }
+    }
+    if length <= 3 {
+        if mem::equal_bytes(bytes, "and") or mem::equal_bytes(bytes, "or") or
+            mem::equal_bytes(bytes, "==") or mem::equal_bytes(bytes, "!=") or
+            mem::equal_bytes(bytes, "<") or mem::equal_bytes(bytes, "<=") or
+            mem::equal_bytes(bytes, ">") or mem::equal_bytes(bytes, ">=") {
+            bits = bits | flag_bool_binop();
+        }
+    }
+    for 0..length |index| {
+        if bytes[index] == cast<u8>(33) {
+            bits = bits | flag_has_bang();
+            break;
+        }
+    }
+    if length >= 11 and stdmeta::mentions_form(bytes) {
+        bits = bits | flag_has_meta_form();
+    }
+    return bits;
+}
+
 pub struct NameTable {
     allocator: Allocator,
     texts: arena::Arena<string::String>,
     handles: array::Array<arena::Handle<string::String>>,
+    flags: array::Array<i64>,
+    deref_cache: array::Array<Name>,
     by_text: map::Map<[]u8, Name>,
     empty: arena::Handle<string::String>,
 }
@@ -39,10 +208,18 @@ pub fn new_name_table(allocator: Allocator) -> !NameTable {
     var texts = arena::new<string::String>(allocator);
     errdefer texts.deinit(allocator);
     let empty = try texts.add(allocator, string::new(allocator));
+    var flags = array::new<i64>(allocator);
+    errdefer flags.deinit(allocator);
+    try flags.append(allocator, 0);
+    var deref_cache = array::new<Name>(allocator);
+    errdefer deref_cache.deinit(allocator);
+    try deref_cache.append(allocator, empty_name());
     return NameTable {
         allocator: allocator,
         texts: move texts,
         handles: array::new<arena::Handle<string::String>>(allocator),
+        flags: move flags,
+        deref_cache: move deref_cache,
         by_text: map::new<[]u8, Name>(allocator),
         empty: empty
     };
@@ -51,6 +228,8 @@ pub fn new_name_table(allocator: Allocator) -> !NameTable {
 fn (self: NameTable) deinit(allocator: Allocator) -> void {
     self.texts.deinit(allocator);
     self.handles.deinit(allocator);
+    self.flags.deinit(allocator);
+    self.deref_cache.deinit(allocator);
     self.by_text.deinit(allocator);
     return;
 }
@@ -62,6 +241,13 @@ pub fn name_text(names: &NameTable, name: Name) -> &string::String {
 
 pub fn (self: &NameTable) id_limit() -> i64 {
     return self.handles.len() + 1;
+}
+
+fn (self: &NameTable) has_flag(name: Name, mask: i64) -> bool {
+    if name.id <= 0 or name.id >= self.flags.len() {
+        return false;
+    }
+    return (self.flags.get_or_panic(name.id) & mask) != 0;
 }
 
 pub fn (self: &var NameTable) intern(text: []u8) -> !Name {
@@ -93,6 +279,9 @@ pub fn (self: &var NameTable) intern_owned(text: string::String) -> !Name {
     let name = Name { id: self.handles.len() };
     let retained = self.texts.at(handle);
     let retained_bytes = retained.as_bytes();
+    let bits = compute_name_flags(retained_bytes);
+    try self.flags.append(self.allocator, bits);
+    try self.deref_cache.append(self.allocator, empty_name());
     try self.by_text.insert(self.allocator, retained_bytes, name);
     return name;
 }
@@ -211,25 +400,89 @@ pub fn (self: &var NameTable) trim_prefix(name: Name, prefix: []u8) -> !Name {
 }
 
 pub fn (self: &var NameTable) deref_type(name: Name) -> !Name {
-    if self.starts_with(name, "&var ") {
-        return self.intern_slice(name, 5, self.len(name));
+    if !self.is_reference_type(name) {
+        return name;
     }
-    if self.starts_with(name, "&") {
-        return self.intern_slice(name, 1, self.len(name));
+    let cached = self.deref_cache.get_or_panic(name.id);
+    if !is_empty(cached) {
+        return cached;
     }
-    return name;
+    var result = empty_name();
+    if self.is_mutable_reference_type(name) {
+        result = try self.intern_slice(name, 5, self.len(name));
+    } else {
+        result = try self.intern_slice(name, 1, self.len(name));
+    }
+    try self.deref_cache.set(name.id, result);
+    return result;
 }
 
 pub fn (self: &NameTable) is_reference_type(name: Name) -> bool {
-    return self.starts_with(name, "&");
+    return self.has_flag(name, flag_ref());
 }
 
 pub fn (self: &NameTable) is_mutable_reference_type(name: Name) -> bool {
-    return self.starts_with(name, "&var ");
+    return self.has_flag(name, flag_mut_ref());
+}
+
+pub fn (self: &NameTable) is_slice_type(name: Name) -> bool {
+    return self.has_flag(name, flag_slice());
+}
+
+pub fn (self: &NameTable) has_bang(name: Name) -> bool {
+    return self.has_flag(name, flag_has_bang());
+}
+
+pub fn (self: &NameTable) narrows_integer_literal(name: Name) -> bool {
+    return self.has_flag(name, flag_narrows_int());
+}
+
+pub fn (self: &NameTable) is_signed_integer_type(name: Name) -> bool {
+    return self.has_flag(name, flag_signed_int());
+}
+
+pub fn (self: &NameTable) is_integer_type(name: Name) -> bool {
+    return self.has_flag(name, flag_is_int());
+}
+
+pub fn (self: &NameTable) is_f32_type(name: Name) -> bool {
+    return self.has_flag(name, flag_is_f32());
+}
+
+pub fn (self: &NameTable) is_float_type(name: Name) -> bool {
+    return self.has_flag(name, flag_is_float());
+}
+
+pub fn (self: &NameTable) is_bool_binop(name: Name) -> bool {
+    return self.has_flag(name, flag_bool_binop());
+}
+
+pub fn (self: &NameTable) is_builtin_prefix(name: Name) -> bool {
+    return self.has_flag(name, flag_builtin_prefix());
+}
+
+pub fn (self: &NameTable) is_std_prefix(name: Name) -> bool {
+    return self.has_flag(name, flag_std_prefix());
+}
+
+pub fn (self: &NameTable) is_void_type(name: Name) -> bool {
+    return self.has_flag(name, flag_is_void());
+}
+
+pub fn (self: &NameTable) is_func_pointer(name: Name) -> bool {
+    return self.has_flag(name, flag_is_func_ptr());
+}
+
+pub fn (self: &NameTable) has_meta_form(name: Name) -> bool {
+    return self.has_flag(name, flag_has_meta_form());
+}
+
+pub fn (self: &NameTable) is_nullable_pointer_type(name: Name) -> bool {
+    return self.has_flag(name, flag_nullable_ptr());
 }
 
 pub fn (self: &var NameTable) raw_pointer_elem(name: Name) -> !?Name {
-    if !self.starts_with(name, "ptr<") or !self.ends_with(name, ">") {
+    if !self.has_flag(name, flag_raw_ptr()) {
         return null;
     }
     let elem = try self.intern_slice(name, 4, self.len(name) - 1);
@@ -237,14 +490,14 @@ pub fn (self: &var NameTable) raw_pointer_elem(name: Name) -> !?Name {
 }
 
 pub fn (self: &var NameTable) optional_elem(name: Name) -> !?Name {
-    if !self.starts_with(name, "?") or self.starts_with(name, "?ptr<") {
+    if !self.has_flag(name, flag_optional()) {
         return null;
     }
     return try self.intern_slice(name, 1, self.len(name));
 }
 
 pub fn (self: &var NameTable) nullable_pointer_elem(name: Name) -> !?Name {
-    if !self.starts_with(name, "?ptr<") {
+    if !self.has_flag(name, flag_nullable_ptr()) {
         return null;
     }
     return try self.intern_slice(name, 1, self.len(name));
@@ -275,55 +528,46 @@ fn (self: &NameTable) generic_arg_end(name: Name, base: []u8, prefix_len: i64) -
 }
 
 pub fn (self: &NameTable) is_buffer_type(name: Name) -> bool {
-    let retained = name_text(self, name);
-    let bytes = retained.as_bytes();
-    return mem::len(bytes) > 1 and bytes[0] == cast<u8>(91) and
-        bytes[1] >= cast<u8>(48) and bytes[1] <= cast<u8>(57);
+    return self.has_flag(name, flag_buffer());
 }
 
 pub fn (self: &var NameTable) buffer_elem(name: Name) -> !Name {
-    let copied = try self.copy(name);
-    defer copied.deinit(self.allocator);
-    let bytes = copied.as_bytes();
     var at = 0;
+    var length = 0;
+    let retained = name_text(self, name);
+    let bytes = retained.as_bytes();
+    length = mem::len(bytes);
     while bytes[at] != cast<u8>(93) {
         at = at + 1;
     }
-    return self.intern(bytes[at + 1..mem::len(bytes)]);
+    return self.intern_slice(name, at + 1, length);
 }
 
 pub fn (self: &var NameTable) buffer_length_text(name: Name) -> !Name {
-    let copied = try self.copy(name);
-    defer copied.deinit(self.allocator);
-    let bytes = copied.as_bytes();
     var at = 1;
+    let retained = name_text(self, name);
+    let bytes = retained.as_bytes();
     while bytes[at] != cast<u8>(93) {
         at = at + 1;
     }
-    return self.intern(bytes[1..at]);
+    return self.intern_slice(name, 1, at);
 }
 
 pub fn (self: &var NameTable) buffer_view(name: Name) -> !Name {
-    let copied = try self.copy(name);
-    defer copied.deinit(self.allocator);
-    let bytes = copied.as_bytes();
+    var spelling = try string::from_bytes(self.allocator, "[]");
+    errdefer spelling.deinit(self.allocator);
+    let retained = name_text(self, name);
+    let bytes = retained.as_bytes();
     var at = 0;
     while bytes[at] != cast<u8>(93) {
         at = at + 1;
     }
-    var spelling = try string::from_bytes(self.allocator, "[]");
-    defer spelling.deinit(self.allocator);
     try spelling.append_bytes(self.allocator, bytes[at + 1..mem::len(bytes)]);
-    let text = spelling.as_bytes();
-    return self.intern(text);
+    return self.intern_owned(move spelling);
 }
 
 pub fn (self: &var NameTable) view_elem(name: Name) -> !Name {
-    let copied = try self.copy(name);
-    defer copied.deinit(self.allocator);
-    let bytes = copied.as_bytes();
-    let text = bytes[2..mem::len(bytes)];
-    return self.intern(text);
+    return self.intern_slice(name, 2, self.len(name));
 }
 
 pub fn (self: &NameTable) copy(name: Name) -> !string::String {
