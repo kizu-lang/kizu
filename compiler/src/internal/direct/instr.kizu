@@ -989,10 +989,19 @@ struct Build {
     gen: i64,
     type_name: ir::Name,
     block: i64,
+    pos: i64,
     zero: bool,
+    has_child: bool,
     into: ir::Name,
-    field: ir::Name,
+    into_offset: i64,
+    to_sret: bool,
     dest: i64,
+    dest_offset: i64,
+}
+
+struct Dest {
+    base: i64,
+    offset: i64,
 }
 
 fn (self: &Selector) build(name: ir::Name) -> ?Build {
@@ -1003,14 +1012,87 @@ fn (self: &Selector) build(name: ir::Name) -> ?Build {
     return held;
 }
 
-fn (self: &var Selector) note_build(module: &ir::Module, node: &ir::InstrNode, block: i64) -> !void {
-    var zero = false;
-    if node.op == ir::Op::StructNew {
-        let struct_text = ir::name_text(&module.names, node.result.type_name);
-        let struct_bytes = struct_text.as_bytes();
-        if module.structs.at(struct_bytes) |declared| {
-            zero = node.fields.len() < declared.fields.len();
+fn (self: &var Selector) link_build(child: ir::Name, parent: ir::Name, block: i64, pos: i64, offset: i64) -> !void {
+    if self.build(child) |inner| {
+        if inner.block == block and inner.pos < pos and ir::is_empty(inner.into) {
+            var noted = inner;
+            noted.into = parent;
+            noted.into_offset = offset;
+            try self.builds.set(ir::name_id(child), noted);
+            if self.build(parent) |outer| {
+                var updated = outer;
+                updated.has_child = true;
+                try self.builds.set(ir::name_id(parent), updated);
+            }
         }
+    }
+    return;
+}
+
+fn (self: &var Selector) note_build(module: &ir::Module, node: &ir::InstrNode, block: i64, pos: i64) -> !void {
+    var zero = false;
+    var opt_offset = 0;
+    match node.op {
+        StructNew => {
+            let shape = self.shapes.of(module, node.result.type_name);
+            if shape.class != Class::Aggregate {
+                return;
+            }
+            let struct_text = ir::name_text(&module.names, node.result.type_name);
+            let struct_bytes = struct_text.as_bytes();
+            if module.structs.at(struct_bytes) |declared| {
+                zero = node.fields.len() < declared.fields.len();
+            } else {
+                return;
+            }
+        },
+        BufferNew => {
+            let shape = self.shapes.of(module, node.result.type_name);
+            if shape.class != Class::Aggregate {
+                return;
+            }
+        },
+        ErrorOk => {
+            if self.shapes.is_coded(module, node.result.type_name) {
+                return;
+            }
+            let shape = self.shapes.of(module, node.result.type_name);
+            if shape.class != Class::Aggregate {
+                return;
+            }
+        },
+        ErrorError => {
+            if self.shapes.is_coded(module, node.result.type_name) {
+                return;
+            }
+            let shape = self.shapes.of(module, node.result.type_name);
+            if shape.class != Class::Aggregate {
+                return;
+            }
+        },
+        UnionNew => {
+            let shape = self.shapes.of(module, node.result.type_name);
+            if shape.class != Class::Aggregate {
+                return;
+            }
+            if module.union_variant(node.result.type_name, node.immediate) |_| {} else {
+                return;
+            }
+        },
+        OptNull => {
+            let layout = self.shapes.optional_layout(module, node.result.type_name) orelse return;
+            if layout.niche or layout.shape.class != Class::Aggregate {
+                return;
+            }
+        },
+        OptSome => {
+            let layout = self.shapes.optional_layout(module, node.result.type_name) orelse return;
+            if layout.niche or layout.shape.class != Class::Aggregate {
+                return;
+            }
+            opt_offset = layout.offset;
+        },
+        _ => return,
     }
     let id = ir::name_id(node.result.name);
     while self.builds.len() <= id {
@@ -1018,32 +1100,70 @@ fn (self: &var Selector) note_build(module: &ir::Module, node: &ir::InstrNode, b
             gen: 0,
             type_name: ir::empty_name(),
             block: 0,
+            pos: 0,
             zero: false,
+            has_child: false,
             into: ir::empty_name(),
-            field: ir::empty_name(),
-            dest: reg_none()
+            into_offset: 0,
+            to_sret: false,
+            dest: reg_none(),
+            dest_offset: 0
         });
     }
     try self.builds.set(id, Build {
         gen: self.gen,
         type_name: node.result.type_name,
         block: block,
+        pos: pos,
         zero: zero,
+        has_child: false,
         into: ir::empty_name(),
-        field: ir::empty_name(),
-        dest: reg_none()
+        into_offset: 0,
+        to_sret: false,
+        dest: reg_none(),
+        dest_offset: 0
     });
-    var index = 0;
-    while node.fields.get(index) |field| {
-        index = index + 1;
-        if self.build(field.value.name) |inner| {
-            if inner.block == block {
-                var noted = inner;
-                noted.into = node.result.name;
-                noted.field = field.name;
-                try self.builds.set(ir::name_id(field.value.name), noted);
+    match node.op {
+        StructNew => {
+            var index = 0;
+            while node.fields.get(index) |field| {
+                index = index + 1;
+                if self.build(field.value.name) |inner| {
+                    if inner.block == block and inner.pos < pos and ir::is_empty(inner.into) {
+                        let struct_text = ir::name_text(&module.names, node.result.type_name);
+                        let struct_bytes = struct_text.as_bytes();
+                        if self.shapes.field_offset(module, struct_bytes, field.name) |place| {
+                            if place.shape.class == Class::Aggregate and !is_slice(module, place.type_name) {
+                                try self.link_build(field.value.name, node.result.name, block, pos, place.offset);
+                            }
+                        }
+                    }
+                }
             }
-        }
+        },
+        ErrorOk => {
+            if node.args.get(0) |value| {
+                if self.build(value.name) |inner| {
+                    if inner.block == block and inner.pos < pos and ir::is_empty(inner.into) {
+                        let payload = self.shapes.success(module, node.result.type_name);
+                        if payload.class == Class::Aggregate {
+                            try self.link_build(value.name, node.result.name, block, pos, error_payload_offset(payload));
+                        }
+                    }
+                }
+            }
+        },
+        UnionNew => {
+            if node.args.get(0) |payload| {
+                try self.link_build(payload.name, node.result.name, block, pos, 8);
+            }
+        },
+        OptSome => {
+            if node.args.get(0) |value| {
+                try self.link_build(value.name, node.result.name, block, pos, opt_offset);
+            }
+        },
+        _ => {},
     }
     return;
 }
@@ -1053,30 +1173,161 @@ fn (self: &Selector) built_in_place(name: ir::Name) -> bool {
     return !ir::is_empty(held.into) and self.uses(name) == 1;
 }
 
-fn (self: &var Selector) build_dest(module: &ir::Module, name: ir::Name) -> !?i64 {
+fn (self: &Selector) in_build_tree(name: ir::Name, root: ir::Name) -> bool {
+    var cur = name;
+    while true {
+        if ir::same_name(cur, root) {
+            return true;
+        }
+        if !self.built_in_place(cur) {
+            return false;
+        }
+        let held = self.build(cur) orelse return false;
+        cur = held.into;
+    }
+    return false;
+}
+
+fn is_sret_safe_op(op: ir::Op) -> bool {
+    return match op {
+        Const => true,
+        Id => true,
+        Binary => true,
+        Unary => true,
+        Cast => true,
+        FuncAddr => true,
+        RefLoad => true,
+        FieldAddr => true,
+        FieldRef => true,
+        Field => true,
+        StructNew => true,
+        BufferNew => true,
+        BufferAsBytes => true,
+        BufferAddr => true,
+        SliceLen => true,
+        SlicePtr => true,
+        SliceFromPtr => true,
+        SliceIndex => true,
+        SliceSlice => true,
+        ErrorOk => true,
+        ErrorError => true,
+        ErrorHas => true,
+        ErrorValue => true,
+        ErrorCode => true,
+        ArrayLen => true,
+        ArrayAsBytes => true,
+        ArrayCapacity => true,
+        PtrHas => true,
+        PtrOffset => true,
+        PtrValue => true,
+        UnionNew => true,
+        UnionLoad => true,
+        UnionTag => true,
+        UnionPayload => true,
+        UnionPayloadRef => true,
+        BoxBorrow => true,
+        BoxBorrowMut => true,
+        OptNull => true,
+        OptSome => true,
+        OptHas => true,
+        OptValue => true,
+        FloatBits => true,
+        FloatFromBits => true,
+        FloatSqrt => true,
+        FloatFloor => true,
+        FloatCeil => true,
+        FloatTrunc => true,
+        FloatFma => true,
+        TableGet => true,
+        IntPopcount => true,
+        _ => false,
+    };
+}
+
+fn (self: &var Selector) mark_sret_builds(module: &ir::Module, node: &ir::FunctionNode) -> !void {
+    if self.is_main or self.ret.class != Class::Aggregate or is_slice(module, self.ret_type) {
+        return;
+    }
+    var block_index = 0;
+    while node.blocks.get(block_index) |block| {
+        let mir = block_index;
+        block_index = block_index + 1;
+        let block_node = module.blocks.at(block.node);
+        let term = block_node.terminator;
+        if term.op != ir::TermOp::Return or !ir::same_name(term.value.type_name, self.ret_type) {
+            continue;
+        }
+        let ret_name = term.value.name;
+        if self.uses(ret_name) != 1 {
+            continue;
+        }
+        let root = self.build(ret_name) orelse continue;
+        if root.block != mir or !ir::is_empty(root.into) {
+            continue;
+        }
+        var min_pos = root.pos;
+        if root.has_child {
+            var k = 0;
+            while k < root.pos {
+                let cand = module.instrs.at(block_node.instrs.get_or_panic(k).node);
+                if self.in_build_tree(cand.result.name, ret_name) {
+                    min_pos = k;
+                    break;
+                }
+                k = k + 1;
+            }
+        }
+        var safe = true;
+        var k = min_pos;
+        while k < block_node.instrs.len() {
+            let step = module.instrs.at(block_node.instrs.get_or_panic(k).node);
+            if !is_sret_safe_op(step.op) {
+                safe = false;
+                break;
+            }
+            k = k + 1;
+        }
+        if safe {
+            var chosen = root;
+            chosen.to_sret = true;
+            try self.builds.set(ir::name_id(ret_name), chosen);
+        }
+    }
+    return;
+}
+
+fn (self: &var Selector) build_dest(module: &ir::Module, name: ir::Name) -> !?Dest {
     let held = self.build(name) orelse return null;
     if held.dest != reg_none() {
-        return held.dest;
+        return Dest { base: held.dest, offset: held.dest_offset };
     }
     let shape = self.shapes.of(module, held.type_name);
-    var address = reg_none();
+    var base = reg_none();
+    var offset = 0;
     if self.built_in_place(name) {
-        let outer = self.build(held.into) orelse return null;
-        let outer_text = ir::name_text(&module.names, outer.type_name);
-        let outer_bytes = outer_text.as_bytes();
-        let place = self.shapes.field_offset(module, outer_bytes, held.field) orelse return null;
-        let base = try self.build_dest(module, held.into) orelse return null;
-        address = try self.add_offset(base, place.offset);
+        let parent = try self.build_dest(module, held.into) orelse return null;
+        base = parent.base;
+        offset = parent.offset + held.into_offset;
+    } else if held.to_sret and self.sret != reg_none() {
+        base = self.sret;
     } else {
-        address = try self.new_slot(shape);
+        base = try self.new_slot(shape);
     }
     if held.zero {
-        try self.zero_bytes(address, shape.size);
+        try self.zero_bytes_at(base, offset, shape.size);
     }
     var chosen = held;
-    chosen.dest = address;
+    chosen.dest = base;
+    chosen.dest_offset = offset;
     try self.builds.set(ir::name_id(name), chosen);
-    return address;
+    return Dest { base: base, offset: offset };
+}
+
+fn (self: &var Selector) finish_build(name: ir::Name, dest: Dest) -> !void {
+    if self.built_in_place(name) {
+        return self.set_val(name, no_val());
+    }
+    return self.set_val(name, fresh_val(dest.base));
 }
 
 fn (self: &var Selector) select_struct_new(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
@@ -1089,7 +1340,7 @@ fn (self: &var Selector) select_struct_new(module: &ir::Module, node: &ir::Instr
     if module.structs.at(struct_bytes) |_| {} else {
         return try self.fail_op(module, node);
     }
-    let address = try self.build_dest(module, node.result.name) orelse return try self.fail_op(module, node);
+    let dest = try self.build_dest(module, node.result.name) orelse return try self.fail_op(module, node);
     var index = 0;
     while node.fields.get(index) |field| {
         index = index + 1;
@@ -1097,11 +1348,11 @@ fn (self: &var Selector) select_struct_new(module: &ir::Module, node: &ir::Instr
             continue;
         }
         let place = self.shapes.field_offset(module, struct_bytes, field.name) orelse return try self.fail_op(module, node);
-        if !try self.store_value(module, field.value, place.shape, address, place.offset) {
+        if !try self.store_value(module, field.value, place.shape, dest.base, dest.offset + place.offset) {
             return try self.fail_op(module, node);
         }
     }
-    try self.set_val(node.result.name, fresh_val(address));
+    try self.finish_build(node.result.name, dest);
     return null;
 }
 
@@ -1110,9 +1361,9 @@ fn (self: &var Selector) select_buffer_new(module: &ir::Module, node: &ir::Instr
     if shape.class != Class::Aggregate {
         return try self.fail_op(module, node);
     }
-    let address = try self.build_dest(module, node.result.name) orelse return try self.fail_op(module, node);
-    try self.zero_bytes(address, shape.size);
-    try self.set_val(node.result.name, fresh_val(address));
+    let dest = try self.build_dest(module, node.result.name) orelse return try self.fail_op(module, node);
+    try self.zero_bytes_at(dest.base, dest.offset, shape.size);
+    try self.finish_build(node.result.name, dest);
     return null;
 }
 
@@ -1346,15 +1597,17 @@ fn (self: &var Selector) select_error_ok(module: &ir::Module, node: &ir::InstrNo
     if shape.class != Class::Aggregate {
         return try self.fail_op(module, node);
     }
-    let address = try self.new_slot(shape);
-    try self.store(reg_zr(), address, 0, 8);
+    let dest = try self.build_dest(module, node.result.name) orelse return try self.fail_op(module, node);
+    try self.store(reg_zr(), dest.base, dest.offset, 8);
     if node.args.get(0) |value| {
-        let payload = self.shapes.success(module, node.result.type_name);
-        if !try self.store_value(module, value, payload, address, error_payload_offset(payload)) {
-            return try self.fail_op(module, node);
+        if !self.built_in_place(value.name) {
+            let payload = self.shapes.success(module, node.result.type_name);
+            if !try self.store_value(module, value, payload, dest.base, dest.offset + error_payload_offset(payload)) {
+                return try self.fail_op(module, node);
+            }
         }
     }
-    try self.set_val(node.result.name, fresh_val(address));
+    try self.finish_build(node.result.name, dest);
     return null;
 }
 
@@ -1375,10 +1628,10 @@ fn (self: &var Selector) select_error_error(module: &ir::Module, node: &ir::Inst
         return null;
     }
     let code_reg = try self.reg(module, code) orelse return try self.fail_op(module, node);
-    let address = try self.new_slot(shape);
-    try self.zero_bytes(address, shape.size);
-    try self.store(code_reg, address, 0, 8);
-    try self.set_val(node.result.name, fresh_val(address));
+    let dest = try self.build_dest(module, node.result.name) orelse return try self.fail_op(module, node);
+    try self.zero_bytes_at(dest.base, dest.offset, shape.size);
+    try self.store(code_reg, dest.base, dest.offset, 8);
+    try self.finish_build(node.result.name, dest);
     return null;
 }
 
@@ -1886,7 +2139,9 @@ fn (self: &var Selector) select_return(module: &ir::Module, value: ir::Value) ->
     } else if self.ret.class == Class::Aggregate {
         if ir::same_name(value.type_name, self.ret_type) or absorbs_return(module, value.type_name, self.ret_type) {
             let address = try self.addr(module, value) orelse return try self.fail(module, "return value", value.type_name);
-            try self.copy_bytes(self.sret, address, self.ret.size);
+            if address != self.sret {
+                try self.copy_bytes(self.sret, address, self.ret.size);
+            }
         } else {
             let value_text = ir::name_text(&module.names, value.type_name);
             let value_bytes = value_text.as_bytes();

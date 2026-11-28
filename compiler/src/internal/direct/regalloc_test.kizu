@@ -1465,3 +1465,445 @@ test "x86_64 CSInc lowers directly without rax temp copy across all operand shap
         testing::expect(false);
     }
 }
+
+fn frame_addr_inst(rd: i64, slot: i64, imm: i64) -> MInst {
+    var inst = blank(MOp::FrameAddr);
+    inst.rd = rd;
+    inst.slot = slot;
+    inst.imm = imm;
+    return inst;
+}
+
+fn mov_reg_inst(rd: i64, rn: i64) -> MInst {
+    var inst = blank(MOp::Mov);
+    inst.rd = rd;
+    inst.rn = rn;
+    return inst;
+}
+
+test "fold_frame_addresses folds AddImm, SubImm, and Mov chains into FrameAddr and frame loads/stores" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let slot = try func.add_slot(allocator, 24, 8);
+    let b0 = try func.add_block(allocator);
+    let base = func.new_vreg();
+    let mid = func.new_vreg();
+    let shifted = func.new_vreg();
+    let back = func.new_vreg();
+    let v1 = func.new_vreg();
+    let v2 = func.new_vreg();
+    try func.emit(allocator, b0, frame_addr_inst(base, slot, 0));
+    try func.emit(allocator, b0, mov_reg_inst(mid, base));
+    try func.emit(allocator, b0, add_imm_inst(shifted, mid, 16));
+    try func.emit(allocator, b0, sub_imm_inst(back, shifted, 8));
+    try func.emit(allocator, b0, store_inst(v1, shifted, 0, 8));
+    try func.emit(allocator, b0, load_inst(v2, back, 0, 8, false));
+    try func.emit(allocator, b0, mov_reg_inst(8, base));
+    try func.emit(allocator, b0, add_imm_inst(1, base, 8));
+    try func.emit(allocator, b0, blank(MOp::Call));
+    func.end(b0, Term::Return, Cond::Eq, v2, 0 - 1, 0 - 1);
+    try fold_frame_addresses(allocator, &var func);
+    try remove_dead(allocator, &var func);
+    if func.blocks.at(b0) |blk| {
+        testing::expect_equal<i64>(5, blk.insts.len());
+        let i0 = blk.insts.get_or_panic(0);
+        testing::expect(i0.op == MOp::Store);
+        testing::expect_equal<i64>(reg_frame(), i0.rn);
+        testing::expect_equal<i64>(slot, i0.slot);
+        testing::expect_equal<i64>(16, i0.imm);
+        let i1 = blk.insts.get_or_panic(1);
+        testing::expect(i1.op == MOp::Load);
+        testing::expect_equal<i64>(reg_frame(), i1.rn);
+        testing::expect_equal<i64>(slot, i1.slot);
+        testing::expect_equal<i64>(8, i1.imm);
+        let i2 = blk.insts.get_or_panic(2);
+        testing::expect(i2.op == MOp::FrameAddr);
+        testing::expect_equal<i64>(8, i2.rd);
+        testing::expect_equal<i64>(slot, i2.slot);
+        testing::expect_equal<i64>(0, i2.imm);
+        let i3 = blk.insts.get_or_panic(3);
+        testing::expect(i3.op == MOp::FrameAddr);
+        testing::expect_equal<i64>(1, i3.rd);
+        testing::expect_equal<i64>(slot, i3.slot);
+        testing::expect_equal<i64>(8, i3.imm);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "fold_frame_addresses preserves safety on multi-def, overflow, self-store, and float dst" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let slot = try func.add_slot(allocator, 16, 8);
+    let b0 = try func.add_block(allocator);
+    let multi = func.new_vreg();
+    let big_base = func.new_vreg();
+    let big_off = func.new_vreg();
+    let self_ptr = func.new_vreg();
+    let out1 = func.new_vreg();
+    let out2 = func.new_vreg();
+    try func.emit(allocator, b0, frame_addr_inst(multi, slot, 0));
+    try func.emit(allocator, b0, add_imm_inst(multi, multi, 8));
+    try func.emit(allocator, b0, load_inst(out1, multi, 0, 8, false));
+    try func.emit(allocator, b0, frame_addr_inst(big_base, slot, 1073741820));
+    try func.emit(allocator, b0, add_imm_inst(big_off, big_base, 16));
+    try func.emit(allocator, b0, load_inst(out2, big_off, 0, 8, false));
+    try func.emit(allocator, b0, frame_addr_inst(self_ptr, slot, 0));
+    try func.emit(allocator, b0, store_inst(self_ptr, self_ptr, 0, 8));
+    try func.emit(allocator, b0, mov_reg_inst(first_float_reg(), self_ptr));
+    func.end(b0, Term::Return, Cond::Eq, out1, 0 - 1, 0 - 1);
+    try fold_frame_addresses(allocator, &var func);
+    if func.blocks.at(b0) |blk| {
+        let l_multi = blk.insts.get_or_panic(2);
+        testing::expect(l_multi.op == MOp::Load);
+        testing::expect_equal<i64>(multi, l_multi.rn);
+        let a_big = blk.insts.get_or_panic(4);
+        testing::expect(a_big.op == MOp::AddImm);
+        let l_big = blk.insts.get_or_panic(5);
+        testing::expect_equal<i64>(big_off, l_big.rn);
+        let s_self = blk.insts.get_or_panic(7);
+        testing::expect(s_self.op == MOp::Store);
+        testing::expect_equal<i64>(self_ptr, s_self.rd);
+        testing::expect_equal<i64>(reg_frame(), s_self.rn);
+        let m_flt = blk.insts.get_or_panic(8);
+        testing::expect(m_flt.op == MOp::Mov);
+        testing::expect_equal<i64>(first_float_reg(), m_flt.rd);
+    } else {
+        testing::expect(false);
+    }
+}
+
+test "promote_slots enforces bounds, caps large slots, compacts promoted/unused slots, and encodes cleanly on all arches" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let s_promo = try func.add_slot(allocator, 24, 8);
+        let s_unused = try func.add_slot(allocator, 32, 8);
+        let s_oob = try func.add_slot(allocator, 16, 8);
+        let s_large = try func.add_slot(allocator, 128, 8);
+        let b0 = try func.add_block(allocator);
+        let p_base = func.new_vreg();
+        let p_off = func.new_vreg();
+        let oob_base = func.new_vreg();
+        let oob_past = func.new_vreg();
+        let lg_base = func.new_vreg();
+        let val = func.new_vreg();
+        let r1 = func.new_vreg();
+        let r2 = func.new_vreg();
+        let r3 = func.new_vreg();
+        try func.emit(allocator, b0, mov_reg_inst(val, 0));
+        try func.emit(allocator, b0, frame_addr_inst(p_base, s_promo, 0));
+        try func.emit(allocator, b0, add_imm_inst(p_off, p_base, 8));
+        try func.emit(allocator, b0, store_inst(reg_zr(), p_base, 0, 8));
+        try func.emit(allocator, b0, store_inst(val, p_off, 0, 8));
+        try func.emit(allocator, b0, load_inst(r1, p_base, 8, 8, false));
+        try func.emit(allocator, b0, frame_addr_inst(oob_base, s_oob, 0));
+        try func.emit(allocator, b0, add_imm_inst(oob_past, oob_base, 16));
+        try func.emit(allocator, b0, store_inst(val, oob_past, 0, 8));
+        try func.emit(allocator, b0, load_inst(r2, oob_base, 0, 8, false));
+        try func.emit(allocator, b0, frame_addr_inst(lg_base, s_large, 0));
+        try func.emit(allocator, b0, store_inst(val, lg_base, 0, 8));
+        try func.emit(allocator, b0, load_inst(r3, lg_base, 0, 8, false));
+        try func.emit(allocator, b0, add_inst(r1, r1, r2));
+        try func.emit(allocator, b0, add_inst(r1, r1, r3));
+        try func.emit(allocator, b0, mov_reg_inst(0, r1));
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        testing::expect_equal<i64>(0, func.slots.get_or_panic(s_promo).size);
+        testing::expect_equal<i64>(0, func.slots.get_or_panic(s_unused).size);
+        testing::expect_equal<i64>(16, func.slots.get_or_panic(s_oob).size);
+        testing::expect_equal<i64>(128, func.slots.get_or_panic(s_large).size);
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_frame_promote_bounds");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+test "all-promoted slots leave leaf function bare with zero frame space" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let slot = try func.add_slot(allocator, 16, 8);
+        let b0 = try func.add_block(allocator);
+        let base = func.new_vreg();
+        let off = func.new_vreg();
+        let x = func.new_vreg();
+        let y = func.new_vreg();
+        let sum = func.new_vreg();
+        try func.emit(allocator, b0, mov_reg_inst(x, 0));
+        try func.emit(allocator, b0, mov_reg_inst(y, 1));
+        try func.emit(allocator, b0, frame_addr_inst(base, slot, 0));
+        try func.emit(allocator, b0, add_imm_inst(off, base, 8));
+        try func.emit(allocator, b0, store_inst(x, base, 0, 8));
+        try func.emit(allocator, b0, store_inst(y, off, 0, 8));
+        let a = func.new_vreg();
+        let b = func.new_vreg();
+        try func.emit(allocator, b0, load_inst(a, base, 0, 8, false));
+        try func.emit(allocator, b0, load_inst(b, off, 0, 8, false));
+        try func.emit(allocator, b0, add_inst(sum, a, b));
+        try func.emit(allocator, b0, mov_reg_inst(0, sum));
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        testing::expect(!func.has_live_slots());
+        testing::expect_equal<i64>(0, func.place_slots(0));
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_promoted_bare");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+test "fold_frame_addresses folds negative offsets and encodes cleanly across arches" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let slot = try func.add_slot(allocator, 32, 8);
+        let b0 = try func.add_block(allocator);
+        let base = func.new_vreg();
+        let neg = func.new_vreg();
+        let pos = func.new_vreg();
+        let v = func.new_vreg();
+        try func.emit(allocator, b0, frame_addr_inst(base, slot, 16));
+        try func.emit(allocator, b0, sub_imm_inst(neg, base, 24));
+        try func.emit(allocator, b0, add_imm_inst(pos, neg, 16));
+        try func.emit(allocator, b0, store_inst(reg_zr(), pos, 0, 8));
+        try func.emit(allocator, b0, load_inst(v, pos, 0, 8, false));
+        try func.emit(allocator, b0, mov_reg_inst(0, v));
+        try func.emit(allocator, b0, mov_reg_inst(1, neg));
+        try func.emit(allocator, b0, blank(MOp::Call));
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let allocation = try allocate(allocator, &var func, arch);
+        defer allocation.deinit(allocator);
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        let name = try syms.intern("_test_neg_frame_off");
+        try begin_symbol(allocator, &var out, &func, name, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var func, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var func, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+test "direct sret construction eliminates temp slots for nested StructNew in ErrorOk and rejects intervening calls" {
+    let allocator = mem::page_allocator();
+    testing::expect(is_sret_safe_op(ir::Op::StructNew));
+    testing::expect(is_sret_safe_op(ir::Op::ErrorOk));
+    testing::expect(is_sret_safe_op(ir::Op::UnionNew));
+    testing::expect(is_sret_safe_op(ir::Op::OptSome));
+    testing::expect(!is_sret_safe_op(ir::Op::Call));
+    testing::expect(!is_sret_safe_op(ir::Op::CallIndirect));
+    testing::expect(!is_sret_safe_op(ir::Op::ErrorTry));
+    testing::expect(!is_sret_safe_op(ir::Op::CondFail));
+    testing::expect(!is_sret_safe_op(ir::Op::RefStore));
+    testing::expect(!is_sret_safe_op(ir::Op::VolatileStore));
+    testing::expect(!is_sret_safe_op(ir::Op::LocalSlot));
+    for 0..2 |arch_i| {
+        var arch = Arch::Amd64;
+        if arch_i == 1 {
+            arch = Arch::Arm64;
+        }
+        var module = try ir::new_module(allocator);
+        defer module.deinit(allocator);
+        let pair_name = try module.names.intern("Pair");
+        let ret_name = try module.names.intern("!Pair");
+        let i64_name = try module.names.intern("i64");
+        let void_name = try module.names.intern("void");
+        let a_name = try module.names.intern("a");
+        let b_name = try module.names.intern("b");
+        var fields = array::new<ir::Field>(allocator);
+        errdefer fields.deinit(allocator);
+        try fields.append(allocator, ir::Field { name: a_name, type_name: i64_name });
+        try fields.append(allocator, ir::Field { name: b_name, type_name: i64_name });
+        try module.structs.insert(allocator, "Pair", ir::Struct { name: pair_name, fields: move fields });
+
+        let entry_name = try module.names.intern("entry");
+        let helper_name = try module.names.intern("helper");
+        let f1_name = try module.names.intern("make_clean");
+        let f2_name = try module.names.intern("make_barrier");
+        let px1 = try module.names.intern("%x");
+        let py1 = try module.names.intern("%y");
+        let s1_name = try module.names.intern("%s1");
+        let ok1_name = try module.names.intern("%ok1");
+        let s2_name = try module.names.intern("%s2");
+        let call_name = try module.names.intern("%c");
+        let ok2_name = try module.names.intern("%ok2");
+
+        let helper_handle = try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: helper_name,
+            params: array::new<ir::Param>(allocator),
+            return_type: void_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        });
+        let helper_fn = ir::Function { node: helper_handle };
+        try module.functions.append(allocator, helper_fn);
+        let h_blk = try module.add_block(helper_fn, entry_name);
+        module.set_terminator(h_blk, ir::return_terminator(ir::Value { name: void_name, type_name: void_name }));
+
+        var params1 = array::new<ir::Param>(allocator);
+        errdefer params1.deinit(allocator);
+        try params1.append(allocator, ir::Param { name: px1, type_name: i64_name, passing: ir::Passing::Value });
+        try params1.append(allocator, ir::Param { name: py1, type_name: i64_name, passing: ir::Passing::Value });
+        let f1_handle = try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f1_name,
+            params: move params1,
+            return_type: ret_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        });
+        let f1 = ir::Function { node: f1_handle };
+        try module.functions.append(allocator, f1);
+        let b1 = try module.add_block(f1, entry_name);
+        let s1_val = ir::Value { name: s1_name, type_name: pair_name };
+        var s1 = module.blank_instr(s1_val, ir::Op::StructNew, ir::empty_name(), ir::empty_name());
+        errdefer s1.deinit(allocator);
+        try s1.fields.append(allocator, ir::FieldArg { name: a_name, value: ir::Value { name: px1, type_name: i64_name } });
+        try s1.fields.append(allocator, ir::FieldArg { name: b_name, value: ir::Value { name: py1, type_name: i64_name } });
+        let _ = try module.add_instr(allocator, b1, move s1);
+        let ok1_val = ir::Value { name: ok1_name, type_name: ret_name };
+        var ok1 = module.blank_instr(ok1_val, ir::Op::ErrorOk, ir::empty_name(), ir::empty_name());
+        errdefer ok1.deinit(allocator);
+        try ok1.args.append(allocator, s1_val);
+        let _ = try module.add_instr(allocator, b1, move ok1);
+        module.set_terminator(b1, ir::return_terminator(ok1_val));
+
+        var params2 = array::new<ir::Param>(allocator);
+        errdefer params2.deinit(allocator);
+        try params2.append(allocator, ir::Param { name: px1, type_name: i64_name, passing: ir::Passing::Value });
+        try params2.append(allocator, ir::Param { name: py1, type_name: i64_name, passing: ir::Passing::Value });
+        let f2_handle = try module.function_nodes.add(allocator, ir::FunctionNode {
+            name: f2_name,
+            params: move params2,
+            return_type: ret_name,
+            blocks: array::new<ir::Block>(allocator),
+            export_abi: ir::empty_name(),
+            export_name: ir::empty_name(),
+            module: ir::empty_name(),
+            instance: false
+        });
+        let f2 = ir::Function { node: f2_handle };
+        try module.functions.append(allocator, f2);
+        let b2 = try module.add_block(f2, entry_name);
+        let s2_val = ir::Value { name: s2_name, type_name: pair_name };
+        var s2 = module.blank_instr(s2_val, ir::Op::StructNew, ir::empty_name(), ir::empty_name());
+        errdefer s2.deinit(allocator);
+        try s2.fields.append(allocator, ir::FieldArg { name: a_name, value: ir::Value { name: px1, type_name: i64_name } });
+        try s2.fields.append(allocator, ir::FieldArg { name: b_name, value: ir::Value { name: py1, type_name: i64_name } });
+        let _ = try module.add_instr(allocator, b2, move s2);
+        let call_node = module.blank_instr(ir::Value { name: call_name, type_name: void_name }, ir::Op::Call, helper_name, ir::empty_name());
+        errdefer call_node.deinit(allocator);
+        let _ = try module.add_instr(allocator, b2, move call_node);
+        let ok2_val = ir::Value { name: ok2_name, type_name: ret_name };
+        var ok2 = module.blank_instr(ok2_val, ir::Op::ErrorOk, ir::empty_name(), ir::empty_name());
+        errdefer ok2.deinit(allocator);
+        try ok2.args.append(allocator, s2_val);
+        let _ = try module.add_instr(allocator, b2, move ok2);
+        module.set_terminator(b2, ir::return_terminator(ok2_val));
+
+        var sel = try new_selector(allocator, arch);
+        defer sel.deinit(allocator);
+        try sel.index_functions(&module);
+        try sel.shapes.cover(allocator, &module);
+        if try sel.select_function(&module, f1) |failed| {
+            failed.deinit(allocator);
+            testing::expect(false);
+        }
+        testing::expect_equal<i64>(0, sel.func.slots.len());
+        if sel.func.blocks.at(0) |blk| {
+            var stores = 0;
+            var loads = 0;
+            var i = 0;
+            while blk.insts.at(i) |inst| {
+                i = i + 1;
+                if inst.op == MOp::Store {
+                    stores = stores + 1;
+                }
+                if inst.op == MOp::Load {
+                    loads = loads + 1;
+                }
+                testing::expect(inst.op != MOp::FrameAddr);
+            }
+            testing::expect_equal<i64>(3, stores);
+            testing::expect_equal<i64>(0, loads);
+        } else {
+            testing::expect(false);
+        }
+
+        if try sel.select_function(&module, f2) |failed| {
+            failed.deinit(allocator);
+            testing::expect(false);
+        }
+        testing::expect(sel.func.slots.len() > 0);
+    }
+}
