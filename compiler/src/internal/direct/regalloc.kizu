@@ -391,18 +391,38 @@ fn fuse_multiply_adds(allocator: Allocator, func: &var MFunction) -> !void {
     return;
 }
 
+fn fits_frame_offset(off: i64) -> bool {
+    return off >= 0 - 1073741824 and off <= 1073741823;
+}
+
+fn is_frame_addr_dst(reg: i64) -> bool {
+    return is_vreg(reg) or (reg >= 0 and reg < 31);
+}
+
 fn fold_frame_addresses(allocator: Allocator, func: &var MFunction) -> !void {
+    let slots = func.slots.len();
+    let nv = func.vregs;
+    if slots == 0 or nv <= 0 {
+        return;
+    }
     var def_count = array::new<i64>(allocator);
     defer def_count.deinit(allocator);
     var frame_slot = array::new<i64>(allocator);
     defer frame_slot.deinit(allocator);
     var frame_offset = array::new<i64>(allocator);
     defer frame_offset.deinit(allocator);
-    for 0..func.vregs |_index| {
+    var chain_dst = array::new<i64>(allocator);
+    defer chain_dst.deinit(allocator);
+    var chain_src = array::new<i64>(allocator);
+    defer chain_src.deinit(allocator);
+    var chain_delta = array::new<i64>(allocator);
+    defer chain_delta.deinit(allocator);
+    for 0..nv |_index| {
         try def_count.append(allocator, 0);
         try frame_slot.append(allocator, 0 - 1);
         try frame_offset.append(allocator, 0);
     }
+    var any_frame = false;
     var block_id = 0;
     while func.blocks.at(block_id) |block| {
         block_id = block_id + 1;
@@ -410,10 +430,27 @@ fn fold_frame_addresses(allocator: Allocator, func: &var MFunction) -> !void {
         while block.insts.at(inst_index) |inst| {
             inst_index = inst_index + 1;
             if writes_rd(inst.op) and is_vreg(inst.rd) {
-                try add_to(&var def_count, inst.rd - first_vreg(), 1);
-                if inst.op == MOp::FrameAddr {
-                    try frame_slot.set(inst.rd - first_vreg(), inst.slot);
-                    try frame_offset.set(inst.rd - first_vreg(), inst.imm);
+                let id = inst.rd - first_vreg();
+                try add_to(&var def_count, id, 1);
+                if inst.op == MOp::FrameAddr and inst.slot >= 0 and inst.slot < slots and fits_frame_offset(inst.imm) {
+                    try frame_slot.set(id, inst.slot);
+                    try frame_offset.set(id, inst.imm);
+                    any_frame = true;
+                } else if is_vreg(inst.rn) and (inst.op == MOp::Mov or inst.op == MOp::AddImm or inst.op == MOp::SubImm) {
+                    var delta = 0;
+                    var ok = true;
+                    if inst.op == MOp::AddImm {
+                        ok = fits_frame_offset(inst.imm);
+                        delta = inst.imm;
+                    } else if inst.op == MOp::SubImm {
+                        ok = fits_frame_offset(inst.imm);
+                        delta = 0 - inst.imm;
+                    }
+                    if ok {
+                        try chain_dst.append(allocator, id);
+                        try chain_src.append(allocator, inst.rn - first_vreg());
+                        try chain_delta.append(allocator, delta);
+                    }
                 }
             }
             if inst.op == MOp::ParCopy {
@@ -428,6 +465,36 @@ fn fold_frame_addresses(allocator: Allocator, func: &var MFunction) -> !void {
             }
         }
     }
+    if !any_frame {
+        return;
+    }
+    if chain_dst.len() > 0 {
+        var iter = 0;
+        var changed = true;
+        while changed and iter < 8 {
+            changed = false;
+            iter = iter + 1;
+            var ci = 0;
+            while chain_dst.get(ci) |id| {
+                let src_id = chain_src.get_or_panic(ci);
+                let delta = chain_delta.get_or_panic(ci);
+                ci = ci + 1;
+                if def_count.get_or_panic(id) != 1 or frame_slot.get_or_panic(id) >= 0 {
+                    continue;
+                }
+                if def_count.get_or_panic(src_id) != 1 or frame_slot.get_or_panic(src_id) < 0 {
+                    continue;
+                }
+                let new_off = frame_offset.get_or_panic(src_id) + delta;
+                if !fits_frame_offset(new_off) {
+                    continue;
+                }
+                try frame_slot.set(id, frame_slot.get_or_panic(src_id));
+                try frame_offset.set(id, new_off);
+                changed = true;
+            }
+        }
+    }
     block_id = 0;
     while func.blocks.at_mut(block_id) |block| {
         block_id = block_id + 1;
@@ -435,9 +502,6 @@ fn fold_frame_addresses(allocator: Allocator, func: &var MFunction) -> !void {
         while inst_index < block.insts.len() {
             let inst = block.insts.get_or_panic(inst_index);
             inst_index = inst_index + 1;
-            if inst.op != MOp::Load and inst.op != MOp::Store {
-                continue;
-            }
             if !is_vreg(inst.rn) {
                 continue;
             }
@@ -445,11 +509,51 @@ fn fold_frame_addresses(allocator: Allocator, func: &var MFunction) -> !void {
             if def_count.get_or_panic(id) != 1 or frame_slot.get_or_panic(id) < 0 {
                 continue;
             }
-            var folded = inst;
-            folded.rn = reg_frame();
-            folded.slot = frame_slot.get_or_panic(id);
-            folded.imm = inst.imm + frame_offset.get_or_panic(id);
-            try block.insts.set(inst_index - 1, folded);
+            let slot_id = frame_slot.get_or_panic(id);
+            let base_off = frame_offset.get_or_panic(id);
+            if inst.op == MOp::Load or inst.op == MOp::Store {
+                if !fits_frame_offset(inst.imm) {
+                    continue;
+                }
+                let total = inst.imm + base_off;
+                if !fits_frame_offset(total) {
+                    continue;
+                }
+                var folded = inst;
+                folded.rn = reg_frame();
+                folded.slot = slot_id;
+                folded.imm = total;
+                try block.insts.set(inst_index - 1, folded);
+                continue;
+            }
+            if !is_frame_addr_dst(inst.rd) {
+                continue;
+            }
+            if inst.op == MOp::Mov {
+                var folded = blank(MOp::FrameAddr);
+                folded.rd = inst.rd;
+                folded.slot = slot_id;
+                folded.imm = base_off;
+                try block.insts.set(inst_index - 1, folded);
+                continue;
+            }
+            if inst.op == MOp::AddImm or inst.op == MOp::SubImm {
+                if !fits_frame_offset(inst.imm) {
+                    continue;
+                }
+                var total = base_off + inst.imm;
+                if inst.op == MOp::SubImm {
+                    total = base_off - inst.imm;
+                }
+                if !fits_frame_offset(total) {
+                    continue;
+                }
+                var folded = blank(MOp::FrameAddr);
+                folded.rd = inst.rd;
+                folded.slot = slot_id;
+                folded.imm = total;
+                try block.insts.set(inst_index - 1, folded);
+            }
         }
     }
     return;
@@ -1656,10 +1760,14 @@ fn promote_slots(allocator: Allocator, func: &var MFunction) -> !void {
     }
     var promotable = array::new<bool>(allocator);
     defer promotable.deinit(allocator);
+    var used = array::new<bool>(allocator);
+    defer used.deinit(allocator);
     var base = array::new<i64>(allocator);
     defer base.deinit(allocator);
-    for 0..slots |_index| {
-        try promotable.append(allocator, true);
+    for 0..slots |index| {
+        let size = func.slots.get_or_panic(index).size;
+        try promotable.append(allocator, size > 0 and size <= 64);
+        try used.append(allocator, false);
         try base.append(allocator, 0 - 1);
     }
     var block_id = 0;
@@ -1669,26 +1777,46 @@ fn promote_slots(allocator: Allocator, func: &var MFunction) -> !void {
         while block.insts.at(inst_index) |inst| {
             inst_index = inst_index + 1;
             if inst.op == MOp::FrameAddr {
-                try promotable.set(inst.slot, false);
+                if inst.slot >= 0 and inst.slot < slots {
+                    try promotable.set(inst.slot, false);
+                    try used.set(inst.slot, true);
+                }
                 continue;
             }
             if (inst.op == MOp::Load or inst.op == MOp::Store) and inst.rn == reg_frame() {
-                if inst.width != 8 or inst.imm % 8 != 0 or inst.imm < 0 {
-                    try promotable.set(inst.slot, false);
+                if inst.slot >= 0 and inst.slot < slots {
+                    try used.set(inst.slot, true);
+                    let slot_size = func.slots.get_or_panic(inst.slot).size;
+                    if inst.width != 8 or inst.imm % 8 != 0 or inst.imm < 0 or inst.imm + 8 > slot_size {
+                        try promotable.set(inst.slot, false);
+                    }
                 }
             }
         }
     }
     var slot_index = 0;
-    while func.slots.get(slot_index) |slot| {
+    while slot_index < slots {
         let here = slot_index;
         slot_index = slot_index + 1;
+        if !used.get_or_panic(here) {
+            if func.slots.at_mut(here) |slot| {
+                slot.size = 0;
+                slot.align = 1;
+            }
+            try promotable.set(here, false);
+            continue;
+        }
         if !promotable.get_or_panic(here) {
             continue;
         }
+        let size = func.slots.get_or_panic(here).size;
         let first = func.vregs;
-        func.vregs = func.vregs + (slot.size + 7) / 8;
+        func.vregs = func.vregs + (size + 7) / 8;
         try base.set(here, first_vreg() + first);
+        if func.slots.at_mut(here) |slot| {
+            slot.size = 0;
+            slot.align = 1;
+        }
     }
     block_id = 0;
     while func.blocks.at_mut(block_id) |block| {
