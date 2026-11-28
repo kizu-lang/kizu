@@ -2012,6 +2012,10 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
         try store_immediates(allocator, func);
     }
     try remove_dead(allocator, func);
+    if try fold_bool_conditions(allocator, func) {
+        try remove_dead(allocator, func);
+        try fuse_zero_tests(allocator, func);
+    }
     if try cse_local(allocator, func) {
         try remove_dead(allocator, func);
     }
@@ -2027,6 +2031,269 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
         }
     }
     return;
+}
+
+fn has_cset(func: &MFunction) -> bool {
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            inst_index = inst_index + 1;
+            if inst.op == MOp::CSet {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn inst_preserves_flags(inst: &MInst) -> bool {
+    return !sets_flags(inst.op) and !clobbers_flags(inst);
+}
+
+fn inst_writes_reg(inst: &MInst, copies: &array::Array<Copy>, target: i64) -> bool {
+    if writes_rd(inst.op) and inst.rd == target {
+        return true;
+    }
+    if inst.op == MOp::ParCopy {
+        var index = 0;
+        while index < inst.imm {
+            let copy = copies.get_or_panic(inst.slot + index);
+            index = index + 1;
+            if copy.dst == target {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn find_same_block_cset_flags(
+    block: &MBlock,
+    copies: &array::Array<Copy>,
+    deleted: &array::Array<bool>,
+    end_pos: i64,
+    target: i64
+) -> i64 {
+    if !is_vreg(target) {
+        return 0 - 1;
+    }
+    var k = end_pos - 1;
+    var cset_pos = 0 - 1;
+    while k >= 0 {
+        if k < deleted.len() and deleted.get_or_panic(k) {
+            k = k - 1;
+            continue;
+        }
+        let inst = block.insts.get_or_panic(k);
+        if inst.op == MOp::CSet and inst.rd == target {
+            cset_pos = k;
+            break;
+        }
+        if !inst_preserves_flags(&inst) or inst_writes_reg(&inst, copies, target) {
+            return 0 - 1;
+        }
+        k = k - 1;
+    }
+    if cset_pos < 0 {
+        return 0 - 1;
+    }
+    k = cset_pos - 1;
+    while k >= 0 {
+        if k < deleted.len() and deleted.get_or_panic(k) {
+            k = k - 1;
+            continue;
+        }
+        let inst = block.insts.get_or_panic(k);
+        if sets_flags(inst.op) {
+            return cset_pos;
+        }
+        if !inst_preserves_flags(&inst) {
+            return 0 - 1;
+        }
+        k = k - 1;
+    }
+    return 0 - 1;
+}
+
+fn fold_bool_conditions(allocator: Allocator, func: &var MFunction) -> !bool {
+    let nv = func.vregs;
+    if nv <= 0 or !has_cset(func) {
+        return false;
+    }
+    var def_count = array::new<i64>(allocator);
+    defer def_count.deinit(allocator);
+    var is_cset_bool = array::new<bool>(allocator);
+    defer is_cset_bool.deinit(allocator);
+    for 0..nv |_index| {
+        try def_count.append(allocator, 0);
+        try is_cset_bool.append(allocator, false);
+    }
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            inst_index = inst_index + 1;
+            if writes_rd(inst.op) and is_vreg(inst.rd) {
+                let id = inst.rd - first_vreg();
+                try add_to(&var def_count, id, 1);
+                if inst.op == MOp::CSet {
+                    try is_cset_bool.set(id, true);
+                }
+            }
+            if inst.op == MOp::ParCopy {
+                var index = 0;
+                while index < inst.imm {
+                    let copy = func.copies.get_or_panic(inst.slot + index);
+                    index = index + 1;
+                    if is_vreg(copy.dst) {
+                        try add_to(&var def_count, copy.dst - first_vreg(), 1);
+                    }
+                }
+            }
+        }
+    }
+    for 0..nv |v| {
+        if def_count.get_or_panic(v) != 1 {
+            try is_cset_bool.set(v, false);
+        }
+    }
+    var deleted = array::new<bool>(allocator);
+    defer deleted.deinit(allocator);
+    var changed = false;
+    block_id = 0;
+    while func.blocks.at_mut(block_id) |block| {
+        block_id = block_id + 1;
+        let n = block.insts.len();
+        deleted.clear(allocator);
+        for 0..n |_index| {
+            try deleted.append(allocator, false);
+        }
+        var any_deleted = false;
+        var q = 0;
+        while q < n {
+            let inst = block.insts.get_or_panic(q);
+            if inst.op != MOp::CmpImm or inst.imm != 0 or !is_vreg(inst.rn) or !is_cset_bool.get_or_panic(inst.rn - first_vreg()) {
+                q = q + 1;
+                continue;
+            }
+            let tested = inst.rn;
+            var end = q + 1;
+            while end < n {
+                if sets_flags(block.insts.get_or_panic(end).op) {
+                    break;
+                }
+                end = end + 1;
+            }
+            let reaches_term = end == n and block.term == Term::Flags;
+            let cset_pos = find_same_block_cset_flags(block, &func.copies, &deleted, q, tested);
+            var forwarded = false;
+            if cset_pos >= 0 {
+                let orig_cond = block.insts.get_or_panic(cset_pos).cond;
+                var ok = true;
+                if reaches_term and block.cond != Cond::Eq and block.cond != Cond::Ne {
+                    ok = false;
+                }
+                var k = q + 1;
+                while k < end and ok {
+                    let mid = block.insts.get_or_panic(k);
+                    k = k + 1;
+                    if !inst_preserves_flags(&mid) {
+                        ok = false;
+                        break;
+                    }
+                    if reads_flags(mid.op) and mid.cond != Cond::Eq and mid.cond != Cond::Ne {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    k = q + 1;
+                    while k < end {
+                        var mid = block.insts.get_or_panic(k);
+                        if reads_flags(mid.op) {
+                            if mid.cond == Cond::Ne {
+                                mid.cond = orig_cond;
+                            } else {
+                                mid.cond = invert(orig_cond);
+                            }
+                            try block.insts.set(k, mid);
+                        }
+                        k = k + 1;
+                    }
+                    if reaches_term {
+                        if block.cond == Cond::Ne {
+                            block.cond = orig_cond;
+                        } else {
+                            block.cond = invert(orig_cond);
+                        }
+                    }
+                    try deleted.set(q, true);
+                    any_deleted = true;
+                    forwarded = true;
+                    changed = true;
+                }
+            }
+            if !forwarded {
+                var overwritten = false;
+                var has_reader = reaches_term;
+                var k = q + 1;
+                while k < end {
+                    let mid = block.insts.get_or_panic(k);
+                    if !overwritten and mid.op == MOp::CSet and mid.cond == Cond::Ne {
+                        var moved = blank(MOp::Mov);
+                        moved.rd = mid.rd;
+                        moved.rn = tested;
+                        try block.insts.set(k, moved);
+                        changed = true;
+                    } else if reads_flags(mid.op) {
+                        has_reader = true;
+                    }
+                    if inst_writes_reg(&mid, &func.copies, tested) {
+                        overwritten = true;
+                    }
+                    k = k + 1;
+                }
+                if !has_reader {
+                    try deleted.set(q, true);
+                    any_deleted = true;
+                    changed = true;
+                }
+            }
+            q = end;
+        }
+        if any_deleted {
+            var write = 0;
+            for 0..n |read| {
+                if deleted.get_or_panic(read) {
+                    continue;
+                }
+                if write != read {
+                    try block.insts.set(write, block.insts.get_or_panic(read));
+                }
+                write = write + 1;
+            }
+            try block.insts.truncate(allocator, write);
+        }
+        if (block.term == Term::Zero or block.term == Term::NonZero) and is_vreg(block.treg) {
+            deleted.clear(allocator);
+            let cset_pos = find_same_block_cset_flags(block, &func.copies, &deleted, block.insts.len(), block.treg);
+            if cset_pos >= 0 {
+                let orig_cond = block.insts.get_or_panic(cset_pos).cond;
+                if block.term == Term::NonZero {
+                    block.cond = orig_cond;
+                } else {
+                    block.cond = invert(orig_cond);
+                }
+                block.term = Term::Flags;
+                block.treg = reg_none();
+                changed = true;
+            }
+        }
+    }
+    return changed;
 }
 
 fn has_fbin_candidate(func: &MFunction) -> bool {

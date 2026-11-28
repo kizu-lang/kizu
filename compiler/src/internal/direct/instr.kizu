@@ -2182,6 +2182,8 @@ fn (self: &var Selector) if_convert(module: &ir::Module, block_name: ir::Name, t
     defer picks_a.deinit(self.allocator);
     var picks_b = array::new<i64>(self.allocator);
     defer picks_b.deinit(self.allocator);
+    var picks_bool = array::new<i64>(self.allocator);
+    defer picks_bool.deinit(self.allocator);
     index = 0;
     while join_node.instrs.get(index) |instr| {
         index = index + 1;
@@ -2191,13 +2193,34 @@ fn (self: &var Selector) if_convert(module: &ir::Module, block_name: ir::Name, t
         }
         let a = find_incoming(phi, taken_from) orelse return false;
         let b = find_incoming(phi, other_from) orelse return false;
-        let ra = try self.reg(module, a) orelse return false;
-        let rb = try self.reg(module, b) orelse return false;
+        let av = self.val(a.name);
+        let bv = self.val(b.name);
+        var bool_kind = 0;
+        if av.kind == ValKind::Const and bv.kind == ValKind::Const {
+            if av.imm == 1 and bv.imm == 0 {
+                bool_kind = 1;
+            } else if av.imm == 0 and bv.imm == 1 {
+                bool_kind = 2;
+            }
+        }
+        var ra = reg_none();
+        var rb = reg_none();
+        if bool_kind == 0 {
+            ra = try self.reg(module, a) orelse return false;
+            rb = try self.reg(module, b) orelse return false;
+        }
         try picks_dst.append(self.allocator, self.val(phi.result.name).reg);
         try picks_a.append(self.allocator, ra);
         try picks_b.append(self.allocator, rb);
+        try picks_bool.append(self.allocator, bool_kind);
     }
-    let cond = try self.branch_cond(module, cond_held) orelse return false;
+    var bool_reg = reg_none();
+    if cond_held.kind == ValKind::Reg and cond_held.reg >= 0 and cond_held.reg != reg_zr() and
+        module.names.is(term.cond.type_name, "bool") {
+        bool_reg = cond_held.reg;
+    }
+    var have_cond = false;
+    var cond = Cond::Eq;
     var updates = array::new<MInst>(self.allocator);
     defer updates.deinit(self.allocator);
     let start = self.func.copies.len();
@@ -2205,12 +2228,50 @@ fn (self: &var Selector) if_convert(module: &ir::Module, block_name: ir::Name, t
     while picks_dst.get(index) |dst| {
         let a = picks_a.get_or_panic(index);
         let b = picks_b.get_or_panic(index);
+        let bool_kind = picks_bool.get_or_panic(index);
+        if bool_kind == 1 and bool_reg >= 0 {
+            try self.func.copies.append(self.allocator, Copy { dst: dst, src: bool_reg, imm: 0, src_imm: false });
+            index = index + 1;
+            continue;
+        }
+        if bool_kind == 0 and a == b {
+            try self.func.copies.append(self.allocator, Copy { dst: dst, src: a, imm: 0, src_imm: false });
+            index = index + 1;
+            continue;
+        }
         let picked = self.func.new_vreg();
-        if self.update_of(sides_from, a, b) |update| {
-            try self.conditional_update(update, b, cond, true, picked, &var updates);
+        if bool_kind != 0 {
+            if !have_cond {
+                cond = try self.branch_cond(module, cond_held) orelse return false;
+                have_cond = true;
+            }
+            var set = blank(MOp::CSet);
+            set.rd = picked;
+            if bool_kind == 1 {
+                set.cond = cond;
+            } else {
+                set.cond = invert(cond);
+            }
+            try self.inst(set);
+        } else if self.update_of(sides_from, a, b) |update| {
+            if !try self.direct_bool_update(update, b, bool_reg, picked, &var updates) {
+                if !have_cond {
+                    cond = try self.branch_cond(module, cond_held) orelse return false;
+                    have_cond = true;
+                }
+                try self.conditional_update(update, b, cond, true, picked, &var updates);
+            }
         } else if self.update_of(sides_from, b, a) |update| {
+            if !have_cond {
+                cond = try self.branch_cond(module, cond_held) orelse return false;
+                have_cond = true;
+            }
             try self.conditional_update(update, a, cond, false, picked, &var updates);
         } else {
+            if !have_cond {
+                cond = try self.branch_cond(module, cond_held) orelse return false;
+                have_cond = true;
+            }
             var pick = blank(MOp::CSel);
             pick.rd = picked;
             pick.rn = a;
@@ -2402,6 +2463,73 @@ fn update_in(insts: &array::Array<MInst>, from: i64, rd: i64, base: i64) -> ?MIn
     return null;
 }
 
+fn (self: &var Selector) direct_bool_update(
+    update: MInst,
+    base: i64,
+    bool_reg: i64,
+    picked: i64,
+    ops: &var array::Array<MInst>
+) -> !bool {
+    if bool_reg < 0 or bool_reg == reg_zr() {
+        return false;
+    }
+    if update.op != MOp::AddImm and update.op != MOp::SubImm {
+        return false;
+    }
+    var delta = update.imm;
+    if update.op == MOp::SubImm {
+        delta = 0 - delta;
+    }
+    if delta == 0 {
+        var moved = blank(MOp::Mov);
+        moved.rd = picked;
+        moved.rn = base;
+        try ops.append(self.allocator, moved);
+        return true;
+    }
+    if delta == 1 {
+        var combine = blank(MOp::Add);
+        combine.rd = picked;
+        combine.rn = base;
+        combine.rm = bool_reg;
+        try ops.append(self.allocator, combine);
+        return true;
+    }
+    if delta == 0 - 1 {
+        var combine = blank(MOp::Sub);
+        combine.rd = picked;
+        combine.rn = base;
+        combine.rm = bool_reg;
+        try ops.append(self.allocator, combine);
+        return true;
+    }
+    if delta > 1 {
+        let shift = power_of_two(delta);
+        if shift >= 1 and (!is_x86(self.arch) or shift <= 3) {
+            var combine = blank(MOp::AddShift);
+            combine.rd = picked;
+            combine.rn = base;
+            combine.rm = bool_reg;
+            combine.imm = shift;
+            try ops.append(self.allocator, combine);
+            return true;
+        }
+    }
+    if delta < 0 - 1 and !is_x86(self.arch) {
+        let shift = power_of_two(0 - delta);
+        if shift >= 1 {
+            var combine = blank(MOp::SubShift);
+            combine.rd = picked;
+            combine.rn = base;
+            combine.rm = bool_reg;
+            combine.imm = shift;
+            try ops.append(self.allocator, combine);
+            return true;
+        }
+    }
+    return false;
+}
+
 fn (self: &var Selector) conditional_update(
     update: MInst,
     base: i64,
@@ -2423,10 +2551,14 @@ fn (self: &var Selector) conditional_update(
         x = reg_none();
     }
     let chosen = self.func.new_vreg();
-    if x == reg_none() and update.imm == 1 and on_taken {
+    if x == reg_none() and update.imm == 1 {
         var set = blank(MOp::CSet);
         set.rd = chosen;
-        set.cond = cond;
+        if on_taken {
+            set.cond = cond;
+        } else {
+            set.cond = invert(cond);
+        }
         try self.inst(set);
     } else {
         if x == reg_none() {
