@@ -29,6 +29,9 @@ fn (self: &var Emitter) write_map_runtime_decls(module: &ir::Module) -> !void {
         return self.line("");
     }
     try self.line("declare i1 @kizu_map_insert(ptr, ptr, ptr, i64, ptr, i64)");
+    if self.uses_map_replace(module) {
+        try self.line("declare i64 @kizu_map_replace(ptr, ptr, ptr, i64, ptr, i64)");
+    }
     try self.line("declare ptr @kizu_map_get(ptr, ptr, i64, i64)");
     try self.line("declare i1 @kizu_map_remove(ptr, ptr, ptr, i64, ptr, i64)");
     try self.line("declare ptr @kizu_map_value_at(ptr, i64, i64)");
@@ -68,10 +71,32 @@ fn (self: &Emitter) uses_map_runtime(module: &ir::Module) -> bool {
     return false;
 }
 
+fn (self: &Emitter) uses_map_replace(module: &ir::Module) -> bool {
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        let node = module.function_nodes.at(function.node);
+        var block_index = 0;
+        while node.blocks.get(block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                if module.instrs.at(instr.node).op == ir::Op::MapReplace {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn (self: &var Emitter) write_map_instr(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
     match node.op {
         MapNew => return self.write_map_new(module, node),
         MapInsert => return self.write_map_insert(module, node),
+        MapReplace => return self.write_map_replace(module, node),
         MapGet => return self.write_map_get(module, node),
         MapRemove => return self.write_map_remove(module, node),
         MapAt => return self.write_map_at(module, node),
@@ -168,6 +193,100 @@ fn (self: &var Emitter) write_map_insert(module: &ir::Module, node: &ir::InstrNo
         Arg::Str(key_parts.ptr), Arg::Str(key_parts.len), Arg::Str(value_slot), Arg::Str(size)
     );
     return self.write_array_bool_result(module, node.result, ok_name, FailureKey::MapInsert);
+}
+
+fn (self: &var Emitter) write_map_replace(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
+    if node.args.len() != 4 {
+        return try self.fail0(
+            "llvm error: map.replace expects Map, Allocator, K, V -> std::mem::Error!?V");
+    }
+    var value_type = string::new(self.allocator);
+    defer value_type.deinit(self.allocator);
+    if !try self.instr_element_type(module, node, &var value_type) {
+        return try self.fail0(
+            "llvm error: emitter bug: instruction measures an element but was handed no container");
+    }
+    let value_bytes = value_type.as_bytes();
+    let result_text = ir::name_text(&module.names, node.result.type_name);
+    let result_bytes = result_text.as_bytes();
+    let success_opt = try self.error_union_success_type(result_bytes) orelse
+        return try self.fail0("llvm error: map.replace result must be std::mem::Error!?V");
+    defer success_opt.deinit(self.allocator);
+    let opt_bytes = success_opt.as_bytes();
+    let map_value = try self.operand(module, node.args.get_or_panic(0));
+    let allocator = try self.operand(module, node.args.get_or_panic(1));
+    let result_name = try self.local_name(module, node.result.name);
+    let key_base = try self.suffixed(result_name, ".key");
+    var key_parts = empty_slice_parts();
+    if try self.write_map_key_parts(module, key_base, node.args.get_or_panic(2), &var key_parts) |failed| {
+        return move failed;
+    }
+    let value_slot = try self.suffixed(result_name, ".value");
+    let elem_llvm_type = try self.llvm_type(module, value_bytes);
+    try self.line2("  %s = alloca %s", Arg::Str(value_slot), Arg::Str(elem_llvm_type));
+    if !try self.copied_from_memory(module, node, 3, value_slot) {
+        let incoming = try self.operand(module, node.args.get_or_panic(3));
+        try self.line3(
+            "  store %s %s, ptr %s",
+            Arg::Str(elem_llvm_type), Arg::Str(incoming.operand), Arg::Str(value_slot)
+        );
+    }
+    let status_name = try self.suffixed(result_name, ".status");
+    let size = try self.element_size_operand_bytes(module, value_bytes);
+    try self.line7(
+        "  %s = call i64 @kizu_map_replace(ptr %s, ptr %s, ptr %s, i64 %s, ptr %s, i64 %s)",
+        Arg::Str(status_name), Arg::Str(allocator.operand), Arg::Str(map_value.operand),
+        Arg::Str(key_parts.ptr), Arg::Str(key_parts.len), Arg::Str(value_slot), Arg::Str(size)
+    );
+    let has_old = try self.suffixed(result_name, ".has_old");
+    try self.line2("  %s = icmp eq i64 %s, 2", Arg::Str(has_old), Arg::Str(status_name));
+    let labels = try self.array_result_labels(module, node.result.name, "map.replace");
+    try self.mark_current_block_exit(module, labels.join);
+    try self.line3(
+        "  br i1 %s, label %%%s, label %%%s",
+        Arg::Str(has_old), Arg::Str(labels.ok), Arg::Str(labels.fail)
+    );
+    let opt_llvm_type = try self.llvm_type(module, opt_bytes);
+    try self.line1("%s:", Arg::Str(labels.fail));
+    try self.line1("  br label %%%s", Arg::Str(labels.join));
+    try self.line1("%s:", Arg::Str(labels.ok));
+    let old_val = try self.suffixed(result_name, ".old");
+    let tag = self.value_tag(elem_llvm_type);
+    try self.write_value_load(old_val, "", elem_llvm_type, value_slot, 0, tag);
+    var some_opt = old_val;
+    if niche_optional_elem(module, opt_bytes) |_| {} else {
+        let tagged = try self.suffixed(result_name, ".opt.tag");
+        some_opt = try self.suffixed(result_name, ".opt.some");
+        try self.line2("  %s = insertvalue %s zeroinitializer, i8 1, 0", Arg::Str(tagged), Arg::Str(opt_llvm_type));
+        try self.line5(
+            "  %s = insertvalue %s %s, %s %s, 1",
+            Arg::Str(some_opt), Arg::Str(opt_llvm_type), Arg::Str(tagged),
+            Arg::Str(elem_llvm_type), Arg::Str(old_val)
+        );
+    }
+    var absent = "zeroinitializer";
+    if niche_absent_is_null(value_bytes) {
+        absent = "null";
+    }
+    let absent_name = try self.names.intern(absent);
+    try self.line1("  br label %%%s", Arg::Str(labels.join));
+    try self.line1("%s:", Arg::Str(labels.join));
+    let opt_result = try self.suffixed(result_name, ".opt");
+    try self.note_phi_type(opt_llvm_type);
+    try self.line6(
+        "  %s = phi %s [ %s, %%%s ], [ %s, %%%s ]",
+        Arg::Str(opt_result), Arg::Str(opt_llvm_type),
+        Arg::Str(absent_name), Arg::Str(labels.fail),
+        Arg::Str(some_opt), Arg::Str(labels.ok)
+    );
+    let ok_name = try self.suffixed(result_name, ".ok");
+    try self.line2("  %s = icmp ne i64 %s, 0", Arg::Str(ok_name), Arg::Str(status_name));
+    let opt_llvm_copy = try self.names.copy(opt_llvm_type);
+    defer opt_llvm_copy.deinit(self.allocator);
+    let opt_llvm_bytes = opt_llvm_copy.as_bytes();
+    return self.write_error_union_from_bool(
+        module, node.result, ok_name, FailureKey::MapInsert, opt_result, opt_llvm_bytes
+    );
 }
 
 fn (self: &var Emitter) write_map_get(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
