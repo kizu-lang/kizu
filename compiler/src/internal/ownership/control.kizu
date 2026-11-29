@@ -24,8 +24,11 @@ fn (self: &var Checker) check_assign_stmt(
             );
             return self.attach_borrower(env, target);
         }
+        let target_is_region_data = self.store.binding_region_data(target) and
+            !self.is_resource_type(target_type);
         if try self.binding_needs_consume(target) or
-            (self.store.binding_mut_borrow(target) and try self.value_type_needs_consume(self.allocator, target_type)) {
+            (self.store.binding_mut_borrow(target) and !target_is_region_data and
+            try self.value_type_needs_consume(self.allocator, target_type)) {
             return self.fail1(
                 tree, expression_span(tree, statement.value),
                 "move error: owned value `%s` is overwritten before cleanup",
@@ -33,6 +36,9 @@ fn (self: &var Checker) check_assign_stmt(
             );
         }
         if try self.check_cleanup_receiver_overwrite(tree, target, statement) {
+            return true;
+        }
+        if try self.check_assign_region_escape(tree, env, target, statement.value, true) {
             return true;
         }
         try self.store.reset_assigned_binding(target);
@@ -46,6 +52,9 @@ fn (self: &var Checker) check_assign_stmt(
         return true;
     }
     if try self.direct_field_root(tree, env, statement.target) |root| {
+        if try self.check_assign_region_escape(tree, env, root.root, statement.value, false) {
+            return true;
+        }
         if !is_empty(root.path) {
             if try self.check_owner_field_overwrite(tree, root.root, root.path, statement) {
                 return true;
@@ -144,6 +153,13 @@ fn (self: &var Checker) check_array_element_assign(
     if try self.check_assignment_borrow_conflict(tree, env, place) {
         return true;
     }
+    if self.func_uses_regions {
+        if try self.direct_field_root(tree, env, place) |root| {
+            if try self.check_assign_region_escape(tree, env, root.root, statement.value, false) {
+                return true;
+            }
+        }
+    }
     return self.read_expr(tree, env, place, &var ignored);
 }
 
@@ -157,6 +173,9 @@ fn (self: &var Checker) check_owner_field_overwrite(
         return false;
     }
     let field_type = self.field_path_type(self.store.binding_type(root), field) orelse return false;
+    if self.store.binding_region_data(root) and !self.is_resource_type(field_type) {
+        return false;
+    }
     if !try self.field_type_needs_consume(field_type) {
         return false;
     }
@@ -175,6 +194,15 @@ fn (self: &var Checker) check_expr_stmt(
     var produced = empty_name();
     if try self.read_expr(tree, env, expression, &var produced) {
         return true;
+    }
+    if self.func_uses_regions {
+        let unwrapped = try self.unwrap_result_type_for_region(produced);
+        if !self.is_resource_type(unwrapped) {
+            let reg = try self.compute_expr_region(tree, env, expression, unwrapped);
+            if reg.is_region_data {
+                return false;
+            }
+        }
     }
     return self.check_discarded_owner(tree, expression, produced);
 }
@@ -818,6 +846,9 @@ fn (self: &var Checker) define_capture(
         capture.mut_borrow = head.borrow_cond.mutable;
         capture.direct_mvs = capture_mutable;
         let handle = try self.store.retain(capture);
+        if self.func_uses_regions {
+            try self.attach_region_provenance(tree, env, handle, condition);
+        }
         if try self.tie_container_borrow_capture(tree, handle, &head.borrow_cond, body) {
             return true;
         }
@@ -836,6 +867,9 @@ fn (self: &var Checker) define_capture(
         return false;
     }
     let handle = try self.store.retain(capture);
+    if self.func_uses_regions {
+        try self.attach_region_provenance(tree, env, handle, condition);
+    }
     if try self.attach_alloc_provenance(tree, handle) {
         return true;
     }
@@ -1288,6 +1322,10 @@ fn (self: &var Checker) check_match_stmt(
     }
     let delta_end = self.delta_buf.len();
     if live_ranges.len() >= 2 and delta_end > delta_base {
+        if try self.check_arm_consume_agreement_deltas(tree, &live_ranges, delta_base, delta_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
+        }
         if try self.check_arm_field_consume_agreement_deltas(tree, &live_ranges, delta_base, delta_end) {
             self.truncate_deltas(delta_base, fields_base);
             return true;
@@ -1404,6 +1442,52 @@ fn (self: &var Checker) bind_arm_meta_field(
     let retained = tree.texts.at(meta_capture.node);
     let bytes = retained.as_bytes();
     return self.meta_fields.bind(self.allocator, bytes, field);
+}
+
+fn (self: &var Checker) check_arm_consume_agreement_deltas(
+    tree: &ast::Ast,
+    live_ranges: &array::Array<DeltaRange>,
+    delta_base: i64,
+    delta_end: i64
+) -> !bool {
+    var split = none_binding();
+    var pos = delta_base;
+    while pos < delta_end {
+        let delta = self.delta_buf.get_or_panic(pos);
+        let value = delta.handle;
+        let seen_before = self.has_delta(delta_base, pos, value);
+        pos = pos + 1;
+        if seen_before {
+            continue;
+        }
+        if !try self.binding_needs_consume(value) {
+            continue;
+        }
+        var seen = false;
+        var consumed = false;
+        var agrees = true;
+        var idx = 0;
+        while live_ranges.get(idx) |range| {
+            idx = idx + 1;
+            let flag = self.delta_consumed(range.start, range.end, value);
+            if !seen {
+                seen = true;
+                consumed = flag;
+            } else if flag != consumed {
+                agrees = false;
+                break;
+            }
+        }
+        if !agrees {
+            split = self.later_binding(split, value);
+        }
+    }
+    let found = split orelse return false;
+    return self.fail1(
+        tree, self.store.binding_decl_span(found),
+        "move error: owned value `%s` is consumed on some match arms only; consume it on every arm that continues past the match or on none",
+        Arg::Str(self.store.binding_name(found))
+    );
 }
 
 fn (self: &var Checker) check_arm_field_consume_agreement_deltas(
@@ -1539,6 +1623,9 @@ fn (self: &var Checker) consume_moved_from_scrutinee(
         );
         return self.attach_borrower(env, owner);
     }
+    if try self.check_not_defer_protected(tree, owner, expression_span(tree, value)) {
+        return true;
+    }
     try self.store.set_moved(owner, true);
     try self.store.set_moved_at(owner, value);
     return false;
@@ -1586,6 +1673,9 @@ fn (self: &var Checker) define_match_arm_payload(
     var value = self.store.new_binding(name, payload);
     value.decl_span = expression_span(tree, scrutinee);
     let handle = try self.store.retain(value);
+    if self.func_uses_regions {
+        try self.attach_region_provenance(tree, child, handle, scrutinee);
+    }
     var tied = false;
     if !owner_deinit_dispatch {
         if try self.tie_match_payload_reference(tree, handle, scrutinee, payload, child, &var tied) {

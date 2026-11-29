@@ -237,6 +237,33 @@ fn (self: &Parser) starts_error_set_decl() -> bool {
         self.peek_kind() == token::Kind::Ident;
 }
 
+fn (self: &Parser) starts_resource_decl() -> bool {
+    return self.token_literal_equal(self.current_token(), "resource") and
+        (self.peek_kind() == token::Kind::Struct or self.peek_kind() == token::Kind::Union);
+}
+
+fn (self: &var Parser) parse_resource_decl_with_doc(
+    tree: &var ast::Ast,
+    docs: string::String,
+    public: bool
+) -> !ast::Declaration {
+    errdefer docs.deinit(self.allocator);
+    if self.peek_kind() == token::Kind::Struct {
+        try self.next_token();
+        var declaration = try self.parse_struct_decl_with_doc(tree, move docs, public) orelse
+            return try tree.add_recovered_declaration(token_span_at(self));
+        declaration.is_resource = true;
+        return add_struct_decl(self.allocator, tree, move declaration);
+    }
+    if self.peek_kind() == token::Kind::Union {
+        try self.next_token();
+        return self.parse_union_decl_with_doc_resource(tree, move docs, public, true);
+    }
+    try self.error_token("expected struct or union after resource, got ", self.peek_token());
+    docs.deinit(self.allocator);
+    return try tree.add_recovered_declaration(token_span_at(self));
+}
+
 pub fn (self: &var Parser) parse_program(tree: &var ast::Ast) -> !ast::Program {
     let allocator = self.allocator;
     if !self.skip_non_generic_bodies and !self.prelexed {
@@ -353,6 +380,9 @@ fn (self: &var Parser) parse_top_level_decl_with_doc(
     if kind == token::Kind::Ident and self.starts_error_set_decl() {
         return self.parse_error_set_decl_with_doc(tree, move docs, true);
     }
+    if kind == token::Kind::Ident and self.starts_resource_decl() {
+        return self.parse_resource_decl_with_doc(tree, move docs, true);
+    }
     try self.error_token("expected public declaration, got ", self.current_token());
     docs.deinit(self.allocator);
     return try tree.add_recovered_declaration(token_span_at(self));
@@ -396,6 +426,7 @@ fn (self: &Parser) function_stub_with_doc(
             params: array::new<ast::Param>(self.allocator),
             variadic: false,
             return_type: null,
+            return_region: empty,
             requires_unsafe: false,
             extern_abi: empty,
             export_abi: empty,
@@ -430,6 +461,10 @@ fn (self: &var Parser) parse_ident_led_decl(
     }
     if self.starts_error_set_decl() {
         return try self.parse_error_set_decl(tree);
+    }
+    if self.starts_resource_decl() {
+        let docs = try self.current_comment_text();
+        return try self.parse_resource_decl_with_doc(tree, move docs, false);
     }
     if self.token_literal_equal(self.current_token(), "const") and
         self.peek_kind() == token::Kind::Ident {
@@ -1056,6 +1091,15 @@ fn (self: &var Parser) parse_union_decl_with_doc(
     docs: string::String,
     public: bool
 ) -> !ast::Declaration {
+    return self.parse_union_decl_with_doc_resource(tree, move docs, public, false);
+}
+
+fn (self: &var Parser) parse_union_decl_with_doc_resource(
+    tree: &var ast::Ast,
+    docs: string::String,
+    public: bool,
+    is_resource: bool
+) -> !ast::Declaration {
     let doc = try tree.add_text(move docs);
     if !try self.expect_peek(token::Kind::Ident) {
         return try tree.add_recovered_declaration(token_span_at(self));
@@ -1070,10 +1114,10 @@ fn (self: &var Parser) parse_union_decl_with_doc(
             type_params.deinit(self.allocator);
             return try tree.add_recovered_declaration(token_span_at(self));
         }
-        return self.finish_union_decl(tree, name, doc, move type_params, public);
+        return self.finish_union_decl(tree, name, doc, move type_params, public, is_resource);
     }
     let type_params = array::new<ast::Text>(self.allocator);
-    return self.finish_union_decl(tree, name, doc, move type_params, public);
+    return self.finish_union_decl(tree, name, doc, move type_params, public, is_resource);
 }
 
 fn (self: &var Parser) finish_union_decl(
@@ -1081,7 +1125,8 @@ fn (self: &var Parser) finish_union_decl(
     name: ast::Text,
     doc: ast::Text,
     type_params: array::Array<ast::Text>,
-    public: bool
+    public: bool,
+    is_resource: bool
 ) -> !ast::Declaration {
     errdefer type_params.deinit(self.allocator);
     if !try self.expect_peek(token::Kind::LBrace) {
@@ -1096,6 +1141,7 @@ fn (self: &var Parser) finish_union_decl(
         type_params: move type_params,
         variants: move variants,
         public: public,
+        is_resource: is_resource,
         module: module
     }));
 }
@@ -1216,6 +1262,7 @@ fn (self: &var Parser) finish_struct_decl(
         public: public,
         span: span,
         requires_unsafe: false,
+        is_resource: false,
         extern_abi: extern_abi,
         module: module
     };
@@ -1428,6 +1475,14 @@ fn (self: &var Parser) parse_return_clause(
     let parsed = try self.parse_type_name(tree);
     signature.return_type = parsed;
     if parsed |_| {
+        if self.peek_kind() == token::Kind::Ident and
+            self.token_literal_equal(self.peek_token(), "in") {
+            try self.next_token();
+            if !try self.expect_peek(token::Kind::Ident) {
+                return false;
+            }
+            signature.return_region = try self.retain_current_literal(tree);
+        }
         return true;
     }
     return false;
@@ -1752,6 +1807,10 @@ fn (self: &var Parser) parse_statement_form(
             if self.peek_kind_val == token::Kind::Colon {
                 return self.parse_labeled_stmt(tree);
             }
+            if self.peek_kind_val == token::Kind::Ident and
+                self.token_literal_equal(self.current_token(), "region") {
+                return self.parse_region_stmt(tree);
+            }
             let expression = try self.parse_expression(tree, lowest_precedence());
             if self.peek_kind_val == token::Kind::Assign {
                 return self.parse_assign_stmt(tree, expression);
@@ -2068,6 +2127,32 @@ fn (self: &var Parser) parse_while_stmt(
         }));
     }
     return try tree.add_recovered_statement(token_span_at(self));
+}
+
+fn (self: &var Parser) parse_region_stmt(
+    tree: &var ast::Ast
+) -> !ast::Statement {
+    if !try self.expect_peek(token::Kind::Ident) {
+        return try tree.add_recovered_statement(token_span_at(self));
+    }
+    let name = try self.retain_current_literal(tree);
+    if !try self.expect_peek(token::Kind::LParen) {
+        return try tree.add_recovered_statement(token_span_at(self));
+    }
+    try self.next_token();
+    let source = try self.parse_expression(tree, lowest_precedence());
+    if !try self.expect_peek(token::Kind::RParen) {
+        return try tree.add_recovered_statement(token_span_at(self));
+    }
+    if !try self.expect_peek(token::Kind::LBrace) {
+        return try tree.add_recovered_statement(token_span_at(self));
+    }
+    let body = try self.parse_block_stmt(tree);
+    return try tree.add_statement(ast::StatementNode::Region(ast::RegionStmt {
+        name: name,
+        source: source,
+        body: body
+    }));
 }
 
 fn (self: &var Parser) parse_with_stmt(
@@ -3654,6 +3739,20 @@ fn (self: &Parser) struct_literal_type_name(
     tree: &ast::Ast,
     expression: ast::Expression
 ) -> !?string::String {
+    match tree.expressions.at(expression.node) {
+        TypeApply(applied) => {
+            if try self.struct_literal_type_name(allocator, tree, applied.callee) |base| {
+                var out = move base;
+                errdefer out.deinit(allocator);
+                try out.append_byte(allocator, cast<u8>(60));
+                try append_retained_text(allocator, &var out, tree, applied.type_arg);
+                try out.append_byte(allocator, cast<u8>(62));
+                return move out;
+            }
+            return null;
+        },
+        _ => {},
+    }
     var parts = array::new<ast::Text>(allocator);
     defer parts.deinit(allocator);
     if !try namespace_expr_parts(allocator, tree, expression, &var parts) or
@@ -4816,10 +4915,13 @@ fn (self: &var Parser) should_parse_type_apply(
     if !can_type_apply_target(tree, expression) {
         return false;
     }
-    return self.type_apply_looks_like_call();
+    return self.type_apply_looks_like_call(tree, expression);
 }
 
-fn (self: &var Parser) type_apply_looks_like_call() -> !bool {
+fn (self: &var Parser) type_apply_looks_like_call(
+    tree: &ast::Ast,
+    expression: ast::Expression
+) -> !bool {
     var depth = 1;
     var parens = 0;
     var offset = 2;
@@ -4842,7 +4944,17 @@ fn (self: &var Parser) type_apply_looks_like_call() -> !bool {
             depth = depth - 1;
         }
     }
-    return try self.kind_at(offset) == token::Kind::LParen;
+    let after = try self.kind_at(offset);
+    if after == token::Kind::LParen {
+        return true;
+    }
+    if after == token::Kind::LBrace {
+        if try self.struct_literal_type_name(self.allocator, tree, expression) |name| {
+            name.deinit(self.allocator);
+            return true;
+        }
+    }
+    return false;
 }
 
 fn can_type_apply_target(tree: &ast::Ast, expression: ast::Expression) -> bool {

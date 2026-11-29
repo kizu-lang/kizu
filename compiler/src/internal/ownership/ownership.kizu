@@ -102,6 +102,7 @@ pub struct FunctionInfo {
     pub static_params: array::Array<StaticParamInfo>,
     pub params: array::Array<ParamInfo>,
     pub return_type: Name,
+    pub return_region: Name,
     pub body: ?ast::Block,
 }
 
@@ -496,6 +497,7 @@ pub struct Checker {
     plain_data_ready: bool,
     plain_data_depth: i64,
     deinit_owners: map::Map<[]u8, bool>,
+    resource_types: map::Map<[]u8, bool>,
     release_allocators: map::Map<[]u8, bool>,
     declared_deinits: map::Map<[]u8, bool>,
     checked_instances: map::Map<[]u8, bool>,
@@ -535,6 +537,13 @@ pub struct Checker {
     delta_fields_buf: array::Array<FieldFlagEntry>,
     qual_buf: string::String,
     func_has_tied_allocator: bool,
+    replaying_defer: bool,
+    func_uses_regions: bool,
+    current_region_depth: i64,
+    next_region_root: i64,
+    fn_return_region_depth: i64,
+    fn_return_region_root: i64,
+    fn_has_ambiguous_region_params: bool,
     result: Result,
 }
 
@@ -552,6 +561,8 @@ pub fn new_checker_for_target(
 ) -> !Checker {
     let deinit_owners = try ast::deinit_owners(allocator, tree, program);
     errdefer deinit_owners.deinit(allocator);
+    let resource_types = try ast::resource_types(allocator, tree, program);
+    errdefer resource_types.deinit(allocator);
     let release_allocators = try ast::release_names_allocator(allocator, tree, program);
     errdefer release_allocators.deinit(allocator);
     let declared_deinits = try ast::declared_deinits(allocator, tree, program);
@@ -592,6 +603,7 @@ pub fn new_checker_for_target(
         plain_data_ready: false,
         plain_data_depth: 0,
         deinit_owners: move deinit_owners,
+        resource_types: move resource_types,
         release_allocators: move release_allocators,
         declared_deinits: move declared_deinits,
         checked_instances: map::new<[]u8, bool>(allocator),
@@ -631,6 +643,13 @@ pub fn new_checker_for_target(
         delta_fields_buf: array::new<FieldFlagEntry>(allocator),
         qual_buf: string::new(allocator),
         func_has_tied_allocator: false,
+        replaying_defer: false,
+        func_uses_regions: false,
+        current_region_depth: 0,
+        next_region_root: 1,
+        fn_return_region_depth: 0,
+        fn_return_region_root: 0,
+        fn_has_ambiguous_region_params: false,
         result: new_result(allocator)
     };
 }
@@ -658,6 +677,7 @@ fn (self: Checker) deinit(allocator: Allocator) -> void {
     self.namespace_kind_by_text.deinit(allocator);
     self.type_props_by_id.deinit(allocator);
     self.deinit_owners.deinit(allocator);
+    self.resource_types.deinit(allocator);
     self.release_allocators.deinit(allocator);
     self.declared_deinits.deinit(allocator);
     self.checked_instances.deinit(allocator);
@@ -1691,6 +1711,7 @@ fn (self: &var Checker) compute_function_info(
         static_params: move static_params,
         params: move params,
         return_type: return_type,
+        return_region: empty_name(),
         body: body
     };
 }
@@ -1729,7 +1750,8 @@ fn (self: &var Checker) function_info_from_decl(
     let export_abi = tree.texts.at(function.signature.export_abi.node);
     let export_bytes = export_abi.as_bytes();
     let return_type = try self.names.intern_optional_type(tree, function.signature.return_type);
-    return self.compute_function_info(
+    let return_region = try self.names.intern_text(tree, function.signature.return_region);
+    var info = try self.compute_function_info(
         name,
         function.signature.receiver,
         extern_abi.len() > 0,
@@ -1742,6 +1764,8 @@ fn (self: &var Checker) function_info_from_decl(
         return_type,
         function.body
     );
+    info.return_region = return_region;
+    return move info;
 }
 
 fn (self: &Checker) has_current_function() -> bool {
@@ -1781,7 +1805,12 @@ fn (self: &var Checker) enter_function_plain(handle: FunctionHandle) -> !Functio
         places_base: self.places_base,
         current_function: self.current_function,
         current_std: self.current_std,
-        type_arg_values: self.type_arg_values.current
+        type_arg_values: self.type_arg_values.current,
+        func_uses_regions: self.func_uses_regions,
+        current_region_depth: self.current_region_depth,
+        fn_return_region_depth: self.fn_return_region_depth,
+        fn_return_region_root: self.fn_return_region_root,
+        fn_has_ambiguous_region_params: self.fn_has_ambiguous_region_params
     };
     self.type_arg_values.current = null;
     self.loop_base = self.loop_starts.len();
@@ -1789,6 +1818,11 @@ fn (self: &var Checker) enter_function_plain(handle: FunctionHandle) -> !Functio
     self.places_base = self.pending_moved_places.len();
     self.current_function = handle;
     self.current_std = self.functions.at(handle.index).std;
+    self.func_uses_regions = false;
+    self.current_region_depth = 0;
+    self.fn_return_region_depth = 0;
+    self.fn_return_region_root = 0;
+    self.fn_has_ambiguous_region_params = false;
     return previous;
 }
 
@@ -1799,13 +1833,23 @@ fn (self: &var Checker) enter_function(handle: FunctionHandle, subst: Subst) -> 
         places_base: self.places_base,
         current_function: self.current_function,
         current_std: self.current_std,
-        type_arg_values: try self.type_arg_values.enter(move subst)
+        type_arg_values: try self.type_arg_values.enter(move subst),
+        func_uses_regions: self.func_uses_regions,
+        current_region_depth: self.current_region_depth,
+        fn_return_region_depth: self.fn_return_region_depth,
+        fn_return_region_root: self.fn_return_region_root,
+        fn_has_ambiguous_region_params: self.fn_has_ambiguous_region_params
     };
     self.loop_base = self.loop_starts.len();
     self.temps_base = self.pending_owner_temps.len();
     self.places_base = self.pending_moved_places.len();
     self.current_function = handle;
     self.current_std = self.functions.at(handle.index).std;
+    self.func_uses_regions = false;
+    self.current_region_depth = 0;
+    self.fn_return_region_depth = 0;
+    self.fn_return_region_root = 0;
+    self.fn_has_ambiguous_region_params = false;
     return previous;
 }
 
@@ -1818,6 +1862,11 @@ fn (self: &var Checker) restore_function(previous: FunctionRestore) -> void {
     self.current_function = previous.current_function;
     self.current_std = previous.current_std;
     self.type_arg_values.restore(previous.type_arg_values);
+    self.func_uses_regions = previous.func_uses_regions;
+    self.current_region_depth = previous.current_region_depth;
+    self.fn_return_region_depth = previous.fn_return_region_depth;
+    self.fn_return_region_root = previous.fn_return_region_root;
+    self.fn_has_ambiguous_region_params = previous.fn_has_ambiguous_region_params;
     return;
 }
 
@@ -1828,6 +1877,11 @@ struct FunctionRestore {
     current_function: ?FunctionHandle,
     current_std: bool,
     type_arg_values: ?arena::Handle<Subst>,
+    func_uses_regions: bool,
+    current_region_depth: i64,
+    fn_return_region_depth: i64,
+    fn_return_region_root: i64,
+    fn_has_ambiguous_region_params: bool,
 }
 
 fn (self: &var Checker) check_function_body(
@@ -1836,6 +1890,7 @@ fn (self: &var Checker) check_function_body(
     env: ScopeHandle
 ) -> !bool {
     let body = self.functions.at(handle.index).body orelse return false;
+    try self.init_function_regions(handle, env);
     if try self.check_block(tree, env, body) {
         return true;
     }
@@ -1848,10 +1903,20 @@ fn (self: &var Checker) check_deinit_completeness(
     env: ScopeHandle
 ) -> !bool {
     let info = self.functions.at(handle.index);
+    var receiver = info.deinit_receiver;
+    var check_resource_close = false;
     if !info.is_deinit_method {
-        return false;
+        if !info.receiver or !info.consumes_receiver {
+            return false;
+        }
+        let first = info.params.get(0) orelse return false;
+        let recv_base = try self.names.generic_base_or_self(first.type_name);
+        if !self.is_resource_type(recv_base) or !self.is_struct(recv_base) {
+            return false;
+        }
+        receiver = recv_base;
+        check_resource_close = true;
     }
-    let receiver = info.deinit_receiver;
     let first = info.params.get(0) orelse return false;
     let self_binding = self.lookup_name(env, first.name) orelse return false;
     if self.store.binding_moved(self_binding) {
@@ -1863,6 +1928,13 @@ fn (self: &var Checker) check_deinit_completeness(
         let field_type = self.struct_field_type(receiver, field) orelse continue;
         if !try self.field_type_needs_consume(field_type) or self.field_deinit_name(self_binding, field) {
             continue;
+        }
+        if check_resource_close {
+            return self.fail2(
+                tree, ast::zero_span(),
+                "move error: consuming method of resource `%s` must consume field `%s`",
+                Arg::Str(receiver), Arg::Str(field)
+            );
         }
         return self.fail2(
             tree, ast::zero_span(),

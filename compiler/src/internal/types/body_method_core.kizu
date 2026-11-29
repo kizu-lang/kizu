@@ -150,6 +150,26 @@ fn (self: &var Checker) check_arena_or_impl_method(
             try self.record_known_method(tree, field, receiver, name, args);
             return null;
         }
+        if self.impl_method(parts.base, name) |generic_method| {
+            var type_args = array::new<Type>(self.allocator);
+            defer type_args.deinit(self.allocator);
+            if try split_generic_args(self.allocator, parts.args) |parsed_args| {
+                defer parsed_args.deinit(self.allocator);
+                var arg_idx = 0;
+                while parsed_args.at(arg_idx) |raw_arg| {
+                    let arg_bytes = raw_arg.as_bytes();
+                    try type_args.append(self.allocator, try self.types.intern(arg_bytes));
+                    arg_idx = arg_idx + 1;
+                }
+            }
+            if try self.check_std_method(
+                tree, scope, parts.base, &type_args, parts.base, name, args, 0, out
+            ) |problem| {
+                return move problem;
+            }
+            try self.record_call(tree, tree.text_span(field.name), generic_method, args);
+            return null;
+        }
     }
     if self.impl_method(receiver_text, name) |method| {
         try self.reach_std_function(method);
@@ -503,7 +523,9 @@ fn (self: &Checker) check_map_receiver_borrow(
                     "`Map.deinit` requires owned Map receiver"
                 );
             }
-            if (mem::equal_bytes(name, "insert") or mem::equal_bytes(name, "replace")) and
+            if (mem::equal_bytes(name, "insert") or mem::equal_bytes(name, "replace") or
+                mem::equal_bytes(name, "put") or mem::equal_bytes(name, "try_put") or
+                mem::equal_bytes(name, "remove_in") or mem::equal_bytes(name, "try_remove")) and
                 self.scopes.is_borrowed(scope, binding) and
                 !self.scopes.is_mut_borrowed(scope, binding) {
                 var message = try string::from_bytes(self.allocator, "`Map.");
@@ -588,12 +610,13 @@ fn (self: &var Checker) check_map_method(
         out.* = try self.types.void_type();
         return null;
     }
-    var message = string::new(self.allocator);
-    errdefer message.deinit(self.allocator);
-    try message.append_bytes(self.allocator, "Map has no method `");
-    try message.append_bytes(self.allocator, name);
-    try message.append_byte(self.allocator, cast<u8>(96));
-    return try self.checker_message_at("type error", ast::zero_span(), move message);
+    var type_args = array::new<Type>(self.allocator);
+    defer type_args.deinit(self.allocator);
+    try type_args.append(self.allocator, key);
+    try type_args.append(self.allocator, value);
+    return self.check_std_method(
+        tree, scope, "std::map::Map", &type_args, "Map", name, args, offset, out
+    );
 }
 
 fn (self: &var Checker) check_map_at_condition(
@@ -975,7 +998,10 @@ fn (self: &Checker) check_array_receiver_borrow(
 fn array_method_requires_mutable_receiver(name: []u8) -> bool {
     return mem::equal_bytes(name, "swap") or mem::equal_bytes(name, "remove") or
         mem::equal_bytes(name, "replace") or
-        mem::equal_bytes(name, "truncate") or mem::equal_bytes(name, "clear");
+        mem::equal_bytes(name, "truncate") or mem::equal_bytes(name, "clear") or
+        mem::equal_bytes(name, "push") or mem::equal_bytes(name, "try_push") or
+        mem::equal_bytes(name, "push_bytes") or mem::equal_bytes(name, "try_push_bytes") or
+        mem::equal_bytes(name, "reserve_in") or mem::equal_bytes(name, "try_reserve");
 }
 
 fn (self: &var Checker) check_array_method(
@@ -1042,14 +1068,18 @@ fn (self: &var Checker) check_array_method(
             return try self.checker_message_at("type error", ast::zero_span(), move message);
         }
     }
-    if mem::equal_bytes(name, "clone") and
+    if (mem::equal_bytes(name, "clone") or
+        mem::equal_bytes(name, "clone_in") or
+        mem::equal_bytes(name, "try_clone_in")) and
         !try self.is_copy_type(tree, element) {
         return try self.checker_error_at(
             "type error", ast::zero_span(),
             "`Array.clone` requires copy element"
         );
     }
-    if mem::equal_bytes(name, "append_bytes") and !self.types.is_text(element, "u8") {
+    if (mem::equal_bytes(name, "append_bytes") or
+        mem::equal_bytes(name, "push_bytes") or
+        mem::equal_bytes(name, "try_push_bytes")) and !self.types.is_text(element, "u8") {
         return try self.checker_error_at(
             "type error", ast::zero_span(),
             "`Array.append_bytes` requires Array<u8>"
@@ -1217,7 +1247,34 @@ fn (self: &var Checker) check_std_method(
         let want = try self.types.substitute_type_params(self.allocator, parameter.typ, &substitutions);
         var got = empty_type();
         let argument = args.get_or_panic(tree, offset + index);
-        if try self.check_contextual_expr(tree, scope, argument, want, &var got) |problem| {
+        var checked_argument = argument;
+        if try self.prepare_borrow_argument(
+            tree,
+            scope,
+            argument,
+            parameter.borrow,
+            parameter.mutable,
+            parameter.mode,
+            &var checked_argument
+        ) |problem| {
+            return move problem;
+        }
+        if parameter.mutable {
+            if try self.require_mutable_borrow_arg_with_mode(
+                tree, scope, checked_argument, want, parameter.mode
+            ) |problem| {
+                return move problem;
+            }
+        }
+        if try self.check_contextual_expr(tree, scope, checked_argument, want, &var got) |problem| {
+            return move problem;
+        }
+        if parameter.mutable {
+            if try self.require_unsafe_field_lend(tree, scope, checked_argument) |problem| {
+                return move problem;
+            }
+        }
+        if try self.coerce_var_slice_argument(tree, scope, checked_argument, &var got, want, parameter.mode) |problem| {
             return move problem;
         }
         match try self.types.coerce_returned_borrow_argument(

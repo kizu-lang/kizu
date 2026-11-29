@@ -1339,6 +1339,9 @@ fn (self: &var Lowerer) lower_combined_error_set(
 }
 
 fn (self: &var Lowerer) lower_struct(tree: &ast::Ast, declared: &ast::StructDecl) -> !void {
+    if declared.type_params.len() > 0 {
+        return;
+    }
     var fields = array::new<Field>(self.allocator);
     errdefer fields.deinit(self.allocator);
     let flat_start = self.struct_fields_flat.len();
@@ -1364,6 +1367,93 @@ fn (self: &var Lowerer) lower_struct(tree: &ast::Ast, declared: &ast::StructDecl
     let retained = name_text(&self.module.names, name);
     let name_bytes = retained.as_bytes();
     return self.module.structs.insert(self.allocator, name_bytes, Struct { name: name, fields: move fields });
+}
+
+fn (self: &var Lowerer) ensure_struct_instance(tree: &ast::Ast, raw: Name) -> !void {
+    if is_empty(raw) {
+        return;
+    }
+    var cur = raw;
+    if self.module.names.has_bang(cur) {
+        if try self.error_union_success_type(cur) |succ| {
+            cur = succ;
+        }
+    }
+    if self.module.names.starts_with(cur, "?") {
+        cur = try self.module.names.trim_prefix(cur, "?");
+    }
+    cur = try self.deref_type(cur);
+    let parts = try self.module.names.split_generic(cur) orelse return;
+    let cur_copy = try self.module.names.copy(cur);
+    defer cur_copy.deinit(self.allocator);
+    let cur_bytes = cur_copy.as_bytes();
+    if self.module.structs.contains(cur_bytes) {
+        return;
+    }
+    let base_copy = try self.module.names.copy(parts.base);
+    defer base_copy.deinit(self.allocator);
+    let base_bytes = base_copy.as_bytes();
+    let decl = self.struct_decls.get(base_bytes) orelse return;
+    let args_copy = try self.module.names.copy(parts.args);
+    defer args_copy.deinit(self.allocator);
+    let args_bytes = args_copy.as_bytes();
+    match tree.declarations.at(decl.node) {
+        Struct(declared) => {
+            if declared.type_params.len() == 0 {
+                return;
+            }
+            var bound = blank_generic_args(self.allocator);
+            errdefer bound.deinit(self.allocator);
+            if try typ::split_args_optional(self.allocator, args_bytes) |arg_list| {
+                defer arg_list.deinit(self.allocator);
+                var p = 0;
+                while declared.type_params.get(p) |param_text| {
+                    if arg_list.at(p) |arg_str| {
+                        let p_name = try self.module.names.intern_text(tree, param_text);
+                        let a_bytes = arg_str.as_bytes();
+                        let a_name = try self.module.names.intern(a_bytes);
+                        try bound.order.append(self.allocator, a_name);
+                        try bound.bindings.append(self.allocator, TypeBinding { name: p_name, bound: a_name });
+                        try bound.binding_names.append(self.allocator, try self.module.names.copy(p_name));
+                        try bound.binding_types.append(self.allocator, try self.module.names.copy(a_name));
+                    }
+                    p = p + 1;
+                }
+            }
+            let handle = GenericArgsHandle { node: try self.generic_args.add(self.allocator, move bound) };
+            let saved_args = self.current_args;
+            let saved_has = self.has_type_bindings;
+            self.set_current_args(handle);
+            var fields = array::new<Field>(self.allocator);
+            errdefer fields.deinit(self.allocator);
+            let flat_start = self.struct_fields_flat.len();
+            var index = 0;
+            while declared.fields.at(index) |field| {
+                index = index + 1;
+                let raw_ft = try self.resolve_element_forms(tree, field.type_name);
+                let resolved_ft = try self.resolve_bound_type(raw_ft);
+                let lowered = Field {
+                    name: try self.module.names.intern_text(tree, field.name),
+                    type_name: resolved_ft
+                };
+                try fields.append(self.allocator, lowered);
+                try self.struct_fields_flat.append(self.allocator, lowered);
+            }
+            self.current_args = saved_args;
+            self.has_type_bindings = saved_has;
+            try self.set_type_kind(cur, cast<u8>(1));
+            let id = name_id(cur);
+            while self.struct_field_starts.len() <= id {
+                try self.struct_field_starts.append(self.allocator, -1);
+                try self.struct_field_lens.append(self.allocator, 0);
+            }
+            try self.struct_field_starts.set(id, flat_start);
+            try self.struct_field_lens.set(id, fields.len());
+            try self.module.structs.insert(self.allocator, cur_bytes, Struct { name: cur, fields: move fields });
+        },
+        _ => {},
+    }
+    return;
 }
 
 fn (self: &var Lowerer) resolve_element_forms(tree: &ast::Ast, value: typ::Type) -> !Name {
@@ -1757,11 +1847,14 @@ fn (self: &var Lowerer) lower_function_named(
         var index = 0;
         while index < count {
             if self.signature_param(signature, index) |param| {
+                try self.ensure_struct_instance(tree, param.type_name);
                 try params.append(self.allocator, param);
             }
             index = index + 1;
         }
     }
+    let fn_return_type = self.signature_return(signature);
+    try self.ensure_struct_instance(tree, fn_return_type);
     let export_abi = self.decl_facts.at(decl.node).export_abi;
     let declared_name = self.decl_facts.at(decl.node).name;
     var export_name = empty_name();
