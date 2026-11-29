@@ -32,20 +32,21 @@ fn main() -> Failure!void {
     var address = try loopback(allocator, port);
     defer address.deinit(allocator);
 
-    var callers = array::new<net::TcpStream>(allocator);
-    defer callers.deinit(allocator);
-    var served = array::new<net::TcpStream>(allocator);
-    defer served.deinit(allocator);
+    var heap = mem::heap_from_allocator(allocator);
+    var callers = array::new_resources<net::TcpStream>(var heap);
+    defer close_streams(var heap, move callers);
+    var served = array::new_resources<net::TcpStream>(var heap);
+    defer close_streams(var heap, move served);
     var poller = try net::poller_new(handle, 16);
     defer poller.deinit();
 
     var opened = 0;
     while opened < 2 {
         let caller = try connect_to(handle, &address);
-        try callers.append(allocator, move caller);
+        try callers.push(var heap, move caller);
         let accepted = try listener.accept(handle);
-        try served.append(allocator, move accepted);
-        try watch_read(handle, &var poller, &served, opened);
+        try served.push(var heap, move accepted);
+        try watch_read(handle, &var poller, var served, opened);
         opened = opened + 1;
     }
 
@@ -55,10 +56,10 @@ fn main() -> Failure!void {
     defer body.deinit(allocator);
 
     // Caller 1 asks, and is waiting right now.
-    try speak(handle, &var callers, 1, "answer me");
+    try speak(handle, var callers, 1, "answer me");
 
     // Connection 0 is offered the whole body. It takes what fits.
-    let took = try offer(handle, &var served, 0, &body, 0);
+    let took = try offer(handle, var served, 0, &body, 0);
     print("the big write took some of the body");
     print(took > 0);
     print("and it did not take all of it");
@@ -68,21 +69,33 @@ fn main() -> Failure!void {
     let ready = try poller.wait(handle, net::deadline_in_millis(500));
     print("callers ready while the slow one still owes bytes");
     print(ready);
-    try answer(handle, allocator, &var served, &var poller, ready);
+    try answer(handle, allocator, var served, &var poller, ready);
 
     // Now let the slow peer read, and finish what was left the same way: an
     // offer per round, with the poller saying when there is room.
-    try drain_all(handle, allocator, &var callers, 0);
+    try drain_all(handle, allocator, var callers, 0);
     var sent = took;
-    try watch_write(handle, &var poller, &served, 0);
+    try watch_write(handle, &var poller, var served, 0);
     while sent < body.len() {
         let _ = try poller.wait(handle, net::deadline_in_millis(1000));
-        let more = try offer(handle, &var served, 0, &body, sent);
+        let more = try offer(handle, var served, 0, &body, sent);
         sent = sent + more;
-        try drain_all(handle, allocator, &var callers, 0);
+        try drain_all(handle, allocator, var callers, 0);
     }
     print("the slow write finished, an offer at a time");
     print(sent == body.len());
+    return;
+}
+
+fn close_streams(
+    var heap: mem::Heap,
+    move streams: array::ResourceArray<net::TcpStream>
+) -> void {
+    var list = move streams;
+    while list.pop() |stream| {
+        stream.deinit();
+    }
+    list.close(var heap);
     return;
 }
 
@@ -90,17 +103,23 @@ fn main() -> Failure!void {
 // Zero is "not right now", which is the poller's cue rather than a failure.
 fn offer(
     handle: Io,
-    served: &var array::Array<net::TcpStream>,
+    var served: array::ResourceArray<net::TcpStream>,
     index: i64,
     body: &string::String,
     from: i64
 ) -> Failure!i64 {
     let bytes = body.as_bytes();
     let length = mem::len(bytes);
-    if served.at_mut(index) |stream| {
-        let wrote = try stream.write_some(handle, bytes[from..length]);
-        return wrote;
-    }
+    if served.take_swap(index) |extracted| {
+        var stream: net::TcpStream = move extracted;
+        if stream.write_some(handle, bytes[from..length]) |wrote| {
+            served.restore_swap(index, move stream);
+            return wrote;
+        } else |err| {
+            served.restore_swap(index, move stream);
+            return err;
+        }
+    } else |_| {}
     return 0;
 }
 
@@ -109,7 +128,7 @@ fn offer(
 fn answer(
     handle: Io,
     allocator: Allocator,
-    served: &var array::Array<net::TcpStream>,
+    var served: array::ResourceArray<net::TcpStream>,
     poller: &var net::Poller,
     ready: i64
 ) -> Failure!void {
@@ -117,7 +136,7 @@ fn answer(
     while index < ready {
         if poller.ready(index) |event| {
             if event.readable {
-                try read_one(handle, allocator, served, event.token);
+                try read_one(handle, allocator, var served, event.token);
             }
         }
         index = index + 1;
@@ -128,14 +147,19 @@ fn answer(
 fn read_one(
     handle: Io,
     allocator: Allocator,
-    served: &var array::Array<net::TcpStream>,
+    var served: array::ResourceArray<net::TcpStream>,
     token: i64
 ) -> Failure!void {
     var said = string::new(allocator);
     defer said.deinit(allocator);
-    if served.at_mut(token) |stream| {
-        let _ = try stream.read_into(handle, allocator, &var said, 64);
-    }
+    if served.take_swap(token) |extracted| {
+        var stream: net::TcpStream = move extracted;
+        if stream.read_into(handle, allocator, &var said, 64) |_| {} else |err| {
+            served.restore_swap(token, move stream);
+            return err;
+        }
+        served.restore_swap(token, move stream);
+    } else |_| {}
     let bytes = said.as_bytes();
     print(bytes);
     return;
@@ -146,12 +170,13 @@ fn read_one(
 fn drain_all(
     handle: Io,
     allocator: Allocator,
-    callers: &var array::Array<net::TcpStream>,
+    var callers: array::ResourceArray<net::TcpStream>,
     index: i64
 ) -> Failure!void {
     var sink = string::new(allocator);
     defer sink.deinit(allocator);
-    if callers.at_mut(index) |caller| {
+    if callers.take_swap(index) |extracted| {
+        var caller: net::TcpStream = move extracted;
         caller.set_read_deadline(net::deadline_in_millis(20));
         var got = caller.read_into(handle, allocator, &var sink, 65536) catch 0;
         while got > 0 {
@@ -159,43 +184,59 @@ fn drain_all(
             got = caller.read_into(handle, allocator, &var sink, 65536) catch 0;
         }
         caller.clear_read_deadline();
-    }
+        callers.restore_swap(index, move caller);
+    } else |_| {}
     return;
 }
 
 fn watch_read(
     handle: Io,
     poller: &var net::Poller,
-    served: &array::Array<net::TcpStream>,
+    var served: array::ResourceArray<net::TcpStream>,
     index: i64
 ) -> Failure!void {
-    if served.at(index) |stream| {
-        try poller.watch_stream(handle, stream, index, net::Interest::Read);
-    }
+    if served.take_swap(index) |extracted| {
+        let stream: net::TcpStream = move extracted;
+        if poller.watch_stream(handle, &stream, index, net::Interest::Read) {} else |err| {
+            served.restore_swap(index, move stream);
+            return err;
+        }
+        served.restore_swap(index, move stream);
+    } else |_| {}
     return;
 }
 
 fn watch_write(
     handle: Io,
     poller: &var net::Poller,
-    served: &array::Array<net::TcpStream>,
+    var served: array::ResourceArray<net::TcpStream>,
     index: i64
 ) -> Failure!void {
-    if served.at(index) |stream| {
-        try poller.watch_stream(handle, stream, index, net::Interest::Write);
-    }
+    if served.take_swap(index) |extracted| {
+        let stream: net::TcpStream = move extracted;
+        if poller.watch_stream(handle, &stream, index, net::Interest::Write) {} else |err| {
+            served.restore_swap(index, move stream);
+            return err;
+        }
+        served.restore_swap(index, move stream);
+    } else |_| {}
     return;
 }
 
 fn speak(
     handle: Io,
-    callers: &var array::Array<net::TcpStream>,
+    var callers: array::ResourceArray<net::TcpStream>,
     index: i64,
     text: []u8
 ) -> Failure!void {
-    if callers.at_mut(index) |caller| {
-        try caller.write_all(handle, text);
-    }
+    if callers.take_swap(index) |extracted| {
+        var caller: net::TcpStream = move extracted;
+        if caller.write_all(handle, text) {} else |err| {
+            callers.restore_swap(index, move caller);
+            return err;
+        }
+        callers.restore_swap(index, move caller);
+    } else |_| {}
     return;
 }
 

@@ -44,10 +44,11 @@ fn main() -> Failure!void {
     var address = try loopback(allocator, port);
     defer address.deinit(allocator);
 
-    var callers = array::new<net::TcpStream>(allocator);
-    defer callers.deinit(allocator);
-    var open = array::new<http::Exchange>(allocator);
-    defer open.deinit(allocator);
+    var heap = mem::heap_from_allocator(allocator);
+    var callers = array::new_resources<net::TcpStream>(var heap);
+    defer close_streams(var heap, move callers);
+    var open = array::new_resources<http::Exchange>(var heap);
+    defer close_exchanges(allocator, var heap, move open);
     var poller = try net::poller_new(handle, 16);
     defer poller.deinit();
 
@@ -56,20 +57,20 @@ fn main() -> Failure!void {
     var index = 0;
     while index < 3 {
         let caller = try connect_to(handle, &address);
-        try callers.append(allocator, move caller);
+        try callers.push(var heap, move caller);
         index = index + 1;
     }
-    try start(handle, allocator, &var callers, 0, "GET /alpha HTTP/1.1");
-    try start(handle, allocator, &var callers, 1, "GET /beta HTTP/1.1");
-    try start(handle, allocator, &var callers, 2, "GET /gamma HTTP/1.1");
+    try start(handle, allocator, var callers, 0, "GET /alpha HTTP/1.1");
+    try start(handle, allocator, var callers, 1, "GET /beta HTTP/1.1");
+    try start(handle, allocator, var callers, 2, "GET /gamma HTTP/1.1");
 
     // Take all three without waiting on any of them.
     var taken = 0;
     while taken < 3 {
         if try server.accept_ready(handle, allocator) |held| {
             let token = open.len();
-            try open.append(allocator, move held);
-            try watch(handle, &var poller, &open, token);
+            try open.push(var heap, move held);
+            try watch(handle, &var poller, var open, token);
             taken = taken + 1;
         }
     }
@@ -78,23 +79,48 @@ fn main() -> Failure!void {
 
     // Nobody has finished a head, so nothing is answerable yet.
     var answered = 0;
-    answered = answered + try serve_ready(handle, allocator, &var poller, &var open);
+    answered = answered + try serve_ready(handle, allocator, &var poller, var open);
     print("answered before anyone finished");
     print(answered);
 
     // They finish in the reverse of the order they connected, and the loop
     // follows the finishing.
-    try finish(handle, allocator, &var callers, 2);
+    try finish(handle, allocator, var callers, 2);
     answered = answered + try wait_for_answer(
-        handle, allocator, &var poller, &var open);
-    try finish(handle, allocator, &var callers, 0);
+        handle, allocator, &var poller, var open);
+    try finish(handle, allocator, var callers, 0);
     answered = answered + try wait_for_answer(
-        handle, allocator, &var poller, &var open);
-    try finish(handle, allocator, &var callers, 1);
+        handle, allocator, &var poller, var open);
+    try finish(handle, allocator, var callers, 1);
     answered = answered + try wait_for_answer(
-        handle, allocator, &var poller, &var open);
+        handle, allocator, &var poller, var open);
     print("answered in total");
     print(answered);
+    return;
+}
+
+fn close_streams(
+    var heap: mem::Heap,
+    move streams: array::ResourceArray<net::TcpStream>
+) -> void {
+    var list = move streams;
+    while list.pop() |stream| {
+        stream.deinit();
+    }
+    list.close(var heap);
+    return;
+}
+
+fn close_exchanges(
+    allocator: Allocator,
+    var heap: mem::Heap,
+    move exchanges: array::ResourceArray<http::Exchange>
+) -> void {
+    var list = move exchanges;
+    while list.pop() |held| {
+        held.deinit(allocator);
+    }
+    list.close(var heap);
     return;
 }
 
@@ -105,11 +131,11 @@ fn wait_for_answer(
     handle: Io,
     allocator: Allocator,
     poller: &var net::Poller,
-    open: &var array::Array<http::Exchange>
+    var open: array::ResourceArray<http::Exchange>
 ) -> Failure!i64 {
     var attempts = 0;
     while attempts < 100 {
-        let answered = try serve_ready(handle, allocator, poller, open);
+        let answered = try serve_ready(handle, allocator, poller, var open);
         if answered > 0 {
             return answered;
         }
@@ -124,7 +150,7 @@ fn serve_ready(
     handle: Io,
     allocator: Allocator,
     poller: &var net::Poller,
-    open: &var array::Array<http::Exchange>
+    var open: array::ResourceArray<http::Exchange>
 ) -> Failure!i64 {
     let count = try poller.wait(handle, net::deadline_in_millis(200));
     var answered = 0;
@@ -132,7 +158,7 @@ fn serve_ready(
     while index < count {
         if poller.ready(index) |event| {
             if event.readable {
-                answered = answered + try step_one(handle, allocator, open, event.token);
+                answered = answered + try step_one(handle, allocator, var open, event.token);
             }
         }
         index = index + 1;
@@ -144,25 +170,34 @@ fn serve_ready(
 fn step_one(
     handle: Io,
     allocator: Allocator,
-    open: &var array::Array<http::Exchange>,
+    var open: array::ResourceArray<http::Exchange>,
     token: i64
 ) -> Failure!i64 {
     var done = false;
     var path = string::new(allocator);
     defer path.deinit(allocator);
-    if open.at_mut(token) |held| {
-        let progress = try held.advance(handle, allocator);
-        done = is_request(progress);
-        if done {
-            try remember_path(allocator, held, &var path);
+    if open.take_swap(token) |extracted| {
+        var held: http::Exchange = move extracted;
+        if held.advance(handle, allocator) |progress| {
+            done = is_request(progress);
+            if done {
+                if remember_path(allocator, &held, &var path) {} else |err| {
+                    open.restore_swap(token, move held);
+                    return err;
+                }
+            }
+        } else |err| {
+            open.restore_swap(token, move held);
+            return err;
         }
-    }
+        open.restore_swap(token, move held);
+    } else |_| {}
     if !done {
         return 0;
     }
     let target = path.as_bytes();
     print(target);
-    try answer(handle, allocator, open, token, target);
+    try answer(handle, allocator, var open, token, target);
     return 1;
 }
 
@@ -190,25 +225,35 @@ fn remember_path(
 fn answer(
     handle: Io,
     allocator: Allocator,
-    open: &var array::Array<http::Exchange>,
+    var open: array::ResourceArray<http::Exchange>,
     token: i64,
     path: []u8
 ) -> Failure!void {
-    if open.at_mut(token) |held| {
-        try held.respond_text(handle, allocator, 200, "text/plain", path);
-    }
+    if open.take_swap(token) |extracted| {
+        var held: http::Exchange = move extracted;
+        if held.respond_text(handle, allocator, 200, "text/plain", path) {} else |err| {
+            open.restore_swap(token, move held);
+            return err;
+        }
+        open.restore_swap(token, move held);
+    } else |_| {}
     return;
 }
 
 fn watch(
     handle: Io,
     poller: &var net::Poller,
-    open: &array::Array<http::Exchange>,
+    var open: array::ResourceArray<http::Exchange>,
     token: i64
 ) -> Failure!void {
-    if open.at(token) |held| {
-        try held.watch_read(handle, poller, token);
-    }
+    if open.take_swap(token) |extracted| {
+        let held: http::Exchange = move extracted;
+        if held.watch_read(handle, poller, token) {} else |err| {
+            open.restore_swap(token, move held);
+            return err;
+        }
+        open.restore_swap(token, move held);
+    } else |_| {}
     return;
 }
 
@@ -216,7 +261,7 @@ fn watch(
 fn start(
     handle: Io,
     allocator: Allocator,
-    callers: &var array::Array<net::TcpStream>,
+    var callers: array::ResourceArray<net::TcpStream>,
     index: i64,
     line: []u8
 ) -> Failure!void {
@@ -225,9 +270,14 @@ fn start(
     try wire.append_bytes(allocator, line);
     try crlf(allocator, &var wire);
     let bytes = wire.as_bytes();
-    if callers.at_mut(index) |caller| {
-        try caller.write_all(handle, bytes);
-    }
+    if callers.take_swap(index) |extracted| {
+        var caller: net::TcpStream = move extracted;
+        if caller.write_all(handle, bytes) {} else |err| {
+            callers.restore_swap(index, move caller);
+            return err;
+        }
+        callers.restore_swap(index, move caller);
+    } else |_| {}
     return;
 }
 
@@ -235,16 +285,21 @@ fn start(
 fn finish(
     handle: Io,
     allocator: Allocator,
-    callers: &var array::Array<net::TcpStream>,
+    var callers: array::ResourceArray<net::TcpStream>,
     index: i64
 ) -> Failure!void {
     var wire = string::new(allocator);
     defer wire.deinit(allocator);
     try crlf(allocator, &var wire);
     let bytes = wire.as_bytes();
-    if callers.at_mut(index) |caller| {
-        try caller.write_all(handle, bytes);
-    }
+    if callers.take_swap(index) |extracted| {
+        var caller: net::TcpStream = move extracted;
+        if caller.write_all(handle, bytes) {} else |err| {
+            callers.restore_swap(index, move caller);
+            return err;
+        }
+        callers.restore_swap(index, move caller);
+    } else |_| {}
     return;
 }
 
