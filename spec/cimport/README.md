@@ -177,7 +177,10 @@ TypeScript の simulator は operator を引数に取る定義を入れ子に呼
 
 ## 残課題
 
-* **F1〜F3 の判断**(findings)。直したら fixture を作り直すと `implemented` が消えます。
+* **F1〜F3 は修正済み**: `compiler/src/internal/cimport/cimport.kizu` は `spec` の忠実な写像
+  (各段の `const` 保持、pointer 戻り値の `?ptr<T>` 化、pointee の `volatile` 拒否)を実装し、
+  `compiler/src/cimport_mbt_test.kizu` と `compiler/tests/mbt/cimport.json` は全既知形と
+  837 本のサンプルを `spec` で検証します。
 * **`quint verify`(Apalache)による網羅検査**。Java が無い環境ではランダム探索だけです。
   状態は 1 手で、入力の空間は有限なので、網羅検査には向いた形です。
 * **comment / 空白 / 改行の位置**は生成していません。
