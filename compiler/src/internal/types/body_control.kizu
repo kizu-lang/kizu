@@ -12,6 +12,7 @@ union MatchTarget {
     Enum(EnumHandle),
     Union(UnionHandle),
     ErrorSet(ErrorSetHandle),
+    Integer(Type),
 }
 
 fn (self: &var Checker) check_if_stmt_ok(
@@ -475,6 +476,9 @@ fn (self: &Checker) tagged_type(name: []u8) -> ?EnumHandle {
 }
 
 fn (self: &Checker) match_target(value_type: Type) -> ?MatchTarget {
+    if self.types.is_integer_fast(value_type) {
+        return MatchTarget::Integer(value_type);
+    }
     if value_type.node |handle| {
         let entry = self.types.entries.at(handle);
         let name = entry.spelling.as_bytes();
@@ -494,6 +498,13 @@ fn (self: &Checker) match_target(value_type: Type) -> ?MatchTarget {
 fn match_error_set(target: MatchTarget) -> ?ErrorSetHandle {
     match target {
         ErrorSet(handle) => return handle,
+        _ => return null,
+    }
+}
+
+fn match_integer_type(target: MatchTarget) -> ?Type {
+    match target {
+        Integer(int_type) => return int_type,
         _ => return null,
     }
 }
@@ -580,7 +591,18 @@ fn (self: &var Checker) check_match_arms(
             }
             wildcard = true;
         } else {
-            if match_error_set(target) |error_handle| {
+            if match_integer_type(target) |int_type| {
+                if try self.check_integer_match_arm(tree, int_type, arm) |problem| {
+                    return move problem;
+                }
+                if seen.contains(tag) {
+                    return try self.duplicate_match_value_error(tag);
+                }
+                try seen.insert(allocator, tag, true);
+            } else if match_error_set(target) |error_handle| {
+                if arm.pattern_kind != ast::MatchPatternKind::Tag {
+                    return try self.match_literal_on_tagged_error(tree, target);
+                }
                 var key = string::new(self.allocator);
                 errdefer key.deinit(self.allocator);
                 if try self.error_match_arm_value(tree, error_handle, arm, &var key) |problem| {
@@ -597,6 +619,9 @@ fn (self: &var Checker) check_match_arms(
                 }
                 try seen.insert(allocator, key_bytes, true);
             } else {
+                if arm.pattern_kind != ast::MatchPatternKind::Tag {
+                    return try self.match_literal_on_tagged_error(tree, target);
+                }
                 if try self.match_payload_type(tree, target, arm, &var payload) |problem| {
                     return move problem;
                 }
@@ -861,7 +886,97 @@ fn (self: &Checker) match_payload_type(
             out.* = empty_type();
             return null;
         },
+        Integer(_) => {
+            out.* = empty_type();
+            return null;
+        },
     }
+}
+
+fn (self: &Checker) check_integer_match_arm(
+    tree: &ast::Ast,
+    int_type: Type,
+    arm: &ast::MatchArm
+) -> !?diagnostic::Diagnostic {
+    let retained_binding = tree.texts.at(arm.binding.node);
+    let binding_bytes = retained_binding.as_bytes();
+    if mem::len(binding_bytes) > 0 {
+        return try self.checker_error_at(
+            "type error", ast::zero_span(), "integer match arm cannot bind payload"
+        );
+    }
+    let retained_tag = tree.texts.at(arm.tag.node);
+    let tag = retained_tag.as_bytes();
+    if arm.pattern_kind == ast::MatchPatternKind::Tag {
+        var message = string::new(self.allocator);
+        errdefer message.deinit(self.allocator);
+        try message.append_bytes(self.allocator, "match on `");
+        try self.append_checker_type(&var message, int_type);
+        try message.append_bytes(self.allocator, "` expects an integer literal or `_`, got `");
+        try message.append_bytes(self.allocator, tag);
+        try message.append_byte(self.allocator, cast<u8>(96));
+        return try self.checker_message_at("type error", ast::zero_span(), move message);
+    }
+    if arm.pattern_kind == ast::MatchPatternKind::Byte {
+        if !self.types.is_text(int_type, "u8") {
+            var message = string::new(self.allocator);
+            errdefer message.deinit(self.allocator);
+            try message.append_bytes(self.allocator, "byte literal match arm requires u8, got ");
+            try self.append_checker_type(&var message, int_type);
+            return try self.checker_message_at("type error", ast::zero_span(), move message);
+        }
+        return null;
+    }
+    if signed_decimal_i64(tag) |value| {
+        if integer_literal_fits_type(&self.types, value, int_type) {
+            return null;
+        }
+    }
+    var message = string::new(self.allocator);
+    errdefer message.deinit(self.allocator);
+    try message.append_bytes(self.allocator, "integer literal `");
+    try message.append_bytes(self.allocator, tag);
+    try message.append_bytes(self.allocator, "` does not fit ");
+    try self.append_checker_type(&var message, int_type);
+    return try self.checker_message_at("type error", ast::zero_span(), move message);
+}
+
+fn signed_decimal_i64(text: []u8) -> ?i64 {
+    let length = mem::len(text);
+    if length == 0 {
+        return null;
+    }
+    if text[0] == cast<u8>(45) {
+        if length == 1 {
+            return null;
+        }
+        if decimal_i64(text[1..length]) |positive| {
+            return 0 - positive;
+        }
+        return null;
+    }
+    return decimal_i64(text);
+}
+
+fn (self: &Checker) duplicate_match_value_error(value: []u8) -> !diagnostic::Diagnostic {
+    var message = string::new(self.allocator);
+    errdefer message.deinit(self.allocator);
+    try message.append_bytes(self.allocator, "duplicate match value `");
+    try message.append_bytes(self.allocator, value);
+    try message.append_byte(self.allocator, cast<u8>(96));
+    return self.checker_message_at("type error", ast::zero_span(), move message);
+}
+
+fn (self: &Checker) match_literal_on_tagged_error(
+    tree: &ast::Ast,
+    target: MatchTarget
+) -> !diagnostic::Diagnostic {
+    var message = string::new(self.allocator);
+    errdefer message.deinit(self.allocator);
+    try message.append_bytes(self.allocator, "match on `");
+    try self.append_match_type_name(&var message, tree, target);
+    try message.append_bytes(self.allocator, "` expects a variant tag, got literal");
+    return self.checker_message_at("type error", ast::zero_span(), move message);
 }
 
 fn (self: &Checker) enum_has_tag(handle: EnumHandle, tag: []u8) -> bool {
@@ -904,6 +1019,9 @@ fn (self: &Checker) append_match_type_name(
                 try out.append_bytes(self.allocator, name);
             }
         },
+        Integer(int_type) => {
+            try self.append_checker_type(out, int_type);
+        },
     }
     return;
 }
@@ -927,6 +1045,12 @@ fn (self: &Checker) match_variant_count(target: MatchTarget) -> i64 {
                 return set.values.len();
             }
             return 0;
+        },
+        Integer(int_type) => {
+            if self.types.is_text(int_type, "u8") {
+                return 256;
+            }
+            return -1;
         },
     }
 }
@@ -967,6 +1091,7 @@ fn (self: &Checker) missing_match_variants(
         ErrorSet(handle) => {
             try self.missing_error_match_values(handle, seen, out);
         },
+        Integer(_) => {},
     }
     return sort::strings(out);
 }
@@ -1187,7 +1312,7 @@ fn (self: &Checker) error_member_origins(
 fn (self: &Checker) match_target_error(value_type: Type) -> !diagnostic::Diagnostic {
     var message = string::new(self.allocator);
     errdefer message.deinit(self.allocator);
-    try message.append_bytes(self.allocator, "match expects enum or union, got ");
+    try message.append_bytes(self.allocator, "match expects enum, union, or integer, got ");
     try self.append_checker_type(&var message, value_type);
     return self.checker_message_at("type error", ast::zero_span(), move message);
 }
@@ -1214,6 +1339,14 @@ fn (self: &Checker) match_not_exhaustive_error(
     target: MatchTarget,
     seen: &map::Map<[]u8, bool>
 ) -> !diagnostic::Diagnostic {
+    if match_integer_type(target) |int_type| {
+        var message = string::new(self.allocator);
+        errdefer message.deinit(self.allocator);
+        try message.append_bytes(self.allocator, "match on `");
+        try self.append_checker_type(&var message, int_type);
+        try message.append_bytes(self.allocator, "` is not exhaustive: add a `_` arm");
+        return self.checker_message_at("type error", ast::zero_span(), move message);
+    }
     var missing = array::new<string::String>(self.allocator);
     defer missing.deinit(self.allocator);
     try self.missing_match_variants(target, seen, &var missing);
@@ -1347,6 +1480,26 @@ fn (self: &var Checker) check_if_expr(
     statement: &ast::IfStmt,
     out: &var Type
 ) -> !?diagnostic::Diagnostic {
+    return self.check_if_expr_with_want(tree, scope, statement, empty_type(), out);
+}
+
+fn (self: &var Checker) check_contextual_if_expr(
+    tree: &var ast::Ast,
+    scope: ScopeHandle,
+    statement: &ast::IfStmt,
+    want: Type,
+    out: &var Type
+) -> !?diagnostic::Diagnostic {
+    return self.check_if_expr_with_want(tree, scope, statement, want, out);
+}
+
+fn (self: &var Checker) check_if_expr_with_want(
+    tree: &var ast::Ast,
+    scope: ScopeHandle,
+    statement: &ast::IfStmt,
+    want: Type,
+    out: &var Type
+) -> !?diagnostic::Diagnostic {
     let condition = statement.condition;
     let consequence = statement.consequence;
     let alternative = statement.alternative;
@@ -1375,12 +1528,31 @@ fn (self: &var Checker) check_if_expr(
         try self.record_capture(tree, right_scope, statement.err_capture, err_capture, tree.statement_span(alternative_block.as_statement()));
     }
     var left = empty_type();
-    if try self.check_block_value(tree, left_scope, consequence, &var left) |problem| {
+    if try self.check_block_value_with_want(tree, left_scope, consequence, want, &var left) |problem| {
         return move problem;
     }
+    var right_want = want;
+    var left_is_literal = false;
+    if same_type(want, empty_type()) {
+        if block_tail_expr(tree, consequence) |tail| {
+            left_is_literal = try self.is_coercible_literal(tree, tail);
+        }
+        if !left_is_literal and self.types.is_numeric_fast(left) {
+            right_want = left;
+        }
+    }
     var right = empty_type();
-    if try self.check_block_value(tree, right_scope, alternative_block, &var right) |problem| {
+    if try self.check_block_value_with_want(tree, right_scope, alternative_block, right_want, &var right) |problem| {
         return move problem;
+    }
+    if !same_type(left, right) and same_type(want, empty_type()) and left_is_literal {
+        if block_tail_expr(tree, consequence) |tail| {
+            var coerced = empty_type();
+            if try self.coerce_contextual_literal(tree, tail, right, left, &var coerced) |problem| {
+                return move problem;
+            }
+            left = coerced;
+        }
     }
     if !same_type(left, right) {
         var message = string::new(self.allocator);
@@ -1395,10 +1567,43 @@ fn (self: &var Checker) check_if_expr(
     return null;
 }
 
-fn (self: &var Checker) check_block_value(
+fn block_tail_expr(tree: &ast::Ast, block: ast::Block) -> ?ast::Expression {
+    let count = block_statement_count(tree, block);
+    if count <= 0 {
+        return null;
+    }
+    let last = block_statement_at(tree, block, count - 1) orelse return null;
+    return stmt_tail_expr(tree, last);
+}
+
+fn stmt_tail_expr(tree: &ast::Ast, statement: ast::Statement) -> ?ast::Expression {
+    match tree.statements.at(statement.node) {
+        Expr(value) => {
+            if value.semicolon {
+                return null;
+            }
+            return value.expr;
+        },
+        Block(_) => return block_tail_expr(tree, ast::Block { node: statement.node, location: statement.span }),
+        _ => return null,
+    }
+}
+
+fn (self: &Checker) is_coercible_literal(tree: &ast::Ast, expression: ast::Expression) -> !bool {
+    if integer_literal_value(tree, expression) |_| {
+        return true;
+    }
+    if try self.float_literal_value(tree, expression) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn (self: &var Checker) check_block_value_with_want(
     tree: &var ast::Ast,
     scope: ScopeHandle,
     block: ast::Block,
+    want: Type,
     out: &var Type
 ) -> !?diagnostic::Diagnostic {
     if self.editor.len() > 0 {
@@ -1408,7 +1613,7 @@ fn (self: &var Checker) check_block_value(
     var index = 0;
     while block_statement_at(tree, block, index) |statement| {
         if index == count - 1 {
-            return self.check_stmt_value(tree, scope, statement, out);
+            return self.check_stmt_value_with_want(tree, scope, statement, want, out);
         }
         var returns = false;
         if try self.check_stmt(
@@ -1440,13 +1645,14 @@ fn block_statement_count(tree: &ast::Ast, block: ast::Block) -> i64 {
     }
 }
 
-fn (self: &var Checker) check_stmt_value(
+fn (self: &var Checker) check_stmt_value_with_want(
     tree: &var ast::Ast,
     scope: ScopeHandle,
     statement: ast::Statement,
+    want: Type,
     out: &var Type
 ) -> !?diagnostic::Diagnostic {
-    if try self.check_stmt_value_form(tree, scope, statement, out) |problem| {
+    if try self.check_stmt_value_form(tree, scope, statement, want, out) |problem| {
         return self.locate_stmt(tree, move problem, statement);
     }
     return null;
@@ -1456,6 +1662,7 @@ fn (self: &var Checker) check_stmt_value_form(
     tree: &var ast::Ast,
     scope: ScopeHandle,
     statement: ast::Statement,
+    want: Type,
     out: &var Type
 ) -> !?diagnostic::Diagnostic {
     match tree.statements.at(statement.node) {
@@ -1467,6 +1674,9 @@ fn (self: &var Checker) check_stmt_value_form(
                 );
             }
             let expression = value.expr;
+            if !same_type(want, empty_type()) {
+                return self.check_contextual_expr(tree, scope, expression, want, out);
+            }
             return self.check_expr(tree, scope, expression, out);
         },
         If(value) => {
@@ -1477,16 +1687,18 @@ fn (self: &var Checker) check_stmt_value_form(
                 capture: value.capture,
                 err_capture: value.err_capture
             };
-            return self.check_if_expr(tree, scope, &copied, out);
+            return self.check_if_expr_with_want(tree, scope, &copied, want, out);
         },
-        Match(value) => return self.check_match_expr(tree, scope, value, out),
+        Match(value) => return self.check_match_expr_with_want(tree, scope, value, want, out),
         Return(_) => return try self.checker_error_at(
             "type error", ast::zero_span(),
             "expression match arm cannot `return`"
         ),
         Block(_) => {
             let child = try self.scopes.new_scope(scope);
-            return self.check_block_value(tree, child, ast::Block { node: statement.node, location: statement.span }, out);
+            return self.check_block_value_with_want(
+                tree, child, ast::Block { node: statement.node, location: statement.span }, want, out
+            );
         },
         _ => return try self.checker_error_at(
             "type error", ast::zero_span(),
@@ -1501,6 +1713,41 @@ fn (self: &var Checker) check_match_expr(
     statement: &ast::MatchStmt,
     out: &var Type
 ) -> !?diagnostic::Diagnostic {
+    return self.check_match_expr_with_want(tree, scope, statement, empty_type(), out);
+}
+
+fn (self: &var Checker) check_contextual_match_expr_node(
+    tree: &var ast::Ast,
+    scope: ScopeHandle,
+    expression: ast::Expression,
+    want: Type,
+    out: &var Type
+) -> !?diagnostic::Diagnostic {
+    match tree.expressions.at(expression.node) {
+        Match(value) => {
+            let value_expr = value.value;
+            let arms = try value.arms.clone(self.allocator);
+            defer arms.deinit(self.allocator);
+            var value_type = empty_type();
+            if try self.check_expr(tree, scope, value_expr, &var value_type) |problem| {
+                return move problem;
+            }
+            value_type = try self.types.borrowed_value_type(value_type);
+            let target = self.match_target(value_type) orelse
+                return try self.match_target_error(value_type);
+            return self.check_match_expr_arms(self.allocator, tree, scope, &arms, target, value_expr, want, out);
+        },
+        _ => return try self.checker_error_at("type error", ast::zero_span(), "unsupported expression"),
+    }
+}
+
+fn (self: &var Checker) check_match_expr_with_want(
+    tree: &var ast::Ast,
+    scope: ScopeHandle,
+    statement: &ast::MatchStmt,
+    want: Type,
+    out: &var Type
+) -> !?diagnostic::Diagnostic {
     let value_expr = statement.value;
     let arms = try statement.arms.clone(self.allocator);
     defer arms.deinit(self.allocator);
@@ -1511,7 +1758,7 @@ fn (self: &var Checker) check_match_expr(
     value_type = try self.types.borrowed_value_type(value_type);
     let target = self.match_target(value_type) orelse
         return try self.match_target_error(value_type);
-    return self.check_match_expr_arms(self.allocator, tree, scope, &arms, target, value_expr, out);
+    return self.check_match_expr_arms(self.allocator, tree, scope, &arms, target, value_expr, want, out);
 }
 
 fn (self: &var Checker) define_match_arm_binding(
@@ -1580,14 +1827,21 @@ fn (self: &var Checker) check_match_expr_arms(
     arms: &array::Array<ast::MatchArm>,
     target: MatchTarget,
     value_expr: ast::Expression,
+    want: Type,
     out: &var Type
 ) -> !?diagnostic::Diagnostic {
     var seen = map::new<[]u8, bool>(self.allocator);
     defer seen.deinit(self.allocator);
     var wildcard = false;
     var result = empty_type();
+    var result_is_literal = false;
     var index = 0;
     while arms.at(index) |arm| {
+        var arm_want = want;
+        if same_type(arm_want, empty_type()) and !result_is_literal and
+            !same_type(result, empty_type()) and self.types.is_numeric_fast(result) {
+            arm_want = result;
+        }
         var got = empty_type();
         if arm.is_wildcard(tree) {
             if try self.validate_wildcard_match_arm(tree, arm, index, arms.len()) |problem| {
@@ -1601,11 +1855,28 @@ fn (self: &var Checker) check_match_expr_arms(
             }
             wildcard = true;
             let child = try self.scopes.new_scope(scope);
-            if try self.check_stmt_value(tree, child, arm.body, &var got) |problem| {
+            if try self.check_stmt_value_with_want(tree, child, arm.body, arm_want, &var got) |problem| {
                 return move problem;
             }
         } else {
-            if match_error_set(target) |error_handle| {
+            if match_integer_type(target) |int_type| {
+                if try self.check_integer_match_arm(tree, int_type, arm) |problem| {
+                    return move problem;
+                }
+                let retained_tag = tree.texts.at(arm.tag.node);
+                let tag = retained_tag.as_bytes();
+                if seen.contains(tag) {
+                    return try self.duplicate_match_value_error(tag);
+                }
+                try seen.insert(allocator, tag, true);
+                let child = try self.scopes.new_scope(scope);
+                if try self.check_stmt_value_with_want(tree, child, arm.body, arm_want, &var got) |problem| {
+                    return move problem;
+                }
+            } else if match_error_set(target) |error_handle| {
+                if arm.pattern_kind != ast::MatchPatternKind::Tag {
+                    return try self.match_literal_on_tagged_error(tree, target);
+                }
                 var key = string::new(self.allocator);
                 errdefer key.deinit(self.allocator);
                 if try self.error_match_arm_value(tree, error_handle, arm, &var key) |problem| {
@@ -1624,11 +1895,14 @@ fn (self: &var Checker) check_match_expr_arms(
                 }
                 try seen.insert(allocator, key_bytes, true);
                 let child = self.scopes.new_scope(scope);
-                if try self.check_stmt_value(tree, try child, arm.body, &var got) |problem| {
+                if try self.check_stmt_value_with_want(tree, try child, arm.body, arm_want, &var got) |problem| {
                     return move problem;
                 }
             } else {
-                if try self.check_match_expr_arm(tree, scope, arm, target, value_expr, &var got) |problem| {
+                if arm.pattern_kind != ast::MatchPatternKind::Tag {
+                    return try self.match_literal_on_tagged_error(tree, target);
+                }
+                if try self.check_match_expr_arm(tree, scope, arm, target, value_expr, arm_want, &var got) |problem| {
                     return move problem;
                 }
                 let retained_tag = tree.texts.at(arm.tag.node);
@@ -1641,9 +1915,44 @@ fn (self: &var Checker) check_match_expr_arms(
                 try seen.insert(allocator, tag, true);
             }
         }
+        var current_is_literal = false;
+        if same_type(want, empty_type()) {
+            if stmt_tail_expr(tree, arm.body) |tail| {
+                current_is_literal = try self.is_coercible_literal(tree, tail);
+            }
+        }
         if index == 0 {
             result = got;
+            result_is_literal = current_is_literal;
         } else {
+            if !same_type(got, result) {
+                if same_type(want, empty_type()) and result_is_literal and self.types.is_numeric_fast(got) {
+                    var prior_idx = 0;
+                    var all_fit = true;
+                    while prior_idx < index {
+                        if arms.at(prior_idx) |prior_arm| {
+                            if stmt_tail_expr(tree, prior_arm.body) |prior_tail| {
+                                var coerced = empty_type();
+                                if try self.coerce_contextual_literal(
+                                    tree, prior_tail, got, result, &var coerced
+                                ) |problem| {
+                                    return move problem;
+                                }
+                                if !same_type(coerced, got) {
+                                    all_fit = false;
+                                }
+                            } else {
+                                all_fit = false;
+                            }
+                        }
+                        prior_idx = prior_idx + 1;
+                    }
+                    if all_fit {
+                        result = got;
+                        result_is_literal = false;
+                    }
+                }
+            }
             if !same_type(got, result) {
                 var message = string::new(self.allocator);
                 errdefer message.deinit(self.allocator);
@@ -1669,11 +1978,12 @@ fn (self: &var Checker) check_match_expr_arm(
     arm: &ast::MatchArm,
     target: MatchTarget,
     value_expr: ast::Expression,
+    want: Type,
     out: &var Type
 ) -> !?diagnostic::Diagnostic {
     if arm.is_wildcard(tree) {
         let child = try self.scopes.new_scope(scope);
-        return self.check_stmt_value(tree, child, arm.body, out);
+        return self.check_stmt_value_with_want(tree, child, arm.body, want, out);
     }
     var payload = empty_type();
     if try self.match_payload_type(tree, target, arm, &var payload) |problem| {
@@ -1689,5 +1999,5 @@ fn (self: &var Checker) check_match_expr_arm(
         }
         try self.record_capture(tree, arm_scope, arm.binding, binding, tree.statement_span(arm.body));
     }
-    return self.check_stmt_value(tree, arm_scope, arm.body, out);
+    return self.check_stmt_value_with_want(tree, arm_scope, arm.body, want, out);
 }
