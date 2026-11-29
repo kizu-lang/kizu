@@ -1717,47 +1717,105 @@ fn fuse_zero_tests(allocator: Allocator, func: &var MFunction) -> !void {
     return;
 }
 
+fn unique_predecessor(func: &MFunction, target: i64) -> i64 {
+    if target <= 0 {
+        return 0 - 1;
+    }
+    let nb = func.blocks.len();
+    if nb > 256 {
+        return 0 - 1;
+    }
+    var found = 0 - 1;
+    var b = 0;
+    while b < nb {
+        for 0..2 |pos| {
+            if func.successor(b, pos) == target {
+                if found >= 0 {
+                    return 0 - 1;
+                }
+                found = b;
+            }
+        }
+        b = b + 1;
+    }
+    return found;
+}
+
 fn fold_constant_branches(func: &var MFunction) -> bool {
     var folded = false;
+    let nb = func.blocks.len();
     var block_id = 0;
-    while func.blocks.at_mut(block_id) |block| {
+    while block_id < nb {
+        let here = block_id;
         block_id = block_id + 1;
-        if block.term != Term::Zero and block.term != Term::NonZero {
+        var term = Term::Open;
+        var treg = reg_none();
+        if func.blocks.at(here) |block| {
+            term = block.term;
+            treg = block.treg;
+        }
+        if term != Term::Zero and term != Term::NonZero {
             continue;
         }
-        if !is_vreg(block.treg) {
+        if !is_vreg(treg) {
             continue;
         }
-        var target = block.treg;
-        var index = block.insts.len() - 1;
-        while index >= 0 {
-            let inst = block.insts.get_or_panic(index);
-            index = index - 1;
-            if inst.op == MOp::ParCopy or inst.op == MOp::Call or inst.op == MOp::CallReg {
-                break;
-            }
-            if !writes_rd(inst.op) or inst.rd != target {
-                continue;
-            }
-            if inst.op == MOp::Mov {
-                if inst.rn == reg_zr() {
-                    let taken = block.term == Term::Zero;
-                    if !taken {
-                        block.succ0 = block.succ1;
+        var target = treg;
+        var cur = here;
+        var hops = 0;
+        var known = 0;
+        while cur >= 0 {
+            var resolved = false;
+            if func.blocks.at(cur) |block| {
+                var index = block.insts.len() - 1;
+                while index >= 0 {
+                    let inst = block.insts.get_or_panic(index);
+                    index = index - 1;
+                    if inst.op == MOp::ParCopy {
+                        resolved = true;
+                        break;
                     }
-                    block.term = Term::Jump;
-                    block.succ1 = 0 - 1;
-                    block.treg = reg_none();
-                    folded = true;
+                    if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                        continue;
+                    }
+                    if !writes_rd(inst.op) or inst.rd != target {
+                        continue;
+                    }
+                    if inst.op == MOp::Mov {
+                        if inst.rn == reg_zr() {
+                            known = 1;
+                            resolved = true;
+                            break;
+                        }
+                        if is_vreg(inst.rn) {
+                            target = inst.rn;
+                            continue;
+                        }
+                    }
+                    if inst.op == MOp::MovImm {
+                        if inst.imm == 0 {
+                            known = 1;
+                        } else {
+                            known = 2;
+                        }
+                    }
+                    resolved = true;
                     break;
                 }
-                if is_vreg(inst.rn) {
-                    target = inst.rn;
-                    continue;
-                }
             }
-            if inst.op == MOp::MovImm {
-                let zero = inst.imm == 0;
+            if resolved or hops >= 4 {
+                break;
+            }
+            let pred = unique_predecessor(func, cur);
+            if pred < 0 or pred == cur or pred == here {
+                break;
+            }
+            cur = pred;
+            hops = hops + 1;
+        }
+        if known != 0 {
+            if func.blocks.at_mut(here) |block| {
+                let zero = known == 1;
                 let taken = (block.term == Term::Zero) == zero;
                 if !taken {
                     block.succ0 = block.succ1;
@@ -1767,7 +1825,6 @@ fn fold_constant_branches(func: &var MFunction) -> bool {
                 block.treg = reg_none();
                 folded = true;
             }
-            break;
         }
     }
     return folded;
@@ -2212,8 +2269,10 @@ fn run_passes(allocator: Allocator, func: &var MFunction, arch: Arch) -> !void {
     try fold_indexed_addresses(allocator, func, arch);
     try remove_dead(allocator, func);
     if try promote_slots(allocator, func) {
-        if fold_constant_branches(func) {
+        var pass = 0;
+        while pass < 2 and fold_constant_branches(func) {
             try clear_unreachable(allocator, func);
+            pass = pass + 1;
         }
         thread_empty_jumps(func);
     }

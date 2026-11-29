@@ -44,12 +44,63 @@ pub fn clone_function(allocator: Allocator, source: &MFunction) -> !MFunction {
     return move copy;
 }
 
-fn inlinable(func: &MFunction) -> bool {
-    if func.is_main {
-        return false;
+fn has_cycle(allocator: Allocator, func: &MFunction) -> !bool {
+    let nb = func.blocks.len();
+    var state = array::new<i64>(allocator);
+    defer state.deinit(allocator);
+    var next = array::new<i64>(allocator);
+    defer next.deinit(allocator);
+    for 0..nb |_b| {
+        try state.append(allocator, 0);
+        try next.append(allocator, 0);
     }
+    var stack = array::new<i64>(allocator);
+    defer stack.deinit(allocator);
+    for 0..nb |root| {
+        if state.get_or_panic(root) != 0 {
+            continue;
+        }
+        try state.set(root, 1);
+        try stack.append(allocator, root);
+        while stack.len() > 0 {
+            let top = stack.len() - 1;
+            let b = stack.get_or_panic(top);
+            let pos = next.get_or_panic(b);
+            if pos < 2 {
+                try next.set(b, pos + 1);
+                let succ = func.successor(b, pos);
+                if succ >= 0 and succ < nb {
+                    let s = state.get_or_panic(succ);
+                    if s == 1 {
+                        return true;
+                    }
+                    if s == 0 {
+                        try state.set(succ, 1);
+                        try stack.append(allocator, succ);
+                    }
+                }
+                continue;
+            }
+            try state.set(b, 2);
+            try stack.truncate(allocator, top);
+        }
+    }
+    return false;
+}
+
+fn classify_inlinable(allocator: Allocator, func: &MFunction, symbol: ir::Name) -> !i64 {
+    if func.is_main {
+        return 0;
+    }
+    let own = ir::name_id(symbol);
     var size = 0;
+    var hot_size = 0;
     var hot_blocks = 0;
+    var hot_calls = 0;
+    var cold_calls = 0;
+    var has_call_reg = false;
+    var has_vector = false;
+    var self_recursive = false;
     var reads_stack_args = false;
     var touches_out_words = false;
     var index = 0;
@@ -68,19 +119,52 @@ fn inlinable(func: &MFunction) -> bool {
             if fails {
                 continue;
             }
-            if inst.op == MOp::Call or inst.op == MOp::CallReg {
-                return false;
-            }
             if inst.rn == reg_sp() {
                 touches_out_words = true;
             }
+            if is_vector(inst.op) {
+                has_vector = true;
+            }
+            if inst.op == MOp::CallReg {
+                has_call_reg = true;
+            } else if inst.op == MOp::Call {
+                if ir::name_id(inst.sym) == own {
+                    self_recursive = true;
+                }
+                if block.cold {
+                    cold_calls = cold_calls + 1;
+                } else {
+                    hot_calls = hot_calls + 1;
+                }
+            }
             size = size + 1;
+            if !block.cold {
+                hot_size = hot_size + 1;
+            }
         }
     }
-    if reads_stack_args and touches_out_words {
-        return false;
+    if hot_calls == 0 and cold_calls == 0 and !has_call_reg {
+        if reads_stack_args and touches_out_words {
+            return 0;
+        }
+        if size <= inline_size() and hot_blocks <= inline_blocks() and func.blocks.len() <= 2 * inline_blocks() {
+            return 1;
+        }
+        return 0;
     }
-    return size <= inline_size() and hot_blocks <= inline_blocks() and func.blocks.len() <= 2 * inline_blocks();
+    if has_call_reg or self_recursive or has_vector or reads_stack_args {
+        return 0;
+    }
+    if hot_calls > 1 or cold_calls > 2 {
+        return 0;
+    }
+    if hot_size > wrapper_hot_size() or size > wrapper_total_size() or func.blocks.len() > wrapper_blocks() {
+        return 0;
+    }
+    if try has_cycle(allocator, func) {
+        return 0;
+    }
+    return 2;
 }
 
 fn inline_size() -> i64 {
@@ -95,28 +179,56 @@ fn inline_sites() -> i64 {
     return 64;
 }
 
+fn wrapper_hot_size() -> i64 {
+    return 32;
+}
+
+fn wrapper_total_size() -> i64 {
+    return 48;
+}
+
+fn wrapper_blocks() -> i64 {
+    return 12;
+}
+
+fn wrapper_sites() -> i64 {
+    return 16;
+}
+
+fn wrapper_caller_max_blocks() -> i64 {
+    return 256;
+}
+
 pub struct Inliner {
     by_symbol: map::Map<i64, i64>,
     bodies: array::Array<MFunction>,
+    has_calls: array::Array<bool>,
 }
 
 pub fn new_inliner(allocator: Allocator) -> Inliner {
-    return Inliner { by_symbol: map::new<i64, i64>(allocator), bodies: array::new<MFunction>(allocator) };
+    return Inliner {
+        by_symbol: map::new<i64, i64>(allocator),
+        bodies: array::new<MFunction>(allocator),
+        has_calls: array::new<bool>(allocator)
+    };
 }
 
 pub fn (self: Inliner) deinit(allocator: Allocator) -> void {
     self.by_symbol.deinit(allocator);
     self.bodies.deinit(allocator);
+    self.has_calls.deinit(allocator);
 }
 
 pub fn (self: &var Inliner) remember(allocator: Allocator, func: &MFunction, symbol: ir::Name) -> !void {
-    if !inlinable(func) {
+    let kind = try classify_inlinable(allocator, func, symbol);
+    if kind == 0 {
         return;
     }
     var body = try clone_function(allocator, func);
     errdefer body.deinit(allocator);
     try self.by_symbol.insert(allocator, ir::name_id(symbol), self.bodies.len());
     try self.bodies.append(allocator, move body);
+    try self.has_calls.append(allocator, kind == 2);
     return;
 }
 
@@ -202,19 +314,26 @@ fn add_edge(allocator: Allocator, edges: &var array::Array<i64>, target: i64) ->
 pub fn (self: &Inliner) inline_into(allocator: Allocator, func: &var MFunction, symbol: ir::Name) -> !void {
     let own = ir::name_id(symbol);
     var budget = inline_sites();
+    var wrapper_budget = wrapper_sites();
     while budget > 0 {
         var found_block = 0 - 1;
         var found_inst = 0 - 1;
         var callee = 0 - 1;
+        var callee_is_wrapper = false;
+        let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
         var block_id = 0;
         while func.blocks.at(block_id) |block| {
             var inst_index = 0;
             while block.insts.at(inst_index) |inst| {
                 if inst.op == MOp::Call and found_block < 0 and ir::name_id(inst.sym) != own {
                     if self.by_symbol.get(ir::name_id(inst.sym)) |target| {
-                        found_block = block_id;
-                        found_inst = inst_index;
-                        callee = target;
+                        let is_wrapper = self.has_calls.get_or_panic(target);
+                        if !is_wrapper or (allow_wrapper and !block.cold) {
+                            found_block = block_id;
+                            found_inst = inst_index;
+                            callee = target;
+                            callee_is_wrapper = is_wrapper;
+                        }
                     }
                 }
                 inst_index = inst_index + 1;
@@ -225,16 +344,19 @@ pub fn (self: &Inliner) inline_into(allocator: Allocator, func: &var MFunction, 
             break;
         }
         budget = budget - 1;
+        if callee_is_wrapper {
+            wrapper_budget = wrapper_budget - 1;
+        }
         if self.bodies.at(callee) |source| {
             let body = try clone_function(allocator, source);
             defer body.deinit(allocator);
-            try splice(allocator, func, found_block, found_inst, &body);
+            try splice(allocator, func, found_block, found_inst, &body, callee_is_wrapper);
         }
     }
     return;
 }
 
-fn splice(allocator: Allocator, func: &var MFunction, block: i64, at: i64, callee: &MFunction) -> !void {
+fn splice(allocator: Allocator, func: &var MFunction, block: i64, at: i64, callee: &MFunction, callee_has_calls: bool) -> !void {
     let vreg_base = func.vregs;
     let slot_base = func.slots.len();
     let copy_base = func.copies.len();
@@ -322,7 +444,11 @@ fn splice(allocator: Allocator, func: &var MFunction, block: i64, at: i64, calle
     if callee.out_words > func.out_words {
         func.out_words = callee.out_words;
     }
-    try untie_seams(allocator, func, block, block_base, continuation);
+    if callee_has_calls {
+        try untie_call_seams(allocator, func, block, block_base, continuation);
+    } else {
+        try untie_seams(allocator, func, block, block_base, continuation);
+    }
     var calls = false;
     index = 0;
     while func.blocks.at(index) |node| {
@@ -633,4 +759,344 @@ fn parcopy_touches(copies: &array::Array<Copy>, inst: &MInst, mask: i64) -> bool
         }
     }
     return false;
+}
+
+fn call_read_mask(inst: &MInst) -> i64 {
+    var mask = 0;
+    if inst.op == MOp::Call or inst.op == MOp::CallReg {
+        var arg = 0;
+        while arg < inst.imm and arg < 9 {
+            mask = mask | (1 << arg);
+            arg = arg + 1;
+        }
+        if inst.ra != reg_none() {
+            mask = mask | (1 << 8);
+        }
+        if inst.op == MOp::CallReg and inst.rn >= 0 and inst.rn < 9 {
+            mask = mask | (1 << inst.rn);
+        }
+    }
+    return mask;
+}
+
+fn block_exposes_reg(allocator: Allocator, func: &MFunction, block_id: i64, r: i64, buf: &var array::Array<i64>) -> !bool {
+    let bit = 1 << r;
+    if func.blocks.at(block_id) |block| {
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                return (call_read_mask(inst) & bit) != 0;
+            }
+            try reads(inst, buf, allocator, &func.copies);
+            if (seam_mask(buf) & bit) != 0 {
+                return true;
+            }
+            if inst.op == MOp::ParCopy {
+                var ci = 0;
+                while ci < inst.imm {
+                    let copy = func.copies.get_or_panic(inst.slot + ci);
+                    ci = ci + 1;
+                    if copy.dst == r {
+                        return false;
+                    }
+                }
+            } else if writes_rd(inst.op) and inst.rd == r {
+                return false;
+            }
+        }
+        if block.treg == r {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn rename_reads_prefix(allocator: Allocator, func: &var MFunction, block_id: i64, limit: i64, from: i64, read_as: i64) -> !void {
+    var copy_slots = array::new<i64>(allocator);
+    defer copy_slots.deinit(allocator);
+    if func.blocks.at_mut(block_id) |block| {
+        var index = 0;
+        while index < limit and index < block.insts.len() {
+            var inst = block.insts.get_or_panic(index);
+            let stores = inst.op == MOp::Store or inst.op == MOp::StoreIdx;
+            if stores and inst.rd == from {
+                inst.rd = read_as;
+            }
+            if inst.rn == from {
+                inst.rn = read_as;
+            }
+            if inst.rm == from {
+                inst.rm = read_as;
+            }
+            if inst.ra == from {
+                inst.ra = read_as;
+            }
+            try block.insts.set(index, inst);
+            if inst.op == MOp::ParCopy {
+                for 0..inst.imm |offset| {
+                    try copy_slots.append(allocator, inst.slot + offset);
+                }
+            }
+            index = index + 1;
+        }
+    }
+    var index = 0;
+    while copy_slots.get(index) |slot| {
+        index = index + 1;
+        var copy = func.copies.get_or_panic(slot);
+        if !copy.src_imm and copy.src == from {
+            copy.src = read_as;
+            try func.copies.set(slot, copy);
+        }
+    }
+    return;
+}
+
+fn untie_call_seams(allocator: Allocator, func: &var MFunction, caller: i64, first: i64, continuation: i64) -> !void {
+    var buf = array::new<i64>(allocator);
+    defer buf.deinit(allocator);
+    var first_reentered = false;
+    var b = first;
+    while b < continuation {
+        if func.blocks.at(b) |blk| {
+            if blk.succ0 == first or blk.succ1 == first {
+                first_reentered = true;
+            }
+        }
+        b = b + 1;
+    }
+    if !first_reentered {
+        var def_at = array::new<i64>(allocator);
+        defer def_at.deinit(allocator);
+        for 0..9 |_r| {
+            try def_at.append(allocator, 0 - 1);
+        }
+        if func.blocks.at(caller) |block| {
+            var index = block.insts.len() - 1;
+            while index >= 0 {
+                let inst = block.insts.get_or_panic(index);
+                if inst.op == MOp::ParCopy or inst.op == MOp::Call or inst.op == MOp::CallReg {
+                    break;
+                }
+                try reads(&inst, &var buf, allocator, &func.copies);
+                if seam_mask(&buf) != 0 {
+                    break;
+                }
+                if writes_rd(inst.op) and inst.rd >= 0 and inst.rd < 9 and def_at.get_or_panic(inst.rd) < 0 {
+                    try def_at.set(inst.rd, index);
+                }
+                index = index - 1;
+            }
+        }
+        for 0..9 |r| {
+            let caller_def = def_at.get_or_panic(r);
+            if caller_def < 0 {
+                continue;
+            }
+            let bit = 1 << r;
+            var stop = 0;
+            var killed = false;
+            var read_count = 0;
+            var ok = true;
+            var first_treg = reg_none();
+            if func.blocks.at(first) |block| {
+                stop = block.insts.len();
+                first_treg = block.treg;
+                var ii = 0;
+                while block.insts.at(ii) |inst| {
+                    if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                        if (call_read_mask(inst) & bit) != 0 {
+                            ok = false;
+                        } else {
+                            killed = true;
+                            stop = ii;
+                        }
+                        break;
+                    }
+                    if inst.op == MOp::ParCopy {
+                        var p_reads = false;
+                        var p_writes = false;
+                        var ci = 0;
+                        while ci < inst.imm {
+                            let copy = func.copies.get_or_panic(inst.slot + ci);
+                            ci = ci + 1;
+                            if copy.dst == r {
+                                p_writes = true;
+                            }
+                            if !copy.src_imm and copy.src == r {
+                                p_reads = true;
+                            }
+                        }
+                        if p_writes {
+                            if p_reads {
+                                ok = false;
+                            } else {
+                                killed = true;
+                                stop = ii;
+                            }
+                            break;
+                        }
+                        if p_reads {
+                            read_count = read_count + 1;
+                        }
+                        ii = ii + 1;
+                        continue;
+                    }
+                    try reads(inst, &var buf, allocator, &func.copies);
+                    let r_read = (seam_mask(&buf) & bit) != 0;
+                    let r_write = writes_rd(inst.op) and inst.rd == r;
+                    if r_write {
+                        if r_read {
+                            ok = false;
+                        } else {
+                            killed = true;
+                            stop = ii;
+                        }
+                        break;
+                    }
+                    if r_read {
+                        read_count = read_count + 1;
+                    }
+                    ii = ii + 1;
+                }
+            }
+            if !ok or read_count == 0 {
+                continue;
+            }
+            if !killed {
+                if first_treg == r {
+                    continue;
+                }
+                var exposed = false;
+                var scan = first + 1;
+                while scan < continuation {
+                    if try block_exposes_reg(allocator, func, scan, r, &var buf) {
+                        exposed = true;
+                        break;
+                    }
+                    scan = scan + 1;
+                }
+                if !exposed {
+                    exposed = try block_exposes_reg(allocator, func, continuation, r, &var buf);
+                }
+                if exposed {
+                    continue;
+                }
+            }
+            let fresh = func.new_vreg();
+            if func.blocks.at_mut(caller) |block| {
+                var inst = block.insts.get_or_panic(caller_def);
+                inst.rd = fresh;
+                try block.insts.set(caller_def, inst);
+            }
+            try rename_reads_prefix(allocator, func, first, stop, r, fresh);
+        }
+    }
+    var ret_blocks = array::new<i64>(allocator);
+    defer ret_blocks.deinit(allocator);
+    var ret_defs = array::new<i64>(allocator);
+    defer ret_defs.deinit(allocator);
+    for 0..2 |r| {
+        let bit = 1 << r;
+        var cont_reads = 0;
+        var stop_cont = 0;
+        var settled = false;
+        var stopped = false;
+        if func.blocks.at(continuation) |block| {
+            stop_cont = block.insts.len();
+            var ii = 0;
+            while block.insts.at(ii) |inst| {
+                if inst.op == MOp::ParCopy and parcopy_touches(&func.copies, inst, bit) {
+                    stopped = true;
+                    break;
+                }
+                if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                    if (call_read_mask(inst) & bit) != 0 {
+                        stopped = true;
+                    } else {
+                        stop_cont = ii;
+                        settled = true;
+                    }
+                    break;
+                }
+                try reads(inst, &var buf, allocator, &func.copies);
+                let r_read = (seam_mask(&buf) & bit) != 0;
+                let r_write = writes_rd(inst.op) and inst.rd == r;
+                if r_read and r_write {
+                    stopped = true;
+                    break;
+                }
+                if r_read {
+                    cont_reads = cont_reads + 1;
+                }
+                if r_write {
+                    stop_cont = ii;
+                    settled = true;
+                    break;
+                }
+                ii = ii + 1;
+            }
+            if !stopped and !settled and block.term != Term::Return and block.treg != r {
+                settled = true;
+            }
+        }
+        if stopped or !settled or cont_reads == 0 {
+            continue;
+        }
+        ret_blocks.clear(allocator);
+        ret_defs.clear(allocator);
+        var ok = true;
+        var scan = first;
+        while scan < continuation {
+            if func.blocks.at(scan) |block| {
+                if block.succ0 == continuation or block.succ1 == continuation {
+                    if block.term != Term::Jump or block.succ0 != continuation {
+                        ok = false;
+                        break;
+                    }
+                    var found = 0 - 1;
+                    var ii = block.insts.len() - 1;
+                    while ii >= 0 {
+                        let inst = block.insts.get_or_panic(ii);
+                        if inst.op == MOp::ParCopy or inst.op == MOp::Call or inst.op == MOp::CallReg {
+                            break;
+                        }
+                        try reads(&inst, &var buf, allocator, &func.copies);
+                        if (seam_mask(&buf) & bit) != 0 {
+                            break;
+                        }
+                        if writes_rd(inst.op) and inst.rd == r {
+                            found = ii;
+                            break;
+                        }
+                        ii = ii - 1;
+                    }
+                    if found < 0 {
+                        ok = false;
+                        break;
+                    }
+                    try ret_blocks.append(allocator, scan);
+                    try ret_defs.append(allocator, found);
+                }
+            }
+            scan = scan + 1;
+        }
+        if !ok or ret_blocks.len() == 0 {
+            continue;
+        }
+        let result = func.new_vreg();
+        var ri = 0;
+        while ret_blocks.get(ri) |rb| {
+            let def_idx = ret_defs.get_or_panic(ri);
+            ri = ri + 1;
+            if func.blocks.at_mut(rb) |block| {
+                var inst = block.insts.get_or_panic(def_idx);
+                inst.rd = result;
+                try block.insts.set(def_idx, inst);
+            }
+        }
+        try rename_reads_prefix(allocator, func, continuation, stop_cont, r, result);
+    }
+    return;
 }
