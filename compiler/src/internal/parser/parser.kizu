@@ -1386,13 +1386,10 @@ fn (var self: Parser) parse_struct_field(var r: mem::Region, var tree: ast::Ast)
         return null;
     }
     self.next_token(var r);
-    var borrow = false;
-    var mut_borrow = false;
     if self.current_kind() == token::Kind::Amp {
-        borrow = true;
+        self.error_text(var r, "first-class borrow type `&T` / `&var T` was removed; store owned values or handles in structs");
         self.next_token(var r);
         if self.current_kind() == token::Kind::Var {
-            mut_borrow = true;
             self.next_token(var r);
         }
     }
@@ -1403,8 +1400,8 @@ fn (var self: Parser) parse_struct_field(var r: mem::Region, var tree: ast::Ast)
             name: name,
             doc: doc,
             type_name: type_name,
-            borrow: borrow,
-            mut_borrow: mut_borrow,
+            borrow: false,
+            mut_borrow: false,
             public: public,
             span: span_through(first, token_span_at(self))
         };
@@ -1484,7 +1481,7 @@ fn (var self: Parser) parse_return_clause(
     }
     self.next_token(var r);
     self.next_token(var r);
-    let parsed = self.parse_type_name(var r, var tree);
+    let parsed = self.parse_return_type_name(var r, var tree);
     signature.return_type = parsed;
     if parsed |_| {
         if self.peek_kind() == token::Kind::Ident and
@@ -1564,17 +1561,12 @@ fn (var self: Parser) parse_params_into(
             return;
         }
         self.next_token(var r);
-        var borrow = mode == ast::ParamMode::Let or mode == ast::ParamMode::Var;
-        var mut_borrow = mode == ast::ParamMode::Var;
+        let borrow = mode == ast::ParamMode::Let or mode == ast::ParamMode::Var;
+        let mut_borrow = mode == ast::ParamMode::Var;
         if self.cur_kind == token::Kind::Amp {
-            if mode != ast::ParamMode::Default {
-                self.error_text(var r, "parameter mode cannot be combined with `&` borrow type");
-                return;
-            }
-            borrow = true;
+            self.error_text(var r, "borrow parameter `&T` / `&var T` was removed; use MVS `let x: T` or `var x: T`");
             self.next_token(var r);
             if self.cur_kind == token::Kind::Var {
-                mut_borrow = true;
                 self.next_token(var r);
             }
         }
@@ -3290,18 +3282,14 @@ fn (var self: Parser) parse_borrow_prefix_expression(
     var r: mem::Region,
     var tree: ast::Ast
 ) -> ast::Expression {
+    let span = token_span_at(self);
+    self.error_text(var r, "borrow expression `&x` / `&var x` was removed; pass `x` or `var x` directly or use `with place |var x| { ... }`");
     self.next_token(var r);
-    var slot = 15;
     if self.cur_kind == token::Kind::Var {
-        slot = 20;
         self.next_token(var r);
     }
-    let retained_operator = tree.operator_text(var r, slot);
-    let right = self.parse_expression(var r, var tree, prefix_precedence());
-    return tree.add_non_ident_expression(var r, ast::ExpressionNode::Prefix(ast::PrefixExpr {
-        operator: retained_operator,
-        right: right
-    }));
+    let _ = self.parse_expression(var r, var tree, prefix_precedence());
+    return tree.add_recovered_expression(var r, span);
 }
 
 fn (var self: Parser) parse_unary_prefix_expression(
@@ -3520,6 +3508,10 @@ fn (var self: Parser) parse_binary_expr(
     let operator_span = self.current_ascii_span();
     let binding_power = precedence(op_kind);
     self.next_token(var r);
+    if op_kind == token::Kind::Amp and self.cur_kind == token::Kind::Amp {
+        self.error_text(var r, "`&&` is not an operator; logical and is written `and`");
+        self.next_token(var r);
+    }
     let right = self.parse_expression(var r, var tree, binding_power);
     return tree.add_non_ident_expression(var r, ast::ExpressionNode::Binary(
         ast::BinaryExpr {
@@ -4069,6 +4061,28 @@ fn (var self: Parser) parse_variant_capture(
     return move captures;
 }
 
+fn (var self: Parser) parse_return_type_name(var r: mem::Region, var tree: ast::Ast) -> ?typ::Type {
+    if self.cur_kind == token::Kind::Amp {
+        var builder = typ::new_builder(var r);
+        let parsed = self.parse_return_borrow_type(var r, var builder);
+        if parsed |root| {
+            return typ::finish_builder(var r, move builder, var tree.types, root);
+        }
+        return null;
+    }
+    if self.cur_kind == token::Kind::Question and self.peek_kind_val == token::Kind::Amp {
+        var builder = typ::new_builder(var r);
+        self.next_token(var r);
+        let parsed = self.parse_return_borrow_type(var r, var builder);
+        if parsed |inner| {
+            let opt = builder.add(var r, typ::Node::Optional(typ::Optional { elem: inner }));
+            return typ::finish_builder(var r, move builder, var tree.types, opt);
+        }
+        return null;
+    }
+    return self.parse_type_name(var r, var tree);
+}
+
 fn (var self: Parser) parse_type_name(var r: mem::Region, var tree: ast::Ast) -> ?typ::Type {
     if self.type_site_base < 0 and self.cur_kind == token::Kind::Ident {
         let peek = self.peek_kind_val;
@@ -4178,8 +4192,8 @@ fn (var self: Parser) parse_func_type_with(
                     mode = typ::ParamMode::Move;
                     self.next_token(var r);
                 }
-                if mode != typ::ParamMode::Default and self.current_kind() == token::Kind::Amp {
-                    self.error_text(var r, "parameter mode cannot be combined with `&` borrow type");
+                if self.current_kind() == token::Kind::Amp {
+                    self.error_text(var r, "borrow parameter `&T` / `&var T` was removed; use MVS `fn(T)` or `fn(var T)`");
                     return null;
                 }
                 let parsed = self.parse_type_node(var r, var builder);
@@ -4244,6 +4258,18 @@ fn (var self: Parser) parse_error_union_type(
 }
 
 fn (var self: Parser) parse_borrow_type(
+    var r: mem::Region,
+    var builder: typ::Builder
+) -> ?arena::Handle<typ::Node> {
+    self.error_text(var r, "first-class borrow type `&T` / `&var T` was removed; use MVS `let x: T`, `var x: T`, `fn(var T)`, or `with place |var x| { ... }`");
+    self.next_token(var r);
+    if self.current_kind() == token::Kind::Var {
+        self.next_token(var r);
+    }
+    return self.parse_type_node(var r, var builder);
+}
+
+fn (var self: Parser) parse_return_borrow_type(
     var r: mem::Region,
     var builder: typ::Builder
 ) -> ?arena::Handle<typ::Node> {
