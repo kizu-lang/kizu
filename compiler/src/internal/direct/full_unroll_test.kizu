@@ -1,0 +1,222 @@
+import compiler::internal::ir;
+import std::array;
+import std::mem;
+import std::testing;
+
+fn fu_has_backedge(allocator: Allocator, func: &MFunction) -> !bool {
+    var order = array::new<i64>(allocator);
+    defer order.deinit(allocator);
+    try reverse_postorder(allocator, func, &var order);
+    var place = array::new<i64>(allocator);
+    defer place.deinit(allocator);
+    for 0..func.blocks.len() |_i| {
+        try place.append(allocator, 0 - 1);
+    }
+    var oi = 0;
+    while order.get(oi) |b| {
+        try place.set(b, oi);
+        oi = oi + 1;
+    }
+    return has_rpo_backedge(func, &order, &place);
+}
+
+test "full_unroll_loops unrolls small constant-trip frame buffer loop and folds offsets" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let slot = try func.add_slot(allocator, 40, 8);
+        let entry = try func.add_block(allocator);
+        let body = try func.add_block(allocator);
+        let exit_b = try func.add_block(allocator);
+        let base = func.new_vreg();
+        let stride = func.new_vreg();
+        let iv = func.new_vreg();
+        let ptr = func.new_vreg();
+        let val = func.new_vreg();
+        let inc = func.new_vreg();
+        let iv_next = func.new_vreg();
+        try func.emit(allocator, entry, frame_addr_inst(base, slot, 0));
+        try func.emit(allocator, entry, mov_imm_inst(stride, 8));
+        try emit_parcopy1(allocator, &var func, entry, iv, reg_none(), 0, true);
+        try func.emit(allocator, entry, cmp_imm_inst(iv, 5));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        try func.emit(allocator, body, madd_inst(ptr, iv, stride, base));
+        try func.emit(allocator, body, load_inst(val, ptr, 0, 8, false));
+        try func.emit(allocator, body, add_imm_inst(inc, val, 1));
+        try func.emit(allocator, body, store_inst(inc, ptr, 0, 8));
+        try func.emit(allocator, body, add_imm_inst(iv_next, iv, 1));
+        try emit_parcopy1(allocator, &var func, body, iv, iv_next, 0, false);
+        try func.emit(allocator, body, cmp_imm_inst(iv, 5));
+        func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(try full_unroll_loops(allocator, &var func, arch));
+        testing::expect(!(try fu_has_backedge(allocator, &func)));
+        var frame_stores = 0;
+        var off_sum = 0;
+        var bi = 0;
+        while func.blocks.at(bi) |blk| {
+            bi = bi + 1;
+            var ii = 0;
+            while blk.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst.op == MOp::Store and inst.rn == reg_frame() and inst.slot == slot {
+                    frame_stores = frame_stores + 1;
+                    off_sum = off_sum + inst.imm;
+                }
+            }
+        }
+        testing::expect_equal<i64>(5, frame_stores);
+        testing::expect_equal<i64>(80, off_sum);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        let sym = try syms.intern("fu_frame");
+        try tail_test_encode(allocator, &var func, &var syms, sym, arch);
+    }
+}
+
+test "full_unroll_loops unrolls nested triangular constant-trip loops and folds empty tail" {
+    let allocator = mem::page_allocator();
+    for 0..2 |arch_i| {
+        var arch = Arch::Arm64;
+        if arch_i == 1 {
+            arch = Arch::Amd64;
+        }
+        var func = new_function(allocator);
+        defer func.deinit(allocator);
+        let slot = try func.add_slot(allocator, 32, 8);
+        let entry = try func.add_block(allocator);
+        let i_body = try func.add_block(allocator);
+        let j_body = try func.add_block(allocator);
+        let i_step = try func.add_block(allocator);
+        let exit_b = try func.add_block(allocator);
+        let base = func.new_vreg();
+        let stride = func.new_vreg();
+        let i_reg = func.new_vreg();
+        let j_init = func.new_vreg();
+        let j_reg = func.new_vreg();
+        let pi = func.new_vreg();
+        let pj = func.new_vreg();
+        let vi = func.new_vreg();
+        let vj = func.new_vreg();
+        let sum = func.new_vreg();
+        let j_next = func.new_vreg();
+        let i_next = func.new_vreg();
+        try func.emit(allocator, entry, frame_addr_inst(base, slot, 0));
+        try func.emit(allocator, entry, mov_imm_inst(stride, 8));
+        try emit_parcopy1(allocator, &var func, entry, i_reg, reg_none(), 0, true);
+        try func.emit(allocator, entry, cmp_imm_inst(i_reg, 4));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), i_body, exit_b);
+        try func.emit(allocator, i_body, add_imm_inst(j_init, i_reg, 1));
+        try emit_parcopy1(allocator, &var func, i_body, j_reg, j_init, 0, false);
+        try func.emit(allocator, i_body, cmp_imm_inst(j_reg, 4));
+        func.end(i_body, Term::Flags, Cond::Lt, reg_none(), j_body, i_step);
+        try func.emit(allocator, j_body, madd_inst(pi, i_reg, stride, base));
+        try func.emit(allocator, j_body, madd_inst(pj, j_reg, stride, base));
+        try func.emit(allocator, j_body, load_inst(vi, pi, 0, 8, false));
+        try func.emit(allocator, j_body, load_inst(vj, pj, 0, 8, false));
+        try func.emit(allocator, j_body, add_inst(sum, vi, vj));
+        try func.emit(allocator, j_body, store_inst(sum, pi, 0, 8));
+        try func.emit(allocator, j_body, add_imm_inst(j_next, j_reg, 1));
+        try emit_parcopy1(allocator, &var func, j_body, j_reg, j_next, 0, false);
+        try func.emit(allocator, j_body, cmp_imm_inst(j_reg, 4));
+        func.end(j_body, Term::Flags, Cond::Lt, reg_none(), j_body, i_step);
+        try func.emit(allocator, i_step, add_imm_inst(i_next, i_reg, 1));
+        try emit_parcopy1(allocator, &var func, i_step, i_reg, i_next, 0, false);
+        try func.emit(allocator, i_step, cmp_imm_inst(i_reg, 4));
+        func.end(i_step, Term::Flags, Cond::Lt, reg_none(), i_body, exit_b);
+        func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(try full_unroll_loops(allocator, &var func, arch));
+        testing::expect(!(try fu_has_backedge(allocator, &func)));
+        var adds = 0;
+        var bi = 0;
+        while func.blocks.at(bi) |blk| {
+            bi = bi + 1;
+            var ii = 0;
+            while blk.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst.op == MOp::Add {
+                    adds = adds + 1;
+                }
+            }
+        }
+        testing::expect_equal<i64>(6, adds);
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        let sym = try syms.intern("fu_tri");
+        try tail_test_encode(allocator, &var func, &var syms, sym, arch);
+    }
+}
+
+test "full_unroll_loops preserves runtime preheader branch and post-loop accumulator" {
+    let allocator = mem::page_allocator();
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let entry = try func.add_block(allocator);
+    let body = try func.add_block(allocator);
+    let exit_b = try func.add_block(allocator);
+    let flag = func.new_vreg();
+    let iv = func.new_vreg();
+    let acc = func.new_vreg();
+    let acc_next = func.new_vreg();
+    let iv_next = func.new_vreg();
+    try func.emit(allocator, entry, mov_reg_inst(flag, 0));
+    let init_slot = func.copies.len();
+    try func.copies.append(allocator, Copy { dst: iv, src: reg_none(), imm: 3, src_imm: true });
+    try func.copies.append(allocator, Copy { dst: acc, src: reg_none(), imm: 0, src_imm: true });
+    var ipc = blank(MOp::ParCopy);
+    ipc.slot = init_slot;
+    ipc.imm = 2;
+    try func.emit(allocator, entry, ipc);
+    func.end(entry, Term::NonZero, Cond::Eq, flag, body, exit_b);
+    try func.emit(allocator, body, add_inst(acc_next, acc, iv));
+    try func.emit(allocator, body, sub_imm_inst(iv_next, iv, 1));
+    try emit_parcopy2(allocator, &var func, body, iv, iv_next, acc, acc_next);
+    try func.emit(allocator, body, cmp_imm_inst(iv, 0));
+    func.end(body, Term::Flags, Cond::Gt, reg_none(), body, exit_b);
+    try func.emit(allocator, exit_b, mov_reg_inst(0, acc));
+    func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(try full_unroll_loops(allocator, &var func, Arch::Amd64));
+    testing::expect(!(try fu_has_backedge(allocator, &func)));
+    if func.blocks.at(entry) |eblk| {
+        testing::expect(eblk.term == Term::NonZero);
+        testing::expect_equal<i64>(exit_b, eblk.succ1);
+        testing::expect(eblk.succ0 != body);
+    }
+}
+
+test "full_unroll_loops rejects large trip counts, wraparound, and calls" {
+    let allocator = mem::page_allocator();
+    let max_i64 = 9223372036854775807;
+    testing::expect_equal<i64>(0 - 1, compute_const_trip_count(max_i64, 1, max_i64, Cond::Le, 8));
+    testing::expect_equal<i64>(1, compute_const_trip_count(max_i64 - 1, 1, max_i64, Cond::Lt, 8));
+    testing::expect_equal<i64>(0 - 1, compute_const_trip_count(0, 1, 100, Cond::Lt, 8));
+    testing::expect_equal<i64>(5, compute_const_trip_count(0, 1, 5, Cond::Lt, 8));
+    testing::expect_equal<i64>(5, compute_const_trip_count(5, 0 - 1, 0, Cond::Gt, 8));
+    var syms = try ir::new_name_table(allocator);
+    defer syms.deinit(allocator);
+    let callee = try syms.intern("helper");
+    var func = new_function(allocator);
+    defer func.deinit(allocator);
+    let entry = try func.add_block(allocator);
+    let body = try func.add_block(allocator);
+    let exit_b = try func.add_block(allocator);
+    let iv = func.new_vreg();
+    let iv_next = func.new_vreg();
+    try emit_parcopy1(allocator, &var func, entry, iv, reg_none(), 0, true);
+    try func.emit(allocator, entry, cmp_imm_inst(iv, 4));
+    func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+    var call = blank(MOp::Call);
+    call.sym = callee;
+    try func.emit(allocator, body, call);
+    try func.emit(allocator, body, add_imm_inst(iv_next, iv, 1));
+    try emit_parcopy1(allocator, &var func, body, iv, iv_next, 0, false);
+    try func.emit(allocator, body, cmp_imm_inst(iv, 4));
+    func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+    func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect(!(try full_unroll_loops(allocator, &var func, Arch::Arm64)));
+}
