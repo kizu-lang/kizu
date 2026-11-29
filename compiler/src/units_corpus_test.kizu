@@ -1,12 +1,12 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
 import compiler::internal::ir;
 import compiler::internal::llvm;
 import compiler::internal::ownership;
 import compiler::internal::project;
 import compiler::internal::types;
 import std::array;
-import std::fs;
 import std::io;
 import std::mem;
 import std::string;
@@ -40,27 +40,27 @@ fn split_units_case(data: []u8) -> ?i64 {
     return null;
 }
 
-fn append_module_file(allocator: Allocator, out: &var string::String, path: []u8) -> !void {
+fn append_module_file(var r: mem::Region, var out: string::String, path: []u8) -> void {
     var index = 0;
     while index < mem::len(path) {
         if index + 1 < mem::len(path) and path[index] == ':' and path[index + 1] == ':' {
-            try out.append_byte(allocator, '/');
+            out.append_byte_in(var r, '/');
             index = index + 2;
             continue;
         }
-        try out.append_byte(allocator, path[index]);
+        out.append_byte_in(var r, path[index]);
         index = index + 1;
     }
-    return out.append_bytes(allocator, ".kizu");
+    out.append_bytes_in(var r, ".kizu");
+    return;
 }
 
 fn read_units_case(
     var r: mem::Region,
-    allocator: Allocator,
     var loader: project::Loader,
     input: []u8,
     var graph: project::Graph
-) -> !void {
+) -> void {
     var text = string::in_region(var r);
     var file = string::in_region(var r);
     var start = 0;
@@ -86,11 +86,7 @@ fn read_units_case(
             }
             let path = line[mem::len(module_marker())..path_end];
             file.clear();
-            var tmp_file = string::new(allocator);
-            defer tmp_file.deinit(allocator);
-            try append_module_file(allocator, &var tmp_file, path);
-            let tmp_bytes = tmp_file.as_bytes();
-            file.append_bytes_in(var r, tmp_bytes);
+            append_module_file(var r, var file, path);
             text.clear();
             var files = array::in_region<string::String>(var r);
             let file_bytes = file.as_bytes();
@@ -119,12 +115,10 @@ fn read_units_case(
 fn render_units_case(
     io: Io,
     var r: mem::Region,
-    allocator: Allocator,
     let std_cache: project::StdCache,
     input: []u8
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
+) -> CliError!string::String {
+    var out = string::in_region(var r);
     var tree = ast::new(var r);
     var loader = project::new_loader(io, var r, "lib/kizu");
     let pkg_name = string::from_bytes_in(var r, "app");
@@ -135,39 +129,37 @@ fn render_units_case(
         modules: move mods,
         root: move root_str
     };
-    try read_units_case(var r, allocator, var loader, input, var graph);
-    let loaded = try loader.load_program_cached(var r, &var tree, graph, std_cache);
+    read_units_case(var r, var loader, input, var graph);
+    let loaded = try loader.load_program_cached(var r, var tree, graph, std_cache);
     match loaded {
         Error(failed) => {
-            try append_llvm_failure(allocator, &loader.sources, &failed, "// check failed: ", &var out);
+            append_llvm_failure(var r, loader.sources, failed, "// check failed: ", var out);
             return move out;
         },
         Program(program) => {
-            if try types::check_in_region(var r, var tree, program) |failed| {
-                try append_llvm_failure(allocator, &loader.sources, &failed, "// check failed: ", &var out);
+            if types::check_in_region(var r, var tree, program) |failed| {
+                append_llvm_failure(var r, loader.sources, failed, "// check failed: ", var out);
                 return move out;
             }
             var checker = ownership::new_checker(var r, tree, program);
-            if try checker.check_program(var r, var tree, program) |failed| {
-                try append_llvm_failure(allocator, &loader.sources, &failed, "// check failed: ", &var out);
+            if checker.check_program(var r, var tree, program) |failed| {
+                append_llvm_failure(var r, loader.sources, failed, "// check failed: ", var out);
                 return move out;
             }
-            var lowerer = try ir::new_lowerer(allocator, &tree, &program, &checker);
-            defer lowerer.deinit(allocator);
-            if try lowerer.lower(var r, &var tree, &program, &std_cache.error_codes, &loader.sources) |failed| {
-                try append_llvm_failure(allocator, &loader.sources, &failed, "// ", &var out);
+            var lowerer = ir::new_lowerer(var r, tree, program, checker);
+            if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                append_llvm_failure(var r, loader.sources, failed, "// ", var out);
                 return move out;
             }
-            let dropped = try keep_user_functions(allocator, &var lowerer.module);
-            defer dropped.deinit(allocator);
-            if try append_units(var r, allocator, &var lowerer.module, llvm::Split::PerModule, "// unit ", &var out) |failed| {
+            let _ = keep_user_functions(var r, var lowerer.module);
+            if append_units(var r, var lowerer.module, llvm::Split::PerModule, "// unit ", var out) |failed| {
                 out.clear();
-                try append_llvm_failure(allocator, &loader.sources, &failed, "// ", &var out);
+                append_llvm_failure(var r, loader.sources, failed, "// ", var out);
                 return move out;
             }
-            if try append_units(var r, allocator, &var lowerer.module, llvm::Split::PerModuleLTO, "// lto unit ", &var out) |failed| {
+            if append_units(var r, var lowerer.module, llvm::Split::PerModuleLTO, "// lto unit ", var out) |failed| {
                 out.clear();
-                try append_llvm_failure(allocator, &loader.sources, &failed, "// ", &var out);
+                append_llvm_failure(var r, loader.sources, failed, "// ", var out);
                 return move out;
             }
             return move out;
@@ -177,29 +169,29 @@ fn render_units_case(
 
 fn append_units(
     var r: mem::Region,
-    allocator: Allocator,
-    module: &var ir::Module,
+    var module: ir::Module,
     split: llvm::Split,
     header: []u8,
-    out: &var string::String
-) -> !?diagnostic::Diagnostic {
+    var out: string::String
+) -> ?diagnostic::Diagnostic {
     var units = array::in_region<llvm::Unit>(var r);
-    if try llvm::emit_units(var r, var module, false, llvm::Arch::Arm64, split, var units) |failed| {
+    if llvm::emit_units(var r, var module, false, llvm::Arch::Arm64, split, var units) |failed| {
         return move failed;
     }
     var index = 0;
     while units.at(index) |unit| {
         index = index + 1;
-        try out.append_bytes(allocator, header);
-        try out.append_string(allocator, &unit.module);
-        try out.append_byte(allocator, '\n');
+        out.append_bytes_in(var r, header);
+        let mod_bytes = unit.module.as_bytes();
+        out.append_bytes_in(var r, mod_bytes);
+        out.append_byte_in(var r, '\n');
         let text = unit.text.as_bytes();
-        try append_emitted(allocator, out, text);
+        append_emitted(var r, var out, text);
     }
     return null;
 }
 
-fn run_units_corpus(io: Io, var r: mem::Region, allocator: Allocator) -> !void {
+fn run_units_corpus(io: Io, var r: mem::Region) -> CliError!void {
     let cached = try project::load_std_cache(io, var r, "lib/kizu");
     match cached {
         Error(_) => {
@@ -207,39 +199,36 @@ fn run_units_corpus(io: Io, var r: mem::Region, allocator: Allocator) -> !void {
             testing::expect(false);
         },
         Cache(std_cache) => {
-            var entries = try fs::read_dir(io, allocator, "compiler/tests/units");
-            defer entries.deinit(allocator);
+            var paths = array::in_region<string::String>(var r);
+            try collect_dir_files(io, var r, "compiler/tests/units", var paths);
             var cases = 0;
             var failures = 0;
             var index = 0;
-            while entries.at(index) |entry| {
+            while paths.at(index) |path_str| {
                 index = index + 1;
-                if entry.is_dir {
-                    continue;
-                }
                 cases = cases + 1;
-                let entry_path = entry.path.as_bytes();
-                let data = try fs::read_file(io, allocator, entry_path, mem::Limit::Unlimited);
-                defer data.deinit(allocator);
-                let bytes = data.as_bytes();
-                if split_units_case(bytes) |cut| {
-                    let input = bytes[0..cut];
-                    let want = bytes[cut + mem::len(units_marker())..mem::len(bytes)];
-                    let got = try render_units_case(io, var r, allocator, std_cache, input);
-                    defer got.deinit(allocator);
-                    let got_bytes = got.as_bytes();
-                    if !mem::equal_bytes(want, got_bytes) {
+                let entry_path = path_str.as_bytes();
+                region case_r(r) {
+                    let data = try fsutil::read_file(io, var case_r, entry_path, mem::Limit::Unlimited);
+                    let bytes = data.as_bytes();
+                    if split_units_case(bytes) |cut| {
+                        let input = bytes[0..cut];
+                        let want = bytes[cut + mem::len(units_marker())..mem::len(bytes)];
+                        let got = try render_units_case(io, var case_r, std_cache, input);
+                        let got_bytes = got.as_bytes();
+                        if !mem::equal_bytes(want, got_bytes) {
+                            failures = failures + 1;
+                            try io::write_stderr_line(io, entry_path);
+                            try io::write_stderr_line(io, "--- want");
+                            try io::write_stderr(io, want);
+                            try io::write_stderr_line(io, "--- got");
+                            try io::write_stderr(io, got_bytes);
+                        }
+                    } else {
                         failures = failures + 1;
+                        try io::write_stderr(io, "no `// units` marker: ");
                         try io::write_stderr_line(io, entry_path);
-                        try io::write_stderr_line(io, "--- want");
-                        try io::write_stderr(io, want);
-                        try io::write_stderr_line(io, "--- got");
-                        try io::write_stderr(io, got_bytes);
                     }
-                } else {
-                    failures = failures + 1;
-                    try io::write_stderr(io, "no `// units` marker: ");
-                    try io::write_stderr_line(io, entry_path);
                 }
             }
             testing::expect(cases > 0);
@@ -249,11 +238,8 @@ fn run_units_corpus(io: Io, var r: mem::Region, allocator: Allocator) -> !void {
     return;
 }
 
-test "units corpus splits like the shipping compiler" {
+test "unit split corpus emits like the shipping compiler" {
     region r(mem::page_backing()) {
-        region alloc_r(r) {
-            let allocator = mem::region_allocator(&var alloc_r);
-            return run_units_corpus(io::blocking(), var r, allocator);
-        }
+        return run_units_corpus(io::blocking(), var r);
     }
 }
