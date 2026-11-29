@@ -117,22 +117,24 @@ module ownership {
 
   // ------------------------------------------------------- checker model
 
-  // SPEC §9: a local borrow binding is active until its last use in
-  // straight-line code. A binding declared outside a loop and read inside it is
-  // read again by the next turn, so it is live across the whole body
-  // (examples/negative/borrow_loop_last_use.kizu) -- for each enclosing loop
-  // the binding is declared outside of. A binding declared inside a body ends
-  // with the turn.
-  pure def liveAt(p: List[Stmt], id: int, decl: int, pos: int): bool = {
-    val laterUse = (pos + 1).to(length(p) - 1).exists(q => isUseOf(p[q], id))
-    val carried = openLoops(p, pos).foldl(false, (acc, b) =>
-      acc or (decl < b and (b + 1).to(loopEndOf(p, b) - 1).exists(q => isUseOf(p[q], id))))
-    laterUse or carried
-  }
+  // Lexical freeze (spec/core/kizu_core_v1.tla Rule 4): a view declared at
+  // position `decl` freezes `s` until the closing `}` of the lexical block
+  // that introduced it.
+  pure def isPrefixOf(a: List[int], b: List[int]): bool =
+    length(a) <= length(b) and range(0, length(a)).forall(k => a[k] == b[k])
 
-  // Whether some view or borrow of `s` is live at position pos.
+  pure def liveAt(p: List[Stmt], decl: int, pos: int): bool =
+    isPrefixOf(openLoops(p, decl), openLoops(p, pos))
+
+  // Whether some view of `s` is lexically in scope at position pos.
   pure def borrowedAt(p: List[Stmt], pos: int): bool =
-    p.indices().exists(d => d < pos and bindingId(p[d]) >= 0 and liveAt(p, bindingId(p[d]), d, pos))
+    p.indices().exists(d => d < pos and bindingId(p[d]) >= 0 and liveAt(p, d, pos))
+
+  // Whether some view declared outside the closing loop at `pos` is still live.
+  pure def outerBorrowedAtEnd(p: List[Stmt], pos: int): bool = {
+    val outer = pop(openLoops(p, pos))
+    p.indices().exists(d => d < pos and bindingId(p[d]) >= 0 and isPrefixOf(openLoops(p, d), outer))
+  }
 
   type CheckState = {
     consumed: bool,            // deinit or moved on the path so far
@@ -166,7 +168,7 @@ module ownership {
       // report first; and the loop around it consumes `s` too.
       val ownDefer = last(st.bodyDefer)
       val ownConsumes = last(st.bodyConsumes)
-      val deferBorrowed = if (ownDefer and borrowedAt(p, i)) Set(Borrowed) else Set()
+      val deferBorrowed = if (ownDefer and outerBorrowedAtEnd(p, i)) Set(Borrowed) else Set()
       val nextTurn = if (ownConsumes) Set(UseAfterMove) else Set()
       val outer = pop(st.bodyConsumes)
       {

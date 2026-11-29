@@ -180,14 +180,18 @@ fn (var self: Lowerer) lower_array_literal(
         let len_ref = len_node orelse return false;
         let elem_ref = elem_node orelse return false;
         var type_text = string::in_region(var tmp_r);
-        type_text.append_byte_in(var tmp_r, '[');
-        let len_text = tree.texts.at(len_ref.node);
-        let len_text_bytes = len_text.as_bytes();
-        type_text.append_bytes_in(var tmp_r, len_text_bytes);
-        type_text.append_byte_in(var tmp_r, ']');
-        let elem_text = tree.texts.at(elem_ref.node);
-        let elem_bytes = elem_text.as_bytes();
-        type_text.append_bytes_in(var tmp_r, elem_bytes);
+        var elem_copy = string::in_region(var tmp_r);
+        with tree.texts |texts| {
+            type_text.append_byte_in(var tmp_r, '[');
+            let len_text = texts.at(len_ref.node);
+            let len_text_bytes = len_text.as_bytes();
+            type_text.append_bytes_in(var tmp_r, len_text_bytes);
+            type_text.append_byte_in(var tmp_r, ']');
+            let elem_text = texts.at(elem_ref.node);
+            let elem_bytes = elem_text.as_bytes();
+            type_text.append_bytes_in(var tmp_r, elem_bytes);
+            elem_copy.append_bytes_in(var tmp_r, elem_bytes);
+        }
         let type_text_bytes = type_text.as_bytes();
         let written_type = self.name(var r, type_text_bytes);
         let array_type = self.resolve_bound_type(var r, written_type);
@@ -196,7 +200,8 @@ fn (var self: Lowerer) lower_array_literal(
             out = zero;
             return false;
         }
-        let written_elem = self.name(var r, elem_bytes);
+        let elem_copy_bytes = elem_copy.as_bytes();
+        let written_elem = self.name(var r, elem_copy_bytes);
         let elem_type = self.resolve_bound_type(var r, written_elem);
         var values = array::in_region<Value>(var tmp_r);
         var index = 0;
@@ -244,15 +249,21 @@ fn (var self: Lowerer) lower_vector_literal_expr(
             _ => {},
         }
         let type_ref = type_node orelse return false;
-        let retained = tree.texts.at(type_ref.node);
-        let name_bytes = retained.as_bytes();
-        let kind = typ::vector_kind(name_bytes);
+        var kind = -1;
+        var type_name = empty_name();
+        with tree.texts |texts| {
+            let retained = texts.at(type_ref.node);
+            let name_bytes = retained.as_bytes();
+            kind = typ::vector_kind(name_bytes);
+            if kind >= 0 {
+                type_name = self.name(var r, name_bytes);
+            }
+        }
         if kind < 0 {
             return self.fail0(var r, "ir error: not a vector type");
         }
         let lane = typ::vector_lane_of_kind(kind);
         let lane_type = self.name(var r, lane);
-        let type_name = self.name(var r, name_bytes);
         var lanes = array::in_region<Value>(var tmp_r);
         var index = 0;
         while lane_exprs.get(index) |lane_expr| {
@@ -718,6 +729,14 @@ fn (var self: Lowerer) lower_ident_name(
     return self.fail1(var r, tree, "ir error: undefined value `%s`", Arg::Str(name));
 }
 
+fn (var self: Lowerer) deref_if_reference(var r: mem::Region, value: Value) -> Value {
+    if !self.is_reference_type(value.type_name) {
+        return value;
+    }
+    let elem = self.deref_type(var r, value.type_name);
+    return self.emit1(var r, Op::RefLoad, elem, value);
+}
+
 fn (var self: Lowerer) lower_cast_expr(
     var r: mem::Region, var tree: ast::Ast,
     cast: ast::CastExpr,
@@ -727,6 +746,7 @@ fn (var self: Lowerer) lower_cast_expr(
     if self.lower_expr(var r, var tree, cast.value, var value) {
         return true;
     }
+    value = self.deref_if_reference(var r, value);
     let target = self.intern_type(var r, tree, cast.target_type);
     out = self.emit_imm1(var r, Op::Cast, target, target, value);
     return false;
@@ -744,6 +764,7 @@ fn (var self: Lowerer) lower_prefix_expr(
     if self.lower_expr(var r, var tree, prefix.right, var right) {
         return true;
     }
+    right = self.deref_if_reference(var r, right);
     let operator = self.text_name(var r, tree, prefix.operator);
     out = self.emit_op1(var r, Op::Unary, operator, right.type_name, right);
     return false;
@@ -884,6 +905,7 @@ fn (var self: Lowerer) lower_binary_operands(
         if self.lower_expr(var r, var tree, binary.left, var left) {
             return true;
         }
+        left = self.deref_if_reference(var r, left);
         if right_int |lit_text| {
             let immediate = self.text_name(var r, tree, lit_text);
             var lit_type = self.common.i64_type;
@@ -899,6 +921,7 @@ fn (var self: Lowerer) lower_binary_operands(
         if self.lower_expr(var r, var tree, binary.right, var right) {
             return true;
         }
+        right = self.deref_if_reference(var r, right);
         if left_int |lit_text| {
             let immediate = self.text_name(var r, tree, lit_text);
             var lit_type = self.common.i64_type;
@@ -913,7 +936,12 @@ fn (var self: Lowerer) lower_binary_operands(
     if self.lower_expr(var r, var tree, binary.left, var left) {
         return true;
     }
-    return self.lower_expr(var r, var tree, binary.right, var right);
+    left = self.deref_if_reference(var r, left);
+    if self.lower_expr(var r, var tree, binary.right, var right) {
+        return true;
+    }
+    right = self.deref_if_reference(var r, right);
+    return false;
 }
 
 fn (var self: Lowerer) lower_literal_operand(
@@ -1215,9 +1243,12 @@ fn (var self: Lowerer) lower_index_expr(
         out = self.emit1(var r, Op::RefLoad, elem, element);
         return false;
     }
-    let target_text = name_text(self.module.names, target.type_name);
-    let target_bytes = target_text.as_bytes();
-    let target_kind = typ::vector_kind(target_bytes);
+    var target_kind = -1;
+    with self.module.names |names| {
+        let target_text = name_text(names, target.type_name);
+        let target_bytes = target_text.as_bytes();
+        target_kind = typ::vector_kind(target_bytes);
+    }
     if target_kind >= 0 {
         let lane = typ::vector_lane_of_kind(target_kind);
         let index_expr = index.index orelse

@@ -27,15 +27,16 @@ pub struct MbtFixture {
 fn known_shapes() -> []u8 {
     return
         \\issue1913/defer|defer;view 0;loop 1;use_view 0;end|
-        \\issue1913/explicit|view 0;loop 1;use_view 0;end;deinit|
-        \\issue1913/unrelated|view 0;unrelated 2;loop 1;use_view 0;end;deinit|
+        \\issue1913/explicitScoped|block 0;view 1;loop 2;use_view 1;end;end;deinit|
+        \\issue1913/explicitFrozen|view 0;loop 1;use_view 0;end;deinit|Borrowed
+        \\issue1913/unrelated|defer;view 0;unrelated 2;loop 1;use_view 0;end|
         \\issue1913/while|defer;view 0;while 1;use_view 0;end|
         \\deinitWhileViewed|defer;view 0;deinit;use_view 0|Borrowed;UseAfterMove
-        \\deinitWhileBorrowed|borrow 0;deinit;use_borrow 0|Borrowed
         \\loopCarriedView|defer;view 0;loop 1;use_view 0;mutate;end|Borrowed
-        \\bodyLocalViewEndsWithTurn|defer;loop 0;view 1;use_view 1;mutate;end|
-        \\lastUseEndsBorrow|defer;borrow 0;use_borrow 0;mutate;read|
-        \\sharedBorrowSeesMutation|defer;borrow 0;mutate;use_borrow 0|Borrowed
+        \\bodyLocalViewFrozenInTurn|defer;loop 0;view 1;use_view 1;mutate;end|Borrowed
+        \\bodyLocalViewScopedInTurn|defer;loop 0;block 2;view 1;use_view 1;end;mutate;end|
+        \\viewFrozenUntilBlockEnd|defer;view 0;use_view 0;mutate;read|Borrowed
+        \\viewReleasedAtBlockEnd|defer;block 0;view 1;use_view 1;end;mutate;read|
         \\useAfterMove|move;read|UseAfterMove
         \\deferThenDeinit|defer;deinit|UseAfterMove
         \\doubleDefer|defer;defer|DoubleDefer
@@ -45,13 +46,13 @@ fn known_shapes() -> []u8 {
         \\deferInLoop|loop 0;defer;end|LoopConsume;UseAfterMove
         \\deferInLoopWhileViewed|view 0;loop 1;defer;end;use_view 0|Borrowed;LoopConsume;UseAfterMove
         \\nestedCarriedView|defer;view 0;loop 1;while 2;use_view 0;end;mutate;end|Borrowed
-        \\outerBodyViewEndsAfterInnerLoop|defer;loop 0;view 1;loop 2;use_view 1;end;mutate;end|
+        \\outerBodyViewFrozenAfterInnerLoop|defer;loop 0;view 1;loop 2;use_view 1;end;mutate;end|Borrowed
+        \\outerBodyViewEndsAfterLoop|defer;loop 0;view 1;use_view 1;end;mutate|
         \\nestedConsume|loop 0;loop 1;deinit;end;end|LoopConsume;UseAfterMove
         \\shortest/deinit|deinit|
         \\shortest/move|move|
         \\shortest/defer|defer|
         \\shortest/try|mutate|Leak
-        \\sharedViewAndBorrowCoexist|view 0;borrow 1;use_view 0;use_borrow 1;deinit|
     ;
 }
 
@@ -98,8 +99,6 @@ fn epilogue() -> []u8 {
 fn statement_lines(token: []u8) -> []u8 {
     if mem::equal_bytes(token, "view") { return "let v# = s.as_bytes();"; }
     if mem::equal_bytes(token, "use_view") { return "print(v#);"; }
-    if mem::equal_bytes(token, "borrow") { return "let r# = &s;"; }
-    if mem::equal_bytes(token, "use_borrow") { return "print(r#.len());"; }
     if mem::equal_bytes(token, "read") { return "print(s.len());"; }
     if mem::equal_bytes(token, "mutate") {
         return
@@ -109,6 +108,7 @@ fn statement_lines(token: []u8) -> []u8 {
     if mem::equal_bytes(token, "deinit") { return "s.deinit(allocator);"; }
     if mem::equal_bytes(token, "move") { return "sink(allocator, move s);"; }
     if mem::equal_bytes(token, "defer") { return "defer s.deinit(allocator);"; }
+    if mem::equal_bytes(token, "block") { return "{"; }
     if mem::equal_bytes(token, "loop") { return "for 0..2 |i#| {"; }
     if mem::equal_bytes(token, "while") {
         return
@@ -191,7 +191,7 @@ fn render_body(var r: mem::Region, var out: string::String, let prog: array::Arr
         }
         out.append_byte_in(var r, '\n');
         let opens_while = mem::equal_bytes(token, "while");
-        if opens_while or mem::equal_bytes(token, "loop") {
+        if opens_while or mem::equal_bytes(token, "loop") or mem::equal_bytes(token, "block") {
             whiles.push(var r, opens_while);
             let counter = string::from_bytes_in(var r, id);
             counters.push(var r, move counter);
@@ -474,8 +474,7 @@ fn check_batch(
 ) -> TestError!i64 {
     var source = string::in_region(var r);
     source.append_bytes_in(var r, batch_prelude());
-    let prelude_bytes = source.as_bytes();
-    var line = count_newlines(prelude_bytes, 0) + 1;
+    var line = count_newlines(batch_prelude(), 0) + 1;
     var starts = array::in_region<i64>(var r);
     var ends = array::in_region<i64>(var r);
     var index = start;
@@ -498,8 +497,9 @@ fn check_batch(
             return check_batch_standalone(io, var r, std_cache, cases, start, end);
         }
         source.append_bytes_in(var r, epilogue());
-        let added = source.as_bytes();
-        line = line + count_newlines(added, before);
+        with source.as_bytes() |added| {
+            line = line + count_newlines(added, before);
+        }
         starts.push(var r, case_start);
         ends.push(var r, line - 1);
         index = index + 1;
@@ -595,7 +595,7 @@ fn run_ownership_known(io: Io, var r: mem::Region) -> TestError!void {
                 }
                 index = index + 1;
             }
-            testing::expect_equal<i64>(26, cases);
+            testing::expect_equal<i64>(27, cases);
             testing::expect_equal<i64>(0, failures);
         },
     }
