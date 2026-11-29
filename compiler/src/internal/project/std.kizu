@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::buildcache;
 import compiler::internal::buildplan;
 import compiler::internal::diagnostic;
 import compiler::internal::lexer;
@@ -9,6 +10,7 @@ import std::fs;
 import std::map;
 import std::mem;
 import std::path;
+import std::process;
 import std::sort;
 import std::string;
 
@@ -572,6 +574,23 @@ fn (self: &var Loader) load_std(tree: &var ast::Ast) -> !?diagnostic::Diagnostic
                 try self.std_graph.append(self.allocator, move graph);
                 return null;
             }
+            if self.inputs.enabled and !self.inputs.has_prior() {
+                var cache_dir = string::new(self.allocator);
+                defer cache_dir.deinit(self.allocator);
+                try buildcache::append_cache_dir_best_effort(self.io, self.allocator, &var cache_dir);
+                let cache_dir_bytes = cache_dir.as_bytes();
+                let lib_dir_bytes = self.lib_dir.as_bytes();
+                try seed_std_prior_from_cache(
+                    self.io,
+                    self.allocator,
+                    lib_dir_bytes,
+                    &graph,
+                    &self.external_overrides,
+                    cache_dir_bytes,
+                    process::unix_millis(),
+                    &var self.inputs
+                );
+            }
             var std_sources = map::new<[]u8, string::String>(self.allocator);
             defer std_sources.deinit(self.allocator);
             let std_graph = try self.std_modules_for(&graph, &imports, &var std_sources);
@@ -721,52 +740,119 @@ pub union StdErrorCodesResult {
 }
 
 pub fn (self: &var Loader) std_error_codes() -> !StdErrorCodesResult {
-    var read = buildplan::new_log(self.allocator, self.inputs.enabled);
-    defer read.deinit(self.allocator);
-    let numbered = try self.numbered_std_error_sets(&var read);
-    errdefer numbered.deinit(self.allocator);
-    try self.inputs.merge(self.allocator, &read);
-    return move numbered;
+    var cache_dir = string::new(self.allocator);
+    defer cache_dir.deinit(self.allocator);
+    try buildcache::append_cache_dir_best_effort(self.io, self.allocator, &var cache_dir);
+    let cache_dir_bytes = cache_dir.as_bytes();
+    return self.std_error_codes_at(cache_dir_bytes, process::unix_millis());
 }
 
-fn (self: &var Loader) numbered_std_error_sets(read: &var buildplan::InputLog) -> !StdErrorCodesResult {
-    if self.std_graph.at(0) |graph| {
-        return self.number_std_error_sets(graph, read);
-    }
-    let outcome = try self.read_std_graph();
-    match outcome {
-        Error(failed) => return StdErrorCodesResult::Error(move failed),
-        Graph(graph) => {
-            defer graph.deinit(self.allocator);
-            return self.number_std_error_sets(&graph, read);
-        },
-    }
-}
-
-fn (self: &Loader) number_std_error_sets(
-    graph: &Graph,
-    read: &var buildplan::InputLog
+fn (self: &var Loader) std_error_codes_at(
+    cache_dir: []u8,
+    now_ms: i64
 ) -> !StdErrorCodesResult {
-    var sets = map::new<[]u8, map::Map<[]u8, i64>>(self.allocator);
-    errdefer sets.deinit(self.allocator);
-    var code = 1;
-    var index = 0;
-    while graph.modules.at(index) |module| {
-        index = index + 1;
-        let files = try module.source_files(self.allocator, false);
-        defer files.deinit(self.allocator);
-        var file_index = 0;
-        while files.at(file_index) |file| {
-            file_index = file_index + 1;
-            let file_bytes = file.as_bytes();
-            let module_path = module.path.as_bytes();
-            if try self.collect_error_sets(self.allocator, file_bytes, module_path, &var sets, &var code, read) |failed| {
-                sets.deinit(self.allocator);
-                return StdErrorCodesResult::Error(move failed);
-            }
+    if self.std_graph.len() == 0 {
+        let outcome = try self.read_std_graph();
+        match outcome {
+            Error(failed) => return StdErrorCodesResult::Error(move failed),
+            Graph(graph) => {
+                try self.std_graph.append(self.allocator, move graph);
+            },
         }
     }
-    return StdErrorCodesResult::Codes(StdErrorCodes { sets: move sets, base: code });
+    if self.std_graph.at(0) |graph| {
+        let lib_dir_bytes = self.lib_dir.as_bytes();
+        return number_std_error_sets_cached(
+            self.io,
+            self.allocator,
+            lib_dir_bytes,
+            graph,
+            &self.source_overrides,
+            &self.external_overrides,
+            cache_dir,
+            now_ms,
+            &var self.inputs
+        );
+    }
+    return StdErrorCodesResult::Codes(StdErrorCodes {
+        sets: map::new<[]u8, map::Map<[]u8, i64>>(self.allocator),
+        base: 1
+    });
+}
+
+fn number_std_error_sets_cached(
+    io: Io,
+    allocator: Allocator,
+    lib_dir: []u8,
+    graph: &Graph,
+    source_overrides: &map::Map<[]u8, string::String>,
+    external_overrides: &map::Map<[]u8, bool>,
+    cache_dir: []u8,
+    now_ms: i64,
+    inputs: &var buildplan::InputLog
+) -> !StdErrorCodesResult {
+    let std_dir = try path::join(allocator, lib_dir, std_dir_name());
+    defer std_dir.deinit(allocator);
+    let std_dir_bytes = std_dir.as_bytes();
+    var entries = try collect_std_file_entries(allocator, std_dir_bytes, graph);
+    defer entries.deinit(allocator);
+    let allow_cache = mem::len(cache_dir) > 0 and
+        !try any_std_file_overridden(allocator, &entries, external_overrides);
+    if allow_cache {
+        if try try_load_std_error_cache(
+            io, allocator, std_dir_bytes, &entries, cache_dir, now_ms, inputs
+        ) |cached| {
+            return StdErrorCodesResult::Codes(move cached);
+        }
+    }
+    var sets = map::new<[]u8, map::Map<[]u8, i64>>(allocator);
+    errdefer sets.deinit(allocator);
+    var before_stamps = array::new<buildcache::FileStamp>(allocator);
+    defer before_stamps.deinit(allocator);
+    var can_cache = allow_cache;
+    if can_cache {
+        try before_stamps.reserve(allocator, entries.len());
+    }
+    var code = 1;
+    var index = 0;
+    while entries.at(index) |entry| {
+        index = index + 1;
+        let file_bytes = entry.path.as_bytes();
+        let module_path = entry.module_path.as_bytes();
+        if can_cache {
+            if try buildcache::stamp_file(io, allocator, file_bytes) |stamp| {
+                if buildcache::stamp_settled(stamp, now_ms) {
+                    try before_stamps.append(allocator, stamp);
+                } else {
+                    can_cache = false;
+                }
+            } else {
+                can_cache = false;
+            }
+        }
+        if try collect_error_sets_entry(
+            io, allocator, source_overrides, file_bytes, module_path, &var sets, &var code, inputs
+        ) |failed| {
+            sets.deinit(allocator);
+            return StdErrorCodesResult::Error(move failed);
+        }
+    }
+    let built = StdErrorCodes { sets: move sets, base: code };
+    errdefer built.deinit(allocator);
+    if can_cache {
+        try write_std_error_cache(
+            io,
+            allocator,
+            std_dir_bytes,
+            cache_dir,
+            &entries,
+            &before_stamps,
+            &built,
+            inputs,
+            now_ms
+        );
+    }
+    return StdErrorCodesResult::Codes(move built);
 }
 
 fn number_cached_error_sets(
@@ -804,8 +890,10 @@ fn number_cached_error_sets(
     return StdErrorCodesResult::Codes(StdErrorCodes { sets: move sets, base: code });
 }
 
-fn (self: &Loader) collect_error_sets(
+fn collect_error_sets_entry(
+    io: Io,
     allocator: Allocator,
+    source_overrides: &map::Map<[]u8, string::String>,
     file: []u8,
     module_path: []u8,
     sets: &var map::Map<[]u8, map::Map<[]u8, i64>>,
@@ -815,13 +903,13 @@ fn (self: &Loader) collect_error_sets(
     let cleaned = try path::clean(allocator, file);
     defer cleaned.deinit(allocator);
     let cleaned_bytes = cleaned.as_bytes();
-    if self.source_overrides.at(cleaned_bytes) |override_text| {
+    if source_overrides.at(cleaned_bytes) |override_text| {
         let bytes = override_text.as_bytes();
         try read.add_file(allocator, file, bytes);
         return collect_error_sets_from_bytes(allocator, file, module_path, bytes, sets, code);
     }
-    let text = try fs::read_file(self.io, self.allocator, file, mem::Limit::Unlimited);
-    defer text.deinit(self.allocator);
+    let text = try fs::read_file(io, allocator, file, mem::Limit::Unlimited);
+    defer text.deinit(allocator);
     let bytes = text.as_bytes();
     try read.add_file(allocator, file, bytes);
     return collect_error_sets_from_bytes(allocator, file, module_path, bytes, sets, code);
@@ -1032,22 +1120,79 @@ fn collect_error_sets_from_bytes(
     var depth = 0;
     while pos < length {
         if depth > 0 {
-            while pos < length and depth > 0 {
+            while pos < length {
                 let ch = bytes[pos];
-                if (ch >= cast<u8>(48) and ch <= cast<u8>(90)) or
-                    (ch >= cast<u8>(94) and ch <= cast<u8>(122)) or
-                    (ch >= cast<u8>(1) and ch <= cast<u8>(33)) {
+                if ch >= cast<u8>(94) {
+                    if ch <= cast<u8>(122) or ch > cast<u8>(125) {
+                        pos = pos + 1;
+                        continue;
+                    }
+                    if ch == cast<u8>(123) {
+                        depth = depth + 1;
+                        pos = pos + 1;
+                        continue;
+                    }
+                    if ch == cast<u8>(125) {
+                        depth = depth - 1;
+                        pos = pos + 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
                     pos = pos + 1;
                     continue;
                 }
-                if ch == cast<u8>(123) or ch == cast<u8>(40) or ch == cast<u8>(91) {
+                if ch <= cast<u8>(33) {
+                    if ch != cast<u8>(0) {
+                        pos = pos + 1;
+                        continue;
+                    }
+                    return null;
+                }
+                if ch >= cast<u8>(48) {
+                    if ch <= cast<u8>(90) {
+                        pos = pos + 1;
+                        continue;
+                    }
+                    if ch == cast<u8>(91) {
+                        depth = depth + 1;
+                        pos = pos + 1;
+                        continue;
+                    }
+                    if ch == cast<u8>(93) {
+                        depth = depth - 1;
+                        pos = pos + 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    if ch == cast<u8>(92) and pos + 1 < length and bytes[pos + 1] == cast<u8>(92) {
+                        pos = pos + 2;
+                        while pos < length and bytes[pos] != cast<u8>(10) and bytes[pos] != cast<u8>(0) {
+                            pos = pos + 1;
+                        }
+                        continue;
+                    }
+                    pos = pos + 1;
+                    continue;
+                }
+                if ch >= cast<u8>(42) and ch <= cast<u8>(46) {
+                    pos = pos + 1;
+                    continue;
+                }
+                if ch == cast<u8>(40) {
                     depth = depth + 1;
                     pos = pos + 1;
                     continue;
                 }
-                if ch == cast<u8>(125) or ch == cast<u8>(41) or ch == cast<u8>(93) {
+                if ch == cast<u8>(41) {
                     depth = depth - 1;
                     pos = pos + 1;
+                    if depth == 0 {
+                        break;
+                    }
                     continue;
                 }
                 if ch == cast<u8>(34) {
@@ -1060,21 +1205,22 @@ fn collect_error_sets_from_bytes(
                     }
                     continue;
                 }
-                if (ch == cast<u8>(47) or ch == cast<u8>(92)) and pos + 1 < length and bytes[pos + 1] == ch {
+                if ch == cast<u8>(47) and pos + 1 < length and bytes[pos + 1] == cast<u8>(47) {
                     pos = pos + 2;
                     while pos < length and bytes[pos] != cast<u8>(10) and bytes[pos] != cast<u8>(0) {
                         pos = pos + 1;
                     }
                     continue;
                 }
-                if ch == cast<u8>(0) {
-                    return null;
-                }
                 pos = pos + 1;
             }
             continue;
         }
         let ch = bytes[pos];
+        if ch == cast<u8>(32) or ch == cast<u8>(10) or ch == cast<u8>(9) or ch == cast<u8>(13) {
+            pos = pos + 1;
+            continue;
+        }
         if ch == cast<u8>(0) {
             return null;
         }
@@ -1183,15 +1329,23 @@ fn may_spell_error(text: []u8) -> bool {
     let limit = length - 5;
     var index = 0;
     while index <= limit {
-        if text[index] == cast<u8>(101) and
-            text[index + 1] == cast<u8>(114) and
-            text[index + 2] == cast<u8>(114) and
-            text[index + 3] == cast<u8>(111) and
-            text[index + 4] == cast<u8>(114) and
-            error_token_possible_at(text, index, 5) {
-            return true;
+        let last = text[index + 4];
+        if last == cast<u8>(114) {
+            if text[index] == cast<u8>(101) and
+                text[index + 1] == cast<u8>(114) and
+                text[index + 2] == cast<u8>(114) and
+                text[index + 3] == cast<u8>(111) and
+                error_token_possible_at(text, index, 5) {
+                return true;
+            }
+            index = index + 2;
+        } else if last == cast<u8>(111) {
+            index = index + 1;
+        } else if last == cast<u8>(101) {
+            index = index + 4;
+        } else {
+            index = index + 5;
         }
-        index = index + 1;
     }
     return false;
 }

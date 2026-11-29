@@ -60,20 +60,33 @@ pub fn stamp_file(io: Io, allocator: Allocator, file: []u8) -> !?FileStamp {
     comptime if !std::target::is_darwin() and !std::target::is_linux() {
         return null;
     }
-    if mem::len(file) == 0 or has_nul(file) {
+    let length = mem::len(file);
+    if length == 0 or has_nul(file) {
         return null;
     }
     let info = fs::metadata(io, file) catch return null;
-    if info.is_dir or info.size <= 0 {
+    if info.is_dir or info.size < 0 {
         return null;
     }
-    var cpath = try string::from_bytes(allocator, file);
-    defer cpath.deinit(allocator);
-    try cpath.append_byte(allocator, cast<u8>(0));
-    let cpath_bytes = cpath.as_bytes();
     var raw = [256]u8{};
     let raw_mut = raw.as_mut_bytes();
-    let code = unsafe stat(ptr_of(cpath_bytes), mut_ptr_of(raw_mut));
+    var code = cast<i32>(0 - 1);
+    if length < 512 {
+        var stack_buf = [512]u8{};
+        let writable = stack_buf.as_mut_bytes();
+        for 0..length |index| {
+            writable[index] = file[index];
+        }
+        writable[length] = cast<u8>(0);
+        let cpath_bytes = stack_buf.as_bytes();
+        code = unsafe stat(ptr_of(cpath_bytes), mut_ptr_of(raw_mut));
+    } else {
+        var cpath = try string::from_bytes(allocator, file);
+        defer cpath.deinit(allocator);
+        try cpath.append_byte(allocator, cast<u8>(0));
+        let cpath_bytes = cpath.as_bytes();
+        code = unsafe stat(ptr_of(cpath_bytes), mut_ptr_of(raw_mut));
+    }
     if code != cast<i32>(0) {
         return null;
     }
@@ -167,10 +180,9 @@ pub fn stamp_settled(stamp: FileStamp, now_ms: i64) -> bool {
     return true;
 }
 
-fn append_stamp_meta(
+pub fn append_stamp_fields(
     allocator: Allocator,
     stamp: FileStamp,
-    resolved_path: []u8,
     out: &var string::String
 ) -> !void {
     try fmt::append_i64(allocator, out, stamp.dev);
@@ -187,19 +199,99 @@ fn append_stamp_meta(
     try out.append_byte(allocator, cast<u8>(32));
     try fmt::append_i64(allocator, out, stamp.ctime_sec);
     try out.append_byte(allocator, cast<u8>(32));
-    try fmt::append_i64(allocator, out, stamp.ctime_nsec);
+    return fmt::append_i64(allocator, out, stamp.ctime_nsec);
+}
+
+pub fn parse_i64_space_token(bytes: []u8, cursor: &var i64) -> ?i64 {
+    let length = mem::len(bytes);
+    var index = cursor.*;
+    if index >= length {
+        return null;
+    }
+    var negative = false;
+    if bytes[index] == cast<u8>(45) {
+        negative = true;
+        index = index + 1;
+    }
+    let start = index;
+    var value = cast<u64>(0);
+    var limit = cast<u64>(9223372036854775807);
+    if negative {
+        limit = limit + cast<u64>(1);
+    }
+    while index < length and bytes[index] != cast<u8>(32) {
+        let byte = bytes[index];
+        if byte < cast<u8>(48) or byte > cast<u8>(57) {
+            return null;
+        }
+        let digit = cast<u64>(byte - cast<u8>(48));
+        if value > (limit - digit) / cast<u64>(10) {
+            return null;
+        }
+        value = value * cast<u64>(10) + digit;
+        index = index + 1;
+    }
+    if index == start or index >= length or bytes[index] != cast<u8>(32) {
+        return null;
+    }
+    cursor.* = index + 1;
+    if negative {
+        if value == limit {
+            return 0 - 9223372036854775807 - 1;
+        }
+        return 0 - cast<i64>(value);
+    }
+    return cast<i64>(value);
+}
+
+pub fn parse_stamp_fields(bytes: []u8, cursor: &var i64) -> ?FileStamp {
+    let dev = parse_i64_space_token(bytes, cursor) orelse return null;
+    let ino = parse_i64_space_token(bytes, cursor) orelse return null;
+    let mode = parse_i64_space_token(bytes, cursor) orelse return null;
+    let size = parse_i64_space_token(bytes, cursor) orelse return null;
+    let mtime_sec = parse_i64_space_token(bytes, cursor) orelse return null;
+    let mtime_nsec = parse_i64_space_token(bytes, cursor) orelse return null;
+    let ctime_sec = parse_i64_space_token(bytes, cursor) orelse return null;
+    let ctime_nsec = parse_i64_space_token(bytes, cursor) orelse return null;
+    if ino == 0 or size < 0 or mtime_nsec < 0 or mtime_nsec >= 1000000000 or
+        ctime_nsec < 0 or ctime_nsec >= 1000000000 {
+        return null;
+    }
+    return FileStamp {
+        dev: dev,
+        ino: ino,
+        mode: mode,
+        size: size,
+        mtime_sec: mtime_sec,
+        mtime_nsec: mtime_nsec,
+        ctime_sec: ctime_sec,
+        ctime_nsec: ctime_nsec
+    };
+}
+
+fn append_stamp_meta(
+    allocator: Allocator,
+    stamp: FileStamp,
+    resolved_path: []u8,
+    out: &var string::String
+) -> !void {
+    try append_stamp_fields(allocator, stamp, out);
     try out.append_byte(allocator, cast<u8>(10));
     try fmt::append_i64(allocator, out, mem::len(resolved_path));
     try out.append_byte(allocator, cast<u8>(10));
     return out.append_bytes(allocator, resolved_path);
 }
 
-fn digest_sidecar_key(allocator: Allocator, resolved_path: []u8, out: &var string::String) -> !void {
+pub fn sidecar_key(allocator: Allocator, resolved_path: []u8, out: &var string::String) -> !void {
     var full = string::new(allocator);
     defer full.deinit(allocator);
     try sha256::append_hex_digest(allocator, resolved_path, &var full);
     let full_bytes = full.as_bytes();
     return out.append_bytes(allocator, full_bytes[0..16]);
+}
+
+fn digest_sidecar_key(allocator: Allocator, resolved_path: []u8, out: &var string::String) -> !void {
+    return sidecar_key(allocator, resolved_path, out);
 }
 
 fn digest_sidecar_path(
@@ -323,25 +415,19 @@ pub fn append_cache_dir_best_effort(io: Io, allocator: Allocator, out: &var stri
     return out.append_bytes(allocator, "/.cache/kizu");
 }
 
-fn write_cached_digest(
+pub fn write_sidecar_atomic(
     io: Io,
     allocator: Allocator,
     cache_dir: []u8,
+    temp_prefix: []u8,
     key: []u8,
     sidecar_path: []u8,
-    digest: []u8,
-    meta: []u8
+    payload: []u8
 ) -> !void {
     if !ensure_dir_best_effort(io, cache_dir) {
         return;
     }
-    var payload = try string::from_bytes(allocator, digest_header());
-    defer payload.deinit(allocator);
-    try payload.append_byte(allocator, cast<u8>(10));
-    try payload.append_bytes(allocator, digest);
-    try payload.append_byte(allocator, cast<u8>(10));
-    try payload.append_bytes(allocator, meta);
-    var scratch_name = try string::from_bytes(allocator, ".compiler-digest-");
+    var scratch_name = try string::from_bytes(allocator, temp_prefix);
     defer scratch_name.deinit(allocator);
     try scratch_name.append_bytes(allocator, key);
     try scratch_name.append_byte(allocator, cast<u8>(45));
@@ -353,14 +439,40 @@ fn write_cached_digest(
     let scratch_path = try path::join(allocator, cache_dir, scratch_name_bytes);
     defer scratch_path.deinit(allocator);
     let scratch_bytes = scratch_path.as_bytes();
-    let payload_bytes = payload.as_bytes();
-    if fs::write_file(io, scratch_bytes, payload_bytes) {} else |_| {
+    if fs::write_file(io, scratch_bytes, payload) {} else |_| {
         return;
     }
     if fs::rename(io, scratch_bytes, sidecar_path) {} else |_| {
         if fs::remove_file(io, scratch_bytes) {} else |_| {}
     }
     return;
+}
+
+fn write_cached_digest(
+    io: Io,
+    allocator: Allocator,
+    cache_dir: []u8,
+    key: []u8,
+    sidecar_path: []u8,
+    digest: []u8,
+    meta: []u8
+) -> !void {
+    var payload = try string::from_bytes(allocator, digest_header());
+    defer payload.deinit(allocator);
+    try payload.append_byte(allocator, cast<u8>(10));
+    try payload.append_bytes(allocator, digest);
+    try payload.append_byte(allocator, cast<u8>(10));
+    try payload.append_bytes(allocator, meta);
+    let payload_bytes = payload.as_bytes();
+    return write_sidecar_atomic(
+        io,
+        allocator,
+        cache_dir,
+        ".compiler-digest-",
+        key,
+        sidecar_path,
+        payload_bytes
+    );
 }
 
 fn direct_file_digest(
@@ -445,7 +557,9 @@ pub fn cached_file_digest_at(
 }
 
 fn is_digest_sidecar_name(name: []u8) -> bool {
-    return mem::starts_with(name, "compiler-digest-") and fsutil::has_suffix(name, ".v1");
+    return (mem::starts_with(name, "compiler-digest-") or
+        mem::starts_with(name, "std-error-codes-")) and
+        fsutil::has_suffix(name, ".v1");
 }
 
 fn remove_digest_sidecars(io: Io, allocator: Allocator, dir: []u8) -> !void {

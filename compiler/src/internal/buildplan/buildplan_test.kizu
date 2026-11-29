@@ -572,3 +572,104 @@ test "buildplan prior reuse skips hashing unchanged files and aborts store on co
     let stdio = io::blocking();
     try test_prior_reuse_and_toctou_abort(stdio, allocator);
 }
+
+fn test_seed_prior_and_add_verified_file(io: Io, allocator: Allocator) -> !void {
+    comptime if !std::target::is_darwin() and !std::target::is_linux() {
+        return;
+    }
+    let root = try plan_test_root(allocator, "verified");
+    defer root.deinit(allocator);
+    let root_bytes = root.as_bytes();
+    try fsutil::create_dir_all(io, root_bytes);
+
+    let cache_dir = try path::join(allocator, root_bytes, "cache");
+    defer cache_dir.deinit(allocator);
+    let cache_bytes = cache_dir.as_bytes();
+    var cache = try open_test_cache(io, allocator, cache_bytes);
+    defer cache.deinit(allocator);
+
+    let src_path = try path::join(allocator, root_bytes, "mod.kizu");
+    defer src_path.deinit(allocator);
+    let src_bytes = src_path.as_bytes();
+    let exe_path = try path::join(allocator, root_bytes, "app");
+    defer exe_path.deinit(allocator);
+    let exe_bytes = exe_path.as_bytes();
+    let meta_path = try path::join(allocator, root_bytes, "app.kizu-build.json");
+    defer meta_path.deinit(allocator);
+    let meta_bytes = meta_path.as_bytes();
+
+    try fs::write_file(io, src_bytes, "pub fn f() -> i64 { return 1; }");
+    try fs::write_file(io, exe_bytes, "exe-verified");
+    try fs::write_file(io, meta_bytes, "{}");
+
+    let settled_now = process::unix_millis() + 60000;
+    let maybe_stamp = try buildcache::stamp_file(io, allocator, src_bytes);
+    if maybe_stamp |stamp| {
+        var log = new_log(allocator, true);
+        defer log.deinit(allocator);
+        testing::expect(!log.has_prior());
+        try log.seed_prior_file(allocator, src_bytes, sentinel_digest(), stamp);
+        testing::expect(log.has_prior());
+        if log.prior_stamp(src_bytes) |got_stamp| {
+            testing::expect(buildcache::stamps_equal(stamp, got_stamp));
+        } else {
+            testing::expect(false);
+        }
+        var prior_dig = string::new(allocator);
+        defer prior_dig.deinit(allocator);
+        testing::expect(try log.copy_prior_digest(allocator, src_bytes, &var prior_dig));
+        let prior_dig_bytes = prior_dig.as_bytes();
+        testing::expect_equal<[]u8>(sentinel_digest(), prior_dig_bytes);
+
+        try log.add_verified_file(allocator, src_bytes, sentinel_digest(), stamp);
+        testing::expect(log.stable);
+        var file_dig = string::new(allocator);
+        defer file_dig.deinit(allocator);
+        testing::expect(try log.copy_file_digest(allocator, src_bytes, &var file_dig));
+        let file_dig_bytes = file_dig.as_bytes();
+        testing::expect_equal<[]u8>(sentinel_digest(), file_dig_bytes);
+
+        let req_ok = "req-verified-ok";
+        try store_at(io, allocator, &var cache, req_ok, &log, exe_bytes, settled_now);
+        var ok_stored = string::new(allocator);
+        defer ok_stored.deinit(allocator);
+        testing::expect(try cache.find_artifact(io, allocator, artifact_name(), artifact_target(), req_ok, &var ok_stored));
+
+        var conflict_log = new_log(allocator, true);
+        defer conflict_log.deinit(allocator);
+        try conflict_log.add_verified_file(allocator, src_bytes, sentinel_digest(), stamp);
+        testing::expect(conflict_log.stable);
+        try conflict_log.add_verified_file(
+            allocator,
+            src_bytes,
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            stamp
+        );
+        testing::expect(!conflict_log.stable);
+
+        try fs::write_file(io, src_bytes, "pub fn f() -> i64 { return 222; }");
+        let req_raced = "req-verified-raced";
+        try store_at(io, allocator, &var cache, req_raced, &log, exe_bytes, settled_now);
+        var raced_stored = string::new(allocator);
+        defer raced_stored.deinit(allocator);
+        testing::expect(!try cache.find_artifact(io, allocator, artifact_name(), artifact_target(), req_raced, &var raced_stored));
+    } else {
+        testing::expect(false);
+    }
+
+    let _ = try cache.prune(io, allocator);
+    try remove_if_present(io, exe_bytes);
+    try remove_if_present(io, meta_bytes);
+    try remove_if_present(io, src_bytes);
+    if try fs::exists(io, cache_bytes) {
+        try fs::remove_dir(io, cache_bytes);
+    }
+    try fs::remove_dir(io, root_bytes);
+    return;
+}
+
+test "buildplan seed_prior_file and add_verified_file enforce conflict and TOCTOU guards" {
+    let allocator = mem::page_allocator();
+    let stdio = io::blocking();
+    try test_seed_prior_and_add_verified_file(stdio, allocator);
+}

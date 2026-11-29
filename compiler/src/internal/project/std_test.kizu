@@ -1,11 +1,16 @@
 import compiler::internal::ast;
+import compiler::internal::buildcache;
 import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
 import compiler::internal::lexer;
 import compiler::internal::token;
+import std::fmt;
 import std::fs;
 import std::io;
 import std::map;
 import std::mem;
+import std::path;
+import std::process;
 import std::string;
 import std::testing;
 
@@ -70,6 +75,20 @@ test "may_spell_error rules out only occurrences that are not the token" {
         \\    \\ text error
         \\;
     , true);
+    try expect_may_spell("xerror", false);
+    try expect_may_spell("rrerror", false);
+    try expect_may_spell("eerror", false);
+    try expect_may_spell("abceerror", false);
+    try expect_may_spell("ererror", false);
+    try expect_may_spell("error_x error", true);
+    try expect_may_spell("perror error", true);
+    try expect_may_spell("erro error", true);
+    try expect_may_spell("ror error", true);
+    try expect_may_spell("eerror error", true);
+    try expect_may_spell("ererror error", true);
+    try expect_may_spell("error", true);
+    try expect_may_spell("erro", false);
+    try expect_may_spell("rror", false);
     return;
 }
 
@@ -391,4 +410,451 @@ test "collect_error_sets_from_bytes matches lexer reference across all std files
         },
     }
     return;
+}
+
+fn std_cache_test_root(allocator: Allocator, suffix: []u8) -> !string::String {
+    var dir = string::new(allocator);
+    errdefer dir.deinit(allocator);
+    let tmp = process::env("TMPDIR") orelse "/tmp";
+    if mem::len(tmp) > 0 {
+        try dir.append_bytes(allocator, tmp);
+    } else {
+        try dir.append_bytes(allocator, "/tmp");
+    }
+    try dir.append_bytes(allocator, "/kizu-std-errcache-test-");
+    try dir.append_bytes(allocator, suffix);
+    try dir.append_byte(allocator, cast<u8>(45));
+    try fmt::append_i64(allocator, &var dir, fsutil::current_pid());
+    try dir.append_byte(allocator, cast<u8>(45));
+    try fmt::append_i64(allocator, &var dir, process::monotonic_millis());
+    return move dir;
+}
+
+fn remove_tree_if_present(io: Io, allocator: Allocator, target: []u8) -> !void {
+    if !try fs::exists(io, target) {
+        return;
+    }
+    let info = fs::metadata(io, target) catch return;
+    if !info.is_dir {
+        if fs::remove_file(io, target) {} else |_| {}
+        return;
+    }
+    var entries = fs::read_dir(io, allocator, target) catch return;
+    defer entries.deinit(allocator);
+    var index = 0;
+    while entries.at(index) |entry| {
+        index = index + 1;
+        let child = entry.path.as_bytes();
+        try remove_tree_if_present(io, allocator, child);
+    }
+    if fs::remove_dir(io, target) {} else |_| {}
+    return;
+}
+
+fn expect_codes_equal(left: &StdErrorCodes, right: &StdErrorCodes) -> !void {
+    testing::expect_equal<i64>(left.base, right.base);
+    testing::expect_equal<i64>(left.sets.len(), right.sets.len());
+    var idx = 0;
+    while left.sets.key_at(idx) |set_name| {
+        idx = idx + 1;
+        if left.sets.at(set_name) |left_members| {
+            if right.sets.at(set_name) |right_members| {
+                testing::expect_equal<i64>(left_members.len(), right_members.len());
+                var m_idx = 0;
+                while left_members.key_at(m_idx) |member| {
+                    m_idx = m_idx + 1;
+                    let lval = left_members.get(member) orelse -1;
+                    let rval = right_members.get(member) orelse -2;
+                    testing::expect_equal<i64>(lval, rval);
+                }
+            } else {
+                testing::fail("missing error set in cached comparison");
+                return;
+            }
+        }
+    }
+    return;
+}
+
+fn expect_member_code(codes: &StdErrorCodes, set_name: []u8, member_name: []u8, want: i64) -> !void {
+    if codes.sets.at(set_name) |members| {
+        let got = members.get(member_name) orelse -1;
+        testing::expect_equal<i64>(want, got);
+        return;
+    }
+    testing::fail("missing expected error set");
+    return;
+}
+
+fn test_std_error_codes_sidecar_soundness(io: Io, allocator: Allocator) -> !void {
+    comptime if !std::target::is_darwin() and !std::target::is_linux() {
+        return;
+    }
+    let root = try std_cache_test_root(allocator, "sound");
+    defer root.deinit(allocator);
+    let root_bytes = root.as_bytes();
+    let lib_dir = try path::join(allocator, root_bytes, "lib");
+    defer lib_dir.deinit(allocator);
+    let lib_bytes = lib_dir.as_bytes();
+    let std_dir = try path::join(allocator, lib_bytes, "std");
+    defer std_dir.deinit(allocator);
+    let std_bytes = std_dir.as_bytes();
+    let alpha_dir = try path::join(allocator, std_bytes, "src/alpha");
+    defer alpha_dir.deinit(allocator);
+    let alpha_dir_bytes = alpha_dir.as_bytes();
+    let cache_dir = try path::join(allocator, root_bytes, "cache");
+    defer cache_dir.deinit(allocator);
+    let cache_bytes = cache_dir.as_bytes();
+
+    try fsutil::create_dir_all(io, alpha_dir_bytes);
+    try fsutil::create_dir_all(io, cache_bytes);
+
+    let manifest_path = try path::join(allocator, std_bytes, "kizu.toml");
+    defer manifest_path.deinit(allocator);
+    let manifest_bytes = manifest_path.as_bytes();
+    let manifest_text =
+        \\[package]
+        \\name = "std"
+    ;
+    try fs::write_file(io, manifest_bytes, manifest_text);
+
+    let alpha_file = try path::join(allocator, alpha_dir_bytes, "alpha.kizu");
+    defer alpha_file.deinit(allocator);
+    let alpha_bytes = alpha_file.as_bytes();
+    let alpha_v1 =
+        \\pub error Error { First, Second }
+        \\pub error Alias = Error;
+    ;
+    try fs::write_file(io, alpha_bytes, alpha_v1);
+
+    let racy_now = process::unix_millis();
+    let settled_now = racy_now + 60000;
+
+    var resolved_dir = string::new(allocator);
+    defer resolved_dir.deinit(allocator);
+    var key = string::new(allocator);
+    defer key.deinit(allocator);
+    var sidecar = string::new(allocator);
+    defer sidecar.deinit(allocator);
+    testing::expect(try std_error_cache_location(
+        io, allocator, std_bytes, cache_bytes, &var resolved_dir, &var key, &var sidecar
+    ));
+    let sidecar_bytes = sidecar.as_bytes();
+
+    var racy_loader = try new_loader(io, allocator, lib_bytes);
+    defer racy_loader.deinit(allocator);
+    let racy_res = try racy_loader.std_error_codes_at(cache_bytes, racy_now);
+    match racy_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("racy std_error_codes_at failed");
+        },
+        Codes(codes) => {
+            defer codes.deinit(allocator);
+            try expect_member_code(&codes, "std::alpha::Error", "First", 1);
+            try expect_member_code(&codes, "std::alpha::Error", "Second", 2);
+            testing::expect_equal<i64>(3, codes.base);
+            testing::expect(!try fs::exists(io, sidecar_bytes));
+        },
+    }
+
+    var check_loader = try new_loader(io, allocator, lib_bytes);
+    defer check_loader.deinit(allocator);
+    let check_res = try check_loader.std_error_codes_at(cache_bytes, settled_now);
+    match check_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("check std_error_codes_at failed");
+        },
+        Codes(codes) => {
+            defer codes.deinit(allocator);
+            try expect_member_code(&codes, "std::alpha::Error", "First", 1);
+            testing::expect(try fs::exists(io, sidecar_bytes));
+        },
+    }
+
+    var build_loader = try new_loader(io, allocator, lib_bytes);
+    defer build_loader.deinit(allocator);
+    build_loader.inputs.enabled = true;
+    let build_res = try build_loader.std_error_codes_at(cache_bytes, settled_now);
+    match build_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("build upgrade std_error_codes_at failed");
+        },
+        Codes(codes) => {
+            defer codes.deinit(allocator);
+            try expect_member_code(&codes, "std::alpha::Error", "Second", 2);
+            if codes.sets.at("std::alpha::Alias") |_| {} else {
+                testing::fail("missing alias error set");
+            }
+            var dig = string::new(allocator);
+            defer dig.deinit(allocator);
+            testing::expect(try build_loader.inputs.copy_file_digest(allocator, alpha_bytes, &var dig));
+            let dig_bytes = dig.as_bytes();
+            testing::expect(buildcache::is_lower_hex_64(dig_bytes));
+        },
+    }
+
+    let sentinel = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let maybe_alpha_stamp = try buildcache::stamp_file(io, allocator, alpha_bytes);
+    if maybe_alpha_stamp |stamp| {
+        var fake = try string::from_bytes(allocator, std_error_cache_header());
+        defer fake.deinit(allocator);
+        try fake.append_byte(allocator, cast<u8>(10));
+        try fake.append_bytes(allocator, "dir ");
+        try fake.append_string(allocator, &resolved_dir);
+        try fake.append_byte(allocator, cast<u8>(10));
+        try fake.append_bytes(allocator, "files 1");
+        try fake.append_byte(allocator, cast<u8>(10));
+        try fake.append_bytes(allocator, "f ");
+        try fake.append_bytes(allocator, sentinel);
+        try fake.append_byte(allocator, cast<u8>(32));
+        try buildcache::append_stamp_fields(allocator, stamp, &var fake);
+        try fake.append_bytes(allocator, " src/alpha/alpha.kizu");
+        try fake.append_byte(allocator, cast<u8>(10));
+        try fake.append_bytes(allocator, "sets 1");
+        try fake.append_byte(allocator, cast<u8>(10));
+        try fake.append_bytes(allocator, "s std::alpha::Error 1");
+        try fake.append_byte(allocator, cast<u8>(10));
+        try fake.append_bytes(allocator, "m FromCache 7");
+        try fake.append_byte(allocator, cast<u8>(10));
+        try fake.append_bytes(allocator, "base 8");
+        try fake.append_byte(allocator, cast<u8>(10));
+        let fake_bytes = fake.as_bytes();
+        try fs::write_file(io, sidecar_bytes, fake_bytes);
+
+        var hit_loader = try new_loader(io, allocator, lib_bytes);
+        defer hit_loader.deinit(allocator);
+        hit_loader.inputs.enabled = true;
+        let hit_res = try hit_loader.std_error_codes_at(cache_bytes, settled_now);
+        match hit_res {
+            Error(failed) => {
+                defer failed.deinit(allocator);
+                testing::fail("cache hit failed");
+            },
+            Codes(codes) => {
+                defer codes.deinit(allocator);
+                try expect_member_code(&codes, "std::alpha::Error", "FromCache", 7);
+                testing::expect_equal<i64>(8, codes.base);
+                var got_dig = string::new(allocator);
+                defer got_dig.deinit(allocator);
+                testing::expect(try hit_loader.inputs.copy_file_digest(allocator, alpha_bytes, &var got_dig));
+                let got_dig_bytes = got_dig.as_bytes();
+                testing::expect_equal<[]u8>(sentinel, got_dig_bytes);
+            },
+        }
+
+        var seed_loader = try new_loader(io, allocator, lib_bytes);
+        defer seed_loader.deinit(allocator);
+        seed_loader.inputs.enabled = true;
+        let graph_out = try seed_loader.read_std_graph();
+        match graph_out {
+            Error(failed) => {
+                defer failed.deinit(allocator);
+                testing::fail("seed graph failed");
+            },
+            Graph(graph) => {
+                defer graph.deinit(allocator);
+                try seed_std_prior_from_cache(
+                    io,
+                    allocator,
+                    lib_bytes,
+                    &graph,
+                    &seed_loader.external_overrides,
+                    cache_bytes,
+                    settled_now,
+                    &var seed_loader.inputs
+                );
+                testing::expect(seed_loader.inputs.has_prior());
+                var seeded = string::new(allocator);
+                defer seeded.deinit(allocator);
+                testing::expect(try seed_loader.inputs.copy_prior_digest(allocator, alpha_bytes, &var seeded));
+                let seeded_bytes = seeded.as_bytes();
+                testing::expect_equal<[]u8>(sentinel, seeded_bytes);
+            },
+        }
+
+        var user_ov_loader = try new_loader(io, allocator, lib_bytes);
+        defer user_ov_loader.deinit(allocator);
+        try user_ov_loader.override_source("/tmp/non_std_user_file.kizu", "fn main() {}");
+        let user_ov_res = try user_ov_loader.std_error_codes_at(cache_bytes, settled_now);
+        match user_ov_res {
+            Error(failed) => {
+                defer failed.deinit(allocator);
+                testing::fail("user-file override std_error_codes_at failed");
+            },
+            Codes(codes) => {
+                defer codes.deinit(allocator);
+                try expect_member_code(&codes, "std::alpha::Error", "FromCache", 7);
+                testing::expect_equal<i64>(8, codes.base);
+            },
+        }
+
+        var override_loader = try new_loader(io, allocator, lib_bytes);
+        defer override_loader.deinit(allocator);
+        try override_loader.override_source(alpha_bytes, "pub error Error { Overridden }");
+        let ov_res = try override_loader.std_error_codes_at(cache_bytes, settled_now);
+        match ov_res {
+            Error(failed) => {
+                defer failed.deinit(allocator);
+                testing::fail("override std_error_codes_at failed");
+            },
+            Codes(codes) => {
+                defer codes.deinit(allocator);
+                try expect_member_code(&codes, "std::alpha::Error", "Overridden", 1);
+                testing::expect_equal<i64>(2, codes.base);
+            },
+        }
+
+        var racy_hit_loader = try new_loader(io, allocator, lib_bytes);
+        defer racy_hit_loader.deinit(allocator);
+        let racy_hit_res = try racy_hit_loader.std_error_codes_at(cache_bytes, racy_now);
+        match racy_hit_res {
+            Error(failed) => {
+                defer failed.deinit(allocator);
+                testing::fail("racy miss failed");
+            },
+            Codes(codes) => {
+                defer codes.deinit(allocator);
+                try expect_member_code(&codes, "std::alpha::Error", "First", 1);
+            },
+        }
+    } else {
+        testing::expect(false);
+    }
+
+    let alpha_v1_same_size =
+        \\pub error Error { First, Secone }
+        \\pub error Alias = Error;
+    ;
+    try fs::write_file(io, alpha_bytes, alpha_v1_same_size);
+    let same_size_settled = process::unix_millis() + 90000;
+    var same_size_loader = try new_loader(io, allocator, lib_bytes);
+    defer same_size_loader.deinit(allocator);
+    same_size_loader.inputs.enabled = true;
+    let same_size_res = try same_size_loader.std_error_codes_at(cache_bytes, same_size_settled);
+    match same_size_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("same-size edited std_error_codes_at failed");
+        },
+        Codes(codes) => {
+            defer codes.deinit(allocator);
+            try expect_member_code(&codes, "std::alpha::Error", "First", 1);
+            try expect_member_code(&codes, "std::alpha::Error", "Secone", 2);
+            testing::expect_equal<i64>(3, codes.base);
+        },
+    }
+
+    let alpha_v2 =
+        \\pub error Error { Third, Fourth }
+        \\pub error Alias = Error;
+    ;
+    try fs::write_file(io, alpha_bytes, alpha_v2);
+    let later_settled = process::unix_millis() + 120000;
+    var edit_loader = try new_loader(io, allocator, lib_bytes);
+    defer edit_loader.deinit(allocator);
+    edit_loader.inputs.enabled = true;
+    let edit_res = try edit_loader.std_error_codes_at(cache_bytes, later_settled);
+    match edit_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("edited std_error_codes_at failed");
+        },
+        Codes(codes) => {
+            defer codes.deinit(allocator);
+            try expect_member_code(&codes, "std::alpha::Error", "Third", 1);
+            try expect_member_code(&codes, "std::alpha::Error", "Fourth", 2);
+            testing::expect_equal<i64>(3, codes.base);
+        },
+    }
+
+    let extra_file = try path::join(allocator, alpha_dir_bytes, "beta.kizu");
+    defer extra_file.deinit(allocator);
+    let extra_bytes = extra_file.as_bytes();
+    try fs::write_file(io, extra_bytes, "pub error Extra { Boom }");
+    let added_settled = process::unix_millis() + 180000;
+    var added_loader = try new_loader(io, allocator, lib_bytes);
+    defer added_loader.deinit(allocator);
+    let added_res = try added_loader.std_error_codes_at(cache_bytes, added_settled);
+    match added_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("added-file std_error_codes_at failed");
+        },
+        Codes(codes) => {
+            defer codes.deinit(allocator);
+            try expect_member_code(&codes, "std::alpha::Extra", "Boom", 3);
+            testing::expect_equal<i64>(4, codes.base);
+        },
+    }
+
+    try fs::write_file(io, sidecar_bytes, "corrupt-sidecar-data");
+    var corrupt_loader = try new_loader(io, allocator, lib_bytes);
+    defer corrupt_loader.deinit(allocator);
+    let corrupt_res = try corrupt_loader.std_error_codes_at(cache_bytes, added_settled);
+    match corrupt_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("corrupt fallback std_error_codes_at failed");
+        },
+        Codes(codes) => {
+            defer codes.deinit(allocator);
+            try expect_member_code(&codes, "std::alpha::Extra", "Boom", 3);
+            testing::expect_equal<i64>(4, codes.base);
+        },
+    }
+
+    let real_cache = try path::join(allocator, root_bytes, "real-cache");
+    defer real_cache.deinit(allocator);
+    let real_cache_bytes = real_cache.as_bytes();
+    try fsutil::create_dir_all(io, real_cache_bytes);
+    var real_resolved = string::new(allocator);
+    defer real_resolved.deinit(allocator);
+    var real_key = string::new(allocator);
+    defer real_key.deinit(allocator);
+    var real_sidecar = string::new(allocator);
+    defer real_sidecar.deinit(allocator);
+    testing::expect(try std_error_cache_location(
+        io, allocator, "lib/kizu/std", real_cache_bytes, &var real_resolved, &var real_key, &var real_sidecar
+    ));
+    let real_sidecar_bytes = real_sidecar.as_bytes();
+    var real_cold = try new_loader(io, allocator, "lib/kizu");
+    defer real_cold.deinit(allocator);
+    real_cold.inputs.enabled = true;
+    let real_cold_res = try real_cold.std_error_codes_at(real_cache_bytes, added_settled);
+    match real_cold_res {
+        Error(failed) => {
+            defer failed.deinit(allocator);
+            testing::fail("real cold std_error_codes_at failed");
+        },
+        Codes(cold_codes) => {
+            defer cold_codes.deinit(allocator);
+            testing::expect(try fs::exists(io, real_sidecar_bytes));
+            var real_warm = try new_loader(io, allocator, "lib/kizu");
+            defer real_warm.deinit(allocator);
+            real_warm.inputs.enabled = true;
+            let real_warm_res = try real_warm.std_error_codes_at(real_cache_bytes, added_settled);
+            match real_warm_res {
+                Error(failed) => {
+                    defer failed.deinit(allocator);
+                    testing::fail("real warm std_error_codes_at failed");
+                },
+                Codes(warm_codes) => {
+                    defer warm_codes.deinit(allocator);
+                    try expect_codes_equal(&cold_codes, &warm_codes);
+                },
+            }
+        },
+    }
+
+    try remove_tree_if_present(io, allocator, root_bytes);
+    return;
+}
+
+test "std_error_codes sidecar cache validates stamps, invalidates edits, and matches live scan" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    try test_std_error_codes_sidecar_soundness(io, allocator);
 }

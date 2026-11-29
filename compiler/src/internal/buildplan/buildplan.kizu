@@ -84,6 +84,88 @@ fn note(
     return seen.insert(allocator, name, move digest);
 }
 
+pub fn (self: &InputLog) has_prior() -> bool {
+    return self.prior.len() > 0;
+}
+
+pub fn (self: &InputLog) prior_stamp(file: []u8) -> ?buildcache::FileStamp {
+    if self.prior.at(file) |known| {
+        return known.stamp;
+    }
+    return null;
+}
+
+pub fn (self: &InputLog) copy_prior_digest(
+    allocator: Allocator,
+    file: []u8,
+    out: &var string::String
+) -> !bool {
+    if self.prior.at(file) |known| {
+        try out.append_string(allocator, &known.digest);
+        return true;
+    }
+    return false;
+}
+
+pub fn (self: &InputLog) copy_file_digest(
+    allocator: Allocator,
+    file: []u8,
+    out: &var string::String
+) -> !bool {
+    if self.files.at(file) |digest| {
+        try out.append_string(allocator, digest);
+        return true;
+    }
+    return false;
+}
+
+pub fn (self: &var InputLog) seed_prior_file(
+    allocator: Allocator,
+    file: []u8,
+    digest: []u8,
+    stamp: buildcache::FileStamp
+) -> !void {
+    if !self.enabled {
+        return;
+    }
+    if self.prior.at(file) |_| {
+        return;
+    }
+    let owned = try string::from_bytes(allocator, digest);
+    return self.prior.insert(allocator, file, PriorFile {
+        digest: move owned,
+        stamp: stamp
+    });
+}
+
+pub fn (self: &var InputLog) add_verified_file(
+    allocator: Allocator,
+    file: []u8,
+    digest: []u8,
+    stamp: buildcache::FileStamp
+) -> !void {
+    if !self.enabled {
+        return;
+    }
+    let length = stamp.size;
+    if self.file_sizes.get(file) |prev_size| {
+        if prev_size != length {
+            self.stable = false;
+            return;
+        }
+    }
+    if self.files.at(file) |previous| {
+        let previous_bytes = previous.as_bytes();
+        if !mem::equal_bytes(previous_bytes, digest) {
+            self.stable = false;
+        }
+        return;
+    }
+    try self.files.insert(allocator, file, try string::from_bytes(allocator, digest));
+    try self.file_sizes.insert(allocator, file, length);
+    return self.prior_used.insert(allocator, file, stamp);
+}
+
 pub fn (self: &var InputLog) add_file(allocator: Allocator, file: []u8, bytes: []u8) -> !void {
     if !self.enabled {
         return;
@@ -262,21 +344,7 @@ fn append_stamp_fields(
     stamp: buildcache::FileStamp,
     out: &var string::String
 ) -> !void {
-    try fmt::append_i64(allocator, out, stamp.dev);
-    try out.append_byte(allocator, cast<u8>(32));
-    try fmt::append_i64(allocator, out, stamp.ino);
-    try out.append_byte(allocator, cast<u8>(32));
-    try fmt::append_i64(allocator, out, stamp.mode);
-    try out.append_byte(allocator, cast<u8>(32));
-    try fmt::append_i64(allocator, out, stamp.size);
-    try out.append_byte(allocator, cast<u8>(32));
-    try fmt::append_i64(allocator, out, stamp.mtime_sec);
-    try out.append_byte(allocator, cast<u8>(32));
-    try fmt::append_i64(allocator, out, stamp.mtime_nsec);
-    try out.append_byte(allocator, cast<u8>(32));
-    try fmt::append_i64(allocator, out, stamp.ctime_sec);
-    try out.append_byte(allocator, cast<u8>(32));
-    return fmt::append_i64(allocator, out, stamp.ctime_nsec);
+    return buildcache::append_stamp_fields(allocator, stamp, out);
 }
 
 fn append_file_records(
@@ -453,48 +521,6 @@ fn parse_length(text: []u8) -> i64 {
     return value;
 }
 
-fn parse_i64_token(bytes: []u8, cursor: &var i64) -> ?i64 {
-    let length = mem::len(bytes);
-    var index = cursor.*;
-    if index >= length {
-        return null;
-    }
-    var negative = false;
-    if bytes[index] == cast<u8>(45) {
-        negative = true;
-        index = index + 1;
-    }
-    let start = index;
-    var value = cast<u64>(0);
-    var limit = cast<u64>(9223372036854775807);
-    if negative {
-        limit = limit + cast<u64>(1);
-    }
-    while index < length and bytes[index] != cast<u8>(32) {
-        let byte = bytes[index];
-        if byte < cast<u8>(48) or byte > cast<u8>(57) {
-            return null;
-        }
-        let digit = cast<u64>(byte - cast<u8>(48));
-        if value > (limit - digit) / cast<u64>(10) {
-            return null;
-        }
-        value = value * cast<u64>(10) + digit;
-        index = index + 1;
-    }
-    if index == start or index >= length or bytes[index] != cast<u8>(32) {
-        return null;
-    }
-    cursor.* = index + 1;
-    if negative {
-        if value == limit {
-            return 0 - 9223372036854775807 - 1;
-        }
-        return 0 - cast<i64>(value);
-    }
-    return cast<i64>(value);
-}
-
 struct StampedMeta {
     stamp: buildcache::FileStamp,
     name_start: i64,
@@ -511,32 +537,12 @@ fn parse_stamped_record(record: []u8) -> ?StampedMeta {
         return null;
     }
     var cursor = digest_end + 1;
-    let dev = parse_i64_token(record, &var cursor) orelse return null;
-    let ino = parse_i64_token(record, &var cursor) orelse return null;
-    let mode = parse_i64_token(record, &var cursor) orelse return null;
-    let size = parse_i64_token(record, &var cursor) orelse return null;
-    let mtime_sec = parse_i64_token(record, &var cursor) orelse return null;
-    let mtime_nsec = parse_i64_token(record, &var cursor) orelse return null;
-    let ctime_sec = parse_i64_token(record, &var cursor) orelse return null;
-    let ctime_nsec = parse_i64_token(record, &var cursor) orelse return null;
+    let stamp = buildcache::parse_stamp_fields(record, &var cursor) orelse return null;
     if cursor >= mem::len(record) {
         return null;
     }
-    if ino == 0 or size <= 0 or mtime_nsec < 0 or mtime_nsec >= 1000000000 or
-        ctime_nsec < 0 or ctime_nsec >= 1000000000 {
-        return null;
-    }
     return StampedMeta {
-        stamp: buildcache::FileStamp {
-            dev: dev,
-            ino: ino,
-            mode: mode,
-            size: size,
-            mtime_sec: mtime_sec,
-            mtime_nsec: mtime_nsec,
-            ctime_sec: ctime_sec,
-            ctime_nsec: ctime_nsec
-        },
+        stamp: stamp,
         name_start: cursor
     };
 }
