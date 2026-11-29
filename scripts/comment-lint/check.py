@@ -47,8 +47,8 @@ import sys
 STD_PREFIX = "lib/kizu/std/src/"
 STD_INTERNAL_PREFIX = STD_PREFIX + "internal/"
 
-TYPE_DECL = re.compile(r"^(pub\s+)?(?:unsafe\s+)?(?:struct|enum|union|error)\s+([A-Za-z_][A-Za-z0-9_]*)")
-RECEIVER = re.compile(r"^(?:unsafe\s+)?fn\s*\(\s*self\s*:\s*(?:&\s*(?:var\s+)?)?([A-Za-z_][A-Za-z0-9_:]*)")
+TYPE_DECL = re.compile(r"^(pub\s+)?(?:unsafe\s+|resource\s+)?(?:struct|enum|union|error)\s+([A-Za-z_][A-Za-z0-9_]*)")
+RECEIVER = re.compile(r"^(?:unsafe\s+)?fn\s*\(\s*(?:(?:var|move|let)\s+)?self\s*:\s*(?:&\s*(?:var\s+)?)?([A-Za-z_][A-Za-z0-9_:]*)")
 SAFETY = re.compile(r"^//[ \t]*SAFETY:")
 
 

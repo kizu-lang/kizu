@@ -25,6 +25,11 @@ struct LengthUnboundIssue {
     pub name: Type,
 }
 
+struct ResourceInRegionIssue {
+    pub container: Type,
+    pub resource: Type,
+}
+
 struct MetaArityIssue {
     pub form: stdmeta::Form,
     pub expected: i64,
@@ -78,6 +83,8 @@ union TypeResolutionIssue {
     CFunction(CFunctionIssue),
     LengthUnbound(LengthUnboundIssue),
     Length(Type),
+    ResourceInRegion(ResourceInRegionIssue),
+    NonResourceGenericArg(ResourceInRegionIssue),
 }
 
 union TypeResolution {
@@ -131,6 +138,7 @@ struct Checker {
     capture_condition: bool,
     deinit_owner_maps: arena::Arena<map::Map<[]u8, bool>>,
     deinit_owners: ?arena::Handle<map::Map<[]u8, bool>>,
+    resource_types: ?arena::Handle<map::Map<[]u8, bool>>,
     release_allocators: ?arena::Handle<map::Map<[]u8, bool>>,
     scopes: ScopeStore,
     mark: UnsafeMark,
@@ -177,6 +185,7 @@ fn new_checker_for_target(
         capture_condition: false,
         deinit_owner_maps: arena::new<map::Map<[]u8, bool>>(allocator),
         deinit_owners: null,
+        resource_types: null,
         release_allocators: null,
         scopes: new_scope_store(allocator),
         mark: UnsafeMark { used: null },
@@ -220,6 +229,17 @@ fn (self: &var Checker) locate_failure(span: ast::Span) -> void {
     return;
 }
 
+fn generic_base_end(bytes: []u8) -> i64 {
+    var index = 0;
+    while index < mem::len(bytes) {
+        if bytes[index] == cast<u8>(60) {
+            return index;
+        }
+        index = index + 1;
+    }
+    return -1;
+}
+
 fn (self: &var Checker) struct_index_for_type(value: Type) -> !i64 {
     let handle = value.node orelse return -1;
     let id = self.types.entries.at(handle).id;
@@ -231,7 +251,14 @@ fn (self: &var Checker) struct_index_for_type(value: Type) -> !i64 {
     }
     let entry = self.types.entries.at(handle);
     let bytes = entry.spelling.as_bytes();
-    let found = self.metadata.struct_infos_by_name.get(bytes) orelse -1;
+    var found = self.metadata.struct_infos_by_name.get(bytes) orelse -1;
+    if found < 0 {
+        let lt = generic_base_end(bytes);
+        if lt > 0 {
+            let base = bytes[0..lt];
+            found = self.metadata.struct_infos_by_name.get(base) orelse -1;
+        }
+    }
     if self.plain_data_ready {
         while self.struct_by_type_id.len() <= id {
             try self.struct_by_type_id.append(self.allocator, -2);
@@ -607,6 +634,81 @@ fn (self: &Checker) resolve_named_type(name: Type) -> TypeResolution {
     return TypeResolution::Issue(TypeResolutionIssue::Unknown(name));
 }
 
+fn is_region_container_base(base: []u8) -> bool {
+    return mem::equal_bytes(base, "std::array::Array") or
+        mem::equal_bytes(base, "std::map::Map") or
+        mem::equal_bytes(base, "std::arena::Arena") or
+        mem::equal_bytes(base, "std::mem::Box");
+}
+
+fn (self: &Checker) base_is_resource(base: []u8) -> bool {
+    let resources_handle = self.resource_types orelse return false;
+    let resources = self.deinit_owner_maps.at(resources_handle);
+    return resources.get(base) orelse false;
+}
+
+fn (self: &Checker) type_contains_resource(value: Type) -> bool {
+    let resources_handle = self.resource_types orelse return false;
+    let resources = self.deinit_owner_maps.at(resources_handle);
+    if resources.len() == 0 {
+        return false;
+    }
+    let parsed = self.types.lookup(value) orelse return false;
+    return self.parsed_type_contains_resource(parsed, resources);
+}
+
+fn (self: &Checker) parsed_type_contains_resource(
+    parsed: typ::Type,
+    resources: &map::Map<[]u8, bool>
+) -> bool {
+    match typ::root_node(&self.types.parsed, parsed) {
+        Name(node) => {
+            if node.path.len() == 1 {
+                if node.path.at(0) |part| {
+                    let bytes = part.as_bytes();
+                    if mem::equal_bytes(bytes, "ptr") {
+                        return false;
+                    }
+                    if resources.get(bytes) orelse false {
+                        return true;
+                    }
+                }
+            } else {
+                var joined = string::new(self.allocator);
+                defer joined.deinit(self.allocator);
+                var p = 0;
+                while node.path.at(p) |part| {
+                    if p > 0 {
+                        joined.append_bytes(self.allocator, "::") catch return false;
+                    }
+                    let part_bytes = part.as_bytes();
+                    joined.append_bytes(self.allocator, part_bytes) catch return false;
+                    p = p + 1;
+                }
+                let joined_bytes = joined.as_bytes();
+                if resources.get(joined_bytes) orelse false {
+                    return true;
+                }
+            }
+            var index = 0;
+            while node.args.get(index) |arg| {
+                if self.parsed_type_contains_resource(typ::child_type(parsed, arg), resources) {
+                    return true;
+                }
+                index = index + 1;
+            }
+            return false;
+        },
+        Optional(node) => return self.parsed_type_contains_resource(typ::child_type(parsed, node.elem), resources),
+        ErrorUnion(node) => return self.parsed_type_contains_resource(typ::child_type(parsed, node.ok), resources),
+        Buffer(node) => return self.parsed_type_contains_resource(typ::child_type(parsed, node.elem), resources),
+        Slice(node) => return self.parsed_type_contains_resource(typ::child_type(parsed, node.elem), resources),
+        Const(node) => return self.parsed_type_contains_resource(typ::child_type(parsed, node.elem), resources),
+        Borrow(_) => return false,
+        Func(_) => return false,
+    }
+}
+
 fn (self: &var Checker) resolve_generic_type(
     tree: &ast::Ast,
     name: Type,
@@ -633,6 +735,22 @@ fn (self: &var Checker) resolve_generic_type(
         );
     }
     let base_type = try self.types.intern(base);
+    if is_region_container_base(base) {
+        var check_idx = 0;
+        while node.args.get(check_idx) |argument| {
+            let child = typ::child_type(parsed, argument);
+            let retained = try self.types.retain_parsed(child);
+            if self.type_contains_resource(retained) {
+                return TypeResolution::Issue(
+                    TypeResolutionIssue::ResourceInRegion(ResourceInRegionIssue {
+                    container: name,
+                    resource: retained
+                })
+                );
+            }
+            check_idx = check_idx + 1;
+        }
+    }
     if mem::equal_bytes(base, "std::mem::Box") {
         return self.resolve_single_generic_type(tree, name, base_type, parsed, node);
     }
@@ -687,6 +805,12 @@ fn (self: &var Checker) resolve_user_generic_type(
         })
         );
     }
+    var base_is_res = false;
+    if base.node |base_handle| {
+        let base_entry = self.types.entries.at(base_handle);
+        let base_bytes = base_entry.spelling.as_bytes();
+        base_is_res = self.base_is_resource(base_bytes);
+    }
     var index = 0;
     while node.args.get(index) |argument| {
         let child = typ::child_type(parsed, argument);
@@ -694,6 +818,14 @@ fn (self: &var Checker) resolve_user_generic_type(
         match try self.resolve_type_value(tree, retained) {
             Issue(issue) => return TypeResolution::Issue(issue),
             Value(_) => {},
+        }
+        if !base_is_res and self.type_contains_resource(retained) {
+            return TypeResolution::Issue(
+                TypeResolutionIssue::NonResourceGenericArg(ResourceInRegionIssue {
+                container: name,
+                resource: retained
+            })
+            );
         }
         index = index + 1;
     }

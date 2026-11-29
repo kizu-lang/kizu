@@ -206,6 +206,7 @@ fn statement_span(tree: &ast::Ast, statement: ast::Statement) -> ast::Span {
         For(value) => return leading_span(tree, value.start),
         Match(value) => return leading_span(tree, value.value),
         With(value) => return leading_span(tree, value.target),
+        Region(value) => return leading_span(tree, value.source),
         _ => return ast::zero_span(),
     }
 }
@@ -349,6 +350,14 @@ fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statemen
             };
             return self.lower_with_stmt(tree, copied);
         },
+        Region(value) => {
+            let copied = ast::RegionStmt {
+                name: value.name,
+                source: value.source,
+                body: value.body
+            };
+            return self.lower_region_stmt(tree, copied);
+        },
         Recovered(_) => {
             let kind = try self.name(statement_go_type(tree, statement));
             return self.fail1(tree, "ir error: unsupported statement %s", Arg::Str(kind));
@@ -374,6 +383,7 @@ fn statement_go_type(tree: &ast::Ast, statement: ast::Statement) -> []u8 {
         ComptimeFor(_) => return "*ast.ComptimeForStmt",
         ComptimeMatch(_) => return "*ast.ComptimeMatchStmt",
         With(_) => return "*ast.WithStmt",
+        Region(_) => return "*ast.RegionStmt",
         Expr(_) => return "*ast.ExprStmt",
         Recovered(_) => return "*ast.RecoveredNode",
     }
@@ -447,6 +457,74 @@ fn (self: &var Lowerer) lower_with_stmt(tree: &var ast::Ast, statement: ast::Wit
         try self.bind_local(name, value);
     }
     let failed = try self.lower_block(tree, statement.body);
+    try self.restore_loop_var(saved);
+    return failed;
+}
+
+fn (self: &var Lowerer) lower_region_stmt(tree: &var ast::Ast, statement: ast::RegionStmt) -> !bool {
+    let frame = try self.push_defer_frame();
+    let name = try self.text_name(tree, statement.name);
+    let saved = self.saved_binding(name);
+    var src = empty_value();
+    if try self.lower_receiver_address(tree, statement.source, &var src) {
+        self.pop_defer_frame();
+        return true;
+    }
+    let src_type = try self.deref_type(src.type_name);
+    var init_val = empty_value();
+    if self.name_is(src_type, "std::mem::Backing") {
+        var backing = src;
+        if self.is_reference_type(backing.type_name) {
+            backing = try self.emit1(Op::RefLoad, src_type, backing);
+        }
+        let ctor = try self.name("std::mem::region");
+        let region_type = try self.name("std::mem::Region");
+        var ctor_args = array::new<Value>(self.allocator);
+        defer ctor_args.deinit(self.allocator);
+        try ctor_args.append(self.allocator, backing);
+        init_val = try self.emit_with(Op::Call, ctor, region_type, empty_name(), &ctor_args);
+    } else if self.name_is(src_type, "std::mem::Region") {
+        let child_method = try self.name("child");
+        let self_passing = try self.method_self_passing(src.type_name, child_method);
+        let wants_address = self_passing == Passing::CallerStorage or self_passing == Passing::CopyAddress;
+        var recv = src;
+        if self.is_reference_type(recv.type_name) and !wants_address {
+            recv = try self.emit1(Op::RefLoad, src_type, recv);
+        } else if !self.is_reference_type(recv.type_name) and wants_address {
+            let slot_type = try self.module.names.prefixed("&var ", src_type);
+            recv = try self.emit1(Op::LocalSlot, slot_type, recv);
+            self.has_any_storage = true;
+        }
+        let child_fn = try self.name("std::mem::Region.child");
+        let region_type = try self.name("std::mem::Region");
+        var child_args = array::new<Value>(self.allocator);
+        defer child_args.deinit(self.allocator);
+        try child_args.append(self.allocator, recv);
+        init_val = try self.emit_with(Op::Call, child_fn, region_type, empty_name(), &child_args);
+    } else {
+        init_val = src;
+        if self.is_reference_type(init_val.type_name) {
+            init_val = try self.emit1(Op::RefLoad, src_type, init_val);
+        }
+    }
+    try self.bind_local(name, init_val);
+    let bound = self.envs.get(self.env, name) orelse init_val;
+    let deinit_name = try self.name("deinit");
+    var deinit_args = array::new<Value>(self.allocator);
+    defer deinit_args.deinit(self.allocator);
+    try deinit_args.append(self.allocator, bound);
+    var cleanup = empty_cleanup();
+    if try self.cleanup_from_method(tree, bound, deinit_name, &deinit_args, &var cleanup) {
+        self.pop_defer_frame();
+        try self.restore_loop_var(saved);
+        return true;
+    }
+    try self.defer_cleanups.append(self.allocator, cleanup);
+    let failed = try self.lower_block(tree, statement.body);
+    if !failed and !self.terminated() {
+        try self.emit_cleanup_frame(frame);
+    }
+    self.pop_defer_frame();
     try self.restore_loop_var(saved);
     return failed;
 }

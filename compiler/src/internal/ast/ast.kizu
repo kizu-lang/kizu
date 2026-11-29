@@ -147,6 +147,7 @@ pub struct FunctionSignature {
     pub params: array::Array<Param>,
     pub variadic: bool,
     pub return_type: ?typ::Type,
+    pub return_region: Text,
     pub requires_unsafe: bool,
     pub extern_abi: Text,
     pub export_abi: Text,
@@ -184,6 +185,7 @@ pub struct StructDecl {
     pub public: bool,
     pub span: Span,
     pub requires_unsafe: bool,
+    pub is_resource: bool,
     pub extern_abi: Text,
     pub module: Text,
 }
@@ -211,6 +213,7 @@ pub struct UnionDecl {
     pub type_params: array::Array<Text>,
     pub variants: array::Array<UnionVariant>,
     pub public: bool,
+    pub is_resource: bool,
     pub module: Text,
 }
 
@@ -315,6 +318,7 @@ pub union StatementNode {
     ComptimeFor(ComptimeForStmt),
     ComptimeMatch(ComptimeMatchStmt),
     With(WithStmt),
+    Region(RegionStmt),
     Expr(ExprStmt),
     Recovered(RecoveredNode),
 }
@@ -400,6 +404,12 @@ pub struct WithStmt {
     pub target: Expression,
     pub binding: Text,
     pub mutable: bool,
+    pub body: Block,
+}
+
+pub struct RegionStmt {
+    pub name: Text,
+    pub source: Expression,
     pub body: Block,
 }
 
@@ -1787,6 +1797,14 @@ fn append_statement(
             try out.append_bytes(allocator, "| ");
             try append_block(allocator, out, ast, value.body);
         },
+        Region(value) => {
+            try out.append_bytes(allocator, "region ");
+            try append_text(allocator, out, ast, value.name);
+            try out.append_bytes(allocator, "(");
+            try append_expression(allocator, out, ast, value.source);
+            try out.append_bytes(allocator, ") ");
+            try append_block(allocator, out, ast, value.body);
+        },
         Expr(value) => {
             try append_expression(allocator, out, ast, value.expr);
             try out.append_byte(allocator, cast<u8>(59));
@@ -2697,6 +2715,63 @@ fn add_owner_bytes(
     return true;
 }
 
+fn collect_resource_declarations(
+    allocator: Allocator,
+    ast: &Ast,
+    program: &Program,
+    resources: &var map::Map<[]u8, bool>
+) -> !void {
+    var index = 0;
+    while program.declarations.get(index) |declaration| {
+        match ast.declarations.at(declaration.node) {
+            Struct(value) => {
+                if value.is_resource {
+                    let _ = try add_owner_bytes(allocator, resources, ast.texts.at(value.name.node));
+                }
+            },
+            Union(value) => {
+                if value.is_resource {
+                    let _ = try add_owner_bytes(allocator, resources, ast.texts.at(value.name.node));
+                }
+            },
+            _ => {},
+        }
+        index = index + 1;
+    }
+    return;
+}
+
+pub fn resource_types(
+    allocator: Allocator,
+    ast: &Ast,
+    program: &Program
+) -> !map::Map<[]u8, bool> {
+    var resources = map::new<[]u8, bool>(allocator);
+    errdefer resources.deinit(allocator);
+    try collect_resource_declarations(allocator, ast, program, &var resources);
+    var grew = true;
+    while grew {
+        grew = false;
+        var index = 0;
+        while program.declarations.get(index) |declaration| {
+            if try declared_holder(allocator,
+                ast,
+                &resources,
+                declaration
+            ) |name| {
+                if try add_owner_bytes(allocator,
+                    &var resources,
+                    ast.texts.at(name.node)
+                ) {
+                    grew = true;
+                }
+            }
+            index = index + 1;
+        }
+    }
+    return move resources;
+}
+
 pub fn deinit_owners(
     allocator: Allocator,
     ast: &Ast,
@@ -2705,6 +2780,7 @@ pub fn deinit_owners(
     var owners = try new_owner_map(allocator);
     errdefer owners.deinit(allocator);
     try collect_declared_deinits(allocator, ast, program, &var owners, true);
+    try collect_resource_declarations(allocator, ast, program, &var owners);
     var grew = true;
     while grew {
         grew = false;
@@ -2902,10 +2978,18 @@ pub fn derive_deinit(
 ) -> !?FunctionDecl {
     let names = try new_derived_names(allocator, ast);
     match ast.declarations.at(declaration.node) {
-        Struct(value) => return derive_struct_deinit(allocator, ast, owners, value, &names
-        ),
-        Union(value) => return derive_union_deinit(allocator, ast, owners, value, &names
-        ),
+        Struct(value) => {
+            if value.is_resource {
+                return null;
+            }
+            return derive_struct_deinit(allocator, ast, owners, value, &names);
+        },
+        Union(value) => {
+            if value.is_resource {
+                return null;
+            }
+            return derive_union_deinit(allocator, ast, owners, value, &names);
+        },
         _ => return null,
     }
 }
@@ -3207,6 +3291,7 @@ fn derive_decl(
             params: move params,
             variadic: false,
             return_type: return_type,
+            return_region: names.empty,
             requires_unsafe: false,
             extern_abi: names.empty,
             export_abi: names.empty,
