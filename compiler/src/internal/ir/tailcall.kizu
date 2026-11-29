@@ -1,13 +1,21 @@
 import std::array;
-import std::fmt;
 import std::map;
+import std::mem;
 import std::string;
 
 pub fn eliminate_tail_recursion(allocator: Allocator, module: &var Module) -> !void {
+    region r(mem::allocator_backing(allocator)) {
+        return eliminate_tail_recursion_in_region(var r, var module);
+    }
+}
+
+pub fn eliminate_tail_recursion_in_region(var r: mem::Region, var module: Module) -> !void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try eliminate_tail_recursion_in(allocator, module, function);
+        region scratch(r) {
+            try eliminate_tail_recursion_in(var scratch, var module, function);
+        }
     }
     return;
 }
@@ -20,7 +28,7 @@ struct TailSite {
     other: Value,
 }
 
-fn accumulator_identity(module: &Module, operator: Name) -> ?i64 {
+fn accumulator_identity(let module: Module, operator: Name) -> ?i64 {
     if module.names.is(operator, "+") {
         return 0;
     }
@@ -36,7 +44,7 @@ fn accumulator_identity(module: &Module, operator: Name) -> ?i64 {
     return null;
 }
 
-fn eliminate_tail_recursion_in(allocator: Allocator, module: &var Module, function: Function) -> !void {
+fn eliminate_tail_recursion_in(var r: mem::Region, var module: Module, function: Function) -> !void {
     let node = module.function_nodes.at(function.node);
     if node.blocks.len() == 0 or module.names.is(node.name, "main") or !is_empty(node.export_abi) {
         return;
@@ -49,8 +57,7 @@ fn eliminate_tail_recursion_in(allocator: Allocator, module: &var Module, functi
         }
     }
     let return_type = node.return_type;
-    var sites = array::new<TailSite>(allocator);
-    defer sites.deinit(allocator);
+    var sites = array::in_region<TailSite>(var r);
     var op = empty_name();
     var position = 0;
     while function_block_at(module, function, position) |block| {
@@ -63,7 +70,7 @@ fn eliminate_tail_recursion_in(allocator: Allocator, module: &var Module, functi
             }
             op = site.op;
         }
-        try sites.append(allocator, site);
+        sites.push(var r, site);
     }
     if sites.len() == 0 {
         return;
@@ -71,22 +78,22 @@ fn eliminate_tail_recursion_in(allocator: Allocator, module: &var Module, functi
     if !is_empty(op) and !is_wrapping_integer(module, return_type) {
         return;
     }
-    return rewrite_tail_recursion(allocator, module, function, &sites, op);
+    return rewrite_tail_recursion(var r, var module, function, sites, op);
 }
 
-fn is_loop_scalar(module: &Module, type_name: Name) -> bool {
+fn is_loop_scalar(let module: Module, type_name: Name) -> bool {
     return module.names.is(type_name, "bool") or module.names.is(type_name, "f32") or
         module.names.is(type_name, "f64") or is_wrapping_integer(module, type_name);
 }
 
-fn is_wrapping_integer(module: &Module, type_name: Name) -> bool {
+fn is_wrapping_integer(let module: Module, type_name: Name) -> bool {
     return module.names.is(type_name, "i8") or module.names.is(type_name, "i16") or module.names.is(type_name, "i32") or
         module.names.is(type_name, "i64") or module.names.is(type_name, "u8") or module.names.is(type_name, "u16") or
         module.names.is(type_name, "u32") or module.names.is(type_name, "u64") or module.names.is(type_name, "isize") or
         module.names.is(type_name, "usize");
 }
 
-fn tail_site_of(module: &Module, function: Function, block: Block, position: i64) -> ?TailSite {
+fn tail_site_of(let module: Module, function: Function, block: Block, position: i64) -> ?TailSite {
     let function_node = module.function_nodes.at(function.node);
     let block_node = module.blocks.at(block.node);
     let term = block_node.terminator;
@@ -117,7 +124,7 @@ fn tail_site_of(module: &Module, function: Function, block: Block, position: i64
     return null;
 }
 
-fn accumulated_site(module: &Module, block: Block, position: i64, call: Instr, after: i64) -> ?TailSite {
+fn accumulated_site(let module: Module, block: Block, position: i64, call: Instr, after: i64) -> ?TailSite {
     let block_node = module.blocks.at(block.node);
     let last = block_node.instrs.len() - 1;
     let combine = block_node.instrs.get_or_panic(last);
@@ -155,7 +162,7 @@ fn accumulated_site(module: &Module, block: Block, position: i64, call: Instr, a
     return TailSite { block: block, position: position, call: call, op: combine_node.operand, other: other };
 }
 
-fn reads_value(module: &Module, instr: Instr, name: Name) -> bool {
+fn reads_value(let module: Module, instr: Instr, name: Name) -> bool {
     var slot = 0;
     while instr_read_at(module, instr, slot) |value| {
         slot = slot + 1;
@@ -167,22 +174,21 @@ fn reads_value(module: &Module, instr: Instr, name: Name) -> bool {
 }
 
 fn rewrite_tail_recursion(
-    allocator: Allocator,
-    module: &var Module,
+    var r: mem::Region,
+    var module: Module,
     function: Function,
-    sites: &array::Array<TailSite>,
+    let sites: array::Array<TailSite>,
     op: Name
 ) -> !void {
+    let mod_alloc = module.names.allocator;
     let start = function_block_at(module, function, 0) orelse return;
     let start_name = module.block_name(start);
     let return_type = module.function_return(function);
     let entry_name = try module.names.intern("tre.entry");
-    let entry = try new_detached_block(allocator, module, entry_name);
+    let entry = try new_detached_block(var module, entry_name);
     module.set_terminator(entry, jump_terminator(start_name));
-    var params = map::new<i64, Value>(allocator);
-    defer params.deinit(allocator);
-    var phis = array::new<Instr>(allocator);
-    defer phis.deinit(allocator);
+    var params = map::in_region<i64, Value>(var r);
+    var phis = array::in_region<Instr>(var r);
     var param_index = 0;
     while module.function_param(function, param_index) |param| {
         param_index = param_index + 1;
@@ -190,13 +196,13 @@ fn rewrite_tail_recursion(
         let phi_name = try module.names.prefixed("%tre.", trimmed);
         let result = Value { name: phi_name, type_name: param.type_name };
         var phi = module.blank_instr(result, Op::Phi, empty_name(), empty_name());
-        errdefer phi.deinit(allocator);
-        try phi.incoming.append(allocator, Incoming { block: entry_name, value: param.value() });
-        let handle = Instr { node: try module.instrs.add(allocator, move phi) };
-        try params.insert(allocator, name_id(param.name), result);
-        try phis.append(allocator, handle);
+        errdefer phi.deinit(mod_alloc);
+        try phi.incoming.append(mod_alloc, Incoming { block: entry_name, value: param.value() });
+        let handle = Instr { node: try module.instrs.add(mod_alloc, move phi) };
+        let _ = params.put(var r, name_id(param.name), result);
+        phis.push(var r, handle);
     }
-    try replace_function_values(allocator, module, function, &params);
+    replace_function_values(var module, function, params);
     var acc: ?Instr = null;
     if !is_empty(op) {
         let identity_value = accumulator_identity(module, op) orelse 0;
@@ -204,26 +210,25 @@ fn rewrite_tail_recursion(
         let identity_name = try module.names.intern("%tre.acc.identity");
         let identity_result = Value { name: identity_name, type_name: return_type };
         let identity = module.blank_instr(identity_result, Op::Const, empty_name(), identity_immediate);
-        let _ = try module.add_instr(allocator, entry, move identity);
+        let _ = try module.add_instr(mod_alloc, entry, move identity);
         let acc_name = try module.names.intern("%tre.acc.phi");
         let acc_result = Value { name: acc_name, type_name: return_type };
         var acc_phi = module.blank_instr(acc_result, Op::Phi, empty_name(), empty_name());
-        errdefer acc_phi.deinit(allocator);
-        try acc_phi.incoming.append(allocator, Incoming { block: entry_name, value: identity_result });
-        let acc_handle = Instr { node: try module.instrs.add(allocator, move acc_phi) };
-        try phis.append(allocator, acc_handle);
+        errdefer acc_phi.deinit(mod_alloc);
+        try acc_phi.incoming.append(mod_alloc, Incoming { block: entry_name, value: identity_result });
+        let acc_handle = Instr { node: try module.instrs.add(mod_alloc, move acc_phi) };
+        phis.push(var r, acc_handle);
         acc = acc_handle;
     }
-    var is_site = map::new<i64, bool>(allocator);
-    defer is_site.deinit(allocator);
+    var is_site = map::in_region<i64, bool>(var r);
     var index = 0;
     while sites.get(index) |site| {
-        try is_site.insert(allocator, site.position, true);
+        let _ = is_site.put(var r, site.position, true);
         var rewritten = site;
         if params.get(name_id(site.other.name)) |param| {
             rewritten.other = param;
         }
-        try rewrite_tail_site(allocator, module, rewritten, index, start_name, &phis, acc);
+        try rewrite_tail_site(var r, var module, rewritten, index, start_name, phis, acc);
         index = index + 1;
     }
     if acc |acc_instr| {
@@ -235,60 +240,58 @@ fn rewrite_tail_recursion(
                 position = position + 1;
                 continue;
             }
-            var spelled_name = try string::from_bytes(allocator, "%tre.acc.ret");
-            errdefer spelled_name.deinit(allocator);
-            try fmt::append_i64(allocator, &var spelled_name, position);
-            let combined_name = try module.names.intern_owned(move spelled_name);
+            var spelled_name = string::from_bytes_in(var r, "%tre.acc.ret");
+            append_i64_in(var r, var spelled_name, position);
+            let spelled_bytes = spelled_name.as_bytes();
+            let combined_name = try module.names.intern(spelled_bytes);
             let combined_result = Value { name: combined_name, type_name: return_type };
             var combined = module.blank_instr(combined_result, Op::Binary, op, empty_name());
-            errdefer combined.deinit(allocator);
-            try combined.args.append(allocator, acc_result);
-            try combined.args.append(allocator, term.value);
-            let _ = try module.add_instr(allocator, block, move combined);
+            errdefer combined.deinit(mod_alloc);
+            try combined.args.append(mod_alloc, acc_result);
+            try combined.args.append(mod_alloc, term.value);
+            let _ = try module.add_instr(mod_alloc, block, move combined);
             var returned = term;
             returned.value = combined_result;
             module.set_terminator(block, returned);
             position = position + 1;
         }
     }
-    var start_instrs = array::new<Instr>(allocator);
-    defer start_instrs.deinit(allocator);
+    var start_instrs = array::in_region<Instr>(var r);
     index = 0;
     while phis.get(index) |phi| {
         index = index + 1;
-        try start_instrs.append(allocator, phi);
+        start_instrs.push(var r, phi);
     }
     index = 0;
     while block_instr_at(module, start, index) |instr| {
         index = index + 1;
-        try start_instrs.append(allocator, instr);
+        start_instrs.push(var r, instr);
     }
-    try set_block_instrs(allocator, module, start, &start_instrs);
-    var blocks = array::new<Block>(allocator);
-    defer blocks.deinit(allocator);
-    try blocks.append(allocator, entry);
+    try set_block_instrs(var module, start, start_instrs);
+    var blocks = array::in_region<Block>(var r);
+    blocks.push(var r, entry);
     index = 0;
     while function_block_at(module, function, index) |block| {
         index = index + 1;
-        try blocks.append(allocator, block);
+        blocks.push(var r, block);
     }
-    return set_function_blocks(allocator, module, function, &blocks);
+    return set_function_blocks(var module, function, blocks);
 }
 
 fn rewrite_tail_site(
-    allocator: Allocator,
-    module: &var Module,
+    var r: mem::Region,
+    var module: Module,
     site: TailSite,
     index: i64,
     header: Name,
-    phis: &array::Array<Instr>,
+    let phis: array::Array<Instr>,
     acc: ?Instr
 ) -> !void {
+    let mod_alloc = module.names.allocator;
     let block = site.block;
     let block_name = module.block_name(block);
     let term = module.block_terminator(block);
-    var kept = array::new<Instr>(allocator);
-    defer kept.deinit(allocator);
+    var kept = array::in_region<Instr>(var r);
     var instr_index = 0;
     while block_instr_at(module, block, instr_index) |instr| {
         instr_index = instr_index + 1;
@@ -296,38 +299,38 @@ fn rewrite_tail_site(
         if instr.node == site.call.node or same_name(result.name, term.value.name) {
             continue;
         }
-        try kept.append(allocator, instr);
+        kept.push(var r, instr);
     }
-    try set_block_instrs(allocator, module, block, &kept);
+    try set_block_instrs(var module, block, kept);
     var arg_index = 0;
     while call_arg_at(module, site.call, arg_index) |arg| {
         let phi = phis.get_or_panic(arg_index);
         arg_index = arg_index + 1;
-        try module.add_incoming(allocator, phi, block_name, arg);
+        try module.add_incoming(mod_alloc, phi, block_name, arg);
     }
     if acc |acc_instr| {
         let acc_result = module.instr_result(acc_instr);
         var next = acc_result;
         if !is_empty(site.op) {
-            var spelled_name = try string::from_bytes(allocator, "%tre.acc.site");
-            errdefer spelled_name.deinit(allocator);
-            try fmt::append_i64(allocator, &var spelled_name, index);
-            let folded_name = try module.names.intern_owned(move spelled_name);
+            var spelled_name = string::from_bytes_in(var r, "%tre.acc.site");
+            append_i64_in(var r, var spelled_name, index);
+            let spelled_bytes = spelled_name.as_bytes();
+            let folded_name = try module.names.intern(spelled_bytes);
             let folded_result = Value { name: folded_name, type_name: acc_result.type_name };
             var folded = module.blank_instr(folded_result, Op::Binary, site.op, empty_name());
-            errdefer folded.deinit(allocator);
-            try folded.args.append(allocator, acc_result);
-            try folded.args.append(allocator, site.other);
-            let _ = try module.add_instr(allocator, block, move folded);
+            errdefer folded.deinit(mod_alloc);
+            try folded.args.append(mod_alloc, acc_result);
+            try folded.args.append(mod_alloc, site.other);
+            let _ = try module.add_instr(mod_alloc, block, move folded);
             next = folded_result;
         }
-        try module.add_incoming(allocator, acc_instr, block_name, next);
+        try module.add_incoming(mod_alloc, acc_instr, block_name, next);
     }
     module.set_terminator(block, jump_terminator(header));
     return;
 }
 
-fn call_arg_at(module: &Module, instr: Instr, index: i64) -> ?Value {
+fn call_arg_at(let module: Module, instr: Instr, index: i64) -> ?Value {
     let node = module.instrs.at(instr.node);
     return node.args.get(index);
 }

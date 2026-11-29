@@ -4,7 +4,6 @@ import compiler::internal::ir;
 import compiler::internal::typ;
 import std::array;
 import std::float;
-import std::fmt;
 import std::map;
 import std::mem;
 import std::string;
@@ -179,7 +178,7 @@ pub fn shape_of(text: []u8) -> ?Shape {
     return array_shape(text, 0, Form::Array);
 }
 
-pub fn shape_named(module: &ir::Module, type_name: ir::Name) -> ?Shape {
+pub fn shape_named(let module: ir::Module, type_name: ir::Name) -> ?Shape {
     let retained = ir::name_text(&module.names, type_name);
     let bytes = retained.as_bytes();
     return shape_of(bytes);
@@ -276,7 +275,7 @@ fn msl_shape_of(text: []u8) -> ?MslShape {
     return null;
 }
 
-fn msl_shape_named(module: &ir::Module, type_name: ir::Name) -> ?MslShape {
+fn msl_shape_named(let module: ir::Module, type_name: ir::Name) -> ?MslShape {
     let retained = ir::name_text(&module.names, type_name);
     let bytes = retained.as_bytes();
     return msl_shape_of(bytes);
@@ -293,7 +292,6 @@ struct Instance {
 }
 
 struct Emitter {
-    allocator: Allocator,
     out: string::String,
     prototypes: string::String,
     helpers: string::String,
@@ -313,20 +311,70 @@ struct Emitter {
     generation: i64,
 }
 
-fn (self: Emitter) deinit(allocator: Allocator) -> void {
-    self.out.deinit(allocator);
-    self.prototypes.deinit(allocator);
-    self.helpers.deinit(allocator);
-    self.kernels.deinit(allocator);
-    self.instances.deinit(allocator);
-    self.spaces.deinit(allocator);
-    self.uses.deinit(allocator);
-    self.def_blocks.deinit(allocator);
-    self.aliased_slots.deinit(allocator);
-    self.aliased_loads.deinit(allocator);
-    self.wide_constants.deinit(allocator);
-    self.kernel_views.deinit(allocator);
+fn append_i64_in(var r: mem::Region, var out: string::String, value: i64) -> void {
+    if value == 0 {
+        out.append_byte_in(var r, '0');
+        return;
+    }
+    var digits = [24]u8{};
+    var pos = 24;
+    let negative = value < 0;
+    var cur = value;
+    while cur != 0 {
+        var rem = cur % 10;
+        if rem < 0 {
+            rem = 0 - rem;
+        }
+        pos = pos - 1;
+        digits[pos] = cast<u8>(48 + rem);
+        cur = cur / 10;
+    }
+    if negative {
+        pos = pos - 1;
+        digits[pos] = '-';
+    }
+    let slice = digits.as_bytes();
+    out.append_bytes_in(var r, slice[pos..24]);
     return;
+}
+
+fn append_u64_in(var r: mem::Region, var out: string::String, value: u64) -> void {
+    if value == 0 {
+        out.append_byte_in(var r, '0');
+        return;
+    }
+    var digits = [24]u8{};
+    var pos = 24;
+    var cur = value;
+    while cur != 0 {
+        let rem = cur % 10;
+        pos = pos - 1;
+        digits[pos] = cast<u8>(48 + cast<i64>(rem));
+        cur = cur / 10;
+    }
+    let slice = digits.as_bytes();
+    out.append_bytes_in(var r, slice[pos..24]);
+    return;
+}
+
+fn parse_float_in(var r: mem::Region, text: []u8) -> !?f64 {
+    var result: ?f64 = null;
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        let found = try typ::parse_float_literal(alloc, text);
+        result = found;
+    }
+    return result;
+}
+
+fn parse_f32_in(var r: mem::Region, text: []u8) -> !?f64 {
+    var result: ?f64 = null;
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        let found = try typ::parse_f32_literal(alloc, text);
+        result = found;
+    }
+    return result;
 }
 
 pub fn emit(
@@ -334,27 +382,56 @@ pub fn emit(
     module: &ir::Module,
     out: &var string::String
 ) -> !?diagnostic::Diagnostic {
+    var error_message = string::new(allocator);
+    defer error_message.deinit(allocator);
+    var error_span = ast::zero_span();
+    var has_error = false;
+    region r(mem::allocator_backing(allocator)) {
+        var emitted = string::in_region(var r);
+        if try emit_in_region(var r, module, var emitted) |failed| {
+            if failed.category.len() > 0 {
+                try error_message.append_string(allocator, &failed.category);
+                try error_message.append_bytes(allocator, ": ");
+            }
+            try error_message.append_string(allocator, &failed.message);
+            error_span = failed.span;
+            has_error = true;
+        } else {
+            let bytes = emitted.as_bytes();
+            try out.append_bytes(allocator, bytes);
+        }
+    }
+    if has_error {
+        let bytes = error_message.as_bytes();
+        return try diagnostic::from_text(allocator, diagnostic::Severity::Error, error_span, bytes);
+    }
+    return null;
+}
+
+pub fn emit_in_region(
+    var r: mem::Region,
+    let module: ir::Module,
+    var out: string::String
+) -> !?diagnostic::Diagnostic {
     var emitter = Emitter {
-        allocator: allocator,
-        out: string::new(allocator),
-        prototypes: string::new(allocator),
-        helpers: string::new(allocator),
-        kernels: string::new(allocator),
-        instances: array::new<Instance>(allocator),
+        out: string::in_region(var r),
+        prototypes: string::in_region(var r),
+        helpers: string::in_region(var r),
+        kernels: string::in_region(var r),
+        instances: array::in_region<Instance>(var r),
         emitted: 0,
-        spaces: map::new<i64, Space>(allocator),
-        uses: map::new<i64, i64>(allocator),
-        def_blocks: map::new<i64, i64>(allocator),
-        aliased_slots: map::new<i64, bool>(allocator),
-        aliased_loads: map::new<i64, bool>(allocator),
-        wide_constants: map::new<i64, ir::Name>(allocator),
-        kernel_views: array::new<i64>(allocator),
+        spaces: map::in_region<i64, Space>(var r),
+        uses: map::in_region<i64, i64>(var r),
+        def_blocks: map::in_region<i64, i64>(var r),
+        aliased_slots: map::in_region<i64, bool>(var r),
+        aliased_loads: map::in_region<i64, bool>(var r),
+        wide_constants: map::in_region<i64, ir::Name>(var r),
+        kernel_views: array::in_region<i64>(var r),
         role: Role::Kernel,
         returns_value: false,
         uses_simdgroup_matrix: false,
         generation: 0
     };
-    defer emitter.deinit(allocator);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
@@ -362,228 +439,241 @@ pub fn emit(
         if !module.names.is(node.export_abi, "gpu") {
             continue;
         }
-        if try emitter.emit_function(module, node, Role::Kernel, "") |failed| {
+        if try emitter.emit_function(var r, module, node, Role::Kernel, "") |failed| {
             return move failed;
         }
-        try emitter.kernels.append_string(allocator, &emitter.out);
+        emitter.kernels.append_string_in(var r, emitter.out);
     }
     while emitter.instances.at(emitter.emitted) |instance| {
         let function = instance.function;
-        var spaces = string::new(allocator);
-        defer spaces.deinit(allocator);
-        try spaces.append_string(allocator, &instance.spaces);
+        let spaces = instance.spaces.clone_in(var r);
         emitter.emitted = emitter.emitted + 1;
         let node = module.function_nodes.at(function.node);
         let space_bytes = spaces.as_bytes();
-        if try emitter.emit_function(module, node, Role::Helper, space_bytes) |failed| {
+        if try emitter.emit_function(var r, module, node, Role::Helper, space_bytes) |failed| {
             return move failed;
         }
-        try emitter.helpers.append_string(allocator, &emitter.out);
+        emitter.helpers.append_string_in(var r, emitter.out);
     }
-    try append_line(allocator, out, "#include <metal_stdlib>");
+    append_line(var r, var out, "#include <metal_stdlib>");
     if emitter.uses_simdgroup_matrix {
-        try append_line(allocator, out, "#include <metal_simdgroup_matrix>");
+        append_line(var r, var out, "#include <metal_simdgroup_matrix>");
     }
-    try append_line(allocator, out, "using namespace metal;");
-    try append_line(allocator, out, "#pragma METAL fp contract(off)");
-    try append_line(allocator, out, "struct KzIds { uint thread_id; uint group_id; uint local_id; uint simdgroup_id; uint lane_id; };");
-    try out.append_string(allocator, &emitter.prototypes);
-    try out.append_string(allocator, &emitter.helpers);
-    try out.append_string(allocator, &emitter.kernels);
+    append_line(var r, var out, "using namespace metal;");
+    append_line(var r, var out, "#pragma METAL fp contract(off)");
+    append_line(var r, var out, "struct KzIds { uint thread_id; uint group_id; uint local_id; uint simdgroup_id; uint lane_id; };");
+    out.append_string_in(var r, emitter.prototypes);
+    out.append_string_in(var r, emitter.helpers);
+    out.append_string_in(var r, emitter.kernels);
     return null;
 }
 
-fn append_line(allocator: Allocator, out: &var string::String, text: []u8) -> !void {
-    try out.append_bytes(allocator, text);
-    try out.append_byte(allocator, '\n');
+fn append_line(var r: mem::Region, var out: string::String, text: []u8) -> void {
+    out.append_bytes_in(var r, text);
+    out.append_byte_in(var r, '\n');
     return;
 }
 
 fn fail(
-    allocator: Allocator,
-    module: &ir::Module,
+    var r: mem::Region,
+    let module: ir::Module,
     span: ast::Span,
     before: []u8,
     name: ir::Name,
     after: []u8
-) -> !diagnostic::Diagnostic {
-    var text = string::new(allocator);
-    defer text.deinit(allocator);
-    try text.append_bytes(allocator, "metal error: ");
-    try text.append_bytes(allocator, before);
+) -> diagnostic::Diagnostic {
+    var text = string::in_region(var r);
+    text.append_bytes_in(var r, "metal error: ");
+    text.append_bytes_in(var r, before);
     let retained = ir::name_text(&module.names, name);
-    try text.append_string(allocator, retained);
-    try text.append_bytes(allocator, after);
+    text.append_string_in(var r, retained);
+    text.append_bytes_in(var r, after);
     let bytes = text.as_bytes();
-    return try diagnostic::from_text(allocator, diagnostic::Severity::Error, span, bytes);
+    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, span, bytes);
 }
 
-fn unsupported(module: &ir::Module, allocator: Allocator, span: ast::Span, what: []u8, type_name: ir::Name) -> !diagnostic::Diagnostic {
-    return fail(allocator, module, span, what, type_name, "`, which a kernel cannot hold yet");
+fn unsupported(var r: mem::Region, let module: ir::Module, span: ast::Span, what: []u8, type_name: ir::Name) -> diagnostic::Diagnostic {
+    return fail(var r, module, span, what, type_name, "`, which a kernel cannot hold yet");
 }
 
-fn (self: &var Emitter) text(bytes: []u8) -> !void {
-    try self.out.append_bytes(self.allocator, bytes);
+fn (var self: Emitter) text(var r: mem::Region, bytes: []u8) -> void {
+    self.out.append_bytes_in(var r, bytes);
     return;
 }
 
-fn (self: &var Emitter) number(value: i64) -> !void {
-    return fmt::append_i64(self.allocator, &var self.out, value);
+fn (var self: Emitter) number(var r: mem::Region, value: i64) -> void {
+    append_i64_in(var r, var self.out, value);
+    return;
 }
 
-fn (self: &var Emitter) value(name: ir::Name) -> !void {
-    try self.text("v");
-    return self.number(ir::name_id(name));
+fn (var self: Emitter) value(var r: mem::Region, name: ir::Name) -> void {
+    self.text(var r, "v");
+    self.number(var r, ir::name_id(name));
+    return;
 }
 
-fn (self: &var Emitter) view_pointer(name: ir::Name) -> !void {
-    try self.value(name);
-    return self.text("p");
+fn (var self: Emitter) view_pointer(var r: mem::Region, name: ir::Name) -> void {
+    self.value(var r, name);
+    self.text(var r, "p");
+    return;
 }
 
-fn (self: &var Emitter) view_length(name: ir::Name) -> !void {
-    try self.value(name);
-    return self.text("n");
+fn (var self: Emitter) view_length(var r: mem::Region, name: ir::Name) -> void {
+    self.value(var r, name);
+    self.text(var r, "n");
+    return;
 }
 
-fn (self: &var Emitter) storage(name: ir::Name) -> !void {
-    try self.value(name);
-    return self.text("s");
+fn (var self: Emitter) storage(var r: mem::Region, name: ir::Name) -> void {
+    self.value(var r, name);
+    self.text(var r, "s");
+    return;
 }
 
-fn (self: &var Emitter) phi_input(name: ir::Name) -> !void {
-    try self.text("p");
-    return self.number(ir::name_id(name));
+fn (var self: Emitter) phi_input(var r: mem::Region, name: ir::Name) -> void {
+    self.text(var r, "p");
+    self.number(var r, ir::name_id(name));
+    return;
 }
 
-fn (self: &var Emitter) end_line() -> !void {
-    return self.out.append_byte(self.allocator, '\n');
+fn (var self: Emitter) end_line(var r: mem::Region) -> void {
+    self.out.append_byte_in(var r, '\n');
+    return;
 }
 
-fn (self: &var Emitter) line(indent: []u8, bytes: []u8) -> !void {
-    try self.text(indent);
-    try self.text(bytes);
-    return self.end_line();
+fn (var self: Emitter) line(var r: mem::Region, indent: []u8, bytes: []u8) -> void {
+    self.text(var r, indent);
+    self.text(var r, bytes);
+    self.end_line(var r);
+    return;
 }
 
-fn (self: &var Emitter) leaf_name(module: &ir::Module, name: ir::Name) -> !void {
+fn (var self: Emitter) leaf_name(var r: mem::Region, let module: ir::Module, name: ir::Name) -> void {
     let retained = ir::name_text(&module.names, name);
     let bytes = retained.as_bytes();
     var start = mem::len(bytes);
     while start > 0 and bytes[start - 1] != ':' {
         start = start - 1;
     }
-    try self.out.append_bytes(self.allocator, bytes[start..mem::len(bytes)]);
+    self.out.append_bytes_in(var r, bytes[start..mem::len(bytes)]);
     return;
 }
 
-fn (self: &var Emitter) instance_name(module: &ir::Module, name: ir::Name, spaces: []u8) -> !void {
-    try self.leaf_name(module, name);
-    try self.text("_");
-    try self.number(ir::name_id(name));
+fn (var self: Emitter) instance_name(var r: mem::Region, let module: ir::Module, name: ir::Name, spaces: []u8) -> void {
+    self.leaf_name(var r, module, name);
+    self.text(var r, "_");
+    self.number(var r, ir::name_id(name));
     if mem::len(spaces) > 0 {
-        try self.text("_");
-        try self.text(spaces);
+        self.text(var r, "_");
+        self.text(var r, spaces);
     }
     return;
 }
 
-fn (self: &Emitter) key(name: ir::Name) -> i64 {
+fn (let self: Emitter) key(name: ir::Name) -> i64 {
     return self.generation * 4294967296 + ir::name_id(name);
 }
 
-fn (self: &Emitter) space_of(name: ir::Name) -> ?Space {
+fn (let self: Emitter) space_of(name: ir::Name) -> ?Space {
     return self.spaces.get(self.key(name));
 }
 
-fn (self: &Emitter) use_count(name: ir::Name) -> i64 {
+fn (let self: Emitter) use_count(name: ir::Name) -> i64 {
     return self.uses.get(self.key(name)) orelse 0;
 }
 
-fn (self: &var Emitter) set_space(name: ir::Name, space: Space) -> !void {
+fn (var self: Emitter) set_space(var r: mem::Region, name: ir::Name, space: Space) -> void {
     let key = self.key(name);
     if self.spaces.contains(key) {
         return;
     }
-    try self.spaces.insert(self.allocator, key, space);
+    let _ = self.spaces.put(var r, key, space);
     return;
 }
 
-fn (self: &var Emitter) count_use(name: ir::Name) -> !void {
+fn (var self: Emitter) count_use(var r: mem::Region, name: ir::Name) -> void {
     let key = self.key(name);
     if self.uses.at_mut(key) |count| {
         count.* = count.* + 1;
         return;
     }
-    try self.uses.insert(self.allocator, key, 1);
+    let _ = self.uses.put(var r, key, 1);
     return;
 }
 
-fn (self: &var Emitter) reset() -> void {
+fn (var self: Emitter) reset() -> void {
     self.out.clear();
-    self.kernel_views.clear(self.allocator);
+    while self.kernel_views.len() > 0 {
+        let _ = self.kernel_views.pop();
+    }
     self.generation = self.generation + 1;
     return;
 }
 
-fn (self: &var Emitter) emit_function(
-    module: &ir::Module,
-    node: &ir::FunctionNode,
+fn (var self: Emitter) emit_function(
+    var r: mem::Region,
+    let module: ir::Module,
+    let node: ir::FunctionNode,
     role: Role,
     param_spaces: []u8
 ) -> !?diagnostic::Diagnostic {
     self.reset();
     self.role = role;
     self.returns_value = !module.names.is(node.return_type, "void");
-    if try self.assign_param_spaces(module, node, param_spaces) |failed| {
+    if self.assign_param_spaces(var r, module, node, param_spaces) |failed| {
         return move failed;
     }
-    try self.study_values(module, node);
-    if try self.emit_signature(module, node, param_spaces) |failed| {
+    self.study_values(var r, module, node);
+    if self.emit_signature(var r, module, node, param_spaces) |failed| {
         return move failed;
     }
     if role == Role::Helper {
-        try self.prototypes.append_string(self.allocator, &self.out);
-        try self.prototypes.append_bytes(self.allocator, ";");
-        try self.prototypes.append_byte(self.allocator, '\n');
+        self.prototypes.append_string_in(var r, self.out);
+        self.prototypes.append_bytes_in(var r, ";");
+        self.prototypes.append_byte_in(var r, '\n');
     }
-    try self.line("", " {");
-    if try self.emit_body(module, node) |failed| {
+    self.line(var r, "", " {");
+    if try self.emit_body(var r, module, node) |failed| {
         return move failed;
     }
-    try self.line("", "}");
+    self.line(var r, "", "}");
     return null;
 }
 
-fn (self: &var Emitter) assign_param_spaces(module: &ir::Module, node: &ir::FunctionNode, param_spaces: []u8) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) assign_param_spaces(
+    var r: mem::Region,
+    let module: ir::Module,
+    let node: ir::FunctionNode,
+    param_spaces: []u8
+) -> ?diagnostic::Diagnostic {
     var position = 0;
     var view_position = 0;
     while node.params.get(position) |param| {
         position = position + 1;
-        let shape = msl_shape_named(module, param.type_name) orelse return try unsupported(module, self.allocator, ast::zero_span(),
+        let shape = msl_shape_named(module, param.type_name) orelse return unsupported(var r, module, ast::zero_span(),
             "a kernel parameter has type `", param.type_name);
         if shape.form == Form::Value {
             if self.role == Role::Kernel and is_simd_matrix(shape.element) {
-                return try unsupported(module, self.allocator, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+                return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
             }
             continue;
         }
         if shape.form != Form::View {
-            return try unsupported(module, self.allocator, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+            return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
         }
         var space = Space::Device;
         if self.role == Role::Helper {
             space = space_of_letter(param_spaces[view_position]);
         } else {
-            try self.kernel_views.append(self.allocator, ir::name_id(param.name));
+            self.kernel_views.push(var r, ir::name_id(param.name));
         }
-        try self.set_space(param.name, space);
+        self.set_space(var r, param.name, space);
         view_position = view_position + 1;
     }
     return null;
 }
 
-fn (self: &var Emitter) study_values(module: &ir::Module, node: &ir::FunctionNode) -> !void {
+fn (var self: Emitter) study_values(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode) -> void {
     var round = 0;
     while round < 3 {
         round = round + 1;
@@ -598,45 +688,130 @@ fn (self: &var Emitter) study_values(module: &ir::Module, node: &ir::FunctionNod
                 let instr_node = module.instrs.at(instr.node);
                 if round == 1 {
                     if !ir::is_empty(instr_node.result.name) {
-                        try self.def_blocks.insert(self.allocator, self.key(instr_node.result.name), current_block);
+                        let _ = self.def_blocks.put(var r, self.key(instr_node.result.name), current_block);
                     }
                     var arg_index = 0;
                     while instr_node.args.get(arg_index) |arg| {
                         arg_index = arg_index + 1;
-                        try self.count_use(arg.name);
+                        self.count_use(var r, arg.name);
                     }
                     var incoming_index = 0;
                     while instr_node.incoming.get(incoming_index) |incoming| {
                         incoming_index = incoming_index + 1;
-                        try self.count_use(incoming.value.name);
+                        self.count_use(var r, incoming.value.name);
                     }
                 }
-                try self.study_space(module, instr_node);
+                self.study_space(var r, module, instr_node);
             }
             if round == 1 {
                 let terminator = block_node.terminator;
-                try self.count_use(terminator.value.name);
-                try self.count_use(terminator.cond.name);
+                self.count_use(var r, terminator.value.name);
+                self.count_use(var r, terminator.cond.name);
             }
         }
     }
-    return self.study_array_aliases(module, node);
+    self.study_array_aliases(var r, module, node);
+    return;
 }
 
-fn (self: &Emitter) slot_dies_at_load(
-    module: &ir::Module,
-    node: &ir::FunctionNode,
+fn (let self: Emitter) slot_dies_at_load(
+    var r: mem::Region,
+    let module: ir::Module,
+    let node: ir::FunctionNode,
     load_block: i64,
     load_index: i64,
     slot_name: ir::Name
-) -> !bool {
-    var derived = map::new<i64, bool>(self.allocator);
-    defer derived.deinit(self.allocator);
-    try derived.insert(self.allocator, ir::name_id(slot_name), true);
-    var changed = true;
-    while changed {
-        changed = false;
+) -> bool {
+    var result = true;
+    region scratch(r) {
+        var derived = map::in_region<i64, bool>(var scratch);
+        let _ = derived.put(var scratch, ir::name_id(slot_name), true);
+        var changed = true;
+        while result and changed {
+            changed = false;
+            var block_index = 0;
+            while result and block_index < node.blocks.len() {
+                let block = node.blocks.get_or_panic(block_index);
+                let current_block = block_index;
+                block_index = block_index + 1;
+                let block_node = module.blocks.at(block.node);
+                var instr_index = 0;
+                while block_node.instrs.get(instr_index) |instr| {
+                    let current_instr = instr_index;
+                    instr_index = instr_index + 1;
+                    if current_block == load_block and current_instr == load_index {
+                        continue;
+                    }
+                    let instr_node = module.instrs.at(instr.node);
+                    var reads_derived = false;
+                    var arg_index = 0;
+                    while instr_node.args.get(arg_index) |arg| {
+                        arg_index = arg_index + 1;
+                        if derived.contains(ir::name_id(arg.name)) {
+                            reads_derived = true;
+                            break;
+                        }
+                    }
+                    if !reads_derived {
+                        var incoming_index = 0;
+                        while instr_node.incoming.get(incoming_index) |incoming| {
+                            incoming_index = incoming_index + 1;
+                            if derived.contains(ir::name_id(incoming.value.name)) {
+                                reads_derived = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !reads_derived {
+                        continue;
+                    }
+                    if current_block != load_block or current_instr > load_index {
+                        result = false;
+                        break;
+                    }
+                    if ir::is_empty(instr_node.result.name) or module.names.is(instr_node.result.type_name, "void") {
+                        continue;
+                    }
+                    if shape_named(module, instr_node.result.type_name) |shape| {
+                        if shape.form != Form::Value {
+                            let result_id = ir::name_id(instr_node.result.name);
+                            if !derived.contains(result_id) {
+                                let _ = derived.put(var scratch, result_id, true);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if result {
+                    let terminator = block_node.terminator;
+                    if derived.contains(ir::name_id(terminator.value.name)) or
+                        derived.contains(ir::name_id(terminator.cond.name)) {
+                        result = false;
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+fn (var self: Emitter) study_array_aliases(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode) -> void {
+    region scratch(r) {
+        var local_slots = map::in_region<i64, bool>(var scratch);
         var block_index = 0;
+        while node.blocks.get(block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let instr_node = module.instrs.at(instr.node);
+                if instr_node.op == ir::Op::LocalSlot {
+                    let _ = local_slots.put(var scratch, ir::name_id(instr_node.result.name), true);
+                }
+            }
+        }
+        block_index = 0;
         while node.blocks.get(block_index) |block| {
             let current_block = block_index;
             block_index = block_index + 1;
@@ -645,121 +820,45 @@ fn (self: &Emitter) slot_dies_at_load(
             while block_node.instrs.get(instr_index) |instr| {
                 let current_instr = instr_index;
                 instr_index = instr_index + 1;
-                if current_block == load_block and current_instr == load_index {
-                    continue;
-                }
                 let instr_node = module.instrs.at(instr.node);
-                var reads_derived = false;
-                var arg_index = 0;
-                while instr_node.args.get(arg_index) |arg| {
-                    arg_index = arg_index + 1;
-                    if derived.contains(ir::name_id(arg.name)) {
-                        reads_derived = true;
-                        break;
+                if instr_node.op == ir::Op::RefLoad {
+                    let shape = shape_named(module, instr_node.result.type_name) orelse continue;
+                    if shape.form != Form::Array or instr_node.args.len() != 1 {
+                        continue;
                     }
-                }
-                if !reads_derived {
-                    var incoming_index = 0;
-                    while instr_node.incoming.get(incoming_index) |incoming| {
-                        incoming_index = incoming_index + 1;
-                        if derived.contains(ir::name_id(incoming.value.name)) {
-                            reads_derived = true;
-                            break;
-                        }
+                    let source = instr_node.args.get_or_panic(0);
+                    if !local_slots.contains(ir::name_id(source.name)) {
+                        continue;
                     }
-                }
-                if !reads_derived {
-                    continue;
-                }
-                if current_block != load_block or current_instr > load_index {
-                    return false;
-                }
-                if ir::is_empty(instr_node.result.name) or module.names.is(instr_node.result.type_name, "void") {
-                    continue;
-                }
-                if shape_named(module, instr_node.result.type_name) |shape| {
-                    if shape.form != Form::Value {
-                        let result_id = ir::name_id(instr_node.result.name);
-                        if !derived.contains(result_id) {
-                            try derived.insert(self.allocator, result_id, true);
-                            changed = true;
-                        }
+                    let space = self.space_of(source.name) orelse Space::Thread;
+                    if space != Space::Thread {
+                        continue;
                     }
-                }
-            }
-            let terminator = block_node.terminator;
-            if derived.contains(ir::name_id(terminator.value.name)) or
-                derived.contains(ir::name_id(terminator.cond.name)) {
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
-fn (self: &var Emitter) study_array_aliases(module: &ir::Module, node: &ir::FunctionNode) -> !void {
-    var local_slots = map::new<i64, bool>(self.allocator);
-    defer local_slots.deinit(self.allocator);
-    var block_index = 0;
-    while node.blocks.get(block_index) |block| {
-        block_index = block_index + 1;
-        let block_node = module.blocks.at(block.node);
-        var instr_index = 0;
-        while block_node.instrs.get(instr_index) |instr| {
-            instr_index = instr_index + 1;
-            let instr_node = module.instrs.at(instr.node);
-            if instr_node.op == ir::Op::LocalSlot {
-                try local_slots.insert(self.allocator, ir::name_id(instr_node.result.name), true);
-            }
-        }
-    }
-    block_index = 0;
-    while node.blocks.get(block_index) |block| {
-        let current_block = block_index;
-        block_index = block_index + 1;
-        let block_node = module.blocks.at(block.node);
-        var instr_index = 0;
-        while block_node.instrs.get(instr_index) |instr| {
-            let current_instr = instr_index;
-            instr_index = instr_index + 1;
-            let instr_node = module.instrs.at(instr.node);
-            if instr_node.op == ir::Op::RefLoad {
-                let shape = shape_named(module, instr_node.result.type_name) orelse continue;
-                if shape.form != Form::Array or instr_node.args.len() != 1 {
-                    continue;
-                }
-                let source = instr_node.args.get_or_panic(0);
-                if !local_slots.contains(ir::name_id(source.name)) {
-                    continue;
-                }
-                let space = self.space_of(source.name) orelse Space::Thread;
-                if space != Space::Thread {
-                    continue;
-                }
-                let source_block = self.def_blocks.get(self.key(source.name)) orelse -1;
-                if source_block != current_block {
-                    continue;
-                }
-                if try self.slot_dies_at_load(module, node, current_block, current_instr, source.name) {
-                    try self.aliased_loads.insert(self.allocator, self.key(instr_node.result.name), true);
-                }
-                continue;
-            }
-            if instr_node.op == ir::Op::LocalSlot {
-                let source = instr_node.args.get_or_panic(0);
-                let shape = shape_named(module, source.type_name) orelse continue;
-                if shape.form != Form::Array {
-                    continue;
-                }
-                let space = self.space_of(instr_node.result.name) orelse Space::Thread;
-                if space != Space::Thread {
-                    try self.aliased_slots.insert(self.allocator, self.key(instr_node.result.name), true);
-                    continue;
-                }
-                if self.use_count(source.name) == 1 {
                     let source_block = self.def_blocks.get(self.key(source.name)) orelse -1;
-                    if source_block == current_block {
-                        try self.aliased_slots.insert(self.allocator, self.key(instr_node.result.name), true);
+                    if source_block != current_block {
+                        continue;
+                    }
+                    if self.slot_dies_at_load(var scratch, module, node, current_block, current_instr, source.name) {
+                        let _ = self.aliased_loads.put(var r, self.key(instr_node.result.name), true);
+                    }
+                    continue;
+                }
+                if instr_node.op == ir::Op::LocalSlot {
+                    let source = instr_node.args.get_or_panic(0);
+                    let shape = shape_named(module, source.type_name) orelse continue;
+                    if shape.form != Form::Array {
+                        continue;
+                    }
+                    let space = self.space_of(instr_node.result.name) orelse Space::Thread;
+                    if space != Space::Thread {
+                        let _ = self.aliased_slots.put(var r, self.key(instr_node.result.name), true);
+                        continue;
+                    }
+                    if self.use_count(source.name) == 1 {
+                        let source_block = self.def_blocks.get(self.key(source.name)) orelse -1;
+                        if source_block == current_block {
+                            let _ = self.aliased_slots.put(var r, self.key(instr_node.result.name), true);
+                        }
                     }
                 }
             }
@@ -768,51 +867,51 @@ fn (self: &var Emitter) study_array_aliases(module: &ir::Module, node: &ir::Func
     return;
 }
 
-fn (self: &var Emitter) study_space(module: &ir::Module, node: &ir::InstrNode) -> !void {
+fn (var self: Emitter) study_space(var r: mem::Region, let module: ir::Module, let node: ir::InstrNode) -> void {
     let result = node.result.name;
     if node.op == ir::Op::Const and module.names.is(node.result.type_name, "f64") {
         let key = self.key(result);
         if !self.wide_constants.contains(key) {
-            try self.wide_constants.insert(self.allocator, key, node.immediate);
+            let _ = self.wide_constants.put(var r, key, node.immediate);
         }
         return;
     }
     match node.op {
-        BufferNew => try self.set_space(result, Space::Thread),
-        GpuGroupArray => try self.set_space(result, Space::Group),
+        BufferNew => self.set_space(var r, result, Space::Thread),
+        GpuGroupArray => self.set_space(var r, result, Space::Group),
         RefLoad => {
             let shape = msl_shape_named(module, node.result.type_name) orelse return;
             if shape.form == Form::View {
-                try self.inherit_space(node);
+                self.inherit_space(var r, node);
                 return;
             }
-            try self.set_space(result, Space::Thread);
+            self.set_space(var r, result, Space::Thread);
         },
         LocalSlot => {
             let source = node.args.get_or_panic(0);
             let shape = msl_shape_named(module, source.type_name) orelse return;
             if shape.form == Form::View {
-                try self.inherit_space(node);
+                self.inherit_space(var r, node);
                 return;
             }
             if shape.form == Form::Array and self.use_count(source.name) == 1 {
                 if self.space_of(source.name) |space| {
-                    try self.set_space(result, space);
+                    self.set_space(var r, result, space);
                 }
                 return;
             }
-            try self.set_space(result, Space::Thread);
+            self.set_space(var r, result, Space::Thread);
         },
-        BufferAddr => try self.inherit_space(node),
-        BufferAsBytes => try self.inherit_space(node),
-        SliceSlice => try self.inherit_space(node),
-        Id => try self.inherit_space(node),
+        BufferAddr => self.inherit_space(var r, node),
+        BufferAsBytes => self.inherit_space(var r, node),
+        SliceSlice => self.inherit_space(var r, node),
+        Id => self.inherit_space(var r, node),
         Phi => {
             var incoming_index = 0;
             while node.incoming.get(incoming_index) |incoming| {
                 incoming_index = incoming_index + 1;
                 if self.space_of(incoming.value.name) |space| {
-                    try self.set_space(result, space);
+                    self.set_space(var r, result, space);
                     return;
                 }
             }
@@ -822,158 +921,167 @@ fn (self: &var Emitter) study_space(module: &ir::Module, node: &ir::InstrNode) -
     return;
 }
 
-fn (self: &var Emitter) inherit_space(node: &ir::InstrNode) -> !void {
+fn (var self: Emitter) inherit_space(var r: mem::Region, let node: ir::InstrNode) -> void {
     if self.space_of(node.args.get_or_panic(0).name) |space| {
-        try self.set_space(node.result.name, space);
+        self.set_space(var r, node.result.name, space);
     }
     return;
 }
 
-fn (self: &var Emitter) emit_signature(module: &ir::Module, node: &ir::FunctionNode, param_spaces: []u8) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_signature(
+    var r: mem::Region,
+    let module: ir::Module,
+    let node: ir::FunctionNode,
+    param_spaces: []u8
+) -> ?diagnostic::Diagnostic {
     if self.role == Role::Kernel {
-        try self.text("kernel void ");
-        try self.leaf_name(module, node.name);
+        self.text(var r, "kernel void ");
+        self.leaf_name(var r, module, node.name);
     } else {
-        try self.text("static ");
+        self.text(var r, "static ");
         if self.returns_value {
-            let shape = msl_shape_named(module, node.return_type) orelse return try unsupported(module, self.allocator, ast::zero_span(),
+            let shape = msl_shape_named(module, node.return_type) orelse return unsupported(var r, module, ast::zero_span(),
                 "a kernel calls a function returning `", node.return_type);
             if shape.form != Form::Value {
-                return try unsupported(module, self.allocator, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
+                return unsupported(var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
             }
             if is_simd_matrix(shape.element) {
                 self.uses_simdgroup_matrix = true;
             }
-            try self.text(msl_spelling(shape.element));
+            self.text(var r, msl_spelling(shape.element));
         } else {
-            try self.text("void");
+            self.text(var r, "void");
         }
-        try self.text(" ");
-        try self.instance_name(module, node.name, param_spaces);
+        self.text(var r, " ");
+        self.instance_name(var r, module, node.name, param_spaces);
     }
-    try self.text("(");
+    self.text(var r, "(");
     var position = 0;
     while node.params.get(position) |param| {
-        let shape = msl_shape_named(module, param.type_name) orelse return try unsupported(module, self.allocator, ast::zero_span(),
+        let shape = msl_shape_named(module, param.type_name) orelse return unsupported(var r, module, ast::zero_span(),
             "a kernel parameter has type `", param.type_name);
         if is_simd_matrix(shape.element) {
             self.uses_simdgroup_matrix = true;
         }
         if shape.form == Form::View {
             let space = self.space_of(param.name) orelse Space::Device;
-            try self.text(space_spelling(space));
-            try self.text(" ");
-            try self.text(msl_spelling(shape.element));
-            try self.text(" *");
-            try self.view_pointer(param.name);
+            self.text(var r, space_spelling(space));
+            self.text(var r, " ");
+            self.text(var r, msl_spelling(shape.element));
+            self.text(var r, " *");
+            self.view_pointer(var r, param.name);
             if self.role == Role::Helper {
-                try self.text(", long ");
-                try self.view_length(param.name);
+                self.text(var r, ", long ");
+                self.view_length(var r, param.name);
             }
         } else {
             if self.role == Role::Kernel {
-                try self.text("constant ");
-                try self.text(msl_spelling(shape.element));
-                try self.text(" &");
+                self.text(var r, "constant ");
+                self.text(var r, msl_spelling(shape.element));
+                self.text(var r, " &");
             } else {
-                try self.text(msl_spelling(shape.element));
-                try self.text(" ");
+                self.text(var r, msl_spelling(shape.element));
+                self.text(var r, " ");
             }
-            try self.value(param.name);
+            self.value(var r, param.name);
         }
         if self.role == Role::Kernel {
-            try self.text(" [[buffer(");
-            try self.number(position);
-            try self.text(")]]");
+            self.text(var r, " [[buffer(");
+            self.number(var r, position);
+            self.text(var r, ")]]");
         }
-        try self.text(", ");
+        self.text(var r, ", ");
         position = position + 1;
     }
     if self.role == Role::Kernel {
-        try self.text("constant long *kz_lengths [[buffer(");
-        try self.number(position);
-        try self.text(")]], device atomic_uint *kz_status [[buffer(");
-        try self.number(position + 1);
-        try self.text(")]], uint kz_thread [[thread_position_in_grid]], uint kz_group [[threadgroup_position_in_grid]], ");
-        try self.text("uint kz_local [[thread_index_in_threadgroup]], uint kz_simdgroup [[simdgroup_index_in_threadgroup]], ");
-        try self.text("uint kz_lane [[thread_index_in_simdgroup]])");
+        self.text(var r, "constant long *kz_lengths [[buffer(");
+        self.number(var r, position);
+        self.text(var r, ")]], device atomic_uint *kz_status [[buffer(");
+        self.number(var r, position + 1);
+        self.text(var r, ")]], uint kz_thread [[thread_position_in_grid]], uint kz_group [[threadgroup_position_in_grid]], ");
+        self.text(var r, "uint kz_local [[thread_index_in_threadgroup]], uint kz_simdgroup [[simdgroup_index_in_threadgroup]], ");
+        self.text(var r, "uint kz_lane [[thread_index_in_simdgroup]])");
     } else {
-        try self.text("thread bool &kz_failed, KzIds kz_ids)");
+        self.text(var r, "thread bool &kz_failed, KzIds kz_ids)");
     }
     return null;
 }
 
-fn (self: &var Emitter) emit_fail_action(indent: []u8) -> !void {
+fn (var self: Emitter) emit_fail_action(var r: mem::Region, indent: []u8) -> void {
     if self.role == Role::Kernel {
-        try self.line(indent, "atomic_store_explicit(kz_status, 1u, memory_order_relaxed);");
-        return self.line(indent, "return;");
+        self.line(var r, indent, "atomic_store_explicit(kz_status, 1u, memory_order_relaxed);");
+        self.line(var r, indent, "return;");
+        return;
     }
-    try self.line(indent, "kz_failed = true;");
+    self.line(var r, indent, "kz_failed = true;");
     if self.returns_value {
-        return self.line(indent, "return {};");
+        self.line(var r, indent, "return {};");
+        return;
     }
-    return self.line(indent, "return;");
+    self.line(var r, indent, "return;");
+    return;
 }
 
-fn (self: &var Emitter) emit_body(module: &ir::Module, node: &ir::FunctionNode) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_body(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode) -> !?diagnostic::Diagnostic {
     if self.role == Role::Kernel {
-        try self.line("    ", "bool kz_failed = false;");
-        try self.line("    ", "KzIds kz_ids = { kz_thread, kz_group, kz_local, kz_simdgroup, kz_lane };");
+        self.line(var r, "    ", "bool kz_failed = false;");
+        self.line(var r, "    ", "KzIds kz_ids = { kz_thread, kz_group, kz_local, kz_simdgroup, kz_lane };");
         var view_index = 0;
         while self.kernel_views.get(view_index) |id| {
-            try self.text("    long v");
-            try self.number(id);
-            try self.text("n = kz_lengths[");
-            try self.number(view_index);
-            try self.text("];");
-            try self.end_line();
+            self.text(var r, "    long v");
+            self.number(var r, id);
+            self.text(var r, "n = kz_lengths[");
+            self.number(var r, view_index);
+            self.text(var r, "];");
+            self.end_line(var r);
             view_index = view_index + 1;
         }
     }
-    if try self.declare_values(module, node) |failed| {
+    if self.declare_values(var r, module, node) |failed| {
         return move failed;
     }
-    var flow = try analyze_flow(self.allocator, module, node);
-    defer flow.deinit(self.allocator);
-    var header = 0;
-    while header < flow.count {
-        if flow.header.get_or_panic(header) and flow.loop_exits.get_or_panic(header) > 1 {
-            return try fail(self.allocator, module, ast::zero_span(), "`", node.name,
-                "` has a loop that leaves to more than one place, which the metal target cannot structure yet");
+    region flow_r(r) {
+        let flow = analyze_flow(var flow_r, module, node);
+        var header = 0;
+        while header < flow.count {
+            if flow.header.get_or_panic(header) and flow.loop_exits.get_or_panic(header) > 1 {
+                return fail(var r, module, ast::zero_span(), "`", node.name,
+                    "` has a loop that leaves to more than one place, which the metal target cannot structure yet");
+            }
+            header = header + 1;
         }
-        header = header + 1;
-    }
-    let outermost = Context { loop_header: -1, loop_exit: -1, follow: -1 };
-    if try self.emit_from(module, node, &flow, 0, outermost) |failed| {
-        return move failed;
+        let outermost = Context { loop_header: -1, loop_exit: -1, follow: -1 };
+        if try self.emit_from(var r, module, node, flow, 0, outermost) |failed| {
+            return move failed;
+        }
     }
     return null;
 }
 
-fn (self: &var Emitter) emit_phi_entry(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
-    let shape = msl_shape_named(module, node.result.type_name) orelse return try unsupported(module, self.allocator, node.span,
+fn (var self: Emitter) emit_phi_entry(var r: mem::Region, let module: ir::Module, let node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let shape = msl_shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
         "a kernel joins values of type `", node.result.type_name);
-    try self.text("            ");
+    self.text(var r, "            ");
     if shape.form == Form::View {
-        try self.view_pointer(node.result.name);
-        try self.text(" = ");
-        try self.phi_input(node.result.name);
-        try self.text("p; ");
-        try self.view_length(node.result.name);
-        try self.text(" = ");
-        try self.phi_input(node.result.name);
-        try self.text("n;");
+        self.view_pointer(var r, node.result.name);
+        self.text(var r, " = ");
+        self.phi_input(var r, node.result.name);
+        self.text(var r, "p; ");
+        self.view_length(var r, node.result.name);
+        self.text(var r, " = ");
+        self.phi_input(var r, node.result.name);
+        self.text(var r, "n;");
     } else {
-        try self.value(node.result.name);
-        try self.text(" = ");
-        try self.phi_input(node.result.name);
-        try self.text(";");
+        self.value(var r, node.result.name);
+        self.text(var r, " = ");
+        self.phi_input(var r, node.result.name);
+        self.text(var r, ";");
     }
-    try self.end_line();
+    self.end_line(var r);
     return null;
 }
 
-fn (self: &var Emitter) declare_values(module: &ir::Module, node: &ir::FunctionNode) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) declare_values(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode) -> ?diagnostic::Diagnostic {
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
         block_index = block_index + 1;
@@ -988,7 +1096,7 @@ fn (self: &var Emitter) declare_values(module: &ir::Module, node: &ir::FunctionN
             if self.wide_constants.contains(self.key(instr_node.result.name)) {
                 continue;
             }
-            if try self.declare_value(module, instr_node) |failed| {
+            if self.declare_value(var r, module, instr_node) |failed| {
                 return move failed;
             }
         }
@@ -996,9 +1104,9 @@ fn (self: &var Emitter) declare_values(module: &ir::Module, node: &ir::FunctionN
     return null;
 }
 
-fn (self: &var Emitter) declare_value(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) declare_value(var r: mem::Region, let module: ir::Module, let node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let result = node.result;
-    let shape = msl_shape_named(module, result.type_name) orelse return try unsupported(module, self.allocator, node.span,
+    let shape = msl_shape_named(module, result.type_name) orelse return unsupported(var r, module, node.span,
         "a kernel computes a value of type `", result.type_name);
     if is_simd_matrix(shape.element) {
         self.uses_simdgroup_matrix = true;
@@ -1011,158 +1119,161 @@ fn (self: &var Emitter) declare_value(module: &ir::Module, node: &ir::InstrNode)
     }
     match form {
         Value => {
-            try self.text("    ");
-            try self.text(element);
-            try self.text(" ");
-            try self.value(result.name);
-            try self.text(";");
+            self.text(var r, "    ");
+            self.text(var r, element);
+            self.text(var r, " ");
+            self.value(var r, result.name);
+            self.text(var r, ";");
             if node.op == ir::Op::Phi {
-                try self.text(" ");
-                try self.text(element);
-                try self.text(" ");
-                try self.phi_input(result.name);
-                try self.text(";");
+                self.text(var r, " ");
+                self.text(var r, element);
+                self.text(var r, " ");
+                self.phi_input(var r, result.name);
+                self.text(var r, ";");
             }
         },
         View => {
             if !self.spaces.contains(self.key(result.name)) {
-                return try unsupported(module, self.allocator, node.span, "a kernel cannot tell where a view of type `", result.type_name);
+                return unsupported(var r, module, node.span, "a kernel cannot tell where a view of type `", result.type_name);
             }
-            try self.text("    ");
-            try self.text(space_spelling(space));
-            try self.text(" ");
-            try self.text(element);
-            try self.text(" *");
-            try self.view_pointer(result.name);
-            try self.text("; long ");
-            try self.view_length(result.name);
-            try self.text(";");
+            self.text(var r, "    ");
+            self.text(var r, space_spelling(space));
+            self.text(var r, " ");
+            self.text(var r, element);
+            self.text(var r, " *");
+            self.view_pointer(var r, result.name);
+            self.text(var r, "; long ");
+            self.view_length(var r, result.name);
+            self.text(var r, ";");
             if node.op == ir::Op::Phi {
-                try self.text(" ");
-                try self.text(space_spelling(space));
-                try self.text(" ");
-                try self.text(element);
-                try self.text(" *");
-                try self.phi_input(result.name);
-                try self.text("p; long ");
-                try self.phi_input(result.name);
-                try self.text("n;");
+                self.text(var r, " ");
+                self.text(var r, space_spelling(space));
+                self.text(var r, " ");
+                self.text(var r, element);
+                self.text(var r, " *");
+                self.phi_input(var r, result.name);
+                self.text(var r, "p; long ");
+                self.phi_input(var r, result.name);
+                self.text(var r, "n;");
             }
         },
         Array => {
             if node.op == ir::Op::GpuGroupArray and self.role == Role::Helper {
-                return try fail(self.allocator, module, node.span, "`std::gpu::group_array` of type `", result.type_name,
+                return fail(var r, module, node.span, "`std::gpu::group_array` of type `", result.type_name,
                     "` is allowed only in the body of a gpu export");
             }
             if node.op == ir::Op::RefLoad and self.aliased_loads.contains(self.key(result.name)) {
-                try self.text("    ");
-                try self.text(space_spelling(space));
-                try self.text(" ");
-                try self.text(element);
-                try self.text(" *");
-                try self.value(result.name);
-                try self.text(";");
+                self.text(var r, "    ");
+                self.text(var r, space_spelling(space));
+                self.text(var r, " ");
+                self.text(var r, element);
+                self.text(var r, " *");
+                self.value(var r, result.name);
+                self.text(var r, ";");
             } else {
-                try self.text("    ");
-                try self.text(space_spelling(space));
-                try self.text(" ");
-                try self.text(element);
-                try self.text(" ");
-                try self.value(result.name);
-                try self.text("[");
-                try self.number(shape.count);
-                try self.text("];");
+                self.text(var r, "    ");
+                self.text(var r, space_spelling(space));
+                self.text(var r, " ");
+                self.text(var r, element);
+                self.text(var r, " ");
+                self.value(var r, result.name);
+                self.text(var r, "[");
+                self.number(var r, shape.count);
+                self.text(var r, "];");
             }
         },
         ViewSlot => {},
         Pointer => {
             if node.op == ir::Op::Phi {
-                return try unsupported(module, self.allocator, node.span, "a kernel joins values of type `", result.type_name);
+                return unsupported(var r, module, node.span, "a kernel joins values of type `", result.type_name);
             }
-            try self.text("    ");
-            try self.text(space_spelling(space));
-            try self.text(" ");
-            try self.text(element);
-            try self.text(" *");
-            try self.value(result.name);
-            try self.text(";");
+            self.text(var r, "    ");
+            self.text(var r, space_spelling(space));
+            self.text(var r, " ");
+            self.text(var r, element);
+            self.text(var r, " *");
+            self.value(var r, result.name);
+            self.text(var r, ";");
             if node.op == ir::Op::LocalSlot and space == Space::Thread and
                 !self.aliased_slots.contains(self.key(result.name)) {
-                try self.text(" thread ");
-                try self.text(element);
-                try self.text(" ");
-                try self.storage(result.name);
+                self.text(var r, " thread ");
+                self.text(var r, element);
+                self.text(var r, " ");
+                self.storage(var r, result.name);
                 if shape.count > 0 {
-                    try self.text("[");
-                    try self.number(shape.count);
-                    try self.text("]");
+                    self.text(var r, "[");
+                    self.number(var r, shape.count);
+                    self.text(var r, "]");
                 }
-                try self.text(";");
+                self.text(var r, ";");
             }
         },
     }
-    try self.end_line();
+    self.end_line(var r);
     return null;
 }
 
-fn (self: &var Emitter) emit_view_copy(target: ir::Name, source: ir::Name) -> !void {
-    try self.text("            ");
-    try self.view_pointer(target);
-    try self.text(" = ");
-    try self.view_pointer(source);
-    try self.text("; ");
-    try self.view_length(target);
-    try self.text(" = ");
-    try self.view_length(source);
-    try self.text(";");
-    return self.end_line();
+fn (var self: Emitter) emit_view_copy(var r: mem::Region, target: ir::Name, source: ir::Name) -> void {
+    self.text(var r, "            ");
+    self.view_pointer(var r, target);
+    self.text(var r, " = ");
+    self.view_pointer(var r, source);
+    self.text(var r, "; ");
+    self.view_length(var r, target);
+    self.text(var r, " = ");
+    self.view_length(var r, source);
+    self.text(var r, ";");
+    self.end_line(var r);
+    return;
 }
 
-fn (self: &var Emitter) emit_copy(target: ir::Name, target_suffix: []u8, source: ir::Name, count: i64) -> !void {
-    try self.text("            for (int k = 0; k < ");
-    try self.number(count);
-    try self.text("; k++) { ");
-    try self.value(target);
-    try self.text(target_suffix);
-    try self.text("[k] = ");
-    try self.value(source);
-    try self.text("[k]; }");
-    return self.end_line();
+fn (var self: Emitter) emit_copy(var r: mem::Region, target: ir::Name, target_suffix: []u8, source: ir::Name, count: i64) -> void {
+    self.text(var r, "            for (int k = 0; k < ");
+    self.number(var r, count);
+    self.text(var r, "; k++) { ");
+    self.value(var r, target);
+    self.text(var r, target_suffix);
+    self.text(var r, "[k] = ");
+    self.value(var r, source);
+    self.text(var r, "[k]; }");
+    self.end_line(var r);
+    return;
 }
 
-fn (self: &var Emitter) emit_matrix_bounds_check(slice: ir::Name, offset: ir::Name, stride: ir::Name) -> !void {
-    try self.text("            if (");
-    try self.value(offset);
-    try self.text(" < 0 || ");
-    try self.value(stride);
-    try self.text(" < 8 || ");
-    try self.view_length(slice);
-    try self.text(" < 8 || ");
-    try self.value(offset);
-    try self.text(" > ");
-    try self.view_length(slice);
-    try self.text(" - 8 || ");
-    try self.value(stride);
-    try self.text(" > (");
-    try self.view_length(slice);
-    try self.text(" - 8 - ");
-    try self.value(offset);
-    try self.text(") / 7) {");
-    try self.end_line();
-    try self.emit_fail_action("                ");
-    return self.line("            ", "}");
+fn (var self: Emitter) emit_matrix_bounds_check(var r: mem::Region, slice: ir::Name, offset: ir::Name, stride: ir::Name) -> void {
+    self.text(var r, "            if (");
+    self.value(var r, offset);
+    self.text(var r, " < 0 || ");
+    self.value(var r, stride);
+    self.text(var r, " < 8 || ");
+    self.view_length(var r, slice);
+    self.text(var r, " < 8 || ");
+    self.value(var r, offset);
+    self.text(var r, " > ");
+    self.view_length(var r, slice);
+    self.text(var r, " - 8 || ");
+    self.value(var r, stride);
+    self.text(var r, " > (");
+    self.view_length(var r, slice);
+    self.text(var r, " - 8 - ");
+    self.value(var r, offset);
+    self.text(var r, ") / 7) {");
+    self.end_line(var r);
+    self.emit_fail_action(var r, "                ");
+    self.line(var r, "            ", "}");
+    return;
 }
 
-fn (self: &var Emitter) emit_instr(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_instr(var r: mem::Region, let module: ir::Module, let node: ir::InstrNode) -> !?diagnostic::Diagnostic {
     let result = node.result.name;
     match node.op {
         CondFail => {
-            try self.text("            if (");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(") {");
-            try self.end_line();
-            try self.emit_fail_action("                ");
-            try self.line("            ", "}");
+            self.text(var r, "            if (");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ") {");
+            self.end_line(var r);
+            self.emit_fail_action(var r, "                ");
+            self.line(var r, "            ", "}");
             return null;
         },
         GpuGroupArray => return null,
@@ -1174,26 +1285,26 @@ fn (self: &var Emitter) emit_instr(module: &ir::Module, node: &ir::InstrNode) ->
         Cast => {
             let source = node.args.get_or_panic(0);
             if self.wide_constants.get(self.key(source.name)) |literal| {
-                let shape = shape_named(module, node.result.type_name) orelse return try unsupported(module, self.allocator, node.span,
+                let shape = shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
                     "a kernel casts an f64 constant to `", node.result.type_name);
                 if shape.element != Scalar::F32 or shape.form != Form::Value {
-                    return try unsupported(module, self.allocator, node.span, "a kernel casts an f64 constant to `", node.result.type_name);
+                    return unsupported(var r, module, node.span, "a kernel casts an f64 constant to `", node.result.type_name);
                 }
                 let literal_text = ir::name_text(&module.names, literal);
                 let literal_bytes = literal_text.as_bytes();
-                let parsed = try typ::parse_float_literal(self.allocator, literal_bytes) orelse return try fail(self.allocator, module, node.span,
+                let parsed = try parse_float_in(var r, literal_bytes) orelse return fail(var r, module, node.span,
                     "a kernel has the float literal `", literal, "`, which does not parse");
-                try self.text("            ");
-                try self.value(result);
-                try self.text(" = as_type<float>(");
-                try fmt::append_u64(self.allocator, &var self.out, binary32_bits(cast<f32>(parsed)));
-                try self.text("u);");
-                try self.end_line();
+                self.text(var r, "            ");
+                self.value(var r, result);
+                self.text(var r, " = as_type<float>(");
+                append_u64_in(var r, var self.out, binary32_bits(cast<f32>(parsed)));
+                self.text(var r, "u);");
+                self.end_line(var r);
                 return null;
             }
         },
         GpuBarrier => {
-            try self.line("            ", "threadgroup_barrier(mem_flags::mem_threadgroup);");
+            self.line(var r, "            ", "threadgroup_barrier(mem_flags::mem_threadgroup);");
             return null;
         },
         GpuSimdMatrixLoadF16 => {
@@ -1204,24 +1315,24 @@ fn (self: &var Emitter) emit_instr(module: &ir::Module, node: &ir::InstrNode) ->
             let transpose = node.args.get_or_panic(3);
             let space = self.space_of(src.name) orelse Space::Thread;
             if !self.spaces.contains(self.key(src.name)) or space == Space::Thread {
-                return try fail(self.allocator, module, node.span, "`", node.result.type_name,
+                return fail(var r, module, node.span, "`", node.result.type_name,
                     "` load requires device or threadgroup memory");
             }
-            try self.emit_matrix_bounds_check(src.name, offset.name, stride.name);
-            try self.text("            simdgroup_load(");
-            try self.value(result);
-            try self.text(", (const ");
-            try self.text(space_spelling(space));
-            try self.text(" half *)(");
-            try self.view_pointer(src.name);
-            try self.text(" + ");
-            try self.value(offset.name);
-            try self.text("), ulong(");
-            try self.value(stride.name);
-            try self.text("), ulong2(0, 0), ");
-            try self.value(transpose.name);
-            try self.text(");");
-            try self.end_line();
+            self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name);
+            self.text(var r, "            simdgroup_load(");
+            self.value(var r, result);
+            self.text(var r, ", (const ");
+            self.text(var r, space_spelling(space));
+            self.text(var r, " half *)(");
+            self.view_pointer(var r, src.name);
+            self.text(var r, " + ");
+            self.value(var r, offset.name);
+            self.text(var r, "), ulong(");
+            self.value(var r, stride.name);
+            self.text(var r, "), ulong2(0, 0), ");
+            self.value(var r, transpose.name);
+            self.text(var r, ");");
+            self.end_line(var r);
             return null;
         },
         GpuSimdMatrixMmaF16 => {
@@ -1229,16 +1340,16 @@ fn (self: &var Emitter) emit_instr(module: &ir::Module, node: &ir::InstrNode) ->
             let acc = node.args.get_or_panic(0);
             let left = node.args.get_or_panic(1);
             let right = node.args.get_or_panic(2);
-            try self.text("            simdgroup_multiply_accumulate(");
-            try self.value(result);
-            try self.text(", ");
-            try self.value(left.name);
-            try self.text(", ");
-            try self.value(right.name);
-            try self.text(", ");
-            try self.value(acc.name);
-            try self.text(");");
-            try self.end_line();
+            self.text(var r, "            simdgroup_multiply_accumulate(");
+            self.value(var r, result);
+            self.text(var r, ", ");
+            self.value(var r, left.name);
+            self.text(var r, ", ");
+            self.value(var r, right.name);
+            self.text(var r, ", ");
+            self.value(var r, acc.name);
+            self.text(var r, ");");
+            self.end_line(var r);
             return null;
         },
         GpuSimdMatrixStoreF32 => {
@@ -1249,276 +1360,277 @@ fn (self: &var Emitter) emit_instr(module: &ir::Module, node: &ir::InstrNode) ->
             let stride = node.args.get_or_panic(3);
             let space = self.space_of(dst.name) orelse Space::Thread;
             if !self.spaces.contains(self.key(dst.name)) or space == Space::Thread {
-                return try fail(self.allocator, module, node.span, "`", acc.type_name,
+                return fail(var r, module, node.span, "`", acc.type_name,
                     "` store requires device or threadgroup memory");
             }
-            try self.emit_matrix_bounds_check(dst.name, offset.name, stride.name);
-            try self.text("            simdgroup_store(");
-            try self.value(acc.name);
-            try self.text(", ");
-            try self.view_pointer(dst.name);
-            try self.text(" + ");
-            try self.value(offset.name);
-            try self.text(", ulong(");
-            try self.value(stride.name);
-            try self.text("), ulong2(0, 0), false);");
-            try self.end_line();
+            self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name);
+            self.text(var r, "            simdgroup_store(");
+            self.value(var r, acc.name);
+            self.text(var r, ", ");
+            self.view_pointer(var r, dst.name);
+            self.text(var r, " + ");
+            self.value(var r, offset.name);
+            self.text(var r, ", ulong(");
+            self.value(var r, stride.name);
+            self.text(var r, "), ulong2(0, 0), false);");
+            self.end_line(var r);
             return null;
         },
         BufferNew => {
             let shape = shape_named(module, node.result.type_name) orelse return null;
-            try self.text("            for (int k = 0; k < ");
-            try self.number(shape.count);
-            try self.text("; k++) { ");
-            try self.value(result);
-            try self.text("[k] = 0; }");
-            try self.end_line();
+            self.text(var r, "            for (int k = 0; k < ");
+            self.number(var r, shape.count);
+            self.text(var r, "; k++) { ");
+            self.value(var r, result);
+            self.text(var r, "[k] = 0; }");
+            self.end_line(var r);
             return null;
         },
         LocalSlot => {
             let source = node.args.get_or_panic(0);
-            let shape = msl_shape_named(module, source.type_name) orelse return try unsupported(module, self.allocator, node.span,
+            let shape = msl_shape_named(module, source.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel takes the address of a value of type `", source.type_name);
             if shape.form == Form::View {
-                try self.emit_view_copy(result, source.name);
+                self.emit_view_copy(var r, result, source.name);
                 return null;
             }
             if shape.form == Form::Array {
                 if self.aliased_slots.contains(self.key(result)) {
-                    try self.text("            ");
-                    try self.value(result);
-                    try self.text(" = ");
-                    try self.value(source.name);
-                    try self.text(";");
-                    try self.end_line();
+                    self.text(var r, "            ");
+                    self.value(var r, result);
+                    self.text(var r, " = ");
+                    self.value(var r, source.name);
+                    self.text(var r, ";");
+                    self.end_line(var r);
                     return null;
                 }
-                try self.emit_copy(result, "s", source.name, shape.count);
+                self.emit_copy(var r, result, "s", source.name, shape.count);
             } else {
                 if shape.form != Form::Value {
-                    return try unsupported(module, self.allocator, node.span, "a kernel takes the address of a value of type `", source.type_name);
+                    return unsupported(var r, module, node.span, "a kernel takes the address of a value of type `", source.type_name);
                 }
-                try self.text("            ");
-                try self.storage(result);
-                try self.text(" = ");
-                try self.value(source.name);
-                try self.text(";");
-                try self.end_line();
-                try self.text("            ");
-                try self.value(result);
-                try self.text(" = &");
-                try self.storage(result);
-                try self.text(";");
-                try self.end_line();
+                self.text(var r, "            ");
+                self.storage(var r, result);
+                self.text(var r, " = ");
+                self.value(var r, source.name);
+                self.text(var r, ";");
+                self.end_line(var r);
+                self.text(var r, "            ");
+                self.value(var r, result);
+                self.text(var r, " = &");
+                self.storage(var r, result);
+                self.text(var r, ";");
+                self.end_line(var r);
                 return null;
             }
-            try self.text("            ");
-            try self.value(result);
-            try self.text(" = ");
-            try self.storage(result);
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, "            ");
+            self.value(var r, result);
+            self.text(var r, " = ");
+            self.storage(var r, result);
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         RefLoad => {
-            let shape = msl_shape_named(module, node.result.type_name) orelse return try unsupported(module, self.allocator, node.span,
+            let shape = msl_shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel loads a value of type `", node.result.type_name);
             if shape.form == Form::Array {
                 if self.aliased_loads.contains(self.key(result)) {
-                    try self.text("            ");
-                    try self.value(result);
-                    try self.text(" = ");
-                    try self.value(node.args.get_or_panic(0).name);
-                    try self.text(";");
-                    try self.end_line();
+                    self.text(var r, "            ");
+                    self.value(var r, result);
+                    self.text(var r, " = ");
+                    self.value(var r, node.args.get_or_panic(0).name);
+                    self.text(var r, ";");
+                    self.end_line(var r);
                     return null;
                 }
-                try self.emit_copy(result, "", node.args.get_or_panic(0).name, shape.count);
+                self.emit_copy(var r, result, "", node.args.get_or_panic(0).name, shape.count);
                 return null;
             }
             if shape.form == Form::View {
-                try self.emit_view_copy(result, node.args.get_or_panic(0).name);
+                self.emit_view_copy(var r, result, node.args.get_or_panic(0).name);
                 return null;
             }
             if shape.form != Form::Value {
-                return try unsupported(module, self.allocator, node.span, "a kernel loads a value of type `", node.result.type_name);
+                return unsupported(var r, module, node.span, "a kernel loads a value of type `", node.result.type_name);
             }
-            try self.text("            ");
-            try self.value(result);
-            try self.text(" = *");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, "            ");
+            self.value(var r, result);
+            self.text(var r, " = *");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         RefStore => {
             let stored = node.args.get_or_panic(1);
-            let shape = msl_shape_named(module, stored.type_name) orelse return try unsupported(module, self.allocator, node.span,
+            let shape = msl_shape_named(module, stored.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel stores a value of type `", stored.type_name);
             if shape.form == Form::Array {
-                try self.emit_copy(node.args.get_or_panic(0).name, "", stored.name, shape.count);
+                self.emit_copy(var r, node.args.get_or_panic(0).name, "", stored.name, shape.count);
                 return null;
             }
             if shape.form == Form::View {
-                try self.emit_view_copy(node.args.get_or_panic(0).name, stored.name);
+                self.emit_view_copy(var r, node.args.get_or_panic(0).name, stored.name);
                 return null;
             }
             if shape.form != Form::Value {
-                return try unsupported(module, self.allocator, node.span, "a kernel stores a value of type `", stored.type_name);
+                return unsupported(var r, module, node.span, "a kernel stores a value of type `", stored.type_name);
             }
-            try self.text("            *");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(" = ");
-            try self.value(stored.name);
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, "            *");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, " = ");
+            self.value(var r, stored.name);
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         BufferAddr => {
-            try self.text("            ");
-            try self.value(result);
-            try self.text(" = ");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(" + ");
-            try self.value(node.args.get_or_panic(1).name);
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, "            ");
+            self.value(var r, result);
+            self.text(var r, " = ");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, " + ");
+            self.value(var r, node.args.get_or_panic(1).name);
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         BufferAsBytes => {
             let slot = node.args.get_or_panic(0);
-            let shape = shape_named(module, slot.type_name) orelse return try unsupported(module, self.allocator, node.span,
+            let shape = shape_named(module, slot.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel views a value of type `", slot.type_name);
-            try self.text("            ");
-            try self.view_pointer(result);
-            try self.text(" = ");
-            try self.value(slot.name);
-            try self.text("; ");
-            try self.view_length(result);
-            try self.text(" = ");
-            try self.number(shape.count);
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, "            ");
+            self.view_pointer(var r, result);
+            self.text(var r, " = ");
+            self.value(var r, slot.name);
+            self.text(var r, "; ");
+            self.view_length(var r, result);
+            self.text(var r, " = ");
+            self.number(var r, shape.count);
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         SliceSlice => {
             let view = node.args.get_or_panic(0).name;
             let low = node.args.get_or_panic(1).name;
             let high = node.args.get_or_panic(2).name;
-            try self.text("            ");
-            try self.view_pointer(result);
-            try self.text(" = ");
-            try self.view_pointer(view);
-            try self.text(" + ");
-            try self.value(low);
-            try self.text("; ");
-            try self.view_length(result);
-            try self.text(" = ");
-            try self.value(high);
-            try self.text(" - ");
-            try self.value(low);
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, "            ");
+            self.view_pointer(var r, result);
+            self.text(var r, " = ");
+            self.view_pointer(var r, view);
+            self.text(var r, " + ");
+            self.value(var r, low);
+            self.text(var r, "; ");
+            self.view_length(var r, result);
+            self.text(var r, " = ");
+            self.value(var r, high);
+            self.text(var r, " - ");
+            self.value(var r, low);
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         SliceStore => {
-            try self.text("            ");
-            try self.view_pointer(node.args.get_or_panic(0).name);
-            try self.text("[");
-            try self.value(node.args.get_or_panic(1).name);
-            try self.text("] = ");
-            try self.value(node.args.get_or_panic(2).name);
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, "            ");
+            self.view_pointer(var r, node.args.get_or_panic(0).name);
+            self.text(var r, "[");
+            self.value(var r, node.args.get_or_panic(1).name);
+            self.text(var r, "] = ");
+            self.value(var r, node.args.get_or_panic(2).name);
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         Id => {
             let source = node.args.get_or_panic(0);
-            let shape = msl_shape_named(module, source.type_name) orelse return try unsupported(module, self.allocator, node.span,
+            let shape = msl_shape_named(module, source.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel copies a value of type `", source.type_name);
             if shape.form == Form::View {
-                try self.text("            ");
-                try self.view_pointer(result);
-                try self.text(" = ");
-                try self.view_pointer(source.name);
-                try self.text("; ");
-                try self.view_length(result);
-                try self.text(" = ");
-                try self.view_length(source.name);
-                try self.text(";");
-                try self.end_line();
+                self.text(var r, "            ");
+                self.view_pointer(var r, result);
+                self.text(var r, " = ");
+                self.view_pointer(var r, source.name);
+                self.text(var r, "; ");
+                self.view_length(var r, result);
+                self.text(var r, " = ");
+                self.view_length(var r, source.name);
+                self.text(var r, ";");
+                self.end_line(var r);
                 return null;
             }
         },
-        Call => return self.emit_call(module, node),
+        Call => return self.emit_call(var r, module, node),
         _ => {},
     }
-    try self.text("            ");
+    self.text(var r, "            ");
     if !ir::is_empty(result) and !module.names.is(node.result.type_name, "void") {
-        try self.value(result);
-        try self.text(" = ");
+        self.value(var r, result);
+        self.text(var r, " = ");
     }
-    if try self.emit_expression(module, node) |failed| {
+    if try self.emit_expression(var r, module, node) |failed| {
         return move failed;
     }
-    try self.text(";");
-    try self.end_line();
+    self.text(var r, ";");
+    self.end_line(var r);
     return null;
 }
 
-fn (self: &var Emitter) emit_call(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_call(var r: mem::Region, let module: ir::Module, let node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let callee_text = ir::name_text(&module.names, node.operand);
     let callee_bytes = callee_text.as_bytes();
-    let callee = module.function_named(callee_bytes) orelse return try fail(self.allocator, module, node.span,
+    let callee = module.function_named(callee_bytes) orelse return fail(var r, module, node.span,
         "a kernel calls `", node.operand, "`, which has no body the metal target can lower");
     let callee_node = module.function_nodes.at(callee.node);
-    var spaces = string::new(self.allocator);
-    defer spaces.deinit(self.allocator);
-    var index = 0;
-    while node.args.get(index) |arg| {
-        index = index + 1;
-        let shape = msl_shape_named(module, arg.type_name) orelse return try unsupported(module, self.allocator, node.span,
-            "a kernel passes a value of type `", arg.type_name);
-        if shape.form == Form::View {
-            let space = self.space_of(arg.name) orelse Space::Device;
-            try spaces.append_byte(self.allocator, space_letter(space));
-        } else {
-            if shape.form != Form::Value {
-                return try unsupported(module, self.allocator, node.span, "a kernel passes a value of type `", arg.type_name);
+    region scratch(r) {
+        var spaces = string::in_region(var scratch);
+        var index = 0;
+        while node.args.get(index) |arg| {
+            index = index + 1;
+            let shape = msl_shape_named(module, arg.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel passes a value of type `", arg.type_name);
+            if shape.form == Form::View {
+                let space = self.space_of(arg.name) orelse Space::Device;
+                spaces.append_byte_in(var scratch, space_letter(space));
+            } else {
+                if shape.form != Form::Value {
+                    return unsupported(var r, module, node.span, "a kernel passes a value of type `", arg.type_name);
+                }
             }
         }
-    }
-    let space_bytes = spaces.as_bytes();
-    try self.request_instance(callee, space_bytes);
-    try self.text("            ");
-    if !ir::is_empty(node.result.name) and !module.names.is(node.result.type_name, "void") {
-        try self.value(node.result.name);
-        try self.text(" = ");
-    }
-    try self.instance_name(module, callee_node.name, space_bytes);
-    try self.text("(");
-    index = 0;
-    while node.args.get(index) |arg| {
-        index = index + 1;
-        let shape = msl_shape_named(module, arg.type_name) orelse return null;
-        if shape.form == Form::View {
-            try self.view_pointer(arg.name);
-            try self.text(", ");
-            try self.view_length(arg.name);
-        } else {
-            try self.value(arg.name);
+        let space_bytes = spaces.as_bytes();
+        self.request_instance(var r, callee, space_bytes);
+        self.text(var r, "            ");
+        if !ir::is_empty(node.result.name) and !module.names.is(node.result.type_name, "void") {
+            self.value(var r, node.result.name);
+            self.text(var r, " = ");
         }
-        try self.text(", ");
+        self.instance_name(var r, module, callee_node.name, space_bytes);
+        self.text(var r, "(");
+        index = 0;
+        while node.args.get(index) |arg| {
+            index = index + 1;
+            let shape = msl_shape_named(module, arg.type_name) orelse return null;
+            if shape.form == Form::View {
+                self.view_pointer(var r, arg.name);
+                self.text(var r, ", ");
+                self.view_length(var r, arg.name);
+            } else {
+                self.value(var r, arg.name);
+            }
+            self.text(var r, ", ");
+        }
+        self.text(var r, "kz_failed, kz_ids);");
+        self.end_line(var r);
+        self.line(var r, "            ", "if (kz_failed) {");
+        self.emit_fail_action(var r, "                ");
+        self.line(var r, "            ", "}");
     }
-    try self.text("kz_failed, kz_ids);");
-    try self.end_line();
-    try self.line("            ", "if (kz_failed) {");
-    try self.emit_fail_action("                ");
-    try self.line("            ", "}");
     return null;
 }
 
-fn (self: &var Emitter) request_instance(function: ir::Function, spaces: []u8) -> !void {
+fn (var self: Emitter) request_instance(var r: mem::Region, function: ir::Function, spaces: []u8) -> void {
     var index = 0;
     while self.instances.at(index) |instance| {
         index = index + 1;
@@ -1527,148 +1639,148 @@ fn (self: &var Emitter) request_instance(function: ir::Function, spaces: []u8) -
             return;
         }
     }
-    let owned = try string::from_bytes(self.allocator, spaces);
-    try self.instances.append(self.allocator, Instance { function: function, spaces: move owned });
+    let owned = string::from_bytes_in(var r, spaces);
+    self.instances.push(var r, Instance { function: function, spaces: move owned });
     return;
 }
 
-fn (self: &var Emitter) emit_expression(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_expression(var r: mem::Region, let module: ir::Module, let node: ir::InstrNode) -> !?diagnostic::Diagnostic {
     match node.op {
         Const => {
-            let shape = shape_named(module, node.result.type_name) orelse return try unsupported(module, self.allocator, node.span,
+            let shape = shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel has a constant of type `", node.result.type_name);
-            return self.emit_const(module, node, shape.element);
+            return self.emit_const(var r, module, node, shape.element);
         },
-        Id => try self.value(node.args.get_or_panic(0).name),
+        Id => self.value(var r, node.args.get_or_panic(0).name),
         GpuIndex => {
-            try self.text("long(kz_ids.");
+            self.text(var r, "long(kz_ids.");
             let kind = ir::name_text(&module.names, node.immediate);
-            try self.out.append_string(self.allocator, kind);
-            try self.text("_id)");
+            self.out.append_string_in(var r, kind);
+            self.text(var r, "_id)");
         },
         GpuShuffleXor => {
-            try self.text("simd_shuffle_xor(");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(", ushort(");
-            try self.value(node.args.get_or_panic(1).name);
-            try self.text("))");
+            self.text(var r, "simd_shuffle_xor(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ", ushort(");
+            self.value(var r, node.args.get_or_panic(1).name);
+            self.text(var r, "))");
         },
         GpuMath => {
             if module.names.is(node.immediate, "f32_from_half") {
-                try self.text("float(as_type<half>(");
-                try self.value(node.args.get_or_panic(0).name);
-                try self.text("))");
+                self.text(var r, "float(as_type<half>(");
+                self.value(var r, node.args.get_or_panic(0).name);
+                self.text(var r, "))");
                 return null;
             }
             if module.names.is(node.immediate, "half_from_f32") {
-                try self.text("as_type<ushort>(half(");
-                try self.value(node.args.get_or_panic(0).name);
-                try self.text("))");
+                self.text(var r, "as_type<ushort>(half(");
+                self.value(var r, node.args.get_or_panic(0).name);
+                self.text(var r, "))");
                 return null;
             }
             let function = ir::name_text(&module.names, node.immediate);
-            try self.out.append_string(self.allocator, function);
-            try self.text("(");
+            self.out.append_string_in(var r, function);
+            self.text(var r, "(");
             var arg_index = 0;
             while node.args.get(arg_index) |arg| {
                 if arg_index > 0 {
-                    try self.text(", ");
+                    self.text(var r, ", ");
                 }
                 arg_index = arg_index + 1;
-                try self.value(arg.name);
+                self.value(var r, arg.name);
             }
-            try self.text(")");
+            self.text(var r, ")");
         },
         GpuSimdMax => {
-            try self.text("simd_max(");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(")");
+            self.text(var r, "simd_max(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ")");
         },
         GpuSimdSum => {
-            try self.text("simd_sum(");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(")");
+            self.text(var r, "simd_sum(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ")");
         },
         GpuSimdMatrixZeroF32 => {
             self.uses_simdgroup_matrix = true;
-            try self.text("make_filled_simdgroup_matrix<float, 8, 8>(0.0f)");
+            self.text(var r, "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)");
         },
         FloatBits => {
-            try self.text("as_type<uint>(");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(")");
+            self.text(var r, "as_type<uint>(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ")");
         },
         FloatFromBits => {
-            try self.text("as_type<float>(");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(")");
+            self.text(var r, "as_type<float>(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ")");
         },
         Cast => {
-            let shape = shape_named(module, node.result.type_name) orelse return try unsupported(module, self.allocator, node.span,
+            let shape = shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel casts to `", node.result.type_name);
-            try self.text(spelling(shape.element));
-            try self.text("(");
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(")");
+            self.text(var r, spelling(shape.element));
+            self.text(var r, "(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ")");
         },
         Unary => {
             let operator_text = ir::name_text(&module.names, node.operand);
-            try self.out.append_string(self.allocator, operator_text);
-            try self.value(node.args.get_or_panic(0).name);
+            self.out.append_string_in(var r, operator_text);
+            self.value(var r, node.args.get_or_panic(0).name);
         },
         Binary => {
             let operator_text = ir::name_text(&module.names, node.operand);
-            try self.value(node.args.get_or_panic(0).name);
-            try self.text(" ");
-            try self.out.append_string(self.allocator, operator_text);
-            try self.text(" ");
-            try self.value(node.args.get_or_panic(1).name);
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, " ");
+            self.out.append_string_in(var r, operator_text);
+            self.text(var r, " ");
+            self.value(var r, node.args.get_or_panic(1).name);
         },
-        SliceLen => try self.view_length(node.args.get_or_panic(0).name),
+        SliceLen => self.view_length(var r, node.args.get_or_panic(0).name),
         SliceIndex => {
-            try self.view_pointer(node.args.get_or_panic(0).name);
-            try self.text("[");
-            try self.value(node.args.get_or_panic(1).name);
-            try self.text("]");
+            self.view_pointer(var r, node.args.get_or_panic(0).name);
+            self.text(var r, "[");
+            self.value(var r, node.args.get_or_panic(1).name);
+            self.text(var r, "]");
         },
         _ => {
-            var message = string::new(self.allocator);
-            defer message.deinit(self.allocator);
-            try message.append_bytes(self.allocator, "metal error: a kernel uses `");
-            try message.append_bytes(self.allocator, ir::op_spelling(node.op));
-            try message.append_bytes(self.allocator, "`, which the metal target does not support yet");
+            var message = string::in_region(var r);
+            message.append_bytes_in(var r, "metal error: a kernel uses `");
+            message.append_bytes_in(var r, ir::op_spelling(node.op));
+            message.append_bytes_in(var r, "`, which the metal target does not support yet");
             let bytes = message.as_bytes();
-            return try diagnostic::from_text(self.allocator, diagnostic::Severity::Error, node.span, bytes);
+            return diagnostic::from_text_in(var r, diagnostic::Severity::Error, node.span, bytes);
         },
     }
     return null;
 }
 
-fn (self: &var Emitter) emit_const(module: &ir::Module, node: &ir::InstrNode, kind: Scalar) -> !?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_const(var r: mem::Region, let module: ir::Module, let node: ir::InstrNode, kind: Scalar) -> !?diagnostic::Diagnostic {
     let literal_text = ir::name_text(&module.names, node.immediate);
     let literal = literal_text.as_bytes();
     if kind == Scalar::F32 {
-        let parsed = try typ::parse_f32_literal(self.allocator, literal) orelse return try fail(self.allocator, module, node.span,
+        let parsed = try parse_f32_in(var r, literal) orelse return fail(var r, module, node.span,
             "a kernel has the float literal `", node.immediate, "`, which does not parse");
-        try self.text("as_type<float>(");
-        try fmt::append_u64(self.allocator, &var self.out, binary32_bits(cast<f32>(parsed)));
-        try self.text("u)");
+        self.text(var r, "as_type<float>(");
+        append_u64_in(var r, var self.out, binary32_bits(cast<f32>(parsed)));
+        self.text(var r, "u)");
         return null;
     }
-    try self.text(spelling(kind));
-    try self.text("(");
-    try self.text(literal);
+    self.text(var r, spelling(kind));
+    self.text(var r, "(");
+    self.text(var r, literal);
     if kind == Scalar::U64 {
-        try self.text("ul");
+        self.text(var r, "ul");
     }
-    try self.text(")");
+    self.text(var r, ")");
     return null;
 }
 
-fn (self: &var Emitter) emit_from(
-    module: &ir::Module,
-    function: &ir::FunctionNode,
-    flow: &Flow,
+fn (var self: Emitter) emit_from(
+    var r: mem::Region,
+    let module: ir::Module,
+    let function: ir::FunctionNode,
+    let flow: Flow,
     start: i64,
     context: Context
 ) -> !?diagnostic::Diagnostic {
@@ -1678,32 +1790,33 @@ fn (self: &var Emitter) emit_from(
             return null;
         }
         if block == context.loop_header {
-            try self.line("    ", "continue;");
+            self.line(var r, "    ", "continue;");
             return null;
         }
         if block == context.loop_exit {
-            try self.line("    ", "break;");
+            self.line(var r, "    ", "break;");
             return null;
         }
         if !flow.header.get_or_panic(block) {
-            return self.emit_block(module, function, flow, block, context);
+            return self.emit_block(var r, module, function, flow, block, context);
         }
         let exit = flow.loop_exit.get_or_panic(block);
-        try self.line("    ", "while (true) {");
+        self.line(var r, "    ", "while (true) {");
         let inner = Context { loop_header: block, loop_exit: exit, follow: -1 };
-        if try self.emit_block(module, function, flow, block, inner) |failed| {
+        if try self.emit_block(var r, module, function, flow, block, inner) |failed| {
             return move failed;
         }
-        try self.line("    ", "}");
+        self.line(var r, "    ", "}");
         block = exit;
     }
     return null;
 }
 
-fn (self: &var Emitter) emit_block(
-    module: &ir::Module,
-    function: &ir::FunctionNode,
-    flow: &Flow,
+fn (var self: Emitter) emit_block(
+    var r: mem::Region,
+    let module: ir::Module,
+    let function: ir::FunctionNode,
+    let flow: Flow,
     index: i64,
     context: Context
 ) -> !?diagnostic::Diagnostic {
@@ -1714,7 +1827,7 @@ fn (self: &var Emitter) emit_block(
         instr_index = instr_index + 1;
         let instr_node = module.instrs.at(instr.node);
         if instr_node.op == ir::Op::Phi {
-            if try self.emit_phi_entry(module, instr_node) |failed| {
+            if self.emit_phi_entry(var r, module, instr_node) |failed| {
                 return move failed;
             }
         }
@@ -1726,61 +1839,68 @@ fn (self: &var Emitter) emit_block(
         if instr_node.op == ir::Op::Phi {
             continue;
         }
-        if try self.emit_instr(module, instr_node) |failed| {
+        if try self.emit_instr(var r, module, instr_node) |failed| {
             return move failed;
         }
     }
     let terminator = block_node.terminator;
     match terminator.op {
         Return => {
-            try self.text("            return");
+            self.text(var r, "            return");
             if self.role == Role::Helper and self.returns_value {
-                try self.text(" ");
-                try self.value(terminator.value.name);
+                self.text(var r, " ");
+                self.value(var r, terminator.value.name);
             }
-            try self.text(";");
-            try self.end_line();
+            self.text(var r, ";");
+            self.end_line(var r);
             return null;
         },
         Unreachable => {
-            try self.emit_fail_action("            ");
+            self.emit_fail_action(var r, "            ");
             return null;
         },
         Jump => {
             let target = flow.successor(index, 0);
-            try self.emit_phi_assignments(module, function, block_node.name, target, "            ");
-            return self.emit_from(module, function, flow, target, context);
+            self.emit_phi_assignments(var r, module, function, block_node.name, target, "            ");
+            return self.emit_from(var r, module, function, flow, target, context);
         },
         Branch => {
             let then_target = flow.successor(index, 0);
             let else_target = flow.successor(index, 1);
             let merge = flow.ipdom.get_or_panic(index);
             let arms = Context { loop_header: context.loop_header, loop_exit: context.loop_exit, follow: merge };
-            try self.text("            if (");
-            try self.value(terminator.cond.name);
-            try self.text(") {");
-            try self.end_line();
-            try self.emit_phi_assignments(module, function, block_node.name, then_target, "                ");
-            if try self.emit_from(module, function, flow, then_target, arms) |failed| {
+            self.text(var r, "            if (");
+            self.value(var r, terminator.cond.name);
+            self.text(var r, ") {");
+            self.end_line(var r);
+            self.emit_phi_assignments(var r, module, function, block_node.name, then_target, "                ");
+            if try self.emit_from(var r, module, function, flow, then_target, arms) |failed| {
                 return move failed;
             }
-            try self.line("            ", "} else {");
-            try self.emit_phi_assignments(module, function, block_node.name, else_target, "                ");
-            if try self.emit_from(module, function, flow, else_target, arms) |failed| {
+            self.line(var r, "            ", "} else {");
+            self.emit_phi_assignments(var r, module, function, block_node.name, else_target, "                ");
+            if try self.emit_from(var r, module, function, flow, else_target, arms) |failed| {
                 return move failed;
             }
-            try self.line("            ", "}");
+            self.line(var r, "            ", "}");
             if merge < 0 {
                 return null;
             }
-            return self.emit_from(module, function, flow, merge, context);
+            return self.emit_from(var r, module, function, flow, merge, context);
         },
-        None => return try fail(self.allocator, module, ast::zero_span(), "block `", block_node.name, "` has no terminator"),
+        None => return fail(var r, module, ast::zero_span(), "block `", block_node.name, "` has no terminator"),
     }
     return null;
 }
 
-fn (self: &var Emitter) emit_phi_assignments(module: &ir::Module, function: &ir::FunctionNode, from: ir::Name, to: i64, indent: []u8) -> !void {
+fn (var self: Emitter) emit_phi_assignments(
+    var r: mem::Region,
+    let module: ir::Module,
+    let function: ir::FunctionNode,
+    from: ir::Name,
+    to: i64,
+    indent: []u8
+) -> void {
     if to < 0 {
         return;
     }
@@ -1797,32 +1917,39 @@ fn (self: &var Emitter) emit_phi_assignments(module: &ir::Module, function: &ir:
         while instr_node.incoming.get(incoming_index) |incoming| {
             incoming_index = incoming_index + 1;
             if ir::same_name(incoming.block, from) {
-                try self.emit_phi_assignment(module, instr_node, incoming.value, indent);
+                self.emit_phi_assignment(var r, module, instr_node, incoming.value, indent);
             }
         }
     }
     return;
 }
 
-fn (self: &var Emitter) emit_phi_assignment(module: &ir::Module, phi: &ir::InstrNode, incoming: ir::Value, indent: []u8) -> !void {
-    try self.text(indent);
+fn (var self: Emitter) emit_phi_assignment(
+    var r: mem::Region,
+    let module: ir::Module,
+    let phi: ir::InstrNode,
+    incoming: ir::Value,
+    indent: []u8
+) -> void {
+    self.text(var r, indent);
     let shape = msl_shape_named(module, phi.result.type_name) orelse MslShape { form: Form::Value, element: MslScalar::I64, count: 0 };
     if shape.form == Form::View {
-        try self.phi_input(phi.result.name);
-        try self.text("p = ");
-        try self.view_pointer(incoming.name);
-        try self.text("; ");
-        try self.phi_input(phi.result.name);
-        try self.text("n = ");
-        try self.view_length(incoming.name);
-        try self.text(";");
+        self.phi_input(var r, phi.result.name);
+        self.text(var r, "p = ");
+        self.view_pointer(var r, incoming.name);
+        self.text(var r, "; ");
+        self.phi_input(var r, phi.result.name);
+        self.text(var r, "n = ");
+        self.view_length(var r, incoming.name);
+        self.text(var r, ";");
     } else {
-        try self.phi_input(phi.result.name);
-        try self.text(" = ");
-        try self.value(incoming.name);
-        try self.text(";");
+        self.phi_input(var r, phi.result.name);
+        self.text(var r, " = ");
+        self.value(var r, incoming.name);
+        self.text(var r, ";");
     }
-    return self.end_line();
+    self.end_line(var r);
+    return;
 }
 
 pub fn binary32_bits(value: f32) -> u64 {

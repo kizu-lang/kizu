@@ -1,15 +1,24 @@
 import std::array;
 import std::map;
+import std::mem;
 
 fn forward_visit_limit() -> i64 {
     return 64;
 }
 
 pub fn forward_field_loads(allocator: Allocator, module: &var Module) -> !void {
+    region r(mem::allocator_backing(allocator)) {
+        return forward_field_loads_in_region(var r, var module);
+    }
+}
+
+pub fn forward_field_loads_in_region(var r: mem::Region, var module: Module) -> !void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try forward_field_loads_in(allocator, module, function);
+        region scratch(r) {
+            try forward_field_loads_in(var scratch, var module, function);
+        }
     }
     return;
 }
@@ -18,18 +27,13 @@ struct FieldKeys {
     pairs: map::Map<i64, i64>,
 }
 
-fn (self: FieldKeys) deinit(allocator: Allocator) -> void {
-    self.pairs.deinit(allocator);
-    return;
-}
-
-fn (self: &var FieldKeys) key(allocator: Allocator, reference: Name, strct: Name, field: Name) -> !i64 {
+fn (var self: FieldKeys) key(var r: mem::Region, reference: Name, strct: Name, field: Name) -> i64 {
     let pair = name_id(reference) * 4294967296 + name_id(strct);
     var number = self.pairs.len();
     if self.pairs.get(pair) |known| {
         number = known;
     } else {
-        try self.pairs.insert(allocator, pair, number);
+        let _ = self.pairs.put(var r, pair, number);
     }
     return number * 4294967296 + name_id(field);
 }
@@ -48,26 +52,19 @@ struct FieldFacts {
     live: array::Array<i64>,
 }
 
-fn new_field_facts(allocator: Allocator) -> FieldFacts {
+fn new_field_facts(var r: mem::Region) -> FieldFacts {
     return FieldFacts {
-        slots: map::new<i64, i64>(allocator),
-        entries: array::new<FieldFact>(allocator),
-        live: array::new<i64>(allocator)
+        slots: map::in_region<i64, i64>(var r),
+        entries: array::in_region<FieldFact>(var r),
+        live: array::in_region<i64>(var r)
     };
 }
 
-fn (self: FieldFacts) deinit(allocator: Allocator) -> void {
-    self.slots.deinit(allocator);
-    self.entries.deinit(allocator);
-    self.live.deinit(allocator);
-    return;
-}
-
-fn (self: &FieldFacts) count() -> i64 {
+fn (let self: FieldFacts) count() -> i64 {
     return self.live.len();
 }
 
-fn (self: &FieldFacts) get(key: i64) -> ?Value {
+fn (let self: FieldFacts) get(key: i64) -> ?Value {
     let slot = self.slots.get(key) orelse return null;
     let entry = self.entries.get_or_panic(slot);
     if !entry.known {
@@ -76,7 +73,7 @@ fn (self: &FieldFacts) get(key: i64) -> ?Value {
     return entry.value;
 }
 
-fn (self: &var FieldFacts) set(allocator: Allocator, key: i64, strct: Name, field: Name, value: Value) -> !void {
+fn (var self: FieldFacts) set(var r: mem::Region, key: i64, strct: Name, field: Name, value: Value) -> void {
     if self.slots.get(key) |slot| {
         var was_known = false;
         if self.entries.at_mut(slot) |entry| {
@@ -85,17 +82,18 @@ fn (self: &var FieldFacts) set(allocator: Allocator, key: i64, strct: Name, fiel
             entry.known = true;
         }
         if !was_known {
-            try self.live.append(allocator, slot);
+            self.live.push(var r, slot);
         }
         return;
     }
     let slot = self.entries.len();
-    try self.entries.append(allocator, FieldFact { key: key, strct: strct, field: field, value: value, known: true });
-    try self.slots.insert(allocator, key, slot);
-    return self.live.append(allocator, slot);
+    self.entries.push(var r, FieldFact { key: key, strct: strct, field: field, value: value, known: true });
+    let _ = self.slots.put(var r, key, slot);
+    self.live.push(var r, slot);
+    return;
 }
 
-fn (self: &var FieldFacts) forget_all(allocator: Allocator) -> void {
+fn (var self: FieldFacts) forget_all() -> void {
     var index = 0;
     while self.live.get(index) |slot| {
         index = index + 1;
@@ -103,11 +101,13 @@ fn (self: &var FieldFacts) forget_all(allocator: Allocator) -> void {
             entry.known = false;
         }
     }
-    self.live.clear(allocator);
+    while self.live.len() > 0 {
+        let _ = self.live.pop();
+    }
     return;
 }
 
-fn (self: &var FieldFacts) forget_field(allocator: Allocator, strct: Name, field: Name) -> !void {
+fn (var self: FieldFacts) forget_field(strct: Name, field: Name) -> void {
     var write = 0;
     var read = 0;
     while self.live.get(read) |slot| {
@@ -120,49 +120,44 @@ fn (self: &var FieldFacts) forget_field(allocator: Allocator, strct: Name, field
             }
         }
         if !forgotten {
-            try self.live.set(write, slot);
+            self.live[write] = slot;
             write = write + 1;
         }
     }
-    return self.live.truncate(allocator, write);
-}
-
-fn (self: &var FieldFacts) copy_from(allocator: Allocator, from: &FieldFacts) -> !void {
-    var index = 0;
-    while from.live.get(index) |slot| {
-        index = index + 1;
-        let entry = from.entries.get_or_panic(slot);
-        try self.set(allocator, entry.key, entry.strct, entry.field, entry.value);
+    while self.live.len() > write {
+        let _ = self.live.pop();
     }
     return;
 }
 
-fn forward_field_loads_in(allocator: Allocator, module: &var Module, function: Function) -> !void {
+fn (var self: FieldFacts) copy_from(var r: mem::Region, let from: FieldFacts) -> void {
+    var index = 0;
+    while from.live.get(index) |slot| {
+        index = index + 1;
+        let entry = from.entries.get_or_panic(slot);
+        self.set(var r, entry.key, entry.strct, entry.field, entry.value);
+    }
+    return;
+}
+
+fn forward_field_loads_in(var r: mem::Region, var module: Module, function: Function) -> !void {
     if function_block_count(module, function) == 0 {
         return;
     }
-    var blocks = try block_index(allocator, module, function);
-    defer blocks.deinit(allocator);
-    var preds = try block_predecessors(allocator, module, function, &blocks);
-    defer preds.deinit(allocator);
-    var tree = try build_dominator_tree(allocator, module, function, &blocks, &preds);
-    defer tree.deinit(allocator);
-    var order = try reverse_postorder(allocator, module, function, &blocks);
-    defer order.deinit(allocator);
-    var keys = FieldKeys { pairs: map::new<i64, i64>(allocator) };
-    defer keys.deinit(allocator);
-    var ends = map::new<i64, FieldFacts>(allocator);
-    defer ends.deinit(allocator);
-    var replacements = map::new<i64, Value>(allocator);
-    defer replacements.deinit(allocator);
+    let blocks = block_index(var r, module, function);
+    let preds = block_predecessors(var r, module, function, blocks);
+    let tree = build_dominator_tree(var r, module, function, blocks, preds);
+    let order = reverse_postorder(var r, module, function, blocks);
+    var keys = FieldKeys { pairs: map::in_region<i64, i64>(var r) };
+    var ends = map::in_region<i64, FieldFacts>(var r);
+    var replacements = map::in_region<i64, Value>(var r);
     var index = 0;
     while order.get(index) |position| {
-        var facts = new_field_facts(allocator);
-        errdefer facts.deinit(allocator);
+        var facts = new_field_facts(var r);
         if index > 0 {
             let idom = order.get_or_panic(tree.idom.get_or_panic(index));
             if ends.at(idom) |from| {
-                try inherit_facts(allocator, module, &blocks, &preds, position, idom, from, &var facts);
+                try inherit_facts(var r, var module, blocks, preds, position, idom, from.*, var facts);
             }
         }
         index = index + 1;
@@ -170,67 +165,67 @@ fn forward_field_loads_in(allocator: Allocator, module: &var Module, function: F
         var instr_index = 0;
         while block_instr_at(module, block, instr_index) |instr| {
             instr_index = instr_index + 1;
-            try forward_instr(allocator, module, &var keys, instr, &var facts, &var replacements);
+            try forward_instr(var r, var module, var keys, instr, var facts, var replacements);
         }
-        try ends.insert(allocator, position, move facts);
+        if ends.put(var r, position, move facts) |_| {}
     }
     if replacements.len() > 0 {
-        try replace_function_values(allocator, module, function, &replacements);
+        replace_function_values(var module, function, replacements);
     }
     return;
 }
 
 fn inherit_facts(
-    allocator: Allocator,
-    module: &var Module,
-    blocks: &BlockIndex,
-    preds: &array::Array<array::Array<i64>>,
+    var r: mem::Region,
+    var module: Module,
+    let blocks: BlockIndex,
+    let preds: array::Array<array::Array<i64>>,
     position: i64,
     idom: i64,
-    from: &FieldFacts,
-    facts: &var FieldFacts
+    let from: FieldFacts,
+    var facts: FieldFacts
 ) -> !void {
     if from.count() == 0 {
         return;
     }
-    try facts.copy_from(allocator, from);
-    var stack = array::new<i64>(allocator);
-    defer stack.deinit(allocator);
-    if preds.at(position) |into| {
-        if into.len() == 1 and into.get_or_panic(0) == idom {
-            return;
-        }
-        var pred_index = 0;
-        while into.get(pred_index) |pred| {
-            pred_index = pred_index + 1;
-            try stack.append(allocator, pred);
-        }
-    }
-    var visited = map::new<i64, bool>(allocator);
-    defer visited.deinit(allocator);
-    while stack.pop() |block| {
-        if block == idom or visited.contains(block) {
-            continue;
-        }
-        try visited.insert(allocator, block, true);
-        if visited.len() > forward_visit_limit() {
-            facts.forget_all(allocator);
-            return;
-        }
-        var instr_index = 0;
-        while block_instr_at(module, blocks.block_at(block), instr_index) |instr| {
-            instr_index = instr_index + 1;
-            try forget_writes(allocator, module, instr, facts);
-            if facts.count() == 0 {
+    facts.copy_from(var r, from);
+    region scratch(r) {
+        var stack = array::in_region<i64>(var scratch);
+        if preds.at(position) |into| {
+            if into.len() == 1 and into.get_or_panic(0) == idom {
                 return;
             }
+            var pred_index = 0;
+            while into.get(pred_index) |pred| {
+                pred_index = pred_index + 1;
+                stack.push(var scratch, pred);
+            }
         }
-        if block != position {
-            if preds.at(block) |into| {
-                var pred_index = 0;
-                while into.get(pred_index) |pred| {
-                    pred_index = pred_index + 1;
-                    try stack.append(allocator, pred);
+        var visited = map::in_region<i64, bool>(var scratch);
+        while stack.pop() |block| {
+            if block == idom or visited.contains(block) {
+                continue;
+            }
+            let _ = visited.put(var scratch, block, true);
+            if visited.len() > forward_visit_limit() {
+                facts.forget_all();
+                return;
+            }
+            var instr_index = 0;
+            while block_instr_at(module, blocks.block_at(block), instr_index) |instr| {
+                instr_index = instr_index + 1;
+                try forget_writes(var module, instr, var facts);
+                if facts.count() == 0 {
+                    return;
+                }
+            }
+            if block != position {
+                if preds.at(block) |into| {
+                    var pred_index = 0;
+                    while into.get(pred_index) |pred| {
+                        pred_index = pred_index + 1;
+                        stack.push(var scratch, pred);
+                    }
                 }
             }
         }
@@ -252,7 +247,7 @@ enum FieldAccessKind {
     Other,
 }
 
-fn field_access(module: &var Module, instr: Instr) -> !FieldAccess {
+fn field_access(var module: Module, instr: Instr) -> !FieldAccess {
     let shape = field_shape(module, instr);
     var kind = FieldAccessKind::Other;
     var field = shape.operand;
@@ -284,7 +279,7 @@ struct FieldShape {
     result: Value,
 }
 
-fn field_shape(module: &Module, instr: Instr) -> FieldShape {
+fn field_shape(let module: Module, instr: Instr) -> FieldShape {
     let node = module.instrs.at(instr.node);
     let count = node.args.len();
     var reference = empty_value();
@@ -306,21 +301,21 @@ fn field_shape(module: &Module, instr: Instr) -> FieldShape {
 }
 
 fn forward_instr(
-    allocator: Allocator,
-    module: &var Module,
-    keys: &var FieldKeys,
+    var r: mem::Region,
+    var module: Module,
+    var keys: FieldKeys,
     instr: Instr,
-    facts: &var FieldFacts,
-    replacements: &var map::Map<i64, Value>
+    var facts: FieldFacts,
+    var replacements: map::Map<i64, Value>
 ) -> !void {
-    let access = try field_access(module, instr);
+    let access = try field_access(var module, instr);
     match access.kind {
         Write => {
-            try forget_writes(allocator, module, instr, facts);
+            try forget_writes(var module, instr, var facts);
             let strct = try module.names.deref_type(access.reference.type_name);
             if is_forward_scalar(module, access.stored.type_name) {
-                let key = try keys.key(allocator, access.reference.name, strct, access.field);
-                try facts.set(allocator, key, strct, access.field, resolve_replacement(replacements, access.stored));
+                let key = keys.key(var r, access.reference.name, strct, access.field);
+                facts.set(var r, key, strct, access.field, resolve_replacement(replacements, access.stored));
             }
             return;
         },
@@ -329,37 +324,39 @@ fn forward_instr(
             if !is_forward_scalar(module, access.result.type_name) {
                 return;
             }
-            let key = try keys.key(allocator, access.reference.name, strct, access.field);
+            let key = keys.key(var r, access.reference.name, strct, access.field);
             if facts.get(key) |known| {
                 if same_name(known.type_name, access.result.type_name) {
-                    try replacements.insert(allocator, name_id(access.result.name), known);
+                    let _ = replacements.put(var r, name_id(access.result.name), known);
                     return;
                 }
             }
-            return facts.set(allocator, key, strct, access.field, access.result);
+            facts.set(var r, key, strct, access.field, access.result);
+            return;
         },
         Other => {},
     }
-    return forget_writes(allocator, module, instr, facts);
+    return forget_writes(var module, instr, var facts);
 }
 
-fn forget_writes(allocator: Allocator, module: &var Module, instr: Instr, facts: &var FieldFacts) -> !void {
+fn forget_writes(var module: Module, instr: Instr, var facts: FieldFacts) -> !void {
     let shape = field_shape(module, instr);
     if shape.op == Op::FieldRefSet and shape.count == 2 {
         if !is_forward_scalar(module, shape.stored.type_name) {
-            facts.forget_all(allocator);
+            facts.forget_all();
             return;
         }
         let strct = try module.names.deref_type(shape.reference.type_name);
-        return facts.forget_field(allocator, strct, shape.operand);
+        facts.forget_field(strct, shape.operand);
+        return;
     }
     if !is_pure_op(shape.op) {
-        facts.forget_all(allocator);
+        facts.forget_all();
     }
     return;
 }
 
-fn is_forward_scalar(module: &Module, type_name: Name) -> bool {
+fn is_forward_scalar(let module: Module, type_name: Name) -> bool {
     return module.names.is(type_name, "bool") or module.names.is(type_name, "f32") or
         module.names.is(type_name, "f64") or is_wrapping_integer(module, type_name);
 }

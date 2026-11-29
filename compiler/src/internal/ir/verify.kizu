@@ -2,110 +2,158 @@ import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::typ;
 import std::array;
-import std::fmt;
 import std::map;
 import std::mem;
 import std::string;
 
-pub fn verify(allocator: Allocator, module: &Module) -> !?diagnostic::Diagnostic {
-    var types = typ::new(allocator);
-    defer types.deinit(allocator);
-    return verify_with_types(allocator, module, &var types);
+fn copy_diagnostic_parts(
+    allocator: Allocator,
+    let failed: diagnostic::Diagnostic,
+    var category: string::String,
+    var message: string::String
+) -> !void {
+    let cat_bytes = failed.category.as_bytes();
+    let msg_bytes = failed.message.as_bytes();
+    try category.append_bytes(allocator, cat_bytes);
+    return message.append_bytes(allocator, msg_bytes);
 }
 
-fn verify_with_types(allocator: Allocator, module: &Module, types: &var typ::Table) -> !?diagnostic::Diagnostic {
-    var verifier = try new_verifier(allocator, module);
-    defer verifier.deinit(allocator);
-    var index = 0;
-    while module.functions.get(index) |function| {
-        index = index + 1;
-        if try verifier.verify_function(module, types, function) {
-            return verifier.take_failure();
+pub fn verify(allocator: Allocator, module: &Module) -> !?diagnostic::Diagnostic {
+    var category = string::new(allocator);
+    defer category.deinit(allocator);
+    var message = string::new(allocator);
+    defer message.deinit(allocator);
+    var severity = diagnostic::Severity::Error;
+    var span = ast::zero_span();
+    var has_error = false;
+    region r(mem::allocator_backing(allocator)) {
+        if try verify_in_region(var r, module) |failed| {
+            severity = failed.severity;
+            span = failed.span;
+            try copy_diagnostic_parts(allocator, failed, var category, var message);
+            has_error = true;
         }
     }
+    if has_error {
+        let cat_bytes = category.as_bytes();
+        let msg_bytes = message.as_bytes();
+        return try diagnostic::new(allocator, severity, cat_bytes, span, msg_bytes);
+    }
     return null;
+}
+
+pub fn verify_in_region(var r: mem::Region, let module: Module) -> !?diagnostic::Diagnostic {
+    var failed = array::in_region<diagnostic::Diagnostic>(var r);
+    region scratch(r) {
+        var verifier = new_verifier(var scratch, module);
+        var index = 0;
+        while module.functions.get(index) |function| {
+            index = index + 1;
+            if try verifier.verify_function(var r, var scratch, module, function) {
+                if verifier.failed.at(0) |diag| {
+                    let cloned = diag.clone_in(var r);
+                    failed.push(var r, move cloned);
+                }
+                break;
+            }
+        }
+    }
+    return failed.pop();
 }
 
 pub fn verify_appended(allocator: Allocator, module: &Module, function: Function) -> !?diagnostic::Diagnostic {
-    var types = typ::new(allocator);
-    defer types.deinit(allocator);
-    var verifier = try new_verifier(allocator, module);
-    defer verifier.deinit(allocator);
-    if try verifier.verify_function(module, &var types, function) {
-        return verifier.take_failure();
+    var category = string::new(allocator);
+    defer category.deinit(allocator);
+    var message = string::new(allocator);
+    defer message.deinit(allocator);
+    var severity = diagnostic::Severity::Error;
+    var span = ast::zero_span();
+    var has_error = false;
+    region r(mem::allocator_backing(allocator)) {
+        if try verify_appended_in_region(var r, module, function) |failed| {
+            severity = failed.severity;
+            span = failed.span;
+            try copy_diagnostic_parts(allocator, failed, var category, var message);
+            has_error = true;
+        }
+    }
+    if has_error {
+        let cat_bytes = category.as_bytes();
+        let msg_bytes = message.as_bytes();
+        return try diagnostic::new(allocator, severity, cat_bytes, span, msg_bytes);
     }
     return null;
 }
 
-fn new_verifier(allocator: Allocator, module: &Module) -> !Verifier {
+pub fn verify_appended_in_region(var r: mem::Region, let module: Module, function: Function) -> !?diagnostic::Diagnostic {
+    var failed = array::in_region<diagnostic::Diagnostic>(var r);
+    region scratch(r) {
+        var verifier = new_verifier(var scratch, module);
+        if try verifier.verify_function(var r, var scratch, module, function) {
+            if verifier.failed.at(0) |diag| {
+                let cloned = diag.clone_in(var r);
+                failed.push(var r, move cloned);
+            }
+        }
+    }
+    return failed.pop();
+}
+
+fn new_verifier(var r: mem::Region, let module: Module) -> Verifier {
     let limit = module.names.id_limit();
-    var func_index = array::new<i64>(allocator);
-    errdefer func_index.deinit(allocator);
-    try func_index.reserve(allocator, limit);
-    var block_gen = array::new<i64>(allocator);
-    errdefer block_gen.deinit(allocator);
-    try block_gen.reserve(allocator, limit);
-    var block_pos = array::new<i64>(allocator);
-    errdefer block_pos.deinit(allocator);
-    try block_pos.reserve(allocator, limit);
-    var defined_gen = array::new<i64>(allocator);
-    errdefer defined_gen.deinit(allocator);
-    try defined_gen.reserve(allocator, limit);
-    var defined_block = array::new<i64>(allocator);
-    errdefer defined_block.deinit(allocator);
-    try defined_block.reserve(allocator, limit);
-    var defined_step = array::new<i64>(allocator);
-    errdefer defined_step.deinit(allocator);
-    try defined_step.reserve(allocator, limit);
+    var func_index = array::with_capacity_in<i64>(var r, limit);
+    var block_gen = array::with_capacity_in<i64>(var r, limit);
+    var block_pos = array::with_capacity_in<i64>(var r, limit);
+    var defined_gen = array::with_capacity_in<i64>(var r, limit);
+    var defined_block = array::with_capacity_in<i64>(var r, limit);
+    var defined_step = array::with_capacity_in<i64>(var r, limit);
     var slot = 0;
     while slot < limit {
-        try func_index.append(allocator, -1);
-        try block_gen.append(allocator, 0);
-        try block_pos.append(allocator, 0);
-        try defined_gen.append(allocator, 0);
-        try defined_block.append(allocator, 0);
-        try defined_step.append(allocator, 0);
+        func_index.push(var r, -1);
+        block_gen.push(var r, 0);
+        block_pos.push(var r, 0);
+        defined_gen.push(var r, 0);
+        defined_block.push(var r, 0);
+        defined_step.push(var r, 0);
         slot = slot + 1;
     }
     var verifier = Verifier {
-        allocator: allocator,
         func_index: move func_index,
         block_gen: move block_gen,
         block_pos: move block_pos,
         defined_gen: move defined_gen,
         defined_block: move defined_block,
         defined_step: move defined_step,
-        pred_head: array::new<i64>(allocator),
-        pred_tail: array::new<i64>(allocator),
-        pred_count: array::new<i64>(allocator),
-        pred_from: array::new<i64>(allocator),
-        pred_next: array::new<i64>(allocator),
-        visited_gen: array::new<i64>(allocator),
-        arrives_gen: array::new<i64>(allocator),
-        named_gen: array::new<i64>(allocator),
+        pred_head: array::in_region<i64>(var r),
+        pred_tail: array::in_region<i64>(var r),
+        pred_count: array::in_region<i64>(var r),
+        pred_from: array::in_region<i64>(var r),
+        pred_next: array::in_region<i64>(var r),
+        visited_gen: array::in_region<i64>(var r),
+        arrives_gen: array::in_region<i64>(var r),
+        named_gen: array::in_region<i64>(var r),
         arrives_mark: 0,
         named_mark: 0,
-        order: array::new<i64>(allocator),
-        dom_place: array::new<i64>(allocator),
-        dom_idom: array::new<i64>(allocator),
-        dom_enter: array::new<i64>(allocator),
-        dom_exit: array::new<i64>(allocator),
-        dom_size: array::new<i64>(allocator),
-        dom_next: array::new<i64>(allocator),
-        phi_list: array::new<PhiSite>(allocator),
-        failed: array::new<diagnostic::Diagnostic>(allocator),
+        order: array::in_region<i64>(var r),
+        dom_place: array::in_region<i64>(var r),
+        dom_idom: array::in_region<i64>(var r),
+        dom_enter: array::in_region<i64>(var r),
+        dom_exit: array::in_region<i64>(var r),
+        dom_size: array::in_region<i64>(var r),
+        dom_next: array::in_region<i64>(var r),
+        phi_list: array::in_region<PhiSite>(var r),
+        failed: array::in_region<diagnostic::Diagnostic>(var r),
         gen: 0,
         fn_name: empty_name(),
         fn_return: empty_name(),
         block_name: empty_name()
     };
-    errdefer verifier.deinit(allocator);
     var index = 0;
     while module.functions.get(index) |function| {
         let name = module.function_name(function);
         let id = name_id(name);
         if id > 0 and id < limit {
-            try verifier.func_index.set(id, index);
+            verifier.func_index[id] = index;
         }
         index = index + 1;
     }
@@ -118,7 +166,6 @@ struct PhiSite {
 }
 
 struct Verifier {
-    allocator: Allocator,
     func_index: array::Array<i64>,
     block_gen: array::Array<i64>,
     block_pos: array::Array<i64>,
@@ -156,18 +203,14 @@ union VerifyArg {
     None,
 }
 
-fn (self: &var Verifier) record_failure(diag: diagnostic::Diagnostic) -> !bool {
-    try self.failed.append(self.allocator, move diag);
+fn (var self: Verifier) record_failure(var scratch: mem::Region, diag: diagnostic::Diagnostic) -> bool {
+    self.failed.push(var scratch, move diag);
     return true;
 }
 
-fn (self: &var Verifier) take_failure() -> ?diagnostic::Diagnostic {
-    return self.failed.pop();
-}
-
-fn (self: &var Verifier) reset_function_blocks(
-    module: &Module,
-    node: &FunctionNode,
+fn (var self: Verifier) reset_function_blocks(
+    let module: Module,
+    let node: FunctionNode,
     block_count: i64,
     gen: i64
 ) -> void {
@@ -185,7 +228,7 @@ fn (self: &var Verifier) reset_function_blocks(
     return;
 }
 
-fn (self: &Verifier) find_missing_pred(block_index: i64, named_mark: i64) -> i64 {
+fn (let self: Verifier) find_missing_pred(block_index: i64, named_mark: i64) -> i64 {
     var edge = self.pred_head.get_or_panic(block_index);
     let pred_from = self.pred_from.as_slice();
     let pred_next = self.pred_next.as_slice();
@@ -200,7 +243,7 @@ fn (self: &Verifier) find_missing_pred(block_index: i64, named_mark: i64) -> i64
     return -1;
 }
 
-fn (self: &Verifier) block_position(name: Name) -> ?i64 {
+fn (let self: Verifier) block_position(name: Name) -> ?i64 {
     let id = name_id(name);
     if id < 0 or id >= self.block_gen.len() {
         return null;
@@ -211,7 +254,7 @@ fn (self: &Verifier) block_position(name: Name) -> ?i64 {
     return self.block_pos.get_or_panic(id);
 }
 
-fn (self: &var Verifier) verify_function(module: &Module, types: &var typ::Table, function: Function) -> !bool {
+fn (var self: Verifier) verify_function(var out_r: mem::Region, var scratch: mem::Region, let module: Module, function: Function) -> !bool {
     let node = module.function_nodes.at(function.node);
     self.fn_name = node.name;
     self.fn_return = node.return_type;
@@ -221,11 +264,17 @@ fn (self: &var Verifier) verify_function(module: &Module, types: &var typ::Table
     if block_count == 0 {
         return false;
     }
-    try self.ensure_block_scratch(block_count);
-    self.phi_list.clear(self.allocator);
-    self.pred_from.clear(self.allocator);
-    self.pred_next.clear(self.allocator);
-    self.reset_function_blocks(module, node, block_count, gen);
+    self.ensure_block_scratch(var scratch, block_count);
+    while self.phi_list.len() > 0 {
+        let _ = self.phi_list.pop();
+    }
+    while self.pred_from.len() > 0 {
+        let _ = self.pred_from.pop();
+    }
+    while self.pred_next.len() > 0 {
+        let _ = self.pred_next.pop();
+    }
+    self.reset_function_blocks(module, node.*, block_count, gen);
     let blocks = node.blocks.as_slice();
     var block_index = 0;
     while block_index < block_count {
@@ -238,7 +287,7 @@ fn (self: &var Verifier) verify_function(module: &Module, types: &var typ::Table
             let instr = instrs[step];
             let instr_node = module.instrs.at(instr.node);
             if instr_node.op == Op::Phi {
-                try self.phi_list.append(self.allocator, PhiSite { block_index: block_index, instr: instr });
+                self.phi_list.push(var scratch, PhiSite { block_index: block_index, instr: instr });
             }
             if !is_empty(instr_node.result.name) {
                 let def_id = name_id(instr_node.result.name);
@@ -246,32 +295,32 @@ fn (self: &var Verifier) verify_function(module: &Module, types: &var typ::Table
                 self.defined_block[def_id] = block_index;
                 self.defined_step[def_id] = step;
             }
-            if try self.verify_instr(module, types, instr_node) {
+            if try self.verify_instr(var out_r, var scratch, module, instr_node.*) {
                 return true;
             }
             step = step + 1;
         }
-        if try self.verify_terminator_and_preds(module, types, block_index, block_node) {
+        if try self.verify_terminator_and_preds(var out_r, var scratch, module, block_index, block_node.*) {
             return true;
         }
         block_index = block_index + 1;
     }
     let has_phi = self.phi_list.len() > 0;
     if !has_phi and block_count == 1 {
-        return self.values_dominate_uses_single_block(module, node);
+        return self.values_dominate_uses_single_block(var out_r, var scratch, module, node.*);
     }
     if has_phi {
-        if try self.phi_incoming_matches_predecessors(module, node) {
+        if self.phi_incoming_matches_predecessors(var out_r, var scratch, module, node.*) {
             return true;
         }
     }
-    try self.build_verifier_dominators(module, node);
+    self.build_verifier_dominators(var scratch, module, node.*);
     if has_phi {
-        if try self.phi_incoming_dominates(module, node) {
+        if self.phi_incoming_dominates(var out_r, var scratch, module, node.*) {
             return true;
         }
     }
-    return self.values_dominate_uses(module, node);
+    return self.values_dominate_uses(var out_r, var scratch, module, node.*);
 }
 
 struct BlockIndex {
@@ -280,82 +329,90 @@ struct BlockIndex {
     handles: array::Array<Block>,
 }
 
-fn block_index(allocator: Allocator, module: &Module, function: Function) -> !BlockIndex {
-    var out = BlockIndex {
-        at: map::new<i64, i64>(allocator),
-        names: array::new<Name>(allocator),
-        handles: array::new<Block>(allocator)
-    };
-    errdefer out.deinit(allocator);
+fn block_index(var r: mem::Region, let module: Module, function: Function) -> BlockIndex {
     let node = module.function_nodes.at(function.node);
-    try out.names.reserve(allocator, node.blocks.len());
-    try out.handles.reserve(allocator, node.blocks.len());
+    var out = BlockIndex {
+        at: map::in_region<i64, i64>(var r),
+        names: array::with_capacity_in<Name>(var r, node.blocks.len()),
+        handles: array::with_capacity_in<Block>(var r, node.blocks.len())
+    };
     var index = 0;
     while node.blocks.get(index) |block| {
         let name = module.block_name(block);
-        try out.at.insert(allocator, name_id(name), index);
-        try out.names.append(allocator, name);
-        try out.handles.append(allocator, block);
+        let _ = out.at.put(var r, name_id(name), index);
+        out.names.push(var r, name);
+        out.handles.push(var r, block);
         index = index + 1;
     }
     return move out;
 }
 
-fn (self: &BlockIndex) position_of(_module: &Module, name: Name) -> ?i64 {
+fn (let self: BlockIndex) position_of(name: Name) -> ?i64 {
     return self.at.get(name_id(name));
 }
 
-fn (self: &BlockIndex) name_at(position: i64) -> Name {
+fn (let self: BlockIndex) name_at(position: i64) -> Name {
     return self.names.get_or_panic(position);
 }
 
-fn (self: &BlockIndex) len() -> i64 {
+fn (let self: BlockIndex) len() -> i64 {
     return self.names.len();
 }
 
-fn (self: &BlockIndex) block_at(position: i64) -> Block {
+fn (let self: BlockIndex) block_at(position: i64) -> Block {
     return self.handles.get_or_panic(position);
 }
 
-fn (self: &var Verifier) verify_instr(module: &Module, types: &var typ::Table, node: &InstrNode) -> !bool {
+fn (var self: Verifier) verify_instr(var out_r: mem::Region, var scratch: mem::Region, let module: Module, let node: InstrNode) -> !bool {
     match node.op {
-        Call => return self.verify_call(module, node, node.operand),
-        FuncAddr => return self.verify_call(module, node, node.operand),
-        StructNew => return self.struct_literal(module, node),
-        UnionNew => return self.union_payload(module, node),
-        ErrorOk => return self.success_wrap(module, types, node),
-        CallIndirect => return self.verify_indirect_call(module, types, node),
+        Call => return self.verify_call(var out_r, var scratch, module, node, node.operand),
+        FuncAddr => return self.verify_call(var out_r, var scratch, module, node, node.operand),
+        StructNew => return self.struct_literal(var out_r, var scratch, module, node),
+        UnionNew => return self.union_payload(var out_r, var scratch, module, node),
+        ErrorOk => return self.success_wrap(var out_r, var scratch, module, node),
+        CallIndirect => return self.verify_indirect_call(var out_r, var scratch, module, node),
         _ => return false,
     }
 }
 
-fn (self: &var Verifier) verify_indirect_call(
-    module: &Module,
-    types: &var typ::Table,
-    node: &InstrNode
+fn (var self: Verifier) verify_indirect_call(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let node: InstrNode
 ) -> !bool {
     let callee = node.args.get(0) orelse
         return self.failure(
-        module, "call.indirect has no callee",
+        var out_r, var scratch, module, "call.indirect has no callee",
         VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None,
         VerifyArg::None, VerifyArg::None, VerifyArg::None);
     let callee_text = name_text(&module.names, callee.type_name);
     let callee_bytes = callee_text.as_bytes();
-    let parsed = try types.parse(callee_bytes);
     var declared_count = -1;
-    match typ::root_node(types, parsed) {
-        Func(function) => {
-            declared_count = function.params.len();
-        },
-        _ => return self.failure(
-            module, "call.indirect callee has type %s, not a function pointer",
+    var is_func = false;
+    region parse_r(scratch) {
+        let alloc = mem::region_allocator(&var parse_r);
+        var types = typ::new(alloc);
+        defer types.deinit(alloc);
+        let parsed = try types.parse(callee_bytes);
+        match typ::root_node(&types, parsed) {
+            Func(function) => {
+                declared_count = function.params.len();
+                is_func = true;
+            },
+            _ => {},
+        }
+    }
+    if !is_func {
+        return self.failure(
+            var out_r, var scratch, module, "call.indirect callee has type %s, not a function pointer",
             VerifyArg::Str(callee.type_name), VerifyArg::None, VerifyArg::None,
-            VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None),
+            VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None);
     }
     let arg_count = node.args.len() - 1;
     if node.call_params.len() != arg_count or declared_count != node.call_params.len() {
         return self.failure(
-            module, "call.indirect has %d args, %d ABI params, and %d declared params",
+            var out_r, var scratch, module, "call.indirect has %d args, %d ABI params, and %d declared params",
             VerifyArg::Int(arg_count), VerifyArg::Int(node.call_params.len()),
             VerifyArg::Int(declared_count), VerifyArg::None, VerifyArg::None,
             VerifyArg::None, VerifyArg::None);
@@ -364,17 +421,16 @@ fn (self: &var Verifier) verify_indirect_call(
     while node.call_params.get(index) |param| {
         let got = node.args.get_or_panic(index + 1);
         if !argument_fits(module, param, got.type_name) {
-            var position = try string::from_bytes(self.allocator, "call.indirect argument ");
-            errdefer position.deinit(self.allocator);
-            try fmt::append_i64(self.allocator, &var position, index);
-            return self.fail(module, move position, param.type_name, got.type_name);
+            var position = string::from_bytes_in(var scratch, "call.indirect argument ");
+            append_i64_in(var scratch, var position, index);
+            return self.fail(var out_r, var scratch, module, position, param.type_name, got.type_name);
         }
         index = index + 1;
     }
     return false;
 }
 
-fn (self: &var Verifier) verify_call(module: &Module, node: &InstrNode, callee: Name) -> !bool {
+fn (var self: Verifier) verify_call(var out_r: mem::Region, var scratch: mem::Region, let module: Module, let node: InstrNode, callee: Name) -> bool {
     let id = name_id(callee);
     if id <= 0 or id >= self.func_index.len() {
         return false;
@@ -392,19 +448,18 @@ fn (self: &var Verifier) verify_call(module: &Module, node: &InstrNode, callee: 
     while declared_node.params.get(index) |param| {
         let got = node.args.get_or_panic(index);
         if !argument_fits(module, param, got.type_name) {
-            var position = try string::from_bytes(self.allocator, "call ");
-            errdefer position.deinit(self.allocator);
-            try module.names.append_to(&var position, callee);
-            try position.append_bytes(self.allocator, " argument ");
-            try fmt::append_i64(self.allocator, &var position, index);
-            return self.fail(module, move position, param.type_name, got.type_name);
+            var position = string::from_bytes_in(var scratch, "call ");
+            module.names.append_to_in(var scratch, var position, callee);
+            position.append_bytes_in(var scratch, " argument ");
+            append_i64_in(var scratch, var position, index);
+            return self.fail(var out_r, var scratch, module, position, param.type_name, got.type_name);
         }
         index = index + 1;
     }
     return false;
 }
 
-fn argument_fits(module: &Module, param: Param, got: Name) -> bool {
+fn argument_fits(let module: Module, param: Param, got: Name) -> bool {
     if same_name(param.type_name, got) {
         return true;
     }
@@ -442,7 +497,7 @@ fn deref_type_bytes(name: []u8) -> []u8 {
     return name;
 }
 
-fn (self: &var Verifier) struct_literal(module: &Module, node: &InstrNode) -> !bool {
+fn (var self: Verifier) struct_literal(var out_r: mem::Region, var scratch: mem::Region, let module: Module, let node: InstrNode) -> bool {
     let type_text = name_text(&module.names, node.result.type_name);
     let type_bytes = type_text.as_bytes();
     if module.structs.at(type_bytes) |declared_struct| {
@@ -456,12 +511,11 @@ fn (self: &var Verifier) struct_literal(module: &Module, node: &InstrNode) -> !b
                     continue;
                 }
                 if !same_name(declared.type_name, field.value.type_name) {
-                    var position = string::new(self.allocator);
-                    errdefer position.deinit(self.allocator);
-                    try module.names.append_to(&var position, node.result.type_name);
-                    try position.append_bytes(self.allocator, ".");
-                    try module.names.append_to(&var position, field.name);
-                    return self.fail(module, move position, declared.type_name, field.value.type_name);
+                    var position = string::in_region(var scratch);
+                    module.names.append_to_in(var scratch, var position, node.result.type_name);
+                    position.append_bytes_in(var scratch, ".");
+                    module.names.append_to_in(var scratch, var position, field.name);
+                    return self.fail(var out_r, var scratch, module, position, declared.type_name, field.value.type_name);
                 }
             }
         }
@@ -469,46 +523,49 @@ fn (self: &var Verifier) struct_literal(module: &Module, node: &InstrNode) -> !b
     return false;
 }
 
-fn (self: &var Verifier) union_payload(module: &Module, node: &InstrNode) -> !bool {
+fn (var self: Verifier) union_payload(var out_r: mem::Region, var scratch: mem::Region, let module: Module, let node: InstrNode) -> bool {
     let variant = module.union_variant(node.result.type_name, node.immediate) orelse return false;
     if is_empty(variant.payload) or node.args.len() != 1 {
         return false;
     }
     let arg = node.args.get_or_panic(0);
     if !same_name(variant.payload, arg.type_name) {
-        var position = string::new(self.allocator);
-        errdefer position.deinit(self.allocator);
-        try module.names.append_to(&var position, node.result.type_name);
-        try position.append_bytes(self.allocator, "::");
-        try module.names.append_to(&var position, variant.name);
-        try position.append_bytes(self.allocator, " payload");
-        return self.fail(module, move position, variant.payload, arg.type_name);
+        var position = string::in_region(var scratch);
+        module.names.append_to_in(var scratch, var position, node.result.type_name);
+        position.append_bytes_in(var scratch, "::");
+        module.names.append_to_in(var scratch, var position, variant.name);
+        position.append_bytes_in(var scratch, " payload");
+        return self.fail(var out_r, var scratch, module, position, variant.payload, arg.type_name);
     }
     return false;
 }
 
-fn (self: &var Verifier) success_wrap(module: &Module, types: &var typ::Table, node: &InstrNode) -> !bool {
+fn (var self: Verifier) success_wrap(var out_r: mem::Region, var scratch: mem::Region, let module: Module, let node: InstrNode) -> !bool {
     if is_empty(node.result.type_name) or !module.names.has_bang(node.result.type_name) {
+        return false;
+    }
+    if node.args.len() != 1 {
         return false;
     }
     let type_text = name_text(&module.names, node.result.type_name);
     let type_bytes = type_text.as_bytes();
-    let parsed = try types.parse(type_bytes);
-    let parts = error_union_parts_of(types, parsed) orelse return false;
-    if node.args.len() != 1 {
-        return false;
-    }
-    var success = try typ::render(self.allocator, types, parts.ok);
-    defer success.deinit(self.allocator);
     let arg = node.args.get_or_panic(0);
     let arg_text = name_text(&module.names, arg.type_name);
-    let success_bytes = success.as_bytes();
     let arg_bytes = arg_text.as_bytes();
-    if !mem::equal_bytes(success_bytes, arg_bytes) {
-        var position = try string::from_bytes(self.allocator, "success wrapped as ");
-        errdefer position.deinit(self.allocator);
-        try module.names.append_to(&var position, node.result.type_name);
-        return self.fail_text(module, move position, &success, arg_text);
+    region parse_r(scratch) {
+        let alloc = mem::region_allocator(&var parse_r);
+        var types = typ::new(alloc);
+        defer types.deinit(alloc);
+        let parsed = try types.parse(type_bytes);
+        let parts = error_union_parts_of(types, parsed) orelse return false;
+        let success = try typ::render(alloc, &types, parts.ok);
+        defer success.deinit(alloc);
+        let success_bytes = success.as_bytes();
+        if !mem::equal_bytes(success_bytes, arg_bytes) {
+            var position = string::from_bytes_in(var scratch, "success wrapped as ");
+            module.names.append_to_in(var scratch, var position, node.result.type_name);
+            return self.fail_text(var out_r, var scratch, module, position, success, arg_text.*);
+        }
     }
     return false;
 }
@@ -518,8 +575,8 @@ struct ParsedErrorUnion {
     ok: typ::Type,
 }
 
-fn error_union_parts_of(types: &typ::Table, value: typ::Type) -> ?ParsedErrorUnion {
-    match typ::root_node(types, value) {
+fn error_union_parts_of(let types: typ::Table, value: typ::Type) -> ?ParsedErrorUnion {
+    match typ::root_node(&types, value) {
         ErrorUnion(node) => {
             var has_err = false;
             if node.err |_| {
@@ -532,26 +589,27 @@ fn error_union_parts_of(types: &typ::Table, value: typ::Type) -> ?ParsedErrorUni
     return null;
 }
 
-fn (self: &var Verifier) verify_terminator_and_preds(
-    module: &Module,
-    types: &var typ::Table,
+fn (var self: Verifier) verify_terminator_and_preds(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
     block_index: i64,
-    block_node: &BlockNode
+    let block_node: BlockNode
 ) -> !bool {
     let term = block_node.terminator;
     if term.op == TermOp::None {
         return self.failure(
-            module, "block %s has no terminator",
+            var out_r, var scratch, module, "block %s has no terminator",
             VerifyArg::Str(self.block_name), VerifyArg::None, VerifyArg::None, VerifyArg::None,
             VerifyArg::None, VerifyArg::None, VerifyArg::None
         );
     }
     if !is_empty(term.target) {
         if self.block_position(term.target) |to| {
-            try self.add_verifier_predecessor(to, block_index);
+            self.add_verifier_predecessor(var scratch, to, block_index);
         } else {
             return self.failure(
-                module, "block %s branches to %s, which does not exist",
+                var out_r, var scratch, module, "block %s branches to %s, which does not exist",
                 VerifyArg::Str(self.block_name), VerifyArg::Str(term.target), VerifyArg::None,
                 VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
             );
@@ -559,10 +617,10 @@ fn (self: &var Verifier) verify_terminator_and_preds(
     }
     if !is_empty(term.else_target) {
         if self.block_position(term.else_target) |to| {
-            try self.add_verifier_predecessor(to, block_index);
+            self.add_verifier_predecessor(var scratch, to, block_index);
         } else {
             return self.failure(
-                module, "block %s branches to %s, which does not exist",
+                var out_r, var scratch, module, "block %s branches to %s, which does not exist",
                 VerifyArg::Str(self.block_name), VerifyArg::Str(term.else_target), VerifyArg::None,
                 VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
             );
@@ -572,15 +630,15 @@ fn (self: &var Verifier) verify_terminator_and_preds(
     if term.op != TermOp::Return or is_empty(got) or same_name(self.fn_return, got) {
         return false;
     }
-    if try absorbs_error_set(module, types, self.fn_return, got) or
+    if try absorbs_error_set(var scratch, module, self.fn_return, got) or
         fills_nullable_pointer(module, self.fn_return, got) {
         return false;
     }
-    let position_text = try string::from_bytes(self.allocator, "return value");
-    return self.fail(module, move position_text, self.fn_return, got);
+    let position_text = string::from_bytes_in(var scratch, "return value");
+    return self.fail(var out_r, var scratch, module, position_text, self.fn_return, got);
 }
 
-fn fills_nullable_pointer(module: &Module, want: Name, got: Name) -> bool {
+fn fills_nullable_pointer(let module: Module, want: Name, got: Name) -> bool {
     if !module.names.is_nullable_pointer_type(want) {
         return false;
     }
@@ -594,7 +652,7 @@ fn fills_nullable_pointer(module: &Module, want: Name, got: Name) -> bool {
     return mem::equal_bytes(want_bytes[1..mem::len(want_bytes)], got_bytes);
 }
 
-fn absorbs_error_set(module: &Module, types: &var typ::Table, want: Name, got: Name) -> !bool {
+fn absorbs_error_set(var scratch: mem::Region, let module: Module, want: Name, got: Name) -> !bool {
     if is_empty(want) or is_empty(got) or !module.names.has_bang(want) or !module.names.has_bang(got) {
         return false;
     }
@@ -605,47 +663,54 @@ fn absorbs_error_set(module: &Module, types: &var typ::Table, want: Name, got: N
     }
     let got_text = name_text(&module.names, got);
     let got_bytes = got_text.as_bytes();
-    let want_type = try types.parse(want_bytes);
-    let got_type = try types.parse(got_bytes);
-    let want_parts = error_union_parts_of(types, want_type) orelse return false;
-    if want_parts.has_err {
-        return false;
+    region parse_r(scratch) {
+        let alloc = mem::region_allocator(&var parse_r);
+        var types = typ::new(alloc);
+        defer types.deinit(alloc);
+        let want_type = try types.parse(want_bytes);
+        let got_type = try types.parse(got_bytes);
+        let want_parts = error_union_parts_of(types, want_type) orelse return false;
+        if want_parts.has_err {
+            return false;
+        }
+        let got_parts = error_union_parts_of(types, got_type) orelse return false;
+        return got_parts.has_err and typ::equal(&types, got_parts.ok, &types, want_parts.ok);
     }
-    let got_parts = error_union_parts_of(types, got_type) orelse return false;
-    return got_parts.has_err and typ::equal(types, got_parts.ok, types, want_parts.ok);
 }
 
-fn (self: &var Verifier) fail(module: &Module, position: string::String, want: Name, got: Name) -> !bool {
+fn (var self: Verifier) fail(var out_r: mem::Region, var scratch: mem::Region, let module: Module, let position: string::String, want: Name, got: Name) -> bool {
     let want_text = name_text(&module.names, want);
     let got_text = name_text(&module.names, got);
-    return self.fail_text(module, move position, want_text, got_text);
+    return self.fail_text(var out_r, var scratch, module, position, want_text.*, got_text.*);
 }
 
-fn (self: &var Verifier) fail_text(
-    module: &Module,
-    position: string::String,
-    want: &string::String,
-    got: &string::String
-) -> !bool {
-    defer position.deinit(self.allocator);
-    var out = try string::from_bytes(self.allocator, "ir verify error: ");
-    defer out.deinit(self.allocator);
-    try module.names.append_to(&var out, self.fn_name);
-    try out.append_bytes(self.allocator, ": ");
-    try out.append_string(self.allocator, &position);
-    try out.append_bytes(self.allocator, " in block ");
-    try module.names.append_to(&var out, self.block_name);
-    try out.append_bytes(self.allocator, " is ");
-    try out.append_string(self.allocator, got);
-    try out.append_bytes(self.allocator, ", declared ");
-    try out.append_string(self.allocator, want);
+fn (var self: Verifier) fail_text(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let position: string::String,
+    let want: string::String,
+    let got: string::String
+) -> bool {
+    var out = string::from_bytes_in(var scratch, "ir verify error: ");
+    module.names.append_to_in(var scratch, var out, self.fn_name);
+    out.append_bytes_in(var scratch, ": ");
+    out.append_string_in(var scratch, position);
+    out.append_bytes_in(var scratch, " in block ");
+    module.names.append_to_in(var scratch, var out, self.block_name);
+    out.append_bytes_in(var scratch, " is ");
+    out.append_string_in(var scratch, got);
+    out.append_bytes_in(var scratch, ", declared ");
+    out.append_string_in(var scratch, want);
     let text = out.as_bytes();
-    let diag = try diagnostic::from_text(self.allocator, diagnostic::Severity::Error, ast::zero_span(), text);
-    return self.record_failure(move diag);
+    let diag = diagnostic::from_text_in(var out_r, diagnostic::Severity::Error, ast::zero_span(), text);
+    return self.record_failure(var scratch, move diag);
 }
 
-fn (self: &var Verifier) failure(
-    module: &Module,
+fn (var self: Verifier) failure(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
     format: []u8,
     a: VerifyArg,
     b: VerifyArg,
@@ -654,61 +719,68 @@ fn (self: &var Verifier) failure(
     e: VerifyArg,
     f: VerifyArg,
     g: VerifyArg
-) -> !bool {
-    var out = try string::from_bytes(self.allocator, "ir verify error: ");
-    defer out.deinit(self.allocator);
-    try module.names.append_to(&var out, self.fn_name);
-    try out.append_bytes(self.allocator, ": ");
+) -> bool {
+    var out = string::from_bytes_in(var scratch, "ir verify error: ");
+    module.names.append_to_in(var scratch, var out, self.fn_name);
+    out.append_bytes_in(var scratch, ": ");
     var used = 0;
     var index = 0;
     while index < mem::len(format) {
         let byte = format[index];
         if byte == '%' and index + 1 < mem::len(format) {
             if used == 0 {
-                try append_verify_arg(self.allocator, &var out, module, a);
+                append_verify_arg(var scratch, var out, module, a);
             }
             if used == 1 {
-                try append_verify_arg(self.allocator, &var out, module, b);
+                append_verify_arg(var scratch, var out, module, b);
             }
             if used == 2 {
-                try append_verify_arg(self.allocator, &var out, module, c);
+                append_verify_arg(var scratch, var out, module, c);
             }
             if used == 3 {
-                try append_verify_arg(self.allocator, &var out, module, d);
+                append_verify_arg(var scratch, var out, module, d);
             }
             if used == 4 {
-                try append_verify_arg(self.allocator, &var out, module, e);
+                append_verify_arg(var scratch, var out, module, e);
             }
             if used == 5 {
-                try append_verify_arg(self.allocator, &var out, module, f);
+                append_verify_arg(var scratch, var out, module, f);
             }
             if used == 6 {
-                try append_verify_arg(self.allocator, &var out, module, g);
+                append_verify_arg(var scratch, var out, module, g);
             }
             used = used + 1;
             index = index + 2;
         } else {
-            try out.append_byte(self.allocator, byte);
+            out.append_byte_in(var scratch, byte);
             index = index + 1;
         }
     }
     let text = out.as_bytes();
-    let diag = try diagnostic::from_text(self.allocator, diagnostic::Severity::Error, ast::zero_span(), text);
-    return self.record_failure(move diag);
+    let diag = diagnostic::from_text_in(var out_r, diagnostic::Severity::Error, ast::zero_span(), text);
+    return self.record_failure(var scratch, move diag);
 }
 
-fn append_verify_arg(allocator: Allocator, out: &var string::String, module: &Module, arg: VerifyArg) -> !void {
+fn append_verify_arg(var r: mem::Region, var out: string::String, let module: Module, arg: VerifyArg) -> void {
     match arg {
-        Str(name) => return module.names.append_to(out, name),
-        Int(value) => return fmt::append_i64(allocator, out, value),
+        Str(name) => {
+            module.names.append_to_in(var r, var out, name);
+            return;
+        },
+        Int(value) => {
+            append_i64_in(var r, var out, value);
+            return;
+        },
         None => return,
     }
 }
 
-fn (self: &var Verifier) phi_incoming_matches_predecessors(
-    module: &Module,
-    node: &FunctionNode
-) -> !bool {
+fn (var self: Verifier) phi_incoming_matches_predecessors(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let node: FunctionNode
+) -> bool {
     var last_block = -1;
     let total = self.phi_list.len();
     var idx = 0;
@@ -729,32 +801,32 @@ fn (self: &var Verifier) phi_incoming_matches_predecessors(
         }
         let block_name = module.block_name(node.blocks.get_or_panic(block_index));
         let instr_node = module.instrs.at(site.instr.node);
-        if try self.phi_edges(module, node, block_index, block_name, instr_node) {
+        if self.phi_edges(var out_r, var scratch, module, node, block_index, block_name, instr_node.*) {
             return true;
         }
     }
     return false;
 }
 
-fn flags(allocator: Allocator, count: i64) -> !array::Array<bool> {
-    var out = array::new<bool>(allocator);
-    errdefer out.deinit(allocator);
-    try out.reserve(allocator, count);
+fn flags(var r: mem::Region, count: i64) -> array::Array<bool> {
+    var out = array::with_capacity_in<bool>(var r, count);
     var index = 0;
     while index < count {
-        try out.append(allocator, false);
+        out.push(var r, false);
         index = index + 1;
     }
     return move out;
 }
 
-fn (self: &var Verifier) phi_edges(
-    module: &Module,
-    node: &FunctionNode,
+fn (var self: Verifier) phi_edges(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let node: FunctionNode,
     block_index: i64,
     block_name: Name,
-    instr_node: &InstrNode
-) -> !bool {
+    let instr_node: InstrNode
+) -> bool {
     self.named_mark = self.named_mark + 1;
     let named_mark = self.named_mark;
     let inc_len = instr_node.incoming.len();
@@ -767,7 +839,7 @@ fn (self: &var Verifier) phi_edges(
             self.named_gen[from] = named_mark;
         } else {
             return self.failure(
-                module, "phi %s in block %s takes a value from %s, which does not jump to %s",
+                var out_r, var scratch, module, "phi %s in block %s takes a value from %s, which does not jump to %s",
                 VerifyArg::Str(instr_node.result.name), VerifyArg::Str(block_name),
                 VerifyArg::Str(incoming.block), VerifyArg::Str(block_name), VerifyArg::None,
                 VerifyArg::None, VerifyArg::None
@@ -778,7 +850,7 @@ fn (self: &var Verifier) phi_edges(
     if missing_pred >= 0 {
         let pred_name = module.block_name(node.blocks.get_or_panic(missing_pred));
         return self.failure(
-            module, "phi %s in block %s has no value for %s, which jumps to %s",
+            var out_r, var scratch, module, "phi %s in block %s has no value for %s, which jumps to %s",
             VerifyArg::Str(instr_node.result.name), VerifyArg::Str(block_name),
             VerifyArg::Str(pred_name), VerifyArg::Str(block_name), VerifyArg::None,
             VerifyArg::None, VerifyArg::None
@@ -787,7 +859,7 @@ fn (self: &var Verifier) phi_edges(
     let count = self.pred_count.get_or_panic(block_index);
     if inc_len != count {
         return self.failure(
-            module, "phi %s in block %s has %d incoming for %d edges into %s",
+            var out_r, var scratch, module, "phi %s in block %s has %d incoming for %d edges into %s",
             VerifyArg::Str(instr_node.result.name), VerifyArg::Str(block_name),
             VerifyArg::Int(inc_len), VerifyArg::Int(count), VerifyArg::Str(block_name),
             VerifyArg::None, VerifyArg::None
@@ -802,7 +874,7 @@ fn (self: &var Verifier) phi_edges(
             continue;
         }
         return self.failure(
-            module, "phi %s in block %s is %s, but takes %s %s from %s",
+            var out_r, var scratch, module, "phi %s in block %s is %s, but takes %s %s from %s",
             VerifyArg::Str(instr_node.result.name), VerifyArg::Str(block_name),
             VerifyArg::Str(result_type), VerifyArg::Str(incoming.value.type_name),
             VerifyArg::Str(incoming.value.name), VerifyArg::Str(incoming.block), VerifyArg::None
@@ -811,7 +883,7 @@ fn (self: &var Verifier) phi_edges(
     return false;
 }
 
-fn (self: &Verifier) incoming_arrives(block: Name) -> ?i64 {
+fn (let self: Verifier) incoming_arrives(block: Name) -> ?i64 {
     let from = self.block_position(block) orelse return null;
     if self.arrives_gen.get_or_panic(from) == self.arrives_mark {
         return from;
@@ -819,10 +891,12 @@ fn (self: &Verifier) incoming_arrives(block: Name) -> ?i64 {
     return null;
 }
 
-fn (self: &var Verifier) phi_incoming_dominates(
-    module: &Module,
-    node: &FunctionNode
-) -> !bool {
+fn (var self: Verifier) phi_incoming_dominates(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let node: FunctionNode
+) -> bool {
     let total = self.phi_list.len();
     var idx = 0;
     while idx < total {
@@ -848,7 +922,7 @@ fn (self: &var Verifier) phi_incoming_dominates(
             let block_name = module.block_name(node.blocks.get_or_panic(site.block_index));
             let def_name = module.block_name(node.blocks.get_or_panic(def_block));
             return self.failure(
-                module, "phi %s in block %s takes %s from %s, but %s is defined in %s, which does not dominate %s",
+                var out_r, var scratch, module, "phi %s in block %s takes %s from %s, but %s is defined in %s, which does not dominate %s",
                 VerifyArg::Str(instr_node.result.name), VerifyArg::Str(block_name),
                 VerifyArg::Str(incoming.value.name), VerifyArg::Str(incoming.block),
                 VerifyArg::Str(incoming.value.name), VerifyArg::Str(def_name),
@@ -864,20 +938,22 @@ struct DominateFailure {
     operand_name: Name,
 }
 
-fn (self: &var Verifier) values_dominate_uses_single_block(
-    module: &Module,
-    node: &FunctionNode
-) -> !bool {
+fn (var self: Verifier) values_dominate_uses_single_block(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let node: FunctionNode
+) -> bool {
     if self.find_bad_dominate_single_block(module, node) |bad| {
         let block = node.blocks.get_or_panic(0);
-        return self.fail_dominates_single_block(module, module.block_name(block), bad);
+        return self.fail_dominates_single_block(var out_r, var scratch, module, module.block_name(block), bad);
     }
     return false;
 }
 
-fn (self: &Verifier) find_bad_dominate_single_block(
-    module: &Module,
-    node: &FunctionNode
+fn (let self: Verifier) find_bad_dominate_single_block(
+    let module: Module,
+    let node: FunctionNode
 ) -> ?Name {
     let block = node.blocks.get_or_panic(0);
     let block_node = module.blocks.at(block.node);
@@ -948,31 +1024,35 @@ fn (self: &Verifier) find_bad_dominate_single_block(
     return null;
 }
 
-fn (self: &var Verifier) fail_dominates_single_block(
-    module: &Module,
+fn (var self: Verifier) fail_dominates_single_block(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
     block_name: Name,
     operand_name: Name
-) -> !bool {
+) -> bool {
     return self.failure(
-        module, "block %s reads %s before it is defined",
+        var out_r, var scratch, module, "block %s reads %s before it is defined",
         VerifyArg::Str(block_name), VerifyArg::Str(operand_name), VerifyArg::None,
         VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
     );
 }
 
-fn (self: &var Verifier) values_dominate_uses(
-    module: &Module,
-    node: &FunctionNode
-) -> !bool {
+fn (var self: Verifier) values_dominate_uses(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let node: FunctionNode
+) -> bool {
     if self.find_bad_dominate_use(module, node) |bad| {
-        return self.fail_dominates_use(module, node, bad.position, bad.operand_name);
+        return self.fail_dominates_use(var out_r, var scratch, module, node, bad.position, bad.operand_name);
     }
     return false;
 }
 
-fn (self: &Verifier) find_bad_dominate_use(
-    module: &Module,
-    node: &FunctionNode
+fn (let self: Verifier) find_bad_dominate_use(
+    let module: Module,
+    let node: FunctionNode
 ) -> ?DominateFailure {
     let defined_gen = self.defined_gen.as_slice();
     let defined_block = self.defined_block.as_slice();
@@ -1106,25 +1186,27 @@ fn (self: &Verifier) find_bad_dominate_use(
     return null;
 }
 
-fn (self: &var Verifier) fail_dominates_use(
-    module: &Module,
-    node: &FunctionNode,
+fn (var self: Verifier) fail_dominates_use(
+    var out_r: mem::Region,
+    var scratch: mem::Region,
+    let module: Module,
+    let node: FunctionNode,
     position: i64,
     operand_name: Name
-) -> !bool {
+) -> bool {
     let id = name_id(operand_name);
     let def_block = self.defined_block.get_or_panic(id);
     let block_name = module.block_name(node.blocks.get_or_panic(position));
     if def_block == position {
         return self.failure(
-            module, "block %s reads %s before it is defined",
+            var out_r, var scratch, module, "block %s reads %s before it is defined",
             VerifyArg::Str(block_name), VerifyArg::Str(operand_name), VerifyArg::None,
             VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
         );
     }
     let defined_at = module.block_name(node.blocks.get_or_panic(def_block));
     return self.failure(
-        module, "block %s reads %s, which is defined in %s, and %s does not dominate %s",
+        var out_r, var scratch, module, "block %s reads %s, which is defined in %s, and %s does not dominate %s",
         VerifyArg::Str(block_name), VerifyArg::Str(operand_name), VerifyArg::Str(defined_at),
         VerifyArg::Str(defined_at), VerifyArg::Str(block_name), VerifyArg::None, VerifyArg::None
     );
@@ -1138,47 +1220,45 @@ struct DominatorTree {
 }
 
 fn build_dominator_tree(
-    allocator: Allocator,
-    module: &Module,
+    var r: mem::Region,
+    let module: Module,
     function: Function,
-    blocks: &BlockIndex,
-    preds: &array::Array<array::Array<i64>>
-) -> !DominatorTree {
-    var order = try reverse_postorder(allocator, module, function, blocks);
-    defer order.deinit(allocator);
-    return build_dominator_tree_from_order(allocator, blocks.len(), &order, preds);
+    let blocks: BlockIndex,
+    let preds: array::Array<array::Array<i64>>
+) -> DominatorTree {
+    region scratch(r) {
+        let order = reverse_postorder(var scratch, module, function, blocks);
+        return build_dominator_tree_from_order(var r, blocks.len(), order, preds);
+    }
 }
 
 fn build_dominator_tree_from_order(
-    allocator: Allocator,
+    var r: mem::Region,
     block_count: i64,
-    order: &array::Array<i64>,
-    preds: &array::Array<array::Array<i64>>
-) -> !DominatorTree {
+    let order: array::Array<i64>,
+    let preds: array::Array<array::Array<i64>>
+) -> DominatorTree {
     var tree = DominatorTree {
-        place: array::new<i64>(allocator),
-        idom: array::new<i64>(allocator),
-        enter: array::new<i64>(allocator),
-        exit: array::new<i64>(allocator)
+        place: array::with_capacity_in<i64>(var r, block_count),
+        idom: array::with_capacity_in<i64>(var r, order.len()),
+        enter: array::in_region<i64>(var r),
+        exit: array::in_region<i64>(var r)
     };
-    errdefer tree.deinit(allocator);
-    try tree.place.reserve(allocator, block_count);
     var position = 0;
     while position < block_count {
-        try tree.place.append(allocator, -1);
+        tree.place.push(var r, -1);
         position = position + 1;
     }
-    try tree.idom.reserve(allocator, order.len());
     position = 0;
     while order.get(position) |block| {
-        try tree.place.set(block, position);
-        try tree.idom.append(allocator, -1);
+        tree.place[block] = position;
+        tree.idom.push(var r, -1);
         position = position + 1;
     }
     if order.len() == 0 {
         return move tree;
     }
-    try tree.idom.set(0, 0);
+    tree.idom[0] = 0;
     var changed = true;
     while changed {
         changed = false;
@@ -1201,58 +1281,56 @@ fn build_dominator_tree_from_order(
                 }
             }
             if meet >= 0 and tree.idom.get_or_panic(position) != meet {
-                try tree.idom.set(position, meet);
+                tree.idom[position] = meet;
                 changed = true;
             }
             position = position + 1;
         }
     }
-    try tree.number(allocator);
+    tree.number(var r);
     return move tree;
 }
 
-fn (self: &var DominatorTree) number(allocator: Allocator) -> !void {
+fn (var self: DominatorTree) number(var r: mem::Region) -> void {
     let count = self.idom.len();
-    var size = array::new<i64>(allocator);
-    defer size.deinit(allocator);
-    try size.reserve(allocator, count);
-    var next = array::new<i64>(allocator);
-    defer next.deinit(allocator);
-    try next.reserve(allocator, count);
-    try self.enter.reserve(allocator, count);
-    try self.exit.reserve(allocator, count);
-    var at = 0;
-    while at < count {
-        try size.append(allocator, 1);
-        try next.append(allocator, 0);
-        try self.enter.append(allocator, 0);
-        at = at + 1;
-    }
-    at = count - 1;
-    while at > 0 {
-        let parent = self.idom.get_or_panic(at);
-        try size.set(parent, size.get_or_panic(parent) + size.get_or_panic(at));
-        at = at - 1;
-    }
-    try next.set(0, 1);
-    at = 1;
-    while at < count {
-        let parent = self.idom.get_or_panic(at);
-        let first = next.get_or_panic(parent);
-        try self.enter.set(at, first);
-        try next.set(parent, first + size.get_or_panic(at));
-        try next.set(at, first + 1);
-        at = at + 1;
-    }
-    at = 0;
-    while at < count {
-        try self.exit.append(allocator, self.enter.get_or_panic(at) + size.get_or_panic(at));
-        at = at + 1;
+    region scratch(r) {
+        var size = array::with_capacity_in<i64>(var scratch, count);
+        var next = array::with_capacity_in<i64>(var scratch, count);
+        self.enter.reserve_in(var r, count);
+        self.exit.reserve_in(var r, count);
+        var at = 0;
+        while at < count {
+            size.push(var scratch, 1);
+            next.push(var scratch, 0);
+            self.enter.push(var r, 0);
+            at = at + 1;
+        }
+        at = count - 1;
+        while at > 0 {
+            let parent = self.idom.get_or_panic(at);
+            size[parent] = size.get_or_panic(parent) + size.get_or_panic(at);
+            at = at - 1;
+        }
+        next[0] = 1;
+        at = 1;
+        while at < count {
+            let parent = self.idom.get_or_panic(at);
+            let first = next.get_or_panic(parent);
+            self.enter[at] = first;
+            next[parent] = first + size.get_or_panic(at);
+            next[at] = first + 1;
+            at = at + 1;
+        }
+        at = 0;
+        while at < count {
+            self.exit.push(var r, self.enter.get_or_panic(at) + size.get_or_panic(at));
+            at = at + 1;
+        }
     }
     return;
 }
 
-fn (self: &DominatorTree) meet(left: i64, right: i64) -> i64 {
+fn (let self: DominatorTree) meet(left: i64, right: i64) -> i64 {
     var left_at = left;
     var right_at = right;
     while left_at != right_at {
@@ -1266,7 +1344,7 @@ fn (self: &DominatorTree) meet(left: i64, right: i64) -> i64 {
     return left_at;
 }
 
-fn (self: &DominatorTree) dominates(dominator: i64, block: i64) -> bool {
+fn (let self: DominatorTree) dominates(dominator: i64, block: i64) -> bool {
     let at = self.place.get_or_panic(block);
     if at < 0 {
         return true;
@@ -1279,23 +1357,23 @@ fn (self: &DominatorTree) dominates(dominator: i64, block: i64) -> bool {
     return self.enter.get_or_panic(target) <= first and first < self.exit.get_or_panic(target);
 }
 
-fn (self: &var Verifier) ensure_block_scratch(block_count: i64) -> !void {
+fn (var self: Verifier) ensure_block_scratch(var r: mem::Region, block_count: i64) -> void {
     while self.pred_head.len() < block_count {
-        try self.pred_head.append(self.allocator, -1);
-        try self.pred_tail.append(self.allocator, -1);
-        try self.pred_count.append(self.allocator, 0);
-        try self.visited_gen.append(self.allocator, 0);
-        try self.arrives_gen.append(self.allocator, 0);
-        try self.named_gen.append(self.allocator, 0);
-        try self.dom_place.append(self.allocator, -1);
+        self.pred_head.push(var r, -1);
+        self.pred_tail.push(var r, -1);
+        self.pred_count.push(var r, 0);
+        self.visited_gen.push(var r, 0);
+        self.arrives_gen.push(var r, 0);
+        self.named_gen.push(var r, 0);
+        self.dom_place.push(var r, -1);
     }
     return;
 }
 
-fn (self: &var Verifier) add_verifier_predecessor(to: i64, from: i64) -> !void {
+fn (var self: Verifier) add_verifier_predecessor(var r: mem::Region, to: i64, from: i64) -> void {
     let edge = self.pred_from.len();
-    try self.pred_from.append(self.allocator, from);
-    try self.pred_next.append(self.allocator, -1);
+    self.pred_from.push(var r, from);
+    self.pred_next.push(var r, -1);
     let tail = self.pred_tail[to];
     if tail < 0 {
         self.pred_head[to] = edge;
@@ -1307,7 +1385,7 @@ fn (self: &var Verifier) add_verifier_predecessor(to: i64, from: i64) -> !void {
     return;
 }
 
-fn (self: &var Verifier) reverse_order(order_len: i64) -> void {
+fn (var self: Verifier) reverse_order(order_len: i64) -> void {
     var head = 0;
     var tail = order_len - 1;
     while head < tail {
@@ -1320,7 +1398,7 @@ fn (self: &var Verifier) reverse_order(order_len: i64) -> void {
     return;
 }
 
-fn (self: &var Verifier) compute_verifier_dominators(order_len: i64) -> void {
+fn (var self: Verifier) compute_verifier_dominators(order_len: i64) -> void {
     var position = 0;
     while position < order_len {
         self.dom_place[self.order[position]] = position;
@@ -1397,29 +1475,32 @@ fn (self: &var Verifier) compute_verifier_dominators(order_len: i64) -> void {
     return;
 }
 
-fn (self: &var Verifier) build_verifier_dominators(
-    module: &Module,
-    node: &FunctionNode
-) -> !void {
-    self.order.clear(self.allocator);
-    try self.verifier_visit_postorder(module, node, 0);
+fn (var self: Verifier) build_verifier_dominators(
+    var r: mem::Region,
+    let module: Module,
+    let node: FunctionNode
+) -> void {
+    while self.order.len() > 0 {
+        let _ = self.order.pop();
+    }
+    self.verifier_visit_postorder(var r, module, node, 0);
     let order_len = self.order.len();
     if order_len == 0 {
         return;
     }
     self.reverse_order(order_len);
     while self.dom_idom.len() < order_len {
-        try self.dom_idom.append(self.allocator, -1);
-        try self.dom_size.append(self.allocator, 1);
-        try self.dom_next.append(self.allocator, 0);
-        try self.dom_enter.append(self.allocator, 0);
-        try self.dom_exit.append(self.allocator, 0);
+        self.dom_idom.push(var r, -1);
+        self.dom_size.push(var r, 1);
+        self.dom_next.push(var r, 0);
+        self.dom_enter.push(var r, 0);
+        self.dom_exit.push(var r, 0);
     }
     self.compute_verifier_dominators(order_len);
     return;
 }
 
-fn (self: &var Verifier) mark_visited(position: i64) -> bool {
+fn (var self: Verifier) mark_visited(position: i64) -> bool {
     if self.visited_gen[position] == self.gen {
         return false;
     }
@@ -1427,29 +1508,31 @@ fn (self: &var Verifier) mark_visited(position: i64) -> bool {
     return true;
 }
 
-fn (self: &var Verifier) verifier_visit_postorder(
-    module: &Module,
-    node: &FunctionNode,
+fn (var self: Verifier) verifier_visit_postorder(
+    var r: mem::Region,
+    let module: Module,
+    let node: FunctionNode,
     position: i64
-) -> !void {
+) -> void {
     if !self.mark_visited(position) {
         return;
     }
     let term = module.block_terminator(node.blocks.get_or_panic(position));
     if !is_empty(term.target) {
         if self.block_position(term.target) |to| {
-            try self.verifier_visit_postorder(module, node, to);
+            self.verifier_visit_postorder(var r, module, node, to);
         }
     }
     if !is_empty(term.else_target) {
         if self.block_position(term.else_target) |to| {
-            try self.verifier_visit_postorder(module, node, to);
+            self.verifier_visit_postorder(var r, module, node, to);
         }
     }
-    return self.order.append(self.allocator, position);
+    self.order.push(var r, position);
+    return;
 }
 
-fn (self: &Verifier) dom_dominates(dominator: i64, block: i64) -> bool {
+fn (let self: Verifier) dom_dominates(dominator: i64, block: i64) -> bool {
     let dom_place = self.dom_place.as_slice();
     let at = dom_place[block];
     if at < 0 {
@@ -1466,25 +1549,27 @@ fn (self: &Verifier) dom_dominates(dominator: i64, block: i64) -> bool {
 }
 
 fn reverse_postorder(
-    allocator: Allocator,
-    module: &Module,
+    var r: mem::Region,
+    let module: Module,
     function: Function,
-    blocks: &BlockIndex
-) -> !array::Array<i64> {
+    let blocks: BlockIndex
+) -> array::Array<i64> {
     let node = module.function_nodes.at(function.node);
-    var visited = try flags(allocator, blocks.len());
-    defer visited.deinit(allocator);
-    var order = array::new<i64>(allocator);
-    errdefer order.deinit(allocator);
+    var order = array::in_region<i64>(var r);
     if node.blocks.len() == 0 {
         return move order;
     }
-    try order.reserve(allocator, blocks.len());
-    try visit_postorder(allocator, module, blocks, &var visited, &var order, 0);
+    region scratch(r) {
+        var visited = flags(var scratch, blocks.len());
+        order.reserve_in(var r, blocks.len());
+        visit_postorder(var r, module, blocks, var visited, var order, 0);
+    }
     var head = 0;
     var tail = order.len() - 1;
     while head < tail {
-        try order.swap(head, tail);
+        let tmp = order[head];
+        order[head] = order[tail];
+        order[tail] = tmp;
         head = head + 1;
         tail = tail - 1;
     }
@@ -1492,40 +1577,40 @@ fn reverse_postorder(
 }
 
 fn visit_postorder(
-    allocator: Allocator,
-    module: &Module,
-    blocks: &BlockIndex,
-    visited: &var array::Array<bool>,
-    order: &var array::Array<i64>,
+    var r: mem::Region,
+    let module: Module,
+    let blocks: BlockIndex,
+    var visited: array::Array<bool>,
+    var order: array::Array<i64>,
     position: i64
-) -> !void {
+) -> void {
     if visited.get_or_panic(position) {
         return;
     }
-    try visited.set(position, true);
+    visited[position] = true;
     let term = module.block_terminator(blocks.block_at(position));
     var index = 0;
     while term.successor(index) |target| {
         index = index + 1;
-        if blocks.position_of(module, target) |to| {
-            try visit_postorder(allocator, module, blocks, visited, order, to);
+        if blocks.position_of(target) |to| {
+            visit_postorder(var r, module, blocks, var visited, var order, to);
         }
     }
-    return order.append(allocator, position);
+    order.push(var r, position);
+    return;
 }
 
 fn block_predecessors(
-    allocator: Allocator,
-    module: &Module,
+    var r: mem::Region,
+    let module: Module,
     function: Function,
-    blocks: &BlockIndex
-) -> !array::Array<array::Array<i64>> {
-    var preds = array::new<array::Array<i64>>(allocator);
-    errdefer preds.deinit(allocator);
-    try preds.reserve(allocator, blocks.len());
+    let blocks: BlockIndex
+) -> array::Array<array::Array<i64>> {
+    var preds = array::with_capacity_in<array::Array<i64>>(var r, blocks.len());
     var index = 0;
     while index < blocks.len() {
-        try preds.append(allocator, array::new<i64>(allocator));
+        let empty = array::in_region<i64>(var r);
+        preds.push(var r, move empty);
         index = index + 1;
     }
     let node = module.function_nodes.at(function.node);
@@ -1535,8 +1620,8 @@ fn block_predecessors(
         var position = 0;
         while block_node.terminator.successor(position) |target| {
             position = position + 1;
-            if blocks.position_of(module, target) |to| {
-                try add_predecessor(allocator, &var preds, to, index);
+            if blocks.position_of(target) |to| {
+                add_predecessor(var r, var preds, to, index);
             }
         }
         index = index + 1;
@@ -1544,9 +1629,9 @@ fn block_predecessors(
     return move preds;
 }
 
-fn add_predecessor(allocator: Allocator, preds: &var array::Array<array::Array<i64>>, to: i64, from: i64) -> !void {
+fn add_predecessor(var r: mem::Region, var preds: array::Array<array::Array<i64>>, to: i64, from: i64) -> void {
     if preds.at_mut(to) |list| {
-        return list.append(allocator, from);
+        list.push(var r, from);
     }
     return;
 }

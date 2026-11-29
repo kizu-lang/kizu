@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import compiler::internal::ownership;
 import std::array;
+import std::mem;
 
 pub union MatchNode {
     Statement(ast::Statement),
@@ -49,104 +50,129 @@ fn blank_arm_result(block: Block) -> MatchArmResult {
     };
 }
 
-fn match_head(tree: &ast::Ast, node: MatchNode) -> ?ownership::MatchHead {
+fn match_head(let tree: ast::Ast, node: MatchNode) -> ?ownership::MatchHead {
     match node {
         Statement(statement) => return ownership::match_stmt_head(tree, statement),
         Expression(expression) => return ownership::match_expr_head(tree, expression),
     }
 }
 
-fn match_arms(allocator: Allocator, tree: &ast::Ast, node: MatchNode) -> !array::Array<ast::MatchArm> {
+fn match_arms_in(var r: mem::Region, let tree: ast::Ast, node: MatchNode) -> array::Array<ast::MatchArm> {
+    var out = array::in_region<ast::MatchArm>(var r);
     match node {
-        Statement(statement) => return ownership::match_stmt_arms(allocator, tree, statement),
-        Expression(expression) => return ownership::match_expr_arms(allocator, tree, expression),
+        Statement(statement) => {
+            match tree.statements.at(statement.node) {
+                Match(value) => {
+                    var index = 0;
+                    while value.arms.get(index) |arm| {
+                        index = index + 1;
+                        out.push(var r, arm);
+                    }
+                },
+                _ => {},
+            }
+        },
+        Expression(expression) => {
+            match tree.expressions.at(expression.node) {
+                Match(value) => {
+                    var index = 0;
+                    while value.arms.get(index) |arm| {
+                        index = index + 1;
+                        out.push(var r, arm);
+                    }
+                },
+                _ => {},
+            }
+        },
     }
+    return move out;
 }
 
-fn (self: &var Lowerer) lower_match_stmt(tree: &var ast::Ast, statement: ast::Statement) -> !bool {
+fn (var self: Lowerer) lower_match_stmt(var tree: ast::Ast, statement: ast::Statement) -> !bool {
     let head = ownership::match_stmt_head(tree, statement) orelse return self.fail0(
         "ir error: unsupported statement"
     );
     var subject = blank_subject();
-    if try self.lower_match_value(tree, head.value, &var subject) {
+    if try self.lower_match_value(var tree, head.value, var subject) {
         return true;
     }
-    return self.lower_match_body(tree, subject, MatchNode::Statement(statement));
+    return self.lower_match_body(var tree, subject, MatchNode::Statement(statement));
 }
 
-fn (self: &var Lowerer) lower_match_body(tree: &var ast::Ast, subject: MatchSubject, node: MatchNode) -> !bool {
+fn (var self: Lowerer) lower_match_body(var tree: ast::Ast, subject: MatchSubject, node: MatchNode) -> !bool {
     let delta_base = self.branch_deltas.len();
     let end = try self.new_block_kind(16, "match.end");
     let end_name = self.module.block_name(end);
-    var results = array::new<MatchArmResult>(self.allocator);
-    defer results.deinit(self.allocator);
-    if try self.lower_match_arms(tree, subject, node, end_name, false, empty_name(), &var results) {
+    region r(mem::allocator_backing(self.allocator)) {
+        var results = array::in_region<MatchArmResult>(var r);
+        if try self.lower_match_arms(var r, var tree, subject, node, end_name, false, empty_name(), var results) {
+            self.truncate_branch_deltas(delta_base);
+            return true;
+        }
+        self.block = end;
+        try self.merge_match_deltas(var r, results);
         self.truncate_branch_deltas(delta_base);
-        return true;
+        if !match_has_reachable_arm(results) {
+            self.terminate(unreachable_terminator());
+        }
+        return false;
     }
-    self.block = end;
-    try self.merge_match_deltas(&results);
-    self.truncate_branch_deltas(delta_base);
-    if !match_has_reachable_arm(&results) {
-        self.terminate(unreachable_terminator());
-    }
-    return false;
 }
 
-fn (self: &var Lowerer) lower_match_expr(tree: &var ast::Ast, node: MatchNode, out: &var Value) -> !bool {
-    return self.lower_match_expr_contextual(tree, node, empty_name(), out);
+fn (var self: Lowerer) lower_match_expr(var tree: ast::Ast, node: MatchNode, var out: Value) -> !bool {
+    return self.lower_match_expr_contextual(var tree, node, empty_name(), var out);
 }
 
-fn (self: &var Lowerer) lower_match_expr_contextual(
-    tree: &var ast::Ast,
+fn (var self: Lowerer) lower_match_expr_contextual(
+    var tree: ast::Ast,
     node: MatchNode,
     want: Name,
-    out: &var Value
+    var out: Value
 ) -> !bool {
     let head = match_head(tree, node) orelse return self.fail0("ir error: unsupported expression");
     var subject = blank_subject();
-    if try self.lower_match_value(tree, head.value, &var subject) {
+    if try self.lower_match_value(var tree, head.value, var subject) {
         return true;
     }
     let delta_base = self.branch_deltas.len();
     let end = try self.new_block_kind(16, "match.end");
     let end_name = self.module.block_name(end);
-    var results = array::new<MatchArmResult>(self.allocator);
-    defer results.deinit(self.allocator);
-    if try self.lower_match_arms(tree, subject, node, end_name, true, want, &var results) {
+    region r(mem::allocator_backing(self.allocator)) {
+        var results = array::in_region<MatchArmResult>(var r);
+        if try self.lower_match_arms(var r, var tree, subject, node, end_name, true, want, var results) {
+            self.truncate_branch_deltas(delta_base);
+            return true;
+        }
         self.truncate_branch_deltas(delta_base);
-        return true;
-    }
-    self.truncate_branch_deltas(delta_base);
-    self.block = end;
-    var incoming = array::new<Incoming>(self.allocator);
-    defer incoming.deinit(self.allocator);
-    var result_type = empty_name();
-    var index = 0;
-    while results.get(index) |result| {
-        index = index + 1;
-        if !result.reaches {
-            continue;
+        self.block = end;
+        var incoming = array::in_region<Incoming>(var r);
+        var result_type = empty_name();
+        var index = 0;
+        while results.get(index) |result| {
+            index = index + 1;
+            if !result.reaches {
+                continue;
+            }
+            if is_empty(result_type) {
+                result_type = result.value.type_name;
+            }
+            incoming.push(var r, Incoming { block: result.block, value: result.value });
         }
-        if is_empty(result_type) {
-            result_type = result.value.type_name;
+        if incoming.len() == 0 {
+            return self.fail0("ir error: match expression has no value arms");
         }
-        try incoming.append(self.allocator, Incoming { block: result.block, value: result.value });
+        out = try self.add_phi(end, result_type, incoming);
+        return false;
     }
-    if incoming.len() == 0 {
-        return self.fail0("ir error: match expression has no value arms");
-    }
-    out.* = try self.add_phi(end, result_type, &incoming);
-    return false;
 }
 
-fn (self: &var Lowerer) lower_match_value(tree: &var ast::Ast, expression: ast::Expression, out: &var MatchSubject) -> !bool {
-    if try self.match_storage(tree, expression) |storage| {
+fn (var self: Lowerer) lower_match_value(var tree: ast::Ast, expression: ast::Expression, var out: MatchSubject) -> !bool {
+    if try self.match_storage(var tree, expression) |storage| {
         let union_name = try self.deref_type(storage.type_name);
         if self.has_union(union_name) {
             let union_value = try self.emit1(Op::UnionLoad, union_name, storage);
             let tag = try self.emit1(Op::UnionTag, self.common.i64_type, union_value);
-            out.* = MatchSubject {
+            out = MatchSubject {
                 value: tag, union_value: union_value, enum_name: empty_name(), union_name: union_name,
                 storage: storage, is_integer: false
             };
@@ -154,18 +180,18 @@ fn (self: &var Lowerer) lower_match_value(tree: &var ast::Ast, expression: ast::
         }
     }
     var value = empty_value();
-    if try self.lower_expr(tree, expression, &var value) {
+    if try self.lower_expr(var tree, expression, var value) {
         return true;
     }
     if self.is_integer_type_name(value.type_name) {
-        out.* = MatchSubject {
+        out = MatchSubject {
             value: value, union_value: empty_value(), enum_name: empty_name(), union_name: empty_name(),
             storage: empty_value(), is_integer: true
         };
         return false;
     }
     if self.has_enum_or_error_set(value.type_name) {
-        out.* = MatchSubject {
+        out = MatchSubject {
             value: value, union_value: empty_value(), enum_name: value.type_name, union_name: empty_name(),
             storage: empty_value(), is_integer: false
         };
@@ -173,7 +199,7 @@ fn (self: &var Lowerer) lower_match_value(tree: &var ast::Ast, expression: ast::
     }
     if self.has_union(value.type_name) {
         let tag = try self.emit1(Op::UnionTag, self.common.i64_type, value);
-        out.* = MatchSubject {
+        out = MatchSubject {
             value: tag, union_value: value, enum_name: empty_name(), union_name: value.type_name,
             storage: empty_value(), is_integer: false
         };
@@ -184,7 +210,7 @@ fn (self: &var Lowerer) lower_match_value(tree: &var ast::Ast, expression: ast::
         if self.has_union(union_name) {
             let union_value = try self.emit1(Op::UnionLoad, union_name, value);
             let tag = try self.emit1(Op::UnionTag, self.common.i64_type, union_value);
-            out.* = MatchSubject {
+            out = MatchSubject {
                 value: tag, union_value: union_value, enum_name: empty_name(), union_name: union_name,
                 storage: empty_value(), is_integer: false
             };
@@ -196,21 +222,20 @@ fn (self: &var Lowerer) lower_match_value(tree: &var ast::Ast, expression: ast::
     );
 }
 
-fn (self: &var Lowerer) lower_match_arms(
-    tree: &var ast::Ast,
+fn (var self: Lowerer) lower_match_arms(
+    var r: mem::Region,
+    var tree: ast::Ast,
     subject: MatchSubject,
     node: MatchNode,
     end_label: Name,
     want_value: bool,
     want: Name,
-    results: &var array::Array<MatchArmResult>
+    var results: array::Array<MatchArmResult>
 ) -> !bool {
     let head = match_head(tree, node) orelse return self.fail0("ir error: unsupported expression");
-    let arms = try match_arms(self.allocator, tree, node);
-    defer arms.deinit(self.allocator);
-    var arm_variants = array::new<MetaField>(self.allocator);
-    defer arm_variants.deinit(self.allocator);
-    if try self.match_arm_variants(self.allocator, tree, head.meta_capture, head.meta_owner, &var arm_variants) {
+    let arms = match_arms_in(var r, tree, node);
+    var arm_variants = array::in_region<MetaField>(var r);
+    if try self.match_arm_variants(var r, var tree, head.meta_capture, head.meta_owner, var arm_variants) {
         return true;
     }
     let capture = try self.text_name(tree, head.meta_capture);
@@ -227,15 +252,15 @@ fn (self: &var Lowerer) lower_match_arms(
             next_check = try self.new_block_kind(14, "match.check");
         }
         self.block = check;
-        if try self.lower_match_check(tree, subject, arm, arm_block, next_check) {
+        if try self.lower_match_check(var tree, subject, arm, arm_block, next_check) {
             return true;
         }
         let mark = MetaMark { previous: self.meta_current };
-        let variant = self.arm_variant(tree, &arm_variants, arm);
+        let variant = self.arm_variant(tree, arm_variants, arm);
         try self.bind_meta_field(capture, variant);
         var result = blank_arm_result(arm_block);
         if try self.lower_match_arm_body(
-            tree, subject, arm, arm_block, end_label, want_value, effective_want, &var result
+            var tree, subject, arm, arm_block, end_label, want_value, effective_want, var result
         ) {
             self.restore_meta(mark);
             return true;
@@ -247,7 +272,7 @@ fn (self: &var Lowerer) lower_match_arms(
             self.narrows_float_literal(result.value.type_name)) {
             effective_want = result.value.type_name;
         }
-        try results.append(self.allocator, result);
+        results.push(var r, result);
         if next_check |next| {
             check = next;
         }
@@ -266,7 +291,7 @@ fn (self: &var Lowerer) lower_match_arms(
     return false;
 }
 
-fn (self: &Lowerer) arm_variant(tree: &ast::Ast, variants: &array::Array<MetaField>, arm: ast::MatchArm) -> MetaField {
+fn (let self: Lowerer) arm_variant(let tree: ast::Ast, let variants: array::Array<MetaField>, arm: ast::MatchArm) -> MetaField {
     let qualified = !text_empty(tree, arm.tag_set);
     var index = 0;
     while variants.get(index) |variant| {
@@ -287,8 +312,8 @@ fn (self: &Lowerer) arm_variant(tree: &ast::Ast, variants: &array::Array<MetaFie
     return empty_meta_field();
 }
 
-fn (self: &var Lowerer) lower_match_check(
-    tree: &var ast::Ast,
+fn (var self: Lowerer) lower_match_check(
+    var tree: ast::Ast,
     subject: MatchSubject,
     arm: ast::MatchArm,
     arm_block: Block,
@@ -305,7 +330,7 @@ fn (self: &var Lowerer) lower_match_check(
         tag = try self.emit_const(subject.value.type_name, tag_text);
     } else {
         var index = 0;
-        if try self.match_tag_index(tree, subject, arm, &var index) {
+        if try self.match_tag_index(tree, subject, arm, var index) {
             return true;
         }
         tag = Value { name: try self.module.names.intern_i64(index), type_name: subject.value.type_name };
@@ -323,11 +348,11 @@ fn (self: &var Lowerer) lower_match_check(
     return false;
 }
 
-fn (self: &var Lowerer) match_tag_index(
-    tree: &ast::Ast,
+fn (var self: Lowerer) match_tag_index(
+    let tree: ast::Ast,
     subject: MatchSubject,
     arm: ast::MatchArm,
-    out: &var i64
+    var out: i64
 ) -> !bool {
     let tag = arm.tag;
     let tag_name = try self.text_name(tree, tag);
@@ -336,32 +361,32 @@ fn (self: &var Lowerer) match_tag_index(
         let index = self.module.enum_tag(set_name, tag_name) orelse return self.fail2(
             tree, "ir error: unknown error `%s::%s`", Arg::Text(arm.tag_set), Arg::Text(tag)
         );
-        out.* = index;
+        out = index;
         return false;
     }
     if !is_empty(subject.enum_name) {
         let index = self.module.enum_tag(subject.enum_name, tag_name) orelse return self.fail2(
             tree, "ir error: unknown enum tag `%s::%s`", Arg::Str(subject.enum_name), Arg::Text(tag)
         );
-        out.* = index;
+        out = index;
         return false;
     }
     let variant = self.module.union_variant(subject.union_name, tag_name) orelse return self.fail2(
         tree, "ir error: unknown union tag `%s::%s`", Arg::Str(subject.union_name), Arg::Text(tag)
     );
-    out.* = variant.index;
+    out = variant.index;
     return false;
 }
 
-fn (self: &var Lowerer) lower_match_arm_body(
-    tree: &var ast::Ast,
+fn (var self: Lowerer) lower_match_arm_body(
+    var tree: ast::Ast,
     subject: MatchSubject,
     arm: ast::MatchArm,
     block: Block,
     end_label: Name,
     want_value: bool,
     want: Name,
-    out: &var MatchArmResult
+    var out: MatchArmResult
 ) -> !bool {
     let delta_start = self.branch_deltas.len();
     let mark = self.envs.begin_checkpoint();
@@ -369,12 +394,12 @@ fn (self: &var Lowerer) lower_match_arm_body(
     let payload = try self.bind_match_payload(tree, subject, arm);
     var value = empty_value();
     if want_value {
-        if try self.lower_match_arm_value(tree, arm.body, want, &var value) {
+        if try self.lower_match_arm_value(var tree, arm.body, want, var value) {
             try self.envs.undo_checkpoint(mark);
             return true;
         }
     } else {
-        if try self.lower_stmt(tree, arm.body) {
+        if try self.lower_stmt(var tree, arm.body) {
             try self.envs.undo_checkpoint(mark);
             return true;
         }
@@ -385,12 +410,12 @@ fn (self: &var Lowerer) lower_match_arm_body(
         self.terminate(jump_terminator(end_label));
         reaches = true;
         if !want_value {
-            try self.envs.extract_delta(self.allocator, self.env, mark, &var self.branch_deltas);
+            try self.envs.extract_delta(self.allocator, self.env, mark, var self.branch_deltas);
         }
     }
     try self.envs.undo_checkpoint(mark);
     let delta_end = self.branch_deltas.len();
-    out.* = MatchArmResult {
+    out = MatchArmResult {
         block: self.block_label(),
         end_block: self.block,
         value: value,
@@ -402,8 +427,8 @@ fn (self: &var Lowerer) lower_match_arm_body(
     return false;
 }
 
-fn (self: &var Lowerer) bind_match_payload(
-    tree: &ast::Ast,
+fn (var self: Lowerer) bind_match_payload(
+    let tree: ast::Ast,
     subject: MatchSubject,
     arm: ast::MatchArm
 ) -> !?ScopedBinding {
@@ -428,7 +453,7 @@ fn (self: &var Lowerer) bind_match_payload(
     return saved;
 }
 
-fn (self: &var Lowerer) match_storage(tree: &var ast::Ast, expression: ast::Expression) -> !?Value {
+fn (var self: Lowerer) match_storage(var tree: ast::Ast, expression: ast::Expression) -> !?Value {
     if ownership::ident_expr(tree, expression) |ident| {
         let name = try self.text_name(tree, ident.name);
         let value = self.envs.get(self.env, name) orelse return null;
@@ -444,10 +469,10 @@ fn (self: &var Lowerer) match_storage(tree: &var ast::Ast, expression: ast::Expr
     if !self.has_union(field_type) {
         return null;
     }
-    return self.lower_field_storage(tree, expression);
+    return self.lower_field_storage(var tree, expression);
 }
 
-fn (self: &var Lowerer) storage_field_type(tree: &ast::Ast, expression: ast::Expression) -> !Name {
+fn (var self: Lowerer) storage_field_type(let tree: ast::Ast, expression: ast::Expression) -> !Name {
     let field = ownership::field_expr(tree, expression) orelse return empty_name();
     if field.namespace {
         return empty_name();
@@ -473,41 +498,40 @@ fn (self: &var Lowerer) storage_field_type(tree: &ast::Ast, expression: ast::Exp
     return self.field_type(base, field_name);
 }
 
-fn (self: &Lowerer) payload_binds_by_reference(payload: Name) -> bool {
+fn (let self: Lowerer) payload_binds_by_reference(payload: Name) -> bool {
     return self.has_struct(payload) or self.has_union(payload) or self.is_owner_type(payload);
 }
 
-fn (self: &var Lowerer) unbind_match_payload(saved: ?ScopedBinding) -> !void {
+fn (var self: Lowerer) unbind_match_payload(saved: ?ScopedBinding) -> !void {
     let binding = saved orelse return;
     let env = self.env;
     return self.restore_branch_var(env, binding);
 }
 
-fn (self: &var Lowerer) lower_match_arm_value(
-    tree: &var ast::Ast,
+fn (var self: Lowerer) lower_match_arm_value(
+    var tree: ast::Ast,
     statement: ast::Statement,
     want: Name,
-    out: &var Value
+    var out: Value
 ) -> !bool {
     if ownership::is_block_stmt(tree, statement) {
         return self.lower_block_body_contextual(
-            tree, ast::Block { node: statement.node, location: null }, true, want, out
+            var tree, ast::Block { node: statement.node, location: null }, true, want, var out
         );
     }
     let value = statement_value(tree, statement) orelse return self.fail0(
         "ir error: match expression arms must be expressions"
     );
-    return self.lower_trailing_value_contextual(tree, value, want, out);
+    return self.lower_trailing_value_contextual(var tree, value, want, var out);
 }
 
-fn (self: &var Lowerer) merge_match_deltas(results: &array::Array<MatchArmResult>) -> !void {
-    var incoming_results = array::new<MatchArmResult>(self.allocator);
-    defer incoming_results.deinit(self.allocator);
+fn (var self: Lowerer) merge_match_deltas(var r: mem::Region, let results: array::Array<MatchArmResult>) -> !void {
+    var incoming_results = array::in_region<MatchArmResult>(var r);
     var index = 0;
     while results.get(index) |result| {
         index = index + 1;
         if result.reaches {
-            try incoming_results.append(self.allocator, result);
+            incoming_results.push(var r, result);
         }
     }
     let reach_count = incoming_results.len();
@@ -516,11 +540,10 @@ fn (self: &var Lowerer) merge_match_deltas(results: &array::Array<MatchArmResult
     }
     if reach_count == 1 {
         let only = incoming_results.get_or_panic(0);
-        try self.envs.apply_delta(self.allocator, self.env, &self.branch_deltas, only.delta_start, only.delta_end);
+        try self.envs.apply_delta(self.allocator, self.env, self.branch_deltas, only.delta_start, only.delta_end);
         return;
     }
-    var modified = array::new<EnvDelta>(self.allocator);
-    defer modified.deinit(self.allocator);
+    var modified = array::in_region<EnvDelta>(var r);
     var arm_idx = 0;
     while arm_idx < reach_count {
         let arm = incoming_results.get_or_panic(arm_idx);
@@ -543,7 +566,7 @@ fn (self: &var Lowerer) merge_match_deltas(results: &array::Array<MatchArmResult
                 m = m + 1;
             }
             if !seen {
-                try modified.append(self.allocator, d);
+                modified.push(var r, d);
             }
         }
     }
@@ -557,10 +580,14 @@ fn (self: &var Lowerer) merge_match_deltas(results: &array::Array<MatchArmResult
             if cur.slot_pos <= key.slot_pos {
                 break;
             }
-            try modified.set(j + 1, cur);
+            if modified.at_mut(j + 1) |slot| {
+                slot.* = cur;
+            }
             j = j - 1;
         }
-        try modified.set(j + 1, key);
+        if modified.at_mut(j + 1) |slot| {
+            slot.* = key;
+        }
         i = i + 1;
     }
     let block = self.block;
@@ -602,7 +629,7 @@ fn (self: &var Lowerer) merge_match_deltas(results: &array::Array<MatchArmResult
     return;
 }
 
-fn (self: &var Lowerer) add_phi_from_buf(block: Block, type_name: Name) -> !Value {
+fn (var self: Lowerer) add_phi_from_buf(block: Block, type_name: Name) -> !Value {
     let result = try self.next(type_name);
     var instr = self.module.blank_instr(result, Op::Phi, empty_name(), empty_name());
     errdefer instr.deinit(self.allocator);
@@ -617,7 +644,7 @@ fn (self: &var Lowerer) add_phi_from_buf(block: Block, type_name: Name) -> !Valu
     return result;
 }
 
-fn (self: &Lowerer) arm_delta_value(result: MatchArmResult, name: Name, fallback_value: Value) -> Value {
+fn (let self: Lowerer) arm_delta_value(result: MatchArmResult, name: Name, fallback_value: Value) -> Value {
     var idx = result.delta_start;
     while idx < result.delta_end {
         let d = self.branch_deltas.get_or_panic(idx);
@@ -632,7 +659,7 @@ fn (self: &Lowerer) arm_delta_value(result: MatchArmResult, name: Name, fallback
     return fallback_value;
 }
 
-fn match_has_reachable_arm(results: &array::Array<MatchArmResult>) -> bool {
+fn match_has_reachable_arm(let results: array::Array<MatchArmResult>) -> bool {
     var index = 0;
     while results.get(index) |result| {
         index = index + 1;
