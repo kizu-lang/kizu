@@ -11,6 +11,7 @@ spec/tls_machine.kizu             std::tls の全組を読んで表を JSON で�
 scripts/machine-lean              その JSON を spec/Tls.lean の生成の block に書く道具
 spec/tls_client.tla, tls_server.tla  同じ JSON から scripts/machine-tla が作る TLA+ の機械
 spec/tls_*_properties.tla         その機械が守る性質(手書き)
+spec/core/                        Kizu v1.0 Core(region・MVS 排他・lexical freeze・制御フロー・linear resource)の素の TLA+ 仕様と 6 mutant の TLC 検査
 spec/ir/                          internal/ir の slot 判定・index check・defer 配置の Quint モデルと、lowerer に当てるプログラムの生成(README.md)
 spec/ownership/                   ownership checker の Quint モデルと、checker に当てるプログラムの生成(README.md)
 spec/unsafecap/                   `unsafe` マーカー検査の Quint モデルと、checker に当てるプログラムの生成(README.md)
@@ -59,6 +60,7 @@ trace は checked in なので、example を走らせるのに Lean は要りま
 ```sh
 just spec-table     # std::tls を読んで spec/Tls.lean の block と TLA+ の機械を作り直し、spec-verify を流す
 just spec-verify    # 到達できる全部の状態で TLA+ の性質を TLC で確かめる(tlc か nix が要る)
+just spec-core      # spec/core/kizu_core_v1.tla の全到達状態と 6 mutant を TLC で確かめる(tlc か nix が要る)
 just spec-trace     # lean --run spec/<Name>.lean > examples/fixtures/<name>_trace.json
 just spec-ir        # internal/ir モデルの quint test と性質の探索、compiler/tests/mbt の fixture の再生成
 just spec-ownership # ownership モデルの quint test と健全性の探索、compiler/tests/mbt の fixture の再生成
@@ -75,7 +77,9 @@ Lean と TLA+ は役割が違います。Lean は上限のない列について�
 (JDK 同梱)を使い、どちらも無ければ失敗します。Quint を経由しないので npx も Apalache も
 要りません。生成する `.tla` は `TypeOK` を持つ素の TLA+ なので、TLAPS で証明を足せる
 形です。`Connected` に届かない機械は `Connected` についての性質を素通りするので、
-`notConnected` が破れなければ検査は失敗します。
+`notConnected` が破れなければ検査は失敗します。`spec-core` も同じ素の TLA+ / TLC 経路で
+`spec/core/kizu_core_v1.tla` の `TypeOK` と 7 つの安全性質を全状態探索し、到達性 witness と
+1 規則ずつ外した 6 つの mutant(`.cfg`)の反例検出まで確かめます。
 
 `lean` は [elan](https://github.com/leanprover/elan) が `spec/lean-toolchain` の版を
 用意します。Mathlib は使いません。

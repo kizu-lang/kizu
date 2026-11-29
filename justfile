@@ -143,6 +143,10 @@ spec-table: stage1 && spec-verify
 spec-verify:
     scripts/spec-verify.sh
 
+# Check every reachable state of the Kizu v1.0 Core TLA+ spec and its 6 mutants with TLC (spec/README.md).
+spec-core:
+    spec/core/verify.sh
+
 # Test the internal/ir models, search them for a broken property, and resample the
 # programs compiler/ and internal/ir replay against the lowerer and the optimizer
 # (spec/ir/README.md).
