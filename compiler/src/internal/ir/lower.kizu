@@ -205,6 +205,7 @@ pub struct RetiredReceiver {
 pub struct CommonNames {
     pub bool_type: Name,
     pub i64_type: Name,
+    pub u64_type: Name,
     pub f64_type: Name,
     pub u8_type: Name,
     pub void_type: Name,
@@ -214,11 +215,23 @@ pub struct CommonNames {
     pub entry_block: Name,
     pub true_text: Name,
     pub false_text: Name,
+    pub zero_text: Name,
     pub one_text: Name,
     pub less_op: Name,
     pub plus_op: Name,
+    pub equals_op: Name,
+    pub print_name: Name,
+    pub bounds_name: Name,
+    pub range_name: Name,
+    pub shift_negative_name: Name,
     pub void_value: Value,
     pub zero_index: Value,
+}
+
+struct TextCacheEntry {
+    valid: bool,
+    node: arena::Handle<string::String>,
+    name: Name,
 }
 
 pub struct Lowerer {
@@ -228,6 +241,8 @@ pub struct Lowerer {
     types: typ::Table,
     common: CommonNames,
     value_names: array::Array<Name>,
+    text_cache: array::Array<TextCacheEntry>,
+    block_name_cache: array::Array<Name>,
     decl_facts: arena::Arena<FunctionFacts>,
     test_name: Name,
     test_file: Name,
@@ -255,6 +270,11 @@ pub struct Lowerer {
     saved_bindings: array::Array<ScopedBinding>,
     call_args_buf: array::Array<Value>,
     field_args_buf: array::Array<FieldArg>,
+    branch_deltas: array::Array<EnvDelta>,
+    assigned_buf: array::Array<Name>,
+    loop_phis_buf: array::Array<LoopPhi>,
+    loop_edges_buf: array::Array<LoopEdge>,
+    incoming_buf: array::Array<Incoming>,
     struct_field_starts: array::Array<i64>,
     struct_field_lens: array::Array<i64>,
     struct_fields_flat: array::Array<Field>,
@@ -262,6 +282,9 @@ pub struct Lowerer {
     failure: array::Array<diagnostic::Diagnostic>,
     generic_args: arena::Arena<GenericArgs>,
     current_args: ?GenericArgsHandle,
+    has_type_bindings: bool,
+    has_any_storage: bool,
+    fn_has_stmt_expr: bool,
     instantiated: array::Array<bool>,
     pending: array::Array<GenericInstance>,
     pending_next: i64,
@@ -383,8 +406,13 @@ pub fn new_lowerer_for_target(
             params: array::new<Param>(allocator),
             return_type: empty_name(),
             pointer_type: empty_name(),
+            pointer_return: empty_name(),
+            decl: scratch_facts,
+            has_decl: false,
             requires_unsafe: false,
-            variadic: false
+            c_abi: false,
+            variadic: false,
+            has_caller_storage: false
         })
     };
     var storage_self_params = array::new<Param>(allocator);
@@ -397,8 +425,13 @@ pub fn new_lowerer_for_target(
             params: move storage_self_params,
             return_type: empty_name(),
             pointer_type: empty_name(),
+            pointer_return: empty_name(),
+            decl: scratch_facts,
+            has_decl: false,
             requires_unsafe: false,
-            variadic: false
+            c_abi: false,
+            variadic: false,
+            has_caller_storage: true
         })
     };
     var lowerer = Lowerer {
@@ -408,6 +441,8 @@ pub fn new_lowerer_for_target(
         types: typ::new(allocator),
         common: common,
         value_names: array::new<Name>(allocator),
+        text_cache: array::new<TextCacheEntry>(allocator),
+        block_name_cache: array::new<Name>(allocator),
         decl_facts: move decl_facts,
         test_name: empty_name(),
         test_file: empty_name(),
@@ -435,6 +470,11 @@ pub fn new_lowerer_for_target(
         saved_bindings: array::new<ScopedBinding>(allocator),
         call_args_buf: array::new<Value>(allocator),
         field_args_buf: array::new<FieldArg>(allocator),
+        branch_deltas: array::new<EnvDelta>(allocator),
+        assigned_buf: array::new<Name>(allocator),
+        loop_phis_buf: array::new<LoopPhi>(allocator),
+        loop_edges_buf: array::new<LoopEdge>(allocator),
+        incoming_buf: array::new<Incoming>(allocator),
         struct_field_starts: array::new<i64>(allocator),
         struct_field_lens: array::new<i64>(allocator),
         struct_fields_flat: array::new<Field>(allocator),
@@ -442,6 +482,9 @@ pub fn new_lowerer_for_target(
         failure: array::new<diagnostic::Diagnostic>(allocator),
         generic_args: move generic_args,
         current_args: null,
+        has_type_bindings: false,
+        has_any_storage: false,
+        fn_has_stmt_expr: false,
         instantiated: array::new<bool>(allocator),
         pending: array::new<GenericInstance>(allocator),
         pending_next: 0,
@@ -481,9 +524,11 @@ pub fn new_lowerer_for_target(
 fn intern_common(names: &var NameTable) -> !CommonNames {
     let i64_type = try names.intern("i64");
     let void_type = try names.intern("void");
+    let zero_text = try names.intern("0");
     return CommonNames {
         bool_type: try names.intern("bool"),
         i64_type: i64_type,
+        u64_type: try names.intern("u64"),
         f64_type: try names.intern("f64"),
         u8_type: try names.intern("u8"),
         void_type: void_type,
@@ -493,11 +538,17 @@ fn intern_common(names: &var NameTable) -> !CommonNames {
         entry_block: try names.intern("entry"),
         true_text: try names.intern("true"),
         false_text: try names.intern("false"),
+        zero_text: zero_text,
         one_text: try names.intern("1"),
         less_op: try names.intern("<"),
         plus_op: try names.intern("+"),
+        equals_op: try names.intern("=="),
+        print_name: try names.intern("print"),
+        bounds_name: try names.intern("bounds"),
+        range_name: try names.intern("range"),
+        shift_negative_name: try names.intern("shift_negative"),
         void_value: Value { name: void_type, type_name: void_type },
-        zero_index: Value { name: try names.intern("0"), type_name: i64_type }
+        zero_index: Value { name: zero_text, type_name: i64_type }
     };
 }
 
@@ -1325,6 +1376,7 @@ fn (self: &var Lowerer) lower_signature(decl: FactsHandle) -> !SignatureHandle {
     errdefer params.deinit(self.allocator);
     let count = self.decl_param_count(decl);
     let extern_abi = self.decl_facts.at(decl.node).extern_abi;
+    var has_caller_storage = false;
     var index = 0;
     while index < count {
         let facts = self.decl_param(decl, index);
@@ -1334,6 +1386,9 @@ fn (self: &var Lowerer) lower_signature(decl: FactsHandle) -> !SignatureHandle {
             let elem = try self.resolve_bound_type(facts.type_name);
             lowered.type_name = try self.module.names.prefixed("&", elem);
             lowered.passing = Passing::CopyAddress;
+        }
+        if lowered.passing == Passing::CallerStorage {
+            has_caller_storage = true;
         }
         try params.append(self.allocator, lowered);
     }
@@ -1347,15 +1402,25 @@ fn (self: &var Lowerer) lower_signature(decl: FactsHandle) -> !SignatureHandle {
     if is_empty(pointer_return) {
         pointer_return = self.common.void_type;
     }
-    let pointer = try self.declared_function_pointer_type(
-        decl, pointer_return, requires_unsafe, c_abi
-    );
+    var pointer = empty_name();
+    var has_decl = true;
+    if self.has_type_bindings {
+        pointer = try self.declared_function_pointer_type(
+            decl, pointer_return, requires_unsafe, c_abi
+        );
+        has_decl = false;
+    }
     let handle = try self.signature_nodes.add(self.allocator, Signature {
         params: move params,
         return_type: returned,
         pointer_type: pointer,
+        pointer_return: pointer_return,
+        decl: decl,
+        has_decl: has_decl,
         requires_unsafe: requires_unsafe,
-        variadic: self.decl_facts.at(decl.node).variadic
+        c_abi: c_abi,
+        variadic: self.decl_facts.at(decl.node).variadic,
+        has_caller_storage: has_caller_storage
     });
     return SignatureHandle { node: handle };
 }
@@ -1463,13 +1528,23 @@ fn (self: &var Lowerer) variadic_call_signature(
     let declared = self.signature_nodes.at(signature.node);
     let return_type = declared.return_type;
     let pointer_type = declared.pointer_type;
+    let pointer_return = declared.pointer_return;
+    let lazy_decl = declared.decl;
+    let has_decl = declared.has_decl;
     let requires_unsafe = declared.requires_unsafe;
+    let c_abi = declared.c_abi;
+    let has_caller_storage = params_have_caller_storage(&params);
     let handle = try self.signature_nodes.add(self.allocator, Signature {
         params: move params,
         return_type: return_type,
         pointer_type: pointer_type,
+        pointer_return: pointer_return,
+        decl: lazy_decl,
+        has_decl: has_decl,
         requires_unsafe: requires_unsafe,
-        variadic: false
+        c_abi: c_abi,
+        variadic: false,
+        has_caller_storage: has_caller_storage
     });
     return SignatureHandle { node: handle };
 }
@@ -1578,7 +1653,52 @@ fn last_namespace_end(bytes: []u8) -> i64 {
 
 fn (self: &var Lowerer) function_pointer_type(signature: SignatureHandle) -> !Name {
     let node = self.signature_nodes.at(signature.node);
-    return node.pointer_type;
+    if !is_empty(node.pointer_type) {
+        return node.pointer_type;
+    }
+    if !node.has_decl {
+        return empty_name();
+    }
+    let decl = node.decl;
+    let pointer_return = node.pointer_return;
+    let requires_unsafe = node.requires_unsafe;
+    let c_abi = node.c_abi;
+    let prev_args = self.current_args;
+    let prev_static = self.static_current;
+    self.set_current_args(null);
+    self.set_static_current(null);
+    let pointer = try self.declared_function_pointer_type(decl, pointer_return, requires_unsafe, c_abi);
+    self.set_current_args(prev_args);
+    self.set_static_current(prev_static);
+    if self.signature_nodes.at_mut(signature.node) |mut_node| {
+        mut_node.pointer_type = pointer;
+    }
+    return pointer;
+}
+
+fn (self: &var Lowerer) set_current_args(args: ?GenericArgsHandle) -> void {
+    self.current_args = args;
+    self.refresh_type_bindings();
+    return;
+}
+
+fn (self: &var Lowerer) set_static_current(binding: ?arena::Handle<StaticBinding>) -> void {
+    self.static_current = binding;
+    self.refresh_type_bindings();
+    return;
+}
+
+fn (self: &var Lowerer) refresh_type_bindings() -> void {
+    if self.current_args |_| {
+        self.has_type_bindings = true;
+        return;
+    }
+    if self.static_current |_| {
+        self.has_type_bindings = true;
+        return;
+    }
+    self.has_type_bindings = false;
+    return;
 }
 
 fn (self: &Lowerer) signature_named(name: Name) -> ?SignatureHandle {
@@ -1632,12 +1752,15 @@ fn (self: &var Lowerer) lower_function_named(
     var params = array::new<Param>(self.allocator);
     errdefer params.deinit(self.allocator);
     let count = self.signature_param_count(signature);
-    var index = 0;
-    while index < count {
-        if self.signature_param(signature, index) |param| {
-            try params.append(self.allocator, param);
+    if count > 0 {
+        try params.reserve(self.allocator, count);
+        var index = 0;
+        while index < count {
+            if self.signature_param(signature, index) |param| {
+                try params.append(self.allocator, param);
+            }
+            index = index + 1;
         }
-        index = index + 1;
     }
     let export_abi = self.decl_facts.at(decl.node).export_abi;
     let declared_name = self.decl_facts.at(decl.node).name;
@@ -1673,17 +1796,24 @@ fn (self: &var Lowerer) lower_function_named(
     self.saved_bindings.clear(self.allocator);
     self.call_args_buf.clear(self.allocator);
     self.field_args_buf.clear(self.allocator);
+    self.branch_deltas.clear(self.allocator);
+    self.assigned_buf.clear(self.allocator);
+    self.loop_phis_buf.clear(self.allocator);
+    self.loop_edges_buf.clear(self.allocator);
+    self.incoming_buf.clear(self.allocator);
     var value_slots = array::new<Name>(self.allocator);
     defer value_slots.deinit(self.allocator);
-    index = 0;
+    let check_param_slots = self.has_any_storage or self.index_written.len() > 0;
+    var index = 0;
     while index < count {
         let facts = self.decl_param(decl, index);
         if self.signature_param(signature, index) |param| {
             try self.envs.bind(self.allocator, self.env, facts.name, param.value());
             if param.passing == Passing::CallerStorage {
                 try self.slots.append(self.allocator, facts.name);
+                self.has_any_storage = true;
                 try self.caller_storage_params.append(self.allocator, facts.name);
-            } else {
+            } else if check_param_slots {
                 if self.is_index_written(facts.name) and self.holds_array_place(param.type_name) {
                     try self.add_slot(facts.name);
                 }
@@ -1695,16 +1825,20 @@ fn (self: &var Lowerer) lower_function_named(
         index = index + 1;
     }
     self.block = try self.new_block(self.common.entry_block);
-    var slot_index = 0;
-    while value_slots.get(slot_index) |slot_name| {
-        slot_index = slot_index + 1;
-        if self.envs.get(self.env, slot_name) |value| {
-            let slot_type = try self.module.names.prefixed("&var ", value.type_name);
-            let slot = try self.emit1(Op::LocalSlot, slot_type, value);
-            try self.envs.bind(self.allocator, self.env, slot_name, slot);
+    if value_slots.len() > 0 {
+        var slot_index = 0;
+        while value_slots.get(slot_index) |slot_name| {
+            slot_index = slot_index + 1;
+            if self.envs.get(self.env, slot_name) |value| {
+                let slot_type = try self.module.names.prefixed("&var ", value.type_name);
+                let slot = try self.emit1(Op::LocalSlot, slot_type, value);
+                try self.envs.bind(self.allocator, self.env, slot_name, slot);
+            }
         }
     }
-    try self.bind_param_read_storage(decl, signature);
+    if self.index_read.len() > 0 {
+        try self.bind_param_read_storage(decl, signature);
+    }
     if !is_empty(self.test_name) {
         try self.emit_test_begin();
     }
@@ -1812,12 +1946,11 @@ fn (self: &var Lowerer) parse_type(name: Name) -> !typ::Type {
 }
 
 fn (self: &var Lowerer) resolve_bound_type(name: Name) -> !Name {
-    if self.current_args |_| {} else {
-        if self.static_current |_| {} else {
-            if !self.module.names.has_meta_form(name) {
-                return name;
-            }
-        }
+    if !self.has_type_bindings and !self.module.names.has_any_meta {
+        return name;
+    }
+    if !self.has_type_bindings and !self.module.names.has_meta_form(name) {
+        return name;
     }
     let resolved = try self.resolve_meta_type_deep(name);
     let args = self.current_args orelse return self.bind_static_lengths(resolved);
@@ -1972,6 +2105,6 @@ fn (self: &Lowerer) add_static_int(env: &var staticexpr::Env, value: StaticValue
 }
 
 fn (self: &var Lowerer) clear_bindings() -> void {
-    self.current_args = null;
+    self.set_current_args(null);
     return;
 }

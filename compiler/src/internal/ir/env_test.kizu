@@ -1,3 +1,4 @@
+import std::array;
 import std::fmt;
 import std::mem;
 import std::string;
@@ -214,4 +215,216 @@ test "name table flags and deref cache match type predicates" {
     testing::expect(!names.is_bool_binop(add_op));
     testing::expect(names.has_meta_form(meta_t));
     testing::expect(!names.has_meta_form(i64_t));
+    testing::expect(names.has_any_meta);
+
+    testing::expect(names.is_plain_context_type(i64_t));
+    testing::expect(names.is_plain_context_type(f64_t));
+    testing::expect(names.is_plain_context_type(err_t));
+    testing::expect(names.is_plain_context_type(slice_t));
+    testing::expect(names.is_plain_context_type(buf_t));
+    testing::expect(names.is_plain_context_type(rptr_t));
+    testing::expect(!names.is_plain_context_type(i32_t));
+    testing::expect(!names.is_plain_context_type(u8_t));
+    testing::expect(!names.is_plain_context_type(f32_t));
+    testing::expect(!names.is_plain_context_type(opt_t));
+    testing::expect(!names.is_plain_context_type(nptr_t));
+    testing::expect(!names.is_plain_context_type(ref_t));
+    testing::expect(!names.is_plain_context_type(mut_ref_t));
+    let user_t = try names.intern("MyStruct");
+    testing::expect(names.is_plain_context_type(user_t));
+}
+
+test "name table ascii1 and intern cache handle collisions and long strings" {
+    let allocator = mem::page_allocator();
+    var names = try new_name_table(allocator);
+    defer names.deinit(allocator);
+    testing::expect(!names.has_any_meta);
+
+    let x1 = try names.intern("x");
+    let x2 = try names.intern("x");
+    let y1 = try names.intern("y");
+    let zero1 = try names.intern("0");
+    let zero2 = try names.intern("0");
+    testing::expect(same_name(x1, x2));
+    testing::expect(!same_name(x1, y1));
+    testing::expect(same_name(zero1, zero2));
+    let x1_text = name_text(&names, x1);
+    let x1_bytes = x1_text.as_bytes();
+    testing::expect(mem::equal_bytes(x1_bytes, "x"));
+    let zero1_text = name_text(&names, zero1);
+    let zero1_bytes = zero1_text.as_bytes();
+    testing::expect(mem::equal_bytes(zero1_bytes, "0"));
+
+    var long_buf = try string::from_bytes(allocator, "very_long_identifier_prefix_");
+    defer long_buf.deinit(allocator);
+    var i = 0;
+    while i < 8 {
+        try long_buf.append_bytes(allocator, "segment_");
+        i = i + 1;
+    }
+    let long_bytes = long_buf.as_bytes();
+    let long1 = try names.intern(long_bytes);
+    let long2 = try names.intern(long_bytes);
+    testing::expect(same_name(long1, long2));
+    let long1_text = name_text(&names, long1);
+    let long1_bytes = long1_text.as_bytes();
+    testing::expect(mem::equal_bytes(long1_bytes, long_bytes));
+
+    var idx = 0;
+    while idx < 2600 {
+        var key = try string::from_bytes(allocator, "sym_");
+        defer key.deinit(allocator);
+        try fmt::append_i64(allocator, &var key, idx);
+        let kb = key.as_bytes();
+        let n1 = try names.intern(kb);
+        let n2 = try names.intern(kb);
+        testing::expect(same_name(n1, n2));
+        idx = idx + 1;
+    }
+    let check_0 = try names.intern("sym_0");
+    let check_2599 = try names.intern("sym_2599");
+    testing::expect(!same_name(check_0, check_2599));
+    let check_0_text = name_text(&names, check_0);
+    let check_0_bytes = check_0_text.as_bytes();
+    testing::expect(mem::equal_bytes(check_0_bytes, "sym_0"));
+    let check_2599_text = name_text(&names, check_2599);
+    let check_2599_bytes = check_2599_text.as_bytes();
+    testing::expect(mem::equal_bytes(check_2599_bytes, "sym_2599"));
+}
+
+test "env store undo checkpoints, deltas, and nested rollback preserve exact state" {
+    let allocator = mem::page_allocator();
+    var names = try new_name_table(allocator);
+    defer names.deinit(allocator);
+    let i64_type = try names.intern("i64");
+    var store = new_env_store(allocator);
+    defer store.deinit(allocator);
+
+    let env = try store.new_env();
+    let a = try names.intern("a");
+    let b = try names.intern("b");
+    let c = try names.intern("c");
+    let d = try names.intern("d");
+    let v1 = Value { name: try names.intern("%1"), type_name: i64_type };
+    let v2 = Value { name: try names.intern("%2"), type_name: i64_type };
+    let v3 = Value { name: try names.intern("%3"), type_name: i64_type };
+    let v4 = Value { name: try names.intern("%4"), type_name: i64_type };
+    let v5 = Value { name: try names.intern("%5"), type_name: i64_type };
+    try store.bind(allocator, env, a, v1);
+    try store.bind(allocator, env, b, v2);
+
+    var deltas = array::new<EnvDelta>(allocator);
+    defer deltas.deinit(allocator);
+
+    let outer = store.begin_checkpoint();
+    try store.bind(allocator, env, a, v3);
+    try store.bind(allocator, env, c, v4);
+    let inner = store.begin_checkpoint();
+    try store.bind(allocator, env, b, v5);
+    try store.unbind(env, c);
+    try store.bind(allocator, env, d, v5);
+    try store.undo_checkpoint(inner);
+    if store.get(env, b) |got| {
+        testing::expect(same_name(got.name, v2.name));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(env, c) |got| {
+        testing::expect(same_name(got.name, v4.name));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(env, d) |_| {
+        testing::expect(false);
+    }
+
+    try store.bind(allocator, env, b, v5);
+    try store.bind(allocator, env, b, v2);
+    try store.extract_delta(allocator, env, outer, &var deltas);
+    try store.undo_checkpoint(outer);
+
+    testing::expect(deltas.len() == 2);
+    if store.get(env, a) |got| {
+        testing::expect(same_name(got.name, v1.name));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(env, c) |_| {
+        testing::expect(false);
+    }
+
+    try store.apply_delta(allocator, env, &deltas, 0, deltas.len());
+    if store.get(env, a) |got| {
+        testing::expect(same_name(got.name, v3.name));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(env, b) |got| {
+        testing::expect(same_name(got.name, v2.name));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(env, c) |got| {
+        testing::expect(same_name(got.name, v4.name));
+    } else {
+        testing::expect(false);
+    }
+
+    let large = try store.new_env();
+    var idx = 0;
+    while idx < 30 {
+        var key = try string::from_bytes(allocator, "lv_");
+        defer key.deinit(allocator);
+        try fmt::append_i64(allocator, &var key, idx);
+        let key_bytes = key.as_bytes();
+        let var_name = try names.intern(key_bytes);
+        var val = try string::from_bytes(allocator, "%lv_");
+        defer val.deinit(allocator);
+        try fmt::append_i64(allocator, &var val, idx);
+        let val_bytes = val.as_bytes();
+        let val_name = try names.intern(val_bytes);
+        try store.bind(allocator, large, var_name, Value { name: val_name, type_name: i64_type });
+        idx = idx + 1;
+    }
+    let lv5 = try names.intern("lv_5");
+    let lv29 = try names.intern("lv_29");
+    let lv_extra = try names.intern("lv_extra");
+    let mark = store.begin_checkpoint();
+    try store.unbind(large, lv5);
+    try store.bind(allocator, large, lv29, v5);
+    try store.bind(allocator, large, lv_extra, v4);
+    deltas.clear(allocator);
+    try store.extract_delta(allocator, large, mark, &var deltas);
+    try store.undo_checkpoint(mark);
+    if store.get(large, lv5) |got| {
+        let got_text = name_text(&names, got.name);
+        let got_bytes = got_text.as_bytes();
+        testing::expect(mem::equal_bytes(got_bytes, "%lv_5"));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(large, lv29) |got| {
+        let got_text = name_text(&names, got.name);
+        let got_bytes = got_text.as_bytes();
+        testing::expect(mem::equal_bytes(got_bytes, "%lv_29"));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(large, lv_extra) |_| {
+        testing::expect(false);
+    }
+    try store.apply_delta(allocator, large, &deltas, 0, deltas.len());
+    if store.get(large, lv5) |_| {
+        testing::expect(false);
+    }
+    if store.get(large, lv29) |got| {
+        testing::expect(same_name(got.name, v5.name));
+    } else {
+        testing::expect(false);
+    }
+    if store.get(large, lv_extra) |got| {
+        testing::expect(same_name(got.name, v4.name));
+    } else {
+        testing::expect(false);
+    }
 }

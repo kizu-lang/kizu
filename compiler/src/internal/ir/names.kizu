@@ -104,6 +104,29 @@ fn flag_has_meta_form() -> i64 {
     return 262144;
 }
 
+fn flag_context_special() -> i64 {
+    return flag_optional() | flag_nullable_ptr() | flag_ref() | flag_narrows_int() | flag_is_f32();
+}
+
+struct InternCacheSlot {
+    hash: u64,
+    name: Name,
+}
+
+fn intern_hash(bytes: []u8) -> u64 {
+    var h = cast<u64>(2166136261);
+    var index = 0;
+    let length = mem::len(bytes);
+    while index < length {
+        h = (h ^ cast<u64>(bytes[index])) * cast<u64>(1099511628211);
+        index = index + 1;
+    }
+    if h == cast<u64>(0) {
+        return cast<u64>(1);
+    }
+    return h;
+}
+
 fn compute_name_flags(bytes: []u8) -> i64 {
     let length = mem::len(bytes);
     if length == 0 {
@@ -200,8 +223,11 @@ pub struct NameTable {
     handles: array::Array<arena::Handle<string::String>>,
     flags: array::Array<i64>,
     deref_cache: array::Array<Name>,
+    pub ascii1: array::Array<Name>,
+    intern_cache: array::Array<InternCacheSlot>,
     by_text: map::Map<[]u8, Name>,
     empty: arena::Handle<string::String>,
+    pub has_any_meta: bool,
 }
 
 pub fn new_name_table(allocator: Allocator) -> !NameTable {
@@ -214,14 +240,33 @@ pub fn new_name_table(allocator: Allocator) -> !NameTable {
     var deref_cache = array::new<Name>(allocator);
     errdefer deref_cache.deinit(allocator);
     try deref_cache.append(allocator, empty_name());
+    var ascii1 = array::new<Name>(allocator);
+    errdefer ascii1.deinit(allocator);
+    try ascii1.reserve(allocator, 128);
+    var i = 0;
+    while i < 128 {
+        try ascii1.append(allocator, empty_name());
+        i = i + 1;
+    }
+    var intern_cache = array::new<InternCacheSlot>(allocator);
+    errdefer intern_cache.deinit(allocator);
+    try intern_cache.reserve(allocator, 2048);
+    i = 0;
+    while i < 2048 {
+        try intern_cache.append(allocator, InternCacheSlot { hash: cast<u64>(0), name: empty_name() });
+        i = i + 1;
+    }
     return NameTable {
         allocator: allocator,
         texts: move texts,
         handles: array::new<arena::Handle<string::String>>(allocator),
         flags: move flags,
         deref_cache: move deref_cache,
+        ascii1: move ascii1,
+        intern_cache: move intern_cache,
         by_text: map::new<[]u8, Name>(allocator),
-        empty: empty
+        empty: empty,
+        has_any_meta: false
     };
 }
 
@@ -230,6 +275,8 @@ fn (self: NameTable) deinit(allocator: Allocator) -> void {
     self.handles.deinit(allocator);
     self.flags.deinit(allocator);
     self.deref_cache.deinit(allocator);
+    self.ascii1.deinit(allocator);
+    self.intern_cache.deinit(allocator);
     self.by_text.deinit(allocator);
     return;
 }
@@ -250,11 +297,48 @@ fn (self: &NameTable) has_flag(name: Name, mask: i64) -> bool {
     return (self.flags.get_or_panic(name.id) & mask) != 0;
 }
 
+pub fn (self: &NameTable) is_plain_context_type(name: Name) -> bool {
+    if name.id <= 0 or name.id >= self.flags.len() {
+        return true;
+    }
+    return (self.flags.get_or_panic(name.id) & flag_context_special()) == 0;
+}
+
 pub fn (self: &var NameTable) intern(text: []u8) -> !Name {
-    if mem::len(text) == 0 {
+    let length = mem::len(text);
+    if length == 0 {
         return empty_name();
     }
+    if length == 1 {
+        let ch = cast<i64>(text[0]);
+        if ch < 128 {
+            let known = self.ascii1.get_or_panic(ch);
+            if !is_empty(known) {
+                return known;
+            }
+        }
+    }
+    var hash = cast<u64>(0);
+    var slot_index = -1;
+    if length > 1 and length <= 64 {
+        hash = intern_hash(text);
+        slot_index = cast<i64>(hash & cast<u64>(2047));
+        let slot = self.intern_cache.get_or_panic(slot_index);
+        if slot.hash == hash {
+            let existing = name_text(self, slot.name);
+            let existing_bytes = existing.as_bytes();
+            if mem::equal_bytes(existing_bytes, text) {
+                return slot.name;
+            }
+        }
+    }
     if self.by_text.get(text) |known| {
+        if slot_index >= 0 {
+            if self.intern_cache.at_mut(slot_index) |slot| {
+                slot.hash = hash;
+                slot.name = known;
+            }
+        }
         return known;
     }
     let owned = try string::from_bytes(self.allocator, text);
@@ -266,11 +350,52 @@ pub fn (self: &NameTable) lookup(text: []u8) -> ?Name {
 }
 
 pub fn (self: &var NameTable) intern_owned(text: string::String) -> !Name {
-    if text.len() == 0 {
+    let length = text.len();
+    if length == 0 {
         text.deinit(self.allocator);
         return empty_name();
     }
+    if length == 1 {
+        var single_known = empty_name();
+        if length == 1 {
+            let single_bytes = text.as_bytes();
+            let ch = cast<i64>(single_bytes[0]);
+            if ch < 128 {
+                single_known = self.ascii1.get_or_panic(ch);
+            }
+        }
+        if !is_empty(single_known) {
+            text.deinit(self.allocator);
+            return single_known;
+        }
+    }
+    var hash = cast<u64>(0);
+    var slot_index = -1;
+    var cached = empty_name();
+    if length > 1 and length <= 64 {
+        let bytes = text.as_bytes();
+        hash = intern_hash(bytes);
+        slot_index = cast<i64>(hash & cast<u64>(2047));
+        let slot = self.intern_cache.get_or_panic(slot_index);
+        if slot.hash == hash {
+            let existing = name_text(self, slot.name);
+            let existing_bytes = existing.as_bytes();
+            if mem::equal_bytes(existing_bytes, bytes) {
+                cached = slot.name;
+            }
+        }
+    }
+    if !is_empty(cached) {
+        text.deinit(self.allocator);
+        return cached;
+    }
     if self.find_name(&text) |known| {
+        if slot_index >= 0 {
+            if self.intern_cache.at_mut(slot_index) |slot| {
+                slot.hash = hash;
+                slot.name = known;
+            }
+        }
         text.deinit(self.allocator);
         return known;
     }
@@ -280,9 +405,23 @@ pub fn (self: &var NameTable) intern_owned(text: string::String) -> !Name {
     let retained = self.texts.at(handle);
     let retained_bytes = retained.as_bytes();
     let bits = compute_name_flags(retained_bytes);
+    if (bits & flag_has_meta_form()) != 0 {
+        self.has_any_meta = true;
+    }
     try self.flags.append(self.allocator, bits);
     try self.deref_cache.append(self.allocator, empty_name());
     try self.by_text.insert(self.allocator, retained_bytes, name);
+    if length == 1 {
+        let ch = cast<i64>(retained_bytes[0]);
+        if ch < 128 {
+            try self.ascii1.set(ch, name);
+        }
+    } else if slot_index >= 0 {
+        if self.intern_cache.at_mut(slot_index) |slot| {
+            slot.hash = hash;
+            slot.name = name;
+        }
+    }
     return name;
 }
 

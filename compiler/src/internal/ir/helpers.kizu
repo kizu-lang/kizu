@@ -9,20 +9,48 @@ fn (self: &var Lowerer) new_block(name: Name) -> !Block {
     return try self.module.add_block(self.current, name);
 }
 
-fn (self: &var Lowerer) next_block_name(prefix: []u8) -> !Name {
+fn (self: &var Lowerer) next_block_name_kind(kind: i64, prefix: []u8) -> !Name {
     self.next_block = self.next_block + 1;
+    let num = self.next_block;
+    if kind >= 0 and kind < 27 and num < 128 {
+        if self.block_name_cache.len() == 0 {
+            let total = 27 * 128;
+            try self.block_name_cache.reserve(self.allocator, total);
+            var i = 0;
+            while i < total {
+                try self.block_name_cache.append(self.allocator, empty_name());
+                i = i + 1;
+            }
+        }
+        let slot = kind * 128 + num;
+        let cached = self.block_name_cache.get_or_panic(slot);
+        if !is_empty(cached) {
+            return cached;
+        }
+        var out = try string::from_bytes(self.allocator, prefix);
+        errdefer out.deinit(self.allocator);
+        try out.append_byte(self.allocator, cast<u8>(46));
+        try fmt::append_i64(self.allocator, &var out, num);
+        let name = try self.module.names.intern_owned(move out);
+        try self.block_name_cache.set(slot, name);
+        return name;
+    }
     var out = try string::from_bytes(self.allocator, prefix);
     errdefer out.deinit(self.allocator);
     try out.append_byte(self.allocator, cast<u8>(46));
-    try fmt::append_i64(self.allocator, &var out, self.next_block);
+    try fmt::append_i64(self.allocator, &var out, num);
     return self.module.names.intern_owned(move out);
+}
+
+fn (self: &var Lowerer) next_block_name(prefix: []u8) -> !Name {
+    return self.next_block_name_kind(-1, prefix);
 }
 
 fn (self: &var Lowerer) next(type_name: Name) -> !Value {
     let index = self.next_value;
     self.next_value = index + 1;
-    if self.value_names.get(index) |known| {
-        return Value { name: known, type_name: type_name };
+    if index < self.value_names.len() {
+        return Value { name: self.value_names.get_or_panic(index), type_name: type_name };
     }
     var out = try string::from_bytes(self.allocator, "%");
     errdefer out.deinit(self.allocator);
@@ -64,20 +92,36 @@ fn (self: &var Lowerer) emit_with_buf(
     start: i64,
     end: i64
 ) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
-    let result = try self.next(resolved);
-    var instr = self.module.blank_instr(result, op, operand, immediate);
-    errdefer instr.deinit(self.allocator);
-    let count = end - start;
-    if count > 0 {
-        try instr.args.reserve(self.allocator, count);
-        var index = start;
-        while index < end {
-            try instr.args.append(self.allocator, self.call_args_buf.get_or_panic(index));
-            index = index + 1;
-        }
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
     }
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let result = try self.next(resolved);
+    let count = end - start;
+    if count == 0 {
+        let _ = try self.module.emit_instr0(self.allocator, self.block, result, op, operand, immediate);
+        return result;
+    }
+    if count == 1 {
+        let a = self.call_args_buf.get_or_panic(start);
+        let _ = try self.module.emit_instr1(self.allocator, self.block, result, op, operand, immediate, a);
+        return result;
+    }
+    if count == 2 {
+        let a = self.call_args_buf.get_or_panic(start);
+        let b = self.call_args_buf.get_or_panic(start + 1);
+        let _ = try self.module.emit_instr2(self.allocator, self.block, result, op, operand, immediate, a, b);
+        return result;
+    }
+    var args = array::new<Value>(self.allocator);
+    errdefer args.deinit(self.allocator);
+    try args.reserve(self.allocator, count);
+    var index = start;
+    while index < end {
+        try args.append(self.allocator, self.call_args_buf.get_or_panic(index));
+        index = index + 1;
+    }
+    let _ = try self.module.emit_instr_args(self.allocator, self.block, result, op, operand, immediate, move args);
     return result;
 }
 
@@ -88,20 +132,25 @@ fn (self: &var Lowerer) emit_with(
     immediate: Name,
     args: &array::Array<Value>
 ) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
-    let result = try self.next(resolved);
-    var instr = self.module.blank_instr(result, op, operand, immediate);
-    errdefer instr.deinit(self.allocator);
-    let count = args.len();
-    if count > 0 {
-        try instr.args.reserve(self.allocator, count);
-        var index = 0;
-        while index < count {
-            try instr.args.append(self.allocator, args.get_or_panic(index));
-            index = index + 1;
-        }
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
     }
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let result = try self.next(resolved);
+    let count = args.len();
+    if count == 0 {
+        let _ = try self.module.emit_instr0(self.allocator, self.block, result, op, operand, immediate);
+        return result;
+    }
+    var copied = array::new<Value>(self.allocator);
+    errdefer copied.deinit(self.allocator);
+    try copied.reserve(self.allocator, count);
+    var index = 0;
+    while index < count {
+        try copied.append(self.allocator, args.get_or_panic(index));
+        index = index + 1;
+    }
+    let _ = try self.module.emit_instr_args(self.allocator, self.block, result, op, operand, immediate, move copied);
     return result;
 }
 
@@ -118,64 +167,62 @@ fn (self: &var Lowerer) emit2(op: Op, type_name: Name, a: Value, b: Value) -> !V
 }
 
 fn (self: &var Lowerer) emit3(op: Op, type_name: Name, a: Value, b: Value, c: Value) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
+    }
     let result = try self.next(resolved);
-    var instr = self.module.blank_instr(result, op, empty_name(), empty_name());
-    errdefer instr.deinit(self.allocator);
-    try instr.args.append(self.allocator, a);
-    try instr.args.append(self.allocator, b);
-    try instr.args.append(self.allocator, c);
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let _ = try self.module.emit_instr3(self.allocator, self.block, result, op, empty_name(), empty_name(), a, b, c);
     return result;
 }
 
 fn (self: &var Lowerer) emit_imm0(op: Op, type_name: Name, immediate: Name) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
+    }
     let result = try self.next(resolved);
-    let instr = self.module.blank_instr(result, op, empty_name(), immediate);
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let _ = try self.module.emit_instr0(self.allocator, self.block, result, op, empty_name(), immediate);
     return result;
 }
 
 fn (self: &var Lowerer) emit_imm1(op: Op, type_name: Name, immediate: Name, a: Value) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
+    }
     let result = try self.next(resolved);
-    var instr = self.module.blank_instr(result, op, empty_name(), immediate);
-    errdefer instr.deinit(self.allocator);
-    try instr.args.append(self.allocator, a);
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let _ = try self.module.emit_instr1(self.allocator, self.block, result, op, empty_name(), immediate, a);
     return result;
 }
 
 fn (self: &var Lowerer) emit_imm2(op: Op, type_name: Name, immediate: Name, a: Value, b: Value) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
+    }
     let result = try self.next(resolved);
-    var instr = self.module.blank_instr(result, op, empty_name(), immediate);
-    errdefer instr.deinit(self.allocator);
-    try instr.args.append(self.allocator, a);
-    try instr.args.append(self.allocator, b);
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let _ = try self.module.emit_instr2(self.allocator, self.block, result, op, empty_name(), immediate, a, b);
     return result;
 }
 
 fn (self: &var Lowerer) emit_op1(op: Op, operand: Name, type_name: Name, a: Value) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
+    }
     let result = try self.next(resolved);
-    var instr = self.module.blank_instr(result, op, operand, empty_name());
-    errdefer instr.deinit(self.allocator);
-    try instr.args.append(self.allocator, a);
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let _ = try self.module.emit_instr1(self.allocator, self.block, result, op, operand, empty_name(), a);
     return result;
 }
 
 fn (self: &var Lowerer) emit_op2(op: Op, operand: Name, type_name: Name, a: Value, b: Value) -> !Value {
-    let resolved = try self.resolve_bound_type(type_name);
+    var resolved = type_name;
+    if self.has_type_bindings or self.module.names.has_any_meta {
+        resolved = try self.resolve_bound_type(type_name);
+    }
     let result = try self.next(resolved);
-    var instr = self.module.blank_instr(result, op, operand, empty_name());
-    errdefer instr.deinit(self.allocator);
-    try instr.args.append(self.allocator, a);
-    try instr.args.append(self.allocator, b);
-    let _ = try self.module.add_instr(self.allocator, self.block, move instr);
+    let _ = try self.module.emit_instr2(self.allocator, self.block, result, op, operand, empty_name(), a, b);
     return result;
 }
 
@@ -423,7 +470,49 @@ fn (self: &Lowerer) release_names_allocator(name: Name) -> bool {
 }
 
 fn (self: &var Lowerer) text_name(tree: &ast::Ast, text: ast::Text) -> !Name {
-    return self.module.names.intern_text(tree, text);
+    let retained = tree.texts.at(text.node);
+    let bytes = retained.as_bytes();
+    let length = mem::len(bytes);
+    if length == 0 {
+        return empty_name();
+    }
+    if length == 1 {
+        let ch = cast<i64>(bytes[0]);
+        if ch < 128 {
+            let known = self.module.names.ascii1.get_or_panic(ch);
+            if !is_empty(known) {
+                return known;
+            }
+            return self.module.names.intern(bytes);
+        }
+    }
+    if self.text_cache.len() == 0 {
+        try self.text_cache.reserve(self.allocator, 1024);
+        var i = 0;
+        while i < 1024 {
+            try self.text_cache.append(self.allocator, TextCacheEntry {
+                valid: false,
+                node: text.node,
+                name: empty_name()
+            });
+            i = i + 1;
+        }
+    }
+    let b0 = cast<i64>(bytes[0]);
+    let blast = cast<i64>(bytes[length - 1]);
+    let bmid = cast<i64>(bytes[length >> 1]);
+    let slot_index = ((length * 131) + (b0 * 31) + (blast * 17) + bmid) & 1023;
+    let cached = self.text_cache.get_or_panic(slot_index);
+    if cached.valid and cached.node == text.node {
+        return cached.name;
+    }
+    let interned = try self.module.names.intern(bytes);
+    if self.text_cache.at_mut(slot_index) |slot| {
+        slot.valid = true;
+        slot.node = text.node;
+        slot.name = interned;
+    }
+    return interned;
 }
 
 fn (self: &var Lowerer) expression_name(tree: &ast::Ast, expression: ast::Expression) -> !Name {
