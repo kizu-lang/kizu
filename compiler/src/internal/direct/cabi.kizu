@@ -1,6 +1,7 @@
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import std::array;
+import std::mem;
 import std::string;
 
 enum CStructKind {
@@ -23,13 +24,13 @@ struct CLeaf {
     float: bool,
 }
 
-fn is_c_struct(module: &ir::Module, type_name: ir::Name) -> bool {
+fn is_c_struct(let module: ir::Module, type_name: ir::Name) -> bool {
     let text = ir::name_text(&module.names, type_name);
     let bytes = text.as_bytes();
     return module.structs.contains(bytes);
 }
 
-fn c_leaves(module: &ir::Module, name: []u8, base: i64, leaves: &var array::Array<CLeaf>, allocator: Allocator, depth: i64) -> !bool {
+fn c_leaves(let module: ir::Module, name: []u8, base: i64, var leaves: array::Array<CLeaf>, var mem_r: mem::Region, depth: i64) -> bool {
     if depth > 64 {
         return false;
     }
@@ -46,16 +47,14 @@ fn c_leaves(module: &ir::Module, name: []u8, base: i64, leaves: &var array::Arra
             }
             offset = round_up(offset, shape.align);
             if module.structs.contains(field_bytes) {
-                if !try c_leaves(module, field_bytes, base + offset, leaves, allocator, depth + 1) {
+                if !c_leaves(module, field_bytes, base + offset, var leaves, var mem_r, depth + 1) {
                     return false;
                 }
             } else {
                 if !is_word(shape) {
                     return false;
                 }
-                try leaves.append(
-                    allocator, CLeaf { offset: base + offset, size: shape.size, float: shape.class == Class::Float }
-                );
+                leaves.push(var mem_r, CLeaf { offset: base + offset, size: shape.size, float: shape.class == Class::Float });
             }
             offset = offset + shape.size;
         }
@@ -64,16 +63,15 @@ fn c_leaves(module: &ir::Module, name: []u8, base: i64, leaves: &var array::Arra
     return false;
 }
 
-fn c_struct_passing(module: &ir::Module, type_name: ir::Name, allocator: Allocator) -> !?CStructPassing {
+fn c_struct_passing(let module: ir::Module, type_name: ir::Name, var mem_r: mem::Region) -> ?CStructPassing {
     let shape = shape_of(module, type_name);
     if shape.class != Class::Aggregate or shape.size == 0 {
         return null;
     }
     let text = ir::name_text(&module.names, type_name);
     let bytes = text.as_bytes();
-    var leaves = array::new<CLeaf>(allocator);
-    defer leaves.deinit(allocator);
-    if !try c_leaves(module, bytes, 0, &var leaves, allocator, 0) {
+    var leaves = array::in_region<CLeaf>(var mem_r);
+    if !c_leaves(module, bytes, 0, var leaves, var mem_r, 0) {
         return null;
     }
     var passing = CStructPassing {
@@ -117,73 +115,63 @@ struct CCallArgs {
     floats_closed: bool,
 }
 
-fn new_c_call_args(allocator: Allocator) -> CCallArgs {
+fn new_c_call_args(var mem_r: mem::Region) -> CCallArgs {
     return CCallArgs {
-        words: array::new<i64>(allocator),
-        floats: array::new<i64>(allocator),
-        float_widths: array::new<i64>(allocator),
-        stacked: array::new<i64>(allocator),
-        stack_offsets: array::new<i64>(allocator),
-        stack_widths: array::new<i64>(allocator),
+        words: array::in_region<i64>(var mem_r),
+        floats: array::in_region<i64>(var mem_r),
+        float_widths: array::in_region<i64>(var mem_r),
+        stacked: array::in_region<i64>(var mem_r),
+        stack_offsets: array::in_region<i64>(var mem_r),
+        stack_widths: array::in_region<i64>(var mem_r),
         stack_bytes: 0,
         words_closed: false,
         floats_closed: false,
     };
 }
 
-fn (self: CCallArgs) deinit(allocator: Allocator) -> void {
-    self.words.deinit(allocator);
-    self.floats.deinit(allocator);
-    self.float_widths.deinit(allocator);
-    self.stacked.deinit(allocator);
-    self.stack_offsets.deinit(allocator);
-    self.stack_widths.deinit(allocator);
-    return;
-}
-
-fn (self: &Selector) packs_stack_args() -> bool {
+fn (let self: Selector) packs_stack_args() -> bool {
     return self.arch == Arch::Arm64 and self.stacks_variadics;
 }
 
-fn (self: &Selector) stack_arg_at(used: i64, align: i64) -> i64 {
+fn (let self: Selector) stack_arg_at(used: i64, align: i64) -> i64 {
     if self.packs_stack_args() {
         return round_up(used, align);
     }
     return round_up(used, 8);
 }
 
-fn (self: &Selector) stack_arg_bytes(size: i64) -> i64 {
+fn (let self: Selector) stack_arg_bytes(size: i64) -> i64 {
     if self.packs_stack_args() {
         return size;
     }
     return round_up(size, 8);
 }
 
-fn (self: &Selector) next_stack_arg(args: &var CCallArgs, size: i64, align: i64) -> i64 {
+fn (let self: Selector) next_stack_arg(var args: CCallArgs, size: i64, align: i64) -> i64 {
     let offset = self.stack_arg_at(args.stack_bytes, align);
     args.stack_bytes = offset + self.stack_arg_bytes(size);
     return offset;
 }
 
-fn (self: &var Selector) stack_at(args: &var CCallArgs, reg: i64, offset: i64, width: i64) -> !void {
-    try args.stacked.append(self.allocator, reg);
-    try args.stack_offsets.append(self.allocator, offset);
-    return args.stack_widths.append(self.allocator, width);
+fn (var self: Selector) stack_at(var mem_r: mem::Region, var args: CCallArgs, reg: i64, offset: i64, width: i64) -> void {
+    args.stacked.push(var mem_r, reg);
+    args.stack_offsets.push(var mem_r, offset);
+    return args.stack_widths.push(var mem_r, width);
 }
 
-fn (self: &var Selector) stack_scalar(args: &var CCallArgs, reg: i64, size: i64) -> !void {
-    let offset = self.next_stack_arg(args, size, size);
-    return self.stack_at(args, reg, offset, size);
+fn (var self: Selector) stack_scalar(var mem_r: mem::Region, var args: CCallArgs, reg: i64, size: i64) -> void {
+    let offset = self.next_stack_arg(var args, size, size);
+    return self.stack_at(var mem_r, var args, reg, offset, size);
 }
 
-fn (self: &var Selector) stack_word(args: &var CCallArgs, reg: i64) -> !void {
-    return self.stack_scalar(args, reg, 8);
+fn (var self: Selector) stack_word(var mem_r: mem::Region, var args: CCallArgs, reg: i64) -> void {
+    return self.stack_scalar(var mem_r, var args, reg, 8);
 }
 
-fn (self: &var Selector) store_stack_args(args: &CCallArgs) -> !void {
+fn (var self: Selector) store_stack_args(var mem_r: mem::Region, let args: CCallArgs) -> void {
     var index = 0;
     while args.stacked.get(index) |reg| {
-        try self.store(reg, reg_sp(), args.stack_offsets.get_or_panic(index), args.stack_widths.get_or_panic(index));
+        self.store(var mem_r, reg, reg_sp(), args.stack_offsets.get_or_panic(index), args.stack_widths.get_or_panic(index));
         index = index + 1;
     }
     let words = (args.stack_bytes + 7) / 8;
@@ -193,50 +181,50 @@ fn (self: &var Selector) store_stack_args(args: &CCallArgs) -> !void {
     return;
 }
 
-fn (self: &var Selector) c_word(args: &var CCallArgs, reg: i64, size: i64) -> !void {
+fn (var self: Selector) c_word(var mem_r: mem::Region, var args: CCallArgs, reg: i64, size: i64) -> void {
     if !args.words_closed and args.words.len() < arg_regs(self.arch) {
-        return args.words.append(self.allocator, reg);
+        return args.words.push(var mem_r, reg);
     }
-    return self.stack_scalar(args, reg, size);
+    return self.stack_scalar(var mem_r, var args, reg, size);
 }
 
-fn (self: &var Selector) c_float(args: &var CCallArgs, reg: i64, size: i64) -> !void {
+fn (var self: Selector) c_float(var mem_r: mem::Region, var args: CCallArgs, reg: i64, size: i64) -> void {
     if !args.floats_closed and args.floats.len() < 8 {
-        try args.floats.append(self.allocator, reg);
-        return args.float_widths.append(self.allocator, size);
+        args.floats.push(var mem_r, reg);
+        return args.float_widths.push(var mem_r, size);
     }
-    return self.stack_scalar(args, reg, size);
+    return self.stack_scalar(var mem_r, var args, reg, size);
 }
 
-fn (self: &var Selector) c_slot(size: i64, align: i64) -> !i64 {
+fn (var self: Selector) c_slot(var mem_r: mem::Region, size: i64, align: i64) -> i64 {
     var at = align;
     if at < 8 {
         at = 8;
     }
-    let slot = try self.func.add_slot(self.allocator, size, at);
-    return self.frame_addr(slot, 0);
+    let slot = self.func.add_slot(var mem_r, size, at);
+    return self.frame_addr(var mem_r, slot, 0);
 }
 
-fn (self: &var Selector) c_struct_arg(module: &ir::Module, arg: ir::Value, args: &var CCallArgs) -> !bool {
-    let passing = try c_struct_passing(module, arg.type_name, self.allocator) orelse return false;
-    let src = try self.addr(module, arg) orelse return false;
+fn (var self: Selector) c_struct_arg(var mem_r: mem::Region, let module: ir::Module, arg: ir::Value, var args: CCallArgs) -> bool {
+    let passing = c_struct_passing(module, arg.type_name, var mem_r) orelse return false;
+    let src = self.addr(var mem_r, module, arg) orelse return false;
     match passing.kind {
         Floats => {
             let on_stack = args.floats_closed or args.floats.len() + passing.count > 8;
             var offset = 0;
             if on_stack {
                 args.floats_closed = true;
-                offset = self.next_stack_arg(args, passing.count * passing.width, passing.width);
+                offset = self.next_stack_arg(var args, passing.count * passing.width, passing.width);
             }
             var index = 0;
             while index < passing.count {
                 let reg = self.func.new_vreg();
-                try self.load(reg, src, index * passing.width, passing.width, false);
+                self.load(var mem_r, reg, src, index * passing.width, passing.width, false);
                 if on_stack {
-                    try self.stack_at(args, reg, offset + index * passing.width, passing.width);
+                    self.stack_at(var mem_r, var args, reg, offset + index * passing.width, passing.width);
                 } else {
-                    try args.floats.append(self.allocator, reg);
-                    try args.float_widths.append(self.allocator, passing.width);
+                    args.floats.push(var mem_r, reg);
+                    args.float_widths.push(var mem_r, passing.width);
                 }
                 index = index + 1;
             }
@@ -247,42 +235,42 @@ fn (self: &var Selector) c_struct_arg(module: &ir::Module, arg: ir::Value, args:
             var offset = 0;
             if on_stack {
                 args.words_closed = true;
-                offset = self.next_stack_arg(args, passing.count * 8, 8);
+                offset = self.next_stack_arg(var args, passing.count * 8, 8);
             }
             var base = src;
             if passing.size % 8 != 0 {
-                base = try self.c_slot(passing.count * 8, passing.align);
-                try self.copy_bytes(base, src, passing.size);
+                base = self.c_slot(var mem_r, passing.count * 8, passing.align);
+                self.copy_bytes(var mem_r, base, src, passing.size);
             }
             var index = 0;
             while index < passing.count {
                 let reg = self.func.new_vreg();
-                try self.load(reg, base, index * 8, 8, false);
+                self.load(var mem_r, reg, base, index * 8, 8, false);
                 if on_stack {
-                    try self.stack_at(args, reg, offset + index * 8, 8);
+                    self.stack_at(var mem_r, var args, reg, offset + index * 8, 8);
                 } else {
-                    try args.words.append(self.allocator, reg);
+                    args.words.push(var mem_r, reg);
                 }
                 index = index + 1;
             }
             return true;
         },
         Memory => {
-            let copy = try self.c_slot(passing.size, passing.align);
-            try self.copy_bytes(copy, src, passing.size);
-            try self.c_word(args, copy, 8);
+            let copy = self.c_slot(var mem_r, passing.size, passing.align);
+            self.copy_bytes(var mem_r, copy, src, passing.size);
+            self.c_word(var mem_r, var args, copy, 8);
             return true;
         },
     }
 }
 
-fn (self: &var Selector) c_copy_address(module: &ir::Module, arg: ir::Value) -> !?i64 {
+fn (var self: Selector) c_copy_address(var mem_r: mem::Region, let module: ir::Module, arg: ir::Value) -> ?i64 {
     let shape = self.shapes.of(module, arg.type_name);
     if shape.class == Class::Unsupported or shape.class == Class::Void {
         return null;
     }
-    let address = try self.c_slot(shape.size, shape.align);
-    if !try self.store_value(module, arg, shape, address, 0) {
+    let address = self.c_slot(var mem_r, shape.size, shape.align);
+    if !self.store_value(var mem_r, module, arg, shape, address, 0) {
         return null;
     }
     return address;
@@ -298,7 +286,7 @@ fn named_callee(symbol_name: ir::Name) -> CCallee {
     return CCallee { symbol: symbol_name, reg: reg_none(), first: 0 };
 }
 
-fn (self: &var Selector) call_c_callee(module: &ir::Module, callee: CCallee, count: i64, sret: i64) -> !void {
+fn (var self: Selector) call_c_callee(var mem_r: mem::Region, let module: ir::Module, callee: CCallee, count: i64, sret: i64) -> void {
     if callee.reg != reg_none() {
         var inst = blank(MOp::CallReg);
         inst.rn = callee.reg;
@@ -306,31 +294,29 @@ fn (self: &var Selector) call_c_callee(module: &ir::Module, callee: CCallee, cou
         inst.ra = sret;
         inst.signed = true;
         self.func.calls = true;
-        return self.inst(inst);
+        return self.inst(var mem_r, inst);
     }
-    var symbol = string::new(self.allocator);
-    defer symbol.deinit(self.allocator);
+    var symbol = string::in_region(var mem_r);
     let name_text = ir::name_text(&module.names, callee.symbol);
     let name_bytes = name_text.as_bytes();
-    try append_c_symbol(self.allocator, &var symbol, name_bytes);
+    append_c_symbol(var mem_r, var symbol, name_bytes);
     let symbol_bytes = symbol.as_bytes();
-    let sym = try self.syms.intern(symbol_bytes);
-    return self.call_sym(sym, count, sret);
+    let sym = self.syms.intern(var mem_r, symbol_bytes);
+    return self.call_sym(var mem_r, sym, count, sret);
 }
 
-fn (self: &var Selector) select_c_call(module: &ir::Module, node: &ir::InstrNode, symbol_name: ir::Name) -> !?diagnostic::Diagnostic {
-    return self.select_c_call_to(module, node, named_callee(symbol_name));
+fn (var self: Selector) select_c_call(var mem_r: mem::Region, let module: ir::Module, let node: ir::InstrNode, symbol_name: ir::Name) -> !?diagnostic::Diagnostic {
+    return self.select_c_call_to(var mem_r, module, node, named_callee(symbol_name));
 }
 
-fn (self: &var Selector) select_c_call_to(module: &ir::Module, node: &ir::InstrNode, callee: CCallee) -> !?diagnostic::Diagnostic {
+fn (var self: Selector) select_c_call_to(var mem_r: mem::Region, let module: ir::Module, let node: ir::InstrNode, callee: CCallee) -> !?diagnostic::Diagnostic {
     if self.arch == Arch::Amd64 {
-        return self.select_sysv_call(module, node, callee);
+        return self.select_sysv_call(var mem_r, module, node, callee);
     }
     if self.arch == Arch::Amd64Windows {
-        return self.select_win64_call(module, node, callee);
+        return self.select_win64_call(var mem_r, module, node, callee);
     }
-    var args = new_c_call_args(self.allocator);
-    defer args.deinit(self.allocator);
+    var args = new_c_call_args(var mem_r);
     var index = callee.first;
     while node.args.get(index) |arg| {
         let at = index - callee.first;
@@ -342,41 +328,41 @@ fn (self: &var Selector) select_c_call_to(module: &ir::Module, node: &ir::InstrN
             takes_address = takes_address_of(module, param, arg.type_name);
         }
         if takes_address {
-            let address = try self.c_copy_address(module, arg) orelse return try self.fail_op(module, node);
+            let address = self.c_copy_address(var mem_r, module, arg) orelse return try self.fail_op(var mem_r, module, node);
             if stacks_unnamed {
-                try self.stack_word(&var args, address);
+                self.stack_word(var mem_r, var args, address);
             } else {
-                try self.c_word(&var args, address, 8);
+                self.c_word(var mem_r, var args, address, 8);
             }
             continue;
         }
         let shape = self.shapes.of(module, arg.type_name);
         if stacks_unnamed {
             if !is_word(shape) {
-                return try self.fail(module, "C variadic argument type", arg.type_name);
+                return try self.fail(var mem_r, module, "C variadic argument type", arg.type_name);
             }
-            let reg = try self.reg(module, arg) orelse return try self.fail_op(module, node);
-            try self.stack_word(&var args, reg);
+            let reg = self.reg(var mem_r, module, arg) orelse return try self.fail_op(var mem_r, module, node);
+            self.stack_word(var mem_r, var args, reg);
             continue;
         }
         if is_c_struct(module, arg.type_name) {
-            if !try self.c_struct_arg(module, arg, &var args) {
-                return try self.fail(module, "C argument type", arg.type_name);
+            if !self.c_struct_arg(var mem_r, module, arg, var args) {
+                return try self.fail(var mem_r, module, "C argument type", arg.type_name);
             }
             continue;
         }
         if !is_word(shape) {
-            return try self.fail(module, "C argument type", arg.type_name);
+            return try self.fail(var mem_r, module, "C argument type", arg.type_name);
         }
-        let reg = try self.reg(module, arg) orelse return try self.fail_op(module, node);
+        let reg = self.reg(var mem_r, module, arg) orelse return try self.fail_op(var mem_r, module, node);
         var size = shape.size;
         if unnamed {
             size = 8;
         }
         if shape.class == Class::Float {
-            try self.c_float(&var args, reg, size);
+            self.c_float(var mem_r, var args, reg, size);
         } else {
-            try self.c_word(&var args, reg, size);
+            self.c_word(var mem_r, var args, reg, size);
         }
     }
     let result = node.result;
@@ -384,46 +370,45 @@ fn (self: &var Selector) select_c_call_to(module: &ir::Module, node: &ir::InstrN
     let struct_result = is_c_struct(module, result.type_name);
     var sret = reg_none();
     if struct_result {
-        result_passing = try c_struct_passing(module, result.type_name, self.allocator) orelse
-            return try self.fail(module, "C result type", result.type_name);
+        result_passing = c_struct_passing(module, result.type_name, var mem_r) orelse
+            return try self.fail(var mem_r, module, "C result type", result.type_name);
         if result_passing.kind == CStructKind::Memory {
-            sret = try self.c_slot(result_passing.size, result_passing.align);
+            sret = self.c_slot(var mem_r, result_passing.size, result_passing.align);
         }
     } else {
         let shape = self.shapes.of(module, result.type_name);
         if !is_word(shape) and shape.class != Class::Void {
-            return try self.fail(module, "C result type", result.type_name);
+            return try self.fail(var mem_r, module, "C result type", result.type_name);
         }
     }
-    try self.store_stack_args(&args);
-    let count = try self.place_words(&args.words);
+    self.store_stack_args(var mem_r, args);
+    let count = self.place_words(var mem_r, args.words);
     index = 0;
     while args.floats.get(index) |reg| {
         var inst = blank(MOp::FArg);
         inst.rn = reg;
         inst.imm = index;
         inst.width = args.float_widths.get_or_panic(index);
-        try self.inst(inst);
+        self.inst(var mem_r, inst);
         index = index + 1;
     }
     if sret != reg_none() {
-        try self.mov(8, sret);
+        self.mov(var mem_r, 8, sret);
     }
-    try self.call_c_callee(module, callee, count, sret);
+    self.call_c_callee(var mem_r, module, callee, count, sret);
     if !struct_result {
-        try self.bind_result(module, result, reg_none(), true);
+        self.bind_result(var mem_r, module, result, reg_none(), true);
         return null;
     }
     if sret == reg_none() {
-        sret = try self.c_struct_result(result_passing);
+        sret = self.c_struct_result(var mem_r, result_passing);
     }
-    try self.set_val(result.name, fresh_val(sret));
+    self.set_val(var mem_r, result.name, fresh_val(sret));
     return null;
 }
 
-fn (self: &var Selector) c_struct_result(passing: CStructPassing) -> !i64 {
-    var regs = array::new<i64>(self.allocator);
-    defer regs.deinit(self.allocator);
+fn (var self: Selector) c_struct_result(var mem_r: mem::Region, passing: CStructPassing) -> i64 {
+    var regs = array::in_region<i64>(var mem_r);
     var index = 0;
     while index < passing.count {
         let reg = self.func.new_vreg();
@@ -432,17 +417,17 @@ fn (self: &var Selector) c_struct_result(passing: CStructPassing) -> !i64 {
             inst.rd = reg;
             inst.imm = index;
             inst.width = passing.width;
-            try self.inst(inst);
+            self.inst(var mem_r, inst);
         } else {
-            try self.mov(reg, index);
+            self.mov(var mem_r, reg, index);
         }
-        try regs.append(self.allocator, reg);
+        regs.push(var mem_r, reg);
         index = index + 1;
     }
-    let slot = try self.c_slot(passing.count * passing.width, passing.align);
+    let slot = self.c_slot(var mem_r, passing.count * passing.width, passing.align);
     index = 0;
     while regs.get(index) |reg| {
-        try self.store(reg, slot, index * passing.width, passing.width);
+        self.store(var mem_r, reg, slot, index * passing.width, passing.width);
         index = index + 1;
     }
     return slot;
