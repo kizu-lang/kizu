@@ -155,10 +155,15 @@ fn classify_inlinable(allocator: Allocator, func: &MFunction, symbol: ir::Name) 
     if has_call_reg or self_recursive or has_vector or reads_stack_args {
         return 0;
     }
-    if hot_calls > 1 or cold_calls > 2 {
+    if hot_calls > 2 or cold_calls > 2 {
         return 0;
     }
-    if hot_size > wrapper_hot_size() or size > wrapper_total_size() or func.blocks.len() > wrapper_blocks() {
+    if hot_calls == 2 {
+        if cold_calls > 0 or hot_size > multi_call_wrapper_hot_size() or size > multi_call_wrapper_total_size() or
+            func.blocks.len() > multi_call_wrapper_blocks() {
+            return 0;
+        }
+    } else if hot_size > wrapper_hot_size() or size > wrapper_total_size() or func.blocks.len() > wrapper_blocks() {
         return 0;
     }
     if try has_cycle(allocator, func) {
@@ -189,6 +194,18 @@ fn wrapper_total_size() -> i64 {
 
 fn wrapper_blocks() -> i64 {
     return 12;
+}
+
+fn multi_call_wrapper_hot_size() -> i64 {
+    return 24;
+}
+
+fn multi_call_wrapper_total_size() -> i64 {
+    return 32;
+}
+
+fn multi_call_wrapper_blocks() -> i64 {
+    return 10;
 }
 
 fn wrapper_sites() -> i64 {
@@ -232,6 +249,115 @@ pub fn (self: &var Inliner) remember(allocator: Allocator, func: &MFunction, sym
     return;
 }
 
+struct SccEntry {
+    func_index: i64,
+    frame_or_ext: i64,
+    in_calls: i64,
+    ir_insts: i64,
+}
+
+fn scc_entry_before(a: SccEntry, b: SccEntry) -> bool {
+    if a.frame_or_ext != b.frame_or_ext {
+        return a.frame_or_ext < b.frame_or_ext;
+    }
+    if a.in_calls != b.in_calls {
+        return a.in_calls < b.in_calls;
+    }
+    if a.ir_insts != b.ir_insts {
+        return a.ir_insts < b.ir_insts;
+    }
+    return a.func_index < b.func_index;
+}
+
+fn scan_scc_member(module: &ir::Module, selector: &Selector, func_index: i64) -> SccEntry {
+    let function = module.functions.get_or_panic(func_index);
+    let node = module.function_nodes.at(function.node);
+    var frame_or_ext = 0;
+    var ir_insts = 0;
+    var block_index = 0;
+    while node.blocks.get(block_index) |block| {
+        block_index = block_index + 1;
+        let block_node = module.blocks.at(block.node);
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            ir_insts = ir_insts + 1;
+            let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == ir::Op::BoxTake or instr_node.op == ir::Op::BoxNew or
+                instr_node.op == ir::Op::BoxDeinit or instr_node.op == ir::Op::LocalSlot or
+                instr_node.op == ir::Op::BufferNew or instr_node.op == ir::Op::CallIndirect {
+                frame_or_ext = 1;
+            } else if instr_node.op == ir::Op::Call and selector.callee_index(instr_node.operand) < 0 {
+                frame_or_ext = 1;
+            }
+        }
+    }
+    return SccEntry { func_index: func_index, frame_or_ext: frame_or_ext, in_calls: 0, ir_insts: ir_insts };
+}
+
+fn append_ordered_scc(
+    allocator: Allocator,
+    module: &ir::Module,
+    selector: &Selector,
+    starts: &array::Array<i64>,
+    edges: &array::Array<i64>,
+    scc: &array::Array<i64>,
+    in_scc: &var array::Array<i64>,
+    order: &var array::Array<i64>
+) -> !void {
+    let count = scc.len();
+    var entries = array::new<SccEntry>(allocator);
+    defer entries.deinit(allocator);
+    var i = 0;
+    while i < count {
+        let f = scc.get_or_panic(i);
+        try in_scc.set(f, i);
+        try entries.append(allocator, scan_scc_member(module, selector, f));
+        i = i + 1;
+    }
+    i = 0;
+    while i < count {
+        let u = scc.get_or_panic(i);
+        var edge = starts.get_or_panic(u);
+        let end = starts.get_or_panic(u + 1);
+        while edge < end {
+            let target = edges.get_or_panic(edge);
+            edge = edge + 1;
+            if target != u {
+                let pos = in_scc.get_or_panic(target);
+                if pos >= 0 {
+                    if entries.at_mut(pos) |entry| {
+                        entry.in_calls = entry.in_calls + 1;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < count {
+        try in_scc.set(scc.get_or_panic(i), 0 - 1);
+        i = i + 1;
+    }
+    i = 1;
+    while i < count {
+        let key = entries.get_or_panic(i);
+        var j = i - 1;
+        while j >= 0 and scc_entry_before(key, entries.get_or_panic(j)) {
+            try entries.set(j + 1, entries.get_or_panic(j));
+            j = j - 1;
+        }
+        try entries.set(j + 1, key);
+        i = i + 1;
+    }
+    i = 0;
+    while i < count {
+        try order.append(allocator, entries.get_or_panic(i).func_index);
+        i = i + 1;
+    }
+    return;
+}
+
 pub fn callee_first(allocator: Allocator, module: &ir::Module, selector: &Selector) -> !array::Array<i64> {
     var starts = array::new<i64>(allocator);
     defer starts.deinit(allocator);
@@ -264,22 +390,41 @@ pub fn callee_first(allocator: Allocator, module: &ir::Module, selector: &Select
         }
     }
     try starts.append(allocator, edges.len());
+    let n = module.functions.len();
     var order = array::new<i64>(allocator);
     errdefer order.deinit(allocator);
-    var seen = array::new<bool>(allocator);
-    defer seen.deinit(allocator);
-    for 0..module.functions.len() |_f| {
-        try seen.append(allocator, false);
+    var index_of = array::new<i64>(allocator);
+    defer index_of.deinit(allocator);
+    var low = array::new<i64>(allocator);
+    defer low.deinit(allocator);
+    var on_stack = array::new<bool>(allocator);
+    defer on_stack.deinit(allocator);
+    var in_scc = array::new<i64>(allocator);
+    defer in_scc.deinit(allocator);
+    for 0..n |_f| {
+        try index_of.append(allocator, 0 - 1);
+        try low.append(allocator, 0);
+        try on_stack.append(allocator, false);
+        try in_scc.append(allocator, 0 - 1);
     }
+    var tarjan = array::new<i64>(allocator);
+    defer tarjan.deinit(allocator);
+    var scc = array::new<i64>(allocator);
+    defer scc.deinit(allocator);
     var stack = array::new<i64>(allocator);
     defer stack.deinit(allocator);
     var next = array::new<i64>(allocator);
     defer next.deinit(allocator);
-    for 0..module.functions.len() |root| {
-        if seen.get_or_panic(root) {
+    var next_id = 0;
+    for 0..n |root| {
+        if index_of.get_or_panic(root) >= 0 {
             continue;
         }
-        try seen.set(root, true);
+        try index_of.set(root, next_id);
+        try low.set(root, next_id);
+        next_id = next_id + 1;
+        try on_stack.set(root, true);
+        try tarjan.append(allocator, root);
         try stack.append(allocator, root);
         try next.append(allocator, starts.get_or_panic(root));
         while stack.len() > 0 {
@@ -289,16 +434,49 @@ pub fn callee_first(allocator: Allocator, module: &ir::Module, selector: &Select
             if edge < starts.get_or_panic(f + 1) {
                 try next.set(top, edge + 1);
                 let target = edges.get_or_panic(edge);
-                if !seen.get_or_panic(target) {
-                    try seen.set(target, true);
+                let target_idx = index_of.get_or_panic(target);
+                if target_idx < 0 {
+                    try index_of.set(target, next_id);
+                    try low.set(target, next_id);
+                    next_id = next_id + 1;
+                    try on_stack.set(target, true);
+                    try tarjan.append(allocator, target);
                     try stack.append(allocator, target);
                     try next.append(allocator, starts.get_or_panic(target));
+                } else if on_stack.get_or_panic(target) {
+                    if target_idx < low.get_or_panic(f) {
+                        try low.set(f, target_idx);
+                    }
                 }
                 continue;
             }
-            try order.append(allocator, f);
             try stack.truncate(allocator, top);
             try next.truncate(allocator, top);
+            let low_f = low.get_or_panic(f);
+            if top > 0 {
+                let parent = stack.get_or_panic(top - 1);
+                if low_f < low.get_or_panic(parent) {
+                    try low.set(parent, low_f);
+                }
+            }
+            if low_f == index_of.get_or_panic(f) {
+                scc.clear(allocator);
+                while tarjan.len() > 0 {
+                    let ttop = tarjan.len() - 1;
+                    let member = tarjan.get_or_panic(ttop);
+                    try tarjan.truncate(allocator, ttop);
+                    try on_stack.set(member, false);
+                    try scc.append(allocator, member);
+                    if member == f {
+                        break;
+                    }
+                }
+                if scc.len() == 1 {
+                    try order.append(allocator, scc.get_or_panic(0));
+                } else {
+                    try append_ordered_scc(allocator, module, selector, &starts, &edges, &scc, &var in_scc, &var order);
+                }
+            }
         }
     }
     return move order;

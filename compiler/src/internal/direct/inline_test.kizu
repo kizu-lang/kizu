@@ -1,4 +1,5 @@
 import compiler::internal::ir;
+import std::array;
 import std::mem;
 import std::testing;
 
@@ -352,13 +353,48 @@ test "classify_inlinable rejects unsafe or oversized call wrappers and skips col
     indirect.end(ib0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
     testing::expect_equal<i64>(0, try classify_inlinable(allocator, &indirect, self_sym));
 
-    var two_calls = new_function(allocator);
-    defer two_calls.deinit(allocator);
-    let tb0 = try two_calls.add_block(allocator);
-    try two_calls.emit(allocator, tb0, test_call_inst(ext_sym, 0, reg_none()));
-    try two_calls.emit(allocator, tb0, test_call_inst(ext_sym, 0, reg_none()));
-    two_calls.end(tb0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
-    testing::expect_equal<i64>(0, try classify_inlinable(allocator, &two_calls, self_sym));
+    var three_calls = new_function(allocator);
+    defer three_calls.deinit(allocator);
+    let tb0 = try three_calls.add_block(allocator);
+    try three_calls.emit(allocator, tb0, test_call_inst(ext_sym, 0, reg_none()));
+    try three_calls.emit(allocator, tb0, test_call_inst(ext_sym, 0, reg_none()));
+    try three_calls.emit(allocator, tb0, test_call_inst(ext_sym, 0, reg_none()));
+    three_calls.end(tb0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect_equal<i64>(0, try classify_inlinable(allocator, &three_calls, self_sym));
+
+    var two_calls_cold = new_function(allocator);
+    defer two_calls_cold.deinit(allocator);
+    let tcb0 = try two_calls_cold.add_block(allocator);
+    let tcb1 = try two_calls_cold.add_block(allocator);
+    if two_calls_cold.blocks.at_mut(tcb1) |blk| {
+        blk.cold = true;
+    }
+    try two_calls_cold.emit(allocator, tcb0, test_call_inst(ext_sym, 0, reg_none()));
+    try two_calls_cold.emit(allocator, tcb0, test_call_inst(ext_sym, 0, reg_none()));
+    two_calls_cold.end(tcb0, Term::Jump, Cond::Eq, reg_none(), tcb1, 0 - 1);
+    try two_calls_cold.emit(allocator, tcb1, test_call_inst(ext_sym, 0, reg_none()));
+    two_calls_cold.end(tcb1, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect_equal<i64>(0, try classify_inlinable(allocator, &two_calls_cold, self_sym));
+
+    var two_calls_big = new_function(allocator);
+    defer two_calls_big.deinit(allocator);
+    let tbb0 = try two_calls_big.add_block(allocator);
+    try two_calls_big.emit(allocator, tbb0, test_call_inst(ext_sym, 0, reg_none()));
+    try two_calls_big.emit(allocator, tbb0, test_call_inst(ext_sym, 0, reg_none()));
+    let tv = two_calls_big.new_vreg();
+    for 0..24 |_i| {
+        try two_calls_big.emit(allocator, tbb0, test_add_imm_inst(tv, tv, 1));
+    }
+    two_calls_big.end(tbb0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect_equal<i64>(0, try classify_inlinable(allocator, &two_calls_big, self_sym));
+
+    var two_calls_ok = new_function(allocator);
+    defer two_calls_ok.deinit(allocator);
+    let tok0 = try two_calls_ok.add_block(allocator);
+    try two_calls_ok.emit(allocator, tok0, test_call_inst(ext_sym, 0, reg_none()));
+    try two_calls_ok.emit(allocator, tok0, test_call_inst(ext_sym, 0, reg_none()));
+    two_calls_ok.end(tok0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    testing::expect_equal<i64>(2, try classify_inlinable(allocator, &two_calls_ok, self_sym));
 
     var stack_arg = new_function(allocator);
     defer stack_arg.deinit(allocator);
@@ -512,5 +548,204 @@ test "fold_constant_branches folds across call and unique predecessor and refuse
     testing::expect(!fold_constant_branches(&var f2));
     if f2.blocks.at(mj) |blk| {
         testing::expect(blk.term == Term::Zero);
+    }
+}
+
+test "callee_first orders non-trivial SCCs with slot-free fewer-incoming callees before callers" {
+    let allocator = mem::page_allocator();
+    for 0..2 |decl_order| {
+        var module = try ir::new_module(allocator);
+        defer module.deinit(allocator);
+        let void_name = try module.names.intern("void");
+        let entry_name = try module.names.intern("entry");
+        let disp_name = try module.names.intern("disp");
+        let wrap_name = try module.names.intern("wrap");
+        let leaf_name = try module.names.intern("leaf");
+        let top_name = try module.names.intern("top");
+        let tmp_name = try module.names.intern("%t");
+        let void_val = ir::Value { name: ir::empty_name(), type_name: void_name };
+        let tmp_val = ir::Value { name: tmp_name, type_name: void_name };
+
+        let first_name = if decl_order == 0 { disp_name } else { wrap_name };
+        let second_name = if decl_order == 0 { wrap_name } else { disp_name };
+
+        var names = array::new<ir::Name>(allocator);
+        defer names.deinit(allocator);
+        try names.append(allocator, top_name);
+        try names.append(allocator, first_name);
+        try names.append(allocator, second_name);
+        try names.append(allocator, leaf_name);
+        var fns = array::new<ir::Function>(allocator);
+        defer fns.deinit(allocator);
+        for 0..4 |i| {
+            let handle = try module.function_nodes.add(allocator, ir::FunctionNode {
+                name: names.get_or_panic(i),
+                params: array::new<ir::Param>(allocator),
+                return_type: void_name,
+                blocks: array::new<ir::Block>(allocator),
+                export_abi: ir::empty_name(),
+                export_name: ir::empty_name(),
+                module: ir::empty_name(),
+                instance: false
+            });
+            let f = ir::Function { node: handle };
+            try module.functions.append(allocator, f);
+            try fns.append(allocator, f);
+        }
+
+        let top_idx = 0;
+        let disp_idx = if decl_order == 0 { 1 } else { 2 };
+        let wrap_idx = if decl_order == 0 { 2 } else { 1 };
+        let leaf_idx = 3;
+
+        let b_top = try module.add_block(fns.get_or_panic(top_idx), entry_name);
+        let c_top = module.blank_instr(void_val, ir::Op::Call, disp_name, ir::empty_name());
+        let _ = try module.add_instr(allocator, b_top, move c_top);
+        module.set_terminator(b_top, ir::return_terminator(void_val));
+
+        let b_disp = try module.add_block(fns.get_or_panic(disp_idx), entry_name);
+        let c_d1 = module.blank_instr(void_val, ir::Op::Call, wrap_name, ir::empty_name());
+        let _ = try module.add_instr(allocator, b_disp, move c_d1);
+        let c_d2 = module.blank_instr(void_val, ir::Op::Call, wrap_name, ir::empty_name());
+        let _ = try module.add_instr(allocator, b_disp, move c_d2);
+        module.set_terminator(b_disp, ir::return_terminator(void_val));
+
+        let b_wrap = try module.add_block(fns.get_or_panic(wrap_idx), entry_name);
+        let slot_i = module.blank_instr(tmp_val, ir::Op::BoxTake, ir::empty_name(), ir::empty_name());
+        let _ = try module.add_instr(allocator, b_wrap, move slot_i);
+        let c_w1 = module.blank_instr(void_val, ir::Op::Call, leaf_name, ir::empty_name());
+        let _ = try module.add_instr(allocator, b_wrap, move c_w1);
+        let c_w2 = module.blank_instr(void_val, ir::Op::Call, disp_name, ir::empty_name());
+        let _ = try module.add_instr(allocator, b_wrap, move c_w2);
+        module.set_terminator(b_wrap, ir::return_terminator(void_val));
+
+        let b_leaf = try module.add_block(fns.get_or_panic(leaf_idx), entry_name);
+        module.set_terminator(b_leaf, ir::return_terminator(void_val));
+
+        var sel = try new_selector(allocator, Arch::Arm64);
+        defer sel.deinit(allocator);
+        try sel.index_functions(&module);
+        var order = try callee_first(allocator, &module, &sel);
+        defer order.deinit(allocator);
+
+        testing::expect_equal<i64>(4, order.len());
+        testing::expect_equal<i64>(leaf_idx, order.get_or_panic(0));
+        testing::expect_equal<i64>(disp_idx, order.get_or_panic(1));
+        testing::expect_equal<i64>(wrap_idx, order.get_or_panic(2));
+        testing::expect_equal<i64>(top_idx, order.get_or_panic(3));
+    }
+}
+
+test "inliner inlines 2-call mutual-recursion dispatcher into slot-owning peer for slot promotion and self-tail-call loop" {
+    let allocator = mem::page_allocator();
+    for 0..3 |arch_i| {
+        var arch = Arch::Amd64;
+        var format = Format::Elf;
+        if arch_i == 1 {
+            arch = Arch::Amd64Windows;
+            format = Format::Coff;
+        } else if arch_i == 2 {
+            arch = Arch::Arm64;
+            format = Format::MachO;
+        }
+        var syms = try ir::new_name_table(allocator);
+        defer syms.deinit(allocator);
+        let ext_free = try syms.intern("_ext_box_free");
+        let disp_sym = try syms.intern("_kz_pair_drop");
+        let box_sym = try syms.intern("_kz_box_drop");
+
+        var disp = new_function(allocator);
+        defer disp.deinit(allocator);
+        disp.calls = true;
+        disp.ret_words = 0;
+        let d0 = try disp.add_block(allocator);
+        let d_left = try disp.add_block(allocator);
+        let d_mid = try disp.add_block(allocator);
+        let d_right = try disp.add_block(allocator);
+        let d_end = try disp.add_block(allocator);
+        let dp = disp.new_vreg();
+        let da = disp.new_vreg();
+        let dl = disp.new_vreg();
+        let dr = disp.new_vreg();
+        try disp.emit(allocator, d0, test_mov_inst(dp, 0));
+        try disp.emit(allocator, d0, test_mov_inst(da, 1));
+        try disp.emit(allocator, d0, test_load_inst(dl, dp, 0));
+        try disp.emit(allocator, d0, test_cmp_imm_inst(dl, 0));
+        disp.end(d0, Term::Flags, Cond::Eq, reg_none(), d_mid, d_left);
+        try disp.emit(allocator, d_left, test_mov_inst(0, dl));
+        try disp.emit(allocator, d_left, test_mov_inst(1, da));
+        try disp.emit(allocator, d_left, test_call_inst(box_sym, 2, reg_none()));
+        disp.end(d_left, Term::Jump, Cond::Eq, reg_none(), d_mid, 0 - 1);
+        try disp.emit(allocator, d_mid, test_load_inst(dr, dp, 8));
+        try disp.emit(allocator, d_mid, test_cmp_imm_inst(dr, 0));
+        disp.end(d_mid, Term::Flags, Cond::Eq, reg_none(), d_end, d_right);
+        try disp.emit(allocator, d_right, test_mov_inst(0, dr));
+        try disp.emit(allocator, d_right, test_mov_inst(1, da));
+        try disp.emit(allocator, d_right, test_call_inst(box_sym, 2, reg_none()));
+        disp.end(d_right, Term::Jump, Cond::Eq, reg_none(), d_end, 0 - 1);
+        disp.end(d_end, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        var inliner = new_inliner(allocator);
+        defer inliner.deinit(allocator);
+        try inliner.remember(allocator, &disp, disp_sym);
+
+        var box_fn = new_function(allocator);
+        defer box_fn.deinit(allocator);
+        box_fn.calls = true;
+        box_fn.ret_words = 0;
+        let slot = try box_fn.add_slot(allocator, 16, 8);
+        let b0 = try box_fn.add_block(allocator);
+        let bp = box_fn.new_vreg();
+        let ba = box_fn.new_vreg();
+        let bslot = box_fn.new_vreg();
+        let bv0 = box_fn.new_vreg();
+        let bv1 = box_fn.new_vreg();
+        let bsz = box_fn.new_vreg();
+        try box_fn.emit(allocator, b0, test_mov_inst(bp, 0));
+        try box_fn.emit(allocator, b0, test_mov_inst(ba, 1));
+        try box_fn.emit(allocator, b0, test_frame_addr_inst(bslot, slot, 0));
+        try box_fn.emit(allocator, b0, test_load_inst(bv0, bp, 0));
+        try box_fn.emit(allocator, b0, test_store_inst(bv0, bslot, 0));
+        try box_fn.emit(allocator, b0, test_load_inst(bv1, bp, 8));
+        try box_fn.emit(allocator, b0, test_store_inst(bv1, bslot, 8));
+        try box_fn.emit(allocator, b0, test_mov_imm_inst(bsz, 16));
+        try box_fn.emit(allocator, b0, test_mov_inst(0, ba));
+        try box_fn.emit(allocator, b0, test_mov_inst(1, bp));
+        try box_fn.emit(allocator, b0, test_mov_inst(2, bsz));
+        try box_fn.emit(allocator, b0, test_call_inst(ext_free, 3, reg_none()));
+        try box_fn.emit(allocator, b0, test_mov_inst(0, bslot));
+        try box_fn.emit(allocator, b0, test_mov_inst(1, ba));
+        try box_fn.emit(allocator, b0, test_call_inst(disp_sym, 2, reg_none()));
+        box_fn.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        try inliner.inline_into(allocator, &var box_fn, box_sym);
+        testing::expect(!has_call_to(&box_fn, disp_sym));
+        testing::expect(has_call_to(&box_fn, box_sym));
+        testing::expect_equal<i64>(0, try classify_inlinable(allocator, &box_fn, box_sym));
+        if box_fn.blocks.at(b0) |blk| {
+            let mov0 = blk.insts.get_or_panic(blk.insts.len() - 2);
+            let mov1 = blk.insts.get_or_panic(blk.insts.len() - 1);
+            testing::expect(is_vreg(mov0.rd));
+            testing::expect(is_vreg(mov1.rd));
+        }
+
+        let allocation = try allocate_named(allocator, &var box_fn, arch, box_sym);
+        defer allocation.deinit(allocator);
+        testing::expect_equal<i64>(0, box_fn.slots.get_or_panic(slot).size);
+        testing::expect(!box_fn.has_live_slots());
+        testing::expect(try has_cycle(allocator, &box_fn));
+
+        var out = new_out(allocator, format);
+        defer out.deinit(allocator);
+        out.obj.x86 = is_x86(arch);
+        try out.obj.enter(allocator, &var syms, SectionKind::Text);
+        try begin_symbol(allocator, &var out, &box_fn, box_sym, ir::empty_name(), &syms);
+        if is_x86(arch) {
+            try amd64_print_function(allocator, &var out, &var box_fn, &allocation, &syms, arch, format);
+        } else {
+            try print_function(allocator, &var out, &var box_fn, &allocation, &syms);
+        }
+        try out.obj.end_function(allocator);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
     }
 }
