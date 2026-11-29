@@ -15,36 +15,20 @@ import std::mem;
 import std::string;
 
 pub fn (self: &var Lowerer) lower(
-    tree: &var ast::Ast,
+    var tree_r: mem::Region, tree: &var ast::Ast,
     program: &ast::Program,
     std_errors: &project::StdErrorCodes,
     sources: &source::SourceMap
 ) -> !?diagnostic::Diagnostic {
-    if try self.lower_module(var tree, program, std_errors, sources) {
-        return self.take_failure();
-    }
-    var category = string::new(self.allocator);
-    defer category.deinit(self.allocator);
-    var message = string::new(self.allocator);
-    defer message.deinit(self.allocator);
-    var severity = diagnostic::Severity::Error;
-    var span = ast::zero_span();
-    var has_error = false;
-    region r(mem::allocator_backing(self.allocator)) {
-        if try verify_in_region(var r, self.module) |failed| {
-            severity = failed.severity;
-            span = failed.span;
-            let cat_bytes = failed.category.as_bytes();
-            let msg_bytes = failed.message.as_bytes();
-            try category.append_bytes(self.allocator, cat_bytes);
-            try message.append_bytes(self.allocator, msg_bytes);
-            has_error = true;
+    if try self.lower_module(var tree_r, var tree, program, std_errors, sources) {
+        if self.take_failure() |var failed| {
+            defer failed.deinit(self.allocator);
+            return failed.clone_in(var tree_r);
         }
+        return null;
     }
-    if has_error {
-        let cat_bytes = category.as_bytes();
-        let msg_bytes = message.as_bytes();
-        return try diagnostic::new(self.allocator, severity, cat_bytes, span, msg_bytes);
+    if try verify_in_region(var tree_r, self.module) |failed| {
+        return move failed;
     }
     return null;
 }
@@ -261,7 +245,6 @@ pub struct Lowerer {
     allocator: Allocator,
     target: stdtarget::Target,
     pub module: Module,
-    types: typ::Table,
     common: CommonNames,
     value_names: array::Array<Name>,
     text_cache: array::Array<TextCacheEntry>,
@@ -381,10 +364,24 @@ pub fn new_lowerer_for_target(
     var module = try new_module(allocator);
     errdefer module.deinit(allocator);
     let common = try intern_common(var module.names);
-    let deinit_owners = try ast::deinit_owners(allocator, tree, program);
+    var deinit_owners = map::new<[]u8, bool>(allocator);
     errdefer deinit_owners.deinit(allocator);
-    let release_allocators = try ast::release_names_allocator(allocator, tree, program);
+    var release_allocators = map::new<[]u8, bool>(allocator);
     errdefer release_allocators.deinit(allocator);
+    region scratch(mem::allocator_backing(allocator)) {
+        let tmp_owners = ast::deinit_owners(var scratch, tree, program);
+        var oidx = 0;
+        while tmp_owners.key_at(oidx) |k| {
+            oidx = oidx + 1;
+            try deinit_owners.insert(allocator, k, true);
+        }
+        let tmp_release = ast::release_names_allocator(var scratch, tree, program);
+        var ridx = 0;
+        while tmp_release.key_at(ridx) |k| {
+            ridx = ridx + 1;
+            try release_allocators.insert(allocator, k, true);
+        }
+    }
     var envs = new_env_store(allocator);
     errdefer envs.deinit(allocator);
     let env = try envs.new_env();
@@ -461,7 +458,6 @@ pub fn new_lowerer_for_target(
         allocator: allocator,
         target: target,
         module: move module,
-        types: typ::new(allocator),
         common: common,
         value_names: array::new<Name>(allocator),
         text_cache: array::new<TextCacheEntry>(allocator),
@@ -681,8 +677,11 @@ fn (var self: Lowerer) function_facts(let tree: ast::Ast, let function: ast::Fun
 }
 
 fn (var self: Lowerer) intern_type(let tree: ast::Ast, value: typ::Type) -> !Name {
-    let rendered = try typ::render(self.allocator, &tree.types, value);
-    return self.module.names.intern_owned(move rendered);
+    region r(mem::allocator_backing(self.allocator)) {
+        let rendered = typ::render(var r, tree.types, value);
+        let bytes = rendered.as_bytes();
+        return self.module.names.intern(bytes);
+    }
 }
 
 fn (var self: Lowerer) copy_retired(let checker: ownership::Checker) -> !void {
@@ -773,12 +772,12 @@ fn (let self: Lowerer) retired_for_try(
 }
 
 fn (var self: Lowerer) lower_module(
-    var tree: ast::Ast,
+    var tree_r: mem::Region, var tree: ast::Ast,
     let program: ast::Program,
     let std_errors: project::StdErrorCodes,
     let sources: source::SourceMap
 ) -> !bool {
-    if try self.collect_decls(var tree, program, std_errors) {
+    if try self.collect_decls(var tree_r, var tree, program, std_errors) {
         return true;
     }
     region r(mem::allocator_backing(self.allocator)) {
@@ -795,20 +794,20 @@ fn (var self: Lowerer) lower_module(
                 let _ = std.put(var r, name_id(name), handle);
                 continue;
             }
-            if try self.lower_function_named(var tree, handle, name) {
+            if try self.lower_function_named(var tree_r, var tree, handle, name) {
                 return true;
             }
         }
-        if try self.lower_tests(var tree, sources) {
+        if try self.lower_tests(var tree_r, var tree, sources) {
             return true;
         }
-        return self.lower_reached(var r, var tree, var std);
+        return self.lower_reached(var r, var tree_r, var tree, var std);
     }
 }
 
 fn (var self: Lowerer) lower_reached(
     var r: mem::Region,
-    var tree: ast::Ast,
+    var tree_r: mem::Region, var tree: ast::Ast,
     var std: map::Map<i64, FactsHandle>
 ) -> !bool {
     var scanned = 0;
@@ -828,13 +827,13 @@ fn (var self: Lowerer) lower_reached(
             next = next + 1;
             let facts = self.decl_facts.at(handle.node);
             let name = facts.name;
-            if try self.lower_function_named(var tree, handle, name) {
+            if try self.lower_function_named(var tree_r, var tree, handle, name) {
                 return true;
             }
             continue;
         }
         if self.pending_next < self.pending.len() {
-            if try self.lower_pending_generics(var tree) {
+            if try self.lower_pending_generics(var tree_r, var tree) {
                 return true;
             }
             continue;
@@ -883,7 +882,7 @@ fn (let self: Lowerer) queue_reached_std(
 }
 
 fn (var self: Lowerer) lower_tests(
-    var tree: ast::Ast,
+    var tree_r: mem::Region, var tree: ast::Ast,
     let sources: source::SourceMap
 ) -> !bool {
     var index = 0;
@@ -908,7 +907,7 @@ fn (var self: Lowerer) lower_tests(
         };
         self.current_test_module = test.module;
         let handle = FactsHandle { node: try self.decl_facts.add(self.allocator, move facts) };
-        if try self.lower_function_named(var tree, handle, test.symbol) {
+        if try self.lower_function_named(var tree_r, var tree, handle, test.symbol) {
             return true;
         }
         self.test_name = empty_name();
@@ -950,7 +949,7 @@ fn (var self: Lowerer) emit_test_begin() -> !void {
 }
 
 fn (var self: Lowerer) collect_decls(
-    var tree: ast::Ast,
+    var tree_r: mem::Region, var tree: ast::Ast,
     let program: ast::Program,
     let std_errors: project::StdErrorCodes
 ) -> !bool {
@@ -1477,8 +1476,11 @@ fn (var self: Lowerer) ensure_struct_instance(let tree: ast::Ast, raw: Name) -> 
 }
 
 fn (var self: Lowerer) resolve_element_forms(let tree: ast::Ast, value: typ::Type) -> !Name {
-    let resolved = try stdmeta::resolve_element_type_forms(self.allocator, &tree.types, value);
-    return self.module.names.intern_owned(move resolved);
+    region r(mem::allocator_backing(self.allocator)) {
+        let resolved = stdmeta::resolve_element_type_forms(var r, tree.types, value);
+        let bytes = resolved.as_bytes();
+        return self.module.names.intern(bytes);
+    }
 }
 
 fn (var self: Lowerer) lower_signature(decl: FactsHandle) -> !SignatureHandle {
@@ -1845,7 +1847,7 @@ fn (var self: Lowerer) bind_param_read_storage(decl: FactsHandle, signature: Sig
 }
 
 fn (var self: Lowerer) lower_function_named(
-    var tree: ast::Ast,
+    var tree_r: mem::Region, var tree: ast::Ast,
     decl: FactsHandle,
     name: Name
 ) -> !bool {
@@ -1897,7 +1899,7 @@ fn (var self: Lowerer) lower_function_named(
     try self.module.functions.append(self.allocator, self.current);
     self.envs.reset();
     self.env = try self.envs.new_env();
-    if try self.mutably_borrowed_locals(var tree, decl) {
+    if try self.mutably_borrowed_locals(var tree_r, var tree, decl) {
         return true;
     }
     self.next_value = 0;
@@ -1958,7 +1960,7 @@ fn (var self: Lowerer) lower_function_named(
         try self.emit_test_begin();
     }
     if self.decl_body(decl) |body| {
-        if try self.lower_block(var tree, body) {
+        if try self.lower_block(var tree_r, var tree, body) {
             return true;
         }
     }
@@ -2033,31 +2035,31 @@ fn (var self: Lowerer) lower_return_type(name: Name) -> !Name {
     if is_empty(name) or !self.module.names.is_reference_type(name) {
         return self.return_type(name);
     }
-    let parsed = try self.parse_type(name);
     var is_borrow = false;
     var mutable = false;
     var elem_name = empty_name();
-    match typ::root_node(&self.types, parsed) {
-        Borrow(borrow) => {
-            is_borrow = true;
-            mutable = borrow.mutable;
-            let elem = typ::child_type(parsed, borrow.elem);
-            let rendered = try typ::render(self.allocator, &self.types, elem);
-            elem_name = try self.module.names.intern_owned(move rendered);
-        },
-        _ => {},
+    region r(mem::allocator_backing(self.allocator)) {
+        let copied = self.module.names.copy_in(var r, name);
+        let bytes = copied.as_bytes();
+        var types = typ::new(var r);
+        let parsed = try types.parse(var r, bytes);
+        match typ::root_node(&types, parsed) {
+            Borrow(borrow) => {
+                is_borrow = true;
+                mutable = borrow.mutable;
+                let elem = typ::child_type(parsed, borrow.elem);
+                let rendered = typ::render(var r, types, elem);
+                let rendered_bytes = rendered.as_bytes();
+                elem_name = try self.module.names.intern(rendered_bytes);
+            },
+            _ => {},
+        }
     }
     if !is_borrow {
         return self.return_type(name);
     }
     let spelling = try self.borrow_ir_type(elem_name, mutable);
     return self.return_type(spelling);
-}
-
-fn (var self: Lowerer) parse_type(name: Name) -> !typ::Type {
-    let retained = name_text(&self.module.names, name);
-    let bytes = retained.as_bytes();
-    return self.types.parse(bytes);
 }
 
 fn (var self: Lowerer) resolve_bound_type(name: Name) -> !Name {

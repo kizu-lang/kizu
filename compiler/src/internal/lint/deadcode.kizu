@@ -9,7 +9,6 @@ import compiler::internal::stdtarget;
 import compiler::internal::typ;
 import compiler::internal::types;
 import std::array;
-import std::fs;
 import std::map;
 import std::mem;
 import std::string;
@@ -66,7 +65,6 @@ struct FixRemoval {
 }
 
 struct DeadCodeAnalyzer {
-    allocator: Allocator,
     decls: array::Array<TopDecl>,
     by_qualified: map::Map<[]u8, i64>,
     by_selection: map::Map<i64, map::Map<i64, i64>>,
@@ -79,9 +77,8 @@ struct DeadCodeAnalyzer {
     reachable: array::Array<bool>,
 }
 
-fn new_dead_code_analyzer(allocator: Allocator, var r: mem::Region) -> DeadCodeAnalyzer {
+fn new_dead_code_analyzer(var r: mem::Region) -> DeadCodeAnalyzer {
     return DeadCodeAnalyzer {
-        allocator: allocator,
         decls: array::in_region<TopDecl>(var r),
         by_qualified: map::in_region<[]u8, i64>(var r),
         by_selection: map::in_region<i64, map::Map<i64, i64>>(var r),
@@ -136,7 +133,6 @@ fn decl_has_static_params(signature: &ast::FunctionSignature) -> bool {
 
 fn collect_orphaned_import_removals(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     loader_sources: &source::SourceMap,
     parse_diagnostics: &array::Array<diagnostic::Diagnostic>,
@@ -170,9 +166,21 @@ fn collect_orphaned_import_removals(
     return;
 }
 
+fn load_package_graph(
+    var r: mem::Region,
+    var loader: project::Loader,
+    tree: &var ast::Ast,
+    let graph: project::Graph,
+    is_std_pkg: bool
+) -> !project::LoadResult {
+    if is_std_pkg {
+        return loader.load_std_package(var r, tree, graph, true);
+    }
+    return loader.load_test_program(var r, tree, graph);
+}
+
 fn analyze_package_dead_code(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     lib_dir: []u8,
     pkg_root: []u8,
@@ -184,9 +192,8 @@ fn analyze_package_dead_code(
 ) -> !void {
     let manifest_path = join_path_in(var r, pkg_root, "kizu.toml");
     let manifest_bytes = manifest_path.as_bytes();
-    let manifest_text = fs::read_file(io, allocator, manifest_bytes, mem::Limit::Unlimited) catch
+    let manifest_text = fsutil::read_file(io, var r, manifest_bytes, mem::Limit::Unlimited) catch
         return;
-    defer manifest_text.deinit(allocator);
     let manifest_text_bytes = manifest_text.as_bytes();
     let parsed_manifest = manifest::parse_std_manifest_in(var r, manifest_text_bytes);
     match parsed_manifest {
@@ -194,38 +201,22 @@ fn analyze_package_dead_code(
         Manifest(found) => {
             let pkg_name = found.package_name.as_bytes();
             let is_std_pkg = mem::equal_bytes(pkg_name, "std");
-            var tree = ast::new(allocator);
-            defer tree.deinit(allocator);
+            var tree = ast::new(var r);
             tree.locate_names = true;
             var loader = project::new_loader(io, var r, lib_dir);
             let resolved = try project::resolve_modules(
                 io, var r, pkg_root, found, var loader.inputs
             );
             match resolved {
-                Error(err) => {
-                    var failed = move err;
-                    failed.deinit(allocator);
-                    return;
-                },
+                Error(_) => return,
                 Graph(graph) => {
-                    let loaded = if is_std_pkg {
-                        try loader.load_std_package(var r, &var tree, graph, true)
-                    } else {
-                        try loader.load_test_program(var r, &var tree, graph)
-                    };
+                    let loaded = try load_package_graph(var r, var loader, &var tree, graph, is_std_pkg);
                     match loaded {
-                        Error(err) => {
-                            var failed = move err;
-                            failed.deinit(allocator);
-                            return;
-                        },
+                        Error(_) => return,
                         Program(program) => {
-                            var owned_program = move program;
-                            defer owned_program.deinit(allocator);
                             if !collect_diagnostics {
                                 try collect_orphaned_import_removals(
                                     io,
-                                    allocator,
                                     var r,
                                     &loader.sources,
                                     &loader.parse_diagnostics,
@@ -235,10 +226,9 @@ fn analyze_package_dead_code(
                             }
                             try analyze_loaded_program(
                                 io,
-                                allocator,
                                 var r,
                                 &var tree,
-                                &owned_program,
+                                &program,
                                 &loader.sources,
                                 pkg_name,
                                 true,
@@ -259,7 +249,6 @@ fn analyze_package_dead_code(
 
 fn analyze_standalone_dead_code(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     lib_dir: []u8,
     file: []u8,
@@ -272,30 +261,30 @@ fn analyze_standalone_dead_code(
     let text = fsutil::read_file(io, var r, file, mem::Limit::Unlimited) catch
         return;
     let text_bytes = text.as_bytes();
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
+    var tree = ast::new(var r);
     tree.locate_names = true;
     var loader = project::new_loader(io, var r, lib_dir);
     let loaded = try loader.load_source(var r, &var tree, file, text_bytes);
-    return finish_standalone_dead_code(
-        io,
-        allocator,
-        var r,
-        &var tree,
-        move loaded,
-        &loader.sources,
-        &loader.parse_diagnostics,
-        requested_sources,
-        modified_files,
-        collect_diagnostics,
-        diagnostics,
-        var removals
-    );
+    match loaded {
+        Error(_) => return,
+        Program(program) => return finish_standalone_dead_code(
+            io,
+            var r,
+            &var tree,
+            &program,
+            &loader.sources,
+            &loader.parse_diagnostics,
+            requested_sources,
+            modified_files,
+            collect_diagnostics,
+            diagnostics,
+            var removals
+        ),
+    }
 }
 
 fn analyze_standalone_dead_code_cached(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     lib_dir: []u8,
     file: []u8,
@@ -309,33 +298,33 @@ fn analyze_standalone_dead_code_cached(
     let text = fsutil::read_file(io, var r, file, mem::Limit::Unlimited) catch
         return;
     let text_bytes = text.as_bytes();
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
+    var tree = ast::new(var r);
     tree.locate_names = true;
     var loader = project::new_loader(io, var r, lib_dir);
     let loaded = try loader.load_source_cached(var r, &var tree, file, text_bytes, cached);
-    return finish_standalone_dead_code(
-        io,
-        allocator,
-        var r,
-        &var tree,
-        move loaded,
-        &loader.sources,
-        &loader.parse_diagnostics,
-        requested_sources,
-        modified_files,
-        collect_diagnostics,
-        diagnostics,
-        var removals
-    );
+    match loaded {
+        Error(_) => return,
+        Program(program) => return finish_standalone_dead_code(
+            io,
+            var r,
+            &var tree,
+            &program,
+            &loader.sources,
+            &loader.parse_diagnostics,
+            requested_sources,
+            modified_files,
+            collect_diagnostics,
+            diagnostics,
+            var removals
+        ),
+    }
 }
 
 fn finish_standalone_dead_code(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     tree: &var ast::Ast,
-    loaded: project::LoadResult,
+    program: &ast::Program,
     loader_sources: &source::SourceMap,
     parse_diagnostics: &array::Array<diagnostic::Diagnostic>,
     let requested_sources: map::Map<[]u8, source::SourceId>,
@@ -344,44 +333,31 @@ fn finish_standalone_dead_code(
     diagnostics: &var array::Array<diagnostic::Diagnostic>,
     var removals: array::Array<FixRemoval>
 ) -> !void {
-    match loaded {
-        Error(err) => {
-            var failed = move err;
-            failed.deinit(allocator);
-            return;
-        },
-        Program(program) => {
-            var owned_program = move program;
-            defer owned_program.deinit(allocator);
-            if !collect_diagnostics {
-                try collect_orphaned_import_removals(
-                    io,
-                    allocator,
-                    var r,
-                    loader_sources,
-                    parse_diagnostics,
-                    modified_files,
-                    var removals
-                );
-            }
-            try analyze_loaded_program(
-                io,
-                allocator,
-                var r,
-                tree,
-                &owned_program,
-                loader_sources,
-                "",
-                false,
-                false,
-                requested_sources,
-                collect_diagnostics,
-                diagnostics,
-                var removals
-            );
-            return;
-        },
+    if !collect_diagnostics {
+        try collect_orphaned_import_removals(
+            io,
+            var r,
+            loader_sources,
+            parse_diagnostics,
+            modified_files,
+            var removals
+        );
     }
+    try analyze_loaded_program(
+        io,
+        var r,
+        tree,
+        program,
+        loader_sources,
+        "",
+        false,
+        false,
+        requested_sources,
+        collect_diagnostics,
+        diagnostics,
+        var removals
+    );
+    return;
 }
 
 fn program_has_gpu_kernel(tree: &ast::Ast, program: &ast::Program) -> bool {
@@ -404,7 +380,6 @@ fn program_has_gpu_kernel(tree: &ast::Ast, program: &ast::Program) -> bool {
 
 fn analyze_loaded_program(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     tree: &var ast::Ast,
     program: &ast::Program,
@@ -421,10 +396,10 @@ fn analyze_loaded_program(
     let has_gpu = program_has_gpu_kernel(tree, program);
 
     region work(r) {
-        let checked = try types::check_for_lint_in_region(var work, allocator, var tree, program, target);
+        let checked = try types::check_for_lint_in_region(var work, var tree, program, target);
         var gpu_checked = array::in_region<types::IndexedCheck>(var work);
         if has_gpu {
-            let gpu_run = try types::check_for_lint_in_region(var work, allocator, var tree, program, stdtarget::Target::GpuMetal);
+            let gpu_run = try types::check_for_lint_in_region(var work, var tree, program, stdtarget::Target::GpuMetal);
             gpu_checked.push(var work, move gpu_run);
         }
         var source_to_caller = map::in_region<i64, source::SourceId>(var work);
@@ -442,7 +417,7 @@ fn analyze_loaded_program(
             }
         }
 
-        var analyzer = new_dead_code_analyzer(allocator, var work);
+        var analyzer = new_dead_code_analyzer(var work);
         analyzer.collect_declarations(var work, tree, program, package_name, is_package, is_std_pkg);
         analyzer.index_member_symbols(var work, &checked.index);
         analyzer.add_semantic_edges(var work, &checked.index);
@@ -1281,9 +1256,8 @@ fn (var self: DeadCodeAnalyzer) walk_type_spelling_edges(
     if self.by_qualified.get(spelling) |to_id| {
         self.add_edge(var r, from_id, to_id);
     }
-    var local_types = typ::new(self.allocator);
-    defer local_types.deinit(self.allocator);
-    let parsed = try local_types.parse(spelling);
+    var local_types = typ::new(var r);
+    let parsed = try local_types.parse(var r, spelling);
     self.walk_typ_edges(var r, from_id, &local_types, parsed);
     return;
 }
