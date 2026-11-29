@@ -502,35 +502,32 @@ fn owned_text(allocator: Allocator, bytes: []u8) -> !string::String {
 }
 
 pub fn split_args(
-    allocator: Allocator,
+    var r: mem::Region,
     text: []u8
 ) -> !array::Array<string::String> {
-    var parts = array::new<string::String>(allocator);
-    errdefer parts.deinit(allocator);
-    if try split_args_into(allocator, text, &var parts) |reason| {
+    var parts = array::in_region<string::String>(var r);
+    if split_args_into(var r, text, var parts) |reason| {
         return reason;
     }
     return move parts;
 }
 
 pub fn split_args_optional(
-    allocator: Allocator,
+    var r: mem::Region,
     text: []u8
-) -> !?array::Array<string::String> {
-    var parts = array::new<string::String>(allocator);
-    errdefer parts.deinit(allocator);
-    if try split_args_into(allocator, text, &var parts) |_| {
-        parts.deinit(allocator);
+) -> ?array::Array<string::String> {
+    var parts = array::in_region<string::String>(var r);
+    if split_args_into(var r, text, var parts) |_| {
         return null;
     }
     return move parts;
 }
 
 fn split_args_into(
-    allocator: Allocator,
+    var r: mem::Region,
     text: []u8,
-    parts: &var array::Array<string::String>
-) -> !?Error {
+    var parts: array::Array<string::String>
+) -> ?Error {
     var depth = 0;
     var start = 0;
     var index = 0;
@@ -551,7 +548,8 @@ fn split_args_into(
                     if mem::len(part) == 0 {
                         has_empty = true;
                     }
-                    try parts.append(allocator, try owned_text(allocator, part));
+                    let owned = string::from_bytes_in(var r, part);
+                    parts.push(var r, move owned);
                     start = index + 1;
                 }
             }
@@ -565,7 +563,8 @@ fn split_args_into(
     if mem::len(final_part) == 0 {
         has_empty = true;
     }
-    try parts.append(allocator, try owned_text(allocator, final_part));
+    let owned_final = string::from_bytes_in(var r, final_part);
+    parts.push(var r, move owned_final);
     if has_empty {
         return Error::EmptyStaticArgument;
     }
@@ -1426,64 +1425,99 @@ fn bind_buffer(
     let allocator = builder.allocator;
     let elem = try bind_node(builder, tree, node.elem, env, problem);
     let len = node.len.as_bytes();
-    if mem::len(len) == 0 or !try staticexpr::binds_all(allocator, len, env) {
+    if mem::len(len) == 0 or !staticexpr::binds_all_in(len, env.*) {
         return add_buffer(builder, node, elem);
     }
-    let outcome = try staticexpr::eval(allocator, len, env);
-    match outcome {
-        Value(size) => {
-            if size >= 1 {
-                return builder.add(Node::Buffer(Buffer {
-                    size: size, len: string::new(allocator), elem: elem
-                }));
-            }
-            if problem.len() == 0 {
-                try problem.append_bytes(allocator, "length of `");
-                try append_tree_node(allocator, problem, tree, handle);
-                try problem.append_bytes(allocator, "` is ");
-                try fmt::append_i64(allocator, problem, size);
-                try problem.append_bytes(allocator, "; an array holds at least 1 element");
-            }
-        },
-        Problem(message) => {
-            defer message.deinit(allocator);
-            if problem.len() == 0 {
-                try problem.append_bytes(allocator, "length of `");
-                try append_tree_node(allocator, problem, tree, handle);
-                try problem.append_bytes(allocator, "`: ");
-                let bytes = message.as_bytes();
-                try problem.append_bytes(allocator, bytes);
-            }
-        },
+    region scratch(mem::allocator_backing(allocator)) {
+        let outcome = staticexpr::eval_in(var scratch, len, env.*);
+        match outcome {
+            Value(size) => {
+                if size >= 1 {
+                    return builder.add(Node::Buffer(Buffer {
+                        size: size, len: string::new(allocator), elem: elem
+                    }));
+                }
+                if problem.len() == 0 {
+                    try problem.append_bytes(allocator, "length of `");
+                    try append_tree_node(allocator, problem, tree, handle);
+                    try problem.append_bytes(allocator, "` is ");
+                    try fmt::append_i64(allocator, problem, size);
+                    try problem.append_bytes(allocator, "; an array holds at least 1 element");
+                }
+            },
+            Problem(message) => {
+                if problem.len() == 0 {
+                    try problem.append_bytes(allocator, "length of `");
+                    try append_tree_node(allocator, problem, tree, handle);
+                    try problem.append_bytes(allocator, "`: ");
+                    let bytes = message.as_bytes();
+                    try problem.append_bytes(allocator, bytes);
+                }
+            },
+        }
     }
     return add_buffer(builder, node, elem);
 }
 
-pub fn bind_lengths_text(allocator: Allocator, text: []u8, env: &staticexpr::Env) -> !string::String {
+pub fn bind_lengths_text(var r: mem::Region, text: []u8, let env: staticexpr::Env) -> !string::String {
     if !has_static_length(text) {
-        return owned_text(allocator, text);
+        return string::from_bytes_in(var r, text);
     }
-    var table = new(allocator);
-    defer table.deinit(allocator);
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        var out = string::in_region(var r);
+        try bind_lengths_text_in(var r, alloc, text, env, var out);
+        return move out;
+    }
+}
+
+fn bind_lengths_text_in(var r: mem::Region, alloc: Allocator, text: []u8, let env: staticexpr::Env, var out: string::String) -> !void {
+    var table = new(alloc);
+    defer table.deinit(alloc);
     let parsed = try table.parse(text);
-    let bound = try bind_lengths(&var table, parsed, env);
+    let bound = try bind_lengths(&var table, parsed, &env);
     match bound {
-        Type(value) => return render(allocator, &table, value),
+        Type(value) => {
+            let rendered = try render(alloc, &table, value);
+            defer rendered.deinit(alloc);
+            let bytes = rendered.as_bytes();
+            out.append_bytes_in(var r, bytes);
+            return;
+        },
         Problem(problem) => {
-            problem.deinit(allocator);
-            return owned_text(allocator, text);
+            problem.deinit(alloc);
+            out.append_bytes_in(var r, text);
+            return;
         },
     }
 }
 
-pub fn length_problem(allocator: Allocator, text: []u8, env: &staticexpr::Env) -> !?string::String {
-    var table = new(allocator);
-    defer table.deinit(allocator);
+pub fn length_problem(var r: mem::Region, text: []u8, let env: staticexpr::Env) -> !?string::String {
+    var out = string::in_region(var r);
+    var found = false;
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        found = try length_problem_in(var r, alloc, text, env, var out);
+    }
+    if !found {
+        return null;
+    }
+    return move out;
+}
+
+fn length_problem_in(var r: mem::Region, alloc: Allocator, text: []u8, let env: staticexpr::Env, var out: string::String) -> !bool {
+    var table = new(alloc);
+    defer table.deinit(alloc);
     let parsed = try table.parse(text);
-    let bound = try bind_lengths(&var table, parsed, env);
+    let bound = try bind_lengths(&var table, parsed, &env);
     match bound {
-        Type(_) => return null,
-        Problem(problem) => return move problem,
+        Type(_) => return false,
+        Problem(problem) => {
+            defer problem.deinit(alloc);
+            let bytes = problem.as_bytes();
+            out.append_bytes_in(var r, bytes);
+            return true;
+        },
     }
 }
 
@@ -1502,64 +1536,76 @@ pub fn has_static_length(text: []u8) -> bool {
 }
 
 pub fn substitute_text(
-    allocator: Allocator,
+    var r: mem::Region,
     text: []u8,
-    substitutions: &map::Map<[]u8, []u8>
+    let substitutions: map::Map<[]u8, []u8>
 ) -> !string::String {
     if substitutions.len() == 0 {
-        return owned_text(allocator, text);
+        return string::from_bytes_in(var r, text);
     }
-    var table = new(allocator);
-    defer table.deinit(allocator);
-    let parsed = try table.parse(text);
-    var rendered_substitutions = RenderedSubstitutions {
-        values: map::new<[]u8, string::String>(allocator)
-    };
-    defer rendered_substitutions.deinit(allocator);
-    var index = 0;
-    while substitutions.key_at(index) |name| {
-        if substitutions.get(name) |replacement| {
-            try put_rendered_substitution(allocator, &var table, &var rendered_substitutions.values, name, replacement);
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        var table = new(alloc);
+        defer table.deinit(alloc);
+        let parsed = try table.parse(text);
+        var rendered_substitutions = RenderedSubstitutions {
+            values: map::new<[]u8, string::String>(alloc)
+        };
+        defer rendered_substitutions.deinit(alloc);
+        var index = 0;
+        while substitutions.key_at(index) |name| {
+            if substitutions.get(name) |replacement| {
+                try put_rendered_substitution(alloc, &var table, &var rendered_substitutions.values, name, replacement);
+            }
+            index = index + 1;
         }
-        index = index + 1;
+        let rendered = try render_substituted(alloc,
+            &table,
+            parsed,
+            &rendered_substitutions
+        );
+        defer rendered.deinit(alloc);
+        let bytes = rendered.as_bytes();
+        return string::from_bytes_in(var r, bytes);
     }
-    return render_substituted(allocator,
-        &table,
-        parsed,
-        &rendered_substitutions
-    );
 }
 
 pub fn substitute_owned_text(
-    allocator: Allocator,
+    var r: mem::Region,
     text: []u8,
-    names: &array::Array<string::String>,
-    replacements: &array::Array<string::String>
+    let names: array::Array<string::String>,
+    let replacements: array::Array<string::String>
 ) -> !string::String {
     if names.len() == 0 or names.len() != replacements.len() {
-        return owned_text(allocator, text);
+        return string::from_bytes_in(var r, text);
     }
-    var table = new(allocator);
-    defer table.deinit(allocator);
-    let parsed = try table.parse(text);
-    var rendered_substitutions = RenderedSubstitutions {
-        values: map::new<[]u8, string::String>(allocator)
-    };
-    defer rendered_substitutions.deinit(allocator);
-    var index = 0;
-    while names.at(index) |name| {
-        if replacements.at(index) |replacement| {
-            let name_bytes = name.as_bytes();
-            let replacement_bytes = replacement.as_bytes();
-            try put_rendered_substitution(allocator, &var table, &var rendered_substitutions.values, name_bytes, replacement_bytes);
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        var table = new(alloc);
+        defer table.deinit(alloc);
+        let parsed = try table.parse(text);
+        var rendered_substitutions = RenderedSubstitutions {
+            values: map::new<[]u8, string::String>(alloc)
+        };
+        defer rendered_substitutions.deinit(alloc);
+        var index = 0;
+        while names.at(index) |name| {
+            if replacements.at(index) |replacement| {
+                let name_bytes = name.as_bytes();
+                let replacement_bytes = replacement.as_bytes();
+                try put_rendered_substitution(alloc, &var table, &var rendered_substitutions.values, name_bytes, replacement_bytes);
+            }
+            index = index + 1;
         }
-        index = index + 1;
+        let rendered = try render_substituted(alloc,
+            &table,
+            parsed,
+            &rendered_substitutions
+        );
+        defer rendered.deinit(alloc);
+        let bytes = rendered.as_bytes();
+        return string::from_bytes_in(var r, bytes);
     }
-    return render_substituted(allocator,
-        &table,
-        parsed,
-        &rendered_substitutions
-    );
 }
 
 fn put_rendered_substitution(allocator: Allocator, table: &var Table, values: &var map::Map<[]u8, string::String>, name: []u8, replacement: []u8) -> !void {
@@ -1664,15 +1710,19 @@ pub fn clean_float_literal(allocator: Allocator, text: []u8) -> !string::String 
     return move out;
 }
 
-pub fn parse_float_literal(allocator: Allocator, text: []u8) -> !?f64 {
+pub fn parse_float_literal(var r: mem::Region, text: []u8) -> ?f64 {
     if hex_float_spelling(text) {
         return stdmath::parse_literal(text);
     }
-    let value = try float::parse(allocator, text) orelse return null;
-    if float::is_infinite(value) {
-        return null;
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        let parsed = float::parse(alloc, text) catch return null;
+        let value = parsed orelse return null;
+        if float::is_infinite(value) {
+            return null;
+        }
+        return value;
     }
-    return value;
 }
 
 fn hex_float_spelling(text: []u8) -> bool {
