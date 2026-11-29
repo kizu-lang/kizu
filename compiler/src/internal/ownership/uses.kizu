@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import std::array;
 import std::map;
+import std::mem;
 
 pub struct IdentUses {
     ranges: array::Array<UseRange>,
@@ -15,32 +16,18 @@ struct UseRange {
     len: i64,
 }
 
-fn new_ident_uses(allocator: Allocator) -> IdentUses {
+fn new_ident_uses(var r: mem::Region) -> IdentUses {
     return IdentUses {
-        ranges: array::new<UseRange>(allocator),
-        has_range: array::new<bool>(allocator),
-        texts: array::new<ast::Text>(allocator),
-        last_use_maps: array::new<map::Map<[]u8, i64>>(allocator),
-        scratch_names: array::new<ast::Text>(allocator)
+        ranges: array::in_region<UseRange>(var r),
+        has_range: array::in_region<bool>(var r),
+        texts: array::in_region<ast::Text>(var r),
+        last_use_maps: array::in_region<map::Map<[]u8, i64>>(var r),
+        scratch_names: array::in_region<ast::Text>(var r)
     };
 }
 
-fn (self: IdentUses) deinit(allocator: Allocator) -> void {
-    self.ranges.deinit(allocator);
-    self.has_range.deinit(allocator);
-    self.texts.deinit(allocator);
-    self.last_use_maps.deinit(allocator);
-    self.scratch_names.deinit(allocator);
-    return;
-}
-
-fn (self: &var IdentUses) compute_block_last_uses(
-    allocator: Allocator,
-    tree: &ast::Ast,
-    block: ast::Block
-) -> !i64 {
-    var last_uses = map::new<[]u8, i64>(allocator);
-    errdefer last_uses.deinit(allocator);
+fn (var self: IdentUses) compute_block_last_uses(var r: mem::Region, let tree: ast::Ast, block: ast::Block) -> i64 {
+    var last_uses = map::in_region<[]u8, i64>(var r);
     let names_base = self.scratch_names.len();
     let count = block_len(tree, block);
     var index = 0;
@@ -50,11 +37,11 @@ fn (self: &var IdentUses) compute_block_last_uses(
             at = count;
         }
         var name_index = self.scratch_names.len();
-        try self.stmt(allocator, tree, statement);
+        self.stmt(var r, tree, statement);
         while self.scratch_names.get(name_index) |name| {
             let retained = tree.texts.at(name.node);
             let bytes = retained.as_bytes();
-            try record_use(allocator, &var last_uses, bytes, at, count);
+            record_use(var r, var last_uses, bytes, at, count);
             name_index = name_index + 1;
         }
         index = index + 1;
@@ -63,22 +50,22 @@ fn (self: &var IdentUses) compute_block_last_uses(
         let _ = self.scratch_names.pop();
     }
     let idx = self.last_use_maps.len();
-    try self.last_use_maps.append(allocator, move last_uses);
+    self.last_use_maps.push(var r, move last_uses);
     return idx;
 }
 
-fn (self: &var IdentUses) release_last_uses(allocator: Allocator, idx: i64) -> void {
+fn (var self: IdentUses) release_last_uses(var r: mem::Region, idx: i64) -> void {
+    let _ = r.chunk_count();
     if idx < 0 {
         return;
     }
     while self.last_use_maps.len() > idx {
-        let item = self.last_use_maps.pop_or_panic();
-        item.deinit(allocator);
+        if self.last_use_maps.pop() |_| {}
     }
     return;
 }
 
-fn cleanup_stmt(tree: &ast::Ast, statement: ast::Statement) -> bool {
+fn cleanup_stmt(let tree: ast::Ast, statement: ast::Statement) -> bool {
     match tree.statements.at(statement.node) {
         Defer(_) => return true,
         ErrDefer(_) => return true,
@@ -86,7 +73,7 @@ fn cleanup_stmt(tree: &ast::Ast, statement: ast::Statement) -> bool {
     }
 }
 
-fn record_use(allocator: Allocator, out: &var map::Map<[]u8, i64>, name: []u8, at: i64, count: i64) -> !void {
+fn record_use(var r: mem::Region, var out: map::Map<[]u8, i64>, name: []u8, at: i64, count: i64) -> void {
     if out.at_mut(name) |slot| {
         if slot.* >= count {
             return;
@@ -94,68 +81,65 @@ fn record_use(allocator: Allocator, out: &var map::Map<[]u8, i64>, name: []u8, a
         slot.* = at;
         return;
     }
-    return out.insert(allocator, name, at);
+    let _ = out.put(var r, name, at);
+    return;
 }
 
-fn (self: &var IdentUses) stmt(
-    allocator: Allocator,
-    tree: &ast::Ast,
-    statement: ast::Statement
-) -> !void {
+fn (var self: IdentUses) stmt(var r: mem::Region, let tree: ast::Ast, statement: ast::Statement) -> void {
     match tree.statements.at(statement.node) {
-        Let(value) => return self.expr(allocator, tree, value.value),
+        Let(value) => return self.expr(var r, tree, value.value),
         Assign(value) => {
-            try self.expr(allocator, tree, value.value);
-            return self.expr(allocator, tree, value.target);
+            self.expr(var r, tree, value.value);
+            return self.expr(var r, tree, value.target);
         },
         Return(value) => {
             if value.value |returned| {
-                return self.expr(allocator, tree, returned);
+                return self.expr(var r, tree, returned);
             }
             return;
         },
-        Defer(value) => return self.expr(allocator, tree, value.expr),
-        ErrDefer(value) => return self.expr(allocator, tree, value.expr),
-        Expr(value) => return self.expr(allocator, tree, value.expr),
+        Defer(value) => return self.expr(var r, tree, value.expr),
+        ErrDefer(value) => return self.expr(var r, tree, value.expr),
+        Expr(value) => return self.expr(var r, tree, value.expr),
         If(value) => {
-            try self.expr(allocator, tree, value.condition);
-            try self.block(allocator, tree, value.consequence);
+            self.expr(var r, tree, value.condition);
+            self.block(var r, tree, value.consequence);
             if value.alternative |alternative| {
-                return self.block(allocator, tree, alternative);
+                return self.block(var r, tree, alternative);
             }
             return;
         },
         While(value) => {
-            try self.expr(allocator, tree, value.condition);
-            return self.block(allocator, tree, value.body);
+            self.expr(var r, tree, value.condition);
+            return self.block(var r, tree, value.body);
         },
         With(value) => {
-            try self.expr(allocator, tree, value.target);
-            return self.block(allocator, tree, value.body);
+            self.expr(var r, tree, value.target);
+            return self.block(var r, tree, value.body);
         },
         Region(value) => {
-            try self.expr(allocator, tree, value.source);
-            return self.block(allocator, tree, value.body);
+            self.expr(var r, tree, value.source);
+            return self.block(var r, tree, value.body);
         },
         For(value) => {
-            try self.expr(allocator, tree, value.start);
-            try self.expr(allocator, tree, value.end);
-            return self.block(allocator, tree, value.body);
+            self.expr(var r, tree, value.start);
+            self.expr(var r, tree, value.end);
+            return self.block(var r, tree, value.body);
         },
         Match(value) => {
-            try self.expr(allocator, tree, value.value);
+            self.expr(var r, tree, value.value);
             var index = 0;
             while value.arms.get(index) |arm| {
-                try self.stmt(allocator, tree, arm.body);
+                self.stmt(var r, tree, arm.body);
                 index = index + 1;
             }
             return;
         },
         ComptimeIf(value) => {
-            try self.expr(allocator, tree, value.condition);
-            try self.block(allocator, tree, value.consequence);
+            self.expr(var r, tree, value.condition);
+            self.block(var r, tree, value.consequence);
             if value.alternative |alternative| {
-                return self.block(allocator, tree, alternative);
+                return self.block(var r, tree, alternative);
             }
             return;
         },
@@ -163,29 +147,25 @@ fn (self: &var IdentUses) stmt(
     }
 }
 
-fn (self: &var IdentUses) block(
-    allocator: Allocator,
-    tree: &ast::Ast,
-    block: ast::Block
-) -> !void {
-    let range = try self.block_range(allocator, tree, block);
+fn (var self: IdentUses) block(var r: mem::Region, let tree: ast::Ast, block: ast::Block) -> void {
+    let range = self.block_range(var r, tree, block);
     var index = 0;
     while index < range.len {
-        try self.scratch_names.append(allocator, self.texts.get_or_panic(range.start + index));
+        self.scratch_names.push(var r, self.texts.get_or_panic(range.start + index));
         index = index + 1;
     }
     return;
 }
 
-fn (self: &var IdentUses) ensure_range_slot(allocator: Allocator, id: i64) -> !void {
+fn (var self: IdentUses) ensure_range_slot(var r: mem::Region, id: i64) -> void {
     while self.has_range.len() <= id {
-        try self.has_range.append(allocator, false);
-        try self.ranges.append(allocator, UseRange { start: 0, len: 0 });
+        self.has_range.push(var r, false);
+        self.ranges.push(var r, UseRange { start: 0, len: 0 });
     }
     return;
 }
 
-fn (self: &var IdentUses) block_range(allocator: Allocator, tree: &ast::Ast, block: ast::Block) -> !UseRange {
+fn (var self: IdentUses) block_range(var r: mem::Region, let tree: ast::Ast, block: ast::Block) -> UseRange {
     var id = -1;
     match tree.statements.at(block.node) {
         Block(value) => {
@@ -199,11 +179,10 @@ fn (self: &var IdentUses) block_range(allocator: Allocator, tree: &ast::Ast, blo
     let names_base = self.scratch_names.len();
     var index = 0;
     while block_statement_at(tree, block, index) |statement| {
-        try self.stmt(allocator, tree, statement);
+        self.stmt(var r, tree, statement);
         index = index + 1;
     }
-    var seen = map::new<[]u8, bool>(allocator);
-    defer seen.deinit(allocator);
+    var seen = map::in_region<[]u8, bool>(var r);
     let start = self.texts.len();
     var scan = names_base;
     while scan < self.scratch_names.len() {
@@ -211,8 +190,8 @@ fn (self: &var IdentUses) block_range(allocator: Allocator, tree: &ast::Ast, blo
         let retained = tree.texts.at(name.node);
         let bytes = retained.as_bytes();
         if !seen.contains(bytes) {
-            try seen.insert(allocator, bytes, true);
-            try self.texts.append(allocator, name);
+            let _ = seen.put(var r, bytes, true);
+            self.texts.push(var r, name);
         }
         scan = scan + 1;
     }
@@ -221,53 +200,49 @@ fn (self: &var IdentUses) block_range(allocator: Allocator, tree: &ast::Ast, blo
     }
     let range = UseRange { start: start, len: self.texts.len() - start };
     if id >= 0 {
-        try self.ensure_range_slot(allocator, id);
-        try self.has_range.set(id, true);
-        try self.ranges.set(id, range);
+        self.ensure_range_slot(var r, id);
+        if self.has_range.set(id, true) {} else |_| {}
+        if self.ranges.set(id, range) {} else |_| {}
     }
     return range;
 }
 
-fn (self: &var IdentUses) expr(
-    allocator: Allocator,
-    tree: &ast::Ast,
-    expression: ast::Expression
-) -> !void {
+fn (var self: IdentUses) expr(var r: mem::Region, let tree: ast::Ast, expression: ast::Expression) -> void {
     match tree.expressions.at(expression.node) {
-        Unsafe(value) => return self.expr(allocator, tree, value.value),
-        Prefix(value) => return self.expr(allocator, tree, value.right),
-        Ident(value) => return self.scratch_names.append(allocator, value.name),
+        Unsafe(value) => return self.expr(var r, tree, value.value),
+        Prefix(value) => return self.expr(var r, tree, value.right),
+        Ident(value) => return self.scratch_names.push(var r, value.name),
         Binary(value) => {
-            try self.expr(allocator, tree, value.left);
-            return self.expr(allocator, tree, value.right);
+            self.expr(var r, tree, value.left);
+            return self.expr(var r, tree, value.right);
         },
         Call(value) => {
-            try self.expr(allocator, tree, value.callee);
+            self.expr(var r, tree, value.callee);
             let args = tree.expression_lists.at(value.args.node);
             var index = 0;
             while args.get(index) |arg| {
-                try self.expr(allocator, tree, arg);
+                self.expr(var r, tree, arg);
                 index = index + 1;
             }
             return;
         },
-        Cast(value) => return self.expr(allocator, tree, value.value),
-        Try(value) => return self.expr(allocator, tree, value.value),
-        Move(value) => return self.expr(allocator, tree, value.value),
+        Cast(value) => return self.expr(var r, tree, value.value),
+        Try(value) => return self.expr(var r, tree, value.value),
+        Move(value) => return self.expr(var r, tree, value.value),
         StructLiteral(value) => {
             var index = 0;
             while value.fields.get(index) |field| {
-                try self.expr(allocator, tree, field.value);
+                self.expr(var r, tree, field.value);
                 index = index + 1;
             }
             return;
         },
-        Field(value) => return self.expr(allocator, tree, value.receiver),
-        Deref(value) => return self.expr(allocator, tree, value.receiver),
+        Field(value) => return self.expr(var r, tree, value.receiver),
+        Deref(value) => return self.expr(var r, tree, value.receiver),
         VectorLiteral(value) => {
             var index = 0;
             while value.lanes.get(index) |lane| {
-                try self.expr(allocator, tree, lane);
+                self.expr(var r, tree, lane);
                 index = index + 1;
             }
             return;
@@ -275,102 +250,91 @@ fn (self: &var IdentUses) expr(
         BufferLiteral(value) => {
             var index = 0;
             while value.elements.get(index) |element| {
-                try self.expr(allocator, tree, element);
+                self.expr(var r, tree, element);
                 index = index + 1;
             }
             return;
         },
         Index(value) => {
-            try self.expr(allocator, tree, value.target);
+            self.expr(var r, tree, value.target);
             if value.index |present| {
-                try self.expr(allocator, tree, present);
+                self.expr(var r, tree, present);
             }
             if value.start |present| {
-                try self.expr(allocator, tree, present);
+                self.expr(var r, tree, present);
             }
             if value.end |present| {
-                return self.expr(allocator, tree, present);
+                return self.expr(var r, tree, present);
             }
             return;
         },
-        Comptime(value) => return self.expr(allocator, tree, value.expr),
+        Comptime(value) => return self.expr(var r, tree, value.expr),
         If(value) => {
-            try self.expr(allocator, tree, value.condition);
-            try self.block(allocator, tree, value.consequence);
+            self.expr(var r, tree, value.condition);
+            self.block(var r, tree, value.consequence);
             if value.alternative |alternative| {
-                return self.block(allocator, tree, alternative);
+                return self.block(var r, tree, alternative);
             }
             return;
         },
         Match(value) => {
-            try self.expr(allocator, tree, value.value);
+            self.expr(var r, tree, value.value);
             var index = 0;
             while value.arms.get(index) |arm| {
-                try self.stmt(allocator, tree, arm.body);
+                self.stmt(var r, tree, arm.body);
                 index = index + 1;
             }
             return;
         },
         OrelseGuard(value) => {
-            try self.expr(allocator, tree, value.condition);
-            return self.stmt(allocator, tree, value.exit);
+            self.expr(var r, tree, value.condition);
+            return self.stmt(var r, tree, value.exit);
         },
         CatchGuard(value) => {
-            try self.expr(allocator, tree, value.condition);
-            return self.stmt(allocator, tree, value.exit);
+            self.expr(var r, tree, value.condition);
+            return self.stmt(var r, tree, value.exit);
         },
         _ => return,
     }
 }
 
-fn (self: &var Checker) release_last_use_borrows(
-    tree: &ast::Ast,
-    block: ast::Block,
-    env: ScopeHandle,
-    statement_index: i64,
-    last_uses_idx: &var i64
-) -> !void {
+fn (var self: Engine) release_last_use_borrows(var r: mem::Region, let tree: ast::Ast, block: ast::Block, env: ScopeHandle, statement_index: i64, var last_uses_idx: i64) -> void {
     if !self.store.scope_has_borrowers(env) {
         return;
     }
-    if last_uses_idx.* < 0 {
-        last_uses_idx.* = try self.ident_uses.compute_block_last_uses(self.allocator, tree, block);
+    if last_uses_idx < 0 {
+        last_uses_idx = self.ident_uses.compute_block_last_uses(var r, tree, block);
     }
     var index = 0;
     while self.store.scope_borrower_at(env, index) |value| {
         if self.is_local_binding(env, value) and !self.store.binding_direct_mvs(value) {
-            try self.release_if_unused(env, value, statement_index, last_uses_idx.*);
+            self.release_if_unused(var r, env, value, statement_index, last_uses_idx);
         }
         index = index + 1;
     }
-    return self.store.compact_scope_borrowers(env, &self.names);
+    return self.store.compact_scope_borrowers(env, self.names);
 }
 
-fn (self: &var Checker) release_all_scope_borrows(env: ScopeHandle) -> !void {
+fn (var self: Engine) release_all_scope_borrows(var r: mem::Region, env: ScopeHandle) -> void {
     if !self.store.scope_has_borrowers(env) {
         return;
     }
     var index = 0;
     while self.store.scope_borrower_at(env, index) |value| {
         if self.is_local_binding(env, value) {
-            try self.release_if_unused(env, value, 0, -1);
+            self.release_if_unused(var r, env, value, 0, -1);
         }
         index = index + 1;
     }
-    return self.store.compact_scope_borrowers(env, &self.names);
+    return self.store.compact_scope_borrowers(env, self.names);
 }
 
-fn (self: &Checker) is_local_binding(env: ScopeHandle, value: BindingHandle) -> bool {
+fn (let self: Engine) is_local_binding(env: ScopeHandle, value: BindingHandle) -> bool {
     let held = self.lookup_local_name(env, self.store.binding_name(value)) orelse return false;
     return same_binding(held, value);
 }
 
-fn (self: &var Checker) release_if_unused(
-    env: ScopeHandle,
-    value: BindingHandle,
-    statement_index: i64,
-    last_uses_idx: i64
-) -> !void {
+fn (var self: Engine) release_if_unused(var r: mem::Region, env: ScopeHandle, value: BindingHandle, statement_index: i64, last_uses_idx: i64) -> void {
     if !self.store.has_borrow_targets(value) {
         return;
     }
@@ -389,9 +353,9 @@ fn (self: &var Checker) release_if_unused(
     if self.store.has_any_borrow(value) {
         return;
     }
-    try self.release_borrow(value);
+    self.release_borrow(var r, value);
     let base = self.borrow_sources_buf.len();
-    try self.store.take_borrow_targets(value, &var self.borrow_sources_buf);
+    self.store.take_borrow_targets(var r, value, var self.borrow_sources_buf);
     let end = self.borrow_sources_buf.len();
     var index = base;
     while index < end {
@@ -399,7 +363,7 @@ fn (self: &var Checker) release_if_unused(
         index = index + 1;
         let held = self.lookup_local_name(env, self.store.binding_name(source.target)) orelse continue;
         if same_binding(held, source.target) {
-            try self.release_if_unused(env, held, statement_index, last_uses_idx);
+            self.release_if_unused(var r, env, held, statement_index, last_uses_idx);
         }
     }
     while self.borrow_sources_buf.len() > base {
@@ -408,16 +372,16 @@ fn (self: &var Checker) release_if_unused(
     return;
 }
 
-fn (self: &var Checker) release_consumed_borrows(value: BindingHandle) -> !void {
+fn (var self: Engine) release_consumed_borrows(var r: mem::Region, value: BindingHandle) -> void {
     if !self.store.has_borrow_targets(value) or self.store.has_any_borrow(value) {
         return;
     }
-    try self.release_borrow(value);
-    return self.store.clear_borrow_targets(value);
+    self.release_borrow(var r, value);
+    return self.store.clear_borrow_targets(var r, value);
 }
 
-fn (self: &Checker) last_use_of(value: BindingHandle, last_uses_idx: i64) -> ?i64 {
-    let retained = name_text(&self.names, self.store.binding_name(value));
+fn (let self: Engine) last_use_of(value: BindingHandle, last_uses_idx: i64) -> ?i64 {
+    let retained = name_text(self.names, self.store.binding_name(value));
     let bytes = retained.as_bytes();
     if self.ident_uses.last_use_maps.at(last_uses_idx) |last_uses| {
         return last_uses.get(bytes);
