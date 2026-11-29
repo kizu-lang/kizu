@@ -85,6 +85,7 @@ fn (self: &var Selector) select_map(module: &ir::Module, node: &ir::InstrNode) -
             return null;
         },
         MapInsert => return self.select_map_insert(module, node),
+        MapReplace => return self.select_map_replace(module, node),
         MapGet => return self.select_map_lookup(module, node),
         MapAt => return self.select_map_lookup(module, node),
         MapAtMut => return self.select_map_lookup(module, node),
@@ -145,6 +146,71 @@ fn (self: &var Selector) select_map_insert(module: &ir::Module, node: &ir::Instr
     let ok = self.func.new_vreg();
     try self.extend(ok, 0, 1, false);
     try self.bool_result(module, node.result, ok, self.oom);
+    return null;
+}
+
+fn (self: &var Selector) select_map_replace(module: &ir::Module, node: &ir::InstrNode) -> !?diagnostic::Diagnostic {
+    let map_value = node.args.get(0) orelse return try self.fail_op(module, node);
+    let allocator_value = node.args.get(1) orelse return try self.fail_op(module, node);
+    let key = node.args.get(2) orelse return try self.fail_op(module, node);
+    let value = node.args.get(3) orelse return try self.fail_op(module, node);
+    let shape = map_value_shape(module, map_value);
+    if shape.class == Class::Unsupported or shape.class == Class::Void or self.oom < 0 {
+        return try self.fail_op(module, node);
+    }
+    let result_shape = self.shapes.of(module, node.result.type_name);
+    if result_shape.class != Class::Aggregate {
+        return try self.fail_op(module, node);
+    }
+    let result_text = ir::name_text(&module.names, node.result.type_name);
+    let result_bytes = result_text.as_bytes();
+    let opt_bytes = error_union_success_of(result_bytes);
+    let opt_layout = optional_layout_bytes(module, opt_bytes) orelse return try self.fail_op(module, node);
+    let payload_offset = error_payload_offset(opt_layout.shape);
+    let header = try self.header_addr(module, map_value) orelse return try self.fail_op(module, node);
+    let allocator_reg = try self.reg(module, allocator_value) orelse return try self.fail_op(module, node);
+    let key_parts = try self.map_key(module, key) orelse return try self.fail_op(module, node);
+    let slot = try self.new_slot(shape);
+    if !try self.store_value(module, value, shape, slot, 0) {
+        return try self.fail_op(module, node);
+    }
+    var words = array::new<i64>(self.allocator);
+    defer words.deinit(self.allocator);
+    try words.append(self.allocator, allocator_reg);
+    try words.append(self.allocator, header);
+    try words.append(self.allocator, key_parts.reg);
+    try words.append(self.allocator, key_parts.reg2);
+    try words.append(self.allocator, slot);
+    try words.append(self.allocator, try self.imm_reg_nz(shape.size));
+    let count = try self.place_words(&words);
+    try self.call_c("kizu_map_replace", count);
+    let status = self.func.new_vreg();
+    try self.mov(status, 0);
+    let result = try self.new_slot(result_shape);
+    try self.zero_bytes(result, result_shape.size);
+    let oom_block = try self.new_cold_block();
+    let check_old = try self.new_join();
+    let has_old = try self.new_join();
+    let join = try self.new_join();
+    try self.op_imm(MOp::CmpImm, reg_none(), status, 0);
+    self.func.end(self.current, Term::Flags, Cond::Eq, reg_none(), oom_block, check_old);
+    try self.start_block(oom_block);
+    let oom_reg = try self.imm_reg_nz(self.oom);
+    try self.store(oom_reg, result, 0, 8);
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), join, 0 - 1);
+    try self.start_block(check_old);
+    try self.op_imm(MOp::CmpImm, reg_none(), status, 2);
+    self.func.end(self.current, Term::Flags, Cond::Eq, reg_none(), has_old, join);
+    try self.start_block(has_old);
+    let target = try self.add_offset(result, payload_offset + opt_layout.offset);
+    try self.copy_bytes(target, slot, shape.size);
+    if !opt_layout.niche {
+        let one = try self.imm_reg_nz(1);
+        try self.store(one, result, payload_offset, 1);
+    }
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), join, 0 - 1);
+    try self.start_block(join);
+    try self.set_val(node.result.name, fresh_val(result));
     return null;
 }
 
