@@ -460,10 +460,16 @@ fn (self: &var Loader) qualify_function(
         span: decl.signature.span
     };
     errdefer signature.deinit(self.allocator);
+    if decl.signature.receiver and decl.signature.params.len() > 0 {
+        if try self.bind_receiver_static_params(tree, file, decl, &var signature.static_params) |failed| {
+            signature.deinit(self.allocator);
+            return FunctionResult::Failed(move failed);
+        }
+    }
     let group_has_consts = self.groups.at(self.files.at(file).group).has_consts;
     if group_has_consts {
         var static_index = 0;
-        while decl.signature.static_params.at(static_index) |static_param| {
+        while signature.static_params.get(static_index) |static_param| {
             static_index = static_index + 1;
             if try self.reject_const_shadow(tree, file, static_param.name, decl.signature.span) |failed| {
                 signature.deinit(self.allocator);
@@ -517,6 +523,240 @@ fn (self: &var Loader) qualify_function(
         body: body,
         module: module
     });
+}
+
+fn (self: &var Loader) bind_receiver_static_params(
+    tree: &var ast::Ast,
+    file: arena::Handle<ModuleFile>,
+    decl: &ast::FunctionDecl,
+    out: &var array::Array<ast::StaticParam>
+) -> !?diagnostic::Diagnostic {
+    let receiver_type = unwrap_receiver_type(&tree.types, decl.signature.params.get_or_panic(0).type_name);
+    var recv_params = array::new<string::String>(self.allocator);
+    defer recv_params.deinit(self.allocator);
+    if try self.collect_receiver_type_params(tree, file, receiver_type, &decl.signature.static_params, &var recv_params) |failed| {
+        return move failed;
+    }
+    let recv_count = recv_params.len();
+    if recv_count == 0 {
+        return null;
+    }
+    let explicit_count = decl.signature.static_params.len();
+    var legacy_prefix = explicit_count >= recv_count;
+    if legacy_prefix {
+        var idx = 0;
+        while idx < recv_count {
+            var matched = false;
+            if decl.signature.static_params.at(idx) |ep| {
+                if recv_params.at(idx) |rp| {
+                    if ep.type_name |_| {} else {
+                        let ep_text = tree.texts.at(ep.name.node);
+                        let ep_bytes = ep_text.as_bytes();
+                        let rp_bytes = rp.as_bytes();
+                        if mem::equal_bytes(ep_bytes, rp_bytes) {
+                            matched = true;
+                        }
+                    }
+                }
+            }
+            if !matched {
+                legacy_prefix = false;
+                break;
+            }
+            idx = idx + 1;
+        }
+    }
+    if legacy_prefix {
+        var tail = recv_count;
+        while decl.signature.static_params.at(tail) |ep| {
+            tail = tail + 1;
+            let ep_text = tree.texts.at(ep.name.node);
+            let ep_bytes = ep_text.as_bytes();
+            if string_list_contains(&recv_params, ep_bytes) {
+                return try self.method_static_param_conflict(ep_bytes, ep.type_name, decl.signature.span);
+            }
+        }
+        return null;
+    }
+    var idx = 0;
+    while decl.signature.static_params.at(idx) |ep| {
+        idx = idx + 1;
+        let ep_text = tree.texts.at(ep.name.node);
+        let ep_bytes = ep_text.as_bytes();
+        if string_list_contains(&recv_params, ep_bytes) {
+            return try self.method_static_param_conflict(ep_bytes, ep.type_name, decl.signature.span);
+        }
+    }
+    var merged = array::new<ast::StaticParam>(self.allocator);
+    defer merged.deinit(self.allocator);
+    try merged.reserve(self.allocator, recv_count + explicit_count);
+    var r = 0;
+    while recv_params.at(r) |rp| {
+        r = r + 1;
+        let rp_bytes = rp.as_bytes();
+        let text = try tree.intern_located_text_from_bytes(rp_bytes, decl.signature.name.location);
+        try merged.append(self.allocator, ast::StaticParam { name: text, type_name: null });
+    }
+    var e = 0;
+    while decl.signature.static_params.get(e) |ep| {
+        e = e + 1;
+        try merged.append(self.allocator, ep);
+    }
+    out.clear(self.allocator);
+    var m = 0;
+    while merged.get(m) |param| {
+        m = m + 1;
+        try out.append(self.allocator, param);
+    }
+    return null;
+}
+
+fn unwrap_receiver_type(table: &typ::Table, value: typ::Type) -> typ::Type {
+    var current = value;
+    while true {
+        match typ::root_node(table, current) {
+            Borrow(node) => {
+                current = typ::child_type(current, node.elem);
+            },
+            Const(node) => {
+                current = typ::child_type(current, node.elem);
+            },
+            _ => return current,
+        }
+    }
+    return current;
+}
+
+fn (self: &var Loader) collect_receiver_type_params(
+    tree: &ast::Ast,
+    file: arena::Handle<ModuleFile>,
+    receiver_type: typ::Type,
+    explicit: &array::Array<ast::StaticParam>,
+    out: &var array::Array<string::String>
+) -> !?diagnostic::Diagnostic {
+    match typ::root_node(&tree.types, receiver_type) {
+        Name(node) => {
+            var index = 0;
+            while node.args.get(index) |arg| {
+                index = index + 1;
+                let child = typ::child_type(receiver_type, arg);
+                if try self.collect_receiver_arg_type_params(tree, file, child, explicit, out) |failed| {
+                    return move failed;
+                }
+            }
+        },
+        _ => {},
+    }
+    return null;
+}
+
+fn (self: &var Loader) collect_receiver_arg_type_params(
+    tree: &ast::Ast,
+    file: arena::Handle<ModuleFile>,
+    value: typ::Type,
+    explicit: &array::Array<ast::StaticParam>,
+    out: &var array::Array<string::String>
+) -> !?diagnostic::Diagnostic {
+    match typ::root_node(&tree.types, value) {
+        Name(node) => {
+            if node.path.len() == 1 and node.args.len() == 0 {
+                if node.path.at(0) |first| {
+                    let arg_bytes = first.as_bytes();
+                    if is_primitive_type(arg_bytes) or typ::is_vector(arg_bytes) {
+                        return null;
+                    }
+                    if try self.names_const_text(file, arg_bytes) {
+                        return null;
+                    }
+                    try self.fill_qual_buf_in(file, arg_bytes);
+                    let local_bytes = self.qual_buf.as_bytes();
+                    if self.types.contains(local_bytes) or is_builtin_std_type(local_bytes) {
+                        return null;
+                    }
+                    if string_list_contains(out, arg_bytes) {
+                        if explicit_has_type_param(tree, explicit, arg_bytes) {
+                            return null;
+                        }
+                        var text = try module_error_text(self.allocator);
+                        errdefer text.deinit(self.allocator);
+                        try text.append_bytes(self.allocator, "duplicate receiver type parameter `");
+                        try text.append_bytes(self.allocator, arg_bytes);
+                        try text.append_bytes(self.allocator, "` in method signature");
+                        return try module_error(self.allocator, move text);
+                    }
+                    try out.append(self.allocator, try string::from_bytes(self.allocator, arg_bytes));
+                    return null;
+                }
+            }
+            var index = 0;
+            while node.args.get(index) |arg| {
+                index = index + 1;
+                let child = typ::child_type(value, arg);
+                if try self.collect_receiver_arg_type_params(tree, file, child, explicit, out) |failed| {
+                    return move failed;
+                }
+            }
+        },
+        Slice(node) => return self.collect_receiver_arg_type_params(tree, file, typ::child_type(value, node.elem), explicit, out),
+        Buffer(node) => return self.collect_receiver_arg_type_params(tree, file, typ::child_type(value, node.elem), explicit, out),
+        Borrow(node) => return self.collect_receiver_arg_type_params(tree, file, typ::child_type(value, node.elem), explicit, out),
+        Optional(node) => return self.collect_receiver_arg_type_params(tree, file, typ::child_type(value, node.elem), explicit, out),
+        Const(node) => return self.collect_receiver_arg_type_params(tree, file, typ::child_type(value, node.elem), explicit, out),
+        _ => {},
+    }
+    return null;
+}
+
+fn string_list_contains(list: &array::Array<string::String>, needle: []u8) -> bool {
+    var index = 0;
+    while list.at(index) |entry| {
+        index = index + 1;
+        let entry_bytes = entry.as_bytes();
+        if mem::equal_bytes(entry_bytes, needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn explicit_has_type_param(tree: &ast::Ast, explicit: &array::Array<ast::StaticParam>, needle: []u8) -> bool {
+    var index = 0;
+    while explicit.at(index) |param| {
+        index = index + 1;
+        if param.type_name |_| {
+            continue;
+        }
+        let text = tree.texts.at(param.name.node);
+        let text_bytes = text.as_bytes();
+        if mem::equal_bytes(text_bytes, needle) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (self: &Loader) method_static_param_conflict(
+    name: []u8,
+    value_type: ?typ::Type,
+    span: ast::Span
+) -> !diagnostic::Diagnostic {
+    var text = try module_error_text(self.allocator);
+    errdefer text.deinit(self.allocator);
+    if value_type |_| {
+        try text.append_bytes(self.allocator, "method static parameter `");
+        try text.append_bytes(self.allocator, name);
+        try text.append_bytes(self.allocator, "` conflicts with receiver type parameter `");
+        try text.append_bytes(self.allocator, name);
+        try text.append_bytes(self.allocator, "`");
+    } else {
+        try text.append_bytes(self.allocator, "method type parameter `");
+        try text.append_bytes(self.allocator, name);
+        try text.append_bytes(self.allocator, "` shadows receiver type parameter `");
+        try text.append_bytes(self.allocator, name);
+        try text.append_bytes(self.allocator, "`");
+    }
+    let problem = try module_error(self.allocator, move text);
+    return diagnostic::locate(move problem, span);
 }
 
 fn (self: &var Loader) qualify_test_decl(
