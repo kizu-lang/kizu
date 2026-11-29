@@ -11,7 +11,6 @@ import std::array;
 import std::fs;
 import std::map;
 import std::mem;
-import std::path;
 import std::string;
 
 enum DeclKind {
@@ -65,11 +64,6 @@ struct FixRemoval {
     extent: ast::Span,
 }
 
-struct DeadCodeReport {
-    diagnostics: array::Array<diagnostic::Diagnostic>,
-    removals: array::Array<FixRemoval>,
-}
-
 struct DeadCodeAnalyzer {
     allocator: Allocator,
     decls: array::Array<TopDecl>,
@@ -84,19 +78,19 @@ struct DeadCodeAnalyzer {
     reachable: array::Array<bool>,
 }
 
-fn new_dead_code_analyzer(allocator: Allocator) -> DeadCodeAnalyzer {
+fn new_dead_code_analyzer(allocator: Allocator, var r: mem::Region) -> DeadCodeAnalyzer {
     return DeadCodeAnalyzer {
         allocator: allocator,
-        decls: array::new<TopDecl>(allocator),
-        by_qualified: map::new<[]u8, i64>(allocator),
-        by_selection: map::new<i64, map::Map<i64, i64>>(allocator),
-        file_ranges: map::new<i64, array::Array<FileDeclRange>>(allocator),
-        methods_by_short: map::new<[]u8, array::Array<i64>>(allocator),
-        deinit_by_type: map::new<[]u8, i64>(allocator),
-        public_types: map::new<[]u8, bool>(allocator),
-        adj: array::new<array::Array<i64>>(allocator),
-        contract_edges: array::new<ContractMethodEdge>(allocator),
-        reachable: array::new<bool>(allocator)
+        decls: array::in_region<TopDecl>(var r),
+        by_qualified: map::in_region<[]u8, i64>(var r),
+        by_selection: map::in_region<i64, map::Map<i64, i64>>(var r),
+        file_ranges: map::in_region<i64, array::Array<FileDeclRange>>(var r),
+        methods_by_short: map::in_region<[]u8, array::Array<i64>>(var r),
+        deinit_by_type: map::in_region<[]u8, i64>(var r),
+        public_types: map::in_region<[]u8, bool>(var r),
+        adj: array::in_region<array::Array<i64>>(var r),
+        contract_edges: array::in_region<ContractMethodEdge>(var r),
+        reachable: array::in_region<bool>(var r)
     };
 }
 
@@ -142,10 +136,11 @@ fn decl_has_static_params(signature: &ast::FunctionSignature) -> bool {
 fn collect_orphaned_import_removals(
     io: Io,
     allocator: Allocator,
+    var r: mem::Region,
     loader_sources: &source::SourceMap,
     parse_diagnostics: &array::Array<diagnostic::Diagnostic>,
-    modified_files: &map::Map<[]u8, bool>,
-    out: &var array::Array<FixRemoval>
+    let modified_files: map::Map<[]u8, bool>,
+    var out: array::Array<FixRemoval>
 ) -> !void {
     if modified_files.len() == 0 {
         return;
@@ -160,13 +155,11 @@ fn collect_orphaned_import_removals(
         let sid = diag.span.source orelse continue;
         if loader_sources.at(sid) |entry| {
             let entry_path = entry.path.as_bytes();
-            let canon = try canonical_path(io, allocator, entry_path);
-            defer canon.deinit(allocator);
+            let canon = try canonical_path_in(io, allocator, var r, entry_path);
             let canon_bytes = canon.as_bytes();
             if modified_files.contains(canon_bytes) {
-                let path_copy = try string::from_bytes(allocator, entry_path);
-                errdefer path_copy.deinit(allocator);
-                try out.append(allocator, FixRemoval {
+                let path_copy = string::from_bytes_in(var r, entry_path);
+                out.push(var r, FixRemoval {
                     file: move path_copy,
                     extent: diag.span
                 });
@@ -179,32 +172,25 @@ fn collect_orphaned_import_removals(
 fn analyze_package_dead_code(
     io: Io,
     allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     pkg_root: []u8,
-    requested_sources: &map::Map<[]u8, source::SourceId>,
-    modified_files: &map::Map<[]u8, bool>,
-    collect_diagnostics: bool
-) -> !DeadCodeReport {
-    var report = DeadCodeReport {
-        diagnostics: array::new<diagnostic::Diagnostic>(allocator),
-        removals: array::new<FixRemoval>(allocator)
-    };
-    errdefer report.deinit(allocator);
-    let manifest_path = try path::join(allocator, pkg_root, "kizu.toml");
-    defer manifest_path.deinit(allocator);
+    let requested_sources: map::Map<[]u8, source::SourceId>,
+    let modified_files: map::Map<[]u8, bool>,
+    collect_diagnostics: bool,
+    diagnostics: &var array::Array<diagnostic::Diagnostic>,
+    var removals: array::Array<FixRemoval>
+) -> !void {
+    let manifest_path = try join_path_in(allocator, var r, pkg_root, "kizu.toml");
     let manifest_bytes = manifest_path.as_bytes();
     let manifest_text = fs::read_file(io, allocator, manifest_bytes, mem::Limit::Unlimited) catch
-        return move report;
+        return;
     defer manifest_text.deinit(allocator);
     let manifest_text_bytes = manifest_text.as_bytes();
-    let parsed_manifest = try manifest::parse_std_manifest(allocator, manifest_text_bytes);
+    let parsed_manifest = manifest::parse_std_manifest_in(var r, manifest_text_bytes);
     match parsed_manifest {
-        Error(message) => {
-            message.deinit(allocator);
-            return move report;
-        },
+        Error(_) => return,
         Manifest(found) => {
-            defer found.deinit(allocator);
             let pkg_name = found.package_name.as_bytes();
             let is_std_pkg = mem::equal_bytes(pkg_name, "std");
             var tree = ast::new(allocator);
@@ -218,7 +204,7 @@ fn analyze_package_dead_code(
             match resolved {
                 Error(failed) => {
                     failed.deinit(allocator);
-                    return move report;
+                    return;
                 },
                 Graph(graph) => {
                     defer graph.deinit(allocator);
@@ -230,7 +216,7 @@ fn analyze_package_dead_code(
                     match loaded {
                         Error(failed) => {
                             failed.deinit(allocator);
-                            return move report;
+                            return;
                         },
                         Program(program) => {
                             defer program.deinit(allocator);
@@ -238,15 +224,17 @@ fn analyze_package_dead_code(
                                 try collect_orphaned_import_removals(
                                     io,
                                     allocator,
+                                    var r,
                                     &loader.sources,
                                     &loader.parse_diagnostics,
                                     modified_files,
-                                    &var report.removals
+                                    var removals
                                 );
                             }
                             try analyze_loaded_program(
                                 io,
                                 allocator,
+                                var r,
                                 &var tree,
                                 &program,
                                 &loader.sources,
@@ -255,9 +243,10 @@ fn analyze_package_dead_code(
                                 is_std_pkg,
                                 requested_sources,
                                 collect_diagnostics,
-                                &var report
+                                diagnostics,
+                                var removals
                             );
-                            return move report;
+                            return;
                         },
                     }
                 },
@@ -269,20 +258,18 @@ fn analyze_package_dead_code(
 fn analyze_standalone_dead_code(
     io: Io,
     allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     file: []u8,
     std_cache: &array::Array<project::StdCache>,
-    requested_sources: &map::Map<[]u8, source::SourceId>,
-    modified_files: &map::Map<[]u8, bool>,
-    collect_diagnostics: bool
-) -> !DeadCodeReport {
-    var report = DeadCodeReport {
-        diagnostics: array::new<diagnostic::Diagnostic>(allocator),
-        removals: array::new<FixRemoval>(allocator)
-    };
-    errdefer report.deinit(allocator);
+    let requested_sources: map::Map<[]u8, source::SourceId>,
+    let modified_files: map::Map<[]u8, bool>,
+    collect_diagnostics: bool,
+    diagnostics: &var array::Array<diagnostic::Diagnostic>,
+    var removals: array::Array<FixRemoval>
+) -> !void {
     let text = fs::read_file(io, allocator, file, mem::Limit::Unlimited) catch
-        return move report;
+        return;
     defer text.deinit(allocator);
     let text_bytes = text.as_bytes();
     var tree = ast::new(allocator);
@@ -298,7 +285,7 @@ fn analyze_standalone_dead_code(
     match loaded {
         Error(failed) => {
             failed.deinit(allocator);
-            return move report;
+            return;
         },
         Program(program) => {
             defer program.deinit(allocator);
@@ -306,15 +293,17 @@ fn analyze_standalone_dead_code(
                 try collect_orphaned_import_removals(
                     io,
                     allocator,
+                    var r,
                     &loader.sources,
                     &loader.parse_diagnostics,
                     modified_files,
-                    &var report.removals
+                    var removals
                 );
             }
             try analyze_loaded_program(
                 io,
                 allocator,
+                var r,
                 &var tree,
                 &program,
                 &loader.sources,
@@ -323,9 +312,10 @@ fn analyze_standalone_dead_code(
                 false,
                 requested_sources,
                 collect_diagnostics,
-                &var report
+                diagnostics,
+                var removals
             );
-            return move report;
+            return;
         },
     }
 }
@@ -351,15 +341,17 @@ fn program_has_gpu_kernel(tree: &ast::Ast, program: &ast::Program) -> bool {
 fn analyze_loaded_program(
     io: Io,
     allocator: Allocator,
+    var r: mem::Region,
     tree: &var ast::Ast,
     program: &ast::Program,
     loader_sources: &source::SourceMap,
     package_name: []u8,
     is_package: bool,
     is_std_pkg: bool,
-    requested_sources: &map::Map<[]u8, source::SourceId>,
+    let requested_sources: map::Map<[]u8, source::SourceId>,
     collect_diagnostics: bool,
-    report: &var DeadCodeReport
+    diagnostics: &var array::Array<diagnostic::Diagnostic>,
+    var removals: array::Array<FixRemoval>
 ) -> !void {
     let target = stdtarget::host();
     var checked = try types::check_for_lint(allocator, tree, program, target);
@@ -372,71 +364,66 @@ fn analyze_loaded_program(
         try gpu_checked.append(allocator, move gpu_run);
     }
 
-    var source_to_caller = map::new<i64, source::SourceId>(allocator);
-    defer source_to_caller.deinit(allocator);
-    var source_to_path = map::new<i64, string::String>(allocator);
-    defer source_to_path.deinit(allocator);
-    for 0..loader_sources.len() |sid| {
-        if loader_sources.at(source::SourceId { index: sid }) |entry| {
-            let entry_path = entry.path.as_bytes();
-            let canon = try canonical_path(io, allocator, entry_path);
-            defer canon.deinit(allocator);
-            let canon_bytes = canon.as_bytes();
-            if requested_sources.get(canon_bytes) |caller_id| {
-                try source_to_caller.insert(allocator, sid, caller_id);
-                let path_copy = try string::from_bytes(allocator, entry_path);
-                errdefer path_copy.deinit(allocator);
-                try source_to_path.insert(allocator, sid, move path_copy);
-            }
-        }
-    }
-
-    var analyzer = new_dead_code_analyzer(allocator);
-    defer analyzer.deinit(allocator);
-    try analyzer.collect_declarations(tree, program, package_name, is_package, is_std_pkg);
-    try analyzer.index_member_symbols(&checked.index);
-    try analyzer.add_semantic_edges(&checked.index);
-    if gpu_checked.at(0) |gpu_run| {
-        try analyzer.add_semantic_edges(&gpu_run.index);
-    }
-    try analyzer.add_named_reference_edges(tree);
-    try analyzer.add_ast_edges(tree, program);
-    try analyzer.compute_reachability();
-
-    var decl_id = 0;
-    while analyzer.decls.at(decl_id) |decl| {
-        let is_alive = analyzer.reachable.get(decl_id) orelse false;
-        if !is_alive and decl.fixable {
-            if source_to_caller.get(decl.source_index) |caller_id| {
-                if source_to_path.at(decl.source_index) |file_path| {
-                    let path_bytes = file_path.as_bytes();
-                    let removal_path = try string::from_bytes(allocator, path_bytes);
-                    errdefer removal_path.deinit(allocator);
-                    try report.removals.append(allocator, FixRemoval {
-                        file: move removal_path,
-                        extent: decl.extent
-                    });
-                }
-                if collect_diagnostics and decl.kind != DeclKind::Impl {
-                    let remapped = remap_span(decl.selection, caller_id);
-                    let diag = try build_dead_decl_diagnostic(allocator, decl, remapped);
-                    errdefer diag.deinit(allocator);
-                    try report.diagnostics.append(allocator, move diag);
+    region work(r) {
+        var source_to_caller = map::in_region<i64, source::SourceId>(var work);
+        var source_to_path = map::in_region<i64, string::String>(var work);
+        for 0..loader_sources.len() |sid| {
+            if loader_sources.at(source::SourceId { index: sid }) |entry| {
+                let entry_path = entry.path.as_bytes();
+                let canon = try canonical_path_in(io, allocator, var work, entry_path);
+                let canon_bytes = canon.as_bytes();
+                if requested_sources.get(canon_bytes) |caller_id| {
+                    let _ = source_to_caller.put(var work, sid, caller_id);
+                    let path_copy = string::from_bytes_in(var work, entry_path);
+                    if source_to_path.put(var work, sid, move path_copy) |_| {}
                 }
             }
         }
-        decl_id = decl_id + 1;
-    }
 
-    if collect_diagnostics {
-        try analyzer.check_unused_bindings(
-            tree,
-            program,
-            &checked.index,
-            &gpu_checked,
-            &source_to_caller,
-            &var report.diagnostics
-        );
+        var analyzer = new_dead_code_analyzer(allocator, var work);
+        analyzer.collect_declarations(var work, tree, program, package_name, is_package, is_std_pkg);
+        analyzer.index_member_symbols(var work, &checked.index);
+        analyzer.add_semantic_edges(var work, &checked.index);
+        if gpu_checked.at(0) |gpu_run| {
+            analyzer.add_semantic_edges(var work, &gpu_run.index);
+        }
+        analyzer.add_named_reference_edges(var work, tree);
+        try analyzer.add_ast_edges(var work, tree, program);
+        analyzer.compute_reachability(var work);
+
+        var decl_id = 0;
+        while analyzer.decls.at(decl_id) |decl| {
+            let is_alive = analyzer.reachable.get(decl_id) orelse false;
+            if !is_alive and decl.fixable {
+                if source_to_caller.get(decl.source_index) |caller_id| {
+                    if source_to_path.at(decl.source_index) |file_path| {
+                        let path_bytes = file_path.as_bytes();
+                        let removal_path = string::from_bytes_in(var r, path_bytes);
+                        removals.push(var r, FixRemoval {
+                            file: move removal_path,
+                            extent: decl.extent
+                        });
+                    }
+                    if collect_diagnostics and decl.kind != DeclKind::Impl {
+                        let remapped = remap_span(decl.selection, caller_id);
+                        try append_dead_decl_diagnostic(allocator, decl, remapped, diagnostics);
+                    }
+                }
+            }
+            decl_id = decl_id + 1;
+        }
+
+        if collect_diagnostics {
+            try analyzer.check_unused_bindings(
+                var work,
+                tree,
+                program,
+                &checked.index,
+                &gpu_checked,
+                source_to_caller,
+                diagnostics
+            );
+        }
     }
     return;
 }
@@ -449,14 +436,14 @@ fn remap_span(span: ast::Span, target_source: source::SourceId) -> ast::Span {
     };
 }
 
-fn (self: &var DeadCodeAnalyzer) collect_declarations(
+fn (var self: DeadCodeAnalyzer) collect_declarations(
+    var r: mem::Region,
     tree: &ast::Ast,
     program: &ast::Program,
     package_name: []u8,
     is_package: bool,
     is_std_pkg: bool
-) -> !void {
-    let allocator = self.allocator;
+) -> void {
     var index = 0;
     while program.declarations.get(index) |declaration| {
         index = index + 1;
@@ -469,35 +456,35 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    try self.public_types.insert(allocator, bytes, true);
+                    let _ = self.public_types.put(var r, bytes, true);
                 }
             },
             Enum(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    try self.public_types.insert(allocator, bytes, true);
+                    let _ = self.public_types.put(var r, bytes, true);
                 }
             },
             Union(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    try self.public_types.insert(allocator, bytes, true);
+                    let _ = self.public_types.put(var r, bytes, true);
                 }
             },
             ErrorSet(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    try self.public_types.insert(allocator, bytes, true);
+                    let _ = self.public_types.put(var r, bytes, true);
                 }
             },
             Contract(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    try self.public_types.insert(allocator, bytes, true);
+                    let _ = self.public_types.put(var r, bytes, true);
                 }
             },
             _ => {},
@@ -534,23 +521,20 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 let has_export = export_text.len() > 0;
                 let has_extern = extern_text.len() > 0;
                 var kind = DeclKind::Function;
-                var receiver_type = string::new(allocator);
-                errdefer receiver_type.deinit(allocator);
-                var method_name = string::new(allocator);
-                errdefer method_name.deinit(allocator);
-                var display_name = string::new(allocator);
-                errdefer display_name.deinit(allocator);
+                var receiver_type = string::in_region(var r);
+                var method_name = string::in_region(var r);
+                var display_name = string::in_region(var r);
                 var is_deinit = false;
                 var is_root = value.signature.public or has_export or has_extern;
                 if value.signature.receiver {
                     kind = DeclKind::Method;
                     if stdmethod::split_method_name(qualified) |parts| {
-                        try receiver_type.append_bytes(allocator, parts.receiver);
-                        try method_name.append_bytes(allocator, parts.method);
+                        receiver_type.append_bytes_in(var r, parts.receiver);
+                        method_name.append_bytes_in(var r, parts.method);
                         let short_recv = short_decl_name(parts.receiver);
-                        try display_name.append_bytes(allocator, short_recv);
-                        try display_name.append_byte(allocator, '.');
-                        try display_name.append_bytes(allocator, parts.method);
+                        display_name.append_bytes_in(var r, short_recv);
+                        display_name.append_byte_in(var r, '.');
+                        display_name.append_bytes_in(var r, parts.method);
                         is_deinit = mem::equal_bytes(parts.method, "deinit");
                         if !is_root and is_package and mem::len(mod_path) > 0 and
                             !project::internal_module(mod_path).internal {
@@ -562,20 +546,20 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                         }
                     } else {
                         let short = short_decl_name(qualified);
-                        try display_name.append_bytes(allocator, short);
+                        display_name.append_bytes_in(var r, short);
                     }
                 } else {
                     let short = short_decl_name(qualified);
-                    try display_name.append_bytes(allocator, short);
+                    display_name.append_bytes_in(var r, short);
                     if !is_root and is_main_entry(qualified, package_name) {
                         is_root = true;
                     }
                 }
-                let q_copy = try string::from_bytes(allocator, qualified);
-                errdefer q_copy.deinit(allocator);
-                let m_copy = try string::from_bytes(allocator, mod_path);
-                errdefer m_copy.deinit(allocator);
-                try self.add_top_decl(TopDecl {
+                let q_copy = string::from_bytes_in(var r, qualified);
+                let m_copy = string::from_bytes_in(var r, mod_path);
+                let empty_target = string::in_region(var r);
+                let empty_contract = string::in_region(var r);
+                self.add_top_decl(var r, TopDecl {
                     kind: kind,
                     name: move display_name,
                     qualified: move q_copy,
@@ -591,8 +575,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                     is_deinit: is_deinit,
                     is_generic: decl_has_static_params(&value.signature),
                     decl_index: decl_index,
-                    impl_target: string::new(allocator),
-                    impl_contract: string::new(allocator)
+                    impl_target: move empty_target,
+                    impl_contract: move empty_contract
                 });
             },
             Struct(value) => {
@@ -609,8 +593,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if selection.is_zero() {
                     selection = extent;
                 }
-                try self.add_simple_type_decl(
-                    DeclKind::Struct, qualified, mod_path, selection, extent,
+                self.add_simple_type_decl(
+                    var r, DeclKind::Struct, qualified, mod_path, selection, extent,
                     source_id.index, value.public, is_root, decl_index
                 );
             },
@@ -624,8 +608,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if selection.is_zero() {
                     selection = extent;
                 }
-                try self.add_simple_type_decl(
-                    DeclKind::Enum, qualified, "", selection, extent,
+                self.add_simple_type_decl(
+                    var r, DeclKind::Enum, qualified, "", selection, extent,
                     source_id.index, value.public, value.public, decl_index
                 );
             },
@@ -641,8 +625,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if selection.is_zero() {
                     selection = extent;
                 }
-                try self.add_simple_type_decl(
-                    DeclKind::Union, qualified, mod_path, selection, extent,
+                self.add_simple_type_decl(
+                    var r, DeclKind::Union, qualified, mod_path, selection, extent,
                     source_id.index, value.public, value.public, decl_index
                 );
             },
@@ -656,8 +640,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if selection.is_zero() {
                     selection = extent;
                 }
-                try self.add_simple_type_decl(
-                    DeclKind::ErrorSet, qualified, "", selection, extent,
+                self.add_simple_type_decl(
+                    var r, DeclKind::ErrorSet, qualified, "", selection, extent,
                     source_id.index, value.public, value.public, decl_index
                 );
             },
@@ -671,8 +655,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if selection.is_zero() {
                     selection = extent;
                 }
-                try self.add_simple_type_decl(
-                    DeclKind::Contract, qualified, "", selection, extent,
+                self.add_simple_type_decl(
+                    var r, DeclKind::Contract, qualified, "", selection, extent,
                     source_id.index, value.public, value.public, decl_index
                 );
             },
@@ -689,8 +673,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if selection.is_zero() {
                     selection = extent;
                 }
-                try self.add_simple_type_decl(
-                    DeclKind::Const, qualified, "", selection, extent,
+                self.add_simple_type_decl(
+                    var r, DeclKind::Const, qualified, "", selection, extent,
                     source_id.index, false, false, decl_index
                 );
             },
@@ -706,16 +690,19 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 }
                 let name_text = tree.texts.at(value.name.node);
                 let name_bytes = name_text.as_bytes();
-                let name_copy = try string::from_bytes(allocator, name_bytes);
-                errdefer name_copy.deinit(allocator);
-                let mod_copy = try string::from_bytes(allocator, mod_path);
-                errdefer mod_copy.deinit(allocator);
-                try self.add_top_decl(TopDecl {
+                let name_copy = string::from_bytes_in(var r, name_bytes);
+                let mod_copy = string::from_bytes_in(var r, mod_path);
+                let empty_q = string::in_region(var r);
+                let empty_recv = string::in_region(var r);
+                let empty_meth = string::in_region(var r);
+                let empty_target = string::in_region(var r);
+                let empty_contract = string::in_region(var r);
+                self.add_top_decl(var r, TopDecl {
                     kind: DeclKind::Test,
                     name: move name_copy,
-                    qualified: string::new(allocator),
-                    receiver_type: string::new(allocator),
-                    method_name: string::new(allocator),
+                    qualified: move empty_q,
+                    receiver_type: move empty_recv,
+                    method_name: move empty_meth,
                     module_path: move mod_copy,
                     selection: selection,
                     extent: extent,
@@ -726,8 +713,8 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                     is_deinit: false,
                     is_generic: false,
                     decl_index: decl_index,
-                    impl_target: string::new(allocator),
-                    impl_contract: string::new(allocator)
+                    impl_target: move empty_target,
+                    impl_contract: move empty_contract
                 });
             },
             Impl(value) => {
@@ -738,17 +725,20 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
                 if !is_std_pkg and is_std_qualified(t_bytes) {
                     continue;
                 }
-                let t_copy = try string::from_bytes(allocator, t_bytes);
-                errdefer t_copy.deinit(allocator);
-                let c_copy = try string::from_bytes(allocator, c_bytes);
-                errdefer c_copy.deinit(allocator);
-                try self.add_top_decl(TopDecl {
+                let t_copy = string::from_bytes_in(var r, t_bytes);
+                let c_copy = string::from_bytes_in(var r, c_bytes);
+                let empty_name = string::in_region(var r);
+                let empty_q = string::in_region(var r);
+                let empty_recv = string::in_region(var r);
+                let empty_meth = string::in_region(var r);
+                let empty_mod = string::in_region(var r);
+                self.add_top_decl(var r, TopDecl {
                     kind: DeclKind::Impl,
-                    name: string::new(allocator),
-                    qualified: string::new(allocator),
-                    receiver_type: string::new(allocator),
-                    method_name: string::new(allocator),
-                    module_path: string::new(allocator),
+                    name: move empty_name,
+                    qualified: move empty_q,
+                    receiver_type: move empty_recv,
+                    method_name: move empty_meth,
+                    module_path: move empty_mod,
                     selection: extent,
                     extent: extent,
                     source_index: source_id.index,
@@ -770,13 +760,14 @@ fn (self: &var DeadCodeAnalyzer) collect_declarations(
     while self.file_ranges.key_at(file_idx) |sid| {
         file_idx = file_idx + 1;
         if self.file_ranges.at_mut(sid) |ranges| {
-            try sort_file_ranges(ranges);
+            sort_file_ranges(ranges);
         }
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) add_simple_type_decl(
+fn (var self: DeadCodeAnalyzer) add_simple_type_decl(
+    var r: mem::Region,
     kind: DeclKind,
     qualified: []u8,
     module_path: []u8,
@@ -786,21 +777,21 @@ fn (self: &var DeadCodeAnalyzer) add_simple_type_decl(
     public: bool,
     root: bool,
     decl_index: i64
-) -> !void {
-    let allocator = self.allocator;
+) -> void {
     let short = short_decl_name(qualified);
-    let display = try string::from_bytes(allocator, short);
-    errdefer display.deinit(allocator);
-    let q_copy = try string::from_bytes(allocator, qualified);
-    errdefer q_copy.deinit(allocator);
-    let m_copy = try string::from_bytes(allocator, module_path);
-    errdefer m_copy.deinit(allocator);
-    return self.add_top_decl(TopDecl {
+    let display = string::from_bytes_in(var r, short);
+    let q_copy = string::from_bytes_in(var r, qualified);
+    let m_copy = string::from_bytes_in(var r, module_path);
+    let empty_recv = string::in_region(var r);
+    let empty_meth = string::in_region(var r);
+    let empty_target = string::in_region(var r);
+    let empty_contract = string::in_region(var r);
+    self.add_top_decl(var r, TopDecl {
         kind: kind,
         name: move display,
         qualified: move q_copy,
-        receiver_type: string::new(allocator),
-        method_name: string::new(allocator),
+        receiver_type: move empty_recv,
+        method_name: move empty_meth,
         module_path: move m_copy,
         selection: selection,
         extent: extent,
@@ -811,70 +802,72 @@ fn (self: &var DeadCodeAnalyzer) add_simple_type_decl(
         is_deinit: false,
         is_generic: false,
         decl_index: decl_index,
-        impl_target: string::new(allocator),
-        impl_contract: string::new(allocator)
+        impl_target: move empty_target,
+        impl_contract: move empty_contract
     });
+    return;
 }
 
-fn (self: &var DeadCodeAnalyzer) add_top_decl(decl: TopDecl) -> !void {
-    let allocator = self.allocator;
-    errdefer decl.deinit(allocator);
+fn (var self: DeadCodeAnalyzer) add_top_decl(var r: mem::Region, decl: TopDecl) -> void {
     let id = self.decls.len();
     let qualified = decl.qualified.as_bytes();
     if mem::len(qualified) > 0 {
-        try self.by_qualified.insert(allocator, qualified, id);
+        let _ = self.by_qualified.put(var r, qualified, id);
     }
     if decl.kind == DeclKind::Method {
         let short_m = decl.method_name.as_bytes();
         if mem::len(short_m) > 0 {
             if self.methods_by_short.at_mut(short_m) |bucket| {
-                try bucket.append(allocator, id);
+                bucket.push(var r, id);
             } else {
-                var bucket = array::new<i64>(allocator);
-                errdefer bucket.deinit(allocator);
-                try bucket.append(allocator, id);
-                try self.methods_by_short.insert(allocator, short_m, move bucket);
+                var bucket = array::in_region<i64>(var r);
+                bucket.push(var r, id);
+                if self.methods_by_short.put(var r, short_m, move bucket) |_| {}
             }
         }
         if decl.is_deinit {
             let recv = decl.receiver_type.as_bytes();
             if mem::len(recv) > 0 {
-                try self.deinit_by_type.insert(allocator, recv, id);
+                let _ = self.deinit_by_type.put(var r, recv, id);
             }
         }
     }
-    try self.record_selection(decl.selection, id);
+    self.record_selection(var r, decl.selection, id);
     let range = FileDeclRange {
         start_key: position_key(decl.extent.start),
         end_key: position_key(decl.extent.end),
         decl_id: id
     };
     if self.file_ranges.at_mut(decl.source_index) |ranges| {
-        try ranges.append(allocator, range);
+        ranges.push(var r, range);
     } else {
-        var ranges = array::new<FileDeclRange>(allocator);
-        errdefer ranges.deinit(allocator);
-        try ranges.append(allocator, range);
-        try self.file_ranges.insert(allocator, decl.source_index, move ranges);
+        var ranges = array::in_region<FileDeclRange>(var r);
+        ranges.push(var r, range);
+        if self.file_ranges.put(var r, decl.source_index, move ranges) |_| {}
     }
-    try self.adj.append(allocator, array::new<i64>(allocator));
-    try self.reachable.append(allocator, false);
-    return self.decls.append(allocator, move decl);
+    let neighbors = array::in_region<i64>(var r);
+    self.adj.push(var r, move neighbors);
+    self.reachable.push(var r, false);
+    self.decls.push(var r, move decl);
+    return;
 }
 
-fn (self: &var DeadCodeAnalyzer) record_selection(span: ast::Span, decl_id: i64) -> !void {
+fn (var self: DeadCodeAnalyzer) record_selection(
+    var r: mem::Region, span: ast::Span, decl_id: i64
+) -> void {
     let sid = span.source orelse return;
     let key = position_key(span.start);
     if self.by_selection.at_mut(sid.index) |table| {
-        return table.insert(self.allocator, key, decl_id);
+        let _ = table.put(var r, key, decl_id);
+        return;
     }
-    var table = map::new<i64, i64>(self.allocator);
-    errdefer table.deinit(self.allocator);
-    try table.insert(self.allocator, key, decl_id);
-    return self.by_selection.insert(self.allocator, sid.index, move table);
+    var table = map::in_region<i64, i64>(var r);
+    let _ = table.put(var r, key, decl_id);
+    if self.by_selection.put(var r, sid.index, move table) |_| {}
+    return;
 }
 
-fn (self: &DeadCodeAnalyzer) decl_at_selection(span: ast::Span) -> ?i64 {
+fn (let self: DeadCodeAnalyzer) decl_at_selection(span: ast::Span) -> ?i64 {
     let sid = span.source orelse return null;
     if self.by_selection.at(sid.index) |table| {
         return table.get(position_key(span.start));
@@ -882,7 +875,7 @@ fn (self: &DeadCodeAnalyzer) decl_at_selection(span: ast::Span) -> ?i64 {
     return null;
 }
 
-fn (self: &DeadCodeAnalyzer) enclosing_decl(span: ast::Span) -> ?i64 {
+fn (let self: DeadCodeAnalyzer) enclosing_decl(span: ast::Span) -> ?i64 {
     let sid = span.source orelse return null;
     let key = position_key(span.start);
     if self.file_ranges.at(sid.index) |ranges| {
@@ -903,7 +896,7 @@ fn (self: &DeadCodeAnalyzer) enclosing_decl(span: ast::Span) -> ?i64 {
     return null;
 }
 
-fn sort_file_ranges(ranges: &var array::Array<FileDeclRange>) -> !void {
+fn sort_file_ranges(ranges: &var array::Array<FileDeclRange>) -> void {
     var outer = 1;
     while outer < ranges.len() {
         var inner = outer;
@@ -913,7 +906,7 @@ fn sort_file_ranges(ranges: &var array::Array<FileDeclRange>) -> !void {
             if left.start_key <= right.start_key {
                 break;
             }
-            try ranges.swap(inner - 1, inner);
+            if ranges.swap(inner - 1, inner) {} else |_| {}
             inner = inner - 1;
         }
         outer = outer + 1;
@@ -921,17 +914,19 @@ fn sort_file_ranges(ranges: &var array::Array<FileDeclRange>) -> !void {
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) add_edge(from_id: i64, to_id: i64) -> !void {
+fn (var self: DeadCodeAnalyzer) add_edge(var r: mem::Region, from_id: i64, to_id: i64) -> void {
     if from_id == to_id or from_id < 0 or to_id < 0 {
         return;
     }
     if self.adj.at_mut(from_id) |list| {
-        try list.append(self.allocator, to_id);
+        list.push(var r, to_id);
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) index_member_symbols(index: &types::SemanticIndex) -> !void {
+fn (var self: DeadCodeAnalyzer) index_member_symbols(
+    var r: mem::Region, index: &types::SemanticIndex
+) -> void {
     var at = 0;
     while index.symbols.at(at) |symbol| {
         at = at + 1;
@@ -939,20 +934,22 @@ fn (self: &var DeadCodeAnalyzer) index_member_symbols(index: &types::SemanticInd
             symbol.kind == types::SymbolKind::Variant or
             (symbol.kind == types::SymbolKind::Method and !symbol.container.is_zero()) {
             if self.decl_at_selection(symbol.container) |owner_id| {
-                try self.record_selection(symbol.selection, owner_id);
+                self.record_selection(var r, symbol.selection, owner_id);
             }
         }
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) add_semantic_edges(index: &types::SemanticIndex) -> !void {
+fn (var self: DeadCodeAnalyzer) add_semantic_edges(
+    var r: mem::Region, index: &types::SemanticIndex
+) -> void {
     var at = 0;
     while index.reach_edges.get(at) |edge| {
         at = at + 1;
         if self.decl_at_selection(edge.caller) |from_id| {
             if self.decl_at_selection(edge.target) |to_id| {
-                try self.add_edge(from_id, to_id);
+                self.add_edge(var r, from_id, to_id);
             }
         }
     }
@@ -961,9 +958,9 @@ fn (self: &var DeadCodeAnalyzer) add_semantic_edges(index: &types::SemanticIndex
         at = at + 1;
         if self.decl_at_selection(call.declaration) |to_id| {
             if self.decl_at_selection(call.caller) |from_id| {
-                try self.add_edge(from_id, to_id);
+                self.add_edge(var r, from_id, to_id);
             } else if self.enclosing_decl(call.callee) |from_id| {
-                try self.add_edge(from_id, to_id);
+                self.add_edge(var r, from_id, to_id);
             }
         }
     }
@@ -972,7 +969,7 @@ fn (self: &var DeadCodeAnalyzer) add_semantic_edges(index: &types::SemanticIndex
         at = at + 1;
         if self.decl_at_selection(ref.declaration) |to_id| {
             if self.enclosing_decl(ref.selection) |from_id| {
-                try self.add_edge(from_id, to_id);
+                self.add_edge(var r, from_id, to_id);
             }
         }
     }
@@ -980,13 +977,13 @@ fn (self: &var DeadCodeAnalyzer) add_semantic_edges(index: &types::SemanticIndex
     while index.implementations.get(at) |impl_item| {
         at = at + 1;
         if self.decl_at_selection(impl_item.implementor) |impl_id| {
-            var recv_copy = string::new(self.allocator);
-            defer recv_copy.deinit(self.allocator);
+            var recv_copy = string::in_region(var r);
             var is_method = false;
             if self.decls.at(impl_id) |decl| {
                 if decl.kind == DeclKind::Method {
                     is_method = true;
-                    try recv_copy.append_string(self.allocator, &decl.receiver_type);
+                    let recv_bytes = decl.receiver_type.as_bytes();
+                    recv_copy.append_bytes_in(var r, recv_bytes);
                 }
             }
             if is_method {
@@ -998,7 +995,7 @@ fn (self: &var DeadCodeAnalyzer) add_semantic_edges(index: &types::SemanticIndex
                         contract_id = cid;
                         external_contract = false;
                     }
-                    try self.contract_edges.append(self.allocator, ContractMethodEdge {
+                    self.contract_edges.push(var r, ContractMethodEdge {
                         contract_id: contract_id,
                         external_contract: external_contract,
                         receiver_type_id: recv_id,
@@ -1011,67 +1008,72 @@ fn (self: &var DeadCodeAnalyzer) add_semantic_edges(index: &types::SemanticIndex
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) add_named_reference_edges(tree: &ast::Ast) -> !void {
+fn (var self: DeadCodeAnalyzer) add_named_reference_edges(
+    var r: mem::Region, tree: &ast::Ast
+) -> void {
     var at = 0;
     while tree.named_references.at(at) |ref| {
         at = at + 1;
         let target = ref.target.as_bytes();
         if self.by_qualified.get(target) |to_id| {
             if self.enclosing_decl(ref.selection) |from_id| {
-                try self.add_edge(from_id, to_id);
+                self.add_edge(var r, from_id, to_id);
             }
         }
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) add_ast_edges(tree: &ast::Ast, program: &ast::Program) -> !void {
+fn (var self: DeadCodeAnalyzer) add_ast_edges(
+    var r: mem::Region, tree: &ast::Ast, program: &ast::Program
+) -> !void {
     var id = 0;
     while id < self.decls.len() {
         var decl_index = 0;
         var is_generic = false;
         var kind = DeclKind::Function;
-        var q_copy = string::new(self.allocator);
-        defer q_copy.deinit(self.allocator);
-        var impl_target = string::new(self.allocator);
-        defer impl_target.deinit(self.allocator);
-        var impl_contract = string::new(self.allocator);
-        defer impl_contract.deinit(self.allocator);
+        var q_copy = string::in_region(var r);
+        var impl_target = string::in_region(var r);
+        var impl_contract = string::in_region(var r);
         if self.decls.at(id) |decl| {
             decl_index = decl.decl_index;
             is_generic = decl.is_generic;
             kind = decl.kind;
-            try q_copy.append_string(self.allocator, &decl.qualified);
-            try impl_target.append_string(self.allocator, &decl.impl_target);
-            try impl_contract.append_string(self.allocator, &decl.impl_contract);
+            let q_b = decl.qualified.as_bytes();
+            q_copy.append_bytes_in(var r, q_b);
+            let t_b = decl.impl_target.as_bytes();
+            impl_target.append_bytes_in(var r, t_b);
+            let c_b = decl.impl_contract.as_bytes();
+            impl_contract.append_bytes_in(var r, c_b);
         }
         if kind == DeclKind::Struct or kind == DeclKind::Union or kind == DeclKind::Enum {
             let q_bytes = q_copy.as_bytes();
             if self.deinit_by_type.get(q_bytes) |deinit_id| {
-                try self.add_edge(id, deinit_id);
+                self.add_edge(var r, id, deinit_id);
             }
         }
         if kind == DeclKind::Impl {
             let target_bytes = impl_target.as_bytes();
             let contract_bytes = impl_contract.as_bytes();
             if self.by_qualified.get(target_bytes) |target_id| {
-                try self.add_edge(target_id, id);
+                self.add_edge(var r, target_id, id);
                 if self.by_qualified.get(contract_bytes) |contract_id| {
-                    try self.add_edge(target_id, contract_id);
+                    self.add_edge(var r, target_id, contract_id);
                 }
             }
             id = id + 1;
             continue;
         }
         if program.declarations.get(decl_index) |declaration| {
-            try self.walk_declaration_edges(tree, id, declaration, is_generic);
+            try self.walk_declaration_edges(var r, tree, id, declaration, is_generic);
         }
         id = id + 1;
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) walk_declaration_edges(
+fn (var self: DeadCodeAnalyzer) walk_declaration_edges(
+    var r: mem::Region,
     tree: &ast::Ast,
     from_id: i64,
     declaration: ast::Declaration,
@@ -1079,21 +1081,21 @@ fn (self: &var DeadCodeAnalyzer) walk_declaration_edges(
 ) -> !void {
     match tree.declarations.at(declaration.node) {
         Function(value) => {
-            try self.walk_signature_edges(tree, from_id, &value.signature);
+            self.walk_signature_edges(var r, tree, from_id, &value.signature);
             if value.body |body| {
-                try self.walk_block_edges(tree, from_id, body, unchecked);
+                try self.walk_block_edges(var r, tree, from_id, body, unchecked);
             }
         },
         Test(value) => {
             if value.body |body| {
-                try self.walk_block_edges(tree, from_id, body, false);
+                try self.walk_block_edges(var r, tree, from_id, body, false);
             }
         },
         Struct(value) => {
             var index = 0;
             while value.fields.at(index) |field| {
                 index = index + 1;
-                try self.walk_typ_edges(from_id, &tree.types, field.type_name);
+                self.walk_typ_edges(var r, from_id, &tree.types, field.type_name);
             }
         },
         Union(value) => {
@@ -1101,7 +1103,7 @@ fn (self: &var DeadCodeAnalyzer) walk_declaration_edges(
             while value.variants.at(index) |variant| {
                 index = index + 1;
                 if variant.payload |payload| {
-                    try self.walk_typ_edges(from_id, &tree.types, payload);
+                    self.walk_typ_edges(var r, from_id, &tree.types, payload);
                 }
             }
         },
@@ -1112,7 +1114,7 @@ fn (self: &var DeadCodeAnalyzer) walk_declaration_edges(
                 let text = tree.texts.at(item.node);
                 let bytes = text.as_bytes();
                 if self.by_qualified.get(bytes) |to_id| {
-                    try self.add_edge(from_id, to_id);
+                    self.add_edge(var r, from_id, to_id);
                 }
             }
         },
@@ -1120,104 +1122,112 @@ fn (self: &var DeadCodeAnalyzer) walk_declaration_edges(
             var index = 0;
             while value.methods.at(index) |method| {
                 index = index + 1;
-                try self.walk_signature_edges(tree, from_id, &method.signature);
+                self.walk_signature_edges(var r, tree, from_id, &method.signature);
             }
         },
         Const(value) => {
-            try self.walk_expr_edges(tree, from_id, value.value, false);
+            try self.walk_expr_edges(var r, tree, from_id, value.value, false);
         },
         _ => {},
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) walk_signature_edges(
+fn (var self: DeadCodeAnalyzer) walk_signature_edges(
+    var r: mem::Region,
     tree: &ast::Ast,
     from_id: i64,
     signature: &ast::FunctionSignature
-) -> !void {
+) -> void {
     var index = 0;
     while signature.static_params.at(index) |param| {
         index = index + 1;
         if param.type_name |t| {
-            try self.walk_typ_edges(from_id, &tree.types, t);
+            self.walk_typ_edges(var r, from_id, &tree.types, t);
         }
     }
     index = 0;
     while signature.params.at(index) |param| {
         index = index + 1;
-        try self.walk_typ_edges(from_id, &tree.types, param.type_name);
+        self.walk_typ_edges(var r, from_id, &tree.types, param.type_name);
     }
     if signature.return_type |ret| {
-        try self.walk_typ_edges(from_id, &tree.types, ret);
+        self.walk_typ_edges(var r, from_id, &tree.types, ret);
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) walk_typ_edges(
+fn (var self: DeadCodeAnalyzer) walk_typ_edges(
+    var r: mem::Region,
     from_id: i64,
     table: &typ::Table,
     value: typ::Type
-) -> !void {
+) -> void {
     match typ::root_node(table, value) {
         Name(node) => {
-            var joined = string::new(self.allocator);
-            defer joined.deinit(self.allocator);
-            var idx = 0;
-            while node.path.at(idx) |part| {
-                if idx > 0 {
-                    try joined.append_bytes(self.allocator, "::");
+            region tmp(r) {
+                var joined = string::in_region(var tmp);
+                var idx = 0;
+                while node.path.at(idx) |part| {
+                    if idx > 0 {
+                        joined.append_bytes_in(var tmp, "::");
+                    }
+                    let part_bytes = part.as_bytes();
+                    joined.append_bytes_in(var tmp, part_bytes);
+                    idx = idx + 1;
                 }
-                try joined.append_string(self.allocator, part);
-                idx = idx + 1;
+                let bytes = joined.as_bytes();
+                if self.by_qualified.get(bytes) |to_id| {
+                    self.add_edge(var r, from_id, to_id);
+                }
             }
-            let bytes = joined.as_bytes();
-            if self.by_qualified.get(bytes) |to_id| {
-                try self.add_edge(from_id, to_id);
-            }
-            idx = 0;
+            var idx = 0;
             while node.args.get(idx) |arg| {
                 idx = idx + 1;
-                try self.walk_typ_edges(from_id, table, typ::child_type(value, arg));
+                self.walk_typ_edges(var r, from_id, table, typ::child_type(value, arg));
             }
         },
-        Slice(node) => try self.walk_typ_edges(from_id, table, typ::child_type(value, node.elem)),
-        Buffer(node) => try self.walk_typ_edges(from_id, table, typ::child_type(value, node.elem)),
-        Borrow(node) => try self.walk_typ_edges(from_id, table, typ::child_type(value, node.elem)),
-        Optional(node) => try self.walk_typ_edges(from_id, table, typ::child_type(value, node.elem)),
-        Const(node) => try self.walk_typ_edges(from_id, table, typ::child_type(value, node.elem)),
+        Slice(node) => self.walk_typ_edges(var r, from_id, table, typ::child_type(value, node.elem)),
+        Buffer(node) => self.walk_typ_edges(var r, from_id, table, typ::child_type(value, node.elem)),
+        Borrow(node) => self.walk_typ_edges(var r, from_id, table, typ::child_type(value, node.elem)),
+        Optional(node) => self.walk_typ_edges(var r, from_id, table, typ::child_type(value, node.elem)),
+        Const(node) => self.walk_typ_edges(var r, from_id, table, typ::child_type(value, node.elem)),
         ErrorUnion(node) => {
-            try self.walk_typ_edges(from_id, table, typ::child_type(value, node.ok));
+            self.walk_typ_edges(var r, from_id, table, typ::child_type(value, node.ok));
             if node.err |err| {
-                try self.walk_typ_edges(from_id, table, typ::child_type(value, err));
+                self.walk_typ_edges(var r, from_id, table, typ::child_type(value, err));
             }
         },
         Func(node) => {
             var idx = 0;
             while node.params.get(idx) |param| {
                 idx = idx + 1;
-                try self.walk_typ_edges(from_id, table, typ::child_type(value, param));
+                self.walk_typ_edges(var r, from_id, table, typ::child_type(value, param));
             }
-            try self.walk_typ_edges(from_id, table, typ::child_type(value, node.result));
+            self.walk_typ_edges(var r, from_id, table, typ::child_type(value, node.result));
         },
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) walk_type_spelling_edges(from_id: i64, spelling: []u8) -> !void {
+fn (var self: DeadCodeAnalyzer) walk_type_spelling_edges(
+    var r: mem::Region, from_id: i64, spelling: []u8
+) -> !void {
     if mem::len(spelling) == 0 {
         return;
     }
     if self.by_qualified.get(spelling) |to_id| {
-        try self.add_edge(from_id, to_id);
+        self.add_edge(var r, from_id, to_id);
     }
     var local_types = typ::new(self.allocator);
     defer local_types.deinit(self.allocator);
     let parsed = try local_types.parse(spelling);
-    return self.walk_typ_edges(from_id, &local_types, parsed);
+    self.walk_typ_edges(var r, from_id, &local_types, parsed);
+    return;
 }
 
-fn (self: &var DeadCodeAnalyzer) walk_block_edges(
+fn (var self: DeadCodeAnalyzer) walk_block_edges(
+    var r: mem::Region,
     tree: &ast::Ast,
     from_id: i64,
     block: ast::Block,
@@ -1228,7 +1238,7 @@ fn (self: &var DeadCodeAnalyzer) walk_block_edges(
             var index = 0;
             while value.statements.get(index) |stmt| {
                 index = index + 1;
-                try self.walk_stmt_edges(tree, from_id, stmt, unchecked);
+                try self.walk_stmt_edges(var r, tree, from_id, stmt, unchecked);
             }
         },
         _ => {},
@@ -1236,7 +1246,8 @@ fn (self: &var DeadCodeAnalyzer) walk_block_edges(
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) walk_stmt_edges(
+fn (var self: DeadCodeAnalyzer) walk_stmt_edges(
+    var r: mem::Region,
     tree: &ast::Ast,
     from_id: i64,
     stmt: ast::Statement,
@@ -1247,56 +1258,56 @@ fn (self: &var DeadCodeAnalyzer) walk_stmt_edges(
             var index = 0;
             while value.statements.get(index) |inner| {
                 index = index + 1;
-                try self.walk_stmt_edges(tree, from_id, inner, unchecked);
+                try self.walk_stmt_edges(var r, tree, from_id, inner, unchecked);
             }
         },
         Let(value) => {
             if value.type_name |t| {
-                try self.walk_typ_edges(from_id, &tree.types, t);
+                self.walk_typ_edges(var r, from_id, &tree.types, t);
             }
-            try self.walk_expr_edges(tree, from_id, value.value, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked);
         },
         Assign(value) => {
-            try self.walk_expr_edges(tree, from_id, value.target, unchecked);
-            try self.walk_expr_edges(tree, from_id, value.value, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.target, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked);
         },
         Return(value) => {
             if value.value |expr| {
-                try self.walk_expr_edges(tree, from_id, expr, unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, expr, unchecked);
             }
         },
-        Defer(value) => try self.walk_expr_edges(tree, from_id, value.expr, unchecked),
-        ErrDefer(value) => try self.walk_expr_edges(tree, from_id, value.expr, unchecked),
+        Defer(value) => try self.walk_expr_edges(var r, tree, from_id, value.expr, unchecked),
+        ErrDefer(value) => try self.walk_expr_edges(var r, tree, from_id, value.expr, unchecked),
         If(value) => {
-            try self.walk_expr_edges(tree, from_id, value.condition, unchecked);
-            try self.walk_block_edges(tree, from_id, value.consequence, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.condition, unchecked);
+            try self.walk_block_edges(var r, tree, from_id, value.consequence, unchecked);
             if value.alternative |alt| {
-                try self.walk_block_edges(tree, from_id, alt, unchecked);
+                try self.walk_block_edges(var r, tree, from_id, alt, unchecked);
             }
         },
         While(value) => {
-            try self.walk_expr_edges(tree, from_id, value.condition, unchecked);
-            try self.walk_block_edges(tree, from_id, value.body, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.condition, unchecked);
+            try self.walk_block_edges(var r, tree, from_id, value.body, unchecked);
         },
         With(value) => {
-            try self.walk_expr_edges(tree, from_id, value.target, unchecked);
-            try self.walk_block_edges(tree, from_id, value.body, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.target, unchecked);
+            try self.walk_block_edges(var r, tree, from_id, value.body, unchecked);
         },
         Region(value) => {
-            try self.walk_expr_edges(tree, from_id, value.source, unchecked);
-            try self.walk_block_edges(tree, from_id, value.body, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.source, unchecked);
+            try self.walk_block_edges(var r, tree, from_id, value.body, unchecked);
         },
         For(value) => {
-            try self.walk_expr_edges(tree, from_id, value.start, unchecked);
-            try self.walk_expr_edges(tree, from_id, value.end, unchecked);
-            try self.walk_block_edges(tree, from_id, value.body, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.start, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.end, unchecked);
+            try self.walk_block_edges(var r, tree, from_id, value.body, unchecked);
         },
         Match(value) => {
-            try self.walk_expr_edges(tree, from_id, value.value, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked);
             let owner = tree.texts.at(value.meta_owner.node);
             let owner_bytes = owner.as_bytes();
             if mem::len(owner_bytes) > 0 {
-                try self.walk_type_spelling_edges(from_id, owner_bytes);
+                try self.walk_type_spelling_edges(var r, from_id, owner_bytes);
             }
             var index = 0;
             while value.arms.at(index) |arm| {
@@ -1305,40 +1316,41 @@ fn (self: &var DeadCodeAnalyzer) walk_stmt_edges(
                 let tag_set_bytes = tag_set.as_bytes();
                 if mem::len(tag_set_bytes) > 0 {
                     if self.by_qualified.get(tag_set_bytes) |to_id| {
-                        try self.add_edge(from_id, to_id);
+                        self.add_edge(var r, from_id, to_id);
                     }
                 }
-                try self.walk_stmt_edges(tree, from_id, arm.body, unchecked);
+                try self.walk_stmt_edges(var r, tree, from_id, arm.body, unchecked);
             }
         },
         ComptimeIf(value) => {
-            try self.walk_expr_edges(tree, from_id, value.condition, true);
-            try self.walk_block_edges(tree, from_id, value.consequence, true);
+            try self.walk_expr_edges(var r, tree, from_id, value.condition, true);
+            try self.walk_block_edges(var r, tree, from_id, value.consequence, true);
             if value.alternative |alt| {
-                try self.walk_block_edges(tree, from_id, alt, true);
+                try self.walk_block_edges(var r, tree, from_id, alt, true);
             }
         },
         ComptimeFor(value) => {
             match value.iterable {
-                List(expr) => try self.walk_expr_edges(tree, from_id, expr, true),
+                List(expr) => try self.walk_expr_edges(var r, tree, from_id, expr, true),
                 Range(range) => {
-                    try self.walk_expr_edges(tree, from_id, range.start, true);
-                    try self.walk_expr_edges(tree, from_id, range.end, true);
+                    try self.walk_expr_edges(var r, tree, from_id, range.start, true);
+                    try self.walk_expr_edges(var r, tree, from_id, range.end, true);
                 },
             }
-            try self.walk_block_edges(tree, from_id, value.body, true);
+            try self.walk_block_edges(var r, tree, from_id, value.body, true);
         },
         ComptimeMatch(value) => {
-            try self.walk_expr_edges(tree, from_id, value.value, true);
-            try self.walk_block_edges(tree, from_id, value.body, true);
+            try self.walk_expr_edges(var r, tree, from_id, value.value, true);
+            try self.walk_block_edges(var r, tree, from_id, value.body, true);
         },
-        Expr(value) => try self.walk_expr_edges(tree, from_id, value.expr, unchecked),
+        Expr(value) => try self.walk_expr_edges(var r, tree, from_id, value.expr, unchecked),
         _ => {},
     }
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) walk_expr_edges(
+fn (var self: DeadCodeAnalyzer) walk_expr_edges(
+    var r: mem::Region,
     tree: &ast::Ast,
     from_id: i64,
     expr: ast::Expression,
@@ -1349,28 +1361,28 @@ fn (self: &var DeadCodeAnalyzer) walk_expr_edges(
             let text = tree.texts.at(value.name.node);
             let bytes = text.as_bytes();
             if self.by_qualified.get(bytes) |to_id| {
-                try self.add_edge(from_id, to_id);
+                self.add_edge(var r, from_id, to_id);
             }
         },
         Type(value) => {
             let text = tree.texts.at(value.type_name.node);
             let bytes = text.as_bytes();
-            try self.walk_type_spelling_edges(from_id, bytes);
+            try self.walk_type_spelling_edges(var r, from_id, bytes);
         },
-        Comptime(value) => try self.walk_expr_edges(tree, from_id, value.expr, true),
-        Prefix(value) => try self.walk_expr_edges(tree, from_id, value.right, unchecked),
+        Comptime(value) => try self.walk_expr_edges(var r, tree, from_id, value.expr, true),
+        Prefix(value) => try self.walk_expr_edges(var r, tree, from_id, value.right, unchecked),
         Binary(value) => {
-            try self.walk_expr_edges(tree, from_id, value.left, unchecked);
-            try self.walk_expr_edges(tree, from_id, value.right, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.left, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.right, unchecked);
         },
         Call(value) => {
-            try self.walk_expr_edges(tree, from_id, value.callee, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.callee, unchecked);
             for 0..value.args.len(tree) |at| {
-                try self.walk_expr_edges(tree, from_id, value.args.get_or_panic(tree, at), unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, value.args.get_or_panic(tree, at), unchecked);
             }
         },
         TypeApply(value) => {
-            try self.walk_expr_edges(tree, from_id, value.callee, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.callee, unchecked);
             let arg_text = tree.texts.at(value.type_arg.node);
             let arg_bytes = arg_text.as_bytes();
             if try typ::split_args_optional(self.allocator, arg_bytes) |parts| {
@@ -1379,97 +1391,101 @@ fn (self: &var DeadCodeAnalyzer) walk_expr_edges(
                 while parts.at(idx) |part| {
                     idx = idx + 1;
                     let part_bytes = part.as_bytes();
-                    try self.walk_type_spelling_edges(from_id, part_bytes);
+                    try self.walk_type_spelling_edges(var r, from_id, part_bytes);
                 }
             }
         },
         Cast(value) => {
-            try self.walk_typ_edges(from_id, &tree.types, value.target_type);
-            try self.walk_expr_edges(tree, from_id, value.value, unchecked);
+            self.walk_typ_edges(var r, from_id, &tree.types, value.target_type);
+            try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked);
         },
-        Try(value) => try self.walk_expr_edges(tree, from_id, value.value, unchecked),
-        Move(value) => try self.walk_expr_edges(tree, from_id, value.value, unchecked),
-        Unsafe(value) => try self.walk_expr_edges(tree, from_id, value.value, unchecked),
+        Try(value) => try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked),
+        Move(value) => try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked),
+        Unsafe(value) => try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked),
         OrelseGuard(value) => {
-            try self.walk_expr_edges(tree, from_id, value.condition, unchecked);
-            try self.walk_stmt_edges(tree, from_id, value.exit, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.condition, unchecked);
+            try self.walk_stmt_edges(var r, tree, from_id, value.exit, unchecked);
         },
         CatchGuard(value) => {
-            try self.walk_expr_edges(tree, from_id, value.condition, unchecked);
-            try self.walk_stmt_edges(tree, from_id, value.exit, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.condition, unchecked);
+            try self.walk_stmt_edges(var r, tree, from_id, value.exit, unchecked);
         },
         Index(value) => {
-            try self.walk_expr_edges(tree, from_id, value.target, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.target, unchecked);
             if value.index |idx| {
-                try self.walk_expr_edges(tree, from_id, idx, unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, idx, unchecked);
             }
             if value.start |s| {
-                try self.walk_expr_edges(tree, from_id, s, unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, s, unchecked);
             }
             if value.end |e| {
-                try self.walk_expr_edges(tree, from_id, e, unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, e, unchecked);
             }
         },
         StructLiteral(value) => {
             let text = tree.texts.at(value.type_name.node);
             let bytes = text.as_bytes();
-            try self.walk_type_spelling_edges(from_id, bytes);
+            try self.walk_type_spelling_edges(var r, from_id, bytes);
             var idx = 0;
             while value.fields.at(idx) |field| {
                 idx = idx + 1;
-                try self.walk_expr_edges(tree, from_id, field.value, unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, field.value, unchecked);
             }
         },
         BufferLiteral(value) => {
             let text = tree.texts.at(value.elem.node);
             let bytes = text.as_bytes();
-            try self.walk_type_spelling_edges(from_id, bytes);
+            try self.walk_type_spelling_edges(var r, from_id, bytes);
             var idx = 0;
             while value.elements.get(idx) |elem| {
                 idx = idx + 1;
-                try self.walk_expr_edges(tree, from_id, elem, unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, elem, unchecked);
             }
         },
         VectorLiteral(value) => {
             let text = tree.texts.at(value.type_name.node);
             let bytes = text.as_bytes();
-            try self.walk_type_spelling_edges(from_id, bytes);
+            try self.walk_type_spelling_edges(var r, from_id, bytes);
             var idx = 0;
             while value.lanes.get(idx) |lane| {
                 idx = idx + 1;
-                try self.walk_expr_edges(tree, from_id, lane, unchecked);
+                try self.walk_expr_edges(var r, tree, from_id, lane, unchecked);
             }
         },
         Field(value) => {
-            try self.walk_expr_edges(tree, from_id, value.receiver, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.receiver, unchecked);
             if !value.namespace and unchecked {
                 let name = tree.texts.at(value.name.node);
                 let bytes = name.as_bytes();
                 if self.methods_by_short.at(bytes) |bucket| {
-                    var copy = try bucket.clone(self.allocator);
-                    defer copy.deinit(self.allocator);
+                    var copy = array::with_capacity_in<i64>(var r, bucket.len());
                     var idx = 0;
+                    while bucket.get(idx) |method_id| {
+                        copy.push(var r, method_id);
+                        idx = idx + 1;
+                    }
+                    idx = 0;
                     while copy.get(idx) |method_id| {
                         idx = idx + 1;
-                        try self.add_edge(from_id, method_id);
+                        self.add_edge(var r, from_id, method_id);
                     }
                 }
             }
         },
-        Deref(value) => try self.walk_expr_edges(tree, from_id, value.receiver, unchecked),
+        Deref(value) => try self.walk_expr_edges(var r, tree, from_id, value.receiver, unchecked),
         If(value) => {
-            try self.walk_expr_edges(tree, from_id, value.condition, unchecked);
-            try self.walk_block_edges(tree, from_id, value.consequence, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.condition, unchecked);
+            try self.walk_block_edges(var r, tree, from_id, value.consequence, unchecked);
             if value.alternative |alt| {
-                try self.walk_block_edges(tree, from_id, alt, unchecked);
+                try self.walk_block_edges(var r, tree, from_id, alt, unchecked);
             }
         },
         Match(value) => {
-            try self.walk_expr_edges(tree, from_id, value.value, unchecked);
+            try self.walk_expr_edges(var r, tree, from_id, value.value, unchecked);
             var idx = 0;
             while value.arms.at(idx) |arm| {
                 idx = idx + 1;
-                try self.walk_stmt_edges(tree, from_id, arm.body, unchecked);
+                try self.walk_stmt_edges(var r, tree, from_id, arm.body, unchecked);
             }
         },
         _ => {},
@@ -1477,9 +1493,8 @@ fn (self: &var DeadCodeAnalyzer) walk_expr_edges(
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) compute_reachability() -> !void {
-    var queue = array::new<i64>(self.allocator);
-    defer queue.deinit(self.allocator);
+fn (var self: DeadCodeAnalyzer) compute_reachability(var r: mem::Region) -> void {
+    var queue = array::in_region<i64>(var r);
     var id = 0;
     while id < self.decls.len() {
         var is_root = false;
@@ -1487,7 +1502,7 @@ fn (self: &var DeadCodeAnalyzer) compute_reachability() -> !void {
             is_root = decl.root;
         }
         if is_root {
-            let _ = try self.mark_reachable(id, &var queue);
+            let _ = self.mark_reachable(var r, id, var queue);
         }
         id = id + 1;
     }
@@ -1509,7 +1524,7 @@ fn (self: &var DeadCodeAnalyzer) compute_reachability() -> !void {
                     next = neighbors.get_or_panic(idx);
                 }
                 idx = idx + 1;
-                if try self.mark_reachable(next, &var queue) {
+                if self.mark_reachable(var r, next, var queue) {
                     progressed = true;
                 }
             }
@@ -1524,7 +1539,7 @@ fn (self: &var DeadCodeAnalyzer) compute_reachability() -> !void {
             let contract_alive = edge.external_contract or
                 (self.reachable.get(edge.contract_id) orelse false);
             if contract_alive {
-                if try self.mark_reachable(edge.method_id, &var queue) {
+                if self.mark_reachable(var r, edge.method_id, var queue) {
                     progressed = true;
                 }
             }
@@ -1533,7 +1548,9 @@ fn (self: &var DeadCodeAnalyzer) compute_reachability() -> !void {
     return;
 }
 
-fn (self: &var DeadCodeAnalyzer) mark_reachable(id: i64, queue: &var array::Array<i64>) -> !bool {
+fn (var self: DeadCodeAnalyzer) mark_reachable(
+    var r: mem::Region, id: i64, var queue: array::Array<i64>
+) -> bool {
     if id < 0 or id >= self.reachable.len() {
         return false;
     }
@@ -1541,18 +1558,17 @@ fn (self: &var DeadCodeAnalyzer) mark_reachable(id: i64, queue: &var array::Arra
     if already {
         return false;
     }
-    if self.reachable.at_mut(id) |slot| {
-        slot.* = true;
-    }
-    try queue.append(self.allocator, id);
+    let _ = self.reachable.replace(id, true);
+    queue.push(var r, id);
     return true;
 }
 
-fn build_dead_decl_diagnostic(
+fn append_dead_decl_diagnostic(
     allocator: Allocator,
     decl: &TopDecl,
-    span: ast::Span
-) -> !diagnostic::Diagnostic {
+    span: ast::Span,
+    diagnostics: &var array::Array<diagnostic::Diagnostic>
+) -> !void {
     let kind_label = match decl.kind {
         Function => "function",
         Method => "method",
@@ -1564,56 +1580,53 @@ fn build_dead_decl_diagnostic(
         Const => "const",
         _ => "declaration",
     };
-    var message = try string::from_bytes(allocator, "unused private ");
-    defer message.deinit(allocator);
-    try message.append_bytes(allocator, kind_label);
-    try message.append_bytes(allocator, " `");
-    try message.append_string(allocator, &decl.name);
-    try message.append_byte(allocator, '`');
-    let message_bytes = message.as_bytes();
     var diag = try diagnostic::new(
         allocator,
         diagnostic::Severity::Error,
         "lint error",
         span,
-        message_bytes
+        ""
     );
     errdefer diag.deinit(allocator);
-    var help = try string::from_bytes(allocator, "remove the unused ");
-    defer help.deinit(allocator);
-    try help.append_bytes(allocator, kind_label);
-    if decl.kind != DeclKind::Const and decl.kind != DeclKind::Method {
-        try help.append_bytes(allocator, ", or mark it `pub` if it is part of the module API");
+    region tmp(mem::allocator_backing(allocator)) {
+        var message = string::from_bytes_in(var tmp, "unused private ");
+        message.append_bytes_in(var tmp, kind_label);
+        message.append_bytes_in(var tmp, " `");
+        let decl_name = decl.name.as_bytes();
+        message.append_bytes_in(var tmp, decl_name);
+        message.append_byte_in(var tmp, '`');
+        let message_bytes = message.as_bytes();
+        try diag.message.append_bytes(allocator, message_bytes);
+        var help = string::from_bytes_in(var tmp, "remove the unused ");
+        help.append_bytes_in(var tmp, kind_label);
+        if decl.kind != DeclKind::Const and decl.kind != DeclKind::Method {
+            help.append_bytes_in(var tmp, ", or mark it `pub` if it is part of the module API");
+        }
+        let help_bytes = help.as_bytes();
+        try diag.with_help(allocator, help_bytes);
     }
-    let help_bytes = help.as_bytes();
-    try diag.with_help(allocator, help_bytes);
-    return move diag;
+    return diagnostics.append(allocator, move diag);
 }
 
-fn (self: &DeadCodeAnalyzer) check_unused_bindings(
+fn (let self: DeadCodeAnalyzer) check_unused_bindings(
+    var r: mem::Region,
     tree: &ast::Ast,
     program: &ast::Program,
     index: &types::SemanticIndex,
     gpu_checked: &array::Array<types::IndexedCheck>,
-    source_to_caller: &map::Map<i64, source::SourceId>,
+    let source_to_caller: map::Map<i64, source::SourceId>,
     diagnostics: &var array::Array<diagnostic::Diagnostic>
 ) -> !void {
     let allocator = self.allocator;
-    var read_decls = map::new<i64, map::Map<i64, bool>>(allocator);
-    defer read_decls.deinit(allocator);
-    try collect_read_references(allocator, index, &var read_decls);
+    var read_decls = map::in_region<i64, map::Map<i64, bool>>(var r);
+    collect_read_references(var r, index, var read_decls);
     if gpu_checked.at(0) |gpu_run| {
-        try collect_read_references(allocator, &gpu_run.index, &var read_decls);
+        collect_read_references(var r, &gpu_run.index, var read_decls);
     }
 
-    var comptime_names_cache = map::new<i64, map::Map<[]u8, bool>>(allocator);
-    defer comptime_names_cache.deinit(allocator);
-
-    var reported = map::new<i64, map::Map<i64, bool>>(allocator);
-    defer reported.deinit(allocator);
-
-    var receiver_params = map::new<i64, map::Map<i64, bool>>(allocator);
-    defer receiver_params.deinit(allocator);
+    var comptime_names_cache = map::in_region<i64, map::Map<[]u8, bool>>(var r);
+    var reported = map::in_region<i64, map::Map<i64, bool>>(var r);
+    var receiver_params = map::in_region<i64, map::Map<i64, bool>>(var r);
     var decl_idx = 0;
     while program.declarations.get(decl_idx) |declaration| {
         decl_idx = decl_idx + 1;
@@ -1621,7 +1634,7 @@ fn (self: &DeadCodeAnalyzer) check_unused_bindings(
             Function(value) => {
                 if value.signature.receiver {
                     if value.signature.params.at(0) |first_param| {
-                        try mark_span_key(allocator, &var receiver_params, tree.text_span(first_param.name));
+                        mark_span_key(var r, var receiver_params, tree.text_span(first_param.name));
                     }
                 }
             },
@@ -1642,10 +1655,10 @@ fn (self: &DeadCodeAnalyzer) check_unused_bindings(
         if mem::len(name) == 0 or name[0] == '_' {
             continue;
         }
-        if symbol.kind == types::SymbolKind::Parameter and has_span_key(&receiver_params, symbol.selection) {
+        if symbol.kind == types::SymbolKind::Parameter and has_span_key(receiver_params, symbol.selection) {
             continue;
         }
-        if has_span_key(&read_decls, symbol.selection) {
+        if has_span_key(read_decls, symbol.selection) {
             continue;
         }
         var container_decl_id = 0 - 1;
@@ -1658,14 +1671,13 @@ fn (self: &DeadCodeAnalyzer) check_unused_bindings(
         }
         if container_decl_id >= 0 {
             if !comptime_names_cache.contains(container_decl_id) {
-                var names = map::new<[]u8, bool>(allocator);
-                errdefer names.deinit(allocator);
+                var names = map::in_region<[]u8, bool>(var r);
                 if self.decls.at(container_decl_id) |decl| {
                     if program.declarations.get(decl.decl_index) |ast_decl| {
-                        try collect_comptime_branch_idents(allocator, tree, ast_decl, &var names);
+                        collect_comptime_branch_idents(var r, tree, ast_decl, var names);
                     }
                 }
-                try comptime_names_cache.insert(allocator, container_decl_id, move names);
+                if comptime_names_cache.put(var r, container_decl_id, move names) |_| {}
             }
             if comptime_names_cache.at(container_decl_id) |names| {
                 if names.contains(name) {
@@ -1673,52 +1685,51 @@ fn (self: &DeadCodeAnalyzer) check_unused_bindings(
                 }
             }
         }
-        if has_span_key(&reported, symbol.selection) {
+        if has_span_key(reported, symbol.selection) {
             continue;
         }
-        try mark_span_key(allocator, &var reported, symbol.selection);
+        mark_span_key(var r, var reported, symbol.selection);
         let remapped = remap_span(symbol.selection, caller_id);
-        let diag = try build_unused_binding_diagnostic(allocator, symbol.kind, name, remapped);
-        errdefer diag.deinit(allocator);
-        try diagnostics.append(allocator, move diag);
+        try append_unused_binding_diagnostic(allocator, symbol.kind, name, remapped, diagnostics);
     }
     return;
 }
 
 fn collect_read_references(
-    allocator: Allocator,
+    var r: mem::Region,
     index: &types::SemanticIndex,
-    out: &var map::Map<i64, map::Map<i64, bool>>
-) -> !void {
+    var out: map::Map<i64, map::Map<i64, bool>>
+) -> void {
     var at = 0;
     while index.references.get(at) |ref| {
         at = at + 1;
         if ref.write {
             continue;
         }
-        try mark_span_key(allocator, out, ref.declaration);
+        mark_span_key(var r, var out, ref.declaration);
     }
     return;
 }
 
 fn mark_span_key(
-    allocator: Allocator,
-    table: &var map::Map<i64, map::Map<i64, bool>>,
+    var r: mem::Region,
+    var table: map::Map<i64, map::Map<i64, bool>>,
     span: ast::Span
-) -> !void {
+) -> void {
     let sid = span.source orelse return;
     let key = position_key(span.start);
     if table.at_mut(sid.index) |inner| {
-        return inner.insert(allocator, key, true);
+        let _ = inner.put(var r, key, true);
+        return;
     }
-    var inner = map::new<i64, bool>(allocator);
-    errdefer inner.deinit(allocator);
-    try inner.insert(allocator, key, true);
-    return table.insert(allocator, sid.index, move inner);
+    var inner = map::in_region<i64, bool>(var r);
+    let _ = inner.put(var r, key, true);
+    if table.put(var r, sid.index, move inner) |_| {}
+    return;
 }
 
 fn has_span_key(
-    table: &map::Map<i64, map::Map<i64, bool>>,
+    let table: map::Map<i64, map::Map<i64, bool>>,
     span: ast::Span
 ) -> bool {
     let sid = span.source orelse return false;
@@ -1728,61 +1739,63 @@ fn has_span_key(
     return false;
 }
 
-fn build_unused_binding_diagnostic(
+fn append_unused_binding_diagnostic(
     allocator: Allocator,
     kind: types::SymbolKind,
     name: []u8,
-    span: ast::Span
-) -> !diagnostic::Diagnostic {
-    var message = string::new(allocator);
-    defer message.deinit(allocator);
-    if kind == types::SymbolKind::Parameter {
-        try message.append_bytes(allocator, "unused parameter `");
-    } else {
-        try message.append_bytes(allocator, "unused local `");
-    }
-    try message.append_bytes(allocator, name);
-    try message.append_byte(allocator, '`');
-    let message_bytes = message.as_bytes();
+    span: ast::Span,
+    diagnostics: &var array::Array<diagnostic::Diagnostic>
+) -> !void {
     var diag = try diagnostic::new(
         allocator,
         diagnostic::Severity::Error,
         "lint error",
         span,
-        message_bytes
+        ""
     );
     errdefer diag.deinit(allocator);
-    var help = string::new(allocator);
-    defer help.deinit(allocator);
-    if kind == types::SymbolKind::Parameter {
-        try help.append_bytes(allocator, "remove it, or prefix with `_` (`_");
-        try help.append_bytes(allocator, name);
-        try help.append_bytes(allocator, "`) if the signature requires it");
-    } else {
-        try help.append_bytes(allocator, "remove it, or prefix with `_` (`_");
-        try help.append_bytes(allocator, name);
-        try help.append_bytes(allocator, "`) if intentionally unused");
+    region tmp(mem::allocator_backing(allocator)) {
+        var message = string::in_region(var tmp);
+        if kind == types::SymbolKind::Parameter {
+            message.append_bytes_in(var tmp, "unused parameter `");
+        } else {
+            message.append_bytes_in(var tmp, "unused local `");
+        }
+        message.append_bytes_in(var tmp, name);
+        message.append_byte_in(var tmp, '`');
+        let message_bytes = message.as_bytes();
+        try diag.message.append_bytes(allocator, message_bytes);
+        var help = string::in_region(var tmp);
+        if kind == types::SymbolKind::Parameter {
+            help.append_bytes_in(var tmp, "remove it, or prefix with `_` (`_");
+            help.append_bytes_in(var tmp, name);
+            help.append_bytes_in(var tmp, "`) if the signature requires it");
+        } else {
+            help.append_bytes_in(var tmp, "remove it, or prefix with `_` (`_");
+            help.append_bytes_in(var tmp, name);
+            help.append_bytes_in(var tmp, "`) if intentionally unused");
+        }
+        let help_bytes = help.as_bytes();
+        try diag.with_help(allocator, help_bytes);
     }
-    let help_bytes = help.as_bytes();
-    try diag.with_help(allocator, help_bytes);
-    return move diag;
+    return diagnostics.append(allocator, move diag);
 }
 
 fn collect_comptime_branch_idents(
-    allocator: Allocator,
+    var r: mem::Region,
     tree: &ast::Ast,
     declaration: ast::Declaration,
-    out: &var map::Map<[]u8, bool>
-) -> !void {
+    var out: map::Map<[]u8, bool>
+) -> void {
     match tree.declarations.at(declaration.node) {
         Function(value) => {
             if value.body |body| {
-                try collect_comptime_block_idents(allocator, tree, body, false, out);
+                collect_comptime_block_idents(var r, tree, body, false, var out);
             }
         },
         Test(value) => {
             if value.body |body| {
-                try collect_comptime_block_idents(allocator, tree, body, false, out);
+                collect_comptime_block_idents(var r, tree, body, false, var out);
             }
         },
         _ => {},
@@ -1791,18 +1804,18 @@ fn collect_comptime_branch_idents(
 }
 
 fn collect_comptime_block_idents(
-    allocator: Allocator,
+    var r: mem::Region,
     tree: &ast::Ast,
     block: ast::Block,
     inside: bool,
-    out: &var map::Map<[]u8, bool>
-) -> !void {
+    var out: map::Map<[]u8, bool>
+) -> void {
     match tree.statements.at(block.node) {
         Block(value) => {
             var idx = 0;
             while value.statements.get(idx) |stmt| {
                 idx = idx + 1;
-                try collect_comptime_stmt_idents(allocator, tree, stmt, inside, out);
+                collect_comptime_stmt_idents(var r, tree, stmt, inside, var out);
             }
         },
         _ => {},
@@ -1811,116 +1824,116 @@ fn collect_comptime_block_idents(
 }
 
 fn collect_comptime_stmt_idents(
-    allocator: Allocator,
+    var r: mem::Region,
     tree: &ast::Ast,
     stmt: ast::Statement,
     inside: bool,
-    out: &var map::Map<[]u8, bool>
-) -> !void {
+    var out: map::Map<[]u8, bool>
+) -> void {
     match tree.statements.at(stmt.node) {
         Block(value) => {
             var idx = 0;
             while value.statements.get(idx) |inner| {
                 idx = idx + 1;
-                try collect_comptime_stmt_idents(allocator, tree, inner, inside, out);
+                collect_comptime_stmt_idents(var r, tree, inner, inside, var out);
             }
         },
         Let(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.value, out);
+                collect_expr_idents(var r, tree, value.value, var out);
             }
         },
         Assign(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.target, out);
-                try collect_expr_idents(allocator, tree, value.value, out);
+                collect_expr_idents(var r, tree, value.target, var out);
+                collect_expr_idents(var r, tree, value.value, var out);
             }
         },
         Return(value) => {
             if inside {
                 if value.value |expr| {
-                    try collect_expr_idents(allocator, tree, expr, out);
+                    collect_expr_idents(var r, tree, expr, var out);
                 }
             }
         },
         Defer(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.expr, out);
+                collect_expr_idents(var r, tree, value.expr, var out);
             }
         },
         ErrDefer(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.expr, out);
+                collect_expr_idents(var r, tree, value.expr, var out);
             }
         },
         If(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.condition, out);
+                collect_expr_idents(var r, tree, value.condition, var out);
             }
-            try collect_comptime_block_idents(allocator, tree, value.consequence, inside, out);
+            collect_comptime_block_idents(var r, tree, value.consequence, inside, var out);
             if value.alternative |alt| {
-                try collect_comptime_block_idents(allocator, tree, alt, inside, out);
+                collect_comptime_block_idents(var r, tree, alt, inside, var out);
             }
         },
         While(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.condition, out);
+                collect_expr_idents(var r, tree, value.condition, var out);
             }
-            try collect_comptime_block_idents(allocator, tree, value.body, inside, out);
+            collect_comptime_block_idents(var r, tree, value.body, inside, var out);
         },
         With(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.target, out);
+                collect_expr_idents(var r, tree, value.target, var out);
             }
-            try collect_comptime_block_idents(allocator, tree, value.body, inside, out);
+            collect_comptime_block_idents(var r, tree, value.body, inside, var out);
         },
         Region(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.source, out);
+                collect_expr_idents(var r, tree, value.source, var out);
             }
-            try collect_comptime_block_idents(allocator, tree, value.body, inside, out);
+            collect_comptime_block_idents(var r, tree, value.body, inside, var out);
         },
         For(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.start, out);
-                try collect_expr_idents(allocator, tree, value.end, out);
+                collect_expr_idents(var r, tree, value.start, var out);
+                collect_expr_idents(var r, tree, value.end, var out);
             }
-            try collect_comptime_block_idents(allocator, tree, value.body, inside, out);
+            collect_comptime_block_idents(var r, tree, value.body, inside, var out);
         },
         Match(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.value, out);
+                collect_expr_idents(var r, tree, value.value, var out);
             }
             var idx = 0;
             while value.arms.at(idx) |arm| {
                 idx = idx + 1;
-                try collect_comptime_stmt_idents(allocator, tree, arm.body, inside, out);
+                collect_comptime_stmt_idents(var r, tree, arm.body, inside, var out);
             }
         },
         ComptimeIf(value) => {
-            try collect_expr_idents(allocator, tree, value.condition, out);
-            try collect_comptime_block_idents(allocator, tree, value.consequence, true, out);
+            collect_expr_idents(var r, tree, value.condition, var out);
+            collect_comptime_block_idents(var r, tree, value.consequence, true, var out);
             if value.alternative |alt| {
-                try collect_comptime_block_idents(allocator, tree, alt, true, out);
+                collect_comptime_block_idents(var r, tree, alt, true, var out);
             }
         },
         ComptimeFor(value) => {
             match value.iterable {
-                List(expr) => try collect_expr_idents(allocator, tree, expr, out),
+                List(expr) => collect_expr_idents(var r, tree, expr, var out),
                 Range(range) => {
-                    try collect_expr_idents(allocator, tree, range.start, out);
-                    try collect_expr_idents(allocator, tree, range.end, out);
+                    collect_expr_idents(var r, tree, range.start, var out);
+                    collect_expr_idents(var r, tree, range.end, var out);
                 },
             }
-            try collect_comptime_block_idents(allocator, tree, value.body, true, out);
+            collect_comptime_block_idents(var r, tree, value.body, true, var out);
         },
         ComptimeMatch(value) => {
-            try collect_expr_idents(allocator, tree, value.value, out);
-            try collect_comptime_block_idents(allocator, tree, value.body, true, out);
+            collect_expr_idents(var r, tree, value.value, var out);
+            collect_comptime_block_idents(var r, tree, value.body, true, var out);
         },
         Expr(value) => {
             if inside {
-                try collect_expr_idents(allocator, tree, value.expr, out);
+                collect_expr_idents(var r, tree, value.expr, var out);
             }
         },
         _ => {},
@@ -1929,90 +1942,90 @@ fn collect_comptime_stmt_idents(
 }
 
 fn collect_expr_idents(
-    allocator: Allocator,
+    var r: mem::Region,
     tree: &ast::Ast,
     expr: ast::Expression,
-    out: &var map::Map<[]u8, bool>
-) -> !void {
+    var out: map::Map<[]u8, bool>
+) -> void {
     match tree.expressions.at(expr.node) {
         Ident(value) => {
             let text = tree.texts.at(value.name.node);
             let bytes = text.as_bytes();
-            try out.insert(allocator, bytes, true);
+            let _ = out.put(var r, bytes, true);
         },
-        Comptime(value) => try collect_expr_idents(allocator, tree, value.expr, out),
-        Prefix(value) => try collect_expr_idents(allocator, tree, value.right, out),
+        Comptime(value) => collect_expr_idents(var r, tree, value.expr, var out),
+        Prefix(value) => collect_expr_idents(var r, tree, value.right, var out),
         Binary(value) => {
-            try collect_expr_idents(allocator, tree, value.left, out);
-            try collect_expr_idents(allocator, tree, value.right, out);
+            collect_expr_idents(var r, tree, value.left, var out);
+            collect_expr_idents(var r, tree, value.right, var out);
         },
         Call(value) => {
-            try collect_expr_idents(allocator, tree, value.callee, out);
+            collect_expr_idents(var r, tree, value.callee, var out);
             for 0..value.args.len(tree) |at| {
-                try collect_expr_idents(allocator, tree, value.args.get_or_panic(tree, at), out);
+                collect_expr_idents(var r, tree, value.args.get_or_panic(tree, at), var out);
             }
         },
-        TypeApply(value) => try collect_expr_idents(allocator, tree, value.callee, out),
-        Cast(value) => try collect_expr_idents(allocator, tree, value.value, out),
-        Try(value) => try collect_expr_idents(allocator, tree, value.value, out),
-        Move(value) => try collect_expr_idents(allocator, tree, value.value, out),
-        Unsafe(value) => try collect_expr_idents(allocator, tree, value.value, out),
+        TypeApply(value) => collect_expr_idents(var r, tree, value.callee, var out),
+        Cast(value) => collect_expr_idents(var r, tree, value.value, var out),
+        Try(value) => collect_expr_idents(var r, tree, value.value, var out),
+        Move(value) => collect_expr_idents(var r, tree, value.value, var out),
+        Unsafe(value) => collect_expr_idents(var r, tree, value.value, var out),
         OrelseGuard(value) => {
-            try collect_expr_idents(allocator, tree, value.condition, out);
-            try collect_comptime_stmt_idents(allocator, tree, value.exit, true, out);
+            collect_expr_idents(var r, tree, value.condition, var out);
+            collect_comptime_stmt_idents(var r, tree, value.exit, true, var out);
         },
         CatchGuard(value) => {
-            try collect_expr_idents(allocator, tree, value.condition, out);
-            try collect_comptime_stmt_idents(allocator, tree, value.exit, true, out);
+            collect_expr_idents(var r, tree, value.condition, var out);
+            collect_comptime_stmt_idents(var r, tree, value.exit, true, var out);
         },
         Index(value) => {
-            try collect_expr_idents(allocator, tree, value.target, out);
+            collect_expr_idents(var r, tree, value.target, var out);
             if value.index |idx| {
-                try collect_expr_idents(allocator, tree, idx, out);
+                collect_expr_idents(var r, tree, idx, var out);
             }
             if value.start |s| {
-                try collect_expr_idents(allocator, tree, s, out);
+                collect_expr_idents(var r, tree, s, var out);
             }
             if value.end |e| {
-                try collect_expr_idents(allocator, tree, e, out);
+                collect_expr_idents(var r, tree, e, var out);
             }
         },
         StructLiteral(value) => {
             var idx = 0;
             while value.fields.at(idx) |field| {
                 idx = idx + 1;
-                try collect_expr_idents(allocator, tree, field.value, out);
+                collect_expr_idents(var r, tree, field.value, var out);
             }
         },
         BufferLiteral(value) => {
             var idx = 0;
             while value.elements.get(idx) |elem| {
                 idx = idx + 1;
-                try collect_expr_idents(allocator, tree, elem, out);
+                collect_expr_idents(var r, tree, elem, var out);
             }
         },
         VectorLiteral(value) => {
             var idx = 0;
             while value.lanes.get(idx) |lane| {
                 idx = idx + 1;
-                try collect_expr_idents(allocator, tree, lane, out);
+                collect_expr_idents(var r, tree, lane, var out);
             }
         },
-        Field(value) => try collect_expr_idents(allocator, tree, value.receiver, out),
-        Deref(value) => try collect_expr_idents(allocator, tree, value.receiver, out),
+        Field(value) => collect_expr_idents(var r, tree, value.receiver, var out),
+        Deref(value) => collect_expr_idents(var r, tree, value.receiver, var out),
         If(value) => {
-            try collect_expr_idents(allocator, tree, value.condition, out);
-            try collect_comptime_block_idents(allocator, tree, value.consequence, true, out);
+            collect_expr_idents(var r, tree, value.condition, var out);
+            collect_comptime_block_idents(var r, tree, value.consequence, true, var out);
             if value.alternative |alt| {
-                try collect_comptime_block_idents(allocator, tree, alt, true, out);
+                collect_comptime_block_idents(var r, tree, alt, true, var out);
             }
         },
         Match(value) => {
-            try collect_expr_idents(allocator, tree, value.value, out);
+            collect_expr_idents(var r, tree, value.value, var out);
             var idx = 0;
             while value.arms.at(idx) |arm| {
                 idx = idx + 1;
-                try collect_comptime_stmt_idents(allocator, tree, arm.body, true, out);
+                collect_comptime_stmt_idents(var r, tree, arm.body, true, var out);
             }
         },
         _ => {},
