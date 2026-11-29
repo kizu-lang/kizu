@@ -16,7 +16,7 @@ fn is_std_module_name(name: []u8) -> bool {
     return mem::equal_bytes(name, "std") or mem::starts_with(name, "std::");
 }
 
-fn program_has_non_std_decl(tree: &ast::Ast, program: &ast::Program) -> bool {
+fn program_has_non_std_decl(let tree: ast::Ast, let program: ast::Program) -> bool {
     var index = 0;
     while program.declarations.get(index) |declaration| {
         index = index + 1;
@@ -43,7 +43,7 @@ fn program_has_non_std_decl(tree: &ast::Ast, program: &ast::Program) -> bool {
     return false;
 }
 
-fn (self: &Checker) is_std_function(handle: FunctionHandle) -> bool {
+fn (let self: Checker) is_std_function(handle: FunctionHandle) -> bool {
     if self.metadata.functions.at(handle.index) |function| {
         let name = function.name.as_bytes();
         return function.signature.std or mem::starts_with(name, "std::");
@@ -51,7 +51,7 @@ fn (self: &Checker) is_std_function(handle: FunctionHandle) -> bool {
     return false;
 }
 
-fn (self: &var Checker) reach_std_function(handle: FunctionHandle) -> !void {
+fn (var self: Checker) reach_std_function(var r: mem::Region, handle: FunctionHandle) -> void {
     if !self.lazy_std {
         return;
     }
@@ -64,8 +64,8 @@ fn (self: &var Checker) reach_std_function(handle: FunctionHandle) -> !void {
         if self.reached_std.contains(handle.index) {
             return;
         }
-        try self.reached_std.insert(self.allocator, handle.index, true);
-        try self.pending_std.append(self.allocator, handle);
+        if self.reached_std.put(var r, handle.index, true) |_| {}
+        self.pending_std.push(var r, handle);
     }
     return;
 }
@@ -80,47 +80,134 @@ pub fn check(
     );
 }
 
+pub fn check_in_region(
+    var r: mem::Region,
+    allocator: Allocator,
+    var tree: ast::Ast,
+    let program: ast::Program
+) -> !?diagnostic::Diagnostic {
+    return check_for_target_in_region(var r, allocator, var tree, program, stdtarget::host());
+}
+
+fn append_cloned_diagnostic(
+    allocator: Allocator,
+    var out: array::Array<diagnostic::Diagnostic>,
+    let src: diagnostic::Diagnostic
+) -> !void {
+    try out.append(allocator, try src.clone(allocator));
+    return;
+}
+
+pub fn check_for_target_in_region(
+    var r: mem::Region,
+    allocator: Allocator,
+    var tree: ast::Ast,
+    let program: ast::Program,
+    target: stdtarget::Target
+) -> !?diagnostic::Diagnostic {
+    region parsed_r(r) {
+        let parsed_alloc = mem::region_allocator(&var parsed_r);
+        var checker = new_checker_for_target(var r, allocator, parsed_alloc, target);
+        checker.lazy_std = program_has_non_std_decl(tree, program);
+        if try checker.check_setup(var r, tree, program) |failed| {
+            return move failed;
+        }
+        var std_spans = map::in_region<i64, ast::Span>(var r);
+        var index = 0;
+        while program.declarations.get(index) |declaration| {
+            index = index + 1;
+            if checker.lazy_std {
+                match checker.body_check_target(tree, declaration) {
+                    Function(handle) => {
+                        if checker.is_std_function(handle) {
+                            if std_spans.put(var r, handle.index, tree.declaration_span(declaration)) |_| {}
+                            continue;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if try checker.check_declaration_body(var r, var tree, declaration) |failed| {
+                return move failed;
+            }
+        }
+        var pending_index = 0;
+        while checker.pending_std.get(pending_index) |handle| {
+            pending_index = pending_index + 1;
+            if try checker.check_function(var r, var tree, handle) |failed| {
+                let span = std_spans.get(handle.index) orelse ast::zero_span();
+                return diagnostic::locate(move failed, span);
+            }
+        }
+    }
+    return null;
+}
+
 pub fn check_for_target(
     allocator: Allocator,
     tree: &var ast::Ast,
     program: &ast::Program,
     target: stdtarget::Target
 ) -> !?diagnostic::Diagnostic {
-    var checker = new_checker_for_target(allocator, target);
-    defer checker.deinit(allocator);
-    checker.lazy_std = program_has_non_std_decl(tree, program);
-    if try checker.check_setup(tree, program) |failed| {
-        return move failed;
+    var out = array::new<diagnostic::Diagnostic>(allocator);
+    errdefer out.deinit(allocator);
+    region r(mem::allocator_backing(allocator)) {
+        if try check_for_target_in_region(var r, allocator, var tree, program, target) |failed| {
+            try append_cloned_diagnostic(allocator, var out, failed);
+        }
     }
-    var std_spans = map::new<i64, ast::Span>(allocator);
-    defer std_spans.deinit(allocator);
-    var index = 0;
-    while program.declarations.get(index) |declaration| {
-        index = index + 1;
-        if checker.lazy_std {
-            match checker.body_check_target(tree, declaration) {
-                Function(handle) => {
-                    if checker.is_std_function(handle) {
-                        try std_spans.insert(allocator, handle.index, tree.declaration_span(declaration));
-                        continue;
-                    }
-                },
-                _ => {},
+    if out.pop() |problem| {
+        out.deinit(allocator);
+        return move problem;
+    }
+    out.deinit(allocator);
+    return null;
+}
+
+pub fn check_all_in_region(
+    var r: mem::Region,
+    allocator: Allocator,
+    var tree: ast::Ast,
+    let program: ast::Program
+) -> !array::Array<diagnostic::Diagnostic> {
+    var out = array::in_region<diagnostic::Diagnostic>(var r);
+    region parsed_r(r) {
+        let parsed_alloc = mem::region_allocator(&var parsed_r);
+        var checker = new_checker_for_target(var r, allocator, parsed_alloc, stdtarget::host());
+        checker.lazy_std = program_has_non_std_decl(tree, program);
+        if try checker.check_setup(var r, tree, program) |failed| {
+            out.push(var r, move failed);
+            return move out;
+        }
+        var std_spans = map::in_region<i64, ast::Span>(var r);
+        var index = 0;
+        while program.declarations.get(index) |declaration| {
+            index = index + 1;
+            if checker.lazy_std {
+                match checker.body_check_target(tree, declaration) {
+                    Function(handle) => {
+                        if checker.is_std_function(handle) {
+                            if std_spans.put(var r, handle.index, tree.declaration_span(declaration)) |_| {}
+                            continue;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if try checker.check_declaration_body(var r, var tree, declaration) |failed| {
+                out.push(var r, move failed);
             }
         }
-        if try checker.check_declaration_body(tree, declaration) |failed| {
-            return move failed;
+        var pending_index = 0;
+        while checker.pending_std.get(pending_index) |handle| {
+            pending_index = pending_index + 1;
+            if try checker.check_function(var r, var tree, handle) |failed| {
+                let span = std_spans.get(handle.index) orelse ast::zero_span();
+                out.push(var r, diagnostic::locate(move failed, span));
+            }
         }
     }
-    var pending_index = 0;
-    while checker.pending_std.get(pending_index) |handle| {
-        pending_index = pending_index + 1;
-        if try checker.check_function(tree, handle) |failed| {
-            let span = std_spans.get(handle.index) orelse ast::zero_span();
-            return diagnostic::locate(move failed, span);
-        }
-    }
-    return null;
+    return move out;
 }
 
 pub fn check_all(
@@ -128,115 +215,66 @@ pub fn check_all(
     tree: &var ast::Ast,
     program: &ast::Program
 ) -> !array::Array<diagnostic::Diagnostic> {
-    var checker = new_checker(allocator);
-    defer checker.deinit(allocator);
-    checker.lazy_std = program_has_non_std_decl(tree, program);
     var out = array::new<diagnostic::Diagnostic>(allocator);
     errdefer out.deinit(allocator);
-    if try checker.check_setup(tree, program) |failed| {
-        try out.append(allocator, move failed);
-        return move out;
-    }
-    var std_spans = map::new<i64, ast::Span>(allocator);
-    defer std_spans.deinit(allocator);
-    var index = 0;
-    while program.declarations.get(index) |declaration| {
-        index = index + 1;
-        if checker.lazy_std {
-            match checker.body_check_target(tree, declaration) {
-                Function(handle) => {
-                    if checker.is_std_function(handle) {
-                        try std_spans.insert(allocator, handle.index, tree.declaration_span(declaration));
-                        continue;
-                    }
-                },
-                _ => {},
-            }
-        }
-        if try checker.check_declaration_body(tree, declaration) |failed| {
-            try out.append(allocator, move failed);
-        }
-    }
-    var pending_index = 0;
-    while checker.pending_std.get(pending_index) |handle| {
-        pending_index = pending_index + 1;
-        if try checker.check_function(tree, handle) |failed| {
-            let span = std_spans.get(handle.index) orelse ast::zero_span();
-            try out.append(allocator, diagnostic::locate(move failed, span));
+    region r(mem::allocator_backing(allocator)) {
+        let found = try check_all_in_region(var r, allocator, var tree, program);
+        var idx = 0;
+        while found.at(idx) |entry| {
+            idx = idx + 1;
+            try append_cloned_diagnostic(allocator, var out, entry);
         }
     }
     return move out;
 }
 
-fn (self: &var Checker) check_setup(
-    tree: &ast::Ast,
-    program: &ast::Program
-) -> !?diagnostic::Diagnostic {
-    if try self.collect_functions(tree, program) |failed| {
+fn (var self: Checker) check_setup(var r: mem::Region, let tree: ast::Ast, let program: ast::Program) -> !?diagnostic::Diagnostic {
+    if try self.collect_functions(var r, tree, program) |failed| {
         return move failed;
     }
     self.plain_data_ready = true;
-    if try self.check_inline_recursion(tree, program) |failed| {
+    if try self.check_inline_recursion(var r, tree, program) |failed| {
         return move failed;
     }
-    if try self.check_public_api(tree, program) |failed| {
+    if self.check_public_api(var r, tree, program) |failed| {
         return move failed;
     }
-    if try self.check_resource_contracts(tree, program) |failed| {
+    if try self.check_resource_contracts(var r, tree, program) |failed| {
         return move failed;
     }
-    return self.check_owner_union_contracts(tree, program);
+    return self.check_owner_union_contracts(var r, tree, program);
 }
 
-fn (self: &var Checker) check_declaration_body(
-    tree: &var ast::Ast,
-    declaration: ast::Declaration
-) -> !?diagnostic::Diagnostic {
-    if try self.check_declaration_body_form(tree, declaration) |problem| {
+fn (var self: Checker) check_declaration_body(var r: mem::Region, var tree: ast::Ast, declaration: ast::Declaration) -> !?diagnostic::Diagnostic {
+    if try self.check_declaration_body_form(var r, var tree, declaration) |problem| {
         return locate_decl(tree, move problem, declaration);
     }
     return null;
 }
 
-fn (self: &var Checker) locate_member(
-    tree: &ast::Ast,
-    problem: diagnostic::Diagnostic,
-    declaration: ast::Declaration
-) -> diagnostic::Diagnostic {
+fn (var self: Checker) locate_member(let tree: ast::Ast, problem: diagnostic::Diagnostic, declaration: ast::Declaration) -> diagnostic::Diagnostic {
     let at_member = diagnostic::locate(move problem, self.member_span);
     self.member_span = ast::zero_span();
     return locate_decl(tree, move at_member, declaration);
 }
 
-fn locate_decl(
-    tree: &ast::Ast,
-    problem: diagnostic::Diagnostic,
-    declaration: ast::Declaration
-) -> diagnostic::Diagnostic {
+fn locate_decl(let tree: ast::Ast, problem: diagnostic::Diagnostic, declaration: ast::Declaration) -> diagnostic::Diagnostic {
     return diagnostic::locate(move problem, tree.declaration_span(declaration));
 }
 
-fn (self: &var Checker) check_declaration_body_form(
-    tree: &var ast::Ast,
-    declaration: ast::Declaration
-) -> !?diagnostic::Diagnostic {
+fn (var self: Checker) check_declaration_body_form(var r: mem::Region, var tree: ast::Ast, declaration: ast::Declaration) -> !?diagnostic::Diagnostic {
     if self.instantiation_depth == 0 {
-        self.scopes.reset();
+        self.scopes.reset(var r);
     }
     match self.body_check_target(tree, declaration) {
         None => return null,
-        Missing => return try self.checker_error_at(
-            "type error", ast::zero_span(), "missing function metadata"
-        ),
-        Function(handle) => return self.check_function(tree, handle),
-        Test(test) => return self.check_test_decl(tree, &test),
+        Missing => return self.checker_error_at(var r, "type error", ast::zero_span(), "missing function metadata"),
+        Function(handle) => return self.check_function(var r, var tree, handle),
+        Test(test) => return self.check_test_decl(var r, var tree, &test),
     }
 }
 
-fn (self: &Checker) body_check_target(
-    tree: &ast::Ast,
-    declaration: ast::Declaration
-) -> BodyCheckTarget {
+fn (let self: Checker) body_check_target(let tree: ast::Ast, declaration: ast::Declaration) -> BodyCheckTarget {
     match tree.declarations.at(declaration.node) {
         Function(function) => {
             if signature_has_type_params(&function.signature) {
