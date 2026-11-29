@@ -363,6 +363,17 @@ fn (self: &var Checker) coerce_contextual_literal(
     if same_name(got, want) or !same_name(got, self.common.i64_name) or !self.names.is_integer_type(want) {
         return false;
     }
+    match tree.expressions.at(expression.node) {
+        If(_) => {
+            out.* = want;
+            return false;
+        },
+        Match(_) => {
+            out.* = want;
+            return false;
+        },
+        _ => {},
+    }
     let value = integer_literal_value(tree, expression) orelse return false;
     if !self.integer_literal_fits_type(value, want) {
         let rendered = try self.names.intern_expression(tree, expression);
@@ -792,6 +803,11 @@ fn (self: &var Checker) check_if_expr_value(
     self.store.undo_checkpoint(right_cp);
 
     if !same_name(left_type, right_type) {
+        if self.reconcile_branch_types(tree, statement.consequence, alternative, &var left_type, &var right_type) {
+            left_type = right_type;
+        }
+    }
+    if !same_name(left_type, right_type) {
         self.truncate_deltas(delta_base, fields_base);
         return self.fail2(
             tree, ast::zero_span(), "move error: if expression branch types differ: %s vs %s",
@@ -835,6 +851,7 @@ fn (self: &var Checker) check_match_expr_value(
         return true;
     }
     var result = empty_name();
+    var result_is_literal = false;
     var index = 0;
     while arms.get(index) |arm| {
         try self.settle_owner_temps(pending, places, self.common.void_name, null);
@@ -842,9 +859,19 @@ fn (self: &var Checker) check_match_expr_value(
         if try self.check_match_expr_arm_value(tree, env, arm, tags, owned_match, head.value, move_tail, &var got) {
             return true;
         }
+        let current_is_literal = stmt_tail_is_literal(tree, arm.body);
         if index == 0 {
             result = got;
+            result_is_literal = current_is_literal;
         } else {
+            if !same_name(got, result) {
+                if current_is_literal and self.literal_coerces_to(got, result) {
+                    got = result;
+                } else if result_is_literal and self.literal_coerces_to(result, got) {
+                    result = got;
+                    result_is_literal = false;
+                }
+            }
             if !same_name(got, result) {
                 return self.fail2(
                     tree, ast::zero_span(), "move error: match arm types differ: %s vs %s",
@@ -1053,15 +1080,26 @@ fn (self: &var Checker) check_match_expr_value_stmt(
         return true;
     }
     var result = empty_name();
+    var result_is_literal = false;
     var index = 0;
     while arms.get(index) |arm| {
         var got = empty_name();
         if try self.check_match_expr_arm_value(tree, env, arm, tags, owned_match, head.value, move_tail, &var got) {
             return true;
         }
+        let current_is_literal = stmt_tail_is_literal(tree, arm.body);
         if index == 0 {
             result = got;
+            result_is_literal = current_is_literal;
         } else {
+            if !same_name(got, result) {
+                if current_is_literal and self.literal_coerces_to(got, result) {
+                    got = result;
+                } else if result_is_literal and self.literal_coerces_to(result, got) {
+                    result = got;
+                    result_is_literal = false;
+                }
+            }
             if !same_name(got, result) {
                 return self.fail2(
                     tree, ast::zero_span(), "move error: match arm types differ: %s vs %s",
@@ -1073,6 +1111,77 @@ fn (self: &var Checker) check_match_expr_value_stmt(
     }
     out.* = result;
     return false;
+}
+
+fn (self: &Checker) reconcile_branch_types(
+    tree: &ast::Ast,
+    left_block: ast::Block,
+    right_block: ast::Block,
+    left: &var Name,
+    right: &var Name
+) -> bool {
+    if block_tail_is_literal(tree, right_block) and self.literal_coerces_to(right.*, left.*) {
+        right.* = left.*;
+        return true;
+    }
+    if block_tail_is_literal(tree, left_block) and self.literal_coerces_to(left.*, right.*) {
+        left.* = right.*;
+        return true;
+    }
+    return false;
+}
+
+fn (self: &Checker) literal_coerces_to(got: Name, want: Name) -> bool {
+    if same_name(got, self.common.i64_name) and self.names.is_integer_type(want) {
+        return true;
+    }
+    if same_name(got, self.common.f64_name) and self.names.is(want, "f32") {
+        return true;
+    }
+    return false;
+}
+
+fn block_tail_is_literal(tree: &ast::Ast, block: ast::Block) -> bool {
+    match tree.statements.at(block.node) {
+        Block(value) => {
+            let count = value.statements.len();
+            if count <= 0 {
+                return false;
+            }
+            if value.statements.get(count - 1) |last| {
+                return stmt_tail_is_literal(tree, last);
+            }
+            return false;
+        },
+        _ => return false,
+    }
+}
+
+fn stmt_tail_is_literal(tree: &ast::Ast, statement: ast::Statement) -> bool {
+    match tree.statements.at(statement.node) {
+        Expr(value) => {
+            if value.semicolon {
+                return false;
+            }
+            return is_numeric_literal_expr(tree, value.expr);
+        },
+        Block(_) => return block_tail_is_literal(tree, ast::Block { node: statement.node, location: null }),
+        _ => return false,
+    }
+}
+
+fn is_numeric_literal_expr(tree: &ast::Ast, expression: ast::Expression) -> bool {
+    match tree.expressions.at(expression.node) {
+        Int(_) => return true,
+        Float(_) => return true,
+        Prefix(prefix) => {
+            if !text_equals(tree, prefix.operator, "-") {
+                return false;
+            }
+            return is_numeric_literal_expr(tree, prefix.right);
+        },
+        _ => return false,
+    }
 }
 
 fn (self: &var Checker) move_deref_expr(
@@ -1138,12 +1247,17 @@ fn (self: &var Checker) read_binary_expr(
     if op_kind == 2 {
         return self.read_catch_default(tree, env, left, binary.right, out);
     }
-    var ignored = empty_name();
-    if try self.read_expr(tree, env, binary.right, &var ignored) {
+    var right = empty_name();
+    if try self.read_expr(tree, env, binary.right, &var right) {
         return true;
     }
     if op_kind == 3 {
         out.* = self.common.bool_name;
+        return false;
+    }
+    if !same_name(left, right) and is_numeric_literal_expr(tree, binary.left) and
+        self.literal_coerces_to(left, right) {
+        out.* = right;
         return false;
     }
     out.* = left;

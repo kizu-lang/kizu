@@ -2195,30 +2195,74 @@ fn (self: &var Parser) parse_match_arms(
 }
 
 fn (self: &var Parser) parse_match_arm(tree: &var ast::Ast) -> !?ast::MatchArm {
-    if self.current_kind() != token::Kind::Ident {
+    var tag = try tree.add_empty_text();
+    var tag_set = try tree.add_empty_text();
+    var binding = try tree.add_empty_text();
+    var pattern_kind = ast::MatchPatternKind::Tag;
+    let cur_kind = self.current_kind();
+    if cur_kind == token::Kind::Ident {
+        tag = try self.retain_current_literal(tree);
+        while self.peek_kind() == token::Kind::DoubleColon {
+            try self.next_token();
+            if !try self.expect_peek(token::Kind::Ident) {
+                return null;
+            }
+            tag_set = try join_qualified_text(tree, self.allocator, tag_set, tag);
+            tag = try self.retain_current_literal(tree);
+        }
+        if self.peek_kind() == token::Kind::LParen {
+            try self.next_token();
+            if !try self.expect_peek(token::Kind::Ident) {
+                return null;
+            }
+            binding = try self.retain_current_literal(tree);
+            if !try self.expect_peek(token::Kind::RParen) {
+                return null;
+            }
+        }
+    } else if cur_kind == token::Kind::Byte {
+        pattern_kind = ast::MatchPatternKind::Byte;
+        let raw = self.token_bytes(self.current_token());
+        match decode_byte_literal(raw) {
+            Value(byte_value) => {
+                tag = try tree.small_int_text(cast<i64>(byte_value));
+            },
+            Error(reason) => {
+                try self.error_text(byte_decode_error_text(reason));
+                tag = try tree.small_int_text(0);
+            },
+        }
+    } else if cur_kind == token::Kind::Int {
+        pattern_kind = ast::MatchPatternKind::Int;
+        let raw = self.token_bytes(self.current_token());
+        if integer_literal_value(raw) |parsed| {
+            tag = try tree.small_int_text(parsed);
+        } else {
+            try self.error_invalid_integer();
+            tag = try tree.small_int_text(0);
+        }
+    } else if cur_kind == token::Kind::Minus {
+        pattern_kind = ast::MatchPatternKind::Int;
+        if !try self.expect_peek(token::Kind::Int) {
+            return null;
+        }
+        let raw = self.token_bytes(self.current_token());
+        if integer_literal_value(raw) |parsed| {
+            if parsed == 0 {
+                tag = try tree.small_int_text(0);
+            } else {
+                var neg = string::new(self.allocator);
+                errdefer neg.deinit(self.allocator);
+                try fmt::append_i64(self.allocator, &var neg, 0 - parsed);
+                tag = try tree.add_text(move neg);
+            }
+        } else {
+            try self.error_invalid_integer();
+            tag = try tree.small_int_text(0);
+        }
+    } else {
         try self.error_token("expected match tag, got ", self.current_token());
         return null;
-    }
-    var tag = try self.retain_current_literal(tree);
-    var tag_set = try tree.add_empty_text();
-    while self.peek_kind() == token::Kind::DoubleColon {
-        try self.next_token();
-        if !try self.expect_peek(token::Kind::Ident) {
-            return null;
-        }
-        tag_set = try join_qualified_text(tree, self.allocator, tag_set, tag);
-        tag = try self.retain_current_literal(tree);
-    }
-    var binding = try tree.add_empty_text();
-    if self.peek_kind() == token::Kind::LParen {
-        try self.next_token();
-        if !try self.expect_peek(token::Kind::Ident) {
-            return null;
-        }
-        binding = try self.retain_current_literal(tree);
-        if !try self.expect_peek(token::Kind::RParen) {
-            return null;
-        }
     }
     if !try self.expect_peek(token::Kind::FatArrow) {
         return null;
@@ -2230,7 +2274,8 @@ fn (self: &var Parser) parse_match_arm(tree: &var ast::Ast) -> !?ast::MatchArm {
             tag: tag,
             binding: binding,
             body: body,
-            tag_set: tag_set
+            tag_set: tag_set,
+            pattern_kind: pattern_kind
         };
     }
     if self.current_kind() == token::Kind::LBrace {
@@ -2239,7 +2284,8 @@ fn (self: &var Parser) parse_match_arm(tree: &var ast::Ast) -> !?ast::MatchArm {
             tag: tag,
             binding: binding,
             body: block.as_statement(),
-            tag_set: tag_set
+            tag_set: tag_set,
+            pattern_kind: pattern_kind
         };
     }
     let body = try self.parse_statement(tree);
@@ -2247,7 +2293,8 @@ fn (self: &var Parser) parse_match_arm(tree: &var ast::Ast) -> !?ast::MatchArm {
         tag: tag,
         binding: binding,
         body: body,
-        tag_set: tag_set
+        tag_set: tag_set,
+        pattern_kind: pattern_kind
     };
 }
 
@@ -2686,6 +2733,7 @@ fn (self: &var Parser) parse_prefix_expression(
         Comptime => try self.parse_marker_expression(tree),
         Float => try self.parse_float_literal_expression(tree),
         CString => try self.parse_c_string_literal_expression(tree),
+        Byte => try self.parse_byte_literal_expression(tree),
         If => {
             let value = try self.parse_if_stmt(tree) orelse
                 return try tree.add_recovered_expression(token_span_at(self));
@@ -2769,6 +2817,123 @@ fn (self: &var Parser) parse_c_string_literal_expression(
     let value = try self.retain_current_literal(tree);
     return try tree.add_expression(ast::ExpressionNode::CString(
         ast::CStringExpr { value: value }
+    ));
+}
+
+enum ByteDecodeError {
+    Unterminated,
+    Empty,
+    InvalidHex,
+    InvalidEscape,
+    NonAscii,
+    MultiByte,
+    ControlChar,
+}
+
+union ByteDecode {
+    Value(u8),
+    Error(ByteDecodeError),
+}
+
+fn byte_decode_error_text(err: ByteDecodeError) -> []u8 {
+    return match err {
+        Unterminated => "unterminated byte literal",
+        Empty => "empty byte literal",
+        InvalidHex => "invalid hex escape in byte literal; expected \xHH",
+        InvalidEscape => "invalid escape sequence in byte literal",
+        NonAscii => "byte literal must be a single ASCII byte",
+        MultiByte => "byte literal must contain a single ASCII byte",
+        ControlChar => "unescaped control character in byte literal",
+    };
+}
+
+fn decode_byte_literal(raw: []u8) -> ByteDecode {
+    let length = mem::len(raw);
+    if length < 2 or raw[0] != cast<u8>(39) or raw[length - 1] != cast<u8>(39) {
+        return ByteDecode::Error(ByteDecodeError::Unterminated);
+    }
+    if length == 2 {
+        return ByteDecode::Error(ByteDecodeError::Empty);
+    }
+    let inner = raw[1..length - 1];
+    let inner_len = mem::len(inner);
+    if inner[0] == cast<u8>(92) {
+        if inner_len == 1 {
+            return ByteDecode::Error(ByteDecodeError::Unterminated);
+        }
+        let esc = inner[1];
+        if esc == cast<u8>(120) {
+            if inner_len < 4 {
+                return ByteDecode::Error(ByteDecodeError::InvalidHex);
+            }
+            let hi = digit_value(inner[2]) orelse
+                return ByteDecode::Error(ByteDecodeError::InvalidHex);
+            let lo = digit_value(inner[3]) orelse
+                return ByteDecode::Error(ByteDecodeError::InvalidHex);
+            if inner_len > 4 {
+                return ByteDecode::Error(ByteDecodeError::MultiByte);
+            }
+            return ByteDecode::Value(cast<u8>(hi * 16 + lo));
+        }
+        var decoded = cast<u8>(0);
+        if esc == cast<u8>(110) {
+            decoded = cast<u8>(10);
+        } else if esc == cast<u8>(114) {
+            decoded = cast<u8>(13);
+        } else if esc == cast<u8>(116) {
+            decoded = cast<u8>(9);
+        } else if esc == cast<u8>(92) {
+            decoded = cast<u8>(92);
+        } else if esc == cast<u8>(39) {
+            decoded = cast<u8>(39);
+        } else if esc == cast<u8>(48) {
+            decoded = cast<u8>(0);
+        } else {
+            return ByteDecode::Error(ByteDecodeError::InvalidEscape);
+        }
+        if inner_len > 2 {
+            return ByteDecode::Error(ByteDecodeError::MultiByte);
+        }
+        return ByteDecode::Value(decoded);
+    }
+    if inner[0] >= cast<u8>(128) {
+        return ByteDecode::Error(ByteDecodeError::NonAscii);
+    }
+    if inner_len != 1 {
+        return ByteDecode::Error(ByteDecodeError::MultiByte);
+    }
+    if inner[0] < cast<u8>(32) or inner[0] == cast<u8>(127) {
+        return ByteDecode::Error(ByteDecodeError::ControlChar);
+    }
+    return ByteDecode::Value(inner[0]);
+}
+
+fn (self: &var Parser) parse_byte_literal_expression(
+    tree: &var ast::Ast
+) -> !ast::Expression {
+    let span = token_span_at(self);
+    let raw = self.token_bytes(self.current_token());
+    var byte_val = cast<u8>(0);
+    match decode_byte_literal(raw) {
+        Value(decoded) => {
+            byte_val = decoded;
+        },
+        Error(reason) => {
+            try self.error_text(byte_decode_error_text(reason));
+            return try tree.add_recovered_expression(span);
+        },
+    }
+    let retained = try tree.small_int_text(cast<i64>(byte_val));
+    let inner = try tree.add_non_ident_expression(ast::ExpressionNode::Int(
+        ast::IntExpr { value: retained }
+    ));
+    let target_type = try tree.parse_simple_type("u8");
+    return try tree.add_non_ident_expression(ast::ExpressionNode::Cast(
+        ast::CastExpr {
+        target_type: target_type,
+        value: inner,
+        keyword_span: span
+    }
     ));
 }
 
@@ -4432,6 +4597,7 @@ fn token_class_description(kind: token::Kind) -> []u8 {
         Int => "integer",
         String => "string",
         CString => "C string",
+        Byte => "byte literal",
         _ => "",
     };
 }
@@ -4663,6 +4829,7 @@ fn (self: &Parser) token_width_ref(current: &lexer::StreamLexeme) -> i64 {
     if current.extra < cast<i32>(0) and
         current.kind != token::Kind::String and
         current.kind != token::Kind::CString and
+        current.kind != token::Kind::Byte and
         current.kind != token::Kind::Illegal {
         let width = cast<i64>(current.end - current.start);
         if width < 1 {
