@@ -32,56 +32,62 @@ fn gpu_kernel(tree: &ast::Ast, program: &ast::Program) -> ast::Span {
 }
 
 fn check_editor_target(
-    allocator: Allocator, tree: &var ast::Ast, program: &ast::Program, loader: &var project::Loader,
-    file: []u8, kernel: ast::Span, target: stdtarget::Target, problems: &var array::Array<Problem>,
-    unchanged: &map::Map<i64, bool>
+    var r: mem::Region, var tree: ast::Ast, let program: ast::Program, var loader: project::Loader,
+    file: []u8, kernel: ast::Span, target: stdtarget::Target, var problems: array::Array<Problem>,
+    let unchanged: map::Map<i64, bool>
 ) -> !void {
-    var checker = try ownership::new_checker_for_target(allocator, tree, program, target);
-    defer checker.deinit(allocator);
-    if try checker.check_changed(tree, program, unchanged) |failed| {
-        defer failed.deinit(allocator);
-        return add_problem(allocator, &loader.sources, file, &failed, problems);
-    }
+    let alloc = tree.types.table_allocator();
     if kernel.is_zero() {
+        if try ownership::check_changed_in_region(var r, alloc, target, var tree, program, unchanged) |failed| {
+            add_problem(var r, &loader.sources, file, &failed, var problems);
+        }
         return;
     }
-    let result = try loader.std_error_codes();
+    var checker = try ownership::new_checker_for_target(alloc, &tree, &program, target);
+    defer checker.deinit(alloc);
+    if try checker.check_changed(&var tree, &program, &unchanged) |var failed| {
+        defer failed.deinit(alloc);
+        add_problem(var r, &loader.sources, file, &failed, var problems);
+        return;
+    }
+    let result = try loader.std_error_codes(var r);
     match result {
         Error(failed) => {
-            defer failed.deinit(allocator);
-            return add_problem(allocator, &loader.sources, file, &failed, problems);
+            add_problem(var r, &loader.sources, file, &failed, var problems);
+            return;
         },
         Codes(codes) => {
-            defer codes.deinit(allocator);
-            var lowerer = try ir::new_lowerer_for_target(allocator, tree, program, &checker, target);
-            defer lowerer.deinit(allocator);
-            if try lowerer.lower(tree, program, &codes, &loader.sources) |failed| {
-                let located = diagnostic::locate(move failed, kernel);
-                defer located.deinit(allocator);
-                return add_problem(allocator, &loader.sources, file, &located, problems);
+            var lowerer = try ir::new_lowerer_for_target(alloc, &tree, &program, &checker, target);
+            defer lowerer.deinit(alloc);
+            if try lowerer.lower(&var tree, &program, &codes, &loader.sources) |failed| {
+                var located = diagnostic::locate(move failed, kernel);
+                defer located.deinit(alloc);
+                add_problem(var r, &loader.sources, file, &located, var problems);
+                return;
             }
-            try keep_gpu_roots(allocator, &var lowerer.module);
-            return check_gpu_backends(allocator, &lowerer.module, &loader.sources, file, kernel, problems);
+            try keep_gpu_roots(var r, var lowerer.module);
+            return check_gpu_backends(var r, lowerer.module, &loader.sources, file, kernel, var problems);
         },
     }
 }
 
 fn check_gpu_backends(
-    allocator: Allocator, module: &ir::Module, sources: &source::SourceMap, file: []u8,
-    kernel: ast::Span, problems: &var array::Array<Problem>
+    var r: mem::Region, let module: ir::Module, sources: &source::SourceMap, file: []u8,
+    kernel: ast::Span, var problems: array::Array<Problem>
 ) -> !void {
-    var output = string::new(allocator);
-    defer output.deinit(allocator);
-    if try msl::emit(allocator, module, &var output) |failed| {
-        let located = diagnostic::locate(move failed, kernel);
-        defer located.deinit(allocator);
-        try add_problem(allocator, sources, file, &located, problems);
+    var output = string::in_region(var r);
+    if try msl::emit_in_region(var r, module, var output) |var failed| {
+        if failed.span.is_zero() {
+            failed.span = kernel;
+        }
+        add_problem(var r, sources, file, &failed, var problems);
     }
     output.clear();
-    if try spirv::emit(allocator, module, &var output) |failed| {
-        let located = diagnostic::locate(move failed, kernel);
-        defer located.deinit(allocator);
-        try add_problem(allocator, sources, file, &located, problems);
+    if try spirv::emit_in_region(var r, module, var output) |var failed| {
+        if failed.span.is_zero() {
+            failed.span = kernel;
+        }
+        add_problem(var r, sources, file, &failed, var problems);
     }
     return;
 }
@@ -118,7 +124,7 @@ fn requests_quick_fixes(message: &json::Value) -> bool {
     return true;
 }
 
-fn write_quick_fixes(allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, range: ast::Span) -> !void {
+fn write_quick_fixes(var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, range: ast::Span) -> !void {
     var at = 0;
     while snapshot.problems.at(at) |problem| {
         at = at + 1;
@@ -128,12 +134,12 @@ fn write_quick_fixes(allocator: Allocator, encoder: &var json::Encoder, snapshot
         var fix_at = 0;
         while problem.diagnostic.fixes.at(fix_at) |fix| {
             fix_at = fix_at + 1;
-            try write_quick_fix(allocator, encoder, snapshot, problem, fix);
+            try write_quick_fix(var r, encoder, snapshot, problem, fix);
         }
         let code = problem.diagnostic.code.as_bytes();
         if mem::equal_bytes(code, "ownership.active_borrow") or mem::equal_bytes(code, "ownership.use_after_move") {
             if problem.diagnostic.related.at(0) |origin| {
-                try write_ownership_action(allocator, encoder, snapshot, problem, origin, code);
+                try write_ownership_action(var r, encoder, snapshot, problem, origin, code);
             }
         }
     }
@@ -141,14 +147,13 @@ fn write_quick_fixes(allocator: Allocator, encoder: &var json::Encoder, snapshot
 }
 
 fn write_quick_fix(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, problem: &Problem, fix: &diagnostic::Fix
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, problem: &Problem, fix: &diagnostic::Fix
 ) -> !void {
     let id = fix.span.source orelse return;
     if snapshot.sources.at(id) |entry| {
-        var uri = string::new(allocator);
-        defer uri.deinit(allocator);
+        var uri = string::in_region(var r);
         let file = entry.path.as_bytes();
-        try lsp::uri_of_path(allocator, file, &var uri);
+        lsp::uri_of_path(var r, file, var uri);
         let uri_bytes = uri.as_bytes();
         let title = fix.title.as_bytes();
         let new_text = fix.new_text.as_bytes();
@@ -157,7 +162,7 @@ fn write_quick_fix(
         try encoder.write_bytes_field("kind", "quickfix");
         try encoder.write_bool_field("isPreferred", true);
         try encoder.begin_array_field("diagnostics");
-        try write_problem(allocator, encoder, &snapshot.sources, problem);
+        try write_problem(var r, encoder, &snapshot.sources, problem);
         try encoder.end_array();
         try encoder.begin_object_field("edit");
         try encoder.begin_object_field("changes");
@@ -172,15 +177,14 @@ fn write_quick_fix(
 }
 
 fn write_ownership_action(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, problem: &Problem,
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, problem: &Problem,
     origin: &diagnostic::Related, code: []u8
 ) -> !void {
     let id = origin.span.source orelse return;
     if snapshot.sources.at(id) |entry| {
-        var uri = string::new(allocator);
-        defer uri.deinit(allocator);
+        var uri = string::in_region(var r);
         let file = entry.path.as_bytes();
-        try lsp::uri_of_path(allocator, file, &var uri);
+        lsp::uri_of_path(var r, file, var uri);
         let uri_bytes = uri.as_bytes();
         let text = entry.text.as_bytes();
         let line = origin.span.start.line - 1;
@@ -193,7 +197,7 @@ fn write_ownership_action(
         try encoder.write_bytes_field("title", title);
         try encoder.write_bytes_field("kind", "quickfix");
         try encoder.begin_array_field("diagnostics");
-        try write_problem(allocator, encoder, &snapshot.sources, problem);
+        try write_problem(var r, encoder, &snapshot.sources, problem);
         try encoder.end_array();
         try encoder.begin_object_field("command");
         try encoder.write_bytes_field("title", title);

@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::fsutil;
 import compiler::internal::lsp;
 import compiler::internal::project;
 import compiler::internal::source;
@@ -7,7 +8,6 @@ import compiler::internal::types;
 import std::fs;
 import std::json;
 import std::mem;
-import std::path;
 import std::string;
 
 enum EditorRequest {
@@ -189,22 +189,21 @@ fn write_span(encoder: &var json::Encoder, sources: &source::SourceMap, field: [
     return;
 }
 
-fn write_uri(allocator: Allocator, encoder: &var json::Encoder, sources: &source::SourceMap, id: source::SourceId) -> !void {
+fn write_uri(var r: mem::Region, encoder: &var json::Encoder, sources: &source::SourceMap, id: source::SourceId) -> !void {
     if sources.at(id) |entry| {
-        var uri = string::new(allocator);
-        defer uri.deinit(allocator);
+        var uri = string::in_region(var r);
         let file = entry.path.as_bytes();
-        try lsp::uri_of_path(allocator, file, &var uri);
+        lsp::uri_of_path(var r, file, var uri);
         let bytes = uri.as_bytes();
         try encoder.write_bytes_field("uri", bytes);
     }
     return;
 }
 
-fn write_location(allocator: Allocator, encoder: &var json::Encoder, sources: &source::SourceMap, span: ast::Span) -> !void {
+fn write_location(var r: mem::Region, encoder: &var json::Encoder, sources: &source::SourceMap, span: ast::Span) -> !void {
     let id = span.source orelse return;
     try encoder.begin_object();
-    try write_uri(allocator, encoder, sources, id);
+    try write_uri(var r, encoder, sources, id);
     try write_span(encoder, sources, "range", span);
     return encoder.end_object();
 }
@@ -278,25 +277,23 @@ fn (self: &Snapshot) type_span(spelling: []u8) -> ast::Span {
 
 fn write_editor_result(
     io: Io,
-    allocator: Allocator,
-    session: &var Session,
+    var r: mem::Region,
+    var session: Session,
     encoder: &var json::Encoder,
     message: &json::Value,
     request: EditorRequest,
     uri: []u8
 ) -> !void {
     if request == EditorRequest::WorkspaceSymbols {
-        return write_workspace_symbols(io, allocator, session, encoder, message);
+        return write_workspace_symbols(io, var r, var session, encoder, message);
     }
-    var file = string::new(allocator);
-    defer file.deinit(allocator);
-    if !try lsp::path_of_uri(allocator, uri, &var file) {
+    var file = string::in_region(var r);
+    if !lsp::path_of_uri(var r, uri, var file) {
         return encoder.write_null_field("result");
     }
     let bytes = file.as_bytes();
-    var key = string::new(allocator);
-    defer key.deinit(allocator);
-    try snapshot_key(io, allocator, bytes, &var key);
+    var key = string::in_region(var r);
+    snapshot_key(io, var r, bytes, var key);
     let key_bytes = key.as_bytes();
     if !session.snapshots.contains(key_bytes) {
         var at = 0;
@@ -304,42 +301,50 @@ fn write_editor_result(
             at = at + 1;
             if session.snapshots.at(known) |snapshot| {
                 if snapshot.file_id(bytes) |_| {
-                    return write_document_result(allocator, encoder, message, snapshot, request, bytes);
+                    return write_document_result(var r, encoder, message, snapshot, request, bytes);
                 }
             }
         }
-        try refresh_snapshot(io, allocator, session, uri);
+        try refresh_snapshot(io, var r, var session, uri);
     }
     if session.snapshots.at(key_bytes) |snapshot| {
-        return write_document_result(allocator, encoder, message, snapshot, request, bytes);
+        return write_document_result(var r, encoder, message, snapshot, request, bytes);
     }
     return encoder.write_null_field("result");
 }
 
 fn answer_editor(
     io: Io,
-    allocator: Allocator,
-    session: &var Session,
+    var r: mem::Region,
+    var session: Session,
     message: &json::Value,
     method: []u8,
     document_uri: []u8
 ) -> !bool {
     let request = editor_request(method) orelse return false;
-    var encoder = json::encoder(allocator);
-    errdefer encoder.deinit(allocator);
-    try lsp::begin_message(&var encoder);
-    try lsp::write_id(&var encoder, message);
-    var uri = document_uri;
-    if request == EditorRequest::IncomingCalls or request == EditorRequest::OutgoingCalls {
-        uri = lsp::text_at(message, "params.item.uri");
+    region enc_r(r) {
+        let alloc = mem::region_allocator(&var enc_r);
+        var encoder = json::encoder(alloc);
+        defer encoder.deinit(alloc);
+        try lsp::begin_message(&var encoder);
+        try lsp::write_id(&var encoder, message);
+        var uri = document_uri;
+        if request == EditorRequest::IncomingCalls or request == EditorRequest::OutgoingCalls {
+            uri = lsp::text_at(message, "params.item.uri");
+        }
+        try write_editor_result(io, var r, var session, &var encoder, message, request, uri);
+        try encoder.end_object();
+        var body = string::new(alloc);
+        defer body.deinit(alloc);
+        try encoder.finish_into(alloc, &var body);
+        let body_bytes = body.as_bytes();
+        try lsp::write_message(io, var r, body_bytes);
     }
-    try write_editor_result(io, allocator, session, &var encoder, message, request, uri);
-    try lsp::finish(io, allocator, move encoder);
     return true;
 }
 
 fn write_document_result(
-    allocator: Allocator,
+    var r: mem::Region,
     encoder: &var json::Encoder,
     message: &json::Value,
     snapshot: &Snapshot,
@@ -355,37 +360,37 @@ fn write_document_result(
     let cursor = cursor_for(snapshot, file, line, character) orelse return encoder.write_null_field("result");
     let selected = selection_at(&snapshot.index, cursor);
     match request {
-        Definition => return write_definition(allocator, encoder, snapshot, selected.declaration),
-        TypeDefinition => return write_type_definition(allocator, encoder, snapshot, cursor, selected.declaration),
-        Implementation => return write_implementations(allocator, encoder, snapshot, selected.declaration),
-        References => return write_references(allocator, encoder, snapshot, selected.declaration, cursor.source_id, false,
+        Definition => return write_definition(var r, encoder, snapshot, selected.declaration),
+        TypeDefinition => return write_type_definition(var r, encoder, snapshot, cursor, selected.declaration),
+        Implementation => return write_implementations(var r, encoder, snapshot, selected.declaration),
+        References => return write_references(var r, encoder, snapshot, selected.declaration, cursor.source_id, false,
             lsp::bool_at(message, "params.context.includeDeclaration")),
-        Highlight => return write_references(allocator, encoder, snapshot, selected.declaration, cursor.source_id, true, true),
+        Highlight => return write_references(var r, encoder, snapshot, selected.declaration, cursor.source_id, true, true),
         Hover => return write_hover(encoder, snapshot, cursor, selected),
         PrepareRename => return write_prepare_rename(encoder, snapshot, selected),
-        Rename => return write_rename(allocator, encoder, message, snapshot, selected.declaration),
-        PrepareCall => return write_prepare_call(allocator, encoder, snapshot, selected.declaration),
-        IncomingCalls => return write_call_edges(allocator, encoder, snapshot, selected.declaration, true),
-        OutgoingCalls => return write_call_edges(allocator, encoder, snapshot, selected.declaration, false),
+        Rename => return write_rename(var r, encoder, message, snapshot, selected.declaration),
+        PrepareCall => return write_prepare_call(var r, encoder, snapshot, selected.declaration),
+        IncomingCalls => return write_call_edges(var r, encoder, snapshot, selected.declaration, true),
+        OutgoingCalls => return write_call_edges(var r, encoder, snapshot, selected.declaration, false),
         WorkspaceSymbols => return encoder.write_null_field("result"),
-        Completion => return write_completion(allocator, encoder, snapshot, file, cursor, line, character),
-        Signature => return write_signature_help(allocator, encoder, snapshot, cursor, line, character),
+        Completion => return write_completion(var r, encoder, snapshot, file, cursor, line, character),
+        Signature => return write_signature_help(var r, encoder, snapshot, cursor, line, character),
         Inlay => return write_inlay_hints(encoder, message, snapshot, cursor.source_id),
-        Action => return write_code_actions(allocator, encoder, message, snapshot, file),
+        Action => return write_code_actions(var r, encoder, message, snapshot, file),
         Lens => return write_code_lenses(encoder, snapshot, cursor.source_id),
-        SelectionRange => return write_selection_ranges(allocator, encoder, message, snapshot, cursor.source_id),
-        Tokens => return write_semantic_tokens(allocator, encoder, snapshot, cursor.source_id),
+        SelectionRange => return write_selection_ranges(var r, encoder, message, snapshot, cursor.source_id),
+        Tokens => return write_semantic_tokens(var r, encoder, snapshot, cursor.source_id),
     }
 }
 
-fn write_definition(allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, span: ast::Span) -> !void {
+fn write_definition(var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, span: ast::Span) -> !void {
     try encoder.begin_array_field("result");
-    try write_location(allocator, encoder, &snapshot.sources, span);
+    try write_location(var r, encoder, &snapshot.sources, span);
     return encoder.end_array();
 }
 
 fn write_type_definition(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, cursor: Cursor, declaration: ast::Span
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, cursor: Cursor, declaration: ast::Span
 ) -> !void {
     var target = ast::zero_span();
     if symbol_at_span(&snapshot.index, declaration) |symbol| {
@@ -404,27 +409,27 @@ fn write_type_definition(
             target = snapshot.type_span(spelling);
         }
     }
-    return write_definition(allocator, encoder, snapshot, target);
+    return write_definition(var r, encoder, snapshot, target);
 }
 
-fn write_implementations(allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span) -> !void {
+fn write_implementations(var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span) -> !void {
     try encoder.begin_array_field("result");
     var at = 0;
     while snapshot.index.implementations.at(at) |implementation| {
         at = at + 1;
         if same_selection(implementation.contract_span, declaration) {
-            try write_location(allocator, encoder, &snapshot.sources, implementation.implementor);
+            try write_location(var r, encoder, &snapshot.sources, implementation.implementor);
         }
     }
     return encoder.end_array();
 }
 
 fn write_occurrence(
-    allocator: Allocator, encoder: &var json::Encoder, sources: &source::SourceMap,
+    var r: mem::Region, encoder: &var json::Encoder, sources: &source::SourceMap,
     span: ast::Span, file: source::SourceId, highlight: bool, write: bool
 ) -> !void {
     if !highlight {
-        return write_location(allocator, encoder, sources, span);
+        return write_location(var r, encoder, sources, span);
     }
     if same_file(span, file) {
         try encoder.begin_object();
@@ -438,17 +443,17 @@ fn write_occurrence(
 }
 
 fn write_references(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span,
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span,
     file: source::SourceId, highlight: bool, include_declaration: bool
 ) -> !void {
     try encoder.begin_array_field("result");
     if include_declaration {
-        try write_occurrence(allocator, encoder, &snapshot.sources, declaration, file, highlight, true);
+        try write_occurrence(var r, encoder, &snapshot.sources, declaration, file, highlight, true);
     }
     var at = 0;
     while snapshot.index.references.at(at) |reference| {
         if same_selection(reference.declaration, declaration) {
-            try write_occurrence(allocator, encoder, &snapshot.sources, reference.selection, file, highlight, reference.write);
+            try write_occurrence(var r, encoder, &snapshot.sources, reference.selection, file, highlight, reference.write);
         }
         at = at + 1;
     }
@@ -562,7 +567,7 @@ fn write_editor_error(encoder: &var json::Encoder, error_message: []u8) -> !void
 }
 
 fn write_rename(
-    allocator: Allocator, encoder: &var json::Encoder, message: &json::Value, snapshot: &Snapshot, declaration: ast::Span
+    var r: mem::Region, encoder: &var json::Encoder, message: &json::Value, snapshot: &Snapshot, declaration: ast::Span
 ) -> !void {
     let new_name = lsp::text_at(message, "params.newName");
     if !valid_new_name(new_name) {
@@ -589,14 +594,14 @@ fn write_rename(
     try encoder.begin_object_field("result");
     try encoder.begin_object_field("changes");
     for 0..snapshot.sources.len() |at| {
-        try write_rename_file(allocator, encoder, snapshot, declaration, source::SourceId { index: at }, new_name);
+        try write_rename_file(var r, encoder, snapshot, declaration, source::SourceId { index: at }, new_name);
     }
     try encoder.end_object();
     return encoder.end_object();
 }
 
 fn write_rename_file(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span, id: source::SourceId, new_name: []u8
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span, id: source::SourceId, new_name: []u8
 ) -> !void {
     var edits = same_file(declaration, id);
     var at = 0;
@@ -609,10 +614,9 @@ fn write_rename_file(
         }
     }
     if snapshot.sources.at(id) |entry| {
-        var uri = string::new(allocator);
-        defer uri.deinit(allocator);
+        var uri = string::in_region(var r);
         let path_bytes = entry.path.as_bytes();
-        try lsp::uri_of_path(allocator, path_bytes, &var uri);
+        lsp::uri_of_path(var r, path_bytes, var uri);
         let bytes = uri.as_bytes();
         try encoder.begin_array_field(bytes);
         if same_file(declaration, id) {
@@ -648,16 +652,15 @@ fn name_contains(text: []u8, query: []u8) -> bool {
     return false;
 }
 
-fn write_workspace_symbols(io: Io, allocator: Allocator, session: &var Session, encoder: &var json::Encoder, message: &json::Value) -> !void {
+fn write_workspace_symbols(io: Io, var r: mem::Region, var session: Session, encoder: &var json::Encoder, message: &json::Value) -> !void {
     let query = lsp::text_at(message, "params.query");
     let root = session.root.as_bytes();
     if mem::len(root) > 0 and !session.snapshots.contains(root) {
-        let manifest = try path::join(allocator, root, "kizu.toml");
-        defer manifest.deinit(allocator);
+        let manifest = fsutil::path_join(var r, root, "kizu.toml");
         let manifest_path = manifest.as_bytes();
         if fs::exists(io, manifest_path) catch false {
-            let snapshot = try analyze_with_previous(io, allocator, session, manifest_path, "", root);
-            try session.snapshots.insert(allocator, root, move snapshot);
+            let snapshot = try analyze_with_previous(io, var r, session, manifest_path, "", root);
+            if session.snapshots.put(var r, root, move snapshot) |_| {}
         }
     }
     try encoder.begin_array_field("result");
@@ -665,13 +668,13 @@ fn write_workspace_symbols(io: Io, allocator: Allocator, session: &var Session, 
     while session.snapshots.key_at(at) |key| {
         at = at + 1;
         if session.snapshots.at(key) |snapshot| {
-            try write_workspace_matches(allocator, encoder, snapshot, query);
+            try write_workspace_matches(var r, encoder, snapshot, query);
         }
     }
     return encoder.end_array();
 }
 
-fn write_workspace_matches(allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, query: []u8) -> !void {
+fn write_workspace_matches(var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, query: []u8) -> !void {
     var at = 0;
     while snapshot.index.symbols.at(at) |symbol| {
         at = at + 1;
@@ -685,7 +688,7 @@ fn write_workspace_matches(allocator: Allocator, encoder: &var json::Encoder, sn
         try encoder.write_bytes_field("name", name);
         try encoder.write_i64_field("kind", symbol_kind(symbol.kind));
         try encoder.begin_object_field("location");
-        try write_uri(allocator, encoder, &snapshot.sources, id);
+        try write_uri(var r, encoder, &snapshot.sources, id);
         try write_span(encoder, &snapshot.sources, "range", symbol.selection);
         try encoder.end_object();
         try encoder.end_object();
@@ -693,26 +696,26 @@ fn write_workspace_matches(allocator: Allocator, encoder: &var json::Encoder, sn
     return;
 }
 
-fn write_prepare_call(allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span) -> !void {
+fn write_prepare_call(var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, declaration: ast::Span) -> !void {
     try encoder.begin_array_field("result");
     if symbol_at_span(&snapshot.index, declaration) |symbol| {
         if is_callable(symbol.kind) {
             try encoder.begin_object();
-            try write_call_item(allocator, encoder, snapshot, symbol);
+            try write_call_item(var r, encoder, snapshot, symbol);
             try encoder.end_object();
         }
     }
     return encoder.end_array();
 }
 
-fn write_call_item(allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, symbol: &types::Symbol) -> !void {
+fn write_call_item(var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, symbol: &types::Symbol) -> !void {
     let id = symbol.selection.source orelse return;
     let name = symbol.name.as_bytes();
     let detail = symbol.detail.as_bytes();
     try encoder.write_bytes_field("name", name);
     try encoder.write_i64_field("kind", symbol_kind(symbol.kind));
     try encoder.write_bytes_field("detail", detail);
-    try write_uri(allocator, encoder, &snapshot.sources, id);
+    try write_uri(var r, encoder, &snapshot.sources, id);
     try write_span(encoder, &snapshot.sources, "range", symbol.extent);
     return write_span(encoder, &snapshot.sources, "selectionRange", symbol.selection);
 }
@@ -739,7 +742,7 @@ fn seen_call_edge(index: &types::SemanticIndex, end: i64, selected: ast::Span, e
 }
 
 fn write_call_edges(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, selected: ast::Span, incoming: bool
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, selected: ast::Span, incoming: bool
 ) -> !void {
     var field = "to";
     if incoming { field = "from"; }
@@ -751,7 +754,7 @@ fn write_call_edges(
             if symbol_at_span(&snapshot.index, endpoint) |symbol| {
                 try encoder.begin_object();
                 try encoder.begin_object_field(field);
-                try write_call_item(allocator, encoder, snapshot, symbol);
+                try write_call_item(var r, encoder, snapshot, symbol);
                 try encoder.end_object();
                 try encoder.begin_array_field("fromRanges");
                 var range_at = at;

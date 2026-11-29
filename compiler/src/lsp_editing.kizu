@@ -122,7 +122,7 @@ fn complete_member(snapshot: &Snapshot, symbol: &types::Symbol, receiver: []u8, 
 }
 
 fn write_completion(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, file: []u8, cursor: Cursor, line: i64, character: i64
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, file: []u8, cursor: Cursor, line: i64, character: i64
 ) -> !void {
     try encoder.begin_array_field("result");
     if snapshot.sources.at(cursor.source_id) |entry| {
@@ -134,9 +134,9 @@ fn write_completion(
                 try complete_after_dot(encoder, snapshot, cursor, text, first, text[first..end]);
             } else if first >= 2 and text[first - 1] == ':' and text[first - 2] == ':' {
                 let start = namespace_start(text, first - 2);
-                try complete_namespace(allocator, encoder, snapshot, file, text[start..first - 2], text[first..end]);
+                try complete_namespace(var r, encoder, snapshot, file, text[start..first - 2], text[first..end]);
             } else {
-                try complete_scope(allocator, encoder, snapshot, file, cursor, text[first..end]);
+                try complete_scope(var r, encoder, snapshot, file, cursor, text[first..end]);
             }
         }
     }
@@ -182,22 +182,21 @@ fn complete_after_dot(
 }
 
 fn complete_namespace(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, file: []u8, written: []u8, prefix: []u8
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, file: []u8, written: []u8, prefix: []u8
 ) -> !void {
-    var target = try string::from_bytes(allocator, written);
-    defer target.deinit(allocator);
-    var own_module = string::new(allocator);
-    defer own_module.deinit(allocator);
+    var target = string::from_bytes_in(var r, written);
+    var own_module = string::in_region(var r);
     if snapshot.files.at(file) |info| {
-        try own_module.append_string(allocator, &info.module_name);
+        own_module.append_string_in(var r, info.module_name);
         var head = 0;
         while head < mem::len(written) and byte_ident(written[head]) {
             head = head + 1;
         }
         if info.namespaces.at(written[0..head]) |module_name| {
             target.clear();
-            try target.append_string(allocator, module_name);
-            try target.append_bytes(allocator, written[head..mem::len(written)]);
+            let mod_bytes = module_name.as_bytes();
+            target.append_bytes_in(var r, mod_bytes);
+            target.append_bytes_in(var r, written[head..mem::len(written)]);
         }
     }
     let module_name = target.as_bytes();
@@ -217,16 +216,14 @@ fn complete_namespace(
 }
 
 fn complete_scope(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, file: []u8, cursor: Cursor, prefix: []u8
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, file: []u8, cursor: Cursor, prefix: []u8
 ) -> !void {
-    var module_name = string::new(allocator);
-    defer module_name.deinit(allocator);
+    var module_name = string::in_region(var r);
     if snapshot.files.at(file) |info| {
-        try module_name.append_string(allocator, &info.module_name);
+        module_name.append_string_in(var r, info.module_name);
     }
     let own = module_name.as_bytes();
-    var names = map::new<[]u8, bool>(allocator);
-    defer names.deinit(allocator);
+    var names = map::in_region<[]u8, bool>(var r);
     var at = snapshot.index.symbols.len();
     while at > 0 {
         at = at - 1;
@@ -246,7 +243,7 @@ fn complete_scope(
                     continue;
                 }
             }
-            try names.insert(allocator, name, true);
+            if names.put(var r, name, true) |_| {}
             try write_completion_item(encoder, symbol);
         }
     }
@@ -283,18 +280,17 @@ fn call_declaration(index: &types::SemanticIndex, id: source::SourceId, position
 }
 
 fn active_call(
-    allocator: Allocator, index: &types::SemanticIndex, text: []u8, cursor: Cursor, end: i64
-) -> !ActiveCall {
-    var scan = lexer::new(allocator, text);
-    defer scan.deinit(allocator);
-    var stack = array::new<ActiveCall>(allocator);
-    defer stack.deinit(allocator);
+    var r: mem::Region, index: &types::SemanticIndex, text: []u8, cursor: Cursor, end: i64
+) -> ActiveCall {
+    let lexemes = lexer::lex_all_in(var r, text);
+    var stack = array::in_region<ActiveCall>(var r);
     var depth = 0;
     var previous_end = ast::Position { line: 0, column: 0 };
     var before_static = previous_end;
     var static_depth = 0;
-    while true {
-        let lexeme = try scan.next_lexeme();
+    var lex_idx = 0;
+    while lexemes.at(lex_idx) |lexeme| {
+        lex_idx = lex_idx + 1;
         if lexeme.kind == token::Kind::Eof or lexeme.start >= end {
             break;
         }
@@ -315,7 +311,7 @@ fn active_call(
             if lexeme.kind == token::Kind::LParen {
                 let target = call_declaration(index, cursor.source_id, previous_end);
                 if !target.is_zero() {
-                    try stack.append(allocator, ActiveCall { declaration: target, depth: depth, parameter: 0 });
+                    stack.push(var r, ActiveCall { declaration: target, depth: depth, parameter: 0 });
                 }
             }
         } else if lexeme.kind == token::Kind::RParen or lexeme.kind == token::Kind::RBracket or lexeme.kind == token::Kind::RBrace {
@@ -338,12 +334,12 @@ fn active_call(
 }
 
 fn write_signature_help(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, cursor: Cursor, line: i64, character: i64
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, cursor: Cursor, line: i64, character: i64
 ) -> !void {
     if snapshot.sources.at(cursor.source_id) |entry| {
         let text = entry.text.as_bytes();
         let end = lsp::byte_offset(text, line, character);
-        let active = try active_call(allocator, &snapshot.index, text, cursor, end);
+        let active = active_call(var r, &snapshot.index, text, cursor, end);
         if symbol_at_span(&snapshot.index, active.declaration) |symbol| {
             let detail = symbol.detail.as_bytes();
             try encoder.begin_object_field("result");
@@ -485,7 +481,7 @@ fn write_code_lenses(encoder: &var json::Encoder, snapshot: &Snapshot, id: sourc
 }
 
 fn write_selection_ranges(
-    allocator: Allocator, encoder: &var json::Encoder, message: &json::Value, snapshot: &Snapshot, id: source::SourceId
+    var r: mem::Region, encoder: &var json::Encoder, message: &json::Value, snapshot: &Snapshot, id: source::SourceId
 ) -> !void {
     try encoder.begin_array_field("result");
     if lsp::value_at(message, "params.positions") |positions| {
@@ -500,7 +496,7 @@ fn write_selection_ranges(
                         let character = lsp::integer_at(item, "character", 0);
                         let point = lsp::source_position(text, line, character);
                         let cursor = Cursor { source_id: id, position: point };
-                        try write_selection_range(allocator, encoder, snapshot, cursor, text);
+                        try write_selection_range(var r, encoder, snapshot, cursor, text);
                     }
                 }
             },
@@ -511,29 +507,28 @@ fn write_selection_ranges(
 }
 
 fn write_selection_range(
-    allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, cursor: Cursor, text: []u8
+    var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, cursor: Cursor, text: []u8
 ) -> !void {
-    var ranges = array::new<ast::Span>(allocator);
-    defer ranges.deinit(allocator);
+    var ranges = array::in_region<ast::Span>(var r);
     let selected = selection_at(&snapshot.index, cursor);
     var current = selected.use_span;
     if current.is_zero() {
         current = ast::Span { source: cursor.source_id, start: cursor.position, end: cursor.position };
     }
-    try ranges.append(allocator, current);
+    ranges.push(var r, current);
     while true {
         let parent = next_selection_parent(&snapshot.index, cursor, current);
         if parent.is_zero() {
             break;
         }
-        try ranges.append(allocator, parent);
+        ranges.push(var r, parent);
         current = parent;
     }
     let lines = line_count(text);
     let end = lsp::source_position(text, lines - 1, mem::len(text));
     let whole = ast::Span { source: cursor.source_id, start: ast::Position { line: 1, column: 1 }, end: end };
     if !same_selection(whole, current) {
-        try ranges.append(allocator, whole);
+        ranges.push(var r, whole);
     }
     try encoder.begin_object();
     var at = 0;
@@ -602,19 +597,19 @@ fn token_role(kind: token::Kind, raw: []u8) -> i64 {
     return -1;
 }
 
-fn write_semantic_tokens(allocator: Allocator, encoder: &var json::Encoder, snapshot: &Snapshot, id: source::SourceId) -> !void {
+fn write_semantic_tokens(var r: mem::Region, encoder: &var json::Encoder, snapshot: &Snapshot, id: source::SourceId) -> !void {
     try encoder.begin_object_field("result");
     try encoder.begin_array_field("data");
     if snapshot.sources.at(id) |entry| {
         let text = entry.text.as_bytes();
-        var scan = lexer::new(allocator, text);
-        defer scan.deinit(allocator);
+        let lexemes = lexer::lex_all_in(var r, text);
         var previous_line = 0;
         var previous_column = 0;
         var line_start = 0;
         var source_line = 1;
-        while true {
-            let lexeme = try scan.next_lexeme();
+        var lex_idx = 0;
+        while lexemes.at(lex_idx) |lexeme| {
+            lex_idx = lex_idx + 1;
             if lexeme.kind == token::Kind::Eof {
                 break;
             }
@@ -669,13 +664,13 @@ fn write_semantic_tokens(allocator: Allocator, encoder: &var json::Encoder, snap
 }
 
 fn write_code_actions(
-    allocator: Allocator, encoder: &var json::Encoder, message: &json::Value, snapshot: &Snapshot, file: []u8
+    var r: mem::Region, encoder: &var json::Encoder, message: &json::Value, snapshot: &Snapshot, file: []u8
 ) -> !void {
     try encoder.begin_array_field("result");
     let id = snapshot.file_id(file) orelse return encoder.end_array();
     if requests_quick_fixes(message) {
         let range = requested_range(message, snapshot, id);
-        try write_quick_fixes(allocator, encoder, snapshot, range);
+        try write_quick_fixes(var r, encoder, snapshot, range);
     }
     return encoder.end_array();
 }

@@ -1,5 +1,5 @@
 import compiler::internal::ast;
-import std::fmt;
+import compiler::internal::stdfmt;
 import std::io;
 import std::json;
 import std::mem;
@@ -11,13 +11,8 @@ pub struct Reader {
     pending: string::String,
 }
 
-pub fn (self: Reader) deinit(allocator: Allocator) -> void {
-    self.pending.deinit(allocator);
-    return;
-}
-
-pub fn new_reader(allocator: Allocator) -> Reader {
-    return Reader { pending: string::new(allocator) };
+pub fn new_reader(var r: mem::Region) -> Reader {
+    return Reader { pending: string::in_region(var r) };
 }
 
 fn header_end(bytes: []u8) -> i64 {
@@ -73,7 +68,12 @@ fn content_length(header: []u8) -> i64 {
     return 0 - 1;
 }
 
-fn take_message(allocator: Allocator, pending: &var string::String, out: &var string::String) -> !bool {
+fn extract_message(
+    var r: mem::Region,
+    let pending: string::String,
+    var out: string::String,
+    var rest: string::String
+) -> bool {
     let bytes = pending.as_bytes();
     let end = header_end(bytes);
     if end < 0 {
@@ -84,22 +84,28 @@ fn take_message(allocator: Allocator, pending: &var string::String, out: &var st
     if length < 0 or body_start + length > mem::len(bytes) {
         return false;
     }
-    try out.append_bytes(allocator, bytes[body_start..body_start + length]);
-    var rest = try string::from_bytes(allocator, bytes[body_start + length..mem::len(bytes)]);
-    defer rest.deinit(allocator);
-    pending.clear();
-    try pending.append_string(allocator, &rest);
+    out.append_bytes_in(var r, bytes[body_start..body_start + length]);
+    rest.append_bytes_in(var r, bytes[body_start + length..mem::len(bytes)]);
     return true;
 }
 
-pub fn (self: &var Reader) buffered(allocator: Allocator, out: &var string::String) -> !bool {
-    return take_message(allocator, &var self.pending, out);
+fn take_message(var r: mem::Region, var pending: string::String, var out: string::String) -> bool {
+    var rest = string::in_region(var r);
+    if !extract_message(var r, pending, var out, var rest) {
+        return false;
+    }
+    pending = move rest;
+    return true;
 }
 
-pub fn (self: &var Reader) next(allocator: Allocator, out: &var string::String) -> !bool {
+pub fn (var self: Reader) buffered(var r: mem::Region, var out: string::String) -> bool {
+    return take_message(var r, var self.pending, var out);
+}
+
+pub fn (var self: Reader) next(var r: mem::Region, var out: string::String) -> bool {
     var chunk = [65536]u8{};
     while true {
-        if try self.buffered(allocator, out) {
+        if self.buffered(var r, var out) {
             return true;
         }
         let view = chunk.as_mut_bytes();
@@ -114,22 +120,23 @@ pub fn (self: &var Reader) next(allocator: Allocator, out: &var string::String) 
         if count <= 0 {
             return false;
         }
-        try self.pending.append_bytes(allocator, view[0..count]);
+        self.pending.append_bytes_in(var r, view[0..count]);
     }
     return false;
 }
 
-pub fn write_message(io: Io, allocator: Allocator, body: []u8) -> !void {
-    var header = try string::from_bytes(allocator, "Content-Length: ");
-    defer header.deinit(allocator);
-    try fmt::append_i64(allocator, &var header, mem::len(body));
-    for 0..2 |_line| {
-        try header.append_byte(allocator, '\r');
-        try header.append_byte(allocator, '\n');
+pub fn write_message(io: Io, var r: mem::Region, body: []u8) -> !void {
+    region scratch(r) {
+        var header = string::from_bytes_in(var scratch, "Content-Length: ");
+        stdfmt::append_i64_in(var scratch, var header, mem::len(body));
+        for 0..2 |_line| {
+            header.append_byte_in(var scratch, '\r');
+            header.append_byte_in(var scratch, '\n');
+        }
+        header.append_bytes_in(var scratch, body);
+        let bytes = header.as_bytes();
+        return io::write_stdout(io, bytes);
     }
-    try header.append_bytes(allocator, body);
-    let bytes = header.as_bytes();
-    return io::write_stdout(io, bytes);
 }
 
 fn segment_end(names: []u8) -> i64 {
@@ -255,45 +262,46 @@ fn hex_value(byte: u8) -> i64 {
     return 0 - 1;
 }
 
-pub fn path_of_uri(allocator: Allocator, uri: []u8, out: &var string::String) -> !bool {
+pub fn path_of_uri(var r: mem::Region, uri: []u8, var out: string::String) -> bool {
     let scheme = "file://";
     if mem::len(uri) < mem::len(scheme) or !mem::equal_bytes(uri[0..mem::len(scheme)], scheme) {
         return false;
     }
-    var decoded = string::new(allocator);
-    defer decoded.deinit(allocator);
-    var index = mem::len(scheme);
-    while index < mem::len(uri) {
-        let byte = uri[index];
-        if byte == '%' and index + 2 < mem::len(uri) {
-            let high = hex_value(uri[index + 1]);
-            let low = hex_value(uri[index + 2]);
-            if high >= 0 and low >= 0 {
-                try decoded.append_byte(allocator, cast<u8>(high * 16 + low));
-                index = index + 3;
-                continue;
+    region scratch(r) {
+        var decoded = string::in_region(var scratch);
+        var index = mem::len(scheme);
+        while index < mem::len(uri) {
+            let byte = uri[index];
+            if byte == '%' and index + 2 < mem::len(uri) {
+                let high = hex_value(uri[index + 1]);
+                let low = hex_value(uri[index + 2]);
+                if high >= 0 and low >= 0 {
+                    decoded.append_byte_in(var scratch, cast<u8>(high * 16 + low));
+                    index = index + 3;
+                    continue;
+                }
             }
+            decoded.append_byte_in(var scratch, byte);
+            index = index + 1;
         }
-        try decoded.append_byte(allocator, byte);
-        index = index + 1;
-    }
-    let bytes = decoded.as_bytes();
-    comptime if std::target::is_windows() {
-        var start = 0;
-        if mem::len(bytes) >= 3 and bytes[0] == '/' and bytes[2] == ':' {
-            start = 1;
-        }
-        for start..mem::len(bytes) |at| {
-            if bytes[at] == '/' {
-                try out.append_byte(allocator, '\\');
-            } else {
-                try out.append_byte(allocator, bytes[at]);
+        let bytes = decoded.as_bytes();
+        comptime if std::target::is_windows() {
+            var start = 0;
+            if mem::len(bytes) >= 3 and bytes[0] == '/' and bytes[2] == ':' {
+                start = 1;
             }
+            for start..mem::len(bytes) |at| {
+                if bytes[at] == '/' {
+                    out.append_byte_in(var r, '\\');
+                } else {
+                    out.append_byte_in(var r, bytes[at]);
+                }
+            }
+            return true;
+        } else {
+            out.append_bytes_in(var r, bytes);
+            return true;
         }
-        return true;
-    } else {
-        try out.append_bytes(allocator, bytes);
-        return true;
     }
 }
 
@@ -303,12 +311,12 @@ fn unreserved(byte: u8) -> bool {
         value == 45 or value == 46 or value == 95 or value == 126 or value == 47;
 }
 
-pub fn uri_of_path(allocator: Allocator, file: []u8, out: &var string::String) -> !void {
+pub fn uri_of_path(var r: mem::Region, file: []u8, var out: string::String) -> void {
     let digits = "0123456789ABCDEF";
-    try out.append_bytes(allocator, "file://");
+    out.append_bytes_in(var r, "file://");
     comptime if std::target::is_windows() {
         if mem::len(file) >= 2 and file[1] == ':' {
-            try out.append_byte(allocator, '/');
+            out.append_byte_in(var r, '/');
         }
     }
     for 0..mem::len(file) |index| {
@@ -319,12 +327,12 @@ pub fn uri_of_path(allocator: Allocator, file: []u8, out: &var string::String) -
             }
         }
         if unreserved(byte) {
-            try out.append_byte(allocator, byte);
+            out.append_byte_in(var r, byte);
         } else {
             let value = cast<i64>(byte);
-            try out.append_byte(allocator, '%');
-            try out.append_byte(allocator, digits[value / 16]);
-            try out.append_byte(allocator, digits[value % 16]);
+            out.append_byte_in(var r, '%');
+            out.append_byte_in(var r, digits[value / 16]);
+            out.append_byte_in(var r, digits[value % 16]);
         }
     }
     return;
@@ -365,17 +373,6 @@ pub fn write_range(encoder: &var json::Encoder, name: []u8, start_line: i64, sta
     try encoder.write_i64_field("character", end_character);
     try encoder.end_object();
     return encoder.end_object();
-}
-
-pub fn finish(io: Io, allocator: Allocator, encoder: json::Encoder) -> !void {
-    var owned = move encoder;
-    defer owned.deinit(allocator);
-    try owned.end_object();
-    var body = string::new(allocator);
-    defer body.deinit(allocator);
-    try owned.finish_into(allocator, &var body);
-    let bytes = body.as_bytes();
-    return write_message(io, allocator, bytes);
 }
 
 fn is_continuation(byte: u8) -> bool {

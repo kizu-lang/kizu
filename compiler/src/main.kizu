@@ -15,7 +15,6 @@ import compiler::internal::msl;
 import compiler::internal::native;
 import compiler::internal::ownership;
 import compiler::internal::parser;
-import compiler::internal::pool;
 import compiler::internal::project;
 import compiler::internal::source;
 import compiler::internal::spirv;
@@ -33,120 +32,117 @@ import std::process;
 import std::string;
 
 fn main() -> !process::ExitStatus {
-    var pool = try pool::new(mem::page_allocator());
-    defer pool.deinit(mem::page_allocator());
-    let allocator = pool::allocator_of(&var pool);
-    let io = io::blocking();
-    let count = process::arg_count();
-    var next = 0;
-    var lib_dir = string::new(allocator);
-    defer lib_dir.deinit(allocator);
-    if count >= 2 {
-        let first = try process::arg(0);
-        if mem::equal_bytes(first, "--lib-dir") {
-            let given = try process::arg(1);
-            try lib_dir.append_bytes(allocator, given);
-            next = 2;
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let count = process::arg_count();
+        var next = 0;
+        var lib_dir = string::in_region(var r);
+        if count >= 2 {
+            let first = try process::arg(0);
+            if mem::equal_bytes(first, "--lib-dir") {
+                let given = try process::arg(1);
+                lib_dir.append_bytes_in(var r, given);
+                next = 2;
+            }
         }
-    }
-    if lib_dir.len() == 0 {
-        try resolve_lib_dir(io, allocator, &var lib_dir);
-    }
-    if count - next < 1 {
+        if lib_dir.len() == 0 {
+            try resolve_lib_dir(io, var r, var lib_dir);
+        }
+        if count - next < 1 {
+            try usage(io);
+            return process::ExitStatus::Specific(2);
+        }
+        let command = try process::arg(next);
+        if mem::equal_bytes(command, "init") {
+            let code = try init_command(io, var r, next, count);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "version") or mem::equal_bytes(command, "--version") {
+            let code = try version_command(io, next, count);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "lsp") {
+            if count - next != 1 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: lsp takes no arguments");
+                return process::ExitStatus::Specific(1);
+            }
+            let lsp_lib_dir = lib_dir.as_bytes();
+            let code = try lsp_command(io, lsp_lib_dir);
+            return exit_of(code);
+        }
+        if count - next < 2 {
+            try usage(io);
+            return process::ExitStatus::Specific(2);
+        }
+        let target = try process::arg(next + 1);
+        let lib_dir_bytes = lib_dir.as_bytes();
+        if mem::equal_bytes(command, "parse") {
+            if count - next != 2 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: parse takes one target");
+                return process::ExitStatus::Specific(1);
+            }
+            let code = try parse_file(io, var r, target);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "check") {
+            if count - next != 2 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: check takes one target");
+                return process::ExitStatus::Specific(1);
+            }
+            let code = try lower_target(io, var r, lib_dir_bytes, target, false, Output::Check, "");
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "fmt") {
+            let code = try fmt_command(
+                io,
+                var r,
+                lib_dir_bytes,
+                next,
+                count
+            );
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "lint") {
+            let code = try lint_command(io, var r, lib_dir_bytes, next, count);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "ir") {
+            let code = try opt_file_command(io, var r, lib_dir_bytes, next + 1, count, Output::Ir);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "run") {
+            let code = try run_command(io, var r, lib_dir_bytes, target, next, count);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "test") {
+            let code = try test_command(io, var r, lib_dir_bytes, next, count);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "cache") {
+            let code = try cache_command(io, var r, target, next, count);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "import-c-header") {
+            let code = try import_c_header_command(io, var r, target);
+            return exit_of(code);
+        }
+        if mem::equal_bytes(command, "build") {
+            let code = try build_command(io, var r, lib_dir_bytes, next, count);
+            return exit_of(code);
+        }
         try usage(io);
-        return process::ExitStatus::Specific(2);
+        try report_unknown_command(io, var r, command);
+        return process::ExitStatus::Specific(1);
     }
-    let command = try process::arg(next);
-    if mem::equal_bytes(command, "init") {
-        let code = try init_command(io, allocator, next, count);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "version") or mem::equal_bytes(command, "--version") {
-        let code = try version_command(io, next, count);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "lsp") {
-        if count - next != 1 {
-            try usage(io);
-            try io::write_stderr_line(io, "error: lsp takes no arguments");
-            return process::ExitStatus::Specific(1);
-        }
-        let lsp_lib_dir = lib_dir.as_bytes();
-        let code = try lsp_command(io, allocator, lsp_lib_dir);
-        return exit_of(code);
-    }
-    if count - next < 2 {
-        try usage(io);
-        return process::ExitStatus::Specific(2);
-    }
-    let target = try process::arg(next + 1);
-    let lib_dir_bytes = lib_dir.as_bytes();
-    if mem::equal_bytes(command, "parse") {
-        if count - next != 2 {
-            try usage(io);
-            try io::write_stderr_line(io, "error: parse takes one target");
-            return process::ExitStatus::Specific(1);
-        }
-        let code = try parse_file(io, allocator, target);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "check") {
-        if count - next != 2 {
-            try usage(io);
-            try io::write_stderr_line(io, "error: check takes one target");
-            return process::ExitStatus::Specific(1);
-        }
-        let code = try lower_target(io, allocator, lib_dir_bytes, target, false, Output::Check, "");
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "fmt") {
-        let code = try fmt_command(
-            io,
-            allocator,
-            lib_dir_bytes,
-            next,
-            count
-        );
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "lint") {
-        let code = try lint_command(io, allocator, lib_dir_bytes, next, count);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "ir") {
-        let code = try opt_file_command(io, allocator, lib_dir_bytes, next + 1, count, Output::Ir);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "run") {
-        let code = try run_command(io, allocator, lib_dir_bytes, target, next, count);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "test") {
-        let code = try test_command(io, allocator, lib_dir_bytes, next, count);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "cache") {
-        let code = try cache_command(io, allocator, target, next, count);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "import-c-header") {
-        let code = try import_c_header_command(io, allocator, target);
-        return exit_of(code);
-    }
-    if mem::equal_bytes(command, "build") {
-        let code = try build_command(io, allocator, lib_dir_bytes, next, count);
-        return exit_of(code);
-    }
-    try usage(io);
-    try report_unknown_command(io, allocator, command);
-    return process::ExitStatus::Specific(1);
 }
 
-fn report_unknown_command(io: Io, allocator: Allocator, command: []u8) -> !void {
-    var message = try string::from_bytes(allocator, "error: unknown command `");
-    defer message.deinit(allocator);
-    try message.append_bytes(allocator, command);
-    try message.append_bytes(allocator, "`");
+fn report_unknown_command(io: Io, var r: mem::Region, command: []u8) -> !void {
+    var message = string::from_bytes_in(var r, "error: unknown command `");
+    message.append_bytes_in(var r, command);
+    message.append_bytes_in(var r, "`");
     let message_bytes = message.as_bytes();
     return io::write_stderr_line(io, message_bytes);
 }
@@ -156,36 +152,39 @@ union SourceRead {
     Failed(string::String),
 }
 
-fn read_source_file(io: Io, allocator: Allocator, path: []u8) -> !SourceRead {
-    if fs::read_file(io, allocator, path, mem::Limit::Unlimited) |text| {
+fn read_source_file(io: Io, var r: mem::Region, path: []u8) -> SourceRead {
+    if fsutil::read_file(io, var r, path, mem::Limit::Unlimited) |text| {
         return SourceRead::Text(move text);
     } else |failed| {
-        var message = string::new(allocator);
-        errdefer message.deinit(allocator);
-        try append_read_failure(allocator, io, &var message, path, failed);
+        var message = string::in_region(var r);
+        append_read_failure(var r, io, var message, path, failed);
         return SourceRead::Failed(move message);
     }
 }
 
-fn append_read_failure(allocator: Allocator,
+fn append_read_failure(
+    var r: mem::Region,
     io: Io,
-    out: &var string::String,
+    var out: string::String,
     path: []u8,
     failed: fs::Error
-) -> !void {
+) -> void {
     if read_stage_failure(failed) {
-        try out.append_bytes(allocator, "read ");
-        try out.append_bytes(allocator, path);
+        out.append_bytes_in(var r, "read ");
+        out.append_bytes_in(var r, path);
         if is_directory(io, path) {
-            return out.append_bytes(allocator, ": is a directory");
+            out.append_bytes_in(var r, ": is a directory");
+            return;
         }
-        return out.append_bytes(allocator, ": input/output error");
+        out.append_bytes_in(var r, ": input/output error");
+        return;
     }
-    try out.append_bytes(allocator, "open ");
-    try out.append_bytes(allocator, path);
-    try out.append_bytes(allocator, ": ");
+    out.append_bytes_in(var r, "open ");
+    out.append_bytes_in(var r, path);
+    out.append_bytes_in(var r, ": ");
     let reason = open_failure_reason(failed);
-    return out.append_bytes(allocator, reason);
+    out.append_bytes_in(var r, reason);
+    return;
 }
 
 fn read_stage_failure(failed: fs::Error) -> bool {
@@ -221,17 +220,17 @@ fn is_directory(io: Io, path: []u8) -> bool {
     return info.is_dir;
 }
 
-fn write_error_line(io: Io, allocator: Allocator, message: []u8) -> !void {
-    var line = try string::from_bytes(allocator, "error: ");
-    defer line.deinit(allocator);
-    try line.append_bytes(allocator, message);
+fn write_error_line(io: Io, var r: mem::Region, message: []u8) -> !void {
+    var line = string::from_bytes_in(var r, "error: ");
+    line.append_bytes_in(var r, message);
     let bytes = line.as_bytes();
     return io::write_stderr_line(io, bytes);
 }
 
-fn load_read_failure(allocator: Allocator, message: &string::String) -> !project::LoadResult {
+fn load_read_failure(var r: mem::Region, let message: string::String) -> project::LoadResult {
     let bytes = message.as_bytes();
-    let failed = try diagnostic::from_text(allocator,
+    let failed = diagnostic::from_text_in(
+        var r,
         diagnostic::Severity::Error,
         ast::zero_span(),
         bytes
@@ -274,36 +273,36 @@ fn output_target(output: Output) -> stdtarget::Target {
 }
 
 fn keep_target_program(
-    allocator: Allocator,
-    module: &var ir::Module,
+    var r: mem::Region,
+    var module: ir::Module,
     export_abi: []u8
-) -> !void {
-    var roots = array::new<string::String>(allocator);
-    defer roots.deinit(allocator);
-    let main_root = try string::from_bytes(allocator, "main");
-    try roots.append(allocator, move main_root);
-    return ir::keep_target_reachable_functions(
-        allocator, module, &roots, export_abi
+) -> void {
+    var roots = array::in_region<string::String>(var r);
+    let item = string::from_bytes_in(var r, "main");
+    roots.push(var r, move item);
+    ir::keep_target_reachable_functions_in_region(
+        var r, var module, roots, export_abi
     );
+    return;
 }
 
-fn keep_gpu_roots(allocator: Allocator, module: &var ir::Module) -> !void {
-    var roots = array::new<string::String>(allocator);
-    defer roots.deinit(allocator);
-    return ir::keep_target_reachable_functions(allocator, module, &roots, "gpu");
+fn keep_gpu_roots(var r: mem::Region, var module: ir::Module) -> !void {
+    let roots = array::in_region<string::String>(var r);
+    ir::keep_target_reachable_functions_in_region(var r, var module, roots, "gpu");
+    return;
 }
 
 fn keep_native_roots(
-    allocator: Allocator,
-    module: &var ir::Module,
+    var r: mem::Region,
+    var module: ir::Module,
     emit: []u8
-) -> !?diagnostic::Diagnostic {
+) -> ?diagnostic::Diagnostic {
     if !mem::equal_bytes(emit, "obj") {
-        try keep_target_program(allocator, module, "c");
+        keep_target_program(var r, var module, "c");
         return null;
     }
     if module.function_named("main") |_| {
-        return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(),
+        return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(),
             "native error: --emit obj builds an object a host links, and `main` is an executable's entry; remove it or build --emit exe"
         );
     }
@@ -317,24 +316,22 @@ fn keep_native_roots(
         }
     }
     if exports == 0 {
-        var message = try string::from_bytes(allocator, "native error: --emit obj needs an `export ");
-        defer message.deinit(allocator);
-        try message.append_byte(allocator, '"');
-        try message.append_byte(allocator, 'c');
-        try message.append_byte(allocator, '"');
-        try message.append_bytes(allocator, " fn` for the host to call");
+        var message = string::from_bytes_in(var r, "native error: --emit obj needs an `export ");
+        message.append_byte_in(var r, '"');
+        message.append_byte_in(var r, 'c');
+        message.append_byte_in(var r, '"');
+        message.append_bytes_in(var r, " fn` for the host to call");
         let text = message.as_bytes();
-        return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), text);
+        return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), text);
     }
-    var roots = array::new<string::String>(allocator);
-    defer roots.deinit(allocator);
-    try ir::keep_target_reachable_functions(allocator, module, &roots, "c");
+    let roots = array::in_region<string::String>(var r);
+    ir::keep_target_reachable_functions_in_region(var r, var module, roots, "c");
     return null;
 }
 
 fn opt_file_command(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     start: i64,
     count: i64,
@@ -343,14 +340,14 @@ fn opt_file_command(
     if count - start == 1 {
         let only = try process::arg(start);
         if !mem::equal_bytes(only, "--opt") {
-            return lower_target(io, allocator, lib_dir, only, false, output, "");
+            return lower_target(io, var r, lib_dir, only, false, output, "");
         }
     }
     if count - start == 2 {
         let flag = try process::arg(start);
         if mem::equal_bytes(flag, "--opt") {
             let target = try process::arg(start + 1);
-            return lower_target(io, allocator, lib_dir, target, true, output, "");
+            return lower_target(io, var r, lib_dir, target, true, output, "");
         }
     }
     try usage(io);
@@ -358,7 +355,7 @@ fn opt_file_command(
     return 1;
 }
 
-fn build_command(io: Io, allocator: Allocator, lib_dir: []u8, next: i64, count: i64) -> !i64 {
+fn build_command(io: Io, var r: mem::Region, lib_dir: []u8, next: i64, count: i64) -> !i64 {
     if count - next < 3 {
         try usage(io);
         try io::write_stderr_line(io, "error: invalid build command");
@@ -366,7 +363,7 @@ fn build_command(io: Io, allocator: Allocator, lib_dir: []u8, next: i64, count: 
     }
     let kind = try process::arg(next + 1);
     if mem::equal_bytes(kind, "--emit-llvm") {
-        return opt_file_command(io, allocator, lib_dir, next + 2, count, Output::Llvm);
+        return opt_file_command(io, var r, lib_dir, next + 2, count, Output::Llvm);
     }
     if !mem::equal_bytes(kind, "--target") {
         try usage(io);
@@ -375,31 +372,30 @@ fn build_command(io: Io, allocator: Allocator, lib_dir: []u8, next: i64, count: 
     }
     let target_kind = try process::arg(next + 2);
     if mem::equal_bytes(target_kind, "wasm32-wasi") {
-        return wasm_build_command(io, allocator, lib_dir, next + 3, count, false);
+        return wasm_build_command(io, var r, lib_dir, next + 3, count, false);
     }
     if mem::equal_bytes(target_kind, "wasm32-browser") {
-        return wasm_build_command(io, allocator, lib_dir, next + 3, count, true);
+        return wasm_build_command(io, var r, lib_dir, next + 3, count, true);
     }
     if mem::equal_bytes(target_kind, "native") {
-        return build_native_command(io, allocator, lib_dir, next + 3, count);
+        return build_native_command(io, var r, lib_dir, next + 3, count);
     }
     if mem::equal_bytes(target_kind, "metal") {
-        return gpu_build_command(io, allocator, lib_dir, next + 3, count, Output::Metal);
+        return gpu_build_command(io, var r, lib_dir, next + 3, count, Output::Metal);
     }
     if mem::equal_bytes(target_kind, "spirv") {
-        return gpu_build_command(io, allocator, lib_dir, next + 3, count, Output::Spirv);
+        return gpu_build_command(io, var r, lib_dir, next + 3, count, Output::Spirv);
     }
     try usage(io);
-    var message = try string::from_bytes(allocator, "error: invalid build target `");
-    defer message.deinit(allocator);
-    try message.append_bytes(allocator, target_kind);
-    try message.append_bytes(allocator, "`");
+    var message = string::from_bytes_in(var r, "error: invalid build target `");
+    message.append_bytes_in(var r, target_kind);
+    message.append_bytes_in(var r, "`");
     let message_bytes = message.as_bytes();
     try io::write_stderr_line(io, message_bytes);
     return 1;
 }
 
-fn gpu_build_command(io: Io, allocator: Allocator, lib_dir: []u8, start: i64, count: i64, output: Output) -> !i64 {
+fn gpu_build_command(io: Io, var r: mem::Region, lib_dir: []u8, start: i64, count: i64, output: Output) -> !i64 {
     var opt = false;
     var output_file = "";
     var source = "";
@@ -434,7 +430,7 @@ fn gpu_build_command(io: Io, allocator: Allocator, lib_dir: []u8, start: i64, co
         try io::write_stderr_line(io, "error: --target spirv writes a binary module; name it with -o");
         return 1;
     }
-    return lower_target(io, allocator, lib_dir, source, opt, output, output_file);
+    return lower_target(io, var r, lib_dir, source, opt, output, output_file);
 }
 
 struct WasmBuildOptions {
@@ -446,11 +442,11 @@ struct WasmBuildOptions {
     esm: bool,
 }
 
-fn wasm_build_options_new(allocator: Allocator) -> WasmBuildOptions {
+fn wasm_build_options_new(var r: mem::Region) -> WasmBuildOptions {
     return WasmBuildOptions {
-        path: string::new(allocator),
-        output: string::new(allocator),
-        issue_detail: string::new(allocator),
+        path: string::in_region(var r),
+        output: string::in_region(var r),
+        issue_detail: string::in_region(var r),
         opt: false,
         binary: false,
         esm: false
@@ -468,18 +464,17 @@ enum WasmBuildParseIssue {
 
 fn wasm_build_command(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     start: i64,
     count: i64,
     browser: bool
 ) -> !i64 {
-    var options = wasm_build_options_new(allocator);
-    defer options.deinit(allocator);
+    var options = wasm_build_options_new(var r);
     if try parse_wasm_build_options(
-        allocator, start, count, browser, &var options
+        var r, start, count, browser, var options
     ) |issue| {
-        try report_wasm_build_parse_issue(io, issue, browser, &options.issue_detail);
+        try report_wasm_build_parse_issue(io, issue, browser, options.issue_detail);
         return 1;
     }
     if options.binary and options.output.len() == 0 {
@@ -510,7 +505,7 @@ fn wasm_build_command(
     }
     return lower_target(
         io,
-        allocator,
+        var r,
         lib_dir,
         path,
         options.opt,
@@ -520,11 +515,11 @@ fn wasm_build_command(
 }
 
 fn parse_wasm_build_options(
-    allocator: Allocator,
+    var r: mem::Region,
     start: i64,
     count: i64,
     browser: bool,
-    out: &var WasmBuildOptions
+    var out: WasmBuildOptions
 ) -> !?WasmBuildParseIssue {
     var index = start;
     var opt_seen = false;
@@ -562,7 +557,7 @@ fn parse_wasm_build_options(
                 out.esm = true;
                 continue;
             }
-            try out.issue_detail.append_bytes(allocator, format);
+            out.issue_detail.append_bytes_in(var r, format);
             return WasmBuildParseIssue::InvalidEmit;
         }
         if mem::equal_bytes(argument, "-o") or mem::equal_bytes(argument, "--output") {
@@ -571,7 +566,7 @@ fn parse_wasm_build_options(
             }
             let path = try process::arg(index);
             index = index + 1;
-            try out.output.append_bytes(allocator, path);
+            out.output.append_bytes_in(var r, path);
             continue;
         }
         if mem::len(argument) > 0 and argument[0] == '-' {
@@ -580,7 +575,7 @@ fn parse_wasm_build_options(
         if out.path.len() > 0 {
             return WasmBuildParseIssue::InvalidArguments;
         }
-        try out.path.append_bytes(allocator, argument);
+        out.path.append_bytes_in(var r, argument);
     }
     if out.path.len() == 0 {
         return WasmBuildParseIssue::MissingSource;
@@ -592,7 +587,7 @@ fn report_wasm_build_parse_issue(
     io: Io,
     issue: WasmBuildParseIssue,
     browser: bool,
-    detail: &string::String
+    let detail: string::String
 ) -> !void {
     match issue {
         DuplicateOpt => try io::write_stderr_line(io, "error: duplicate --opt"),
@@ -649,53 +644,47 @@ fn usage(io: Io) -> !void {
     return io::write_stderr_line(io, "usage: kizu version");
 }
 
-fn cache_command(io: Io, allocator: Allocator, action: []u8, next: i64, count: i64) -> !i64 {
+fn cache_command(io: Io, var r: mem::Region, action: []u8, next: i64, count: i64) -> !i64 {
     if count - next != 2 {
         try usage(io);
         try io::write_stderr_line(io, "error: invalid cache command");
         return 1;
     }
     if mem::equal_bytes(action, "status") {
-        var cache = try buildcache::new(io, allocator);
-        defer cache.deinit(allocator);
-        let current = try cache.status(io, allocator);
-        defer current.deinit(allocator);
-        var dir_line = string::new(allocator);
-        defer dir_line.deinit(allocator);
-        try dir_line.append_bytes(allocator, "cache dir: ");
-        try dir_line.append_string(allocator, &current.dir);
+        let cache = try buildcache::new(io, var r);
+        let current = try cache.status(io, var r);
+        var dir_line = string::in_region(var r);
+        dir_line.append_bytes_in(var r, "cache dir: ");
+        dir_line.append_string_in(var r, current.dir);
         let dir_line_bytes = dir_line.as_bytes();
         try io::write_stdout_line(io, dir_line_bytes);
-        try write_count_line(io, allocator, "entries: ", current.entries);
-        try write_count_line(io, allocator, "size bytes: ", current.size_bytes);
-        try write_count_line(io, allocator, "max bytes: ", current.max_bytes);
+        try write_count_line(io, var r, "entries: ", current.entries);
+        try write_count_line(io, var r, "size bytes: ", current.size_bytes);
+        try write_count_line(io, var r, "max bytes: ", current.max_bytes);
         var index = 0;
         while current.kinds.at(index) |share| {
             index = index + 1;
-            var line = string::new(allocator);
-            defer line.deinit(allocator);
-            try line.append_string(allocator, &share.kind);
-            try line.append_bytes(allocator, ": ");
-            try stdfmt::append_i64(allocator, &var line, share.entries);
-            try line.append_bytes(allocator, " entries, ");
-            try stdfmt::append_i64(allocator, &var line, share.size_bytes);
-            try line.append_bytes(allocator, " bytes");
+            var line = string::in_region(var r);
+            line.append_string_in(var r, share.kind);
+            line.append_bytes_in(var r, ": ");
+            stdfmt::append_i64_in(var r, var line, share.entries);
+            line.append_bytes_in(var r, " entries, ");
+            stdfmt::append_i64_in(var r, var line, share.size_bytes);
+            line.append_bytes_in(var r, " bytes");
             let line_bytes = line.as_bytes();
             try io::write_stdout_line(io, line_bytes);
         }
         return 0;
     }
     if mem::equal_bytes(action, "prune") {
-        var cache = try buildcache::new(io, allocator);
-        defer cache.deinit(allocator);
-        let removed = try cache.prune(io, allocator);
-        var line = string::new(allocator);
-        defer line.deinit(allocator);
-        try line.append_bytes(allocator, "cache pruned: removed ");
-        try stdfmt::append_i64(allocator, &var line, removed.entries);
-        try line.append_bytes(allocator, " entries, freed ");
-        try stdfmt::append_i64(allocator, &var line, removed.bytes);
-        try line.append_bytes(allocator, " bytes");
+        let cache = try buildcache::new(io, var r);
+        let removed = try cache.prune(io, var r);
+        var line = string::in_region(var r);
+        line.append_bytes_in(var r, "cache pruned: removed ");
+        stdfmt::append_i64_in(var r, var line, removed.entries);
+        line.append_bytes_in(var r, " entries, freed ");
+        stdfmt::append_i64_in(var r, var line, removed.bytes);
+        line.append_bytes_in(var r, " bytes");
         let line_bytes = line.as_bytes();
         try io::write_stdout_line(io, line_bytes);
         return 0;
@@ -705,44 +694,38 @@ fn cache_command(io: Io, allocator: Allocator, action: []u8, next: i64, count: i
     return 1;
 }
 
-fn write_count_line(io: Io, allocator: Allocator, label: []u8, value: i64) -> !void {
-    var line = string::new(allocator);
-    defer line.deinit(allocator);
-    try line.append_bytes(allocator, label);
-    try stdfmt::append_i64(allocator, &var line, value);
+fn write_count_line(io: Io, var r: mem::Region, label: []u8, value: i64) -> !void {
+    var line = string::in_region(var r);
+    line.append_bytes_in(var r, label);
+    stdfmt::append_i64_in(var r, var line, value);
     let line_bytes = line.as_bytes();
     return io::write_stdout_line(io, line_bytes);
 }
 
-fn import_c_header_command(io: Io, allocator: Allocator, target: []u8) -> !i64 {
-    let read = try read_source_file(io, allocator, target);
+fn import_c_header_command(io: Io, var r: mem::Region, target: []u8) -> !i64 {
+    let read = read_source_file(io, var r, target);
     match read {
         Failed(message) => {
-            defer message.deinit(allocator);
             let bytes = message.as_bytes();
-            try write_error_line(io, allocator, bytes);
+            try write_error_line(io, var r, bytes);
             return 1;
         },
-        Text(source_text) => return import_c_header_source(io, allocator, move source_text),
+        Text(source_text) => return import_c_header_source(io, var r, source_text),
     }
 }
 
-fn import_c_header_source(io: Io, allocator: Allocator, source_text: string::String) -> !i64 {
-    defer source_text.deinit(allocator);
+fn import_c_header_source(io: Io, var r: mem::Region, let source_text: string::String) -> !i64 {
     let source_bytes = source_text.as_bytes();
-    let imported = try cimport::import_header(allocator, source_bytes);
+    let imported = cimport::import_header_in(var r, source_bytes);
     match imported {
         Declarations(declarations) => {
-            defer declarations.deinit(allocator);
             let declaration_bytes = declarations.as_bytes();
             try io::write_stdout_line(io, declaration_bytes);
             return 0;
         },
         Error(message) => {
-            defer message.deinit(allocator);
-            var line = try string::from_bytes(allocator, "error: ");
-            defer line.deinit(allocator);
-            try line.append_string(allocator, &message);
+            var line = string::from_bytes_in(var r, "error: ");
+            line.append_string_in(var r, message);
             let line_bytes = line.as_bytes();
             try io::write_stderr_line(io, line_bytes);
             return 1;
@@ -750,32 +733,41 @@ fn import_c_header_source(io: Io, allocator: Allocator, source_text: string::Str
     }
 }
 
-fn resolve_lib_dir(io: Io, allocator: Allocator, out: &var string::String) -> !void {
+fn resolve_lib_dir(io: Io, var r: mem::Region, var out: string::String) -> !void {
     if process::env("KIZU_LIB_DIR") |from_env| {
         if mem::len(from_env) > 0 {
-            return out.append_bytes(allocator, from_env);
+            out.append_bytes_in(var r, from_env);
+            return;
         }
     }
-    let executable = try process::executable_path(allocator);
-    defer executable.deinit(allocator);
-    let executable_bytes = executable.as_bytes();
-    let resolved = fs::real_path(io, allocator, executable_bytes) catch
-        return append_lib_dir_beside(allocator, out, executable_bytes);
-    defer resolved.deinit(allocator);
-    let resolved_bytes = resolved.as_bytes();
-    return append_lib_dir_beside(allocator, out, resolved_bytes);
+    region scratch(r) {
+        region exe_r(r) {
+            let alloc = mem::region_allocator(&var exe_r);
+            let executable = try process::executable_path(alloc);
+            defer executable.deinit(alloc);
+            let executable_bytes = executable.as_bytes();
+            if fsutil::real_path(io, var scratch, executable_bytes) |resolved| {
+                let resolved_bytes = resolved.as_bytes();
+                append_lib_dir_beside(var r, var out, resolved_bytes);
+                return;
+            } else |_| {
+                append_lib_dir_beside(var r, var out, executable_bytes);
+                return;
+            }
+        }
+    }
 }
 
 fn append_lib_dir_beside(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     executable: []u8
-) -> !void {
+) -> void {
     let prefix = path::dirname(path::dirname(executable));
-    let lib = try path::join(allocator, prefix, "lib/kizu");
-    defer lib.deinit(allocator);
+    let lib = fsutil::path_join(var r, prefix, "lib/kizu");
     let lib_bytes = lib.as_bytes();
-    return out.append_bytes(allocator, lib_bytes);
+    out.append_bytes_in(var r, lib_bytes);
+    return;
 }
 
 union MarkerInsertResult {
@@ -795,20 +787,15 @@ struct InitPackageNameResult {
     failed: InitNameError,
 }
 
-fn (self: InitPackageNameResult) deinit(allocator: Allocator) -> void {
-    self.name.deinit(allocator);
-}
-
 fn lint_command(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     command_index: i64,
     count: i64
 ) -> !i64 {
     var fix = false;
-    var targets = array::new<string::String>(allocator);
-    defer targets.deinit(allocator);
+    var targets = array::in_region<string::String>(var r);
     var index = command_index + 1;
     while index < count {
         let argument = try process::arg(index);
@@ -825,9 +812,8 @@ fn lint_command(
             );
             return 1;
         }
-        let target_copy = try string::from_bytes(allocator, argument);
-        errdefer target_copy.deinit(allocator);
-        try targets.append(allocator, move target_copy);
+        let item = string::from_bytes_in(var r, argument);
+        targets.push(var r, move item);
         index = index + 1;
     }
     if targets.len() == 0 {
@@ -838,16 +824,13 @@ fn lint_command(
         );
         return 1;
     }
-    var sources = source::new(allocator);
-    defer sources.deinit(allocator);
-    var diagnostics = array::new<diagnostic::Diagnostic>(allocator);
-    defer diagnostics.deinit(allocator);
+    var sources = source::new(var r);
+    var diagnostics = array::in_region<diagnostic::Diagnostic>(var r);
     if try lint::lint_targets_with_options(
-        io, allocator, lib_dir, &targets, fix, &var sources, &var diagnostics
+        io, var r, lib_dir, targets, fix, var sources, var diagnostics
     ) |message| {
-        defer message.deinit(allocator);
         let message_bytes = message.as_bytes();
-        try write_error_line(io, allocator, message_bytes);
+        try write_error_line(io, var r, message_bytes);
         return 1;
     }
     if diagnostics.len() == 0 {
@@ -857,7 +840,7 @@ fn lint_command(
     var diag_index = 0;
     while diagnostics.at(diag_index) |failed| {
         diag_index = diag_index + 1;
-        try report(io, allocator, &sources, failed);
+        try report(io, var r, &sources, failed);
     }
     return 1;
 }
@@ -882,7 +865,7 @@ struct FmtStdCache {
 
 fn fmt_command(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     command_index: i64,
     count: i64
@@ -942,29 +925,27 @@ fn fmt_command(
     }
     var std_cache = FmtStdCache {
         attempted: false,
-        items: array::new<project::StdCache>(allocator)
+        items: array::in_region<project::StdCache>(var r)
     };
-    defer std_cache.deinit(allocator);
     var status = 0;
     while index < count {
         let file = try process::arg(index);
         index = index + 1;
-        let read = try read_source_file(io, allocator, file);
+        let read = read_source_file(io, var r, file);
         match read {
             Failed(message) => {
-                defer message.deinit(allocator);
                 let bytes = message.as_bytes();
-                try write_error_line(io, allocator, bytes);
+                try write_error_line(io, var r, bytes);
                 status = 1;
             },
             Text(source_text) => {
                 let code = try format_source(
                     io,
-                    allocator,
+                    var r,
                     lib_dir,
                     file,
                     mode,
-                    &var std_cache,
+                    var std_cache,
                     move source_text
                 );
                 if code != 0 {
@@ -978,52 +959,48 @@ fn fmt_command(
 
 fn format_source(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     file: []u8,
     mode: FmtMode,
-    std_cache: &var FmtStdCache,
+    var std_cache: FmtStdCache,
     text: string::String
 ) -> !i64 {
     var source_text = move text;
-    defer source_text.deinit(allocator);
     let initial_bytes = source_text.as_bytes();
-    let parsed = try validate_fmt_source(io, allocator, file, initial_bytes);
+    let parsed = try validate_fmt_source(io, var r, file, initial_bytes);
     if parsed == FmtParseOutcome::Failed {
         return 1;
     }
     if parsed == FmtParseOutcome::SkipMoves {
-        let formatted = try fmt::format(allocator, initial_bytes);
-        defer formatted.deinit(allocator);
+        let formatted = fmt::format_in(var r, initial_bytes);
         let formatted_bytes = formatted.as_bytes();
         return finish_fmt_output(io, file, mode, initial_bytes, formatted_bytes);
     }
-    var original = string::new(allocator);
-    defer original.deinit(allocator);
+    var original = string::in_region(var r);
     if mode != FmtMode::Stdout {
-        try original.append_string(allocator, &source_text);
+        original.append_string_in(var r, source_text);
     }
     if parsed == FmtParseOutcome::CheckMovesWithStd {
-        try load_fmt_std_cache(io, allocator, lib_dir, std_cache);
+        try load_fmt_std_cache(io, var r, lib_dir, var std_cache);
     }
     let inserted = try insert_move_markers_cached(
         io,
-        allocator,
+        var r,
         lib_dir,
         file,
-        std_cache,
-        &var source_text
+        var std_cache,
+        var source_text
     );
     match inserted {
         Ok => {},
         Outside(position) => {
-            try write_fmt_outside_error(io, allocator, file, position);
+            try write_fmt_outside_error(io, var r, file, position);
             return 1;
         },
     }
     let source_bytes = source_text.as_bytes();
-    let formatted = try fmt::format(allocator, source_bytes);
-    defer formatted.deinit(allocator);
+    let formatted = fmt::format_in(var r, source_bytes);
     let original_bytes = original.as_bytes();
     let formatted_bytes = formatted.as_bytes();
     return finish_fmt_output(io, file, mode, original_bytes, formatted_bytes);
@@ -1059,22 +1036,20 @@ fn finish_fmt_output(
 
 fn load_fmt_std_cache(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
-    holder: &var FmtStdCache
+    var holder: FmtStdCache
 ) -> !void {
     if holder.attempted {
         return;
     }
     holder.attempted = true;
-    let outcome = try project::load_std_cache(io, allocator, lib_dir);
+    let outcome = try project::load_std_cache(io, var r, lib_dir);
     match outcome {
         Cache(loaded) => {
-            try holder.items.append(allocator, move loaded);
+            holder.items.push(var r, move loaded);
         },
-        Error(failed) => {
-            failed.deinit(allocator);
-        },
+        Error(_) => {},
     }
     return;
 }
@@ -1115,143 +1090,146 @@ fn classify_fmt_imports(tree: &ast::Ast, program: &ast::Program) -> FmtParseOutc
 
 fn validate_fmt_source(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     file: []u8,
     source_bytes: []u8
 ) -> !FmtParseOutcome {
-    var sources = source::new(allocator);
-    defer sources.deinit(allocator);
-    let path_copy = try string::from_bytes(allocator, file);
-    errdefer path_copy.deinit(allocator);
-    let text_copy = try string::from_bytes(allocator, source_bytes);
-    errdefer text_copy.deinit(allocator);
-    let id = try sources.add(move path_copy, move text_copy);
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
-    if sources.at(id) |input| {
-        let bytes = input.text.as_bytes();
-        let scanner = lexer::new_source(allocator, id, bytes);
-        var source_parser = try parser::new(allocator, move scanner);
-        defer source_parser.deinit(allocator);
-        let program = try source_parser.parse_program(&var tree);
-        defer program.deinit(allocator);
-        if source_parser.diagnostics_len() == 0 {
-            if source_parser.embeds.len() > 0 {
-                return FmtParseOutcome::SkipMoves;
+    region scratch(r) {
+        var sources = source::new(var scratch);
+        let path_copy = string::from_bytes_in(var scratch, file);
+        let text_copy = string::from_bytes_in(var scratch, source_bytes);
+        let id = sources.add(var scratch, move path_copy, move text_copy);
+        region parse_r(r) {
+            let alloc = mem::region_allocator(&var parse_r);
+            var tree = ast::new(alloc);
+            defer tree.deinit(alloc);
+            if sources.at(id) |input| {
+                let bytes = input.text.as_bytes();
+                let tree_alloc = tree.types.table_allocator();
+                let scanner = lexer::new_source(tree_alloc, id, bytes);
+                var source_parser = try parser::new(tree_alloc, move scanner);
+                defer source_parser.deinit(tree_alloc);
+                var program = try source_parser.parse_program(&var tree);
+                defer program.deinit(tree_alloc);
+                if source_parser.diagnostics_len() == 0 {
+                    if source_parser.embeds.len() > 0 {
+                        return FmtParseOutcome::SkipMoves;
+                    }
+                    return classify_fmt_imports(&tree, &program);
+                }
+                var index = 0;
+                while source_parser.diagnostic(index) |failed| {
+                    try report(io, var scratch, &sources, failed);
+                    index = index + 1;
+                }
+                try io::write_stderr_line(io, "error: parse failed");
+                return FmtParseOutcome::Failed;
             }
-            return classify_fmt_imports(&tree, &program);
         }
-        var index = 0;
-        while source_parser.diagnostic(index) |failed| {
-            try report(io, allocator, &sources, failed);
-            index = index + 1;
-        }
-        try io::write_stderr_line(io, "error: parse failed");
-        return FmtParseOutcome::Failed;
     }
     return FmtParseOutcome::SkipMoves;
 }
 
 fn load_fmt_source(
-    loader: &var project::Loader,
+    var r: mem::Region,
+    var loader: project::Loader,
     tree: &var ast::Ast,
     file: []u8,
     source_bytes: []u8,
-    std_cache: &FmtStdCache
+    var std_cache: FmtStdCache
 ) -> !project::LoadResult {
-    if std_cache.items.at(0) |cached| {
-        return loader.load_source_cached(tree, file, source_bytes, cached);
+    if std_cache.items.pop() |cached| {
+        let result = try loader.load_source_cached(var r, tree, file, source_bytes, cached);
+        std_cache.items.push(var r, move cached);
+        return move result;
     }
-    return loader.load_source(tree, file, source_bytes);
+    return loader.load_source(var r, tree, file, source_bytes);
 }
 
 fn insert_move_markers(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     file: []u8,
-    source_text: &var string::String
+    var source_text: string::String
 ) -> !MarkerInsertResult {
     var empty = FmtStdCache {
         attempted: true,
-        items: array::new<project::StdCache>(allocator)
+        items: array::in_region<project::StdCache>(var r)
     };
-    defer empty.deinit(allocator);
-    return insert_move_markers_cached(io, allocator, lib_dir, file, &empty, source_text);
+    return insert_move_markers_cached(io, var r, lib_dir, file, var empty, var source_text);
 }
 
 fn insert_move_markers_cached(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     file: []u8,
-    std_cache: &FmtStdCache,
-    source_text: &var string::String
+    var std_cache: FmtStdCache,
+    var source_text: string::String
 ) -> !MarkerInsertResult {
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
-    var loader = try project::new_loader(io, allocator, lib_dir);
-    defer loader.deinit(allocator);
-    loader.std_signatures_only = true;
-    let source_bytes = source_text.as_bytes();
-    let loaded = try load_fmt_source(
-        &var loader,
-        &var tree,
-        file,
-        source_bytes,
-        std_cache
-    );
-    match loaded {
-        Error(failed) => {
-            failed.deinit(allocator);
-            return MarkerInsertResult::Ok;
-        },
-        Program(program) => {
-            defer program.deinit(allocator);
-            if try types::check(allocator, &var tree, &program) |failed| {
-                failed.deinit(allocator);
-                return MarkerInsertResult::Ok;
-            }
-            var markers = array::new<ast::Span>(allocator);
-            defer markers.deinit(allocator);
-            if try ownership::missing_move_markers(allocator,
-                &var tree,
-                &program,
-                &var markers
-            ) |failed| {
-                failed.deinit(allocator);
-                return MarkerInsertResult::Ok;
-            }
-            var offsets = array::new<i64>(allocator);
-            defer offsets.deinit(allocator);
-            var index = 0;
-            while markers.get(index) |marker| {
-                index = index + 1;
-                var belongs_to_file = false;
-                if marker.source |source_id| {
-                    if loader.sources.at(source_id) |source_file| {
-                        let source_path = source_file.path.as_bytes();
-                        belongs_to_file = mem::equal_bytes(source_path, file);
+    region ast_r(r) {
+        let alloc = mem::region_allocator(&var ast_r);
+        var tree = ast::new(alloc);
+        defer tree.deinit(alloc);
+        let tree_alloc = tree.types.table_allocator();
+        var loader = project::new_loader(io, var r, lib_dir);
+        loader.std_signatures_only = true;
+        let source_bytes = source_text.as_bytes();
+        let loaded = try load_fmt_source(
+            var r,
+            var loader,
+            &var tree,
+            file,
+            source_bytes,
+            var std_cache
+        );
+        match loaded {
+            Error(_) => return MarkerInsertResult::Ok,
+            Program(program) => {
+                if try types::check_in_region(var r, tree_alloc, var tree, program) |_| {
+                    return MarkerInsertResult::Ok;
+                }
+                var markers = array::in_region<ast::Span>(var r);
+                if try ownership::missing_move_markers_in_region(
+                    var r,
+                    tree_alloc,
+                    var tree,
+                    program,
+                    var markers
+                ) |_| {
+                    return MarkerInsertResult::Ok;
+                }
+                var offsets = array::in_region<i64>(var r);
+                var index = 0;
+                while markers.get(index) |marker| {
+                    index = index + 1;
+                    var belongs_to_file = false;
+                    if marker.source |source_id| {
+                        if loader.sources.at(source_id) |source_file| {
+                            let source_path = source_file.path.as_bytes();
+                            belongs_to_file = mem::equal_bytes(source_path, file);
+                        }
                     }
+                    if !belongs_to_file {
+                        continue;
+                    }
+                    let offset = line_column_offset(
+                        source_bytes,
+                        marker.start.line,
+                        marker.start.column
+                    ) orelse return MarkerInsertResult::Outside(marker.start);
+                    offsets.push(var r, offset);
                 }
-                if !belongs_to_file {
-                    continue;
+                sort_offsets_descending(var offsets);
+                var offset_index = 0;
+                while offsets.get(offset_index) |offset| {
+                    insert_move_at(var r, var source_text, offset);
+                    offset_index = offset_index + 1;
                 }
-                let offset = line_column_offset(
-                    source_bytes,
-                    marker.start.line,
-                    marker.start.column
-                ) orelse return MarkerInsertResult::Outside(marker.start);
-                try offsets.append(allocator, offset);
-            }
-            try sort_offsets_descending(&var offsets);
-            var offset_index = 0;
-            while offsets.get(offset_index) |offset| {
-                try insert_move_at(allocator, source_text, offset);
-                offset_index = offset_index + 1;
-            }
-            return MarkerInsertResult::Ok;
-        },
+                return MarkerInsertResult::Ok;
+            },
+        }
     }
 }
 
@@ -1284,13 +1262,13 @@ fn line_column_offset(source_text: []u8, line_value: i64, column: i64) -> ?i64 {
     return offset;
 }
 
-fn sort_offsets_descending(offsets: &var array::Array<i64>) -> !void {
+fn sort_offsets_descending(var offsets: array::Array<i64>) -> void {
     var index = 1;
     while index < offsets.len() {
         var cursor = index;
         while cursor > 0 and offsets.get_or_panic(cursor) >
             offsets.get_or_panic(cursor - 1) {
-            try offsets.swap(cursor, cursor - 1);
+            if offsets.swap(cursor, cursor - 1) {} else |_| {}
             cursor = cursor - 1;
         }
         index = index + 1;
@@ -1298,9 +1276,9 @@ fn sort_offsets_descending(offsets: &var array::Array<i64>) -> !void {
     return;
 }
 
-fn insert_move_at(allocator: Allocator, source_text: &var string::String, offset: i64) -> !void {
+fn insert_move_at(var r: mem::Region, var source_text: string::String, offset: i64) -> void {
     let old_length = source_text.len();
-    try source_text.append_bytes(allocator, "move ");
+    source_text.append_bytes_in(var r, "move ");
     let bytes = source_text.as_mut_bytes();
     var cursor = old_length;
     while cursor > offset {
@@ -1317,25 +1295,24 @@ fn insert_move_at(allocator: Allocator, source_text: &var string::String, offset
 
 fn write_fmt_outside_error(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     file: []u8,
     position: ast::Position
 ) -> !void {
-    var message = try string::from_bytes(allocator, "error: fmt: ");
-    defer message.deinit(allocator);
-    try message.append_bytes(allocator, file);
-    try message.append_byte(allocator, ':');
-    try stdfmt::append_i64(allocator, &var message, position.line);
-    try message.append_byte(allocator, ':');
-    try stdfmt::append_i64(allocator, &var message, position.column);
-    try message.append_bytes(allocator, " is outside the file");
+    var message = string::from_bytes_in(var r, "error: fmt: ");
+    message.append_bytes_in(var r, file);
+    message.append_byte_in(var r, ':');
+    stdfmt::append_i64_in(var r, var message, position.line);
+    message.append_byte_in(var r, ':');
+    stdfmt::append_i64_in(var r, var message, position.column);
+    message.append_bytes_in(var r, " is outside the file");
     let bytes = message.as_bytes();
     return io::write_stderr_line(io, bytes);
 }
 
 fn init_command(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     command_index: i64,
     count: i64
 ) -> !i64 {
@@ -1349,16 +1326,9 @@ fn init_command(
     if argument_count == 1 {
         target = try process::arg(command_index + 1);
     }
-    var absolute_target = string::new(allocator);
-    defer absolute_target.deinit(allocator);
-    region tmp_r(mem::allocator_backing(allocator)) {
-        let abs = try fsutil::absolute(io, var tmp_r, target);
-        let abs_bytes = abs.as_bytes();
-        try absolute_target.append_bytes(allocator, abs_bytes);
-    }
+    let absolute_target = try fsutil::absolute(io, var r, target);
     let absolute_bytes = absolute_target.as_bytes();
-    let package = try init_package_name(allocator, absolute_bytes);
-    defer package.deinit(allocator);
+    let package = init_package_name(var r, absolute_bytes);
     let package_bytes = package.name.as_bytes();
     if package.failed == InitNameError::Empty {
         try io::write_stderr_line(io, "error: init error: package name is empty");
@@ -1369,44 +1339,39 @@ fn init_command(
         return 1;
     }
     if package.failed == InitNameError::Invalid {
-        try write_init_invalid_name(io, allocator, package_bytes);
+        try write_init_invalid_name(io, var r, package_bytes);
         return 1;
     }
     if !try ensure_init_target(io, absolute_bytes) {
         try write_init_path_error(
             io,
-            allocator,
+            var r,
             "error: init error: target `",
             absolute_bytes,
             "` is not a directory"
         );
         return 1;
     }
-    if try reject_existing_init_files(io, allocator, absolute_bytes) |existing| {
-        defer existing.deinit(allocator);
+    if try reject_existing_init_files(io, var r, absolute_bytes) |existing| {
         let existing_bytes = existing.as_bytes();
         try write_init_path_error(
             io,
-            allocator,
+            var r,
             "error: init error: `",
             existing_bytes,
             "` already exists"
         );
         return 1;
     }
-    let source_dir = try path::join(allocator, absolute_bytes, "src");
-    defer source_dir.deinit(allocator);
+    let source_dir = fsutil::path_join(var r, absolute_bytes, "src");
     let source_dir_bytes = source_dir.as_bytes();
     try fsutil::create_dir_all(io, source_dir_bytes);
-    let manifest = try init_manifest(allocator, package_bytes);
-    defer manifest.deinit(allocator);
-    let manifest_path = try path::join(allocator, absolute_bytes, "kizu.toml");
-    defer manifest_path.deinit(allocator);
+    let manifest = init_manifest(var r, package_bytes);
+    let manifest_path = fsutil::path_join(var r, absolute_bytes, "kizu.toml");
     let manifest_path_bytes = manifest_path.as_bytes();
     let manifest_bytes = manifest.as_bytes();
     try write_new_file(io, manifest_path_bytes, manifest_bytes);
-    let main_path = try path::join(allocator, source_dir_bytes, "main.kizu");
-    defer main_path.deinit(allocator);
+    let main_path = fsutil::path_join(var r, source_dir_bytes, "main.kizu");
     let main_path_bytes = main_path.as_bytes();
     let init_main_source =
         \\fn main() {
@@ -1419,21 +1384,20 @@ fn init_command(
         main_path_bytes,
         init_main_source
     );
-    var line = try string::from_bytes(allocator, "initialized Kizu package `");
-    defer line.deinit(allocator);
-    try line.append_bytes(allocator, package_bytes);
-    try line.append_bytes(allocator, "` in ");
-    try line.append_bytes(allocator, absolute_bytes);
+    var line = string::from_bytes_in(var r, "initialized Kizu package `");
+    line.append_bytes_in(var r, package_bytes);
+    line.append_bytes_in(var r, "` in ");
+    line.append_bytes_in(var r, absolute_bytes);
     let line_bytes = line.as_bytes();
     try io::write_stdout_line(io, line_bytes);
     return 0;
 }
 
 fn init_package_name(
-    allocator: Allocator,
+    var r: mem::Region,
     target: []u8
-) -> !InitPackageNameResult {
-    let name = try normalize_init_package_name(allocator, path::basename(target));
+) -> InitPackageNameResult {
+    let name = normalize_init_package_name(var r, path::basename(target));
     let bytes = name.as_bytes();
     var failed = InitNameError::None;
     if mem::len(bytes) == 0 {
@@ -1451,27 +1415,26 @@ fn init_package_name(
 }
 
 fn normalize_init_package_name(
-    allocator: Allocator,
+    var r: mem::Region,
     name: []u8
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
+) -> string::String {
+    var out = string::in_region(var r);
     var last_underscore = false;
     var index = 0;
     while index < mem::len(name) {
         let current = name[index];
         if current >= 'A' and current <= 'Z' {
-            try out.append_byte(allocator, current + 32);
+            out.append_byte_in(var r, current + 32);
             last_underscore = false;
         } else {
             if (current >= 'a' and current <= 'z') or
                 (current >= '0' and current <= '9') {
-                try out.append_byte(allocator, current);
+                out.append_byte_in(var r, current);
                 last_underscore = false;
             } else {
                 if current == '_' or current == '-' {
                     if out.len() > 0 and !last_underscore {
-                        try out.append_byte(allocator, '_');
+                        out.append_byte_in(var r, '_');
                         last_underscore = true;
                     }
                 } else {
@@ -1482,13 +1445,13 @@ fn normalize_init_package_name(
         }
         index = index + 1;
     }
-    while ends_with_byte(&out, '_') {
-        try out.truncate(out.len() - 1);
+    while ends_with_byte(out, '_') {
+        out.truncate(out.len() - 1) catch break;
     }
     return move out;
 }
 
-fn ends_with_byte(value: &string::String, byte: u8) -> bool {
+fn ends_with_byte(let value: string::String, byte: u8) -> bool {
     if value.len() == 0 {
         return false;
     }
@@ -1530,52 +1493,47 @@ fn ensure_init_target(io: Io, target: []u8) -> !bool {
 
 fn reject_existing_init_files(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     target: []u8
 ) -> !?string::String {
-    let manifest_path = try path::join(allocator, target, "kizu.toml");
-    errdefer manifest_path.deinit(allocator);
-    if try retained_path_exists(io, &manifest_path) {
+    let manifest_path = fsutil::path_join(var r, target, "kizu.toml");
+    if try retained_path_exists(io, manifest_path) {
         return move manifest_path;
     }
-    manifest_path.deinit(allocator);
-    let main_path = try path::join(allocator, target, "src/main.kizu");
-    errdefer main_path.deinit(allocator);
-    if try retained_path_exists(io, &main_path) {
+    let main_path = fsutil::path_join(var r, target, "src/main.kizu");
+    if try retained_path_exists(io, main_path) {
         return move main_path;
     }
-    main_path.deinit(allocator);
     return null;
 }
 
-fn retained_path_exists(io: Io, retained: &string::String) -> !bool {
+fn retained_path_exists(io: Io, let retained: string::String) -> !bool {
     let bytes = retained.as_bytes();
     return fs::exists(io, bytes);
 }
 
-fn init_manifest(allocator: Allocator, package_name: []u8) -> !string::String {
-    var out = try string::from_bytes(allocator, "[package]");
-    errdefer out.deinit(allocator);
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, "name = ");
-    try out.append_byte(allocator, '"');
-    try out.append_bytes(allocator, package_name);
-    try out.append_byte(allocator, '"');
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, "version = ");
-    try out.append_byte(allocator, '"');
-    try out.append_bytes(allocator, "0.1.0");
-    try out.append_byte(allocator, '"');
-    try out.append_byte(allocator, '\n');
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, "[modules]");
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, "paths = [");
-    try out.append_byte(allocator, '"');
-    try out.append_bytes(allocator, "src");
-    try out.append_byte(allocator, '"');
-    try out.append_byte(allocator, ']');
-    try out.append_byte(allocator, '\n');
+fn init_manifest(var r: mem::Region, package_name: []u8) -> string::String {
+    var out = string::from_bytes_in(var r, "[package]");
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, "name = ");
+    out.append_byte_in(var r, '"');
+    out.append_bytes_in(var r, package_name);
+    out.append_byte_in(var r, '"');
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, "version = ");
+    out.append_byte_in(var r, '"');
+    out.append_bytes_in(var r, "0.1.0");
+    out.append_byte_in(var r, '"');
+    out.append_byte_in(var r, '\n');
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, "[modules]");
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, "paths = [");
+    out.append_byte_in(var r, '"');
+    out.append_bytes_in(var r, "src");
+    out.append_byte_in(var r, '"');
+    out.append_byte_in(var r, ']');
+    out.append_byte_in(var r, '\n');
     return move out;
 }
 
@@ -1583,10 +1541,10 @@ fn write_new_file(io: Io, file: []u8, content: []u8) -> !void {
     return fs::write_file(io, file, content);
 }
 
-fn write_init_invalid_name(io: Io, allocator: Allocator, name: []u8) -> !void {
+fn write_init_invalid_name(io: Io, var r: mem::Region, name: []u8) -> !void {
     return write_init_path_error(
         io,
-        allocator,
+        var r,
         "error: init error: invalid package name `",
         name,
         "`"
@@ -1595,114 +1553,108 @@ fn write_init_invalid_name(io: Io, allocator: Allocator, name: []u8) -> !void {
 
 fn write_init_path_error(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     prefix: []u8,
     value: []u8,
     suffix: []u8
 ) -> !void {
-    var message = try string::from_bytes(allocator, prefix);
-    defer message.deinit(allocator);
-    try message.append_bytes(allocator, value);
-    try message.append_bytes(allocator, suffix);
+    var message = string::from_bytes_in(var r, prefix);
+    message.append_bytes_in(var r, value);
+    message.append_bytes_in(var r, suffix);
     let bytes = message.as_bytes();
     return io::write_stderr_line(io, bytes);
 }
 
 fn report(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     sources: &source::SourceMap,
     failed: &diagnostic::Diagnostic
 ) -> !void {
-    let rendered = try failed.cli_error(allocator, sources);
-    defer rendered.deinit(allocator);
+    let rendered = failed.cli_error_in(var r, sources);
     let bytes = rendered.as_bytes();
     return io::write_stderr_line(io, bytes);
 }
 
-fn parse_file(io: Io, allocator: Allocator, file: []u8) -> !i64 {
-    let read = try read_source_file(io, allocator, file);
+fn parse_file(io: Io, var r: mem::Region, file: []u8) -> !i64 {
+    let read = read_source_file(io, var r, file);
     match read {
         Failed(message) => {
-            defer message.deinit(allocator);
             let bytes = message.as_bytes();
-            try write_error_line(io, allocator, bytes);
+            try write_error_line(io, var r, bytes);
             return 1;
         },
-        Text(text) => return parse_source(io, allocator, file, move text),
+        Text(text) => return parse_source(io, var r, file, move text),
     }
 }
 
-fn parse_source(io: Io, allocator: Allocator, file: []u8, text: string::String) -> !i64 {
-    errdefer text.deinit(allocator);
-    var sources = source::new(allocator);
-    defer sources.deinit(allocator);
-    let path_copy = try string::from_bytes(allocator, file);
-    let id = try sources.add(move path_copy, move text);
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
-    if sources.at(id) |input| {
-        let bytes = input.text.as_bytes();
-        let scanner = lexer::new_source(allocator, id, bytes);
-        var source_parser = try parser::new(allocator, move scanner);
-        defer source_parser.deinit(allocator);
-        let program = try source_parser.parse_program(&var tree);
-        defer program.deinit(allocator);
-        if source_parser.diagnostics_len() > 0 {
-            var index = 0;
-            while source_parser.diagnostic(index) |failed| {
-                try report(io, allocator, &sources, failed);
-                index = index + 1;
+fn parse_source(io: Io, var r: mem::Region, file: []u8, text: string::String) -> !i64 {
+    var sources = source::new(var r);
+    let path_copy = string::from_bytes_in(var r, file);
+    let id = sources.add(var r, move path_copy, move text);
+    region parse_r(r) {
+        let alloc = mem::region_allocator(&var parse_r);
+        var tree = ast::new(alloc);
+        defer tree.deinit(alloc);
+        if sources.at(id) |input| {
+            let bytes = input.text.as_bytes();
+            let tree_alloc = tree.types.table_allocator();
+            let scanner = lexer::new_source(tree_alloc, id, bytes);
+            var source_parser = try parser::new(tree_alloc, move scanner);
+            defer source_parser.deinit(tree_alloc);
+            var program = try source_parser.parse_program(&var tree);
+            defer program.deinit(tree_alloc);
+            if source_parser.diagnostics_len() > 0 {
+                var index = 0;
+                while source_parser.diagnostic(index) |failed| {
+                    try report(io, var r, &sources, failed);
+                    index = index + 1;
+                }
+                try io::write_stderr_line(io, "error: parse failed");
+                return 1;
             }
-            try io::write_stderr_line(io, "error: parse failed");
-            return 1;
+            let rendered = try ast::render_program(tree_alloc, &tree, &program);
+            defer rendered.deinit(tree_alloc);
+            let rendered_bytes = rendered.as_bytes();
+            try io::write_stdout_line(io, rendered_bytes);
+            return 0;
         }
-        let rendered = try ast::render_program(allocator, &tree, &program);
-        defer rendered.deinit(allocator);
-        let rendered_bytes = rendered.as_bytes();
-        try io::write_stdout_line(io, rendered_bytes);
-        return 0;
     }
     return 0;
 }
 
 fn write_browser_esm(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     output_dir: []u8,
     wasm_bytes: []u8
 ) -> !bool {
-    let runtime_path = try path::join(allocator, lib_dir, "browser/app.mjs");
-    defer runtime_path.deinit(allocator);
+    let runtime_path = fsutil::path_join(var r, lib_dir, "browser/app.mjs");
     let runtime_path_bytes = runtime_path.as_bytes();
     if !try fs::exists(io, runtime_path_bytes) {
-        var message = try string::from_bytes(allocator, "error: open ");
-        defer message.deinit(allocator);
-        try message.append_bytes(allocator, runtime_path_bytes);
-        try message.append_bytes(allocator, ": no such file or directory");
-        try message.append_byte(allocator, '\n');
-        try message.append_bytes(allocator, "help: the library tree is `");
-        try message.append_bytes(allocator, lib_dir);
-        try message.append_bytes(
-            allocator,
+        var message = string::from_bytes_in(var r, "error: open ");
+        message.append_bytes_in(var r, runtime_path_bytes);
+        message.append_bytes_in(var r, ": no such file or directory");
+        message.append_byte_in(var r, '\n');
+        message.append_bytes_in(var r, "help: the library tree is `");
+        message.append_bytes_in(var r, lib_dir);
+        message.append_bytes_in(
+            var r,
             "`; set KIZU_LIB_DIR or pass --lib-dir to point somewhere else"
         );
         let message_bytes = message.as_bytes();
         try io::write_stderr_line(io, message_bytes);
         return false;
     }
-    let runtime = try fs::read_file(
-        io, allocator, runtime_path_bytes, mem::Limit::Unlimited
+    let runtime = try fsutil::read_file(
+        io, var r, runtime_path_bytes, mem::Limit::Unlimited
     );
-    defer runtime.deinit(allocator);
     try fsutil::create_dir_all(io, output_dir);
-    let wasm_path = try path::join(allocator, output_dir, "app.wasm");
-    defer wasm_path.deinit(allocator);
+    let wasm_path = fsutil::path_join(var r, output_dir, "app.wasm");
     let wasm_path_bytes = wasm_path.as_bytes();
     try fs::write_file(io, wasm_path_bytes, wasm_bytes);
-    let module_path = try path::join(allocator, output_dir, "app.mjs");
-    defer module_path.deinit(allocator);
+    let module_path = fsutil::path_join(var r, output_dir, "app.mjs");
     let module_path_bytes = module_path.as_bytes();
     let runtime_bytes = runtime.as_bytes();
     try fs::write_file(io, module_path_bytes, runtime_bytes);
@@ -1711,7 +1663,7 @@ fn write_browser_esm(
 
 fn lower_target(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     target: []u8,
     opt: bool,
@@ -1719,224 +1671,206 @@ fn lower_target(
     output_file: []u8
 ) -> !i64 {
     let build_target = output_target(output);
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
-    var loader = try project::new_loader(io, allocator, lib_dir);
-    defer loader.deinit(allocator);
-    var package_name = string::new(allocator);
-    defer package_name.deinit(allocator);
-    let loaded = try load_target(
-        io,
-        allocator,
-        &var loader,
-        &var tree,
-        target,
-        &var package_name,
-        false
-    );
-    match loaded {
-        Error(failed) => {
-            defer failed.deinit(allocator);
-            try report(io, allocator, &loader.sources, &failed);
-            return 1;
-        },
-        Program(program) => {
-            defer program.deinit(allocator);
-            if try types::check_for_target(
-                allocator, &var tree, &program, build_target
-            ) |failed| {
-                defer failed.deinit(allocator);
-                try report(io, allocator, &loader.sources, &failed);
+    region ast_r(r) {
+        let alloc = mem::region_allocator(&var ast_r);
+        var tree = ast::new(alloc);
+        defer tree.deinit(alloc);
+        let tree_alloc = tree.types.table_allocator();
+        var loader = project::new_loader(io, var r, lib_dir);
+        var package_name = string::in_region(var r);
+        let loaded = try load_target(
+            io,
+            var r,
+            var loader,
+            &var tree,
+            target,
+            var package_name,
+            false
+        );
+        match loaded {
+            Error(failed) => {
+                try report(io, var r, &loader.sources, &failed);
                 return 1;
-            }
-            var checker = try ownership::new_checker_for_target(
-                allocator, &tree, &program, build_target
-            );
-            defer checker.deinit(allocator);
-            if try checker.check_program(&var tree, &program) |failed| {
-                defer failed.deinit(allocator);
-                try report(io, allocator, &loader.sources, &failed);
-                return 1;
-            }
-            let codes = try loader.std_error_codes();
-            match codes {
-                Error(failed) => {
-                    defer failed.deinit(allocator);
-                    try report(io, allocator, &loader.sources, &failed);
+            },
+            Program(program) => {
+                if try types::check_for_target_in_region(
+                    var r, tree_alloc, var tree, program, build_target
+                ) |failed| {
+                    try report(io, var r, &loader.sources, &failed);
                     return 1;
-                },
-                Codes(std_errors) => {
-                    defer std_errors.deinit(allocator);
-                    var lowerer = try ir::new_lowerer_for_target(
-                        allocator, &tree, &program, &checker, build_target
-                    );
-                    defer lowerer.deinit(allocator);
-                    if try lowerer.lower(&var tree, &program, &std_errors, &loader.sources) |failed| {
-                        defer failed.deinit(allocator);
-                        try report(io, allocator, &loader.sources, &failed);
+                }
+                var checker = try ownership::new_checker_for_target(
+                    tree_alloc, &tree, &program, build_target
+                );
+                defer checker.deinit(tree_alloc);
+                if try checker.check_program(&var tree, &program) |var failed| {
+                    defer failed.deinit(tree_alloc);
+                    try report(io, var r, &loader.sources, &failed);
+                    return 1;
+                }
+                let codes = try loader.std_error_codes(var r);
+                match codes {
+                    Error(failed) => {
+                        try report(io, var r, &loader.sources, &failed);
                         return 1;
-                    }
-                    if output == Output::Metal or output == Output::Spirv {
-                        try keep_gpu_roots(allocator, &var lowerer.module);
-                    }
-                    if opt {
-                        if try ir::optimize(allocator, &var lowerer.module, build_target) |failed| {
-                            defer failed.deinit(allocator);
-                            try report(io, allocator, &loader.sources, &failed);
-                            return 1;
-                        }
-                    }
-                    if package_name.len() > 0 {
-                        var entry = string::new(allocator);
-                        defer entry.deinit(allocator);
-                        try entry.append_string(allocator, &package_name);
-                        try entry.append_bytes(allocator, "::main");
-                        let entry_bytes = entry.as_bytes();
-                        if try add_package_main(allocator, &var lowerer.module, entry_bytes) |failed| {
-                            defer failed.deinit(allocator);
-                            try report(io, allocator, &loader.sources, &failed);
-                            return 1;
-                        }
-                    }
-                    if output == Output::Check {
-                        try io::write_stdout_line(io, "check: ok");
-                        return 0;
-                    }
-                    if output == Output::Wasm or output == Output::WasmBinary or
-                        output == Output::WasmBrowser or
-                        output == Output::WasmBrowserBinary or
-                        output == Output::WasmBrowserEsm {
-                        var export_abi = "";
-                        if output == Output::WasmBrowser or
-                            output == Output::WasmBrowserBinary or
-                            output == Output::WasmBrowserEsm {
-                            export_abi = "browser";
-                        }
-                        try keep_target_program(
-                            allocator, &var lowerer.module, export_abi
+                    },
+                    Codes(std_errors) => {
+                        var lowerer = try ir::new_lowerer_for_target(
+                            tree_alloc, &tree, &program, &checker, build_target
                         );
-                        var text = string::new(allocator);
-                        defer text.deinit(allocator);
-                        if output == Output::WasmBrowserBinary or
-                            output == Output::WasmBrowserEsm {
-                            if try wasm::emit_browser_binary(
-                                allocator,
-                                &lowerer.module,
-                                &var text
-                            ) |failed| {
-                                defer failed.deinit(allocator);
-                                try report(io, allocator, &loader.sources, &failed);
+                        defer lowerer.deinit(tree_alloc);
+                        if try lowerer.lower(&var tree, &program, &std_errors, &loader.sources) |var failed| {
+                            defer failed.deinit(tree_alloc);
+                            try report(io, var r, &loader.sources, &failed);
+                            return 1;
+                        }
+                        if output == Output::Metal or output == Output::Spirv {
+                            try keep_gpu_roots(var r, var lowerer.module);
+                        }
+                        if opt {
+                            if try ir::optimize_in_region(var r, var lowerer.module, build_target) |failed| {
+                                try report(io, var r, &loader.sources, &failed);
                                 return 1;
                             }
-                        } else {
-                            if output == Output::WasmBrowser {
-                                if try wasm::emit_browser(
-                                    allocator,
-                                    &lowerer.module,
-                                    &var text
+                        }
+                        if package_name.len() > 0 {
+                            var entry = string::in_region(var r);
+                            entry.append_string_in(var r, package_name);
+                            entry.append_bytes_in(var r, "::main");
+                            let entry_bytes = entry.as_bytes();
+                            if try add_package_main(var r, var lowerer.module, entry_bytes) |failed| {
+                                try report(io, var r, &loader.sources, &failed);
+                                return 1;
+                            }
+                        }
+                        if output == Output::Check {
+                            try io::write_stdout_line(io, "check: ok");
+                            return 0;
+                        }
+                        if output == Output::Wasm or output == Output::WasmBinary or
+                            output == Output::WasmBrowser or
+                            output == Output::WasmBrowserBinary or
+                            output == Output::WasmBrowserEsm {
+                            var export_abi = "";
+                            if output == Output::WasmBrowser or
+                                output == Output::WasmBrowserBinary or
+                                output == Output::WasmBrowserEsm {
+                                export_abi = "browser";
+                            }
+                            keep_target_program(
+                                var r, var lowerer.module, export_abi
+                            );
+                            var text = string::in_region(var r);
+                            if output == Output::WasmBrowserBinary or
+                                output == Output::WasmBrowserEsm {
+                                if try wasm::emit_browser_binary_in_region(
+                                    var r,
+                                    lowerer.module,
+                                    var text
                                 ) |failed| {
-                                    defer failed.deinit(allocator);
-                                    try report(io, allocator, &loader.sources, &failed);
+                                    try report(io, var r, &loader.sources, &failed);
                                     return 1;
                                 }
                             } else {
-                                if output == Output::WasmBinary {
-                                    if try wasm::emit_binary(
-                                        allocator,
-                                        &lowerer.module,
-                                        &var text
+                                if output == Output::WasmBrowser {
+                                    if try wasm::emit_browser_in_region(
+                                        var r,
+                                        lowerer.module,
+                                        var text
                                     ) |failed| {
-                                        defer failed.deinit(allocator);
-                                        try report(io, allocator, &loader.sources, &failed);
+                                        try report(io, var r, &loader.sources, &failed);
                                         return 1;
                                     }
                                 } else {
-                                    if try wasm::emit(
-                                        allocator,
-                                        &lowerer.module,
-                                        &var text
-                                    ) |failed| {
-                                        defer failed.deinit(allocator);
-                                        try report(io, allocator, &loader.sources, &failed);
-                                        return 1;
+                                    if output == Output::WasmBinary {
+                                        if try wasm::emit_binary_in_region(
+                                            var r,
+                                            lowerer.module,
+                                            var text
+                                        ) |failed| {
+                                            try report(io, var r, &loader.sources, &failed);
+                                            return 1;
+                                        }
+                                    } else {
+                                        if try wasm::emit_in_region(
+                                            var r,
+                                            lowerer.module,
+                                            var text
+                                        ) |failed| {
+                                            try report(io, var r, &loader.sources, &failed);
+                                            return 1;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        let text_bytes = text.as_bytes();
-                        if output == Output::WasmBrowserEsm {
-                            if try write_browser_esm(
-                                io, allocator, lib_dir, output_file, text_bytes
-                            ) {
+                            let text_bytes = text.as_bytes();
+                            if output == Output::WasmBrowserEsm {
+                                if try write_browser_esm(
+                                    io, var r, lib_dir, output_file, text_bytes
+                                ) {
+                                    return 0;
+                                }
+                                return 1;
+                            }
+                            if mem::len(output_file) > 0 {
+                                try fs::write_file(io, output_file, text_bytes);
                                 return 0;
                             }
-                            return 1;
-                        }
-                        if mem::len(output_file) > 0 {
-                            try fs::write_file(io, output_file, text_bytes);
+                            try io::write_stdout_line(io, text_bytes);
                             return 0;
                         }
-                        try io::write_stdout_line(io, text_bytes);
-                        return 0;
-                    }
-                    if output == Output::Metal {
-                        try keep_gpu_roots(allocator, &var lowerer.module);
-                        var text = string::new(allocator);
-                        defer text.deinit(allocator);
-                        if try msl::emit(allocator, &lowerer.module, &var text) |failed| {
-                            defer failed.deinit(allocator);
-                            try report(io, allocator, &loader.sources, &failed);
-                            return 1;
-                        }
-                        let text_bytes = text.as_bytes();
-                        if mem::len(output_file) > 0 {
-                            try fs::write_file(io, output_file, text_bytes);
+                        if output == Output::Metal {
+                            try keep_gpu_roots(var r, var lowerer.module);
+                            var text = string::in_region(var r);
+                            if try msl::emit_in_region(var r, lowerer.module, var text) |failed| {
+                                try report(io, var r, &loader.sources, &failed);
+                                return 1;
+                            }
+                            let text_bytes = text.as_bytes();
+                            if mem::len(output_file) > 0 {
+                                try fs::write_file(io, output_file, text_bytes);
+                                return 0;
+                            }
+                            try io::write_stdout_line(io, text_bytes);
                             return 0;
                         }
-                        try io::write_stdout_line(io, text_bytes);
-                        return 0;
-                    }
-                    if output == Output::Spirv {
-                        try keep_gpu_roots(allocator, &var lowerer.module);
-                        var words = string::new(allocator);
-                        defer words.deinit(allocator);
-                        if try spirv::emit(allocator, &lowerer.module, &var words) |failed| {
-                            defer failed.deinit(allocator);
-                            try report(io, allocator, &loader.sources, &failed);
-                            return 1;
+                        if output == Output::Spirv {
+                            try keep_gpu_roots(var r, var lowerer.module);
+                            var words = string::in_region(var r);
+                            if try spirv::emit_in_region(var r, lowerer.module, var words) |failed| {
+                                try report(io, var r, &loader.sources, &failed);
+                                return 1;
+                            }
+                            let word_bytes = words.as_bytes();
+                            try fs::write_file(io, output_file, word_bytes);
+                            return 0;
                         }
-                        let word_bytes = words.as_bytes();
-                        try fs::write_file(io, output_file, word_bytes);
-                        return 0;
-                    }
-                    if output == Output::Llvm {
-                        try keep_target_program(
-                            allocator, &var lowerer.module, "c"
-                        );
-                        var text = string::new(allocator);
-                        defer text.deinit(allocator);
-                        if try llvm::emit(allocator, &var lowerer.module, &var text) |failed| {
-                            defer failed.deinit(allocator);
-                            try report(io, allocator, &loader.sources, &failed);
-                            return 1;
+                        if output == Output::Llvm {
+                            keep_target_program(
+                                var r, var lowerer.module, "c"
+                            );
+                            var text = string::in_region(var r);
+                            if try llvm::emit_in_region(var r, tree_alloc, var lowerer.module, var text) |failed| {
+                                try report(io, var r, &loader.sources, &failed);
+                                return 1;
+                            }
+                            let text_bytes = text.as_bytes();
+                            try io::write_stdout_line(io, text_bytes);
+                            return 0;
                         }
-                        let text_bytes = text.as_bytes();
-                        try io::write_stdout_line(io, text_bytes);
+                        keep_target_program(var r, var lowerer.module, "c");
+                        let rendered = ir::render_in_region(var r, lowerer.module);
+                        let rendered_bytes = rendered.as_bytes();
+                        try io::write_stdout_line(io, rendered_bytes);
                         return 0;
-                    }
-                    try keep_target_program(allocator, &var lowerer.module, "c");
-                    let rendered = try ir::render(allocator, &lowerer.module);
-                    defer rendered.deinit(allocator);
-                    let rendered_bytes = rendered.as_bytes();
-                    try io::write_stdout_line(io, rendered_bytes);
-                    return 0;
-                },
-            }
-        },
+                    },
+                }
+            },
+        }
     }
 }
 
-fn add_package_main(allocator: Allocator, module: &var ir::Module, entry: []u8) -> !?diagnostic::Diagnostic {
+fn add_package_main(var r: mem::Region, var module: ir::Module, entry: []u8) -> !?diagnostic::Diagnostic {
     if module.function_named("main") |_| {
         return null;
     }
@@ -1950,24 +1884,26 @@ fn add_package_main(allocator: Allocator, module: &var ir::Module, entry: []u8) 
     let entry_name = try module.names.intern("entry");
     let callee = try module.names.intern(entry);
     let result = ir::Value { name: result_name, type_name: return_type };
-    let main_function = ir::Function {
-        node: try module.function_nodes.add(allocator, ir::FunctionNode {
-            name: main_name,
-            params: array::new<ir::Param>(allocator),
-            return_type: return_type,
-            blocks: array::new<ir::Block>(allocator),
-            export_abi: ir::empty_name(),
-            export_name: ir::empty_name(),
-            module: ir::empty_name(),
-            instance: false
-        })
+    let fn_node = ir::FunctionNode {
+        name: main_name,
+        params: array::in_region<ir::Param>(var r),
+        return_type: return_type,
+        blocks: array::in_region<ir::Block>(var r),
+        export_abi: ir::empty_name(),
+        export_name: ir::empty_name(),
+        module: ir::empty_name(),
+        instance: false
     };
-    try module.functions.append(allocator, main_function);
+    let main_function = ir::Function {
+        node: module.function_nodes.add_in(var r, move fn_node)
+    };
+    module.functions.push(var r, main_function);
     let block = try module.add_block(main_function, entry_name);
-    let call = module.blank_instr(result, ir::Op::Call, callee, ir::empty_name());
-    let _ = try module.add_instr(allocator, block, move call);
+    let call = ir::blank_instr_in(var r, result, ir::Op::Call, callee, ir::empty_name());
+    let alloc = mem::region_allocator(&var r);
+    let _ = try module.add_instr(alloc, block, move call);
     module.set_terminator(block, ir::return_terminator(result));
-    return ir::verify_appended(allocator, module, main_function);
+    return ir::verify_appended_in_region(var r, module, main_function);
 }
 
 fn is_package_root(io: Io, target: []u8) -> !bool {
@@ -1984,69 +1920,63 @@ fn is_package_root(io: Io, target: []u8) -> !bool {
 
 fn load_one_file(
     io: Io,
-    allocator: Allocator,
-    loader: &var project::Loader,
+    var r: mem::Region,
+    var loader: project::Loader,
     tree: &var ast::Ast,
     target: []u8
 ) -> !project::LoadResult {
-    let read = try read_source_file(io, allocator, target);
+    let read = read_source_file(io, var r, target);
     match read {
         Failed(message) => {
-            defer message.deinit(allocator);
-            return load_read_failure(allocator, &message);
+            return load_read_failure(var r, message);
         },
         Text(text) => {
-            defer text.deinit(allocator);
             let text_bytes = text.as_bytes();
-            try loader.inputs.add_file(allocator, target, text_bytes);
-            return loader.load_source(tree, target, text_bytes);
+            loader.inputs.add_file(var r, target, text_bytes);
+            return loader.load_source(var r, tree, target, text_bytes);
         },
     }
 }
 
 fn load_target(
     io: Io,
-    allocator: Allocator,
-    loader: &var project::Loader,
+    var r: mem::Region,
+    var loader: project::Loader,
     tree: &var ast::Ast,
     target: []u8,
-    package_name: &var string::String,
+    var package_name: string::String,
     include_tests: bool
 ) -> !project::LoadResult {
     let package = try is_package_root(io, target);
     if !package {
-        return load_one_file(io, allocator, loader, tree, target);
+        return load_one_file(io, var r, var loader, tree, target);
     }
-    var root = try string::from_bytes(allocator, target);
-    defer root.deinit(allocator);
-    var manifest_path = try path::join(allocator, target, "kizu.toml");
-    defer manifest_path.deinit(allocator);
+    var root = string::from_bytes_in(var r, target);
+    var manifest_path = fsutil::path_join(var r, target, "kizu.toml");
     if mem::equal_bytes(path::basename(target), "kizu.toml") {
         root.clear();
-        try root.append_bytes(allocator, path::dirname(target));
+        root.append_bytes_in(var r, path::dirname(target));
         manifest_path.clear();
-        try manifest_path.append_bytes(allocator, target);
+        manifest_path.append_bytes_in(var r, target);
     }
     let manifest_bytes = manifest_path.as_bytes();
-    let manifest_read = try read_source_file(io, allocator, manifest_bytes);
+    let manifest_read = read_source_file(io, var r, manifest_bytes);
     match manifest_read {
         Failed(message) => {
-            defer message.deinit(allocator);
-            return load_read_failure(allocator, &message);
+            return load_read_failure(var r, message);
         },
         Text(text) => {
-            defer text.deinit(allocator);
             let manifest_text = text.as_bytes();
-            try loader.inputs.add_file(allocator, manifest_bytes, manifest_text);
+            loader.inputs.add_file(var r, manifest_bytes, manifest_text);
             return load_manifest_package(
                 io,
-                allocator,
-                loader,
+                var r,
+                var loader,
                 tree,
-                &root,
-                package_name,
+                root,
+                var package_name,
                 include_tests,
-                &text
+                text
             );
         },
     }
@@ -2054,37 +1984,35 @@ fn load_target(
 
 fn load_manifest_package(
     io: Io,
-    allocator: Allocator,
-    loader: &var project::Loader,
+    var r: mem::Region,
+    var loader: project::Loader,
     tree: &var ast::Ast,
-    root: &string::String,
-    package_name: &var string::String,
+    let root: string::String,
+    var package_name: string::String,
     include_tests: bool,
-    text: &string::String
+    let text: string::String
 ) -> !project::LoadResult {
     let text_bytes = text.as_bytes();
-    let parsed = try manifest::parse_manifest(allocator, text_bytes);
+    let parsed = manifest::parse_manifest_in(var r, text_bytes);
     match parsed {
         Manifest(found) => {
-            defer found.deinit(allocator);
-            try package_name.append_string(allocator, &found.package_name);
+            package_name.append_string_in(var r, found.package_name);
             let root_bytes = root.as_bytes();
-            let resolved = try project::resolve_modules(io, allocator, root_bytes, &found, &var loader.inputs);
+            let resolved = try project::resolve_modules(io, var r, root_bytes, found, var loader.inputs);
             match resolved {
                 Graph(graph) => {
-                    defer graph.deinit(allocator);
                     if include_tests {
-                        return loader.load_test_program(tree, &graph);
+                        return loader.load_test_program(var r, tree, graph);
                     }
-                    return loader.load_program(tree, &graph);
+                    return loader.load_program(var r, tree, graph);
                 },
                 Error(failed) => return project::LoadResult::Error(move failed),
             }
         },
         Error(message) => {
-            defer message.deinit(allocator);
             let message_bytes = message.as_bytes();
-            let failed = try diagnostic::from_text(allocator,
+            let failed = diagnostic::from_text_in(
+                var r,
                 diagnostic::Severity::Error,
                 ast::zero_span(),
                 message_bytes
@@ -2100,87 +2028,73 @@ enum NativeCommand {
     Test,
 }
 
-fn default_native_options(allocator: Allocator) -> !native::Options {
-    var libc = try string::from_bytes(allocator, "on");
-    errdefer libc.deinit(allocator);
-    var runtime_mode = try string::from_bytes(allocator, "hosted");
-    errdefer runtime_mode.deinit(allocator);
-    var emit = try string::from_bytes(allocator, "exe");
-    errdefer emit.deinit(allocator);
-    var linker = try string::from_bytes(allocator, "clang");
-    errdefer linker.deinit(allocator);
+fn default_native_options(var r: mem::Region) -> native::Options {
     return native::Options {
-        output: string::new(allocator),
+        output: string::in_region(var r),
         target: stdtarget::host(),
-        triple: string::new(allocator),
-        cpu: string::new(allocator),
-        abi: string::new(allocator),
-        libc: move libc,
-        runtime: move runtime_mode,
-        emit: move emit,
-        linker: move linker,
+        triple: string::in_region(var r),
+        cpu: string::in_region(var r),
+        abi: string::in_region(var r),
+        libc: string::from_bytes_in(var r, "on"),
+        runtime: string::from_bytes_in(var r, "hosted"),
+        emit: string::from_bytes_in(var r, "exe"),
+        linker: string::from_bytes_in(var r, "clang"),
         opt: false,
         thinlto: false,
         direct: false,
         own_backend: true,
-        libraries: array::new<string::String>(allocator),
-        frameworks: array::new<string::String>(allocator),
-        library_search: array::new<string::String>(allocator),
-        framework_search: array::new<string::String>(allocator),
-        compiler: string::new(allocator),
-        linker_version: string::new(allocator)
+        libraries: array::in_region<string::String>(var r),
+        frameworks: array::in_region<string::String>(var r),
+        library_search: array::in_region<string::String>(var r),
+        framework_search: array::in_region<string::String>(var r),
+        compiler: string::in_region(var r),
+        linker_version: string::in_region(var r)
     };
 }
 
 fn set_link_inputs(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     module: &ir::Module,
     target: []u8,
-    options: &var native::Options
+    var options: native::Options
 ) -> !?diagnostic::Diagnostic {
-    try ir::link_inputs(allocator, module, &var options.libraries, &var options.frameworks);
+    let alloc = mem::region_allocator(&var r);
+    try ir::link_inputs(alloc, module, &var options.libraries, &var options.frameworks);
     let package = try is_package_root(io, target);
     if !package {
         return null;
     }
-    var root = try string::from_bytes(allocator, target);
-    defer root.deinit(allocator);
-    var manifest_path = try path::join(allocator, target, "kizu.toml");
-    defer manifest_path.deinit(allocator);
+    var root = string::from_bytes_in(var r, target);
+    var manifest_path = fsutil::path_join(var r, target, "kizu.toml");
     if mem::equal_bytes(path::basename(target), "kizu.toml") {
         root.clear();
-        try root.append_bytes(allocator, path::dirname(target));
+        root.append_bytes_in(var r, path::dirname(target));
         manifest_path.clear();
-        try manifest_path.append_bytes(allocator, target);
+        manifest_path.append_bytes_in(var r, target);
     }
     let manifest_bytes = manifest_path.as_bytes();
-    let manifest_read = try read_source_file(io, allocator, manifest_bytes);
+    let manifest_read = read_source_file(io, var r, manifest_bytes);
     match manifest_read {
         Failed(message) => {
-            defer message.deinit(allocator);
             let message_bytes = message.as_bytes();
-            return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), message_bytes);
+            return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), message_bytes);
         },
         Text(text) => {
-            defer text.deinit(allocator);
             let text_bytes = text.as_bytes();
-            let parsed = try manifest::parse_manifest(allocator, text_bytes);
+            let parsed = manifest::parse_manifest_in(var r, text_bytes);
             match parsed {
                 Manifest(found) => {
-                    defer found.deinit(allocator);
                     let root_bytes = root.as_bytes();
                     let os = stdtarget::os_name(options.target);
-                    let search = try found.native_search(allocator, os);
-                    defer search.deinit(allocator);
-                    try append_search_paths(allocator, root_bytes, &search.libraries, &var options.library_search);
-                    try append_search_paths(allocator, root_bytes, &search.frameworks, &var options.framework_search);
+                    let search = found.native_search_in(var r, os);
+                    append_search_paths(var r, root_bytes, search.libraries, var options.library_search);
+                    append_search_paths(var r, root_bytes, search.frameworks, var options.framework_search);
                     return null;
                 },
                 Error(message) => {
-                    defer message.deinit(allocator);
                     let message_bytes = message.as_bytes();
-                    return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), message_bytes);
+                    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), message_bytes);
                 },
             }
         },
@@ -2188,29 +2102,28 @@ fn set_link_inputs(
 }
 
 fn append_search_paths(
-    allocator: Allocator,
+    var r: mem::Region,
     root: []u8,
-    dirs: &array::Array<string::String>,
-    out: &var array::Array<string::String>
-) -> !void {
+    let dirs: array::Array<string::String>,
+    var out: array::Array<string::String>
+) -> void {
     var index = 0;
     while dirs.at(index) |dir| {
         index = index + 1;
         let dir_bytes = dir.as_bytes();
         if mem::len(dir_bytes) > 0 and dir_bytes[0] == '/' {
-            let cleaned = try path::clean(allocator, dir_bytes);
-            try out.append(allocator, move cleaned);
+            let cleaned = fsutil::path_clean(var r, dir_bytes);
+            out.push(var r, move cleaned);
             continue;
         }
-        let joined = try path::join(allocator, root, dir_bytes);
-        try out.append(allocator, move joined);
+        let joined = fsutil::path_join(var r, root, dir_bytes);
+        out.push(var r, move joined);
     }
     return;
 }
 
-fn run_command(io: Io, allocator: Allocator, lib_dir: []u8, target: []u8, next: i64, count: i64) -> !i64 {
-    var options = try default_native_options(allocator);
-    defer options.deinit(allocator);
+fn run_command(io: Io, var r: mem::Region, lib_dir: []u8, target: []u8, next: i64, count: i64) -> !i64 {
+    var options = default_native_options(var r);
     var first = next;
     if mem::equal_bytes(target, "--backend") {
         if count - next < 3 {
@@ -2219,7 +2132,7 @@ fn run_command(io: Io, allocator: Allocator, lib_dir: []u8, target: []u8, next: 
             return 1;
         }
         let backend = try process::arg(next + 2);
-        if !try select_backend(io, allocator, backend, &var options) {
+        if !try select_backend(io, var r, backend, var options) {
             return 1;
         }
         first = next + 2;
@@ -2238,20 +2151,18 @@ fn run_command(io: Io, allocator: Allocator, lib_dir: []u8, target: []u8, next: 
             child_count = count - child_start;
         }
     }
-    return planned_native_exec(io, allocator, lib_dir, path, NativeCommand::Run, &var options, null, child_start, child_count);
+    return planned_native_exec(io, var r, lib_dir, path, NativeCommand::Run, var options, null, child_start, child_count);
 }
 
-fn test_command(io: Io, allocator: Allocator, lib_dir: []u8, next: i64, count: i64) -> !i64 {
-    var options = try default_native_options(allocator);
-    defer options.deinit(allocator);
+fn test_command(io: Io, var r: mem::Region, lib_dir: []u8, next: i64, count: i64) -> !i64 {
+    var options = default_native_options(var r);
     var seed: ?i64 = null;
     var path_index = next + 1;
     while path_index < count {
         let flag = try process::arg(path_index);
         if mem::equal_bytes(flag, "--seed") {
-            var spelled = string::new(allocator);
-            defer spelled.deinit(allocator);
-            path_index = try take_flag_value(io, allocator, path_index + 1, count, "--seed", &var spelled);
+            var spelled = string::in_region(var r);
+            path_index = try take_flag_value(io, var r, path_index + 1, count, "--seed", var spelled);
             if path_index < 0 {
                 return 1;
             }
@@ -2261,36 +2172,34 @@ fn test_command(io: Io, allocator: Allocator, lib_dir: []u8, next: i64, count: i
                 continue;
             }
             try usage(io);
-            var message = try string::from_bytes(allocator, "error: test error: --seed expects an integer, got `");
-            defer message.deinit(allocator);
-            try message.append_bytes(allocator, spelled_bytes);
-            try message.append_bytes(allocator, "`");
+            var message = string::from_bytes_in(var r, "error: test error: --seed expects an integer, got `");
+            message.append_bytes_in(var r, spelled_bytes);
+            message.append_bytes_in(var r, "`");
             let text = message.as_bytes();
             try io::write_stderr_line(io, text);
             return 1;
         }
         if mem::equal_bytes(flag, "--backend") {
-            var backend = string::new(allocator);
-            defer backend.deinit(allocator);
-            path_index = try take_flag_value(io, allocator, path_index + 1, count, "--backend", &var backend);
+            var backend = string::in_region(var r);
+            path_index = try take_flag_value(io, var r, path_index + 1, count, "--backend", var backend);
             if path_index < 0 {
                 return 1;
             }
             let backend_bytes = backend.as_bytes();
-            if !try select_backend(io, allocator, backend_bytes, &var options) {
+            if !try select_backend(io, var r, backend_bytes, var options) {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(flag, "--triple") {
-            path_index = try take_flag_value(io, allocator, path_index + 1, count, "--triple", &var options.triple);
+            path_index = try take_flag_value(io, var r, path_index + 1, count, "--triple", var options.triple);
             if path_index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(flag, "-o") {
-            path_index = try take_flag_value(io, allocator, path_index + 1, count, "-o", &var options.output);
+            path_index = try take_flag_value(io, var r, path_index + 1, count, "-o", var options.output);
             if path_index < 0 {
                 return 1;
             }
@@ -2323,9 +2232,9 @@ fn test_command(io: Io, allocator: Allocator, lib_dir: []u8, next: i64, count: i
         return 1;
     }
     if options.output.len() > 0 {
-        return planned_native_build(io, allocator, lib_dir, path, NativeCommand::Test, &var options, seed);
+        return planned_native_build(io, var r, lib_dir, path, NativeCommand::Test, var options, seed);
     }
-    return planned_native_exec(io, allocator, lib_dir, path, NativeCommand::Test, &var options, seed, child_start, child_count);
+    return planned_native_exec(io, var r, lib_dir, path, NativeCommand::Test, var options, seed, child_start, child_count);
 }
 
 fn parse_seed(text: []u8) -> ?i64 {
@@ -2354,80 +2263,70 @@ fn parse_seed(text: []u8) -> ?i64 {
     return value;
 }
 
-fn build_native_command(io: Io, allocator: Allocator, lib_dir: []u8, first: i64, count: i64) -> !i64 {
-    var options = try default_native_options(allocator);
-    defer options.deinit(allocator);
-    var target_path = string::new(allocator);
-    defer target_path.deinit(allocator);
-    let parsed = try parse_native_build_args(io, allocator, first, count, &var options, &var target_path);
+fn build_native_command(io: Io, var r: mem::Region, lib_dir: []u8, first: i64, count: i64) -> !i64 {
+    var options = default_native_options(var r);
+    var target_path = string::in_region(var r);
+    let parsed = try parse_native_build_args(io, var r, first, count, var options, var target_path);
     if parsed != 0 {
         return parsed;
     }
     let target_bytes = target_path.as_bytes();
-    return planned_native_build(io, allocator, lib_dir, target_bytes, NativeCommand::Build, &var options, null);
+    return planned_native_build(io, var r, lib_dir, target_bytes, NativeCommand::Build, var options, null);
 }
 
 fn planned_native_build(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     target: []u8,
     command: NativeCommand,
-    options: &var native::Options,
+    var options: native::Options,
     seed: ?i64
 ) -> !i64 {
-    var loader = try project::new_loader(io, allocator, lib_dir);
-    defer loader.deinit(allocator);
-    var request = string::new(allocator);
-    defer request.deinit(allocator);
-    if !try native_build_request(io, allocator, lib_dir, target, command, options, seed, &var request) {
-        return native_target_with(io, allocator, &var loader, target, command, options, seed, 0, 0, "");
+    var loader = project::new_loader(io, var r, lib_dir);
+    var request = string::in_region(var r);
+    if !try native_build_request(io, var r, lib_dir, target, command, var options, seed, var request) {
+        return native_target_with(io, var r, var loader, target, command, var options, seed, 0, 0, "");
     }
-    var cache = try buildcache::new(io, allocator);
-    defer cache.deinit(allocator);
+    var cache = try buildcache::new(io, var r);
     let request_bytes = request.as_bytes();
-    var output = string::new(allocator);
-    defer output.deinit(allocator);
-    try output.append_string(allocator, &options.output);
+    var output = string::in_region(var r);
+    output.append_string_in(var r, options.output);
     let output_bytes = output.as_bytes();
-    if try buildplan::restore_with_log(io, allocator, &var cache, request_bytes, output_bytes, &var loader.inputs) {
+    if try buildplan::restore_with_log(io, var r, var cache, request_bytes, output_bytes, var loader.inputs) {
         try io::write_stdout_line(io, output_bytes);
         return 0;
     }
     loader.inputs.enabled = true;
-    let code = try native_target_with(io, allocator, &var loader, target, command, options, seed, 0, 0, "");
+    let code = try native_target_with(io, var r, var loader, target, command, var options, seed, 0, 0, "");
     if code == 0 and native::links_only_system(options) {
-        try buildplan::store(io, allocator, &var cache, request_bytes, &loader.inputs, output_bytes);
+        try buildplan::store(io, var r, var cache, request_bytes, loader.inputs, output_bytes);
     }
     return code;
 }
 
 fn planned_native_exec(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     target: []u8,
     command: NativeCommand,
-    options: &var native::Options,
+    var options: native::Options,
     seed: ?i64,
     child_start: i64,
     child_count: i64
 ) -> !i64 {
-    var loader = try project::new_loader(io, allocator, lib_dir);
-    defer loader.deinit(allocator);
-    var request = string::new(allocator);
-    defer request.deinit(allocator);
-    if !try native_exec_request(io, allocator, lib_dir, target, command, options, seed, &var request) {
-        return native_target_with(io, allocator, &var loader, target, command, options, seed, child_start, child_count, "");
+    var loader = project::new_loader(io, var r, lib_dir);
+    var request = string::in_region(var r);
+    if !try native_exec_request(io, var r, lib_dir, target, command, var options, seed, var request) {
+        return native_target_with(io, var r, var loader, target, command, var options, seed, child_start, child_count, "");
     }
-    var cache = try buildcache::new(io, allocator);
-    defer cache.deinit(allocator);
+    var cache = try buildcache::new(io, var r);
     let request_bytes = request.as_bytes();
-    var cached_exe = string::new(allocator);
-    defer cached_exe.deinit(allocator);
-    if try buildplan::restore_exec_with_log(io, allocator, &var cache, request_bytes, &var cached_exe, &var loader.inputs) {
+    var cached_exe = string::in_region(var r);
+    if try buildplan::restore_exec_with_log(io, var r, var cache, request_bytes, var cached_exe, var loader.inputs) {
         let exe_bytes = cached_exe.as_bytes();
-        let code = try execute_built(allocator, exe_bytes, child_start, child_count);
+        let code = try execute_built(var r, exe_bytes, child_start, child_count);
         if code != 0 {
             return code;
         }
@@ -2437,87 +2336,88 @@ fn planned_native_exec(
         return 0;
     }
     loader.inputs.enabled = true;
-    return native_target_with(io, allocator, &var loader, target, command, options, seed, child_start, child_count, request_bytes);
+    return native_target_with(io, var r, var loader, target, command, var options, seed, child_start, child_count, request_bytes);
 }
 
 fn append_command_and_seed(
-    allocator: Allocator,
+    var r: mem::Region,
     command: NativeCommand,
     seed: ?i64,
-    out: &var string::String
-) -> !void {
+    var out: string::String
+) -> void {
     match command {
-        Build => try out.append_bytes(allocator, "build"),
-        Run => try out.append_bytes(allocator, "run"),
-        Test => try out.append_bytes(allocator, "test"),
+        Build => out.append_bytes_in(var r, "build"),
+        Run => out.append_bytes_in(var r, "run"),
+        Test => out.append_bytes_in(var r, "test"),
     }
-    try out.append_byte(allocator, '\n');
+    out.append_byte_in(var r, '\n');
     if seed |given| {
-        try out.append_bytes(allocator, "seed:");
-        try stdfmt::append_i64(allocator, out, given);
+        out.append_bytes_in(var r, "seed:");
+        stdfmt::append_i64_in(var r, var out, given);
     } else {
-        try out.append_bytes(allocator, "seed:none");
+        out.append_bytes_in(var r, "seed:none");
     }
-    return out.append_byte(allocator, '\n');
+    out.append_byte_in(var r, '\n');
+    return;
 }
 
-fn compiler_digest(io: Io, allocator: Allocator, options: &var native::Options, out: &var string::String) -> !bool {
+fn compiler_digest(io: Io, var r: mem::Region, var options: native::Options, var out: string::String) -> !bool {
     if options.compiler.len() > 0 {
-        try out.append_string(allocator, &options.compiler);
+        out.append_string_in(var r, options.compiler);
         return true;
     }
-    let executable = try process::executable_path(allocator);
-    defer executable.deinit(allocator);
-    let executable_bytes = executable.as_bytes();
-    var cache_dir = string::new(allocator);
-    defer cache_dir.deinit(allocator);
-    try buildcache::append_cache_dir_best_effort(io, allocator, &var cache_dir);
-    let cache_dir_bytes = cache_dir.as_bytes();
-    if !try buildcache::cached_file_digest(
-        io, allocator, cache_dir_bytes, executable_bytes, &var options.compiler
-    ) {
-        return false;
+    region scratch(r) {
+        region exe_r(r) {
+            let alloc = mem::region_allocator(&var exe_r);
+            let executable = try process::executable_path(alloc);
+            defer executable.deinit(alloc);
+            let executable_bytes = executable.as_bytes();
+            var cache_dir = string::in_region(var scratch);
+            buildcache::append_cache_dir_best_effort(io, var scratch, var cache_dir);
+            let cache_dir_bytes = cache_dir.as_bytes();
+            if !buildcache::cached_file_digest(
+                io, var r, cache_dir_bytes, executable_bytes, var options.compiler
+            ) {
+                return false;
+            }
+        }
     }
-    try out.append_string(allocator, &options.compiler);
+    out.append_string_in(var r, options.compiler);
     return true;
 }
 
 fn native_build_request(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     target: []u8,
     command: NativeCommand,
-    options: &var native::Options,
+    var options: native::Options,
     seed: ?i64,
-    out: &var string::String
+    var out: string::String
 ) -> !bool {
     let emit = options.emit.as_bytes();
     if !mem::equal_bytes(emit, "exe") or !native::links_only_system(options) {
         return false;
     }
     let triple = options.triple.as_bytes();
-    if try native::target_for(allocator, triple, &var options.target) |failed| {
-        failed.deinit(allocator);
+    if native::target_for(var r, triple, var options.target) |_| {
         return false;
     }
-    var host = string::new(allocator);
-    defer host.deinit(allocator);
-    if try native::host_key(allocator, &var host) |failed| {
-        failed.deinit(allocator);
+    var host = string::in_region(var r);
+    if native::host_key(var r, var host) |_| {
         return false;
     }
-    if !try compiler_digest(io, allocator, options, out) {
+    if !try compiler_digest(io, var r, var options, var out) {
         return false;
     }
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, target);
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, lib_dir);
-    try out.append_byte(allocator, '\n');
-    try append_command_and_seed(allocator, command, seed, out);
-    if try native::append_build_identity(allocator, options, &host, out) |failed| {
-        failed.deinit(allocator);
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, target);
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, lib_dir);
+    out.append_byte_in(var r, '\n');
+    append_command_and_seed(var r, command, seed, var out);
+    if try native::append_build_identity(var r, var options, host, var out) |_| {
         return false;
     }
     return true;
@@ -2525,48 +2425,45 @@ fn native_build_request(
 
 fn native_exec_request(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     lib_dir: []u8,
     target: []u8,
     command: NativeCommand,
-    options: &var native::Options,
+    var options: native::Options,
     seed: ?i64,
-    out: &var string::String
+    var out: string::String
 ) -> !bool {
     if !native::links_only_system(options) {
         return false;
     }
     let triple = options.triple.as_bytes();
-    if try native::target_for(allocator, triple, &var options.target) |failed| {
-        failed.deinit(allocator);
+    if native::target_for(var r, triple, var options.target) |_| {
         return false;
     }
-    var host = string::new(allocator);
-    defer host.deinit(allocator);
-    if try native::host_key(allocator, &var host) |failed| {
-        failed.deinit(allocator);
+    var host = string::in_region(var r);
+    if native::host_key(var r, var host) |_| {
         return false;
     }
-    if !try compiler_digest(io, allocator, options, out) {
+    if !try compiler_digest(io, var r, var options, var out) {
         return false;
     }
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, target);
-    try out.append_byte(allocator, '\n');
-    try out.append_bytes(allocator, lib_dir);
-    try out.append_byte(allocator, '\n');
-    try append_command_and_seed(allocator, command, seed, out);
-    try native::append_exec_identity(allocator, options, &host, out);
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, target);
+    out.append_byte_in(var r, '\n');
+    out.append_bytes_in(var r, lib_dir);
+    out.append_byte_in(var r, '\n');
+    append_command_and_seed(var r, command, seed, var out);
+    native::append_exec_identity(var r, options, host, var out);
     return true;
 }
 
 fn parse_native_build_args(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     first: i64,
     count: i64,
-    options: &var native::Options,
-    path: &var string::String
+    var options: native::Options,
+    var path: string::String
 ) -> !i64 {
     var index = first;
     while index < count {
@@ -2581,69 +2478,68 @@ fn parse_native_build_args(
             continue;
         }
         if mem::equal_bytes(arg, "--backend") {
-            var backend = string::new(allocator);
-            defer backend.deinit(allocator);
-            index = try take_flag_value(io, allocator, index, count, "--backend", &var backend);
+            var backend = string::in_region(var r);
+            index = try take_flag_value(io, var r, index, count, "--backend", var backend);
             if index < 0 {
                 return 1;
             }
             let backend_bytes = backend.as_bytes();
-            if !try select_backend(io, allocator, backend_bytes, options) {
+            if !try select_backend(io, var r, backend_bytes, var options) {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "-o") {
-            index = try take_flag_value(io, allocator, index, count, "-o", &var options.output);
+            index = try take_flag_value(io, var r, index, count, "-o", var options.output);
             if index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "--triple") {
-            index = try take_flag_value(io, allocator, index, count, "--triple", &var options.triple);
+            index = try take_flag_value(io, var r, index, count, "--triple", var options.triple);
             if index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "--cpu") {
-            index = try take_flag_value(io, allocator, index, count, "--cpu", &var options.cpu);
+            index = try take_flag_value(io, var r, index, count, "--cpu", var options.cpu);
             if index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "--abi") {
-            index = try take_flag_value(io, allocator, index, count, "--abi", &var options.abi);
+            index = try take_flag_value(io, var r, index, count, "--abi", var options.abi);
             if index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "--libc") {
-            index = try take_flag_value(io, allocator, index, count, "--libc", &var options.libc);
+            index = try take_flag_value(io, var r, index, count, "--libc", var options.libc);
             if index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "--runtime") {
-            index = try take_flag_value(io, allocator, index, count, "--runtime", &var options.runtime);
+            index = try take_flag_value(io, var r, index, count, "--runtime", var options.runtime);
             if index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "--emit") {
-            index = try take_flag_value(io, allocator, index, count, "--emit", &var options.emit);
+            index = try take_flag_value(io, var r, index, count, "--emit", var options.emit);
             if index < 0 {
                 return 1;
             }
             continue;
         }
         if mem::equal_bytes(arg, "--linker") {
-            index = try take_flag_value(io, allocator, index, count, "--linker", &var options.linker);
+            index = try take_flag_value(io, var r, index, count, "--linker", var options.linker);
             if index < 0 {
                 return 1;
             }
@@ -2654,7 +2550,7 @@ fn parse_native_build_args(
             try io::write_stderr_line(io, "error: invalid command arguments");
             return 1;
         }
-        try path.append_bytes(allocator, arg);
+        path.append_bytes_in(var r, arg);
     }
     if path.len() == 0 {
         try usage(io);
@@ -2664,12 +2560,12 @@ fn parse_native_build_args(
     if options.output.len() == 0 {
         let path_bytes = path.as_bytes();
         let emit_bytes = options.emit.as_bytes();
-        try default_native_output(allocator, path_bytes, emit_bytes, &var options.output);
+        default_native_output(var r, path_bytes, emit_bytes, var options.output);
     }
     return 0;
 }
 
-fn select_backend(io: Io, allocator: Allocator, name: []u8, options: &var native::Options) -> !bool {
+fn select_backend(io: Io, var r: mem::Region, name: []u8, var options: native::Options) -> !bool {
     options.own_backend = false;
     if mem::equal_bytes(name, "direct") {
         options.direct = true;
@@ -2686,10 +2582,9 @@ fn select_backend(io: Io, allocator: Allocator, name: []u8, options: &var native
         return false;
     }
     try usage(io);
-    var message = try string::from_bytes(allocator, "error: unknown backend `");
-    defer message.deinit(allocator);
-    try message.append_bytes(allocator, name);
-    try message.append_bytes(allocator, "`");
+    var message = string::from_bytes_in(var r, "error: unknown backend `");
+    message.append_bytes_in(var r, name);
+    message.append_bytes_in(var r, "`");
     let message_bytes = message.as_bytes();
     try io::write_stderr_line(io, message_bytes);
     return false;
@@ -2697,42 +2592,41 @@ fn select_backend(io: Io, allocator: Allocator, name: []u8, options: &var native
 
 fn take_flag_value(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
     index: i64,
     count: i64,
     flag: []u8,
-    into: &var string::String
+    var into: string::String
 ) -> !i64 {
     if index >= count {
         try usage(io);
-        var message = try string::from_bytes(allocator, "error: missing value after ");
-        defer message.deinit(allocator);
-        try message.append_bytes(allocator, flag);
+        var message = string::from_bytes_in(var r, "error: missing value after ");
+        message.append_bytes_in(var r, flag);
         let message_bytes = message.as_bytes();
         try io::write_stderr_line(io, message_bytes);
         return 0 - 1;
     }
     let value = try process::arg(index);
     into.clear();
-    try into.append_bytes(allocator, value);
+    into.append_bytes_in(var r, value);
     return index + 1;
 }
 
-fn default_native_output(allocator: Allocator, path: []u8, emit: []u8, out: &var string::String) -> !void {
+fn default_native_output(var r: mem::Region, path: []u8, emit: []u8, var out: string::String) -> void {
     let base = path::basename(path);
     let ext = path::extension(base);
     let stem_end = mem::len(base) - mem::len(ext);
     let name = base[0..stem_end];
-    try out.append_bytes(allocator, "target/native/");
-    try out.append_bytes(allocator, name);
+    out.append_bytes_in(var r, "target/native/");
+    out.append_bytes_in(var r, name);
     if mem::equal_bytes(emit, "obj") {
-        try out.append_bytes(allocator, ".o");
+        out.append_bytes_in(var r, ".o");
     }
     if mem::equal_bytes(emit, "llvm") {
-        try out.append_bytes(allocator, ".ll");
+        out.append_bytes_in(var r, ".ll");
     }
     if mem::equal_bytes(emit, "unit-obj") {
-        try out.append_bytes(allocator, ".o");
+        out.append_bytes_in(var r, ".o");
     }
     return;
 }
@@ -2742,66 +2636,67 @@ union Lowering {
     Failed(diagnostic::Diagnostic),
 }
 
-fn checked_lowerer(allocator: Allocator, tree: &var ast::Ast, program: &ast::Program, build_target: stdtarget::Target) -> !Lowering {
-    var checker = try ownership::new_checker_for_target(allocator, tree, program, build_target);
-    defer checker.deinit(allocator);
+fn checked_lowerer(
+    alloc: Allocator,
+    tree: &var ast::Ast,
+    program: &ast::Program,
+    build_target: stdtarget::Target
+) -> !Lowering {
+    var checker = try ownership::new_checker_for_target(alloc, tree, program, build_target);
+    defer checker.deinit(alloc);
     if try checker.check_program(tree, program) |failed| {
         return Lowering::Failed(move failed);
     }
-    let lowerer = try ir::new_lowerer_for_target(allocator, tree, program, &checker, build_target);
-    let boxed = try mem::box<ir::Lowerer>(allocator, move lowerer);
+    let lowerer = try ir::new_lowerer_for_target(alloc, tree, program, &checker, build_target);
+    let boxed = try mem::box<ir::Lowerer>(alloc, move lowerer);
     return Lowering::Ready(move boxed);
 }
 
 fn prepare_native_module(
     io: Io,
-    allocator: Allocator,
+    var r: mem::Region,
+    alloc: Allocator,
     tree: &var ast::Ast,
     program: &ast::Program,
-    loader: &project::Loader,
+    let loader: project::Loader,
     lowerer: &var ir::Lowerer,
     std_errors: &project::StdErrorCodes,
     command: NativeCommand,
-    options: &native::Options,
+    let options: native::Options,
     seed: ?i64,
     build_target: stdtarget::Target,
-    package_name: &string::String
+    let package_name: string::String
 ) -> !bool {
-    if try lowerer.lower(tree, program, &std_errors, &loader.sources) |failed| {
-        defer failed.deinit(allocator);
-        try report(io, allocator, &loader.sources, &failed);
+    if try lowerer.lower(tree, program, std_errors, &loader.sources) |var failed| {
+        defer failed.deinit(alloc);
+        try report(io, var r, &loader.sources, &failed);
         return false;
     }
     if command == NativeCommand::Build and options.opt {
-        if try ir::optimize(allocator, &var lowerer.module, build_target) |failed| {
-            defer failed.deinit(allocator);
-            try report(io, allocator, &loader.sources, &failed);
+        if try ir::optimize_in_region(var r, var lowerer.module, build_target) |failed| {
+            try report(io, var r, &loader.sources, &failed);
             return false;
         }
     }
     if command != NativeCommand::Test and package_name.len() > 0 {
-        var entry = string::new(allocator);
-        defer entry.deinit(allocator);
-        try entry.append_string(allocator, package_name);
-        try entry.append_bytes(allocator, "::main");
+        var entry = string::in_region(var r);
+        entry.append_string_in(var r, package_name);
+        entry.append_bytes_in(var r, "::main");
         let entry_bytes = entry.as_bytes();
-        if try add_package_main(allocator, &var lowerer.module, entry_bytes) |failed| {
-            defer failed.deinit(allocator);
-            try report(io, allocator, &loader.sources, &failed);
+        if try add_package_main(var r, var lowerer.module, entry_bytes) |failed| {
+            try report(io, var r, &loader.sources, &failed);
             return false;
         }
     }
     if command == NativeCommand::Test {
-        if try add_test_main(allocator, &var lowerer.module, seed) |failed| {
-            defer failed.deinit(allocator);
-            try report(io, allocator, &loader.sources, &failed);
+        if try add_test_main(var r, var lowerer.module, seed) |failed| {
+            try report(io, var r, &loader.sources, &failed);
             return false;
         }
     }
     let emit = options.emit.as_bytes();
-    if try keep_native_roots(allocator, &var lowerer.module, emit) |failed| {
-        defer failed.deinit(allocator);
-        try report(io, allocator, &loader.sources, &failed);
+    if keep_native_roots(var r, var lowerer.module, emit) |failed| {
+        try report(io, var r, &loader.sources, &failed);
         return false;
     }
     return true;
@@ -2819,59 +2714,54 @@ union NativeLowering {
 
 fn lower_native(
     io: Io,
-    allocator: Allocator,
-    loader: &var project::Loader,
+    var r: mem::Region,
+    alloc: Allocator,
+    var loader: project::Loader,
     target: []u8,
     command: NativeCommand,
-    options: &native::Options,
+    let options: native::Options,
     seed: ?i64,
     build_target: stdtarget::Target
 ) -> !NativeLowering {
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
-    var package_name = string::new(allocator);
-    defer package_name.deinit(allocator);
+    var tree = ast::new(alloc);
+    defer tree.deinit(alloc);
+    var package_name = string::in_region(var r);
     let include_tests = command == NativeCommand::Test;
-    let loaded = try load_target(io, allocator, loader, &var tree, target, &var package_name, include_tests);
+    let loaded = try load_target(io, var r, var loader, &var tree, target, var package_name, include_tests);
     match loaded {
         Error(failed) => {
-            defer failed.deinit(allocator);
-            try report(io, allocator, &loader.sources, &failed);
+            try report(io, var r, &loader.sources, &failed);
             return NativeLowering::Failed(1);
         },
         Program(program) => {
-            defer program.deinit(allocator);
-            if try types::check_for_target(allocator, &var tree, &program, build_target) |failed| {
-                defer failed.deinit(allocator);
-                try report(io, allocator, &loader.sources, &failed);
+            if try types::check_for_target_in_region(var r, alloc, var tree, program, build_target) |failed| {
+                try report(io, var r, &loader.sources, &failed);
                 return NativeLowering::Failed(1);
             }
-            let lowering = try checked_lowerer(allocator, &var tree, &program, build_target);
+            let lowering = try checked_lowerer(alloc, &var tree, &program, build_target);
             match lowering {
                 Failed(failed) => {
-                    defer failed.deinit(allocator);
-                    try report(io, allocator, &loader.sources, &failed);
+                    var owned_failed = move failed;
+                    defer owned_failed.deinit(alloc);
+                    try report(io, var r, &loader.sources, &owned_failed);
                     return NativeLowering::Failed(1);
                 },
                 Ready(ready) => {
-                    var lowerer = ready.take(allocator);
-                    errdefer lowerer.deinit(allocator);
-                    let codes = try loader.std_error_codes();
+                    var lowerer = ready.take(alloc);
+                    errdefer lowerer.deinit(alloc);
+                    let codes = try loader.std_error_codes(var r);
                     match codes {
                         Error(failed) => {
-                            defer failed.deinit(allocator);
-                            try report(io, allocator, &loader.sources, &failed);
-                            lowerer.deinit(allocator);
+                            lowerer.deinit(alloc);
+                            try report(io, var r, &loader.sources, &failed);
                             return NativeLowering::Failed(1);
                         },
                         Codes(std_errors) => {
-                            errdefer std_errors.deinit(allocator);
-                            if !try prepare_native_module(io, allocator, &var tree, &program, loader, &var lowerer, &std_errors, command, options, seed, build_target, &package_name) {
-                                lowerer.deinit(allocator);
-                                std_errors.deinit(allocator);
+                            if !try prepare_native_module(io, var r, alloc, &var tree, &program, loader, &var lowerer, &std_errors, command, options, seed, build_target, package_name) {
+                                lowerer.deinit(alloc);
                                 return NativeLowering::Failed(1);
                             }
-                            let boxed = try mem::box<NativeLowered>(allocator, NativeLowered {
+                            let boxed = try mem::box<NativeLowered>(alloc, NativeLowered {
                                 lowerer: move lowerer,
                                 std_errors: move std_errors
                             });
@@ -2886,11 +2776,11 @@ fn lower_native(
 
 fn native_target_with(
     io: Io,
-    allocator: Allocator,
-    loader: &var project::Loader,
+    var r: mem::Region,
+    var loader: project::Loader,
     target: []u8,
     command: NativeCommand,
-    options: &var native::Options,
+    var options: native::Options,
     seed: ?i64,
     child_start: i64,
     child_count: i64,
@@ -2898,46 +2788,73 @@ fn native_target_with(
 ) -> !i64 {
     let triple = options.triple.as_bytes();
     var build_target = stdtarget::host();
-    if try native::target_for(allocator, triple, &var build_target) |failed| {
-        defer failed.deinit(allocator);
-        try report(io, allocator, &loader.sources, &failed);
+    if native::target_for(var r, triple, var build_target) |failed| {
+        try report(io, var r, &loader.sources, &failed);
         return 1;
     }
     options.target = build_target;
-    if try native::validate_thinlto(allocator, options) |failed| {
-        defer failed.deinit(allocator);
-        try report(io, allocator, &loader.sources, &failed);
+    if try native::validate_thinlto(var r, options) |failed| {
+        try report(io, var r, &loader.sources, &failed);
         return 1;
     }
-    let lowering = try lower_native(io, allocator, loader, target, command, options, seed, build_target);
+    region lower_r(r) {
+        let lower_alloc = mem::region_allocator(&var lower_r);
+        return native_target_in_alloc(
+            io,
+            var r,
+            lower_alloc,
+            var loader,
+            target,
+            command,
+            var options,
+            seed,
+            child_start,
+            child_count,
+            exec_plan_request,
+            build_target
+        );
+    }
+}
+
+fn native_target_in_alloc(
+    io: Io,
+    var r: mem::Region,
+    lower_alloc: Allocator,
+    var loader: project::Loader,
+    target: []u8,
+    command: NativeCommand,
+    var options: native::Options,
+    seed: ?i64,
+    child_start: i64,
+    child_count: i64,
+    exec_plan_request: []u8,
+    build_target: stdtarget::Target
+) -> !i64 {
+    let lowering = try lower_native(io, var r, lower_alloc, var loader, target, command, options, seed, build_target);
     match lowering {
         Failed(code) => return code,
         Ready(boxed) => {
-            var lowered = boxed.take(allocator);
-            defer lowered.deinit(allocator);
-            if try set_link_inputs(io, allocator, &lowered.lowerer.module, target, options) |failed| {
-                defer failed.deinit(allocator);
-                try report(io, allocator, &loader.sources, &failed);
+            var lowered = boxed.take(lower_alloc);
+            defer lowered.deinit(lower_alloc);
+            if try set_link_inputs(io, var r, &lowered.lowerer.module, target, var options) |failed| {
+                try report(io, var r, &loader.sources, &failed);
                 return 1;
             }
-            var temps = try native::new_temp_dirs(allocator);
-            defer temps.deinit(allocator);
-            var host = string::new(allocator);
-            defer host.deinit(allocator);
-            if try native::host_key(allocator, &var host) |failed| {
-                defer failed.deinit(allocator);
-                try report(io, allocator, &loader.sources, &failed);
+            var temps = native::new_temp_dirs(var r);
+            var host = string::in_region(var r);
+            if native::host_key(var r, var host) |failed| {
+                try report(io, var r, &loader.sources, &failed);
                 return 1;
             }
             let darwin = build_target == stdtarget::Target::NativeDarwin;
             var arch = llvm::Arch::Other;
             if build_target == stdtarget::Target::NativeWindows {
-                if native::target_is_x86_64(options, &host) {
+                if native::target_is_x86_64(options, host) {
                     arch = llvm::Arch::X86_64Windows;
                 }
-            } else if native::target_is_arm64(options, &host) {
+            } else if native::target_is_arm64(options, host) {
                 arch = llvm::Arch::Arm64;
-            } else if native::target_is_x86_64(options, &host) {
+            } else if native::target_is_x86_64(options, host) {
                 arch = llvm::Arch::X86_64;
             }
             var split = llvm::Split::PerModule;
@@ -2946,8 +2863,7 @@ fn native_target_with(
             } else if options.opt {
                 split = llvm::Split::Whole;
             }
-            var units = array::new<string::String>(allocator);
-            defer units.deinit(allocator);
+            var units = array::in_region<string::String>(var r);
             let linux = build_target == stdtarget::Target::NativeLinux;
             let windows = build_target == stdtarget::Target::NativeWindows;
             let arm = (darwin or linux) and arch == llvm::Arch::Arm64;
@@ -2981,53 +2897,41 @@ fn native_target_with(
                 } else if windows {
                     format = direct::Format::Coff;
                 }
-                try units.append(allocator, string::new(allocator));
-                var failure = false;
-                if units.at_mut(0) |object| {
-                    if try emit_direct_object(io, allocator, &lowered.lowerer.module, direct_arch, format, options, object) |failed| {
-                        defer failed.deinit(allocator);
-                        try report(io, allocator, &loader.sources, &failed);
-                        failure = true;
-                    }
-                }
-                if failure {
+                var object = string::in_region(var r);
+                if try emit_direct_object(io, var r, lowered.lowerer.module, direct_arch, format, var options, var object) |failed| {
+                    try report(io, var r, &loader.sources, &failed);
                     return 1;
                 }
+                units.push(var r, move object);
             } else {
                 let cpu = options.cpu.as_bytes();
-                if try emit_unit_texts(allocator, &var lowered.lowerer.module, darwin, arch, cpu, split, &var units) |failed| {
-                    defer failed.deinit(allocator);
-                    try report(io, allocator, &loader.sources, &failed);
+                if try emit_unit_texts(var r, &var lowered.lowerer.module, darwin, arch, cpu, split, var units) |failed| {
+                    try report(io, var r, &loader.sources, &failed);
                     return 1;
                 }
             }
             if options.output.len() > 0 {
-                if try native::build(io, allocator, &var temps, options, &host, &units, &lowered.std_errors.sets) |failed| {
-                    defer failed.deinit(allocator);
-                    try report(io, allocator, &loader.sources, &failed);
+                if try native::build(io, var r, var temps, options, host, units, lowered.std_errors.sets) |failed| {
+                    try report(io, var r, &loader.sources, &failed);
                     return 1;
                 }
                 let output = options.output.as_bytes();
                 try io::write_stdout_line(io, output);
                 return 0;
             }
-            var exe = string::new(allocator);
-            defer exe.deinit(allocator);
-            var exe_key = string::new(allocator);
-            defer exe_key.deinit(allocator);
-            if try native::executable_with_key(io, allocator, &var temps, options, &host, &units, &lowered.std_errors.sets, &var exe, &var exe_key) |failed| {
-                defer failed.deinit(allocator);
-                try report(io, allocator, &loader.sources, &failed);
+            var exe = string::in_region(var r);
+            var exe_key = string::in_region(var r);
+            if try native::executable_with_key(io, var r, var temps, options, host, units, lowered.std_errors.sets, var exe, var exe_key) |failed| {
+                try report(io, var r, &loader.sources, &failed);
                 return 1;
             }
             if mem::len(exec_plan_request) > 0 and native::links_only_system(options) {
-                var plan_cache = try buildcache::new(io, allocator);
-                defer plan_cache.deinit(allocator);
+                var plan_cache = try buildcache::new(io, var r);
                 let exe_key_bytes = exe_key.as_bytes();
-                try buildplan::store_exec(io, allocator, &var plan_cache, exec_plan_request, &loader.inputs, exe_key_bytes);
+                try buildplan::store_exec(io, var r, var plan_cache, exec_plan_request, loader.inputs, exe_key_bytes);
             }
             let exe_bytes = exe.as_bytes();
-            let code = try execute_built(allocator, exe_bytes, child_start, child_count);
+            let code = try execute_built(var r, exe_bytes, child_start, child_count);
             if code != 0 {
                 return code;
             }
@@ -3041,96 +2945,95 @@ fn native_target_with(
 
 fn emit_direct_object(
     io: Io,
-    allocator: Allocator,
-    module: &ir::Module,
+    var r: mem::Region,
+    let module: ir::Module,
     arch: direct::Arch,
     format: direct::Format,
-    options: &var native::Options,
-    object: &var string::String
+    var options: native::Options,
+    var object: string::String
 ) -> !?diagnostic::Diagnostic {
-    var reuse = direct::new_reuse(allocator);
-    defer reuse.deinit(allocator);
-    var known = string::new(allocator);
-    defer known.deinit(allocator);
-    var cache = try buildcache::new(io, allocator);
-    defer cache.deinit(allocator);
-    let target = direct::reuse_target(arch, format);
-    if try compiler_digest(io, allocator, options, &var reuse.salt) {
-        reuse.enabled = true;
-        var stored = string::new(allocator);
-        defer stored.deinit(allocator);
-        let salt = reuse.salt.as_bytes();
-        if try cache.find_artifact(io, allocator, "native-fn", target, salt, &var stored) {
-            let stored_bytes = stored.as_bytes();
-            if fs::read_file(io, allocator, stored_bytes, mem::Limit::Unlimited) |text| {
-                defer text.deinit(allocator);
-                try known.append_string(allocator, &text);
-            } else |_| {}
+    region reuse_r(r) {
+        let alloc = mem::region_allocator(&var reuse_r);
+        var reuse = direct::new_reuse(alloc);
+        defer reuse.deinit(alloc);
+        var known = string::in_region(var r);
+        var cache = try buildcache::new(io, var r);
+        let target = direct::reuse_target(arch, format);
+        if try compiler_digest(io, var r, var options, var reuse.salt) {
+            reuse.enabled = true;
+            var stored = string::in_region(var r);
+            let salt = reuse.salt.as_bytes();
+            if try cache.find_artifact(io, var r, "native-fn", target, salt, var stored) {
+                let stored_bytes = stored.as_bytes();
+                if fsutil::read_file(io, var r, stored_bytes, mem::Limit::Unlimited) |text| {
+                    known.append_string_in(var r, text);
+                } else |_| {}
+            }
         }
+        let known_bytes = known.as_bytes();
+        try reuse.index_known(alloc, known_bytes);
+        if try direct::emit_object_in_region(var r, alloc, module, arch, format, var reuse, known_bytes, var object) |failed| {
+            return failed.clone_in(var r);
+        }
+        if !reuse.enabled or !reuse.changed(known_bytes) {
+            return null;
+        }
+        var blob = string::from_bytes_in(var r, direct::reuse_header());
+        blob.append_byte_in(var r, '\n');
+        blob.append_string_in(var r, reuse.kept);
+        let salt = reuse.salt.as_bytes();
+        let pending = try cache.replace_artifact(io, var r, "native-fn", target, salt);
+        let scratch = pending.scratch.as_bytes();
+        let blob_bytes = blob.as_bytes();
+        try fs::write_file(io, scratch, blob_bytes);
+        try cache.finish_artifact(io, var r, pending);
     }
-    let known_bytes = known.as_bytes();
-    try reuse.index_known(allocator, known_bytes);
-    if try direct::emit_object(allocator, module, arch, format, &var reuse, known_bytes, object) |failed| {
-        return move failed;
-    }
-    if !reuse.enabled or !reuse.changed(known_bytes) {
-        return null;
-    }
-    var blob = try string::from_bytes(allocator, direct::reuse_header());
-    defer blob.deinit(allocator);
-    try blob.append_byte(allocator, '\n');
-    try blob.append_string(allocator, &reuse.kept);
-    let salt = reuse.salt.as_bytes();
-    let pending = try cache.replace_artifact(io, allocator, "native-fn", target, salt);
-    errdefer pending.deinit(allocator);
-    let scratch = pending.scratch.as_bytes();
-    let blob_bytes = blob.as_bytes();
-    try fs::write_file(io, scratch, blob_bytes);
-    try cache.finish_artifact(io, allocator, move pending);
     return null;
 }
 
 fn emit_unit_texts(
-    allocator: Allocator,
+    var r: mem::Region,
     module: &var ir::Module,
     darwin: bool,
     arch: llvm::Arch,
     cpu: []u8,
     split: llvm::Split,
-    texts: &var array::Array<string::String>
+    var texts: array::Array<string::String>
 ) -> !?diagnostic::Diagnostic {
-    var units = array::new<llvm::Unit>(allocator);
-    defer units.deinit(allocator);
-    if try llvm::emit_units_for_cpu(allocator, module, darwin, arch, cpu, split, &var units) |failed| {
-        return move failed;
-    }
-    var index = 0;
-    while units.at(index) |unit| {
-        index = index + 1;
-        var text = string::new(allocator);
-        errdefer text.deinit(allocator);
-        try text.append_string(allocator, &unit.text);
-        try texts.append(allocator, move text);
+    region unit_r(r) {
+        let alloc = mem::region_allocator(&var unit_r);
+        var units = array::new<llvm::Unit>(alloc);
+        defer units.deinit(alloc);
+        if try llvm::emit_units_for_cpu(alloc, module, darwin, arch, cpu, split, &var units) |var failed| {
+            defer failed.deinit(alloc);
+            return failed.clone_in(var r);
+        }
+        var index = 0;
+        while units.at(index) |unit| {
+            index = index + 1;
+            var text = string::in_region(var r);
+            text.append_string_in(var r, unit.text);
+            texts.push(var r, move text);
+        }
     }
     return null;
 }
 
-fn add_test_main(allocator: Allocator, module: &var ir::Module, seed: ?i64) -> !?diagnostic::Diagnostic {
-    var test_names = array::new<ir::Name>(allocator);
-    defer test_names.deinit(allocator);
-    try ir::test_function_names(allocator, module, &var test_names);
+fn add_test_main(var r: mem::Region, var module: ir::Module, seed: ?i64) -> !?diagnostic::Diagnostic {
+    var test_names = array::in_region<ir::Name>(var r);
+    let alloc = mem::region_allocator(&var r);
+    try ir::test_function_names(alloc, &module, &var test_names);
     if test_names.len() == 0 {
-        let failed = try diagnostic::from_text(allocator,
+        return diagnostic::from_text_in(
+            var r,
             diagnostic::Severity::Error,
             ast::zero_span(),
             "test error: no tests found"
         );
-        return move failed;
     }
-    var reversed = array::new<ir::Function>(allocator);
-    defer reversed.deinit(allocator);
+    var reversed = array::in_region<ir::Function>(var r);
     while module.functions.pop() |function| {
-        try reversed.append(allocator, function);
+        reversed.push(var r, function);
     }
     var position = reversed.len();
     while position > 0 {
@@ -3140,116 +3043,109 @@ fn add_test_main(allocator: Allocator, module: &var ir::Module, seed: ?i64) -> !
         if module.names.is(name, "main") {
             continue;
         }
-        try module.functions.append(allocator, function);
+        module.functions.push(var r, function);
     }
     let bang_void = try module.names.intern("!void");
     let void_name = try module.names.intern("void");
     let main_name = try module.names.intern("main");
     let entry_name = try module.names.intern("entry");
-    let main_function = ir::Function {
-        node: try module.function_nodes.add(allocator, ir::FunctionNode {
-            name: main_name,
-            params: array::new<ir::Param>(allocator),
-            return_type: bang_void,
-            blocks: array::new<ir::Block>(allocator),
-            export_abi: ir::empty_name(),
-            export_name: ir::empty_name(),
-            module: ir::empty_name(),
-            instance: false
-        })
+    let fn_node = ir::FunctionNode {
+        name: main_name,
+        params: array::in_region<ir::Param>(var r),
+        return_type: bang_void,
+        blocks: array::in_region<ir::Block>(var r),
+        export_abi: ir::empty_name(),
+        export_name: ir::empty_name(),
+        module: ir::empty_name(),
+        instance: false
     };
-    try module.functions.append(allocator, main_function);
+    let main_function = ir::Function {
+        node: module.function_nodes.add_in(var r, move fn_node)
+    };
+    module.functions.push(var r, main_function);
     let block = try module.add_block(main_function, entry_name);
     if seed |given| {
         let i64_name = try module.names.intern("i64");
         let seed_name = try module.names.intern("%seed");
-        var spelled = string::new(allocator);
-        errdefer spelled.deinit(allocator);
-        try stdfmt::append_i64(allocator, &var spelled, given);
+        var spelled = string::in_region(var r);
+        stdfmt::append_i64_in(var r, var spelled, given);
         let immediate = try module.names.intern_owned(move spelled);
         let seed_value = ir::Value { name: seed_name, type_name: i64_name };
-        let constant = module.blank_instr(seed_value, ir::Op::Const, ir::empty_name(), immediate);
-        let _ = try module.add_instr(allocator, block, move constant);
+        let constant = ir::blank_instr_in(var r, seed_value, ir::Op::Const, ir::empty_name(), immediate);
+        let c_alloc = mem::region_allocator(&var r);
+        let _ = try module.add_instr(c_alloc, block, move constant);
         let set_name = try module.names.intern("%seed.set");
         let callee = try module.names.intern("std::internal::builtin::test_seed_set");
         let set_value = ir::Value { name: set_name, type_name: void_name };
-        var set_instr = module.blank_instr(set_value, ir::Op::Call, callee, ir::empty_name());
-        errdefer set_instr.deinit(allocator);
-        try set_instr.args.append(allocator, seed_value);
-        let _ = try module.add_instr(allocator, block, move set_instr);
+        var set_instr = ir::blank_instr_in(var r, set_value, ir::Op::Call, callee, ir::empty_name());
+        set_instr.args.push(var r, seed_value);
+        let s_alloc = mem::region_allocator(&var r);
+        let _ = try module.add_instr(s_alloc, block, move set_instr);
     }
     var index = 0;
     while test_names.get(index) |test_name| {
-        var called_spelling = try string::from_bytes(allocator, "%test.");
-        errdefer called_spelling.deinit(allocator);
-        try stdfmt::append_i64(allocator, &var called_spelling, index);
+        var called_spelling = string::from_bytes_in(var r, "%test.");
+        stdfmt::append_i64_in(var r, var called_spelling, index);
         let called_name = try module.names.intern_owned(move called_spelling);
         let called = ir::Value { name: called_name, type_name: bang_void };
-        let call = module.blank_instr(called, ir::Op::Call, test_name, ir::empty_name());
-        let _ = try module.add_instr(allocator, block, move call);
-        var tried_spelling = try string::from_bytes(allocator, "%try.");
-        errdefer tried_spelling.deinit(allocator);
-        try stdfmt::append_i64(allocator, &var tried_spelling, index);
+        let call = ir::blank_instr_in(var r, called, ir::Op::Call, test_name, ir::empty_name());
+        let call_alloc = mem::region_allocator(&var r);
+        let _ = try module.add_instr(call_alloc, block, move call);
+        var tried_spelling = string::from_bytes_in(var r, "%try.");
+        stdfmt::append_i64_in(var r, var tried_spelling, index);
         let tried_name = try module.names.intern_owned(move tried_spelling);
         let tried = ir::Value { name: tried_name, type_name: void_name };
-        var tried_instr = module.blank_instr(tried, ir::Op::ErrorTry, ir::empty_name(), ir::empty_name());
-        errdefer tried_instr.deinit(allocator);
-        try tried_instr.args.append(allocator, called);
-        let _ = try module.add_instr(allocator, block, move tried_instr);
+        var tried_instr = ir::blank_instr_in(var r, tried, ir::Op::ErrorTry, ir::empty_name(), ir::empty_name());
+        tried_instr.args.push(var r, called);
+        let try_alloc = mem::region_allocator(&var r);
+        let _ = try module.add_instr(try_alloc, block, move tried_instr);
         index = index + 1;
     }
     let ok_name = try module.names.intern("%test.ok");
     let ok = ir::Value { name: ok_name, type_name: bang_void };
-    let ok_instr = module.blank_instr(ok, ir::Op::ErrorOk, ir::empty_name(), ir::empty_name());
-    let _ = try module.add_instr(allocator, block, move ok_instr);
+    let ok_instr = ir::blank_instr_in(var r, ok, ir::Op::ErrorOk, ir::empty_name(), ir::empty_name());
+    let ok_alloc = mem::region_allocator(&var r);
+    let _ = try module.add_instr(ok_alloc, block, move ok_instr);
     module.set_terminator(block, ir::return_terminator(ok));
-    return ir::verify_appended(allocator, module, main_function);
+    return ir::verify_appended_in_region(var r, module, main_function);
 }
 
-fn execute_built(allocator: Allocator, exe: []u8, arg_start: i64, arg_count: i64) -> !i64 {
-    var a0 = try string::from_bytes(allocator, exe);
-    defer a0.deinit(allocator);
-    var a1 = string::new(allocator);
-    defer a1.deinit(allocator);
-    var a2 = string::new(allocator);
-    defer a2.deinit(allocator);
-    var a3 = string::new(allocator);
-    defer a3.deinit(allocator);
-    var a4 = string::new(allocator);
-    defer a4.deinit(allocator);
-    var a5 = string::new(allocator);
-    defer a5.deinit(allocator);
-    var a6 = string::new(allocator);
-    defer a6.deinit(allocator);
-    var a7 = string::new(allocator);
-    defer a7.deinit(allocator);
+fn execute_built(var r: mem::Region, exe: []u8, arg_start: i64, arg_count: i64) -> !i64 {
+    let a0 = string::from_bytes_in(var r, exe);
+    var a1 = string::in_region(var r);
+    var a2 = string::in_region(var r);
+    var a3 = string::in_region(var r);
+    var a4 = string::in_region(var r);
+    var a5 = string::in_region(var r);
+    var a6 = string::in_region(var r);
+    var a7 = string::in_region(var r);
     if arg_count >= 1 {
         let value = try process::arg(arg_start);
-        try a1.append_bytes(allocator, value);
+        a1.append_bytes_in(var r, value);
     }
     if arg_count >= 2 {
         let value = try process::arg(arg_start + 1);
-        try a2.append_bytes(allocator, value);
+        a2.append_bytes_in(var r, value);
     }
     if arg_count >= 3 {
         let value = try process::arg(arg_start + 2);
-        try a3.append_bytes(allocator, value);
+        a3.append_bytes_in(var r, value);
     }
     if arg_count >= 4 {
         let value = try process::arg(arg_start + 3);
-        try a4.append_bytes(allocator, value);
+        a4.append_bytes_in(var r, value);
     }
     if arg_count >= 5 {
         let value = try process::arg(arg_start + 4);
-        try a5.append_bytes(allocator, value);
+        a5.append_bytes_in(var r, value);
     }
     if arg_count >= 6 {
         let value = try process::arg(arg_start + 5);
-        try a6.append_bytes(allocator, value);
+        a6.append_bytes_in(var r, value);
     }
     if arg_count >= 7 {
         let value = try process::arg(arg_start + 6);
-        try a7.append_bytes(allocator, value);
+        a7.append_bytes_in(var r, value);
     }
     let b0 = a0.as_bytes();
     let b1 = a1.as_bytes();
@@ -3260,6 +3156,5 @@ fn execute_built(allocator: Allocator, exe: []u8, arg_start: i64, arg_count: i64
     let b6 = a6.as_bytes();
     let b7 = a7.as_bytes();
     let argc = 1 + arg_count;
-    let code = try process::spawn_wait8(argc, b0, b1, b2, b3, b4, b5, b6, b7);
-    return code;
+    return process::spawn_wait8(argc, b0, b1, b2, b3, b4, b5, b6, b7);
 }
