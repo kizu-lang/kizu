@@ -573,7 +573,6 @@ struct Engine {
     method_call_key: i64,
     lazy_default: Name,
     returned_views: array::Array<ast::Expression>,
-    ident_uses: IdentUses,
     lazy_std: bool,
     reached_std_by_fn: array::Array<bool>,
     pending_std: array::Array<FunctionHandle>,
@@ -666,7 +665,6 @@ fn new_engine(
         method_call_key: 0,
         lazy_default: empty_name(),
         returned_views: array::in_region<ast::Expression>(var r),
-        ident_uses: new_ident_uses(var r),
         lazy_std: false,
         reached_std_by_fn: array::in_region<bool>(var r),
         pending_std: array::in_region<FunctionHandle>(var r),
@@ -1189,8 +1187,8 @@ fn (var self: Engine) collect_enum(var r: mem::Region, let tree: ast::Ast, let d
 }
 
 fn put_flag(var r: mem::Region, var values: map::Map<[]u8, bool>, key: []u8, flag: bool) -> void {
-    if values.at_mut(key) |slot| {
-        slot.* = flag;
+    if values.at_mut(key) |var slot| {
+        slot = flag;
         return;
     }
     let _ = values.put(var r, key, flag);
@@ -1380,8 +1378,8 @@ fn (var self: Engine) collect_union(var r: mem::Region, let tree: ast::Ast, let 
 }
 
 fn put_name(var r: mem::Region, var values: map::Map<[]u8, Name>, key: []u8, name: Name) -> void {
-    if values.at_mut(key) |slot| {
-        slot.* = name;
+    if values.at_mut(key) |var slot| {
+        slot = name;
         return;
     }
     let _ = values.put(var r, key, name);
@@ -1548,8 +1546,8 @@ fn (var self: Engine) register_function(var r: mem::Region, let tree: ast::Ast, 
     if self.function_by_name_id.set(id, handle.fn_idx) {} else |_| {}
     let retained = tree.texts.at(name.node);
     let bytes = retained.as_bytes();
-    if self.functions_by_name.at_mut(bytes) |slot| {
-        slot.* = handle;
+    if self.functions_by_name.at_mut(bytes) |var slot| {
+        slot = handle;
         return;
     }
     let _ = self.functions_by_name.put(var r, bytes, handle);
@@ -1557,11 +1555,16 @@ fn (var self: Engine) register_function(var r: mem::Region, let tree: ast::Ast, 
 }
 
 fn (var self: Engine) collect_receiver_method(var r: mem::Region, let tree: ast::Ast, handle: FunctionHandle) -> bool {
-    let info = self.functions.at(handle.index);
-    if !info.receiver {
+    var is_recv = false;
+    var name = empty_name();
+    with self.functions |functions| {
+        let info = functions.at(handle.index);
+        is_recv = info.receiver;
+        name = info.name;
+    }
+    if !is_recv {
         return false;
     }
-    let name = info.name;
     let dot = self.names.last_index_of(name, '.');
     if dot < 0 {
         return false;
@@ -1767,8 +1770,12 @@ fn (let self: Engine) has_current_function() -> bool {
 }
 
 fn (var self: Engine) check_function(var r: mem::Region, var tree: ast::Ast, handle: FunctionHandle) -> bool {
-    let info = self.functions.at(handle.index);
-    if info.has_extern_abi or info.has_value_static_param {
+    var skip = false;
+    with self.functions |functions| {
+        let info = functions.at(handle.index);
+        skip = info.has_extern_abi or info.has_value_static_param;
+    }
+    if skip {
         return false;
     }
     if self.instantiation_depth == 0 and !self.has_current_function() {
@@ -1885,14 +1892,25 @@ fn (var self: Engine) check_function_body(var r: mem::Region, var tree: ast::Ast
 }
 
 fn (var self: Engine) check_deinit_completeness(var r: mem::Region, let tree: ast::Ast, handle: FunctionHandle, env: ScopeHandle) -> bool {
-    let info = self.functions.at(handle.index);
-    var receiver = info.deinit_receiver;
+    var receiver = empty_name();
+    var is_deinit_method = false;
+    var is_recv = false;
+    var consumes_recv = false;
+    var first_opt: ?ParamInfo = null;
+    with self.functions |functions| {
+        let info = functions.at(handle.index);
+        receiver = info.deinit_receiver;
+        is_deinit_method = info.is_deinit_method;
+        is_recv = info.receiver;
+        consumes_recv = info.consumes_receiver;
+        first_opt = info.params.get(0);
+    }
     var check_resource_close = false;
-    if !info.is_deinit_method {
-        if !info.receiver or !info.consumes_receiver {
+    let first = first_opt orelse return false;
+    if !is_deinit_method {
+        if !is_recv or !consumes_recv {
             return false;
         }
-        let first = info.params.get(0) orelse return false;
         let recv_base = self.names.generic_base_or_self(var r, first.type_name);
         if !self.is_resource_type(recv_base) or !self.is_struct(recv_base) {
             return false;
@@ -1900,7 +1918,6 @@ fn (var self: Engine) check_deinit_completeness(var r: mem::Region, let tree: as
         receiver = recv_base;
         check_resource_close = true;
     }
-    let first = info.params.get(0) orelse return false;
     let self_binding = self.lookup_name(env, first.name) orelse return false;
     if self.store.binding_moved(self_binding) {
         return false;
@@ -1930,10 +1947,16 @@ fn (var self: Engine) define_params(var r: mem::Region, let tree: ast::Ast, hand
         let value = self.store.new_binding(param.name, param.type_name);
         let _ = self.define(var r, env, value);
     }
-    let info = self.functions.at(handle.index);
-    let receiver = info.receiver;
-    let consume_primitive = self.names.is(info.name, "std::mem::leak");
-    let consumes_recv = info.consumes_receiver;
+    var receiver = false;
+    var fn_name = empty_name();
+    var consumes_recv = false;
+    with self.functions |functions| {
+        let info = functions.at(handle.index);
+        receiver = info.receiver;
+        fn_name = info.name;
+        consumes_recv = info.consumes_receiver;
+    }
+    let consume_primitive = self.names.is(fn_name, "std::mem::leak");
     index = 0;
     while self.param_at(handle, index) |param| {
         var type_name = param.type_name;
@@ -1974,17 +1997,19 @@ fn (let self: Engine) has_type_params(handle: FunctionHandle) -> bool {
 }
 
 fn (var self: Engine) check_test_decl(var r: mem::Region, var tree: ast::Ast, let test: ast::TestDecl) -> bool {
-    let retained_name = tree.texts.at(test.name.node);
-    let source_name = retained_name.as_bytes();
     var name = string::in_region(var r);
-    let retained_module = tree.texts.at(test.module.node);
-    let module_bytes = retained_module.as_bytes();
-    if mem::len(module_bytes) > 0 {
-        name.append_bytes_in(var r, module_bytes);
-        name.append_bytes_in(var r, "::");
+    with tree.texts |texts| {
+        let retained_name = texts.at(test.name.node);
+        let source_name = retained_name.as_bytes();
+        let retained_module = texts.at(test.module.node);
+        let module_bytes = retained_module.as_bytes();
+        if mem::len(module_bytes) > 0 {
+            name.append_bytes_in(var r, module_bytes);
+            name.append_bytes_in(var r, "::");
+        }
+        name.append_bytes_in(var r, "test ");
+        append_bytes_literal_in(var r, var name, source_name);
     }
-    name.append_bytes_in(var r, "test ");
-    append_bytes_literal_in(var r, var name, source_name);
     let interned = self.names.intern_owned(var r, move name);
     let empty_static = array::in_region<StaticParamInfo>(var r);
     let empty_params = array::in_region<ParamInfo>(var r);

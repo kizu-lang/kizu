@@ -3,6 +3,11 @@ import compiler::internal::typ;
 import std::array;
 import std::mem;
 
+pub struct DeferredStmt {
+    pub statement: ast::Statement,
+    pub binding_mark: i64,
+}
+
 fn (var self: Engine) check_block(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, block: ast::Block) -> bool {
     let err_defer_mark = self.live_err_defers.len();
     let pending_mark = self.pending_owner_temps.len();
@@ -20,8 +25,7 @@ fn (var self: Engine) check_block(var r: mem::Region, var tree: ast::Ast, env: S
 }
 
 fn (var self: Engine) check_block_statements(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, block: ast::Block) -> bool {
-    var last_uses_idx = -1;
-    var defers = array::in_region<ast::Statement>(var r);
+    var defers = array::in_region<DeferredStmt>(var r);
     let binding_mark = self.store.id_mark();
     let pending_mark = self.pending_owner_temps.len();
     let places_mark = self.pending_moved_places.len();
@@ -31,45 +35,99 @@ fn (var self: Engine) check_block_statements(var r: mem::Region, var tree: ast::
         self.truncate_moved_places(places_mark);
         if defer_stmt(tree, statement) |deferred| {
             if self.check_defer_stmt(var r, var tree, env, deferred) {
-                self.ident_uses.release_last_uses(var r, last_uses_idx);
                 return self.locate_failure(var r, tree.statement_span(statement));
             }
-            defers.push(var r, statement);
-            self.release_last_use_borrows(var r, tree, block, env, index, var last_uses_idx);
+            defers.push(var r, DeferredStmt { statement: statement, binding_mark: self.store.id_mark() });
             index = index + 1;
             continue;
         }
         if errdefer_stmt(tree, statement) |deferred| {
             if self.check_err_defer_stmt(var r, var tree, env, deferred) {
-                self.ident_uses.release_last_uses(var r, last_uses_idx);
                 return self.locate_failure(var r, tree.statement_span(statement));
             }
-            self.release_last_use_borrows(var r, tree, block, env, index, var last_uses_idx);
             index = index + 1;
             continue;
         }
         if self.check_stmt(var r, var tree, env, statement) {
-            self.ident_uses.release_last_uses(var r, last_uses_idx);
             return true;
         }
         if self.pending_alloc_taints.get(0) |taint| {
             while self.pending_alloc_taints.pop() |_| {}
-            self.ident_uses.release_last_uses(var r, last_uses_idx);
             return self.fail0(var r, taint.span, "borrow error: a value allocated from a tied allocator must be bound with `let`");
         }
-        self.release_last_use_borrows(var r, tree, block, env, index, var last_uses_idx);
         index = index + 1;
     }
-    self.ident_uses.release_last_uses(var r, last_uses_idx);
     if defers.len() > 0 {
         if self.check_deferred_cleanups(var r, var tree, env, defers) {
             return true;
         }
     }
+    self.release_all_scope_borrows(var r, env);
     if self.block_terminates(tree, block) {
         return false;
     }
     return self.check_owners_consumed(var r, tree, env, binding_mark, plain_exit());
+}
+
+fn (var self: Engine) release_all_scope_borrows(var r: mem::Region, env: ScopeHandle) -> void {
+    return self.release_scope_borrows_since(var r, env, 0);
+}
+
+fn (var self: Engine) release_scope_borrows_since(var r: mem::Region, env: ScopeHandle, mark: i64) -> void {
+    if !self.store.scope_has_borrowers(env) {
+        return;
+    }
+    var index = 0;
+    while self.store.scope_borrower_at(env, index) |value| {
+        if self.is_local_binding(env, value) and self.store.binding_id(value) > mark {
+            self.release_scope_binding(var r, env, value, mark);
+        }
+        index = index + 1;
+    }
+    return self.store.compact_scope_borrowers(env, self.names);
+}
+
+fn (let self: Engine) is_local_binding(env: ScopeHandle, value: BindingHandle) -> bool {
+    let held = self.lookup_local_name(env, self.store.binding_name(value)) orelse return false;
+    return same_binding(held, value);
+}
+
+fn (var self: Engine) release_scope_binding(var r: mem::Region, env: ScopeHandle, value: BindingHandle, mark: i64) -> void {
+    if !self.store.has_borrow_targets(value) {
+        return;
+    }
+    if self.store.binding_defer_cleanup(value) and
+        !self.store.binding_deinitialized(value) and !self.store.binding_moved(value) {
+        return;
+    }
+    if self.store.has_any_borrow(value) {
+        return;
+    }
+    self.release_borrow(var r, value);
+    let base = self.borrow_sources_buf.len();
+    self.store.take_borrow_targets(var r, value, var self.borrow_sources_buf);
+    let end = self.borrow_sources_buf.len();
+    var index = base;
+    while index < end {
+        let source = self.borrow_sources_buf.get_or_panic(index);
+        index = index + 1;
+        let held = self.lookup_local_name(env, self.store.binding_name(source.target)) orelse continue;
+        if same_binding(held, source.target) and self.store.binding_id(held) > mark {
+            self.release_scope_binding(var r, env, held, mark);
+        }
+    }
+    while self.borrow_sources_buf.len() > base {
+        let _ = self.borrow_sources_buf.pop();
+    }
+    return;
+}
+
+fn (var self: Engine) release_consumed_borrows(var r: mem::Region, value: BindingHandle) -> void {
+    if !self.store.has_borrow_targets(value) or self.store.has_any_borrow(value) {
+        return;
+    }
+    self.release_borrow(var r, value);
+    return self.store.clear_borrow_targets(var r, value);
 }
 
 fn (var self: Engine) restore_err_defers(mark: i64) -> void {
@@ -116,7 +174,10 @@ fn (var self: Engine) check_stmt_form(var r: mem::Region, var tree: ast::Ast, en
         Break(value) => return self.check_loop_branch_label(var r, tree, env, LeakExitKind::Break, value.label),
         Continue(value) => return self.check_loop_branch_label(var r, tree, env, LeakExitKind::Continue, value.label),
         Match(_) => return self.check_match_stmt(var r, var tree, env, statement),
-        Block(_) => return self.check_block(var r, var tree, env, ast::Block { node: statement.node, location: null }),
+        Block(_) => {
+            let child = self.store.child(var r, env);
+            return self.check_block(var r, var tree, child, ast::Block { node: statement.node, location: null });
+        },
         Defer(_) => return self.fail0(var r, ast::zero_span(), "move error: defer statement must appear directly in a block"),
         ErrDefer(_) => return self.fail0(var r, ast::zero_span(), "move error: errdefer statement must appear directly in a block"),
         ComptimeIf(value) => {
@@ -363,9 +424,12 @@ fn (var self: Engine) value_type_needs_consume(var r: mem::Region, type_name: Na
     if (bits & tp_consume_known()) != 0 {
         return (bits & tp_consume_yes()) != 0;
     }
-    let retained = name_text(self.names, type_name);
-    let bytes = retained.as_bytes();
-    let needs = ast::owner_type(self.deinit_owners, bytes);
+    var needs = false;
+    with self.names |names| {
+        let retained = name_text(names, type_name);
+        let bytes = retained.as_bytes();
+        needs = ast::owner_type(self.deinit_owners, bytes);
+    }
     var mask = tp_consume_known();
     if needs {
         mask = mask | tp_consume_yes();
@@ -445,9 +509,12 @@ fn (var self: Engine) declares_deinit(var r: mem::Region, type_name: Name) -> bo
     if (bits & tp_deinit_known()) != 0 {
         return (bits & tp_deinit_yes()) != 0;
     }
-    let retained = name_text(self.names, type_name);
-    let bytes = retained.as_bytes();
-    let has = ast::owner_type(self.declared_deinits, bytes);
+    var has = false;
+    with self.names |names| {
+        let retained = name_text(names, type_name);
+        let bytes = retained.as_bytes();
+        has = ast::owner_type(self.declared_deinits, bytes);
+    }
     var mask = tp_deinit_known();
     if has {
         mask = mask | tp_deinit_yes();
@@ -583,19 +650,19 @@ fn (let self: Engine) stmt_terminates(let tree: ast::Ast, statement: ast::Statem
     }
 }
 
-fn (var self: Engine) check_deferred_cleanups(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, let defers: array::Array<ast::Statement>) -> bool {
+fn (var self: Engine) check_deferred_cleanups(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, let defers: array::Array<DeferredStmt>) -> bool {
     let saved_replaying = self.replaying_defer;
     self.replaying_defer = true;
     var index = defers.len();
     while index > 0 {
         index = index - 1;
-        let statement = defers.get_or_panic(index);
-        let deferred = defer_stmt(tree, statement) orelse continue;
+        let entry = defers.get_or_panic(index);
+        self.release_scope_borrows_since(var r, env, entry.binding_mark);
+        let deferred = defer_stmt(tree, entry.statement) orelse continue;
         if self.check_expr_stmt(var r, var tree, env, deferred.expr) {
             self.replaying_defer = saved_replaying;
-            return self.locate_failure(var r, tree.statement_span(statement));
+            return self.locate_failure(var r, tree.statement_span(entry.statement));
         }
-        self.release_all_scope_borrows(var r, env);
     }
     self.replaying_defer = saved_replaying;
     return false;
