@@ -1475,19 +1475,34 @@ fn (self: &var Parser) parse_params_into(
             );
             return;
         }
+        let first = token_span_at(self);
+        var mode = ast::ParamMode::Default;
+        if self.cur_kind == token::Kind::Var {
+            mode = ast::ParamMode::Var;
+            try self.next_token();
+        } else if self.cur_kind == token::Kind::Move {
+            mode = ast::ParamMode::Move;
+            try self.next_token();
+        } else if self.cur_kind == token::Kind::Let {
+            mode = ast::ParamMode::Let;
+            try self.next_token();
+        }
         if self.cur_kind != token::Kind::Ident {
             try self.error_token("expected parameter name, got ", self.current_token());
             return;
         }
         let name_token = self.current_token();
-        let first = token_span_at(self);
         if !try self.expect_peek(token::Kind::Colon) {
             return;
         }
         try self.next_token();
-        var borrow = false;
-        var mut_borrow = false;
+        var borrow = mode == ast::ParamMode::Let or mode == ast::ParamMode::Var;
+        var mut_borrow = mode == ast::ParamMode::Var;
         if self.cur_kind == token::Kind::Amp {
+            if mode != ast::ParamMode::Default {
+                try self.error_text("parameter mode cannot be combined with `&` borrow type");
+                return;
+            }
             borrow = true;
             try self.next_token();
             if self.cur_kind == token::Kind::Var {
@@ -1503,6 +1518,7 @@ fn (self: &var Parser) parse_params_into(
                 type_name: type_name,
                 borrow: borrow,
                 mut_borrow: mut_borrow,
+                mode: mode,
                 span: span_through(first, token_span_at(self))
             });
         } else {
@@ -1769,6 +1785,7 @@ fn (self: &var Parser) parse_statement_form(
             }
             return try tree.add_recovered_statement(token_span_at(self));
         },
+        With => return try self.parse_with_stmt(tree),
         Comptime => {
             if try self.parse_comptime_statement(tree) |statement| {
                 return statement;
@@ -1969,7 +1986,8 @@ fn deferred_statement_forbidden(kind: token::Kind) -> bool {
 fn (self: &var Parser) parse_if_stmt(tree: &var ast::Ast) -> !?ast::IfStmt {
     try self.next_token();
     let condition = try self.parse_expression(tree, lowest_precedence());
-    if try self.parse_payload_capture(tree) |capture| {
+    var capture_mutable = false;
+    if try self.parse_payload_capture_mut(tree, &var capture_mutable) |capture| {
         if !try self.expect_peek(token::Kind::LBrace) {
             return null;
         }
@@ -1996,6 +2014,7 @@ fn (self: &var Parser) parse_if_stmt(tree: &var ast::Ast) -> !?ast::IfStmt {
             consequence: consequence,
             alternative: alternative,
             capture: capture,
+            capture_mutable: capture_mutable,
             err_capture: err_capture
         };
     }
@@ -2034,7 +2053,8 @@ fn (self: &var Parser) parse_while_stmt(
 ) -> !ast::Statement {
     try self.next_token();
     let condition = try self.parse_expression(tree, lowest_precedence());
-    if try self.parse_payload_capture(tree) |capture| {
+    var capture_mutable = false;
+    if try self.parse_payload_capture_mut(tree, &var capture_mutable) |capture| {
         if !try self.expect_peek(token::Kind::LBrace) {
             return try tree.add_recovered_statement(token_span_at(self));
         }
@@ -2043,7 +2063,29 @@ fn (self: &var Parser) parse_while_stmt(
             label: label,
             condition: condition,
             body: body,
-            capture: capture
+            capture: capture,
+            capture_mutable: capture_mutable
+        }));
+    }
+    return try tree.add_recovered_statement(token_span_at(self));
+}
+
+fn (self: &var Parser) parse_with_stmt(
+    tree: &var ast::Ast
+) -> !ast::Statement {
+    try self.next_token();
+    let target = try self.parse_expression(tree, lowest_precedence());
+    var mutable = false;
+    if try self.parse_required_capture_mut(tree, &var mutable) |binding| {
+        if !try self.expect_peek(token::Kind::LBrace) {
+            return try tree.add_recovered_statement(token_span_at(self));
+        }
+        let body = try self.parse_block_stmt(tree);
+        return try tree.add_statement(ast::StatementNode::With(ast::WithStmt {
+            target: target,
+            binding: binding,
+            mutable: mutable,
+            body: body
         }));
     }
     return try tree.add_recovered_statement(token_span_at(self));
@@ -3401,6 +3443,21 @@ fn (self: &var Parser) parse_shift_expr(
     ));
 }
 
+fn (self: &var Parser) parse_call_arg(
+    tree: &var ast::Ast
+) -> !ast::Expression {
+    if self.cur_kind == token::Kind::Var {
+        try self.next_token();
+        let retained_operator = try tree.operator_text(23);
+        let right = try self.parse_expression(tree, prefix_precedence());
+        return try tree.add_non_ident_expression(ast::ExpressionNode::Prefix(ast::PrefixExpr {
+            operator: retained_operator,
+            right: right
+        }));
+    }
+    return self.parse_expression(tree, lowest_precedence());
+}
+
 fn (self: &var Parser) parse_call_expr(
     tree: &var ast::Ast,
     callee: ast::Expression
@@ -3416,14 +3473,14 @@ fn (self: &var Parser) parse_call_expr(
     var args = array::new<ast::Expression>(self.allocator);
     errdefer args.deinit(self.allocator);
     try self.next_token();
-    try args.append(self.allocator, try self.parse_expression(tree, lowest_precedence()));
+    try args.append(self.allocator, try self.parse_call_arg(tree));
     while self.peek_kind_val == token::Kind::Comma {
         try self.next_token();
         if self.peek_kind_val == token::Kind::RParen {
             break;
         }
         try self.next_token();
-        try args.append(self.allocator, try self.parse_expression(tree, lowest_precedence()));
+        try args.append(self.allocator, try self.parse_call_arg(tree));
     }
     let _ = try self.expect_peek(token::Kind::RParen);
     let retained_args = try tree.add_expression_list(move args);
@@ -3761,6 +3818,40 @@ fn (self: &var Parser) parse_payload_capture(
     }
     if !try self.expect_peek(token::Kind::Pipe) or
         !try self.expect_peek(token::Kind::Ident) {
+        return null;
+    }
+    if !try self.expect_peek(token::Kind::Pipe) {
+        return null;
+    }
+    let capture = try self.retain_literal(tree, self.tokens.get_or_panic(self.position - 1));
+    return capture;
+}
+
+fn (self: &var Parser) parse_payload_capture_mut(
+    tree: &var ast::Ast,
+    mutable: &var bool
+) -> !?ast::Text {
+    mutable.* = false;
+    if self.peek_kind() != token::Kind::Pipe {
+        let empty = try tree.add_empty_text();
+        return empty;
+    }
+    return self.parse_required_capture_mut(tree, mutable);
+}
+
+fn (self: &var Parser) parse_required_capture_mut(
+    tree: &var ast::Ast,
+    mutable: &var bool
+) -> !?ast::Text {
+    mutable.* = false;
+    if !try self.expect_peek(token::Kind::Pipe) {
+        return null;
+    }
+    if self.peek_kind() == token::Kind::Var {
+        try self.next_token();
+        mutable.* = true;
+    }
+    if !try self.expect_peek(token::Kind::Ident) {
         return null;
     }
     if !try self.expect_peek(token::Kind::Pipe) {
@@ -4682,11 +4773,15 @@ fn (self: &var Parser) capture_ahead() -> !bool {
     if self.peek_kind_val != token::Kind::Pipe {
         return false;
     }
-    let first = try self.kind_at(2);
-    if first != token::Kind::Ident {
+    var offset = 2;
+    let first = try self.kind_at(offset);
+    if first == token::Kind::Var {
+        offset = offset + 1;
+    }
+    if try self.kind_at(offset) != token::Kind::Ident {
         return false;
     }
-    var offset = 3;
+    offset = offset + 1;
     while true {
         let separator = try self.kind_at(offset);
         if separator != token::Kind::Comma {

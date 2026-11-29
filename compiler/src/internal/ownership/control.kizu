@@ -25,7 +25,7 @@ fn (self: &var Checker) check_assign_stmt(
             return self.attach_borrower(env, target);
         }
         if try self.binding_needs_consume(target) or
-            (self.is_mut_borrow_param(target) and try self.value_type_needs_consume(self.allocator, target_type)) {
+            (self.store.binding_mut_borrow(target) and try self.value_type_needs_consume(self.allocator, target_type)) {
             return self.fail1(
                 tree, expression_span(tree, statement.value),
                 "move error: owned value `%s` is overwritten before cleanup",
@@ -261,7 +261,7 @@ fn (self: &var Checker) check_if_stmt(
     let left_scope = try self.store.child(env);
     var deferred = empty_deferred_field_deinit();
     if try self.define_capture(
-        tree, statement.capture, statement.condition, &head, false, env, left_scope, &var deferred
+        tree, statement.capture, statement.capture_mutable, statement.condition, &head, false, env, left_scope, &var deferred
     ) {
         self.store.undo_checkpoint(left_cp);
         return true;
@@ -592,7 +592,7 @@ fn (self: &var Checker) enter_loop_turn(
             }
             var deferred = empty_deferred_field_deinit();
             if try self.define_capture(
-                tree, statement.capture, statement.condition, &head, true, env, child, &var deferred
+                tree, statement.capture, statement.capture_mutable, statement.condition, &head, true, env, child, &var deferred
             ) {
                 return true;
             }
@@ -799,6 +799,7 @@ fn (self: &var Checker) tie_optional_owner_field_capture(
 fn (self: &var Checker) define_capture(
     tree: &var ast::Ast,
     name: ast::Text,
+    capture_mutable: bool,
     condition: ast::Expression,
     head: &CaptureCondition,
     in_loop: bool,
@@ -815,6 +816,7 @@ fn (self: &var Checker) define_capture(
         capture.borrowed_param = true;
         capture.local_borrow = true;
         capture.mut_borrow = head.borrow_cond.mutable;
+        capture.direct_mvs = capture_mutable;
         let handle = try self.store.retain(capture);
         if try self.tie_container_borrow_capture(tree, handle, &head.borrow_cond, body) {
             return true;
@@ -822,6 +824,7 @@ fn (self: &var Checker) define_capture(
         return self.define_retained(body, handle);
     }
     var capture = try self.new_capture_binding(tree, name, head.cond_type, condition);
+    capture.mutable = capture_mutable;
     var is_field_capture = false;
     if try self.tie_optional_owner_field_capture(
         tree, env, &var capture, condition, head.cond_type, in_loop, &var is_field_capture, deferred
@@ -840,6 +843,146 @@ fn (self: &var Checker) define_capture(
         return true;
     }
     return self.define_retained(body, handle);
+}
+
+fn (self: &var Checker) check_with_stmt(
+    tree: &var ast::Ast,
+    env: ScopeHandle,
+    statement: ast::WithStmt
+) -> !bool {
+    let binding_mark = self.store.id_mark();
+    let with_scope = try self.store.child(env);
+    if statement.mutable {
+        var target = self.new_borrow_target();
+        var elem_type = empty_name();
+        var is_index = false;
+        match tree.expressions.at(statement.target.node) {
+            Index(value) => {
+                if !value.slice {
+                    is_index = true;
+                }
+            },
+            _ => {},
+        }
+        if is_index {
+            if try self.read_expr(tree, env, statement.target, &var elem_type) {
+                return true;
+            }
+            let place = indexed_place(tree, statement.target);
+            if try self.borrow_target(tree, env, place, &var target) {
+                return true;
+            }
+        } else {
+            if try self.borrow_target(tree, env, statement.target, &var target) {
+                return true;
+            }
+            if try self.read_expr(tree, env, statement.target, &var elem_type) {
+                return true;
+            }
+        }
+        let holder = target.value;
+        if self.store.binding_borrowed_param(holder) and !self.store.binding_mut_borrow(holder) {
+            return self.fail1(
+                tree, expression_span(tree, statement.target),
+                "borrow error: shared borrow `%s` cannot be mutably projected by `with`",
+                Arg::Str(self.store.binding_name(holder))
+            );
+        }
+        if !self.mutable_place(holder) {
+            return self.fail1(
+                tree, expression_span(tree, statement.target),
+                "borrow error: immutable value `%s` cannot be mutably projected by `with`",
+                Arg::Str(self.store.binding_name(holder))
+            );
+        }
+        if try self.check_borrow_conflict_for_field(tree, env, holder, target.field, true) {
+            return true;
+        }
+        try self.activate_borrow(holder, target.field, true);
+        let value_type = try self.names.borrowed_value(elem_type);
+        let name = try self.names.intern_text(tree, statement.binding);
+        var bound = self.store.new_binding(name, value_type);
+        bound.mutable = true;
+        bound.borrowed_param = true;
+        bound.local_borrow = true;
+        bound.mut_borrow = true;
+        bound.direct_mvs = true;
+        bound.decl_span = expression_span(tree, statement.target);
+        let handle = try self.store.retain(bound);
+        try self.append_borrow_target(handle, BorrowSource { target: holder, field: target.field });
+        if try self.define_retained(with_scope, handle) {
+            try self.release_all_scope_borrows(with_scope);
+            return true;
+        }
+    } else {
+        var is_place = false;
+        var field_place: ?ast::FieldExpr = null;
+        match tree.expressions.at(statement.target.node) {
+            Ident(_) => {
+                is_place = true;
+            },
+            Field(field) => {
+                if !field.namespace {
+                    field_place = field;
+                }
+            },
+            _ => {},
+        }
+        if field_place |field| {
+            if try self.direct_field_root_of_field(tree, env, field) |_| {
+                is_place = true;
+            }
+        }
+        if is_place {
+            var target = self.new_borrow_target();
+            if try self.borrow_target(tree, env, statement.target, &var target) {
+                return true;
+            }
+            var elem_type = empty_name();
+            if try self.read_expr(tree, env, statement.target, &var elem_type) {
+                return true;
+            }
+            let holder = target.value;
+            if try self.check_borrow_conflict_for_field(tree, env, holder, target.field, false) {
+                return true;
+            }
+            try self.activate_borrow(holder, target.field, false);
+            let value_type = try self.names.borrowed_value(elem_type);
+            let name = try self.names.intern_text(tree, statement.binding);
+            var bound = self.store.new_binding(name, value_type);
+            bound.borrowed_param = true;
+            bound.local_borrow = true;
+            bound.direct_mvs = true;
+            bound.decl_span = expression_span(tree, statement.target);
+            let handle = try self.store.retain(bound);
+            try self.append_borrow_target(handle, BorrowSource { target: holder, field: target.field });
+            if try self.define_retained(with_scope, handle) {
+                try self.release_all_scope_borrows(with_scope);
+                return true;
+            }
+        } else {
+            let synthetic = ast::LetStmt {
+                mutable: false,
+                name: statement.binding,
+                type_name: null,
+                value: statement.target
+            };
+            if try self.check_let_stmt(tree, with_scope, synthetic) {
+                try self.release_all_scope_borrows(with_scope);
+                return true;
+            }
+        }
+    }
+    let inner_scope = try self.store.child(with_scope);
+    if try self.check_block(tree, inner_scope, statement.body) {
+        try self.release_all_scope_borrows(with_scope);
+        return true;
+    }
+    try self.release_all_scope_borrows(with_scope);
+    if !self.block_terminates(tree, statement.body) {
+        return self.check_owners_consumed(tree, with_scope, binding_mark, plain_exit());
+    }
+    return false;
 }
 
 fn (self: &var Checker) check_capture_payload_consumed(

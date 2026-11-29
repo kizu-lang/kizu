@@ -17,6 +17,7 @@ struct CallableParamFacts {
     typ: Type,
     borrow: bool,
     mutable: bool,
+    mode: ast::ParamMode,
 }
 
 fn (self: &Checker) resolve_called_function_text(
@@ -143,7 +144,8 @@ fn (self: &var Checker) check_user_call_arg_by_text_ok(
     var parameter = CallableParamFacts {
         typ: empty_type(),
         borrow: false,
-        mutable: false
+        mutable: false,
+        mode: ast::ParamMode::Default
     };
     if self.callable_param_facts(function, index) |found| {
         parameter = found;
@@ -158,16 +160,18 @@ fn (self: &var Checker) check_user_call_arg_by_text_ok(
         argument,
         parameter.borrow,
         parameter.mutable,
+        parameter.mode,
         &var checked_argument
     ) |problem| {
         return self.fail(move problem);
     }
     if parameter.mutable {
-        if try self.require_mutable_borrow_arg(
+        if try self.require_mutable_borrow_arg_with_mode(
             tree,
             scope,
             checked_argument,
-            parameter.typ
+            parameter.typ,
+            parameter.mode
         ) |problem| {
             return self.fail(move problem);
         }
@@ -186,6 +190,16 @@ fn (self: &var Checker) check_user_call_arg_by_text_ok(
         if try self.require_unsafe_field_lend(tree, scope, checked_argument) |problem| {
             return self.fail(move problem);
         }
+    }
+    if try self.coerce_var_slice_argument(
+        tree,
+        scope,
+        checked_argument,
+        &var got,
+        parameter.typ,
+        parameter.mode
+    ) |problem| {
+        return self.fail(move problem);
     }
     match try self.types.coerce_returned_borrow_argument(
         got,
@@ -367,7 +381,9 @@ fn (self: &var Checker) check_c_variadic_borrow_arg(
     mutable: bool
 ) -> !?diagnostic::Diagnostic {
     var target = argument;
-    if try self.prepare_borrow_argument(tree, scope, argument, true, mutable, &var target) |problem| {
+    if try self.prepare_borrow_argument(
+        tree, scope, argument, true, mutable, ast::ParamMode::Default, &var target
+    ) |problem| {
         return move problem;
     }
     var got = empty_type();
@@ -438,10 +454,15 @@ fn (self: &Checker) callable_param_facts(
 ) -> ?CallableParamFacts {
     if self.metadata.functions.at(handle.index) |function| {
         if function.params.get(index) |parameter_type| {
+            var mode = ast::ParamMode::Default;
+            if function.signature.params.at(index) |sig_param| {
+                mode = sig_param.mode;
+            }
             return CallableParamFacts {
                 typ: parameter_type,
                 borrow: function.borrow_params.get_or_panic(index),
-                mutable: function.mut_borrow_params.get_or_panic(index)
+                mutable: function.mut_borrow_params.get_or_panic(index),
+                mode: mode
             };
         }
     }
@@ -465,16 +486,18 @@ fn (self: &var Checker) check_user_call_arg(
         argument,
         parameter.borrow,
         parameter.mutable,
+        parameter.mode,
         &var checked_argument
     ) |problem| {
         return move problem;
     }
     if parameter.mutable {
-        if try self.require_mutable_borrow_arg(
+        if try self.require_mutable_borrow_arg_with_mode(
             tree,
             scope,
             checked_argument,
-            parameter.typ
+            parameter.typ,
+            parameter.mode
         ) |problem| {
             return move problem;
         }
@@ -493,6 +516,16 @@ fn (self: &var Checker) check_user_call_arg(
         if try self.require_unsafe_field_lend(tree, scope, checked_argument) |problem| {
             return move problem;
         }
+    }
+    if try self.coerce_var_slice_argument(
+        tree,
+        scope,
+        checked_argument,
+        &var got,
+        parameter.typ,
+        parameter.mode
+    ) |problem| {
+        return move problem;
     }
     match try self.types.coerce_returned_borrow_argument(
         got,
@@ -517,19 +550,84 @@ fn (self: &Checker) prepare_borrow_argument(
     argument: ast::Expression,
     want_borrow: bool,
     want_mutable: bool,
+    want_mode: ast::ParamMode,
     out: &var ast::Expression
 ) -> !?diagnostic::Diagnostic {
     out.* = argument;
+    if want_mode == ast::ParamMode::Var {
+        match borrow_prefix(tree, argument) {
+            None => return try self.checker_error_at(
+                "type error",
+                expression_span(tree, argument),
+                "argument for `var` parameter must be marked `var` at the call site"
+            ),
+            Value(borrow) => {
+                let retained = tree.texts.at(borrow.operator.node);
+                let operator = retained.as_bytes();
+                if !mem::equal_bytes(operator, "var") {
+                    return try self.checker_error_at(
+                        "type error",
+                        expression_span(tree, argument),
+                        "argument for `var` parameter must use `var`, not `&`"
+                    );
+                }
+                match tree.expressions.at(borrow.right.node) {
+                    Deref(_) => return try self.checker_error_at(
+                        "type error",
+                        expression_span(tree, borrow.right),
+                        "a raw pointer's value cannot be passed directly as a `var` argument"
+                    ),
+                    _ => {},
+                }
+                if try self.check_borrow_target_shape(tree, borrow.right, true) |problem| {
+                    return move problem;
+                }
+                out.* = borrow.right;
+                return null;
+            },
+        }
+    }
+    if want_mode == ast::ParamMode::Let {
+        match borrow_prefix(tree, argument) {
+            None => return null,
+            Value(_) => return try self.checker_error_at(
+                "type error",
+                expression_span(tree, argument),
+                "argument for `let` parameter does not take `&` or `var`"
+            ),
+        }
+    }
+    if want_mode == ast::ParamMode::Move {
+        match borrow_prefix(tree, argument) {
+            None => return null,
+            Value(_) => return try self.checker_error_at(
+                "type error",
+                expression_span(tree, argument),
+                "borrow argument cannot be passed to `move` parameter"
+            ),
+        }
+    }
     match borrow_prefix(tree, argument) {
         None => return null,
-        Value(borrow) => return self.prepare_borrow_prefix_argument(
-            tree,
-            scope,
-            borrow,
-            want_borrow,
-            want_mutable,
-            out
-        ),
+        Value(borrow) => {
+            let retained = tree.texts.at(borrow.operator.node);
+            let operator = retained.as_bytes();
+            if mem::equal_bytes(operator, "var") {
+                return try self.checker_error_at(
+                    "type error",
+                    expression_span(tree, argument),
+                    "`var` argument requires a `var` parameter"
+                );
+            }
+            return self.prepare_borrow_prefix_argument(
+                tree,
+                scope,
+                borrow,
+                want_borrow,
+                want_mutable,
+                out
+            );
+        },
     }
 }
 
