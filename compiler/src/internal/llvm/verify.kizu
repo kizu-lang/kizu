@@ -5,103 +5,108 @@ import std::map;
 import std::mem;
 import std::string;
 
-fn verify_emitted_text(allocator: Allocator, text: []u8) -> !?diagnostic::Diagnostic {
-    var types = map::new<[]u8, bool>(allocator);
-    defer types.deinit(allocator);
-    var function = text[0..0];
-    var in_function = false;
-    var ordinal = 0;
-    var blocks = 0;
-    var defs = map::new<[]u8, i64>(allocator);
-    defer defs.deinit(allocator);
-    var uses = array::new<i64>(allocator);
-    defer uses.deinit(allocator);
-    var tokens = array::new<i64>(allocator);
-    defer tokens.deinit(allocator);
-    var start = 0;
-    while start <= mem::len(text) {
-        let line_start = start;
-        let end = line_end(text, start);
-        let line = text[start..end];
-        start = end + 1;
-        if !in_function and mem::starts_with(line, "define ") {
-            function = define_name(line);
-            in_function = true;
-            ordinal = ordinal + 1;
-            blocks = 0;
-            uses.clear(allocator);
+fn verify_emitted_text(var r: mem::Region, allocator: Allocator, text: []u8) -> !?diagnostic::Diagnostic {
+    var err_msg = string::in_region(var r);
+    var has_err = false;
+    region scratch(r) {
+        var types = map::in_region<[]u8, bool>(var scratch);
+        var function = text[0..0];
+        var in_function = false;
+        var ordinal = 0;
+        var blocks = 0;
+        var defs = map::in_region<[]u8, i64>(var scratch);
+        var uses = array::in_region<i64>(var scratch);
+        var tokens = array::in_region<i64>(var scratch);
+        var start = 0;
+        while start <= mem::len(text) {
+            let line_start = start;
+            let end = line_end(text, start);
+            let line = text[start..end];
+            start = end + 1;
+            if !in_function and mem::starts_with(line, "define ") {
+                function = define_name(line);
+                in_function = true;
+                ordinal = ordinal + 1;
+                blocks = 0;
+                uses.clear(allocator);
+                tokens.clear(allocator);
+                append_percent_tokens(var scratch, line_start, line, var tokens);
+                var index = 0;
+                while index + 1 < tokens.len() {
+                    let name_start = tokens.get(index) orelse break;
+                    let name_end = tokens.get(index + 1) orelse break;
+                    index = index + 2;
+                    let _ = defs.put(var scratch, text[name_start..name_end], ordinal);
+                }
+                continue;
+            }
+            if !in_function {
+                if type_def_name(line) |name| {
+                    let _ = types.put(var scratch, name, true);
+                }
+                continue;
+            }
+            if mem::equal_bytes(line, "}") {
+                var index = 0;
+                while index + 1 < uses.len() {
+                    let use_start = uses.get(index) orelse break;
+                    let use_end = uses.get(index + 1) orelse break;
+                    index = index + 2;
+                    let name_bytes = text[use_start..use_end];
+                    if !defined_in(defs, name_bytes, ordinal) and !types.contains(name_bytes) {
+                        err_msg.append_bytes_in(var r, "llvm error: emitter bug: function `");
+                        err_msg.append_bytes_in(var r, function);
+                        err_msg.append_bytes_in(var r, "` reads `%");
+                        err_msg.append_bytes_in(var r, name_bytes);
+                        err_msg.append_bytes_in(var r, "` but nothing defines it");
+                        has_err = true;
+                        break;
+                    }
+                }
+                if has_err {
+                    break;
+                }
+                in_function = false;
+                continue;
+            }
+            if label_def_name(line) |label| {
+                let _ = defs.put(var scratch, label, ordinal);
+                blocks = blocks + 1;
+                continue;
+            }
+            if blocks > 1 and is_alloca_line(line) {
+                err_msg.append_bytes_in(var r, "llvm error: emitter bug: function `");
+                err_msg.append_bytes_in(var r, function);
+                err_msg.append_bytes_in(var r, "` allocates outside its entry block, which grows the stack on every execution: ");
+                err_msg.append_bytes_in(var r, mem::trim_ascii(line));
+                has_err = true;
+                break;
+            }
             tokens.clear(allocator);
-            try append_percent_tokens(allocator, line_start, line, &var tokens);
-            var index = 0;
+            append_percent_tokens(var scratch, line_start, line, var tokens);
+            var first = 0;
+            if instruction_def(line) |def| {
+                let _ = defs.put(var scratch, def, ordinal);
+                first = 2;
+            }
+            var index = first;
             while index + 1 < tokens.len() {
                 let name_start = tokens.get(index) orelse break;
                 let name_end = tokens.get(index + 1) orelse break;
                 index = index + 2;
-                try defs.insert(allocator, text[name_start..name_end], ordinal);
+                uses.push(var scratch, name_start);
+                uses.push(var scratch, name_end);
             }
-            continue;
         }
-        if !in_function {
-            if type_def_name(line) |name| {
-                try types.insert(allocator, name, true);
-            }
-            continue;
-        }
-        if mem::equal_bytes(line, "}") {
-            var index = 0;
-            while index + 1 < uses.len() {
-                let use_start = uses.get(index) orelse break;
-                let use_end = uses.get(index + 1) orelse break;
-                index = index + 2;
-                let name_bytes = text[use_start..use_end];
-                if !defined_in(&defs, name_bytes, ordinal) and !types.contains(name_bytes) {
-                    var message = try string::from_bytes(allocator, "llvm error: emitter bug: function `");
-                    defer message.deinit(allocator);
-                    try message.append_bytes(allocator, function);
-                    try message.append_bytes(allocator, "` reads `%");
-                    try message.append_bytes(allocator, name_bytes);
-                    try message.append_bytes(allocator, "` but nothing defines it");
-                    let message_bytes = message.as_bytes();
-                    return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), message_bytes);
-                }
-            }
-            in_function = false;
-            continue;
-        }
-        if label_def_name(line) |label| {
-            try defs.insert(allocator, label, ordinal);
-            blocks = blocks + 1;
-            continue;
-        }
-        if blocks > 1 and is_alloca_line(line) {
-            var message = try string::from_bytes(allocator, "llvm error: emitter bug: function `");
-            defer message.deinit(allocator);
-            try message.append_bytes(allocator, function);
-            try message.append_bytes(allocator, "` allocates outside its entry block, which grows the stack on every execution: ");
-            try message.append_bytes(allocator, mem::trim_ascii(line));
-            let message_bytes = message.as_bytes();
-            return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), message_bytes);
-        }
-        tokens.clear(allocator);
-        try append_percent_tokens(allocator, line_start, line, &var tokens);
-        var first = 0;
-        if instruction_def(line) |def| {
-            try defs.insert(allocator, def, ordinal);
-            first = 2;
-        }
-        var index = first;
-        while index + 1 < tokens.len() {
-            let name_start = tokens.get(index) orelse break;
-            let name_end = tokens.get(index + 1) orelse break;
-            index = index + 2;
-            try uses.append(allocator, name_start);
-            try uses.append(allocator, name_end);
-        }
+    }
+    if has_err {
+        let message_bytes = err_msg.as_bytes();
+        return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), message_bytes);
     }
     return null;
 }
 
-fn defined_in(defs: &map::Map<[]u8, i64>, name: []u8, ordinal: i64) -> bool {
+fn defined_in(let defs: map::Map<[]u8, i64>, name: []u8, ordinal: i64) -> bool {
     if defs.get(name) |seen| {
         return seen == ordinal;
     }
@@ -197,7 +202,7 @@ fn trim_left_spaces(line: []u8) -> []u8 {
     return line[start..mem::len(line)];
 }
 
-fn append_percent_tokens(allocator: Allocator, base: i64, line: []u8, out: &var array::Array<i64>) -> !void {
+fn append_percent_tokens(var r: mem::Region, base: i64, line: []u8, var out: array::Array<i64>) -> void {
     var in_quote = false;
     var index = 0;
     while index < mem::len(line) {
@@ -219,8 +224,8 @@ fn append_percent_tokens(allocator: Allocator, base: i64, line: []u8, out: &var 
             end = end + 1;
         }
         if end > index + 1 {
-            try out.append(allocator, base + index + 1);
-            try out.append(allocator, base + end);
+            out.push(var r, base + index + 1);
+            out.push(var r, base + end);
         }
         index = end;
     }
