@@ -1,6 +1,5 @@
 import compiler::internal::stdtarget;
 import std::array;
-import std::fmt;
 import std::mem;
 import std::string;
 
@@ -26,6 +25,13 @@ pub fn new_search_paths(allocator: Allocator) -> SearchPaths {
     };
 }
 
+pub fn search_paths_in_region(var r: mem::Region) -> SearchPaths {
+    return SearchPaths {
+        libraries: array::in_region<string::String>(var r),
+        frameworks: array::in_region<string::String>(var r)
+    };
+}
+
 pub fn (self: &Manifest) native_search(allocator: Allocator, os: []u8) -> !SearchPaths {
     var out = new_search_paths(allocator);
     errdefer out.deinit(allocator);
@@ -46,6 +52,25 @@ pub fn (self: &Manifest) native_search(allocator: Allocator, os: []u8) -> !Searc
     return move out;
 }
 
+pub fn (let self: Manifest) native_search_in(var r: mem::Region, os: []u8) -> SearchPaths {
+    var out = search_paths_in_region(var r);
+    append_cloned_in(var r, self.native.libraries, var out.libraries);
+    append_cloned_in(var r, self.native.frameworks, var out.frameworks);
+    if stdtarget::native_for(os) |target| {
+        if target == stdtarget::Target::NativeDarwin {
+            append_cloned_in(var r, self.native_darwin.libraries, var out.libraries);
+            append_cloned_in(var r, self.native_darwin.frameworks, var out.frameworks);
+        } else if target == stdtarget::Target::NativeWindows {
+            append_cloned_in(var r, self.native_windows.libraries, var out.libraries);
+            append_cloned_in(var r, self.native_windows.frameworks, var out.frameworks);
+        } else {
+            append_cloned_in(var r, self.native_linux.libraries, var out.libraries);
+            append_cloned_in(var r, self.native_linux.frameworks, var out.frameworks);
+        }
+    }
+    return move out;
+}
+
 fn append_cloned(
     allocator: Allocator, values: &array::Array<string::String>, out: &var array::Array<string::String>
 ) -> !void {
@@ -55,6 +80,21 @@ fn append_cloned(
         let bytes = value.as_bytes();
         let cloned = try string::from_bytes(allocator, bytes);
         try out.append(allocator, move cloned);
+    }
+    return;
+}
+
+fn append_cloned_in(
+    var r: mem::Region,
+    let values: array::Array<string::String>,
+    var out: array::Array<string::String>
+) -> void {
+    var index = 0;
+    while values.at(index) |value| {
+        index = index + 1;
+        let bytes = value.as_bytes();
+        let cloned = string::from_bytes_in(var r, bytes);
+        out.push(var r, move cloned);
     }
     return;
 }
@@ -86,15 +126,23 @@ struct LineCursor {
 }
 
 pub fn parse_manifest(allocator: Allocator, source: []u8) -> !ParseResult {
-    return parse(allocator, source, false);
+    return parse_legacy(allocator, source, false);
 }
 
 pub fn parse_std_manifest(allocator: Allocator, source: []u8) -> !ParseResult {
-    return parse(allocator, source, true);
+    return parse_legacy(allocator, source, true);
 }
 
-fn parse(allocator: Allocator, source: []u8, allow_reserved_name: bool) -> !ParseResult {
-    var manifest = Manifest {
+pub fn parse_manifest_in(var r: mem::Region, source: []u8) -> ParseResult {
+    return parse_in(var r, source, false);
+}
+
+pub fn parse_std_manifest_in(var r: mem::Region, source: []u8) -> ParseResult {
+    return parse_in(var r, source, true);
+}
+
+fn parse_legacy(allocator: Allocator, source: []u8, allow_reserved_name: bool) -> !ParseResult {
+    var out = Manifest {
         package_name: string::new(allocator),
         version: string::new(allocator),
         paths: array::new<string::String>(allocator),
@@ -103,17 +151,75 @@ fn parse(allocator: Allocator, source: []u8, allow_reserved_name: bool) -> !Pars
         native_linux: new_search_paths(allocator),
         native_windows: new_search_paths(allocator)
     };
-    errdefer manifest.deinit(allocator);
-    if try parse_into(allocator, source, allow_reserved_name, &var manifest) |failure| {
-        manifest.deinit(allocator);
+    errdefer out.deinit(allocator);
+    var err_text = string::new(allocator);
+    errdefer err_text.deinit(allocator);
+    var failed = false;
+    region scratch(mem::allocator_backing(allocator)) {
+        match parse_in(var scratch, source, allow_reserved_name) {
+            Manifest(parsed) => {
+                try copy_manifest_to_allocator(allocator, &parsed, &var out);
+            },
+            Error(failure) => {
+                let bytes = failure.as_bytes();
+                try err_text.append_bytes(allocator, bytes);
+                failed = true;
+            },
+        }
+    }
+    if failed {
+        out.deinit(allocator);
+        return ParseResult::Error(move err_text);
+    }
+    err_text.deinit(allocator);
+    return ParseResult::Manifest(move out);
+}
+
+fn copy_search_paths_to_allocator(
+    allocator: Allocator, src: &SearchPaths, out: &var SearchPaths
+) -> !void {
+    try append_cloned(allocator, &src.libraries, &var out.libraries);
+    try append_cloned(allocator, &src.frameworks, &var out.frameworks);
+    return;
+}
+
+fn copy_manifest_to_allocator(
+    allocator: Allocator, src: &Manifest, out: &var Manifest
+) -> !void {
+    let pkg_bytes = src.package_name.as_bytes();
+    try out.package_name.append_bytes(allocator, pkg_bytes);
+    let ver_bytes = src.version.as_bytes();
+    try out.version.append_bytes(allocator, ver_bytes);
+    try append_cloned(allocator, &src.paths, &var out.paths);
+    try copy_search_paths_to_allocator(allocator, &src.native, &var out.native);
+    try copy_search_paths_to_allocator(allocator, &src.native_darwin, &var out.native_darwin);
+    try copy_search_paths_to_allocator(allocator, &src.native_linux, &var out.native_linux);
+    try copy_search_paths_to_allocator(allocator, &src.native_windows, &var out.native_windows);
+    return;
+}
+
+fn parse_in(var r: mem::Region, source: []u8, allow_reserved_name: bool) -> ParseResult {
+    var manifest = Manifest {
+        package_name: string::in_region(var r),
+        version: string::in_region(var r),
+        paths: array::in_region<string::String>(var r),
+        native: search_paths_in_region(var r),
+        native_darwin: search_paths_in_region(var r),
+        native_linux: search_paths_in_region(var r),
+        native_windows: search_paths_in_region(var r)
+    };
+    if parse_into(var r, source, allow_reserved_name, var manifest) |failure| {
         return ParseResult::Error(move failure);
     }
     return ParseResult::Manifest(move manifest);
 }
 
 fn parse_into(
-    allocator: Allocator, source: []u8, allow_reserved_name: bool, manifest: &var Manifest
-) -> !?string::String {
+    var r: mem::Region,
+    source: []u8,
+    allow_reserved_name: bool,
+    var manifest: Manifest
+) -> ?string::String {
     var section = Section::None;
     var cursor = LineCursor { start: 0, end: -1, number: 0 };
     while cursor.next(source) {
@@ -122,32 +228,31 @@ fn parse_into(
             continue;
         }
         if mem::starts_with(line, "[") {
-            if try parse_section(allocator, line, cursor.number, &var section) |failure| {
+            if parse_section(var r, line, cursor.number, var section) |failure| {
                 return move failure;
             }
             continue;
         }
         var assignment = Assignment { key: "", value: "" };
-        if try parse_assignment(allocator, line, cursor.number, &var assignment) |failure| {
+        if parse_assignment(var r, line, cursor.number, var assignment) |failure| {
             return move failure;
         }
-        var joined = try string::from_bytes(allocator, assignment.value);
-        defer joined.deinit(allocator);
+        var joined = string::from_bytes_in(var r, assignment.value);
         if starts_multiline_array(assignment.value) {
-            if try collect_multiline_array(allocator, &var joined, source, &var cursor) |failure| {
+            if collect_multiline_array(var r, var joined, source, var cursor) |failure| {
                 return move failure;
             }
         }
         let value = joined.as_bytes();
-        if try assign_manifest_value(allocator, manifest, section, assignment.key, value, cursor.number
+        if assign_manifest_value(var r, var manifest, section, assignment.key, value, cursor.number
         ) |failure| {
             return move failure;
         }
     }
-    return validate_manifest(allocator, manifest, allow_reserved_name);
+    return validate_manifest(var r, var manifest, allow_reserved_name);
 }
 
-fn (self: &var LineCursor) next(source: []u8) -> bool {
+fn (var self: LineCursor) next(source: []u8) -> bool {
     if self.end >= mem::len(source) {
         return false;
     }
@@ -162,20 +267,20 @@ fn starts_multiline_array(value: []u8) -> bool {
 }
 
 fn collect_multiline_array(
-    allocator: Allocator, out: &var string::String, source: []u8, cursor: &var LineCursor
-) -> !?string::String {
+    var r: mem::Region, var out: string::String, source: []u8, var cursor: LineCursor
+) -> ?string::String {
     let line_no = cursor.number;
     while cursor.next(source) {
         let line = mem::trim_ascii(strip_comment(source[cursor.start..cursor.end]));
         if mem::len(line) == 0 {
             continue;
         }
-        try out.append_bytes(allocator, line);
+        out.append_bytes_in(var r, line);
         if ends_with(line, "]") {
             return null;
         }
     }
-    return try line_error(allocator, line_no, "unterminated string array");
+    return line_error(var r, line_no, "unterminated string array");
 }
 
 fn strip_comment(line: []u8) -> []u8 {
@@ -183,38 +288,39 @@ fn strip_comment(line: []u8) -> []u8 {
 }
 
 fn parse_section(
-    allocator: Allocator, line: []u8, line_no: i64, section: &var Section
-) -> !?string::String {
+    var r: mem::Region, line: []u8, line_no: i64, var section: Section
+) -> ?string::String {
     if !ends_with(line, "]") {
-        return try line_error(allocator, line_no, "invalid section header");
+        return line_error(var r, line_no, "invalid section header");
     }
     let name = mem::trim_ascii(line[1..mem::len(line) - 1]);
     if mem::equal_bytes(name, "package") {
-        section.* = Section::Package;
+        section = Section::Package;
         return null;
     }
     if mem::equal_bytes(name, "modules") {
-        section.* = Section::Modules;
+        section = Section::Modules;
         return null;
     }
     if mem::equal_bytes(name, "native") {
-        section.* = Section::Native;
+        section = Section::Native;
         return null;
     }
-    var failure = try line_error(allocator, line_no, "unsupported section `");
-    errdefer failure.deinit(allocator);
-    try failure.append_bytes(allocator, name);
-    try failure.append_bytes(allocator, "`");
     if mem::starts_with(name, "native.") {
         let os = name[7..mem::len(name)];
         if stdtarget::native_for(os) |target| {
-            failure.deinit(allocator);
-            section.* = native_section(target);
+            section = native_section(target);
             return null;
         }
-        try failure.append_bytes(allocator, ": native targets are ");
-        try failure.append_bytes(allocator, stdtarget::native_os_spelling());
+        var failure = line_error(var r, line_no, "unsupported section `");
+        failure.append_bytes_in(var r, name);
+        failure.append_bytes_in(var r, "`: native targets are ");
+        failure.append_bytes_in(var r, stdtarget::native_os_spelling());
+        return move failure;
     }
+    var failure = line_error(var r, line_no, "unsupported section `");
+    failure.append_bytes_in(var r, name);
+    failure.append_bytes_in(var r, "`");
     return move failure;
 }
 
@@ -234,112 +340,102 @@ fn is_native_section(section: Section) -> bool {
 }
 
 fn parse_assignment(
-    allocator: Allocator, line: []u8, line_no: i64, out: &var Assignment
-) -> !?string::String {
+    var r: mem::Region, line: []u8, line_no: i64, var out: Assignment
+) -> ?string::String {
     let at = find_byte(line, 0, '=');
     if at == mem::len(line) {
-        return try line_error(allocator, line_no, "expected key = value");
+        return line_error(var r, line_no, "expected key = value");
     }
     let key = mem::trim_ascii(line[0..at]);
     let value = mem::trim_ascii(line[at + 1..mem::len(line)]);
     if mem::len(key) == 0 or mem::len(value) == 0 {
-        return try line_error(allocator, line_no, "expected key = value");
+        return line_error(var r, line_no, "expected key = value");
     }
-    out.* = Assignment { key: key, value: value };
+    out = Assignment { key: key, value: value };
     return null;
 }
 
 fn assign_manifest_value(
-    allocator: Allocator, manifest: &var Manifest, section: Section, key: []u8, value: []u8,
+    var r: mem::Region,
+    var manifest: Manifest,
+    section: Section,
+    key: []u8,
+    value: []u8,
     line_no: i64
-) -> !?string::String {
+) -> ?string::String {
     if section == Section::Package and mem::equal_bytes(key, "name") {
         manifest.package_name.clear();
-        return parse_string_value(allocator, value, line_no, &var manifest.package_name);
+        return parse_string_value(var r, value, line_no, var manifest.package_name);
     }
     if section == Section::Package and mem::equal_bytes(key, "version") {
         manifest.version.clear();
-        return parse_string_value(allocator, value, line_no, &var manifest.version);
+        return parse_string_value(var r, value, line_no, var manifest.version);
     }
     if section == Section::Modules and mem::equal_bytes(key, "paths") {
-        while manifest.paths.pop() |old| {
-            old.deinit(allocator);
-        }
-        return parse_string_list(allocator, value, line_no, &var manifest.paths);
+        manifest.paths = array::in_region<string::String>(var r);
+        return parse_string_list(var r, value, line_no, var manifest.paths);
     }
     if is_native_section(section) {
-        return assign_native_value(allocator, manifest, section, key, value, line_no);
+        return assign_native_value(var r, var manifest, section, key, value, line_no);
     }
-    var failure = try line_error(allocator, line_no, "unsupported key `");
-    errdefer failure.deinit(allocator);
-    try failure.append_bytes(allocator, section_spelling(section));
-    try failure.append_bytes(allocator, ".");
-    try failure.append_bytes(allocator, key);
-    try failure.append_bytes(allocator, "`");
+    var failure = line_error(var r, line_no, "unsupported key `");
+    failure.append_bytes_in(var r, section_spelling(section));
+    failure.append_bytes_in(var r, ".");
+    failure.append_bytes_in(var r, key);
+    failure.append_bytes_in(var r, "`");
     return move failure;
 }
 
 fn assign_native_value(
-    allocator: Allocator, manifest: &var Manifest, section: Section, key: []u8, value: []u8,
+    var r: mem::Region,
+    var manifest: Manifest,
+    section: Section,
+    key: []u8,
+    value: []u8,
     line_no: i64
-) -> !?string::String {
-    var parsed = array::new<string::String>(allocator);
-    defer parsed.deinit(allocator);
-    if try parse_string_list(allocator, value, line_no, &var parsed) |failure| {
+) -> ?string::String {
+    var parsed = array::in_region<string::String>(var r);
+    if parse_string_list(var r, value, line_no, var parsed) |failure| {
         return move failure;
     }
     if mem::equal_bytes(key, "library_search") {
         if section == Section::Native {
-            try replace_list(allocator, &var manifest.native.libraries, &var parsed);
+            manifest.native.libraries = move parsed;
             return null;
         }
         if section == Section::NativeDarwin {
-            try replace_list(allocator, &var manifest.native_darwin.libraries, &var parsed);
+            manifest.native_darwin.libraries = move parsed;
             return null;
         }
         if section == Section::NativeWindows {
-            try replace_list(allocator, &var manifest.native_windows.libraries, &var parsed);
+            manifest.native_windows.libraries = move parsed;
             return null;
         }
-        try replace_list(allocator, &var manifest.native_linux.libraries, &var parsed);
+        manifest.native_linux.libraries = move parsed;
         return null;
     }
     if mem::equal_bytes(key, "framework_search") {
         if section == Section::Native {
-            try replace_list(allocator, &var manifest.native.frameworks, &var parsed);
+            manifest.native.frameworks = move parsed;
             return null;
         }
         if section == Section::NativeDarwin {
-            try replace_list(allocator, &var manifest.native_darwin.frameworks, &var parsed);
+            manifest.native_darwin.frameworks = move parsed;
             return null;
         }
         if section == Section::NativeWindows {
-            try replace_list(allocator, &var manifest.native_windows.frameworks, &var parsed);
+            manifest.native_windows.frameworks = move parsed;
             return null;
         }
-        try replace_list(allocator, &var manifest.native_linux.frameworks, &var parsed);
+        manifest.native_linux.frameworks = move parsed;
         return null;
     }
-    var failure = try line_error(allocator, line_no, "unsupported key `");
-    errdefer failure.deinit(allocator);
-    try failure.append_bytes(allocator, section_spelling(section));
-    try failure.append_bytes(allocator, ".");
-    try failure.append_bytes(allocator, key);
-    try failure.append_bytes(allocator, "`");
+    var failure = line_error(var r, line_no, "unsupported key `");
+    failure.append_bytes_in(var r, section_spelling(section));
+    failure.append_bytes_in(var r, ".");
+    failure.append_bytes_in(var r, key);
+    failure.append_bytes_in(var r, "`");
     return move failure;
-}
-
-fn replace_list(
-    allocator: Allocator, out: &var array::Array<string::String>, parsed: &var array::Array<string::String>
-) -> !void {
-    while out.pop() |old| {
-        old.deinit(allocator);
-    }
-    while parsed.len() > 0 {
-        let value = try parsed.remove(0);
-        try out.append(allocator, move value);
-    }
-    return;
 }
 
 fn section_spelling(section: Section) -> []u8 {
@@ -355,22 +451,22 @@ fn section_spelling(section: Section) -> []u8 {
 }
 
 fn parse_string_value(
-    allocator: Allocator, value: []u8, line_no: i64, out: &var string::String
-) -> !?string::String {
+    var r: mem::Region, value: []u8, line_no: i64, var out: string::String
+) -> ?string::String {
     let length = mem::len(value);
     let quote = '"';
     if length >= 2 and value[0] == quote and value[length - 1] == quote {
-        try out.append_bytes(allocator, value[1..length - 1]);
+        out.append_bytes_in(var r, value[1..length - 1]);
         return null;
     }
-    return try line_error(allocator, line_no, "expected quoted string");
+    return line_error(var r, line_no, "expected quoted string");
 }
 
 fn parse_string_list(
-    allocator: Allocator, value: []u8, line_no: i64, values: &var array::Array<string::String>
-) -> !?string::String {
+    var r: mem::Region, value: []u8, line_no: i64, var values: array::Array<string::String>
+) -> ?string::String {
     if !mem::starts_with(value, "[") or !ends_with(value, "]") {
-        return try line_error(allocator, line_no, "expected string array");
+        return line_error(var r, line_no, "expected string array");
     }
     let body = mem::trim_ascii(value[1..mem::len(value) - 1]);
     if mem::len(body) == 0 {
@@ -381,13 +477,11 @@ fn parse_string_list(
         let end = find_byte(body, start, ',');
         let part = mem::trim_ascii(body[start..end]);
         if mem::len(part) > 0 or end < mem::len(body) {
-            var parsed = string::new(allocator);
-            errdefer parsed.deinit(allocator);
-            if try parse_string_value(allocator, part, line_no, &var parsed) |failure| {
-                parsed.deinit(allocator);
+            var parsed = string::in_region(var r);
+            if parse_string_value(var r, part, line_no, var parsed) |failure| {
                 return move failure;
             }
-            try values.append(allocator, move parsed);
+            values.push(var r, move parsed);
         }
         start = end + 1;
     }
@@ -395,28 +489,53 @@ fn parse_string_list(
 }
 
 fn validate_manifest(
-    allocator: Allocator, manifest: &var Manifest, allow_reserved_name: bool
-) -> !?string::String {
+    var r: mem::Region, var manifest: Manifest, allow_reserved_name: bool
+) -> ?string::String {
     let name = manifest.package_name.as_bytes();
     if mem::len(name) == 0 {
-        return try string::from_bytes(allocator, "manifest error: missing [package].name");
+        return string::from_bytes_in(var r, "manifest error: missing [package].name");
     }
     if mem::equal_bytes(name, "std") and !allow_reserved_name {
-        return try string::from_bytes(allocator, "manifest error: package name `std` is reserved");
+        return string::from_bytes_in(var r, "manifest error: package name `std` is reserved");
     }
     if manifest.paths.len() == 0 {
-        try manifest.paths.append(allocator, try string::from_bytes(allocator, "src"));
+        let src = string::from_bytes_in(var r, "src");
+        manifest.paths.push(var r, move src);
     }
     return null;
 }
 
-fn line_error(allocator: Allocator, line_no: i64, text: []u8) -> !string::String {
-    var out = try string::from_bytes(allocator, "manifest error:");
-    errdefer out.deinit(allocator);
-    try fmt::append_i64(allocator, &var out, line_no);
-    try out.append_bytes(allocator, ": ");
-    try out.append_bytes(allocator, text);
+fn line_error(var r: mem::Region, line_no: i64, text: []u8) -> string::String {
+    var out = string::from_bytes_in(var r, "manifest error:");
+    append_i64_in(var r, var out, line_no);
+    out.append_bytes_in(var r, ": ");
+    out.append_bytes_in(var r, text);
     return move out;
+}
+
+fn append_i64_in(var r: mem::Region, var out: string::String, value: i64) -> void {
+    if value == 0 {
+        out.append_byte_in(var r, '0');
+        return;
+    }
+    var buf = [24]u8{};
+    var pos = 24;
+    var n = value;
+    let negative = n < 0;
+    while n != 0 {
+        let rem = n % 10;
+        let digit = if rem < 0 { 0 - rem } else { rem };
+        pos = pos - 1;
+        buf[pos] = cast<u8>(48 + digit);
+        n = n / 10;
+    }
+    if negative {
+        pos = pos - 1;
+        buf[pos] = '-';
+    }
+    let view = buf.as_bytes();
+    out.append_bytes_in(var r, view[pos..24]);
+    return;
 }
 
 fn find_byte(bytes: []u8, start: i64, needle: u8) -> i64 {

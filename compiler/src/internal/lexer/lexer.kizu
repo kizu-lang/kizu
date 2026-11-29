@@ -64,6 +64,100 @@ pub fn new_source(
     return make(allocator, source_id, input);
 }
 
+pub fn tokenize_in(var r: mem::Region, input: []u8) -> array::Array<token::Token> {
+    return tokenize_with_source_in(var r, null, input);
+}
+
+pub fn tokenize_source_in(
+    var r: mem::Region,
+    source_id: source::SourceId,
+    input: []u8
+) -> array::Array<token::Token> {
+    return tokenize_with_source_in(var r, source_id, input);
+}
+
+fn tokenize_with_source_in(
+    var r: mem::Region,
+    source_id: ?source::SourceId,
+    input: []u8
+) -> array::Array<token::Token> {
+    var scanner = Lexer {
+        allocator: mem::page_allocator(),
+        input: input,
+        position: 0,
+        read_position: 0,
+        ch: 0,
+        line: 1,
+        column: 0,
+        pending_doc: array::in_region<Span>(var r),
+        string_lines: array::in_region<Span>(var r),
+        source: source_id
+    };
+    scanner.read_char();
+    var tokens = array::in_region<token::Token>(var r);
+    while true {
+        let next = scanner.next_token_in(var r);
+        let done = next.kind == token::Kind::Eof;
+        tokens.push(var r, move next);
+        if done {
+            return move tokens;
+        }
+    }
+    return move tokens;
+}
+
+pub fn lex_all_in(var r: mem::Region, input: []u8) -> array::Array<Lexeme> {
+    var scanner = Lexer {
+        allocator: mem::page_allocator(),
+        input: input,
+        position: 0,
+        read_position: 0,
+        ch: 0,
+        line: 1,
+        column: 0,
+        pending_doc: array::in_region<Span>(var r),
+        string_lines: array::in_region<Span>(var r),
+        source: null
+    };
+    scanner.read_char();
+    var out = array::in_region<Lexeme>(var r);
+    while true {
+        let next = scanner.next_lexeme_in(var r);
+        let done = next.kind == token::Kind::Eof;
+        out.push(var r, next);
+        if done {
+            return move out;
+        }
+    }
+    return move out;
+}
+
+pub fn lex_stream_in(
+    var r: mem::Region,
+    source_id: ?source::SourceId,
+    input: []u8,
+    var tokens: array::Array<StreamLexeme>,
+    var extras: array::Array<StreamExtra>,
+    var owned_literals: array::Array<string::String>,
+    var doc_spans: array::Array<Span>
+) -> void {
+    var scanner = Lexer {
+        allocator: mem::page_allocator(),
+        input: input,
+        position: 0,
+        read_position: 0,
+        ch: 0,
+        line: 1,
+        column: 0,
+        pending_doc: array::in_region<Span>(var r),
+        string_lines: array::in_region<Span>(var r),
+        source: source_id
+    };
+    scanner.read_char();
+    scanner.lex_all_stream_in(var r, var tokens, var extras, var owned_literals, var doc_spans);
+    return;
+}
+
 fn make(
     allocator: Allocator,
     source_id: ?source::SourceId,
@@ -92,6 +186,15 @@ fn (self: &var Lexer) next_token() -> !token::Token {
     errdefer out.deinit(self.allocator);
     try self.attach_comments(&var out);
     clear_spans(self.allocator, &var self.pending_doc);
+    return move out;
+}
+
+pub fn (var self: Lexer) next_token_in(var r: mem::Region) -> token::Token {
+    self.skip_ignored_in(var r);
+    let lexeme = self.scan_lexeme_in(var r);
+    var out = self.token_from_lexeme_in(var r, lexeme);
+    self.attach_comments_in(var r, var out);
+    self.pending_doc = array::in_region<Span>(var r);
     return move out;
 }
 
@@ -957,6 +1060,107 @@ pub fn (self: &var Lexer) next_lexeme() -> !Lexeme {
     return lexeme;
 }
 
+pub fn (var self: Lexer) next_lexeme_in(var r: mem::Region) -> Lexeme {
+    self.skip_ignored_in(var r);
+    let lexeme = self.scan_lexeme_in(var r);
+    self.pending_doc = array::in_region<Span>(var r);
+    return lexeme;
+}
+
+pub fn (var self: Lexer) next_stream_lexeme_in(
+    var r: mem::Region,
+    var extras: array::Array<StreamExtra>,
+    var owned_literals: array::Array<string::String>,
+    var doc_spans: array::Array<Span>
+) -> StreamLexeme {
+    self.skip_ignored_in(var r);
+    let lexeme = self.scan_lexeme_in(var r);
+    let doc_start = doc_spans.len();
+    let doc_len = self.pending_doc.len();
+    if doc_len > 0 {
+        var doc_index = 0;
+        while doc_index < doc_len {
+            doc_spans.push(var r, self.pending_doc.get_or_panic(doc_index));
+            doc_index = doc_index + 1;
+        }
+        self.pending_doc = array::in_region<Span>(var r);
+    }
+    var owned_literal: i64 = -1;
+    if lexeme.multiline {
+        var literal = string::in_region(var r);
+        var line_index = 0;
+        while line_index < self.string_lines.len() {
+            let span = self.string_lines.get_or_panic(line_index);
+            if line_index > 0 {
+                literal.append_byte_in(var r, '\n');
+            }
+            append_normalized_utf8_in(var r, var literal, self.input[span.start..span.end]);
+            line_index = line_index + 1;
+        }
+        owned_literal = owned_literals.len();
+        owned_literals.push(var r, move literal);
+    } else if lexeme.kind == token::Kind::String or lexeme.kind == token::Kind::CString or
+        lexeme.kind == token::Kind::Byte or lexeme.kind == token::Kind::Illegal {
+        let bytes = self.input[lexeme.start..lexeme.end];
+        if !is_all_ascii(bytes) {
+            var literal = owned_text_in(var r, bytes);
+            owned_literal = owned_literals.len();
+            owned_literals.push(var r, move literal);
+        }
+    }
+    var extra_idx: i32 = -1;
+    if owned_literal >= 0 or doc_len > 0 {
+        extra_idx = cast<i32>(extras.len());
+        extras.push(var r, StreamExtra {
+            owned_literal: cast<i32>(owned_literal),
+            doc_start: cast<i32>(doc_start),
+            doc_len: cast<i32>(doc_len)
+        });
+    }
+    return StreamLexeme {
+        kind: lexeme.kind,
+        start: cast<i32>(lexeme.start),
+        end: cast<i32>(lexeme.end),
+        line: cast<i32>(lexeme.line),
+        column: cast<i32>(lexeme.column),
+        extra: extra_idx
+    };
+}
+
+pub fn (var self: Lexer) lex_all_stream_in(
+    var r: mem::Region,
+    var tokens: array::Array<StreamLexeme>,
+    var extras: array::Array<StreamExtra>,
+    var owned_literals: array::Array<string::String>,
+    var doc_spans: array::Array<Span>
+) -> void {
+    if tokens.len() > 0 {
+        if tokens.at(tokens.len() - 1) |last| {
+            if last.kind == token::Kind::Eof {
+                return;
+            }
+        }
+    }
+    let length = mem::len(self.input);
+    if self.position < length {
+        let remaining = length - self.position;
+        var extra_cap = remaining / 3 + 6;
+        if extra_cap < 16 {
+            extra_cap = 16;
+        }
+        tokens.reserve_in(var r, tokens.len() + extra_cap);
+    }
+    while true {
+        let next = self.next_stream_lexeme_in(var r, var extras, var owned_literals, var doc_spans);
+        let done = next.kind == token::Kind::Eof;
+        tokens.push(var r, next);
+        if done {
+            return;
+        }
+    }
+    return;
+}
+
 pub fn (self: &var Lexer) skip_balanced_block(initial_depth: i64) -> Lexeme {
     clear_spans(self.allocator, &var self.pending_doc);
     let input = self.input;
@@ -1121,7 +1325,7 @@ pub fn (self: &var Lexer) skip_balanced_block(initial_depth: i64) -> Lexeme {
     return lexeme_at(token::Kind::Eof, pos, pos, line, col);
 }
 
-fn (self: &var Lexer) land_after_ascii(pos: i64, line: i64, col_if_not_nl: i64) -> void {
+fn (var self: Lexer) land_after_ascii(pos: i64, line: i64, col_if_not_nl: i64) -> void {
     let input = self.input;
     let length = mem::len(input);
     self.position = pos;
@@ -1173,7 +1377,56 @@ pub fn (self: &Lexer) token_from_lexeme(lexeme: &Lexeme) -> !token::Token {
         lexeme.line, lexeme.column);
 }
 
-fn (self: &var Lexer) scan_lexeme() -> !Lexeme {
+pub fn (let self: Lexer) token_from_lexeme_in(var r: mem::Region, lexeme: Lexeme) -> token::Token {
+    if lexeme.kind == token::Kind::Eof {
+        let empty = string::in_region(var r);
+        return self.token_from_string_in(var r, token::Kind::Eof, move empty,
+            lexeme.line, lexeme.column);
+    }
+    if lexeme.multiline {
+        var literal = string::in_region(var r);
+        var index = 0;
+        while index < self.string_lines.len() {
+            let span = self.string_lines.get_or_panic(index);
+            if index > 0 {
+                literal.append_byte_in(var r, '\n');
+            }
+            append_normalized_utf8_in(var r, var literal, self.input[span.start..span.end]);
+            index = index + 1;
+        }
+        return self.token_from_string_in(var r, lexeme.kind, move literal, lexeme.line, lexeme.column);
+    }
+    return self.token_from_bytes_in(var r, lexeme.kind, self.input[lexeme.start..lexeme.end],
+        lexeme.line, lexeme.column);
+}
+
+fn (var self: Lexer) scan_lexeme() -> !Lexeme {
+    if self.scan_non_multiline_lexeme() |lexeme| {
+        return lexeme;
+    }
+    let line = self.line;
+    let column = self.column;
+    let start = self.position;
+    try self.read_multiline_string();
+    var out = lexeme_at(token::Kind::String, start, start, line, column);
+    out.multiline = true;
+    return out;
+}
+
+fn (var self: Lexer) scan_lexeme_in(var r: mem::Region) -> Lexeme {
+    if self.scan_non_multiline_lexeme() |lexeme| {
+        return lexeme;
+    }
+    let line = self.line;
+    let column = self.column;
+    let start = self.position;
+    self.read_multiline_string_in(var r);
+    var out = lexeme_at(token::Kind::String, start, start, line, column);
+    out.multiline = true;
+    return out;
+}
+
+fn (var self: Lexer) scan_non_multiline_lexeme() -> ?Lexeme {
     let input = self.input;
     let length = mem::len(input);
     let line = self.line;
@@ -1252,10 +1505,7 @@ fn (self: &var Lexer) scan_lexeme() -> !Lexeme {
         return out;
     }
     if ch == '\\' and start + 1 < length and input[start + 1] == '\\' {
-        try self.read_multiline_string();
-        var out = lexeme_at(token::Kind::String, start, start, line, column);
-        out.multiline = true;
-        return out;
+        return null;
     }
     if ch < 128 {
         var next_b: u8 = 0;
@@ -1405,6 +1655,39 @@ fn (self: &Lexer) token_from_string(
     return move out;
 }
 
+fn (let self: Lexer) token_from_bytes_in(
+    var r: mem::Region,
+    kind: token::Kind,
+    bytes: []u8,
+    line: i64,
+    column: i64
+) -> token::Token {
+    if kind != token::Kind::String and kind != token::Kind::CString and
+        kind != token::Kind::Byte and kind != token::Kind::Illegal {
+        let literal = string::from_bytes_in(var r, bytes);
+        return self.token_from_string_in(var r, kind, move literal, line, column);
+    }
+    let literal = owned_text_in(var r, bytes);
+    return self.token_from_string_in(var r, kind, move literal, line, column);
+}
+
+fn (let self: Lexer) token_from_string_in(
+    var r: mem::Region,
+    kind: token::Kind,
+    literal: string::String,
+    line: i64,
+    column: i64
+) -> token::Token {
+    return token::Token {
+        kind: kind,
+        literal: move literal,
+        line: line,
+        column: column,
+        doc_comments: array::in_region<string::String>(var r),
+        source: self.source
+    };
+}
+
 fn (self: &var Lexer) attach_comments(out: &var token::Token) -> !void {
     var index = 0;
     while index < self.pending_doc.len() {
@@ -1417,7 +1700,18 @@ fn (self: &var Lexer) attach_comments(out: &var token::Token) -> !void {
     return;
 }
 
-fn (self: &var Lexer) read_char() -> void {
+fn (let self: Lexer) attach_comments_in(var r: mem::Region, var out: token::Token) -> void {
+    var index = 0;
+    while index < self.pending_doc.len() {
+        let span = self.pending_doc.get_or_panic(index);
+        let text = owned_text_in(var r, self.input[span.start..span.end]);
+        out.doc_comments.push(var r, move text);
+        index = index + 1;
+    }
+    return;
+}
+
+fn (var self: Lexer) read_char() -> void {
     let length = mem::len(self.input);
     self.position = self.read_position;
     if self.read_position >= length {
@@ -1442,14 +1736,14 @@ fn (self: &var Lexer) read_char() -> void {
     return;
 }
 
-fn (self: &Lexer) peek_char() -> u8 {
+fn (let self: Lexer) peek_char() -> u8 {
     if self.read_position >= mem::len(self.input) {
         return 0;
     }
     return self.input[self.read_position];
 }
 
-fn (self: &Lexer) peek_byte(offset: i64) -> u8 {
+fn (let self: Lexer) peek_byte(offset: i64) -> u8 {
     let at = self.position + offset;
     if at < 0 or at >= mem::len(self.input) {
         return 0;
@@ -1476,7 +1770,26 @@ fn (self: &var Lexer) skip_ignored() -> !void {
     return;
 }
 
-fn (self: &var Lexer) skip_whitespace() -> bool {
+fn (var self: Lexer) skip_ignored_in(var r: mem::Region) -> void {
+    while true {
+        if self.skip_whitespace() {
+            self.pending_doc = array::in_region<Span>(var r);
+        }
+        if self.ch != '/' or self.peek_char() != '/' {
+            return;
+        }
+        if self.is_doc_comment_start() {
+            let comment = self.read_doc_comment();
+            self.pending_doc.push(var r, comment);
+            continue;
+        }
+        self.pending_doc = array::in_region<Span>(var r);
+        self.skip_line_comment();
+    }
+    return;
+}
+
+fn (var self: Lexer) skip_whitespace() -> bool {
     let ch = self.ch;
     if ch > ' ' or !is_ignored_space(ch) {
         return false;
@@ -1510,7 +1823,7 @@ fn (self: &var Lexer) skip_whitespace() -> bool {
     return newlines > 1;
 }
 
-fn (self: &var Lexer) skip_line_comment() -> void {
+fn (var self: Lexer) skip_line_comment() -> void {
     let input = self.input;
     let length = mem::len(input);
     var pos = self.position;
@@ -1533,11 +1846,11 @@ fn (self: &var Lexer) skip_line_comment() -> void {
     return;
 }
 
-fn (self: &Lexer) is_doc_comment_start() -> bool {
+fn (let self: Lexer) is_doc_comment_start() -> bool {
     return self.peek_byte(2) == '/' and self.peek_byte(3) != '/';
 }
 
-fn (self: &var Lexer) read_doc_comment() -> Span {
+fn (var self: Lexer) read_doc_comment() -> Span {
     let input = self.input;
     let length = mem::len(input);
     var pos = self.position + 3;
@@ -1571,7 +1884,7 @@ fn (self: &var Lexer) read_doc_comment() -> Span {
     };
 }
 
-fn (self: &var Lexer) read_string() -> Span {
+fn (var self: Lexer) read_string() -> Span {
     let input = self.input;
     let length = mem::len(input);
     var pos = self.position + 1;
@@ -1607,7 +1920,7 @@ fn (self: &var Lexer) read_string() -> Span {
     };
 }
 
-fn (self: &var Lexer) read_byte_literal() -> Span {
+fn (var self: Lexer) read_byte_literal() -> Span {
     let input = self.input;
     let length = mem::len(input);
     let start = self.position;
@@ -1674,7 +1987,26 @@ fn (self: &var Lexer) read_multiline_string() -> !void {
     return;
 }
 
-fn (self: &var Lexer) peek_multiline_continuation() -> bool {
+fn (var self: Lexer) read_multiline_string_in(var r: mem::Region) -> void {
+    self.string_lines = array::in_region<Span>(var r);
+    while true {
+        self.read_char();
+        self.read_char();
+        let start = self.position;
+        while self.ch != '\n' and self.ch != 0 {
+            self.read_char();
+        }
+        self.string_lines.push(var r, Span {
+            start: start, end: self.position
+        });
+        if !self.peek_multiline_continuation() {
+            break;
+        }
+    }
+    return;
+}
+
+fn (var self: Lexer) peek_multiline_continuation() -> bool {
     if self.ch != '\n' {
         return false;
     }
@@ -1727,6 +2059,12 @@ fn owned_text(allocator: Allocator, bytes: []u8) -> !string::String {
     return move out;
 }
 
+fn owned_text_in(var r: mem::Region, bytes: []u8) -> string::String {
+    var out = string::in_region(var r);
+    append_normalized_utf8_in(var r, var out, bytes);
+    return move out;
+}
+
 pub fn append_normalized_utf8(allocator: Allocator, out: &var string::String, bytes: []u8) -> !void {
     var position = 0;
     let length = mem::len(bytes);
@@ -1747,6 +2085,32 @@ pub fn append_normalized_utf8(allocator: Allocator, out: &var string::String, by
             try out.append_byte(allocator, 239);
             try out.append_byte(allocator, 191);
             try out.append_byte(allocator, 189);
+        }
+        position = position + scalar.width;
+    }
+    return;
+}
+
+pub fn append_normalized_utf8_in(var r: mem::Region, var out: string::String, bytes: []u8) -> void {
+    var position = 0;
+    let length = mem::len(bytes);
+    while position < length {
+        if bytes[position] < 128 {
+            var end = position + 1;
+            while end < length and bytes[end] < 128 {
+                end = end + 1;
+            }
+            out.append_bytes_in(var r, bytes[position..end]);
+            position = end;
+            continue;
+        }
+        let scalar = decode_scalar(bytes, position);
+        if scalar.valid {
+            out.append_bytes_in(var r, bytes[position..position + scalar.width]);
+        } else {
+            out.append_byte_in(var r, 239);
+            out.append_byte_in(var r, 191);
+            out.append_byte_in(var r, 189);
         }
         position = position + scalar.width;
     }
