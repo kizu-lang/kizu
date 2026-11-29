@@ -130,11 +130,23 @@ pub struct ErrorUnion {
     pub ok: arena::Handle<Node>,
 }
 
+pub enum ParamMode {
+    Default,
+    Let,
+    Var,
+    Move,
+}
+
 pub struct Func {
     pub params: array::Array<arena::Handle<Node>>,
+    pub param_modes: array::Array<ParamMode>,
     pub result: arena::Handle<Node>,
     pub unsafe_call: bool,
     pub c_abi: bool,
+}
+
+pub fn func_param_mode(let node: Func, index: i64) -> ParamMode {
+    return node.param_modes.get(index) orelse ParamMode::Default;
 }
 
 pub fn c_func_head() -> []u8 {
@@ -214,6 +226,16 @@ fn copy_path(var r: mem::Region, let source: array::Array<string::String>) -> ar
         index = index + 1;
     }
     return move path;
+}
+
+fn copy_param_modes(var r: mem::Region, let source: array::Array<ParamMode>) -> array::Array<ParamMode> {
+    var modes = array::in_region<ParamMode>(var r);
+    var index = 0;
+    while source.get(index) |mode| {
+        modes.push(var r, mode);
+        index = index + 1;
+    }
+    return move modes;
 }
 
 fn (let self: Builder) at(handle: arena::Handle<Node>) -> &Node {
@@ -315,10 +337,23 @@ fn (var self: Parser) parse_prefix(var r: mem::Region) -> Error!arena::Handle<No
 
 fn (var self: Parser) parse_func(var r: mem::Region, unsafe_call: bool, c_abi: bool) -> Error!arena::Handle<Node> {
     var params = array::in_region<arena::Handle<Node>>(var r);
+    var param_modes = array::in_region<ParamMode>(var r);
     if !self.accept(")") {
         while true {
+            var mode = ParamMode::Default;
+            if self.accept("var ") {
+                mode = ParamMode::Var;
+            } else if self.accept("let ") {
+                mode = ParamMode::Let;
+            } else if self.accept("move ") {
+                mode = ParamMode::Move;
+            }
+            if mode != ParamMode::Default and self.peek('&') {
+                return Error::ExpectedName;
+            }
             let param = try self.parse_type(var r);
             params.push(var r, param);
+            param_modes.push(var r, mode);
             if self.accept(",") {
                 let _ = self.accept(" ");
             } else {
@@ -335,6 +370,7 @@ fn (var self: Parser) parse_func(var r: mem::Region, unsafe_call: bool, c_abi: b
     let result = try self.parse_type(var r);
     return self.nodes.add_in(var r, Node::Func(Func {
         params: move params,
+        param_modes: move param_modes,
         result: result,
         unsafe_call: unsafe_call,
         c_abi: c_abi
@@ -799,6 +835,12 @@ fn append_func_with<R>(
         if index > 0 {
             out.append_bytes_in(var r, ", ");
         }
+        match func_param_mode(node, index) {
+            Var => out.append_bytes_in(var r, "var "),
+            Let => out.append_bytes_in(var r, "let "),
+            Move => out.append_bytes_in(var r, "move "),
+            Default => {},
+        }
         append_tree_node_with<R>(var r, var out, tree, param, lookup);
         index = index + 1;
     }
@@ -937,11 +979,14 @@ fn equal_func(
     let right: TypeTree,
     let b: Func
 ) -> bool {
-    if a.unsafe_call != b.unsafe_call or a.params.len() != b.params.len() {
+    if a.unsafe_call != b.unsafe_call or a.c_abi != b.c_abi or a.params.len() != b.params.len() {
         return false;
     }
     var index = 0;
     while a.params.get(index) |left_param| {
+        if func_param_mode(a, index) != func_param_mode(b, index) {
+            return false;
+        }
         if b.params.get(index) |right_param| {
             if !equal_node(left, left_param, right, right_param) {
                 return false;
@@ -950,6 +995,84 @@ fn equal_func(
         index = index + 1;
     }
     return equal_node(left, a.result, right, b.result);
+}
+
+pub fn abi_equal_func(
+    let left_table: Table,
+    left: Type,
+    let right_table: Table,
+    right: Type
+) -> bool {
+    let left_tree = left_table.trees.at(left.tree);
+    let right_tree = right_table.trees.at(right.tree);
+    return match left_tree.nodes.at(left.root) {
+        Func(a) => match right_tree.nodes.at(right.root) {
+            Func(b) => abi_equal_func_node(left_tree, a, right_tree, b),
+            _ => false,
+        },
+        _ => false,
+    };
+}
+
+fn abi_equal_func_node(
+    let left: TypeTree,
+    let a: Func,
+    let right: TypeTree,
+    let b: Func
+) -> bool {
+    if a.unsafe_call != b.unsafe_call or a.c_abi != b.c_abi or a.params.len() != b.params.len() {
+        return false;
+    }
+    var index = 0;
+    while a.params.get(index) |left_param| {
+        if b.params.get(index) |right_param| {
+            let left_mode = func_param_mode(a, index);
+            let right_mode = func_param_mode(b, index);
+            if !abi_equal_func_param(left, left_param, left_mode, right, right_param, right_mode) {
+                return false;
+            }
+        }
+        index = index + 1;
+    }
+    return equal_node(left, a.result, right, b.result);
+}
+
+fn abi_equal_func_param(
+    let left: TypeTree,
+    left_param: arena::Handle<Node>,
+    left_mode: ParamMode,
+    let right: TypeTree,
+    right_param: arena::Handle<Node>,
+    right_mode: ParamMode
+) -> bool {
+    if left_mode == right_mode {
+        return equal_node(left, left_param, right, right_param);
+    }
+    if left_mode == ParamMode::Var and right_mode == ParamMode::Default {
+        return match right.nodes.at(right_param) {
+            Borrow(borrow) => borrow.mutable and equal_node(left, left_param, right, borrow.elem),
+            _ => false,
+        };
+    }
+    if right_mode == ParamMode::Var and left_mode == ParamMode::Default {
+        return match left.nodes.at(left_param) {
+            Borrow(borrow) => borrow.mutable and equal_node(left, borrow.elem, right, right_param),
+            _ => false,
+        };
+    }
+    if left_mode == ParamMode::Let and right_mode == ParamMode::Default {
+        return match right.nodes.at(right_param) {
+            Borrow(borrow) => !borrow.mutable and equal_node(left, left_param, right, borrow.elem),
+            _ => false,
+        };
+    }
+    if right_mode == ParamMode::Let and left_mode == ParamMode::Default {
+        return match left.nodes.at(left_param) {
+            Borrow(borrow) => !borrow.mutable and equal_node(left, borrow.elem, right, right_param),
+            _ => false,
+        };
+    }
+    return false;
 }
 
 fn equal_name(
@@ -1087,8 +1210,10 @@ fn map_func_names<M, F>(var r: mem::Region, var builder: Builder, let value: Typ
         index = index + 1;
     }
     let result = map_names_node<M, F>(var r, var builder, value, node.result, var mapper, var folder);
+    let param_modes = copy_param_modes(var r, node.param_modes);
     return builder.nodes.add_in(var r, Node::Func(Func {
         params: move params,
+        param_modes: move param_modes,
         result: result,
         unsafe_call: node.unsafe_call,
         c_abi: node.c_abi
@@ -1259,8 +1384,10 @@ fn substitute_func(
     let result = substitute_node(var r,
         var builder, table, tree, node.result, substitutions, replace_names
     );
+    let param_modes = copy_param_modes(var r, node.param_modes);
     return builder.nodes.add_in(var r, Node::Func(Func {
         params: move params,
+        param_modes: move param_modes,
         result: result,
         unsafe_call: node.unsafe_call,
         c_abi: node.c_abi
@@ -1400,8 +1527,10 @@ fn bind_node(
                 index = index + 1;
             }
             let result = bind_node(var r, var builder, tree, node.result, env, var problem);
+            let param_modes = copy_param_modes(var r, node.param_modes);
             builder.add(var r, Node::Func(Func {
                 params: move params,
+                param_modes: move param_modes,
                 result: result,
                 unsafe_call: node.unsafe_call,
                 c_abi: node.c_abi
