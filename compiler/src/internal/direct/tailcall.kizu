@@ -1,0 +1,840 @@
+import compiler::internal::ir;
+import std::array;
+
+enum TailAccKind {
+    None,
+    Add,
+    Mul,
+    And,
+    Orr,
+    Eor,
+}
+
+struct TailAccMatch {
+    kind: TailAccKind,
+    other_reg: i64,
+    other_imm: i64,
+    other_is_imm: bool,
+}
+
+struct TailArg {
+    is_imm: bool,
+    reg: i64,
+    imm: i64,
+}
+
+struct TailSite {
+    block: i64,
+    first_arg_pos: i64,
+    call_pos: i64,
+    arg_start: i64,
+    arg_count: i64,
+    acc_kind: TailAccKind,
+    other_reg: i64,
+    other_imm: i64,
+    other_is_imm: bool,
+}
+
+fn has_self_call(func: &MFunction, symbol: ir::Name) -> bool {
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        block_id = block_id + 1;
+        if block.fails() or block.term == Term::Open {
+            continue;
+        }
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            inst_index = inst_index + 1;
+            if inst.op == MOp::Call and ir::same_name(inst.sym, symbol) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn tail_acc_identity(kind: TailAccKind) -> i64 {
+    return match kind {
+        None => 0,
+        Add => 0,
+        Mul => 1,
+        And => 0 - 1,
+        Orr => 0,
+        Eor => 0,
+    };
+}
+
+fn tail_acc_mop(kind: TailAccKind) -> MOp {
+    return match kind {
+        None => MOp::Add,
+        Add => MOp::Add,
+        Mul => MOp::Mul,
+        And => MOp::And,
+        Orr => MOp::Orr,
+        Eor => MOp::Eor,
+    };
+}
+
+fn classify_tail_acc(inst: &MInst, call_res: i64) -> ?TailAccMatch {
+    if inst.width != 8 {
+        return null;
+    }
+    if inst.op == MOp::AddImm and inst.rn == call_res {
+        return TailAccMatch {
+            kind: TailAccKind::Add,
+            other_reg: reg_none(),
+            other_imm: inst.imm,
+            other_is_imm: true
+        };
+    }
+    if inst.op == MOp::SubImm and inst.rn == call_res {
+        if inst.imm > 0 - 2147483648 and inst.imm <= 2147483647 {
+            return TailAccMatch {
+                kind: TailAccKind::Add,
+                other_reg: reg_none(),
+                other_imm: 0 - inst.imm,
+                other_is_imm: true
+            };
+        }
+        return null;
+    }
+    let kind = match inst.op {
+        Add => TailAccKind::Add,
+        Mul => TailAccKind::Mul,
+        And => TailAccKind::And,
+        Orr => TailAccKind::Orr,
+        Eor => TailAccKind::Eor,
+        _ => TailAccKind::None,
+    };
+    if kind == TailAccKind::None {
+        return null;
+    }
+    var other = reg_none();
+    if inst.rn == call_res and inst.rm != call_res {
+        other = inst.rm;
+    } else if inst.rm == call_res and inst.rn != call_res {
+        other = inst.rn;
+    } else {
+        return null;
+    }
+    if other == reg_zr() {
+        return TailAccMatch {
+            kind: kind,
+            other_reg: reg_none(),
+            other_imm: 0,
+            other_is_imm: true
+        };
+    }
+    if !is_vreg(other) {
+        return null;
+    }
+    return TailAccMatch {
+        kind: kind,
+        other_reg: other,
+        other_imm: 0,
+        other_is_imm: false
+    };
+}
+
+fn follow_empty_return_stub(func: &MFunction, start: i64) -> i64 {
+    var cur = start;
+    var hops = 0;
+    while cur >= 0 and hops < 4 {
+        if func.blocks.at(cur) |blk| {
+            if blk.term == Term::Return {
+                return cur;
+            }
+            if blk.term == Term::Jump and blk.insts.len() == 0 and blk.succ0 != cur {
+                cur = blk.succ0;
+                hops = hops + 1;
+                continue;
+            }
+        }
+        return 0 - 1;
+    }
+    return 0 - 1;
+}
+
+fn find_parcopy_src(copies: &array::Array<Copy>, inst: &MInst, dst: i64) -> i64 {
+    for 0..inst.imm |ci| {
+        let copy = copies.get_or_panic(inst.slot + ci);
+        if copy.dst == dst {
+            if copy.src_imm {
+                return reg_none();
+            }
+            return copy.src;
+        }
+    }
+    return reg_none();
+}
+
+fn check_no_exposed_abi_reads(allocator: Allocator, func: &MFunction, split_at: i64, reads_buf: &var array::Array<i64>) -> !bool {
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        let b = block_id;
+        block_id = block_id + 1;
+        if block.term == Term::Open {
+            continue;
+        }
+        var defined = 0;
+        var ii = 0;
+        if b == 0 {
+            ii = split_at;
+        }
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            try reads(inst, reads_buf, allocator, &func.copies);
+            var ri = 0;
+            while reads_buf.get(ri) |r| {
+                ri = ri + 1;
+                if r >= 0 and r <= 8 and (defined & (1 << r)) == 0 {
+                    return false;
+                }
+            }
+            if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                defined = 3;
+            } else if inst.op == MOp::ParCopy {
+                for 0..inst.imm |ci| {
+                    let copy = func.copies.get_or_panic(inst.slot + ci);
+                    if copy.dst >= 0 and copy.dst <= 8 {
+                        defined = defined | (1 << copy.dst);
+                    }
+                }
+            } else if writes_rd(inst.op) and inst.rd >= 0 and inst.rd <= 8 {
+                defined = defined | (1 << inst.rd);
+            }
+        }
+        if block.treg >= 0 and block.treg <= 8 and (defined & (1 << block.treg)) == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn match_tail_site(
+    allocator: Allocator,
+    func: &MFunction,
+    block_id: i64,
+    symbol: ir::Name,
+    max_args: i64,
+    split_at: i64,
+    param_vreg: &array::Array<i64>,
+    args_out: &var array::Array<TailArg>
+) -> !?TailSite {
+    if func.blocks.at(block_id) |block| {
+        if block.fails() or block.term == Term::Open {
+            return null;
+        }
+        var call_pos = 0 - 1;
+        var ii = block.insts.len() - 1;
+        while ii >= 0 {
+            let inst = block.insts.get_or_panic(ii);
+            if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                if inst.op == MOp::Call and ir::same_name(inst.sym, symbol) {
+                    call_pos = ii;
+                }
+                break;
+            }
+            ii = ii - 1;
+        }
+        if call_pos < 0 {
+            return null;
+        }
+        let call_inst = block.insts.get_or_panic(call_pos);
+        let n_args = call_inst.imm;
+        if call_inst.ra != reg_none() or n_args < 0 or n_args > max_args {
+            return null;
+        }
+        let first_arg_pos = call_pos - n_args;
+        if first_arg_pos < 0 or (block_id == 0 and first_arg_pos < split_at) {
+            return null;
+        }
+        var found = array::new<bool>(allocator);
+        defer found.deinit(allocator);
+        var parsed = array::new<TailArg>(allocator);
+        defer parsed.deinit(allocator);
+        for 0..max_args |_k| {
+            try found.append(allocator, false);
+            try parsed.append(allocator, TailArg { is_imm: false, reg: reg_none(), imm: 0 });
+        }
+        var pos = first_arg_pos;
+        while pos < call_pos {
+            let inst = block.insts.get_or_panic(pos);
+            pos = pos + 1;
+            if inst.rd < 0 or inst.rd >= n_args {
+                return null;
+            }
+            if found.get_or_panic(inst.rd) {
+                return null;
+            }
+            if inst.op == MOp::Mov {
+                if !is_vreg(inst.rn) and inst.rn != reg_zr() {
+                    return null;
+                }
+                try found.set(inst.rd, true);
+                try parsed.set(inst.rd, TailArg { is_imm: false, reg: inst.rn, imm: 0 });
+            } else if inst.op == MOp::MovImm {
+                try found.set(inst.rd, true);
+                try parsed.set(inst.rd, TailArg { is_imm: true, reg: reg_none(), imm: inst.imm });
+            } else {
+                return null;
+            }
+        }
+        for 0..max_args |k| {
+            if param_vreg.get_or_panic(k) >= 0 {
+                if k >= n_args or !found.get_or_panic(k) {
+                    return null;
+                }
+            }
+        }
+        var ret_stub = 0 - 1;
+        if block.term == Term::Return {
+            ret_stub = 0 - 1;
+        } else if block.term == Term::Jump {
+            ret_stub = follow_empty_return_stub(func, block.succ0);
+            if ret_stub < 0 {
+                return null;
+            }
+        } else {
+            return null;
+        }
+        let total_len = block.insts.len();
+        var acc_kind = TailAccKind::None;
+        var other_reg = reg_none();
+        var other_imm = 0;
+        var other_is_imm = false;
+        if func.ret_words == 0 {
+            if call_pos + 1 != total_len {
+                return null;
+            }
+            if ret_stub >= 0 {
+                var stub_empty = false;
+                if func.blocks.at(ret_stub) |rblk| {
+                    stub_empty = rblk.insts.len() == 0;
+                }
+                if !stub_empty {
+                    return null;
+                }
+            }
+        } else if func.ret_words == 2 {
+            if ret_stub < 0 {
+                let rem = total_len - (call_pos + 1);
+                if rem == 0 {} else if rem == 4 {
+                    let m0 = block.insts.get_or_panic(call_pos + 1);
+                    let m1 = block.insts.get_or_panic(call_pos + 2);
+                    let m2 = block.insts.get_or_panic(call_pos + 3);
+                    let m3 = block.insts.get_or_panic(call_pos + 4);
+                    let ok0 = m0.op == MOp::Mov and is_vreg(m0.rd) and m0.rn == 0;
+                    let ok1 = m1.op == MOp::Mov and is_vreg(m1.rd) and m1.rn == 1;
+                    let ok2 = m2.op == MOp::Mov and m2.rd == 0 and m2.rn == m0.rd;
+                    let ok3 = m3.op == MOp::Mov and m3.rd == 1 and m3.rn == m1.rd;
+                    if !(ok0 and ok1 and ok2 and ok3) {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            } else {
+                var r0_rn = reg_none();
+                var r1_rn = reg_none();
+                if func.blocks.at(ret_stub) |rblk| {
+                    if rblk.insts.len() == 2 {
+                        let r0 = rblk.insts.get_or_panic(0);
+                        let r1 = rblk.insts.get_or_panic(1);
+                        if r0.op == MOp::Mov and r0.rd == 0 and is_vreg(r0.rn) and r1.op == MOp::Mov and r1.rd == 1 and is_vreg(r1.rn) {
+                            r0_rn = r0.rn;
+                            r1_rn = r1.rn;
+                        }
+                    }
+                }
+                if !is_vreg(r0_rn) or !is_vreg(r1_rn) {
+                    return null;
+                }
+                var w0 = r0_rn;
+                var w1 = r1_rn;
+                var end_pos = total_len;
+                if end_pos > call_pos + 1 and block.insts.get_or_panic(end_pos - 1).op == MOp::ParCopy {
+                    let pc = block.insts.get_or_panic(end_pos - 1);
+                    w0 = find_parcopy_src(&func.copies, &pc, r0_rn);
+                    w1 = find_parcopy_src(&func.copies, &pc, r1_rn);
+                    if !is_vreg(w0) or !is_vreg(w1) {
+                        return null;
+                    }
+                    end_pos = end_pos - 1;
+                }
+                if end_pos != call_pos + 3 {
+                    return null;
+                }
+                let m0 = block.insts.get_or_panic(call_pos + 1);
+                let m1 = block.insts.get_or_panic(call_pos + 2);
+                if !(m0.op == MOp::Mov and m0.rd == w0 and m0.rn == 0 and m1.op == MOp::Mov and m1.rd == w1 and m1.rn == 1) {
+                    return null;
+                }
+            }
+        } else if func.ret_words == 1 {
+            var wanted = reg_none();
+            var end_pos = total_len;
+            var pure_direct = false;
+            if ret_stub < 0 {
+                if call_pos + 1 == total_len {
+                    pure_direct = true;
+                } else {
+                    let last = block.insts.get_or_panic(total_len - 1);
+                    if last.op == MOp::Mov and last.rd == 0 and is_vreg(last.rn) {
+                        wanted = last.rn;
+                        end_pos = total_len - 1;
+                    } else if writes_rd(last.op) and last.rd == 0 {
+                        wanted = 0;
+                        end_pos = total_len;
+                    } else {
+                        return null;
+                    }
+                }
+            } else {
+                var r0_rn = reg_none();
+                if func.blocks.at(ret_stub) |rblk| {
+                    if rblk.insts.len() == 1 {
+                        let r0 = rblk.insts.get_or_panic(0);
+                        if r0.op == MOp::Mov and r0.rd == 0 and is_vreg(r0.rn) {
+                            r0_rn = r0.rn;
+                        }
+                    }
+                }
+                if !is_vreg(r0_rn) {
+                    return null;
+                }
+                if end_pos > call_pos + 1 and block.insts.get_or_panic(end_pos - 1).op == MOp::ParCopy {
+                    let pc = block.insts.get_or_panic(end_pos - 1);
+                    let src = find_parcopy_src(&func.copies, &pc, r0_rn);
+                    if !is_vreg(src) {
+                        return null;
+                    }
+                    wanted = src;
+                    end_pos = end_pos - 1;
+                } else {
+                    wanted = r0_rn;
+                }
+            }
+            if !pure_direct {
+                let rem = end_pos - (call_pos + 1);
+                if rem == 1 {
+                    let i0 = block.insts.get_or_panic(call_pos + 1);
+                    if i0.op == MOp::Mov and i0.rn == 0 and i0.rd == wanted {} else if writes_rd(i0.op) and i0.rd == wanted {
+                        let matched = classify_tail_acc(&i0, 0) orelse return null;
+                        acc_kind = matched.kind;
+                        other_reg = matched.other_reg;
+                        other_imm = matched.other_imm;
+                        other_is_imm = matched.other_is_imm;
+                    } else {
+                        return null;
+                    }
+                } else if rem == 2 {
+                    let i0 = block.insts.get_or_panic(call_pos + 1);
+                    let i1 = block.insts.get_or_panic(call_pos + 2);
+                    if !(i0.op == MOp::Mov and i0.rn == 0 and is_vreg(i0.rd)) {
+                        return null;
+                    }
+                    let call_res = i0.rd;
+                    if i1.op == MOp::Mov and i1.rn == call_res and i1.rd == wanted {} else if writes_rd(i1.op) and i1.rd == wanted {
+                        let matched = classify_tail_acc(&i1, call_res) orelse return null;
+                        acc_kind = matched.kind;
+                        other_reg = matched.other_reg;
+                        other_imm = matched.other_imm;
+                        other_is_imm = matched.other_is_imm;
+                    } else {
+                        return null;
+                    }
+                } else {
+                    return null;
+                }
+            }
+        } else {
+            return null;
+        }
+        let arg_start = args_out.len();
+        for 0..max_args |k| {
+            try args_out.append(allocator, parsed.get_or_panic(k));
+        }
+        return TailSite {
+            block: block_id,
+            first_arg_pos: first_arg_pos,
+            call_pos: call_pos,
+            arg_start: arg_start,
+            arg_count: max_args,
+            acc_kind: acc_kind,
+            other_reg: other_reg,
+            other_imm: other_imm,
+            other_is_imm: other_is_imm
+        };
+    }
+    return null;
+}
+
+fn is_site_block(sites: &array::Array<TailSite>, block_id: i64) -> bool {
+    var i = 0;
+    while sites.get(i) |site| {
+        i = i + 1;
+        if site.block == block_id {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn valid_acc_return_block(block: &MBlock) -> bool {
+    let n = block.insts.len();
+    if n <= 0 {
+        return false;
+    }
+    let last = block.insts.get_or_panic(n - 1);
+    if last.op == MOp::Mov and last.rd == 0 and (is_vreg(last.rn) or last.rn == reg_zr()) {
+        return true;
+    }
+    if last.op == MOp::MovImm and last.rd == 0 {
+        return true;
+    }
+    return false;
+}
+
+fn emit_acc_combine_imm(allocator: Allocator, func: &var MFunction, block_id: i64, arch: Arch, kind: TailAccKind, dst: i64, acc: i64, imm: i64) -> !void {
+    if kind == TailAccKind::Add and imm == 0 {
+        var mv = blank(MOp::Mov);
+        mv.rd = dst;
+        mv.rn = acc;
+        return func.emit(allocator, block_id, mv);
+    }
+    if kind == TailAccKind::Add and step_imm_fits(arch, imm) {
+        return func.emit(allocator, block_id, emit_step_imm_inst(dst, acc, imm));
+    }
+    let tmp = func.new_vreg();
+    var load_imm = blank(MOp::MovImm);
+    load_imm.rd = tmp;
+    load_imm.imm = imm;
+    try func.emit(allocator, block_id, load_imm);
+    var comb = blank(tail_acc_mop(kind));
+    comb.rd = dst;
+    comb.rn = acc;
+    comb.rm = tmp;
+    comb.width = 8;
+    return func.emit(allocator, block_id, comb);
+}
+
+fn eliminate_self_tail_calls(allocator: Allocator, func: &var MFunction, symbol: ir::Name, arch: Arch) -> !bool {
+    if func.is_main or func.blocks.len() == 0 or ir::is_empty(symbol) or !func.calls {
+        return false;
+    }
+    if func.ret_words < 0 or func.ret_words > 2 or func.reads_inarg() {
+        return false;
+    }
+    if !has_self_call(func, symbol) {
+        return false;
+    }
+    let nb = func.blocks.len();
+    let nv = func.vregs;
+    var def_count = array::new<i64>(allocator);
+    defer def_count.deinit(allocator);
+    for 0..nv |_v| {
+        try def_count.append(allocator, 0);
+    }
+    var block_id = 0;
+    while block_id < nb {
+        if func.blocks.at(block_id) |block| {
+            if block.term != Term::Open {
+                if func.successor(block_id, 0) == 0 or func.successor(block_id, 1) == 0 {
+                    return false;
+                }
+                var ii = 0;
+                while block.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    if inst.op == MOp::FrameAddr or inst.rn == reg_frame() or
+                        (inst.op == MOp::FBinMem and inst.rm == reg_frame()) or
+                        (inst.op == MOp::FBinMemIdx and (inst.rm == reg_frame() or inst.ra == reg_frame())) {
+                        return false;
+                    }
+                    if block_id == 0 and (inst.op == MOp::FArg or inst.op == MOp::FRet) {
+                        return false;
+                    }
+                    if writes_rd(inst.op) and is_vreg(inst.rd) {
+                        let id = inst.rd - first_vreg();
+                        if id < nv {
+                            try bump(&var def_count, id);
+                        }
+                    } else if inst.op == MOp::ParCopy {
+                        for 0..inst.imm |ci| {
+                            let copy = func.copies.get_or_panic(inst.slot + ci);
+                            if is_vreg(copy.dst) {
+                                let id = copy.dst - first_vreg();
+                                if id < nv {
+                                    try bump(&var def_count, id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        block_id = block_id + 1;
+    }
+    let max_args = arg_regs(arch);
+    var param_vreg = array::new<i64>(allocator);
+    defer param_vreg.deinit(allocator);
+    for 0..max_args |_k| {
+        try param_vreg.append(allocator, reg_none());
+    }
+    var split_at = 0;
+    if func.blocks.at(0) |entry| {
+        var ii = 0;
+        while entry.insts.at(ii) |inst| {
+            if inst.op == MOp::MovImm and is_vreg(inst.rd) {
+                if def_count.get_or_panic(inst.rd - first_vreg()) != 1 {
+                    break;
+                }
+                ii = ii + 1;
+                split_at = ii;
+                continue;
+            }
+            if inst.op == MOp::Mov and is_vreg(inst.rd) and inst.rn >= 0 and inst.rn < max_args {
+                if param_vreg.get_or_panic(inst.rn) >= 0 {
+                    break;
+                }
+                if def_count.get_or_panic(inst.rd - first_vreg()) != 1 {
+                    return false;
+                }
+                try param_vreg.set(inst.rn, inst.rd);
+                ii = ii + 1;
+                split_at = ii;
+                continue;
+            }
+            break;
+        }
+    }
+    var reads_buf = array::new<i64>(allocator);
+    defer reads_buf.deinit(allocator);
+    if !try check_no_exposed_abi_reads(allocator, func, split_at, &var reads_buf) {
+        return false;
+    }
+    var sites = array::new<TailSite>(allocator);
+    defer sites.deinit(allocator);
+    var site_args = array::new<TailArg>(allocator);
+    defer site_args.deinit(allocator);
+    var b = 0;
+    while b < nb {
+        if try match_tail_site(allocator, func, b, symbol, max_args, split_at, &param_vreg, &var site_args) |site| {
+            try sites.append(allocator, site);
+        }
+        b = b + 1;
+    }
+    if sites.len() == 0 {
+        return false;
+    }
+    var func_acc = TailAccKind::None;
+    var si = 0;
+    while sites.get(si) |site| {
+        si = si + 1;
+        if site.acc_kind != TailAccKind::None {
+            if func_acc == TailAccKind::None {
+                func_acc = site.acc_kind;
+            } else if func_acc != site.acc_kind {
+                return false;
+            }
+        }
+    }
+    if func_acc != TailAccKind::None {
+        if func.ret_words != 1 {
+            return false;
+        }
+        var rb = 0;
+        while rb < nb {
+            if !is_site_block(&sites, rb) {
+                if func.blocks.at(rb) |rblk| {
+                    if rblk.term == Term::Return and !valid_acc_return_block(rblk) {
+                        return false;
+                    }
+                }
+            }
+            rb = rb + 1;
+        }
+    }
+    let hdr = try func.add_block(allocator);
+    var moved = array::new<MInst>(allocator);
+    defer moved.deinit(allocator);
+    var entry_term = Term::Open;
+    var entry_cond = Cond::Eq;
+    var entry_treg = reg_none();
+    var entry_s0 = 0 - 1;
+    var entry_s1 = 0 - 1;
+    var entry_cold = false;
+    if func.blocks.at_mut(0) |entry| {
+        var ii = split_at;
+        while entry.insts.get(ii) |inst| {
+            ii = ii + 1;
+            try moved.append(allocator, inst);
+        }
+        try entry.insts.truncate(allocator, split_at);
+        entry_term = entry.term;
+        entry_cond = entry.cond;
+        entry_treg = entry.treg;
+        entry_s0 = entry.succ0;
+        entry_s1 = entry.succ1;
+        entry_cold = entry.cold;
+        entry.term = Term::Jump;
+        entry.cond = Cond::Eq;
+        entry.treg = reg_none();
+        entry.succ0 = hdr;
+        entry.succ1 = 0 - 1;
+    }
+    if func.blocks.at_mut(hdr) |hblk| {
+        var mi = 0;
+        while moved.get(mi) |inst| {
+            mi = mi + 1;
+            try hblk.insts.append(allocator, inst);
+        }
+        hblk.term = entry_term;
+        hblk.cond = entry_cond;
+        hblk.treg = entry_treg;
+        hblk.succ0 = entry_s0;
+        hblk.succ1 = entry_s1;
+        hblk.cold = entry_cold;
+    }
+    var acc_vreg = reg_none();
+    if func_acc != TailAccKind::None {
+        acc_vreg = func.new_vreg();
+        var init_acc = blank(MOp::MovImm);
+        init_acc.rd = acc_vreg;
+        init_acc.imm = tail_acc_identity(func_acc);
+        try func.emit(allocator, 0, init_acc);
+    }
+    si = 0;
+    while sites.get(si) |raw_site| {
+        si = si + 1;
+        var target_blk = raw_site.block;
+        var trunc_at = raw_site.first_arg_pos;
+        if target_blk == 0 {
+            target_blk = hdr;
+            trunc_at = trunc_at - split_at;
+        }
+        if func.blocks.at_mut(target_blk) |tblk| {
+            try tblk.insts.truncate(allocator, trunc_at);
+        }
+        var acc_next = reg_none();
+        if raw_site.acc_kind != TailAccKind::None {
+            acc_next = func.new_vreg();
+            if raw_site.other_is_imm {
+                try emit_acc_combine_imm(allocator, func, target_blk, arch, raw_site.acc_kind, acc_next, acc_vreg, raw_site.other_imm);
+            } else {
+                var comb = blank(tail_acc_mop(raw_site.acc_kind));
+                comb.rd = acc_next;
+                comb.rn = acc_vreg;
+                comb.rm = raw_site.other_reg;
+                comb.width = 8;
+                try func.emit(allocator, target_blk, comb);
+            }
+        }
+        let copy_start = func.copies.len();
+        var copy_count = 0;
+        for 0..max_args |k| {
+            let pv = param_vreg.get_or_panic(k);
+            if pv < 0 {
+                continue;
+            }
+            let arg = site_args.get_or_panic(raw_site.arg_start + k);
+            if !arg.is_imm and arg.reg == pv {
+                continue;
+            }
+            if arg.is_imm {
+                try func.copies.append(allocator, Copy { dst: pv, src: reg_none(), imm: arg.imm, src_imm: true });
+            } else if arg.reg == reg_zr() {
+                try func.copies.append(allocator, Copy { dst: pv, src: reg_none(), imm: 0, src_imm: true });
+            } else {
+                try func.copies.append(allocator, Copy { dst: pv, src: arg.reg, imm: 0, src_imm: false });
+            }
+            copy_count = copy_count + 1;
+        }
+        if raw_site.acc_kind != TailAccKind::None {
+            try func.copies.append(allocator, Copy { dst: acc_vreg, src: acc_next, imm: 0, src_imm: false });
+            copy_count = copy_count + 1;
+        }
+        if copy_count > 0 {
+            var pc = blank(MOp::ParCopy);
+            pc.slot = copy_start;
+            pc.imm = copy_count;
+            try func.emit(allocator, target_blk, pc);
+        }
+        func.end(target_blk, Term::Jump, Cond::Eq, reg_none(), hdr, 0 - 1);
+    }
+    if func_acc != TailAccKind::None {
+        var rb = 0;
+        while rb < func.blocks.len() {
+            var is_ret = false;
+            var last_inst = blank(MOp::Trap);
+            if func.blocks.at(rb) |rblk| {
+                if rblk.term == Term::Return and rblk.insts.len() > 0 {
+                    is_ret = true;
+                    last_inst = rblk.insts.get_or_panic(rblk.insts.len() - 1);
+                }
+            }
+            if is_ret {
+                if func.blocks.at_mut(rb) |rblk| {
+                    try rblk.insts.truncate(allocator, rblk.insts.len() - 1);
+                }
+                if last_inst.op == MOp::Mov and last_inst.rd == 0 {
+                    if last_inst.rn == reg_zr() and func_acc == TailAccKind::Add {
+                        var mv = blank(MOp::Mov);
+                        mv.rd = 0;
+                        mv.rn = acc_vreg;
+                        try func.emit(allocator, rb, mv);
+                    } else {
+                        var rhs = last_inst.rn;
+                        if rhs == reg_zr() {
+                            rhs = func.new_vreg();
+                            var z = blank(MOp::MovImm);
+                            z.rd = rhs;
+                            z.imm = 0;
+                            try func.emit(allocator, rb, z);
+                        }
+                        let final_reg = func.new_vreg();
+                        var comb = blank(tail_acc_mop(func_acc));
+                        comb.rd = final_reg;
+                        comb.rn = acc_vreg;
+                        comb.rm = rhs;
+                        comb.width = 8;
+                        try func.emit(allocator, rb, comb);
+                        var mv = blank(MOp::Mov);
+                        mv.rd = 0;
+                        mv.rn = final_reg;
+                        try func.emit(allocator, rb, mv);
+                    }
+                } else if last_inst.op == MOp::MovImm and last_inst.rd == 0 {
+                    if last_inst.imm == tail_acc_identity(func_acc) {
+                        var mv = blank(MOp::Mov);
+                        mv.rd = 0;
+                        mv.rn = acc_vreg;
+                        try func.emit(allocator, rb, mv);
+                    } else {
+                        let final_reg = func.new_vreg();
+                        try emit_acc_combine_imm(allocator, func, rb, arch, func_acc, final_reg, acc_vreg, last_inst.imm);
+                        var mv = blank(MOp::Mov);
+                        mv.rd = 0;
+                        mv.rn = final_reg;
+                        try func.emit(allocator, rb, mv);
+                    }
+                }
+            }
+            rb = rb + 1;
+        }
+    }
+    var still_calls = false;
+    var cb = 0;
+    while func.blocks.at(cb) |blk| {
+        cb = cb + 1;
+        var ci = 0;
+        while blk.insts.at(ci) |inst| {
+            ci = ci + 1;
+            if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                still_calls = true;
+            }
+        }
+    }
+    func.calls = still_calls;
+    return true;
+}
