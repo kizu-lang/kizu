@@ -1,8 +1,10 @@
+import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import compiler::internal::typ;
 import std::array;
 import std::map;
+import std::mem;
 import std::string;
 
 pub struct Unit {
@@ -51,63 +53,85 @@ pub fn emit_units_for_cpu(
         try append_unit(allocator, units, "", move text);
         return null;
     }
-    var whole = try new_emitter(allocator, module, darwin, arch, cpu);
-    defer whole.deinit(allocator);
-    if try whole.validate_foreign_boundary(module) |failed| {
-        return move failed;
-    }
-    if try whole.validate_module_types(module) |failed| {
-        return move failed;
-    }
-    let error_names = try whole.needs_error_name_table(module);
-    var program = try module.functions.clone(allocator);
-    defer program.deinit(allocator);
-    var plans = try partition_units(allocator, module);
-    defer plans.deinit(allocator);
-    let lto = split == Split::PerModuleLTO;
-    var shared = map::new<i64, bool>(allocator);
-    defer shared.deinit(allocator);
-    if lto {
-        try shared_functions(allocator, module, &plans, &var shared);
-    }
-    var plan_index = 0;
-    while plans.at(plan_index) |plan| {
-        plan_index = plan_index + 1;
-        try replace_functions(allocator, module, &plan.functions);
-        var text = string::new(allocator);
-        defer text.deinit(allocator);
-        var emitter = try new_emitter(allocator, module, darwin, arch, cpu);
-        defer emitter.deinit(allocator);
-        emitter.split = true;
-        emitter.program_unit = ir::is_empty(plan.module);
-        emitter.program_error_names = error_names;
-        emitter.lto = lto;
-        var shared_index = 0;
-        while shared.key_at(shared_index) |name| {
-            shared_index = shared_index + 1;
-            try emitter.shared.insert(allocator, name, true);
+    var error_message = string::new(allocator);
+    defer error_message.deinit(allocator);
+    var has_error = false;
+    region r(mem::allocator_backing(allocator)) {
+        var whole = try new_emitter(var r, allocator, var module, darwin, arch, cpu);
+        if try whole.validate_foreign_boundary(var r, module) |failed| {
+            defer failed.deinit(allocator);
+            try copy_diagnostic_text(allocator, var error_message, failed);
+            has_error = true;
         }
-        var function_index = 0;
-        while program.get(function_index) |function| {
-            function_index = function_index + 1;
-            try emitter.program_functions.append(allocator, function);
+        if !has_error {
+            if try whole.validate_module_types(var r, module) |failed| {
+                defer failed.deinit(allocator);
+                try copy_diagnostic_text(allocator, var error_message, failed);
+                has_error = true;
+            }
         }
-        if try emitter.finish(module, &var text) |failed| {
-            errdefer failed.deinit(allocator);
+        if !has_error {
+            let error_names = try whole.needs_error_name_table(var r, module);
+            var program = module.functions.clone_in(var r);
+            var plans = try partition_units(var r, module);
+            let lto = split == Split::PerModuleLTO;
+            var shared = map::in_region<i64, bool>(var r);
+            if lto {
+                try shared_functions(var r, module, plans, var shared);
+            }
+            var plan_index = 0;
+            while plans.at(plan_index) |plan| {
+                plan_index = plan_index + 1;
+                try replace_functions(allocator, module, &plan.functions);
+                var text = string::new(allocator);
+                errdefer text.deinit(allocator);
+                region unit_r(r) {
+                    var emitter = try new_emitter(var unit_r, allocator, var module, darwin, arch, cpu);
+                    emitter.split = true;
+                    emitter.program_unit = ir::is_empty(plan.module);
+                    emitter.program_error_names = error_names;
+                    emitter.lto = lto;
+                    var shared_index = 0;
+                    while shared.key_at(shared_index) |name| {
+                        shared_index = shared_index + 1;
+                        let _ = emitter.shared.put(var unit_r, name, true);
+                    }
+                    var function_index = 0;
+                    while program.get(function_index) |function| {
+                        function_index = function_index + 1;
+                        emitter.program_functions.push(var unit_r, function);
+                    }
+                    if try emitter.finish(var unit_r, module, &var text) |failed| {
+                        defer failed.deinit(allocator);
+                        try copy_diagnostic_text(allocator, var error_message, failed);
+                        has_error = true;
+                    }
+                }
+                if has_error {
+                    text.deinit(allocator);
+                    break;
+                } else {
+                    let path = ir::name_text(&module.names, plan.module);
+                    let path_bytes = path.as_bytes();
+                    if lto {
+                        var copied = string::new(allocator);
+                        errdefer copied.deinit(allocator);
+                        try append_unit_source_file(allocator, path_bytes, &var copied);
+                        try copied.append_string(allocator, &text);
+                        text.deinit(allocator);
+                        try append_unit(allocator, units, path_bytes, move copied);
+                    } else {
+                        try append_unit(allocator, units, path_bytes, move text);
+                    }
+                }
+            }
             try replace_functions(allocator, module, &program);
-            return move failed;
         }
-        let path = ir::name_text(&module.names, plan.module);
-        let path_bytes = path.as_bytes();
-        var copied = string::new(allocator);
-        errdefer copied.deinit(allocator);
-        if lto {
-            try append_unit_source_file(allocator, path_bytes, &var copied);
-        }
-        try copied.append_string(allocator, &text);
-        try append_unit(allocator, units, path_bytes, move copied);
     }
-    try replace_functions(allocator, module, &program);
+    if has_error {
+        let bytes = error_message.as_bytes();
+        return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), bytes);
+    }
     return null;
 }
 
@@ -122,57 +146,44 @@ fn append_unit_source_file(allocator: Allocator, path: []u8, out: &var string::S
     return out.append_byte(allocator, '\n');
 }
 
-fn shared_functions(
-    allocator: Allocator,
-    module: &ir::Module,
-    plans: &array::Array<UnitPlan>,
-    shared: &var map::Map<i64, bool>
-) -> !void {
-    var program = map::new<i64, bool>(allocator);
-    defer program.deinit(allocator);
+fn shared_functions(var r: mem::Region, let module: ir::Module, let plans: array::Array<UnitPlan>, var shared: map::Map<i64, bool>) -> !void {
+    var program = map::in_region<i64, bool>(var r);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try program.insert(allocator, ir::name_id(module.function_name(function)), true);
+        let _ = program.put(var r, ir::name_id(module.function_name(function)), true);
     }
     var plan_index = 0;
     while plans.at(plan_index) |plan| {
         plan_index = plan_index + 1;
-        var defined = map::new<i64, bool>(allocator);
-        defer defined.deinit(allocator);
+        var defined = map::in_region<i64, bool>(var r);
         index = 0;
         while plan.functions.get(index) |function| {
             index = index + 1;
-            try defined.insert(allocator, ir::name_id(module.function_name(function)), true);
+            let _ = defined.put(var r, ir::name_id(module.function_name(function)), true);
         }
         index = 0;
         while plan.functions.get(index) |function| {
             index = index + 1;
             let node = module.function_nodes.at(function.node);
             if !ir::is_empty(node.export_abi) {
-                try shared.insert(allocator, ir::name_id(node.name), true);
+                let _ = shared.put(var r, ir::name_id(node.name), true);
             }
-            var callees = try ir::direct_callees(allocator, module, function);
-            defer callees.deinit(allocator);
+            var callees = try direct_callees_in(var r, module, function);
             var callee_index = 0;
             while callees.get(callee_index) |name| {
                 callee_index = callee_index + 1;
                 if !defined.contains(ir::name_id(name)) and program.contains(ir::name_id(name)) {
-                    try shared.insert(allocator, ir::name_id(name), true);
+                    let _ = shared.put(var r, ir::name_id(name), true);
                 }
             }
-            try insert_address_taken(allocator, module, node, shared);
+            insert_address_taken(var r, module, node, var shared);
         }
     }
     return;
 }
 
-fn insert_address_taken(
-    allocator: Allocator,
-    module: &ir::Module,
-    node: &ir::FunctionNode,
-    shared: &var map::Map<i64, bool>
-) -> !void {
+fn insert_address_taken(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode, var shared: map::Map<i64, bool>) -> void {
     var index = 0;
     while node.blocks.get(index) |block| {
         index = index + 1;
@@ -182,7 +193,7 @@ fn insert_address_taken(
             instr_index = instr_index + 1;
             let instr_node = module.instrs.at(instr.node);
             if instr_node.op == ir::Op::FuncAddr and ir::is_empty(instr_node.extern_abi) {
-                try shared.insert(allocator, ir::name_id(instr_node.operand), true);
+                let _ = shared.put(var r, ir::name_id(instr_node.operand), true);
             }
         }
     }
@@ -214,49 +225,43 @@ fn replace_functions(
     return;
 }
 
-fn partition_units(allocator: Allocator, module: &ir::Module) -> !array::Array<UnitPlan> {
-    var order = array::new<ir::Name>(allocator);
-    defer order.deinit(allocator);
-    var listed = map::new<i64, bool>(allocator);
-    defer listed.deinit(allocator);
-    try listed.insert(allocator, ir::name_id(ir::empty_name()), true);
+fn partition_units(var r: mem::Region, let module: ir::Module) -> !array::Array<UnitPlan> {
+    var order = array::in_region<ir::Name>(var r);
+    var listed = map::in_region<i64, bool>(var r);
+    let _ = listed.put(var r, ir::name_id(ir::empty_name()), true);
     var index = 0;
     while module.modules.get(index) |path| {
         index = index + 1;
         if !listed.contains(ir::name_id(path)) {
-            try listed.insert(allocator, ir::name_id(path), true);
-            try order.append(allocator, path);
+            let _ = listed.put(var r, ir::name_id(path), true);
+            order.push(var r, path);
         }
     }
-    var by_name = map::new<i64, ir::Function>(allocator);
-    defer by_name.deinit(allocator);
+    var by_name = map::in_region<i64, ir::Function>(var r);
     index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
         let node = module.function_nodes.at(function.node);
-        try by_name.insert(allocator, ir::name_id(node.name), function);
+        let _ = by_name.put(var r, ir::name_id(node.name), function);
         if !node.instance and !listed.contains(ir::name_id(node.module)) {
-            try listed.insert(allocator, ir::name_id(node.module), true);
-            try order.append(allocator, node.module);
+            let _ = listed.put(var r, ir::name_id(node.module), true);
+            order.push(var r, node.module);
         }
     }
-    try order.append(allocator, ir::empty_name());
-    var plans = array::new<UnitPlan>(allocator);
-    errdefer plans.deinit(allocator);
+    order.push(var r, ir::empty_name());
+    var plans = array::in_region<UnitPlan>(var r);
     var order_index = 0;
     while order.get(order_index) |path| {
         order_index = order_index + 1;
-        var members = map::new<i64, bool>(allocator);
-        defer members.deinit(allocator);
-        var queue = array::new<ir::Function>(allocator);
-        defer queue.deinit(allocator);
+        var members = map::in_region<i64, bool>(var r);
+        var queue = array::in_region<ir::Function>(var r);
         index = 0;
         while module.functions.get(index) |function| {
             index = index + 1;
             let node = module.function_nodes.at(function.node);
             if !node.instance and ir::same_name(node.module, path) {
-                try members.insert(allocator, ir::name_id(node.name), true);
-                try queue.append(allocator, function);
+                let _ = members.put(var r, ir::name_id(node.name), true);
+                queue.push(var r, function);
             }
         }
         if queue.len() == 0 and !ir::is_empty(path) {
@@ -265,29 +270,27 @@ fn partition_units(allocator: Allocator, module: &ir::Module) -> !array::Array<U
         var head = 0;
         while queue.get(head) |function| {
             head = head + 1;
-            var callees = try ir::direct_callees(allocator, module, function);
-            defer callees.deinit(allocator);
+            var callees = try direct_callees_in(var r, module, function);
             var callee_index = 0;
             while callees.get(callee_index) |name| {
                 callee_index = callee_index + 1;
                 let callee = by_name.get(ir::name_id(name)) orelse continue;
                 let callee_node = module.function_nodes.at(callee.node);
                 if callee_node.instance and !members.contains(ir::name_id(name)) {
-                    try members.insert(allocator, ir::name_id(name), true);
-                    try queue.append(allocator, callee);
+                    let _ = members.put(var r, ir::name_id(name), true);
+                    queue.push(var r, callee);
                 }
             }
         }
-        var functions = array::new<ir::Function>(allocator);
-        errdefer functions.deinit(allocator);
+        var functions = array::in_region<ir::Function>(var r);
         index = 0;
         while module.functions.get(index) |function| {
             index = index + 1;
             if members.contains(ir::name_id(module.function_name(function))) {
-                try functions.append(allocator, function);
+                functions.push(var r, function);
             }
         }
-        try plans.append(allocator, UnitPlan { module: path, functions: move functions });
+        plans.push(var r, UnitPlan { module: path, functions: move functions });
     }
     return move plans;
 }
@@ -296,40 +299,40 @@ fn unit_symbol_prefix() -> []u8 {
     return "kz-";
 }
 
-fn (self: &var Emitter) function_symbol(module: &ir::Module, name: ir::Name) -> !ir::Name {
+fn (var self: Emitter) function_symbol(var r: mem::Region, let module: ir::Module, name: ir::Name) -> Sym {
     let retained = ir::name_text(&module.names, name);
     let bytes = retained.as_bytes();
-    let plain = try self.llvm_function_name(bytes);
+    let plain = self.llvm_function_name(var r, bytes);
     if !self.split {
         return plain;
     }
     let function = self.function_named(module, name) orelse return plain;
-    if try self.owns_symbol(module, module.function_nodes.at(function.node)) {
+    if self.owns_symbol(var r, module, module.function_nodes.at(function.node)) {
         return plain;
     }
-    return self.text2("%s%s", Arg::Lit(unit_symbol_prefix()), Arg::Str(plain));
+    return self.text2(var r, "%s%s", Arg::Lit(unit_symbol_prefix()), Arg::Str(plain));
 }
 
-fn (self: &var Emitter) owns_symbol(module: &ir::Module, node: &ir::FunctionNode) -> !bool {
+fn (var self: Emitter) owns_symbol(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode) -> bool {
     if module.names.is(node.name, "main") {
         return true;
     }
-    return self.exports_in_place(module, node);
+    return self.exports_in_place(var r, module, node);
 }
 
-fn (self: &var Emitter) exports_in_place(module: &ir::Module, node: &ir::FunctionNode) -> !bool {
+fn (var self: Emitter) exports_in_place(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode) -> bool {
     if !module.names.is(node.export_abi, "c") {
         return false;
     }
     let name_text = ir::name_text(&module.names, node.name);
     let name_bytes = name_text.as_bytes();
-    let symbol = try self.llvm_function_name(name_bytes);
+    let symbol = self.llvm_function_name(var r, name_bytes);
     let export_text = ir::name_text(&module.names, node.export_name);
     let export_bytes = export_text.as_bytes();
     return self.names.is(symbol, export_bytes);
 }
 
-fn (self: &Emitter) split_linkage(name: ir::Name, owns_symbol: bool, instance: bool) -> []u8 {
+fn (let self: Emitter) split_linkage(name: ir::Name, owns_symbol: bool, instance: bool) -> []u8 {
     if owns_symbol {
         return "";
     }
@@ -342,62 +345,58 @@ fn (self: &Emitter) split_linkage(name: ir::Name, owns_symbol: bool, instance: b
     return "hidden ";
 }
 
-fn (self: &var Emitter) write_comdat(symbol: ir::Name) -> ![]u8 {
+fn (var self: Emitter) write_comdat(var r: mem::Region, symbol: Sym) -> []u8 {
     if self.darwin {
         return "";
     }
-    try self.line1("$%s = comdat any", Arg::Str(symbol));
+    self.line1(var r, "$%s = comdat any", Arg::Str(symbol));
     return " comdat";
 }
 
-fn (self: &Emitter) thunk_linkage() -> []u8 {
+fn (let self: Emitter) thunk_linkage() -> []u8 {
     if !self.split {
         return "internal ";
     }
     return "linkonce_odr hidden ";
 }
 
-fn (self: &var Emitter) thunk_comdat(symbol: ir::Name) -> ![]u8 {
+fn (var self: Emitter) thunk_comdat(var r: mem::Region, symbol: Sym) -> []u8 {
     if !self.split {
         return "";
     }
-    return self.write_comdat(symbol);
+    return self.write_comdat(var r, symbol);
 }
 
-fn (self: &var Emitter) write_unit_function_decls(module: &ir::Module) -> !void {
+fn (var self: Emitter) write_unit_function_decls(var r: mem::Region, let module: ir::Module) -> !void {
     if !self.split {
         return;
     }
-    var names = try self.unit_external_functions(module);
-    defer names.deinit(self.allocator);
+    var names = try self.unit_external_functions(var r, module);
     var index = 0;
     while names.at(index) |name| {
         index = index + 1;
         let bytes = name.as_bytes();
         let function = self.function_names.get(bytes) orelse continue;
-        try self.write_function_decl(module, module.function_nodes.at(function.node));
+        try self.write_function_decl(var r, module, module.function_nodes.at(function.node));
     }
     if names.len() > 0 {
-        try self.line("");
+        self.line(var r, "");
     }
     return;
 }
 
-fn (self: &var Emitter) unit_external_functions(module: &ir::Module) -> !array::Array<string::String> {
-    var defined = map::new<i64, bool>(self.allocator);
-    defer defined.deinit(self.allocator);
+fn (var self: Emitter) unit_external_functions(var r: mem::Region, let module: ir::Module) -> !array::Array<string::String> {
+    var defined = map::in_region<i64, bool>(var r);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try defined.insert(self.allocator, ir::name_id(module.function_name(function)), true);
+        let _ = defined.put(var r, ir::name_id(module.function_name(function)), true);
     }
-    var seen = map::new<[]u8, bool>(self.allocator);
-    defer seen.deinit(self.allocator);
+    var seen = map::in_region<[]u8, bool>(var r);
     index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        var callees = try ir::direct_callees(self.allocator, module, function);
-        defer callees.deinit(self.allocator);
+        var callees = try direct_callees_in(var r, module, function);
         var callee_index = 0;
         while callees.get(callee_index) |name| {
             callee_index = callee_index + 1;
@@ -407,35 +406,38 @@ fn (self: &var Emitter) unit_external_functions(module: &ir::Module) -> !array::
             if self.function_named(module, name) |_| {
                 let retained = ir::name_text(&module.names, name);
                 let bytes = retained.as_bytes();
-                try seen.insert(self.allocator, bytes, true);
+                let _ = seen.put(var r, bytes, true);
             }
         }
     }
-    return sorted_keys(self.allocator, &seen);
+    return sorted_keys(var r, seen);
 }
 
-fn (self: &var Emitter) write_function_decl(module: &ir::Module, node: &ir::FunctionNode) -> !void {
-    var return_type = try self.llvm_type_of(module, node.return_type);
-    var params = array::new<string::String>(self.allocator);
-    defer params.deinit(self.allocator);
-    if try self.returns_through_slot_of(module, node.return_type) {
-        return_type = try self.names.intern("void");
-        try params.append(self.allocator, try string::from_bytes(self.allocator, "ptr"));
+fn (var self: Emitter) write_function_decl(var r: mem::Region, let module: ir::Module, let node: ir::FunctionNode) -> !void {
+    var return_type = try self.llvm_type_of(var r, module, node.return_type);
+    var params = array::in_region<string::String>(var r);
+    if try self.returns_through_slot_of(var r, module, node.return_type) {
+        return_type = self.names.intern(var r, "void");
+        let item_1 = string::from_bytes_in(var r, "ptr");
+        params.push(var r, move item_1);
     }
     let exports_c = module.names.is(node.export_abi, "c");
     var index = 0;
     while node.params.get(index) |param| {
         index = index + 1;
-        let param_type = try self.llvm_type_of(module, param.type_name);
+        let param_type = try self.llvm_type_of(var r, module, param.type_name);
         let type_text = ir::name_text(&module.names, param.type_name);
         let type_bytes = type_text.as_bytes();
         if exports_c {
             let extension = c_param_attribute(c_extension(type_bytes));
-            try params.append(self.allocator, try self.sprint2("%s%s", Arg::Str(param_type), Arg::Lit(extension)));
+            let item_2 = self.sprint2(var r, "%s%s", Arg::Str(param_type), Arg::Lit(extension));
+            params.push(var r, move item_2);
         } else if uses_indirect_struct_param_abi(module, type_bytes) {
-            try params.append(self.allocator, try string::from_bytes(self.allocator, "ptr"));
+            let item_3 = string::from_bytes_in(var r, "ptr");
+            params.push(var r, move item_3);
         } else {
-            try params.append(self.allocator, try self.names.copy(param_type));
+            let item_4 = self.names.copy(var r, param_type);
+            params.push(var r, move item_4);
         }
     }
     var return_attrs = "";
@@ -445,67 +447,54 @@ fn (self: &var Emitter) write_function_decl(module: &ir::Module, node: &ir::Func
         return_attrs = c_return_attribute(c_extension(return_bytes));
     }
     var visibility = "hidden ";
-    if try self.owns_symbol(module, node) {
+    if self.owns_symbol(var r, module, node) {
         visibility = "";
     }
-    let symbol = try self.function_symbol(module, node.name);
-    let joined = try string::join(self.allocator, &params, ", ");
-    return self.line5(
-        "declare %s%s%s @%s(%s)",
-        Arg::Lit(visibility),
-        Arg::Lit(return_attrs),
-        Arg::Str(return_type),
-        Arg::Str(symbol),
-        Arg::Owned(move joined)
-    );
+    let symbol = self.function_symbol(var r, module, node.name);
+    let joined = join_strings_in(var r, params, ", ");
+    return self.line5(var r, "declare %s%s%s @%s(%s)", Arg::Lit(visibility), Arg::Lit(return_attrs), Arg::Str(return_type), Arg::Str(symbol), Arg::Owned(move joined));
 }
 
-fn (self: &var Emitter) writes_error_name_table(module: &ir::Module) -> !bool {
+fn (var self: Emitter) writes_error_name_table(var r: mem::Region, let module: ir::Module) -> !bool {
     if !self.split {
-        return self.needs_error_name_table(module);
+        return self.needs_error_name_table(var r, module);
     }
     return self.program_unit and self.program_error_names;
 }
 
-fn (self: &var Emitter) collect_type_scope(module: &ir::Module) -> !void {
+fn (var self: Emitter) collect_type_scope(var r: mem::Region, let module: ir::Module) -> !void {
     if !self.split {
         return;
     }
-    var visited = map::new<i64, bool>(self.allocator);
-    defer visited.deinit(self.allocator);
+    var visited = map::in_region<i64, bool>(var r);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try self.visit_function_types(module, &var visited, module.function_nodes.at(function.node));
+        try self.visit_function_types(var r, module, var visited, module.function_nodes.at(function.node));
     }
-    var names = try self.unit_external_functions(module);
-    defer names.deinit(self.allocator);
+    var names = try self.unit_external_functions(var r, module);
     index = 0;
     while names.at(index) |name| {
         index = index + 1;
         let bytes = name.as_bytes();
         let function = self.function_names.get(bytes) orelse continue;
         let node = module.function_nodes.at(function.node);
-        try self.visit_scope_type(module, &var visited, node.return_type);
+        try self.visit_scope_type(var r, module, var visited, node.return_type);
         var param_index = 0;
         while node.params.get(param_index) |param| {
             param_index = param_index + 1;
-            try self.visit_scope_type(module, &var visited, param.type_name);
+            try self.visit_scope_type(var r, module, var visited, param.type_name);
         }
     }
     return;
 }
 
-fn (self: &var Emitter) visit_function_types(
-    module: &ir::Module,
-    visited: &var map::Map<i64, bool>,
-    node: &ir::FunctionNode
-) -> !void {
-    try self.visit_scope_type(module, visited, node.return_type);
+fn (var self: Emitter) visit_function_types(var r: mem::Region, let module: ir::Module, var visited: map::Map<i64, bool>, let node: ir::FunctionNode) -> !void {
+    try self.visit_scope_type(var r, module, var visited, node.return_type);
     var param_index = 0;
     while node.params.get(param_index) |param| {
         param_index = param_index + 1;
-        try self.visit_scope_type(module, visited, param.type_name);
+        try self.visit_scope_type(var r, module, var visited, param.type_name);
     }
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
@@ -515,30 +504,30 @@ fn (self: &var Emitter) visit_function_types(
         while block_node.instrs.get(instr_index) |instr| {
             instr_index = instr_index + 1;
             let instr_node = module.instrs.at(instr.node);
-            try self.visit_scope_type(module, visited, instr_node.result.type_name);
+            try self.visit_scope_type(var r, module, var visited, instr_node.result.type_name);
             if instr_node.op == ir::Op::Call and
                 module.names.is(instr_node.operand, "std::internal::builtin::mem_size_of") {
-                try self.visit_scope_type(module, visited, instr_node.immediate);
+                try self.visit_scope_type(var r, module, var visited, instr_node.immediate);
             }
             var arg_index = 0;
             while instr_node.args.get(arg_index) |arg| {
                 arg_index = arg_index + 1;
-                try self.visit_scope_type(module, visited, arg.type_name);
+                try self.visit_scope_type(var r, module, var visited, arg.type_name);
             }
             var field_index = 0;
             while instr_node.fields.get(field_index) |field| {
                 field_index = field_index + 1;
-                try self.visit_scope_type(module, visited, field.value.type_name);
+                try self.visit_scope_type(var r, module, var visited, field.value.type_name);
             }
             var incoming_index = 0;
             while instr_node.incoming.get(incoming_index) |incoming| {
                 incoming_index = incoming_index + 1;
-                try self.visit_scope_type(module, visited, incoming.value.type_name);
+                try self.visit_scope_type(var r, module, var visited, incoming.value.type_name);
             }
             var call_param_index = 0;
             while instr_node.call_params.get(call_param_index) |param| {
                 call_param_index = call_param_index + 1;
-                try self.visit_scope_type(module, visited, param.type_name);
+                try self.visit_scope_type(var r, module, var visited, param.type_name);
             }
             var cleanup_index = 0;
             while instr_node.cleanups.get(cleanup_index) |cleanup| {
@@ -546,109 +535,99 @@ fn (self: &var Emitter) visit_function_types(
                 var cleanup_arg_index = 0;
                 while module.cleanup_arg(cleanup, cleanup_arg_index) |arg| {
                     cleanup_arg_index = cleanup_arg_index + 1;
-                    try self.visit_scope_type(module, visited, arg.type_name);
+                    try self.visit_scope_type(var r, module, var visited, arg.type_name);
                 }
             }
         }
-        try self.visit_scope_type(module, visited, block_node.terminator.value.type_name);
-        try self.visit_scope_type(module, visited, block_node.terminator.cond.type_name);
+        try self.visit_scope_type(var r, module, var visited, block_node.terminator.value.type_name);
+        try self.visit_scope_type(var r, module, var visited, block_node.terminator.cond.type_name);
     }
     return;
 }
 
-fn (self: &var Emitter) visit_scope_type(
-    module: &ir::Module,
-    visited: &var map::Map<i64, bool>,
-    name: ir::Name
-) -> !void {
+fn (var self: Emitter) visit_scope_type(var r: mem::Region, let module: ir::Module, var visited: map::Map<i64, bool>, name: ir::Name) -> !void {
     if ir::is_empty(name) or visited.contains(ir::name_id(name)) {
         return;
     }
-    try visited.insert(self.allocator, ir::name_id(name), true);
+    let _ = visited.put(var r, ir::name_id(name), true);
     let retained = ir::name_text(&module.names, name);
     let bytes = retained.as_bytes();
-    try self.add_scoped_type(module, visited, bytes);
-    let parsed = try self.types.parse(bytes);
-    return self.add_scoped_nodes(module, visited, parsed);
+    try self.add_scoped_type(var r, module, var visited, bytes);
+    region scratch(r) {
+        let alloc = mem::region_allocator(&var scratch);
+        var types = typ::new(alloc);
+        defer types.deinit(alloc);
+        let parsed = try types.parse(bytes);
+        return self.add_scoped_nodes(var r, module, types, var visited, parsed);
+    }
 }
 
-fn (self: &var Emitter) add_scoped_nodes(
-    module: &ir::Module,
-    visited: &var map::Map<i64, bool>,
-    value: typ::Type
-) -> !void {
-    var rendered = try typ::render(self.allocator, &self.types, value);
-    defer rendered.deinit(self.allocator);
+fn (var self: Emitter) add_scoped_nodes(var r: mem::Region, let module: ir::Module, let types: typ::Table, var visited: map::Map<i64, bool>, value: typ::Type) -> !void {
+    var rendered = try render_type_in(var r, types, value);
     let rendered_bytes = rendered.as_bytes();
-    try self.add_scoped_type(module, visited, rendered_bytes);
-    match typ::root_node(&self.types, value) {
+    try self.add_scoped_type(var r, module, var visited, rendered_bytes);
+    match typ::root_node(&types, value) {
         Name(node) => {
             var index = 0;
             while node.args.get(index) |arg| {
                 index = index + 1;
-                try self.add_scoped_nodes(module, visited, typ::child_type(value, arg));
+                try self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, arg));
             }
             return;
         },
-        Slice(node) => return self.add_scoped_nodes(module, visited, typ::child_type(value, node.elem)),
-        Buffer(node) => return self.add_scoped_nodes(module, visited, typ::child_type(value, node.elem)),
-        Borrow(node) => return self.add_scoped_nodes(module, visited, typ::child_type(value, node.elem)),
-        Optional(node) => return self.add_scoped_nodes(module, visited, typ::child_type(value, node.elem)),
-        Const(node) => return self.add_scoped_nodes(module, visited, typ::child_type(value, node.elem)),
+        Slice(node) => return self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, node.elem)),
+        Buffer(node) => return self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, node.elem)),
+        Borrow(node) => return self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, node.elem)),
+        Optional(node) => return self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, node.elem)),
+        Const(node) => return self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, node.elem)),
         ErrorUnion(node) => {
             if node.err |err| {
-                try self.add_scoped_nodes(module, visited, typ::child_type(value, err));
+                try self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, err));
             }
-            return self.add_scoped_nodes(module, visited, typ::child_type(value, node.ok));
+            return self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, node.ok));
         },
         Func(node) => {
             var index = 0;
             while node.params.get(index) |param| {
                 index = index + 1;
-                try self.add_scoped_nodes(module, visited, typ::child_type(value, param));
+                try self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, param));
             }
-            return self.add_scoped_nodes(module, visited, typ::child_type(value, node.result));
+            return self.add_scoped_nodes(var r, module, types, var visited, typ::child_type(value, node.result));
         },
     }
 }
 
-fn (self: &var Emitter) add_scoped_type(
-    module: &ir::Module,
-    visited: &var map::Map<i64, bool>,
-    name: []u8
-) -> !void {
+fn (var self: Emitter) add_scoped_type(var r: mem::Region, let module: ir::Module, var visited: map::Map<i64, bool>, name: []u8) -> !void {
     if self.type_scope.contains(name) {
         return;
     }
     if module.structs.at(name) |declared| {
-        try self.insert_scoped_type(name);
+        self.insert_scoped_type(var r, name);
         var field_index = 0;
         while declared.fields.get(field_index) |field| {
             field_index = field_index + 1;
-            try self.visit_scope_type(module, visited, field.type_name);
+            try self.visit_scope_type(var r, module, var visited, field.type_name);
         }
         return;
     }
     if module.unions.at(name) |declared| {
-        try self.insert_scoped_type(name);
+        self.insert_scoped_type(var r, name);
         var variant_index = 0;
         while declared.variants.key_at(variant_index) |variant_name| {
             variant_index = variant_index + 1;
             if declared.variants.get(variant_name) |variant| {
-                try self.visit_scope_type(module, visited, variant.payload);
+                try self.visit_scope_type(var r, module, var visited, variant.payload);
             }
         }
     }
     return;
 }
 
-fn (self: &var Emitter) insert_scoped_type(name: []u8) -> !void {
-    let retained_name = try self.names.intern(name);
-    let retained = ir::name_text(&self.names, retained_name);
-    let bytes = retained.as_bytes();
-    return self.type_scope.insert(self.allocator, bytes, true);
+fn (var self: Emitter) insert_scoped_type(var r: mem::Region, name: []u8) -> void {
+    let _ = self.type_scope.put(var r, name, true);
+    return;
 }
 
-fn (self: &Emitter) in_type_scope(name: []u8) -> bool {
+fn (let self: Emitter) in_type_scope(name: []u8) -> bool {
     return !self.split or self.type_scope.contains(name);
 }

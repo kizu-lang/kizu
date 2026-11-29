@@ -1,5 +1,106 @@
-import compiler::internal::ir;
+import std::arena;
 import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+pub struct Sym {
+    id: i64,
+}
+
+fn empty_sym() -> Sym {
+    return Sym { id: 0 };
+}
+
+fn sym_id(sym: Sym) -> i64 {
+    return sym.id;
+}
+
+fn is_empty_sym(sym: Sym) -> bool {
+    return sym.id == 0;
+}
+
+fn same_sym(left: Sym, right: Sym) -> bool {
+    return left.id == right.id;
+}
+
+pub struct SymTable {
+    texts: arena::Arena<string::String>,
+    handles: array::Array<arena::Handle<string::String>>,
+    by_text: map::Map<[]u8, i64>,
+    empty: arena::Handle<string::String>,
+}
+
+fn new_sym_table(var mem_r: mem::Region) -> SymTable {
+    var texts = arena::in_region<string::String>(var mem_r);
+    let empty_str = string::in_region(var mem_r);
+    let empty = texts.add_in(var mem_r, move empty_str);
+    var handles = array::in_region<arena::Handle<string::String>>(var mem_r);
+    handles.push(var mem_r, empty);
+    return SymTable {
+        texts: move texts,
+        handles: move handles,
+        by_text: map::in_region<[]u8, i64>(var mem_r),
+        empty: empty
+    };
+}
+
+fn (var self: SymTable) intern(var mem_r: mem::Region, bytes: []u8) -> Sym {
+    if mem::len(bytes) == 0 {
+        return empty_sym();
+    }
+    if self.by_text.get(bytes) |id| {
+        return Sym { id: id };
+    }
+    let id = self.handles.len();
+    let copied = string::from_bytes_in(var mem_r, bytes);
+    let handle = self.texts.add_in(var mem_r, move copied);
+    self.handles.push(var mem_r, handle);
+    let _ = self.by_text.put(var mem_r, bytes, id);
+    return Sym { id: id };
+}
+
+fn (let self: SymTable) lookup(bytes: []u8) -> ?Sym {
+    if mem::len(bytes) == 0 {
+        return empty_sym();
+    }
+    if self.by_text.get(bytes) |id| {
+        return Sym { id: id };
+    }
+    return null;
+}
+
+fn sym_text(syms: &SymTable, sym: Sym) -> &string::String {
+    let handle = syms.handles.get(sym.id) orelse syms.empty;
+    return syms.texts.at(handle);
+}
+
+fn append_i64_in(var mem_r: mem::Region, var out: string::String, value: i64) -> void {
+    if value == 0 {
+        out.append_byte_in(var mem_r, '0');
+        return;
+    }
+    var digits = [24]u8{};
+    var pos = 24;
+    let negative = value < 0;
+    var cur = value;
+    while cur != 0 {
+        var rem = cur % 10;
+        if rem < 0 {
+            rem = 0 - rem;
+        }
+        pos = pos - 1;
+        digits[pos] = cast<u8>(48 + rem);
+        cur = cur / 10;
+    }
+    if negative {
+        pos = pos - 1;
+        digits[pos] = '-';
+    }
+    let slice = digits.as_bytes();
+    out.append_bytes_in(var mem_r, slice[pos..24]);
+    return;
+}
 
 pub enum Arch {
     Arm64,
@@ -238,7 +339,7 @@ pub struct MInst {
     pub width: i64,
     pub signed: bool,
     pub cond: Cond,
-    pub sym: ir::Name,
+    pub sym: Sym,
     pub vec: i64,
 }
 
@@ -255,7 +356,7 @@ pub fn blank(op: MOp) -> MInst {
         width: 8,
         signed: false,
         cond: Cond::Eq,
-        sym: ir::empty_name(),
+        sym: empty_sym(),
         vec: 0
     };
 }
@@ -348,11 +449,11 @@ pub struct MFunction {
     pub c_return: bool,
 }
 
-pub fn new_function(allocator: Allocator) -> MFunction {
+pub fn new_function(var mem_r: mem::Region) -> MFunction {
     return MFunction {
-        blocks: array::new<MBlock>(allocator),
-        copies: array::new<Copy>(allocator),
-        slots: array::new<Slot>(allocator),
+        blocks: array::in_region<MBlock>(var mem_r),
+        copies: array::in_region<Copy>(var mem_r),
+        slots: array::in_region<Slot>(var mem_r),
         vregs: 0,
         out_words: 0,
         ret_words: 0,
@@ -362,12 +463,10 @@ pub fn new_function(allocator: Allocator) -> MFunction {
     };
 }
 
-pub fn (self: &var MFunction) reset(allocator: Allocator) -> void {
-    while self.blocks.pop() |block| {
-        block.insts.deinit(allocator);
-    }
-    self.copies.clear(allocator);
-    self.slots.clear(allocator);
+pub fn (var self: MFunction) reset(var mem_r: mem::Region) -> void {
+    self.blocks = array::in_region<MBlock>(var mem_r);
+    self.copies.clear(mem::page_allocator());
+    self.slots.clear(mem::page_allocator());
     self.vregs = 0;
     self.out_words = 0;
     self.ret_words = 0;
@@ -377,11 +476,11 @@ pub fn (self: &var MFunction) reset(allocator: Allocator) -> void {
     return;
 }
 
-pub fn (self: &MBlock) fails() -> bool {
+pub fn (let self: MBlock) fails() -> bool {
     return self.cold and self.term == Term::Stop;
 }
 
-pub fn (self: &MFunction) returns_from_calls() -> bool {
+pub fn (let self: MFunction) returns_from_calls() -> bool {
     if !self.calls {
         return false;
     }
@@ -402,7 +501,7 @@ pub fn (self: &MFunction) returns_from_calls() -> bool {
     return false;
 }
 
-pub fn (self: &MFunction) reads_inarg() -> bool {
+pub fn (let self: MFunction) reads_inarg() -> bool {
     var index = 0;
     while self.blocks.at(index) |block| {
         index = index + 1;
@@ -417,7 +516,7 @@ pub fn (self: &MFunction) reads_inarg() -> bool {
     return false;
 }
 
-pub fn (self: &MFunction) has_live_slots() -> bool {
+pub fn (let self: MFunction) has_live_slots() -> bool {
     var slot_index = 0;
     while self.slots.at(slot_index) |slot| {
         slot_index = slot_index + 1;
@@ -428,7 +527,7 @@ pub fn (self: &MFunction) has_live_slots() -> bool {
     return false;
 }
 
-pub fn (self: &var MFunction) place_slots(start: i64) -> i64 {
+pub fn (var self: MFunction) place_slots(start: i64) -> i64 {
     var offset = start;
     var slot_index = 0;
     while self.slots.at_mut(slot_index) |slot| {
@@ -444,10 +543,11 @@ pub fn (self: &var MFunction) place_slots(start: i64) -> i64 {
     return offset;
 }
 
-pub fn (self: &var MFunction) add_block(allocator: Allocator) -> !i64 {
+pub fn (var self: MFunction) add_block(var mem_r: mem::Region) -> i64 {
     let index = self.blocks.len();
-    try self.blocks.append(allocator, MBlock {
-        insts: array::new<MInst>(allocator),
+    let insts = array::in_region<MInst>(var mem_r);
+    self.blocks.push(var mem_r, MBlock {
+        insts: move insts,
         term: Term::Open,
         cond: Cond::Eq,
         treg: reg_none(),
@@ -458,19 +558,19 @@ pub fn (self: &var MFunction) add_block(allocator: Allocator) -> !i64 {
     return index;
 }
 
-pub fn (self: &var MFunction) new_vreg() -> i64 {
+pub fn (var self: MFunction) new_vreg() -> i64 {
     let reg = first_vreg() + self.vregs;
     self.vregs = self.vregs + 1;
     return reg;
 }
 
-pub fn (self: &var MFunction) new_vregs(count: i64) -> i64 {
+pub fn (var self: MFunction) new_vregs(count: i64) -> i64 {
     let first = first_vreg() + self.vregs;
     self.vregs = self.vregs + count;
     return first;
 }
 
-pub fn (self: &var MFunction) add_slot(allocator: Allocator, size: i64, align: i64) -> !i64 {
+pub fn (var self: MFunction) add_slot(var mem_r: mem::Region, size: i64, align: i64) -> i64 {
     let index = self.slots.len();
     var rounded = size;
     if rounded < 1 {
@@ -480,25 +580,25 @@ pub fn (self: &var MFunction) add_slot(allocator: Allocator, size: i64, align: i
     if aligned < 1 {
         aligned = 1;
     }
-    try self.slots.append(allocator, Slot { size: rounded, align: aligned, offset: 0 });
+    self.slots.push(var mem_r, Slot { size: rounded, align: aligned, offset: 0 });
     return index;
 }
 
-pub fn (self: &var MFunction) emit(allocator: Allocator, block: i64, inst: MInst) -> !void {
+pub fn (var self: MFunction) emit(var mem_r: mem::Region, block: i64, inst: MInst) -> void {
     if self.blocks.at_mut(block) |node| {
-        try node.insts.append(allocator, inst);
+        node.insts.push(var mem_r, inst);
     }
     return;
 }
 
-pub fn (self: &MFunction) ended(block: i64) -> bool {
+pub fn (let self: MFunction) ended(block: i64) -> bool {
     if self.blocks.at(block) |node| {
         return node.term != Term::Open;
     }
     return true;
 }
 
-pub fn (self: &var MFunction) end(block: i64, term: Term, cond: Cond, treg: i64, succ0: i64, succ1: i64) -> void {
+pub fn (var self: MFunction) end(block: i64, term: Term, cond: Cond, treg: i64, succ0: i64, succ1: i64) -> void {
     if self.blocks.at_mut(block) |node| {
         node.term = term;
         node.cond = cond;
@@ -509,7 +609,7 @@ pub fn (self: &var MFunction) end(block: i64, term: Term, cond: Cond, treg: i64,
     return;
 }
 
-pub fn (self: &MFunction) successor(block: i64, position: i64) -> i64 {
+pub fn (let self: MFunction) successor(block: i64, position: i64) -> i64 {
     if self.blocks.at(block) |node| {
         if position == 0 {
             return node.succ0;
@@ -521,63 +621,63 @@ pub fn (self: &MFunction) successor(block: i64, position: i64) -> i64 {
     return 0 - 1;
 }
 
-pub fn reads(inst: &MInst, out: &var array::Array<i64>, allocator: Allocator, copies: &array::Array<Copy>) -> !void {
-    out.clear(allocator);
+pub fn reads(let inst: MInst, var out: array::Array<i64>, var mem_r: mem::Region, let copies: array::Array<Copy>) -> void {
+    out.clear(mem::page_allocator());
     match inst.op {
-        Mov => try add_read(allocator, out, inst.rn),
+        Mov => add_read(var mem_r, var out, inst.rn),
         MovImm => {},
-        Add => try add_two(allocator, out, inst.rn, inst.rm),
-        Sub => try add_two(allocator, out, inst.rn, inst.rm),
-        Mul => try add_two(allocator, out, inst.rn, inst.rm),
-        SDiv => try add_two(allocator, out, inst.rn, inst.rm),
-        UDiv => try add_two(allocator, out, inst.rn, inst.rm),
-        And => try add_two(allocator, out, inst.rn, inst.rm),
-        Orr => try add_two(allocator, out, inst.rn, inst.rm),
-        Eor => try add_two(allocator, out, inst.rn, inst.rm),
-        Lsl => try add_two(allocator, out, inst.rn, inst.rm),
-        Lsr => try add_two(allocator, out, inst.rn, inst.rm),
-        Asr => try add_two(allocator, out, inst.rn, inst.rm),
-        AddImm => try add_read(allocator, out, inst.rn),
-        SubImm => try add_read(allocator, out, inst.rn),
-        LslImm => try add_read(allocator, out, inst.rn),
-        LsrImm => try add_read(allocator, out, inst.rn),
-        AsrImm => try add_read(allocator, out, inst.rn),
+        Add => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Sub => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Mul => add_two(var mem_r, var out, inst.rn, inst.rm),
+        SDiv => add_two(var mem_r, var out, inst.rn, inst.rm),
+        UDiv => add_two(var mem_r, var out, inst.rn, inst.rm),
+        And => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Orr => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Eor => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Lsl => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Lsr => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Asr => add_two(var mem_r, var out, inst.rn, inst.rm),
+        AddImm => add_read(var mem_r, var out, inst.rn),
+        SubImm => add_read(var mem_r, var out, inst.rn),
+        LslImm => add_read(var mem_r, var out, inst.rn),
+        LsrImm => add_read(var mem_r, var out, inst.rn),
+        AsrImm => add_read(var mem_r, var out, inst.rn),
         MSub => {
-            try add_two(allocator, out, inst.rn, inst.rm);
-            try add_read(allocator, out, inst.ra);
+            add_two(var mem_r, var out, inst.rn, inst.rm);
+            add_read(var mem_r, var out, inst.ra);
         },
         MAdd => {
-            try add_two(allocator, out, inst.rn, inst.rm);
-            try add_read(allocator, out, inst.ra);
+            add_two(var mem_r, var out, inst.rn, inst.rm);
+            add_read(var mem_r, var out, inst.ra);
         },
-        AddShift => try add_two(allocator, out, inst.rn, inst.rm),
-        SubShift => try add_two(allocator, out, inst.rn, inst.rm),
-        AddLsr => try add_two(allocator, out, inst.rn, inst.rm),
-        SMulH => try add_two(allocator, out, inst.rn, inst.rm),
-        UMulH => try add_two(allocator, out, inst.rn, inst.rm),
-        AndImm => try add_read(allocator, out, inst.rn),
-        TstImm => try add_read(allocator, out, inst.rn),
-        Neg => try add_read(allocator, out, inst.rn),
-        Mvn => try add_read(allocator, out, inst.rn),
-        Extend => try add_read(allocator, out, inst.rn),
-        Cmp => try add_two(allocator, out, inst.rn, inst.rm),
-        CmpImm => try add_read(allocator, out, inst.rn),
-        CmnImm => try add_read(allocator, out, inst.rn),
+        AddShift => add_two(var mem_r, var out, inst.rn, inst.rm),
+        SubShift => add_two(var mem_r, var out, inst.rn, inst.rm),
+        AddLsr => add_two(var mem_r, var out, inst.rn, inst.rm),
+        SMulH => add_two(var mem_r, var out, inst.rn, inst.rm),
+        UMulH => add_two(var mem_r, var out, inst.rn, inst.rm),
+        AndImm => add_read(var mem_r, var out, inst.rn),
+        TstImm => add_read(var mem_r, var out, inst.rn),
+        Neg => add_read(var mem_r, var out, inst.rn),
+        Mvn => add_read(var mem_r, var out, inst.rn),
+        Extend => add_read(var mem_r, var out, inst.rn),
+        Cmp => add_two(var mem_r, var out, inst.rn, inst.rm),
+        CmpImm => add_read(var mem_r, var out, inst.rn),
+        CmnImm => add_read(var mem_r, var out, inst.rn),
         CSet => {},
-        CSel => try add_two(allocator, out, inst.rn, inst.rm),
-        CSInc => try add_two(allocator, out, inst.rn, inst.rm),
-        Load => try add_read(allocator, out, inst.rn),
-        Store => try add_two(allocator, out, inst.rd, inst.rn),
-        LoadIdx => try add_two(allocator, out, inst.rn, inst.rm),
+        CSel => add_two(var mem_r, var out, inst.rn, inst.rm),
+        CSInc => add_two(var mem_r, var out, inst.rn, inst.rm),
+        Load => add_read(var mem_r, var out, inst.rn),
+        Store => add_two(var mem_r, var out, inst.rd, inst.rn),
+        LoadIdx => add_two(var mem_r, var out, inst.rn, inst.rm),
         StoreIdx => {
-            try add_two(allocator, out, inst.rd, inst.rn);
-            try add_read(allocator, out, inst.rm);
+            add_two(var mem_r, var out, inst.rd, inst.rn);
+            add_read(var mem_r, var out, inst.rm);
         },
         FrameAddr => {},
         SymAddr => {},
         GotAddr => {},
         Call => {},
-        CallReg => try add_read(allocator, out, inst.rn),
+        CallReg => add_read(var mem_r, var out, inst.rn),
         Trap => {},
         ParCopy => {
             var index = 0;
@@ -585,45 +685,45 @@ pub fn reads(inst: &MInst, out: &var array::Array<i64>, allocator: Allocator, co
                 let copy = copies.get_or_panic(inst.slot + index);
                 index = index + 1;
                 if !copy.src_imm {
-                    try add_read(allocator, out, copy.src);
+                    add_read(var mem_r, var out, copy.src);
                 }
             }
         },
-        VDup => try add_read(allocator, out, inst.rn),
-        VIns => try add_read(allocator, out, inst.rn),
-        VLdp => try add_read(allocator, out, inst.rn),
-        VLdr => try add_read(allocator, out, inst.rn),
-        FBin => try add_two(allocator, out, inst.rn, inst.rm),
-        FBinMem => try add_two(allocator, out, inst.rn, inst.rm),
+        VDup => add_read(var mem_r, var out, inst.rn),
+        VIns => add_read(var mem_r, var out, inst.rn),
+        VLdp => add_read(var mem_r, var out, inst.rn),
+        VLdr => add_read(var mem_r, var out, inst.rn),
+        FBin => add_two(var mem_r, var out, inst.rn, inst.rm),
+        FBinMem => add_two(var mem_r, var out, inst.rn, inst.rm),
         FBinMemIdx => {
-            try add_two(allocator, out, inst.rn, inst.rm);
-            try add_read(allocator, out, inst.ra);
+            add_two(var mem_r, var out, inst.rn, inst.rm);
+            add_read(var mem_r, var out, inst.ra);
         },
-        FUn => try add_read(allocator, out, inst.rn),
+        FUn => add_read(var mem_r, var out, inst.rn),
         FMAdd => {
-            try add_two(allocator, out, inst.rn, inst.rm);
-            try add_read(allocator, out, inst.ra);
+            add_two(var mem_r, var out, inst.rn, inst.rm);
+            add_read(var mem_r, var out, inst.ra);
         },
-        FCmp => try add_two(allocator, out, inst.rn, inst.rm),
-        FCvt => try add_read(allocator, out, inst.rn),
-        FToInt => try add_read(allocator, out, inst.rn),
-        IntToF => try add_read(allocator, out, inst.rn),
-        FArg => try add_read(allocator, out, inst.rn),
+        FCmp => add_two(var mem_r, var out, inst.rn, inst.rm),
+        FCvt => add_read(var mem_r, var out, inst.rn),
+        FToInt => add_read(var mem_r, var out, inst.rn),
+        IntToF => add_read(var mem_r, var out, inst.rn),
+        FArg => add_read(var mem_r, var out, inst.rn),
         _ => {},
     }
     return;
 }
 
-fn add_read(allocator: Allocator, out: &var array::Array<i64>, reg: i64) -> !void {
+fn add_read(var mem_r: mem::Region, var out: array::Array<i64>, reg: i64) -> void {
     if reg >= 0 {
-        try out.append(allocator, reg);
+        out.push(var mem_r, reg);
     }
     return;
 }
 
-fn add_two(allocator: Allocator, out: &var array::Array<i64>, a: i64, b: i64) -> !void {
-    try add_read(allocator, out, a);
-    return add_read(allocator, out, b);
+fn add_two(var mem_r: mem::Region, var out: array::Array<i64>, a: i64, b: i64) -> void {
+    add_read(var mem_r, var out, a);
+    return add_read(var mem_r, var out, b);
 }
 
 pub fn writes_rd(op: MOp) -> bool {

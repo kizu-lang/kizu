@@ -2,7 +2,6 @@ import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import std::array;
-import std::fmt;
 import std::mem;
 import std::string;
 
@@ -10,6 +9,14 @@ pub enum Format {
     MachO,
     Elf,
     Coff,
+}
+
+fn copy_diagnostic_text(allocator: Allocator, var out: string::String, let failed: diagnostic::Diagnostic) -> !void {
+    if failed.category.len() > 0 {
+        try out.append_string(allocator, &failed.category);
+        try out.append_bytes(allocator, ": ");
+    }
+    return out.append_string(allocator, &failed.message);
 }
 
 pub fn emit_object(
@@ -21,14 +28,56 @@ pub fn emit_object(
     known: []u8,
     out: &var string::String
 ) -> !?diagnostic::Diagnostic {
-    var sink = new_out(allocator, format);
-    defer sink.deinit(allocator);
+    var error_message = string::new(allocator);
+    defer error_message.deinit(allocator);
+    var has_error = false;
+    region mem_r(mem::allocator_backing(allocator)) {
+        var sink = new_out(var mem_r, format);
+        let x86 = is_x86(arch);
+        sink.obj.x86 = x86;
+        if format == Format::Elf and !x86 {
+            reuse.enabled = false;
+        }
+        if try emit_into(var mem_r, allocator, module, arch, format, var reuse, known, var sink) |failed| {
+            defer failed.deinit(allocator);
+            try copy_diagnostic_text(allocator, var error_message, failed);
+            has_error = true;
+        } else if sink.obj.failure.len() > 0 {
+            var prefix = "arm64 error: no encoding for ";
+            if x86 {
+                prefix = "amd64 error: no encoding for ";
+            }
+            try error_message.append_bytes(allocator, prefix);
+            try error_message.append_string(allocator, &sink.obj.failure);
+            has_error = true;
+        } else {
+            try out.append_string(allocator, &sink.file);
+        }
+    }
+    if has_error {
+        let bytes = error_message.as_bytes();
+        return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), bytes);
+    }
+    return null;
+}
+
+pub fn emit_object_in_region(
+    var mem_r: mem::Region,
+    allocator: Allocator,
+    let module: ir::Module,
+    arch: Arch,
+    format: Format,
+    var reuse: Reuse,
+    known: []u8,
+    var out: string::String
+) -> !?diagnostic::Diagnostic {
+    var sink = new_out(var mem_r, format);
     let x86 = is_x86(arch);
     sink.obj.x86 = x86;
     if format == Format::Elf and !x86 {
         reuse.enabled = false;
     }
-    if try emit_into(allocator, module, arch, format, reuse, known, &var sink) |failed| {
+    if try emit_into(var mem_r, allocator, module, arch, format, var reuse, known, var sink) |failed| {
         return move failed;
     }
     if sink.obj.failure.len() > 0 {
@@ -36,13 +85,12 @@ pub fn emit_object(
         if x86 {
             prefix = "amd64 error: no encoding for ";
         }
-        var message = try string::from_bytes(allocator, prefix);
-        defer message.deinit(allocator);
-        try message.append_string(allocator, &sink.obj.failure);
+        var message = string::from_bytes_in(var mem_r, prefix);
+        message.append_string_in(var mem_r, sink.obj.failure);
         let bytes = message.as_bytes();
         return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), bytes);
     }
-    try out.append_string(allocator, &sink.file);
+    out.append_string_in(var mem_r, sink.file);
     return null;
 }
 
@@ -51,30 +99,21 @@ pub struct Out {
     obj: Obj,
 }
 
-fn new_out(allocator: Allocator, format: Format) -> Out {
-    return Out { file: string::new(allocator), obj: new_obj(allocator, format) };
+fn new_out(var mem_r: mem::Region, format: Format) -> Out {
+    return Out { file: string::in_region(var mem_r), obj: new_obj(var mem_r, format) };
 }
 
-fn (self: &var Out) word(allocator: Allocator, value: i64, what: []u8) -> !void {
-    return self.obj.word(allocator, value, what);
+fn (var self: Out) word(var mem_r: mem::Region, value: i64, what: []u8) -> void {
+    return self.obj.word(var mem_r, value, what);
 }
 
-fn emit_into(
-    allocator: Allocator,
-    module: &ir::Module,
-    arch: Arch,
-    format: Format,
-    reuse: &var Reuse,
-    known: []u8,
-    out: &var Out
-) -> !?diagnostic::Diagnostic {
-    var selector = try new_selector(allocator, arch);
-    defer selector.deinit(allocator);
-    try selector.index_functions(module);
-    try selector.shapes.cover(allocator, module);
+fn emit_into(var mem_r: mem::Region, allocator: Allocator, let module: ir::Module, arch: Arch, format: Format, var reuse: Reuse, known: []u8, var out: Out) -> !?diagnostic::Diagnostic {
+    var selector = new_selector(var mem_r, allocator, arch);
+    selector.index_functions(var mem_r, module);
+    selector.shapes.cover(var mem_r, module);
     selector.stacks_variadics = format == Format::MachO;
     if arch == Arch::Amd64Windows {
-        let _ = try selector.syms.intern("____chkstk_ms");
+        let _ = selector.syms.intern(var mem_r, "____chkstk_ms");
     }
     if module.error_sets.at("std::mem::Error") |declared| {
         selector.oom = declared.tags.get("OutOfMemory") orelse 0 - 1;
@@ -90,59 +129,57 @@ fn emit_into(
             main_ret = ret;
         }
     }
-    try out.obj.enter(allocator, &var selector.syms, SectionKind::Text);
-    var order = try callee_first(allocator, module, &selector);
-    defer order.deinit(allocator);
-    var inliner = new_inliner(allocator);
-    defer inliner.deinit(allocator);
+    out.obj.enter(var mem_r, var selector.syms, SectionKind::Text);
+    var order = callee_first(var mem_r, module, selector);
+    var inliner = new_inliner(var mem_r);
     var position = 0;
     while order.get(position) |index| {
         position = position + 1;
         let function = module.functions.get_or_panic(index);
         let function_node = module.function_nodes.at(function.node);
         let name = function_node.name;
-        let symbol = try selector.function_symbol(module, name);
-        let c_symbol = try selector.export_symbol(module, function_node);
+        let symbol = selector.function_symbol(var mem_r, module, name);
+        let c_symbol = selector.export_symbol(var mem_r, module, function_node);
         let thunk = selector.export_has_thunk(module, function_node);
         var exported = c_symbol;
         if thunk {
-            exported = ir::empty_name();
+            exported = empty_sym();
         }
-        if try selector.select_function(module, function) |failed| {
+        if try selector.select_function(var mem_r, module, function) |failed| {
             return move failed;
         }
-        try emit_selected(allocator, out, &var selector, &var inliner, reuse, known, symbol, exported, arch, format);
+        try emit_selected(var mem_r, allocator, var out, var selector, var inliner, var reuse, known, symbol, exported, arch, format);
         if thunk {
-            try selector.select_export_thunk(module, function_node);
-            let thunk_symbol = try selector.export_thunk_symbol(module, name);
-            try emit_selected(allocator, out, &var selector, &var inliner, reuse, known, thunk_symbol, c_symbol, arch, format);
+            selector.select_export_thunk(var mem_r, module, function_node);
+            let thunk_symbol = selector.export_thunk_symbol(var mem_r, module, name);
+            try emit_selected(var mem_r, allocator, var out, var selector, var inliner, var reuse, known, thunk_symbol, c_symbol, arch, format);
         }
     }
     if selector.main_wraps {
-        if try selector.select_main_wrapper(module, main_ret) |failed| {
+        if try selector.select_main_wrapper(var mem_r, module, main_ret) |failed| {
             return move failed;
         }
-        let main_symbol = try selector.syms.intern("_main");
-        try emit_selected(allocator, out, &var selector, &var inliner, reuse, known, main_symbol, ir::empty_name(), arch, format);
+        let main_symbol = selector.syms.intern(var mem_r, "_main");
+        try emit_selected(var mem_r, allocator, var out, var selector, var inliner, var reuse, known, main_symbol, empty_sym(), arch, format);
     }
     if selector.invokes {
-        try selector.select_thread_invoke(false, false, 0);
-        let invoke_symbol = try selector.invoke_symbol(false, false, 0);
-        try emit_selected(allocator, out, &var selector, &var inliner, reuse, known, invoke_symbol, ir::empty_name(), arch, format);
+        selector.select_thread_invoke(var mem_r, false, false, 0);
+        let invoke_symbol = selector.invoke_symbol(var mem_r, false, false, 0);
+        try emit_selected(var mem_r, allocator, var out, var selector, var inliner, var reuse, known, invoke_symbol, empty_sym(), arch, format);
     }
     if selector.state_invokes {
-        try selector.select_thread_invoke(false, true, 0);
-        let invoke_symbol = try selector.invoke_symbol(false, true, 0);
-        try emit_selected(allocator, out, &var selector, &var inliner, reuse, known, invoke_symbol, ir::empty_name(), arch, format);
+        selector.select_thread_invoke(var mem_r, false, true, 0);
+        let invoke_symbol = selector.invoke_symbol(var mem_r, false, true, 0);
+        try emit_selected(var mem_r, allocator, var out, var selector, var inliner, var reuse, known, invoke_symbol, empty_sym(), arch, format);
     }
     if selector.shared_invoke_mask != 0 {
         for 0..10 |kind| {
             for 0..2 |st| {
                 let states = st == 1;
                 if (selector.shared_invoke_mask & shared_invoke_bit(states, kind)) != 0 {
-                    try selector.select_thread_invoke(true, states, kind);
-                    let invoke_symbol = try selector.invoke_symbol(true, states, kind);
-                    try emit_selected(allocator, out, &var selector, &var inliner, reuse, known, invoke_symbol, ir::empty_name(), arch, format);
+                    selector.select_thread_invoke(var mem_r, true, states, kind);
+                    let invoke_symbol = selector.invoke_symbol(var mem_r, true, states, kind);
+                    try emit_selected(var mem_r, allocator, var out, var selector, var inliner, var reuse, known, invoke_symbol, empty_sym(), arch, format);
                 }
             }
         }
@@ -150,131 +187,112 @@ fn emit_into(
     var task_index = 0;
     while selector.task_invokes.get(task_index) |state_type| {
         task_index = task_index + 1;
-        if try selector.select_task_invoke(module, state_type) |failed| {
+        if try selector.select_task_invoke(var mem_r, module, state_type) |failed| {
             return move failed;
         }
-        let task_symbol = try selector.task_invoke_symbol(module, state_type);
-        try emit_selected(allocator, out, &var selector, &var inliner, reuse, known, task_symbol, ir::empty_name(), arch, format);
+        let task_symbol = selector.task_invoke_symbol(var mem_r, module, state_type);
+        try emit_selected(var mem_r, allocator, var out, var selector, var inliner, var reuse, known, task_symbol, empty_sym(), arch, format);
     }
     if selector.main_wraps {
-        try write_error_names(allocator, module, &var selector, out);
+        write_error_names(var mem_r, module, var selector, var out);
     }
     if selector.table_starts.len() > 0 {
-        try write_tables(allocator, &var selector, out);
+        write_tables(var mem_r, var selector, var out);
     }
     if selector.literals.len() > 0 {
-        try write_literal_bytes(allocator, &var selector, &var out.obj);
+        write_literal_bytes(var mem_r, var selector, var out.obj);
     }
     if format == Format::Elf {
-        try out.obj.enter(allocator, &var selector.syms, SectionKind::Note);
-        try out.obj.write_elf(allocator, &selector.syms, &var out.file);
+        out.obj.enter(var mem_r, var selector.syms, SectionKind::Note);
+        out.obj.write_elf(var mem_r, selector.syms, var out.file);
     } else if format == Format::Coff {
-        try out.obj.write_coff(allocator, &selector.syms, &var out.file);
+        out.obj.write_coff(var mem_r, selector.syms, var out.file);
     } else {
-        try out.obj.write_macho(allocator, &selector.syms, 0, &var out.file);
+        out.obj.write_macho(var mem_r, selector.syms, 0, var out.file);
     }
     return null;
 }
 
-fn emit_selected(
-    allocator: Allocator,
-    out: &var Out,
-    selector: &var Selector,
-    inliner: &var Inliner,
-    reuse: &var Reuse,
-    known: []u8,
-    symbol: ir::Name,
-    exported: ir::Name,
-    arch: Arch,
-    format: Format
-) -> !void {
+fn emit_selected(var mem_r: mem::Region, allocator: Allocator, var out: Out, var selector: Selector, var inliner: Inliner, var reuse: Reuse, known: []u8, symbol: Sym, exported: Sym, arch: Arch, format: Format) -> !void {
     selector.mark_cold_blocks();
-    var func = try clone_function(allocator, &selector.func);
-    defer func.deinit(allocator);
-    try inliner.inline_into(allocator, &var func, symbol);
-    try inliner.remember(allocator, &func, symbol);
-    var key = string::new(allocator);
-    defer key.deinit(allocator);
-    if reuse.enabled {
-        let salt = reuse.salt.as_bytes();
-        try function_key(allocator, &func, symbol, exported, &selector.syms, arch, format, salt, &var key);
-        let key_bytes = key.as_bytes();
-        if reuse.reusable(key_bytes, known, &selector.syms) |span| {
-            try begin_symbol(allocator, out, &func, symbol, exported, &selector.syms);
-            try reuse.replay_span(allocator, &var out.obj, &selector.syms, key_bytes, known, span);
-            return out.obj.end_function(allocator);
-        }
-    }
-    let allocation = try allocate_named(allocator, &var func, arch, symbol);
-    defer allocation.deinit(allocator);
-    try begin_symbol(allocator, out, &func, symbol, exported, &selector.syms);
-    let start = out.obj.here();
-    let reloc_start = out.obj.reloc_count();
-    let symbol_start = out.obj.symbols.len();
-    if is_x86(arch) {
-        try amd64_print_function(allocator, out, &var func, &allocation, &selector.syms, arch, format);
-    } else {
-        try print_function(allocator, out, &var func, &allocation, &selector.syms);
-    }
-    if reuse.enabled and out.obj.failure.len() == 0 {
-        var record = string::new(allocator);
-        defer record.deinit(allocator);
-        if try capture(allocator, &out.obj, &selector.syms, start, reloc_start, symbol_start, &var record) {
+    region scratch(mem_r) {
+        var func = clone_function(var scratch, selector.func);
+        inliner.inline_into(var scratch, var func, symbol);
+        inliner.remember(var mem_r, func, symbol);
+        var key = string::in_region(var scratch);
+        if reuse.enabled {
+            let salt = reuse.salt.as_bytes();
+            function_key(var scratch, func, symbol, exported, selector.syms, arch, format, salt, var key);
             let key_bytes = key.as_bytes();
-            let record_bytes = record.as_bytes();
-            try reuse.keep(allocator, key_bytes, record_bytes);
+            if reuse.reusable(key_bytes, known, selector.syms) |span| {
+                begin_symbol(var mem_r, var out, func, symbol, exported, selector.syms);
+                try reuse.replay_span(var mem_r, allocator, var out.obj, selector.syms, key_bytes, known, span);
+                return out.obj.end_function(var mem_r);
+            }
         }
-        reuse.misses = reuse.misses + 1;
+        let allocation = allocate_named(var scratch, var func, arch, symbol);
+        begin_symbol(var mem_r, var out, func, symbol, exported, selector.syms);
+        let start = out.obj.here();
+        let reloc_start = out.obj.reloc_count();
+        let symbol_start = out.obj.symbols.len();
+        if is_x86(arch) {
+            amd64_print_function(var mem_r, var out, var func, allocation, selector.syms, arch, format);
+        } else {
+            print_function(var mem_r, var out, var func, allocation, selector.syms);
+        }
+        if reuse.enabled and out.obj.failure.len() == 0 {
+            var record = string::in_region(var scratch);
+            if capture(var scratch, out.obj, selector.syms, start, reloc_start, symbol_start, var record) {
+                let key_bytes = key.as_bytes();
+                let record_bytes = record.as_bytes();
+                try reuse.keep(allocator, key_bytes, record_bytes);
+            }
+            reuse.misses = reuse.misses + 1;
+        }
+        return out.obj.end_function(var mem_r);
     }
-    return out.obj.end_function(allocator);
 }
 
-fn begin_symbol(allocator: Allocator, out: &var Out, func: &MFunction, name: ir::Name, exported: ir::Name, syms: &ir::NameTable) -> !void {
-    if !ir::is_empty(exported) {
-        try out.obj.global(allocator, syms, exported);
-        try out.obj.align(allocator, 4);
-        try out.obj.define(allocator, syms, exported);
+fn begin_symbol(var mem_r: mem::Region, var out: Out, let func: MFunction, name: Sym, exported: Sym, let syms: SymTable) -> void {
+    if !is_empty_sym(exported) {
+        out.obj.global(var mem_r, syms, exported);
+        out.obj.align(var mem_r, 4);
+        out.obj.define(var mem_r, syms, exported);
     }
     if func.is_main {
-        try out.obj.global(allocator, syms, name);
+        out.obj.global(var mem_r, syms, name);
     }
-    try out.obj.align(allocator, 4);
-    try out.obj.define(allocator, syms, name);
-    return out.obj.begin_function(allocator, func.blocks.len());
+    out.obj.align(var mem_r, 4);
+    out.obj.define(var mem_r, syms, name);
+    return out.obj.begin_function(var mem_r, func.blocks.len());
 }
 
-fn write_literal_bytes(allocator: Allocator, selector: &var Selector, obj: &var Obj) -> !void {
-    try write_literals_in(allocator, selector, obj, SectionKind::Cstring, false);
-    return write_literals_in(allocator, selector, obj, SectionKind::TextConst, true);
+fn write_literal_bytes(var mem_r: mem::Region, var selector: Selector, var obj: Obj) -> void {
+    write_literals_in(var mem_r, var selector, var obj, SectionKind::Cstring, false);
+    return write_literals_in(var mem_r, var selector, var obj, SectionKind::TextConst, true);
 }
 
-fn write_literals_in(
-    allocator: Allocator,
-    selector: &var Selector,
-    obj: &var Obj,
-    section: SectionKind,
-    holding_nul: bool
-) -> !void {
+fn write_literals_in(var mem_r: mem::Region, var selector: Selector, var obj: Obj, section: SectionKind, holding_nul: bool) -> void {
     var entered = false;
     var literal_index = 0;
     while selector.literals.get(literal_index) |literal| {
         let index = literal_index;
         literal_index = literal_index + 1;
-        let held = ir::name_text(&selector.syms, literal);
+        let held = sym_text(&selector.syms, literal);
         let held_bytes = held.as_bytes();
         if has_nul(held_bytes) != holding_nul {
             continue;
         }
         if !entered {
-            try obj.enter(allocator, &var selector.syms, section);
+            obj.enter(var mem_r, var selector.syms, section);
             entered = true;
         }
-        let label = try local_label(allocator, &var selector.syms, "Lkz_str.", index);
-        try obj.define(allocator, &selector.syms, label);
-        let text = ir::name_text(&selector.syms, literal);
+        let label = local_label(var mem_r, var selector.syms, "Lkz_str.", index);
+        obj.define(var mem_r, selector.syms, label);
+        let text = sym_text(&selector.syms, literal);
         let bytes = text.as_bytes();
-        try obj.bytes(allocator, bytes);
-        try obj.datum(allocator, 0, 1);
+        obj.bytes(var mem_r, bytes);
+        obj.datum(var mem_r, 0, 1);
     }
     return;
 }
@@ -288,28 +306,27 @@ fn has_nul(bytes: []u8) -> bool {
     return false;
 }
 
-fn local_label(allocator: Allocator, syms: &var ir::NameTable, prefix: []u8, index: i64) -> !ir::Name {
-    var label = try string::from_bytes(allocator, prefix);
-    defer label.deinit(allocator);
-    try fmt::append_i64(allocator, &var label, index);
+fn local_label(var mem_r: mem::Region, var syms: SymTable, prefix: []u8, index: i64) -> Sym {
+    var label = string::from_bytes_in(var mem_r, prefix);
+    append_i64_in(var mem_r, var label, index);
     let bytes = label.as_bytes();
-    return syms.intern(bytes);
+    return syms.intern(var mem_r, bytes);
 }
 
-fn write_tables(allocator: Allocator, selector: &var Selector, sink: &var Out) -> !void {
-    try sink.obj.enter(allocator, &var selector.syms, SectionKind::TextConst);
+fn write_tables(var mem_r: mem::Region, var selector: Selector, var sink: Out) -> void {
+    sink.obj.enter(var mem_r, var selector.syms, SectionKind::TextConst);
     var table = 0;
     while selector.table_starts.get(table) |start| {
         var end = selector.table_words.len();
         if selector.table_starts.get(table + 1) |next| {
             end = next;
         }
-        try sink.obj.align(allocator, 3);
-        let label = try local_label(allocator, &var selector.syms, "Lkz_table.", table);
-        try sink.obj.define(allocator, &selector.syms, label);
+        sink.obj.align(var mem_r, 3);
+        let label = local_label(var mem_r, var selector.syms, "Lkz_table.", table);
+        sink.obj.define(var mem_r, selector.syms, label);
         table = table + 1;
         for start..end |at| {
-            try sink.obj.datum(allocator, selector.table_words.get_or_panic(at), 8);
+            sink.obj.datum(var mem_r, selector.table_words.get_or_panic(at), 8);
         }
     }
     return;
@@ -321,7 +338,7 @@ struct Frame {
     saved_at: i64,
 }
 
-fn plan_frame(func: &var MFunction, allocation: &Allocation) -> Frame {
+fn plan_frame(var func: MFunction, let allocation: Allocation) -> Frame {
     let uses_inarg = func.reads_inarg();
     var offset = round_up(func.place_slots(func.out_words * 8), 8);
     let saved_at = offset;
@@ -331,95 +348,95 @@ fn plan_frame(func: &var MFunction, allocation: &Allocation) -> Frame {
     return Frame { needed: needed, total: total, saved_at: saved_at };
 }
 
-fn print_pair(allocator: Allocator, out: &var Out, load: bool, a: i64, b: i64, base: i64, offset: i64) -> !void {
+fn print_pair(var mem_r: mem::Region, var out: Out, load: bool, a: i64, b: i64, base: i64, offset: i64) -> void {
     if offset >= 0 and offset <= 504 and offset % 8 == 0 {
-        return out.word(allocator, enc_pair(load, a, b, base, offset), "ldp/stp");
+        return out.word(var mem_r, enc_pair(load, a, b, base, offset), "ldp/stp");
     }
-    try print_mem(allocator, out, load, a, base, offset, 8, false);
-    return print_mem(allocator, out, load, b, base, offset + 8, 8, false);
+    print_mem(var mem_r, var out, load, a, base, offset, 8, false);
+    return print_mem(var mem_r, var out, load, b, base, offset + 8, 8, false);
 }
 
-fn print_saved(allocator: Allocator, out: &var Out, load: bool, saved: &array::Array<i64>, at: i64) -> !void {
+fn print_saved(var mem_r: mem::Region, var out: Out, load: bool, let saved: array::Array<i64>, at: i64) -> void {
     var index = 0;
     while index < saved.len() {
         let first = saved.get_or_panic(index);
         if index + 1 < saved.len() {
             let second = saved.get_or_panic(index + 1);
             if is_float_reg(first) == is_float_reg(second) {
-                try print_pair(allocator, out, load, first, second, reg_sp(), at + index * 8);
+                print_pair(var mem_r, var out, load, first, second, reg_sp(), at + index * 8);
                 index = index + 2;
                 continue;
             }
         }
-        try print_mem(allocator, out, load, first, reg_sp(), at + index * 8, 8, false);
+        print_mem(var mem_r, var out, load, first, reg_sp(), at + index * 8, 8, false);
         index = index + 1;
     }
     return;
 }
 
-fn print_prologue(allocator: Allocator, out: &var Out, frame: Frame, saved: &array::Array<i64>) -> !void {
+fn print_prologue(var mem_r: mem::Region, var out: Out, frame: Frame, let saved: array::Array<i64>) -> void {
     if frame.total < 4096 {
-        try rri(allocator, out, "sub", reg_sp(), reg_sp(), frame.total);
+        rri(var mem_r, var out, "sub", reg_sp(), reg_sp(), frame.total);
     } else {
-        try materialize(allocator, out, scratch_addr(), frame.total);
-        try rrr(allocator, out, "sub", reg_sp(), reg_sp(), scratch_addr());
+        materialize(var mem_r, var out, scratch_addr(), frame.total);
+        rrr(var mem_r, var out, "sub", reg_sp(), reg_sp(), scratch_addr());
     }
     let record = frame.total - 16;
     if record <= 504 {
-        try print_pair(allocator, out, false, 29, 30, reg_sp(), record);
-        try add_imm(allocator, out, 29, reg_sp(), record);
+        print_pair(var mem_r, var out, false, 29, 30, reg_sp(), record);
+        add_imm(var mem_r, var out, 29, reg_sp(), record);
     } else {
-        try add_imm(allocator, out, scratch_addr(), reg_sp(), record);
-        try print_pair(allocator, out, false, 29, 30, scratch_addr(), 0);
-        try rr(allocator, out, "mov", 29, scratch_addr());
+        add_imm(var mem_r, var out, scratch_addr(), reg_sp(), record);
+        print_pair(var mem_r, var out, false, 29, 30, scratch_addr(), 0);
+        rr(var mem_r, var out, "mov", 29, scratch_addr());
     }
-    return print_saved(allocator, out, false, saved, frame.saved_at);
+    return print_saved(var mem_r, var out, false, saved, frame.saved_at);
 }
 
-fn print_epilogue(allocator: Allocator, out: &var Out, frame: Frame, saved: &array::Array<i64>) -> !void {
-    try print_saved(allocator, out, true, saved, frame.saved_at);
+fn print_epilogue(var mem_r: mem::Region, var out: Out, frame: Frame, let saved: array::Array<i64>) -> void {
+    print_saved(var mem_r, var out, true, saved, frame.saved_at);
     let record = frame.total - 16;
     if record <= 504 {
-        try print_pair(allocator, out, true, 29, 30, reg_sp(), record);
+        print_pair(var mem_r, var out, true, 29, 30, reg_sp(), record);
     } else {
-        try add_imm(allocator, out, scratch_addr(), reg_sp(), record);
-        try print_pair(allocator, out, true, 29, 30, scratch_addr(), 0);
+        add_imm(var mem_r, var out, scratch_addr(), reg_sp(), record);
+        print_pair(var mem_r, var out, true, 29, 30, scratch_addr(), 0);
     }
     if frame.total < 4096 {
-        return rri(allocator, out, "add", reg_sp(), reg_sp(), frame.total);
+        return rri(var mem_r, var out, "add", reg_sp(), reg_sp(), frame.total);
     }
-    try materialize(allocator, out, scratch_addr(), frame.total);
-    return rrr(allocator, out, "add", reg_sp(), reg_sp(), scratch_addr());
+    materialize(var mem_r, var out, scratch_addr(), frame.total);
+    return rrr(var mem_r, var out, "add", reg_sp(), reg_sp(), scratch_addr());
 }
 
-fn rrr(allocator: Allocator, out: &var Out, op: []u8, rd: i64, rn: i64, rm: i64) -> !void {
-    return out.word(allocator, enc_rrr(op, rd, rn, rm), op);
+fn rrr(var mem_r: mem::Region, var out: Out, op: []u8, rd: i64, rn: i64, rm: i64) -> void {
+    return out.word(var mem_r, enc_rrr(op, rd, rn, rm), op);
 }
 
-fn rrr_shifted(allocator: Allocator, out: &var Out, op: []u8, inst: &MInst, shift: []u8) -> !void {
+fn rrr_shifted(var mem_r: mem::Region, var out: Out, op: []u8, let inst: MInst, shift: []u8) -> void {
     let sub = mem::equal_bytes(op, "sub");
     let lsr = mem::equal_bytes(shift, ", lsr ");
-    return out.word(allocator, enc_shifted(sub, lsr, inst.rd, inst.rn, inst.rm, inst.imm), op);
+    return out.word(var mem_r, enc_shifted(sub, lsr, inst.rd, inst.rn, inst.rm, inst.imm), op);
 }
 
-fn rri(allocator: Allocator, out: &var Out, op: []u8, rd: i64, rn: i64, imm: i64) -> !void {
-    return out.word(allocator, enc_rri(op, rd, rn, imm), op);
+fn rri(var mem_r: mem::Region, var out: Out, op: []u8, rd: i64, rn: i64, imm: i64) -> void {
+    return out.word(var mem_r, enc_rri(op, rd, rn, imm), op);
 }
 
-fn rr(allocator: Allocator, out: &var Out, op: []u8, rd: i64, rn: i64) -> !void {
-    return out.word(allocator, enc_rr(op, rd, rn), op);
+fn rr(var mem_r: mem::Region, var out: Out, op: []u8, rd: i64, rn: i64) -> void {
+    return out.word(var mem_r, enc_rr(op, rd, rn), op);
 }
 
-fn move_wide(allocator: Allocator, out: &var Out, op: []u8, rd: i64, base: i64, chunk: i64, shift: i64) -> !void {
-    return out.word(allocator, enc_move_wide(base, rd, chunk, shift), op);
+fn move_wide(var mem_r: mem::Region, var out: Out, op: []u8, rd: i64, base: i64, chunk: i64, shift: i64) -> void {
+    return out.word(var mem_r, enc_move_wide(base, rd, chunk, shift), op);
 }
 
-fn materialize(allocator: Allocator, out: &var Out, rd: i64, imm: i64) -> !void {
+fn materialize(var mem_r: mem::Region, var out: Out, rd: i64, imm: i64) -> void {
     if imm >= 0 and imm < 65536 {
-        return move_wide(allocator, out, "mov", rd, movz(), imm, 0);
+        return move_wide(var mem_r, var out, "mov", rd, movz(), imm, 0);
     }
     if imm < 0 and imm >= 0 - 65536 {
-        return move_wide(allocator, out, "mov", rd, movn(), ~imm, 0);
+        return move_wide(var mem_r, var out, "mov", rd, movn(), ~imm, 0);
     }
     var ones = 0;
     var zeros = 0;
@@ -446,16 +463,16 @@ fn materialize(allocator: Allocator, out: &var Out, rd: i64, imm: i64) -> !void 
             first = false;
             if inverted {
                 let printed = (~part) & 65535;
-                try move_wide(allocator, out, "movn", rd, movn(), printed, chunk * 16);
+                move_wide(var mem_r, var out, "movn", rd, movn(), printed, chunk * 16);
             } else {
-                try move_wide(allocator, out, "movz", rd, movz(), part, chunk * 16);
+                move_wide(var mem_r, var out, "movz", rd, movz(), part, chunk * 16);
             }
         } else {
-            try move_wide(allocator, out, "movk", rd, movk(), part, chunk * 16);
+            move_wide(var mem_r, var out, "movk", rd, movk(), part, chunk * 16);
         }
     }
     if first {
-        return move_wide(allocator, out, "movn", rd, movn(), 0, 0);
+        return move_wide(var mem_r, var out, "movn", rd, movn(), 0, 0);
     }
     return;
 }
@@ -521,57 +538,51 @@ fn mem_op(load: bool, width: i64, signed: bool, unscaled: bool) -> []u8 {
     return "strb";
 }
 
-fn print_mem(allocator: Allocator, out: &var Out, load: bool, data: i64, base: i64, offset: i64, width: i64, signed: bool) -> !void {
+fn print_mem(var mem_r: mem::Region, var out: Out, load: bool, data: i64, base: i64, offset: i64, width: i64, signed: bool) -> void {
     var at_base = base;
     var at_offset = offset;
     let scaled = offset >= 0 and offset % width == 0 and offset / width < 4096;
     let unscaled = offset >= 0 - 256 and offset < 256;
     if !scaled and !unscaled {
-        try materialize(allocator, out, scratch_addr(), offset);
-        try rrr(allocator, out, "add", scratch_addr(), base, scratch_addr());
+        materialize(var mem_r, var out, scratch_addr(), offset);
+        rrr(var mem_r, var out, "add", scratch_addr(), base, scratch_addr());
         at_base = scratch_addr();
         at_offset = 0;
     }
     let use_unscaled = !(at_offset >= 0 and at_offset % width == 0 and at_offset / width < 4096);
     let op = mem_op(load, width, signed, use_unscaled);
-    return out.word(allocator, enc_mem(load, width, signed, use_unscaled, data, at_base, at_offset), op);
+    return out.word(var mem_r, enc_mem(load, width, signed, use_unscaled, data, at_base, at_offset), op);
 }
 
-fn branch(allocator: Allocator, out: &var Out, word: i64, block: i64) -> !void {
-    return out.obj.branch(allocator, word, block, word == enc_b());
+fn branch(var mem_r: mem::Region, var out: Out, word: i64, block: i64) -> void {
+    return out.obj.branch(var mem_r, word, block, word == enc_b());
 }
 
-fn branch_if(allocator: Allocator, out: &var Out, cond: Cond, block: i64) -> !void {
-    return branch(allocator, out, 0x54000000 | cond_field(cond), block);
+fn branch_if(var mem_r: mem::Region, var out: Out, cond: Cond, block: i64) -> void {
+    return branch(var mem_r, var out, 0x54000000 | cond_field(cond), block);
 }
 
 fn enc_b() -> i64 { return 0x14000000; }
 
-fn add_imm(allocator: Allocator, out: &var Out, rd: i64, rn: i64, imm: i64) -> !void {
+fn add_imm(var mem_r: mem::Region, var out: Out, rd: i64, rn: i64, imm: i64) -> void {
     if imm >= 0 and imm < 4096 {
-        return rri(allocator, out, "add", rd, rn, imm);
+        return rri(var mem_r, var out, "add", rd, rn, imm);
     }
     if imm < 0 and imm > 0 - 4096 {
-        return rri(allocator, out, "sub", rd, rn, 0 - imm);
+        return rri(var mem_r, var out, "sub", rd, rn, 0 - imm);
     }
-    try materialize(allocator, out, scratch_addr(), imm);
-    return rrr(allocator, out, "add", rd, rn, scratch_addr());
+    materialize(var mem_r, var out, scratch_addr(), imm);
+    return rrr(var mem_r, var out, "add", rd, rn, scratch_addr());
 }
 
-fn bare(allocator: Allocator, out: &var Out, op: []u8, word: i64) -> !void {
-    return out.word(allocator, word, op);
+fn bare(var mem_r: mem::Region, var out: Out, op: []u8, word: i64) -> void {
+    return out.word(var mem_r, word, op);
 }
 
-fn print_function(
-    allocator: Allocator,
-    out: &var Out,
-    func: &var MFunction,
-    allocation: &Allocation,
-    syms: &ir::NameTable
-) -> !void {
-    let frame = plan_frame(func, allocation);
+fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, let allocation: Allocation, let syms: SymTable) -> void {
+    let frame = plan_frame(var func, allocation);
     if frame.needed {
-        try print_prologue(allocator, out, frame, &allocation.saved);
+        print_prologue(var mem_r, var out, frame, allocation.saved);
     }
     var order_index = 0;
     while allocation.order.get(order_index) |block_id| {
@@ -580,51 +591,51 @@ fn print_function(
         if allocation.order.get(order_index) |next| {
             following = next;
         }
-        try out.obj.place_block(block_id);
+        out.obj.place_block(block_id);
         if func.blocks.at(block_id) |block| {
             var cache = empty_cache();
             var inst_index = 0;
             while block.insts.at(inst_index) |inst| {
                 inst_index = inst_index + 1;
                 if is_float_op(inst.op) {
-                    try print_float(allocator, out, inst, &var cache);
+                    print_float(var mem_r, var out, inst, var cache);
                     continue;
                 }
                 cache = empty_cache();
                 if block.insts.at(inst_index) |second| {
                     if load_pair(func, inst, second) {
                         let place = resolve_base(func, inst);
-                        try print_pair(allocator, out, true, inst.rd, second.rd, place.total, place.saved_at);
+                        print_pair(var mem_r, var out, true, inst.rd, second.rd, place.total, place.saved_at);
                         inst_index = inst_index + 1;
                         continue;
                     }
                 }
-                try print_inst(allocator, out, func, inst, syms);
+                print_inst(var mem_r, var out, func, inst, syms);
             }
             match block.term {
-                Open => try bare(allocator, out, "brk", enc_brk()),
+                Open => bare(var mem_r, var out, "brk", enc_brk()),
                 Jump => {
                     if block.succ0 != following {
-                        try branch(allocator, out, enc_b(), block.succ0);
+                        branch(var mem_r, var out, enc_b(), block.succ0);
                     }
                 },
                 Flags => {
                     if block.succ0 == following {
-                        try branch_if(allocator, out, invert(block.cond), block.succ1);
+                        branch_if(var mem_r, var out, invert(block.cond), block.succ1);
                     } else {
-                        try branch_if(allocator, out, block.cond, block.succ0);
+                        branch_if(var mem_r, var out, block.cond, block.succ0);
                         if block.succ1 != following {
-                            try branch(allocator, out, enc_b(), block.succ1);
+                            branch(var mem_r, var out, enc_b(), block.succ1);
                         }
                     }
                 },
-                Zero => try print_test_branch(allocator, out, false, block.treg, block.succ0, block.succ1, following),
-                NonZero => try print_test_branch(allocator, out, true, block.treg, block.succ0, block.succ1, following),
+                Zero => print_test_branch(var mem_r, var out, false, block.treg, block.succ0, block.succ1, following),
+                NonZero => print_test_branch(var mem_r, var out, true, block.treg, block.succ0, block.succ1, following),
                 Return => {
                     if frame.needed {
-                        try print_epilogue(allocator, out, frame, &allocation.saved);
+                        print_epilogue(var mem_r, var out, frame, allocation.saved);
                     }
-                    try bare(allocator, out, "ret", enc_ret());
+                    bare(var mem_r, var out, "ret", enc_ret());
                 },
                 Stop => {},
             }
@@ -633,35 +644,27 @@ fn print_function(
     return;
 }
 
-fn print_test_branch(
-    allocator: Allocator,
-    out: &var Out,
-    nonzero: bool,
-    reg: i64,
-    taken: i64,
-    other: i64,
-    following: i64
-) -> !void {
+fn print_test_branch(var mem_r: mem::Region, var out: Out, nonzero: bool, reg: i64, taken: i64, other: i64, following: i64) -> void {
     if taken == following {
-        try test_branch(allocator, out, !nonzero, reg, other);
+        test_branch(var mem_r, var out, !nonzero, reg, other);
         return;
     }
-    try test_branch(allocator, out, nonzero, reg, taken);
+    test_branch(var mem_r, var out, nonzero, reg, taken);
     if other != following {
-        try branch(allocator, out, enc_b(), other);
+        branch(var mem_r, var out, enc_b(), other);
     }
     return;
 }
 
-fn test_branch(allocator: Allocator, out: &var Out, nonzero: bool, reg: i64, block: i64) -> !void {
+fn test_branch(var mem_r: mem::Region, var out: Out, nonzero: bool, reg: i64, block: i64) -> void {
     var word = 0xB4000000 | field(reg);
     if nonzero {
         word = 0xB5000000 | field(reg);
     }
-    return out.obj.branch(allocator, word, block, false);
+    return out.obj.branch(var mem_r, word, block, false);
 }
 
-fn resolve_base(func: &MFunction, inst: &MInst) -> Frame {
+fn resolve_base(let func: MFunction, let inst: MInst) -> Frame {
     if inst.rn == reg_frame() {
         let slot = func.slots.get_or_panic(inst.slot);
         return Frame { needed: true, total: reg_sp(), saved_at: slot.offset + inst.imm };
@@ -672,7 +675,7 @@ fn resolve_base(func: &MFunction, inst: &MInst) -> Frame {
     return Frame { needed: true, total: inst.rn, saved_at: inst.imm };
 }
 
-fn load_pair(func: &MFunction, first: &MInst, second: &MInst) -> bool {
+fn load_pair(let func: MFunction, let first: MInst, let second: MInst) -> bool {
     if first.op != MOp::Load or second.op != MOp::Load or first.width != 8 or second.width != 8 {
         return false;
     }
@@ -687,235 +690,235 @@ fn load_pair(func: &MFunction, first: &MInst, second: &MInst) -> bool {
     return b.saved_at == a.saved_at + 8 and a.saved_at >= 0 and a.saved_at <= 504 and a.saved_at % 8 == 0;
 }
 
-fn rrrr(allocator: Allocator, out: &var Out, op: []u8, inst: &MInst) -> !void {
+fn rrrr(var mem_r: mem::Region, var out: Out, op: []u8, let inst: MInst) -> void {
     let sub = mem::equal_bytes(op, "msub");
-    return out.word(allocator, enc_madd(sub, inst.rd, inst.rn, inst.rm, inst.ra), op);
+    return out.word(var mem_r, enc_madd(sub, inst.rd, inst.rn, inst.rm, inst.ra), op);
 }
 
-fn flags_imm(allocator: Allocator, out: &var Out, op: []u8, rn: i64, imm: i64) -> !void {
+fn flags_imm(var mem_r: mem::Region, var out: Out, op: []u8, rn: i64, imm: i64) -> void {
     if mem::equal_bytes(op, "tst") {
-        return out.word(allocator, enc_logical_imm(0xF2000000, reg_zr(), rn, imm), op);
+        return out.word(var mem_r, enc_logical_imm(0xF2000000, reg_zr(), rn, imm), op);
     }
     let sub = mem::equal_bytes(op, "cmp");
-    return out.word(allocator, enc_add_imm(sub, true, reg_zr(), rn, imm), op);
+    return out.word(var mem_r, enc_add_imm(sub, true, reg_zr(), rn, imm), op);
 }
 
-fn conditional(allocator: Allocator, out: &var Out, increment: bool, inst: &MInst) -> !void {
+fn conditional(var mem_r: mem::Region, var out: Out, increment: bool, let inst: MInst) -> void {
     var word = 0x9A800000;
     if increment {
         word = 0x9A800400;
     }
-    return out.word(allocator, word | (field(inst.rm) << 16) | (cond_field(inst.cond) << 12) | (field(inst.rn) << 5) | field(inst.rd), "csel");
+    return out.word(var mem_r, word | (field(inst.rm) << 16) | (cond_field(inst.cond) << 12) | (field(inst.rn) << 5) | field(inst.rd), "csel");
 }
 
-fn symbol_address(allocator: Allocator, out: &var Out, inst: &MInst, got: bool, syms: &ir::NameTable) -> !void {
+fn symbol_address(var mem_r: mem::Region, var out: Out, let inst: MInst, got: bool, let syms: SymTable) -> void {
     let rd = field(inst.rd);
     if got {
-        try out.obj.relocate(allocator, syms, inst.sym, reloc_got_page21());
-        try out.word(allocator, 0x90000000 | rd, "adrp");
-        try out.obj.relocate(allocator, syms, inst.sym, reloc_got_pageoff12());
-        return out.word(allocator, 0xF9400000 | (rd << 5) | rd, "ldr");
+        out.obj.relocate(var mem_r, syms, inst.sym, reloc_got_page21());
+        out.word(var mem_r, 0x90000000 | rd, "adrp");
+        out.obj.relocate(var mem_r, syms, inst.sym, reloc_got_pageoff12());
+        return out.word(var mem_r, 0xF9400000 | (rd << 5) | rd, "ldr");
     }
-    try out.obj.relocate(allocator, syms, inst.sym, reloc_page21());
-    try out.word(allocator, 0x90000000 | rd, "adrp");
-    try out.obj.relocate(allocator, syms, inst.sym, reloc_pageoff12());
-    return out.word(allocator, 0x91000000 | (rd << 5) | rd, "add");
+    out.obj.relocate(var mem_r, syms, inst.sym, reloc_page21());
+    out.word(var mem_r, 0x90000000 | rd, "adrp");
+    out.obj.relocate(var mem_r, syms, inst.sym, reloc_pageoff12());
+    return out.word(var mem_r, 0x91000000 | (rd << 5) | rd, "add");
 }
 
-fn print_inst(allocator: Allocator, out: &var Out, func: &MFunction, inst: &MInst, syms: &ir::NameTable) -> !void {
+fn print_inst(var mem_r: mem::Region, var out: Out, let func: MFunction, let inst: MInst, let syms: SymTable) -> void {
     match inst.op {
         Mov => {
             if inst.rd == inst.rn {
                 return;
             }
             if is_float_reg(inst.rd) or is_float_reg(inst.rn) {
-                return rr(allocator, out, "fmov", inst.rd, inst.rn);
+                return rr(var mem_r, var out, "fmov", inst.rd, inst.rn);
             }
-            return rr(allocator, out, "mov", inst.rd, inst.rn);
+            return rr(var mem_r, var out, "mov", inst.rd, inst.rn);
         },
         MovImm => {
             if is_float_reg(inst.rd) {
-                return float_constant(allocator, out, inst.rd, inst.imm);
+                return float_constant(var mem_r, var out, inst.rd, inst.imm);
             }
-            return materialize(allocator, out, inst.rd, inst.imm);
+            return materialize(var mem_r, var out, inst.rd, inst.imm);
         },
-        Add => return rrr(allocator, out, "add", inst.rd, inst.rn, inst.rm),
-        Sub => return rrr(allocator, out, "sub", inst.rd, inst.rn, inst.rm),
-        Mul => return rrr(allocator, out, "mul", inst.rd, inst.rn, inst.rm),
-        SDiv => return rrr(allocator, out, "sdiv", inst.rd, inst.rn, inst.rm),
-        UDiv => return rrr(allocator, out, "udiv", inst.rd, inst.rn, inst.rm),
-        And => return rrr(allocator, out, "and", inst.rd, inst.rn, inst.rm),
-        Orr => return rrr(allocator, out, "orr", inst.rd, inst.rn, inst.rm),
-        Eor => return rrr(allocator, out, "eor", inst.rd, inst.rn, inst.rm),
-        Lsl => return rrr(allocator, out, "lsl", inst.rd, inst.rn, inst.rm),
-        Lsr => return rrr(allocator, out, "lsr", inst.rd, inst.rn, inst.rm),
-        Asr => return rrr(allocator, out, "asr", inst.rd, inst.rn, inst.rm),
-        AddImm => return add_imm(allocator, out, inst.rd, inst.rn, inst.imm),
-        SubImm => return add_imm(allocator, out, inst.rd, inst.rn, 0 - inst.imm),
-        LslImm => return rri(allocator, out, "lsl", inst.rd, inst.rn, inst.imm),
-        LsrImm => return rri(allocator, out, "lsr", inst.rd, inst.rn, inst.imm),
-        AsrImm => return rri(allocator, out, "asr", inst.rd, inst.rn, inst.imm),
-        MSub => return rrrr(allocator, out, "msub", inst),
-        MAdd => return rrrr(allocator, out, "madd", inst),
-        AddShift => return rrr_shifted(allocator, out, "add", inst, ", lsl "),
-        SubShift => return rrr_shifted(allocator, out, "sub", inst, ", lsl "),
-        AddLsr => return rrr_shifted(allocator, out, "add", inst, ", lsr "),
-        SMulH => return rrr(allocator, out, "smulh", inst.rd, inst.rn, inst.rm),
-        UMulH => return rrr(allocator, out, "umulh", inst.rd, inst.rn, inst.rm),
-        AndImm => return rri(allocator, out, "and", inst.rd, inst.rn, inst.imm),
-        TstImm => return flags_imm(allocator, out, "tst", inst.rn, inst.imm),
-        Neg => return rr(allocator, out, "neg", inst.rd, inst.rn),
-        Mvn => return rr(allocator, out, "mvn", inst.rd, inst.rn),
+        Add => return rrr(var mem_r, var out, "add", inst.rd, inst.rn, inst.rm),
+        Sub => return rrr(var mem_r, var out, "sub", inst.rd, inst.rn, inst.rm),
+        Mul => return rrr(var mem_r, var out, "mul", inst.rd, inst.rn, inst.rm),
+        SDiv => return rrr(var mem_r, var out, "sdiv", inst.rd, inst.rn, inst.rm),
+        UDiv => return rrr(var mem_r, var out, "udiv", inst.rd, inst.rn, inst.rm),
+        And => return rrr(var mem_r, var out, "and", inst.rd, inst.rn, inst.rm),
+        Orr => return rrr(var mem_r, var out, "orr", inst.rd, inst.rn, inst.rm),
+        Eor => return rrr(var mem_r, var out, "eor", inst.rd, inst.rn, inst.rm),
+        Lsl => return rrr(var mem_r, var out, "lsl", inst.rd, inst.rn, inst.rm),
+        Lsr => return rrr(var mem_r, var out, "lsr", inst.rd, inst.rn, inst.rm),
+        Asr => return rrr(var mem_r, var out, "asr", inst.rd, inst.rn, inst.rm),
+        AddImm => return add_imm(var mem_r, var out, inst.rd, inst.rn, inst.imm),
+        SubImm => return add_imm(var mem_r, var out, inst.rd, inst.rn, 0 - inst.imm),
+        LslImm => return rri(var mem_r, var out, "lsl", inst.rd, inst.rn, inst.imm),
+        LsrImm => return rri(var mem_r, var out, "lsr", inst.rd, inst.rn, inst.imm),
+        AsrImm => return rri(var mem_r, var out, "asr", inst.rd, inst.rn, inst.imm),
+        MSub => return rrrr(var mem_r, var out, "msub", inst),
+        MAdd => return rrrr(var mem_r, var out, "madd", inst),
+        AddShift => return rrr_shifted(var mem_r, var out, "add", inst, ", lsl "),
+        SubShift => return rrr_shifted(var mem_r, var out, "sub", inst, ", lsl "),
+        AddLsr => return rrr_shifted(var mem_r, var out, "add", inst, ", lsr "),
+        SMulH => return rrr(var mem_r, var out, "smulh", inst.rd, inst.rn, inst.rm),
+        UMulH => return rrr(var mem_r, var out, "umulh", inst.rd, inst.rn, inst.rm),
+        AndImm => return rri(var mem_r, var out, "and", inst.rd, inst.rn, inst.imm),
+        TstImm => return flags_imm(var mem_r, var out, "tst", inst.rn, inst.imm),
+        Neg => return rr(var mem_r, var out, "neg", inst.rd, inst.rn),
+        Mvn => return rr(var mem_r, var out, "mvn", inst.rd, inst.rn),
         Extend => {
-            return out.word(allocator, enc_extend(inst.width, inst.signed, inst.rd, inst.rn), "extend");
+            return out.word(var mem_r, enc_extend(inst.width, inst.signed, inst.rd, inst.rn), "extend");
         },
         Cmp => {
             var word = 0xEB00001F;
             if inst.rn == reg_sp() {
                 word = 0xEB20601F;
             }
-            return out.word(allocator, word | (field(inst.rm) << 16) | (field(inst.rn) << 5), "cmp");
+            return out.word(var mem_r, word | (field(inst.rm) << 16) | (field(inst.rn) << 5), "cmp");
         },
-        CmpImm => return flags_imm(allocator, out, "cmp", inst.rn, inst.imm),
-        CmnImm => return flags_imm(allocator, out, "cmn", inst.rn, inst.imm),
+        CmpImm => return flags_imm(var mem_r, var out, "cmp", inst.rn, inst.imm),
+        CmnImm => return flags_imm(var mem_r, var out, "cmn", inst.rn, inst.imm),
         CSet => {
-            return out.word(allocator, 0x9A9F07E0 | (cond_field(invert(inst.cond)) << 12) | field(inst.rd), "cset");
+            return out.word(var mem_r, 0x9A9F07E0 | (cond_field(invert(inst.cond)) << 12) | field(inst.rd), "cset");
         },
-        CSInc => return conditional(allocator, out, true, inst),
+        CSInc => return conditional(var mem_r, var out, true, inst),
         CSel => {
             if is_float_reg(inst.rd) or is_float_reg(inst.rn) or is_float_reg(inst.rm) {
-                return float_select(allocator, out, inst);
+                return float_select(var mem_r, var out, inst);
             }
-            return conditional(allocator, out, false, inst);
+            return conditional(var mem_r, var out, false, inst);
         },
         Load => {
             let place = resolve_base(func, inst);
-            return print_mem(allocator, out, true, inst.rd, place.total, place.saved_at, inst.width, inst.signed);
+            return print_mem(var mem_r, var out, true, inst.rd, place.total, place.saved_at, inst.width, inst.signed);
         },
         Store => {
             let place = resolve_base(func, inst);
-            return print_mem(allocator, out, false, inst.rd, place.total, place.saved_at, inst.width, false);
+            return print_mem(var mem_r, var out, false, inst.rd, place.total, place.saved_at, inst.width, false);
         },
-        LoadIdx => return print_indexed(allocator, out, true, inst),
-        StoreIdx => return print_indexed(allocator, out, false, inst),
+        LoadIdx => return print_indexed(var mem_r, var out, true, inst),
+        StoreIdx => return print_indexed(var mem_r, var out, false, inst),
         FrameAddr => {
             let slot = func.slots.get_or_panic(inst.slot);
-            return add_imm(allocator, out, inst.rd, reg_sp(), slot.offset + inst.imm);
+            return add_imm(var mem_r, var out, inst.rd, reg_sp(), slot.offset + inst.imm);
         },
-        SymAddr => return symbol_address(allocator, out, inst, false, syms),
-        GotAddr => return symbol_address(allocator, out, inst, true, syms),
+        SymAddr => return symbol_address(var mem_r, var out, inst, false, syms),
+        GotAddr => return symbol_address(var mem_r, var out, inst, true, syms),
         Call => {
-            return out.obj.call(allocator, syms, inst.sym);
+            return out.obj.call(var mem_r, syms, inst.sym);
         },
         CallReg => {
-            return out.word(allocator, 0xD63F0000 | (field(inst.rn) << 5), "blr");
+            return out.word(var mem_r, 0xD63F0000 | (field(inst.rn) << 5), "blr");
         },
-        Trap => return bare(allocator, out, "brk", enc_brk()),
+        Trap => return bare(var mem_r, var out, "brk", enc_brk()),
         ParCopy => return,
-        _ => return print_vector(allocator, out, inst),
+        _ => return print_vector(var mem_r, var out, inst),
     }
 }
 
-fn vvv(allocator: Allocator, out: &var Out, op: []u8, inst: &MInst, base: i64, sized: bool) -> !void {
-    return out.word(allocator, enc_vvv(base, sized, inst.width, inst.vec % 256, (inst.vec / 256) % 256, inst.vec / 65536), op);
+fn vvv(var mem_r: mem::Region, var out: Out, op: []u8, let inst: MInst, base: i64, sized: bool) -> void {
+    return out.word(var mem_r, enc_vvv(base, sized, inst.width, inst.vec % 256, (inst.vec / 256) % 256, inst.vec / 65536), op);
 }
 
-fn vshift(allocator: Allocator, out: &var Out, op: []u8, inst: &MInst, base: i64, left: bool) -> !void {
+fn vshift(var mem_r: mem::Region, var out: Out, op: []u8, let inst: MInst, base: i64, left: bool) -> void {
     let vd = inst.vec % 256;
     let vn = (inst.vec / 256) % 256;
-    return out.word(allocator, enc_vshift(base, left, inst.width, vd, vn, inst.imm), op);
+    return out.word(var mem_r, enc_vshift(base, left, inst.width, vd, vn, inst.imm), op);
 }
 
-fn print_vector(allocator: Allocator, out: &var Out, inst: &MInst) -> !void {
+fn print_vector(var mem_r: mem::Region, var out: Out, let inst: MInst) -> void {
     let vd = inst.vec % 256;
     let vn = (inst.vec / 256) % 256;
     match inst.op {
         VZero => {
-            return out.word(allocator, 0x6F00E400 | vd, "movi");
+            return out.word(var mem_r, 0x6F00E400 | vd, "movi");
         },
         VOnes => {
-            return out.word(allocator, 0x6F07E7E0 | vd, "movi");
+            return out.word(var mem_r, 0x6F07E7E0 | vd, "movi");
         },
         VDup => {
-            return out.word(allocator, 0x4E000C00 | (lane_imm5(inst.width, 0) << 16) | (field(inst.rn) << 5) | vd, "dup");
+            return out.word(var mem_r, 0x4E000C00 | (lane_imm5(inst.width, 0) << 16) | (field(inst.rn) << 5) | vd, "dup");
         },
         VIns => {
-            return out.word(allocator, 0x4E001C00 | (lane_imm5(inst.width, inst.imm) << 16) | (field(inst.rn) << 5) | vd, "ins");
+            return out.word(var mem_r, 0x4E001C00 | (lane_imm5(inst.width, inst.imm) << 16) | (field(inst.rn) << 5) | vd, "ins");
         },
         VLdp => {
-            return out.word(allocator, 0xAD400000 | (((inst.imm / 16) & 127) << 15) | (vn << 10) | (field(inst.rn) << 5) | vd, "ldp q");
+            return out.word(var mem_r, 0xAD400000 | (((inst.imm / 16) & 127) << 15) | (vn << 10) | (field(inst.rn) << 5) | vd, "ldp q");
         },
-        VAdd => return vvv(allocator, out, "add", inst, 0x4E208400, true),
-        VSub => return vvv(allocator, out, "sub", inst, 0x6E208400, true),
-        VAnd => return vvv(allocator, out, "and", inst, 0x4E201C00, false),
-        VOrr => return vvv(allocator, out, "orr", inst, 0x4EA01C00, false),
-        VEor => return vvv(allocator, out, "eor", inst, 0x6E201C00, false),
-        VSMax => return vvv(allocator, out, "smax", inst, 0x4E206400, true),
-        VSMin => return vvv(allocator, out, "smin", inst, 0x4E206C00, true),
-        VUMax => return vvv(allocator, out, "umax", inst, 0x6E206400, true),
-        VUMin => return vvv(allocator, out, "umin", inst, 0x6E206C00, true),
-        VCmGt => return vvv(allocator, out, "cmgt", inst, 0x4E203400, true),
-        VCmHi => return vvv(allocator, out, "cmhi", inst, 0x6E203400, true),
-        VCmEq => return vvv(allocator, out, "cmeq", inst, 0x6E208C00, true),
-        VCmGe => return vvv(allocator, out, "cmge", inst, 0x4E203C00, true),
-        VCmHs => return vvv(allocator, out, "cmhs", inst, 0x6E203C00, true),
-        VBic => return vvv(allocator, out, "bic", inst, 0x4E601C00, false),
+        VAdd => return vvv(var mem_r, var out, "add", inst, 0x4E208400, true),
+        VSub => return vvv(var mem_r, var out, "sub", inst, 0x6E208400, true),
+        VAnd => return vvv(var mem_r, var out, "and", inst, 0x4E201C00, false),
+        VOrr => return vvv(var mem_r, var out, "orr", inst, 0x4EA01C00, false),
+        VEor => return vvv(var mem_r, var out, "eor", inst, 0x6E201C00, false),
+        VSMax => return vvv(var mem_r, var out, "smax", inst, 0x4E206400, true),
+        VSMin => return vvv(var mem_r, var out, "smin", inst, 0x4E206C00, true),
+        VUMax => return vvv(var mem_r, var out, "umax", inst, 0x6E206400, true),
+        VUMin => return vvv(var mem_r, var out, "umin", inst, 0x6E206C00, true),
+        VCmGt => return vvv(var mem_r, var out, "cmgt", inst, 0x4E203400, true),
+        VCmHi => return vvv(var mem_r, var out, "cmhi", inst, 0x6E203400, true),
+        VCmEq => return vvv(var mem_r, var out, "cmeq", inst, 0x6E208C00, true),
+        VCmGe => return vvv(var mem_r, var out, "cmge", inst, 0x4E203C00, true),
+        VCmHs => return vvv(var mem_r, var out, "cmhs", inst, 0x6E203C00, true),
+        VBic => return vvv(var mem_r, var out, "bic", inst, 0x4E601C00, false),
         VLdr => {
             var word = 0x3DC00000;
             if inst.imm == 8 {
                 word = 0xFD400000;
             }
-            return out.word(allocator, word | (field(inst.rn) << 5) | vd, "ldr");
+            return out.word(var mem_r, word | (field(inst.rn) << 5) | vd, "ldr");
         },
         VXtl => {
-            return out.word(allocator, enc_vxtl(inst.signed, false, inst.width, vd, vn), "xtl");
+            return out.word(var mem_r, enc_vxtl(inst.signed, false, inst.width, vd, vn), "xtl");
         },
         VXtl2 => {
-            return out.word(allocator, enc_vxtl(inst.signed, true, inst.width, vd, vn), "xtl2");
+            return out.word(var mem_r, enc_vxtl(inst.signed, true, inst.width, vd, vn), "xtl2");
         },
-        VBit => return vvv(allocator, out, "bit", inst, 0x6EA01C00, false),
-        VShl => return vshift(allocator, out, "shl", inst, 0x4F005400, true),
-        VSShr => return vshift(allocator, out, "sshr", inst, 0x4F000400, false),
-        VUShr => return vshift(allocator, out, "ushr", inst, 0x6F000400, false),
+        VBit => return vvv(var mem_r, var out, "bit", inst, 0x6EA01C00, false),
+        VShl => return vshift(var mem_r, var out, "shl", inst, 0x4F005400, true),
+        VSShr => return vshift(var mem_r, var out, "sshr", inst, 0x4F000400, false),
+        VUShr => return vshift(var mem_r, var out, "ushr", inst, 0x6F000400, false),
         VExt => {
-            return out.word(allocator, 0x6E000000 | (vn << 16) | ((inst.imm & 15) << 11) | (vn << 5) | vd, "ext");
+            return out.word(var mem_r, 0x6E000000 | (vn << 16) | ((inst.imm & 15) << 11) | (vn << 5) | vd, "ext");
         },
         VToGpr => {
             if inst.width == 8 {
-                return out.word(allocator, 0x9E660000 | (vn << 5) | field(inst.rd), "fmov");
+                return out.word(var mem_r, 0x9E660000 | (vn << 5) | field(inst.rd), "fmov");
             }
             var word = 0x0E003C00;
             if inst.signed {
                 word = 0x4E002C00;
             }
-            return out.word(allocator, word | (lane_imm5(inst.width, 0) << 16) | (vn << 5) | field(inst.rd), "mov");
+            return out.word(var mem_r, word | (lane_imm5(inst.width, 0) << 16) | (vn << 5) | field(inst.rd), "mov");
         },
         VFBin => {
-            return out.word(allocator, enc_vfloat(inst.imm, vd, vn, inst.vec / 65536), "f.2d");
+            return out.word(var mem_r, enc_vfloat(inst.imm, vd, vn, inst.vec / 65536), "f.2d");
         },
         VFScalar => {
-            return out.word(allocator, enc_float(inst.imm, 8, vd, vn, inst.vec / 65536), "f");
+            return out.word(var mem_r, enc_float(inst.imm, 8, vd, vn, inst.vec / 65536), "f");
         },
         VSCvtF => {
-            return out.word(allocator, enc_vscvtf(vd, vn), "scvtf");
+            return out.word(var mem_r, enc_vscvtf(vd, vn), "scvtf");
         },
         VDupLane => {
-            return out.word(allocator, enc_dup_lane(inst.width, vd, vn, inst.imm), "dup");
+            return out.word(var mem_r, enc_dup_lane(inst.width, vd, vn, inst.imm), "dup");
         },
         _ => return,
     }
 }
 
-fn print_indexed(allocator: Allocator, out: &var Out, load: bool, inst: &MInst) -> !void {
+fn print_indexed(var mem_r: mem::Region, var out: Out, load: bool, let inst: MInst) -> void {
     var signed = inst.signed;
     if !load {
         signed = false;
     }
     let op = mem_op(load, inst.width, signed, false);
-    return out.word(allocator, enc_mem_indexed(load, inst.width, signed, inst.rd, inst.rn, inst.rm, inst.imm > 0), op);
+    return out.word(var mem_r, enc_mem_indexed(load, inst.width, signed, inst.rd, inst.rn, inst.rm, inst.imm > 0), op);
 }
 
-fn write_error_names(allocator: Allocator, module: &ir::Module, selector: &var Selector, sink: &var Out) -> !void {
+fn write_error_names(var mem_r: mem::Region, let module: ir::Module, var selector: Selector, var sink: Out) -> void {
     var rows = 1;
     var set_index = 0;
     while module.error_sets.key_at(set_index) |set_name| {
@@ -931,13 +934,11 @@ fn write_error_names(allocator: Allocator, module: &ir::Module, selector: &var S
             }
         }
     }
-    var labels = array::new<i64>(allocator);
-    defer labels.deinit(allocator);
-    var lengths = array::new<i64>(allocator);
-    defer lengths.deinit(allocator);
+    var labels = array::in_region<i64>(var mem_r);
+    var lengths = array::in_region<i64>(var mem_r);
     for 0..rows |_row| {
-        try labels.append(allocator, 0 - 1);
-        try lengths.append(allocator, 0);
+        labels.push(var mem_r, 0 - 1);
+        lengths.push(var mem_r, 0);
     }
     set_index = 0;
     while module.error_sets.key_at(set_index) |set_name| {
@@ -947,31 +948,30 @@ fn write_error_names(allocator: Allocator, module: &ir::Module, selector: &var S
             while declared.tags.key_at(tag_index) |member| {
                 tag_index = tag_index + 1;
                 let code = declared.tags.get(member) orelse continue;
-                var spelled = try string::from_bytes(allocator, set_name);
-                defer spelled.deinit(allocator);
-                try spelled.append_bytes(allocator, "::");
-                try spelled.append_bytes(allocator, member);
+                var spelled = string::from_bytes_in(var mem_r, set_name);
+                spelled.append_bytes_in(var mem_r, "::");
+                spelled.append_bytes_in(var mem_r, member);
                 let spelled_bytes = spelled.as_bytes();
-                let held = try selector.syms.intern(spelled_bytes);
-                try labels.set(code, selector.literals.len());
-                try lengths.set(code, mem::len(spelled_bytes));
-                try selector.literals.append(allocator, held);
+                let held = selector.syms.intern(var mem_r, spelled_bytes);
+                labels[code] = selector.literals.len();
+                lengths[code] = mem::len(spelled_bytes);
+                selector.literals.push(var mem_r, held);
             }
         }
     }
     with sink.obj |var obj| {
-        try obj.enter(allocator, &var selector.syms, SectionKind::DataConst);
-        try obj.align(allocator, 3);
-        let table = try selector.syms.intern("Lkz_error_names");
-        try obj.define(allocator, &selector.syms, table);
+        obj.enter(var mem_r, var selector.syms, SectionKind::DataConst);
+        obj.align(var mem_r, 3);
+        let table = selector.syms.intern(var mem_r, "Lkz_error_names");
+        obj.define(var mem_r, selector.syms, table);
         for 0..rows |row| {
             let label = labels.get_or_panic(row);
             if label >= 0 {
-                let literal = try local_label(allocator, &var selector.syms, "Lkz_str.", label);
-                try obj.relocate(allocator, &selector.syms, literal, reloc_unsigned());
+                let literal = local_label(var mem_r, var selector.syms, "Lkz_str.", label);
+                obj.relocate(var mem_r, selector.syms, literal, reloc_unsigned());
             }
-            try obj.datum(allocator, 0, 8);
-            try obj.datum(allocator, lengths.get_or_panic(row), 8);
+            obj.datum(var mem_r, 0, 8);
+            obj.datum(var mem_r, lengths.get_or_panic(row), 8);
         }
     }
     return;

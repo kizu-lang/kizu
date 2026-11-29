@@ -1,6 +1,7 @@
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import std::array;
+import std::mem;
 
 struct SysvStruct {
     size: i64,
@@ -18,16 +19,15 @@ fn (self: SysvStruct) sse(index: i64) -> bool {
     return self.sse1;
 }
 
-fn sysv_struct(module: &ir::Module, type_name: ir::Name, allocator: Allocator) -> !?SysvStruct {
+fn sysv_struct(let module: ir::Module, type_name: ir::Name, var mem_r: mem::Region) -> ?SysvStruct {
     let shape = shape_of(module, type_name);
     if shape.class != Class::Aggregate or shape.size == 0 or shape.align > 8 {
         return null;
     }
     let text = ir::name_text(&module.names, type_name);
     let bytes = text.as_bytes();
-    var leaves = array::new<CLeaf>(allocator);
-    defer leaves.deinit(allocator);
-    if !try c_leaves(module, bytes, 0, &var leaves, allocator, 0) {
+    var leaves = array::in_region<CLeaf>(var mem_r);
+    if !c_leaves(module, bytes, 0, var leaves, var mem_r, 0) {
         return null;
     }
     var passing = SysvStruct {
@@ -52,28 +52,28 @@ fn sysv_struct(module: &ir::Module, type_name: ir::Name, allocator: Allocator) -
     return passing;
 }
 
-fn (self: &var Selector) sysv_word(args: &var CCallArgs, reg: i64) -> !void {
+fn (var self: Selector) sysv_word(var mem_r: mem::Region, var args: CCallArgs, reg: i64) -> void {
     if args.words.len() < arg_regs(self.arch) {
-        return args.words.append(self.allocator, reg);
+        return args.words.push(var mem_r, reg);
     }
-    return self.stack_word(args, reg);
+    return self.stack_word(var mem_r, var args, reg);
 }
 
-fn (self: &var Selector) sysv_float(args: &var CCallArgs, reg: i64, width: i64) -> !void {
+fn (var self: Selector) sysv_float(var mem_r: mem::Region, var args: CCallArgs, reg: i64, width: i64) -> void {
     if args.floats.len() < 8 {
-        try args.floats.append(self.allocator, reg);
-        return args.float_widths.append(self.allocator, width);
+        args.floats.push(var mem_r, reg);
+        return args.float_widths.push(var mem_r, width);
     }
-    return self.stack_word(args, reg);
+    return self.stack_word(var mem_r, var args, reg);
 }
 
-fn (self: &var Selector) sysv_struct_arg(module: &ir::Module, arg: ir::Value, args: &var CCallArgs) -> !bool {
-    let passing = try sysv_struct(module, arg.type_name, self.allocator) orelse return false;
-    let src = try self.addr(module, arg) orelse return false;
+fn (var self: Selector) sysv_struct_arg(var mem_r: mem::Region, let module: ir::Module, arg: ir::Value, var args: CCallArgs) -> bool {
+    let passing = sysv_struct(module, arg.type_name, var mem_r) orelse return false;
+    let src = self.addr(var mem_r, module, arg) orelse return false;
     var base = src;
     if passing.size % 8 != 0 {
-        base = try self.c_slot(passing.count * 8, passing.align);
-        try self.copy_bytes(base, src, passing.size);
+        base = self.c_slot(var mem_r, passing.count * 8, passing.align);
+        self.copy_bytes(var mem_r, base, src, passing.size);
     }
     var in_regs = !passing.memory;
     if in_regs {
@@ -92,37 +92,36 @@ fn (self: &var Selector) sysv_struct_arg(module: &ir::Module, arg: ir::Value, ar
     }
     for 0..passing.count |index| {
         let reg = self.func.new_vreg();
-        try self.load(reg, base, index * 8, 8, false);
+        self.load(var mem_r, reg, base, index * 8, 8, false);
         if !in_regs {
-            try self.stack_word(args, reg);
+            self.stack_word(var mem_r, var args, reg);
         } else if passing.sse(index) {
-            try args.floats.append(self.allocator, reg);
-            try args.float_widths.append(self.allocator, 8);
+            args.floats.push(var mem_r, reg);
+            args.float_widths.push(var mem_r, 8);
         } else {
-            try args.words.append(self.allocator, reg);
+            args.words.push(var mem_r, reg);
         }
     }
     return true;
 }
 
-fn (self: &var Selector) select_sysv_call(module: &ir::Module, node: &ir::InstrNode, callee: CCallee) -> !?diagnostic::Diagnostic {
-    var args = new_c_call_args(self.allocator);
-    defer args.deinit(self.allocator);
+fn (var self: Selector) select_sysv_call(var mem_r: mem::Region, let module: ir::Module, let node: ir::InstrNode, callee: CCallee) -> !?diagnostic::Diagnostic {
+    var args = new_c_call_args(var mem_r);
     let result = node.result;
     var result_passing = SysvStruct { size: 0, align: 1, memory: false, count: 0, sse0: false, sse1: false };
     let struct_result = is_c_struct(module, result.type_name);
     var sret = reg_none();
     if struct_result {
-        result_passing = try sysv_struct(module, result.type_name, self.allocator) orelse
-            return try self.fail(module, "C result type", result.type_name);
+        result_passing = sysv_struct(module, result.type_name, var mem_r) orelse
+            return try self.fail(var mem_r, module, "C result type", result.type_name);
         if result_passing.memory {
-            sret = try self.c_slot(result_passing.size, result_passing.align);
-            try args.words.append(self.allocator, sret);
+            sret = self.c_slot(var mem_r, result_passing.size, result_passing.align);
+            args.words.push(var mem_r, sret);
         }
     } else {
         let shape = shape_of(module, result.type_name);
         if !is_word(shape) and shape.class != Class::Void {
-            return try self.fail(module, "C result type", result.type_name);
+            return try self.fail(var mem_r, module, "C result type", result.type_name);
         }
     }
     var index = callee.first;
@@ -135,71 +134,70 @@ fn (self: &var Selector) select_sysv_call(module: &ir::Module, node: &ir::InstrN
             takes_address = takes_address_of(module, param, arg.type_name);
         }
         if takes_address {
-            let address = try self.c_copy_address(module, arg) orelse return try self.fail_op(module, node);
-            try self.sysv_word(&var args, address);
+            let address = self.c_copy_address(var mem_r, module, arg) orelse return try self.fail_op(var mem_r, module, node);
+            self.sysv_word(var mem_r, var args, address);
             continue;
         }
         let shape = shape_of(module, arg.type_name);
         if !unnamed and is_c_struct(module, arg.type_name) {
-            if !try self.sysv_struct_arg(module, arg, &var args) {
-                return try self.fail(module, "C argument type", arg.type_name);
+            if !self.sysv_struct_arg(var mem_r, module, arg, var args) {
+                return try self.fail(var mem_r, module, "C argument type", arg.type_name);
             }
             continue;
         }
         if !is_word(shape) {
             if unnamed {
-                return try self.fail(module, "C variadic argument type", arg.type_name);
+                return try self.fail(var mem_r, module, "C variadic argument type", arg.type_name);
             }
-            return try self.fail(module, "C argument type", arg.type_name);
+            return try self.fail(var mem_r, module, "C argument type", arg.type_name);
         }
-        let reg = try self.reg(module, arg) orelse return try self.fail_op(module, node);
+        let reg = self.reg(var mem_r, module, arg) orelse return try self.fail_op(var mem_r, module, node);
         if shape.class == Class::Float {
-            try self.sysv_float(&var args, reg, shape.size);
+            self.sysv_float(var mem_r, var args, reg, shape.size);
         } else {
-            try self.sysv_word(&var args, reg);
+            self.sysv_word(var mem_r, var args, reg);
         }
     }
-    try self.store_stack_args(&args);
-    let count = try self.place_words(&args.words);
+    self.store_stack_args(var mem_r, args);
+    let count = self.place_words(var mem_r, args.words);
     index = 0;
     while args.floats.get(index) |reg| {
         var inst = blank(MOp::FArg);
         inst.rn = reg;
         inst.imm = index;
         inst.width = args.float_widths.get_or_panic(index);
-        try self.inst(inst);
+        self.inst(var mem_r, inst);
         index = index + 1;
     }
     if node.variadic_fixed > 0 {
-        try self.mov_imm(8, args.floats.len());
+        self.mov_imm(var mem_r, 8, args.floats.len());
     }
-    try self.call_c_callee(module, callee, count, reg_none());
+    self.call_c_callee(var mem_r, module, callee, count, reg_none());
     if !struct_result {
-        try self.bind_result(module, result, reg_none(), true);
+        self.bind_result(var mem_r, module, result, reg_none(), true);
         return null;
     }
     if sret == reg_none() {
-        sret = try self.sysv_struct_result(result_passing);
+        sret = self.sysv_struct_result(var mem_r, result_passing);
     }
-    try self.set_val(result.name, fresh_val(sret));
+    self.set_val(var mem_r, result.name, fresh_val(sret));
     return null;
 }
 
-fn (self: &var Selector) sysv_struct_result(passing: SysvStruct) -> !i64 {
-    var regs = array::new<i64>(self.allocator);
-    defer regs.deinit(self.allocator);
+fn (var self: Selector) sysv_struct_result(var mem_r: mem::Region, passing: SysvStruct) -> i64 {
+    var regs = array::in_region<i64>(var mem_r);
     var ints = 0;
     for 0..passing.count |index| {
         let reg = self.func.new_vreg();
         if !passing.sse(index) {
             if ints == 0 {
-                try self.mov(reg, 0);
+                self.mov(var mem_r, reg, 0);
             } else {
-                try self.mov(reg, 2);
+                self.mov(var mem_r, reg, 2);
             }
             ints = ints + 1;
         }
-        try regs.append(self.allocator, reg);
+        regs.push(var mem_r, reg);
     }
     var sses = 0;
     for 0..passing.count |index| {
@@ -208,13 +206,13 @@ fn (self: &var Selector) sysv_struct_result(passing: SysvStruct) -> !i64 {
             inst.rd = regs.get_or_panic(index);
             inst.imm = sses;
             inst.width = 8;
-            try self.inst(inst);
+            self.inst(var mem_r, inst);
             sses = sses + 1;
         }
     }
-    let slot = try self.c_slot(passing.count * 8, passing.align);
+    let slot = self.c_slot(var mem_r, passing.count * 8, passing.align);
     for 0..passing.count |index| {
-        try self.store(regs.get_or_panic(index), slot, index * 8, 8);
+        self.store(var mem_r, regs.get_or_panic(index), slot, index * 8, 8);
     }
     return slot;
 }
