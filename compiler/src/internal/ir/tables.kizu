@@ -1,29 +1,35 @@
 import std::array;
-import std::fmt;
 import std::map;
 import std::mem;
 import std::string;
 
 pub fn fold_constant_tables(allocator: Allocator, module: &var Module) -> !void {
+    region r(mem::allocator_backing(allocator)) {
+        return fold_constant_tables_in_region(var r, var module);
+    }
+}
+
+pub fn fold_constant_tables_in_region(var r: mem::Region, var module: Module) -> !void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        var values = array::new<u64>(allocator);
-        defer values.deinit(allocator);
-        if !try constant_table(allocator, module, function, &var values) {
-            continue;
+        region scratch(r) {
+            var values = array::in_region<u64>(var scratch);
+            if !constant_table(var scratch, module, function, var values) {
+                continue;
+            }
+            try replace_with_table(var scratch, var module, function, values);
         }
-        try replace_with_table(allocator, module, function, &values);
     }
     return;
 }
 
 fn constant_table(
-    allocator: Allocator,
-    module: &Module,
+    var r: mem::Region,
+    let module: Module,
     function: Function,
-    out: &var array::Array<u64>
-) -> !bool {
+    var out: array::Array<u64>
+) -> bool {
     if module.function_param_count(function) != 1 {
         return false;
     }
@@ -36,23 +42,21 @@ fn constant_table(
         return false;
     }
     let unsigned = module.names.is(return_type, "u64");
-    var blocks = map::new<i64, Block>(allocator);
-    defer blocks.deinit(allocator);
+    var blocks = map::in_region<i64, Block>(var r);
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
-        try blocks.insert(allocator, name_id(module.block_name(block)), block);
+        let _ = blocks.put(var r, name_id(module.block_name(block)), block);
     }
     var block = function_block_at(module, function, 0) orelse return false;
     while true {
         let term = module.block_terminator(block);
         if term.op == TermOp::Return {
-            let maybe = try evaluate_block(allocator, module, block, return_type, unsigned);
-            let value = maybe orelse return false;
+            let value = evaluate_block(var r, module, block, return_type, unsigned) orelse return false;
             if out.len() < 1 {
                 return false;
             }
-            try out.append(allocator, value);
+            out.push(var r, value);
             return true;
         }
         if term.op != TermOp::Branch {
@@ -86,9 +90,8 @@ fn constant_table(
         if module.block_terminator(then).op != TermOp::Return {
             return false;
         }
-        let maybe = try evaluate_block(allocator, module, then, return_type, unsigned);
-        let value = maybe orelse return false;
-        try out.append(allocator, value);
+        let value = evaluate_block(var r, module, then, return_type, unsigned) orelse return false;
+        out.push(var r, value);
         let other_node = module.blocks.at(other.node);
         let other_term = module.block_terminator(other);
         if other_node.instrs.len() != 0 or other_term.op != TermOp::Jump {
@@ -100,39 +103,40 @@ fn constant_table(
 }
 
 fn evaluate_block(
-    allocator: Allocator,
-    module: &Module,
+    var r: mem::Region,
+    let module: Module,
     block: Block,
     type_name: Name,
     unsigned: bool
-) -> !?u64 {
-    var known = map::new<i64, u64>(allocator);
-    defer known.deinit(allocator);
-    let node = module.blocks.at(block.node);
-    var index = 0;
-    while node.instrs.get(index) |instr| {
-        index = index + 1;
-        let instr_node = module.instrs.at(instr.node);
-        if !same_name(instr_node.result.type_name, type_name) {
-            return null;
-        }
-        var value: u64 = 0;
-        if instr_node.op == Op::Const {
-            let text = name_text(&module.names, instr_node.immediate);
-            let text_bytes = text.as_bytes();
-            value = parse_table_constant(text_bytes, unsigned) orelse return null;
-        } else {
-            if instr_node.op != Op::Binary or instr_node.args.len() != 2 {
+) -> ?u64 {
+    region scratch(r) {
+        var known = map::in_region<i64, u64>(var scratch);
+        let node = module.blocks.at(block.node);
+        var index = 0;
+        while node.instrs.get(index) |instr| {
+            index = index + 1;
+            let instr_node = module.instrs.at(instr.node);
+            if !same_name(instr_node.result.type_name, type_name) {
                 return null;
             }
-            let left = known.get(name_id(instr_node.args.get_or_panic(0).name)) orelse return null;
-            let right = known.get(name_id(instr_node.args.get_or_panic(1).name)) orelse return null;
-            value = table_arithmetic(module, instr_node.operand, left, right, unsigned) orelse return null;
+            var value: u64 = 0;
+            if instr_node.op == Op::Const {
+                let text = name_text(&module.names, instr_node.immediate);
+                let text_bytes = text.as_bytes();
+                value = parse_table_constant(text_bytes, unsigned) orelse return null;
+            } else {
+                if instr_node.op != Op::Binary or instr_node.args.len() != 2 {
+                    return null;
+                }
+                let left = known.get(name_id(instr_node.args.get_or_panic(0).name)) orelse return null;
+                let right = known.get(name_id(instr_node.args.get_or_panic(1).name)) orelse return null;
+                value = table_arithmetic(module, instr_node.operand, left, right, unsigned) orelse return null;
+            }
+            let _ = known.put(var scratch, name_id(instr_node.result.name), value);
         }
-        try known.insert(allocator, name_id(instr_node.result.name), value);
+        let term = module.block_terminator(block);
+        return known.get(name_id(term.value.name));
     }
-    let term = module.block_terminator(block);
-    return known.get(name_id(term.value.name));
 }
 
 fn parse_table_constant(text: []u8, unsigned: bool) -> ?u64 {
@@ -161,7 +165,7 @@ fn parse_table_constant(text: []u8, unsigned: bool) -> ?u64 {
     return value;
 }
 
-fn table_arithmetic(module: &Module, operand: Name, left: u64, right: u64, unsigned: bool) -> ?u64 {
+fn table_arithmetic(let module: Module, operand: Name, left: u64, right: u64, unsigned: bool) -> ?u64 {
     if module.names.is(operand, "<<") {
         if right >= 64 {
             return 0;
@@ -199,10 +203,10 @@ fn table_arithmetic(module: &Module, operand: Name, left: u64, right: u64, unsig
 }
 
 fn replace_with_table(
-    allocator: Allocator,
-    module: &var Module,
+    var r: mem::Region,
+    var module: Module,
     function: Function,
-    values: &array::Array<u64>
+    let values: array::Array<u64>
 ) -> !void {
     let function_node = module.function_nodes.at(function.node);
     let count = function_node.blocks.len();
@@ -213,31 +217,36 @@ fn replace_with_table(
     let unsigned = module.names.is(return_type, "u64");
     let param = module.function_param(function, 0) orelse return;
     let result = Value { name: last_value.name, type_name: return_type };
-    var text = string::new(allocator);
-    errdefer text.deinit(allocator);
+    var text = string::in_region(var r);
     var index = 0;
     while values.get(index) |value| {
         if index > 0 {
-            try text.append_byte(allocator, ',');
+            text.append_byte_in(var r, ',');
         }
         index = index + 1;
         if unsigned {
-            try fmt::append_u64(allocator, &var text, value);
+            append_u64_in(var r, var text, value);
         } else {
-            try fmt::append_i64(allocator, &var text, cast<i64>(value));
+            append_i64_in(var r, var text, cast<i64>(value));
         }
     }
-    let immediate = try module.names.intern_owned(move text);
+    let text_bytes = text.as_bytes();
+    let immediate = try module.names.intern(text_bytes);
+    let mod_alloc = module.names.allocator;
     var instr = module.blank_instr(result, Op::TableGet, empty_name(), immediate);
-    errdefer instr.deinit(allocator);
-    try instr.args.append(allocator, param.value());
+    errdefer instr.deinit(mod_alloc);
+    try instr.args.append(mod_alloc, param.value());
     if module.function_nodes.at_mut(function.node) |node| {
-        try node.blocks.truncate(allocator, 1);
+        while node.blocks.len() > 1 {
+            let _ = node.blocks.pop();
+        }
     }
     if module.blocks.at_mut(first.node) |node| {
-        node.instrs.clear(allocator);
+        while node.instrs.len() > 0 {
+            let _ = node.instrs.pop();
+        }
     }
-    let _ = try module.add_instr(allocator, first, move instr);
+    let _ = try module.add_instr(mod_alloc, first, move instr);
     module.set_terminator(first, Terminator {
         op: TermOp::Return,
         value: result,

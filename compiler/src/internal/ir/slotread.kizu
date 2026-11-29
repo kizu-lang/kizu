@@ -1,5 +1,6 @@
 import std::array;
 import std::map;
+import std::mem;
 
 struct SlotLink {
     parent: i64,
@@ -44,31 +45,18 @@ struct SlotScan {
     writes: array::Array<SlotAccess>,
 }
 
-fn new_slot_scan(allocator: Allocator) -> SlotScan {
+fn new_slot_scan(var r: mem::Region) -> SlotScan {
     return SlotScan {
-        links: map::new<i64, SlotLink>(allocator),
-        roots: map::new<i64, i64>(allocator),
-        slots: array::new<SlotRoot>(allocator),
-        builds: map::new<i64, Instr>(allocator),
-        uses: map::new<i64, i64>(allocator),
-        consts: map::new<i64, i64>(allocator),
-        paths: array::new<i64>(allocator),
-        reads: array::new<SlotAccess>(allocator),
-        writes: array::new<SlotAccess>(allocator)
+        links: map::in_region<i64, SlotLink>(var r),
+        roots: map::in_region<i64, i64>(var r),
+        slots: array::in_region<SlotRoot>(var r),
+        builds: map::in_region<i64, Instr>(var r),
+        uses: map::in_region<i64, i64>(var r),
+        consts: map::in_region<i64, i64>(var r),
+        paths: array::in_region<i64>(var r),
+        reads: array::in_region<SlotAccess>(var r),
+        writes: array::in_region<SlotAccess>(var r)
     };
-}
-
-fn (self: SlotScan) deinit(allocator: Allocator) -> void {
-    self.links.deinit(allocator);
-    self.roots.deinit(allocator);
-    self.slots.deinit(allocator);
-    self.builds.deinit(allocator);
-    self.uses.deinit(allocator);
-    self.consts.deinit(allocator);
-    self.paths.deinit(allocator);
-    self.reads.deinit(allocator);
-    self.writes.deinit(allocator);
-    return;
 }
 
 fn slot_path_limit() -> i64 {
@@ -76,41 +64,48 @@ fn slot_path_limit() -> i64 {
 }
 
 pub fn forward_slot_reads(allocator: Allocator, module: &var Module) -> !void {
+    region r(mem::allocator_backing(allocator)) {
+        return forward_slot_reads_in_region(var r, var module);
+    }
+}
+
+pub fn forward_slot_reads_in_region(var r: mem::Region, var module: Module) -> !void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try forward_slot_reads_in(allocator, module, function);
+        region scratch(r) {
+            try forward_slot_reads_in(var scratch, var module, function);
+        }
     }
     return;
 }
 
-fn forward_slot_reads_in(allocator: Allocator, module: &var Module, function: Function) -> !void {
-    var scan = new_slot_scan(allocator);
-    defer scan.deinit(allocator);
-    try scan_slot_defs(allocator, module, function, &var scan);
+fn forward_slot_reads_in(var r: mem::Region, var module: Module, function: Function) -> !void {
+    var scan = new_slot_scan(var r);
+    try scan_slot_defs(var r, var module, function, var scan);
     if scan.slots.len() == 0 {
         return;
     }
-    try scan_slot_uses(allocator, module, function, &var scan);
+    scan_slot_uses(var r, module, function, var scan);
     var index = 0;
     while scan.reads.get(index) |read| {
         index = index + 1;
-        if !(try forward_slot_read(allocator, module, &var scan, read)) {
+        if !(try forward_slot_read(var module, scan, read)) {
             if scan.slots.at_mut(read.root) |slot| {
                 slot.reads_kept = true;
             }
         }
     }
-    var dead = map::new<i64, bool>(allocator);
-    defer dead.deinit(allocator);
-    try collect_dead_slots(allocator, module, &scan, &var dead);
+    var dead = map::in_region<i64, bool>(var r);
+    collect_dead_slots(var r, module, scan, var dead);
     if dead.len() == 0 {
         return;
     }
-    return remove_dead_slots(allocator, module, function, &scan, &dead);
+    remove_dead_slots(var module, function, scan, dead);
+    return;
 }
 
-fn scan_slot_defs(allocator: Allocator, module: &var Module, function: Function, scan: &var SlotScan) -> !void {
+fn scan_slot_defs(var r: mem::Region, var module: Module, function: Function, var scan: SlotScan) -> !void {
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
@@ -120,11 +115,11 @@ fn scan_slot_defs(allocator: Allocator, module: &var Module, function: Function,
             let node = module.instrs.at(instr.node);
             let result = name_id(node.result.name);
             if node.op == Op::StructNew or node.op == Op::BufferNew {
-                try scan.builds.insert(allocator, result, instr);
+                let _ = scan.builds.put(var r, result, instr);
             }
             if node.op == Op::LocalSlot and node.args.len() == 1 {
-                try scan.roots.insert(allocator, result, scan.slots.len());
-                try scan.slots.append(allocator, SlotRoot { init: node.args.get_or_panic(0), escaped: false, reads_kept: false });
+                let _ = scan.roots.put(var r, result, scan.slots.len());
+                scan.slots.push(var r, SlotRoot { init: node.args.get_or_panic(0), escaped: false, reads_kept: false });
             }
         }
     }
@@ -137,7 +132,7 @@ fn scan_slot_defs(allocator: Allocator, module: &var Module, function: Function,
         var instr_index = 0;
         while block_instr_at(module, block, instr_index) |instr| {
             instr_index = instr_index + 1;
-            try record_constant(allocator, module, instr, &var scan.consts);
+            record_constant(var r, module, instr, var scan.consts);
         }
     }
     block_index = 0;
@@ -146,16 +141,16 @@ fn scan_slot_defs(allocator: Allocator, module: &var Module, function: Function,
         var instr_index = 0;
         while block_instr_at(module, block, instr_index) |instr| {
             instr_index = instr_index + 1;
-            if try slot_link_of(module, &scan.consts, instr) |link| {
+            if try slot_link_of(var module, scan.consts, instr) |link| {
                 let result = module.instr_result(instr);
-                try scan.links.insert(allocator, name_id(result.name), link);
+                let _ = scan.links.put(var r, name_id(result.name), link);
             }
         }
     }
     return;
 }
 
-fn slot_link_of(module: &var Module, consts: &map::Map<i64, i64>, instr: Instr) -> !?SlotLink {
+fn slot_link_of(var module: Module, let consts: map::Map<i64, i64>, instr: Instr) -> !?SlotLink {
     let node = module.instrs.at(instr.node);
     if node.args.len() == 0 {
         return null;
@@ -186,7 +181,7 @@ fn slot_link_of(module: &var Module, consts: &map::Map<i64, i64>, instr: Instr) 
     return SlotLink { parent: base, step: at * 2 + 1, has_step: true };
 }
 
-fn slot_of(scan: &SlotScan, value: i64) -> ?i64 {
+fn slot_of(let scan: SlotScan, value: i64) -> ?i64 {
     var current = value;
     var depth = 0;
     while depth <= slot_path_limit() {
@@ -200,7 +195,7 @@ fn slot_of(scan: &SlotScan, value: i64) -> ?i64 {
     return null;
 }
 
-fn push_slot_path(allocator: Allocator, scan: &var SlotScan, value: i64) -> !i64 {
+fn push_slot_path(var r: mem::Region, var scan: SlotScan, value: i64) -> i64 {
     let start = scan.paths.len();
     var current = value;
     while scan.links.get(current) |link| {
@@ -208,7 +203,7 @@ fn push_slot_path(allocator: Allocator, scan: &var SlotScan, value: i64) -> !i64
             break;
         }
         if link.has_step {
-            try scan.paths.append(allocator, link.step);
+            scan.paths.push(var r, link.step);
         }
         current = link.parent;
     }
@@ -216,33 +211,33 @@ fn push_slot_path(allocator: Allocator, scan: &var SlotScan, value: i64) -> !i64
     var high = scan.paths.len() - 1;
     while low < high {
         let first = scan.paths.get_or_panic(low);
-        try scan.paths.set(low, scan.paths.get_or_panic(high));
-        try scan.paths.set(high, first);
+        scan.paths[low] = scan.paths.get_or_panic(high);
+        scan.paths[high] = first;
         low = low + 1;
         high = high - 1;
     }
     return start;
 }
 
-fn scan_slot_uses(allocator: Allocator, module: &var Module, function: Function, scan: &var SlotScan) -> !void {
+fn scan_slot_uses(var r: mem::Region, let module: Module, function: Function, var scan: SlotScan) -> void {
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
         var instr_index = 0;
         while block_instr_at(module, block, instr_index) |instr| {
             instr_index = instr_index + 1;
-            try scan_instr_uses(allocator, module, instr, scan);
+            scan_instr_uses(var r, module, instr, var scan);
         }
         let term = module.block_terminator(block);
-        try note_other_use(allocator, scan, term.value);
-        try note_other_use(allocator, scan, term.cond);
+        note_other_use(var r, var scan, term.value);
+        note_other_use(var r, var scan, term.cond);
     }
     return;
 }
 
-fn note_other_use(allocator: Allocator, scan: &var SlotScan, value: Value) -> !void {
+fn note_other_use(var r: mem::Region, var scan: SlotScan, value: Value) -> void {
     let id = name_id(value.name);
-    try count_slot_use(allocator, scan, id);
+    count_slot_use(var r, var scan, id);
     if slot_of(scan, id) |root| {
         if scan.slots.at_mut(root) |slot| {
             slot.escaped = true;
@@ -251,37 +246,38 @@ fn note_other_use(allocator: Allocator, scan: &var SlotScan, value: Value) -> !v
     return;
 }
 
-fn count_slot_use(allocator: Allocator, scan: &var SlotScan, id: i64) -> !void {
+fn count_slot_use(var r: mem::Region, var scan: SlotScan, id: i64) -> void {
     var count = 1;
     if scan.uses.get(id) |known| {
         count = known + 1;
     }
-    return scan.uses.insert(allocator, id, count);
+    let _ = scan.uses.put(var r, id, count);
+    return;
 }
 
-fn scan_instr_uses(allocator: Allocator, module: &Module, instr: Instr, scan: &var SlotScan) -> !void {
+fn scan_instr_uses(var r: mem::Region, let module: Module, instr: Instr, var scan: SlotScan) -> void {
     let node = module.instrs.at(instr.node);
     let op = node.op;
     let count = node.args.len();
     var index = 0;
     while node.args.get(index) |arg| {
         let id = name_id(arg.name);
-        if index > 0 or !try note_slot_access(allocator, module, instr, op, count, id, scan) {
-            try note_other_use(allocator, scan, arg);
+        if index > 0 or !note_slot_access(var r, module, instr, op, count, id, var scan) {
+            note_other_use(var r, var scan, arg);
         } else {
-            try count_slot_use(allocator, scan, id);
+            count_slot_use(var r, var scan, id);
         }
         index = index + 1;
     }
     index = 0;
     while node.incoming.get(index) |incoming| {
         index = index + 1;
-        try note_other_use(allocator, scan, incoming.value);
+        note_other_use(var r, var scan, incoming.value);
     }
     index = 0;
     while node.fields.get(index) |field| {
         index = index + 1;
-        try note_other_use(allocator, scan, field.value);
+        note_other_use(var r, var scan, field.value);
     }
     index = 0;
     while node.cleanups.get(index) |cleanup| {
@@ -289,21 +285,21 @@ fn scan_instr_uses(allocator: Allocator, module: &Module, instr: Instr, scan: &v
         var arg_index = 0;
         while module.cleanup_arg(cleanup, arg_index) |arg| {
             arg_index = arg_index + 1;
-            try note_other_use(allocator, scan, arg);
+            note_other_use(var r, var scan, arg);
         }
     }
     return;
 }
 
 fn note_slot_access(
-    allocator: Allocator,
-    module: &Module,
+    var r: mem::Region,
+    let module: Module,
     instr: Instr,
     op: Op,
     count: i64,
     id: i64,
-    scan: &var SlotScan
-) -> !bool {
+    var scan: SlotScan
+) -> bool {
     let root = slot_of(scan, id) orelse return false;
     let result = module.instr_result(instr);
     if scan.links.get(name_id(result.name)) |link| {
@@ -326,9 +322,9 @@ fn note_slot_access(
     } else {
         return false;
     }
-    let start = try push_slot_path(allocator, scan, id);
+    let start = push_slot_path(var r, var scan, id);
     if has_step {
-        try scan.paths.append(allocator, step);
+        scan.paths.push(var r, step);
     }
     if scan.paths.len() - start > slot_path_limit() {
         return false;
@@ -341,14 +337,14 @@ fn note_slot_access(
         result: result
     };
     if is_read {
-        try scan.reads.append(allocator, access);
+        scan.reads.push(var r, access);
     } else {
-        try scan.writes.append(allocator, access);
+        scan.writes.push(var r, access);
     }
     return true;
 }
 
-fn forward_slot_read(allocator: Allocator, module: &var Module, scan: &var SlotScan, read: SlotAccess) -> !bool {
+fn forward_slot_read(var module: Module, let scan: SlotScan, read: SlotAccess) -> !bool {
     let slot = scan.slots.get_or_panic(read.root);
     if slot.escaped {
         return false;
@@ -385,18 +381,19 @@ fn forward_slot_read(allocator: Allocator, module: &var Module, scan: &var SlotS
             if !same_name(start.value.type_name, read.result.type_name) {
                 return false;
             }
+            let mod_alloc = module.names.allocator;
             if module.instrs.at_mut(instr.node) |node| {
                 node.op = Op::Id;
                 node.operand = empty_name();
                 while node.args.pop() |_| {}
-                try node.args.append(allocator, start.value);
+                try node.args.append(mod_alloc, start.value);
             }
         },
     }
     return true;
 }
 
-fn paths_overlap(scan: &SlotScan, left: SlotAccess, right: SlotAccess) -> bool {
+fn paths_overlap(let scan: SlotScan, left: SlotAccess, right: SlotAccess) -> bool {
     var index = 0;
     while index < left.len and index < right.len {
         if scan.paths.get_or_panic(left.start + index) != scan.paths.get_or_panic(right.start + index) {
@@ -407,7 +404,7 @@ fn paths_overlap(scan: &SlotScan, left: SlotAccess, right: SlotAccess) -> bool {
     return true;
 }
 
-fn start_value_at(module: &Module, scan: &SlotScan, init: Value, read: SlotAccess) -> StartValue {
+fn start_value_at(let module: Module, let scan: SlotScan, init: Value, read: SlotAccess) -> StartValue {
     var current = init;
     var index = 0;
     while true {
@@ -444,75 +441,73 @@ fn start_value_at(module: &Module, scan: &SlotScan, init: Value, read: SlotAcces
     return StartValue { kind: StartKind::Unknown, value: empty_value() };
 }
 
-fn collect_dead_slots(allocator: Allocator, module: &Module, scan: &SlotScan, dead: &var map::Map<i64, bool>) -> !void {
+fn collect_dead_slots(var r: mem::Region, let module: Module, let scan: SlotScan, var dead: map::Map<i64, bool>) -> void {
     var index = 0;
     while scan.slots.get(index) |slot| {
         index = index + 1;
         if slot.escaped or slot.reads_kept {
             continue;
         }
-        try dead.insert(allocator, -(index - 1) - 1, true);
-        try collect_dead_build(allocator, module, scan, slot.init, dead);
+        let _ = dead.put(var r, -(index - 1) - 1, true);
+        collect_dead_build(var r, module, scan, slot.init, var dead);
     }
     return;
 }
 
-fn collect_dead_build(allocator: Allocator, module: &Module, scan: &SlotScan, value: Value, dead: &var map::Map<i64, bool>) -> !void {
+fn collect_dead_build(var r: mem::Region, let module: Module, let scan: SlotScan, value: Value, var dead: map::Map<i64, bool>) -> void {
     let id = name_id(value.name);
     let instr = scan.builds.get(id) orelse return;
     let uses = scan.uses.get(id) orelse 0;
     if uses != 1 {
         return;
     }
-    try dead.insert(allocator, id, true);
+    let _ = dead.put(var r, id, true);
     let node = module.instrs.at(instr.node);
     var index = 0;
     while node.fields.get(index) |field| {
         index = index + 1;
-        try collect_dead_build(allocator, module, scan, field.value, dead);
+        collect_dead_build(var r, module, scan, field.value, var dead);
     }
     return;
 }
 
 fn remove_dead_slots(
-    allocator: Allocator,
-    module: &var Module,
+    var module: Module,
     function: Function,
-    scan: &SlotScan,
-    dead: &map::Map<i64, bool>
-) -> !void {
-    var kept = array::new<Instr>(allocator);
-    defer kept.deinit(allocator);
+    let scan: SlotScan,
+    let dead: map::Map<i64, bool>
+) -> void {
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
-        while kept.pop() |_| {}
-        var removed = false;
-        var instr_index = 0;
-        while block_instr_at(module, block, instr_index) |instr| {
-            instr_index = instr_index + 1;
-            if is_dead_slot_instr(module, scan, dead, instr) {
-                removed = true;
-            } else {
-                try kept.append(allocator, instr);
+        var write = 0;
+        var read = 0;
+        let block_node = module.blocks.at(block.node);
+        let count = block_node.instrs.len();
+        while read < count {
+            let instr = block_instr_at(module, block, read) orelse break;
+            read = read + 1;
+            if !is_dead_slot_instr(module, scan, dead, instr) {
+                if write != read - 1 {
+                    if module.blocks.at_mut(block.node) |node| {
+                        node.instrs[write] = instr;
+                    }
+                }
+                write = write + 1;
             }
         }
-        if !removed {
-            continue;
-        }
-        if module.blocks.at_mut(block.node) |node| {
-            while node.instrs.pop() |_| {}
-            var index = 0;
-            while kept.get(index) |instr| {
-                index = index + 1;
-                try node.instrs.append(allocator, instr);
+        if write < count {
+            if module.blocks.at_mut(block.node) |node| {
+                while node.instrs.len() > write {
+                    let _ = node.instrs.pop();
+                }
             }
         }
     }
     return;
 }
 
-fn is_dead_slot_instr(module: &Module, scan: &SlotScan, dead: &map::Map<i64, bool>, instr: Instr) -> bool {
+fn is_dead_slot_instr(let module: Module, let scan: SlotScan, let dead: map::Map<i64, bool>, instr: Instr) -> bool {
     let node = module.instrs.at(instr.node);
     let result = name_id(node.result.name);
     if dead.contains(result) and scan.builds.contains(result) {

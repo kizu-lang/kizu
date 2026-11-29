@@ -1,6 +1,6 @@
 import std::array;
-import std::fmt;
 import std::map;
+import std::mem;
 import std::string;
 
 fn version_limit() -> i64 {
@@ -8,47 +8,52 @@ fn version_limit() -> i64 {
 }
 
 pub fn version_loops_for_bounds(allocator: Allocator, module: &var Module) -> !void {
+    region r(mem::allocator_backing(allocator)) {
+        return version_loops_for_bounds_in_region(var r, var module);
+    }
+}
+
+pub fn version_loops_for_bounds_in_region(var r: mem::Region, var module: Module) -> !void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try version_loops_in(allocator, module, function);
+        region scratch(r) {
+            try version_loops_in(var scratch, var module, function);
+        }
     }
     return;
 }
 
-fn version_loops_in(allocator: Allocator, module: &var Module, function: Function) -> !void {
-    var seen = map::new<i64, bool>(allocator);
-    defer seen.deinit(allocator);
+fn version_loops_in(var r: mem::Region, var module: Module, function: Function) -> !void {
+    var seen = map::in_region<i64, bool>(var r);
     var site = 1;
     while function_block_count(module, function) > 0 {
-        var blocks = try block_index(allocator, module, function);
-        defer blocks.deinit(allocator);
-        var preds = try block_predecessors(allocator, module, function, &blocks);
-        defer preds.deinit(allocator);
-        var tree = try build_dominator_tree(allocator, module, function, &blocks, &preds);
-        defer tree.deinit(allocator);
         var versioned = false;
-        var position = 0;
-        while position < blocks.len() {
-            let at = position;
-            position = position + 1;
-            let name = blocks.name_at(at);
-            if seen.contains(name_id(name)) {
-                continue;
-            }
-            try seen.insert(allocator, name_id(name), true);
-            if try versionable_loop(allocator, module, function, &blocks, &preds, &tree, at) |loop| {
-                defer loop.deinit(allocator);
-                var spelled = try string::from_bytes(allocator, "ver");
-                errdefer spelled.deinit(allocator);
-                try fmt::append_i64(allocator, &var spelled, site);
-                try spelled.append_byte(allocator, '.');
-                let prefix = try module.names.intern_owned(move spelled);
-                let copy_header = try module.names.joined(prefix, "", name);
-                try seen.insert(allocator, name_id(copy_header), true);
-                try loop.version(allocator, module, &blocks, prefix, copy_header);
-                versioned = true;
-                break;
+        region round_r(r) {
+            let blocks = block_index(var round_r, module, function);
+            let preds = block_predecessors(var round_r, module, function, blocks);
+            let tree = build_dominator_tree(var round_r, module, function, blocks, preds);
+            var position = 0;
+            while position < blocks.len() {
+                let at = position;
+                position = position + 1;
+                let name = blocks.name_at(at);
+                if seen.contains(name_id(name)) {
+                    continue;
+                }
+                let _ = seen.put(var r, name_id(name), true);
+                if versionable_loop(var round_r, module, function, blocks, preds, tree, at) |loop| {
+                    var spelled = string::from_bytes_in(var round_r, "ver");
+                    append_i64_in(var round_r, var spelled, site);
+                    spelled.append_byte_in(var round_r, '.');
+                    let spelled_bytes = spelled.as_bytes();
+                    let prefix = try module.names.intern(spelled_bytes);
+                    let copy_header = try module.names.joined(prefix, "", name);
+                    let _ = seen.put(var r, name_id(copy_header), true);
+                    try loop.version(var round_r, var module, blocks, prefix, copy_header);
+                    versioned = true;
+                    break;
+                }
             }
         }
         if !versioned {
@@ -101,24 +106,15 @@ struct VersionedLoop {
     answered: map::Map<i64, bool>,
 }
 
-fn (self: VersionedLoop) deinit(allocator: Allocator) -> void {
-    self.inside.deinit(allocator);
-    self.defined.deinit(allocator);
-    self.defs.deinit(allocator);
-    self.checks.deinit(allocator);
-    self.answered.deinit(allocator);
-    return;
-}
-
 fn versionable_loop(
-    allocator: Allocator,
-    module: &Module,
+    var r: mem::Region,
+    let module: Module,
     function: Function,
-    blocks: &BlockIndex,
-    preds: &array::Array<array::Array<i64>>,
-    tree: &DominatorTree,
+    let blocks: BlockIndex,
+    let preds: array::Array<array::Array<i64>>,
+    let tree: DominatorTree,
     position: i64
-) -> !?VersionedLoop {
+) -> ?VersionedLoop {
     let term = module.block_terminator(blocks.block_at(position));
     if position == 0 or term.op != TermOp::Branch or same_name(term.target, term.else_target) {
         return null;
@@ -136,46 +132,44 @@ fn versionable_loop(
         pre: -1,
         latch: -1,
         exit: term.else_target,
-        inside: map::new<i64, bool>(allocator),
-        defined: map::new<i64, bool>(allocator),
-        defs: map::new<i64, Instr>(allocator),
+        inside: map::in_region<i64, bool>(var r),
+        defined: map::in_region<i64, bool>(var r),
+        defs: map::in_region<i64, Instr>(var r),
         counter: empty_name(),
         start: empty_value(),
         limit: empty_value(),
         step: 1,
-        checks: array::new<BoundedCheck>(allocator),
-        answered: map::new<i64, bool>(allocator)
+        checks: array::in_region<BoundedCheck>(var r),
+        answered: map::in_region<i64, bool>(var r)
     };
-    errdefer loop.deinit(allocator);
-    if !try loop.qualifies(allocator, module, blocks, preds, tree, term) {
-        loop.deinit(allocator);
+    if !loop.qualifies(var r, module, blocks, preds, tree, term) {
         return null;
     }
     return move loop;
 }
 
-fn (self: &var VersionedLoop) qualifies(
-    allocator: Allocator,
-    module: &Module,
-    blocks: &BlockIndex,
-    preds: &array::Array<array::Array<i64>>,
-    tree: &DominatorTree,
+fn (var self: VersionedLoop) qualifies(
+    var r: mem::Region,
+    let module: Module,
+    let blocks: BlockIndex,
+    let preds: array::Array<array::Array<i64>>,
+    let tree: DominatorTree,
     term: Terminator
-) -> !bool {
+) -> bool {
     let body = self.split_entries(module, blocks, preds, tree, term) orelse return false;
-    if !try self.collect_blocks(allocator, module, blocks, tree, body) or !self.leaves_only_through_header(module, blocks, tree) or
-        !try self.read_definitions(allocator, module, blocks) or !self.find_counter(module, blocks) {
+    if !self.collect_blocks(var r, module, blocks, tree, body) or !self.leaves_only_through_header(module, blocks, tree) or
+        !self.read_definitions(var r, module, blocks) or !self.find_counter(module, blocks) {
         return false;
     }
-    try self.find_checks(allocator, module, blocks);
+    self.find_checks(var r, module, blocks);
     return self.answered.len() > 0;
 }
 
-fn (self: &var VersionedLoop) split_entries(
-    module: &Module,
-    blocks: &BlockIndex,
-    preds: &array::Array<array::Array<i64>>,
-    tree: &DominatorTree,
+fn (var self: VersionedLoop) split_entries(
+    let module: Module,
+    let blocks: BlockIndex,
+    let preds: array::Array<array::Array<i64>>,
+    let tree: DominatorTree,
     term: Terminator
 ) -> ?i64 {
     if preds.at(self.header) |into| {
@@ -193,8 +187,8 @@ fn (self: &var VersionedLoop) split_entries(
             }
         }
     }
-    let body = blocks.position_of(module, term.target) orelse return null;
-    let exit = blocks.position_of(module, term.else_target) orelse return null;
+    let body = blocks.position_of(term.target) orelse return null;
+    let exit = blocks.position_of(term.else_target) orelse return null;
     if self.latch < 0 or self.pre < 0 {
         return null;
     }
@@ -205,21 +199,21 @@ fn (self: &var VersionedLoop) split_entries(
     return null;
 }
 
-fn (self: &var VersionedLoop) collect_blocks(
-    allocator: Allocator,
-    module: &Module,
-    blocks: &BlockIndex,
-    tree: &DominatorTree,
+fn (var self: VersionedLoop) collect_blocks(
+    var r: mem::Region,
+    let module: Module,
+    let blocks: BlockIndex,
+    let tree: DominatorTree,
     body: i64
-) -> !bool {
+) -> bool {
     let header = blocks.block_at(self.header);
-    try self.inside.insert(allocator, name_id(module.block_name(header)), true);
+    let _ = self.inside.put(var r, name_id(module.block_name(header)), true);
     var count = block_instr_count(module, header);
     var index = 0;
     while index < blocks.len() {
         if tree.dominates(body, index) {
             let block = blocks.block_at(index);
-            try self.inside.insert(allocator, name_id(module.block_name(block)), true);
+            let _ = self.inside.put(var r, name_id(module.block_name(block)), true);
             count = count + block_instr_count(module, block);
         }
         index = index + 1;
@@ -227,20 +221,20 @@ fn (self: &var VersionedLoop) collect_blocks(
     return count <= version_limit();
 }
 
-fn block_instr_count(module: &Module, block: Block) -> i64 {
+fn block_instr_count(let module: Module, block: Block) -> i64 {
     let node = module.blocks.at(block.node);
     return node.instrs.len();
 }
 
-fn (self: &VersionedLoop) is_inside(name: Name) -> bool {
+fn (let self: VersionedLoop) is_inside(name: Name) -> bool {
     return self.inside.contains(name_id(name));
 }
 
-fn (self: &VersionedLoop) defines(name: Name) -> bool {
+fn (let self: VersionedLoop) defines(name: Name) -> bool {
     return self.defined.contains(name_id(name));
 }
 
-fn (self: &VersionedLoop) leaves_only_through_header(module: &Module, blocks: &BlockIndex, tree: &DominatorTree) -> bool {
+fn (let self: VersionedLoop) leaves_only_through_header(let module: Module, let blocks: BlockIndex, let tree: DominatorTree) -> bool {
     let header = blocks.name_at(self.header);
     var position = 0;
     while position < blocks.len() {
@@ -265,7 +259,7 @@ fn (self: &VersionedLoop) leaves_only_through_header(module: &Module, blocks: &B
             if !self.is_inside(target) {
                 return false;
             }
-            if blocks.position_of(module, target) |target_pos| {
+            if blocks.position_of(target) |target_pos| {
                 if tree.dominates(target_pos, at) {
                     return false;
                 }
@@ -275,7 +269,7 @@ fn (self: &VersionedLoop) leaves_only_through_header(module: &Module, blocks: &B
     return true;
 }
 
-fn (self: &var VersionedLoop) read_definitions(allocator: Allocator, module: &Module, blocks: &BlockIndex) -> !bool {
+fn (var self: VersionedLoop) read_definitions(var r: mem::Region, let module: Module, let blocks: BlockIndex) -> bool {
     var position = 0;
     while position < blocks.len() {
         let block = blocks.block_at(position);
@@ -286,13 +280,13 @@ fn (self: &var VersionedLoop) read_definitions(allocator: Allocator, module: &Mo
             instr_index = instr_index + 1;
             let result = module.instr_result(instr);
             if !is_empty(result.name) {
-                try self.defs.insert(allocator, name_id(result.name), instr);
+                let _ = self.defs.put(var r, name_id(result.name), instr);
             }
             if !inside {
                 continue;
             }
             if !is_empty(result.name) {
-                try self.defined.insert(allocator, name_id(result.name), true);
+                let _ = self.defined.put(var r, name_id(result.name), true);
             }
             if !instr_leaves_headers(module, instr) {
                 return false;
@@ -302,7 +296,7 @@ fn (self: &var VersionedLoop) read_definitions(allocator: Allocator, module: &Mo
     return true;
 }
 
-fn instr_leaves_headers(module: &Module, instr: Instr) -> bool {
+fn instr_leaves_headers(let module: Module, instr: Instr) -> bool {
     let node = module.instrs.at(instr.node);
     if leaves_headers(node.op) {
         return true;
@@ -315,7 +309,7 @@ fn instr_leaves_headers(module: &Module, instr: Instr) -> bool {
     return module.names.starts_with(reference.type_name, "&") and is_forward_scalar(module, stored.type_name);
 }
 
-fn step_stride(module: &Module, defs: &map::Map<i64, Instr>, value: Value) -> ?StepInfo {
+fn step_stride(let module: Module, let defs: map::Map<i64, Instr>, value: Value) -> ?StepInfo {
     let instr = defs.get(name_id(value.name)) orelse return null;
     let node = module.instrs.at(instr.node);
     if node.op != Op::Binary or !module.names.is(node.operand, "+") or node.args.len() != 2 or
@@ -337,7 +331,7 @@ fn step_stride(module: &Module, defs: &map::Map<i64, Instr>, value: Value) -> ?S
     return null;
 }
 
-fn (self: &var VersionedLoop) find_counter(module: &Module, blocks: &BlockIndex) -> bool {
+fn (var self: VersionedLoop) find_counter(let module: Module, let blocks: BlockIndex) -> bool {
     let header_term = module.block_terminator(blocks.block_at(self.header));
     let cond = self.defs.get(name_id(header_term.cond.name)) orelse return false;
     let cond_node = module.instrs.at(cond.node);
@@ -365,7 +359,7 @@ fn (self: &var VersionedLoop) find_counter(module: &Module, blocks: &BlockIndex)
             continue;
         }
         if same_name(incoming.block, latch) {
-            let info = step_stride(module, &self.defs, incoming.value) orelse return false;
+            let info = step_stride(module, self.defs, incoming.value) orelse return false;
             if !same_name(info.from, counter_node.result.name) {
                 return false;
             }
@@ -380,7 +374,7 @@ fn (self: &var VersionedLoop) find_counter(module: &Module, blocks: &BlockIndex)
     return !is_empty(self.start.name) and !self.defines(self.start.name);
 }
 
-fn (self: &VersionedLoop) invariant(module: &Module, value: Value) -> bool {
+fn (let self: VersionedLoop) invariant(let module: Module, value: Value) -> bool {
     if !self.defines(value.name) {
         return true;
     }
@@ -425,7 +419,7 @@ fn empty_bases() -> [4]Value {
     return [4]Value{ blank, blank, blank, blank };
 }
 
-fn (self: &VersionedLoop) collect_affine(module: &Module, value: Value, depth: i64, out: &var AffineParts) -> bool {
+fn (let self: VersionedLoop) collect_affine(let module: Module, value: Value, depth: i64, var out: AffineParts) -> bool {
     if depth > 8 or !module.names.is(value.type_name, "i64") {
         return false;
     }
@@ -439,7 +433,7 @@ fn (self: &VersionedLoop) collect_affine(module: &Module, value: Value, depth: i
         return true;
     }
     if self.invariant(module, value) {
-        if constant_value(module, value, &self.defs) |zero| {
+        if constant_value(module, value, self.defs) |zero| {
             if zero == 0 {
                 return true;
             }
@@ -454,7 +448,7 @@ fn (self: &VersionedLoop) collect_affine(module: &Module, value: Value, depth: i
     let instr = self.defs.get(name_id(value.name)) orelse return false;
     let node = module.instrs.at(instr.node);
     if node.op == Op::Id and node.args.len() == 1 {
-        return self.collect_affine(module, node.args.get_or_panic(0), depth + 1, out);
+        return self.collect_affine(module, node.args.get_or_panic(0), depth + 1, var out);
     }
     if node.op != Op::Binary or node.args.len() != 2 {
         return false;
@@ -462,8 +456,8 @@ fn (self: &VersionedLoop) collect_affine(module: &Module, value: Value, depth: i
     let first = node.args.get_or_panic(0);
     let second = node.args.get_or_panic(1);
     if module.names.is(node.operand, "+") {
-        return self.collect_affine(module, first, depth + 1, out) and
-            self.collect_affine(module, second, depth + 1, out);
+        return self.collect_affine(module, first, depth + 1, var out) and
+            self.collect_affine(module, second, depth + 1, var out);
     }
     if module.names.is(node.operand, "*") {
         if out.has_counter {
@@ -477,7 +471,7 @@ fn (self: &VersionedLoop) collect_affine(module: &Module, value: Value, depth: i
         } else {
             return false;
         }
-        if constant_value(module, factor, &self.defs) |scale| {
+        if constant_value(module, factor, self.defs) |scale| {
             if scale < 1 {
                 return false;
             }
@@ -494,7 +488,7 @@ fn (self: &VersionedLoop) collect_affine(module: &Module, value: Value, depth: i
     return false;
 }
 
-fn (self: &VersionedLoop) parse_affine(module: &Module, index: Value) -> ?AffineParts {
+fn (let self: VersionedLoop) parse_affine(let module: Module, index: Value) -> ?AffineParts {
     var parts = AffineParts {
         bases: empty_bases(),
         base_count: 0,
@@ -502,7 +496,7 @@ fn (self: &VersionedLoop) parse_affine(module: &Module, index: Value) -> ?Affine
         dyn_scale: empty_value(),
         has_counter: false
     };
-    if !self.collect_affine(module, index, 0, &var parts) or !parts.has_counter {
+    if !self.collect_affine(module, index, 0, var parts) or !parts.has_counter {
         return null;
     }
     return parts;
@@ -546,8 +540,8 @@ fn same_check_key(left: BoundedCheck, right: BoundedCheck) -> bool {
     return true;
 }
 
-fn (self: &var VersionedLoop) add_check(allocator: Allocator, check: BoundedCheck, key: i64) -> !void {
-    try self.answered.insert(allocator, key, true);
+fn (var self: VersionedLoop) add_check(var r: mem::Region, check: BoundedCheck, key: i64) -> void {
+    let _ = self.answered.put(var r, key, true);
     var index = 0;
     while self.checks.at_mut(index) |known| {
         index = index + 1;
@@ -558,10 +552,11 @@ fn (self: &var VersionedLoop) add_check(allocator: Allocator, check: BoundedChec
             return;
         }
     }
-    return self.checks.append(allocator, check);
+    self.checks.push(var r, check);
+    return;
 }
 
-fn (self: &var VersionedLoop) find_checks(allocator: Allocator, module: &Module, blocks: &BlockIndex) -> !void {
+fn (var self: VersionedLoop) find_checks(var r: mem::Region, let module: Module, let blocks: BlockIndex) -> void {
     var position = 0;
     while position < blocks.len() {
         let at = position;
@@ -583,30 +578,30 @@ fn (self: &var VersionedLoop) find_checks(allocator: Allocator, module: &Module,
                 let index = node.args.get_or_panic(1);
                 if self.parse_affine(module, index) |affine| {
                     let check = check_from_affine(container, 0, false, affine, 1, false);
-                    try self.add_check(allocator, check, key);
+                    self.add_check(var r, check, key);
                 }
                 continue;
             }
             if node.op == Op::CondFail {
-                try self.find_view_check(allocator, module, instr, key);
+                self.find_view_check(var r, module, instr, key);
             }
         }
     }
     return;
 }
 
-fn (self: &var VersionedLoop) add_length_check(
-    allocator: Allocator,
-    module: &Module,
+fn (var self: VersionedLoop) add_length_check(
+    var r: mem::Region,
+    let module: Module,
     affine: AffineParts,
     length: Value,
     span: i64,
     key: i64
-) -> !void {
-    if constant_value(module, length, &self.defs) |const_len| {
+) -> void {
+    if constant_value(module, length, self.defs) |const_len| {
         if const_len >= 0 {
             let check = check_from_affine(empty_value(), const_len, true, affine, span, false);
-            return self.add_check(allocator, check, key);
+            self.add_check(var r, check, key);
         }
         return;
     }
@@ -617,10 +612,11 @@ fn (self: &var VersionedLoop) add_length_check(
     }
     let viewed = view_node.args.get_or_panic(0);
     let check = check_from_affine(viewed, 0, false, affine, span, true);
-    return self.add_check(allocator, check, key);
+    self.add_check(var r, check, key);
+    return;
 }
 
-fn end_span_of(module: &Module, defs: &map::Map<i64, Instr>, start: Value, end: Value) -> ?i64 {
+fn end_span_of(let module: Module, let defs: map::Map<i64, Instr>, start: Value, end: Value) -> ?i64 {
     let instr = defs.get(name_id(end.name)) orelse return null;
     let node = module.instrs.at(instr.node);
     if node.op != Op::Binary or !module.names.is(node.operand, "+") or node.args.len() != 2 {
@@ -645,18 +641,18 @@ fn end_span_of(module: &Module, defs: &map::Map<i64, Instr>, start: Value, end: 
     return null;
 }
 
-fn (self: &var VersionedLoop) find_range_check(
-    allocator: Allocator,
-    module: &Module,
-    node: &InstrNode,
-    cond_node: &InstrNode,
+fn (var self: VersionedLoop) find_range_check(
+    var r: mem::Region,
+    let module: Module,
+    let node: InstrNode,
+    let cond_node: InstrNode,
     key: i64
-) -> !void {
+) -> void {
     if node.args.len() != 4 or !module.names.is(cond_node.operand, ">") {
         return;
     }
-    let left = unsigned_of(module, &self.defs, cond_node.args.get_or_panic(0)) orelse return;
-    let right = unsigned_of(module, &self.defs, cond_node.args.get_or_panic(1)) orelse return;
+    let left = unsigned_of(module, self.defs, cond_node.args.get_or_panic(0)) orelse return;
+    let right = unsigned_of(module, self.defs, cond_node.args.get_or_panic(1)) orelse return;
     let start = node.args.get_or_panic(1);
     let end = node.args.get_or_panic(2);
     let length = node.args.get_or_panic(3);
@@ -665,12 +661,13 @@ fn (self: &var VersionedLoop) find_range_check(
     if !is_order and !is_limit {
         return;
     }
-    let span = end_span_of(module, &self.defs, start, end) orelse return;
+    let span = end_span_of(module, self.defs, start, end) orelse return;
     let affine = self.parse_affine(module, start) orelse return;
-    return self.add_length_check(allocator, module, affine, length, span, key);
+    self.add_length_check(var r, module, affine, length, span, key);
+    return;
 }
 
-fn (self: &var VersionedLoop) find_view_check(allocator: Allocator, module: &Module, instr: Instr, key: i64) -> !void {
+fn (var self: VersionedLoop) find_view_check(var r: mem::Region, let module: Module, instr: Instr, key: i64) -> void {
     let node = module.instrs.at(instr.node);
     if node.args.len() == 0 {
         return;
@@ -682,7 +679,8 @@ fn (self: &var VersionedLoop) find_view_check(allocator: Allocator, module: &Mod
         return;
     }
     if module.names.is(node.immediate, "range") {
-        return self.find_range_check(allocator, module, node, cond_node, key);
+        self.find_range_check(var r, module, node.*, cond_node.*, key);
+        return;
     }
     if !module.names.is(node.immediate, "bounds") {
         return;
@@ -690,25 +688,27 @@ fn (self: &var VersionedLoop) find_view_check(allocator: Allocator, module: &Mod
     let left = cond_node.args.get_or_panic(0);
     let right = cond_node.args.get_or_panic(1);
     if module.names.is(cond_node.operand, ">=") {
-        if unsigned_of(module, &self.defs, left) |index| {
-            if unsigned_of(module, &self.defs, right) |length| {
+        if unsigned_of(module, self.defs, left) |index| {
+            if unsigned_of(module, self.defs, right) |length| {
                 let affine = self.parse_affine(module, index) orelse return;
-                return self.add_length_check(allocator, module, affine, length, 1, key);
+                self.add_length_check(var r, module, affine, length, 1, key);
+                return;
             }
         }
     }
     let affine = self.parse_affine(module, left) orelse return;
     if module.names.is(cond_node.operand, "<") {
-        if constant_value(module, right, &self.defs) |zero| {
+        if constant_value(module, right, self.defs) |zero| {
             if zero == 0 {
                 let check = check_from_affine(empty_value(), 0, false, affine, 1, false);
-                try self.add_check(allocator, check, key);
+                self.add_check(var r, check, key);
             }
         }
         return;
     }
     if module.names.is(cond_node.operand, ">=") {
-        return self.add_length_check(allocator, module, affine, right, 1, key);
+        self.add_length_check(var r, module, affine, right, 1, key);
+        return;
     }
     return;
 }
@@ -719,15 +719,10 @@ struct VersionWriter {
     next: i64,
 }
 
-fn (self: VersionWriter) deinit(allocator: Allocator) -> void {
-    self.hoisted.deinit(allocator);
-    return;
-}
-
-fn (self: &VersionedLoop) version(
-    allocator: Allocator,
-    module: &var Module,
-    blocks: &BlockIndex,
+fn (let self: VersionedLoop) version(
+    var r: mem::Region,
+    var module: Module,
+    let blocks: BlockIndex,
     prefix: Name,
     copy_header: Name
 ) -> !void {
@@ -735,67 +730,68 @@ fn (self: &VersionedLoop) version(
     let header_name = module.block_name(header);
     let pre = blocks.block_at(self.pre);
     let pre_name = module.block_name(pre);
-    var w = VersionWriter { prefix: prefix, hoisted: map::new<i64, Value>(allocator), next: 0 };
-    defer w.deinit(allocator);
-    var checks = array::new<Block>(allocator);
-    defer checks.deinit(allocator);
-    try w.write_checks(allocator, module, self, header_name, copy_header, &var checks);
+    var w = VersionWriter { prefix: prefix, hoisted: map::in_region<i64, Value>(var r), next: 0 };
+    var checks = array::in_region<Block>(var r);
+    try w.write_checks(var r, var module, self, header_name, copy_header, var checks);
     var pre_term = module.block_terminator(pre);
     pre_term.target = module.block_name(checks.get_or_panic(0));
     module.set_terminator(pre, pre_term);
-    var copies = array::new<Block>(allocator);
-    defer copies.deinit(allocator);
+    var copies = array::in_region<Block>(var r);
     let last_check = module.block_name(checks.get_or_panic(checks.len() - 1));
-    try w.copy_loop(allocator, module, self, blocks, last_check, pre_name, &var copies);
-    try self.redirect_header_phis(allocator, module, header, pre_name, &checks);
-    try self.join_exit(allocator, module, blocks, &w, copy_header);
-    var ordered = array::new<Block>(allocator);
-    defer ordered.deinit(allocator);
+    try w.copy_loop(var r, var module, self, blocks, last_check, pre_name, var copies);
+    try self.redirect_header_phis(var r, var module, header, pre_name, checks);
+    try self.join_exit(var r, var module, blocks, w, copy_header);
+    var ordered = array::in_region<Block>(var r);
     var position = 0;
     while position < blocks.len() {
         if position == self.header {
             var index = 0;
             while checks.get(index) |check| {
                 index = index + 1;
-                try ordered.append(allocator, check);
+                ordered.push(var r, check);
             }
         }
-        try ordered.append(allocator, blocks.block_at(position));
+        ordered.push(var r, blocks.block_at(position));
         position = position + 1;
     }
     var index = 0;
     while copies.get(index) |copied| {
         index = index + 1;
-        try ordered.append(allocator, copied);
+        ordered.push(var r, copied);
     }
-    return set_function_blocks(allocator, module, self.function, &ordered);
+    return set_function_blocks(var module, self.function, ordered);
 }
 
-fn (self: &var VersionWriter) fresh(allocator: Allocator, module: &var Module, role: []u8, type_text: []u8) -> !Value {
+fn (var self: VersionWriter) fresh(var r: mem::Region, var module: Module, role: []u8, type_text: []u8) -> !Value {
     self.next = self.next + 1;
-    var out = try string::from_bytes(allocator, "%");
-    errdefer out.deinit(allocator);
-    try module.names.append_to(&var out, self.prefix);
-    try out.append_bytes(allocator, "check.");
-    try out.append_bytes(allocator, role);
-    try fmt::append_i64(allocator, &var out, self.next);
-    let name = try module.names.intern_owned(move out);
-    return Value { name: name, type_name: try module.names.intern(type_text) };
+    region scratch(r) {
+        var out = string::from_bytes_in(var scratch, "%");
+        module.names.append_to_in(var scratch, var out, self.prefix);
+        out.append_bytes_in(var scratch, "check.");
+        out.append_bytes_in(var scratch, role);
+        append_i64_in(var scratch, var out, self.next);
+        let out_bytes = out.as_bytes();
+        let name = try module.names.intern(out_bytes);
+        return Value { name: name, type_name: try module.names.intern(type_text) };
+    }
 }
 
-fn (self: &VersionWriter) begin_check(allocator: Allocator, module: &var Module, checks: &var array::Array<Block>) -> !Block {
-    var spelled = string::new(allocator);
-    errdefer spelled.deinit(allocator);
-    try module.names.append_to(&var spelled, self.prefix);
-    try spelled.append_bytes(allocator, "check");
-    try fmt::append_i64(allocator, &var spelled, checks.len());
-    let name = try module.names.intern_owned(move spelled);
-    let block = try new_detached_block(allocator, module, name);
-    try checks.append(allocator, block);
+fn (let self: VersionWriter) begin_check(var r: mem::Region, var module: Module, var checks: array::Array<Block>) -> !Block {
+    var name = empty_name();
+    region scratch(r) {
+        var spelled = string::in_region(var scratch);
+        module.names.append_to_in(var scratch, var spelled, self.prefix);
+        spelled.append_bytes_in(var scratch, "check");
+        append_i64_in(var scratch, var spelled, checks.len());
+        let spelled_bytes = spelled.as_bytes();
+        name = try module.names.intern(spelled_bytes);
+    }
+    let block = try new_detached_block(var module, name);
+    checks.push(var r, block);
     return block;
 }
 
-fn known_non_negative(module: &Module, value: Value, defs: &map::Map<i64, Instr>) -> bool {
+fn known_non_negative(let module: Module, value: Value, let defs: map::Map<i64, Instr>) -> bool {
     if non_negative_constant(module, value, defs) {
         return true;
     }
@@ -828,183 +824,184 @@ fn known_non_negative(module: &Module, value: Value, defs: &map::Map<i64, Instr>
     return false;
 }
 
-fn (self: &var VersionWriter) and_ok(
-    allocator: Allocator,
-    module: &var Module,
+fn (var self: VersionWriter) and_ok(
+    var r: mem::Region,
+    var module: Module,
     block: Block,
-    ok: &var Value,
+    var ok: Value,
     cond: Value
 ) -> !void {
     if is_empty(ok.name) {
-        ok.* = cond;
+        ok = cond;
         return;
     }
-    let combined = try self.fresh(allocator, module, "ok", "bool");
+    let combined = try self.fresh(var r, var module, "ok", "bool");
     let both = try module.names.intern("&");
-    try add_new_instr(allocator, module, block, combined, Op::Binary, both, empty_name(), 2, ok.*, cond);
-    ok.* = combined;
+    try add_new_instr(var module, block, combined, Op::Binary, both, empty_name(), 2, ok, cond);
+    ok = combined;
     return;
 }
 
-fn (self: &var VersionWriter) emit_const_i64(allocator: Allocator, module: &var Module, block: Block, role: []u8, value: i64) -> !Value {
-    let dest = try self.fresh(allocator, module, role, "i64");
+fn (var self: VersionWriter) emit_const_i64(var r: mem::Region, var module: Module, block: Block, role: []u8, value: i64) -> !Value {
+    let dest = try self.fresh(var r, var module, role, "i64");
     let text = try module.names.intern_i64(value);
-    try add_new_instr(allocator, module, block, dest, Op::Const, empty_name(), text, 0, empty_value(), empty_value());
+    try add_new_instr(var module, block, dest, Op::Const, empty_name(), text, 0, empty_value(), empty_value());
     return dest;
 }
 
-fn (self: &var VersionWriter) emit_const_u64(allocator: Allocator, module: &var Module, block: Block, role: []u8, value: i64) -> !Value {
-    let dest = try self.fresh(allocator, module, role, "u64");
+fn (var self: VersionWriter) emit_const_u64(var r: mem::Region, var module: Module, block: Block, role: []u8, value: i64) -> !Value {
+    let dest = try self.fresh(var r, var module, role, "u64");
     let text = try module.names.intern_i64(value);
-    try add_new_instr(allocator, module, block, dest, Op::Const, empty_name(), text, 0, empty_value(), empty_value());
+    try add_new_instr(var module, block, dest, Op::Const, empty_name(), text, 0, empty_value(), empty_value());
     return dest;
 }
 
-fn (self: &var VersionWriter) emit_cast_u64(allocator: Allocator, module: &var Module, block: Block, role: []u8, value: Value) -> !Value {
-    let dest = try self.fresh(allocator, module, role, "u64");
+fn (var self: VersionWriter) emit_cast_u64(var r: mem::Region, var module: Module, block: Block, role: []u8, value: Value) -> !Value {
+    let dest = try self.fresh(var r, var module, role, "u64");
     let u64_type = try module.names.intern("u64");
-    try add_new_instr(allocator, module, block, dest, Op::Cast, empty_name(), u64_type, 1, value, empty_value());
+    try add_new_instr(var module, block, dest, Op::Cast, empty_name(), u64_type, 1, value, empty_value());
     return dest;
 }
 
-fn (self: &var VersionWriter) check_non_negative_in(
-    allocator: Allocator,
-    module: &var Module,
-    loop: &VersionedLoop,
+fn (var self: VersionWriter) check_non_negative_in(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    let loop: VersionedLoop,
     block: Block,
     value: Value,
-    checked: &var map::Map<i64, bool>,
-    ok: &var Value
+    var checked: map::Map<i64, bool>,
+    var ok: Value
 ) -> !void {
-    if known_non_negative(module, value, &loop.defs) or checked.contains(name_id(value.name)) {
+    if known_non_negative(module, value, loop.defs) or checked.contains(name_id(value.name)) {
         return;
     }
-    try checked.insert(allocator, name_id(value.name), true);
-    let zero = try self.emit_const_i64(allocator, module, block, "zero", 0);
-    let test = try self.fresh(allocator, module, "nonneg", "bool");
-    let hoisted = try self.hoist(allocator, module, loop, block, value);
+    let _ = checked.put(var scratch, name_id(value.name), true);
+    let zero = try self.emit_const_i64(var r, var module, block, "zero", 0);
+    let test = try self.fresh(var r, var module, "nonneg", "bool");
+    let hoisted = try self.hoist(var r, var module, loop, block, value);
     let at_least = try module.names.intern(">=");
-    try add_new_instr(allocator, module, block, test, Op::Binary, at_least, empty_name(), 2, hoisted, zero);
-    return self.and_ok(allocator, module, block, ok, test);
+    try add_new_instr(var module, block, test, Op::Binary, at_least, empty_name(), 2, hoisted, zero);
+    return self.and_ok(var r, var module, block, var ok, test);
 }
 
-fn (self: &var VersionWriter) write_checks(
-    allocator: Allocator,
-    module: &var Module,
-    loop: &VersionedLoop,
+fn (var self: VersionWriter) write_checks(
+    var r: mem::Region,
+    var module: Module,
+    let loop: VersionedLoop,
     slow: Name,
     fast: Name,
-    checks: &var array::Array<Block>
+    var checks: array::Array<Block>
 ) -> !void {
-    let current = try self.begin_check(allocator, module, checks);
+    let current = try self.begin_check(var r, var module, var checks);
     var ok = empty_value();
-    var checked_nonneg = map::new<i64, bool>(allocator);
-    defer checked_nonneg.deinit(allocator);
-    var cached_lengths = map::new<i64, Value>(allocator);
-    defer cached_lengths.deinit(allocator);
-    try self.check_non_negative_in(allocator, module, loop, current, loop.start, &var checked_nonneg, &var ok);
-    let limit = try self.hoist(allocator, module, loop, current, loop.limit);
-    if loop.step > 1 {
-        let max_limit = try self.emit_const_i64(allocator, module, current, "smax", 9223372036854775807 - (loop.step - 1));
-        let step_ok = try self.fresh(allocator, module, "step", "bool");
+    region scratch(r) {
+        var checked_nonneg = map::in_region<i64, bool>(var scratch);
+        var cached_lengths = map::in_region<i64, Value>(var scratch);
+        try self.check_non_negative_in(var r, var scratch, var module, loop, current, loop.start, var checked_nonneg, var ok);
+        let limit = try self.hoist(var r, var module, loop, current, loop.limit);
+        if loop.step > 1 {
+            let max_limit = try self.emit_const_i64(var r, var module, current, "smax", 9223372036854775807 - (loop.step - 1));
+            let step_ok = try self.fresh(var r, var module, "step", "bool");
+            let at_most = try module.names.intern("<=");
+            try add_new_instr(var module, current, step_ok, Op::Binary, at_most, empty_name(), 2, limit, max_limit);
+            try self.and_ok(var r, var module, current, var ok, step_ok);
+        }
         let at_most = try module.names.intern("<=");
-        try add_new_instr(allocator, module, current, step_ok, Op::Binary, at_most, empty_name(), 2, limit, max_limit);
-        try self.and_ok(allocator, module, current, &var ok, step_ok);
-    }
-    let at_most = try module.names.intern("<=");
-    let at_least = try module.names.intern(">=");
-    let minus = try module.names.intern("-");
-    let divide = try module.names.intern("/");
-    let times = try module.names.intern("*");
-    var u_lim_m1 = empty_value();
-    var index = 0;
-    while loop.checks.get(index) |check| {
-        index = index + 1;
-        if !check.has_const_len and is_empty(check.container.name) {
+        let at_least = try module.names.intern(">=");
+        let minus = try module.names.intern("-");
+        let divide = try module.names.intern("/");
+        let times = try module.names.intern("*");
+        var u_lim_m1 = empty_value();
+        var index = 0;
+        while loop.checks.get(index) |check| {
+            index = index + 1;
+            if !check.has_const_len and is_empty(check.container.name) {
+                var base_index = 0;
+                while base_index < check.base_count {
+                    try self.check_non_negative_in(var r, var scratch, var module, loop, current, check.bases[base_index], var checked_nonneg, var ok);
+                    base_index = base_index + 1;
+                }
+                continue;
+            }
+            var length = empty_value();
+            if check.has_const_len {
+                length = try self.emit_const_i64(var r, var module, current, "len", check.const_len);
+            } else {
+                var len_key = name_id(check.container.name) * 2;
+                if check.view {
+                    len_key = len_key + 1;
+                }
+                if cached_lengths.get(len_key) |known_len| {
+                    length = known_len;
+                } else {
+                    length = try self.fresh(var r, var module, "len", "i64");
+                    var length_op = Op::ArrayLen;
+                    if check.view {
+                        length_op = Op::SliceLen;
+                    }
+                    let container = try self.hoist(var r, var module, loop, current, check.container);
+                    try add_new_instr(var module, current, length, length_op, empty_name(), empty_name(), 1, container, empty_value());
+                    let _ = cached_lengths.put(var scratch, len_key, length);
+                }
+            }
+            if check.base_count == 0 and check.const_scale == 1 and is_empty(check.dyn_scale.name) and check.span == 1 {
+                let fits = try self.fresh(var r, var module, "fits", "bool");
+                try add_new_instr(var module, current, fits, Op::Binary, at_most, empty_name(), 2, limit, length);
+                try self.and_ok(var r, var module, current, var ok, fits);
+                continue;
+            }
+            var u_rem = try self.emit_cast_u64(var r, var module, current, "ulen", length);
             var base_index = 0;
             while base_index < check.base_count {
-                try self.check_non_negative_in(allocator, module, loop, current, check.bases[base_index], &var checked_nonneg, &var ok);
+                let hoisted_base = try self.hoist(var r, var module, loop, current, check.bases[base_index]);
+                let u_base = try self.emit_cast_u64(var r, var module, current, "ubase", hoisted_base);
+                let base_ok = try self.fresh(var r, var module, "bfit", "bool");
+                try add_new_instr(var module, current, base_ok, Op::Binary, at_most, empty_name(), 2, u_base, u_rem);
+                try self.and_ok(var r, var module, current, var ok, base_ok);
+                let next_rem = try self.fresh(var r, var module, "urem", "u64");
+                try add_new_instr(var module, current, next_rem, Op::Binary, minus, empty_name(), 2, u_rem, u_base);
+                u_rem = next_rem;
                 base_index = base_index + 1;
             }
-            continue;
-        }
-        var length = empty_value();
-        if check.has_const_len {
-            length = try self.emit_const_i64(allocator, module, current, "len", check.const_len);
-        } else {
-            var len_key = name_id(check.container.name) * 2;
-            if check.view {
-                len_key = len_key + 1;
+            let u_span = try self.emit_const_u64(var r, var module, current, "uspan", check.span);
+            let span_ok = try self.fresh(var r, var module, "sfit", "bool");
+            try add_new_instr(var module, current, span_ok, Op::Binary, at_least, empty_name(), 2, u_rem, u_span);
+            try self.and_ok(var r, var module, current, var ok, span_ok);
+            let u_avail = try self.fresh(var r, var module, "uavail", "u64");
+            try add_new_instr(var module, current, u_avail, Op::Binary, minus, empty_name(), 2, u_rem, u_span);
+            if is_empty(u_lim_m1.name) {
+                let u_lim = try self.emit_cast_u64(var r, var module, current, "ulim", limit);
+                let u_one = try self.emit_const_u64(var r, var module, current, "uone", 1);
+                u_lim_m1 = try self.fresh(var r, var module, "ulimm", "u64");
+                try add_new_instr(var module, current, u_lim_m1, Op::Binary, minus, empty_name(), 2, u_lim, u_one);
             }
-            if cached_lengths.get(len_key) |known_len| {
-                length = known_len;
-            } else {
-                length = try self.fresh(allocator, module, "len", "i64");
-                var length_op = Op::ArrayLen;
-                if check.view {
-                    length_op = Op::SliceLen;
+            if check.const_scale >= 1 {
+                var u_bound = u_avail;
+                if check.const_scale > 1 {
+                    let u_scale = try self.emit_const_u64(var r, var module, current, "uscale", check.const_scale);
+                    u_bound = try self.fresh(var r, var module, "umax", "u64");
+                    try add_new_instr(var module, current, u_bound, Op::Binary, divide, empty_name(), 2, u_avail, u_scale);
                 }
-                let container = try self.hoist(allocator, module, loop, current, check.container);
-                try add_new_instr(allocator, module, current, length, length_op, empty_name(), empty_name(), 1, container, empty_value());
-                try cached_lengths.insert(allocator, len_key, length);
+                let fits = try self.fresh(var r, var module, "fits", "bool");
+                try add_new_instr(var module, current, fits, Op::Binary, at_most, empty_name(), 2, u_lim_m1, u_bound);
+                try self.and_ok(var r, var module, current, var ok, fits);
+            } else {
+                let hoisted_scale = try self.hoist(var r, var module, loop, current, check.dyn_scale);
+                let u_scale = try self.emit_cast_u64(var r, var module, current, "uscale", hoisted_scale);
+                let u_cap = try self.emit_const_u64(var r, var module, current, "ucap", 2147483647);
+                let scale_ok = try self.fresh(var r, var module, "sok", "bool");
+                try add_new_instr(var module, current, scale_ok, Op::Binary, at_most, empty_name(), 2, u_scale, u_cap);
+                try self.and_ok(var r, var module, current, var ok, scale_ok);
+                let lim_ok = try self.fresh(var r, var module, "lok", "bool");
+                try add_new_instr(var module, current, lim_ok, Op::Binary, at_most, empty_name(), 2, u_lim_m1, u_cap);
+                try self.and_ok(var r, var module, current, var ok, lim_ok);
+                let u_prod = try self.fresh(var r, var module, "uprod", "u64");
+                try add_new_instr(var module, current, u_prod, Op::Binary, times, empty_name(), 2, u_scale, u_lim_m1);
+                let fits = try self.fresh(var r, var module, "fits", "bool");
+                try add_new_instr(var module, current, fits, Op::Binary, at_most, empty_name(), 2, u_prod, u_avail);
+                try self.and_ok(var r, var module, current, var ok, fits);
             }
-        }
-        if check.base_count == 0 and check.const_scale == 1 and is_empty(check.dyn_scale.name) and check.span == 1 {
-            let fits = try self.fresh(allocator, module, "fits", "bool");
-            try add_new_instr(allocator, module, current, fits, Op::Binary, at_most, empty_name(), 2, limit, length);
-            try self.and_ok(allocator, module, current, &var ok, fits);
-            continue;
-        }
-        var u_rem = try self.emit_cast_u64(allocator, module, current, "ulen", length);
-        var base_index = 0;
-        while base_index < check.base_count {
-            let hoisted_base = try self.hoist(allocator, module, loop, current, check.bases[base_index]);
-            let u_base = try self.emit_cast_u64(allocator, module, current, "ubase", hoisted_base);
-            let base_ok = try self.fresh(allocator, module, "bfit", "bool");
-            try add_new_instr(allocator, module, current, base_ok, Op::Binary, at_most, empty_name(), 2, u_base, u_rem);
-            try self.and_ok(allocator, module, current, &var ok, base_ok);
-            let next_rem = try self.fresh(allocator, module, "urem", "u64");
-            try add_new_instr(allocator, module, current, next_rem, Op::Binary, minus, empty_name(), 2, u_rem, u_base);
-            u_rem = next_rem;
-            base_index = base_index + 1;
-        }
-        let u_span = try self.emit_const_u64(allocator, module, current, "uspan", check.span);
-        let span_ok = try self.fresh(allocator, module, "sfit", "bool");
-        try add_new_instr(allocator, module, current, span_ok, Op::Binary, at_least, empty_name(), 2, u_rem, u_span);
-        try self.and_ok(allocator, module, current, &var ok, span_ok);
-        let u_avail = try self.fresh(allocator, module, "uavail", "u64");
-        try add_new_instr(allocator, module, current, u_avail, Op::Binary, minus, empty_name(), 2, u_rem, u_span);
-        if is_empty(u_lim_m1.name) {
-            let u_lim = try self.emit_cast_u64(allocator, module, current, "ulim", limit);
-            let u_one = try self.emit_const_u64(allocator, module, current, "uone", 1);
-            u_lim_m1 = try self.fresh(allocator, module, "ulimm", "u64");
-            try add_new_instr(allocator, module, current, u_lim_m1, Op::Binary, minus, empty_name(), 2, u_lim, u_one);
-        }
-        if check.const_scale >= 1 {
-            var u_bound = u_avail;
-            if check.const_scale > 1 {
-                let u_scale = try self.emit_const_u64(allocator, module, current, "uscale", check.const_scale);
-                u_bound = try self.fresh(allocator, module, "umax", "u64");
-                try add_new_instr(allocator, module, current, u_bound, Op::Binary, divide, empty_name(), 2, u_avail, u_scale);
-            }
-            let fits = try self.fresh(allocator, module, "fits", "bool");
-            try add_new_instr(allocator, module, current, fits, Op::Binary, at_most, empty_name(), 2, u_lim_m1, u_bound);
-            try self.and_ok(allocator, module, current, &var ok, fits);
-        } else {
-            let hoisted_scale = try self.hoist(allocator, module, loop, current, check.dyn_scale);
-            let u_scale = try self.emit_cast_u64(allocator, module, current, "uscale", hoisted_scale);
-            let u_cap = try self.emit_const_u64(allocator, module, current, "ucap", 2147483647);
-            let scale_ok = try self.fresh(allocator, module, "sok", "bool");
-            try add_new_instr(allocator, module, current, scale_ok, Op::Binary, at_most, empty_name(), 2, u_scale, u_cap);
-            try self.and_ok(allocator, module, current, &var ok, scale_ok);
-            let lim_ok = try self.fresh(allocator, module, "lok", "bool");
-            try add_new_instr(allocator, module, current, lim_ok, Op::Binary, at_most, empty_name(), 2, u_lim_m1, u_cap);
-            try self.and_ok(allocator, module, current, &var ok, lim_ok);
-            let u_prod = try self.fresh(allocator, module, "uprod", "u64");
-            try add_new_instr(allocator, module, current, u_prod, Op::Binary, times, empty_name(), 2, u_scale, u_lim_m1);
-            let fits = try self.fresh(allocator, module, "fits", "bool");
-            try add_new_instr(allocator, module, current, fits, Op::Binary, at_most, empty_name(), 2, u_prod, u_avail);
-            try self.and_ok(allocator, module, current, &var ok, fits);
         }
     }
     if is_empty(ok.name) {
@@ -1016,8 +1013,7 @@ fn (self: &var VersionWriter) write_checks(
 }
 
 fn add_new_instr(
-    allocator: Allocator,
-    module: &var Module,
+    var module: Module,
     block: Block,
     result: Value,
     op: Op,
@@ -1027,22 +1023,23 @@ fn add_new_instr(
     first: Value,
     second: Value
 ) -> !void {
+    let mod_alloc = module.names.allocator;
     var node = module.blank_instr(result, op, operand, immediate);
-    errdefer node.deinit(allocator);
+    errdefer node.deinit(mod_alloc);
     if count > 0 {
-        try node.args.append(allocator, first);
+        try node.args.append(mod_alloc, first);
     }
     if count > 1 {
-        try node.args.append(allocator, second);
+        try node.args.append(mod_alloc, second);
     }
-    let _ = try module.add_instr(allocator, block, move node);
+    let _ = try module.add_instr(mod_alloc, block, move node);
     return;
 }
 
-fn (self: &var VersionWriter) hoist(
-    allocator: Allocator,
-    module: &var Module,
-    loop: &VersionedLoop,
+fn (var self: VersionWriter) hoist(
+    var r: mem::Region,
+    var module: Module,
+    let loop: VersionedLoop,
     block: Block,
     value: Value
 ) -> !Value {
@@ -1053,32 +1050,35 @@ fn (self: &var VersionWriter) hoist(
         return known;
     }
     let instr = loop.defs.get(name_id(value.name)) orelse return value;
-    let name = try percent_prefixed(allocator, module, self.prefix, "pre.", value.name);
+    let name = try percent_prefixed(var r, var module, self.prefix, "pre.", value.name);
     let result = Value { name: name, type_name: value.type_name };
-    var args = array::new<Value>(allocator);
-    defer args.deinit(allocator);
-    var index = 0;
-    while call_arg_at(module, instr, index) |arg| {
-        index = index + 1;
-        try args.append(allocator, try self.hoist(allocator, module, loop, block, arg));
+    let mod_alloc = module.names.allocator;
+    region scratch(r) {
+        var args = array::in_region<Value>(var scratch);
+        var index = 0;
+        while call_arg_at(module, instr, index) |arg| {
+            index = index + 1;
+            args.push(var scratch, try self.hoist(var r, var module, loop, block, arg));
+        }
+        var node = try copy_instr_node(module, instr, result);
+        errdefer node.deinit(mod_alloc);
+        while node.args.pop() |_| {}
+        index = 0;
+        while args.get(index) |arg| {
+            index = index + 1;
+            try node.args.append(mod_alloc, arg);
+        }
+        let _ = try module.add_instr(mod_alloc, block, move node);
     }
-    var node = try copy_instr_node(allocator, module, instr, result);
-    errdefer node.deinit(allocator);
-    while node.args.pop() |_| {}
-    index = 0;
-    while args.get(index) |arg| {
-        index = index + 1;
-        try node.args.append(allocator, arg);
-    }
-    let _ = try module.add_instr(allocator, block, move node);
-    try self.hoisted.insert(allocator, name_id(value.name), result);
+    let _ = self.hoisted.put(var r, name_id(value.name), result);
     return result;
 }
 
-fn copy_instr_node(allocator: Allocator, module: &Module, instr: Instr, result: Value) -> !InstrNode {
+fn copy_instr_node(let module: Module, instr: Instr, result: Value) -> !InstrNode {
+    let mod_alloc = module.names.allocator;
     let source = module.instrs.at(instr.node);
     var node = module.blank_instr(result, source.op, source.operand, source.immediate);
-    errdefer node.deinit(allocator);
+    errdefer node.deinit(mod_alloc);
     node.extern_abi = source.extern_abi;
     node.extern_name = source.extern_name;
     node.variadic_fixed = source.variadic_fixed;
@@ -1086,37 +1086,37 @@ fn copy_instr_node(allocator: Allocator, module: &Module, instr: Instr, result: 
     var index = 0;
     while source.args.get(index) |arg| {
         index = index + 1;
-        try node.args.append(allocator, arg);
+        try node.args.append(mod_alloc, arg);
     }
     index = 0;
     while source.call_params.get(index) |param| {
         index = index + 1;
-        try node.call_params.append(allocator, param);
+        try node.call_params.append(mod_alloc, param);
     }
     index = 0;
     while source.fields.get(index) |field| {
         index = index + 1;
-        try node.fields.append(allocator, field);
+        try node.fields.append(mod_alloc, field);
     }
     index = 0;
     while source.incoming.get(index) |incoming| {
         index = index + 1;
-        try node.incoming.append(allocator, incoming);
+        try node.incoming.append(mod_alloc, incoming);
     }
     index = 0;
     while source.cleanups.get(index) |cleanup| {
         index = index + 1;
-        try node.cleanups.append(allocator, cleanup);
+        try node.cleanups.append(mod_alloc, cleanup);
     }
     return move node;
 }
 
-fn (self: &VersionedLoop) redirect_header_phis(
-    allocator: Allocator,
-    module: &var Module,
+fn (let self: VersionedLoop) redirect_header_phis(
+    var r: mem::Region,
+    var module: Module,
     header: Block,
     pre: Name,
-    checks: &array::Array<Block>
+    let checks: array::Array<Block>
 ) -> !void {
     var instr_index = 0;
     while block_instr_at(module, header, instr_index) |instr| {
@@ -1124,64 +1124,68 @@ fn (self: &VersionedLoop) redirect_header_phis(
         if module.instr_op(instr) != Op::Phi {
             continue;
         }
-        var incoming = array::new<Incoming>(allocator);
-        defer incoming.deinit(allocator);
-        var index = 0;
-        while phi_incoming_at(module, instr, index) |edge| {
-            index = index + 1;
-            if !same_name(edge.block, pre) {
-                try incoming.append(allocator, edge);
-                continue;
-            }
-            var check_index = 0;
-            while checks.get(check_index) |check| {
-                check_index = check_index + 1;
-                let term = module.block_terminator(check);
-                if term.op == TermOp::Branch {
-                    try incoming.append(allocator, Incoming { block: module.block_name(check), value: edge.value });
+        region scratch(r) {
+            var incoming = array::in_region<Incoming>(var scratch);
+            var index = 0;
+            while phi_incoming_at(module, instr, index) |edge| {
+                index = index + 1;
+                if !same_name(edge.block, pre) {
+                    incoming.push(var scratch, edge);
+                    continue;
+                }
+                var check_index = 0;
+                while checks.get(check_index) |check| {
+                    check_index = check_index + 1;
+                    let term = module.block_terminator(check);
+                    if term.op == TermOp::Branch {
+                        incoming.push(var scratch, Incoming { block: module.block_name(check), value: edge.value });
+                    }
                 }
             }
+            try set_phi_incoming(var module, instr, incoming);
         }
-        try set_phi_incoming(allocator, module, instr, &incoming);
     }
     return;
 }
 
-fn set_phi_incoming(allocator: Allocator, module: &var Module, instr: Instr, incoming: &array::Array<Incoming>) -> !void {
+fn set_phi_incoming(var module: Module, instr: Instr, let incoming: array::Array<Incoming>) -> !void {
+    let mod_alloc = module.names.allocator;
     if module.instrs.at_mut(instr.node) |node| {
-        node.incoming.clear(allocator);
+        while node.incoming.len() > 0 {
+            let _ = node.incoming.pop();
+        }
         var index = 0;
         while incoming.get(index) |edge| {
             index = index + 1;
-            try node.incoming.append(allocator, edge);
+            try node.incoming.append(mod_alloc, edge);
         }
     }
     return;
 }
 
-fn (self: &VersionWriter) renamed(allocator: Allocator, module: &var Module, loop: &VersionedLoop, value: Value) -> !Value {
+fn (let self: VersionWriter) renamed(var r: mem::Region, var module: Module, let loop: VersionedLoop, value: Value) -> !Value {
     if !loop.defines(value.name) {
         return value;
     }
-    let name = try percent_prefixed(allocator, module, self.prefix, "", value.name);
+    let name = try percent_prefixed(var r, var module, self.prefix, "", value.name);
     return Value { name: name, type_name: value.type_name };
 }
 
-fn (self: &VersionWriter) copied_block(module: &var Module, loop: &VersionedLoop, name: Name) -> !Name {
+fn (let self: VersionWriter) copied_block(var module: Module, let loop: VersionedLoop, name: Name) -> !Name {
     if loop.is_inside(name) {
         return module.names.joined(self.prefix, "", name);
     }
     return name;
 }
 
-fn (self: &VersionWriter) copy_loop(
-    allocator: Allocator,
-    module: &var Module,
-    loop: &VersionedLoop,
-    blocks: &BlockIndex,
+fn (let self: VersionWriter) copy_loop(
+    var r: mem::Region,
+    var module: Module,
+    let loop: VersionedLoop,
+    let blocks: BlockIndex,
     entry: Name,
     pre: Name,
-    copies: &var array::Array<Block>
+    var copies: array::Array<Block>
 ) -> !void {
     var site = 0;
     var position = 0;
@@ -1194,62 +1198,65 @@ fn (self: &VersionWriter) copy_loop(
             continue;
         }
         let copied_name = try module.names.joined(self.prefix, "", block_name);
-        let copied = try new_detached_block(allocator, module, copied_name);
-        var instrs = array::new<Instr>(allocator);
-        defer instrs.deinit(allocator);
-        var instr_index = 0;
-        while block_instr_at(module, block, instr_index) |instr| {
-            let answered = loop.answered.contains(instr_key(at, instr_index));
-            instr_index = instr_index + 1;
-            if answered and module.instr_op(instr) == Op::CondFail {
-                continue;
+        let copied = try new_detached_block(var module, copied_name);
+        region scratch(r) {
+            var instrs = array::in_region<Instr>(var scratch);
+            var instr_index = 0;
+            while block_instr_at(module, block, instr_index) |instr| {
+                let answered = loop.answered.contains(instr_key(at, instr_index));
+                instr_index = instr_index + 1;
+                if answered and module.instr_op(instr) == Op::CondFail {
+                    continue;
+                }
+                let clone = try self.copy_instr(var scratch, var module, loop, instr, entry, pre);
+                if answered {
+                    site = site + 1;
+                    region acc_r(scratch) {
+                        var present = map::in_region<i64, bool>(var acc_r);
+                        var spelled = string::from_bytes_in(var acc_r, "%");
+                        module.names.append_to_in(var acc_r, var spelled, self.prefix);
+                        spelled.append_bytes_in(var acc_r, "unchecked");
+                        append_i64_in(var acc_r, var spelled, site);
+                        spelled.append_byte_in(var acc_r, '.');
+                        let spelled_bytes = spelled.as_bytes();
+                        let unchecked = try module.names.intern(spelled_bytes);
+                        try answered_access(var acc_r, var scratch, var module, clone, unchecked, var present, var instrs);
+                    }
+                    continue;
+                }
+                instrs.push(var scratch, clone);
             }
-            let clone = try self.copy_instr(allocator, module, loop, instr, entry, pre);
-            if answered {
-                site = site + 1;
-                var present = map::new<i64, bool>(allocator);
-                defer present.deinit(allocator);
-                var spelled = try string::from_bytes(allocator, "%");
-                errdefer spelled.deinit(allocator);
-                try module.names.append_to(&var spelled, self.prefix);
-                try spelled.append_bytes(allocator, "unchecked");
-                try fmt::append_i64(allocator, &var spelled, site);
-                try spelled.append_byte(allocator, '.');
-                let unchecked = try module.names.intern_owned(move spelled);
-                try answered_access(allocator, module, clone, unchecked, &var present, &var instrs);
-                continue;
-            }
-            try instrs.append(allocator, clone);
+            try set_block_instrs(var module, copied, instrs);
         }
-        try set_block_instrs(allocator, module, copied, &instrs);
         let source_term = module.block_terminator(block);
-        let term = try self.copy_terminator(allocator, module, loop, source_term);
+        let term = try self.copy_terminator(var r, var module, loop, source_term);
         module.set_terminator(copied, term);
-        try copies.append(allocator, copied);
+        copies.push(var r, copied);
     }
     return;
 }
 
-fn (self: &VersionWriter) copy_instr(
-    allocator: Allocator,
-    module: &var Module,
-    loop: &VersionedLoop,
+fn (let self: VersionWriter) copy_instr(
+    var r: mem::Region,
+    var module: Module,
+    let loop: VersionedLoop,
     instr: Instr,
     entry: Name,
     pre: Name
 ) -> !Instr {
+    let mod_alloc = module.names.allocator;
     let source_result = module.instr_result(instr);
-    let result = try self.renamed(allocator, module, loop, source_result);
-    var node = try copy_instr_node(allocator, module, instr, result);
-    errdefer node.deinit(allocator);
+    let result = try self.renamed(var r, var module, loop, source_result);
+    var node = try copy_instr_node(module, instr, result);
+    errdefer node.deinit(mod_alloc);
     var index = 0;
     while node.args.get(index) |arg| {
-        try node.args.set(index, try self.renamed(allocator, module, loop, arg));
+        node.args[index] = try self.renamed(var r, var module, loop, arg);
         index = index + 1;
     }
     index = 0;
     while node.fields.get(index) |field| {
-        let value = try self.renamed(allocator, module, loop, field.value);
+        let value = try self.renamed(var r, var module, loop, field.value);
         if node.fields.at_mut(index) |slot| {
             slot.value = value;
         }
@@ -1265,7 +1272,7 @@ fn (self: &VersionWriter) copy_instr(
                 block = try module.names.joined(self.prefix, "", block);
             }
         }
-        let value = try self.renamed(allocator, module, loop, incoming.value);
+        let value = try self.renamed(var r, var module, loop, incoming.value);
         if node.incoming.at_mut(index) |slot| {
             slot.block = block;
             slot.value = value;
@@ -1274,39 +1281,42 @@ fn (self: &VersionWriter) copy_instr(
     }
     index = 0;
     while node.cleanups.get(index) |cleanup| {
-        var renamed_args = array::new<Value>(allocator);
-        defer renamed_args.deinit(allocator);
-        var arg_index = 0;
-        while module.cleanup_arg(cleanup, arg_index) |arg| {
-            arg_index = arg_index + 1;
-            try renamed_args.append(allocator, try self.renamed(allocator, module, loop, arg));
-        }
-        let start = try module.add_cleanup_args(allocator, &renamed_args);
-        if node.cleanups.at_mut(index) |slot| {
-            slot.args_start = start;
+        region scratch(r) {
+            var renamed_args = array::in_region<Value>(var scratch);
+            var arg_index = 0;
+            while module.cleanup_arg(cleanup, arg_index) |arg| {
+                arg_index = arg_index + 1;
+                let renamed = try self.renamed(var scratch, var module, loop, arg);
+                renamed_args.push(var scratch, renamed);
+            }
+            let start = try module.add_cleanup_args(mod_alloc, &renamed_args);
+            if node.cleanups.at_mut(index) |slot| {
+                slot.args_start = start;
+            }
         }
         index = index + 1;
     }
-    return Instr { node: try module.instrs.add(allocator, move node) };
+    return Instr { node: try module.instrs.add(mod_alloc, move node) };
 }
 
-fn (self: &VersionWriter) copy_terminator(allocator: Allocator, module: &var Module, loop: &VersionedLoop, term: Terminator) -> !Terminator {
+fn (let self: VersionWriter) copy_terminator(var r: mem::Region, var module: Module, let loop: VersionedLoop, term: Terminator) -> !Terminator {
     var copied = term;
-    copied.value = try self.renamed(allocator, module, loop, term.value);
-    copied.cond = try self.renamed(allocator, module, loop, term.cond);
-    copied.target = try self.copied_block(module, loop, term.target);
-    copied.else_target = try self.copied_block(module, loop, term.else_target);
+    copied.value = try self.renamed(var r, var module, loop, term.value);
+    copied.cond = try self.renamed(var r, var module, loop, term.cond);
+    copied.target = try self.copied_block(var module, loop, term.target);
+    copied.else_target = try self.copied_block(var module, loop, term.else_target);
     return copied;
 }
 
-fn (self: &VersionWriter) extend_exit_phis(
-    allocator: Allocator,
-    module: &var Module,
-    loop: &VersionedLoop,
+fn (let self: VersionWriter) extend_exit_phis(
+    var r: mem::Region,
+    var module: Module,
+    let loop: VersionedLoop,
     exit: Block,
     header: Name,
     copy_header: Name
 ) -> !void {
+    let mod_alloc = module.names.allocator;
     var instr_index = 0;
     while block_instr_at(module, exit, instr_index) |instr| {
         instr_index = instr_index + 1;
@@ -1317,8 +1327,8 @@ fn (self: &VersionWriter) extend_exit_phis(
         while phi_incoming_at(module, instr, index) |incoming| {
             index = index + 1;
             if same_name(incoming.block, header) {
-                let value = try self.renamed(allocator, module, loop, incoming.value);
-                try module.add_incoming(allocator, instr, copy_header, value);
+                let value = try self.renamed(var r, var module, loop, incoming.value);
+                try module.add_incoming(mod_alloc, instr, copy_header, value);
                 break;
             }
         }
@@ -1326,11 +1336,11 @@ fn (self: &VersionWriter) extend_exit_phis(
     return;
 }
 
-fn (self: &VersionedLoop) join_exit(
-    allocator: Allocator,
-    module: &var Module,
-    blocks: &BlockIndex,
-    w: &VersionWriter,
+fn (let self: VersionedLoop) join_exit(
+    var r: mem::Region,
+    var module: Module,
+    let blocks: BlockIndex,
+    let w: VersionWriter,
     copy_header: Name
 ) -> !void {
     let header = blocks.name_at(self.header);
@@ -1343,55 +1353,55 @@ fn (self: &VersionedLoop) join_exit(
         position = position + 1;
     }
     let exit = blocks.block_at(exit_position);
-    try w.extend_exit_phis(allocator, module, self, exit, header, copy_header);
-    var joins = map::new<i64, Value>(allocator);
-    defer joins.deinit(allocator);
-    var added = array::new<Instr>(allocator);
-    defer added.deinit(allocator);
-    position = 0;
-    while position < blocks.len() {
-        let block = blocks.block_at(position);
-        position = position + 1;
-        if self.is_inside(module.block_name(block)) {
-            continue;
-        }
-        var instr_index = 0;
-        while block_instr_at(module, block, instr_index) |instr| {
-            instr_index = instr_index + 1;
-            if module.instr_op(instr) == Op::Phi {
-                var index = 0;
-                while phi_incoming_at(module, instr, index) |incoming| {
-                    if !self.is_inside(incoming.block) and !same_name(incoming.block, copy_header) {
-                        let joined = try self.join(allocator, module, w, header, copy_header, &var joins, &var added, incoming.value);
-                        set_incoming_value(module, instr, index, joined);
-                    }
-                    index = index + 1;
-                }
+    try w.extend_exit_phis(var r, var module, self, exit, header, copy_header);
+    region scratch(r) {
+        var joins = map::in_region<i64, Value>(var scratch);
+        var added = array::in_region<Instr>(var scratch);
+        position = 0;
+        while position < blocks.len() {
+            let block = blocks.block_at(position);
+            position = position + 1;
+            if self.is_inside(module.block_name(block)) {
                 continue;
             }
-            var slot = 0;
-            while instr_read_at(module, instr, slot) |read| {
-                let joined = try self.join(allocator, module, w, header, copy_header, &var joins, &var added, read);
-                try set_instr_read(module, instr, slot, joined);
-                slot = slot + 1;
+            var instr_index = 0;
+            while block_instr_at(module, block, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                if module.instr_op(instr) == Op::Phi {
+                    var index = 0;
+                    while phi_incoming_at(module, instr, index) |incoming| {
+                        if !self.is_inside(incoming.block) and !same_name(incoming.block, copy_header) {
+                            let joined = try self.join(var scratch, var module, w, header, copy_header, var joins, var added, incoming.value);
+                            set_incoming_value(var module, instr, index, joined);
+                        }
+                        index = index + 1;
+                    }
+                    continue;
+                }
+                var slot = 0;
+                while instr_read_at(module, instr, slot) |read| {
+                    let joined = try self.join(var scratch, var module, w, header, copy_header, var joins, var added, read);
+                    set_instr_read(var module, instr, slot, joined);
+                    slot = slot + 1;
+                }
             }
+            var term = module.block_terminator(block);
+            term.value = try self.join(var scratch, var module, w, header, copy_header, var joins, var added, term.value);
+            term.cond = try self.join(var scratch, var module, w, header, copy_header, var joins, var added, term.cond);
+            module.set_terminator(block, term);
         }
-        var term = module.block_terminator(block);
-        term.value = try self.join(allocator, module, w, header, copy_header, &var joins, &var added, term.value);
-        term.cond = try self.join(allocator, module, w, header, copy_header, &var joins, &var added, term.cond);
-        module.set_terminator(block, term);
+        return prepend_instrs(var scratch, var module, exit, added);
     }
-    return prepend_instrs(allocator, module, exit, &added);
 }
 
-fn (self: &VersionedLoop) join(
-    allocator: Allocator,
-    module: &var Module,
-    w: &VersionWriter,
+fn (let self: VersionedLoop) join(
+    var r: mem::Region,
+    var module: Module,
+    let w: VersionWriter,
     header: Name,
     copy_header: Name,
-    joins: &var map::Map<i64, Value>,
-    added: &var array::Array<Instr>,
+    var joins: map::Map<i64, Value>,
+    var added: array::Array<Instr>,
     value: Value
 ) -> !Value {
     if !self.defines(value.name) {
@@ -1400,15 +1410,16 @@ fn (self: &VersionedLoop) join(
     if joins.get(name_id(value.name)) |phi| {
         return phi;
     }
-    let name = try percent_prefixed(allocator, module, w.prefix, "x.", value.name);
+    let mod_alloc = module.names.allocator;
+    let name = try percent_prefixed(var r, var module, w.prefix, "x.", value.name);
     let result = Value { name: name, type_name: value.type_name };
-    let copied = try w.renamed(allocator, module, self, value);
+    let copied = try w.renamed(var r, var module, self, value);
     var node = module.blank_instr(result, Op::Phi, empty_name(), empty_name());
-    errdefer node.deinit(allocator);
-    try node.incoming.append(allocator, Incoming { block: header, value: value });
-    try node.incoming.append(allocator, Incoming { block: copy_header, value: copied });
-    let phi = Instr { node: try module.instrs.add(allocator, move node) };
-    try joins.insert(allocator, name_id(value.name), result);
-    try added.append(allocator, phi);
+    errdefer node.deinit(mod_alloc);
+    try node.incoming.append(mod_alloc, Incoming { block: header, value: value });
+    try node.incoming.append(mod_alloc, Incoming { block: copy_header, value: copied });
+    let phi = Instr { node: try module.instrs.add(mod_alloc, move node) };
+    let _ = joins.put(var r, name_id(value.name), result);
+    added.push(var r, phi);
     return result;
 }

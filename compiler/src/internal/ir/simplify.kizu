@@ -1,24 +1,31 @@
 import std::array;
 import std::map;
+import std::mem;
 
 pub fn simplify_branches(allocator: Allocator, module: &var Module) -> !void {
+    region r(mem::allocator_backing(allocator)) {
+        return simplify_branches_in_region(var r, var module);
+    }
+}
+
+pub fn simplify_branches_in_region(var r: mem::Region, var module: Module) -> !void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        let _ = try simplify_branches_in(allocator, module, function);
+        region scratch(r) {
+            let _ = try simplify_branches_in(var scratch, var module, function);
+        }
     }
     return;
 }
 
-fn simplify_branches_in(allocator: Allocator, module: &var Module, function: Function) -> !bool {
+fn simplify_branches_in(var r: mem::Region, var module: Module, function: Function) -> !bool {
     if function_block_count(module, function) == 0 {
         return false;
     }
-    try fold_known_results(allocator, module, function);
-    var known = map::new<i64, bool>(allocator);
-    defer known.deinit(allocator);
-    var dead = map::new<i64, bool>(allocator);
-    defer dead.deinit(allocator);
+    try fold_known_results(var r, var module, function);
+    var known = map::in_region<i64, bool>(var r);
+    var dead = map::in_region<i64, bool>(var r);
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
@@ -28,11 +35,11 @@ fn simplify_branches_in(allocator: Allocator, module: &var Module, function: Fun
             instr_index = instr_index + 1;
             let node = module.instrs.at(instr.node);
             if node.op == Op::Const and module.names.is(node.result.type_name, "bool") {
-                try known.insert(allocator, name_id(node.result.name), module.names.is(node.immediate, "true"));
+                let _ = known.put(var r, name_id(node.result.name), module.names.is(node.immediate, "true"));
             }
         }
         if block_node.instrs.len() == 0 and block_node.terminator.op == TermOp::Unreachable {
-            try dead.insert(allocator, name_id(block_node.name), true);
+            let _ = dead.put(var r, name_id(block_node.name), true);
         }
     }
     var changed = false;
@@ -40,7 +47,7 @@ fn simplify_branches_in(allocator: Allocator, module: &var Module, function: Fun
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
         let term = module.block_terminator(block);
-        let taken = branch_taken(term, &known, &dead) orelse continue;
+        let taken = branch_taken(term, known, dead) orelse continue;
         var target = term.target;
         var dropped = term.else_target;
         if !taken {
@@ -48,23 +55,23 @@ fn simplify_branches_in(allocator: Allocator, module: &var Module, function: Fun
             dropped = term.target;
         }
         module.set_terminator(block, jump_terminator(target));
-        try drop_incoming(allocator, module, function, dropped, module.block_name(block));
+        drop_incoming(var module, function, dropped, module.block_name(block));
         changed = true;
     }
     if !changed {
         return false;
     }
-    try remove_unreachable_blocks(allocator, module, function);
-    try fold_trivial_phis(allocator, module, function);
+    try remove_unreachable_blocks(var r, var module, function);
+    try fold_trivial_phis(var r, var module, function);
     return true;
 }
 
-fn function_block_count(module: &Module, function: Function) -> i64 {
+fn function_block_count(let module: Module, function: Function) -> i64 {
     let node = module.function_nodes.at(function.node);
     return node.blocks.len();
 }
 
-fn branch_taken(term: Terminator, known: &map::Map<i64, bool>, dead: &map::Map<i64, bool>) -> ?bool {
+fn branch_taken(term: Terminator, let known: map::Map<i64, bool>, let dead: map::Map<i64, bool>) -> ?bool {
     if term.op != TermOp::Branch {
         return null;
     }
@@ -82,7 +89,7 @@ fn branch_taken(term: Terminator, known: &map::Map<i64, bool>, dead: &map::Map<i
     return null;
 }
 
-fn drop_incoming(allocator: Allocator, module: &var Module, function: Function, target: Name, from: Name) -> !void {
+fn drop_incoming(var module: Module, function: Function, target: Name, from: Name) -> void {
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
@@ -106,7 +113,7 @@ fn drop_incoming(allocator: Allocator, module: &var Module, function: Function, 
                     index = index + 1;
                 }
                 if found >= 0 {
-                    try remove_incoming_at(allocator, &var node.incoming, found);
+                    remove_incoming_at(var node.incoming, found);
                 }
             }
         }
@@ -114,80 +121,81 @@ fn drop_incoming(allocator: Allocator, module: &var Module, function: Function, 
     return;
 }
 
-fn remove_incoming_at(allocator: Allocator, list: &var array::Array<Incoming>, position: i64) -> !void {
+fn remove_incoming_at(var list: array::Array<Incoming>, position: i64) -> void {
     var index = position + 1;
     while list.get(index) |incoming| {
-        try list.set(index - 1, incoming);
+        list[index - 1] = incoming;
         index = index + 1;
     }
-    return list.truncate(allocator, list.len() - 1);
+    let _ = list.pop();
+    return;
 }
 
-fn remove_unreachable_blocks(allocator: Allocator, module: &var Module, function: Function) -> !void {
-    var blocks = try block_index(allocator, module, function);
-    defer blocks.deinit(allocator);
-    var reached = try flags(allocator, blocks.len());
-    defer reached.deinit(allocator);
-    var stack = array::new<i64>(allocator);
-    defer stack.deinit(allocator);
-    try stack.append(allocator, 0);
-    while stack.pop() |position| {
-        if reached.get_or_panic(position) {
-            continue;
-        }
-        try reached.set(position, true);
-        let term = module.block_terminator(blocks.block_at(position));
-        var successor = 0;
-        while term.successor(successor) |target| {
-            successor = successor + 1;
-            if blocks.position_of(module, target) |next| {
-                if !reached.get_or_panic(next) {
-                    try stack.append(allocator, next);
+fn remove_unreachable_blocks(var r: mem::Region, var module: Module, function: Function) -> !void {
+    region scratch(r) {
+        let blocks = block_index(var scratch, module, function);
+        var reached = flags(var scratch, blocks.len());
+        var stack = array::in_region<i64>(var scratch);
+        stack.push(var scratch, 0);
+        while stack.pop() |position| {
+            if reached.get_or_panic(position) {
+                continue;
+            }
+            reached[position] = true;
+            let term = module.block_terminator(blocks.block_at(position));
+            var successor = 0;
+            while term.successor(successor) |target| {
+                successor = successor + 1;
+                if blocks.position_of(target) |next| {
+                    if !reached.get_or_panic(next) {
+                        stack.push(var scratch, next);
+                    }
                 }
             }
         }
-    }
-    var live = map::new<i64, bool>(allocator);
-    defer live.deinit(allocator);
-    var kept = array::new<Block>(allocator);
-    defer kept.deinit(allocator);
-    var position = 0;
-    while position < blocks.len() {
-        if reached.get_or_panic(position) {
-            let block = blocks.block_at(position);
-            try kept.append(allocator, block);
-            try live.insert(allocator, name_id(module.block_name(block)), true);
+        var live = map::in_region<i64, bool>(var scratch);
+        var kept = array::in_region<Block>(var scratch);
+        var position = 0;
+        while position < blocks.len() {
+            if reached.get_or_panic(position) {
+                let block = blocks.block_at(position);
+                kept.push(var scratch, block);
+                let _ = live.put(var scratch, name_id(module.block_name(block)), true);
+            }
+            position = position + 1;
         }
-        position = position + 1;
-    }
-    try set_function_blocks(allocator, module, function, &kept);
-    var block_index = 0;
-    while function_block_at(module, function, block_index) |block| {
-        block_index = block_index + 1;
-        var instr_index = 0;
-        while block_instr_at(module, block, instr_index) |instr| {
-            instr_index = instr_index + 1;
-            if module.instrs.at_mut(instr.node) |node| {
-                if node.op != Op::Phi {
-                    continue;
-                }
-                var write = 0;
-                var read = 0;
-                while node.incoming.get(read) |edge| {
-                    read = read + 1;
-                    if live.contains(name_id(edge.block)) {
-                        try node.incoming.set(write, edge);
-                        write = write + 1;
+        try set_function_blocks(var module, function, kept);
+        var block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            var instr_index = 0;
+            while block_instr_at(module, block, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                if module.instrs.at_mut(instr.node) |node| {
+                    if node.op != Op::Phi {
+                        continue;
+                    }
+                    var write = 0;
+                    var read = 0;
+                    while node.incoming.get(read) |edge| {
+                        read = read + 1;
+                        if live.contains(name_id(edge.block)) {
+                            node.incoming[write] = edge;
+                            write = write + 1;
+                        }
+                    }
+                    while node.incoming.len() > write {
+                        let _ = node.incoming.pop();
                     }
                 }
-                try node.incoming.truncate(allocator, write);
             }
         }
     }
     return;
 }
 
-fn set_function_blocks(allocator: Allocator, module: &var Module, function: Function, blocks: &array::Array<Block>) -> !void {
+fn set_function_blocks(var module: Module, function: Function, let blocks: array::Array<Block>) -> !void {
+    let allocator = module.names.allocator;
     if module.function_nodes.at_mut(function.node) |node| {
         while node.blocks.pop() |_| {}
         var index = 0;
@@ -199,36 +207,36 @@ fn set_function_blocks(allocator: Allocator, module: &var Module, function: Func
     return;
 }
 
-fn fold_trivial_phis(allocator: Allocator, module: &var Module, function: Function) -> !void {
+fn fold_trivial_phis(var r: mem::Region, var module: Module, function: Function) -> !void {
     while true {
-        var replacements = map::new<i64, Value>(allocator);
-        defer replacements.deinit(allocator);
-        var block_index = 0;
-        while function_block_at(module, function, block_index) |block| {
-            block_index = block_index + 1;
-            var kept = array::new<Instr>(allocator);
-            defer kept.deinit(allocator);
-            var instr_index = 0;
-            while block_instr_at(module, block, instr_index) |instr| {
-                instr_index = instr_index + 1;
-                if trivial_phi_value(module, instr) |value| {
-                    let result = module.instr_result(instr);
-                    try replacements.insert(allocator, name_id(result.name), value);
-                    continue;
+        region scratch(r) {
+            var replacements = map::in_region<i64, Value>(var scratch);
+            var block_index = 0;
+            while function_block_at(module, function, block_index) |block| {
+                block_index = block_index + 1;
+                var kept = array::in_region<Instr>(var scratch);
+                var instr_index = 0;
+                while block_instr_at(module, block, instr_index) |instr| {
+                    instr_index = instr_index + 1;
+                    if trivial_phi_value(module, instr) |value| {
+                        let result = module.instr_result(instr);
+                        let _ = replacements.put(var scratch, name_id(result.name), value);
+                        continue;
+                    }
+                    kept.push(var scratch, instr);
                 }
-                try kept.append(allocator, instr);
+                try set_block_instrs(var module, block, kept);
             }
-            try set_block_instrs(allocator, module, block, &kept);
+            if replacements.len() == 0 {
+                return;
+            }
+            replace_function_values(var module, function, replacements);
         }
-        if replacements.len() == 0 {
-            return;
-        }
-        try replace_function_values(allocator, module, function, &replacements);
     }
     return;
 }
 
-fn trivial_phi_value(module: &Module, instr: Instr) -> ?Value {
+fn trivial_phi_value(let module: Module, instr: Instr) -> ?Value {
     let node = module.instrs.at(instr.node);
     if node.op != Op::Phi or node.incoming.len() == 0 {
         return null;
@@ -254,48 +262,48 @@ fn trivial_phi_value(module: &Module, instr: Instr) -> ?Value {
     return only;
 }
 
-fn fold_known_results(allocator: Allocator, module: &var Module, function: Function) -> !void {
-    var succeeded = map::new<i64, bool>(allocator);
-    defer succeeded.deinit(allocator);
-    var block_index = 0;
-    while function_block_at(module, function, block_index) |block| {
-        block_index = block_index + 1;
-        var instr_index = 0;
-        while block_instr_at(module, block, instr_index) |instr| {
-            instr_index = instr_index + 1;
-            let node = module.instrs.at(instr.node);
-            if node.op == Op::ErrorOk and node.args.len() == 0 {
-                try succeeded.insert(allocator, name_id(node.result.name), true);
-            }
-        }
-    }
-    if succeeded.len() == 0 {
-        return;
-    }
-    let truth = try module.names.intern("true");
-    block_index = 0;
-    while function_block_at(module, function, block_index) |block| {
-        block_index = block_index + 1;
-        var kept = array::new<Instr>(allocator);
-        defer kept.deinit(allocator);
-        var instr_index = 0;
-        while block_instr_at(module, block, instr_index) |instr| {
-            instr_index = instr_index + 1;
-            let answer = known_result(module, instr, &succeeded);
-            if answer == KnownResult::Dropped {
-                continue;
-            }
-            if answer == KnownResult::True {
-                if module.instrs.at_mut(instr.node) |known| {
-                    known.op = Op::Const;
-                    known.operand = empty_name();
-                    while known.args.pop() |_| {}
-                    known.immediate = truth;
+fn fold_known_results(var r: mem::Region, var module: Module, function: Function) -> !void {
+    region scratch(r) {
+        var succeeded = map::in_region<i64, bool>(var scratch);
+        var block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            var instr_index = 0;
+            while block_instr_at(module, block, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == Op::ErrorOk and node.args.len() == 0 {
+                    let _ = succeeded.put(var scratch, name_id(node.result.name), true);
                 }
             }
-            try kept.append(allocator, instr);
         }
-        try set_block_instrs(allocator, module, block, &kept);
+        if succeeded.len() == 0 {
+            return;
+        }
+        let truth = try module.names.intern("true");
+        block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            var kept = array::in_region<Instr>(var scratch);
+            var instr_index = 0;
+            while block_instr_at(module, block, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let answer = known_result(module, instr, succeeded);
+                if answer == KnownResult::Dropped {
+                    continue;
+                }
+                if answer == KnownResult::True {
+                    if module.instrs.at_mut(instr.node) |known| {
+                        known.op = Op::Const;
+                        known.operand = empty_name();
+                        while known.args.pop() |_| {}
+                        known.immediate = truth;
+                    }
+                }
+                kept.push(var scratch, instr);
+            }
+            try set_block_instrs(var module, block, kept);
+        }
     }
     return;
 }
@@ -306,7 +314,7 @@ enum KnownResult {
     True,
 }
 
-fn known_result(module: &Module, instr: Instr, succeeded: &map::Map<i64, bool>) -> KnownResult {
+fn known_result(let module: Module, instr: Instr, let succeeded: map::Map<i64, bool>) -> KnownResult {
     let node = module.instrs.at(instr.node);
     if node.args.len() != 1 {
         return KnownResult::Kept;

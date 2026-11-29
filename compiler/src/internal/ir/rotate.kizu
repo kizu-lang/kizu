@@ -1,5 +1,4 @@
 import std::array;
-import std::fmt;
 import std::map;
 import std::mem;
 import std::string;
@@ -9,60 +8,67 @@ fn rotate_limit() -> i64 {
 }
 
 pub fn rotate_loops(allocator: Allocator, module: &var Module) -> !void {
+    region r(mem::allocator_backing(allocator)) {
+        return rotate_loops_in_region(var r, var module);
+    }
+}
+
+pub fn rotate_loops_in_region(var r: mem::Region, var module: Module) -> !void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        try rotate_loops_in(allocator, module, function);
+        region scratch(r) {
+            try rotate_loops_in(var scratch, var module, function);
+        }
     }
     return;
 }
 
-fn rotate_loops_in(allocator: Allocator, module: &var Module, function: Function) -> !void {
+fn rotate_loops_in(var r: mem::Region, var module: Module, function: Function) -> !void {
     if function_block_count(module, function) == 0 {
         return;
     }
-    var blocks = try block_index(allocator, module, function);
-    defer blocks.deinit(allocator);
-    var preds = try block_predecessors(allocator, module, function, &blocks);
-    defer preds.deinit(allocator);
-    var tree = try build_dominator_tree(allocator, module, function, &blocks, &preds);
-    defer tree.deinit(allocator);
+    let blocks = block_index(var r, module, function);
+    var preds = block_predecessors(var r, module, function, blocks);
+    let tree = build_dominator_tree(var r, module, function, blocks, preds);
     var site = 0;
     let count = blocks.len();
     var position = 0;
     while position < count {
         let at = position;
         position = position + 1;
-        if try rotatable_loop(allocator, module, &blocks, &preds, &tree, at) |loop| {
-            errdefer loop.deinit(allocator);
-            site = site + 1;
-            var spelled = try string::from_bytes(allocator, "rot");
-            errdefer spelled.deinit(allocator);
-            try fmt::append_i64(allocator, &var spelled, site);
-            try spelled.append_byte(allocator, '.');
-            let prefix = try module.names.intern_owned(move spelled);
-            try rotate_loop(allocator, module, function, &blocks, &tree, move loop, prefix);
-            var next_preds = try block_predecessors(allocator, module, function, &blocks);
-            defer next_preds.deinit(allocator);
-            try replace_predecessors(allocator, &var preds, &next_preds);
+        region iter_r(r) {
+            if rotatable_loop(var iter_r, module, blocks, preds, tree, at) |loop| {
+                site = site + 1;
+                var spelled = string::from_bytes_in(var iter_r, "rot");
+                append_i64_in(var iter_r, var spelled, site);
+                spelled.append_byte_in(var iter_r, '.');
+                let spelled_bytes = spelled.as_bytes();
+                let prefix = try module.names.intern(spelled_bytes);
+                try rotate_loop(var iter_r, var module, function, blocks, tree, move loop, prefix);
+                let next_preds = block_predecessors(var iter_r, module, function, blocks);
+                replace_predecessors(var r, var preds, next_preds);
+            }
         }
     }
     return;
 }
 
 fn replace_predecessors(
-    allocator: Allocator,
-    preds: &var array::Array<array::Array<i64>>,
-    next: &array::Array<array::Array<i64>>
-) -> !void {
+    var r: mem::Region,
+    var preds: array::Array<array::Array<i64>>,
+    let next: array::Array<array::Array<i64>>
+) -> void {
     var index = 0;
     while next.at(index) |list| {
         if preds.at_mut(index) |target| {
-            target.clear(allocator);
+            while target.len() > 0 {
+                let _ = target.pop();
+            }
             var item = 0;
             while list.get(item) |pred| {
                 item = item + 1;
-                try target.append(allocator, pred);
+                target.push(var r, pred);
             }
         }
         index = index + 1;
@@ -78,60 +84,49 @@ struct Rotation {
     outside: array::Array<i64>,
 }
 
-fn (self: Rotation) deinit(allocator: Allocator) -> void {
-    self.latches.deinit(allocator);
-    self.outside.deinit(allocator);
-    return;
-}
-
 fn rotatable_loop(
-    allocator: Allocator,
-    module: &Module,
-    blocks: &BlockIndex,
-    preds: &array::Array<array::Array<i64>>,
-    tree: &DominatorTree,
+    var r: mem::Region,
+    let module: Module,
+    let blocks: BlockIndex,
+    let preds: array::Array<array::Array<i64>>,
+    let tree: DominatorTree,
     position: i64
-) -> !?Rotation {
+) -> ?Rotation {
     let header = blocks.block_at(position);
     let term = module.block_terminator(header);
     if position == 0 or term.op != TermOp::Branch or same_name(term.target, term.else_target) {
         return null;
     }
-    var latches = array::new<i64>(allocator);
-    defer latches.deinit(allocator);
-    var outside = array::new<i64>(allocator);
-    defer outside.deinit(allocator);
+    var latches = array::in_region<i64>(var r);
+    var outside = array::in_region<i64>(var r);
     if preds.at(position) |into| {
         var index = 0;
         while into.get(index) |pred| {
             index = index + 1;
             if !tree.dominates(position, pred) {
-                try outside.append(allocator, pred);
+                outside.push(var r, pred);
                 continue;
             }
             let pred_term = module.block_terminator(blocks.block_at(pred));
             if pred_term.op != TermOp::Jump {
                 return null;
             }
-            try latches.append(allocator, pred);
+            latches.push(var r, pred);
         }
     }
     if latches.len() == 0 or outside.len() == 0 {
         return null;
     }
-    let arms = find_body(module, blocks, preds, tree, term, position, &latches) orelse return null;
+    let arms = find_body(module, blocks, preds, tree, term, position, latches) orelse return null;
     if !repeatable_header(module, header) {
         return null;
     }
-    var kept_latches = try latches.clone(allocator);
-    errdefer kept_latches.deinit(allocator);
-    let kept_outside = try outside.clone(allocator);
     return Rotation {
         header: position,
         body: arms.body,
         exit: arms.exit,
-        latches: move kept_latches,
-        outside: move kept_outside
+        latches: move latches,
+        outside: move outside
     };
 }
 
@@ -141,16 +136,16 @@ struct LoopArms {
 }
 
 fn find_body(
-    module: &Module,
-    blocks: &BlockIndex,
-    preds: &array::Array<array::Array<i64>>,
-    tree: &DominatorTree,
+    let module: Module,
+    let blocks: BlockIndex,
+    let preds: array::Array<array::Array<i64>>,
+    let tree: DominatorTree,
     term: Terminator,
     header: i64,
-    latches: &array::Array<i64>
+    let latches: array::Array<i64>
 ) -> ?LoopArms {
-    let target = blocks.position_of(module, term.target) orelse return null;
-    let other = blocks.position_of(module, term.else_target) orelse return null;
+    let target = blocks.position_of(term.target) orelse return null;
+    let other = blocks.position_of(term.else_target) orelse return null;
     var arms = LoopArms { body: target, exit: other };
     if entered_only_from(preds, target, header) and dominates_all(tree, target, latches) {
         arms = LoopArms { body: target, exit: other };
@@ -167,7 +162,7 @@ fn find_body(
     return arms;
 }
 
-fn repeatable_header(module: &Module, header: Block) -> bool {
+fn repeatable_header(let module: Module, header: Block) -> bool {
     let node = module.blocks.at(header.node);
     var count = 0;
     var index = 0;
@@ -189,14 +184,14 @@ fn is_repeatable_op(op: Op) -> bool {
     return is_pure_op(op) and op != Op::LocalSlot and op != Op::BufferNew;
 }
 
-fn entered_only_from(preds: &array::Array<array::Array<i64>>, position: i64, from: i64) -> bool {
+fn entered_only_from(let preds: array::Array<array::Array<i64>>, position: i64, from: i64) -> bool {
     if preds.at(position) |into| {
         return into.len() == 1 and into.get_or_panic(0) == from;
     }
     return false;
 }
 
-fn dominates_all(tree: &DominatorTree, dominator: i64, blocks: &array::Array<i64>) -> bool {
+fn dominates_all(let tree: DominatorTree, dominator: i64, let blocks: array::Array<i64>) -> bool {
     var index = 0;
     while blocks.get(index) |block| {
         index = index + 1;
@@ -207,7 +202,7 @@ fn dominates_all(tree: &DominatorTree, dominator: i64, blocks: &array::Array<i64
     return true;
 }
 
-enum Region {
+enum RotateZone {
     Same,
     Body,
     Exit,
@@ -227,169 +222,164 @@ struct Rotator {
     exit_for: array::Array<Name>,
 }
 
-fn (self: Rotator) deinit(allocator: Allocator) -> void {
-    self.loop.deinit(allocator);
-    self.defined.deinit(allocator);
-    self.latch.deinit(allocator);
-    self.body_phi.deinit(allocator);
-    self.exit_phi.deinit(allocator);
-    self.added.deinit(allocator);
-    self.added_for.deinit(allocator);
-    self.exit_add.deinit(allocator);
-    self.exit_for.deinit(allocator);
-    return;
-}
-
 fn latch_key(index: i64, name: Name) -> i64 {
     return index * 4294967296 + name_id(name);
 }
 
 fn rotate_loop(
-    allocator: Allocator,
-    module: &var Module,
+    var r: mem::Region,
+    var module: Module,
     function: Function,
-    blocks: &BlockIndex,
-    tree: &DominatorTree,
+    let blocks: BlockIndex,
+    let tree: DominatorTree,
     loop: Rotation,
     prefix: Name
 ) -> !void {
-    var r = Rotator {
+    var rot = Rotator {
         function: function,
         loop: move loop,
         prefix: prefix,
-        defined: map::new<i64, Instr>(allocator),
-        latch: map::new<i64, Value>(allocator),
-        body_phi: map::new<i64, Instr>(allocator),
-        exit_phi: map::new<i64, Instr>(allocator),
-        added: array::new<Instr>(allocator),
-        added_for: array::new<Name>(allocator),
-        exit_add: array::new<Instr>(allocator),
-        exit_for: array::new<Name>(allocator)
+        defined: map::in_region<i64, Instr>(var r),
+        latch: map::in_region<i64, Value>(var r),
+        body_phi: map::in_region<i64, Instr>(var r),
+        exit_phi: map::in_region<i64, Instr>(var r),
+        added: array::in_region<Instr>(var r),
+        added_for: array::in_region<Name>(var r),
+        exit_add: array::in_region<Instr>(var r),
+        exit_for: array::in_region<Name>(var r)
     };
-    defer r.deinit(allocator);
-    let header = blocks.block_at(r.loop.header);
+    let header = blocks.block_at(rot.loop.header);
     var index = 0;
     while block_instr_at(module, header, index) |instr| {
         index = index + 1;
         let result = module.instr_result(instr);
-        try r.defined.insert(allocator, name_id(result.name), instr);
+        let _ = rot.defined.put(var r, name_id(result.name), instr);
     }
     var latch_index = 0;
-    while latch_index < r.loop.latches.len() {
+    while latch_index < rot.loop.latches.len() {
         index = 0;
         while block_instr_at(module, header, index) |instr| {
             index = index + 1;
             if module.instr_op(instr) != Op::Phi {
                 let result = module.instr_result(instr);
-                let renamed = try r.latch_renamed(allocator, module, latch_index, result);
-                try r.latch.insert(allocator, latch_key(latch_index, result.name), renamed);
+                let renamed = try rot.latch_renamed(var r, var module, latch_index, result);
+                let _ = rot.latch.put(var r, latch_key(latch_index, result.name), renamed);
             }
         }
         latch_index = latch_index + 1;
     }
-    try r.rename_uses(allocator, module, blocks, tree);
-    try r.extend_phis(allocator, module, blocks, r.loop.body);
-    try r.extend_phis(allocator, module, blocks, r.loop.exit);
+    try rot.rename_uses(var r, var module, blocks, tree);
+    try rot.extend_phis(var r, var module, blocks, rot.loop.body);
+    try rot.extend_phis(var r, var module, blocks, rot.loop.exit);
     latch_index = 0;
-    while r.loop.latches.get(latch_index) |latch| {
-        try r.copy_header_into(allocator, module, blocks, latch_index, blocks.block_at(latch));
+    while rot.loop.latches.get(latch_index) |latch| {
+        try rot.copy_header_into(var r, var module, blocks, latch_index, blocks.block_at(latch));
         latch_index = latch_index + 1;
     }
-    try r.fill_exit_phis(allocator, module, blocks, tree);
-    try r.fill_body_phis(allocator, module, blocks);
-    try r.drop_latch_incoming(allocator, module, blocks);
-    try prepend_instrs(allocator, module, blocks.block_at(r.loop.body), &r.added);
-    try prepend_instrs(allocator, module, blocks.block_at(r.loop.exit), &r.exit_add);
-    return r.fold_guard_phis(allocator, module, blocks);
+    try rot.fill_exit_phis(var r, var module, blocks, tree);
+    try rot.fill_body_phis(var r, var module, blocks);
+    rot.drop_latch_incoming(var r, var module, blocks);
+    try prepend_instrs(var r, var module, blocks.block_at(rot.loop.body), rot.added);
+    try prepend_instrs(var r, var module, blocks.block_at(rot.loop.exit), rot.exit_add);
+    return rot.fold_guard_phis(var r, var module, blocks);
 }
 
-fn prepend_instrs(allocator: Allocator, module: &var Module, block: Block, instrs: &array::Array<Instr>) -> !void {
-    var out = array::new<Instr>(allocator);
-    defer out.deinit(allocator);
-    var index = 0;
-    while instrs.get(index) |instr| {
-        index = index + 1;
-        try out.append(allocator, instr);
+fn prepend_instrs(var r: mem::Region, var module: Module, block: Block, let instrs: array::Array<Instr>) -> !void {
+    region scratch(r) {
+        var out = array::in_region<Instr>(var scratch);
+        var index = 0;
+        while instrs.get(index) |instr| {
+            index = index + 1;
+            out.push(var scratch, instr);
+        }
+        index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            out.push(var scratch, instr);
+        }
+        return set_block_instrs(var module, block, out);
     }
-    index = 0;
-    while block_instr_at(module, block, index) |instr| {
-        index = index + 1;
-        try out.append(allocator, instr);
-    }
-    return set_block_instrs(allocator, module, block, &out);
 }
 
-fn (self: &Rotator) renamed(allocator: Allocator, module: &var Module, role: []u8, value: Value) -> !Value {
-    let name = try percent_prefixed(allocator, module, self.prefix, role, value.name);
+fn (let self: Rotator) renamed(var r: mem::Region, var module: Module, role: []u8, value: Value) -> !Value {
+    let name = try percent_prefixed(var r, var module, self.prefix, role, value.name);
     return Value { name: name, type_name: value.type_name };
 }
 
-fn (self: &Rotator) latch_renamed(allocator: Allocator, module: &var Module, index: i64, value: Value) -> !Value {
-    var out = try string::from_bytes(allocator, "%");
-    errdefer out.deinit(allocator);
-    try module.names.append_to(&var out, self.prefix);
-    try out.append_byte(allocator, 'l');
-    try fmt::append_i64(allocator, &var out, index);
-    try out.append_byte(allocator, '.');
-    try append_trimmed_percent(allocator, module, &var out, value.name);
-    let name = try module.names.intern_owned(move out);
-    return Value { name: name, type_name: value.type_name };
+fn (let self: Rotator) latch_renamed(var r: mem::Region, var module: Module, index: i64, value: Value) -> !Value {
+    region scratch(r) {
+        var out = string::from_bytes_in(var scratch, "%");
+        module.names.append_to_in(var scratch, var out, self.prefix);
+        out.append_byte_in(var scratch, 'l');
+        append_i64_in(var scratch, var out, index);
+        out.append_byte_in(var scratch, '.');
+        append_trimmed_percent(var scratch, module, var out, value.name);
+        let out_bytes = out.as_bytes();
+        let name = try module.names.intern(out_bytes);
+        return Value { name: name, type_name: value.type_name };
+    }
 }
 
-fn append_trimmed_percent(allocator: Allocator, module: &Module, out: &var string::String, name: Name) -> !void {
+fn append_trimmed_percent(var r: mem::Region, let module: Module, var out: string::String, name: Name) -> void {
     let text = name_text(&module.names, name);
     let bytes = text.as_bytes();
     if mem::starts_with(bytes, "%") {
-        return out.append_bytes(allocator, bytes[1..mem::len(bytes)]);
+        out.append_bytes_in(var r, bytes[1..mem::len(bytes)]);
+        return;
     }
-    return out.append_bytes(allocator, bytes);
+    out.append_bytes_in(var r, bytes);
+    return;
 }
 
-fn percent_prefixed(allocator: Allocator, module: &var Module, prefix: Name, role: []u8, name: Name) -> !Name {
-    var out = try string::from_bytes(allocator, "%");
-    errdefer out.deinit(allocator);
-    try module.names.append_to(&var out, prefix);
-    try out.append_bytes(allocator, role);
-    try append_trimmed_percent(allocator, module, &var out, name);
-    return module.names.intern_owned(move out);
+fn percent_prefixed(var r: mem::Region, var module: Module, prefix: Name, role: []u8, name: Name) -> !Name {
+    region scratch(r) {
+        var out = string::from_bytes_in(var scratch, "%");
+        module.names.append_to_in(var scratch, var out, prefix);
+        out.append_bytes_in(var scratch, role);
+        append_trimmed_percent(var scratch, module, var out, name);
+        let out_bytes = out.as_bytes();
+        return module.names.intern(out_bytes);
+    }
 }
 
-fn (self: &var Rotator) in_body(allocator: Allocator, module: &var Module, value: Value) -> !Value {
+fn (var self: Rotator) in_body(var r: mem::Region, var module: Module, value: Value) -> !Value {
     if !self.defined.contains(name_id(value.name)) {
         return value;
     }
     if self.body_phi.get(name_id(value.name)) |phi| {
         return module.instr_result(phi);
     }
-    let result = try self.renamed(allocator, module, "b.", value);
+    let mod_alloc = module.names.allocator;
+    let result = try self.renamed(var r, var module, "b.", value);
     let node = module.blank_instr(result, Op::Phi, empty_name(), empty_name());
-    let phi = Instr { node: try module.instrs.add(allocator, move node) };
-    try self.body_phi.insert(allocator, name_id(value.name), phi);
-    try self.added.append(allocator, phi);
-    try self.added_for.append(allocator, value.name);
+    let phi = Instr { node: try module.instrs.add(mod_alloc, move node) };
+    let _ = self.body_phi.put(var r, name_id(value.name), phi);
+    self.added.push(var r, phi);
+    self.added_for.push(var r, value.name);
     return result;
 }
 
-fn (self: &var Rotator) in_exit(allocator: Allocator, module: &var Module, value: Value) -> !Value {
+fn (var self: Rotator) in_exit(var r: mem::Region, var module: Module, value: Value) -> !Value {
     if !self.defined.contains(name_id(value.name)) {
         return value;
     }
     if self.exit_phi.get(name_id(value.name)) |phi| {
         return module.instr_result(phi);
     }
-    let result = try self.renamed(allocator, module, "x.", value);
+    let mod_alloc = module.names.allocator;
+    let result = try self.renamed(var r, var module, "x.", value);
     let node = module.blank_instr(result, Op::Phi, empty_name(), empty_name());
-    let phi = Instr { node: try module.instrs.add(allocator, move node) };
-    try self.exit_phi.insert(allocator, name_id(value.name), phi);
-    try self.exit_add.append(allocator, phi);
-    try self.exit_for.append(allocator, value.name);
+    let phi = Instr { node: try module.instrs.add(mod_alloc, move node) };
+    let _ = self.exit_phi.put(var r, name_id(value.name), phi);
+    self.exit_add.push(var r, phi);
+    self.exit_for.push(var r, value.name);
     return result;
 }
 
-fn (self: &var Rotator) at_latch(
-    allocator: Allocator,
-    module: &var Module,
-    blocks: &BlockIndex,
+fn (var self: Rotator) at_latch(
+    var r: mem::Region,
+    var module: Module,
+    let blocks: BlockIndex,
     index: i64,
     value: Value
 ) -> !Value {
@@ -411,37 +401,37 @@ fn (self: &var Rotator) at_latch(
         }
     }
     if found {
-        return self.in_body(allocator, module, incoming_value);
+        return self.in_body(var r, var module, incoming_value);
     }
     return value;
 }
 
-fn (self: &Rotator) region(tree: &DominatorTree, position: i64) -> Region {
+fn (let self: Rotator) zone(let tree: DominatorTree, position: i64) -> RotateZone {
     if position == self.loop.header {
-        return Region::Same;
+        return RotateZone::Same;
     }
     if tree.dominates(self.loop.body, position) {
-        return Region::Body;
+        return RotateZone::Body;
     }
     if tree.dominates(self.loop.exit, position) {
-        return Region::Exit;
+        return RotateZone::Exit;
     }
-    return Region::Same;
+    return RotateZone::Same;
 }
 
-fn (self: &var Rotator) in_region(allocator: Allocator, module: &var Module, region: Region, value: Value) -> !Value {
-    return match region {
+fn (var self: Rotator) in_zone(var r: mem::Region, var module: Module, zone: RotateZone, value: Value) -> !Value {
+    return match zone {
         Same => value,
-        Body => try self.in_body(allocator, module, value),
-        Exit => try self.in_exit(allocator, module, value),
+        Body => try self.in_body(var r, var module, value),
+        Exit => try self.in_exit(var r, var module, value),
     };
 }
 
-fn (self: &var Rotator) rename_uses(
-    allocator: Allocator,
-    module: &var Module,
-    blocks: &BlockIndex,
-    tree: &DominatorTree
+fn (var self: Rotator) rename_uses(
+    var r: mem::Region,
+    var module: Module,
+    let blocks: BlockIndex,
+    let tree: DominatorTree
 ) -> !void {
     var position = 0;
     while function_block_at(module, self.function, position) |block| {
@@ -450,16 +440,16 @@ fn (self: &var Rotator) rename_uses(
         if at == self.loop.header {
             continue;
         }
-        let region = self.region(tree, at);
+        let zone = self.zone(tree, at);
         var instr_index = 0;
         while block_instr_at(module, block, instr_index) |instr| {
             instr_index = instr_index + 1;
             if module.instr_op(instr) == Op::Phi {
                 var incoming_index = 0;
                 while phi_incoming_at(module, instr, incoming_index) |incoming| {
-                    if blocks.position_of(module, incoming.block) |from| {
-                        let renamed = try self.in_region(allocator, module, self.region(tree, from), incoming.value);
-                        set_incoming_value(module, instr, incoming_index, renamed);
+                    if blocks.position_of(incoming.block) |from| {
+                        let renamed = try self.in_zone(var r, var module, self.zone(tree, from), incoming.value);
+                        set_incoming_value(var module, instr, incoming_index, renamed);
                     }
                     incoming_index = incoming_index + 1;
                 }
@@ -467,25 +457,25 @@ fn (self: &var Rotator) rename_uses(
             }
             var slot = 0;
             while instr_read_at(module, instr, slot) |read| {
-                let renamed = try self.in_region(allocator, module, region, read);
-                try set_instr_read(module, instr, slot, renamed);
+                let renamed = try self.in_zone(var r, var module, zone, read);
+                set_instr_read(var module, instr, slot, renamed);
                 slot = slot + 1;
             }
         }
         var term = module.block_terminator(block);
-        term.value = try self.in_region(allocator, module, region, term.value);
-        term.cond = try self.in_region(allocator, module, region, term.cond);
+        term.value = try self.in_zone(var r, var module, zone, term.value);
+        term.cond = try self.in_zone(var r, var module, zone, term.cond);
         module.set_terminator(block, term);
     }
     return;
 }
 
-fn phi_incoming_at(module: &Module, instr: Instr, index: i64) -> ?Incoming {
+fn phi_incoming_at(let module: Module, instr: Instr, index: i64) -> ?Incoming {
     let node = module.instrs.at(instr.node);
     return node.incoming.get(index);
 }
 
-fn set_incoming_value(module: &var Module, instr: Instr, index: i64, value: Value) -> void {
+fn set_incoming_value(var module: Module, instr: Instr, index: i64, value: Value) -> void {
     if module.instrs.at_mut(instr.node) |node| {
         if node.incoming.at_mut(index) |incoming| {
             incoming.value = value;
@@ -494,7 +484,7 @@ fn set_incoming_value(module: &var Module, instr: Instr, index: i64, value: Valu
     return;
 }
 
-fn instr_read_at(module: &Module, instr: Instr, slot: i64) -> ?Value {
+fn instr_read_at(let module: Module, instr: Instr, slot: i64) -> ?Value {
     let node = module.instrs.at(instr.node);
     let args = node.args.len();
     if slot < args {
@@ -517,11 +507,12 @@ fn instr_read_at(module: &Module, instr: Instr, slot: i64) -> ?Value {
     return null;
 }
 
-fn set_instr_read(module: &var Module, instr: Instr, slot: i64, value: Value) -> !void {
+fn set_instr_read(var module: Module, instr: Instr, slot: i64, value: Value) -> void {
     if module.instrs.at_mut(instr.node) |node| {
         let args = node.args.len();
         if slot < args {
-            return node.args.set(slot, value);
+            node.args[slot] = value;
+            return;
         }
         let fields = node.fields.len();
         if slot < args + fields {
@@ -535,7 +526,7 @@ fn set_instr_read(module: &var Module, instr: Instr, slot: i64, value: Value) ->
         while node.cleanups.get(index) |cleanup| {
             index = index + 1;
             if slot < at + cleanup.args_len {
-                try module.cleanup_args.set(cleanup.args_start + (slot - at), value);
+                module.cleanup_args[cleanup.args_start + (slot - at)] = value;
                 return;
             }
             at = at + cleanup.args_len;
@@ -544,7 +535,8 @@ fn set_instr_read(module: &var Module, instr: Instr, slot: i64, value: Value) ->
     return;
 }
 
-fn (self: &var Rotator) extend_phis(allocator: Allocator, module: &var Module, blocks: &BlockIndex, position: i64) -> !void {
+fn (var self: Rotator) extend_phis(var r: mem::Region, var module: Module, let blocks: BlockIndex, position: i64) -> !void {
+    let mod_alloc = module.names.allocator;
     let header = blocks.name_at(self.loop.header);
     let block = blocks.block_at(position);
     var instr_index = 0;
@@ -570,18 +562,18 @@ fn (self: &var Rotator) extend_phis(allocator: Allocator, module: &var Module, b
         var latch_index = 0;
         while self.loop.latches.get(latch_index) |latch| {
             let latch_name = blocks.name_at(latch);
-            let incoming_value = try self.at_latch(allocator, module, blocks, latch_index, value);
-            try module.add_incoming(allocator, instr, latch_name, incoming_value);
+            let incoming_value = try self.at_latch(var r, var module, blocks, latch_index, value);
+            try module.add_incoming(mod_alloc, instr, latch_name, incoming_value);
             latch_index = latch_index + 1;
         }
     }
     return;
 }
 
-fn (self: &var Rotator) copy_header_into(
-    allocator: Allocator,
-    module: &var Module,
-    blocks: &BlockIndex,
+fn (var self: Rotator) copy_header_into(
+    var r: mem::Region,
+    var module: Module,
+    let blocks: BlockIndex,
     index: i64,
     block: Block
 ) -> !void {
@@ -594,37 +586,44 @@ fn (self: &var Rotator) copy_header_into(
         }
         let source_result = module.instr_result(instr);
         let result = self.latch.get(latch_key(index, source_result.name)) orelse empty_value();
-        let copied = try copy_instr_reads(allocator, module, instr, result);
+        let copied = try copy_instr_reads(var module, instr, result);
         var slot = 0;
         while instr_read_at(module, copied, slot) |read| {
-            let renamed = try self.at_latch(allocator, module, blocks, index, read);
-            try set_instr_read(module, copied, slot, renamed);
+            let renamed = try self.at_latch(var r, var module, blocks, index, read);
+            set_instr_read(var module, copied, slot, renamed);
             slot = slot + 1;
         }
-        try append_block_instr(allocator, module, block, copied);
+        try append_block_instr(var module, block, copied);
     }
     let header_term = module.block_terminator(header);
-    let cond = try self.at_latch(allocator, module, blocks, index, header_term.cond);
+    let cond = try self.at_latch(var r, var module, blocks, index, header_term.cond);
     module.set_terminator(block, branch_terminator(cond, header_term.target, header_term.else_target));
     return;
 }
 
-fn append_block_instr(allocator: Allocator, module: &var Module, block: Block, instr: Instr) -> !void {
+fn append_block_instr(var module: Module, block: Block, instr: Instr) -> !void {
+    let allocator = module.names.allocator;
     if module.blocks.at_mut(block.node) |node| {
         try node.instrs.append(allocator, instr);
     }
     return;
 }
 
-fn copy_instr_reads(allocator: Allocator, module: &var Module, instr: Instr, result: Value) -> !Instr {
-    var node = try copy_instr_node(allocator, module, instr, result);
-    errdefer node.deinit(allocator);
-    node.incoming.clear(allocator);
-    node.cleanups.clear(allocator);
-    return Instr { node: try module.instrs.add(allocator, move node) };
+fn copy_instr_reads(var module: Module, instr: Instr, result: Value) -> !Instr {
+    let mod_alloc = module.names.allocator;
+    var node = try copy_instr_node(module, instr, result);
+    errdefer node.deinit(mod_alloc);
+    while node.incoming.len() > 0 {
+        let _ = node.incoming.pop();
+    }
+    while node.cleanups.len() > 0 {
+        let _ = node.cleanups.pop();
+    }
+    return Instr { node: try module.instrs.add(mod_alloc, move node) };
 }
 
-fn (self: &var Rotator) fill_body_phis(allocator: Allocator, module: &var Module, blocks: &BlockIndex) -> !void {
+fn (var self: Rotator) fill_body_phis(var r: mem::Region, var module: Module, let blocks: BlockIndex) -> !void {
+    let mod_alloc = module.names.allocator;
     let header = blocks.name_at(self.loop.header);
     var filled = 0;
     while filled < self.added.len() {
@@ -632,127 +631,134 @@ fn (self: &var Rotator) fill_body_phis(allocator: Allocator, module: &var Module
         let value = self.defined_value(module, self.added_for.get_or_panic(filled));
         filled = filled + 1;
         if module.instrs.at_mut(phi.node) |node| {
-            node.incoming.clear(allocator);
+            while node.incoming.len() > 0 {
+                let _ = node.incoming.pop();
+            }
         }
-        try module.add_incoming(allocator, phi, header, value);
+        try module.add_incoming(mod_alloc, phi, header, value);
         var latch_index = 0;
         while self.loop.latches.get(latch_index) |latch| {
             let latch_name = blocks.name_at(latch);
-            let incoming_value = try self.at_latch(allocator, module, blocks, latch_index, value);
-            try module.add_incoming(allocator, phi, latch_name, incoming_value);
+            let incoming_value = try self.at_latch(var r, var module, blocks, latch_index, value);
+            try module.add_incoming(mod_alloc, phi, latch_name, incoming_value);
             latch_index = latch_index + 1;
         }
     }
     return;
 }
 
-fn (self: &var Rotator) fill_exit_phis(
-    allocator: Allocator,
-    module: &var Module,
-    blocks: &BlockIndex,
-    tree: &DominatorTree
+fn (var self: Rotator) fill_exit_phis(
+    var r: mem::Region,
+    var module: Module,
+    let blocks: BlockIndex,
+    let tree: DominatorTree
 ) -> !void {
+    let mod_alloc = module.names.allocator;
     let exit = blocks.name_at(self.loop.exit);
     let header = blocks.name_at(self.loop.header);
-    var latch_index = map::new<i64, i64>(allocator);
-    defer latch_index.deinit(allocator);
-    var index = 0;
-    while self.loop.latches.get(index) |latch| {
-        try latch_index.insert(allocator, name_id(blocks.name_at(latch)), index);
-        index = index + 1;
-    }
-    let count = self.exit_add.len();
-    var phi_index = 0;
-    while phi_index < count {
-        let phi = self.exit_add.get_or_panic(phi_index);
-        let value = self.defined_value(module, self.exit_for.get_or_panic(phi_index));
-        phi_index = phi_index + 1;
-        var position = 0;
-        while function_block_at(module, self.function, position) |block| {
-            let at = position;
-            position = position + 1;
-            let block_name = module.block_name(block);
-            let term = module.block_terminator(block);
-            var successor = 0;
-            while term.successor(successor) |target| {
-                successor = successor + 1;
-                if !same_name(target, exit) {
-                    continue;
-                }
-                var incoming = value;
-                if latch_index.get(name_id(block_name)) |latch| {
-                    incoming = try self.at_latch(allocator, module, blocks, latch, value);
-                } else {
-                    if !same_name(block_name, header) {
-                        incoming = try self.in_region(allocator, module, self.region(tree, at), value);
+    region scratch(r) {
+        var latch_index = map::in_region<i64, i64>(var scratch);
+        var index = 0;
+        while self.loop.latches.get(index) |latch| {
+            let _ = latch_index.put(var scratch, name_id(blocks.name_at(latch)), index);
+            index = index + 1;
+        }
+        let count = self.exit_add.len();
+        var phi_index = 0;
+        while phi_index < count {
+            let phi = self.exit_add.get_or_panic(phi_index);
+            let value = self.defined_value(module, self.exit_for.get_or_panic(phi_index));
+            phi_index = phi_index + 1;
+            var position = 0;
+            while function_block_at(module, self.function, position) |block| {
+                let at = position;
+                position = position + 1;
+                let block_name = module.block_name(block);
+                let term = module.block_terminator(block);
+                var successor = 0;
+                while term.successor(successor) |target| {
+                    successor = successor + 1;
+                    if !same_name(target, exit) {
+                        continue;
                     }
+                    var incoming = value;
+                    if latch_index.get(name_id(block_name)) |latch| {
+                        incoming = try self.at_latch(var r, var module, blocks, latch, value);
+                    } else {
+                        if !same_name(block_name, header) {
+                            incoming = try self.in_zone(var r, var module, self.zone(tree, at), value);
+                        }
+                    }
+                    try module.add_incoming(mod_alloc, phi, block_name, incoming);
                 }
-                try module.add_incoming(allocator, phi, block_name, incoming);
             }
         }
     }
     return;
 }
 
-fn (self: &Rotator) defined_value(module: &Module, name: Name) -> Value {
+fn (let self: Rotator) defined_value(let module: Module, name: Name) -> Value {
     let instr = self.defined.get(name_id(name)) orelse return empty_value();
     return module.instr_result(instr);
 }
 
-fn (self: &Rotator) drop_latch_incoming(allocator: Allocator, module: &var Module, blocks: &BlockIndex) -> !void {
-    var latches = map::new<i64, bool>(allocator);
-    defer latches.deinit(allocator);
-    var index = 0;
-    while self.loop.latches.get(index) |latch| {
-        index = index + 1;
-        try latches.insert(allocator, name_id(blocks.name_at(latch)), true);
-    }
-    let header = blocks.block_at(self.loop.header);
-    var instr_index = 0;
-    while block_instr_at(module, header, instr_index) |instr| {
-        instr_index = instr_index + 1;
-        if module.instrs.at_mut(instr.node) |node| {
-            if node.op != Op::Phi {
-                continue;
-            }
-            var write = 0;
-            var read = 0;
-            while node.incoming.get(read) |incoming| {
-                read = read + 1;
-                if !latches.contains(name_id(incoming.block)) {
-                    try node.incoming.set(write, incoming);
-                    write = write + 1;
+fn (let self: Rotator) drop_latch_incoming(var r: mem::Region, var module: Module, let blocks: BlockIndex) -> void {
+    region scratch(r) {
+        var latches = map::in_region<i64, bool>(var scratch);
+        var index = 0;
+        while self.loop.latches.get(index) |latch| {
+            index = index + 1;
+            let _ = latches.put(var scratch, name_id(blocks.name_at(latch)), true);
+        }
+        let header = blocks.block_at(self.loop.header);
+        var instr_index = 0;
+        while block_instr_at(module, header, instr_index) |instr| {
+            instr_index = instr_index + 1;
+            if module.instrs.at_mut(instr.node) |node| {
+                if node.op != Op::Phi {
+                    continue;
+                }
+                var write = 0;
+                var read = 0;
+                while node.incoming.get(read) |incoming| {
+                    read = read + 1;
+                    if !latches.contains(name_id(incoming.block)) {
+                        node.incoming[write] = incoming;
+                        write = write + 1;
+                    }
+                }
+                while node.incoming.len() > write {
+                    let _ = node.incoming.pop();
                 }
             }
-            try node.incoming.truncate(allocator, write);
         }
     }
     return;
 }
 
-fn (self: &Rotator) fold_guard_phis(allocator: Allocator, module: &var Module, blocks: &BlockIndex) -> !void {
+fn (let self: Rotator) fold_guard_phis(var r: mem::Region, var module: Module, let blocks: BlockIndex) -> !void {
     if self.loop.outside.len() != 1 {
         return;
     }
     let header = blocks.block_at(self.loop.header);
-    var replacements = map::new<i64, Value>(allocator);
-    defer replacements.deinit(allocator);
-    var kept = array::new<Instr>(allocator);
-    defer kept.deinit(allocator);
-    var index = 0;
-    while block_instr_at(module, header, index) |instr| {
-        index = index + 1;
-        let node = module.instrs.at(instr.node);
-        if node.op == Op::Phi and node.incoming.len() == 1 {
-            let only = node.incoming.get_or_panic(0);
-            try replacements.insert(allocator, name_id(node.result.name), only.value);
-            continue;
+    region scratch(r) {
+        var replacements = map::in_region<i64, Value>(var scratch);
+        var kept = array::in_region<Instr>(var scratch);
+        var index = 0;
+        while block_instr_at(module, header, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Phi and node.incoming.len() == 1 {
+                let only = node.incoming.get_or_panic(0);
+                let _ = replacements.put(var scratch, name_id(node.result.name), only.value);
+                continue;
+            }
+            kept.push(var scratch, instr);
         }
-        try kept.append(allocator, instr);
-    }
-    try set_block_instrs(allocator, module, header, &kept);
-    if replacements.len() > 0 {
-        try replace_function_values(allocator, module, self.function, &replacements);
+        try set_block_instrs(var module, header, kept);
+        if replacements.len() > 0 {
+            replace_function_values(var module, self.function, replacements);
+        }
     }
     return;
 }
