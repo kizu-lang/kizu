@@ -26,10 +26,6 @@ struct CollectionExternFieldIssue {
     span: ast::Span,
 }
 
-struct CollectionImplMethodIssue {
-    contract_name: ast::Text, type_name: ast::Text, method: FunctionHandle,
-}
-
 struct CollectionSpanIssue {
     name: ast::Text,
     span: ast::Span,
@@ -52,18 +48,14 @@ union TypeCollectionIssue {
     DuplicateEnumTag(CollectionMemberIssue),
     DuplicateError(CollectionMemberIssue),
     DuplicateUnionVariant(CollectionMemberIssue),
-    DuplicateContract(ast::Text),
-    DuplicateContractMethod(CollectionMemberIssue),
     DuplicateMethod(ast::Text),
     DuplicateFunction(ast::Text),
     FunctionNameIsType(ast::Text),
-    UnknownContract(ast::Text),
-    MissingContractMethod(CollectionImplMethodIssue),
-    ContractMethodMismatch(CollectionImplMethodIssue),
     Resolution(TypeResolutionIssue),
     UnionOptional(CollectionMemberIssue),
     UnionBorrow(CollectionMemberIssue),
     UnionTypeValue(CollectionMemberIssue),
+    UnionNoPayload(ast::Text),
     StructBorrow(CollectionMemberIssue),
     StructRawPointer(CollectionMemberIssue),
     StructCompileTimeOnly(CollectionMemberTypeIssue),
@@ -148,19 +140,6 @@ fn (var self: Checker) collect_types_and_methods(var r: mem::Region, let tree: a
         }
         index = index + 1;
     }
-    index = 0;
-    while program.declarations.get(index) |declaration| {
-        match tree.declarations.at(declaration.node) {
-            Impl(value) => {
-                if self.collect_impl(var r, tree, value) |issue| {
-                    let value = self.type_collection_diagnostic(var r, tree, issue);
-                    return self.locate_member(tree, move value, declaration);
-                }
-            },
-            _ => {},
-        }
-        index = index + 1;
-    }
     let handle = self.deinit_owner_maps.add_in(var r, move owners);
     self.deinit_owners = handle;
     let names = release_names_allocator_in(var r, tree, program);
@@ -175,12 +154,10 @@ fn (var self: Checker) collect_type_decl(var r: mem::Region, let tree: ast::Ast,
         Enum(value) => return self.collect_enum(var r, tree, value),
         ErrorSet(value) => return self.collect_error_set(var r, tree, value),
         Union(value) => return self.collect_union(var r, tree, value),
-        Contract(value) => return self.collect_contract(var r, tree, value),
         Import(_) => return null,
         Const(_) => return null,
         Function(_) => return null,
         Test(_) => return null,
-        Impl(_) => return null,
         Recovered(_) => return null,
     }
 }
@@ -502,6 +479,7 @@ fn (var self: Checker) collect_union_in_scope(var r: mem::Region, let tree: ast:
         value.type_params.push(var r, move copied);
         index = index + 1;
     }
+    var has_payload = false;
     index = 0;
     while declaration.variants.at(index) |variant| {
         self.member_span = variant.span;
@@ -515,6 +493,7 @@ fn (var self: Checker) collect_union_in_scope(var r: mem::Region, let tree: ast:
         }
         var payload_type = empty_type();
         if variant.payload |payload| {
+            has_payload = true;
             match self.resolve_type_node(var r, tree, payload) {
                 Value(value) => {
                     payload_type = value;
@@ -549,6 +528,9 @@ fn (var self: Checker) collect_union_in_scope(var r: mem::Region, let tree: ast:
         index = index + 1;
     }
     self.member_span = ast::zero_span();
+    if !has_payload {
+        return TypeCollectionIssue::UnionNoPayload(declaration.name);
+    }
     let handle = UnionHandle { index: self.metadata.unions.len() };
     self.metadata.unions.push(var r, move value);
     if self.metadata.unions_by_name.put(var r, name, handle) |_| {}
@@ -560,44 +542,6 @@ fn (var self: Checker) collect_union_in_scope(var r: mem::Region, let tree: ast:
 fn (var self: Checker) intern_collection_text(var r: mem::Region, text: string::String) -> Type {
     let bytes = text.as_bytes();
     return self.types.intern(var r, bytes);
-}
-
-fn (var self: Checker) collect_contract(var r: mem::Region, let tree: ast::Ast, let declaration: ast::ContractDecl) -> ?TypeCollectionIssue {
-    let retained_name = tree.texts.at(declaration.name.node);
-    let name = retained_name.as_bytes();
-    if self.metadata.contracts_by_name.contains(name) {
-        return TypeCollectionIssue::DuplicateContract(declaration.name);
-    }
-    var value = ContractType {
-        name: string::from_bytes_in(var r, name),
-        methods: map::in_region<[]u8, FunctionHandle>(var r),
-        public: declaration.public
-    };
-    var index = 0;
-    while declaration.methods.at(index) |method| {
-        let retained_method = tree.texts.at(method.signature.name.node);
-        let method_name = retained_method.as_bytes();
-        if value.methods.contains(method_name) {
-            let issue = CollectionMemberIssue {
-                owner: declaration.name, member: method.signature.name, span: ast::zero_span()
-            };
-            return TypeCollectionIssue::DuplicateContractMethod(issue);
-        }
-        match self.new_declared_function_type(var r, tree, method) {
-            Value(handle) => {
-                if value.methods.put(var r, method_name, handle) |_| {}
-            },
-            Issue(issue) => {
-                return issue;
-            },
-        }
-        index = index + 1;
-    }
-    let handle = ContractHandle { index: self.metadata.contracts.len() };
-    self.metadata.contracts.push(var r, move value);
-    if self.metadata.contracts_by_name.put(var r, name, handle) |_| {}
-    if self.metadata.declared_types.put(var r, name, true) |_| {}
-    return null;
 }
 
 fn (var self: Checker) new_declared_function_type(var r: mem::Region, let tree: ast::Ast, let declaration: ast::FunctionDecl) -> DeclaredFunctionResult {
@@ -1096,16 +1040,6 @@ fn (let self: Checker) type_collection_diagnostic(var r: mem::Region, let tree: 
             append_collection_member(var r, var message, tree, member, "::");
             message.append_byte_in(var r, '`');
         },
-        DuplicateContract(name) => {
-            message.append_bytes_in(var r, "duplicate contract `");
-            append_collection_text(var r, var message, tree, name);
-            message.append_byte_in(var r, '`');
-        },
-        DuplicateContractMethod(member) => {
-            message.append_bytes_in(var r, "duplicate contract method `");
-            append_collection_member(var r, var message, tree, member, ".");
-            message.append_byte_in(var r, '`');
-        },
         DuplicateMethod(name) => {
             message.append_bytes_in(var r, "duplicate method `");
             append_collection_text(var r, var message, tree, name);
@@ -1120,36 +1054,6 @@ fn (let self: Checker) type_collection_diagnostic(var r: mem::Region, let tree: 
             message.append_byte_in(var r, '`');
             append_collection_text(var r, var message, tree, name);
             message.append_bytes_in(var r, "` is a type and cannot name a function");
-        },
-        UnknownContract(name) => {
-            message.append_bytes_in(var r, "unknown contract `");
-            append_collection_text(var r, var message, tree, name);
-            message.append_byte_in(var r, '`');
-        },
-        MissingContractMethod(impl_method) => {
-            message.append_byte_in(var r, '`');
-            append_collection_text(var r, var message, tree, impl_method.type_name);
-            message.append_bytes_in(var r, "` does not satisfy `");
-            append_collection_text(var r, var message, tree, impl_method.contract_name);
-            message.append_byte_in(var r, '`');
-            message.append_bytes_in(var r, ": missing method `");
-            if self.metadata.functions.at(impl_method.method.index) |function| {
-                let name = function.name.as_bytes();
-                message.append_bytes_in(var r, name);
-            }
-            message.append_byte_in(var r, '`');
-        },
-        ContractMethodMismatch(impl_method) => {
-            message.append_byte_in(var r, '`');
-            append_collection_text(var r, var message, tree, impl_method.type_name);
-            message.append_byte_in(var r, '.');
-            if self.metadata.functions.at(impl_method.method.index) |function| {
-                let name = function.name.as_bytes();
-                message.append_bytes_in(var r, name);
-            }
-            message.append_bytes_in(var r, "` does not match contract `");
-            append_collection_text(var r, var message, tree, impl_method.contract_name);
-            message.append_byte_in(var r, '`');
         },
         Resolution(_) => {},
         UnionOptional(member) => {
@@ -1166,6 +1070,11 @@ fn (let self: Checker) type_collection_diagnostic(var r: mem::Region, let tree: 
             message.append_bytes_in(var r, "union variant `");
             append_collection_member(var r, var message, tree, member, "::");
             message.append_bytes_in(var r, "` cannot store type value");
+        },
+        UnionNoPayload(name) => {
+            message.append_bytes_in(var r, "union `");
+            append_collection_text(var r, var message, tree, name);
+            message.append_bytes_in(var r, "` has no variant with a payload; declare it as `enum` instead");
         },
         StructBorrow(member) => {
             message.append_bytes_in(var r, "borrow field `");
