@@ -91,7 +91,7 @@ fn import_statement(
         var return_type = string::new(allocator);
         defer return_type.deinit(allocator);
         let return_bytes = bytes[0..found.return_end];
-        if try c_type_to_kizu(allocator, return_bytes, &var return_type) |failure| {
+        if try c_type_to_kizu(allocator, return_bytes, true, &var return_type) |failure| {
             return move failure;
         }
         var params = string::new(allocator);
@@ -174,7 +174,7 @@ fn import_param(
     defer type_text.deinit(allocator);
     let type_end = if last > 0 { last - 1 } else { 0 };
     let type_bytes = if unnamed { bytes[0..length] } else { bytes[0..type_end] };
-    if try c_type_to_kizu(allocator, type_bytes, &var type_text) |failure| {
+    if try c_type_to_kizu(allocator, type_bytes, false, &var type_text) |failure| {
         return move failure;
     }
     if unnamed {
@@ -191,67 +191,78 @@ fn import_param(
 fn c_type_to_kizu(
     allocator: Allocator,
     raw: []u8,
+    is_return: bool,
     out: &var string::String
 ) -> !?string::String {
     var starred = try normalize_pointer_stars(allocator, raw);
     defer starred.deinit(allocator);
     let starred_bytes = starred.as_bytes();
-    let depth = count_byte(starred_bytes, cast<u8>(42));
-    var stripped = try without_byte(allocator, starred_bytes, cast<u8>(42));
-    defer stripped.deinit(allocator);
-    let stripped_bytes = stripped.as_bytes();
-    var is_const = false;
-    var element = try normalize_c_base(allocator, stripped_bytes, &var is_const);
+    var pointee_consts = array::new<bool>(allocator);
+    defer pointee_consts.deinit(allocator);
+    var element = string::new(allocator);
     defer element.deinit(allocator);
+    var segment_const = false;
+    var segment_volatile = false;
+    var volatile_pointee = false;
+    var cursor = FieldCursor { start: 0, end: 0 };
+    while cursor.next(starred_bytes) {
+        let field = starred_bytes[cursor.start..cursor.end];
+        if mem::equal_bytes(field, "*") {
+            try pointee_consts.append(allocator, segment_const);
+            if segment_volatile {
+                volatile_pointee = true;
+            }
+            segment_const = false;
+            segment_volatile = false;
+            continue;
+        }
+        if mem::equal_bytes(field, "const") {
+            segment_const = true;
+            continue;
+        }
+        if mem::equal_bytes(field, "volatile") {
+            segment_volatile = true;
+            continue;
+        }
+        if mem::equal_bytes(field, "restrict") {
+            continue;
+        }
+        if element.len() > 0 {
+            try element.append_bytes(allocator, " ");
+        }
+        try element.append_bytes(allocator, field);
+    }
     let element_bytes = element.as_bytes();
     let base = primitive_spelling(element_bytes);
     if mem::len(base) == 0 {
         var failure = try import_error(allocator, "unsupported C type `");
         errdefer failure.deinit(allocator);
-        try failure.append_bytes(allocator, stripped_bytes);
+        try failure.append_bytes(allocator, element_bytes);
         try failure.append_bytes(allocator, "`");
         return move failure;
     }
-    var level = 0;
-    while level < depth {
-        try out.append_bytes(allocator, "ptr<");
-        level = level + 1;
+    if volatile_pointee {
+        return try import_error(allocator, "volatile pointees are unsupported");
     }
-    if depth > 0 and is_const {
-        try out.append_bytes(allocator, "const ");
+    let depth = pointee_consts.len();
+    if is_return and depth > 0 {
+        try out.append_bytes(allocator, "?");
+    }
+    var level = depth - 1;
+    while level >= 0 {
+        try out.append_bytes(allocator, "ptr<");
+        if pointee_consts.get_or_panic(level) {
+            try out.append_bytes(allocator, "const ");
+        }
+        level = level - 1;
     }
     try out.append_bytes(allocator, base);
-    level = 0;
-    while level < depth {
+    var close = 0;
+    while close < depth {
         try out.append_bytes(allocator, ">");
-        level = level + 1;
+        close = close + 1;
     }
     return null;
-}
-
-fn normalize_c_base(
-    allocator: Allocator,
-    raw: []u8,
-    is_const: &var bool
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    var cursor = FieldCursor { start: 0, end: 0 };
-    while cursor.next(raw) {
-        let field = raw[cursor.start..cursor.end];
-        if mem::equal_bytes(field, "const") {
-            is_const.* = true;
-            continue;
-        }
-        if mem::equal_bytes(field, "volatile") or mem::equal_bytes(field, "restrict") {
-            continue;
-        }
-        if out.len() > 0 {
-            try out.append_bytes(allocator, " ");
-        }
-        try out.append_bytes(allocator, field);
-    }
-    return move out;
 }
 
 fn reject_unsupported(allocator: Allocator, stmt: []u8) -> !?string::String {
@@ -538,33 +549,6 @@ fn find_byte(bytes: []u8, start: i64, byte: u8) -> i64 {
         index = index + 1;
     }
     return length;
-}
-
-fn count_byte(bytes: []u8, byte: u8) -> i64 {
-    let length = mem::len(bytes);
-    var count = 0;
-    var index = 0;
-    while index < length {
-        if bytes[index] == byte {
-            count = count + 1;
-        }
-        index = index + 1;
-    }
-    return count;
-}
-
-fn without_byte(allocator: Allocator, bytes: []u8, byte: u8) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    let length = mem::len(bytes);
-    var index = 0;
-    while index < length {
-        if bytes[index] != byte {
-            try out.append_byte(allocator, bytes[index]);
-        }
-        index = index + 1;
-    }
-    return move out;
 }
 
 fn starts_at(bytes: []u8, index: i64, needle: []u8) -> bool {
