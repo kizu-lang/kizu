@@ -205,6 +205,7 @@ fn statement_span(tree: &ast::Ast, statement: ast::Statement) -> ast::Span {
         While(value) => return leading_span(tree, value.condition),
         For(value) => return leading_span(tree, value.start),
         Match(value) => return leading_span(tree, value.value),
+        With(value) => return leading_span(tree, value.target),
         _ => return ast::zero_span(),
     }
 }
@@ -279,6 +280,7 @@ fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statemen
                 consequence: value.consequence,
                 alternative: value.alternative,
                 capture: value.capture,
+                capture_mutable: value.capture_mutable,
                 err_capture: value.err_capture
             };
             return self.lower_if_stmt(tree, copied);
@@ -288,7 +290,8 @@ fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statemen
                 label: value.label,
                 condition: value.condition,
                 body: value.body,
-                capture: value.capture
+                capture: value.capture,
+                capture_mutable: value.capture_mutable
             };
             return self.lower_while_stmt(tree, copied);
         },
@@ -337,6 +340,15 @@ fn (self: &var Lowerer) lower_stmt(tree: &var ast::Ast, statement: ast::Statemen
             };
             return self.lower_comptime_match_stmt(tree, copied);
         },
+        With(value) => {
+            let copied = ast::WithStmt {
+                target: value.target,
+                binding: value.binding,
+                mutable: value.mutable,
+                body: value.body
+            };
+            return self.lower_with_stmt(tree, copied);
+        },
         Recovered(_) => {
             let kind = try self.name(statement_go_type(tree, statement));
             return self.fail1(tree, "ir error: unsupported statement %s", Arg::Str(kind));
@@ -361,6 +373,7 @@ fn statement_go_type(tree: &ast::Ast, statement: ast::Statement) -> []u8 {
         ComptimeIf(_) => return "*ast.ComptimeIfStmt",
         ComptimeFor(_) => return "*ast.ComptimeForStmt",
         ComptimeMatch(_) => return "*ast.ComptimeMatchStmt",
+        With(_) => return "*ast.WithStmt",
         Expr(_) => return "*ast.ExprStmt",
         Recovered(_) => return "*ast.RecoveredNode",
     }
@@ -386,6 +399,56 @@ fn (self: &var Lowerer) lower_let_stmt(tree: &var ast::Ast, statement: ast::LetS
     }
     try self.bind_local(name, value);
     return false;
+}
+
+fn (self: &var Lowerer) lower_with_stmt(tree: &var ast::Ast, statement: ast::WithStmt) -> !bool {
+    let name = try self.text_name(tree, statement.binding);
+    let saved = self.saved_binding(name);
+    if statement.mutable {
+        var addr = empty_value();
+        if try self.slot_pointer(tree, statement.target) |slot| {
+            addr = slot;
+        } else if try self.lower_field_storage(tree, statement.target) |field_addr| {
+            addr = field_addr;
+        } else if ownership::index_expr(tree, statement.target) |index| {
+            if !index.slice {
+                let container = try self.assign_target_type(tree, index.target);
+                if self.module.names.is_buffer_type(container) {
+                    if try self.lower_array_element_address(tree, index, &var addr) {
+                        return true;
+                    }
+                } else {
+                    if try self.lower_mutable_borrow_expr(tree, statement.target, &var addr) {
+                        return true;
+                    }
+                }
+            } else {
+                if try self.lower_mutable_borrow_expr(tree, statement.target, &var addr) {
+                    return true;
+                }
+            }
+        } else {
+            if try self.lower_mutable_borrow_expr(tree, statement.target, &var addr) {
+                return true;
+            }
+        }
+        if self.is_mutable_reference_type(addr.type_name) {
+            try self.lent_places.append(self.allocator, addr.name);
+            self.has_any_storage = true;
+            try self.envs.bind(self.allocator, self.env, name, addr);
+        } else {
+            try self.bind_local(name, addr);
+        }
+    } else {
+        var value = empty_value();
+        if try self.lower_expr(tree, statement.target, &var value) {
+            return true;
+        }
+        try self.bind_local(name, value);
+    }
+    let failed = try self.lower_block(tree, statement.body);
+    try self.restore_loop_var(saved);
+    return failed;
 }
 
 fn (self: &var Lowerer) lower_assign_stmt(

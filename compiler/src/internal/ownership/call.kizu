@@ -208,7 +208,8 @@ fn (self: &var Checker) function_pointer_handle(pointer: Name) -> !?FunctionHand
             name: try self.names.intern_owned(move label),
             type_name: type_name,
             borrow: borrow,
-            mut_borrow: mut_borrow
+            mut_borrow: mut_borrow,
+            mode: ast::ParamMode::Default
         });
     }
     let rendered_result = try typ::render(self.allocator, &self.names.parsed, result);
@@ -287,6 +288,23 @@ fn (self: &var Checker) check_callable_call(
             Arg::Str(name)
         );
     }
+    var prechecked = 0;
+    if has_borrow_param {
+        while prechecked < param_count {
+            let param = self.param_at(function, prechecked) orelse break;
+            if param.borrow or param.mode != ast::ParamMode::Default {
+                break;
+            }
+            if !try self.is_copy_type(param.type_name) or try self.view_carrying_type(param.type_name) {
+                break;
+            }
+            let arg = arg_at(tree, args, prechecked) orelse break;
+            if try self.check_user_call_arg(tree, env, function, prechecked, arg, sanctioned) {
+                return true;
+            }
+            prechecked = prechecked + 1;
+        }
+    }
     let borrow_base = self.temp_borrows_buf.len();
     if has_borrow_param {
         if try self.activate_borrow_args(tree, env, function, 0, args, borrow_base) {
@@ -298,7 +316,7 @@ fn (self: &var Checker) check_callable_call(
             return true;
         }
     }
-    var index = 0;
+    var index = prechecked;
     while index < param_count {
         let arg = arg_at(tree, args, index) orelse break;
         if try self.check_user_call_arg(tree, env, function, index, arg, sanctioned) {
@@ -342,12 +360,75 @@ fn (self: &var Checker) check_user_call_arg(
         }
         return self.read_expr(tree, env, arg, &var ignored);
     }
+    if param.mode == ast::ParamMode::Move {
+        return self.move_explicit_param_arg(tree, env, arg, &var ignored);
+    }
     if self.capability_return(param.type_name) or
         try self.view_arg_lend(tree, env, function, param.type_name, arg) or
         try self.sanctioned_view_lend(tree, env, sanctioned, param.type_name, arg) {
         return self.read_expr(tree, env, arg, &var ignored);
     }
     return self.move_expr(tree, env, arg, &var ignored);
+}
+
+fn (self: &var Checker) move_explicit_param_arg(
+    tree: &var ast::Ast,
+    env: ScopeHandle,
+    arg: ast::Expression,
+    out: &var Name
+) -> !bool {
+    if move_expr(tree, arg) |marker| {
+        if ident_expr(tree, marker.value) |ident| {
+            if self.lookup_text(tree, env, ident.name) |value| {
+                let value_type = self.store.binding_type(value);
+                if try self.is_copy_type(value_type) {
+                    if try self.read_ident(tree, env, ident, out) {
+                        return true;
+                    }
+                    if self.store.binding_borrowed_param(value) or self.store.binding_local_borrow(value) {
+                        return self.fail1(
+                            tree, marker.span, "move error: borrowed value `%s` cannot be moved",
+                            Arg::Text(ident.name)
+                        );
+                    }
+                    if self.store.has_any_borrow(value) {
+                        let _ = try self.fail1(
+                            tree, marker.span, "borrow error: value `%s` cannot be moved while borrowed",
+                            Arg::Text(ident.name)
+                        );
+                        return self.attach_borrower(env, value);
+                    }
+                    try self.store.set_moved(value, true);
+                    try self.store.set_moved_at(value, marker.value);
+                    out.* = value_type;
+                    return false;
+                }
+            }
+        }
+        return self.move_expr(tree, env, arg, out);
+    }
+    if ident_expr(tree, arg) |ident| {
+        if self.lookup_text(tree, env, ident.name) |_| {
+            return self.fail2(
+                tree, ident.span,
+                "move error: `%s` is passed to a `move` parameter; write `move %s`",
+                Arg::Text(ident.name), Arg::Text(ident.name)
+            );
+        }
+    }
+    if field_expr(tree, arg) |field| {
+        if !field.namespace {
+            if try self.direct_field_root_of_field(tree, env, field) |_| {
+                let rendered = try self.names.intern_expression(tree, arg);
+                return self.fail2(
+                    tree, field.span,
+                    "move error: `%s` is passed to a `move` parameter; write `move %s`",
+                    Arg::Str(rendered), Arg::Str(rendered)
+                );
+            }
+        }
+    }
+    return self.move_expr(tree, env, arg, out);
 }
 
 fn (self: &var Checker) sanctioned_view_lend(
@@ -1466,7 +1547,9 @@ fn (self: &var Checker) call_borrow_target(
     found.* = false;
     match tree.expressions.at(arg.node) {
         Prefix(prefix) => {
-            if text_equals(tree, prefix.operator, "&") or text_equals(tree, prefix.operator, "&var") {
+            if text_equals(tree, prefix.operator, "&") or
+                text_equals(tree, prefix.operator, "&var") or
+                text_equals(tree, prefix.operator, "var") {
                 if try self.borrow_target(tree, env, prefix.right, out) {
                     return true;
                 }
