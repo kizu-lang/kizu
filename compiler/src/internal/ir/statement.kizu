@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::ownership;
+import compiler::internal::stdprim;
 import std::array;
 
 pub struct ScopedBinding {
@@ -627,11 +628,49 @@ fn (self: &var Lowerer) assign_target_type(tree: &ast::Ast, target: ast::Express
             if try self.raw_pointer_elem(receiver) |elem| {
                 return elem;
             }
-            return receiver;
+            return self.deref_type(receiver);
         },
         Unsafe(marked) => {
             let inner = marked.value;
             return self.assign_target_type(tree, inner);
+        },
+        Move(moved) => {
+            let inner = moved.value;
+            return self.assign_target_type(tree, inner);
+        },
+        Cast(cast) => {
+            let target_type = cast.target_type;
+            let rendered = try self.intern_type(tree, target_type);
+            return self.resolve_bound_type(rendered);
+        },
+        Try(tried) => {
+            let inner_expr = tried.value;
+            let inner = try self.assign_target_type(tree, inner_expr);
+            if try self.error_union_success_type(inner) |ok_type| {
+                return ok_type;
+            }
+            return empty_name();
+        },
+        OrelseGuard(guard) => {
+            let cond_expr = guard.condition;
+            let inner = try self.assign_target_type(tree, cond_expr);
+            if try self.optional_elem_type(inner) |elem| {
+                return elem;
+            }
+            return empty_name();
+        },
+        CatchGuard(guard) => {
+            let cond_expr = guard.condition;
+            let inner = try self.assign_target_type(tree, cond_expr);
+            if try self.error_union_success_type(inner) |ok_type| {
+                return ok_type;
+            }
+            return empty_name();
+        },
+        Call(call) => {
+            let callee = call.callee;
+            let args = call.args;
+            return self.assign_call_target_type(tree, callee, args);
         },
         Index(index) => {
             if !index.slice {
@@ -651,6 +690,148 @@ fn (self: &var Lowerer) assign_target_type(tree: &ast::Ast, target: ast::Express
         },
         _ => return empty_name(),
     }
+}
+
+fn (self: &var Lowerer) assign_call_target_type(
+    tree: &ast::Ast,
+    callee: ast::Expression,
+    args: ast::ExpressionList
+) -> !Name {
+    var ident_name: ?ast::Text = null;
+    var field_copy: ?ast::FieldExpr = null;
+    var type_apply_copy: ?ast::TypeApplyExpr = null;
+    match tree.expressions.at(callee.node) {
+        Ident(ident) => {
+            ident_name = ident.name;
+        },
+        Field(field) => {
+            field_copy = ast::FieldExpr {
+                receiver: field.receiver,
+                name: field.name,
+                namespace: field.namespace,
+                span: field.span
+            };
+        },
+        TypeApply(type_apply) => {
+            type_apply_copy = ast::TypeApplyExpr {
+                callee: type_apply.callee,
+                type_arg: type_apply.type_arg,
+                resolved: type_apply.resolved
+            };
+        },
+        _ => {},
+    }
+    if type_apply_copy |type_apply| {
+        let callee_name = try self.expression_name(tree, type_apply.callee);
+        let type_arg = try self.text_name(tree, type_apply.type_arg);
+        if self.name_is(callee_name, "ptr_from_int") or
+            self.name_is(callee_name, "int_from_ptr") or
+            self.name_is(callee_name, "std::gpu::group_array") {
+            return self.resolve_bound_type(type_arg);
+        }
+        if self.name_is(callee_name, "std::array::new") {
+            let elem = try self.resolve_bound_type(type_arg);
+            return self.module.names.wrapped("std::array::Array<", elem, ">");
+        }
+        if self.name_is(callee_name, "std::arena::new") {
+            let elem = try self.resolve_bound_type(type_arg);
+            return self.module.names.wrapped("std::arena::Arena<", elem, ">");
+        }
+        if self.name_is(callee_name, "std::map::new") {
+            let resolved = try self.resolve_type_args(type_arg);
+            return self.module.names.wrapped("std::map::Map<", resolved, ">");
+        }
+        return empty_name();
+    }
+    if ident_name |ident_text| {
+        if text_is(tree, ident_text, "ptr_offset") {
+            if ownership::arg_at(tree, args, 0) |first| {
+                return self.assign_target_type(tree, first);
+            }
+            return empty_name();
+        }
+        if text_is(tree, ident_text, "ptr_of") or text_is(tree, ident_text, "mut_ptr_of") {
+            if ownership::arg_at(tree, args, 0) |first| {
+                let view = try self.assign_target_type(tree, first);
+                if self.module.names.is_slice_type(view) {
+                    let elem = try self.module.names.view_elem(view);
+                    if text_is(tree, ident_text, "ptr_of") {
+                        return self.module.names.wrapped("ptr<const ", elem, ">");
+                    }
+                    return self.module.names.wrapped("ptr<", elem, ">");
+                }
+            }
+            return empty_name();
+        }
+        if text_is(tree, ident_text, "ptr_read") or text_is(tree, ident_text, "volatile_read") {
+            if ownership::arg_at(tree, args, 0) |first| {
+                let ptr_type = try self.assign_target_type(tree, first);
+                if try self.raw_pointer_elem(ptr_type) |elem| {
+                    return elem;
+                }
+            }
+            return empty_name();
+        }
+        if text_is(tree, ident_text, "view_from_ptr") or text_is(tree, ident_text, "mut_view_from_ptr") {
+            if ownership::arg_at(tree, args, 0) |first| {
+                let ptr_type = try self.assign_target_type(tree, first);
+                if try self.raw_pointer_elem(ptr_type) |elem| {
+                    return self.module.names.prefixed("[]", elem);
+                }
+            }
+            return empty_name();
+        }
+        let name = try self.text_name(tree, ident_text);
+        if self.envs.get(self.env, name) |bound| {
+            if self.name_is_function_pointer(bound.type_name) {
+                let signature = try self.lower_function_pointer_signature(bound.type_name);
+                return self.signature_return(signature);
+            }
+        }
+        if self.function_static_value(name) |bound| {
+            return self.named_call_return_type(bound);
+        }
+        return self.named_call_return_type(name);
+    }
+    if field_copy |field| {
+        if field.namespace {
+            let qualified = try self.expression_name(tree, callee);
+            return self.named_call_return_type(qualified);
+        }
+        let receiver_type = try self.assign_target_type(tree, field.receiver);
+        if is_empty(receiver_type) {
+            return empty_name();
+        }
+        let method = try self.text_name(tree, field.name);
+        if self.module.names.is_buffer_type(receiver_type) {
+            if self.name_is(method, "as_bytes") or self.name_is(method, "as_mut_bytes") or
+                self.name_is(method, "as_slice") or self.name_is(method, "as_mut_slice") {
+                return self.module.names.buffer_view(receiver_type);
+            }
+        }
+        if try self.impl_method_callee_name(receiver_type, method) |method_name| {
+            if self.signature_named(method_name) |signature| {
+                return self.signature_return(signature);
+            }
+        }
+    }
+    return empty_name();
+}
+
+fn (self: &var Lowerer) named_call_return_type(name: Name) -> !Name {
+    if self.signature_named(name) |signature| {
+        return self.signature_return(signature);
+    }
+    let name_copy = try self.module.names.copy(name);
+    defer name_copy.deinit(self.allocator);
+    let bytes = name_copy.as_bytes();
+    if stdprim::simple_core_signature(bytes) |core| {
+        return self.name(core.return_type);
+    }
+    if runtime_builtin_return_type(bytes) |builtin_return| {
+        return self.name(builtin_return);
+    }
+    return empty_name();
 }
 
 fn (self: &var Lowerer) lower_assign_target(
