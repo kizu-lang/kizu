@@ -3,7 +3,6 @@ import compiler::internal::stdmeta;
 import compiler::internal::typ;
 import std::arena;
 import std::array;
-import std::fmt;
 import std::map;
 import std::mem;
 import std::string;
@@ -34,7 +33,6 @@ struct PrimTypeSlot {
 }
 
 pub struct Ast {
-    allocator: Allocator,
     pub types: typ::Table,
     pub texts: arena::Arena<string::String>,
     pub expression_lists: arena::Arena<array::Array<Expression>>,
@@ -61,19 +59,22 @@ pub struct NamedReference {
     pub target: string::String,
 }
 
-fn (self: &var Ast) record_name_reference(selection: Span, target: []u8) -> !void {
+fn (var self: Ast) record_name_reference(var r: mem::Region, selection: Span, target: []u8) -> void {
     if selection.is_zero() {
         return;
     }
-    return self.named_references.append(self.allocator, NamedReference {
+    let copied = string::from_bytes_in(var r, target);
+    self.named_references.push(var r, NamedReference {
         selection: selection,
-        target: try string::from_bytes(self.allocator, target)
+        target: move copied
     });
+    return;
 }
 
-fn (self: &var Ast) record_text_reference(selection: Span, target: &string::String) -> !void {
+fn (var self: Ast) record_text_reference(var r: mem::Region, selection: Span, target: &string::String) -> void {
     let name = target.as_bytes();
-    return self.record_name_reference(selection, name);
+    self.record_name_reference(var r, selection, name);
+    return;
 }
 
 pub struct Program {
@@ -605,13 +606,13 @@ pub struct BufferLiteralExpr {
 }
 
 pub fn copy_array_literal(
-    allocator: Allocator,
-    tree: &Ast,
+    var r: mem::Region,
+    let tree: Ast,
     expression: Expression
-) -> !?BufferLiteralExpr {
+) -> ?BufferLiteralExpr {
     match tree.expressions.at(expression.node) {
         BufferLiteral(value) => {
-            let elements = try value.elements.clone(allocator);
+            let elements = value.elements.clone_in(var r);
             return BufferLiteralExpr {
                 len: value.len, elem: value.elem, elements: move elements, span: value.span
             };
@@ -627,13 +628,13 @@ pub struct VectorLiteralExpr {
 }
 
 pub fn copy_vector_literal(
-    allocator: Allocator,
-    tree: &Ast,
+    var r: mem::Region,
+    let tree: Ast,
     expression: Expression
-) -> !?VectorLiteralExpr {
+) -> ?VectorLiteralExpr {
     match tree.expressions.at(expression.node) {
         VectorLiteral(value) => {
-            let lanes = try value.lanes.clone(allocator);
+            let lanes = value.lanes.clone_in(var r);
             return VectorLiteralExpr { type_name: value.type_name, lanes: move lanes, span: value.span };
         },
         _ => return null,
@@ -662,44 +663,113 @@ pub struct DerefExpr {
     pub operator_span: Span,
 }
 
-pub fn new(allocator: Allocator) -> Ast {
+fn append_i64_in(var r: mem::Region, var out: string::String, value: i64) -> void {
+    var n = value;
+    if n < 0 {
+        out.append_byte_in(var r, '-');
+        if n == -9223372036854775807 - 1 {
+            out.append_bytes_in(var r, "9223372036854775808");
+            return;
+        }
+        n = 0 - n;
+    }
+    if n == 0 {
+        out.append_byte_in(var r, '0');
+        return;
+    }
+    var digits = [24]u8{};
+    var count = 0;
+    while n > 0 {
+        digits[count] = cast<u8>(48 + (n % 10));
+        count = count + 1;
+        n = n / 10;
+    }
+    while count > 0 {
+        count = count - 1;
+        out.append_byte_in(var r, digits[count]);
+    }
+    return;
+}
+
+fn append_bytes_literal_in(var r: mem::Region, var out: string::String, bytes: []u8) -> void {
+    out.append_byte_in(var r, '\x22');
+    var index = 0;
+    let length = mem::len(bytes);
+    while index < length {
+        let byte = bytes[index];
+        if byte == '\x22' or byte == '\x5c' {
+            out.append_byte_in(var r, '\x5c');
+            out.append_byte_in(var r, byte);
+        } else if byte == '\n' {
+            out.append_byte_in(var r, '\x5c');
+            out.append_byte_in(var r, 'n');
+        } else if byte == '\r' {
+            out.append_byte_in(var r, '\x5c');
+            out.append_byte_in(var r, 'r');
+        } else if byte == '\t' {
+            out.append_byte_in(var r, '\x5c');
+            out.append_byte_in(var r, 't');
+        } else if byte >= ' ' and byte <= '~' {
+            out.append_byte_in(var r, byte);
+        } else {
+            out.append_byte_in(var r, '\x5c');
+            out.append_byte_in(var r, 'x');
+            let value = cast<i64>(byte);
+            let high = value / 16;
+            if high < 10 {
+                out.append_byte_in(var r, cast<u8>(48 + high));
+            } else {
+                out.append_byte_in(var r, cast<u8>(55 + high));
+            }
+            let low = value % 16;
+            if low < 10 {
+                out.append_byte_in(var r, cast<u8>(48 + low));
+            } else {
+                out.append_byte_in(var r, cast<u8>(55 + low));
+            }
+        }
+        index = index + 1;
+    }
+    out.append_byte_in(var r, '\x22');
+    return;
+}
+
+pub fn new(var r: mem::Region) -> Ast {
     return Ast {
-        allocator: allocator,
-        types: typ::new(allocator),
-        texts: arena::new<string::String>(allocator),
-        expression_lists: arena::new<array::Array<Expression>>(allocator),
-        declarations: arena::new<DeclarationNode>(allocator),
-        expressions: arena::new<ExpressionNode>(allocator),
-        statements: arena::new<StatementNode>(allocator),
-        spans: arena::new<Span>(allocator),
+        types: typ::new(var r),
+        texts: arena::in_region<string::String>(var r),
+        expression_lists: arena::in_region<array::Array<Expression>>(var r),
+        declarations: arena::in_region<DeclarationNode>(var r),
+        expressions: arena::in_region<ExpressionNode>(var r),
+        statements: arena::in_region<StatementNode>(var r),
+        spans: arena::in_region<Span>(var r),
         block_count: 0,
         empty_text: null,
         empty_expr_list: null,
-        ascii_texts: array::new<SmallIntSlot>(allocator),
-        text_cache: array::new<TextCacheSlot>(allocator),
-        small_ints: array::new<SmallIntSlot>(allocator),
-        op_texts: array::new<SmallIntSlot>(allocator),
-        prim_types: array::new<PrimTypeSlot>(allocator),
+        ascii_texts: array::in_region<SmallIntSlot>(var r),
+        text_cache: array::in_region<TextCacheSlot>(var r),
+        small_ints: array::in_region<SmallIntSlot>(var r),
+        op_texts: array::in_region<SmallIntSlot>(var r),
+        prim_types: array::in_region<PrimTypeSlot>(var r),
         locate_names: false,
         uses_print: false,
-        type_sites: array::new<Span>(allocator),
-        named_references: array::new<NamedReference>(allocator)
+        type_sites: array::in_region<Span>(var r),
+        named_references: array::in_region<NamedReference>(var r)
     };
 }
 
-pub fn new_program(allocator: Allocator) -> Program {
+pub fn new_program(var r: mem::Region) -> Program {
     return Program {
-        declarations: array::new<Declaration>(allocator),
-        modules: array::new<Text>(allocator)
+        declarations: array::in_region<Declaration>(var r),
+        modules: array::in_region<Text>(var r)
     };
 }
 
-fn (self: &var Ast) add_text(value: string::String) -> !Text {
+fn (var self: Ast) add_text(var r: mem::Region, value: string::String) -> Text {
     if value.len() == 0 {
-        value.deinit(self.allocator);
-        return self.add_empty_text();
+        return self.add_empty_text(var r);
     }
-    return Text { node: try self.texts.add(self.allocator, move value), location: null };
+    return Text { node: self.texts.add_in(var r, move value), location: null };
 }
 
 pub fn (self: &Ast) expression_name_location(value: Expression) -> ?arena::Handle<Span> {
@@ -710,8 +780,8 @@ pub fn (self: &Ast) expression_name_location(value: Expression) -> ?arena::Handl
     }
 }
 
-fn (self: &var Ast) add_located_text(value: string::String, location: ?arena::Handle<Span>) -> !Text {
-    var retained = try self.add_text(move value);
+fn (var self: Ast) add_located_text(var r: mem::Region, value: string::String, location: ?arena::Handle<Span>) -> Text {
+    var retained = self.add_text(var r, move value);
     retained.location = location;
     return retained;
 }
@@ -720,23 +790,25 @@ pub fn (self: &Ast) text_span(value: Text) -> Span {
     return self.span_at(value.location);
 }
 
-fn (self: &var Ast) add_empty_text() -> !Text {
+fn (var self: Ast) add_empty_text(var r: mem::Region) -> Text {
     if self.empty_text |cached| {
         return cached;
     }
+    let blank = string::in_region(var r);
     let empty = Text {
-        node: try self.texts.add(self.allocator, string::new(self.allocator)),
+        node: self.texts.add_in(var r, move blank),
         location: null
     };
     self.empty_text = empty;
     return empty;
 }
 
-fn (self: &var Ast) add_text_from_bytes(
+fn (var self: Ast) add_text_from_bytes(
+    var r: mem::Region,
     bytes: []u8
-) -> !Text {
-    let value = try string::from_bytes(self.allocator, bytes);
-    return Text { node: try self.texts.add(self.allocator, move value), location: null };
+) -> Text {
+    let value = string::from_bytes_in(var r, bytes);
+    return Text { node: self.texts.add_in(var r, move value), location: null };
 }
 
 fn pack_short_text_key(bytes: []u8, length: i64) -> u64 {
@@ -781,15 +853,15 @@ fn text_cache_hash(bytes: []u8) -> u64 {
     return h;
 }
 
-fn (self: &var Ast) ensure_ascii_texts() -> !void {
+fn (var self: Ast) ensure_ascii_texts(var r: mem::Region) -> void {
     if self.ascii_texts.len() > 0 {
         return;
     }
-    let empty = try self.add_empty_text();
-    try self.ascii_texts.reserve(self.allocator, 128);
+    let empty = self.add_empty_text(var r);
+    self.ascii_texts.reserve_in(var r, 128);
     var index = 0;
     while index < 128 {
-        try self.ascii_texts.append(self.allocator, SmallIntSlot {
+        self.ascii_texts.push(var r, SmallIntSlot {
             valid: false,
             node: empty.node
         });
@@ -798,15 +870,15 @@ fn (self: &var Ast) ensure_ascii_texts() -> !void {
     return;
 }
 
-fn (self: &var Ast) ensure_text_cache() -> !void {
+fn (var self: Ast) ensure_text_cache(var r: mem::Region) -> void {
     if self.text_cache.len() > 0 {
         return;
     }
-    let empty = try self.add_empty_text();
-    try self.text_cache.reserve(self.allocator, 4096);
+    let empty = self.add_empty_text(var r);
+    self.text_cache.reserve_in(var r, 4096);
     var index = 0;
     while index < 4096 {
-        try self.text_cache.append(self.allocator, TextCacheSlot {
+        self.text_cache.push(var r, TextCacheSlot {
             key: 0,
             length: 0,
             node: empty.node
@@ -816,37 +888,38 @@ fn (self: &var Ast) ensure_text_cache() -> !void {
     return;
 }
 
-pub fn (self: &var Ast) intern_text_from_bytes(
+pub fn (var self: Ast) intern_text_from_bytes(
+    var r: mem::Region,
     bytes: []u8
-) -> !Text {
+) -> Text {
     let length = mem::len(bytes);
     if length == 1 {
         let code = bytes[0];
         if code < 128 {
             let idx = cast<i64>(code);
             if self.ascii_texts.len() == 0 {
-                try self.ensure_ascii_texts();
+                self.ensure_ascii_texts(var r);
             }
             if self.ascii_texts.at(idx) |slot| {
                 if slot.valid {
                     return Text { node: slot.node, location: null };
                 }
             }
-            let retained = try self.add_text_from_bytes(bytes);
+            let retained = self.add_text_from_bytes(var r, bytes);
             if self.ascii_texts.at_mut(idx) |slot| {
                 slot.valid = true;
                 slot.node = retained.node;
             }
             return retained;
         }
-        return self.add_text_from_bytes(bytes);
+        return self.add_text_from_bytes(var r, bytes);
     }
     if length == 0 {
-        return self.add_empty_text();
+        return self.add_empty_text(var r);
     }
     if length <= 8 {
         if self.text_cache.len() == 0 {
-            try self.ensure_text_cache();
+            self.ensure_text_cache(var r);
         }
         let key = pack_short_text_key(bytes, length);
         let mixed = (key ^ (key >> 32) ^ cast<u64>(length)) * 1099511628211;
@@ -857,7 +930,7 @@ pub fn (self: &var Ast) intern_text_from_bytes(
                 return Text { node: slot.node, location: null };
             }
         }
-        let retained = try self.add_text_from_bytes(bytes);
+        let retained = self.add_text_from_bytes(var r, bytes);
         if self.text_cache.at_mut(slot_index) |slot| {
             slot.key = key;
             slot.length = len_i32;
@@ -866,10 +939,10 @@ pub fn (self: &var Ast) intern_text_from_bytes(
         return retained;
     }
     if length > 64 {
-        return self.add_text_from_bytes(bytes);
+        return self.add_text_from_bytes(var r, bytes);
     }
     if self.text_cache.len() == 0 {
-        try self.ensure_text_cache();
+        self.ensure_text_cache(var r);
     }
     let h = text_cache_hash(bytes);
     let slot_index = cast<i64>(h & 4095);
@@ -883,7 +956,7 @@ pub fn (self: &var Ast) intern_text_from_bytes(
             }
         }
     }
-    let retained = try self.add_text_from_bytes(bytes);
+    let retained = self.add_text_from_bytes(var r, bytes);
     if self.text_cache.at_mut(slot_index) |slot| {
         slot.key = h;
         slot.length = len_i32;
@@ -973,22 +1046,22 @@ fn primitive_type_slot(bytes: []u8) -> i64 {
     return -1;
 }
 
-pub fn (self: &var Ast) parse_simple_type(bytes: []u8) -> !typ::Type {
+pub fn (var self: Ast) parse_simple_type(var r: mem::Region, bytes: []u8) -> typ::Error!typ::Type {
     let slot_idx = primitive_type_slot(bytes);
     if slot_idx < 0 {
-        return self.types.parse(bytes);
+        return self.types.parse(var r, bytes);
     }
     if self.prim_types.at(slot_idx) |slot| {
         if slot.valid {
             return slot.typ;
         }
     }
-    let parsed = try self.types.parse(bytes);
+    let parsed = try self.types.parse(var r, bytes);
     if self.prim_types.len() == 0 {
-        try self.prim_types.reserve(self.allocator, 15);
+        self.prim_types.reserve_in(var r, 15);
         var index = 0;
         while index < 15 {
-            try self.prim_types.append(self.allocator, PrimTypeSlot {
+            self.prim_types.push(var r, PrimTypeSlot {
                 valid: false,
                 typ: parsed
             });
@@ -1002,28 +1075,28 @@ pub fn (self: &var Ast) parse_simple_type(bytes: []u8) -> !typ::Type {
     return parsed;
 }
 
-pub fn (self: &var Ast) intern_located_text_from_bytes(
+pub fn (var self: Ast) intern_located_text_from_bytes(
+    var r: mem::Region,
     bytes: []u8,
     location: ?arena::Handle<Span>
-) -> !Text {
-    var retained = try self.intern_text_from_bytes(bytes);
+) -> Text {
+    var retained = self.intern_text_from_bytes(var r, bytes);
     retained.location = location;
     return retained;
 }
 
-pub fn (self: &var Ast) small_int_text(value: i64) -> !Text {
+pub fn (var self: Ast) small_int_text(var r: mem::Region, value: i64) -> Text {
     if value < 0 or value >= 128 {
-        var text = string::new(self.allocator);
-        errdefer text.deinit(self.allocator);
-        try fmt::append_i64(self.allocator, &var text, value);
-        return self.add_text(move text);
+        var text = string::in_region(var r);
+        append_i64_in(var r, var text, value);
+        return self.add_text(var r, move text);
     }
     if self.small_ints.len() == 0 {
-        let empty = try self.add_empty_text();
-        try self.small_ints.reserve(self.allocator, 128);
+        let empty = self.add_empty_text(var r);
+        self.small_ints.reserve_in(var r, 128);
         var index = 0;
         while index < 128 {
-            try self.small_ints.append(self.allocator, SmallIntSlot {
+            self.small_ints.push(var r, SmallIntSlot {
                 valid: false,
                 node: empty.node
             });
@@ -1052,7 +1125,7 @@ pub fn (self: &var Ast) small_int_text(value: i64) -> !Text {
     }
     let all_bytes = buf.as_bytes();
     let slice = all_bytes[0..count];
-    let retained = try self.intern_text_from_bytes(slice);
+    let retained = self.intern_text_from_bytes(var r, slice);
     if self.small_ints.at_mut(value) |slot| {
         slot.valid = true;
         slot.node = retained.node;
@@ -1133,15 +1206,15 @@ fn operator_slot_bytes(slot_index: i64) -> []u8 {
     return "var";
 }
 
-fn (self: &var Ast) ensure_op_texts() -> !void {
+fn (var self: Ast) ensure_op_texts(var r: mem::Region) -> void {
     if self.op_texts.len() > 0 {
         return;
     }
-    try self.op_texts.reserve(self.allocator, 24);
+    self.op_texts.reserve_in(var r, 24);
     var index = 0;
     while index < 24 {
-        let retained = try self.intern_text_from_bytes(operator_slot_bytes(index));
-        try self.op_texts.append(self.allocator, SmallIntSlot {
+        let retained = self.intern_text_from_bytes(var r, operator_slot_bytes(index));
+        self.op_texts.push(var r, SmallIntSlot {
             valid: true,
             node: retained.node
         });
@@ -1150,51 +1223,53 @@ fn (self: &var Ast) ensure_op_texts() -> !void {
     return;
 }
 
-pub fn (self: &var Ast) operator_text(slot_index: i64) -> !Text {
+pub fn (var self: Ast) operator_text(var r: mem::Region, slot_index: i64) -> Text {
     if self.op_texts.len() == 0 {
-        try self.ensure_op_texts();
+        self.ensure_op_texts(var r);
     }
     let slot = self.op_texts.get_or_panic(slot_index);
     return Text { node: slot.node, location: null };
 }
 
-pub fn (self: &var Ast) cached_operator_text(slot_index: i64, bytes: []u8) -> !Text {
+pub fn (var self: Ast) cached_operator_text(var r: mem::Region, slot_index: i64, bytes: []u8) -> Text {
     if slot_index < 0 or slot_index >= 24 {
-        return self.intern_text_from_bytes(bytes);
+        return self.intern_text_from_bytes(var r, bytes);
     }
-    return self.operator_text(slot_index);
+    return self.operator_text(var r, slot_index);
 }
 
-pub fn (self: &var Ast) add_empty_expression_list() -> !ExpressionList {
+pub fn (var self: Ast) add_empty_expression_list(var r: mem::Region) -> ExpressionList {
     if self.empty_expr_list |cached| {
         return cached;
     }
+    let empty = array::in_region<Expression>(var r);
     let list = ExpressionList {
-        node: try self.expression_lists.add(self.allocator, array::new<Expression>(self.allocator))
+        node: self.expression_lists.add_in(var r, move empty)
     };
     self.empty_expr_list = list;
     return list;
 }
 
-pub fn (self: &var Ast) add_non_ident_expression(node: ExpressionNode) -> !Expression {
-    let handle = try self.expressions.add(self.allocator, move node);
+pub fn (var self: Ast) add_non_ident_expression(var r: mem::Region, node: ExpressionNode) -> Expression {
+    let handle = self.expressions.add_in(var r, move node);
     return Expression {
         node: handle,
         location: null
     };
 }
 
-pub fn (self: &var Ast) add_ident_expression_from_bytes(
+pub fn (var self: Ast) add_ident_expression_from_bytes(
+    var r: mem::Region,
     bytes: []u8,
     name: Text,
     span: Span
-) -> !Expression {
+) -> Expression {
     if !self.uses_print and mem::len(bytes) == 5 and bytes[0] == 'p' and
         mem::equal_bytes(bytes, "print") {
         self.uses_print = true;
     }
-    let handle = try self.expressions.add(
-        self.allocator,
+    let handle = self.expressions.add_in(
+        var r,
         ExpressionNode::Ident(IdentExpr { name: name, span: span })
     );
     return Expression {
@@ -1203,7 +1278,7 @@ pub fn (self: &var Ast) add_ident_expression_from_bytes(
     };
 }
 
-pub fn (self: &var Ast) add_ident_expression(name: Text, span: Span) -> !Expression {
+pub fn (var self: Ast) add_ident_expression(var r: mem::Region, name: Text, span: Span) -> Expression {
     if !self.uses_print {
         let text = self.texts.at(name.node);
         let bytes = text.as_bytes();
@@ -1211,8 +1286,8 @@ pub fn (self: &var Ast) add_ident_expression(name: Text, span: Span) -> !Express
             self.uses_print = true;
         }
     }
-    let handle = try self.expressions.add(
-        self.allocator,
+    let handle = self.expressions.add_in(
+        var r,
         ExpressionNode::Ident(IdentExpr { name: name, span: span })
     );
     return Expression {
@@ -1221,11 +1296,12 @@ pub fn (self: &var Ast) add_ident_expression(name: Text, span: Span) -> !Express
     };
 }
 
-fn (self: &var Ast) add_expression_list(
+fn (var self: Ast) add_expression_list(
+    var r: mem::Region,
     values: array::Array<Expression>
-) -> !ExpressionList {
+) -> ExpressionList {
     return ExpressionList {
-        node: try self.expression_lists.add(self.allocator, move values)
+        node: self.expression_lists.add_in(var r, move values)
     };
 }
 
@@ -1251,22 +1327,23 @@ fn expression_list_get_or_panic(
     return values.get_or_panic(index);
 }
 
-fn (self: &var Ast) add_declaration(node: DeclarationNode) -> !Declaration {
+fn (var self: Ast) add_declaration(var r: mem::Region, node: DeclarationNode) -> Declaration {
     return Declaration {
-        node: try self.declarations.add(self.allocator, move node),
+        node: self.declarations.add_in(var r, move node),
         span: null
     };
 }
 
-fn (self: &var Program) add_declaration(
-    allocator: Allocator,
+fn (var self: Program) add_declaration(
+    var r: mem::Region,
     declaration: Declaration
-) -> !void {
-    return self.declarations.append(allocator, declaration);
+) -> void {
+    self.declarations.push(var r, declaration);
+    return;
 }
 
-fn (self: &var Ast) add_expression(node: ExpressionNode) -> !Expression {
-    let handle = try self.expressions.add(self.allocator, move node);
+fn (var self: Ast) add_expression(var r: mem::Region, node: ExpressionNode) -> Expression {
+    let handle = self.expressions.add_in(var r, move node);
     if !self.uses_print {
         match self.expressions.at(handle) {
             Ident(value) => {
@@ -1289,15 +1366,15 @@ pub fn (self: &Ast) expression_extent(value: Expression) -> Span {
     return self.span_at(value.location);
 }
 
-fn (self: &var Ast) add_statement(node: StatementNode) -> !Statement {
+fn (var self: Ast) add_statement(var r: mem::Region, node: StatementNode) -> Statement {
     return Statement {
-        node: try self.statements.add(self.allocator, move node),
+        node: self.statements.add_in(var r, move node),
         span: null
     };
 }
 
-fn (self: &var Ast) add_span(span: Span) -> !arena::Handle<Span> {
-    return self.spans.add(self.allocator, span);
+fn (var self: Ast) add_span(var r: mem::Region, span: Span) -> arena::Handle<Span> {
+    return self.spans.add_in(var r, span);
 }
 
 fn (self: &Ast) statement_span(statement: Statement) -> Span {
@@ -1315,27 +1392,27 @@ fn (self: &Ast) span_at(handle: ?arena::Handle<Span>) -> Span {
     return zero_span();
 }
 
-fn (self: &var Ast) add_block(statements: array::Array<Statement>) -> !Block {
+fn (var self: Ast) add_block(var r: mem::Region, statements: array::Array<Statement>) -> Block {
     let block = BlockStmt { statements: move statements, id: self.block_count };
-    let node = try self.statements.add(self.allocator, StatementNode::Block(move block));
+    let node = self.statements.add_in(var r, StatementNode::Block(move block));
     self.block_count = self.block_count + 1;
     return Block { node: node, location: null };
 }
 
-fn (self: &var Ast) add_recovered_declaration(span: Span) -> !Declaration {
-    return try self.add_declaration(DeclarationNode::Recovered(RecoveredNode {
+fn (var self: Ast) add_recovered_declaration(var r: mem::Region, span: Span) -> Declaration {
+    return self.add_declaration(var r, DeclarationNode::Recovered(RecoveredNode {
         span: span
     }));
 }
 
-fn (self: &var Ast) add_recovered_statement(span: Span) -> !Statement {
-    return try self.add_statement(StatementNode::Recovered(RecoveredNode {
+fn (var self: Ast) add_recovered_statement(var r: mem::Region, span: Span) -> Statement {
+    return self.add_statement(var r, StatementNode::Recovered(RecoveredNode {
         span: span
     }));
 }
 
-fn (self: &var Ast) add_recovered_expression(span: Span) -> !Expression {
-    return try self.add_expression(ExpressionNode::Recovered(RecoveredNode {
+fn (var self: Ast) add_recovered_expression(var r: mem::Region, span: Span) -> Expression {
+    return self.add_expression(var r, ExpressionNode::Recovered(RecoveredNode {
         span: span
     }));
 }
@@ -1365,14 +1442,13 @@ fn (self: &StaticParam) is_type() -> bool {
 }
 
 fn (self: &FunctionSignature) type_param_names(
-    allocator: Allocator
-) -> !array::Array<Text> {
-    var names = array::new<Text>(allocator);
-    errdefer names.deinit(allocator);
+    var r: mem::Region
+) -> array::Array<Text> {
+    var names = array::in_region<Text>(var r);
     var index = 0;
     while self.static_params.at(index) |param| {
         if param.is_type() {
-            try names.append(allocator, param.name);
+            names.push(var r, param.name);
         }
         index = index + 1;
     }
@@ -1389,51 +1465,48 @@ pub fn (self: &MatchArm) is_wildcard(ast: &Ast) -> bool {
 }
 
 pub fn (self: &BufferLiteralExpr) type_text(
-    allocator: Allocator,
-    tree: &Ast
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    try self.append_type_text(allocator, tree, &var out);
+    var r: mem::Region,
+    let tree: Ast
+) -> string::String {
+    var out = string::in_region(var r);
+    self.append_type_text(var r, tree, var out);
     return move out;
 }
 
 fn (self: &BufferLiteralExpr) append_type_text(
-    allocator: Allocator,
-    tree: &Ast,
-    out: &var string::String
-) -> !void {
-    try out.append_byte(allocator, '[');
+    var r: mem::Region,
+    let tree: Ast,
+    var out: string::String
+) -> void {
+    out.append_byte_in(var r, '[');
     let written = tree.texts.at(self.len.node);
     let len = written.as_bytes();
-    try out.append_bytes(allocator, len);
-    try out.append_byte(allocator, ']');
+    out.append_bytes_in(var r, len);
+    out.append_byte_in(var r, ']');
     let retained = tree.texts.at(self.elem.node);
     let elem = retained.as_bytes();
-    try out.append_bytes(allocator, elem);
+    out.append_bytes_in(var r, elem);
     return;
 }
 
 pub fn field_path_root(
-    allocator: Allocator,
-    ast: &Ast,
+    var r: mem::Region,
+    let ast: Ast,
     expression: Expression
-) -> !?FieldPath {
-    var path = string::new(allocator);
-    errdefer path.deinit(allocator);
-    if try append_field_path(allocator, ast, expression, &var path) |root| {
+) -> ?FieldPath {
+    var path = string::in_region(var r);
+    if append_field_path(var r, ast, expression, var path) |root| {
         return FieldPath { root: root, path: move path };
     }
-    path.deinit(allocator);
     return null;
 }
 
 fn append_field_path(
-    allocator: Allocator,
-    ast: &Ast,
+    var r: mem::Region,
+    let ast: Ast,
     expression: Expression,
-    path: &var string::String
-) -> !?IdentExpr {
+    var path: string::String
+) -> ?IdentExpr {
     match ast.expressions.at(expression.node) {
         Field(field) => {
             if field.namespace {
@@ -1441,21 +1514,21 @@ fn append_field_path(
             }
             match ast.expressions.at(field.receiver.node) {
                 Ident(root) => {
-                    try append_retained_text(allocator,
-                        path,
+                    append_retained_text(var r,
+                        var path,
                         ast.texts.at(field.name.node)
                     );
                     return IdentExpr { name: root.name, span: root.span };
                 },
                 Field(_) => {
-                    if try append_field_path(allocator,
+                    if append_field_path(var r,
                         ast,
                         field.receiver,
-                        path
+                        var path
                     ) |root| {
-                        try path.append_byte(allocator, '.');
-                        try append_retained_text(allocator,
-                            path,
+                        path.append_byte_in(var r, '.');
+                        append_retained_text(var r,
+                            var path,
                             ast.texts.at(field.name.node)
                         );
                         return root;
@@ -1470,288 +1543,282 @@ fn append_field_path(
 }
 
 pub fn render_expression(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     expression: Expression
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    try append_expression(allocator, &var out, ast, expression);
+) -> string::String {
+    var out = string::in_region(var r);
+    append_expression(var r, var out, ast, expression);
     return move out;
 }
 
 pub fn render_statement(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     statement: Statement
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    try append_statement(allocator, &var out, ast, statement);
+) -> string::String {
+    var out = string::in_region(var r);
+    append_statement(var r, var out, ast, statement);
     return move out;
 }
 
 pub fn render_block(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     block: Block
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    try append_block(allocator, &var out, ast, block);
+) -> string::String {
+    var out = string::in_region(var r);
+    append_block(var r, var out, ast, block);
     return move out;
 }
 
 fn append_expression(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     expression: Expression
-) -> !void {
+) -> void {
     match ast.expressions.at(expression.node) {
-        Ident(value) => try append_text(allocator, out, ast, value.name),
-        Int(value) => try append_text(allocator, out, ast, value.value),
-        Float(value) => try append_text(allocator, out, ast, value.value),
+        Ident(value) => append_text(var r, var out, ast, value.name),
+        Int(value) => append_text(var r, var out, ast, value.value),
+        Float(value) => append_text(var r, var out, ast, value.value),
         String(value) => {
             if value.embed |embed| {
-                try out.append_bytes(allocator, "@embed_file(");
+                out.append_bytes_in(var r, "@embed_file(");
                 let path = ast.texts.at(embed.path.node);
                 let path_bytes = path.as_bytes();
-                try fmt::append_bytes_literal(allocator, out, path_bytes);
-                try out.append_byte(allocator, ')');
+                append_bytes_literal_in(var r, var out, path_bytes);
+                out.append_byte_in(var r, ')');
             } else {
                 let retained = ast.texts.at(value.value.node);
                 let bytes = retained.as_bytes();
-                try fmt::append_bytes_literal(allocator, out, bytes);
+                append_bytes_literal_in(var r, var out, bytes);
             }
         },
         CString(value) => {
             let retained = ast.texts.at(value.value.node);
             let bytes = retained.as_bytes();
-            try out.append_byte(allocator, 'c');
-            try fmt::append_bytes_literal(allocator, out, bytes);
+            out.append_byte_in(var r, 'c');
+            append_bytes_literal_in(var r, var out, bytes);
         },
-        Null(_) => try out.append_bytes(allocator, "null"),
+        Null(_) => out.append_bytes_in(var r, "null"),
         OrelseGuard(value) => {
-            try out.append_byte(allocator, '(');
-            try append_expression(allocator, out, ast, value.condition);
-            try out.append_bytes(allocator, " orelse ");
-            try append_guard_exit(allocator, out, ast, value.exit);
-            try out.append_byte(allocator, ')');
+            out.append_byte_in(var r, '(');
+            append_expression(var r, var out, ast, value.condition);
+            out.append_bytes_in(var r, " orelse ");
+            append_guard_exit(var r, var out, ast, value.exit);
+            out.append_byte_in(var r, ')');
         },
         CatchGuard(value) => {
-            try out.append_byte(allocator, '(');
-            try append_expression(allocator, out, ast, value.condition);
-            try out.append_bytes(allocator, " catch ");
-            try append_guard_exit(allocator, out, ast, value.exit);
-            try out.append_byte(allocator, ')');
+            out.append_byte_in(var r, '(');
+            append_expression(var r, var out, ast, value.condition);
+            out.append_bytes_in(var r, " catch ");
+            append_guard_exit(var r, var out, ast, value.exit);
+            out.append_byte_in(var r, ')');
         },
-        Bool(value) => try fmt::append_bool(allocator, out, value.value),
+        Bool(value) => { if value.value { out.append_bytes_in(var r, "true"); } else { out.append_bytes_in(var r, "false"); } },
         Type(value) => {
-            try out.append_bytes(allocator, "type<");
-            try append_text(allocator, out, ast, value.type_name);
-            try out.append_byte(allocator, '>');
+            out.append_bytes_in(var r, "type<");
+            append_text(var r, var out, ast, value.type_name);
+            out.append_byte_in(var r, '>');
         },
         Comptime(value) => {
-            try out.append_bytes(allocator, "comptime ");
-            try append_expression(allocator, out, ast, value.expr);
+            out.append_bytes_in(var r, "comptime ");
+            append_expression(var r, var out, ast, value.expr);
         },
         Prefix(value) => {
-            try out.append_byte(allocator, '(');
-            try append_text(allocator, out, ast, value.operator);
+            out.append_byte_in(var r, '(');
+            append_text(var r, var out, ast, value.operator);
             if static_text_equal(ast, value.operator, "var") {
-                try out.append_byte(allocator, ' ');
+                out.append_byte_in(var r, ' ');
             }
-            try append_expression(allocator, out, ast, value.right);
-            try out.append_byte(allocator, ')');
+            append_expression(var r, var out, ast, value.right);
+            out.append_byte_in(var r, ')');
         },
         Binary(value) => {
-            try out.append_byte(allocator, '(');
-            try append_expression(allocator, out, ast, value.left);
-            try out.append_byte(allocator, ' ');
-            try append_text(allocator, out, ast, value.operator);
-            try out.append_byte(allocator, ' ');
-            try append_expression(allocator, out, ast, value.right);
-            try out.append_byte(allocator, ')');
+            out.append_byte_in(var r, '(');
+            append_expression(var r, var out, ast, value.left);
+            out.append_byte_in(var r, ' ');
+            append_text(var r, var out, ast, value.operator);
+            out.append_byte_in(var r, ' ');
+            append_expression(var r, var out, ast, value.right);
+            out.append_byte_in(var r, ')');
         },
         Call(value) => {
-            try append_expression(allocator, out, ast, value.callee);
-            try out.append_byte(allocator, '(');
-            try append_expression_list(allocator, out, ast, value.args);
-            try out.append_byte(allocator, ')');
+            append_expression(var r, var out, ast, value.callee);
+            out.append_byte_in(var r, '(');
+            append_expression_list(var r, var out, ast, value.args);
+            out.append_byte_in(var r, ')');
         },
         TypeApply(value) => {
-            try append_expression(allocator, out, ast, value.callee);
-            try out.append_byte(allocator, '<');
-            try append_text(allocator, out, ast, value.type_arg);
-            try out.append_byte(allocator, '>');
+            append_expression(var r, var out, ast, value.callee);
+            out.append_byte_in(var r, '<');
+            append_text(var r, var out, ast, value.type_arg);
+            out.append_byte_in(var r, '>');
         },
         Cast(value) => {
-            try out.append_bytes(allocator, "cast<");
-            try typ::append_render(allocator, out, &ast.types, value.target_type);
-            try out.append_bytes(allocator, ">(");
-            try append_expression(allocator, out, ast, value.value);
-            try out.append_byte(allocator, ')');
+            out.append_bytes_in(var r, "cast<");
+            typ::append_render(var r, var out, ast.types, value.target_type);
+            out.append_bytes_in(var r, ">(");
+            append_expression(var r, var out, ast, value.value);
+            out.append_byte_in(var r, ')');
         },
         Try(value) => {
-            try out.append_bytes(allocator, "try ");
-            try append_expression(allocator, out, ast, value.value);
+            out.append_bytes_in(var r, "try ");
+            append_expression(var r, var out, ast, value.value);
         },
         Move(value) => {
-            try out.append_bytes(allocator, "move ");
-            try append_expression(allocator, out, ast, value.value);
+            out.append_bytes_in(var r, "move ");
+            append_expression(var r, var out, ast, value.value);
         },
         Unsafe(value) => {
-            try out.append_bytes(allocator, "unsafe ");
-            try append_expression(allocator, out, ast, value.value);
+            out.append_bytes_in(var r, "unsafe ");
+            append_expression(var r, var out, ast, value.value);
         },
-        Index(value) => try append_index(allocator, out, ast, value),
+        Index(value) => append_index(var r, var out, ast, value),
         StructLiteral(value) => {
-            try append_text(allocator, out, ast, value.type_name);
-            try out.append_bytes(allocator, " { ");
+            append_text(var r, var out, ast, value.type_name);
+            out.append_bytes_in(var r, " { ");
             var index = 0;
             while value.fields.at(index) |field| {
                 if index > 0 {
-                    try out.append_bytes(allocator, ", ");
+                    out.append_bytes_in(var r, ", ");
                 }
-                try append_text(allocator, out, ast, field.name);
-                try out.append_bytes(allocator, ": ");
-                try append_expression(allocator, out, ast, field.value);
+                append_text(var r, var out, ast, field.name);
+                out.append_bytes_in(var r, ": ");
+                append_expression(var r, var out, ast, field.value);
                 index = index + 1;
             }
-            try out.append_bytes(allocator, " }");
+            out.append_bytes_in(var r, " }");
         },
         BufferLiteral(value) => {
-            try value.append_type_text(allocator, ast, out);
-            try out.append_byte(allocator, '{');
+            value.append_type_text(var r, ast.*, var out);
+            out.append_byte_in(var r, '{');
             var index = 0;
             while value.elements.get(index) |element| {
                 if index > 0 {
-                    try out.append_bytes(allocator, ", ");
+                    out.append_bytes_in(var r, ", ");
                 }
-                try append_expression(allocator, out, ast, element);
+                append_expression(var r, var out, ast, element);
                 index = index + 1;
             }
-            try out.append_byte(allocator, '}');
+            out.append_byte_in(var r, '}');
         },
         VectorLiteral(value) => {
-            try append_text(allocator, out, ast, value.type_name);
-            try out.append_byte(allocator, '{');
+            append_text(var r, var out, ast, value.type_name);
+            out.append_byte_in(var r, '{');
             var index = 0;
             while value.lanes.get(index) |lane| {
                 if index > 0 {
-                    try out.append_bytes(allocator, ", ");
+                    out.append_bytes_in(var r, ", ");
                 }
-                try append_expression(allocator, out, ast, lane);
+                append_expression(var r, var out, ast, lane);
                 index = index + 1;
             }
-            try out.append_byte(allocator, '}');
+            out.append_byte_in(var r, '}');
         },
         Field(value) => {
-            try append_expression(allocator, out, ast, value.receiver);
+            append_expression(var r, var out, ast, value.receiver);
             if value.namespace {
-                try out.append_bytes(allocator, "::");
+                out.append_bytes_in(var r, "::");
             } else {
-                try out.append_byte(allocator, '.');
+                out.append_byte_in(var r, '.');
             }
-            try append_text(allocator, out, ast, value.name);
+            append_text(var r, var out, ast, value.name);
         },
         Deref(value) => {
-            try append_expression(allocator, out, ast, value.receiver);
-            try out.append_bytes(allocator, ".*");
+            append_expression(var r, var out, ast, value.receiver);
+            out.append_bytes_in(var r, ".*");
         },
-        If(value) => try append_conditional(allocator,
-            out,
+        If(value) => append_conditional(var r, var out,
             ast,
             value.condition,
             value.consequence,
             value.alternative
         ),
-        Match(value) => try append_match(allocator, out, ast, value),
+        Match(value) => append_match(var r, var out, ast, value),
         Recovered(_) => {},
     }
     return;
 }
 
 fn append_statement(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     statement: Statement
-) -> !void {
+) -> void {
     match ast.statements.at(statement.node) {
-        Block(value) => try append_block_value(allocator, out, ast, value),
+        Block(value) => append_block_value(var r, var out, ast, value),
         Let(value) => {
             if value.mutable {
-                try out.append_bytes(allocator, "var ");
+                out.append_bytes_in(var r, "var ");
             } else {
-                try out.append_bytes(allocator, "let ");
+                out.append_bytes_in(var r, "let ");
             }
-            try append_text(allocator, out, ast, value.name);
+            append_text(var r, var out, ast, value.name);
             if value.type_name |declared| {
-                try out.append_bytes(allocator, ": ");
-                try typ::append_render(allocator, out, &ast.types, declared);
+                out.append_bytes_in(var r, ": ");
+                typ::append_render(var r, var out, ast.types, declared);
             }
-            try out.append_bytes(allocator, " = ");
-            try append_expression(allocator, out, ast, value.value);
-            try out.append_byte(allocator, ';');
+            out.append_bytes_in(var r, " = ");
+            append_expression(var r, var out, ast, value.value);
+            out.append_byte_in(var r, ';');
         },
         Assign(value) => {
-            try append_expression(allocator, out, ast, value.target);
-            try out.append_bytes(allocator, " = ");
-            try append_expression(allocator, out, ast, value.value);
-            try out.append_byte(allocator, ';');
+            append_expression(var r, var out, ast, value.target);
+            out.append_bytes_in(var r, " = ");
+            append_expression(var r, var out, ast, value.value);
+            out.append_byte_in(var r, ';');
         },
         Return(value) => {
-            try out.append_bytes(allocator, "return");
+            out.append_bytes_in(var r, "return");
             if value.value |expression| {
-                try out.append_byte(allocator, ' ');
-                try append_expression(allocator, out, ast, expression);
+                out.append_byte_in(var r, ' ');
+                append_expression(var r, var out, ast, expression);
             }
-            try out.append_byte(allocator, ';');
+            out.append_byte_in(var r, ';');
         },
         Defer(value) => {
-            try out.append_bytes(allocator, "defer ");
-            try append_expression(allocator, out, ast, value.expr);
-            try out.append_byte(allocator, ';');
+            out.append_bytes_in(var r, "defer ");
+            append_expression(var r, var out, ast, value.expr);
+            out.append_byte_in(var r, ';');
         },
         ErrDefer(value) => {
-            try out.append_bytes(allocator, "errdefer ");
-            try append_expression(allocator, out, ast, value.expr);
-            try out.append_byte(allocator, ';');
+            out.append_bytes_in(var r, "errdefer ");
+            append_expression(var r, var out, ast, value.expr);
+            out.append_byte_in(var r, ';');
         },
-        If(value) => try append_conditional(allocator,
-            out,
+        If(value) => append_conditional(var r, var out,
             ast,
             value.condition,
             value.consequence,
             value.alternative
         ),
         While(value) => {
-            try append_label(allocator, out, ast, value.label);
-            try out.append_bytes(allocator, "while ");
-            try append_expression(allocator, out, ast, value.condition);
-            try out.append_byte(allocator, ' ');
-            try append_block(allocator, out, ast, value.body);
+            append_label(var r, var out, ast, value.label);
+            out.append_bytes_in(var r, "while ");
+            append_expression(var r, var out, ast, value.condition);
+            out.append_byte_in(var r, ' ');
+            append_block(var r, var out, ast, value.body);
         },
         For(value) => {
-            try append_label(allocator, out, ast, value.label);
-            try out.append_bytes(allocator, "for ");
-            try append_expression(allocator, out, ast, value.start);
-            try out.append_bytes(allocator, "..");
-            try append_expression(allocator, out, ast, value.end);
-            try out.append_bytes(allocator, " |");
-            try append_text(allocator, out, ast, value.name);
-            try out.append_bytes(allocator, "| ");
-            try append_block(allocator, out, ast, value.body);
+            append_label(var r, var out, ast, value.label);
+            out.append_bytes_in(var r, "for ");
+            append_expression(var r, var out, ast, value.start);
+            out.append_bytes_in(var r, "..");
+            append_expression(var r, var out, ast, value.end);
+            out.append_bytes_in(var r, " |");
+            append_text(var r, var out, ast, value.name);
+            out.append_bytes_in(var r, "| ");
+            append_block(var r, var out, ast, value.body);
         },
-        Break(value) => try append_jump(allocator, out, ast, "break", value.label),
-        Continue(value) => try append_jump(allocator, out, ast, "continue", value.label),
-        Match(value) => try append_match(allocator, out, ast, value),
+        Break(value) => append_jump(var r, var out, ast, "break", value.label),
+        Continue(value) => append_jump(var r, var out, ast, "continue", value.label),
+        Match(value) => append_match(var r, var out, ast, value),
         ComptimeIf(value) => {
-            try out.append_bytes(allocator, "comptime ");
-            try append_conditional(allocator,
-                out,
+            out.append_bytes_in(var r, "comptime ");
+            append_conditional(var r, var out,
                 ast,
                 value.condition,
                 value.consequence,
@@ -1759,54 +1826,54 @@ fn append_statement(
             );
         },
         ComptimeFor(value) => {
-            try out.append_bytes(allocator, "comptime for ");
+            out.append_bytes_in(var r, "comptime for ");
             match value.iterable {
-                List(list) => try append_expression(allocator, out, ast, list),
+                List(list) => append_expression(var r, var out, ast, list),
                 Range(range) => {
-                    try append_expression(allocator, out, ast, range.start);
-                    try out.append_bytes(allocator, "..");
-                    try append_expression(allocator, out, ast, range.end);
+                    append_expression(var r, var out, ast, range.start);
+                    out.append_bytes_in(var r, "..");
+                    append_expression(var r, var out, ast, range.end);
                 },
             }
-            try out.append_bytes(allocator, " |");
-            try append_text(allocator, out, ast, value.name);
-            try out.append_bytes(allocator, "| ");
-            try append_block(allocator, out, ast, value.body);
+            out.append_bytes_in(var r, " |");
+            append_text(var r, var out, ast, value.name);
+            out.append_bytes_in(var r, "| ");
+            append_block(var r, var out, ast, value.body);
         },
         ComptimeMatch(value) => {
-            try out.append_bytes(allocator, "comptime match ");
-            try append_expression(allocator, out, ast, value.value);
-            try out.append_bytes(allocator, " |");
-            try append_text(allocator, out, ast, value.name);
+            out.append_bytes_in(var r, "comptime match ");
+            append_expression(var r, var out, ast, value.value);
+            out.append_bytes_in(var r, " |");
+            append_text(var r, var out, ast, value.name);
             if !text_is_empty(ast, value.binding) {
-                try out.append_bytes(allocator, ", ");
-                try append_text(allocator, out, ast, value.binding);
+                out.append_bytes_in(var r, ", ");
+                append_text(var r, var out, ast, value.binding);
             }
-            try out.append_bytes(allocator, "| ");
-            try append_block(allocator, out, ast, value.body);
+            out.append_bytes_in(var r, "| ");
+            append_block(var r, var out, ast, value.body);
         },
         With(value) => {
-            try out.append_bytes(allocator, "with ");
-            try append_expression(allocator, out, ast, value.target);
-            try out.append_bytes(allocator, " |");
+            out.append_bytes_in(var r, "with ");
+            append_expression(var r, var out, ast, value.target);
+            out.append_bytes_in(var r, " |");
             if value.mutable {
-                try out.append_bytes(allocator, "var ");
+                out.append_bytes_in(var r, "var ");
             }
-            try append_text(allocator, out, ast, value.binding);
-            try out.append_bytes(allocator, "| ");
-            try append_block(allocator, out, ast, value.body);
+            append_text(var r, var out, ast, value.binding);
+            out.append_bytes_in(var r, "| ");
+            append_block(var r, var out, ast, value.body);
         },
         Region(value) => {
-            try out.append_bytes(allocator, "region ");
-            try append_text(allocator, out, ast, value.name);
-            try out.append_bytes(allocator, "(");
-            try append_expression(allocator, out, ast, value.source);
-            try out.append_bytes(allocator, ") ");
-            try append_block(allocator, out, ast, value.body);
+            out.append_bytes_in(var r, "region ");
+            append_text(var r, var out, ast, value.name);
+            out.append_bytes_in(var r, "(");
+            append_expression(var r, var out, ast, value.source);
+            out.append_bytes_in(var r, ") ");
+            append_block(var r, var out, ast, value.body);
         },
         Expr(value) => {
-            try append_expression(allocator, out, ast, value.expr);
-            try out.append_byte(allocator, ';');
+            append_expression(var r, var out, ast, value.expr);
+            out.append_byte_in(var r, ';');
         },
         Recovered(_) => {},
     }
@@ -1814,123 +1881,121 @@ fn append_statement(
 }
 
 fn append_block(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     block: Block
-) -> !void {
+) -> void {
     match ast.statements.at(block.node) {
-        Block(value) => try append_block_value(allocator, out, ast, value),
+        Block(value) => append_block_value(var r, var out, ast, value),
         _ => {},
     }
     return;
 }
 
 fn append_block_value(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     block: &BlockStmt
-) -> !void {
-    try out.append_bytes(allocator, "{ ");
+) -> void {
+    out.append_bytes_in(var r, "{ ");
     var index = 0;
     while block.statements.at(index) |statement| {
         if index > 0 {
-            try out.append_byte(allocator, ' ');
+            out.append_byte_in(var r, ' ');
         }
-        try append_statement(allocator,
-            out,
+        append_statement(var r, var out,
             ast,
             Statement { node: statement.node, span: statement.span }
         );
         index = index + 1;
     }
-    try out.append_bytes(allocator, " }");
+    out.append_bytes_in(var r, " }");
     return;
 }
 
 fn append_conditional(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     condition: Expression,
     consequence: Block,
     alternative: ?Block
-) -> !void {
-    try out.append_bytes(allocator, "if ");
-    try append_expression(allocator, out, ast, condition);
-    try out.append_byte(allocator, ' ');
-    try append_block(allocator, out, ast, consequence);
+) -> void {
+    out.append_bytes_in(var r, "if ");
+    append_expression(var r, var out, ast, condition);
+    out.append_byte_in(var r, ' ');
+    append_block(var r, var out, ast, consequence);
     if alternative |other| {
-        try out.append_bytes(allocator, " else ");
-        try append_block(allocator, out, ast, other);
+        out.append_bytes_in(var r, " else ");
+        append_block(var r, var out, ast, other);
     }
     return;
 }
 
 fn append_match(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     value: &MatchStmt
-) -> !void {
-    try out.append_bytes(allocator, "match ");
-    try append_expression(allocator, out, ast, value.value);
-    try out.append_bytes(allocator, " { ");
+) -> void {
+    out.append_bytes_in(var r, "match ");
+    append_expression(var r, var out, ast, value.value);
+    out.append_bytes_in(var r, " { ");
     var index = 0;
     while value.arms.at(index) |arm| {
         if index > 0 {
-            try out.append_bytes(allocator, ", ");
+            out.append_bytes_in(var r, ", ");
         }
-        try append_match_arm(allocator, out, ast, arm);
+        append_match_arm(var r, var out, ast, arm);
         index = index + 1;
     }
-    try out.append_bytes(allocator, " }");
+    out.append_bytes_in(var r, " }");
     return;
 }
 
 fn append_match_arm(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     arm: &MatchArm
-) -> !void {
+) -> void {
     if !text_is_empty(ast, arm.tag_set) {
-        try append_text(allocator, out, ast, arm.tag_set);
-        try out.append_bytes(allocator, "::");
+        append_text(var r, var out, ast, arm.tag_set);
+        out.append_bytes_in(var r, "::");
     }
-    try append_text(allocator, out, ast, arm.tag);
+    append_text(var r, var out, ast, arm.tag);
     if !text_is_empty(ast, arm.binding) {
-        try out.append_byte(allocator, '(');
-        try append_text(allocator, out, ast, arm.binding);
-        try out.append_byte(allocator, ')');
+        out.append_byte_in(var r, '(');
+        append_text(var r, var out, ast, arm.binding);
+        out.append_byte_in(var r, ')');
     }
-    try out.append_bytes(allocator, " => ");
+    out.append_bytes_in(var r, " => ");
     match ast.statements.at(arm.body.node) {
         Expr(expression) => {
             if !expression.semicolon {
-                try append_expression(allocator, out, ast, expression.expr);
+                append_expression(var r, var out, ast, expression.expr);
                 return;
             }
         },
         _ => {},
     }
-    return append_statement(allocator, out, ast, arm.body);
+    append_statement(var r, var out, ast, arm.body);
 }
 
 fn append_expression_list(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     expressions: ExpressionList
-) -> !void {
+) -> void {
     var index = 0;
     while index < expressions.len(ast) {
         if index > 0 {
-            try out.append_bytes(allocator, ", ");
+            out.append_bytes_in(var r, ", ");
         }
-        try append_expression(allocator,
-            out,
+        append_expression(var r, var out,
             ast,
             expressions.get_or_panic(ast, index)
         );
@@ -1940,80 +2005,80 @@ fn append_expression_list(
 }
 
 fn append_index(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     value: &IndexExpr
-) -> !void {
-    try append_expression(allocator, out, ast, value.target);
-    try out.append_byte(allocator, '[');
+) -> void {
+    append_expression(var r, var out, ast, value.target);
+    out.append_byte_in(var r, '[');
     if !value.slice {
         if value.index |index| {
-            try append_expression(allocator, out, ast, index);
+            append_expression(var r, var out, ast, index);
         }
     } else {
         if value.start |start| {
-            try append_expression(allocator, out, ast, start);
+            append_expression(var r, var out, ast, start);
         }
-        try out.append_bytes(allocator, "..");
+        out.append_bytes_in(var r, "..");
         if value.end |end| {
-            try append_expression(allocator, out, ast, end);
+            append_expression(var r, var out, ast, end);
         }
     }
-    try out.append_byte(allocator, ']');
+    out.append_byte_in(var r, ']');
     return;
 }
 
 fn append_guard_exit(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     exit: Statement
-) -> !void {
+) -> void {
     let start = out.len();
-    try append_statement(allocator, out, ast, exit);
+    append_statement(var r, var out, ast, exit);
     if out.len() > start and string_ends_with(out, ';') {
-        try out.truncate(out.len() - 1);
+        out.truncate(out.len() - 1) catch return;
     }
     return;
 }
 
 fn append_label(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     label: Text
-) -> !void {
+) -> void {
     if !text_is_empty(ast, label) {
-        try append_text(allocator, out, ast, label);
-        try out.append_bytes(allocator, ": ");
+        append_text(var r, var out, ast, label);
+        out.append_bytes_in(var r, ": ");
     }
     return;
 }
 
 fn append_jump(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     keyword: []u8,
     label: Text
-) -> !void {
-    try out.append_bytes(allocator, keyword);
+) -> void {
+    out.append_bytes_in(var r, keyword);
     if !text_is_empty(ast, label) {
-        try out.append_bytes(allocator, " :");
-        try append_text(allocator, out, ast, label);
+        out.append_bytes_in(var r, " :");
+        append_text(var r, var out, ast, label);
     }
-    try out.append_byte(allocator, ';');
+    out.append_byte_in(var r, ';');
     return;
 }
 
 fn append_text(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     value: Text
-) -> !void {
-    return append_retained_text(allocator, out, ast.texts.at(value.node));
+) -> void {
+    append_retained_text(var r, var out, ast.texts.at(value.node));
 }
 
 fn text_is_empty(ast: &Ast, value: Text) -> bool {
@@ -2030,19 +2095,17 @@ fn string_ends_with(value: &string::String, expected: u8) -> bool {
 }
 
 pub fn render_program(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
+) -> string::String {
+    var out = string::in_region(var r);
     var index = 0;
     while program.declarations.at(index) |declaration| {
         if index > 0 {
-            try out.append_byte(allocator, '\n');
+            out.append_byte_in(var r, '\n');
         }
-        try append_declaration(allocator,
-            &var out,
+        append_declaration(var r, var out,
             ast,
             Declaration { node: declaration.node, span: declaration.span }
         );
@@ -2052,37 +2115,36 @@ pub fn render_program(
 }
 
 pub fn render_declaration(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     declaration: Declaration
-) -> !string::String {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    try append_declaration(allocator, &var out, ast, declaration);
+) -> string::String {
+    var out = string::in_region(var r);
+    append_declaration(var r, var out, ast, declaration);
     return move out;
 }
 
 fn append_declaration(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: Declaration
-) -> !void {
+) -> void {
     match ast.declarations.at(declaration.node) {
-        Import(value) => try append_import_decl(allocator, out, ast, value),
-        Function(value) => try append_function_decl(allocator, out, ast, value),
-        Test(value) => try append_test_decl(allocator, out, ast, value),
-        Struct(value) => try append_struct_decl(allocator, out, ast, value),
-        Enum(value) => try append_enum_decl(allocator, out, ast, value),
-        ErrorSet(value) => try append_error_set_decl(allocator, out, ast, value),
-        Union(value) => try append_union_decl(allocator, out, ast, value),
-        Contract(value) => try append_contract_decl(allocator, out, ast, value),
-        Impl(value) => try append_impl_decl(allocator, out, ast, value),
+        Import(value) => append_import_decl(var r, var out, ast, value),
+        Function(value) => append_function_decl(var r, var out, ast, value),
+        Test(value) => append_test_decl(var r, var out, ast, value),
+        Struct(value) => append_struct_decl(var r, var out, ast, value),
+        Enum(value) => append_enum_decl(var r, var out, ast, value),
+        ErrorSet(value) => append_error_set_decl(var r, var out, ast, value),
+        Union(value) => append_union_decl(var r, var out, ast, value),
+        Contract(value) => append_contract_decl(var r, var out, ast, value),
+        Impl(value) => append_impl_decl(var r, var out, ast, value),
         Const(value) => {
-            try out.append_bytes(allocator, "const ");
-            try append_text(allocator, out, ast, value.name);
-            try out.append_bytes(allocator, " = ");
-            try append_expression(allocator, out, ast, value.value);
+            out.append_bytes_in(var r, "const ");
+            append_text(var r, var out, ast, value.name);
+            out.append_bytes_in(var r, " = ");
+            append_expression(var r, var out, ast, value.value);
         },
         Recovered(_) => {},
     }
@@ -2090,431 +2152,429 @@ fn append_declaration(
 }
 
 fn append_import_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &ImportDecl
-) -> !void {
-    try out.append_bytes(allocator, "import ");
-    return append_text_list(allocator, out, ast, &declaration.path, "::");
+) -> void {
+    out.append_bytes_in(var r, "import ");
+    append_text_list(var r, var out, ast, &declaration.path, "::");
 }
 
 fn append_function_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &FunctionDecl
-) -> !void {
+) -> void {
     if !text_is_empty(ast, declaration.signature.extern_abi) {
-        try append_link_attribute(allocator, out, ast, "@link_library(", declaration.signature.link_library);
-        try append_link_attribute(allocator, out, ast, "@link_framework(", declaration.signature.link_framework);
+        append_link_attribute(var r, var out, ast, "@link_library(", declaration.signature.link_library);
+        append_link_attribute(var r, var out, ast, "@link_framework(", declaration.signature.link_framework);
     }
     if declaration.signature.public {
-        try out.append_bytes(allocator, "pub ");
+        out.append_bytes_in(var r, "pub ");
     }
     if declaration.signature.requires_unsafe {
-        try out.append_bytes(allocator, "unsafe ");
+        out.append_bytes_in(var r, "unsafe ");
     }
     if !text_is_empty(ast, declaration.signature.extern_abi) {
-        try out.append_bytes(allocator, "extern ");
+        out.append_bytes_in(var r, "extern ");
         let abi = ast.texts.at(declaration.signature.extern_abi.node);
         let abi_bytes = abi.as_bytes();
-        try fmt::append_bytes_literal(allocator, out, abi_bytes);
-        try out.append_bytes(allocator, " fn ");
-        try append_function_name_and_signature(allocator, out, ast, declaration);
+        append_bytes_literal_in(var r, var out, abi_bytes);
+        out.append_bytes_in(var r, " fn ");
+        append_function_name_and_signature(var r, var out, ast, declaration);
         return;
     }
     if !text_is_empty(ast, declaration.signature.export_abi) {
-        try out.append_bytes(allocator, "export ");
+        out.append_bytes_in(var r, "export ");
         let abi = ast.texts.at(declaration.signature.export_abi.node);
         let abi_bytes = abi.as_bytes();
-        try fmt::append_bytes_literal(allocator, out, abi_bytes);
-        try out.append_bytes(allocator, " fn ");
-        try append_function_name_and_signature(allocator, out, ast, declaration);
+        append_bytes_literal_in(var r, var out, abi_bytes);
+        out.append_bytes_in(var r, " fn ");
+        append_function_name_and_signature(var r, var out, ast, declaration);
         if declaration.body |body| {
-            try out.append_byte(allocator, ' ');
-            try append_block(allocator, out, ast, body);
+            out.append_byte_in(var r, ' ');
+            append_block(var r, var out, ast, body);
         } else {
-            try out.append_byte(allocator, ';');
+            out.append_byte_in(var r, ';');
         }
         return;
     }
-    try out.append_bytes(allocator, "fn ");
-    try append_function_name_and_signature(allocator, out, ast, declaration);
+    out.append_bytes_in(var r, "fn ");
+    append_function_name_and_signature(var r, var out, ast, declaration);
     if declaration.body |body| {
-        try out.append_byte(allocator, ' ');
-        try append_block(allocator, out, ast, body);
+        out.append_byte_in(var r, ' ');
+        append_block(var r, var out, ast, body);
     } else {
-        try out.append_byte(allocator, ';');
+        out.append_byte_in(var r, ';');
     }
     return;
 }
 
 fn append_link_attribute(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     prefix: []u8,
     value: Text
-) -> !void {
+) -> void {
     if text_is_empty(ast, value) {
         return;
     }
-    try out.append_bytes(allocator, prefix);
+    out.append_bytes_in(var r, prefix);
     let retained = ast.texts.at(value.node);
     let bytes = retained.as_bytes();
-    try fmt::append_bytes_literal(allocator, out, bytes);
-    try out.append_bytes(allocator, ")");
-    try out.append_byte(allocator, '\n');
+    append_bytes_literal_in(var r, var out, bytes);
+    out.append_bytes_in(var r, ")");
+    out.append_byte_in(var r, '\n');
     return;
 }
 
 fn append_function_name_and_signature(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &FunctionDecl
-) -> !void {
+) -> void {
     var param_index = 0;
     if declaration.signature.receiver {
         if declaration.signature.params.at(0) |receiver| {
-            try out.append_byte(allocator, '(');
-            try append_param(allocator, out, ast, receiver);
-            try out.append_bytes(allocator, ") ");
+            out.append_byte_in(var r, '(');
+            append_param(var r, var out, ast, receiver);
+            out.append_bytes_in(var r, ") ");
             param_index = 1;
         }
     }
-    try append_text(allocator, out, ast, declaration.signature.name);
+    append_text(var r, var out, ast, declaration.signature.name);
     if declaration.signature.static_params.len() > 0 {
-        try out.append_byte(allocator, '<');
-        try append_static_params(allocator,
-            out,
+        out.append_byte_in(var r, '<');
+        append_static_params(var r, var out,
             ast,
             &declaration.signature.static_params
         );
-        try out.append_byte(allocator, '>');
+        out.append_byte_in(var r, '>');
     }
-    try out.append_byte(allocator, '(');
+    out.append_byte_in(var r, '(');
     var output_index = 0;
     while declaration.signature.params.at(param_index) |param| {
         if output_index > 0 {
-            try out.append_bytes(allocator, ", ");
+            out.append_bytes_in(var r, ", ");
         }
-        try append_param(allocator, out, ast, param);
+        append_param(var r, var out, ast, param);
         param_index = param_index + 1;
         output_index = output_index + 1;
     }
     if declaration.signature.variadic {
         if output_index > 0 {
-            try out.append_bytes(allocator, ", ");
+            out.append_bytes_in(var r, ", ");
         }
-        try out.append_bytes(allocator, "...");
+        out.append_bytes_in(var r, "...");
     }
-    try out.append_byte(allocator, ')');
+    out.append_byte_in(var r, ')');
     if declaration.signature.return_type |return_type| {
-        try out.append_bytes(allocator, " -> ");
-        try typ::append_render(allocator, out, &ast.types, return_type);
+        out.append_bytes_in(var r, " -> ");
+        typ::append_render(var r, var out, ast.types, return_type);
     }
     return;
 }
 
 fn append_static_params(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     params: &array::Array<StaticParam>
-) -> !void {
+) -> void {
     var index = 0;
     while params.at(index) |param| {
         if index > 0 {
-            try out.append_bytes(allocator, ", ");
+            out.append_bytes_in(var r, ", ");
         }
-        try append_static_param(allocator, out, ast, param);
+        append_static_param(var r, var out, ast, param);
         index = index + 1;
     }
     return;
 }
 
 pub fn append_static_param(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     param: &StaticParam
-) -> !void {
-    try append_text(allocator, out, ast, param.name);
+) -> void {
+    append_text(var r, var out, ast, param.name);
     if param.type_name |type_name| {
-        try out.append_bytes(allocator, ": ");
-        try typ::append_render(allocator, out, &ast.types, type_name);
+        out.append_bytes_in(var r, ": ");
+        typ::append_render(var r, var out, ast.types, type_name);
     }
     return;
 }
 
 fn append_param(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     param: &Param
-) -> !void {
+) -> void {
     match param.mode {
         Default => {},
-        Let => try out.append_bytes(allocator, "let "),
-        Var => try out.append_bytes(allocator, "var "),
-        Move => try out.append_bytes(allocator, "move "),
+        Let => out.append_bytes_in(var r, "let "),
+        Var => out.append_bytes_in(var r, "var "),
+        Move => out.append_bytes_in(var r, "move "),
     }
-    try append_text(allocator, out, ast, param.name);
-    try out.append_bytes(allocator, ": ");
+    append_text(var r, var out, ast, param.name);
+    out.append_bytes_in(var r, ": ");
     if param.mode == ParamMode::Default {
-        try append_borrow_prefix(allocator, out, param.borrow, param.mut_borrow);
+        append_borrow_prefix(var r, var out, param.borrow, param.mut_borrow);
     }
-    return typ::append_render(allocator, out, &ast.types, param.type_name);
+    typ::append_render(var r, var out, ast.types, param.type_name);
 }
 
 fn append_test_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &TestDecl
-) -> !void {
-    try out.append_bytes(allocator, "test ");
+) -> void {
+    out.append_bytes_in(var r, "test ");
     let name = ast.texts.at(declaration.name.node);
     let name_bytes = name.as_bytes();
-    try fmt::append_bytes_literal(allocator, out, name_bytes);
+    append_bytes_literal_in(var r, var out, name_bytes);
     if declaration.body |body| {
-        try out.append_byte(allocator, ' ');
-        try append_block(allocator, out, ast, body);
+        out.append_byte_in(var r, ' ');
+        append_block(var r, var out, ast, body);
     } else {
-        try out.append_bytes(allocator, " <missing>");
+        out.append_bytes_in(var r, " <missing>");
     }
     return;
 }
 
 fn append_struct_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &StructDecl
-) -> !void {
+) -> void {
     if declaration.public {
-        try out.append_bytes(allocator, "pub ");
+        out.append_bytes_in(var r, "pub ");
     }
     if declaration.requires_unsafe {
-        try out.append_bytes(allocator, "unsafe ");
+        out.append_bytes_in(var r, "unsafe ");
     }
     if !text_is_empty(ast, declaration.extern_abi) {
-        try out.append_bytes(allocator, "extern ");
+        out.append_bytes_in(var r, "extern ");
         let abi = ast.texts.at(declaration.extern_abi.node);
         let abi_bytes = abi.as_bytes();
-        try fmt::append_bytes_literal(allocator, out, abi_bytes);
-        try out.append_byte(allocator, ' ');
+        append_bytes_literal_in(var r, var out, abi_bytes);
+        out.append_byte_in(var r, ' ');
     }
-    try out.append_bytes(allocator, "struct ");
-    try append_text(allocator, out, ast, declaration.name);
-    try append_type_params(allocator, out, ast, &declaration.type_params);
-    try out.append_bytes(allocator, " { ");
+    out.append_bytes_in(var r, "struct ");
+    append_text(var r, var out, ast, declaration.name);
+    append_type_params(var r, var out, ast, &declaration.type_params);
+    out.append_bytes_in(var r, " { ");
     var index = 0;
     while declaration.fields.at(index) |field| {
         if index > 0 {
-            try out.append_bytes(allocator, ", ");
+            out.append_bytes_in(var r, ", ");
         }
-        try append_field(allocator, out, ast, field);
+        append_field(var r, var out, ast, field);
         index = index + 1;
     }
-    try out.append_bytes(allocator, " }");
+    out.append_bytes_in(var r, " }");
     return;
 }
 
 fn append_field(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     field: &Field
-) -> !void {
+) -> void {
     if field.public {
-        try out.append_bytes(allocator, "pub ");
+        out.append_bytes_in(var r, "pub ");
     }
-    try append_text(allocator, out, ast, field.name);
-    try out.append_bytes(allocator, ": ");
-    try append_borrow_prefix(allocator, out, field.borrow, field.mut_borrow);
-    return typ::append_render(allocator, out, &ast.types, field.type_name);
+    append_text(var r, var out, ast, field.name);
+    out.append_bytes_in(var r, ": ");
+    append_borrow_prefix(var r, var out, field.borrow, field.mut_borrow);
+    typ::append_render(var r, var out, ast.types, field.type_name);
 }
 
 fn append_enum_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &EnumDecl
-) -> !void {
+) -> void {
     if declaration.public {
-        try out.append_bytes(allocator, "pub ");
+        out.append_bytes_in(var r, "pub ");
     }
-    try out.append_bytes(allocator, "enum ");
-    try append_text(allocator, out, ast, declaration.name);
-    try out.append_bytes(allocator, " { ");
-    try append_text_list(allocator, out, ast, &declaration.tags, ", ");
-    try out.append_bytes(allocator, " }");
+    out.append_bytes_in(var r, "enum ");
+    append_text(var r, var out, ast, declaration.name);
+    out.append_bytes_in(var r, " { ");
+    append_text_list(var r, var out, ast, &declaration.tags, ", ");
+    out.append_bytes_in(var r, " }");
     return;
 }
 
 fn append_error_set_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &ErrorSetDecl
-) -> !void {
+) -> void {
     if declaration.public {
-        try out.append_bytes(allocator, "pub ");
+        out.append_bytes_in(var r, "pub ");
     }
-    try out.append_bytes(allocator, "error ");
-    try append_text(allocator, out, ast, declaration.name);
+    out.append_bytes_in(var r, "error ");
+    append_text(var r, var out, ast, declaration.name);
     if declaration.combines.len() > 0 {
-        try out.append_bytes(allocator, " = ");
-        try append_text_list(allocator, out, ast, &declaration.combines, " or ");
-        try out.append_byte(allocator, ';');
+        out.append_bytes_in(var r, " = ");
+        append_text_list(var r, var out, ast, &declaration.combines, " or ");
+        out.append_byte_in(var r, ';');
         return;
     }
-    try out.append_bytes(allocator, " { ");
-    try append_text_list(allocator, out, ast, &declaration.members, ", ");
-    try out.append_bytes(allocator, " }");
+    out.append_bytes_in(var r, " { ");
+    append_text_list(var r, var out, ast, &declaration.members, ", ");
+    out.append_bytes_in(var r, " }");
     return;
 }
 
 fn append_union_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &UnionDecl
-) -> !void {
+) -> void {
     if declaration.public {
-        try out.append_bytes(allocator, "pub ");
+        out.append_bytes_in(var r, "pub ");
     }
-    try out.append_bytes(allocator, "union ");
-    try append_text(allocator, out, ast, declaration.name);
-    try append_type_params(allocator, out, ast, &declaration.type_params);
-    try out.append_bytes(allocator, " { ");
+    out.append_bytes_in(var r, "union ");
+    append_text(var r, var out, ast, declaration.name);
+    append_type_params(var r, var out, ast, &declaration.type_params);
+    out.append_bytes_in(var r, " { ");
     var index = 0;
     while declaration.variants.at(index) |variant| {
         if index > 0 {
-            try out.append_bytes(allocator, ", ");
+            out.append_bytes_in(var r, ", ");
         }
-        try append_union_variant(allocator, out, ast, variant);
+        append_union_variant(var r, var out, ast, variant);
         index = index + 1;
     }
-    try out.append_bytes(allocator, " }");
+    out.append_bytes_in(var r, " }");
     return;
 }
 
 fn append_union_variant(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     variant: &UnionVariant
-) -> !void {
-    try append_text(allocator, out, ast, variant.name);
+) -> void {
+    append_text(var r, var out, ast, variant.name);
     if variant.payload |payload| {
-        try out.append_byte(allocator, '(');
-        try typ::append_render(allocator, out, &ast.types, payload);
-        try out.append_byte(allocator, ')');
+        out.append_byte_in(var r, '(');
+        typ::append_render(var r, var out, ast.types, payload);
+        out.append_byte_in(var r, ')');
     }
     return;
 }
 
 fn append_contract_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &ContractDecl
-) -> !void {
+) -> void {
     if declaration.public {
-        try out.append_bytes(allocator, "pub ");
+        out.append_bytes_in(var r, "pub ");
     }
-    try out.append_bytes(allocator, "contract ");
-    try append_text(allocator, out, ast, declaration.name);
-    try out.append_bytes(allocator, " { ");
+    out.append_bytes_in(var r, "contract ");
+    append_text(var r, var out, ast, declaration.name);
+    out.append_bytes_in(var r, " { ");
     var index = 0;
     while declaration.methods.at(index) |method| {
         if index > 0 {
-            try out.append_bytes(allocator, "; ");
+            out.append_bytes_in(var r, "; ");
         }
-        try append_function_decl(allocator, out, ast, method);
+        append_function_decl(var r, var out, ast, method);
         index = index + 1;
     }
-    try out.append_bytes(allocator, " }");
+    out.append_bytes_in(var r, " }");
     return;
 }
 
 fn append_impl_decl(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     declaration: &ImplDecl
-) -> !void {
-    try out.append_bytes(allocator, "impl ");
-    try append_text(allocator, out, ast, declaration.contract_name);
-    try out.append_bytes(allocator, " for ");
-    try append_text(allocator, out, ast, declaration.type_name);
-    try out.append_byte(allocator, ';');
+) -> void {
+    out.append_bytes_in(var r, "impl ");
+    append_text(var r, var out, ast, declaration.contract_name);
+    out.append_bytes_in(var r, " for ");
+    append_text(var r, var out, ast, declaration.type_name);
+    out.append_byte_in(var r, ';');
     return;
 }
 
 fn append_type_params(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     params: &array::Array<Text>
-) -> !void {
+) -> void {
     if params.len() == 0 {
         return;
     }
-    try out.append_byte(allocator, '<');
-    try append_text_list(allocator, out, ast, params, ", ");
-    try out.append_byte(allocator, '>');
+    out.append_byte_in(var r, '<');
+    append_text_list(var r, var out, ast, params, ", ");
+    out.append_byte_in(var r, '>');
     return;
 }
 
 fn append_text_list(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     ast: &Ast,
     values: &array::Array<Text>,
     separator: []u8
-) -> !void {
+) -> void {
     var index = 0;
     while values.at(index) |value| {
         if index > 0 {
-            try out.append_bytes(allocator, separator);
+            out.append_bytes_in(var r, separator);
         }
-        try append_text(allocator, out, ast, Text { node: value.node, location: null });
+        append_text(var r, var out, ast, Text { node: value.node, location: null });
         index = index + 1;
     }
     return;
 }
 
 fn append_borrow_prefix(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     borrow: bool,
     mut_borrow: bool
-) -> !void {
+) -> void {
     if mut_borrow {
-        try out.append_bytes(allocator, "&var ");
+        out.append_bytes_in(var r, "&var ");
     } else {
         if borrow {
-            try out.append_byte(allocator, '&');
+            out.append_byte_in(var r, '&');
         }
     }
     return;
 }
 
 pub fn comptime_match_expansion(
-    allocator: Allocator,
+    var r: mem::Region,
     stmt: &ComptimeMatchStmt,
     owner: Text,
     empty: Text,
-    variants: &array::Array<MetaVariant>
-) -> !MatchStmt {
-    var arms = array::new<MatchArm>(allocator);
-    errdefer arms.deinit(allocator);
-    try arms.reserve(allocator, variants.len());
+    let variants: array::Array<MetaVariant>
+) -> MatchStmt {
+    var arms = array::in_region<MatchArm>(var r);
+    arms.reserve_in(var r, variants.len());
     let body = stmt.body.as_statement();
     var index = 0;
     while variants.at(index) |variant| {
@@ -2522,7 +2582,7 @@ pub fn comptime_match_expansion(
         if variant.has_payload {
             binding = stmt.binding;
         }
-        try arms.append(allocator, MatchArm {
+        arms.push(var r, MatchArm {
             tag: variant.name,
             binding: binding,
             body: body,
@@ -2540,15 +2600,16 @@ pub fn comptime_match_expansion(
 }
 
 fn add_variant_path(
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner_name: Text,
     variant_name: Text
-) -> !Expression {
-    let receiver = try ast.add_expression(ExpressionNode::Ident(IdentExpr {
+) -> Expression {
+    let receiver = ast.add_expression(var r, ExpressionNode::Ident(IdentExpr {
         name: owner_name,
         span: zero_span()
     }));
-    return try ast.add_expression(ExpressionNode::Field(FieldExpr {
+    return ast.add_expression(var r, ExpressionNode::Field(FieldExpr {
         receiver: receiver,
         name: variant_name,
         namespace: true,
@@ -2557,19 +2618,20 @@ fn add_variant_path(
 }
 
 pub fn variant_expansion(
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner: []u8,
     variant: []u8,
     args: ExpressionList
-) -> !Expression {
-    let owner_name = try ast.add_text_from_bytes(owner);
-    let variant_name = try ast.add_text_from_bytes(variant);
-    let has_args = args.len(ast) > 0;
+) -> Expression {
+    let owner_name = ast.add_text_from_bytes(var r, owner);
+    let variant_name = ast.add_text_from_bytes(var r, variant);
+    let has_args = args.len(&ast) > 0;
     if !has_args {
-        return add_variant_path(ast, owner_name, variant_name);
+        return add_variant_path(var r, var ast, owner_name, variant_name);
     }
-    let path = try add_variant_path(ast, owner_name, variant_name);
-    return try ast.add_expression(ExpressionNode::Call(CallExpr {
+    let path = add_variant_path(var r, var ast, owner_name, variant_name);
+    return ast.add_expression(var r, ExpressionNode::Call(CallExpr {
         callee: path,
         args: args
     }));
@@ -2590,44 +2652,43 @@ fn base_type_name(type_name: []u8) -> []u8 {
     return type_name;
 }
 
-fn new_owner_map(allocator: Allocator) -> !map::Map<[]u8, bool> {
-    var owners = map::new<[]u8, bool>(allocator);
-    errdefer owners.deinit(allocator);
-    try owners.insert(allocator, "std::arena::Arena", true);
+fn new_owner_map(var r: mem::Region) -> map::Map<[]u8, bool> {
+    var owners = map::in_region<[]u8, bool>(var r);
+    let _ = owners.put(var r, "std::arena::Arena", true);
     return move owners;
 }
 
 fn add_declared_deinit_name(
-    allocator: Allocator,
-    owners: &var map::Map<[]u8, bool>,
+    var r: mem::Region,
+    var owners: map::Map<[]u8, bool>,
     retained: &string::String
-) -> !void {
+) -> void {
     let name = retained.as_bytes();
     if typ::split_method_name(name) |parts| {
         if mem::equal_bytes(parts.method, typ::cleanup_method()) {
             let receiver = parts.receiver;
             let base = base_type_name(receiver);
-            try owners.insert(allocator, base, true);
+            let _ = owners.put(var r, base, true);
         }
     }
     return;
 }
 
 fn collect_declared_deinits(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program,
-    owners: &var map::Map<[]u8, bool>,
+    var owners: map::Map<[]u8, bool>,
     include_derived: bool
-) -> !void {
+) -> void {
     var index = 0;
     while program.declarations.get(index) |declaration| {
         match ast.declarations.at(declaration.node) {
             Function(function) => {
                 if function.signature.receiver and
                     (include_derived or !function.derived) {
-                    try add_declared_deinit_name(allocator,
-                        owners,
+                    add_declared_deinit_name(var r,
+                        var owners,
                         ast.texts.at(function.signature.name.node)
                     );
                 }
@@ -2640,38 +2701,39 @@ fn collect_declared_deinits(
 }
 
 fn type_holds_owner(
-    allocator: Allocator,
-    type_table: &typ::Table,
+    var r: mem::Region,
+    let type_table: typ::Table,
     owners: &map::Map<[]u8, bool>,
     value: typ::Type
-) -> !bool {
-    let rendered = try stdmeta::resolve_element_type_forms(allocator,
-        type_table,
-        value
-    );
-    defer rendered.deinit(allocator);
-    let text = rendered.as_bytes();
-    if typ::optional_elem(text) |elem| {
-        return owner_type(owners, elem);
+) -> bool {
+    region scratch(r) {
+        let rendered = stdmeta::resolve_element_type_forms(var scratch,
+            type_table,
+            value
+        );
+        let text = rendered.as_bytes();
+        if typ::optional_elem(text) |elem| {
+            return owner_type(owners, elem);
+        }
+        if typ::error_union_success(text) |success| {
+            return owner_type(owners, success);
+        }
+        return owner_type(owners, text);
     }
-    if typ::error_union_success(text) |success| {
-        return owner_type(owners, success);
-    }
-    return owner_type(owners, text);
 }
 
 fn declared_holder(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     owners: &map::Map<[]u8, bool>,
     declaration: Declaration
-) -> !?Text {
+) -> ?Text {
     match ast.declarations.at(declaration.node) {
         Struct(value) => {
             var index = 0;
             while value.fields.at(index) |field| {
-                if try type_holds_owner(allocator,
-                    &ast.types,
+                if type_holds_owner(var r,
+                    ast.types,
                     owners,
                     field.type_name
                 ) {
@@ -2685,8 +2747,8 @@ fn declared_holder(
             var index = 0;
             while value.variants.at(index) |variant| {
                 if variant.payload |payload| {
-                    if try type_holds_owner(allocator,
-                        &ast.types,
+                    if type_holds_owner(var r,
+                        ast.types,
                         owners,
                         payload
                     ) {
@@ -2702,35 +2764,35 @@ fn declared_holder(
 }
 
 fn add_owner_bytes(
-    allocator: Allocator,
-    owners: &var map::Map<[]u8, bool>,
+    var r: mem::Region,
+    var owners: map::Map<[]u8, bool>,
     retained: &string::String
-) -> !bool {
+) -> bool {
     let name = retained.as_bytes();
     if owners.contains(name) {
         return false;
     }
-    try owners.insert(allocator, name, true);
+    let _ = owners.put(var r, name, true);
     return true;
 }
 
 fn collect_resource_declarations(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program,
-    resources: &var map::Map<[]u8, bool>
-) -> !void {
+    var resources: map::Map<[]u8, bool>
+) -> void {
     var index = 0;
     while program.declarations.get(index) |declaration| {
         match ast.declarations.at(declaration.node) {
             Struct(value) => {
                 if value.is_resource {
-                    let _ = try add_owner_bytes(allocator, resources, ast.texts.at(value.name.node));
+                    let _ = add_owner_bytes(var r, var resources, ast.texts.at(value.name.node));
                 }
             },
             Union(value) => {
                 if value.is_resource {
-                    let _ = try add_owner_bytes(allocator, resources, ast.texts.at(value.name.node));
+                    let _ = add_owner_bytes(var r, var resources, ast.texts.at(value.name.node));
                 }
             },
             _ => {},
@@ -2741,25 +2803,24 @@ fn collect_resource_declarations(
 }
 
 pub fn resource_types(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program
-) -> !map::Map<[]u8, bool> {
-    var resources = map::new<[]u8, bool>(allocator);
-    errdefer resources.deinit(allocator);
-    try collect_resource_declarations(allocator, ast, program, &var resources);
+) -> map::Map<[]u8, bool> {
+    var resources = map::in_region<[]u8, bool>(var r);
+    collect_resource_declarations(var r, ast, program, var resources);
     var grew = true;
     while grew {
         grew = false;
         var index = 0;
         while program.declarations.get(index) |declaration| {
-            if try declared_holder(allocator,
+            if declared_holder(var r,
                 ast,
                 &resources,
                 declaration
             ) |name| {
-                if try add_owner_bytes(allocator,
-                    &var resources,
+                if add_owner_bytes(var r,
+                    var resources,
                     ast.texts.at(name.node)
                 ) {
                     grew = true;
@@ -2772,26 +2833,25 @@ pub fn resource_types(
 }
 
 pub fn deinit_owners(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program
-) -> !map::Map<[]u8, bool> {
-    var owners = try new_owner_map(allocator);
-    errdefer owners.deinit(allocator);
-    try collect_declared_deinits(allocator, ast, program, &var owners, true);
-    try collect_resource_declarations(allocator, ast, program, &var owners);
+) -> map::Map<[]u8, bool> {
+    var owners = new_owner_map(var r);
+    collect_declared_deinits(var r, ast, program, var owners, true);
+    collect_resource_declarations(var r, ast, program, var owners);
     var grew = true;
     while grew {
         grew = false;
         var index = 0;
         while program.declarations.get(index) |declaration| {
-            if try declared_holder(allocator,
+            if declared_holder(var r,
                 ast,
                 &owners,
                 declaration
             ) |name| {
-                if try add_owner_bytes(allocator,
-                    &var owners,
+                if add_owner_bytes(var r,
+                    var owners,
                     ast.texts.at(name.node)
                 ) {
                     grew = true;
@@ -2804,50 +2864,50 @@ pub fn deinit_owners(
 }
 
 pub fn release_names_allocator(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program
-) -> !map::Map<[]u8, bool> {
-    var names = try new_owner_map(allocator);
-    errdefer names.deinit(allocator);
-    var declared = map::new<[]u8, bool>(allocator);
-    defer declared.deinit(allocator);
-    var index = 0;
-    while program.declarations.get(index) |declaration| {
-        match ast.declarations.at(declaration.node) {
-            Function(function) => {
-                if function.signature.receiver {
-                    try collect_release_allocator(allocator,
-                        ast,
-                        function,
-                        &var names,
-                        &var declared
-                    );
-                }
-            },
-            _ => {},
+) -> map::Map<[]u8, bool> {
+    var names = new_owner_map(var r);
+    region scratch(r) {
+        var declared = map::in_region<[]u8, bool>(var scratch);
+        var index = 0;
+        while program.declarations.get(index) |declaration| {
+            match ast.declarations.at(declaration.node) {
+                Function(function) => {
+                    if function.signature.receiver {
+                        collect_release_allocator(var r, var scratch,
+                            ast,
+                            function,
+                            var names,
+                            var declared
+                        );
+                    }
+                },
+                _ => {},
+            }
+            index = index + 1;
         }
-        index = index + 1;
-    }
-    let owners = try deinit_owners(allocator, ast, program);
-    defer owners.deinit(allocator);
-    var owner_index = 0;
-    while owners.key_at(owner_index) |owner| {
-        if !declared.contains(owner) {
-            try names.insert(allocator, owner, true);
+        let owners = deinit_owners(var scratch, ast, program);
+        var owner_index = 0;
+        while owners.key_at(owner_index) |owner| {
+            if !declared.contains(owner) {
+                let _ = names.put(var r, owner, true);
+            }
+            owner_index = owner_index + 1;
         }
-        owner_index = owner_index + 1;
     }
     return move names;
 }
 
 fn collect_release_allocator(
-    allocator: Allocator,
+    var r: mem::Region,
+    var scratch: mem::Region,
     ast: &Ast,
     function: &FunctionDecl,
-    names: &var map::Map<[]u8, bool>,
-    declared: &var map::Map<[]u8, bool>
-) -> !void {
+    var names: map::Map<[]u8, bool>,
+    var declared: map::Map<[]u8, bool>
+) -> void {
     let retained = ast.texts.at(function.signature.name.node);
     let name = retained.as_bytes();
     if typ::split_method_name(name) |parts| {
@@ -2855,27 +2915,28 @@ fn collect_release_allocator(
             return;
         }
         let base = base_type_name(parts.receiver);
-        try declared.insert(allocator, base, true);
-        if try deinit_takes_allocator(allocator, ast, function) {
-            try names.insert(allocator, base, true);
+        let _ = declared.put(var scratch, base, true);
+        if deinit_takes_allocator(var scratch, ast, function) {
+            let _ = names.put(var r, base, true);
         }
     }
     return;
 }
 
 fn deinit_takes_allocator(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     function: &FunctionDecl
-) -> !bool {
+) -> bool {
     var index = 1;
     while function.signature.params.at(index) |param| {
-        var rendered = string::new(allocator);
-        defer rendered.deinit(allocator);
-        try typ::append_render(allocator, &var rendered, &ast.types, param.type_name);
-        let text = rendered.as_bytes();
-        if mem::equal_bytes(text, "Allocator") {
-            return true;
+        region scratch(r) {
+            var rendered = string::in_region(var scratch);
+            typ::append_render(var scratch, var rendered, ast.types, param.type_name);
+            let text = rendered.as_bytes();
+            if mem::equal_bytes(text, "Allocator") {
+                return true;
+            }
         }
         index = index + 1;
     }
@@ -2887,65 +2948,63 @@ pub fn release_names(names: &map::Map<[]u8, bool>, type_name: []u8) -> bool {
 }
 
 pub fn declared_deinits(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program
-) -> !map::Map<[]u8, bool> {
-    var declared = try new_owner_map(allocator);
-    errdefer declared.deinit(allocator);
-    try collect_declared_deinits(allocator, ast, program, &var declared, false);
+) -> map::Map<[]u8, bool> {
+    var declared = new_owner_map(var r);
+    collect_declared_deinits(var r, ast, program, var declared, false);
     return move declared;
 }
 
 fn all_declared_deinits(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     program: &Program
-) -> !map::Map<[]u8, bool> {
-    var declared = map::new<[]u8, bool>(allocator);
-    errdefer declared.deinit(allocator);
-    try collect_declared_deinits(allocator, ast, program, &var declared, true);
+) -> map::Map<[]u8, bool> {
+    var declared = map::in_region<[]u8, bool>(var r);
+    collect_declared_deinits(var r, ast, program, var declared, true);
     return move declared;
 }
 
 pub fn add_derived_deinits(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &var Ast,
     program: &var Program
 ) -> !void {
-    let owners = try deinit_owners(allocator, ast, program);
-    defer owners.deinit(allocator);
-    let declared = try all_declared_deinits(allocator, ast, program);
-    defer declared.deinit(allocator);
-    var derived = array::new<Declaration>(allocator);
-    defer derived.deinit(allocator);
-    try derived.reserve(allocator, program.declarations.len());
-    var index = 0;
-    while program.declarations.get(index) |declaration| {
-        if try declared_holder(allocator,
-            ast,
-            &owners,
-            declaration
-        ) |name| {
-            if !has_declared_deinit(ast, &declared, name) {
-                if try derive_deinit(allocator,
-                    ast,
-                    &owners,
-                    declaration
-                ) |function| {
-                    let retained = try ast.add_declaration(
-                        DeclarationNode::Function(move function)
-                    );
-                    try derived.append(allocator, retained);
+    region scratch(r) {
+        let owners = deinit_owners(var scratch, &ast, &program);
+        let declared = all_declared_deinits(var scratch, &ast, &program);
+        var derived = array::in_region<Declaration>(var scratch);
+        derived.reserve_in(var scratch, program.declarations.len());
+        var index = 0;
+        while program.declarations.get(index) |declaration| {
+            if declared_holder(var scratch,
+                &ast,
+                &owners,
+                declaration
+            ) |name| {
+                if !has_declared_deinit(&ast, &declared, name) {
+                    if try derive_deinit(var r,
+                        var ast,
+                        &owners,
+                        declaration
+                    ) |function| {
+                        let retained = ast.add_declaration(
+                            var r,
+                            DeclarationNode::Function(move function)
+                        );
+                        derived.push(var scratch, retained);
+                    }
                 }
             }
+            index = index + 1;
         }
-        index = index + 1;
-    }
-    index = 0;
-    while derived.get(index) |declaration| {
-        try program.add_declaration(allocator, declaration);
-        index = index + 1;
+        index = 0;
+        while derived.get(index) |declaration| {
+            program.add_declaration(var r, declaration);
+            index = index + 1;
+        }
     }
     return;
 }
@@ -2970,49 +3029,51 @@ fn retained_map_contains(
 }
 
 pub fn derive_deinit(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owners: &map::Map<[]u8, bool>,
     declaration: Declaration
 ) -> !?FunctionDecl {
-    let names = try new_derived_names(allocator, ast);
+    let names = new_derived_names(var r, var ast);
     match ast.declarations.at(declaration.node) {
         Struct(value) => {
             if value.is_resource {
                 return null;
             }
-            return derive_struct_deinit(allocator, ast, owners, value, &names);
+            return derive_struct_deinit(var r, var ast, owners, value, &names);
         },
         Union(value) => {
             if value.is_resource {
                 return null;
             }
-            return derive_union_deinit(allocator, ast, owners, value, &names);
+            return derive_union_deinit(var r, var ast, owners, value, &names);
         },
         _ => return null,
     }
 }
 
 fn new_derived_names(
-    allocator: Allocator,
-    ast: &var Ast
-) -> !DerivedNames {
-    let receiver = try ast.add_text_from_bytes("self");
-    let capture = try ast.add_text_from_bytes("held");
-    let cleanup = try ast.add_text_from_bytes(
+    var r: mem::Region,
+    var ast: Ast
+) -> DerivedNames {
+    let receiver = ast.add_text_from_bytes(var r, "self");
+    let capture = ast.add_text_from_bytes(var r, "held");
+    let cleanup = ast.add_text_from_bytes(
+        var r,
         typ::cleanup_method()
     );
-    let allocator_name = try ast.add_text_from_bytes("allocator");
-    let empty = try ast.add_empty_text();
-    let err = try ast.add_text_from_bytes("err");
-    let empty_args = try ast.add_expression_list(
-        array::new<Expression>(allocator)
+    let allocator_name = ast.add_text_from_bytes(var r, "allocator");
+    let empty = ast.add_empty_text(var r);
+    let err = ast.add_text_from_bytes(var r, "err");
+    let empty_exprs = array::in_region<Expression>(var r);
+    let empty_args = ast.add_expression_list(
+        var r,
+        move empty_exprs
     );
-    let handed = try add_derived_ident(ast, allocator_name);
-    var allocator_arg_values = array::new<Expression>(allocator);
-    errdefer allocator_arg_values.deinit(allocator);
-    try allocator_arg_values.append(allocator, handed);
-    let allocator_args = try ast.add_expression_list(move allocator_arg_values);
+    let handed = add_derived_ident(var r, var ast, allocator_name);
+    var allocator_arg_values = array::in_region<Expression>(var r);
+    allocator_arg_values.push(var r, handed);
+    let allocator_args = ast.add_expression_list(var r, move allocator_arg_values);
     return DerivedNames {
         receiver: receiver,
         capture: capture,
@@ -3026,37 +3087,39 @@ fn new_derived_names(
 }
 
 fn derive_struct_deinit(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owners: &map::Map<[]u8, bool>,
     declaration: &StructDecl,
     names: &DerivedNames
 ) -> !?FunctionDecl {
-    var statements = array::new<Statement>(allocator);
-    errdefer statements.deinit(allocator);
-    try statements.reserve(allocator, declaration.fields.len());
+    var statements = array::in_region<Statement>(var r);
+    statements.reserve_in(var r, declaration.fields.len());
     var index = 0;
     while declaration.fields.at(index) |field| {
-        let rendered = try stdmeta::resolve_element_type_forms(allocator,
-            &ast.types,
-            field.type_name
-        );
-        let kind = derived_member_kind(owners, &rendered);
-        rendered.deinit(allocator);
+        var kind = DerivedMemberKind::Copy;
+        region scratch(r) {
+            let rendered = stdmeta::resolve_element_type_forms(var scratch,
+                ast.types,
+                field.type_name
+            );
+            kind = derived_member_kind(owners, &rendered);
+        }
         match kind {
             OptionalOwner => {
-                let read = try add_derived_field_read(
-                    ast,
+                let read = add_derived_field_read(
+                    var r,
+                    var ast,
                     names.receiver,
                     field.name
                 );
-                let held = try add_derived_ident(ast, names.capture);
-                let cleanup = try add_derived_cleanup(ast, names, held);
-                let consequence = try add_derived_block(allocator,
-                    ast,
+                let held = add_derived_ident(var r, var ast, names.capture);
+                let cleanup = add_derived_cleanup(var r, var ast, names, held);
+                let consequence = add_derived_block(var r,
+                    var ast,
                     cleanup
                 );
-                try statements.append(allocator, try ast.add_statement(StatementNode::If(
+                let stmt = ast.add_statement(var r, StatementNode::If(
                     IfStmt {
                     condition: read,
                     consequence: consequence,
@@ -3065,22 +3128,24 @@ fn derive_struct_deinit(
                     capture_mutable: false,
                     err_capture: names.empty
                 }
-                )));
+                ));
+                statements.push(var r, stmt);
             },
             ErrorUnionOwner => {
-                let read = try add_derived_field_read(
-                    ast,
+                let read = add_derived_field_read(
+                    var r,
+                    var ast,
                     names.receiver,
                     field.name
                 );
-                let held = try add_derived_ident(ast, names.capture);
-                let cleanup = try add_derived_cleanup(ast, names, held);
-                let consequence = try add_derived_block(allocator,
-                    ast,
+                let held = add_derived_ident(var r, var ast, names.capture);
+                let cleanup = add_derived_cleanup(var r, var ast, names, held);
+                let consequence = add_derived_block(var r,
+                    var ast,
                     cleanup
                 );
-                let alternative = try add_derived_empty_block(allocator, ast);
-                try statements.append(allocator, try ast.add_statement(StatementNode::If(
+                let alternative = add_derived_empty_block(var r, var ast);
+                let stmt = ast.add_statement(var r, StatementNode::If(
                     IfStmt {
                     condition: read,
                     consequence: consequence,
@@ -3089,30 +3154,33 @@ fn derive_struct_deinit(
                     capture_mutable: false,
                     err_capture: names.err
                 }
-                )));
+                ));
+                statements.push(var r, stmt);
             },
             Owner => {
                 let read = add_derived_field_read(
-                    ast,
+                    var r,
+                    var ast,
                     names.receiver,
                     field.name
                 );
-                try statements.append(allocator, try add_derived_cleanup(
-                    ast,
+                let cleanup = add_derived_cleanup(
+                    var r,
+                    var ast,
                     names,
-                    try read
-                ));
+                    read
+                );
+                statements.push(var r, cleanup);
             },
             Copy => {},
         }
         index = index + 1;
     }
     if statements.len() == 0 {
-        statements.deinit(allocator);
         return null;
     }
-    return try derive_decl(allocator,
-        ast,
+    return try derive_decl(var r,
+        var ast,
         declaration.name,
         declaration.module,
         &declaration.type_params,
@@ -3153,40 +3221,41 @@ fn rendered_owner_type(
 }
 
 fn derive_union_deinit(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owners: &map::Map<[]u8, bool>,
     declaration: &UnionDecl,
     names: &DerivedNames
 ) -> !?FunctionDecl {
-    var arms = array::new<MatchArm>(allocator);
-    errdefer arms.deinit(allocator);
-    try arms.reserve(allocator, declaration.variants.len());
+    var arms = array::in_region<MatchArm>(var r);
+    arms.reserve_in(var r, declaration.variants.len());
     var owned = false;
     var index = 0;
     while declaration.variants.at(index) |variant| {
         var payload_owned = false;
         if variant.payload |payload| {
-            let rendered = try stdmeta::resolve_element_type_forms(allocator,
-                &ast.types,
-                payload
-            );
-            payload_owned = rendered_owner_type(owners, &rendered);
-            rendered.deinit(allocator);
+            region scratch(r) {
+                let rendered = stdmeta::resolve_element_type_forms(var scratch,
+                    ast.types,
+                    payload
+                );
+                payload_owned = rendered_owner_type(owners, &rendered);
+            }
         }
         if payload_owned {
             owned = true;
-            let held = try add_derived_ident(ast, names.capture);
-            try arms.append(allocator, MatchArm {
+            let held = add_derived_ident(var r, var ast, names.capture);
+            let cleanup = add_derived_cleanup(var r, var ast, names, held);
+            arms.push(var r, MatchArm {
                 tag: variant.name,
                 binding: names.capture,
-                body: try add_derived_cleanup(ast, names, held),
+                body: cleanup,
                 tag_set: names.empty,
                 pattern_kind: MatchPatternKind::Tag
             });
         } else {
-            let body = try add_derived_empty_block(allocator, ast);
-            try arms.append(allocator, MatchArm {
+            let body = add_derived_empty_block(var r, var ast);
+            arms.push(var r, MatchArm {
                 tag: variant.name,
                 binding: names.empty,
                 body: body.as_statement(),
@@ -3197,21 +3266,19 @@ fn derive_union_deinit(
         index = index + 1;
     }
     if !owned {
-        arms.deinit(allocator);
         return null;
     }
-    let receiver = try add_derived_ident(ast, names.receiver);
-    let statement = try ast.add_statement(StatementNode::Match(MatchStmt {
+    let receiver = add_derived_ident(var r, var ast, names.receiver);
+    let statement = ast.add_statement(var r, StatementNode::Match(MatchStmt {
         value: receiver,
         arms: move arms,
         meta_capture: names.empty,
         meta_owner: names.empty
     }));
-    var statements = array::new<Statement>(allocator);
-    errdefer statements.deinit(allocator);
-    try statements.append(allocator, statement);
-    return try derive_decl(allocator,
-        ast,
+    var statements = array::in_region<Statement>(var r);
+    statements.push(var r, statement);
+    return try derive_decl(var r,
+        var ast,
         declaration.name,
         declaration.module,
         &declaration.type_params,
@@ -3221,8 +3288,8 @@ fn derive_union_deinit(
 }
 
 fn derive_decl(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner: Text,
     module: Text,
     type_params: &array::Array<Text>,
@@ -3230,30 +3297,27 @@ fn derive_decl(
     statements: array::Array<Statement>
 ) -> !FunctionDecl {
     var body = move statements;
-    errdefer body.deinit(allocator);
-    let returned = try ast.add_statement(StatementNode::Return(ReturnStmt {
+    let returned = ast.add_statement(var r, StatementNode::Return(ReturnStmt {
         value: null
     }));
-    try body.append(allocator, returned);
-    var static_params = array::new<StaticParam>(allocator);
-    errdefer static_params.deinit(allocator);
-    try static_params.reserve(allocator, type_params.len());
+    body.push(var r, returned);
+    var static_params = array::in_region<StaticParam>(var r);
+    static_params.reserve_in(var r, type_params.len());
     var index = 0;
     while type_params.get(index) |name| {
-        try static_params.append(allocator, StaticParam {
+        static_params.push(var r, StaticParam {
             name: name,
             type_name: null
         });
         index = index + 1;
     }
-    let receiver_type = try derived_receiver_type(allocator,
-        ast,
+    let receiver_type = try derived_receiver_type(var r,
+        var ast,
         owner,
         type_params
     );
-    var params = array::new<Param>(allocator);
-    errdefer params.deinit(allocator);
-    try params.append(allocator, Param {
+    var params = array::in_region<Param>(var r);
+    params.push(var r, Param {
         span: zero_span(),
         name: names.receiver,
         type_name: receiver_type,
@@ -3261,8 +3325,8 @@ fn derive_decl(
         mut_borrow: false,
         mode: ParamMode::Default
     });
-    let allocator_type = try ast.types.parse("Allocator");
-    try params.append(allocator, Param {
+    let allocator_type = try ast.types.parse(var r, "Allocator");
+    params.push(var r, Param {
         span: zero_span(),
         name: names.allocator,
         type_name: allocator_type,
@@ -3270,18 +3334,21 @@ fn derive_decl(
         mut_borrow: false,
         mode: ParamMode::Default
     });
-    let owner_copy = try copy_text(allocator, ast, owner);
-    defer owner_copy.deinit(allocator);
-    let owner_bytes = owner_copy.as_bytes();
-    let std_owner = mem::starts_with(owner_bytes, "std::");
-    let function_name = try joined_text(allocator,
-        ast,
-        owner_bytes,
-        ".",
-        typ::cleanup_method()
-    );
-    let return_type = try ast.types.parse("void");
-    let body_block = try ast.add_block(move body);
+    var std_owner = false;
+    var function_name = names.empty;
+    region scratch(r) {
+        let owner_copy = copy_text(var scratch, &ast, owner);
+        let owner_bytes = owner_copy.as_bytes();
+        std_owner = mem::starts_with(owner_bytes, "std::");
+        function_name = joined_text(var r,
+            var ast,
+            owner_bytes,
+            ".",
+            typ::cleanup_method()
+        );
+    }
+    let return_type = try ast.types.parse(var r, "void");
+    let body_block = ast.add_block(var r, move body);
     return FunctionDecl {
         signature: FunctionSignature {
             receiver: true,
@@ -3308,72 +3375,77 @@ fn derive_decl(
 }
 
 fn derived_receiver_type(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner: Text,
     type_params: &array::Array<Text>
 ) -> !typ::Type {
     if type_params.len() == 0 {
-        let retained = ast.texts.at(owner.node);
-        let bytes = retained.as_bytes();
-        return ast.types.parse(bytes);
-    }
-    var text = string::new(allocator);
-    defer text.deinit(allocator);
-    try append_retained_text(allocator, &var text, ast.texts.at(owner.node));
-    try text.append_byte(allocator, '<');
-    var index = 0;
-    while type_params.get(index) |name| {
-        if index > 0 {
-            try text.append_bytes(allocator, ", ");
+        region scratch(r) {
+            let copied = copy_text(var scratch, &ast, owner);
+            let bytes = copied.as_bytes();
+            return ast.types.parse(var r, bytes);
         }
-        try append_retained_text(allocator, &var text, ast.texts.at(name.node));
-        index = index + 1;
     }
-    try text.append_byte(allocator, '>');
-    let bytes = text.as_bytes();
-    return ast.types.parse(bytes);
+    region scratch(r) {
+        var text = string::in_region(var scratch);
+        append_retained_text(var scratch, var text, ast.texts.at(owner.node));
+        text.append_byte_in(var scratch, '<');
+        var index = 0;
+        while type_params.get(index) |name| {
+            if index > 0 {
+                text.append_bytes_in(var scratch, ", ");
+            }
+            append_retained_text(var scratch, var text, ast.texts.at(name.node));
+            index = index + 1;
+        }
+        text.append_byte_in(var scratch, '>');
+        let bytes = text.as_bytes();
+        return ast.types.parse(var r, bytes);
+    }
 }
 
 fn append_retained_text(
-    allocator: Allocator,
-    out: &var string::String,
+    var r: mem::Region,
+    var out: string::String,
     retained: &string::String
-) -> !void {
+) -> void {
     let bytes = retained.as_bytes();
-    return out.append_bytes(allocator, bytes);
+    out.append_bytes_in(var r, bytes);
+    return;
 }
 
 fn copy_text(
-    allocator: Allocator,
+    var r: mem::Region,
     ast: &Ast,
     value: Text
-) -> !string::String {
-    return copy_retained_text(allocator, ast.texts.at(value.node));
+) -> string::String {
+    return copy_retained_text(var r, ast.texts.at(value.node));
 }
 
 fn copy_retained_text(
-    allocator: Allocator,
+    var r: mem::Region,
     retained: &string::String
-) -> !string::String {
+) -> string::String {
     let bytes = retained.as_bytes();
-    return string::from_bytes(allocator, bytes);
+    return string::from_bytes_in(var r, bytes);
 }
 
-fn add_derived_ident(ast: &var Ast, name: Text) -> !Expression {
-    return try ast.add_expression(ExpressionNode::Ident(IdentExpr {
+fn add_derived_ident(var r: mem::Region, var ast: Ast, name: Text) -> Expression {
+    return ast.add_expression(var r, ExpressionNode::Ident(IdentExpr {
         name: name,
         span: zero_span()
     }));
 }
 
 fn add_derived_field_read(
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     receiver_name: Text,
     field_name: Text
-) -> !Expression {
-    let receiver = try add_derived_ident(ast, receiver_name);
-    return try ast.add_expression(ExpressionNode::Field(FieldExpr {
+) -> Expression {
+    let receiver = add_derived_ident(var r, var ast, receiver_name);
+    return ast.add_expression(var r, ExpressionNode::Field(FieldExpr {
         receiver: receiver,
         name: field_name,
         namespace: false,
@@ -3382,96 +3454,97 @@ fn add_derived_field_read(
 }
 
 fn add_derived_cleanup(
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     names: &DerivedNames,
     value: Expression
-) -> !Statement {
-    let method = try ast.add_expression(ExpressionNode::Field(FieldExpr {
+) -> Statement {
+    let method = ast.add_expression(var r, ExpressionNode::Field(FieldExpr {
         receiver: value,
         name: names.cleanup,
         namespace: false,
         span: zero_span()
     }));
-    let call = try ast.add_expression(ExpressionNode::Call(CallExpr {
+    let call = ast.add_expression(var r, ExpressionNode::Call(CallExpr {
         callee: method,
         args: names.allocator_args
     }));
-    return try ast.add_statement(StatementNode::Expr(ExprStmt {
+    return ast.add_statement(var r, StatementNode::Expr(ExprStmt {
         expr: call,
         semicolon: true
     }));
 }
 
 fn add_derived_block(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     statement: Statement
-) -> !Block {
-    var statements = array::new<Statement>(allocator);
-    errdefer statements.deinit(allocator);
-    try statements.append(allocator, statement);
-    return try ast.add_block(move statements);
+) -> Block {
+    var statements = array::in_region<Statement>(var r);
+    statements.push(var r, statement);
+    return ast.add_block(var r, move statements);
 }
 
 fn add_derived_empty_block(
-    allocator: Allocator,
-    ast: &var Ast
-) -> !Block {
-    return try ast.add_block(array::new<Statement>(allocator));
+    var r: mem::Region,
+    var ast: Ast
+) -> Block {
+    let empty = array::in_region<Statement>(var r);
+    return ast.add_block(var r, move empty);
 }
 
 fn joined_text(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     left: []u8,
     middle: []u8,
     right: []u8
-) -> !Text {
-    var out = string::new(allocator);
-    errdefer out.deinit(allocator);
-    try out.reserve(allocator, mem::len(left) + mem::len(middle) + mem::len(right));
-    try out.append_bytes(allocator, left);
-    try out.append_bytes(allocator, middle);
-    try out.append_bytes(allocator, right);
-    return try ast.add_text(move out);
+) -> Text {
+    var out = string::in_region(var r);
+    out.reserve_in(var r, mem::len(left) + mem::len(middle) + mem::len(right));
+    out.append_bytes_in(var r, left);
+    out.append_bytes_in(var r, middle);
+    out.append_bytes_in(var r, right);
+    return ast.add_text(var r, move out);
 }
 
 fn construct_binding(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     field: []u8
-) -> !Text {
-    return joined_text(allocator, ast, "construct$", "", field);
+) -> Text {
+    return joined_text(var r, var ast, "construct$", "", field);
 }
 
 fn add_construct_cleanup(
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     binding: Text,
     method_name: Text,
     args: ExpressionList
-) -> !Statement {
-    let receiver = try ast.add_expression(ExpressionNode::Ident(IdentExpr {
+) -> Statement {
+    let receiver = ast.add_expression(var r, ExpressionNode::Ident(IdentExpr {
         name: binding,
         span: zero_span()
     }));
-    let method = try ast.add_expression(ExpressionNode::Field(FieldExpr {
+    let method = ast.add_expression(var r, ExpressionNode::Field(FieldExpr {
         receiver: receiver,
         name: method_name,
         namespace: false,
         span: zero_span()
     }));
-    let call = try ast.add_expression(ExpressionNode::Call(CallExpr {
+    let call = ast.add_expression(var r, ExpressionNode::Call(CallExpr {
         callee: method,
         args: args
     }));
-    return try ast.add_statement(StatementNode::ErrDefer(ErrDeferStmt {
+    return ast.add_statement(var r, StatementNode::ErrDefer(ErrDeferStmt {
         expr: call
     }));
 }
 
 fn add_construct_field(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner: []u8,
     worker_name: Text,
     cleanup_method: Text,
@@ -3479,44 +3552,45 @@ fn add_construct_field(
     field: &ConstructField,
     args: ExpressionList,
     owners: &map::Map<[]u8, bool>
-) -> !ConstructBuilt {
-    let binding = try construct_binding(allocator, ast, field.name);
-    let type_arg = try joined_text(allocator, ast, owner, ", ", field.name);
-    let field_name = try ast.add_text_from_bytes(field.name);
-    let worker_expr = try ast.add_expression(ExpressionNode::Ident(IdentExpr {
+) -> ConstructBuilt {
+    let binding = construct_binding(var r, var ast, field.name);
+    let type_arg = joined_text(var r, var ast, owner, ", ", field.name);
+    let field_name = ast.add_text_from_bytes(var r, field.name);
+    let worker_expr = ast.add_expression(var r, ExpressionNode::Ident(IdentExpr {
         name: worker_name,
         span: zero_span()
     }));
-    let applied = try ast.add_expression(ExpressionNode::TypeApply(TypeApplyExpr {
+    let applied = ast.add_expression(var r, ExpressionNode::TypeApply(TypeApplyExpr {
         callee: worker_expr,
         type_arg: type_arg,
         resolved: true
     }));
-    let call = try ast.add_expression(ExpressionNode::Call(CallExpr {
+    let call = ast.add_expression(var r, ExpressionNode::Call(CallExpr {
         callee: applied,
         args: args
     }));
-    let value = try ast.add_expression(ExpressionNode::Try(TryExpr {
+    let value = ast.add_expression(var r, ExpressionNode::Try(TryExpr {
         value: call
     }));
-    let statement = try ast.add_statement(StatementNode::Let(LetStmt {
+    let statement = ast.add_statement(var r, StatementNode::Let(LetStmt {
         mutable: false,
         name: binding,
         type_name: null,
         value: value
     }));
-    let field_value = try ast.add_expression(ExpressionNode::Ident(IdentExpr {
+    let field_value = ast.add_expression(var r, ExpressionNode::Ident(IdentExpr {
         name: binding,
         span: zero_span()
     }));
     if owner_type(owners, field.type_name) {
-        let cleanup = try add_construct_cleanup(
-            ast,
+        let cleanup = add_construct_cleanup(
+            var r,
+            var ast,
             binding,
             cleanup_method,
             release_args
         );
-        let moved = try ast.add_expression(ExpressionNode::Move(MoveExpr {
+        let moved = ast.add_expression(var r, ExpressionNode::Move(MoveExpr {
             value: field_value,
             span: zero_span()
         }));
@@ -3549,30 +3623,28 @@ struct ConstructBuilder {
 }
 
 fn begin_construct(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner: []u8,
     worker: []u8,
     field_count: i64,
     args: ExpressionList
-) -> !ConstructBuilder {
-    var statements = array::new<Statement>(allocator);
-    errdefer statements.deinit(allocator);
-    try statements.reserve(allocator, field_count * 2);
-    var values = array::new<FieldValue>(allocator);
-    errdefer values.deinit(allocator);
-    try values.reserve(allocator, field_count);
-    let type_name = try ast.add_text_from_bytes(owner);
-    let worker_name = try ast.add_text_from_bytes(worker);
-    let cleanup_method = try ast.add_text_from_bytes(
+) -> ConstructBuilder {
+    var statements = array::in_region<Statement>(var r);
+    statements.reserve_in(var r, field_count * 2);
+    var values = array::in_region<FieldValue>(var r);
+    values.reserve_in(var r, field_count);
+    let type_name = ast.add_text_from_bytes(var r, owner);
+    let worker_name = ast.add_text_from_bytes(var r, worker);
+    let cleanup_method = ast.add_text_from_bytes(
+        var r,
         typ::cleanup_method()
     );
-    var release_values = array::new<Expression>(allocator);
-    errdefer release_values.deinit(allocator);
-    if args.len(ast) > 0 {
-        try release_values.append(allocator, args.get_or_panic(ast, 0));
+    var release_values = array::in_region<Expression>(var r);
+    if args.len(&ast) > 0 {
+        release_values.push(var r, args.get_or_panic(&ast, 0));
     }
-    let release_args = try ast.add_expression_list(move release_values);
+    let release_args = ast.add_expression_list(var r, move release_values);
     return ConstructBuilder {
         statements: move statements,
         values: move values,
@@ -3583,16 +3655,16 @@ fn begin_construct(
     };
 }
 
-fn (self: &var ConstructBuilder) add_field(
-    allocator: Allocator,
-    ast: &var Ast,
+fn (var self: ConstructBuilder) add_field(
+    var r: mem::Region,
+    var ast: Ast,
     owner: []u8,
     field: &ConstructField,
     args: ExpressionList,
     owners: &map::Map<[]u8, bool>
-) -> !void {
-    let built = try add_construct_field(allocator,
-        ast,
+) -> void {
+    let built = add_construct_field(var r,
+        var ast,
         owner,
         self.worker_name,
         self.cleanup_method,
@@ -3601,21 +3673,20 @@ fn (self: &var ConstructBuilder) add_field(
         args,
         owners
     );
-    try self.statements.append(allocator, built.statement);
+    self.statements.push(var r, built.statement);
     if built.cleanup |cleanup| {
-        try self.statements.append(allocator, cleanup);
+        self.statements.push(var r, cleanup);
     }
-    try self.values.append(allocator, built.field);
+    self.values.push(var r, built.field);
     return;
 }
 
 fn finish_construct(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     builder: ConstructBuilder
-) -> !ConstructResult {
-    errdefer builder.deinit(allocator);
-    let literal = try ast.add_expression(ExpressionNode::StructLiteral(StructLiteralExpr {
+) -> ConstructResult {
+    let literal = ast.add_expression(var r, ExpressionNode::StructLiteral(StructLiteralExpr {
         type_name: builder.type_name,
         fields: move builder.values,
         span: zero_span()
@@ -3627,49 +3698,45 @@ fn finish_construct(
 }
 
 pub fn construct_expansion(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner: []u8,
     worker: []u8,
     fields: &array::Array<ConstructField>,
     args: ExpressionList,
     owners: &map::Map<[]u8, bool>
-) -> !ConstructResult {
-    var builder = try begin_construct(allocator, ast, owner, worker, fields.len(), args
-    );
-    errdefer builder.deinit(allocator);
+) -> ConstructResult {
+    var builder = begin_construct(var r, var ast, owner, worker, fields.len(), args);
     var index = 0;
     while fields.at(index) |field| {
-        try builder.add_field(allocator, ast, owner, field, args, owners);
+        builder.add_field(var r, var ast, owner, field, args, owners);
         index = index + 1;
     }
-    return finish_construct(allocator, ast, move builder);
+    return finish_construct(var r, var ast, move builder);
 }
 
 pub fn construct_expansion_from_names(
-    allocator: Allocator,
-    ast: &var Ast,
+    var r: mem::Region,
+    var ast: Ast,
     owner: []u8,
     worker: []u8,
     names: &array::Array<string::String>,
     type_names: &array::Array<string::String>,
     args: ExpressionList,
     owners: &map::Map<[]u8, bool>
-) -> !ConstructResult {
-    var builder = try begin_construct(allocator, ast, owner, worker, names.len(), args
-    );
-    errdefer builder.deinit(allocator);
+) -> ConstructResult {
+    var builder = begin_construct(var r, var ast, owner, worker, names.len(), args);
     var index = 0;
     while names.at(index) |retained_name| {
         let name = retained_name.as_bytes();
         if type_names.at(index) |retained_type_name| {
             let type_name = retained_type_name.as_bytes();
             let field = ConstructField { name: name, type_name: type_name };
-            try builder.add_field(allocator, ast, owner, &field, args, owners);
+            builder.add_field(var r, var ast, owner, &field, args, owners);
         }
         index = index + 1;
     }
-    return finish_construct(allocator, ast, move builder);
+    return finish_construct(var r, var ast, move builder);
 }
 
 pub fn marker_value(ast: &Ast, value: Expression) -> ?Expression {
@@ -3682,46 +3749,46 @@ pub fn marker_value(ast: &Ast, value: Expression) -> ?Expression {
 }
 
 pub fn append_static_expr_text(
-    allocator: Allocator,
+    var r: mem::Region,
     tree: &Ast,
     expression: Expression,
-    out: &var string::String
-) -> !bool {
+    var out: string::String
+) -> bool {
     match tree.expressions.at(expression.node) {
         Int(value) => {
-            try append_retained_text(allocator, out, tree.texts.at(value.value.node));
+            append_retained_text(var r, var out, tree.texts.at(value.value.node));
             return true;
         },
         Ident(value) => {
-            try append_retained_text(allocator, out, tree.texts.at(value.name.node));
+            append_retained_text(var r, var out, tree.texts.at(value.name.node));
             return true;
         },
         Prefix(value) => {
             if !static_text_equal(tree, value.operator, "-") {
                 return false;
             }
-            try out.append_bytes(allocator, "(0 - ");
-            if !try append_static_expr_text(allocator, tree, value.right, out) {
+            out.append_bytes_in(var r, "(0 - ");
+            if !append_static_expr_text(var r, tree, value.right, var out) {
                 return false;
             }
-            try out.append_bytes(allocator, ")");
+            out.append_bytes_in(var r, ")");
             return true;
         },
         Binary(value) => {
             if !is_static_expr_operator(tree, value.operator) {
                 return false;
             }
-            try out.append_bytes(allocator, "(");
-            if !try append_static_expr_text(allocator, tree, value.left, out) {
+            out.append_bytes_in(var r, "(");
+            if !append_static_expr_text(var r, tree, value.left, var out) {
                 return false;
             }
-            try out.append_bytes(allocator, " ");
-            try append_retained_text(allocator, out, tree.texts.at(value.operator.node));
-            try out.append_bytes(allocator, " ");
-            if !try append_static_expr_text(allocator, tree, value.right, out) {
+            out.append_bytes_in(var r, " ");
+            append_retained_text(var r, var out, tree.texts.at(value.operator.node));
+            out.append_bytes_in(var r, " ");
+            if !append_static_expr_text(var r, tree, value.right, var out) {
                 return false;
             }
-            try out.append_bytes(allocator, ")");
+            out.append_bytes_in(var r, ")");
             return true;
         },
         _ => return false,

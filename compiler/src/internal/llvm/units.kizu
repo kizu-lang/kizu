@@ -1,4 +1,3 @@
-import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import compiler::internal::typ;
@@ -24,126 +23,101 @@ pub enum Split {
 }
 
 pub fn emit_units(
-    allocator: Allocator,
-    module: &var ir::Module,
+    var r: mem::Region,
+    var module: ir::Module,
     darwin: bool,
     arch: Arch,
     split: Split,
-    units: &var array::Array<Unit>
+    var units: array::Array<Unit>
 ) -> !?diagnostic::Diagnostic {
-    return emit_units_for_cpu(allocator, module, darwin, arch, "", split, units);
+    return emit_units_for_cpu(var r, var module, darwin, arch, "", split, var units);
 }
 
 pub fn emit_units_for_cpu(
-    allocator: Allocator,
-    module: &var ir::Module,
+    var r: mem::Region,
+    var module: ir::Module,
     darwin: bool,
     arch: Arch,
     cpu: []u8,
     split: Split,
-    units: &var array::Array<Unit>
+    var units: array::Array<Unit>
 ) -> !?diagnostic::Diagnostic {
     if split == Split::Whole {
-        var text = string::new(allocator);
-        errdefer text.deinit(allocator);
-        if try emit_for_native_target(allocator, module, &var text, darwin, arch, cpu) |failed| {
-            text.deinit(allocator);
+        var text = string::in_region(var r);
+        if try emit_for_native_target(var r, var module, var text, darwin, arch, cpu) |failed| {
             return move failed;
         }
-        try append_unit(allocator, units, "", move text);
+        append_unit(var r, var units, "", move text);
         return null;
     }
-    var error_message = string::new(allocator);
-    defer error_message.deinit(allocator);
-    var has_error = false;
-    region r(mem::allocator_backing(allocator)) {
-        var whole = try new_emitter(var r, allocator, var module, darwin, arch, cpu);
-        if try whole.validate_foreign_boundary(var r, module) |failed| {
-            defer failed.deinit(allocator);
-            try copy_diagnostic_text(allocator, var error_message, failed);
-            has_error = true;
+    var whole = try new_emitter(var r, var module, darwin, arch, cpu);
+    if try whole.validate_foreign_boundary(var r, module) |failed| {
+        return move failed;
+    }
+    if try whole.validate_module_types(var r, module) |failed| {
+        return move failed;
+    }
+    let error_names = try whole.needs_error_name_table(var r, module);
+    var program = module.functions.clone_in(var r);
+    var plans = try partition_units(var r, module);
+    let lto = split == Split::PerModuleLTO;
+    var shared = map::in_region<i64, bool>(var r);
+    if lto {
+        try shared_functions(var r, module, plans, var shared);
+    }
+    var plan_index = 0;
+    while plans.at(plan_index) |plan| {
+        plan_index = plan_index + 1;
+        try module.replace_functions(plan.functions);
+        var text = string::in_region(var r);
+        region unit_r(r) {
+            var emitter = try new_emitter(var unit_r, var module, darwin, arch, cpu);
+            emitter.split = true;
+            emitter.program_unit = ir::is_empty(plan.module);
+            emitter.program_error_names = error_names;
+            emitter.lto = lto;
+            var shared_index = 0;
+            while shared.key_at(shared_index) |name| {
+                shared_index = shared_index + 1;
+                let _ = emitter.shared.put(var unit_r, name, true);
+            }
+            var function_index = 0;
+            while program.get(function_index) |function| {
+                function_index = function_index + 1;
+                emitter.program_functions.push(var unit_r, function);
+            }
+            var unit_text = string::in_region(var unit_r);
+            if try emitter.finish(var unit_r, module, var unit_text) |failed| {
+                try module.replace_functions(program);
+                return failed.clone_in(var r);
+            }
+            text.append_string_in(var r, unit_text);
         }
-        if !has_error {
-            if try whole.validate_module_types(var r, module) |failed| {
-                defer failed.deinit(allocator);
-                try copy_diagnostic_text(allocator, var error_message, failed);
-                has_error = true;
-            }
-        }
-        if !has_error {
-            let error_names = try whole.needs_error_name_table(var r, module);
-            var program = module.functions.clone_in(var r);
-            var plans = try partition_units(var r, module);
-            let lto = split == Split::PerModuleLTO;
-            var shared = map::in_region<i64, bool>(var r);
-            if lto {
-                try shared_functions(var r, module, plans, var shared);
-            }
-            var plan_index = 0;
-            while plans.at(plan_index) |plan| {
-                plan_index = plan_index + 1;
-                try replace_functions(allocator, module, &plan.functions);
-                var text = string::new(allocator);
-                errdefer text.deinit(allocator);
-                region unit_r(r) {
-                    var emitter = try new_emitter(var unit_r, allocator, var module, darwin, arch, cpu);
-                    emitter.split = true;
-                    emitter.program_unit = ir::is_empty(plan.module);
-                    emitter.program_error_names = error_names;
-                    emitter.lto = lto;
-                    var shared_index = 0;
-                    while shared.key_at(shared_index) |name| {
-                        shared_index = shared_index + 1;
-                        let _ = emitter.shared.put(var unit_r, name, true);
-                    }
-                    var function_index = 0;
-                    while program.get(function_index) |function| {
-                        function_index = function_index + 1;
-                        emitter.program_functions.push(var unit_r, function);
-                    }
-                    if try emitter.finish(var unit_r, module, &var text) |failed| {
-                        defer failed.deinit(allocator);
-                        try copy_diagnostic_text(allocator, var error_message, failed);
-                        has_error = true;
-                    }
-                }
-                if has_error {
-                    text.deinit(allocator);
-                    break;
-                } else {
-                    let path = ir::name_text(&module.names, plan.module);
-                    let path_bytes = path.as_bytes();
-                    if lto {
-                        var copied = string::new(allocator);
-                        errdefer copied.deinit(allocator);
-                        try append_unit_source_file(allocator, path_bytes, &var copied);
-                        try copied.append_string(allocator, &text);
-                        text.deinit(allocator);
-                        try append_unit(allocator, units, path_bytes, move copied);
-                    } else {
-                        try append_unit(allocator, units, path_bytes, move text);
-                    }
-                }
-            }
-            try replace_functions(allocator, module, &program);
+        let path = ir::name_text(&module.names, plan.module);
+        let path_bytes = path.as_bytes();
+        if lto {
+            var copied = string::in_region(var r);
+            append_unit_source_file(var r, path_bytes, var copied);
+            copied.append_string_in(var r, text);
+            append_unit(var r, var units, path_bytes, move copied);
+        } else {
+            append_unit(var r, var units, path_bytes, move text);
         }
     }
-    if has_error {
-        let bytes = error_message.as_bytes();
-        return try diagnostic::from_text(allocator, diagnostic::Severity::Error, ast::zero_span(), bytes);
-    }
+    try module.replace_functions(program);
     return null;
 }
 
-fn append_unit_source_file(allocator: Allocator, path: []u8, out: &var string::String) -> !void {
-    try out.append_bytes(allocator,
+fn append_unit_source_file(var r: mem::Region, path: []u8, var out: string::String) -> void {
+    out.append_bytes_in(var r,
         \\source_filename = "kizu-unit:
     );
-    try out.append_bytes(allocator, path);
-    try out.append_bytes(allocator,
+    out.append_bytes_in(var r, path);
+    out.append_bytes_in(var r,
         \\"
     );
-    return out.append_byte(allocator, '\n');
+    out.append_byte_in(var r, '\n');
+    return;
 }
 
 fn shared_functions(var r: mem::Region, let module: ir::Module, let plans: array::Array<UnitPlan>, var shared: map::Map<i64, bool>) -> !void {
@@ -201,27 +175,13 @@ fn insert_address_taken(var r: mem::Region, let module: ir::Module, let node: ir
 }
 
 fn append_unit(
-    allocator: Allocator,
-    units: &var array::Array<Unit>,
+    var r: mem::Region,
+    var units: array::Array<Unit>,
     path: []u8,
     text: string::String
-) -> !void {
-    errdefer text.deinit(allocator);
-    let module = try string::from_bytes(allocator, path);
-    return units.append(allocator, Unit { module: move module, text: move text });
-}
-
-fn replace_functions(
-    allocator: Allocator,
-    module: &var ir::Module,
-    functions: &array::Array<ir::Function>
-) -> !void {
-    module.functions.clear(allocator);
-    var index = 0;
-    while functions.get(index) |function| {
-        index = index + 1;
-        try module.functions.append(allocator, function);
-    }
+) -> void {
+    let module = string::from_bytes_in(var r, path);
+    units.push(var r, Unit { module: move module, text: move text });
     return;
 }
 
@@ -554,10 +514,8 @@ fn (var self: Emitter) visit_scope_type(var r: mem::Region, let module: ir::Modu
     let bytes = retained.as_bytes();
     try self.add_scoped_type(var r, module, var visited, bytes);
     region scratch(r) {
-        let alloc = mem::region_allocator(&var scratch);
-        var types = typ::new(alloc);
-        defer types.deinit(alloc);
-        let parsed = try types.parse(bytes);
+        var types = typ::new(var scratch);
+        let parsed = try types.parse(var scratch, bytes);
         return self.add_scoped_nodes(var r, module, types, var visited, parsed);
     }
 }

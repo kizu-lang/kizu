@@ -3,7 +3,6 @@ import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import compiler::internal::llvm;
 import compiler::internal::ownership;
-import compiler::internal::pool;
 import compiler::internal::project;
 import compiler::internal::source;
 import compiler::internal::stdtarget;
@@ -103,10 +102,11 @@ fn append_llvm_failure(
     out: &var string::String
 ) -> !void {
     try out.append_bytes(allocator, prefix);
-    let text = try failed.error(allocator, sources);
-    defer text.deinit(allocator);
-    let bytes = text.as_bytes();
-    return append_folded_llvm_line(allocator, out, bytes);
+    region scratch(mem::allocator_backing(allocator)) {
+        let text = failed.error_in(var scratch, sources);
+        let bytes = text.as_bytes();
+        return append_folded_llvm_line(allocator, out, bytes);
+    }
 }
 
 fn emit_llvm_section(
@@ -117,14 +117,14 @@ fn emit_llvm_section(
 ) -> !void {
     let dropped = try keep_user_functions(allocator, module);
     defer dropped.deinit(allocator);
-    var emitted = string::new(allocator);
-    defer emitted.deinit(allocator);
-    if try llvm::emit(allocator, module, &var emitted) |failed| {
-        defer failed.deinit(allocator);
-        try append_llvm_failure(allocator, sources, &failed, "// ", out);
-    } else {
-        let emitted_bytes = emitted.as_bytes();
-        try append_emitted(allocator, out, emitted_bytes);
+    region emit_r(mem::allocator_backing(allocator)) {
+        var emitted = string::in_region(var emit_r);
+        if try llvm::emit(var emit_r, var module, var emitted) |failed| {
+            try append_llvm_failure(allocator, sources, &failed, "// ", out);
+        } else {
+            let emitted_bytes = emitted.as_bytes();
+            try append_emitted(allocator, out, emitted_bytes);
+        }
     }
     return restore_functions(allocator, module, &dropped);
 }
@@ -145,34 +145,28 @@ fn append_check_failure(
 
 fn render_llvm_case(
     io: Io,
+    var r: mem::Region,
     allocator: Allocator,
-    std_cache: &project::StdCache,
+    let std_cache: project::StdCache,
     input: []u8
 ) -> !string::String {
     var out = string::new(allocator);
     errdefer out.deinit(allocator);
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
-    var loader = try project::new_loader(io, allocator, "lib/kizu");
-    defer loader.deinit(allocator);
-    let loaded = try loader.load_source_cached(&var tree, "", input, std_cache);
+    var tree = ast::new(var r);
+    var loader = project::new_loader(io, var r, "lib/kizu");
+    let loaded = try loader.load_source_cached(var r, &var tree, "", input, std_cache);
     match loaded {
         Error(failed) => {
-            defer failed.deinit(allocator);
             try append_check_failure(allocator, &loader.sources, &failed, &var out);
             return move out;
         },
         Program(program) => {
-            defer program.deinit(allocator);
-            if try types::check(allocator, &var tree, &program) |failed| {
-                defer failed.deinit(allocator);
+            if try types::check_in_region(var r, var tree, program) |failed| {
                 try append_check_failure(allocator, &loader.sources, &failed, &var out);
                 return move out;
             }
-            var checker = try ownership::new_checker(allocator, &tree, &program);
-            defer checker.deinit(allocator);
-            if try checker.check_program(&var tree, &program) |failed| {
-                defer failed.deinit(allocator);
+            var checker = ownership::new_checker(var r, tree, program);
+            if try checker.check_program(var r, var tree, program) |failed| {
                 try append_check_failure(allocator, &loader.sources, &failed, &var out);
                 return move out;
             }
@@ -180,8 +174,7 @@ fn render_llvm_case(
             defer lowerer.deinit(allocator);
             try out.append_bytes(allocator, "// emit:");
             try out.append_byte(allocator, '\n');
-            if try lowerer.lower(&var tree, &program, &std_cache.error_codes, &loader.sources) |failed| {
-                defer failed.deinit(allocator);
+            if try lowerer.lower(var r, &var tree, &program, &std_cache.error_codes, &loader.sources) |failed| {
                 try append_llvm_failure(allocator, &loader.sources, &failed, "// ", &var out);
                 try out.append_bytes(allocator, "// opt:");
                 try out.append_byte(allocator, '\n');
@@ -191,8 +184,7 @@ fn render_llvm_case(
             try emit_llvm_section(allocator, &loader.sources, &var lowerer.module, &var out);
             try out.append_bytes(allocator, "// opt:");
             try out.append_byte(allocator, '\n');
-            if try ir::optimize(allocator, &var lowerer.module, stdtarget::host()) |failed| {
-                defer failed.deinit(allocator);
+            if try ir::optimize_in_region(var r, var lowerer.module, stdtarget::host()) |failed| {
                 try append_llvm_failure(allocator, &loader.sources, &failed, "// ", &var out);
                 return move out;
             }
@@ -202,16 +194,14 @@ fn render_llvm_case(
     }
 }
 
-fn run_llvm_corpus(io: Io, allocator: Allocator) -> !void {
-    let cached = try project::load_std_cache(io, allocator, "lib/kizu");
+fn run_llvm_corpus(io: Io, var r: mem::Region, allocator: Allocator) -> !void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
     match cached {
-        Error(failed) => {
-            defer failed.deinit(allocator);
+        Error(_) => {
             try io::write_stderr_line(io, "std cache could not be read");
             testing::expect(false);
         },
         Cache(std_cache) => {
-            defer std_cache.deinit(allocator);
             var entries = try fs::read_dir(io, allocator, "compiler/tests/llvm");
             defer entries.deinit(allocator);
             var cases = 0;
@@ -230,7 +220,7 @@ fn run_llvm_corpus(io: Io, allocator: Allocator) -> !void {
                 if split_llvm_case(bytes) |cut| {
                     let input = bytes[0..cut];
                     let want = bytes[cut + mem::len(llvm_marker())..mem::len(bytes)];
-                    let got = try render_llvm_case(io, allocator, &std_cache, input);
+                    let got = try render_llvm_case(io, var r, allocator, std_cache, input);
                     defer got.deinit(allocator);
                     let got_bytes = got.as_bytes();
                     if !mem::equal_bytes(want, got_bytes) {
@@ -255,8 +245,10 @@ fn run_llvm_corpus(io: Io, allocator: Allocator) -> !void {
 }
 
 test "llvm corpus emits like the shipping compiler" {
-    var mem_pool = try pool::new(mem::page_allocator());
-    defer mem_pool.deinit(mem::page_allocator());
-    let allocator = pool::allocator_of(&var mem_pool);
-    return run_llvm_corpus(io::blocking(), allocator);
+    region r(mem::page_backing()) {
+        region alloc_r(r) {
+            let allocator = mem::region_allocator(&var alloc_r);
+            return run_llvm_corpus(io::blocking(), var r, allocator);
+        }
+    }
 }

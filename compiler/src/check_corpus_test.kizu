@@ -1,7 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::ownership;
-import compiler::internal::pool;
 import compiler::internal::project;
 import compiler::internal::types;
 import std::array;
@@ -79,40 +78,35 @@ fn text_starts_with_std(tree: &ast::Ast, text: ast::Text) -> bool {
 
 fn render_load_section(
     io: Io,
+    var r: mem::Region,
     allocator: Allocator,
-    std_cache: &project::StdCache,
+    let std_cache: project::StdCache,
     input: []u8
 ) -> !string::String {
     var out = string::new(allocator);
     errdefer out.deinit(allocator);
     try out.append_bytes(allocator, "// load:");
     try out.append_byte(allocator, '\n');
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
-    var loader = try project::new_loader(io, allocator, "lib/kizu");
-    defer loader.deinit(allocator);
+    var tree = ast::new(var r);
+    var loader = project::new_loader(io, var r, "lib/kizu");
     loader.std_signatures_only = true;
-    let loaded = try loader.load_source_cached(&var tree, "", input, std_cache);
+    let loaded = try loader.load_source_cached(var r, &var tree, "", input, std_cache);
     match loaded {
         Error(failed) => {
-            defer failed.deinit(allocator);
-            let text = try failed.error(allocator, &loader.sources);
-            defer text.deinit(allocator);
+            let text = failed.error_in(var r, &loader.sources);
             try out.append_bytes(allocator, "// ");
             let bytes = text.as_bytes();
             try append_folded_line(allocator, &var out, bytes);
             return move out;
         },
         Program(program) => {
-            defer program.deinit(allocator);
             var index = 0;
             while program.declarations.at(index) |declaration| {
                 index = index + 1;
                 if is_std_declaration(&tree, declaration.*) {
                     continue;
                 }
-                let rendered = try ast::render_declaration(allocator, &tree, declaration.*);
-                defer rendered.deinit(allocator);
+                let rendered = ast::render_declaration(var r, &tree, declaration.*);
                 let bytes = rendered.as_bytes();
                 try out.append_bytes(allocator, "// ");
                 var byte_index = 0;
@@ -139,14 +133,14 @@ fn append_check_section(
 ) -> !void {
     try out.append_bytes(allocator, "// check:");
     try out.append_byte(allocator, '\n');
-    var diagnostics = try types::check_all(allocator, tree, program);
-    defer diagnostics.deinit(allocator);
-    if diagnostics.len() == 0 {
-        var moves = try ownership::check_all(allocator, tree, program);
-        defer moves.deinit(allocator);
-        return append_diagnostic_lines(allocator, out, &moves);
+    region r(mem::allocator_backing(allocator)) {
+        var diagnostics = try types::check_all_in_region(var r, var tree, program);
+        if diagnostics.len() == 0 {
+            var moves = try ownership::check_all_in_region(var r, var tree, program);
+            return append_diagnostic_lines(allocator, out, &moves);
+        }
+        return append_diagnostic_lines(allocator, out, &diagnostics);
     }
-    return append_diagnostic_lines(allocator, out, &diagnostics);
 }
 
 fn append_diagnostic_lines(allocator: Allocator,
@@ -223,16 +217,14 @@ fn append_diagnostic_line(allocator: Allocator,
     return;
 }
 
-fn run_check_corpus(io: Io, allocator: Allocator) -> !void {
-    let cached = try project::load_std_cache(io, allocator, "lib/kizu");
+fn run_check_corpus(io: Io, var r: mem::Region, allocator: Allocator) -> !void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
     match cached {
-        Error(failed) => {
-            defer failed.deinit(allocator);
+        Error(_) => {
             try io::write_stderr_line(io, "std cache could not be read");
             testing::expect(false);
         },
         Cache(std_cache) => {
-            defer std_cache.deinit(allocator);
             var entries = try fs::read_dir(io, allocator, "compiler/tests/check");
             defer entries.deinit(allocator);
             var cases = 0;
@@ -251,7 +243,7 @@ fn run_check_corpus(io: Io, allocator: Allocator) -> !void {
                 if split_check_case(bytes) |cut| {
                     let input = bytes[0..cut];
                     let want = bytes[cut + mem::len(check_marker())..mem::len(bytes)];
-                    let got = try render_load_section(io, allocator, &std_cache, input);
+                    let got = try render_load_section(io, var r, allocator, std_cache, input);
                     defer got.deinit(allocator);
                     let got_bytes = got.as_bytes();
                     if !mem::equal_bytes(want, got_bytes) {
@@ -276,8 +268,10 @@ fn run_check_corpus(io: Io, allocator: Allocator) -> !void {
 }
 
 test "check corpus loads and checks like the shipping compiler" {
-    var mem_pool = try pool::new(mem::page_allocator());
-    defer mem_pool.deinit(mem::page_allocator());
-    let allocator = pool::allocator_of(&var mem_pool);
-    return run_check_corpus(io::blocking(), allocator);
+    region r(mem::page_backing()) {
+        region alloc_r(r) {
+            let allocator = mem::region_allocator(&var alloc_r);
+            return run_check_corpus(io::blocking(), var r, allocator);
+        }
+    }
 }

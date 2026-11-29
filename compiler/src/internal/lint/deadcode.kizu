@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
 import compiler::internal::manifest;
 import compiler::internal::project;
 import compiler::internal::source;
@@ -8,7 +9,6 @@ import compiler::internal::stdtarget;
 import compiler::internal::typ;
 import compiler::internal::types;
 import std::array;
-import std::fs;
 import std::map;
 import std::mem;
 import std::string;
@@ -65,7 +65,6 @@ struct FixRemoval {
 }
 
 struct DeadCodeAnalyzer {
-    allocator: Allocator,
     decls: array::Array<TopDecl>,
     by_qualified: map::Map<[]u8, i64>,
     by_selection: map::Map<i64, map::Map<i64, i64>>,
@@ -78,9 +77,8 @@ struct DeadCodeAnalyzer {
     reachable: array::Array<bool>,
 }
 
-fn new_dead_code_analyzer(allocator: Allocator, var r: mem::Region) -> DeadCodeAnalyzer {
+fn new_dead_code_analyzer(var r: mem::Region) -> DeadCodeAnalyzer {
     return DeadCodeAnalyzer {
-        allocator: allocator,
         decls: array::in_region<TopDecl>(var r),
         by_qualified: map::in_region<[]u8, i64>(var r),
         by_selection: map::in_region<i64, map::Map<i64, i64>>(var r),
@@ -135,7 +133,6 @@ fn decl_has_static_params(signature: &ast::FunctionSignature) -> bool {
 
 fn collect_orphaned_import_removals(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     loader_sources: &source::SourceMap,
     parse_diagnostics: &array::Array<diagnostic::Diagnostic>,
@@ -155,7 +152,7 @@ fn collect_orphaned_import_removals(
         let sid = diag.span.source orelse continue;
         if loader_sources.at(sid) |entry| {
             let entry_path = entry.path.as_bytes();
-            let canon = try canonical_path_in(io, allocator, var r, entry_path);
+            let canon = try canonical_path_in(io, var r, entry_path);
             let canon_bytes = canon.as_bytes();
             if modified_files.contains(canon_bytes) {
                 let path_copy = string::from_bytes_in(var r, entry_path);
@@ -169,9 +166,21 @@ fn collect_orphaned_import_removals(
     return;
 }
 
+fn load_package_graph(
+    var r: mem::Region,
+    var loader: project::Loader,
+    tree: &var ast::Ast,
+    let graph: project::Graph,
+    is_std_pkg: bool
+) -> !project::LoadResult {
+    if is_std_pkg {
+        return loader.load_std_package(var r, tree, graph, true);
+    }
+    return loader.load_test_program(var r, tree, graph);
+}
+
 fn analyze_package_dead_code(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     lib_dir: []u8,
     pkg_root: []u8,
@@ -181,11 +190,10 @@ fn analyze_package_dead_code(
     diagnostics: &var array::Array<diagnostic::Diagnostic>,
     var removals: array::Array<FixRemoval>
 ) -> !void {
-    let manifest_path = try join_path_in(allocator, var r, pkg_root, "kizu.toml");
+    let manifest_path = join_path_in(var r, pkg_root, "kizu.toml");
     let manifest_bytes = manifest_path.as_bytes();
-    let manifest_text = fs::read_file(io, allocator, manifest_bytes, mem::Limit::Unlimited) catch
+    let manifest_text = fsutil::read_file(io, var r, manifest_bytes, mem::Limit::Unlimited) catch
         return;
-    defer manifest_text.deinit(allocator);
     let manifest_text_bytes = manifest_text.as_bytes();
     let parsed_manifest = manifest::parse_std_manifest_in(var r, manifest_text_bytes);
     match parsed_manifest {
@@ -193,37 +201,22 @@ fn analyze_package_dead_code(
         Manifest(found) => {
             let pkg_name = found.package_name.as_bytes();
             let is_std_pkg = mem::equal_bytes(pkg_name, "std");
-            var tree = ast::new(allocator);
-            defer tree.deinit(allocator);
+            var tree = ast::new(var r);
             tree.locate_names = true;
-            var loader = try project::new_loader(io, allocator, lib_dir);
-            defer loader.deinit(allocator);
+            var loader = project::new_loader(io, var r, lib_dir);
             let resolved = try project::resolve_modules(
-                io, allocator, pkg_root, &found, &var loader.inputs
+                io, var r, pkg_root, found, var loader.inputs
             );
             match resolved {
-                Error(failed) => {
-                    failed.deinit(allocator);
-                    return;
-                },
+                Error(_) => return,
                 Graph(graph) => {
-                    defer graph.deinit(allocator);
-                    let loaded = if is_std_pkg {
-                        try loader.load_std_package(&var tree, &graph, true)
-                    } else {
-                        try loader.load_test_program(&var tree, &graph)
-                    };
+                    let loaded = try load_package_graph(var r, var loader, &var tree, graph, is_std_pkg);
                     match loaded {
-                        Error(failed) => {
-                            failed.deinit(allocator);
-                            return;
-                        },
+                        Error(_) => return,
                         Program(program) => {
-                            defer program.deinit(allocator);
                             if !collect_diagnostics {
                                 try collect_orphaned_import_removals(
                                     io,
-                                    allocator,
                                     var r,
                                     &loader.sources,
                                     &loader.parse_diagnostics,
@@ -233,7 +226,6 @@ fn analyze_package_dead_code(
                             }
                             try analyze_loaded_program(
                                 io,
-                                allocator,
                                 var r,
                                 &var tree,
                                 &program,
@@ -257,67 +249,115 @@ fn analyze_package_dead_code(
 
 fn analyze_standalone_dead_code(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     lib_dir: []u8,
     file: []u8,
-    std_cache: &array::Array<project::StdCache>,
     let requested_sources: map::Map<[]u8, source::SourceId>,
     let modified_files: map::Map<[]u8, bool>,
     collect_diagnostics: bool,
     diagnostics: &var array::Array<diagnostic::Diagnostic>,
     var removals: array::Array<FixRemoval>
 ) -> !void {
-    let text = fs::read_file(io, allocator, file, mem::Limit::Unlimited) catch
+    let text = fsutil::read_file(io, var r, file, mem::Limit::Unlimited) catch
         return;
-    defer text.deinit(allocator);
     let text_bytes = text.as_bytes();
-    var tree = ast::new(allocator);
-    defer tree.deinit(allocator);
+    var tree = ast::new(var r);
     tree.locate_names = true;
-    var loader = try project::new_loader(io, allocator, lib_dir);
-    defer loader.deinit(allocator);
-    let loaded = if std_cache.at(0) |cached| {
-        try loader.load_source_cached(&var tree, file, text_bytes, cached)
-    } else {
-        try loader.load_source(&var tree, file, text_bytes)
-    };
+    var loader = project::new_loader(io, var r, lib_dir);
+    let loaded = try loader.load_source(var r, &var tree, file, text_bytes);
     match loaded {
-        Error(failed) => {
-            failed.deinit(allocator);
-            return;
-        },
-        Program(program) => {
-            defer program.deinit(allocator);
-            if !collect_diagnostics {
-                try collect_orphaned_import_removals(
-                    io,
-                    allocator,
-                    var r,
-                    &loader.sources,
-                    &loader.parse_diagnostics,
-                    modified_files,
-                    var removals
-                );
-            }
-            try analyze_loaded_program(
-                io,
-                allocator,
-                var r,
-                &var tree,
-                &program,
-                &loader.sources,
-                "",
-                false,
-                false,
-                requested_sources,
-                collect_diagnostics,
-                diagnostics,
-                var removals
-            );
-            return;
-        },
+        Error(_) => return,
+        Program(program) => return finish_standalone_dead_code(
+            io,
+            var r,
+            &var tree,
+            &program,
+            &loader.sources,
+            &loader.parse_diagnostics,
+            requested_sources,
+            modified_files,
+            collect_diagnostics,
+            diagnostics,
+            var removals
+        ),
     }
+}
+
+fn analyze_standalone_dead_code_cached(
+    io: Io,
+    var r: mem::Region,
+    lib_dir: []u8,
+    file: []u8,
+    let cached: project::StdCache,
+    let requested_sources: map::Map<[]u8, source::SourceId>,
+    let modified_files: map::Map<[]u8, bool>,
+    collect_diagnostics: bool,
+    diagnostics: &var array::Array<diagnostic::Diagnostic>,
+    var removals: array::Array<FixRemoval>
+) -> !void {
+    let text = fsutil::read_file(io, var r, file, mem::Limit::Unlimited) catch
+        return;
+    let text_bytes = text.as_bytes();
+    var tree = ast::new(var r);
+    tree.locate_names = true;
+    var loader = project::new_loader(io, var r, lib_dir);
+    let loaded = try loader.load_source_cached(var r, &var tree, file, text_bytes, cached);
+    match loaded {
+        Error(_) => return,
+        Program(program) => return finish_standalone_dead_code(
+            io,
+            var r,
+            &var tree,
+            &program,
+            &loader.sources,
+            &loader.parse_diagnostics,
+            requested_sources,
+            modified_files,
+            collect_diagnostics,
+            diagnostics,
+            var removals
+        ),
+    }
+}
+
+fn finish_standalone_dead_code(
+    io: Io,
+    var r: mem::Region,
+    tree: &var ast::Ast,
+    program: &ast::Program,
+    loader_sources: &source::SourceMap,
+    parse_diagnostics: &array::Array<diagnostic::Diagnostic>,
+    let requested_sources: map::Map<[]u8, source::SourceId>,
+    let modified_files: map::Map<[]u8, bool>,
+    collect_diagnostics: bool,
+    diagnostics: &var array::Array<diagnostic::Diagnostic>,
+    var removals: array::Array<FixRemoval>
+) -> !void {
+    if !collect_diagnostics {
+        try collect_orphaned_import_removals(
+            io,
+            var r,
+            loader_sources,
+            parse_diagnostics,
+            modified_files,
+            var removals
+        );
+    }
+    try analyze_loaded_program(
+        io,
+        var r,
+        tree,
+        program,
+        loader_sources,
+        "",
+        false,
+        false,
+        requested_sources,
+        collect_diagnostics,
+        diagnostics,
+        var removals
+    );
+    return;
 }
 
 fn program_has_gpu_kernel(tree: &ast::Ast, program: &ast::Program) -> bool {
@@ -340,7 +380,6 @@ fn program_has_gpu_kernel(tree: &ast::Ast, program: &ast::Program) -> bool {
 
 fn analyze_loaded_program(
     io: Io,
-    allocator: Allocator,
     var r: mem::Region,
     tree: &var ast::Ast,
     program: &ast::Program,
@@ -354,33 +393,31 @@ fn analyze_loaded_program(
     var removals: array::Array<FixRemoval>
 ) -> !void {
     let target = stdtarget::host();
-    var checked = try types::check_for_lint(allocator, tree, program, target);
-    defer checked.deinit(allocator);
     let has_gpu = program_has_gpu_kernel(tree, program);
-    var gpu_checked = array::new<types::IndexedCheck>(allocator);
-    defer gpu_checked.deinit(allocator);
-    if has_gpu {
-        let gpu_run = try types::check_for_lint(allocator, tree, program, stdtarget::Target::GpuMetal);
-        try gpu_checked.append(allocator, move gpu_run);
-    }
 
     region work(r) {
+        let checked = try types::check_for_lint_in_region(var work, var tree, program, target);
+        var gpu_checked = array::in_region<types::IndexedCheck>(var work);
+        if has_gpu {
+            let gpu_run = try types::check_for_lint_in_region(var work, var tree, program, stdtarget::Target::GpuMetal);
+            gpu_checked.push(var work, move gpu_run);
+        }
         var source_to_caller = map::in_region<i64, source::SourceId>(var work);
         var source_to_path = map::in_region<i64, string::String>(var work);
         for 0..loader_sources.len() |sid| {
             if loader_sources.at(source::SourceId { index: sid }) |entry| {
                 let entry_path = entry.path.as_bytes();
-                let canon = try canonical_path_in(io, allocator, var work, entry_path);
+                let canon = try canonical_path_in(io, var work, entry_path);
                 let canon_bytes = canon.as_bytes();
                 if requested_sources.get(canon_bytes) |caller_id| {
-                    let _ = source_to_caller.put(var work, sid, caller_id);
+                    if source_to_caller.put(var work, sid, caller_id) |_| {}
                     let path_copy = string::from_bytes_in(var work, entry_path);
                     if source_to_path.put(var work, sid, move path_copy) |_| {}
                 }
             }
         }
 
-        var analyzer = new_dead_code_analyzer(allocator, var work);
+        var analyzer = new_dead_code_analyzer(var work);
         analyzer.collect_declarations(var work, tree, program, package_name, is_package, is_std_pkg);
         analyzer.index_member_symbols(var work, &checked.index);
         analyzer.add_semantic_edges(var work, &checked.index);
@@ -406,7 +443,7 @@ fn analyze_loaded_program(
                     }
                     if collect_diagnostics and decl.kind != DeclKind::Impl {
                         let remapped = remap_span(decl.selection, caller_id);
-                        try append_dead_decl_diagnostic(allocator, decl, remapped, diagnostics);
+                        append_dead_decl_diagnostic(var r, decl, remapped, diagnostics);
                     }
                 }
             }
@@ -415,7 +452,7 @@ fn analyze_loaded_program(
 
         if collect_diagnostics {
             try analyzer.check_unused_bindings(
-                var work,
+                var r,
                 tree,
                 program,
                 &checked.index,
@@ -456,35 +493,35 @@ fn (var self: DeadCodeAnalyzer) collect_declarations(
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    let _ = self.public_types.put(var r, bytes, true);
+                    if self.public_types.put(var r, bytes, true) |_| {}
                 }
             },
             Enum(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    let _ = self.public_types.put(var r, bytes, true);
+                    if self.public_types.put(var r, bytes, true) |_| {}
                 }
             },
             Union(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    let _ = self.public_types.put(var r, bytes, true);
+                    if self.public_types.put(var r, bytes, true) |_| {}
                 }
             },
             ErrorSet(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    let _ = self.public_types.put(var r, bytes, true);
+                    if self.public_types.put(var r, bytes, true) |_| {}
                 }
             },
             Contract(value) => {
                 if value.public {
                     let name = tree.texts.at(value.name.node);
                     let bytes = name.as_bytes();
-                    let _ = self.public_types.put(var r, bytes, true);
+                    if self.public_types.put(var r, bytes, true) |_| {}
                 }
             },
             _ => {},
@@ -812,7 +849,7 @@ fn (var self: DeadCodeAnalyzer) add_top_decl(var r: mem::Region, decl: TopDecl) 
     let id = self.decls.len();
     let qualified = decl.qualified.as_bytes();
     if mem::len(qualified) > 0 {
-        let _ = self.by_qualified.put(var r, qualified, id);
+        if self.by_qualified.put(var r, qualified, id) |_| {}
     }
     if decl.kind == DeclKind::Method {
         let short_m = decl.method_name.as_bytes();
@@ -828,7 +865,7 @@ fn (var self: DeadCodeAnalyzer) add_top_decl(var r: mem::Region, decl: TopDecl) 
         if decl.is_deinit {
             let recv = decl.receiver_type.as_bytes();
             if mem::len(recv) > 0 {
-                let _ = self.deinit_by_type.put(var r, recv, id);
+                if self.deinit_by_type.put(var r, recv, id) |_| {}
             }
         }
     }
@@ -858,11 +895,11 @@ fn (var self: DeadCodeAnalyzer) record_selection(
     let sid = span.source orelse return;
     let key = position_key(span.start);
     if self.by_selection.at_mut(sid.index) |table| {
-        let _ = table.put(var r, key, decl_id);
+        if table.put(var r, key, decl_id) |_| {}
         return;
     }
     var table = map::in_region<i64, i64>(var r);
-    let _ = table.put(var r, key, decl_id);
+    if table.put(var r, key, decl_id) |_| {}
     if self.by_selection.put(var r, sid.index, move table) |_| {}
     return;
 }
@@ -1219,9 +1256,8 @@ fn (var self: DeadCodeAnalyzer) walk_type_spelling_edges(
     if self.by_qualified.get(spelling) |to_id| {
         self.add_edge(var r, from_id, to_id);
     }
-    var local_types = typ::new(self.allocator);
-    defer local_types.deinit(self.allocator);
-    let parsed = try local_types.parse(spelling);
+    var local_types = typ::new(var r);
+    let parsed = try local_types.parse(var r, spelling);
     self.walk_typ_edges(var r, from_id, &local_types, parsed);
     return;
 }
@@ -1385,13 +1421,14 @@ fn (var self: DeadCodeAnalyzer) walk_expr_edges(
             try self.walk_expr_edges(var r, tree, from_id, value.callee, unchecked);
             let arg_text = tree.texts.at(value.type_arg.node);
             let arg_bytes = arg_text.as_bytes();
-            if try typ::split_args_optional(self.allocator, arg_bytes) |parts| {
-                defer parts.deinit(self.allocator);
-                var idx = 0;
-                while parts.at(idx) |part| {
-                    idx = idx + 1;
-                    let part_bytes = part.as_bytes();
-                    try self.walk_type_spelling_edges(var r, from_id, part_bytes);
+            region split_r(r) {
+                if typ::split_args_optional(var split_r, arg_bytes) |parts| {
+                    var idx = 0;
+                    while parts.at(idx) |part| {
+                        idx = idx + 1;
+                        let part_bytes = part.as_bytes();
+                        try self.walk_type_spelling_edges(var r, from_id, part_bytes);
+                    }
                 }
             }
         },
@@ -1564,11 +1601,11 @@ fn (var self: DeadCodeAnalyzer) mark_reachable(
 }
 
 fn append_dead_decl_diagnostic(
-    allocator: Allocator,
+    var r: mem::Region,
     decl: &TopDecl,
     span: ast::Span,
     diagnostics: &var array::Array<diagnostic::Diagnostic>
-) -> !void {
+) -> void {
     let kind_label = match decl.kind {
         Function => "function",
         Method => "method",
@@ -1580,32 +1617,28 @@ fn append_dead_decl_diagnostic(
         Const => "const",
         _ => "declaration",
     };
-    var diag = try diagnostic::new(
-        allocator,
+    var message = string::from_bytes_in(var r, "unused private ");
+    message.append_bytes_in(var r, kind_label);
+    message.append_bytes_in(var r, " `");
+    let decl_name = decl.name.as_bytes();
+    message.append_bytes_in(var r, decl_name);
+    message.append_byte_in(var r, '`');
+    let message_bytes = message.as_bytes();
+    var diag = diagnostic::new_in(
+        var r,
         diagnostic::Severity::Error,
         "lint error",
         span,
-        ""
+        message_bytes
     );
-    errdefer diag.deinit(allocator);
-    region tmp(mem::allocator_backing(allocator)) {
-        var message = string::from_bytes_in(var tmp, "unused private ");
-        message.append_bytes_in(var tmp, kind_label);
-        message.append_bytes_in(var tmp, " `");
-        let decl_name = decl.name.as_bytes();
-        message.append_bytes_in(var tmp, decl_name);
-        message.append_byte_in(var tmp, '`');
-        let message_bytes = message.as_bytes();
-        try diag.message.append_bytes(allocator, message_bytes);
-        var help = string::from_bytes_in(var tmp, "remove the unused ");
-        help.append_bytes_in(var tmp, kind_label);
-        if decl.kind != DeclKind::Const and decl.kind != DeclKind::Method {
-            help.append_bytes_in(var tmp, ", or mark it `pub` if it is part of the module API");
-        }
-        let help_bytes = help.as_bytes();
-        try diag.with_help(allocator, help_bytes);
+    var help = string::from_bytes_in(var r, "remove the unused ");
+    help.append_bytes_in(var r, kind_label);
+    if decl.kind != DeclKind::Const and decl.kind != DeclKind::Method {
+        help.append_bytes_in(var r, ", or mark it `pub` if it is part of the module API");
     }
-    return diagnostics.append(allocator, move diag);
+    let help_bytes = help.as_bytes();
+    diag.with_help_in(var r, help_bytes);
+    diagnostics.push(var r, move diag);
 }
 
 fn (let self: DeadCodeAnalyzer) check_unused_bindings(
@@ -1617,7 +1650,6 @@ fn (let self: DeadCodeAnalyzer) check_unused_bindings(
     let source_to_caller: map::Map<i64, source::SourceId>,
     diagnostics: &var array::Array<diagnostic::Diagnostic>
 ) -> !void {
-    let allocator = self.allocator;
     var read_decls = map::in_region<i64, map::Map<i64, bool>>(var r);
     collect_read_references(var r, index, var read_decls);
     if gpu_checked.at(0) |gpu_run| {
@@ -1690,7 +1722,7 @@ fn (let self: DeadCodeAnalyzer) check_unused_bindings(
         }
         mark_span_key(var r, var reported, symbol.selection);
         let remapped = remap_span(symbol.selection, caller_id);
-        try append_unused_binding_diagnostic(allocator, symbol.kind, name, remapped, diagnostics);
+        append_unused_binding_diagnostic(var r, symbol.kind, name, remapped, diagnostics);
     }
     return;
 }
@@ -1719,11 +1751,11 @@ fn mark_span_key(
     let sid = span.source orelse return;
     let key = position_key(span.start);
     if table.at_mut(sid.index) |inner| {
-        let _ = inner.put(var r, key, true);
+        if inner.put(var r, key, true) |_| {}
         return;
     }
     var inner = map::in_region<i64, bool>(var r);
-    let _ = inner.put(var r, key, true);
+    if inner.put(var r, key, true) |_| {}
     if table.put(var r, sid.index, move inner) |_| {}
     return;
 }
@@ -1740,45 +1772,41 @@ fn has_span_key(
 }
 
 fn append_unused_binding_diagnostic(
-    allocator: Allocator,
+    var r: mem::Region,
     kind: types::SymbolKind,
     name: []u8,
     span: ast::Span,
     diagnostics: &var array::Array<diagnostic::Diagnostic>
-) -> !void {
-    var diag = try diagnostic::new(
-        allocator,
+) -> void {
+    var message = string::in_region(var r);
+    if kind == types::SymbolKind::Parameter {
+        message.append_bytes_in(var r, "unused parameter `");
+    } else {
+        message.append_bytes_in(var r, "unused local `");
+    }
+    message.append_bytes_in(var r, name);
+    message.append_byte_in(var r, '`');
+    let message_bytes = message.as_bytes();
+    var diag = diagnostic::new_in(
+        var r,
         diagnostic::Severity::Error,
         "lint error",
         span,
-        ""
+        message_bytes
     );
-    errdefer diag.deinit(allocator);
-    region tmp(mem::allocator_backing(allocator)) {
-        var message = string::in_region(var tmp);
-        if kind == types::SymbolKind::Parameter {
-            message.append_bytes_in(var tmp, "unused parameter `");
-        } else {
-            message.append_bytes_in(var tmp, "unused local `");
-        }
-        message.append_bytes_in(var tmp, name);
-        message.append_byte_in(var tmp, '`');
-        let message_bytes = message.as_bytes();
-        try diag.message.append_bytes(allocator, message_bytes);
-        var help = string::in_region(var tmp);
-        if kind == types::SymbolKind::Parameter {
-            help.append_bytes_in(var tmp, "remove it, or prefix with `_` (`_");
-            help.append_bytes_in(var tmp, name);
-            help.append_bytes_in(var tmp, "`) if the signature requires it");
-        } else {
-            help.append_bytes_in(var tmp, "remove it, or prefix with `_` (`_");
-            help.append_bytes_in(var tmp, name);
-            help.append_bytes_in(var tmp, "`) if intentionally unused");
-        }
-        let help_bytes = help.as_bytes();
-        try diag.with_help(allocator, help_bytes);
+    var help = string::in_region(var r);
+    if kind == types::SymbolKind::Parameter {
+        help.append_bytes_in(var r, "remove it, or prefix with `_` (`_");
+        help.append_bytes_in(var r, name);
+        help.append_bytes_in(var r, "`) if the signature requires it");
+    } else {
+        help.append_bytes_in(var r, "remove it, or prefix with `_` (`_");
+        help.append_bytes_in(var r, name);
+        help.append_bytes_in(var r, "`) if intentionally unused");
     }
-    return diagnostics.append(allocator, move diag);
+    let help_bytes = help.as_bytes();
+    diag.with_help_in(var r, help_bytes);
+    diagnostics.push(var r, move diag);
 }
 
 fn collect_comptime_branch_idents(
@@ -1951,7 +1979,7 @@ fn collect_expr_idents(
         Ident(value) => {
             let text = tree.texts.at(value.name.node);
             let bytes = text.as_bytes();
-            let _ = out.put(var r, bytes, true);
+            if out.put(var r, bytes, true) |_| {}
         },
         Comptime(value) => collect_expr_idents(var r, tree, value.expr, var out),
         Prefix(value) => collect_expr_idents(var r, tree, value.right, var out),
