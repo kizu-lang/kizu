@@ -25,11 +25,11 @@ compiler/src/ownership_mbt_test.kizu  fixture を Kizu にして compiler/ の c
 | `borrow N` | `let rN = &s;` | 共有 borrow binding(§9) |
 | `use_borrow N` | `print(rN.len());` | borrow の使用 |
 | `read` | `print(s.len());` | `s` の共有読み。借用と両立 |
-| `mutate` | `try s.append_bytes(allocator, "x");` | 排他操作。`try` の error exit でもある |
+| `mutate` | `try s.append_bytes_alloc(allocator, "x");` | 排他操作。`try` の error exit でもある |
 | `deinit` | `s.deinit(allocator);` | 明示 consume |
 | `move` | `sink(allocator, move s);` | move による consume(`sink` が deinit) |
 | `defer` | `defer s.deinit(allocator);` | 出口での consume の登録(§6.3.1) |
-| `unrelated N` | `var uN = string::new(allocator); defer uN.deinit(allocator);` | `s` と無関係な owner。判定を変えてはいけない(#1913 は変わっていた) |
+| `unrelated N` | `var uN = string::new_alloc(allocator); defer uN.deinit(allocator);` | `s` と無関係な owner。判定を変えてはいけない(#1913 は変わっていた) |
 | `loop N` / `while N` … `end` | `for 0..2 \|iN\| {` / `var iN = 0; while iN < 2 {` … `}` | ループ。深さ 2 まで |
 
 入れなかったもの:
