@@ -100,7 +100,7 @@ kizu build --target wasm32-browser --emit esm -o dist app.kizu
 
 Tooling and verification around the language core:
 
-- pure MVS (`let` / `var` / `move`) with lexical freeze, `with` projections, scoped `region` memory, linear `resource` types, and typed error unions (`E!T`)
+- MVS parameters (`x: T` for read-only borrows, `var x: T` for mutable borrows, and `move x: T` for ownership transfer) with lexical freeze, `with` projections, scoped `region` memory, linear `resource` types, and typed error unions (`E!T`)
 - typed SSA IR with an opt-in optimization pipeline
 - bounded local build cache, content-addressed by what an artifact is made of
 - limited C header import for extern function declarations
