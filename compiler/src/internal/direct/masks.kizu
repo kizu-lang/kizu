@@ -1,0 +1,154 @@
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import std::mem;
+
+fn (var self: Selector) mask_vector_memory(var mem_r: mem::Region, op: MOp, address: i64, vector: i64) -> void {
+    var inst = blank(op);
+    inst.rn = address;
+    inst.vec = vec_regs(vector, 0, 0);
+    return self.inst(var mem_r, inst);
+}
+
+fn (var self: Selector) mask_condition(var mem_r: mem::Region, cond: Cond) -> i64 {
+    let dst = self.func.new_vreg();
+    var inst = blank(MOp::CSet);
+    inst.rd = dst;
+    inst.cond = cond;
+    self.inst(var mem_r, inst);
+    return dst;
+}
+
+fn mask_compare_op(module: ir::Module, node: ir::InstrNode, lane: Shape) -> MOp {
+    if module.names.is(node.operand, "==") {
+        if lane.class == Class::Float { return MOp::VFCmEq; }
+        return MOp::VCmEq;
+    }
+    if module.names.is(node.operand, "<") {
+        if lane.class == Class::Float { return MOp::VFCmGt; }
+        if lane.signed { return MOp::VCmGt; }
+        return MOp::VCmHi;
+    }
+    if lane.class == Class::Float { return MOp::VFCmGe; }
+    if lane.signed { return MOp::VCmGe; }
+    return MOp::VCmHs;
+}
+
+fn (var self: Selector) select_vector_compare(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let left = node.args.get_or_panic(0);
+    let right = node.args.get_or_panic(1);
+    let lane = vector_lane(module, left.type_name) orelse return self.fail_op(var mem_r, module, node);
+    let lhs = self.addr(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+    let rhs = self.addr(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+    let result = self.shapes.of(module, node.result.type_name);
+    let slot = self.new_slot(var mem_r, result);
+    if is_x86(self.arch) {
+        self.compare_vector_lanes(var mem_r, module, node, lane.shape, lhs, rhs, slot);
+    } else {
+        let op = mask_compare_op(module, node, lane.shape);
+        self.mask_vector_memory(var mem_r, MOp::VLdr, lhs, 0);
+        self.mask_vector_memory(var mem_r, MOp::VLdr, rhs, 1);
+        self.vop(var mem_r, op, 4, 0, 1, 0);
+        self.mask_vector_memory(var mem_r, MOp::VStr, slot, 0);
+    }
+    self.set_val(var mem_r, node.result.name, fresh_val(slot));
+    return null;
+}
+
+fn (var self: Selector) compare_vector_lanes(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, lane: Shape, lhs: i64, rhs: i64, slot: i64) -> void {
+    let float = lane.class == Class::Float;
+    var cond = comparison(module, node.operand, lane.signed) orelse Cond::Eq;
+    if float {
+        cond = float_comparison(module, node.operand) orelse Cond::Eq;
+    }
+    for 0..4 |i| {
+        let a = self.func.new_vreg();
+        let b = self.func.new_vreg();
+        self.load(var mem_r, a, lhs, i * 4, 4, lane.signed and !float);
+        self.load(var mem_r, b, rhs, i * 4, 4, lane.signed and !float);
+        if float {
+            self.float_op(var mem_r, MOp::FCmp, 0, 4, reg_none(), a, b);
+        } else {
+            self.op3(var mem_r, MOp::Cmp, reg_none(), a, b);
+        }
+        let flag = self.mask_condition(var mem_r, cond);
+        let bits = self.func.new_vreg();
+        self.op3(var mem_r, MOp::Neg, bits, flag, reg_none());
+        self.store(var mem_r, bits, slot, i * 4, 4);
+    }
+    return;
+}
+
+fn (var self: Selector) select_vector_mask_pick(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let mask = self.addr(var mem_r, module, node.args.get_or_panic(0)) orelse return self.fail_op(var mem_r, module, node);
+    let on_true = self.addr(var mem_r, module, node.args.get_or_panic(1)) orelse return self.fail_op(var mem_r, module, node);
+    let on_false = self.addr(var mem_r, module, node.args.get_or_panic(2)) orelse return self.fail_op(var mem_r, module, node);
+    let result = self.shapes.of(module, node.result.type_name);
+    let slot = self.new_slot(var mem_r, result);
+    if is_x86(self.arch) {
+        for 0..4 |i| {
+            let flag = self.func.new_vreg();
+            let a = self.func.new_vreg();
+            let b = self.func.new_vreg();
+            self.load(var mem_r, flag, mask, i * 4, 4, false);
+            self.load(var mem_r, a, on_true, i * 4, 4, false);
+            self.load(var mem_r, b, on_false, i * 4, 4, false);
+            self.cmp_imm_or_reg(var mem_r, flag, 0);
+            let picked = self.func.new_vreg();
+            var inst = blank(MOp::CSel);
+            inst.rd = picked;
+            inst.rn = a;
+            inst.rm = b;
+            inst.cond = Cond::Ne;
+            self.inst(var mem_r, inst);
+            self.store(var mem_r, picked, slot, i * 4, 4);
+        }
+    } else {
+        self.mask_vector_memory(var mem_r, MOp::VLdr, mask, 0);
+        self.mask_vector_memory(var mem_r, MOp::VLdr, on_true, 1);
+        self.mask_vector_memory(var mem_r, MOp::VLdr, on_false, 2);
+        self.vop(var mem_r, MOp::VCmTst, 4, 0, 0, 0);
+        self.vop(var mem_r, MOp::VBsl, 4, 0, 1, 2);
+        self.mask_vector_memory(var mem_r, MOp::VStr, slot, 0);
+    }
+    self.set_val(var mem_r, node.result.name, fresh_val(slot));
+    return null;
+}
+
+fn (var self: Selector) select_vector_mask_reduce(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, all: bool) -> ?diagnostic::Diagnostic {
+    let mask = self.addr(var mem_r, module, node.args.get_or_panic(0)) orelse return self.fail_op(var mem_r, module, node);
+    var reduced = self.func.new_vreg();
+    if is_x86(self.arch) {
+        self.load(var mem_r, reduced, mask, 0, 4, false);
+        var op = MOp::Orr;
+        if all {
+            self.cmp_imm_or_reg(var mem_r, reduced, 0);
+            reduced = self.mask_condition(var mem_r, Cond::Ne);
+            op = MOp::And;
+        }
+        for 1..4 |i| {
+            var lane = self.func.new_vreg();
+            self.load(var mem_r, lane, mask, i * 4, 4, false);
+            if all {
+                self.cmp_imm_or_reg(var mem_r, lane, 0);
+                lane = self.mask_condition(var mem_r, Cond::Ne);
+            }
+            let next = self.func.new_vreg();
+            self.op3(var mem_r, op, next, reduced, lane);
+            reduced = next;
+        }
+    } else {
+        self.mask_vector_memory(var mem_r, MOp::VLdr, mask, 0);
+        var op = MOp::VUMaxAcross;
+        if all { op = MOp::VUMinAcross; }
+        self.vop(var mem_r, op, 4, 0, 0, 0);
+        var inst = blank(MOp::VToGpr);
+        inst.rd = reduced;
+        inst.width = 4;
+        inst.vec = vec_regs(0, 0, 0);
+        self.inst(var mem_r, inst);
+    }
+    self.cmp_imm_or_reg(var mem_r, reduced, 0);
+    let flag = self.mask_condition(var mem_r, Cond::Ne);
+    self.set_val(var mem_r, node.result.name, reg_val(flag));
+    return null;
+}
