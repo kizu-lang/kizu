@@ -93,7 +93,7 @@ kizu build --target wasm32-browser --emit esm -o dist app.kizu
 
 language core 周辺の tooling と検証:
 
-- 純粋 MVS(`let` / `var` / `move`)、lexical freeze、`with` 射影、スコープ付き `region`、線形 `resource`、型付き error union(`E!T`)
+- MVS パラメータ(読み取り専用借用は `x: T`、可変借用は `var x: T`、所有権移動は `move x: T`)、lexical freeze、`with` 射影、スコープ付き `region`、線形 `resource`、型付き error union(`E!T`)
 - typed SSA IR と opt-in の最適化 pipeline
 - 上限付きローカルビルドキャッシュ(artifact が何でできているかで content-addressed)
 - extern function 宣言向けの限定的な C header import
