@@ -34,20 +34,20 @@ lowering は 1 本しかないため、同じプログラムが `run` と `build
 
 | 機能 | 例の数 | check | run | llvm | wasm | wasm-opt | wasm-bin | browser |
 | --- | ---: | :--: | :--: | :--: | :--: | :--: | :--: | :--: |
-| fn / let / struct / literals | 56 | ✅ | ✅ | ✅ | 55/56 | 55/56 | 55/56 | 54/56 |
+| fn / let / struct / literals (byte literal 含む) | 57 | ✅ | ✅ | ✅ | 56/57 | 56/57 | 56/57 | 55/57 |
 | arithmetic / bitwise / float | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | while / break / continue / for / label | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | if / match | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 18/21 |
 | enum / union | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 17/21 |
-| error union `!T` / try / errdefer | 62 | ✅ | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
+| 型付き error union `E!T` / try / errdefer | 62 | ✅ | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
 | optional `?T` / orelse / capture | 30 | ✅ | ✅ | ✅ | 29/30 | 29/30 | 29/30 | 27/30 |
-| move / borrow | 75 | ✅ | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
+| MVS (`let` / `var` / `move`) / `with` | 75 | ✅ | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
+| `region` / `resource` | 10 | ✅ | ✅ | ✅ | 9/10 | 9/10 | 9/10 | 9/10 |
 | deinit / defer | 25 | ✅ | ✅ | ✅ | 24/25 | 24/25 | 24/25 | 24/25 |
 | arena / handle | 10 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | comptime / reflection | 20 | ✅ | ✅ | ✅ | 18/20 | 18/20 | 18/20 | 18/20 |
 | cast / slice / stack buffer / box | 25 | ✅ | ✅ | ✅ | 23/25 | 23/25 | 23/25 | 23/25 |
 | unsafe / raw pointer / extern C | 18 | ✅ | ✅ | ✅ | 2/18 | 2/18 | 2/18 | 2/18 |
-| contract / generics | 28 | ✅ | ✅ | ✅ | 25/28 | 25/28 | 25/28 | 22/28 |
 | std::array | 28 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | std::string | 32 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | std::map | 17 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 16/17 |
@@ -91,11 +91,13 @@ directoryへ出力できます。moduleのimportだけではprogramを開始し�
 kizu build --target wasm32-browser --emit esm -o dist app.kizu
 ```
 
-language core 周辺の tooling:
+language core 周辺の tooling と検証:
 
+- 純粋 MVS(`let` / `var` / `move`)、lexical freeze、`with` 射影、スコープ付き `region`、線形 `resource`、型付き error union(`E!T`)
 - typed SSA IR と opt-in の最適化 pipeline
 - 上限付きローカルビルドキャッシュ(artifact が何でできているかで content-addressed)
 - extern function 宣言向けの限定的な C header import
+- 機械検証されるコア健全性仕様(`spec/core/kizu_core_v1.tla`、plain TLA+/TLC による全状態探索と 6 mutant 検証)
 - `lib/kizu/std/` のKizu標準ライブラリと`lib/kizu/browser/`のbrowser host runtime
 
 interpreter はありません。`kizu test` は `kizu run` が `main` をビルドして実行するのと
@@ -197,6 +199,7 @@ just verify          # just check + just selfhost
 just check           # pre-commit run --all-files(commit gate)
 just selfhost        # 種 -> stage1 で compiler/ の check / test、harness、self-rebuild
 just stage1          # 種で compiler/ を target/seed/stage1/bin/kizu に build する
+just spec-core       # spec/core/kizu_core_v1.tla と 6 mutant を TLC で検証する
 just perf            # build と cache の計測
 just wasi-smoke      # wasm の例を wasmtime で走らせる
 ```
@@ -204,7 +207,7 @@ just wasi-smoke      # wasm の例を wasmtime で走らせる
 ## CLI
 
 - `kizu parse <file>` は `.kizu` source file を parse します。
-- `kizu check <file-or-package>` は type / ownership / move / borrow / arena check を実行します。
+- `kizu check <file-or-package>` は type / MVS ownership / lexical freeze / region / resource / arena check を実行します。
 - `kizu run <file-or-package>` は native 実行ファイルを作って実行します。
 - `kizu test <file-or-package>` は check 済みの top-level test block を、`main` を呼ばずに実行します。
 - `kizu fmt [--write|-w] <file>` は formatter の出力を表示、または書き込みます。決めるのは空白、indent、複数行宣言の末尾 comma です。改行は書いた人が置いた場所に残るので、1 行で書いた block は 1 行のまま、文の間の空行は 1 行まで保たれ、comment は自分の行と column を保ちます。
@@ -225,7 +228,7 @@ just wasi-smoke      # wasm の例を wasmtime で走らせる
 
 - [docs/principles.md](docs/principles.md): すべての判断を照らす設計原理
 - [examples/](examples/README.md): 機能ごとの読めるプログラムと、`negative/` の拒否例
-- [spec/](spec/README.md): 機械検証される形式仕様(Lean / TLA+ / Quint)
+- [spec/](spec/README.md): 機械検証される形式仕様(plain TLA+/TLC `spec/core/kizu_core_v1.tla` / Lean / TLA+ / Quint)
 - [CONTRIBUTING.md](CONTRIBUTING.md): コントリビューション方針(PR・issue は保守者のみ、質問や不具合報告は [GitHub Discussions](https://github.com/kizu-lang/kizu/discussions) へ)
 - [AGENTS.md](AGENTS.md): contributor / coding agent 向けの実装ルール
 
