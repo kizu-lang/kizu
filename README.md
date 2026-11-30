@@ -38,20 +38,20 @@ not in any one execution path.
 
 | Feature | Examples | check | run | llvm | wasm | wasm-opt | wasm-bin | browser |
 | --- | ---: | :--: | :--: | :--: | :--: | :--: | :--: | :--: |
-| fn / let / struct / literals | 56 | ✅ | ✅ | ✅ | 55/56 | 55/56 | 55/56 | 54/56 |
+| fn / let / struct / literals (byte literals) | 57 | ✅ | ✅ | ✅ | 56/57 | 56/57 | 56/57 | 55/57 |
 | arithmetic / bitwise / float | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | while / break / continue / for / label | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | if / match | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 18/21 |
 | enum / union | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 17/21 |
-| error union `!T` / try / errdefer | 62 | ✅ | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
+| typed error union `E!T` / try / errdefer | 62 | ✅ | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
 | optional `?T` / orelse / capture | 30 | ✅ | ✅ | ✅ | 29/30 | 29/30 | 29/30 | 27/30 |
-| move / borrow | 75 | ✅ | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
+| MVS (`let` / `var` / `move`) / `with` | 75 | ✅ | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
+| `region` / `resource` | 10 | ✅ | ✅ | ✅ | 9/10 | 9/10 | 9/10 | 9/10 |
 | deinit / defer | 25 | ✅ | ✅ | ✅ | 24/25 | 24/25 | 24/25 | 24/25 |
 | arena / handle | 10 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | comptime / reflection | 20 | ✅ | ✅ | ✅ | 18/20 | 18/20 | 18/20 | 18/20 |
 | cast / slice / stack buffer / box | 25 | ✅ | ✅ | ✅ | 23/25 | 23/25 | 23/25 | 23/25 |
 | unsafe / raw pointer / extern C | 18 | ✅ | ✅ | ✅ | 2/18 | 2/18 | 2/18 | 2/18 |
-| contract / generics | 28 | ✅ | ✅ | ✅ | 25/28 | 25/28 | 25/28 | 22/28 |
 | std::array | 28 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | std::string | 32 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
 | std::map | 17 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 16/17 |
@@ -98,11 +98,13 @@ program.
 kizu build --target wasm32-browser --emit esm -o dist app.kizu
 ```
 
-Tooling around the language core:
+Tooling and verification around the language core:
 
+- pure MVS (`let` / `var` / `move`) with lexical freeze, `with` projections, scoped `region` memory, linear `resource` types, and typed error unions (`E!T`)
 - typed SSA IR with an opt-in optimization pipeline
 - bounded local build cache, content-addressed by what an artifact is made of
 - limited C header import for extern function declarations
+- machine-verified core soundness spec (`spec/core/kizu_core_v1.tla`, exhaustive plain TLA+/TLC model checking with 6 fault-injection mutants)
 - the Kizu standard library in `lib/kizu/std/` and browser host runtime in
   `lib/kizu/browser/`
 
@@ -209,6 +211,7 @@ just verify          # just check + just selfhost
 just check           # pre-commit run --all-files, the commit gate
 just selfhost        # seed -> stage1: check and test compiler/, the harness, the self-rebuild
 just stage1          # build compiler/ with the seed into target/seed/stage1/bin/kizu
+just spec-core       # model-check spec/core/kizu_core_v1.tla and its 6 mutants with TLC
 just perf            # build and cache timings
 just wasi-smoke      # run the wasm examples under wasmtime
 ```
@@ -216,7 +219,7 @@ just wasi-smoke      # run the wasm examples under wasmtime
 ## CLI
 
 - `kizu parse <file>` parses a `.kizu` source file.
-- `kizu check <file-or-package>` runs type, ownership, move, borrow, and arena checks.
+- `kizu check <file-or-package>` runs type, MVS ownership, lexical freeze, region, resource, and arena checks.
 - `kizu run <file-or-package>` builds a native executable and runs it.
 - `kizu test <file-or-package>` runs checked top-level test blocks without invoking `main`.
 - `kizu fmt [--write|-w] <file>` prints or writes the formatter's output. It settles spacing, indentation, and the trailing comma of a multi-line declaration; line breaks stay where the author put them, so a block written on one line stays on one line, one blank line between statements is kept, and a comment keeps its line and its column.
@@ -237,7 +240,7 @@ just wasi-smoke      # run the wasm examples under wasmtime
 
 - [docs/principles.md](docs/principles.md): the design principles every decision is checked against
 - [examples/](examples/README.md): readable programs per feature, and the refusals in `negative/`
-- [spec/](spec/README.md): machine-verified formal specifications (Lean, TLA+, Quint)
+- [spec/](spec/README.md): machine-verified formal specifications (plain TLA+/TLC `spec/core/kizu_core_v1.tla`, Lean, TLA+, Quint)
 - [CONTRIBUTING.md](CONTRIBUTING.md): contribution policy (PRs and issues are maintainers-only; use [GitHub Discussions](https://github.com/kizu-lang/kizu/discussions) for feedback)
 - [AGENTS.md](AGENTS.md): implementation rules for contributors and coding agents
 
