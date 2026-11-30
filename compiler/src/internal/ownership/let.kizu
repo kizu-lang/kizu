@@ -489,7 +489,23 @@ fn (var self: Engine) returned_borrow_initializer(var r: mem::Region, var tree: 
 
 fn (var self: Engine) unwrapped_borrow_initializer(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, unwrapped: bool, var returned: ReturnedBorrow, var recognized: bool) -> bool {
     let call = call_expr(tree, expression) orelse return false;
-    let called = self.called_user_function(var r, tree, env, call.callee) orelse return false;
+    var receiver: ?ast::Expression = null;
+    let called = if self.called_user_function(var r, tree, env, call.callee) |function| {
+        function
+    } else {
+        let field = field_expr(tree, call.callee) orelse return false;
+        if field.namespace {
+            return false;
+        }
+        let place = self.capture_receiver_place(var r, tree, env, field.receiver) orelse return false;
+        let method = self.names.intern_text(var r, tree, field.name);
+        let function = self.impl_method(place.type_name, method) orelse return false;
+        if !self.has_borrowed_view_method_argument(function) {
+            return false;
+        }
+        receiver = field.receiver;
+        CalledFunction { name: method, function: function }
+    };
     let ret_name = self.return_type_name(called.function);
     var payload = ret_name;
     if unwrapped {
@@ -519,7 +535,7 @@ fn (var self: Engine) unwrapped_borrow_initializer(var r: mem::Region, var tree:
         return false;
     }
     let before = self.borrow_sources_buf.len();
-    if self.call_borrow_return_sources(var r, var tree, env, called.name, called.function, call, mutable, allocator_return, view_return) {
+    if self.call_borrow_return_sources(var r, var tree, env, called.name, called.function, call, mutable, allocator_return, view_return, receiver) {
         return true;
     }
     if self.borrow_sources_buf.len() == before {
@@ -529,12 +545,29 @@ fn (var self: Engine) unwrapped_borrow_initializer(var r: mem::Region, var tree:
         return self.fail1(var r, tree, ast::zero_span(), "borrow error: `%s` borrowed return has no source parameter", Arg::Str(called.name));
     }
     var ignored = empty_name();
-    if self.check_tied_factory_call(var r, var tree, env, called.name, call, var ignored) {
-        return true;
+    if receiver |_| {
+        if self.read_expr(var r, var tree, env, expression, var ignored) {
+            return true;
+        }
+    } else {
+        if self.check_tied_factory_call(var r, var tree, env, called.name, call, var ignored) {
+            return true;
+        }
     }
     returned.elem = elem;
     returned.mutable = mutable;
     recognized = true;
+    return false;
+}
+
+fn (let self: Engine) has_borrowed_view_method_argument(function: FunctionHandle) -> bool {
+    var index = 1;
+    while self.param_at(function, index) |parameter| {
+        if parameter.borrow and self.names.is_view_type(parameter.type_name) {
+            return true;
+        }
+        index = index + 1;
+    }
     return false;
 }
 
@@ -577,12 +610,35 @@ fn (var self: Engine) check_tied_factory_call(var r: mem::Region, var tree: ast:
     return self.check_user_call(var r, var tree, env, name, call.args, true, var out);
 }
 
-fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, name: Name, function: FunctionHandle, call: ast::CallExpr, mutable: bool, allocator_return: bool, view_return: bool) -> bool {
+fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, name: Name, function: FunctionHandle, call: ast::CallExpr, mutable: bool, allocator_return: bool, view_return: bool, receiver: ?ast::Expression) -> bool {
+    var can_borrow_copy = false;
+    if self.names.explicit_borrow(var r, self.return_type_name(function)) |result| {
+        can_borrow_copy = self.is_copy_type(var r, result.inner);
+    }
     var index = 0;
     while self.param_at(function, index) |param| {
         let position = index;
         index = index + 1;
-        let arg = arg_at(tree, call.args, position) orelse continue;
+        let arg = if receiver |present| {
+            if position == 0 {
+                present
+            } else {
+                arg_at(tree, call.args, position - 1) orelse continue
+            }
+        } else {
+            arg_at(tree, call.args, position) orelse continue
+        };
+        if !can_borrow_copy and !param.mut_borrow and
+            self.is_plain_non_slice_type(var r, param.type_name) and
+            !self.names.is_view_type(param.type_name) and
+            !self.names.is_buffer_type(param.type_name) {
+            if allocator_return {
+                if self.tied_capability_arg(tree, env, arg) |capability| {
+                    self.borrow_sources_buf.push(var r, BorrowSource { target: capability, field: empty_name() });
+                }
+            }
+            continue;
+        }
         if !param.borrow or (mutable and !param.mut_borrow) {
             if allocator_return {
                 if self.tied_capability_arg(tree, env, arg) |alloc| {
@@ -603,6 +659,15 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, var tree: a
         }
         if found {
             self.borrow_sources_buf.push(var r, BorrowSource { target: target.value, field: target.field });
+            continue;
+        }
+        if view_return and !mutable and self.names.is_view_type(param.type_name) {
+            let roots_base = self.view_roots_buf.len();
+            self.borrow_class_view_roots(var r, tree, env, arg);
+            while self.view_roots_buf.len() > roots_base {
+                let root = self.view_roots_buf.pop_or_panic();
+                self.borrow_sources_buf.push(var r, BorrowSource { target: root, field: empty_name() });
+            }
             continue;
         }
         return self.fail2(var r, tree, ast::zero_span(), "borrow error: `%s` borrow source `%s` must be a local binding or direct field", Arg::Str(name), Arg::Str(param.name));
