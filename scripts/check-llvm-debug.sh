@@ -39,22 +39,28 @@ for mode in unoptimized optimized; do
             dwarfdump --verify "$exe.dSYM" > "$tmp/verify"
             dwarfdump --debug-info "$exe.dSYM" > "$tmp/info"
             dwarfdump --debug-line "$exe.dSYM" > "$tmp/lines"
-            awk '
+            if ! awk '
                 /^file_names\[/ { file = $0; gsub(/[^0-9]/, "", file) }
                 /name: "debug_lines\.kizu"/ { source = file + 0 }
                 /^0x/ && source && $4 == source && $2 == 2 { helper = 1 }
                 /^0x/ && source && $4 == source && $2 == 10 { main = 1 }
                 END { exit !(helper && main) }
-            ' "$tmp/lines"
+            ' "$tmp/lines"; then
+                cat "$tmp/lines" >&2
+                exit 1
+            fi
             ;;
         Linux)
             readelf --debug-dump=info "$exe" > "$tmp/info"
             readelf --debug-dump=decodedline "$exe" > "$tmp/lines"
-            awk '
-                $1 == "debug_lines.kizu" && $2 == 2 { helper = 1 }
-                $1 == "debug_lines.kizu" && $2 == 10 { main = 1 }
+            if ! awk '
+                $1 ~ /(^|\/)debug_lines[.]kizu$/ && $2 == 2 { helper = 1 }
+                $1 ~ /(^|\/)debug_lines[.]kizu$/ && $2 == 10 { main = 1 }
                 END { exit !(helper && main) }
-            ' "$tmp/lines"
+            ' "$tmp/lines"; then
+                cat "$tmp/lines" >&2
+                exit 1
+            fi
             ;;
     esac
     grep 'DW_AT_name.*debug_twice' "$tmp/info"
