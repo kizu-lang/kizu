@@ -2,6 +2,7 @@ import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::stdmethod;
 import compiler::internal::stdtarget;
+import compiler::internal::typ;
 import std::array;
 import std::map;
 import std::mem;
@@ -21,6 +22,11 @@ pub enum SymbolKind {
     Test,
 }
 
+pub struct SignatureParameter {
+    pub name: string::String,
+    pub label: string::String,
+}
+
 pub struct Symbol {
     pub name: string::String,
     pub qualified: string::String,
@@ -33,7 +39,8 @@ pub struct Symbol {
     pub scope: ast::Span,
     pub public: bool,
     pub inferred: bool,
-    pub params: array::Array<string::String>,
+    pub params: array::Array<SignatureParameter>,
+    pub fixed_name: bool,
 }
 
 pub struct Reference {
@@ -47,11 +54,16 @@ pub struct ExpressionType {
     pub spelling: string::String,
 }
 
+pub struct CallArgument {
+    pub span: ast::Span,
+    pub name: string::String,
+}
+
 pub struct CallSite {
     pub callee: ast::Span,
     pub declaration: ast::Span,
     pub caller: ast::Span,
-    pub arguments: array::Array<ast::Span>,
+    pub arguments: array::Array<CallArgument>,
 }
 
 pub struct ReachEdge {
@@ -255,7 +267,8 @@ fn new_symbol(var r: mem::Region, name: []u8, qualified: []u8, kind: SymbolKind,
         scope: ast::zero_span(),
         public: false,
         inferred: false,
-        params: array::new<string::String>(var r)
+        params: array::new<SignatureParameter>(var r),
+        fixed_name: false
     };
 }
 
@@ -433,6 +446,8 @@ fn (var self: SemanticIndex) index_function(var r: mem::Region, tree: ast::Ast, 
     }
     var symbol = new_symbol(var r, name, qualified, kind, selection, extent);
     symbol.public = decl.signature.public;
+    symbol.fixed_name = mem::len(semantic_text(tree, decl.signature.extern_abi)) > 0 or mem::len(semantic_text(tree, decl.signature.export_abi)) > 0 or mem::equal_bytes(qualified, "main") or
+        (decl.signature.receiver and mem::equal_bytes(name, typ::cleanup_method()));
     symbol.doc.append_bytes(var r, semantic_text(tree, decl.doc));
     symbol.detail.append_bytes(var r, "fn ");
     if decl.signature.receiver {
@@ -458,14 +473,15 @@ fn (var self: SemanticIndex) index_function(var r: mem::Region, tree: ast::Ast, 
     symbol.detail.append_bytes(var r, "(");
     var at = 0;
     while decl.signature.params.at(at) |parameter| {
-        let label = semantic_text(tree, parameter.name);
         if !decl.signature.receiver or at > 0 {
             if (decl.signature.receiver and at > 1) or (!decl.signature.receiver and at > 0) {
                 symbol.detail.append_bytes(var r, ", ");
             }
-            let param_label = string::from_bytes(var r, label);
-            symbol.params.push(var r, move param_label);
-            append_semantic_parameter(var r, var symbol.detail, tree, parameter);
+            var label = string::new(var r);
+            append_semantic_parameter(var r, var label, tree, parameter);
+            symbol.detail.append_string(var r, label);
+            let name = string::from_bytes(var r, semantic_text(tree, parameter.name));
+            symbol.params.push(var r, SignatureParameter { name: move name, label: move label });
         }
         at = at + 1;
     }
@@ -597,9 +613,12 @@ fn (var self: Checker) record_call(var r: mem::Region, tree: ast::Ast, selection
                 return;
             }
             index.add_reference(var r, selection, declaration, false);
-            var arguments = array::new<ast::Span>(var r);
+            var arguments = array::new<CallArgument>(var r);
             for 0..args.len(tree) |at| {
-                arguments.push(var r, tree.expression_extent(args.get_or_panic(tree, at)));
+                let expression = args.get_or_panic(tree, at);
+                let name = argument_name(tree, expression);
+                let copied = string::from_bytes(var r, name);
+                arguments.push(var r, CallArgument { span: tree.expression_extent(expression), name: move copied });
             }
             index.calls.push(var r, CallSite {
                 callee: selection, declaration: declaration, caller: self.editor_function,
@@ -608,6 +627,20 @@ fn (var self: Checker) record_call(var r: mem::Region, tree: ast::Ast, selection
         }
     }
     return;
+}
+
+fn argument_name(tree: ast::Ast, expression: ast::Expression) -> []u8 {
+    match tree.expressions.at(expression.node) {
+        Ident(value) => return semantic_text(tree, value.name),
+        Move(value) => return argument_name(tree, value.value),
+        Prefix(value) => {
+            if mem::equal_bytes(semantic_text(tree, value.operator), "var") {
+                return argument_name(tree, value.right);
+            }
+        },
+        _ => {},
+    }
+    return "";
 }
 
 fn (var self: Checker) record_expression(var r: mem::Region, span: ast::Span, value: Type) -> void {
@@ -672,7 +705,14 @@ fn merge_unchanged(var r: mem::Region, move index: SemanticIndex, previous: Sema
     while previous.calls.at(at) |call| {
         at = at + 1;
         if retained_span(unchanged, call.callee) {
-            let copied_args = call.arguments.clone(var r);
+            var copied_args = array::new<CallArgument>(var r);
+            var arg_idx = 0;
+            while call.arguments.at(arg_idx) |arg| {
+                arg_idx = arg_idx + 1;
+                let name = arg.name.as_bytes();
+                let copied = string::from_bytes(var r, name);
+                copied_args.push(var r, CallArgument { span: arg.span, name: move copied });
+            }
             out.calls.push(var r, CallSite {
                 callee: call.callee, declaration: call.declaration, caller: call.caller,
                 arguments: move copied_args
@@ -707,14 +747,17 @@ fn copy_symbol(var r: mem::Region, original: Symbol) -> Symbol {
     var at = 0;
     while original.params.at(at) |param| {
         at = at + 1;
-        let bytes = param.as_bytes();
-        let copied_param = string::from_bytes(var r, bytes);
-        copy.params.push(var r, move copied_param);
+        let name = param.name.as_bytes();
+        let label = param.label.as_bytes();
+        let copied_name = string::from_bytes(var r, name);
+        let copied_label = string::from_bytes(var r, label);
+        copy.params.push(var r, SignatureParameter { name: move copied_name, label: move copied_label });
     }
     copy.container = original.container;
     copy.scope = original.scope;
     copy.public = original.public;
     copy.inferred = original.inferred;
+    copy.fixed_name = original.fixed_name;
     return move copy;
 }
 
