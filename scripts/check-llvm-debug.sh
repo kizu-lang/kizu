@@ -33,7 +33,11 @@ for mode in unoptimized optimized; do
         cat "$tmp/stderr" >&2
         exit 1
     fi
-    test "$("$exe")" = "debug lines"
+    output="$("$exe")"
+    if [ "$output" != "debug lines" ]; then
+        printf 'Unexpected output from %s: %s\n' "$exe" "$output" >&2
+        exit 1
+    fi
     case "$(uname -s)" in
         Darwin)
             dwarfdump --verify "$exe.dSYM" > "$tmp/verify"
@@ -63,8 +67,10 @@ for mode in unoptimized optimized; do
             fi
             ;;
     esac
-    grep 'DW_AT_name.*debug_twice' "$tmp/info"
-    grep 'DW_AT_name.*main' "$tmp/info"
+    if ! grep 'DW_AT_name.*debug_twice' "$tmp/info" || ! grep 'DW_AT_name.*main' "$tmp/info"; then
+        cat "$tmp/info" >&2
+        exit 1
+    fi
     echo "LLVM debug info ($mode): debug_lines.kizu:2 and :10"
 done
 
