@@ -2,6 +2,7 @@ import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::hostabi;
 import compiler::internal::ir;
+import compiler::internal::source;
 import compiler::internal::typ;
 import std::arena;
 import std::array;
@@ -250,19 +251,23 @@ pub fn emit(
     var module: ir::Module,
     var out: string::String
 ) -> ?diagnostic::Diagnostic {
-    return emit_for_native_target(var r, var module, var out, false, Arch::Arm64, "");
+    let sources = source::new(var r);
+    let target = DebugTarget { windows: false, optimized: false };
+    return emit_for_native_target(var r, var module, sources, target, var out, false, Arch::Arm64, "");
 }
 
 fn emit_for_native_target(
     var r: mem::Region,
     var module: ir::Module,
+    sources: source::SourceMap,
+    debug_target: DebugTarget,
     var out: string::String,
     darwin: bool,
     arch: Arch,
     cpu: []u8
 ) -> ?diagnostic::Diagnostic {
     var emitter = new_emitter(var r, var module, darwin, arch, cpu);
-    return emitter.finish(var r, module, var out);
+    return emitter.finish(var r, module, sources, debug_target, var out);
 }
 
 fn cpu_enables_arm_dotprod(cpu: []u8) -> bool {
@@ -299,6 +304,7 @@ fn new_emitter(var r: mem::Region, var module: ir::Module, darwin: bool, arch: A
     let has_dotprod = arch == Arch::Arm64 and (darwin or cpu_enables_arm_dotprod(cpu));
     let has_ssse3 = is_x86 and cpu_enables_x86_ssse3(darwin, cpu);
     return Emitter {
+        debug: new_debug_info(var r),
         void_name: void_name,
         names: move names,
         out: string::new(var r),
@@ -355,9 +361,12 @@ fn new_emitter(var r: mem::Region, var module: ir::Module, darwin: bool, arch: A
     };
 }
 
-fn (var self: Emitter) finish(var r: mem::Region, module: ir::Module, var out: string::String) -> ?diagnostic::Diagnostic {
-    if self.emit_module(var r, module) |failed| {
+fn (var self: Emitter) finish(var r: mem::Region, module: ir::Module, sources: source::SourceMap, target: DebugTarget, var out: string::String) -> ?diagnostic::Diagnostic {
+    if self.emit_module(var r, module, sources) |failed| {
         return move failed;
+    }
+    if self.debug.compile_unit > 0 {
+        self.write_debug_info(var r, target);
     }
     while self.out.len() > 0 and last_byte_is(self.out, 10) {
         self.out.truncate(self.out.len() - 1) catch break;
@@ -376,6 +385,7 @@ fn last_byte_is(text: string::String, byte: i64) -> bool {
 }
 
 struct Emitter {
+    debug: DebugInfo,
     void_name: ir::Name,
     names: NamePool,
     out: string::String,
@@ -709,7 +719,7 @@ fn (var self: Emitter) suffixed(var r: mem::Region, name: Sym, suffix: []u8) -> 
     return self.names.wrapped(var r, "", name, suffix);
 }
 
-fn (var self: Emitter) emit_module(var r: mem::Region, module: ir::Module) -> ?diagnostic::Diagnostic {
+fn (var self: Emitter) emit_module(var r: mem::Region, module: ir::Module, sources: source::SourceMap) -> ?diagnostic::Diagnostic {
     if self.validate_foreign_boundary(var r, module) |failed| {
         return move failed;
     }
@@ -727,7 +737,7 @@ fn (var self: Emitter) emit_module(var r: mem::Region, module: ir::Module) -> ?d
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        if self.write_function(var r, module, function) |failed| {
+        if self.write_function(var r, module, sources, function) |failed| {
             return move failed;
         }
     }
@@ -1072,7 +1082,7 @@ fn error_name_table_rows(module: ir::Module) -> i64 {
     return max + 1;
 }
 
-fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, function: ir::Function) -> ?diagnostic::Diagnostic {
+fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, sources: source::SourceMap, function: ir::Function) -> ?diagnostic::Diagnostic {
     let node = module.function_nodes.at(function.node);
     if self.validate_function_types(var r, module, node) |failed| {
         return move failed;
@@ -1144,12 +1154,28 @@ fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, fu
         }
     }
     let joined = join_strings_in(var r, params, ", ");
-    self.line6(var r, "define %s%s%s @%s(%s) #0%s {", Arg::Lit(linkage), Arg::Lit(return_attrs), Arg::Str(return_type), Arg::Str(symbol), Arg::Owned(move joined), Arg::Lit(comdat));
+    self.debug.scope = 0;
+    if module.debug_info {
+        if module.function_spans.get(ir::name_id(node.name)) |span| {
+            let symbol_text = self.names.at(symbol);
+            let linkage_name = symbol_text.as_bytes();
+            self.debug.start_function(var r, sources, span, name_bytes, linkage_name);
+        }
+    }
+    if self.debug.scope > 0 {
+        format_args6(var r, var self.out, self.names, "define %s%s%s @%s(%s) #0%s", Arg::Lit(linkage), Arg::Lit(return_attrs), Arg::Str(return_type), Arg::Str(symbol), Arg::Owned(move joined), Arg::Lit(comdat));
+        self.out.append_bytes(var r, " !dbg !");
+        let scope = self.debug.scope;
+        append_i64(var r, var self.out, scope);
+        self.line(var r, " {");
+    } else {
+        self.line6(var r, "define %s%s%s @%s(%s) #0%s {", Arg::Lit(linkage), Arg::Lit(return_attrs), Arg::Str(return_type), Arg::Str(symbol), Arg::Owned(move joined), Arg::Lit(comdat));
+    }
     let body_start = self.out.len();
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
         block_index = block_index + 1;
-        if self.write_block(var r, module, block) |failed| {
+        if self.write_block(var r, module, sources, block) |failed| {
             let fn_name = self.own(var r, module, node.name);
             let block_name = self.own(var r, module, module.block_name(block));
             return self.wrap(var r, "llvm error: function `%s` block `%s`", Arg::Str(fn_name), Arg::Str(block_name), move failed);
@@ -1504,7 +1530,7 @@ fn (var self: Emitter) validate_error_union_type(var r: mem::Region, typ_name: [
     return null;
 }
 
-fn (var self: Emitter) write_block(var r: mem::Region, module: ir::Module, block: ir::Block) -> ?diagnostic::Diagnostic {
+fn (var self: Emitter) write_block(var r: mem::Region, module: ir::Module, sources: source::SourceMap, block: ir::Block) -> ?diagnostic::Diagnostic {
     let node = module.blocks.at(block.node);
     let label = self.own(var r, module, node.name);
     self.line1(var r, "%s:", Arg::Str(label));
@@ -1520,12 +1546,20 @@ fn (var self: Emitter) write_block(var r: mem::Region, module: ir::Module, block
     while node.instrs.get(index) |instr| {
         index = index + 1;
         let instr_node = module.instrs.at(instr.node);
+        let start = self.out.len();
         if self.write_instr(var r, module, instr_node) |failed| {
             return self.wrap(var r, "llvm error: block `%s`", Arg::Str(label), Arg::None, move failed);
         }
+        if self.debug.scope > 0 and self.out.len() > start {
+            self.annotate_debug_lines(var r, sources, instr_node.span, start);
+        }
     }
+    let start = self.out.len();
     if self.write_terminator(var r, module, node.terminator) |failed| {
         return self.wrap(var r, "llvm error: block `%s`", Arg::Str(label), Arg::None, move failed);
+    }
+    if self.debug.scope > 0 {
+        self.annotate_debug_lines(var r, sources, node.terminator.span, start);
     }
     return null;
 }

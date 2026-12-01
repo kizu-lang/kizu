@@ -28,6 +28,7 @@ pub struct Options {
     pub emit: string::String,
     pub linker: string::String,
     pub opt: bool,
+    pub debug_info: bool,
     pub thinlto: bool,
     pub direct: bool,
     pub own_backend: bool,
@@ -128,7 +129,7 @@ pub fn build(
         try clean_build_dir(io, var r, dir_bytes);
         return null;
     }
-    if try link(io, var r, var cache, dir_bytes, runtime_bytes, output, options, host, version_bytes, units, var command) |failed| {
+    if try link(io, var r, var cache, dir_bytes, runtime_bytes, output, options, host, version_bytes, units, output, var command) |failed| {
         try clean_build_dir(io, var r, dir_bytes);
         return move failed;
     }
@@ -198,21 +199,22 @@ pub fn executable_with_key(
             let scratch_bytes = scratch_copy.as_bytes();
             var version = string::new(var r);
             if try linker_version(var r, options, target_is_arm64(options, host), var version) |failed| {
-                try cache.discard_artifact(io, pending);
+                try cache.discard_artifact(io, var r, pending);
                 try clean_build_dir(io, var r, dir_bytes);
                 return move failed;
             }
             let version_bytes = version.as_bytes();
             var runtime_path = string::new(var r);
             if try runtime_object(io, var r, var temps, var cache, options, host, source, version_bytes, var runtime_path) |failed| {
-                try cache.discard_artifact(io, pending);
+                try cache.discard_artifact(io, var r, pending);
                 try clean_build_dir(io, var r, dir_bytes);
                 return move failed;
             }
             let runtime_bytes = runtime_path.as_bytes();
             var command = array::new<string::String>(var r);
-            if try link(io, var r, var cache, dir_bytes, runtime_bytes, scratch_bytes, options, host, version_bytes, units, var command) |failed| {
-                try cache.discard_artifact(io, pending);
+            let stored = pending.output.as_bytes();
+            if try link(io, var r, var cache, dir_bytes, runtime_bytes, scratch_bytes, options, host, version_bytes, units, stored, var command) |failed| {
+                try cache.discard_artifact(io, var r, pending);
                 try clean_build_dir(io, var r, dir_bytes);
                 return move failed;
             }
@@ -524,6 +526,9 @@ fn append_common_identity(
     append_fields(var r, var out, options.frameworks);
     append_fields(var r, var out, options.library_search);
     append_fields(var r, var out, options.framework_search);
+    if options.debug_info {
+        append_field(var r, var out, "-g");
+    }
     return;
 }
 
@@ -554,6 +559,9 @@ fn object_cache_target(
     var out: string::String
 ) -> void {
     out.append_bytes(var r, unit_artifact_name(options));
+    if options.debug_info {
+        out.append_bytes(var r, "/-g");
+    }
     append_toolchain_key(var r, options, host, var out);
     out.append_byte(var r, '/');
     out.append_bytes(var r, version);
@@ -576,6 +584,12 @@ fn executable_cache_target(
     var out: string::String
 ) -> void {
     out.append_bytes(var r, "native-exe");
+    if options.debug_info {
+        out.append_bytes(var r, "/-g");
+        if options.target == stdtarget::Target::NativeWindows {
+            out.append_bytes(var r, "/pdb");
+        }
+    }
     append_toolchain_key(var r, options, host, var out);
     out.append_byte(var r, '/');
     cache.append_content_hash(var r, runtime_source, var out);
@@ -673,6 +687,7 @@ fn link(
     host: string::String,
     version: []u8,
     units: array::Array<string::String>,
+    pdb_name: []u8,
     var command: array::Array<string::String>
 ) -> Error!?diagnostic::Diagnostic {
     if direct_tools(options) {
@@ -690,11 +705,11 @@ fn link(
         return move failed;
     }
     let cache_dir = cache.dir.as_bytes();
-    if try run_clang(io, var r, dir, cache_dir, options, arm64, inputs, runtime_path, output, var command) |failed| {
-        try remove_unit_files(io, var r, dir, units.len());
+    if try run_clang(io, var r, dir, cache_dir, options, arm64, inputs, runtime_path, output, pdb_name, var command) |failed| {
+        try clean_link_inputs(io, var r, dir, options, units.len());
         return move failed;
     }
-    try remove_unit_files(io, var r, dir, units.len());
+    try clean_link_inputs(io, var r, dir, options, units.len());
     return null;
 }
 
@@ -715,7 +730,7 @@ fn unit_inputs(
         try direct_inputs(io, var r, dir, runtime_path, options, units, var inputs);
         return null;
     }
-    if options.opt and !options.thinlto {
+    if options.opt and !options.thinlto and !options.debug_info {
         while units.at(index) |unit| {
             region scratch(r) {
                 let unit_path = try unit_text_path(io, var scratch, dir, index, options);
@@ -800,9 +815,9 @@ fn unit_inputs(
             if job.code != 0 {
                 let toolchain = job.toolchain.as_bytes();
                 let failed = fail_linker(var r, toolchain, job.code);
-                try cache.discard_artifact(io, pending);
+                try cache.discard_artifact(io, var r, pending);
                 while pending_objects.pop() |rest| {
-                    try cache.discard_artifact(io, rest);
+                    try cache.discard_artifact(io, var r, rest);
                 }
                 return move failed;
             }
@@ -1254,7 +1269,7 @@ fn runtime_object(
             let dir_bytes = dir.as_bytes();
             let scratch_bytes = scratch_copy.as_bytes();
             if try compile_runtime(io, var r, dir_bytes, source, scratch_bytes, options, target_is_arm64(options, host)) |failed| {
-                try cache.discard_artifact(io, pending);
+                try cache.discard_artifact(io, var r, pending);
                 try clean_build_dir(io, var r, dir_bytes);
                 return move failed;
             }
@@ -1506,6 +1521,7 @@ fn run_clang(
     inputs: array::Array<string::String>,
     runtime_path: []u8,
     output: []u8,
+    pdb_name: []u8,
     var command: array::Array<string::String>
 ) -> Error!?diagnostic::Diagnostic {
     let name = driver(var r, options, arm64);
@@ -1519,6 +1535,26 @@ fn run_clang(
     }
     append_copy(var r, var command, "-Wno-override-module");
     thinlto_link_flags(var r, options, arm64, cache_dir, var command);
+    let windows_debug = options.debug_info and options.target == stdtarget::Target::NativeWindows and !object;
+    if windows_debug {
+        var pdb_flag = string::from_bytes(var r, "--pdb=");
+        pdb_flag.append_bytes(var r, output);
+        pdb_flag.append_bytes(var r, ".pdb");
+        append_copy(var r, var command, "-Xlinker");
+        command.push(var r, move pdb_flag);
+        append_copy(var r, var command, "-Xlinker");
+        var pdb_reference = string::from_bytes(var r, "--Xlink=/pdbaltpath:");
+        pdb_reference.append_bytes(var r, path::basename(pdb_name));
+        pdb_reference.append_bytes(var r, ".pdb");
+        command.push(var r, move pdb_reference);
+    }
+    if darwin_debug_lto(options) {
+        append_copy(var r, var command, "-Xlinker");
+        append_copy(var r, var command, "-object_path_lto");
+        append_copy(var r, var command, "-Xlinker");
+        let objects = fsutil::path_join(var r, dir, "debug-lto");
+        command.push(var r, move objects);
+    }
     var input_index = 0;
     while inputs.at(input_index) |input| {
         input_index = input_index + 1;
@@ -1542,6 +1578,9 @@ fn run_clang(
     }
     if !mem::equal_bytes(linked_bytes, output) {
         try fs::rename(io, linked_bytes, output);
+    }
+    if options.debug_info and options.target == stdtarget::Target::NativeDarwin and !object and options.output.len() > 0 {
+        return write_dsym(var r, output);
     }
     return null;
 }
