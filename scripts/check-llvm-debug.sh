@@ -2,11 +2,20 @@
 set -eu
 
 kizu="$1"
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-export KIZU_CACHE_DIR="$tmp/cache"
-export KIZU_LIB_DIR="$(pwd)/lib/kizu"
 os="$(uname -s)"
+case "$os" in
+    MINGW*|MSYS*|CYGWIN*)
+        tmp="$(mktemp -d ./kizu-debug.XXXXXXXX)"
+        export KIZU_CACHE_DIR="$(cygpath -m "$tmp")/cache"
+        export KIZU_LIB_DIR="$(cygpath -m "$PWD/lib/kizu")"
+        ;;
+    *)
+        tmp="$(mktemp -d)"
+        export KIZU_CACHE_DIR="$tmp/cache"
+        export KIZU_LIB_DIR="$PWD/lib/kizu"
+        ;;
+esac
+trap 'rm -rf "$tmp"' EXIT
 
 cat > "$tmp/debug_lines.kizu" <<'KIZU'
 struct Pair {
