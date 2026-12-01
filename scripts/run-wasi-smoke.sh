@@ -300,6 +300,13 @@ run_failure "std_map_owner_value_overwrite" \
 run_failure "testing_fail" \
   "examples/negative/std_testing_run_fail.kizu" \
   "runtime error: custom failure"
+run_example "testing_expect_equal_float" "examples/std_testing_float.kizu" "ok"
+run_failure "testing_expect_equal_f32" \
+  "examples/negative/std_testing_run_expect_equal_f32.kizu" \
+  "runtime error: expected 0.5, got 0.25"
+run_failure "testing_expect_equal_f32_nan" \
+  "examples/negative/std_testing_run_expect_equal_f32_nan.kizu" \
+  "runtime error: expected NaN, got NaN"
 run_failure "testing_expect_equal_int" \
   "examples/negative/std_testing_run_expect_equal.kizu" \
   "runtime error: expected 4, got 3"
