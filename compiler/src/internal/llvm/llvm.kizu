@@ -316,6 +316,7 @@ fn new_emitter(var r: mem::Region, var module: ir::Module, darwin: bool, arch: A
         values: array::new<ValueInfo>(var r),
         function_names: map::new<[]u8, ir::Function>(var r),
         current_return: ir::empty_name(),
+        current_c_export: false,
         main_returns_int: false,
         next_label: 0,
         next_thread_each: 0,
@@ -337,9 +338,8 @@ fn new_emitter(var r: mem::Region, var module: ir::Module, darwin: bool, arch: A
         tbaa_used: false,
         bool_range_used: false,
         memory_types: array::new<i64>(var r),
+        phi_inputs: array::new<i64>(var r),
         whole_values: array::new<i64>(var r),
-        whole_storage: array::new<i64>(var r),
-        part_of: array::new<AddressPart>(var r),
         lent: array::new<i64>(var r),
         misread: ir::empty_name(),
         memory_copy_used: false,
@@ -397,6 +397,7 @@ struct Emitter {
     values: array::Array<ValueInfo>,
     function_names: map::Map<[]u8, ir::Function>,
     current_return: ir::Name,
+    current_c_export: bool,
     main_returns_int: bool,
     next_label: i64,
     next_thread_each: i64,
@@ -418,9 +419,8 @@ struct Emitter {
     tbaa_used: bool,
     bool_range_used: bool,
     memory_types: array::Array<i64>,
+    phi_inputs: array::Array<i64>,
     whole_values: array::Array<i64>,
-    whole_storage: array::Array<i64>,
-    part_of: array::Array<AddressPart>,
     lent: array::Array<i64>,
     misread: ir::Name,
     memory_copy_used: bool,
@@ -1089,6 +1089,7 @@ fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, so
     }
     self.generation = self.generation + 1;
     self.current_return = node.return_type;
+    self.current_c_export = module.names.is(node.export_abi, "c");
     self.next_label = 0;
     self.current_block = ir::empty_name();
     self.entry_param_loads.clear();
@@ -1116,9 +1117,9 @@ fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, so
         let item_2 = string::from_bytes(var r, "ptr %kizu.argv");
         params.push(var r, move item_2);
     } else {
-        if self.returns_through_slot_of(var r, module, node.return_type) {
+        if !exports_c and self.returns_through_slot_of(var r, module, node.return_type) {
+            let slot_param = self.sprint2(var r, "ptr noalias sret(%s) %s", Arg::Str(return_type), Arg::Lit(return_slot()));
             return_type = self.names.intern(var r, "void");
-            let slot_param = self.sprint2(var r, "ptr noalias %s", Arg::Lit(return_slot()), Arg::None);
             params.push(var r, move slot_param);
         }
         var index = 0;
@@ -1228,9 +1229,7 @@ fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, so
 fn (var self: Emitter) function_param_abi(var r: mem::Region, module: ir::Module, param: ir::Param) -> string::String {
     let param_type = self.llvm_type_of(var r, module, param.type_name);
     let param_name = self.local_name(var r, module, param.name);
-    let type_text = ir::name_text(module.names, param.type_name);
-    let type_bytes = type_text.as_bytes();
-    if !uses_indirect_struct_param_abi(module, type_bytes) {
+    if !self.uses_indirect_param_abi(var r, module, param.type_name) {
         return self.sprint2(var r, "%s %s", Arg::Str(param_type), Arg::Str(param_name));
     }
     let addr_name = self.suffixed(var r, param_name, ".addr");
@@ -1240,6 +1239,9 @@ fn (var self: Emitter) function_param_abi(var r: mem::Region, module: ir::Module
     }
     format_args3(var r, var self.entry_param_loads, self.names, "  %s = load %s, ptr %s", Arg::Str(param_name), Arg::Str(param_type), Arg::Str(addr_name));
     self.entry_param_loads.append_byte(var r, '\n');
+    if self.is_large_aggregate_of(var r, module, param.type_name) {
+        self.set_value_info(var r, module, param.value(), param_name, addr_name);
+    }
     return self.sprint2(var r, "ptr noalias nocapture readonly %s", Arg::Str(addr_name), Arg::None);
 }
 
@@ -1540,6 +1542,36 @@ fn (var self: Emitter) write_block(var r: mem::Region, module: ir::Module, sourc
         self.line(var r, "  call void @kizu_runtime_init_args(i32 %kizu.argc, ptr %kizu.argv)");
     }
     var index = 0;
+    var phis = array::new<ir::Value>(var r);
+    while node.instrs.get(index) |instr| {
+        let phi = module.instrs.at(instr.node);
+        if phi.op != ir::Op::Phi {
+            break;
+        }
+        index = index + 1;
+        if self.write_phi(var r, module, phi) |failed| {
+            return move failed;
+        }
+        if self.kept_in_memory(var r, module, phi.result) {
+            phis.push(var r, phi.result);
+        }
+    }
+    var phi_index = 0;
+    while phis.get(phi_index) |result| {
+        phi_index = phi_index + 1;
+        self.stage_memory_phi(var r, module, result);
+    }
+    phi_index = 0;
+    while phis.get(phi_index) |result| {
+        phi_index = phi_index + 1;
+        self.commit_memory_phi(var r, module, result);
+    }
+    phi_index = 0;
+    while phi_index < index {
+        let phi = module.instrs.at(node.instrs.get_or_panic(phi_index).node);
+        self.prepare_phi_input(var r, module, phi.result);
+        phi_index = phi_index + 1;
+    }
     while node.instrs.get(index) |instr| {
         index = index + 1;
         let instr_node = module.instrs.at(instr.node);
@@ -1547,6 +1579,7 @@ fn (var self: Emitter) write_block(var r: mem::Region, module: ir::Module, sourc
         if self.write_instr(var r, module, instr_node) |failed| {
             return self.wrap(var r, "llvm error: block `%s`", Arg::Str(label), Arg::None, move failed);
         }
+        self.prepare_phi_input(var r, module, instr_node.result);
         if self.debug.scope > 0 and self.out.len() > start {
             self.annotate_debug_lines(var r, sources, instr_node.span, start);
         }
@@ -1803,6 +1836,10 @@ fn phi_predecessor_mark() -> []u8 {
     return "%kizu.phi.from.";
 }
 
+fn phi_address_mark() -> []u8 {
+    return "%kizu.phi.byref.";
+}
+
 fn phi_value_mark() -> []u8 {
     return "%kizu.phi.value.";
 }
@@ -1827,12 +1864,15 @@ fn (self: Emitter) copy_body(var r: mem::Region, body_start: i64) -> string::Str
 
 fn (var self: Emitter) resolve_value_marks(var r: mem::Region, module: ir::Module, body: []u8, var out: string::String) -> void {
     let mark = phi_value_mark();
+    let address_mark = phi_address_mark();
     let mark_len = mem::len(mark);
     let length = mem::len(body);
     var copied = 0;
     var position = 0;
     while position + mark_len <= length {
-        if !mem::equal_bytes(body[position..position + mark_len], mark) {
+        let prefix = body[position..position + mark_len];
+        let is_address = mem::equal_bytes(prefix, address_mark);
+        if !is_address and !mem::equal_bytes(prefix, mark) {
             position = position + 1;
             continue;
         }
@@ -1844,7 +1884,16 @@ fn (var self: Emitter) resolve_value_marks(var r: mem::Region, module: ir::Modul
         }
         let name_bytes = body[name_start..name_end];
         if module.names.lookup(name_bytes) |name| {
-            let operand = self.name_operand(var r, module, name);
+            var operand = empty_sym();
+            if is_address {
+                let found = self.recorded_value(name);
+                operand = found.addr;
+                if is_empty_sym(operand) {
+                    self.misread = name;
+                }
+            } else {
+                operand = self.name_operand(var r, module, name);
+            }
             self.names.append_to(var r, var out, operand);
         } else {
             if mem::starts_with(name_bytes, "%") {
@@ -1948,7 +1997,7 @@ fn (var self: Emitter) write_terminator(var r: mem::Region, module: ir::Module, 
     match term.op {
         Return => {
             let current_return_arg_3 = self.current_return;
-            if !self.main_returns_int and self.returns_through_slot_of(var r, module, current_return_arg_3) {
+            if !self.main_returns_int and !self.current_c_export and self.returns_through_slot_of(var r, module, current_return_arg_3) {
                 let slot = self.names.intern(var r, return_slot());
                 self.write_value_at(var r, module, term.value, slot);
                 self.line(var r, "  ret void");
@@ -2356,6 +2405,11 @@ fn (var self: Emitter) write_optional_load_result(var r: mem::Region, module: ir
     let result_type = result_text.as_bytes();
     if typ::optional_elem(result_type) |elem| {
         let result_name = self.local_name(var r, module, node.result.name);
+        let in_memory = self.kept_in_memory(var r, module, node.result);
+        var slot = empty_sym();
+        if in_memory {
+            slot = self.write_memory_result_slot(var r, module, node.result);
+        }
         let labels = self.array_result_labels(var r, module, node.result.name, "array");
         self.mark_current_block_exit(var r, module, labels.join);
         let null_name = self.suffixed(var r, result_name, ".is_null");
@@ -2363,8 +2417,17 @@ fn (var self: Emitter) write_optional_load_result(var r: mem::Region, module: ir
         self.line3(var r, "  br i1 %s, label %%%s, label %%%s", Arg::Str(null_name), Arg::Str(labels.fail), Arg::Str(labels.ok));
         let opt_type = self.llvm_type(var r, module, result_type);
         self.line1(var r, "%s:", Arg::Str(labels.fail));
+        if in_memory {
+            self.write_memory_zero(var r, slot, opt_type);
+        }
         self.line1(var r, "  br label %%%s", Arg::Str(labels.join));
         self.line1(var r, "%s:", Arg::Str(labels.ok));
+        if in_memory {
+            self.write_memory_some_at(var r, module, result_name, result_type, elem, ptr_name, slot);
+            self.line1(var r, "  br label %%%s", Arg::Str(labels.join));
+            self.line1(var r, "%s:", Arg::Str(labels.join));
+            return null;
+        }
         let value_name = self.suffixed(var r, result_name, ".value");
         let elem_type = self.llvm_type(var r, module, elem);
         let tag = self.value_tag(elem_type);
