@@ -35,8 +35,8 @@
 # metadata atomically); seed-test gets its own cache directory so the pinned
 # seed release never races with stage1.
 #
-# --check-only stops after the seed and stage1 have checked compiler/; nothing
-# is tested. --stage1-only builds stage1 and nothing else (pass --opt to build
+# --check-only runs the seed and stage1 compiler/ checks and the parallel
+# native build smoke test. --stage1-only builds stage1 and nothing else (pass --opt to build
 # an optimized ThinLTO stage1). Either way stage1 is left at
 # target/seed/stage1/bin/kizu.
 #
@@ -117,6 +117,7 @@ if [ "$mode" != full ]; then
   build_stage1
   if [ "$mode" = stage1 ]; then exit 0; fi
   "$stage1" check compiler
+  scripts/check-parallel-native.sh "$stage1"
   exit 0
 fi
 
@@ -141,6 +142,7 @@ stage1_gates_lane() {
 
   KIZU_FMT_JOBS="${KIZU_FMT_JOBS:-2}" scripts/check-sources.sh "$stage1"
 
+  scripts/check-parallel-native.sh "$stage1"
   "$stage1" test compiler/tests/harness
   "$harness" behavior "$stage1"
   "$harness" rebuild "$stage1"

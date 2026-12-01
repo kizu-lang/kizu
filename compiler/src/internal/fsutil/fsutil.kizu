@@ -14,6 +14,116 @@ pub fn current_pid() -> i64 {
     return cast<i64>(unsafe getpid());
 }
 
+extern "c" fn mkdir(path: ptr<const u8>, mode: u32) -> i32
+extern "c" fn _mkdir(path: ptr<const u8>) -> i32
+extern "c" fn __error() -> ptr<i32>
+extern "c" fn __errno_location() -> ptr<i32>
+extern "c" fn _errno() -> ptr<i32>
+fn mkdir_errno(path: []u8) -> i32 {
+    var result: i32 = 0;
+    comptime if std::target::is_windows() {
+        result = unsafe _mkdir(ptr_of(path));
+    } else {
+        result = unsafe mkdir(ptr_of(path), 448);
+    }
+    if result != 0 {
+        comptime if std::target::is_windows() {
+            let address = unsafe _errno();
+            return unsafe ptr_read(address);
+        } else comptime if std::target::is_darwin() {
+            let address = unsafe __error();
+            return unsafe ptr_read(address);
+        } else {
+            let address = unsafe __errno_location();
+            return unsafe ptr_read(address);
+        }
+    }
+    return 0;
+}
+
+fn create_dir_exclusive(var r: mem::Region, target: []u8) -> fs::Error!void {
+    if mem::len(target) == 0 {
+        return fs::Error::InvalidPath;
+    }
+    for 0..mem::len(target) |index| {
+        if target[index] == 0 {
+            return fs::Error::InvalidPath;
+        }
+    }
+    region scratch(r) {
+        var terminated = string::from_bytes(var scratch, target);
+        terminated.append_byte(var scratch, 0);
+        let bytes = terminated.as_bytes();
+        match mkdir_errno(bytes) {
+            0 => { return; },
+            17 => return fs::Error::AlreadyExists,
+            2 => return fs::Error::NotFound,
+            13 => return fs::Error::PermissionDenied,
+            _ => return fs::Error::OperationFailed,
+        }
+    }
+}
+
+pub struct TempDirs {
+    prefix: string::String,
+    stamp: i64,
+    next: i64,
+}
+
+pub fn new_temp_dirs(var r: mem::Region, prefix: []u8) -> TempDirs {
+    var base = string::new(var r);
+    comptime if std::target::is_windows() {
+        if process::env("TMP") |dir| {
+            base.append_bytes(var r, dir);
+        } else if process::env("TEMP") |dir| {
+            base.append_bytes(var r, dir);
+        }
+    } else {
+        let dir = process::env("TMPDIR") orelse "/tmp";
+        base.append_bytes(var r, dir);
+        if base.len() == 0 {
+            base.append_bytes(var r, "/tmp");
+        }
+    }
+    if base.len() == 0 {
+        base.append_byte(var r, '.');
+    }
+    base.append_byte(var r, '/');
+    base.append_bytes(var r, prefix);
+    base.append_byte(var r, '-');
+    return TempDirs { prefix: move base, stamp: process::monotonic_millis(), next: 0 };
+}
+
+pub fn (var self: TempDirs) claim_dir(var r: mem::Region) -> fs::Error!string::String {
+    var dir = string::new(var r);
+    let pid = current_pid();
+    for 0..10000 |_| {
+        dir.clear();
+        dir.append_string(var r, self.prefix);
+        stdfmt::append_i64(var r, var dir, pid);
+        dir.append_bytes(var r, "-");
+        stdfmt::append_i64(var r, var dir, self.stamp);
+        dir.append_bytes(var r, "-");
+        stdfmt::append_i64(var r, var dir, self.next);
+        self.next = self.next + 1;
+        with dir.as_bytes() |dir_bytes| {
+            if create_dir_exclusive(var r, dir_bytes) {} else |issue| {
+                if issue != fs::Error::AlreadyExists {
+                    return issue;
+                }
+                continue;
+            }
+        }
+        return move dir;
+    }
+    return fs::Error::AlreadyExists;
+}
+
+pub fn create_temp_dir(var r: mem::Region, prefix: []u8) -> fs::Error!string::String {
+    var dirs = new_temp_dirs(var r, prefix);
+    return dirs.claim_dir(var r);
+}
+
 pub fn create_dir_all(io: Io, target: []u8) -> fs::Error!void {
     var index = 0;
     while index < mem::len(target) {
