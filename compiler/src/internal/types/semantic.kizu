@@ -17,6 +17,7 @@ pub enum SymbolKind {
     Parameter,
     Variable,
     Constant,
+    Module,
     Test,
 }
 
@@ -195,10 +196,10 @@ pub fn check_indexed_in_region(
 }
 
 fn (var self: Checker) check_indexed_bodies(var r: mem::Region, var tree: ast::Ast, program: ast::Program, unchanged: map::Map<i64, bool>) -> array::Array<diagnostic::Diagnostic> {
-    var first = array::new<diagnostic::Diagnostic>(var r);
+    var problems = array::new<diagnostic::Diagnostic>(var r);
     if self.check_setup(var r, tree, program) |failed| {
-        first.push(var r, move failed);
-        return move first;
+        problems.push(var r, move failed);
+        return move problems;
     }
     var index = 0;
     while program.declarations.get(index) |declaration| {
@@ -208,12 +209,10 @@ fn (var self: Checker) check_indexed_bodies(var r: mem::Region, var tree: ast::A
         }
         self.editor_function = declaration_symbol(tree, declaration);
         if self.check_declaration_body(var r, var tree, declaration) |failed| {
-            if first.len() > 0 {} else {
-                first.push(var r, move failed);
-            }
+            problems.push(var r, move failed);
         }
     }
-    return move first;
+    return move problems;
 }
 
 fn declaration_symbol(tree: ast::Ast, declaration: ast::Declaration) -> ast::Span {
@@ -345,8 +344,11 @@ fn (var self: Checker) index_declarations(var r: mem::Region, tree: ast::Ast, pr
         while tree.named_references.at(at) |reference| {
             at = at + 1;
             if !retained_span(unchanged, reference.selection) {
-                let target = reference.target.as_bytes();
-                let span = index.global_span(target);
+                var span = reference.declaration;
+                if span.is_zero() {
+                    let target = reference.target.as_bytes();
+                    span = index.global_span(target);
+                }
                 index.add_reference(var r, reference.selection, span, false);
             }
         }
@@ -357,7 +359,19 @@ fn (var self: Checker) index_declarations(var r: mem::Region, tree: ast::Ast, pr
 fn (var self: SemanticIndex) index_declaration(var r: mem::Region, tree: ast::Ast, decl: ast::Declaration) -> void {
     let extent = tree.declaration_span(decl);
     match tree.declarations.at(decl.node) {
-        Function(value) => return self.index_function(var r, tree, value, extent, ""),
+        Function(value) => return self.index_function(var r, tree, value, extent),
+        Import(value) => {
+            let last = value.path.get_or_panic(value.path.len() - 1);
+            let name = semantic_text(tree, last);
+            var symbol = new_symbol(var r, name, "", SymbolKind::Module, tree.text_span(last), extent);
+            for 0..value.path.len() |at| {
+                if at > 0 {
+                    symbol.detail.append_bytes(var r, "::");
+                }
+                symbol.detail.append_bytes(var r, semantic_text(tree, value.path.get_or_panic(at)));
+            }
+            return self.add_symbol(var r, move symbol);
+        },
         Test(value) => {
             let name = semantic_text(tree, value.name);
             let symbol = new_symbol(var r, name, "", SymbolKind::Test, tree.text_span(value.name), extent);
@@ -406,7 +420,7 @@ fn (var self: SemanticIndex) index_top(var r: mem::Region, tree: ast::Ast, name:
     return self.add_symbol(var r, move symbol);
 }
 
-fn (var self: SemanticIndex) index_function(var r: mem::Region, tree: ast::Ast, decl: ast::FunctionDecl, extent: ast::Span, owner: []u8) -> void {
+fn (var self: SemanticIndex) index_function(var r: mem::Region, tree: ast::Ast, decl: ast::FunctionDecl, extent: ast::Span) -> void {
     let selection = tree.text_span(decl.signature.name);
     if selection.is_zero() {
         return;
@@ -414,21 +428,20 @@ fn (var self: SemanticIndex) index_function(var r: mem::Region, tree: ast::Ast, 
     let qualified = semantic_text(tree, decl.signature.name);
     let name = short_name(qualified);
     var kind = SymbolKind::Function;
-    var key = string::new(var r);
-    if mem::len(owner) > 0 {
-        key.append_bytes(var r, owner);
-        key.append_bytes(var r, "::");
-        kind = SymbolKind::Method;
-    }
     if decl.signature.receiver {
         kind = SymbolKind::Method;
     }
-    key.append_bytes(var r, qualified);
-    let key_bytes = key.as_bytes();
-    var symbol = new_symbol(var r, name, key_bytes, kind, selection, extent);
+    var symbol = new_symbol(var r, name, qualified, kind, selection, extent);
     symbol.public = decl.signature.public;
     symbol.doc.append_bytes(var r, semantic_text(tree, decl.doc));
     symbol.detail.append_bytes(var r, "fn ");
+    if decl.signature.receiver {
+        if decl.signature.params.at(0) |receiver| {
+            symbol.detail.append_bytes(var r, "(");
+            append_semantic_parameter(var r, var symbol.detail, tree, receiver);
+            symbol.detail.append_bytes(var r, ") ");
+        }
+    }
     symbol.detail.append_bytes(var r, name);
     if decl.signature.static_params.len() > 0 {
         symbol.detail.append_bytes(var r, "<");
@@ -452,15 +465,7 @@ fn (var self: SemanticIndex) index_function(var r: mem::Region, tree: ast::Ast, 
             }
             let param_label = string::from_bytes(var r, label);
             symbol.params.push(var r, move param_label);
-            match parameter.mode {
-                Default => {},
-                Let => {},
-                Var => symbol.detail.append_bytes(var r, "var "),
-                Move => symbol.detail.append_bytes(var r, "move "),
-            }
-            symbol.detail.append_bytes(var r, label);
-            symbol.detail.append_bytes(var r, ": ");
-            append_render_type_in(var r, var symbol.detail, tree.types, parameter.type_name);
+            append_semantic_parameter(var r, var symbol.detail, tree, parameter);
         }
         at = at + 1;
     }
@@ -477,6 +482,18 @@ fn (var self: SemanticIndex) index_function(var r: mem::Region, tree: ast::Ast, 
         symbol.detail.append_bytes(var r, "void");
     }
     return self.add_symbol(var r, move symbol);
+}
+
+fn append_semantic_parameter(var r: mem::Region, var out: string::String, tree: ast::Ast, parameter: ast::Param) -> void {
+    match parameter.mode {
+        Default => {},
+        Let => out.append_bytes(var r, "let "),
+        Var => out.append_bytes(var r, "var "),
+        Move => out.append_bytes(var r, "move "),
+    }
+    out.append_bytes(var r, semantic_text(tree, parameter.name));
+    out.append_bytes(var r, ": ");
+    return append_render_type_in(var r, var out, tree.types, parameter.type_name);
 }
 
 fn (var self: Checker) record_binding(var r: mem::Region, scope: ScopeHandle, name: []u8, selection: ast::Span, parameter: bool, inferred: bool) -> void {
@@ -702,11 +719,8 @@ fn copy_symbol(var r: mem::Region, original: Symbol) -> Symbol {
 }
 
 fn (var self: Checker) record_capture(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, capture: ast::Text, name: []u8, extent: ast::Span) -> void {
-    if self.editor.len() > 0 {
-        self.scopes.set_extent(scope, extent);
-        self.record_binding(var r, scope, name, tree.text_span(capture), false, true);
-    }
-    return;
+    self.scopes.set_extent(scope, extent);
+    return self.record_binding(var r, scope, name, tree.text_span(capture), false, true);
 }
 
 fn (var self: SemanticIndex) index_members(var r: mem::Region, tree: ast::Ast, owner: ast::Text, members: array::Array<ast::Text>, public: bool) -> void {
@@ -765,7 +779,7 @@ fn (var self: Checker) record_literal_field(var r: mem::Region, tree: ast::Ast, 
 }
 
 fn (var self: Checker) record_known_method(var r: mem::Region, tree: ast::Ast, field: ast::FieldExpr, receiver: Type, name: []u8, args: ast::ExpressionList) -> void {
-    if self.editor.len() == 0 or (!self.lint_mode and self.instantiation_depth > 0) {
+    if !self.lint_mode and self.instantiation_depth > 0 {
         return;
     }
     let spelling = self.types.copy_text(var r, receiver);

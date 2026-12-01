@@ -35,13 +35,14 @@ fn lower(byte: u8) -> u8 {
 
 fn content_length(header: []u8) -> i64 {
     let name = "content-length:";
+    var length = -1;
     var line = 0;
     while line < mem::len(header) {
         var end = line;
         while end < mem::len(header) and header[end] != '\r' {
             end = end + 1;
         }
-        if end - line > mem::len(name) {
+        if end - line >= mem::len(name) {
             var same = true;
             for 0..mem::len(name) |index| {
                 if lower(header[line + index]) != name[index] {
@@ -49,64 +50,88 @@ fn content_length(header: []u8) -> i64 {
                 }
             }
             if same {
+                if length >= 0 {
+                    return -1;
+                }
+                var at = line + mem::len(name);
+                while at < end and (header[at] == ' ' or header[at] == '\t') {
+                    at = at + 1;
+                }
+                let start = at;
                 var value = 0;
-                var digits = 0;
-                for line + mem::len(name)..end |index| {
-                    let byte = header[index];
-                    if byte >= '0' and byte <= '9' {
-                        value = value * 10 + cast<i64>(byte) - 48;
-                        digits = digits + 1;
+                while at < end and header[at] >= '0' and header[at] <= '9' {
+                    let digit = cast<i64>(header[at]) - 48;
+                    if value > (9223372036854775807 - digit) / 10 {
+                        return -1;
                     }
+                    value = value * 10 + digit;
+                    at = at + 1;
                 }
-                if digits > 0 {
-                    return value;
+                if at == start {
+                    return -1;
                 }
+                while at < end and (header[at] == ' ' or header[at] == '\t') {
+                    at = at + 1;
+                }
+                if at != end {
+                    return -1;
+                }
+                length = value;
             }
         }
         line = end + 2;
     }
-    return 0 - 1;
+    return length;
 }
 
-fn extract_message(
-    var r: mem::Region,
-    pending: string::String,
-    var out: string::String,
-    var rest: string::String
-) -> bool {
-    let bytes = pending.as_bytes();
-    let end = header_end(bytes);
-    if end < 0 {
-        return false;
-    }
-    let length = content_length(bytes[0..end + 2]);
-    let body_start = end + 4;
-    if length < 0 or body_start + length > mem::len(bytes) {
-        return false;
-    }
-    out.append_bytes(var r, bytes[body_start..body_start + length]);
-    rest.append_bytes(var r, bytes[body_start + length..mem::len(bytes)]);
-    return true;
+pub enum FrameStatus {
+    Incomplete,
+    Invalid,
+    Message,
 }
 
-fn take_message(var r: mem::Region, var pending: string::String, var out: string::String) -> bool {
-    var rest = string::new(var r);
-    if !extract_message(var r, pending, var out, var rest) {
-        return false;
+fn take_message(var r: mem::Region, var pending: string::String, var out: string::String) -> FrameStatus {
+    var consumed = 0;
+    with pending.as_bytes() |bytes| {
+        let end = header_end(bytes);
+        if end < 0 {
+            return FrameStatus::Incomplete;
+        }
+        let length = content_length(bytes[0..end + 2]);
+        if length < 0 {
+            return FrameStatus::Invalid;
+        }
+        let body_start = end + 4;
+        if length > mem::len(bytes) - body_start {
+            return FrameStatus::Incomplete;
+        }
+        consumed = body_start + length;
+        out.append_bytes(var r, bytes[body_start..consumed]);
     }
-    pending = move rest;
-    return true;
+    let remaining = pending.len() - consumed;
+    {
+        let bytes = pending.as_mut_bytes();
+        for 0..remaining |at| {
+            bytes[at] = bytes[consumed + at];
+        }
+    }
+    if pending.truncate(remaining) {} else |_| {
+        return FrameStatus::Invalid;
+    }
+    return FrameStatus::Message;
 }
 
-pub fn (var self: Reader) buffered(var r: mem::Region, var out: string::String) -> bool {
+pub fn (var self: Reader) buffered(var r: mem::Region, var out: string::String) -> FrameStatus {
     return take_message(var r, var self.pending, var out);
 }
 
 pub fn (var self: Reader) next(var r: mem::Region, var out: string::String) -> bool {
     var chunk = [65536]u8{};
     while true {
-        if self.buffered(var r, var out) {
-            return true;
+        match self.buffered(var r, var out) {
+            Message => return true,
+            Invalid => return false,
+            Incomplete => {},
         }
         let view = chunk.as_mut_bytes();
         var count = 0;
@@ -214,36 +239,28 @@ pub fn has(value: json::Value, name: []u8) -> bool {
     }
 }
 
-fn last_text(value: json::Value) -> []u8 {
-    match value {
-        Arr(items) => {
-            if items.at(items.len() - 1) |last| {
-                return text_at(last, "text");
-            }
-            return "";
-        },
-        _ => return "",
-    }
-}
-
-pub fn last_change(message: json::Value) -> []u8 {
-    match message {
-        Obj(entries) => {
-            if entries.at("params") |params| {
-                match params {
-                    Obj(fields) => {
-                        if fields.at("contentChanges") |changes| {
-                            return last_text(changes);
+pub fn full_change(message: json::Value) -> ?[]u8 {
+    if value_at(message, "params.contentChanges") |changes| {
+        match changes {
+            Arr(items) => {
+                if items.at(items.len() - 1) |last| {
+                    if !has(last, "range") {
+                        if value_at(last, "text") |text| {
+                            match text {
+                                Str(value) => {
+                                    let bytes = value.as_bytes();
+                                    return bytes;
+                                },
+                                _ => {},
+                            }
                         }
-                        return "";
-                    },
-                    _ => return "",
+                    }
                 }
-            }
-            return "";
-        },
-        _ => return "",
+            },
+            _ => {},
+        }
     }
+    return null;
 }
 
 fn hex_value(byte: u8) -> i64 {
@@ -456,10 +473,16 @@ pub fn byte_offset(text: []u8, line: i64, character: i64) -> i64 {
     }
     var units = 0;
     while units < character and at < mem::len(text) and text[at] != '\n' {
+        if text[at] == '\r' and at + 1 < mem::len(text) and text[at + 1] == '\n' {
+            return at;
+        }
         let width = scalar_width(text, at);
         units = units + 1;
         if width == 4 {
             units = units + 1;
+            if units > character {
+                return at;
+            }
         }
         at = at + width;
     }
