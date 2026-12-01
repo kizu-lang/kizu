@@ -1,0 +1,226 @@
+import compiler::internal::ast;
+import compiler::internal::source;
+import std::map;
+import std::mem;
+import std::path;
+import std::string;
+
+pub struct DebugTarget {
+    pub windows: bool,
+    pub optimized: bool,
+}
+
+struct DebugInfo {
+    nodes: string::String,
+    files: map::Map<i64, i64>,
+    locations: map::Map<[]u8, i64>,
+    next: i64,
+    compile_unit: i64,
+    compile_file: i64,
+    subroutine_type: i64,
+    scope: i64,
+    scope_file: i64,
+    file_scopes: map::Map<[]u8, i64>,
+}
+
+fn new_debug_info(var r: mem::Region) -> DebugInfo {
+    return DebugInfo {
+        nodes: string::new(var r),
+        files: map::new<i64, i64>(var r),
+        locations: map::new<[]u8, i64>(var r),
+        next: 8,
+        compile_unit: 0,
+        compile_file: 0,
+        subroutine_type: 0,
+        scope: 0,
+        scope_file: 0,
+        file_scopes: map::new<[]u8, i64>(var r)
+    };
+}
+
+fn append_metadata_ref(var r: mem::Region, var out: string::String, id: i64) -> void {
+    out.append_byte(var r, '!');
+    return append_i64(var r, var out, id);
+}
+
+fn (var self: DebugInfo) begin_node(var r: mem::Region, kind: []u8) -> i64 {
+    let id = self.next;
+    self.next = id + 1;
+    append_metadata_ref(var r, var self.nodes, id);
+    self.nodes.append_bytes(var r, " = ");
+    self.nodes.append_bytes(var r, kind);
+    return id;
+}
+
+fn (var self: DebugInfo) file(var r: mem::Region, sources: source::SourceMap, id: source::SourceId) -> ?i64 {
+    if self.files.get(id.index) |known| {
+        return known;
+    }
+    if sources.at(id) |file| {
+        let spelling = file.path.as_bytes();
+        let node = self.begin_node(var r,
+            \\!DIFile(filename: "
+        );
+        append_escaped_string(var r, var self.nodes, path::basename(spelling));
+        self.nodes.append_bytes(var r,
+            \\", directory: "
+        );
+        append_escaped_string(var r, var self.nodes, path::dirname(spelling));
+        self.nodes.append_bytes(var r,
+            \\")
+        );
+        self.nodes.append_byte(var r, '\n');
+        let _ = self.files.put(var r, id.index, node);
+        return node;
+    }
+    return null;
+}
+
+fn (var self: DebugInfo) start_function(
+    var r: mem::Region, sources: source::SourceMap, span: ast::Span, name: []u8, linkage: []u8
+) -> void {
+    let source_id = span.source orelse return;
+    let file = self.file(var r, sources, source_id) orelse return;
+    if self.compile_unit == 0 {
+        let empty = self.begin_node(var r, "!{}");
+        self.nodes.append_byte(var r, '\n');
+        self.subroutine_type = self.begin_node(var r, "!DISubroutineType(types: ");
+        append_metadata_ref(var r, var self.nodes, empty);
+        self.nodes.append_bytes(var r, ")");
+        self.nodes.append_byte(var r, '\n');
+        self.compile_unit = self.next;
+        self.next = self.next + 1;
+        self.compile_file = file;
+    }
+    self.scope_file = file;
+    self.scope = self.begin_node(var r,
+        \\distinct !DISubprogram(name: "
+    );
+    append_escaped_string(var r, var self.nodes, name);
+    self.nodes.append_bytes(var r,
+        \\", linkageName: "
+    );
+    append_escaped_string(var r, var self.nodes, linkage);
+    self.nodes.append_bytes(var r,
+        \\", scope:
+    );
+    append_metadata_ref(var r, var self.nodes, file);
+    self.nodes.append_bytes(var r, ", file: ");
+    append_metadata_ref(var r, var self.nodes, file);
+    self.nodes.append_bytes(var r, ", line: ");
+    append_i64(var r, var self.nodes, span.start.line);
+    self.nodes.append_bytes(var r, ", type: ");
+    let subroutine_type = self.subroutine_type;
+    append_metadata_ref(var r, var self.nodes, subroutine_type);
+    self.nodes.append_bytes(var r, ", spFlags: DISPFlagDefinition, unit: ");
+    let compile_unit = self.compile_unit;
+    append_metadata_ref(var r, var self.nodes, compile_unit);
+    self.nodes.append_bytes(var r, ")");
+    self.nodes.append_byte(var r, '\n');
+    return;
+}
+
+fn (var self: DebugInfo) scope_for_file(var r: mem::Region, file: i64) -> i64 {
+    let scope = self.scope;
+    if file == self.scope_file {
+        return scope;
+    }
+    var key = string::new(var r);
+    append_metadata_ref(var r, var key, scope);
+    append_metadata_ref(var r, var key, file);
+    let bytes = key.as_bytes();
+    if self.file_scopes.get(bytes) |known| {
+        return known;
+    }
+    let node = self.begin_node(var r, "!DILexicalBlockFile(scope: ");
+    append_metadata_ref(var r, var self.nodes, scope);
+    self.nodes.append_bytes(var r, ", file: ");
+    append_metadata_ref(var r, var self.nodes, file);
+    self.nodes.append_bytes(var r, ", discriminator: 0)");
+    self.nodes.append_byte(var r, '\n');
+    let _ = self.file_scopes.put(var r, bytes, node);
+    return node;
+}
+
+fn (var self: DebugInfo) location(var r: mem::Region, sources: source::SourceMap, span: ast::Span) -> i64 {
+    var scope = self.scope;
+    var line = 0;
+    var column = 0;
+    if span.source |id| {
+        if self.file(var r, sources, id) |file| {
+            scope = self.scope_for_file(var r, file);
+            line = span.start.line;
+            column = span.start.column;
+        }
+    }
+    var key = string::new(var r);
+    append_metadata_ref(var r, var key, scope);
+    append_metadata_ref(var r, var key, line);
+    append_metadata_ref(var r, var key, column);
+    let bytes = key.as_bytes();
+    if self.locations.get(bytes) |known| {
+        return known;
+    }
+    let node = self.begin_node(var r, "!DILocation(line: ");
+    append_i64(var r, var self.nodes, line);
+    self.nodes.append_bytes(var r, ", column: ");
+    append_i64(var r, var self.nodes, column);
+    self.nodes.append_bytes(var r, ", scope: ");
+    append_metadata_ref(var r, var self.nodes, scope);
+    self.nodes.append_bytes(var r, ")");
+    self.nodes.append_byte(var r, '\n');
+    let _ = self.locations.put(var r, bytes, node);
+    return node;
+}
+
+fn (var self: Emitter) annotate_debug_lines(
+    var r: mem::Region, sources: source::SourceMap, span: ast::Span, start: i64
+) -> void {
+    let location = self.debug.location(var r, sources, span);
+    region scratch(r) {
+        let emitted = self.copy_body(var scratch, start);
+        self.out.truncate(start) catch return;
+        let body = emitted.as_bytes();
+        var line_start = 0;
+        while line_start < mem::len(body) {
+            let end = line_end(body, line_start);
+            let line = body[line_start..end];
+            self.out.append_bytes(var r, line);
+            if mem::starts_with(line, "  ") {
+                self.out.append_bytes(var r, ", !dbg !");
+                append_i64(var r, var self.out, location);
+            }
+            self.out.append_byte(var r, '\n');
+            line_start = end + 1;
+        }
+    }
+    return;
+}
+
+fn (var self: Emitter) write_debug_info(var r: mem::Region, target: DebugTarget) -> void {
+    let cu = self.debug.compile_unit;
+    let file = self.debug.compile_file;
+    let version = self.debug.next;
+    let format = version + 1;
+    let optimized = if target.optimized { "true" } else { "false" };
+    self.line1(var r, "!llvm.dbg.cu = !{!%d}", Arg::Int(cu));
+    self.line2(var r, "!llvm.module.flags = !{!%d, !%d}", Arg::Int(version), Arg::Int(format));
+    self.line1(var r,
+        \\!%d = !{i32 2, !"Debug Info Version", i32 3}
+    , Arg::Int(version));
+    if target.windows {
+        self.line1(var r,
+            \\!%d = !{i32 2, !"CodeView", i32 1}
+        , Arg::Int(format));
+    } else {
+        self.line1(var r,
+            \\!%d = !{i32 2, !"Dwarf Version", i32 3}
+        , Arg::Int(format));
+    }
+    self.line3(var r,
+        \\!%d = distinct !DICompileUnit(language: DW_LANG_C, file: !%d, producer: "Kizu", isOptimized: %s, runtimeVersion: 0, emissionKind: FullDebug)
+    ,
+        Arg::Int(cu), Arg::Int(file), Arg::Lit(optimized)
+    );
+    return self.out.append_string(var r, self.debug.nodes);
+}
