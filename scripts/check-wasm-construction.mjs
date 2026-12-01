@@ -46,6 +46,7 @@ try {
     }
     fits(sizes, 'by_value', outer, mode);
     fits(sizes, 'assign_at', 0, mode);
+    fits(sizes, 'assign_scalar_at', 0, mode);
     fits(sizes, 'assign', big, mode);
     fits(sizes, 'reuse_slots', big, mode);
 
@@ -57,7 +58,7 @@ try {
       'wasi.start(new WebAssembly.Instance(new WebAssembly.Module(binary), { wasi_snapshot_preview1: wasi.wasiImport }));',
     ].join('\n');
     const output = execFileSync(process.execPath, ['--no-warnings', '-e', run, wasm], { encoding: 'utf8' });
-    assert.equal(output.replaceAll('\r\n', '\n'), '11\n1\n19\n1\n0\n0\n4\n10\n9\n5\n2\n1\n19\n23\n13\n17\n', mode);
+    assert.equal(output.replaceAll('\r\n', '\n'), '11\n1\n19\n1\n0\n0\n37\n4\n10\n9\n5\n2\n1\n19\n23\n13\n17\n', mode);
   }
   console.log('Wasm aggregate construction frames and runtime output passed');
 } finally {
