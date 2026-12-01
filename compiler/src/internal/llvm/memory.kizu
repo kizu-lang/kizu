@@ -6,18 +6,21 @@ import std::array;
 import std::mem;
 import std::string;
 
-fn memory_value_leaves() -> i64 {
+fn max_ssa_aggregate_leaves() -> i64 {
     return 16;
 }
 
-fn (var self: Emitter) is_memory_value_type(var r: mem::Region, module: ir::Module, typ_name: []u8) -> bool {
+fn (var self: Emitter) is_large_aggregate(var r: mem::Region, module: ir::Module, typ_name: []u8) -> bool {
     var seen = array::new<string::String>(var r);
     let leaves = self.scalar_leaves(var r, module, typ_name, var seen);
-    return leaves > memory_value_leaves();
+    return leaves > max_ssa_aggregate_leaves();
 }
 
-fn (var self: Emitter) is_memory_value_type_of(var r: mem::Region, module: ir::Module, typ_name: ir::Name) -> bool {
+fn (var self: Emitter) is_large_aggregate_of(var r: mem::Region, module: ir::Module, typ_name: ir::Name) -> bool {
     let id = ir::name_id(typ_name);
+    if ir::is_empty(typ_name) {
+        return false;
+    }
     if self.memory_types.get(id) |cached| {
         if cached != 0 {
             return cached == 2;
@@ -26,7 +29,7 @@ fn (var self: Emitter) is_memory_value_type_of(var r: mem::Region, module: ir::M
     let retained = ir::name_text(module.names, typ_name);
     let bytes = retained.as_bytes();
     var known = 1;
-    if self.is_memory_value_type(var r, module, bytes) {
+    if self.is_large_aggregate(var r, module, bytes) {
         known = 2;
     }
     while self.memory_types.len() <= id {
@@ -50,8 +53,8 @@ fn (var self: Emitter) scalar_leaves(var r: mem::Region, module: ir::Module, typ
             let field_text = ir::name_text(module.names, field.type_name);
             let field_bytes = field_text.as_bytes();
             leaves = leaves + self.scalar_leaves(var r, module, field_bytes, var seen);
-            if leaves > memory_value_leaves() {
-                leaves = memory_value_leaves() + 1;
+            if leaves > max_ssa_aggregate_leaves() {
+                leaves = max_ssa_aggregate_leaves() + 1;
                 break;
             }
         }
@@ -60,8 +63,8 @@ fn (var self: Emitter) scalar_leaves(var r: mem::Region, module: ir::Module, typ
     }
     if buffer_parts(typ_name) |parts| {
         let each = self.scalar_leaves(var r, module, parts.elem, var seen);
-        if each > 0 and parts.count > memory_value_leaves() / each {
-            return memory_value_leaves() + 1;
+        if each > 0 and parts.count > max_ssa_aggregate_leaves() / each {
+            return max_ssa_aggregate_leaves() + 1;
         }
         return parts.count * each;
     }
@@ -86,8 +89,8 @@ fn (var self: Emitter) scalar_leaves(var r: mem::Region, module: ir::Module, typ
             let payload_text = ir::name_text(module.names, variant.payload);
             let payload_bytes = payload_text.as_bytes();
             let each = self.scalar_leaves(var r, module, payload_bytes, var seen);
-            if each > leaves {
-                leaves = each;
+            if each + 1 > leaves {
+                leaves = each + 1;
             }
         }
         if seen.pop() |_| {}
@@ -116,19 +119,23 @@ fn (var self: Emitter) reads_address(var r: mem::Region, module: ir::Module, nod
         ArenaAdd => return index == 2,
         MapInsert => return index == 3,
         MapReplace => return index == 3,
-        LocalSlot => return index == 0 and !self.is_whole_storage(node.result.name),
-        RefStore => return index == 1 and !self.is_whole_storage(self.storage_root(node.args.get_or_panic(0).name)),
-        FieldRefSet => return index == 1 and !self.is_whole_storage(self.storage_root(node.args.get_or_panic(0).name)),
+        LocalSlot => return index == 0,
+        RefStore => return index == 1,
+        FieldRefSet => return index == 1,
         CallIndirect => {
             if index == 0 {
                 return false;
             }
             let arg = node.args.get_or_panic(index);
             let takes = call_param_takes_address_of(module, node, index - 1, arg.type_name);
-            return passed_behind_pointer(module, takes, arg.type_name);
+            if module.names.starts_with(node.args.get_or_panic(0).type_name, typ::c_func_head()) {
+                return takes or is_c_struct_value(module, arg.type_name);
+            }
+            return self.passed_behind_pointer(var r, module, takes, arg.type_name);
         },
         Call => return self.call_reads_address(var r, module, node, index),
         FieldSet => return !self.is_whole_value(node.result.name),
+        Cast => return index == 0 and !self.is_whole_value(node.result.name) and cast_forwards_operand(module, node),
         _ => return index == 0 and self.reads_first_at_address(node),
     }
 }
@@ -146,8 +153,7 @@ fn (self: Emitter) reads_first_at_address(node: ir::InstrNode) -> bool {
         OptValue => return self.reads_part_at_address(node),
         ErrorValue => return self.reads_part_at_address(node),
         UnionPayload => return self.reads_part_at_address(node),
-        ErrorTry => return self.reads_part_at_address(node) and
-            !ir::same_name(node.args.get_or_panic(0).type_name, self.current_return),
+        ErrorTry => return self.reads_part_at_address(node),
         _ => return false,
     }
 }
@@ -183,26 +189,25 @@ fn (var self: Emitter) call_reads_address(var r: mem::Region, module: ir::Module
                     }
                 }
             }
-            return passed_behind_pointer(module, takes, arg.type_name);
+            return self.passed_behind_pointer(var r, module, takes, arg.type_name);
         },
+        Foreign => return call_param_takes_address_of(module, node, index, arg.type_name) or is_c_struct_value(module, arg.type_name),
         _ => return call_param_takes_address_of(module, node, index, arg.type_name),
     }
 }
 
-fn passed_behind_pointer(module: ir::Module, takes_address: bool, arg_type: ir::Name) -> bool {
+fn (var self: Emitter) passed_behind_pointer(var r: mem::Region, module: ir::Module, takes_address: bool, arg_type: ir::Name) -> bool {
     if takes_address {
         return true;
     }
-    let type_text = ir::name_text(module.names, arg_type);
-    let type_bytes = type_text.as_bytes();
-    return uses_indirect_struct_param_abi(module, type_bytes);
+    return self.uses_indirect_param_abi(var r, module, arg_type);
 }
 
 fn (var self: Emitter) kept_in_memory(var r: mem::Region, module: ir::Module, value: ir::Value) -> bool {
     if self.is_whole_value(value.name) {
         return false;
     }
-    return self.is_memory_value_type_of(var r, module, value.type_name);
+    return self.is_large_aggregate_of(var r, module, value.type_name);
 }
 
 struct MemoryUse {
@@ -218,10 +223,7 @@ fn (var self: Emitter) mark_lent(var r: mem::Region, module: ir::Module, node: i
     var param_index = 0;
     while node.params.get(param_index) |param| {
         param_index = param_index + 1;
-        let type_text = ir::name_text(module.names, param.type_name);
-        let type_bytes = type_text.as_bytes();
-        if uses_indirect_struct_param_abi(module, type_bytes) and
-            self.is_memory_value_type_of(var r, module, param.type_name) {
+        if self.is_large_aggregate_of(var r, module, param.type_name) {
             self.mark_lent_value(var r, param.name);
             changed = true;
         }
@@ -245,13 +247,26 @@ fn (var self: Emitter) mark_lent(var r: mem::Region, module: ir::Module, node: i
 fn (var self: Emitter) collect_whole_values(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> void {
     self.misread = ir::empty_name();
     var uses = array::new<MemoryUse>(var r);
-    var loads = array::new<ir::Instr>(var r);
     var literals = array::new<ir::Instr>(var r);
-    self.memory_uses(var r, module, node, var uses, var loads, var literals);
+    var phis = array::new<ir::Instr>(var r);
+    self.memory_uses(var r, module, node, var uses, var literals, var phis);
     self.mark_lent(var r, module, node, uses);
     var changed = true;
     while changed {
         changed = false;
+        var phi_index = 0;
+        while phis.get(phi_index) |phi| {
+            phi_index = phi_index + 1;
+            let phi_node = module.instrs.at(phi.node);
+            var arm = 0;
+            while phi_node.incoming.get(arm) |incoming| {
+                arm = arm + 1;
+                if self.is_whole_value(phi_node.result.name) and !self.is_whole_value(incoming.value.name) {
+                    self.mark_whole_value(var r, incoming.value.name);
+                    changed = true;
+                }
+            }
+        }
         var literal_index = 0;
         while literals.get(literal_index) |literal| {
             literal_index = literal_index + 1;
@@ -262,7 +277,7 @@ fn (var self: Emitter) collect_whole_values(var r: mem::Region, module: ir::Modu
             var field_index = 0;
             while literal_node.fields.get(field_index) |field| {
                 field_index = field_index + 1;
-                if self.is_memory_value_type_of(var r, module, field.value.type_name) and
+                if self.is_large_aggregate_of(var r, module, field.value.type_name) and
                     !self.is_whole_value(field.value.name) {
                     self.mark_whole_value(var r, field.value.name);
                     changed = true;
@@ -279,22 +294,12 @@ fn (var self: Emitter) collect_whole_values(var r: mem::Region, module: ir::Modu
                 changed = true;
             }
         }
-        var load_index = 0;
-        while loads.get(load_index) |load| {
-            load_index = load_index + 1;
-            let load_node = module.instrs.at(load.node);
-            let source = self.storage_root(load_node.args.get_or_panic(0).name);
-            if self.is_whole_value(load_node.result.name) and !self.is_whole_storage(source) {
-                self.mark_whole_storage(var r, source);
-                changed = true;
-            }
-        }
     }
     return;
 }
 
-fn (var self: Emitter) memory_uses(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, var uses: array::Array<MemoryUse>, var loads: array::Array<ir::Instr>, var literals: array::Array<ir::Instr>) -> void {
-    let returns_whole = !self.returns_through_slot_of(var r, module, node.return_type);
+fn (var self: Emitter) memory_uses(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, var uses: array::Array<MemoryUse>, var literals: array::Array<ir::Instr>, var phis: array::Array<ir::Instr>) -> void {
+    let returns_whole = module.names.is(node.export_abi, "c");
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
         block_index = block_index + 1;
@@ -303,21 +308,16 @@ fn (var self: Emitter) memory_uses(var r: mem::Region, module: ir::Module, node:
         while block_node.instrs.get(index) |instr| {
             index = index + 1;
             let instr_node = module.instrs.at(instr.node);
-            if is_address_of_part(instr_node.op) {
-                if instr_node.args.get(0) |whole| {
-                    self.mark_part_of(var r, instr_node.result.name, whole.name);
-                }
-            }
             var arg_index = 0;
             while instr_node.args.get(arg_index) |arg| {
-                if self.is_memory_value_type_of(var r, module, arg.type_name) {
+                if self.is_large_aggregate_of(var r, module, arg.type_name) {
                     uses.push(var r, MemoryUse { instr: instr, index: arg_index });
                     self.count_name_use(var r, arg.name);
                 }
                 arg_index = arg_index + 1;
             }
             if instr_node.fields.len() > 0 and
-                self.is_memory_value_type_of(var r, module, instr_node.result.type_name) {
+                self.is_large_aggregate_of(var r, module, instr_node.result.type_name) {
                 literals.push(var r, instr);
             }
             var field_index = 0;
@@ -325,20 +325,22 @@ fn (var self: Emitter) memory_uses(var r: mem::Region, module: ir::Module, node:
                 field_index = field_index + 1;
                 self.count_use(var r, module, field.value);
             }
+            if instr_node.op == ir::Op::Phi and self.is_large_aggregate_of(var r, module, instr_node.result.type_name) {
+                phis.push(var r, instr);
+            }
             var arm = 0;
             while instr_node.incoming.get(arm) |incoming| {
                 arm = arm + 1;
-                self.mark_whole(var r, module, incoming.value);
+                if self.is_large_aggregate_of(var r, module, incoming.value.type_name) {
+                    let generation = self.generation;
+                    stamp_name(var r, var self.phi_inputs, incoming.value.name, generation);
+                }
                 self.count_use(var r, module, incoming.value);
             }
             var cleanup_index = 0;
             while instr_node.cleanups.get(cleanup_index) |cleanup| {
                 cleanup_index = cleanup_index + 1;
                 self.mark_whole_cleanup(var r, module, cleanup);
-            }
-            if is_storage_load(instr_node.op) and
-                self.is_memory_value_type_of(var r, module, instr_node.result.type_name) {
-                loads.push(var r, instr);
             }
         }
         if returns_whole {
@@ -358,7 +360,7 @@ fn (var self: Emitter) count_use(var r: mem::Region, module: ir::Module, value: 
     if ir::is_empty(value.type_name) {
         return;
     }
-    if self.is_memory_value_type_of(var r, module, value.type_name) {
+    if self.is_large_aggregate_of(var r, module, value.type_name) {
         self.count_name_use(var r, value.name);
     }
     return;
@@ -384,45 +386,11 @@ fn (self: Emitter) use_count(name: ir::Name) -> i64 {
     return 0;
 }
 
-fn is_storage_load(op: ir::Op) -> bool {
-    return op == ir::Op::RefLoad or op == ir::Op::UnionLoad or op == ir::Op::FieldRef;
-}
-
-fn is_address_of_part(op: ir::Op) -> bool {
-    return op == ir::Op::BufferAddr or op == ir::Op::UnionPayloadRef or op == ir::Op::FieldAddr;
-}
-
-struct AddressPart {
-    whole: ir::Name,
-    generation: i64,
-}
-
-fn (var self: Emitter) mark_part_of(var r: mem::Region, part: ir::Name, whole: ir::Name) -> void {
-    let id = ir::name_id(part);
-    let stale = AddressPart { whole: ir::empty_name(), generation: -1 };
-    while self.part_of.len() <= id {
-        self.part_of.push(var r, stale);
-    }
-    self.part_of[id] = AddressPart { whole: whole, generation: self.generation };
-    return;
-}
-
-fn (self: Emitter) storage_root(name: ir::Name) -> ir::Name {
-    var root = name;
-    while self.part_of.get(ir::name_id(root)) |part| {
-        if part.generation != self.generation {
-            break;
-        }
-        root = part.whole;
-    }
-    return root;
-}
-
 fn (var self: Emitter) mark_whole_cleanup(var r: mem::Region, module: ir::Module, cleanup: ir::Cleanup) -> void {
     var instr = self.cleanup_instr(var r, module, cleanup);
     var index = 0;
     while instr.args.get(index) |arg| {
-        if self.is_memory_value_type_of(var r, module, arg.type_name) {
+        if self.is_large_aggregate_of(var r, module, arg.type_name) {
             self.count_name_use(var r, arg.name);
             if !self.reads_address(var r, module, instr, index) {
                 self.mark_whole_value(var r, arg.name);
@@ -437,7 +405,7 @@ fn (var self: Emitter) mark_whole(var r: mem::Region, module: ir::Module, value:
     if ir::is_empty(value.type_name) {
         return;
     }
-    if self.is_memory_value_type_of(var r, module, value.type_name) {
+    if self.is_large_aggregate_of(var r, module, value.type_name) {
         self.mark_whole_value(var r, value.name);
     }
     return;
@@ -446,11 +414,6 @@ fn (var self: Emitter) mark_whole(var r: mem::Region, module: ir::Module, value:
 fn (var self: Emitter) mark_whole_value(var r: mem::Region, name: ir::Name) -> void {
     let generation = self.generation;
     return stamp_name(var r, var self.whole_values, name, generation);
-}
-
-fn (var self: Emitter) mark_whole_storage(var r: mem::Region, name: ir::Name) -> void {
-    let generation = self.generation;
-    return stamp_name(var r, var self.whole_storage, name, generation);
 }
 
 fn (var self: Emitter) mark_lent_value(var r: mem::Region, name: ir::Name) -> void {
@@ -469,13 +432,6 @@ fn stamp_name(var r: mem::Region, var table: array::Array<i64>, name: ir::Name, 
 
 fn (self: Emitter) is_whole_value(name: ir::Name) -> bool {
     if self.whole_values.get(ir::name_id(name)) |marked| {
-        return marked == self.generation;
-    }
-    return false;
-}
-
-fn (self: Emitter) is_whole_storage(name: ir::Name) -> bool {
-    if self.whole_storage.get(ir::name_id(name)) |marked| {
         return marked == self.generation;
     }
     return false;
@@ -506,7 +462,46 @@ fn (var self: Emitter) address_arg(var r: mem::Region, module: ir::Module, node:
     return addr;
 }
 
+fn (var self: Emitter) prepare_phi_input(var r: mem::Region, module: ir::Module, value: ir::Value) -> void {
+    let marked = self.phi_inputs.get(ir::name_id(value.name)) orelse return;
+    if marked != self.generation {
+        return;
+    }
+    let found = self.recorded_value(value.name);
+    if !is_empty_sym(found.addr) or is_empty_sym(found.operand) {
+        return;
+    }
+    let name = self.local_name(var r, module, value.name);
+    let addr = self.suffixed(var r, name, ".phi.addr");
+    let llvm_type = self.llvm_type_of(var r, module, value.type_name);
+    self.line2(var r, "  %s = alloca %s", Arg::Str(addr), Arg::Str(llvm_type));
+    self.write_value_at(var r, module, value, addr);
+    return self.set_value_info(var r, module, value, found.operand, addr);
+}
+
+fn (var self: Emitter) stage_memory_phi(var r: mem::Region, module: ir::Module, result: ir::Value) -> void {
+    let source = self.local_name(var r, module, result.name);
+    let temporary = self.suffixed(var r, source, ".phi.tmp");
+    let addr = self.suffixed(var r, source, ".addr");
+    let llvm_type = self.llvm_type_of(var r, module, result.type_name);
+    self.line2(var r, "  %s = alloca %s", Arg::Str(temporary), Arg::Str(llvm_type));
+    self.line2(var r, "  %s = alloca %s", Arg::Str(addr), Arg::Str(llvm_type));
+    self.write_memory_copy(var r, temporary, source, llvm_type);
+    return self.set_memory_value(var r, module, result, addr);
+}
+
+fn (var self: Emitter) commit_memory_phi(var r: mem::Region, module: ir::Module, result: ir::Value) -> void {
+    let source = self.local_name(var r, module, result.name);
+    let temporary = self.suffixed(var r, source, ".phi.tmp");
+    let addr = self.suffixed(var r, source, ".addr");
+    let llvm_type = self.llvm_type_of(var r, module, result.type_name);
+    return self.write_memory_copy(var r, addr, temporary, llvm_type);
+}
+
 fn (var self: Emitter) write_memory_copy(var r: mem::Region, target: Sym, source: Sym, llvm_type: Sym) -> void {
+    if same_sym(target, source) {
+        return;
+    }
     self.memory_copy_used = true;
     let size = self.size_of_llvm_type(var r, llvm_type);
     return self.line3(var r, "  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %s, i1 false)", Arg::Str(target), Arg::Str(source), Arg::Str(size));
@@ -550,14 +545,27 @@ fn (self: Emitter) recorded_value(name: ir::Name) -> ValueInfo {
 fn (var self: Emitter) zeroed_memory(var r: mem::Region, module: ir::Module, value: ir::Value, target: Sym) -> bool {
     let found = self.recorded_value(value.name);
     if is_empty_sym(found.operand) or !self.names.is(found.operand, "zeroinitializer") or
-        !self.is_memory_value_type_of(var r, module, value.type_name) {
+        !self.is_large_aggregate_of(var r, module, value.type_name) {
         return false;
     }
-    self.memory_set_used = true;
     let value_type = self.llvm_type_of(var r, module, value.type_name);
-    let size = self.size_of_llvm_type(var r, value_type);
-    self.line2(var r, "  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %s, i1 false)", Arg::Str(target), Arg::Str(size));
+    self.write_memory_zero(var r, target, value_type);
     return true;
+}
+
+fn (var self: Emitter) write_memory_zero(var r: mem::Region, target: Sym, value_type: Sym) -> void {
+    self.memory_set_used = true;
+    let size = self.size_of_llvm_type(var r, value_type);
+    return self.line2(var r, "  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %s, i1 false)", Arg::Str(target), Arg::Str(size));
+}
+
+fn (var self: Emitter) write_memory_result_slot(var r: mem::Region, module: ir::Module, result: ir::Value) -> Sym {
+    let name = self.local_name(var r, module, result.name);
+    let slot = self.suffixed(var r, name, ".addr");
+    let llvm_type = self.llvm_type_of(var r, module, result.type_name);
+    self.line2(var r, "  %s = alloca %s", Arg::Str(slot), Arg::Str(llvm_type));
+    self.set_own_memory_value(var r, module, result, slot);
+    return slot;
 }
 
 fn (var self: Emitter) write_value_at(var r: mem::Region, module: ir::Module, value: ir::Value, target: Sym) -> void {
@@ -579,12 +587,7 @@ fn return_slot() -> []u8 {
 }
 
 fn (var self: Emitter) returns_through_slot_of(var r: mem::Region, module: ir::Module, typ_name: ir::Name) -> bool {
-    let type_text = ir::name_text(module.names, typ_name);
-    let type_bytes = type_text.as_bytes();
-    if !uses_indirect_struct_param_abi(module, type_bytes) {
-        return false;
-    }
-    return self.is_memory_value_type_of(var r, module, typ_name);
+    return self.is_large_aggregate_of(var r, module, typ_name);
 }
 
 fn (var self: Emitter) write_slot_call(var r: mem::Region, module: ir::Module, node: ir::InstrNode, callee: Sym, args: array::Array<string::String>) -> ?diagnostic::Diagnostic {
@@ -593,10 +596,10 @@ fn (var self: Emitter) write_slot_call(var r: mem::Region, module: ir::Module, n
     let result_type = self.llvm_type_of(var r, module, node.result.type_name);
     self.line2(var r, "  %s = alloca %s", Arg::Str(slot), Arg::Str(result_type));
     if args.len() == 0 {
-        self.line2(var r, "  call void %s(ptr %s)", Arg::Str(callee), Arg::Str(slot));
+        self.line3(var r, "  call void %s(ptr sret(%s) %s)", Arg::Str(callee), Arg::Str(result_type), Arg::Str(slot));
     } else {
         let joined = join_strings_in(var r, args, ", ");
-        self.line3(var r, "  call void %s(ptr %s, %s)", Arg::Str(callee), Arg::Str(slot), Arg::Owned(move joined));
+        self.line4(var r, "  call void %s(ptr sret(%s) %s, %s)", Arg::Str(callee), Arg::Str(result_type), Arg::Str(slot), Arg::Owned(move joined));
     }
     if self.kept_in_memory(var r, module, node.result) {
         self.set_own_memory_value(var r, module, node.result, slot);
@@ -691,19 +694,27 @@ fn (var self: Emitter) write_memory_tag(var r: mem::Region, name: Sym, tag_type:
     return self.line3(var r, "  %s = load %s, ptr %s", Arg::Str(name), Arg::Str(tag_type_symbol), Arg::Str(addr));
 }
 
-fn (var self: Emitter) write_memory_wrapper(var r: mem::Region, module: ir::Module, node: ir::InstrNode, tag: []u8, source: Sym) -> void {
+fn (var self: Emitter) write_memory_wrapper(var r: mem::Region, module: ir::Module, node: ir::InstrNode, tag: []u8) -> void {
     let name = self.local_name(var r, module, node.result.name);
-    let slot = self.suffixed(var r, name, ".addr");
+    let slot = self.write_memory_result_slot(var r, module, node.result);
     let wrapper_type = self.llvm_type_of(var r, module, node.result.type_name);
     let payload_addr = self.suffixed(var r, name, ".payload.addr");
-    self.line2(var r, "  %s = alloca %s", Arg::Str(slot), Arg::Str(wrapper_type));
     let tag_symbol = self.names.intern(var r, tag);
     self.line2(var r, "  store %s, ptr %s", Arg::Str(tag_symbol), Arg::Str(slot));
     self.line3(var r, "  %s = getelementptr %s, ptr %s, i32 0, i32 1", Arg::Str(payload_addr), Arg::Str(wrapper_type), Arg::Str(slot));
-    let payload = node.args.get_or_panic(0);
-    let payload_type = self.llvm_type_of(var r, module, payload.type_name);
-    self.write_memory_copy(var r, payload_addr, source, payload_type);
-    return self.set_memory_value(var r, module, node.result, slot);
+    return self.write_value_at(var r, module, node.args.get_or_panic(0), payload_addr);
+}
+
+fn (var self: Emitter) write_memory_some_at(var r: mem::Region, module: ir::Module, name: Sym, opt: []u8, elem: []u8, source: Sym, dest: Sym) -> void {
+    let elem_type = self.llvm_type(var r, module, elem);
+    if niche_optional_elem(module, opt) |_| {
+        return self.write_memory_copy(var r, dest, source, elem_type);
+    }
+    let opt_type = self.llvm_type(var r, module, opt);
+    let payload = self.suffixed(var r, name, ".some.payload");
+    self.line1(var r, "  store i8 1, ptr %s", Arg::Str(dest));
+    self.line3(var r, "  %s = getelementptr %s, ptr %s, i32 0, i32 1", Arg::Str(payload), Arg::Str(opt_type), Arg::Str(dest));
+    return self.write_memory_copy(var r, payload, source, elem_type);
 }
 
 fn (var self: Emitter) write_memory_decls(var r: mem::Region, module: ir::Module) -> void {
