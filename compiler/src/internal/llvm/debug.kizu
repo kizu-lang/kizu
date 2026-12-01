@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::ir;
 import compiler::internal::source;
 import std::map;
 import std::mem;
@@ -14,6 +15,8 @@ struct DebugInfo {
     nodes: string::String,
     files: map::Map<i64, i64>,
     locations: map::Map<[]u8, i64>,
+    types: map::Map<[]u8, i64>,
+    declares: bool,
     next: i64,
     compile_unit: i64,
     compile_file: i64,
@@ -28,6 +31,8 @@ fn new_debug_info(var r: mem::Region) -> DebugInfo {
         nodes: string::new(var r),
         files: map::new<i64, i64>(var r),
         locations: map::new<[]u8, i64>(var r),
+        types: map::new<[]u8, i64>(var r),
+        declares: false,
         next: 8,
         compile_unit: 0,
         compile_file: 0,
@@ -198,6 +203,9 @@ fn (var self: Emitter) annotate_debug_lines(
 }
 
 fn (var self: Emitter) write_debug_info(var r: mem::Region, target: DebugTarget) -> void {
+    if self.debug.declares {
+        self.line(var r, "declare void @llvm.dbg.declare(metadata, metadata, metadata)");
+    }
     let cu = self.debug.compile_unit;
     let file = self.debug.compile_file;
     let version = self.debug.next;
@@ -223,4 +231,96 @@ fn (var self: Emitter) write_debug_info(var r: mem::Region, target: DebugTarget)
         Arg::Int(cu), Arg::Int(file), Arg::Lit(optimized)
     );
     return self.out.append_string(var r, self.debug.nodes);
+}
+
+fn (var self: Emitter) debug_type(var r: mem::Region, module: ir::Module, name: []u8) -> i64 {
+    if self.debug.types.get(name) |known| {
+        return known;
+    }
+    let encoding = ir::debug_encoding(name);
+    let pointer = is_address_type(name) or is_raw_pointer_type(name) or is_nullable_pointer_type(name);
+    var size = 0;
+    if self.type_layout(var r, module, name) |layout| {
+        size = layout.size * 8;
+    }
+    var base = 0;
+    if pointer {
+        if ir::debug_referent(name) |elem| {
+            if !mem::equal_bytes(elem, "void") {
+                base = self.debug_type(var r, module, elem);
+            }
+        }
+    }
+    var prefix = "!DICompositeType(tag: DW_TAG_structure_type, name: ";
+    if encoding != 0 {
+        prefix = "!DIBasicType(name: ";
+    } else if pointer {
+        prefix = "!DIDerivedType(tag: DW_TAG_pointer_type, name: ";
+    }
+    let id = self.debug.begin_node(var r, prefix);
+    self.debug.nodes.append_byte(var r, '"');
+    append_escaped_string(var r, var self.debug.nodes, name);
+    self.debug.nodes.append_bytes(var r,
+        \\", size:
+    );
+    append_i64(var r, var self.debug.nodes, size);
+    if pointer {
+        self.debug.nodes.append_bytes(var r, ", baseType: ");
+        if base == 0 {
+            self.debug.nodes.append_bytes(var r, "null");
+        } else {
+            append_metadata_ref(var r, var self.debug.nodes, base);
+        }
+    }
+    if encoding != 0 {
+        let label = match encoding {
+            2 => "DW_ATE_boolean",
+            4 => "DW_ATE_float",
+            5 => "DW_ATE_signed",
+            _ => "DW_ATE_unsigned",
+        };
+        self.debug.nodes.append_bytes(var r, ", encoding: ");
+        self.debug.nodes.append_bytes(var r, label);
+    }
+    self.debug.nodes.append_byte(var r, ')');
+    self.debug.nodes.append_byte(var r, '\n');
+    let _ = self.debug.types.put(var r, name, id);
+    return id;
+}
+
+fn (var self: Emitter) write_debug_variable(var r: mem::Region, module: ir::Module, sources: source::SourceMap, node: ir::InstrNode) -> void {
+    let source_id = node.span.source orelse return;
+    let file = self.debug.file(var r, sources, source_id) orelse return;
+    let value = node.args.get_or_panic(0);
+    let arg = ir::debug_argument(module, node);
+    let type_text = ir::name_text(module.names, value.type_name);
+    let stored_type = type_text.as_bytes();
+    let type_name = ir::debug_binding_type(stored_type, arg);
+    let type_node = self.debug_type(var r, module, type_name);
+    let scope = self.debug.scope;
+    let variable = self.debug.begin_node(var r,
+        \\!DILocalVariable(name: "
+    );
+    let text = ir::name_text(module.names, node.operand);
+    let name = text.as_bytes();
+    append_escaped_string(var r, var self.debug.nodes, name);
+    self.debug.nodes.append_byte(var r, '"');
+    if arg != 0 {
+        self.debug.nodes.append_bytes(var r, ", arg: ");
+        append_i64(var r, var self.debug.nodes, if arg < 0 { 0 - arg } else { arg });
+    }
+    self.debug.nodes.append_bytes(var r, ", scope: ");
+    append_metadata_ref(var r, var self.debug.nodes, scope);
+    self.debug.nodes.append_bytes(var r, ", file: ");
+    append_metadata_ref(var r, var self.debug.nodes, file);
+    self.debug.nodes.append_bytes(var r, ", line: ");
+    append_i64(var r, var self.debug.nodes, node.span.start.line);
+    self.debug.nodes.append_bytes(var r, ", type: ");
+    append_metadata_ref(var r, var self.debug.nodes, type_node);
+    self.debug.nodes.append_byte(var r, ')');
+    self.debug.nodes.append_byte(var r, '\n');
+    let slot = self.local_name(var r, module, node.result.name);
+    self.debug.declares = true;
+    let expression = if arg < 0 { "DW_OP_deref" } else { "" };
+    return self.line3(var r, "  call void @llvm.dbg.declare(metadata ptr %s, metadata !%d, metadata !DIExpression(%s))", Arg::Str(slot), Arg::Int(variable), Arg::Lit(expression));
 }
