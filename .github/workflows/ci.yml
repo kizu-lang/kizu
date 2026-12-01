@@ -12,6 +12,9 @@ on:
   merge_group:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     # Named by platform alone: the required checks on main go by these names,
@@ -98,3 +101,100 @@ jobs:
         env:
           KIZU_CACHE_DIR: ${{ runner.temp }}/kizu-difftest-cache
         run: scripts/difftest-direct.sh target/seed/stage1/bin/kizu
+
+  build-windows:
+    name: build Windows compiler (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      LLVM_MINGW: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Restore Kizu seed archive
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: target/seed/kizu-*.tar.gz
+          key: kizu-seed-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/seed.txt') }}
+      - name: Restore llvm-mingw archive
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/${{ env.LLVM_MINGW }}.tar.xz
+          key: ${{ env.LLVM_MINGW }}.tar.xz
+      - name: Install llvm-mingw
+        run: |
+          archive="$RUNNER_TEMP/$LLVM_MINGW.tar.xz"
+          if [ ! -f "$archive" ]; then
+            curl -fsSL --retry 3 -o "$archive" \
+              "https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/$LLVM_MINGW.tar.xz"
+          fi
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
+      - name: Cross-build Windows compiler
+        env:
+          KIZU_LIB_DIR: ${{ github.workspace }}/lib/kizu
+        run: |
+          scripts/bootstrap.sh --stage1-only
+          mkdir -p dist/windows/bin dist/windows/lib
+          target/seed/stage1/bin/kizu build --target native --opt --backend llvm \
+            --triple x86_64-w64-windows-gnu -o dist/windows/bin/kizu.exe compiler
+          cp -R lib/kizu dist/windows/lib/kizu
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: kizu-windows-amd64
+          path: dist/windows
+          if-no-files-found: error
+
+  test-windows:
+    name: test (windows-latest)
+    needs: build-windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    env:
+      LLVM_MINGW: llvm-mingw-20261020-ucrt-x86_64
+    steps:
+      - name: Preserve repository line endings
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: kizu-windows-amd64
+          path: dist/windows
+      - name: Restore llvm-mingw archive
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/${{ env.LLVM_MINGW }}.zip
+          key: ${{ env.LLVM_MINGW }}.zip
+      - name: Install llvm-mingw
+        run: |
+          temp="$(cygpath -u "$RUNNER_TEMP")"
+          archive="$temp/$LLVM_MINGW.zip"
+          if [ ! -f "$archive" ]; then
+            curl -fsSL --retry 3 -o "$archive" \
+              "https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/$LLVM_MINGW.zip"
+          fi
+          unzip -q "$archive" -d "$temp"
+          cygpath -w "$temp/$LLVM_MINGW/bin" >> "$GITHUB_PATH"
+      - name: Check and test on Windows
+        run: |
+          kizu=dist/windows/bin/kizu.exe
+          "$kizu" version
+          "$kizu" check tests/behavior
+          "$kizu" test tests/behavior
+      - name: Verify native example output with both backends
+        run: |
+          kizu=dist/windows/bin/kizu.exe
+          for example in hello target_os aggregate_calls c_export_stack_params fs_real_path; do
+            source="examples/$example.kizu"
+            sed -n '/^\/\/ output:$/,$ { /^\/\/ output:$/d; s/^\/\/ //p; s/^\/\/$//p; }' "$source" > expected.txt
+            test -s expected.txt
+            for backend in direct llvm; do
+              echo "::group::$example ($backend)"
+              "$kizu" build --target native --backend "$backend" -o "dist/$example.exe" "$source"
+              "dist/$example.exe" > actual.txt
+              diff -u --strip-trailing-cr expected.txt actual.txt
+              echo "::endgroup::"
+            done
+          done
