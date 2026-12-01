@@ -4,6 +4,7 @@ import compiler::internal::lsp;
 import compiler::internal::source;
 import compiler::internal::stdmethod;
 import compiler::internal::token;
+import compiler::internal::typ;
 import compiler::internal::types;
 import std::array;
 import std::json;
@@ -35,7 +36,7 @@ fn editing_capabilities(var encoder: json::Encoder) -> CliError!void {
     try encoder.write_bytes("method");
     try encoder.write_bytes("struct");
     try encoder.write_bytes("enum");
-    try encoder.write_bytes("interface");
+    try encoder.write_bytes("namespace");
     try encoder.write_bytes("enumMember");
     try encoder.write_bytes("property");
     try encoder.write_bytes("parameter");
@@ -106,15 +107,14 @@ fn contains_scope(index: types::SemanticIndex, symbol: types::Symbol, cursor: Cu
     return false;
 }
 
-fn complete_member(snapshot: Snapshot, symbol: types::Symbol, receiver: []u8, member_type: ast::Span, local: bool) -> bool {
+fn complete_member(symbol: types::Symbol, receiver: []u8, member_type: ast::Span, local: bool) -> bool {
     if symbol.kind == types::SymbolKind::Field {
         return same_selection(symbol.container, member_type) and (local or symbol.public);
     }
     if symbol.kind == types::SymbolKind::Method {
         let qualified = symbol.qualified.as_bytes();
         if stdmethod::split_method_name(qualified) |parts| {
-            let target = snapshot.type_span(parts.receiver);
-            return same_selection(target, member_type) or mem::equal_bytes(parts.receiver, receiver);
+            return mem::equal_bytes(parts.receiver, receiver);
         }
     }
     return false;
@@ -145,36 +145,65 @@ fn write_completion(
 fn complete_after_dot(
     var encoder: json::Encoder, snapshot: Snapshot, cursor: Cursor, text: []u8, first: i64, prefix: []u8
 ) -> CliError!void {
-    if cursor.position.column < 3 {
+    var receiver_end = first - 1;
+    while receiver_end > 0 and (text[receiver_end - 1] == ' ' or text[receiver_end - 1] == '\t') {
+        receiver_end = receiver_end - 1;
+    }
+    let column = cursor.position.column - mem::len(prefix) - (first - receiver_end) - 1;
+    if column < 1 {
         return;
     }
-    let point = ast::Position { line: cursor.position.line, column: cursor.position.column - mem::len(prefix) - 2 };
+    let point = ast::Position { line: cursor.position.line, column: column };
     let at_receiver = Cursor { source_id: cursor.source_id, position: point };
     if tightest_expression(snapshot.index, at_receiver) |receiver| {
         let spelling = receiver.spelling.as_bytes();
-        let target = snapshot.type_span(spelling);
-        let local = same_file(target, cursor.source_id);
-        var at = 0;
-        while snapshot.index.symbols.at(at) |symbol| {
-            at = at + 1;
-            let name = symbol.name.as_bytes();
-            if mem::starts_with(name, prefix) and complete_member(snapshot, symbol, spelling, target, local) {
-                try write_completion_item(var encoder, symbol);
-            }
-        }
-    } else if first >= 2 and byte_ident(text[first - 2]) {
+        return write_members(var encoder, snapshot, cursor.source_id, spelling, prefix);
+    }
+    if receiver_end > 0 and byte_ident(text[receiver_end - 1]) {
         let selected = selection_at(snapshot.index, at_receiver);
         if symbol_at_span(snapshot.index, selected.declaration) |binding| {
             let spelling = binding.detail.as_bytes();
-            let target = snapshot.type_span(spelling);
-            var at = 0;
-            while snapshot.index.symbols.at(at) |symbol| {
-                at = at + 1;
-                let name = symbol.name.as_bytes();
-                if mem::starts_with(name, prefix) and complete_member(snapshot, symbol, spelling, target, same_file(target, cursor.source_id)) {
-                    try write_completion_item(var encoder, symbol);
-                }
-            }
+            return write_members(var encoder, snapshot, cursor.source_id, spelling, prefix);
+        }
+    }
+    return;
+}
+
+fn receiver_head(spelling: []u8) -> []u8 {
+    if mem::starts_with(spelling, "&var ") {
+        return spelling[5..mem::len(spelling)];
+    }
+    if mem::starts_with(spelling, "&") {
+        return spelling[1..mem::len(spelling)];
+    }
+    return spelling;
+}
+
+fn write_members(
+    var encoder: json::Encoder, snapshot: Snapshot, id: source::SourceId, spelling: []u8, prefix: []u8
+) -> CliError!void {
+    let receiver = receiver_head(spelling);
+    var end = mem::len(receiver);
+    if typ::split_apply(receiver) |applied| {
+        end = mem::len(applied.base);
+    }
+    let base = receiver[0..end];
+    var target = ast::zero_span();
+    if snapshot.index.global(base) |symbol| {
+        if symbol.kind == types::SymbolKind::Struct {
+            target = symbol.selection;
+        }
+    }
+    var local = false;
+    if target.source |owner| {
+        local = snapshot.same_module(owner, id);
+    }
+    var at = 0;
+    while snapshot.index.symbols.at(at) |symbol| {
+        at = at + 1;
+        let name = symbol.name.as_bytes();
+        if mem::starts_with(name, prefix) and complete_member(symbol, base, target, local) {
+            try write_completion_item(var encoder, symbol);
         }
     }
     return;
@@ -196,6 +225,11 @@ fn complete_namespace(
             let mod_bytes = module_name.as_bytes();
             target.append_bytes(var r, mod_bytes);
             target.append_bytes(var r, written[head..mem::len(written)]);
+        } else if own_module.len() > 0 {
+            target.clear();
+            target.append_string(var r, own_module);
+            target.append_bytes(var r, "::");
+            target.append_bytes(var r, written);
         }
     }
     let module_name = target.as_bytes();
@@ -206,8 +240,12 @@ fn complete_namespace(
         let name = symbol.name.as_bytes();
         let qualified = symbol.qualified.as_bytes();
         let enclosing = module_prefix(qualified);
-        if symbol.kind != types::SymbolKind::Method and mem::starts_with(name, prefix) and
-            mem::equal_bytes(enclosing, module_name) and (symbol.public or mem::equal_bytes(enclosing, own)) {
+        var local = mem::equal_bytes(enclosing, own);
+        if symbol.kind == types::SymbolKind::Variant {
+            local = mem::equal_bytes(module_prefix(enclosing), own);
+        }
+        if mem::len(qualified) > 0 and symbol.kind != types::SymbolKind::Method and
+            mem::starts_with(name, prefix) and mem::equal_bytes(enclosing, module_name) and (symbol.public or local) {
             try write_completion_item(var encoder, symbol);
         }
     }
@@ -349,7 +387,7 @@ fn write_signature_help(
             var at = 0;
             while symbol.params.at(at) |parameter| {
                 at = at + 1;
-                let name = parameter.as_bytes();
+                let name = parameter.label.as_bytes();
                 try encoder.begin_object();
                 try encoder.write_bytes_field("label", name);
                 try encoder.end_object();
@@ -432,12 +470,13 @@ fn write_argument_hints(
     call: types::CallSite, symbol: types::Symbol
 ) -> CliError!void {
     var at = 0;
-    while call.arguments.get(at) |arg| {
+    while call.arguments.at(at) |arg| {
         if symbol.params.at(at) |parameter| {
-            if covers(range, Cursor { source_id: id, position: arg.start }) {
-                let name = parameter.as_bytes();
+            let name = parameter.name.as_bytes();
+            let written = arg.name.as_bytes();
+            if covers(range, Cursor { source_id: id, position: arg.span.start }) and !mem::equal_bytes(name, written) {
                 try encoder.begin_object();
-                try write_point(var encoder, snapshot.sources, id, "position", arg.start);
+                try write_point(var encoder, snapshot.sources, id, "position", arg.span.start);
                 try encoder.write_bytes_field("label", name);
                 try encoder.write_i64_field("kind", 2);
                 try encoder.write_bool_field("paddingRight", true);
@@ -573,6 +612,7 @@ fn semantic_kind(kind: types::SymbolKind) -> i64 {
         Method => return 1,
         Struct => return 2,
         Enum => return 3,
+        Module => return 4,
         Variant => return 5,
         Field => return 6,
         Parameter => return 7,
