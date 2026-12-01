@@ -21,40 +21,32 @@ fn main() {
 }
 KIZU
 
-for mode in unoptimized optimized; do
-    set --
-    if [ "$mode" = optimized ]; then set -- --opt; fi
-    exe="$tmp/$mode"
-    if ! "$kizu" build --target native --backend llvm -g "$@" -o "$exe" "$tmp/debug_lines.kizu" 2>"$tmp/stderr"; then
-        cat "$tmp/stderr" >&2
-        exit 1
-    fi
-    if [ -s "$tmp/stderr" ]; then
-        cat "$tmp/stderr" >&2
-        exit 1
-    fi
-    output="$("$exe")"
-    if [ "$output" != "debug lines" ]; then
-        printf 'Unexpected output from %s: %s\n' "$exe" "$output" >&2
-        exit 1
-    fi
+verify_debug() (
+    exe="$1"
     case "$(uname -s)" in
         Darwin)
-            dwarfdump --verify "$exe.dSYM" > "$tmp/verify"
+            dwarfdump --verify "$exe.dSYM"
             dwarfdump --debug-info "$exe.dSYM" > "$tmp/info"
             dwarfdump --debug-line "$exe.dSYM" > "$tmp/lines"
             if ! awk '
                 /^file_names\[/ { file = $0; gsub(/[^0-9]/, "", file) }
-                /name: "debug_lines\.kizu"/ { source = file + 0 }
-                /^0x/ && source && $4 == source && $2 == 2 { helper = 1 }
-                /^0x/ && source && $4 == source && $2 == 10 { main = 1 }
+                /name: "([^"]*\/)?debug_lines\.kizu"/ { source = file + 0 }
+                /^0x/ && source && $4 == source && $2 == 2 && !/end_sequence/ { helper = 1 }
+                /^0x/ && source && $4 == source && $2 == 10 && !/end_sequence/ { main = 1 }
                 END { exit !(helper && main) }
             ' "$tmp/lines"; then
                 cat "$tmp/lines" >&2
-                exit 1
+                return 1
             fi
             ;;
         Linux)
+            dwarfdump_tool="$(command -v llvm-dwarfdump || true)"
+            if [ -z "$dwarfdump_tool" ]; then
+                for candidate in /usr/bin/llvm-dwarfdump-*; do
+                    if [ -x "$candidate" ]; then dwarfdump_tool="$candidate"; fi
+                done
+            fi
+            "${dwarfdump_tool:?llvm-dwarfdump is required}" --verify "$exe"
             readelf --debug-dump=info "$exe" > "$tmp/info"
             readelf --debug-dump=decodedline "$exe" > "$tmp/lines"
             if ! awk '
@@ -63,16 +55,69 @@ for mode in unoptimized optimized; do
                 END { exit !(helper && main) }
             ' "$tmp/lines"; then
                 cat "$tmp/lines" >&2
-                exit 1
+                return 1
             fi
             ;;
     esac
-    if ! grep 'DW_AT_name.*debug_twice' "$tmp/info" || ! grep 'DW_AT_name.*main' "$tmp/info"; then
+    if ! grep -E 'DW_AT_name.*("debug_twice"\)|: debug_twice)$' "$tmp/info" ||
+        ! grep -E 'DW_AT_name.*("main"\)|: main)$' "$tmp/info"; then
         cat "$tmp/info" >&2
-        exit 1
+        return 1
     fi
-    echo "LLVM debug info ($mode): debug_lines.kizu:2 and :10"
+)
+
+build_debug() (
+    exe="$1"
+    shift
+    if ! "$kizu" build --target native -g "$@" -o "$exe" "$tmp/debug_lines.kizu" 2>"$tmp/stderr"; then
+        cat "$tmp/stderr" >&2
+        return 1
+    fi
+    if [ -s "$tmp/stderr" ]; then
+        cat "$tmp/stderr" >&2
+        return 1
+    fi
+)
+
+for backend in llvm direct; do
+    for mode in unoptimized optimized; do
+        set -- --backend "$backend"
+        if [ "$mode" = optimized ]; then set -- "$@" --opt; fi
+        exe="$tmp/$backend-$mode"
+        build_debug "$exe" "$@"
+        test "$("$exe")" = "debug lines"
+        verify_debug "$exe"
+        echo "$backend debug info ($mode): debug_lines.kizu:2 and :10"
+        if [ "$backend" = direct ] && [ "$(uname -s):$(uname -m)" = Darwin:arm64 ]; then
+            build_debug "$exe-x86_64" "$@" --triple x86_64-apple-darwin
+            verify_debug "$exe-x86_64"
+        fi
+    done
 done
+
+"$kizu" build --target native -g --emit unit-obj -o "$tmp/default.o" "$tmp/debug_lines.kizu"
+"$kizu" build --target native --backend direct -g --emit unit-obj -o "$tmp/direct.o" "$tmp/debug_lines.kizu"
+cmp "$tmp/default.o" "$tmp/direct.o"
+
+"$kizu" build --target native --backend direct --emit unit-obj -o "$tmp/no-debug.o" "$tmp/debug_lines.kizu"
+case "$(uname -s)" in
+    Darwin) otool -l "$tmp/no-debug.o" > "$tmp/sections" ;;
+    Linux) readelf --sections "$tmp/no-debug.o" > "$tmp/sections" ;;
+esac
+if grep -E '(__|[.])debug_(line|abbrev|info)' "$tmp/sections"; then
+    exit 1
+fi
+
+if [ -n "${KIZU_DEBUG_BASELINE:-}" ]; then
+    for mode in unoptimized optimized; do
+        set --
+        if [ "$mode" = optimized ]; then set -- --opt; fi
+        "$KIZU_DEBUG_BASELINE" build --target native --backend direct "$@" --emit unit-obj -o "$tmp/base.o" "$tmp/debug_lines.kizu"
+        "$kizu" build --target native --backend direct "$@" --emit unit-obj -o "$tmp/current.o" "$tmp/debug_lines.kizu"
+        cmp "$tmp/base.o" "$tmp/current.o"
+        echo "Direct object without -g ($mode) is byte-identical to baseline"
+    done
+fi
 
 test "$("$kizu" run -g "$tmp/debug_lines.kizu")" = "debug lines"
 cat > "$tmp/debug_test.kizu" <<'KIZU'
@@ -83,7 +128,10 @@ test "debug test binary" {
 }
 KIZU
 test "$("$kizu" test -g "$tmp/debug_test.kizu")" = "test: ok"
-if "$kizu" run --backend direct -g "$tmp/debug_lines.kizu" >"$tmp/stdout" 2>"$tmp/stderr"; then
-    exit 1
+if [ "$(uname -s)" = Darwin ]; then
+    set -- "$KIZU_CACHE_DIR"/*.out.dwarf
+    test -f "$1"
+    for sidecar do
+        dwarfdump --verify "$sidecar"
+    done
 fi
-grep -F -- '-g requires the LLVM backend' "$tmp/stderr"

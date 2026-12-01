@@ -636,7 +636,7 @@ fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "usage: kizu ir [--opt] <file>");
     try io::write_stderr_line(io, "usage: kizu build --emit-llvm [--opt] <file>");
     try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--backend direct|llvm] [native-options] <file>");
-    try io::write_stderr_line(io, "       -g emits source-line and function debug info and selects LLVM by default");
+    try io::write_stderr_line(io, "       -g emits source lines and function names (DWARF on Linux and macOS, PDB via LLVM on Windows)");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi [--emit wat] [--opt] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi --emit wasm -o file [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser [--emit wat] [--opt] [-o file] <file|package>");
@@ -2574,7 +2574,7 @@ fn select_backend(io: Io, var r: mem::Region, name: []u8, var options: native::O
     }
     if mem::equal_bytes(name, "asm") {
         try io::write_stderr_line(
-            io, "error: --backend asm (assembly text) was removed; --backend direct takes a Darwin or Linux arm64, or a Linux or Windows x86_64 target"
+            io, "error: --backend asm (assembly text) was removed; --backend direct takes a Darwin or Linux arm64, Linux or Windows x86_64, or Darwin x86_64 with -g"
         );
         return false;
     }
@@ -2757,8 +2757,8 @@ fn native_target_with(
         }
     }
     options.target = build_target;
-    if options.debug_info and options.direct {
-        try io::write_stderr_line(io, "error: -g requires the LLVM backend");
+    if options.debug_info and options.direct and build_target == stdtarget::Target::NativeWindows {
+        try io::write_stderr_line(io, "error: --backend direct -g is unavailable on Windows; build with --backend llvm");
         return 1;
     }
     if try native::validate_thinlto(var r, options) |failed| {
@@ -2801,9 +2801,10 @@ fn native_target_with(
             let linux = build_target == stdtarget::Target::NativeLinux;
             let windows = build_target == stdtarget::Target::NativeWindows;
             let arm = (darwin or linux) and arch == llvm::Arch::Arm64;
-            let amd = linux and arch == llvm::Arch::X86_64;
+            let amd = (linux or (darwin and options.debug_info)) and arch == llvm::Arch::X86_64;
             let amd_windows = windows and arch == llvm::Arch::X86_64Windows;
-            if options.own_backend and !options.debug_info and ((darwin and arm) or amd or amd_windows) {
+            if options.own_backend and ((darwin and arm) or amd or (amd_windows and !options.debug_info)) and
+                !(options.debug_info and (options.thinlto or options.cpu.len() > 0)) {
                 options.direct = true;
             }
             if options.direct and options.thinlto {
@@ -2816,7 +2817,7 @@ fn native_target_with(
             }
             if options.direct {
                 if !arm and !amd and !amd_windows {
-                    try io::write_stderr_line(io, "error: --backend direct needs a Darwin or Linux arm64, or a Linux or Windows x86_64 target");
+                    try io::write_stderr_line(io, "error: --backend direct needs a Darwin or Linux arm64, Linux or Windows x86_64, or Darwin x86_64 with -g");
                     return 1;
                 }
                 var direct_arch = direct::Arch::Arm64;
@@ -2832,7 +2833,7 @@ fn native_target_with(
                     format = direct::Format::Coff;
                 }
                 var object = string::new(var r);
-                if try emit_direct_object(io, var r, lowered.module, direct_arch, format, var options, var object) |failed| {
+                if try emit_direct_object(io, var r, lowered.module, loader.sources, direct_arch, format, var options, var object) |failed| {
                     try report(io, var r, loader.sources, failed);
                     return 1;
                 }
@@ -2881,12 +2882,17 @@ fn emit_direct_object(
     io: Io,
     var r: mem::Region,
     module: ir::Module,
+    sources: source::SourceMap,
     arch: direct::Arch,
     format: direct::Format,
     var options: native::Options,
     var object: string::String
 ) -> CliError!?diagnostic::Diagnostic {
     var reuse = direct::new_reuse(var r);
+    if options.debug_info {
+        let comp_dir = process::env("PWD") orelse "";
+        return direct::emit_object(var r, module, sources, comp_dir, arch, format, var reuse, "", var object);
+    }
     var known = string::new(var r);
     var cache = try buildcache::new(io, var r);
     let target = direct::reuse_target(arch, format);
@@ -2903,7 +2909,7 @@ fn emit_direct_object(
     }
     let known_bytes = known.as_bytes();
     reuse.index_known(var r, known_bytes);
-    if direct::emit_object(var r, module, arch, format, var reuse, known_bytes, var object) |failed| {
+    if direct::emit_object(var r, module, sources, "", arch, format, var reuse, known_bytes, var object) |failed| {
         return move failed;
     }
     if !reuse.enabled or !reuse.changed(known_bytes) {
