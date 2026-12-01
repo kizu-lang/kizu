@@ -20,10 +20,37 @@ struct DebugFunction {
     name: ir::Name,
     symbol: Sym,
     loc_id: u32,
+    first_variable: i64,
+    last_variable: i64,
     first_row: i64,
     last_row: i64,
     start: i64,
     end: i64,
+}
+
+struct DebugSlot {
+    slot: i64,
+    name: ir::Name,
+    type_name: ir::Name,
+    loc_id: u32,
+    argument: i64,
+}
+
+struct DebugVariable {
+    binding: DebugSlot,
+    offset: i64,
+}
+
+fn (var self: Obj) record_debug_variables(var r: mem::Region, func: MFunction, slots: array::Array<DebugSlot>) -> void {
+    for 0..slots.len() |index| {
+        let binding = slots.get_or_panic(index);
+        let slot = func.slots.get_or_panic(binding.slot);
+        if binding.loc_id != 0 and slot.size > 0 {
+            let offset = slot.offset - self.debug_frame_distance;
+            self.debug_variables.push(var r, DebugVariable { binding: binding, offset: offset });
+        }
+    }
+    return;
 }
 
 fn (var self: Selector) debug_location(var r: mem::Region, span: ast::Span) -> u32 {
@@ -47,10 +74,13 @@ fn (var self: Selector) debug_location(var r: mem::Region, span: ast::Span) -> u
 
 fn (var self: Obj) begin_debug_function(var r: mem::Region, name: ir::Name, symbol: Sym, loc_id: u32) -> void {
     let first_row = self.debug_rows.len();
+    let first_variable = self.debug_variables.len();
     self.debug_functions.push(var r, DebugFunction {
         name: name,
         symbol: symbol,
         loc_id: loc_id,
+        first_variable: first_variable,
+        last_variable: first_variable,
         first_row: first_row,
         last_row: first_row,
         start: 0,
@@ -89,10 +119,12 @@ fn (var self: Obj) debug_row(var r: mem::Region, loc_id: u32) -> void {
 fn (var self: Obj) end_debug_function() -> void {
     let address = self.here();
     let last_row = self.debug_rows.len();
+    let last_variable = self.debug_variables.len();
     let index = self.debug_functions.len() - 1;
     if self.debug_functions.at_mut(index) |function| {
         function.end = address;
         function.last_row = last_row;
+        function.last_variable = last_variable;
     }
     self.debug_active = false;
     return;
@@ -162,7 +194,7 @@ fn (var self: Obj) dwarf_length(offset: i64) -> void {
     return self.patch(section, offset, size, 4);
 }
 
-fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations: array::Array<DebugLocation>, sources: source::SourceMap, names: ir::NameTable, comp_dir: []u8) -> void {
+fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations: array::Array<DebugLocation>, sources: source::SourceMap, module: ir::Module, comp_dir: []u8) -> void {
     let first = self.debug_functions.get(0) orelse return;
     let location = locations.get_or_panic(cast<i64>(first.loc_id) - 1);
     self.enter(var r, var syms, SectionKind::DebugAbbrev);
@@ -199,18 +231,37 @@ fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations
     let last_end = self.debug_functions.get_or_panic(self.debug_functions.len() - 1).end;
     self.dwarf_address(var r, syms, first_symbol);
     self.little(var r, last_end - first_start, 8);
+    var types = map::new<[]u8, i64>(var r);
+    for 0..self.debug_variables.len() |variable_index| {
+        let variable = self.debug_variables.get_or_panic(variable_index);
+        let binding = variable.binding;
+        let text = ir::name_text(module.names, binding.type_name);
+        let stored_type = text.as_bytes();
+        let name = ir::debug_binding_type(stored_type, binding.argument);
+        let _ = self.write_debug_type(var r, module, name, var types);
+    }
     index = 0;
     while self.debug_functions.get(index) |function| {
         index = index + 1;
         let decl = locations.get_or_panic(cast<i64>(function.loc_id) - 1);
-        self.uleb(var r, 2);
-        let name = ir::name_text(names, function.name);
+        let children = function.first_variable < function.last_variable;
+        self.uleb(var r, if children { 3 } else { 2 });
+        let name = ir::name_text(module.names, function.name);
         let spelling = name.as_bytes();
         self.dwarf_string(var r, spelling);
         self.dwarf_address(var r, syms, function.symbol);
         self.little(var r, function.end - function.start, 8);
         self.uleb(var r, files.get(decl.source_index) orelse 1);
         self.uleb(var r, decl.line);
+        if children {
+            self.uleb(var r, 1);
+            self.byte(var r, if self.x86 { 0x56 } else { 0x6d });
+            for function.first_variable..function.last_variable |variable_index| {
+                let variable = self.debug_variables.get_or_panic(variable_index);
+                self.write_debug_binding(var r, module.names, variable, locations, files, types);
+            }
+            self.byte(var r, 0);
+        }
     }
     self.byte(var r, 0);
     return self.dwarf_length(0);
@@ -223,6 +274,23 @@ fn (var self: Obj) write_abbrev(var r: mem::Region) -> void {
     let function = function_attributes.as_bytes();
     self.abbreviation(var r, 1, 0x11, true, unit);
     self.abbreviation(var r, 2, 0x2e, false, function);
+    let framed_attributes = [12]u8{ 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3a, 0x0f, 0x3b, 0x0f, 0x40, 0x18 };
+    let binding_attributes = [10]u8{ 0x03, 0x08, 0x3a, 0x0f, 0x3b, 0x0f, 0x49, 0x13, 0x02, 0x18 };
+    let base_attributes = [6]u8{ 0x03, 0x08, 0x0b, 0x0f, 0x3e, 0x0b };
+    let sized_attributes = [4]u8{ 0x03, 0x08, 0x0b, 0x0f };
+    let framed = framed_attributes.as_bytes();
+    let binding = binding_attributes.as_bytes();
+    let base = base_attributes.as_bytes();
+    let sized = sized_attributes.as_bytes();
+    self.abbreviation(var r, 3, 0x2e, true, framed);
+    self.abbreviation(var r, 4, 0x05, false, binding);
+    self.abbreviation(var r, 5, 0x34, false, binding);
+    self.abbreviation(var r, 6, 0x24, false, base);
+    self.abbreviation(var r, 7, 0x0f, false, sized);
+    self.abbreviation(var r, 8, 0x13, false, sized);
+    let pointer_attributes = [6]u8{ 0x03, 0x08, 0x0b, 0x0f, 0x49, 0x13 };
+    let pointer = pointer_attributes.as_bytes();
+    self.abbreviation(var r, 9, 0x0f, false, pointer);
     return self.byte(var r, 0);
 }
 
@@ -327,5 +395,68 @@ fn (var self: Obj) line_row(var r: mem::Region, var state: LineState, address: i
     state.file = file;
     state.line = location.line;
     state.column = location.column;
+    return;
+}
+
+fn (var self: Obj) write_debug_type(var r: mem::Region, module: ir::Module, name: []u8, var types: map::Map<[]u8, i64>) -> i64 {
+    if types.get(name) |known| {
+        return known;
+    }
+    let shape = shape_of_bytes(module, name, 0);
+    let encoding = ir::debug_encoding(name);
+    var base = 0;
+    var code = 8;
+    if encoding != 0 {
+        code = 6;
+    } else if ir::debug_referent(name) |elem| {
+        code = 7;
+        if !mem::equal_bytes(elem, "void") {
+            base = self.write_debug_type(var r, module, elem, var types);
+            code = 9;
+        }
+    }
+    let offset = self.here();
+    let _ = types.put(var r, name, offset);
+    self.uleb(var r, code);
+    self.dwarf_string(var r, name);
+    self.uleb(var r, shape.size);
+    if encoding != 0 {
+        self.byte(var r, encoding);
+    }
+    if base != 0 {
+        self.little(var r, base, 4);
+    }
+    return offset;
+}
+
+fn (var self: Obj) write_debug_binding(
+    var r: mem::Region, names: ir::NameTable, variable: DebugVariable, locations: array::Array<DebugLocation>,
+    files: map::Map<i64, i64>, types: map::Map<[]u8, i64>
+) -> void {
+    let binding = variable.binding;
+    let decl = locations.get_or_panic(cast<i64>(binding.loc_id) - 1);
+    let text = ir::name_text(names, binding.name);
+    let name = text.as_bytes();
+    self.uleb(var r, if binding.argument != 0 { 4 } else { 5 });
+    self.dwarf_string(var r, name);
+    self.uleb(var r, files.get(decl.source_index) orelse 1);
+    self.uleb(var r, decl.line);
+    let type_text = ir::name_text(names, binding.type_name);
+    let stored_type = type_text.as_bytes();
+    let type_name = ir::debug_binding_type(stored_type, binding.argument);
+    self.little(var r, types.get(type_name) orelse 0, 4);
+    var operand = variable.offset;
+    let dereference = binding.argument < 0;
+    var size = if dereference { 3 } else { 2 };
+    while operand < -64 or operand > 63 {
+        size = size + 1;
+        operand = operand >> 7;
+    }
+    self.uleb(var r, size);
+    self.byte(var r, 0x91);
+    self.sleb(var r, variable.offset);
+    if dereference {
+        self.byte(var r, 0x06);
+    }
     return;
 }
