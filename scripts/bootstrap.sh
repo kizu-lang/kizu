@@ -149,6 +149,7 @@ stage1_gates_lane() {
   "$harness" lsp "$stage1"
   "$harness" lint "$stage1"
   scripts/check-unicode.sh "$stage1"
+  node scripts/check-wasm-construction.mjs "$stage1"
 }
 
 stage1_bootstrap_lane() {

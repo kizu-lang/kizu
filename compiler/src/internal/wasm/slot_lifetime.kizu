@@ -1,0 +1,150 @@
+import compiler::internal::ir;
+import std::array;
+import std::map;
+import std::mem;
+
+struct SlotLifetime {
+    block: i64,
+    first: i64,
+    last: i64,
+}
+
+struct ReusableSlot {
+    offset: i64,
+    capacity: i64,
+    block: i64,
+    last: i64,
+}
+
+fn (var self: Emitter) slot_lifetimes(
+    var r: mem::Region, module: ir::Module, function: ir::FunctionNode, uses: PlaceUses
+) -> map::Map<i64, SlotLifetime> {
+    var starts = map::new<i64, i64>(var r);
+    var lifetimes = map::new<i64, SlotLifetime>(var r);
+    var b = 0;
+    while function.blocks.get(b) |block| {
+        let body = module.blocks.at(block.node);
+        var p = body.instrs.len() - 1;
+        while p >= 0 {
+            let node = module.instrs.at(body.instrs.get_or_panic(p).node);
+            if slot_tracks_uses(node.op) {
+                if self.slot_last_use(module, body, uses, lifetimes, node, b, p) |last| {
+                    let _ = lifetimes.put(var r, ir::name_id(node.result.name), SlotLifetime { block: b, first: p, last: last });
+                }
+            }
+            p = p - 1;
+        }
+        p = 0;
+        while body.instrs.get(p) |instr| {
+            let node = module.instrs.at(instr.node);
+            if self.destination(node.result.name) |dest| {
+                if dest.kind == DestinationKind::Local or dest.kind == DestinationKind::Result {
+                    let target = ir::name_id(dest.target.name);
+                    if !starts.contains(target) {
+                        let _ = starts.put(var r, target, p);
+                    }
+                }
+            }
+            let id = ir::name_id(node.result.name);
+            if starts.get(id) |first| {
+                if lifetimes.get(id) |found| {
+                    let _ = lifetimes.put(var r, id, SlotLifetime { block: b, first: first, last: found.last });
+                }
+            }
+            p = p + 1;
+        }
+        b = b + 1;
+    }
+    return move lifetimes;
+}
+
+fn slot_tracks_uses(op: ir::Op) -> bool {
+    return match op {
+        StructNew => true,
+        BufferNew => true,
+        Call => true,
+        CallIndirect => true,
+        RefLoad => true,
+        LocalSlot => true,
+        Field => true,
+        FieldRef => true,
+        FieldSet => true,
+        FieldAddr => true,
+        BufferAddr => true,
+        _ => false,
+    };
+}
+
+fn (self: Emitter) slot_last_use(
+    module: ir::Module, body: ir::BlockNode, uses: PlaceUses, lifetimes: map::Map<i64, SlotLifetime>,
+    node: ir::InstrNode, b: i64, p: i64
+) -> ?i64 {
+    var last = p;
+    var index = uses.first(node.result.name);
+    let reference = node.op == ir::Op::LocalSlot or node.op == ir::Op::FieldAddr or node.op == ir::Op::BufferAddr;
+    while index >= 0 {
+        let use = uses.list.get_or_panic(index);
+        index = use.next;
+        if use.block != b or use.position <= p {
+            return null;
+        }
+        if use.position == body.instrs.len() {
+            if reference or body.terminator.op != ir::TermOp::Return {
+                return null;
+            }
+            last = use.position;
+            continue;
+        }
+        if !use.direct {
+            return null;
+        }
+        let user = module.instrs.at(body.instrs.get_or_panic(use.position).node);
+        var end = use.position;
+        let projection = use.arg == 0 and (user.op == ir::Op::FieldAddr or user.op == ir::Op::BufferAddr or
+            self.has_place(user.result.name));
+        if projection {
+            let downstream = lifetimes.get(ir::name_id(user.result.name)) orelse return null;
+            end = downstream.last;
+        } else if reference {
+            let cleanup_generation = self.cleanup_loads.get(ir::name_id(user.result.name)) orelse -1;
+            if user.op == ir::Op::RefLoad and cleanup_generation == self.generation {
+                return null;
+            }
+            if use.arg != 0 or (user.op != ir::Op::RefLoad and user.op != ir::Op::FieldRef and
+                user.op != ir::Op::RefStore and user.op != ir::Op::FieldRefSet) {
+                return null;
+            }
+        } else if !place_reads_now(user.op, use.arg) {
+            return null;
+        }
+        last = wasm_max(last, end);
+    }
+    return last;
+}
+
+fn allocate_reusable_slot(
+    var r: mem::Region, generation: i64, var frame_size: i64, var slots: map::Map<[]u8, FrameSlot>,
+    var pool: array::Array<ReusableSlot>, name: []u8, layout: WasmLayout, lifetime: ?SlotLifetime
+) -> void {
+    if lifetime |live| {
+        var index = 0;
+        while pool.get(index) |slot| {
+            if (slot.block < live.block or (slot.block == live.block and slot.last < live.first)) and
+                slot.capacity >= wasm_max(layout.size, 1) and slot.offset % layout.align == 0 {
+                let _ = slots.put(var r, name, FrameSlot { offset: slot.offset, size: layout.size, generation: generation });
+                let _ = pool.set(index, ReusableSlot {
+                    offset: slot.offset, capacity: slot.capacity, block: live.block, last: live.last
+                });
+                return;
+            }
+            index = index + 1;
+        }
+        pool.push(var r, ReusableSlot {
+            offset: wasm_align_up(frame_size, layout.align),
+            capacity: wasm_max(layout.size, 1),
+            block: live.block,
+            last: live.last
+        });
+    }
+    return allocate_frame_slot(var r, generation, var frame_size, var slots, name, layout);
+}

@@ -1,0 +1,336 @@
+import compiler::internal::ir;
+import std::mem;
+
+enum DestinationKind {
+    Result,
+    Local,
+    Return,
+    Place,
+}
+
+struct Destination {
+    kind: DestinationKind,
+    target: ir::Value,
+    offset: i64,
+    generation: i64,
+    commit: i64,
+}
+
+fn (self: Emitter) destination(name: ir::Name) -> ?Destination {
+    let found = self.destinations.get(ir::name_id(name)) orelse return null;
+    if found.generation == self.generation {
+        return found;
+    }
+    return null;
+}
+
+fn (var self: Emitter) destination_address(var r: mem::Region, module: ir::Module, dest: Destination) -> ?Sym {
+    let base = match dest.kind {
+        Result => self.result_slot(var r, module, dest.target) orelse return null,
+        Local => self.local_slot(var r, module, dest.target) orelse return null,
+        Return => self.names.intern(var r, "(local.get $__kizu_result)"),
+        Place => self.value_of(var r, module, dest.target).expr,
+    };
+    return self.address_at(var r, base, dest.offset);
+}
+
+fn (var self: Emitter) direct_destination(kind: DestinationKind, target: ir::Value, offset: i64) -> Destination {
+    var dest = Destination { kind: kind, target: target, offset: offset, generation: self.generation, commit: -1 };
+    if kind == DestinationKind::Result or kind == DestinationKind::Local {
+        if self.destination(target.name) |parent| {
+            dest = parent;
+            dest.offset = dest.offset + offset;
+        }
+    }
+    return dest;
+}
+
+fn (var self: Emitter) plan_destinations(var r: mem::Region, module: ir::Module, function: ir::FunctionNode, uses: PlaceUses) -> void {
+    var b = 0;
+    while function.blocks.get(b) |block| {
+        let body = module.blocks.at(block.node);
+        var p = body.instrs.len() - 1;
+        while p >= 0 {
+            let instr = body.instrs.get_or_panic(p);
+            let node = module.instrs.at(instr.node);
+            if destination_producer(node) and !self.is_option_local(node.result.name) and
+                self.is_memory_type(var r, module, node.result.type_name) {
+                self.plan_destination(var r, module, body, uses, node, b, p);
+            }
+            p = p - 1;
+        }
+        b = b + 1;
+    }
+    return;
+}
+
+fn destination_producer(node: ir::InstrNode) -> bool {
+    return match node.op {
+        StructNew => true,
+        BufferNew => true,
+        RefLoad => true,
+        Call => ir::is_empty(node.extern_abi),
+        CallIndirect => true,
+        _ => false,
+    };
+}
+
+fn (var self: Emitter) plan_destination(
+    var r: mem::Region, module: ir::Module, body: ir::BlockNode, uses: PlaceUses, node: ir::InstrNode, b: i64, p: i64
+) -> void {
+    let id = ir::name_id(node.result.name);
+    let index = uses.first(node.result.name);
+    let use = uses.list.get(index) orelse return;
+    if use.next >= 0 or use.block != b or use.position <= p {
+        return;
+    }
+    var dest = Destination { kind: DestinationKind::Return, target: ir::empty_value(), offset: 0, generation: self.generation, commit: -1 };
+    if use.position == body.instrs.len() {
+        if body.terminator.op != ir::TermOp::Return or !ir::same_name(body.terminator.value.name, node.result.name) {
+            return;
+        }
+    } else {
+        if !use.direct {
+            return;
+        }
+        let user = module.instrs.at(body.instrs.get_or_panic(use.position).node);
+        dest = self.consumer_destination(var r, module, user, use.arg) orelse return;
+    }
+    if dest.kind == DestinationKind::Place and dest.commit < 0 {
+        dest.commit = use.position;
+    }
+    if node.op == ir::Op::RefLoad {
+        let storage = private_array_storage(module, body, uses, node, b, p) orelse return;
+        if dest.kind == DestinationKind::Place and !can_initialize_array_place(module, body, uses, storage, dest, b, use.position) {
+            return;
+        }
+        let _ = self.destinations.put(var r, ir::name_id(storage.name), dest);
+    } else if dest.kind == DestinationKind::Place and !self.can_write_place_early(module, body, uses, node, dest, b, p, use.position) {
+        return;
+    }
+    let _ = self.destinations.put(var r, id, dest);
+    return;
+}
+
+fn (var self: Emitter) consumer_destination(
+    var r: mem::Region, module: ir::Module, user: ir::InstrNode, arg: i64
+) -> ?Destination {
+    if user.op == ir::Op::LocalSlot and arg == 0 {
+        return self.direct_destination(DestinationKind::Local, user.result, 0);
+    }
+    if user.op == ir::Op::StructNew and arg < 0 {
+        let field = user.fields.get_or_panic(-arg - 1);
+        let type_text = ir::name_text(module.names, user.result.type_name);
+        let name_text = ir::name_text(module.names, field.name);
+        let type_bytes = type_text.as_bytes();
+        let name_bytes = name_text.as_bytes();
+        match self.field_layout(var r, module, type_bytes, name_bytes) {
+            Error(_) => return null,
+            Field(layout) => return self.direct_destination(DestinationKind::Result, user.result, layout.offset),
+        }
+    }
+    if arg != 1 {
+        return null;
+    }
+    let target = user.args.get_or_panic(0);
+    if user.op == ir::Op::RefStore {
+        return self.direct_destination(DestinationKind::Place, target, 0);
+    }
+    if user.op == ir::Op::FieldRefSet or (user.op == ir::Op::FieldSet and self.is_place_update(user.result.name)) {
+        let type_text = ir::name_text(module.names, target.type_name);
+        let name_text = ir::name_text(module.names, user.operand);
+        let type_bytes = type_text.as_bytes();
+        let name_bytes = name_text.as_bytes();
+        let struct_type = field_receiver_wasm_type(type_bytes, user.op == ir::Op::FieldRefSet);
+        match self.field_layout(var r, module, struct_type, name_bytes) {
+            Error(_) => return null,
+            Field(layout) => return self.direct_destination(DestinationKind::Place, target, layout.offset),
+        }
+    }
+    return null;
+}
+
+fn private_array_storage(module: ir::Module, body: ir::BlockNode, uses: PlaceUses, load: ir::InstrNode, b: i64, p: i64) -> ?ir::Value {
+    let storage = load.args.get(0) orelse return null;
+    let def = uses.defs.get(ir::name_id(storage.name)) orelse return null;
+    if def.block != b or def.position >= p {
+        return null;
+    }
+    let slot = module.instrs.at(def.instr.node);
+    if slot.op != ir::Op::LocalSlot {
+        return null;
+    }
+    let initial = slot.args.get(0) orelse return null;
+    let initial_def = uses.defs.get(ir::name_id(initial.name)) orelse return null;
+    if module.instrs.at(initial_def.instr.node).op != ir::Op::BufferNew {
+        return null;
+    }
+    var index = uses.first(storage.name);
+    while index >= 0 {
+        let use = uses.list.get_or_panic(index);
+        index = use.next;
+        if use.block != b or use.position < def.position or use.position > p or !use.direct or use.arg != 0 {
+            return null;
+        }
+        if use.position == p {
+            continue;
+        }
+        let addr = module.instrs.at(body.instrs.get_or_panic(use.position).node);
+        if addr.op != ir::Op::BufferAddr {
+            return null;
+        }
+        let write = uses.list.get(uses.first(addr.result.name)) orelse return null;
+        if write.next >= 0 or write.block != b or !write.direct or write.arg != 0 or write.position >= p {
+            return null;
+        }
+        let store = module.instrs.at(body.instrs.get_or_panic(write.position).node);
+        if store.op != ir::Op::RefStore {
+            return null;
+        }
+    }
+    return storage;
+}
+
+fn (var self: Emitter) can_write_place_early(
+    module: ir::Module, body: ir::BlockNode, uses: PlaceUses,
+    node: ir::InstrNode, dest: Destination, b: i64, p: i64, end: i64
+) -> bool {
+    if !place_address_ready(uses, dest.target, b, p) {
+        return false;
+    }
+    if node.op == ir::Op::Call {
+        if !self.is_closed_constructor(module, node) {
+            return false;
+        }
+        var index = 0;
+        while node.args.get(index) |arg| {
+            index = index + 1;
+            if uses.defs.get(ir::name_id(arg.name)) |def| {
+                if module.instrs.at(def.instr.node).op != ir::Op::Const {
+                    return false;
+                }
+            }
+        }
+    } else if node.op == ir::Op::StructNew {
+        var index = 0;
+        while node.fields.get(index) |field| {
+            index = index + 1;
+            if uses.defs.get(ir::name_id(field.value.name)) |def| {
+                let input = module.instrs.at(def.instr.node);
+                if !is_constructor_instruction(input.op) and !self.is_closed_constructor(module, input) {
+                    return false;
+                }
+            } else if !is_constructor_scalar(module, field.value.type_name) {
+                return false;
+            }
+        }
+    } else if node.op != ir::Op::BufferNew {
+        return false;
+    }
+    var at = p + 1;
+    while at < end {
+        let between = module.instrs.at(body.instrs.get_or_panic(at).node);
+        if self.destination(between.result.name) |forwarded| {
+            if forwarded.kind != DestinationKind::Place or forwarded.commit != dest.commit {
+                return false;
+            }
+        } else if between.op != ir::Op::Const and between.op != ir::Op::BufferNew {
+            return false;
+        }
+        at = at + 1;
+    }
+    return true;
+}
+
+fn (self: Emitter) is_closed_constructor(module: ir::Module, call: ir::InstrNode) -> bool {
+    if call.op != ir::Op::Call or !ir::is_empty(call.extern_abi) {
+        return false;
+    }
+    let callee = self.functions_by_name.get(ir::name_id(call.operand)) orelse return false;
+    let function = module.function_nodes.at(callee.node);
+    if function.blocks.len() != 1 {
+        return false;
+    }
+    var index = 0;
+    while function.params.get(index) |param| {
+        index = index + 1;
+        if !is_constructor_scalar(module, param.type_name) {
+            return false;
+        }
+    }
+    let body = module.blocks.at(function.blocks.get_or_panic(0).node);
+    var p = 0;
+    while body.instrs.get(p) |instr| {
+        p = p + 1;
+        let node = module.instrs.at(instr.node);
+        if !is_constructor_instruction(node.op) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn is_constructor_instruction(op: ir::Op) -> bool {
+    return op == ir::Op::Const or op == ir::Op::BufferNew or op == ir::Op::StructNew;
+}
+
+fn is_constructor_scalar(module: ir::Module, name: ir::Name) -> bool {
+    return is_integer_type(module.names, name) or is_float_type(module.names, name) or
+        is_named_i64_type(module, name) or module.names.is(name, "bool");
+}
+
+fn (self: Emitter) has_destination(name: ir::Name) -> bool {
+    if self.destination(name) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn place_address_ready(uses: PlaceUses, target: ir::Value, b: i64, p: i64) -> bool {
+    if uses.defs.get(ir::name_id(target.name)) |address| {
+        return address.block != b or address.position < p;
+    }
+    return true;
+}
+
+fn can_initialize_array_place(
+    module: ir::Module, body: ir::BlockNode, uses: PlaceUses, storage: ir::Value, dest: Destination, b: i64, end: i64
+) -> bool {
+    let slot = uses.defs.get(ir::name_id(storage.name)) orelse return false;
+    if !place_address_ready(uses, dest.target, b, slot.position) {
+        return false;
+    }
+    var at = slot.position + 1;
+    while at < end {
+        let node = module.instrs.at(body.instrs.get_or_panic(at).node);
+        at = at + 1;
+        if node.op == ir::Op::Const {
+            continue;
+        }
+        if node.op == ir::Op::BufferAddr {
+            let base = node.args.get_or_panic(0);
+            if ir::same_name(base.name, storage.name) {
+                continue;
+            }
+        }
+        if node.op == ir::Op::RefStore {
+            let address = node.args.get_or_panic(0);
+            let address_def = uses.defs.get(ir::name_id(address.name)) orelse return false;
+            let projection = module.instrs.at(address_def.instr.node);
+            if projection.op != ir::Op::BufferAddr or !ir::same_name(projection.args.get_or_panic(0).name, storage.name) {
+                return false;
+            }
+            let value = node.args.get_or_panic(1);
+            let value_def = uses.defs.get(ir::name_id(value.name)) orelse return false;
+            if module.instrs.at(value_def.instr.node).op != ir::Op::Const {
+                return false;
+            }
+            continue;
+        }
+        if node.op == ir::Op::RefLoad and ir::same_name(node.args.get_or_panic(0).name, storage.name) {
+            continue;
+        }
+        return false;
+    }
+    return true;
+}
