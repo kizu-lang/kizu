@@ -1,5 +1,6 @@
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
+import std::array;
 import std::map;
 import std::mem;
 import std::string;
@@ -13,9 +14,12 @@ struct FrameSlot {
 fn (var self: Emitter) plan_frame(
     var r: mem::Region,
     module: ir::Module,
-    node: ir::FunctionNode
+    node: ir::FunctionNode,
+    uses: PlaceUses
 ) -> ?diagnostic::Diagnostic {
     self.frame_size = 0;
+    let lifetimes = self.slot_lifetimes(var r, module, node, uses);
+    var pool = array::new<ReusableSlot>(var r);
     let generation = self.generation;
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
@@ -41,24 +45,26 @@ fn (var self: Emitter) plan_frame(
             }
             let result_needs_slot = self.is_memory_type(var r, module, instr_node.result.type_name);
             if result_needs_slot and instr_node.op != ir::Op::Phi and !self.is_flag_result(instr_node.result.name) and
-                !self.is_option_local(instr_node.result.name) and !self.has_place(instr_node.result.name) {
+                !self.is_option_local(instr_node.result.name) and !self.has_place(instr_node.result.name) and !self.has_destination(instr_node.result.name) {
                 let outcome = self.type_layout(var r, module, instr_node.result.type_name);
                 match outcome {
                     Error(failed) => return move failed,
                     Layout(layout) => {
                         let retained = ir::name_text(module.names, instr_node.result.name);
                         let bytes = retained.as_bytes();
-                        allocate_frame_slot(var r,
+                        allocate_reusable_slot(var r,
                             generation,
                             var self.frame_size,
                             var self.result_slots,
+                            var pool,
                             bytes,
-                            layout
+                            layout,
+                            lifetimes.get(ir::name_id(instr_node.result.name))
                         );
                     },
                 }
             }
-            if instr_node.op == ir::Op::LocalSlot {
+            if instr_node.op == ir::Op::LocalSlot and !self.has_destination(instr_node.result.name) {
                 if instr_node.args.get(0) |value| {
                     let outcome = self.value_slot_layout(var r, module, value.type_name);
                     match outcome {
@@ -66,12 +72,14 @@ fn (var self: Emitter) plan_frame(
                         Layout(layout) => {
                             let retained = ir::name_text(module.names, instr_node.result.name);
                             let bytes = retained.as_bytes();
-                            allocate_frame_slot(var r,
+                            allocate_reusable_slot(var r,
                                 generation,
                                 var self.frame_size,
                                 var self.local_slots,
+                                var pool,
                                 bytes,
-                                layout
+                                layout,
+                                lifetimes.get(ir::name_id(instr_node.result.name))
                             );
                         },
                     }
@@ -321,7 +329,7 @@ fn (var self: Emitter) register_frame_values(
             let instr_node = module.instrs.at(instr.node);
             let result_needs_slot = self.is_memory_type(var r, module, instr_node.result.type_name);
             if result_needs_slot and instr_node.op != ir::Op::Phi and !self.is_flag_result(instr_node.result.name) and
-                !self.is_option_local(instr_node.result.name) and !self.has_place(instr_node.result.name) {
+                !self.is_option_local(instr_node.result.name) and !self.has_place(instr_node.result.name) and !self.has_destination(instr_node.result.name) {
                 if self.result_slot(var r, module, instr_node.result) |slot| {
                     self.set_value(var r, module, instr_node.result, slot);
                 } else {
@@ -335,7 +343,7 @@ fn (var self: Emitter) register_frame_values(
                     self.set_value(var r, module, instr_node.result, info.expr);
                 }
             }
-            if instr_node.op == ir::Op::LocalSlot {
+            if instr_node.op == ir::Op::LocalSlot and !self.has_destination(instr_node.result.name) {
                 if self.local_slot(var r, module, instr_node.result) |slot| {
                     self.set_value(var r, module, instr_node.result, slot);
                 } else {
@@ -367,6 +375,9 @@ fn allocate_frame_slot(
 }
 
 fn (var self: Emitter) result_slot(var r: mem::Region, module: ir::Module, result: ir::Value) -> ?Sym {
+    if self.destination(result.name) |destination| {
+        return self.destination_address(var r, module, destination);
+    }
     let retained = ir::name_text(module.names, result.name);
     let bytes = retained.as_bytes();
     let slot = self.result_slots.get(bytes) orelse return null;
@@ -377,6 +388,9 @@ fn (var self: Emitter) result_slot(var r: mem::Region, module: ir::Module, resul
 }
 
 fn (var self: Emitter) local_slot(var r: mem::Region, module: ir::Module, result: ir::Value) -> ?Sym {
+    if self.destination(result.name) |destination| {
+        return self.destination_address(var r, module, destination);
+    }
     let retained = ir::name_text(module.names, result.name);
     let bytes = retained.as_bytes();
     let slot = self.local_slots.get(bytes) orelse return null;
