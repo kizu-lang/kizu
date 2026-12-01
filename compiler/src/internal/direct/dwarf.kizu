@@ -1,0 +1,331 @@
+import compiler::internal::ast;
+import compiler::internal::ir;
+import compiler::internal::source;
+import std::array;
+import std::map;
+import std::mem;
+
+struct DebugLocation {
+    source_index: i64,
+    line: i64,
+    column: i64,
+}
+
+struct DebugRow {
+    address: i64,
+    loc_id: u32,
+}
+
+struct DebugFunction {
+    name: ir::Name,
+    symbol: Sym,
+    loc_id: u32,
+    first_row: i64,
+    last_row: i64,
+    start: i64,
+    end: i64,
+}
+
+fn (var self: Selector) debug_location(var r: mem::Region, span: ast::Span) -> u32 {
+    let id = span.source orelse return 0;
+    if span.start.line == 0 {
+        return 0;
+    }
+    let count = self.locations.len();
+    if self.locations.get(count - 1) |previous| {
+        if previous.source_index == id.index and previous.line == span.start.line and previous.column == span.start.column {
+            return cast<u32>(count);
+        }
+    }
+    self.locations.push(var r, DebugLocation {
+        source_index: id.index,
+        line: span.start.line,
+        column: span.start.column
+    });
+    return cast<u32>(count + 1);
+}
+
+fn (var self: Obj) begin_debug_function(var r: mem::Region, name: ir::Name, symbol: Sym, loc_id: u32) -> void {
+    let first_row = self.debug_rows.len();
+    self.debug_functions.push(var r, DebugFunction {
+        name: name,
+        symbol: symbol,
+        loc_id: loc_id,
+        first_row: first_row,
+        last_row: first_row,
+        start: 0,
+        end: 0
+    });
+    self.debug_active = true;
+    return;
+}
+
+fn (var self: Obj) debug_start(address: i64) -> void {
+    let index = self.debug_functions.len() - 1;
+    if self.debug_functions.at_mut(index) |function| {
+        function.start = address;
+    }
+    return;
+}
+
+fn (var self: Obj) debug_row(var r: mem::Region, loc_id: u32) -> void {
+    if loc_id == 0 {
+        return;
+    }
+    let address = self.here();
+    let count = self.debug_rows.len();
+    let function_index = self.debug_functions.len() - 1;
+    let first = self.debug_functions.get_or_panic(function_index).first_row;
+    if count > first {
+        let previous = self.debug_rows.get_or_panic(count - 1);
+        if previous.address == address {
+            self.debug_rows[count - 1] = DebugRow { address: address, loc_id: loc_id };
+            return;
+        }
+    }
+    return self.debug_rows.push(var r, DebugRow { address: address, loc_id: loc_id });
+}
+
+fn (var self: Obj) end_debug_function() -> void {
+    let address = self.here();
+    let last_row = self.debug_rows.len();
+    let index = self.debug_functions.len() - 1;
+    if self.debug_functions.at_mut(index) |function| {
+        function.end = address;
+        function.last_row = last_row;
+    }
+    self.debug_active = false;
+    return;
+}
+
+fn dwarf_section(kind: SectionKind) -> bool {
+    return kind == SectionKind::DebugLine or kind == SectionKind::DebugAbbrev or kind == SectionKind::DebugInfo;
+}
+
+fn reloc_dwarf_offset() -> i64 { return 23; }
+
+fn reloc_dwarf_address() -> i64 { return 24; }
+
+fn (var self: Obj) dwarf_address(var r: mem::Region, syms: SymTable, symbol: Sym) -> void {
+    if self.format == Format::MachO {
+        let index = self.symbol_of(var r, syms, symbol);
+        let target = self.symbols.get_or_panic(index);
+        self.relocate_addend(var r, syms, symbol, reloc_dwarf_address(), 0);
+        return self.little(var r, target.value, 8);
+    }
+    self.relocate_addend(var r, syms, symbol, reloc_unsigned(), 0);
+    return self.little(var r, 0, 8);
+}
+
+fn (var self: Obj) dwarf_offset(var r: mem::Region, section_index: i64) -> void {
+    if self.format == Format::Elf {
+        var symbol = 0 - 1;
+        if self.sections.at(section_index) |target| {
+            symbol = target.start;
+        }
+        let address = self.here();
+        if self.sections.at_mut(self.current) |section| {
+            section.relocs.push(var r, Reloc {
+                address: address, symbol: symbol, kind: reloc_dwarf_offset(), addend: 0
+            });
+        }
+    }
+    return self.little(var r, 0, 4);
+}
+
+fn (var self: Obj) uleb(var r: mem::Region, value: i64) -> void {
+    var remaining = value;
+    while remaining >= 128 {
+        self.byte(var r, (remaining & 127) | 128);
+        remaining = remaining >> 7;
+    }
+    return self.byte(var r, remaining);
+}
+
+fn (var self: Obj) sleb(var r: mem::Region, value: i64) -> void {
+    var remaining = value;
+    while remaining < -64 or remaining > 63 {
+        self.byte(var r, (remaining & 127) | 128);
+        remaining = remaining >> 7;
+    }
+    return self.byte(var r, remaining & 127);
+}
+
+fn (var self: Obj) dwarf_string(var r: mem::Region, value: []u8) -> void {
+    self.bytes(var r, value);
+    return self.byte(var r, 0);
+}
+
+fn (var self: Obj) dwarf_length(offset: i64) -> void {
+    let size = self.here() - offset - 4;
+    let section = self.current;
+    return self.patch(section, offset, size, 4);
+}
+
+fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations: array::Array<DebugLocation>, sources: source::SourceMap, names: ir::NameTable, comp_dir: []u8) -> void {
+    let first = self.debug_functions.get(0) orelse return;
+    let location = locations.get_or_panic(cast<i64>(first.loc_id) - 1);
+    self.enter(var r, var syms, SectionKind::DebugAbbrev);
+    let abbrev = self.current;
+    self.write_abbrev(var r);
+
+    self.enter(var r, var syms, SectionKind::DebugLine);
+    let line = self.current;
+    var files = map::new<i64, i64>(var r);
+    self.line_header(var r, locations, sources, var files);
+    var index = 0;
+    while self.debug_functions.get(index) |function| {
+        index = index + 1;
+        self.line_sequence(var r, syms, function, locations, files);
+    }
+    self.dwarf_length(0);
+
+    self.enter(var r, var syms, SectionKind::DebugInfo);
+    self.little(var r, 0, 4);
+    self.little(var r, 4, 2);
+    self.dwarf_offset(var r, abbrev);
+    self.byte(var r, 8);
+    self.uleb(var r, 1);
+    self.dwarf_offset(var r, line);
+    if sources.at(source::SourceId { index: location.source_index }) |unit| {
+        let path = unit.path.as_bytes();
+        self.dwarf_string(var r, path);
+    } else {
+        self.byte(var r, 0);
+    }
+    self.dwarf_string(var r, comp_dir);
+    let first_symbol = self.debug_functions.get_or_panic(0).symbol;
+    let first_start = self.debug_functions.get_or_panic(0).start;
+    let last_end = self.debug_functions.get_or_panic(self.debug_functions.len() - 1).end;
+    self.dwarf_address(var r, syms, first_symbol);
+    self.little(var r, last_end - first_start, 8);
+    index = 0;
+    while self.debug_functions.get(index) |function| {
+        index = index + 1;
+        let decl = locations.get_or_panic(cast<i64>(function.loc_id) - 1);
+        self.uleb(var r, 2);
+        let name = ir::name_text(names, function.name);
+        let spelling = name.as_bytes();
+        self.dwarf_string(var r, spelling);
+        self.dwarf_address(var r, syms, function.symbol);
+        self.little(var r, function.end - function.start, 8);
+        self.uleb(var r, files.get(decl.source_index) orelse 1);
+        self.uleb(var r, decl.line);
+    }
+    self.byte(var r, 0);
+    return self.dwarf_length(0);
+}
+
+fn (var self: Obj) write_abbrev(var r: mem::Region) -> void {
+    let unit_attributes = [10]u8{ 0x10, 0x17, 0x03, 0x08, 0x1b, 0x08, 0x11, 0x01, 0x12, 0x07 };
+    let function_attributes = [10]u8{ 0x03, 0x08, 0x11, 0x01, 0x12, 0x07, 0x3a, 0x0f, 0x3b, 0x0f };
+    let unit = unit_attributes.as_bytes();
+    let function = function_attributes.as_bytes();
+    self.abbreviation(var r, 1, 0x11, true, unit);
+    self.abbreviation(var r, 2, 0x2e, false, function);
+    return self.byte(var r, 0);
+}
+
+fn (var self: Obj) abbreviation(var r: mem::Region, code: i64, tag: i64, children: bool, attributes: []u8) -> void {
+    self.uleb(var r, code);
+    self.uleb(var r, tag);
+    var child_flag = 0;
+    if children {
+        child_flag = 1;
+    }
+    self.byte(var r, child_flag);
+    self.bytes(var r, attributes);
+    return self.little(var r, 0, 2);
+}
+
+fn (var self: Obj) line_header(var r: mem::Region, locations: array::Array<DebugLocation>, sources: source::SourceMap, var files: map::Map<i64, i64>) -> void {
+    self.little(var r, 0, 4);
+    self.little(var r, 4, 2);
+    self.little(var r, 0, 4);
+    let parameters = [19]u8{ 1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1, 0 };
+    let bytes = parameters.as_bytes();
+    self.bytes(var r, bytes);
+    var index = 0;
+    var file_number = 0;
+    while locations.get(index) |location| {
+        index = index + 1;
+        if files.get(location.source_index) |_| {
+            continue;
+        }
+        if sources.at(source::SourceId { index: location.source_index }) |file| {
+            file_number = file_number + 1;
+            let _ = files.put(var r, location.source_index, file_number);
+            let spelling = file.path.as_bytes();
+            self.dwarf_string(var r, spelling);
+            self.little(var r, 0, 3);
+        }
+    }
+    self.byte(var r, 0);
+    return self.dwarf_length(6);
+}
+
+struct LineState {
+    address: i64,
+    file: i64,
+    line: i64,
+    column: i64,
+}
+
+fn (var self: Obj) line_sequence(var r: mem::Region, syms: SymTable, function: DebugFunction, locations: array::Array<DebugLocation>, files: map::Map<i64, i64>) -> void {
+    self.byte(var r, 0);
+    self.uleb(var r, 9);
+    self.byte(var r, 2);
+    self.dwarf_address(var r, syms, function.symbol);
+    var state = LineState { address: function.start, file: 1, line: 1, column: 0 };
+    let decl = locations.get_or_panic(cast<i64>(function.loc_id) - 1);
+    let first = self.debug_rows.get(function.first_row) orelse DebugRow { address: function.end, loc_id: 0 };
+    if function.first_row == function.last_row or first.address > function.start {
+        self.line_row(var r, var state, function.start, files.get(decl.source_index) orelse 1, decl);
+    }
+    for function.first_row..function.last_row |index| {
+        let row = self.debug_rows.get_or_panic(index);
+        if row.address >= function.end {
+            break;
+        }
+        let location = locations.get_or_panic(cast<i64>(row.loc_id) - 1);
+        if files.get(location.source_index) |file| {
+            if state.file != file or state.line != location.line or state.column != location.column or index == function.first_row {
+                self.line_row(var r, var state, row.address, file, location);
+            }
+        }
+    }
+    self.line_advance_pc(var r, function.end - state.address);
+    self.byte(var r, 0);
+    self.uleb(var r, 1);
+    return self.byte(var r, 1);
+}
+
+fn (var self: Obj) line_advance_pc(var r: mem::Region, delta: i64) -> void {
+    if delta != 0 {
+        self.byte(var r, 2);
+        self.uleb(var r, delta);
+    }
+    return;
+}
+
+fn (var self: Obj) line_row(var r: mem::Region, var state: LineState, address: i64, file: i64, location: DebugLocation) -> void {
+    self.line_advance_pc(var r, address - state.address);
+    if file != state.file {
+        self.byte(var r, 4);
+        self.uleb(var r, file);
+    }
+    if location.line != state.line {
+        self.byte(var r, 3);
+        self.sleb(var r, location.line - state.line);
+    }
+    if location.column != state.column {
+        self.byte(var r, 5);
+        self.uleb(var r, location.column);
+    }
+    self.byte(var r, 1);
+    state.address = address;
+    state.file = file;
+    state.line = location.line;
+    state.column = location.column;
+    return;
+}
