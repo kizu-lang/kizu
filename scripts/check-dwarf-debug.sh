@@ -4,17 +4,12 @@ set -eu
 kizu="$1"
 os="$(uname -s)"
 case "$os" in
-    MINGW*|MSYS*|CYGWIN*)
-        tmp="$(mktemp -d ./kizu-debug.XXXXXXXX)"
-        export KIZU_CACHE_DIR="$(cygpath -m "$tmp")/cache"
-        export KIZU_LIB_DIR="$(cygpath -m "$PWD/lib/kizu")"
-        ;;
-    *)
-        tmp="$(mktemp -d)"
-        export KIZU_CACHE_DIR="$tmp/cache"
-        export KIZU_LIB_DIR="$PWD/lib/kizu"
-        ;;
+    Darwin|Linux) ;;
+    *) echo "DWARF checks require Linux or macOS" >&2; exit 1 ;;
 esac
+tmp="$(mktemp -d)"
+export KIZU_CACHE_DIR="$tmp/cache"
+export KIZU_LIB_DIR="$PWD/lib/kizu"
 trap 'rm -rf "$tmp"' EXIT
 
 cat > "$tmp/debug_lines.kizu" <<'KIZU'
@@ -145,69 +140,38 @@ build_debug() (
     fi
 )
 
-case "$os" in
-    MINGW*|MSYS*|CYGWIN*)
-        for mode in unoptimized optimized; do
-            set -- --backend llvm
-            if [ "$mode" = optimized ]; then set -- "$@" --opt; fi
-            exe="$tmp/$mode.exe"
-            build_debug "$exe" "$@"
-            test "$("$exe" | tr -d '\r')" = "debug lines"
-            test -s "$exe.pdb"
-            llvm-pdbutil dump --symbols --types "$exe.pdb" > "$tmp/pdb"
-            grep -E 'S_(LOCAL|REGREL32).*`input`' "$tmp/pdb"
-            grep -E 'S_(LOCAL|REGREL32).*`doubled`' "$tmp/pdb"
-        done
-        exit 0
-        ;;
-esac
+for mode in unoptimized optimized; do
+    set --
+    if [ "$mode" = optimized ]; then set -- --opt; fi
+    exe="$tmp/$mode"
+    build_debug "$exe" "$@"
+    test "$("$exe")" = "debug lines"
+    verify_debug "$exe" "$mode"
+    echo "DWARF ($mode): debug_twice, locals, and source lines verified"
+    if [ "$os" = Darwin ] && [ "$(uname -m)" = arm64 ]; then
+        build_debug "$exe-x86_64" "$@" --triple x86_64-apple-darwin
+        verify_debug "$exe-x86_64" "$mode"
+    fi
 
-for backend in llvm direct; do
-    for mode in unoptimized optimized; do
-        set -- --backend "$backend"
-        if [ "$mode" = optimized ]; then set -- "$@" --opt; fi
-        exe="$tmp/$backend-$mode"
-        build_debug "$exe" "$@"
-        test "$("$exe")" = "debug lines"
-        verify_debug "$exe" "$mode"
-        echo "$backend debug info ($mode): debug_lines.kizu:7 and main"
-        if [ "$backend" = direct ] && [ "$(uname -s):$(uname -m)" = Darwin:arm64 ]; then
-            build_debug "$exe-x86_64" "$@" --triple x86_64-apple-darwin
-            verify_debug "$exe-x86_64" "$mode"
-        fi
-    done
+    "$kizu" build --target native "$@" -g --emit unit-obj -o "$tmp/default.o" "$tmp/debug_lines.kizu"
+    "$kizu" build --target native --backend direct "$@" -g --emit unit-obj -o "$tmp/direct.o" "$tmp/debug_lines.kizu"
+    cmp "$tmp/default.o" "$tmp/direct.o"
+
+    "$kizu" build --target native "$@" --emit unit-obj -o "$tmp/no-debug.o" "$tmp/debug_lines.kizu"
+    case "$os" in
+        Darwin) otool -l "$tmp/no-debug.o" > "$tmp/sections" ;;
+        Linux) readelf --sections --wide "$tmp/no-debug.o" > "$tmp/sections" ;;
+    esac
+    if grep -E '(__|[.])debug_' "$tmp/sections"; then
+        exit 1
+    fi
+    if [ -n "${KIZU_DEBUG_BASELINE:-}" ]; then
+        "$KIZU_DEBUG_BASELINE" build --target native --backend direct "$@" \
+            --emit unit-obj -o "$tmp/base.o" "$tmp/debug_lines.kizu"
+        cmp "$tmp/base.o" "$tmp/no-debug.o"
+        echo "Direct object without -g ($mode) is byte-identical to the PR base"
+    fi
 done
-
-"$kizu" build --target native -g --emit unit-obj -o "$tmp/default.o" "$tmp/debug_lines.kizu"
-"$kizu" build --target native --backend direct -g --emit unit-obj -o "$tmp/direct.o" "$tmp/debug_lines.kizu"
-cmp "$tmp/default.o" "$tmp/direct.o"
-
-"$kizu" build --target native --backend direct --emit unit-obj -o "$tmp/no-debug.o" "$tmp/debug_lines.kizu"
-case "$(uname -s)" in
-    Darwin) otool -l "$tmp/no-debug.o" > "$tmp/sections" ;;
-    Linux) readelf --sections "$tmp/no-debug.o" > "$tmp/sections" ;;
-esac
-if grep -E '(__|[.])debug_(line|abbrev|info)' "$tmp/sections"; then
-    exit 1
-fi
-
-if [ -n "${KIZU_DEBUG_BASELINE:-}" ]; then
-    sed '/^fn main()/,$d' "$tmp/debug_lines.kizu" > "$tmp/debug_library.kizu"
-    for mode in unoptimized optimized; do
-        set --
-        if [ "$mode" = optimized ]; then set -- --opt; fi
-        "$KIZU_DEBUG_BASELINE" build --target native --backend direct "$@" --emit unit-obj -o "$tmp/base.o" "$tmp/debug_lines.kizu"
-        "$kizu" build --target native --backend direct "$@" --emit unit-obj -o "$tmp/current.o" "$tmp/debug_lines.kizu"
-        cmp "$tmp/base.o" "$tmp/current.o"
-        "$KIZU_DEBUG_BASELINE" build --target native --backend llvm "$@" --emit obj -o "$tmp/base-llvm.o" "$tmp/debug_library.kizu"
-        "$kizu" build --target native --backend llvm "$@" --emit obj -o "$tmp/current-llvm.o" "$tmp/debug_library.kizu"
-        cmp "$tmp/base-llvm.o" "$tmp/current-llvm.o"
-        "$KIZU_DEBUG_BASELINE" build --emit-llvm "$@" "$tmp/debug_lines.kizu" > "$tmp/base.ll"
-        "$kizu" build --emit-llvm "$@" "$tmp/debug_lines.kizu" > "$tmp/current.ll"
-        cmp "$tmp/base.ll" "$tmp/current.ll"
-        echo "Direct and LLVM objects and LLVM IR without -g ($mode) are byte-identical to baseline"
-    done
-fi
 
 test "$("$kizu" run -g "$tmp/debug_lines.kizu")" = "debug lines"
 cat > "$tmp/debug_test.kizu" <<'KIZU'
@@ -218,10 +182,12 @@ test "debug test binary" {
 }
 KIZU
 test "$("$kizu" test -g "$tmp/debug_test.kizu")" = "test: ok"
-if [ "$(uname -s)" = Darwin ]; then
+if [ "$os" = Darwin ]; then
     set -- "$KIZU_CACHE_DIR"/*.out.dwarf
-    test -f "$1"
+    test "$#" -eq 2
     for sidecar do
+        test -s "$sidecar"
+        test -s "${sidecar%.dwarf}"
         dwarfdump --verify "$sidecar"
     done
 fi

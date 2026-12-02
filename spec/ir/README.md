@@ -22,7 +22,7 @@ compiler/tests/mbt/wasi_runs.mjs       その実行に使う node の WASI drive
 | 対象 | 性質 | 観測 | 見えるもの | 見えないもの |
 | --- | --- | --- | --- | --- |
 | slots | `&var` で渡す local だけに storage がある | `Lower` 直後の IR dump の `local.slot`(in-process) | どの local が slot を得たか | slot を誤って得たことの実行時の帰結(#1914 の match が payload を move する) |
-| bounds | index が範囲外なら必ず止まる / `set` が失敗する | wasm32-wasi に `--opt` で build し node で実行 | 範囲外アクセスの結果(panic・error・続行) | native(LLVM)経路。消去の精度(何本答えたかは log にだけ出す) |
+| bounds | index が範囲外なら必ず止まる / `set` が失敗する | wasm32-wasi に `--opt` で build し node で実行 | 範囲外アクセスの結果(panic・error・続行) | native 経路。消去の精度(何本答えたかは log にだけ出す) |
 | defer | §6.3.1 の出口すべてで正しい cleanup が逆順に走る | 同上 | cleanup の実行列 | cleanup が consume する owner の扱い(ownership が持つ) |
 
 * **slots は IR の形が性質そのもの**なので dump を読みます。判定は関数単位で 1 回なので、
@@ -33,7 +33,7 @@ compiler/tests/mbt/wasi_runs.mjs       その実行に使う node の WASI drive
   (ir の `optimize` → `internal/wasm`)まで in-process で通し、node の WASI で走らせます。
   wasm 経路は `reshape_for_engine` で `eliminate_bounds_checks` を 2 回走らせ、
   `version_loops_for_bounds` / `rotate_loops` も通るので、native より optimizer の面が広い
-  一方、**native 固有の LLVM 側の振る舞いは見えません**。backend のバグも食い違いとして
+  一方、**native backend 固有の振る舞いは見えません**。backend のバグも食い違いとして
   出ますが、それは IR と区別できません(今回は出ていません)。
 * 入力は `process::arg` から 10 進で読みます。定数にすると `ConstantFold` / `Inline` が
   消去の判断より先に答えを出してしまうためです。

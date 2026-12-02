@@ -60,7 +60,7 @@ CLI は `run` / `check` / `test` / `parse` が中核で、`build` / `ir` / `fmt`
 ## 禁止事項
 
 - テストを pass させるだけの場当たり的変更やハードコードを入れない。
-- LLVM を文字列リテラルで書き下ろさない。ソースの形ごとの payload 型・
+- ソースの形ごとの payload 型・
   関数名分岐・形状 template を作らない(`docs/principles.md` §7)。
 - 利用者が通る経路を 2 つにしない。Go を fallback にも feature flag にも戻さない。
 - hidden fallback、Go fallback、削除条件のない互換分岐を入れない。
@@ -80,12 +80,12 @@ commit 前は原則 `pre-commit run --all-files` を通してください(数秒
 
 ## CI
 
-`difftest-nightly` が毎晩、direct backend と LLVM の出力を比べる。
+`difftest-nightly` が毎晩、ネイティブと Wasmtime 上の WASI の出力を比べる。
 食い違いは `difftest-nightly` ラベルの issue になる。
 
 - 実行結果: `gh run list --workflow difftest-nightly.yml`
 - 見つかったバグ: `gh issue list --label difftest-nightly`
-- 再現: `scripts/difftest-generated.sh target/seed/stage1/bin/kizu <seed>`
+- 再現: `scripts/difftest-generated-wasm.sh target/seed/stage1/bin/kizu --seed <seed>`
 
 ## 形式仕様
 

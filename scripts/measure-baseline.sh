@@ -33,9 +33,7 @@ run "parse user_registry" "$kizu" parse examples/user_registry.kizu
 run "check user_registry" "$kizu" check examples/user_registry.kizu
 run "run user_registry" "$kizu" run examples/user_registry.kizu
 run "ir hello" "$kizu" ir examples/hello.kizu
-run "llvm hello" "$kizu" build --emit-llvm examples/hello.kizu
 run "wasm hello" "$kizu" build --target wasm32-wasi examples/hello.kizu
-run "llvm hello no-op" "$kizu" build --emit-llvm examples/hello.kizu
 run "wasm hello no-op" "$kizu" build --target wasm32-wasi examples/hello.kizu
 run "cache status" "$kizu" cache status
 run "pre-commit" pre-commit run --all-files

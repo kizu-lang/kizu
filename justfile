@@ -73,14 +73,6 @@ ir file="examples/hello.kizu": stage1
 ir-opt file="examples/hello.kizu": stage1
     {{kizu}} ir --opt {{file}}
 
-# Emit LLVM IR for a Kizu file.
-llvm file="examples/hello.kizu": stage1
-    {{kizu}} build --emit-llvm {{file}}
-
-# Emit LLVM IR from optimized typed SSA IR.
-llvm-opt file="examples/hello.kizu": stage1
-    {{kizu}} build --emit-llvm --opt {{file}}
-
 # Emit WASI WebAssembly text for a Kizu file.
 wasm file="examples/hello.kizu": stage1
     {{kizu}} build --target wasm32-wasi {{file}}
@@ -89,20 +81,20 @@ wasm file="examples/hello.kizu": stage1
 wasm-opt file="examples/hello.kizu": stage1
     {{kizu}} build --target wasm32-wasi --opt {{file}}
 
-# Build a native executable through LLVM IR and clang.
+# Build a native executable with the direct backend.
 native file="examples/hello.kizu": stage1
-    {{kizu}} build --target native --libc on --runtime hosted --linker clang {{file}}
+    {{kizu}} build --target native {{file}}
 
 # Build and run the default native hello artifact.
 native-smoke: stage1
-    {{kizu}} build --target native --libc on --runtime hosted --linker clang examples/hello.kizu
+    {{kizu}} build --target native examples/hello.kizu
     ./target/native/hello
 
 # Build and run Phase 2 examples with wasmtime.
 wasi-smoke:
     scripts/run-wasi-smoke.sh
 
-# Compare direct debug and optimized builds against WASI under Wasmtime.
+# Compare native default, --opt, and -g builds against WASI under Wasmtime.
 difftest-wasm: stage1
     scripts/difftest-wasm.sh {{kizu}}
     scripts/difftest-generated-wasm.sh {{kizu}}
@@ -238,9 +230,8 @@ perf-cache-isolated:
 # Exercise opt-in IR optimization through IR and build commands.
 opt-smoke file="examples/arithmetic.kizu": stage1
     {{kizu}} ir --opt {{file}} >/dev/null
-    {{kizu}} build --emit-llvm --opt {{file}} >/dev/null
     {{kizu}} build --target wasm32-wasi --opt {{file}} >/dev/null
-    {{kizu}} build --target native --opt --libc on --runtime hosted --linker clang {{file}} >/dev/null
+    {{kizu}} build --target native --opt {{file}} >/dev/null
 
 # Run the everyday local validation sequence.
 verify: check selfhost

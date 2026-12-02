@@ -18,8 +18,7 @@
 #      itself byte for byte. Stage2 is the one asked: stage1 was compiled by
 #      the seed, and only a compiler the current source compiled is expected
 #      to reproduce itself. Check direct --opt and direct without optimization.
-#      Both builds also run compiler tests and behavior. Set KIZU_SELFHOST_LLVM=1
-#      to also check the LLVM fixed point.
+#      Both builds also run compiler tests and behavior.
 #
 # Step 1's test and steps 2-4 use nothing of each other, and once stage1 is
 # built, passes `check compiler`, and builds the harness, `stage1 test compiler`,
@@ -139,16 +138,6 @@ stage1_bootstrap_lane() {
   mkdir -p "$TMPDIR"
   check_direct_bootstrap opt --opt
   check_direct_bootstrap debug
-  if [ "${KIZU_SELFHOST_LLVM:-0}" = 1 ]; then
-    check_llvm_bootstrap
-  fi
-}
-
-check_llvm_bootstrap() {
-  llvm_stage2="$root/target/seed/stage2-llvm/bin/kizu"
-  mkdir -p "$(dirname "$llvm_stage2")"
-  "$stage1" build --target native --backend llvm -o "$llvm_stage2" compiler
-  "$harness" bootstrap "$llvm_stage2" llvm
 }
 
 check_direct_bootstrap() {
@@ -159,7 +148,7 @@ check_direct_bootstrap() {
   echo "direct $variant: stage2 build from stage1"
   "$stage1" build --target native --backend direct "$@" -o "$direct_stage2" compiler
   echo "direct $variant: stage3 build from stage2"
-  "$harness" bootstrap "$direct_stage2" direct "$@"
+  "$harness" bootstrap "$direct_stage2" "$@"
   "$direct_stage2" test compiler
   "$harness" behavior "$direct_stage2"
 }

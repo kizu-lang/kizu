@@ -32,52 +32,50 @@ lowering は 1 本しかないため、同じプログラムが `run` と `build
 原理的に起きません。プログラムが「どう動くべきか」を定義するのは
 プログラム自身の末尾に書かれた case であり、特定の実行経路ではありません。
 
-| 機能 | 例の数 | check | run | llvm | wasm | wasm-opt | wasm-bin | browser |
-| --- | ---: | :--: | :--: | :--: | :--: | :--: | :--: | :--: |
-| fn / let / struct / literals (byte literal 含む) | 57 | ✅ | ✅ | ✅ | 56/57 | 56/57 | 56/57 | 55/57 |
-| arithmetic / bitwise / float | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| while / break / continue / for / label | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| if / match | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 18/21 |
-| enum / union | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 17/21 |
-| 型付き error union `E!T` / try / errdefer | 62 | ✅ | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
-| optional `?T` / orelse / capture | 30 | ✅ | ✅ | ✅ | 29/30 | 29/30 | 29/30 | 27/30 |
-| MVS (`let` / `var` / `move`) / `with` | 75 | ✅ | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
-| `region` / `resource` | 10 | ✅ | ✅ | ✅ | 9/10 | 9/10 | 9/10 | 9/10 |
-| deinit / defer | 25 | ✅ | ✅ | ✅ | 24/25 | 24/25 | 24/25 | 24/25 |
-| arena / handle | 10 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| comptime / reflection | 20 | ✅ | ✅ | ✅ | 18/20 | 18/20 | 18/20 | 18/20 |
-| cast / slice / stack buffer / box | 25 | ✅ | ✅ | ✅ | 23/25 | 23/25 | 23/25 | 23/25 |
-| unsafe / raw pointer / extern C | 18 | ✅ | ✅ | ✅ | 2/18 | 2/18 | 2/18 | 2/18 |
-| std::array | 28 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::string | 32 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::map | 17 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 16/17 |
-| std::mem / allocator | 22 | ✅ | ✅ | ✅ | 21/22 | 21/22 | 21/22 | 20/22 |
-| std::json | 18 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 15/18 |
-| std::compress | 3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::sort | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::machine | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::float | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::math | 5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::rand | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::time | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::date | 2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::fmt | 7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::testing | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::fs / path / io / process | 35 | ✅ | ✅ | ✅ | 14/35 | 14/35 | 14/35 | 4/35 |
-| std::net / http | 24 | ✅ | ✅ | ✅ | 4/24 | 4/24 | 4/24 | 4/24 |
-| async / coro | 2 | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| std::thread | 3 | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| 機能 | 例の数 | check | run | wasm | wasm-opt | wasm-bin | browser |
+| --- | ---: | :--: | :--: | :--: | :--: | :--: | :--: |
+| fn / let / struct / literals (byte literal 含む) | 57 | ✅ | ✅ | 56/57 | 56/57 | 56/57 | 55/57 |
+| arithmetic / bitwise / float | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| while / break / continue / for / label | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| if / match | 21 | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 18/21 |
+| enum / union | 21 | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 17/21 |
+| 型付き error union `E!T` / try / errdefer | 62 | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
+| optional `?T` / orelse / capture | 30 | ✅ | ✅ | 29/30 | 29/30 | 29/30 | 27/30 |
+| MVS (`let` / `var` / `move`) / `with` | 75 | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
+| `region` / `resource` | 10 | ✅ | ✅ | 9/10 | 9/10 | 9/10 | 9/10 |
+| deinit / defer | 25 | ✅ | ✅ | 24/25 | 24/25 | 24/25 | 24/25 |
+| arena / handle | 10 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| comptime / reflection | 20 | ✅ | ✅ | 18/20 | 18/20 | 18/20 | 18/20 |
+| cast / slice / stack buffer / box | 25 | ✅ | ✅ | 23/25 | 23/25 | 23/25 | 23/25 |
+| unsafe / raw pointer / extern C | 18 | ✅ | ✅ | 2/18 | 2/18 | 2/18 | 2/18 |
+| std::array | 28 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::string | 32 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::map | 17 | ✅ | ✅ | ✅ | ✅ | ✅ | 16/17 |
+| std::mem / allocator | 22 | ✅ | ✅ | 21/22 | 21/22 | 21/22 | 20/22 |
+| std::json | 18 | ✅ | ✅ | ✅ | ✅ | ✅ | 15/18 |
+| std::compress | 3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::sort | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::machine | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::float | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::math | 5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::rand | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::time | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::date | 2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::fmt | 7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::testing | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::fs / path / io / process | 35 | ✅ | ✅ | 14/35 | 14/35 | 14/35 | 4/35 |
+| std::net / http | 24 | ✅ | ✅ | 4/24 | 4/24 | 4/24 | 4/24 |
+| async / coro | 2 | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| std::thread | 3 | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 
 `✅` はその行の example が全て通ること、分数は一部だけ通ること、`❌` は 1 つも
 通らないことを表します。各行は自分の feature tag を宣言した example を数えるので、
 1 つの example は複数の行に現れます。`run`、`wasm`、`wasm-opt`、`wasm-bin`、
 `browser` はプログラムの出力で判定します。`run` は native build を実行し、`wasm` と
 `wasm-opt` は既定と最適化後の WAT を、`wasm-bin` は binary module を `wasmtime` で、
-`browser` は browser binary を JavaScript host adapter で読み込みます。`llvm` は
-lowering が通ったかで判定します —— native target は `run` が同じ text から build
-するためです。
+`browser` は browser binary を JavaScript host adapter で読み込みます。
 
-runnable example はすべて `check`、`run`、`llvm` を通ります。Wasm の経路に lowering
+runnable example はすべて `check` と `run` を通ります。Wasm の経路に lowering
 failure はありません。通らないのは target が持たない capability —— `std::net`、
 extern C、evented I/O、coroutine、thread、browser ではさらに `std::fs` と process 引数
 —— で、明示的な target 非対応の error になります。出力が違う 2 件は build した
@@ -103,14 +101,10 @@ language core 周辺の tooling と検証:
 interpreter はありません。`kizu test` は `kizu run` が `main` をビルドして実行するのと
 同じ経路で test block をビルドして実行します。言語機能の実装は 1 つだけです。
 
-`kizu run` と `kizu test` は host の `clang` と libc を必要とします。native build path が
-元から持っていた要件がそのまま及びます。生成する LLVM IR は opaque pointer を使うので
-`clang` は 15 以上が要ります(clang 14 は `expected type` で拒否します)。
-no-libc / freestanding build は build policy としては受理済みですが、未実装です。
+native build には libc、OS のリンカー、C runtime をコンパイルする `clang` が必要です。
 
-Windows では `kizu` 自身がそのまま動き、既定で Windows 向けに build します。link は
-`clang` ではなく [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) の
-`x86_64-w64-mingw32-clang` が行うので、その `bin` を PATH に入れてください。macOS / Linux
+Windows では `kizu` 自身がそのまま動き、既定で Windows 向けに build します。C runtime のコンパイルと COFF のリンクに使う
+[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) の `bin` を PATH に入れてください。macOS / Linux
 からは同じ llvm-mingw を使い、`--triple x86_64-w64-windows-gnu` で cross build します。
 できた `.exe` は Windows 10 以降に最初からある DLL だけを使います。
 `kizu test --triple x86_64-w64-windows-gnu -o tests.exe <package>` は test の executable を
@@ -214,12 +208,11 @@ just wasi-smoke      # wasm の例を wasmtime で走らせる
 - `kizu lint <file|dir|package>...` はコメント規約を検査します。通常の `//` コメントはすべてエラーとし、`///` doc comment は `internal` ではない module の外部公開インターフェースの直前に空行なしで置かれた連続ブロックだけを許可します。
 - `kizu init [path]` は package の雛形を作ります。
 - `kizu ir [--opt] <file>` は typed SSA IR を表示します。
-- `kizu build --emit-llvm [--opt] <file>` は LLVM IR text を出力します。
 - `kizu build --target wasm32-wasi [--opt] [--emit wat] [-o <out>] <file|package>` は WASI-compatible WAT を stdout、または指定した `-o` へ出力します。
 - `kizu build --target wasm32-wasi [--opt] --emit wasm -o <out> <file|package>` は binary `.wasm` を書きます。binary を暗黙に terminal へ出力することはありません。
 - `kizu build --target wasm32-browser [--opt] [--emit wat] [-o <out>] <file|package>` は inspection 用の browser-hosted WAT を出力します。
 - `kizu build --target wasm32-browser [--opt] --emit wasm -o <out> <file|package>` は browser 用 `.wasm` を書きます。
-- `kizu build --target native [-g] [--backend direct|llvm] [--opt] [--triple <triple>] [--cpu <cpu>] [--abi <abi>] [--libc on|off] [--runtime hosted|freestanding] [--emit exe|obj|llvm] [--linker clang] [-o <out>] <file>` は native executable を link します。 `--backend` はコード生成器を選びます。darwin-arm64・linux-amd64・windows-amd64 の既定は `direct`(compiler が machine code をエンコードして object を自分で書く)、他の target は `llvm` です。`kizu run` と `kizu test` も `--backend` を受けます。native の build・run・test に `-g` を付けると、ソース行と関数名のデバッグ情報を出力します。Linux と macOS の x86_64・arm64 では、`-g` を付けた場合の既定は `direct` です。Windows では `-g` は LLVM を選び、明示的な `--backend direct -g` はエラーになります。実行ファイルを build すると、macOS では `.dSYM`、Windows では隣に `.pdb` が生成されます。Linux では実行ファイルに DWARF が入ります。
+- `kizu build --target native [-g] [--backend direct] [--opt] [--triple <triple>] [--emit exe|obj|unit-obj] [-o <out>] <file>` は direct backend で実行ファイルを作ります。`kizu run` と `kizu test` も `--backend direct` を受け付けます。`-g` はソース行と関数名を追加します。macOS では `.dSYM`、Windows では `.pdb` を生成し、Linux では実行ファイルに DWARF を格納します。
 - `kizu cache status` / `kizu cache prune` はローカルビルドキャッシュの表示と削除です。
 - `kizu import-c-header <file>` は対応する C prototype を Kizu extern に変換します。
 - `kizu version` は binary が何であるかを表示します。
