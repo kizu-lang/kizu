@@ -220,6 +220,11 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
         let index = inst_index;
         inst_index = inst_index + 1;
         self.live = after.get_or_panic(index);
+        if out.optimized and !out.obj.debug_active and inst.op == MOp::Load and
+            self.copy_word_pair(var mem_r, var out, func, block, index, inst, after) {
+            inst_index = inst_index + 3;
+            continue;
+        }
         if out.optimized and !wrapped and (inst.op == MOp::Add or inst.op == MOp::AddShift) and
             restore.get_or_panic(inst_index) < 0 and !wrap.get_or_panic(inst_index) {
             if block.insts.get(inst_index) |next| {
@@ -1265,6 +1270,9 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
             return self.add_rax(var mem_r, var out, inst.ra, inst.rd);
         },
         MAdd => {
+            if inst.rm == reg_imm() {
+                return self.multiply_immediate_add(var mem_r, var out, inst);
+            }
             if inst.rn == 8 or inst.rm == 8 or inst.ra == 8 {
                 return self.multiply_add_aside(var mem_r, var out, inst, false);
             }
@@ -1580,6 +1588,8 @@ fn (var self: Amd) multiply_add_aside(var mem_r: mem::Region, var out: Out, inst
     self.pushed = self.pushed + 8;
     if is_zr(inst.rn) or is_zr(inst.rm) {
         self.mov_imm(var mem_r, var out, 0, t);
+    } else if inst.rm == reg_imm() {
+        out.obj.x86_multiply_imm(var mem_r, self.number(inst.rn), self.number(t), inst.imm);
     } else {
         self.mov(var mem_r, var out, inst.rn, t);
         self.rr(var mem_r, var out, "imulq", inst.rm, t, 8);
@@ -1629,6 +1639,24 @@ fn (self: Amd) product(var mem_r: mem::Region, var out: Out, rn: i64, rm: i64) -
     return self.rr(var mem_r, var out, "imulq", rm, 8, 8);
 }
 
+fn (var self: Amd) multiply_immediate_add(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    if is_zr(inst.rn) {
+        return self.mov(var mem_r, var out, inst.ra, inst.rd);
+    }
+    var product_reg = inst.rd;
+    if product_reg == inst.ra {
+        product_reg = 8;
+        if inst.ra == 8 {
+            return self.multiply_add_aside(var mem_r, var out, inst, false);
+        }
+    }
+    out.obj.x86_multiply_imm(var mem_r, self.number(inst.rn), self.number(product_reg), inst.imm);
+    if is_zr(inst.ra) {
+        return self.mov(var mem_r, var out, product_reg, inst.rd);
+    }
+    return self.mr(var mem_r, var out, "leaq", indexed(inst.ra, product_reg, 0), inst.rd);
+}
+
 fn (self: Amd) add_rax(var mem_r: mem::Region, var out: Out, ra: i64, rd: i64) -> void {
     if is_zr(ra) {
         return self.mov(var mem_r, var out, 8, rd);
@@ -1652,6 +1680,39 @@ fn (self: Amd) add_imm(var mem_r: mem::Region, var out: Out, rd: i64, rn: i64, v
         offset = offset + self.pushed;
     }
     return self.mr(var mem_r, var out, "leaq", based(rn, offset), rd);
+}
+
+fn (var self: Amd) copy_word_pair(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, index: i64, first: MInst, after: array::Array<i64>) -> bool {
+    if first.width != 8 or first.rn != reg_frame() or is_float_reg(first.rd) {
+        return false;
+    }
+    let store = block.insts.get(index + 1) orelse return false;
+    if !store.is_fresh_store() or store.rd != first.rd or store.width != 8 {
+        return false;
+    }
+    let second = block.insts.get(index + 2) orelse return false;
+    if second.op != MOp::Load or second.width != 8 or second.rn != reg_frame() or is_float_reg(second.rd) {
+        return false;
+    }
+    let next = block.insts.get(index + 3) orelse return false;
+    let temps = reg_bit(first.rd) | reg_bit(second.rd);
+    if next.op != MOp::Store or next.width != 8 or next.rd != second.rd or
+        ((reg_bit(store.rn) | reg_bit(next.rn) | after.get_or_panic(index + 3)) & temps) != 0 {
+        return false;
+    }
+    let src = self.mem(func, first.rn, first.imm, first.slot);
+    let src_high = self.mem(func, second.rn, second.imm, second.slot);
+    let dst = self.mem(func, store.rn, store.imm, store.slot);
+    let dst_high = self.mem(func, next.rn, next.imm, next.slot);
+    if src.base != src_high.base or dst.base != dst_high.base or !fits_i32(src.disp) or !fits_i32(dst.disp) or
+        src_high.disp != src.disp + 8 or dst_high.disp != dst.disp + 8 {
+        return false;
+    }
+    let xmm = self.xmm_number(15);
+    out.obj.x86_mx(var mem_r, "movups", self.number(src.base), 0 - 1, 0, src.disp, xmm);
+    out.obj.x86_xm(var mem_r, "movups", xmm, self.number(dst.base), 0 - 1, 0, dst.disp);
+    self.zf = -1;
+    return true;
 }
 
 fn fold_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock, index: i64, load: MInst, user: MInst, restore: array::Array<i64>, live_after: i64) -> bool {
