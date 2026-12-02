@@ -1,0 +1,199 @@
+import std::array;
+import std::map;
+import std::mem;
+
+struct IndexedProjection {
+    instr: Instr,
+    next: i64,
+}
+
+struct IndexedSnapshot {
+    first: i64,
+    count: i64,
+    escapes: bool,
+}
+
+fn narrow_index_projections(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function
+) -> void {
+    var snapshots = map::new<i64, IndexedSnapshot>(var scratch);
+    var projections = array::new<IndexedProjection>(var scratch);
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Field {
+                let source = node.args.get_or_panic(0);
+                let id = name_id(source.name);
+                let old = snapshots.get(id) orelse IndexedSnapshot { first: -1, count: 0, escapes: false };
+                let _ = snapshots.put(var scratch, id, IndexedSnapshot {
+                    first: projections.len(), count: old.count + 1, escapes: false
+                });
+                projections.push(var scratch, IndexedProjection { instr: instr, next: old.first });
+            }
+        }
+    }
+    if projections.len() == 0 {
+        return;
+    }
+    mark_index_snapshot_escapes(var scratch, module, function, var snapshots);
+    var loads = map::new<i64, IndexedSnapshot>(var scratch);
+    var moved = map::new<i64, bool>(var scratch);
+    block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            if module.instr_op(instr) != Op::SliceIndex {
+                continue;
+            }
+            let id = name_id(module.instr_result(instr).name);
+            let snapshot = snapshots.get(id) orelse continue;
+            if snapshot.escapes or snapshot.count > 3 {
+                continue;
+            }
+            let _ = loads.put(var scratch, id, snapshot);
+            var projection = snapshot.first;
+            while projections.get(projection) |field| {
+                let _ = moved.put(var scratch, name_id(module.instr_result(field.instr).name), true);
+                projection = field.next;
+            }
+        }
+    }
+    if loads.len() == 0 {
+        return;
+    }
+    block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        region block_r(scratch) {
+            rewrite_index_snapshots(var r, var block_r, var module, block, loads, moved, projections);
+        }
+    }
+    return;
+}
+
+fn mark_index_snapshot_escapes(
+    var r: mem::Region, module: Module, function: Function, var snapshots: map::Map<i64, IndexedSnapshot>
+) -> void {
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            var slot = 0;
+            if module.instr_op(instr) == Op::Field {
+                slot = 1;
+            }
+            while instr_read_at(module, instr, slot) |read| {
+                slot = slot + 1;
+                escape_index_snapshot(var r, var snapshots, read);
+            }
+            slot = 0;
+            while phi_incoming_at(module, instr, slot) |incoming| {
+                slot = slot + 1;
+                escape_index_snapshot(var r, var snapshots, incoming.value);
+            }
+        }
+        let term = module.block_terminator(block);
+        escape_index_snapshot(var r, var snapshots, term.value);
+        escape_index_snapshot(var r, var snapshots, term.cond);
+    }
+    return;
+}
+
+fn escape_index_snapshot(var r: mem::Region, var snapshots: map::Map<i64, IndexedSnapshot>, value: Value) -> void {
+    let id = name_id(value.name);
+    if snapshots.get(id) |snapshot| {
+        if !snapshot.escapes {
+            var escaped = snapshot;
+            escaped.escapes = true;
+            let _ = snapshots.put(var r, id, escaped);
+        }
+    }
+    return;
+}
+
+fn rewrite_index_snapshots(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block,
+    loads: map::Map<i64, IndexedSnapshot>, moved: map::Map<i64, bool>, projections: array::Array<IndexedProjection>
+) -> void {
+    var output = array::new<Instr>(var scratch);
+    var index = 0;
+    var changed = false;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        let id = name_id(module.instr_result(instr).name);
+        let load = loads.get(id);
+        let field = moved.contains(id);
+        if !changed and (loads.contains(id) or field) {
+            changed = true;
+            var prefix = 0;
+            while prefix < index - 1 {
+                let node = module.blocks.at(block.node);
+                output.push(var scratch, node.instrs.get_or_panic(prefix));
+                prefix = prefix + 1;
+            }
+        }
+        if load |snapshot| {
+            let source = module.instr_result(instr);
+            let slice = index_snapshot_arg(module, instr, 0);
+            let index = index_snapshot_arg(module, instr, 1);
+            let reference = index_snapshot_address(var r, var scratch, var module, source, slice, index, false, var output);
+            var projection = snapshot.first;
+            while projections.get(projection) |at| {
+                if module.instrs.at_mut(at.instr.node) |node| {
+                    node.op = Op::FieldRef;
+                    node.args[0] = reference;
+                }
+                output.push(var scratch, at.instr);
+                projection = at.next;
+            }
+        } else if changed and !field {
+            output.push(var scratch, instr);
+        }
+    }
+    if changed {
+        set_block_instrs(var r, var module, block, output);
+    }
+    return;
+}
+
+fn index_snapshot_address(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, result: Value,
+    slice: Value, index: Value, write: bool, var output: array::Array<Instr>
+) -> Value {
+    var pointer_type = empty_name();
+    var reference_type = empty_name();
+    if write {
+        pointer_type = module.names.wrapped(var r, "ptr<", result.type_name, ">");
+        reference_type = module.names.prefixed(var r, "&var ", result.type_name);
+    } else {
+        pointer_type = module.names.wrapped(var r, "ptr<const ", result.type_name, ">");
+        reference_type = module.names.prefixed(var r, "&", result.type_name);
+    }
+    let base = Value { name: module.names.prefixed(var r, "%index.base.", result.name), type_name: pointer_type };
+    let address = Value { name: module.names.prefixed(var r, "%index.addr.", result.name), type_name: pointer_type };
+    let reference = Value { name: result.name, type_name: reference_type };
+    var ptr = blank_instr_in(var r, base, Op::SlicePtr, empty_name(), empty_name());
+    ptr.args.push(var r, slice);
+    output.push(var scratch, Instr { node: module.instrs.add(var r, move ptr) });
+    var offset = blank_instr_in(var r, address, Op::PtrOffset, empty_name(), empty_name());
+    offset.args.push(var r, base);
+    offset.args.push(var r, index);
+    output.push(var scratch, Instr { node: module.instrs.add(var r, move offset) });
+    var cast_ref = blank_instr_in(var r, reference, Op::Cast, reference_type, empty_name());
+    cast_ref.args.push(var r, address);
+    output.push(var scratch, Instr { node: module.instrs.add(var r, move cast_ref) });
+    return reference;
+}
+
+fn index_snapshot_arg(module: Module, instr: Instr, index: i64) -> Value {
+    let node = module.instrs.at(instr.node);
+    return node.args.get_or_panic(index);
+}

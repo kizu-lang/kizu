@@ -1,0 +1,346 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+fn scalarize_slice_store_updates(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function
+) -> void {
+    region live_r(scratch) {
+        let used = used_values(var live_r, module, function);
+        var index = 0;
+        while function_block_at(module, function, index) |block| {
+            index = index + 1;
+            keep_live_instrs(var module, block, used);
+        }
+    }
+    let defs = instr_definitions(var scratch, module, function);
+    var pending = array::new<Value>(var scratch);
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            if module.instr_op(instr) != Op::SliceStore {
+                continue;
+            }
+            let source = index_snapshot_arg(module, instr, 2);
+            let root = defs.get(name_id(source.name)) orelse continue;
+            let op = module.instr_op(root);
+            if op == Op::Phi or op == Op::FieldSet {
+                if store_scalar_layout(module, source.type_name) {
+                    pending.push(var scratch, source);
+                }
+            }
+        }
+    }
+    let graph = store_update_graph(var scratch, module, defs, var pending);
+    if graph.len() < 2 or store_update_escapes(module, function, graph) {
+        return;
+    }
+    let blocks = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    let patches = slice_patch_plans(var scratch, module, blocks, preds, defs, graph);
+    var replacements = map::new<i64, Value>(var scratch);
+    var generated_phis = array::new<Instr>(var scratch);
+    block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        region block_r(scratch) {
+            rewrite_store_updates(var r, var block_r, var scratch, var module, block, blocks, defs, graph, patches, var replacements, var generated_phis);
+        }
+    }
+    fold_store_scalar_phis(var scratch, module, generated_phis, var replacements);
+    replace_function_values(var module, function, replacements);
+    return;
+}
+
+fn store_scalar_layout(module: Module, typ: Name) -> bool {
+    let spelled = name_text(module.names, typ);
+    let bytes = spelled.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        return declared.fields.len() >= 2 and declared.fields.len() <= 12;
+    }
+    return false;
+}
+
+fn store_update_graph(
+    var r: mem::Region, module: Module, defs: map::Map<i64, Instr>, var pending: array::Array<Value>
+) -> map::Map<i64, bool> {
+    var graph = map::new<i64, bool>(var r);
+    while pending.pop() |source| {
+        let id = name_id(source.name);
+        if graph.contains(id) {
+            continue;
+        }
+        let instr = defs.get(id) orelse continue;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Phi {
+            let _ = graph.put(var r, id, true);
+            var index = 0;
+            while node.incoming.get(index) |incoming| {
+                index = index + 1;
+                pending.push(var r, incoming.value);
+            }
+        } else if node.op == Op::FieldSet {
+            let _ = graph.put(var r, id, true);
+            pending.push(var r, node.args.get_or_panic(0));
+        }
+    }
+    return move graph;
+}
+
+fn store_update_escapes(module: Module, function: Function, graph: map::Map<i64, bool>) -> bool {
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            let member = graph.contains(name_id(node.result.name));
+            var slot = 0;
+            while instr_read_at(module, instr, slot) |read| {
+                if graph.contains(name_id(read.name)) and
+                    !(slot == 0 and (node.op == Op::Field or node.op == Op::FieldSet and member)) and
+                    !(slot == 2 and node.op == Op::SliceStore) {
+                    return true;
+                }
+                slot = slot + 1;
+            }
+            if !member {
+                slot = 0;
+                while node.incoming.get(slot) |incoming| {
+                    slot = slot + 1;
+                    if graph.contains(name_id(incoming.value.name)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        let term = module.block_terminator(block);
+        if graph.contains(name_id(term.value.name)) or graph.contains(name_id(term.cond.name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn store_update_field(module: Module, typ: Name, index: i64) -> ?Field {
+    let spelled = name_text(module.names, typ);
+    let bytes = spelled.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        return declared.fields.get(index);
+    }
+    return null;
+}
+
+fn store_component(
+    var r: mem::Region, var module: Module, defs: map::Map<i64, Instr>,
+    source: Value, field: Field
+) -> ?Value {
+    var cursor = source;
+    while defs.get(name_id(cursor.name)) |instr| {
+        let shape = field_shape(module, instr);
+        if shape.op == Op::Phi {
+            return scalar_phi_name(var r, var module, cursor, field);
+        }
+        if shape.op != Op::FieldSet {
+            return literal_store_component(module, instr, field);
+        }
+        if same_name(shape.operand, field.name) {
+            return shape.stored;
+        }
+        cursor = shape.reference;
+    }
+    return null;
+}
+
+fn literal_store_component(module: Module, instr: Instr, field: Field) -> ?Value {
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::StructNew {
+        var index = 0;
+        while node.fields.get(index) |arg| {
+            index = index + 1;
+            if same_name(arg.name, field.name) {
+                return arg.value;
+            }
+        }
+    }
+    return null;
+}
+
+fn rewrite_store_updates(
+    var r: mem::Region, var scratch: mem::Region, var function_r: mem::Region, var module: Module,
+    block: Block, blocks: BlockIndex, defs: map::Map<i64, Instr>, graph: map::Map<i64, bool>,
+    patches: map::Map<i64, i64>,
+    var replacements: map::Map<i64, Value>, var generated_phis: array::Array<Instr>
+) -> void {
+    var output = array::new<Instr>(var scratch);
+    var changed = false;
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        let op = module.instr_op(instr);
+        let result = module.instr_result(instr);
+        if graph.contains(name_id(result.name)) {
+            if op == Op::Phi {
+                var at = 0;
+                while store_update_field(module, result.type_name, at) |field| {
+                    at = at + 1;
+                    let phi = emit_store_scalar_phi(var r, var module, blocks, defs, instr, result, field);
+                    generated_phis.push(var function_r, phi);
+                    output.push(var scratch, phi);
+                }
+            }
+            changed = true;
+            continue;
+        }
+        if op == Op::Field {
+            let shape = field_shape(module, instr);
+            if graph.contains(name_id(shape.reference.name)) {
+                let field = Field { name: shape.operand, type_name: result.type_name };
+                let part = materialized_store_component(var r, var scratch, var module, defs, shape.reference, field, result, var output);
+                if !same_name(part.name, result.name) {
+                    let _ = replacements.put(var function_r, name_id(result.name), part);
+                }
+                changed = true;
+                continue;
+            }
+        } else if op == Op::SliceStore {
+            let source = index_snapshot_arg(module, instr, 2);
+            if graph.contains(name_id(source.name)) {
+                changed = true;
+                let result = store_pack_value(var r, var scratch, var module, block, index, source.type_name);
+                let key = slice_patch_key(module.block_name(block), index - 1);
+                if patches.get(key) |fields| {
+                    emit_slice_patch(var r, var scratch, var module, defs, instr, source, result, fields, var output);
+                    continue;
+                }
+                let packed = pack_store_components(var r, var scratch, var module, defs, source, result, var output);
+                set_instr_read(var module, instr, 2, packed);
+            }
+        }
+        output.push(var scratch, instr);
+    }
+    if changed {
+        set_block_instrs(var r, var module, block, output);
+    }
+    return;
+}
+
+fn nearest_store_base(module: Module, defs: map::Map<i64, Instr>, source: Value) -> Value {
+    var base = source;
+    while defs.get(name_id(base.name)) |instr| {
+        let shape = field_shape(module, instr);
+        if shape.op != Op::FieldSet {
+            break;
+        }
+        base = shape.reference;
+    }
+    return base;
+}
+
+fn materialized_store_component(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, defs: map::Map<i64, Instr>,
+    source: Value, field: Field, result: Value, var output: array::Array<Instr>
+) -> Value {
+    if store_component(var r, var module, defs, source, field) |part| {
+        return part;
+    }
+    let base = nearest_store_base(module, defs, source);
+    var read = blank_instr_in(var r, result, Op::Field, field.name, empty_name());
+    read.args.push(var r, base);
+    output.push(var scratch, Instr { node: module.instrs.add(var r, move read) });
+    return result;
+}
+
+fn emit_store_scalar_phi(
+    var r: mem::Region, var module: Module, blocks: BlockIndex, defs: map::Map<i64, Instr>,
+    instr: Instr, source: Value, field: Field
+) -> Instr {
+    let result = scalar_phi_name(var r, var module, source, field);
+    var phi = blank_instr_in(var r, result, Op::Phi, empty_name(), empty_name());
+    var index = 0;
+    while phi_incoming_at(module, instr, index) |incoming| {
+        index = index + 1;
+        var scalar = empty_value();
+        if store_component(var r, var module, defs, incoming.value, field) |part| {
+            scalar = part;
+        } else {
+            var base = incoming;
+            base.value = nearest_store_base(module, defs, incoming.value);
+            scalar = scalar_phi_edge(var r, var module, blocks, defs, result, field, base);
+        }
+        phi.incoming.push(var r, Incoming { block: incoming.block, value: scalar });
+    }
+    return Instr { node: module.instrs.add(var r, move phi) };
+}
+
+fn store_pack_value(var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block, index: i64, typ: Name) -> Value {
+    var spelled = string::from_bytes(var scratch, "%store.pack.");
+    module.names.append_to_in(var scratch, var spelled, module.block_name(block));
+    spelled.append_byte(var scratch, '.');
+    append_i64(var scratch, var spelled, index);
+    let bytes = spelled.as_bytes();
+    return Value { name: module.names.intern(var r, bytes), type_name: typ };
+}
+
+fn pack_store_components(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, defs: map::Map<i64, Instr>,
+    source: Value, result: Value, var output: array::Array<Instr>
+) -> Value {
+    var packed = blank_instr_in(var r, result, Op::StructNew, empty_name(), empty_name());
+    var at = 0;
+    while store_update_field(module, source.type_name, at) |field| {
+        at = at + 1;
+        let fallback = scalar_phi_name(var r, var module, result, field);
+        let value = materialized_store_component(var r, var scratch, var module, defs, source, field, fallback, var output);
+        packed.fields.push(var r, FieldArg { name: field.name, value: value });
+    }
+    output.push(var scratch, Instr { node: module.instrs.add(var r, move packed) });
+    return result;
+}
+
+fn fold_store_scalar_phis(
+    var r: mem::Region, module: Module, phis: array::Array<Instr>, var replacements: map::Map<i64, Value>
+) -> void {
+    var changed = true;
+    while changed {
+        changed = false;
+        var index = 0;
+        while phis.get(index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            let id = name_id(node.result.name);
+            if replacements.contains(id) {
+                continue;
+            }
+            let scalar = equal_store_phi_inputs(node, replacements) orelse continue;
+            let _ = replacements.put(var r, id, scalar);
+            changed = true;
+        }
+    }
+    return;
+}
+
+fn equal_store_phi_inputs(node: InstrNode, replacements: map::Map<i64, Value>) -> ?Value {
+    var scalar = empty_value();
+    var index = 0;
+    while node.incoming.get(index) |incoming| {
+        index = index + 1;
+        let value = resolve_replacement(replacements, incoming.value);
+        if same_name(value.name, node.result.name) {
+            continue;
+        }
+        if !is_empty(scalar.name) and !same_name(scalar.name, value.name) {
+            return null;
+        }
+        scalar = value;
+    }
+    if is_empty(scalar.name) {
+        return null;
+    }
+    return scalar;
+}
