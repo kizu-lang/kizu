@@ -1,3 +1,4 @@
+import std::array;
 import std::map;
 import std::mem;
 
@@ -85,11 +86,28 @@ fn (self: VersionedLoop) byte_comparison(module: Module, blocks: BlockIndex, vie
 fn (self: VersionedLoop) comparison_view(module: Module, views: map::Map<i64, Value>, byte: Value) -> ?Value {
     let key = name_id(byte.name);
     let load = self.defs.get(key) orelse return null;
-    let check = self.shifted_check(module, load) orelse return null;
-    if !is_empty(self.checks.get_or_panic(check).dyn_scale.name) {
+    if views.get(key) |view| {
+        let check = self.shifted_check(module, load) orelse return null;
+        if is_empty(self.checks.get_or_panic(check).dyn_scale.name) {
+            return view;
+        }
         return null;
     }
-    return views.get(key);
+    let extent = self.limit_constant orelse return null;
+    let node = module.instrs.at(load.node);
+    if node.op != Op::SliceIndex or node.args.len() != 2 or
+        !same_name(node.args.get_or_panic(1).name, self.counter) {
+        return null;
+    }
+    let view = node.args.get_or_panic(0);
+    if self.defines(view.name) {
+        return null;
+    }
+    let length = fixed_view_length(module, self.function, self.defs, view, 0) orelse return null;
+    if length >= extent {
+        return view;
+    }
+    return null;
 }
 
 fn (self: VersionedLoop) comparison_block(module: Module, block: Block, position: i64, views: map::Map<i64, Value>, header: bool) -> bool {
@@ -122,9 +140,10 @@ fn (self: VersionedLoop) comparison_block(module: Module, block: Block, position
                 }
             },
             SliceIndex => {
-                if header or !views.contains(name_id(module.instr_result(instr).name)) {
+                if header {
                     return false;
                 }
+                let _ = self.comparison_view(module, views, module.instr_result(instr)) orelse return false;
             },
             _ => return false,
         }
@@ -201,8 +220,8 @@ fn (var self: VersionWriter) compare_short_bytes(
     let right_tail = self.fresh(var r, var module, "righttail", "ptr<const u8>");
     add_new_instr(var r, var module, block, left_tail, Op::PtrOffset, empty_name(), empty_name(), 2, left, tail);
     add_new_instr(var r, var module, block, right_tail, Op::PtrOffset, empty_name(), empty_name(), 2, right, tail);
-    let first = self.compare_word(var r, var module, block, left, right);
-    let last = self.compare_word(var r, var module, block, left_tail, right_tail);
+    let first = self.compare_word(var r, var module, block, left, right, "u64", "ptr<const u64>");
+    let last = self.compare_word(var r, var module, block, left_tail, right_tail, "u64", "ptr<const u64>");
     let different = self.scan_binary(var r, var module, block, "different", "|", "u64", first, last);
     let zero = self.emit_const_u64(var r, var module, block, "equal", 0);
     let equal = self.scan_binary(var r, var module, block, "same", "==", "bool", different, zero);
@@ -214,16 +233,75 @@ fn (var self: VersionWriter) compare_short_bytes(
     return block;
 }
 
+fn (var self: VersionWriter) compare_fixed_bytes(
+    var r: mem::Region, var module: Module, loop: VersionedLoop, blocks: BlockIndex,
+    block: Block, bytes: ByteComparison, extent: i64, var copies: array::Array<Block>
+) -> void {
+    var width = 2;
+    var word = "u16";
+    var pointer = "ptr<const u16>";
+    if extent >= 8 {
+        width = 8;
+        word = "u64";
+        pointer = "ptr<const u64>";
+    } else if extent >= 4 {
+        width = 4;
+        word = "u32";
+        pointer = "ptr<const u32>";
+    }
+    let left = self.fresh(var r, var module, "left", "ptr<const u8>");
+    let right = self.fresh(var r, var module, "right", "ptr<const u8>");
+    add_new_instr(var r, var module, block, left, Op::SlicePtr, empty_name(), empty_name(), 1, bytes.left, empty_value());
+    add_new_instr(var r, var module, block, right, Op::SlicePtr, empty_name(), empty_name(), 1, bytes.right, empty_value());
+    var different = self.compare_word(var r, var module, block, left, right, word, pointer);
+    if extent > width {
+        let tail = self.emit_const_i64(var r, var module, block, "tail", extent - width);
+        let left_tail = self.fresh(var r, var module, "lefttail", "ptr<const u8>");
+        let right_tail = self.fresh(var r, var module, "righttail", "ptr<const u8>");
+        add_new_instr(var r, var module, block, left_tail, Op::PtrOffset, empty_name(), empty_name(), 2, left, tail);
+        add_new_instr(var r, var module, block, right_tail, Op::PtrOffset, empty_name(), empty_name(), 2, right, tail);
+        let last = self.compare_word(var r, var module, block, left_tail, right_tail, word, pointer);
+        different = self.scan_binary(var r, var module, block, "different", "|", word, different, last);
+    }
+    let zero = self.fresh(var r, var module, "zero", word);
+    let zero_name = module.names.intern(var r, "0");
+    add_new_instr(var r, var module, block, zero, Op::Const, empty_name(), zero_name, 0, empty_value(), empty_value());
+    let equal = self.scan_binary(var r, var module, block, "same", "==", "bool", different, zero);
+    let mismatch = self.copied_block(var r, var module, loop, bytes.mismatch);
+    module.set_terminator(block, branch_terminator(equal, loop.exit, mismatch));
+    let from = module.block_name(block);
+    if blocks.position_of(loop.exit) |exit| {
+        self.extend_exit_phis(var r, var module, loop, blocks.block_at(exit), blocks.name_at(loop.header), from);
+    }
+    let old = blocks.block_at(blocks.position_of(bytes.mismatch) orelse return);
+    let copy = new_detached_block(var r, var module, mismatch);
+    var index = 0;
+    while block_instr_at(module, old, index) |instr| {
+        index = index + 1;
+        let cloned = self.copy_instr(var r, var module, loop, instr, from, blocks.name_at(loop.pre));
+        append_block_instr(var r, var module, copy, cloned);
+    }
+    let term = self.copy_terminator(var r, var module, loop, module.block_terminator(old));
+    module.set_terminator(copy, term);
+    if term.op == TermOp::Jump {
+        if blocks.position_of(term.target) |exit| {
+            self.extend_exit_phis(var r, var module, loop, blocks.block_at(exit), bytes.mismatch, mismatch);
+        }
+    }
+    copies.push(var r, copy);
+    return;
+}
+
 fn (var self: VersionWriter) compare_word(
-    var r: mem::Region, var module: Module, block: Block, left: Value, right: Value
+    var r: mem::Region, var module: Module, block: Block, left: Value, right: Value, word: []u8, pointer: []u8
 ) -> Value {
-    let left_address = self.fresh(var r, var module, "wordaddress", "ptr<const u64>");
-    let right_address = self.fresh(var r, var module, "wordaddress", "ptr<const u64>");
+    let left_address = self.fresh(var r, var module, "wordaddress", pointer);
+    let right_address = self.fresh(var r, var module, "wordaddress", pointer);
     add_new_instr(var r, var module, block, left_address, Op::Cast, empty_name(), empty_name(), 1, left, empty_value());
     add_new_instr(var r, var module, block, right_address, Op::Cast, empty_name(), empty_name(), 1, right, empty_value());
-    let lhs = self.fresh(var r, var module, "word", "u64");
-    let rhs = self.fresh(var r, var module, "word", "u64");
+    let lhs = self.fresh(var r, var module, "word", word);
+    let rhs = self.fresh(var r, var module, "word", word);
     add_new_instr(var r, var module, block, lhs, Op::RefLoad, empty_name(), empty_name(), 1, left_address, empty_value());
     add_new_instr(var r, var module, block, rhs, Op::RefLoad, empty_name(), empty_name(), 1, right_address, empty_value());
-    return self.scan_binary(var r, var module, block, "difference", "^", "u64", lhs, rhs);
+    return self.scan_binary(var r, var module, block, "difference", "^", word, lhs, rhs);
 }
