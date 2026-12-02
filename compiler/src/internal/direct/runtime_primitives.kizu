@@ -1,0 +1,139 @@
+import std::mem;
+
+fn (var self: Obj) runtime_function(var r: mem::Region, var syms: SymTable, name: []u8) -> void {
+    let symbol = syms.intern(var r, name);
+    self.define(var r, syms, symbol);
+}
+
+fn emit_runtime_primitives(var r: mem::Region, var obj: Obj, var syms: SymTable, arch: Arch) -> void {
+    let windows = arch == Arch::Amd64Windows;
+    let x86 = is_x86(arch);
+    let address = if windows { 1 } else { 7 };
+    let value = if windows { 2 } else { 6 };
+    obj.enter(var r, var syms, SectionKind::Text);
+    obj.runtime_function(var r, var syms, "_kizu_rt_machine_switch");
+    if x86 {
+        obj.x86_context_switch(var r, windows, address, value);
+    } else {
+        obj.arm_context_switch(var r);
+    }
+
+    obj.runtime_function(var r, var syms, "_kizu_rt_machine_atomic_load");
+    if x86 {
+        obj.x86_mr(var r, "movq", address, 0 - 1, 0, 0, 0);
+        obj.x86_bare(var r, "ret");
+    } else {
+        obj.word(var r, 0xC8DFFC00, "ldar x0, [x0]");
+        obj.word(var r, enc_ret(), "ret");
+    }
+
+    obj.runtime_function(var r, var syms, "_kizu_rt_machine_atomic_store");
+    if x86 {
+        obj.x86_rm(var r, "movq", value, address, 0 - 1, 0, 0);
+        obj.x86_bare(var r, "ret");
+    } else {
+        obj.word(var r, 0xC89FFC01, "stlr x1, [x0]");
+        obj.word(var r, enc_ret(), "ret");
+    }
+
+    obj.runtime_function(var r, var syms, "_kizu_rt_machine_atomic_add");
+    if x86 {
+        obj.x86_rr(var r, "movq", value, 8, 0, 8);
+        var add = x86_mem_form(0x0FC1, 2, true, 0, address, 0 - 1, 0, 0);
+        add.prefix = 0xF0;
+        obj.x86(var r, add, "lock xadd");
+        obj.x86_rr(var r, "addq", value, 8, 0, 8);
+        obj.x86_bare(var r, "ret");
+    } else {
+        obj.word(var r, 0xC85FFC02, "ldaxr x2, [x0]");
+        obj.word(var r, enc_rrr("add", 2, 2, 1), "add");
+        obj.word(var r, 0xC803FC02, "stlxr w3, x2, [x0]");
+        obj.word(var r, 0x35FFFFA3, "cbnz w3, -12");
+        obj.word(var r, enc_rr("mov", 0, 2), "mov");
+        obj.word(var r, enc_ret(), "ret");
+    }
+
+    obj.runtime_function(var r, var syms, "_kizu_rt_machine_atomic_compare");
+    if x86 {
+        obj.x86_rr(var r, "movq", value, 8, 0, 8);
+        let desired = if windows { 8 } else { 2 };
+        var compare = x86_mem_form(0x0FB1, 2, true, desired, address, 0 - 1, 0, 0);
+        compare.prefix = 0xF0;
+        obj.x86(var r, compare, "lock cmpxchg");
+        obj.x86_bare(var r, "ret");
+    } else {
+        obj.word(var r, 0xC85FFC03, "ldaxr x3, [x0]");
+        obj.word(var r, 0xEB01007F, "cmp x3, x1");
+        obj.word(var r, 0x54000081, "b.ne +16");
+        obj.word(var r, 0xC804FC02, "stlxr w4, x2, [x0]");
+        obj.word(var r, 0x35FFFF84, "cbnz w4, -16");
+        obj.word(var r, 0x14000002, "b +8");
+        obj.word(var r, 0xD5033F5F, "clrex");
+        obj.word(var r, enc_rr("mov", 0, 3), "mov");
+        obj.word(var r, enc_ret(), "ret");
+    }
+
+    obj.runtime_function(var r, var syms, "_kizu_rt_machine_spin");
+    if x86 {
+        obj.byte(var r, 0xF3);
+        obj.byte(var r, 0x90);
+        obj.x86_bare(var r, "ret");
+    } else {
+        obj.word(var r, 0xD503203F, "yield");
+        obj.word(var r, enc_ret(), "ret");
+    }
+}
+
+fn (var self: Obj) arm_context_switch(var r: mem::Region) -> void {
+    for 0..6 |pair| {
+        let reg = 19 + pair * 2;
+        self.word(var r, enc_pair(false, reg, reg + 1, 0, pair * 16), "save callee registers");
+        self.word(var r, enc_pair(true, reg, reg + 1, 1, pair * 16), "restore callee registers");
+    }
+    for 0..4 |pair| {
+        let reg = first_float_reg() + 8 + pair * 2;
+        self.word(var r, enc_pair(false, reg, reg + 1, 0, 112 + pair * 16), "save callee SIMD registers");
+        self.word(var r, enc_pair(true, reg, reg + 1, 1, 112 + pair * 16), "restore callee SIMD registers");
+    }
+    self.word(var r, enc_add_imm(false, false, 2, reg_sp(), 0), "mov x2, sp");
+    self.word(var r, 0xD53B4403, "mrs x3, fpcr");
+    self.word(var r, enc_pair(false, 2, 3, 0, 96), "save stack and FP control");
+    self.word(var r, enc_pair(true, 2, 3, 1, 96), "restore stack and FP control");
+    self.word(var r, 0xD51B4403, "msr fpcr, x3");
+    self.word(var r, enc_add_imm(false, false, reg_sp(), 2, 0), "mov sp, x2");
+    self.word(var r, enc_ret(), "ret");
+}
+
+fn (var self: Obj) x86_context_switch(var r: mem::Region, windows: bool, save: i64, restore: i64) -> void {
+    let regs = [8]i64{ 3, 5, 12, 13, 14, 15, 6, 7 };
+    for 0..(if windows { 8 } else { 6 }) |i| {
+        self.x86_rm(var r, "movq", regs[i], save, 0 - 1, 0, i * 8);
+        self.x86_mr(var r, "movq", restore, 0 - 1, 0, i * 8, regs[i]);
+    }
+    self.x86(var r, x86_mem_form(0x0FAE, 2, false, 3, save, 0 - 1, 0, 72), "stmxcsr");
+    self.x86(var r, x86_mem_form(0x0FAE, 2, false, 2, restore, 0 - 1, 0, 72), "ldmxcsr");
+    self.x86(var r, x86_mem_form(0xD9, 1, false, 7, save, 0 - 1, 0, 76), "fnstcw");
+    self.x86(var r, x86_mem_form(0xD9, 1, false, 5, restore, 0 - 1, 0, 76), "fldcw");
+    if windows {
+        for 0..10 |i| {
+            self.x86(var r, x86_mem_form(0x0F11, 2, false, i + 6, save, 0 - 1, 0, 80 + 16 * i), "movups save");
+            self.x86(var r, x86_mem_form(0x0F10, 2, false, i + 6, restore, 0 - 1, 0, 80 + 16 * i), "movups restore");
+        }
+        let slots = [3]i64{ 0x08, 0x10, 0x1478 };
+        for 0..3 |i| {
+            self.byte(var r, 0x65);
+            self.byte(var r, 0x48);
+            self.byte(var r, 0xA1);
+            self.little(var r, slots[i], 8);
+            self.x86_rm(var r, "movq", 0, save, 0 - 1, 0, 240 + 8 * i);
+            self.x86_mr(var r, "movq", restore, 0 - 1, 0, 240 + 8 * i, 0);
+            self.byte(var r, 0x65);
+            self.byte(var r, 0x48);
+            self.byte(var r, 0xA3);
+            self.little(var r, slots[i], 8);
+        }
+    }
+    self.x86_rm(var r, "movq", 4, save, 0 - 1, 0, 64);
+    self.x86_mr(var r, "movq", restore, 0 - 1, 0, 64, 4);
+    self.x86_bare(var r, "ret");
+}

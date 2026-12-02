@@ -110,12 +110,11 @@ There is no interpreter. `kizu test` builds and runs test blocks the same way
 `kizu run` builds and runs `main`, so a language feature has exactly one
 implementation.
 
-Native builds need libc, the platform linker, and `clang` to compile the C runtime.
+Native builds need libc and the platform linker. Kizu builds its native runtime directly.
 
 On Windows, `kizu` itself runs natively and builds for Windows by default.
 Put [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)'s `bin` on PATH
-for the runtime compiler and COFF linker. A
-cross build from macOS or Linux uses the same llvm-mingw with
+for the COFF linker and Windows libraries. A cross build from macOS or Linux uses the same llvm-mingw with
 `--triple x86_64-w64-windows-gnu`. The `.exe` uses only DLLs that ship with
 Windows 10 and later. `kizu test --triple x86_64-w64-windows-gnu -o tests.exe <package>`
 builds the test executable without running it, for the Windows machine to run;
@@ -191,7 +190,7 @@ just run examples/hello.kizu   # rebuilds stage1, then runs the file with it
 ## Development Environment
 
 The recommended development environment is the Nix flake. The shell includes
-pre-commit, just, wasmtime, Node.js, and clang from LLVM 21.
+pre-commit, just, wasmtime, Node.js, and LLVM 21 clang for the pinned v0.15.0 bootstrap seed.
 
 ```sh
 nix develop

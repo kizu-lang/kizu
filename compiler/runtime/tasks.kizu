@@ -1,0 +1,553 @@
+const loop_tag = cast<u64>(0x4b697a754c6f6f70);
+const task_set_tag = cast<u64>(0x4b697a755461736b);
+const park_bytes = cast<usize>(48);
+const task_set_bytes = 40;
+
+struct TaskFailure {
+    error: i64,
+}
+
+struct TaskSet {
+    tag: u64,
+    tasks: usize,
+    count: usize,
+    capacity: usize,
+    departed: u64,
+}
+
+struct Park {
+    fd: i64,
+    events: i16,
+    deadline: i64,
+    outcome: i64,
+    coro: usize,
+    live: bool,
+    done: bool,
+}
+
+fn event_loop(io: usize) -> usize {
+    if io <= 2 or unsafe ptr_from_int<ptr<const RuntimeLoop>>(io).*.tag != loop_tag {
+        return 0;
+    }
+    return io;
+}
+
+fn handle_slot(base: usize, index: usize) -> ptr<usize> {
+    return unsafe ptr_from_int<ptr<usize>>(base + index * 8);
+}
+
+fn park_slot(loop: ptr<RuntimeLoop>, index: usize) -> ptr<Park> {
+    return unsafe ptr_from_int<ptr<Park>>(unsafe loop.*.parks + index * park_bytes);
+}
+
+fn grow_parks(loop: ptr<RuntimeLoop>) -> bool {
+    let cap = unsafe loop.*.park_cap;
+    let want = if cap == 0 { cast<usize>(8) } else { cap * 2 };
+    let parks = kizu_rt_alloc(0, cast<i64>(want * park_bytes));
+    let descriptors = kizu_rt_alloc(0, cast<i64>(want * poll_fd_bytes));
+    let indices = kizu_rt_alloc(0, cast<i64>(want * 8));
+    if parks == 0 or descriptors == 0 or indices == 0 {
+        free_address(parks);
+        free_address(descriptors);
+        free_address(indices);
+        return false;
+    }
+    let old_parks = unsafe loop.*.parks;
+    if old_parks != 0 {
+        copy_bytes(parks, old_parks, cast<i64>(unsafe loop.*.park_count * park_bytes));
+    }
+    free_address(old_parks);
+    free_address(unsafe loop.*.pfds);
+    free_address(unsafe loop.*.pfd_park);
+    unsafe loop.*.parks = parks;
+    unsafe loop.*.pfds = descriptors;
+    unsafe loop.*.pfd_park = indices;
+    unsafe loop.*.park_cap = want;
+    return true;
+}
+
+fn claim_park(loop: ptr<RuntimeLoop>) -> ?usize {
+    let count = unsafe loop.*.park_count;
+    var index = cast<usize>(0);
+    while index < count {
+        if !unsafe park_slot(loop, index).*.live {
+            return index;
+        }
+        index = index + 1;
+    }
+    if count == unsafe loop.*.park_cap and !grow_parks(loop) {
+        return null;
+    }
+    unsafe loop.*.park_count = count + 1;
+    return count;
+}
+
+export "c" fn kizu_loop_park_io(io: usize, fd: i64, events: i16, deadline: i64, out: ptr<i64>) -> i32 {
+    let address = event_loop(io);
+    if address == 0 {
+        return 0;
+    }
+    let handle = current_coroutine();
+    if handle == 0 or unsafe coroutine(handle).*.loop != address {
+        return 0;
+    }
+    let coro = coroutine(handle);
+    if unsafe coro.*.canceled {
+        unsafe out.* = KIZU_ERR_STD_NET_ERROR_CANCELED;
+        return 1;
+    }
+    let loop = unsafe ptr_from_int<ptr<RuntimeLoop>>(address);
+    unsafe out.* = KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY;
+    let index = claim_park(loop) orelse return 1;
+    unsafe park_slot(loop, index).* = Park {
+        fd: fd, events: events, deadline: deadline, outcome: 0 - 1, coro: handle, live: true, done: false,
+    };
+    unsafe coro.*.parked = true;
+    std__internal__builtin__coro_suspend();
+    unsafe coro.*.parked = false;
+    let slot = park_slot(loop, index);
+    unsafe out.* = if unsafe coro.*.canceled { KIZU_ERR_STD_NET_ERROR_CANCELED } else { unsafe slot.*.outcome };
+    unsafe slot.*.live = false;
+    return 1;
+}
+
+fn settle_park(park: ptr<Park>, outcome: i64) -> void {
+    if unsafe park.*.live and !unsafe park.*.done {
+        unsafe park.*.outcome = outcome;
+        unsafe park.*.done = true;
+    }
+}
+
+fn poll_slot(loop: ptr<RuntimeLoop>, index: usize) -> ptr<NetPollFd> {
+    return unsafe ptr_from_int<ptr<NetPollFd>>(unsafe loop.*.pfds + index * poll_fd_bytes);
+}
+
+fn poll_parks(loop: ptr<RuntimeLoop>) -> bool {
+    var waiting = cast<usize>(0);
+    var settled = false;
+    var earliest = 0 - 1;
+    let now = monotonic_millis();
+    var index = cast<usize>(0);
+    while index < unsafe loop.*.park_count {
+        let park = park_slot(loop, index);
+        if unsafe park.*.live {
+            let deadline = unsafe park.*.deadline;
+            if unsafe park.*.done {
+                settled = true;
+            } else if deadline >= 0 and deadline <= now {
+                settle_park(park, KIZU_ERR_STD_NET_ERROR_TIMED_OUT);
+                settled = true;
+            } else {
+                unsafe poll_slot(loop, waiting).* = NetPollFd {
+                    fd: net_poll_descriptor(unsafe park.*.fd), events: unsafe park.*.events, returned: 0,
+                };
+                unsafe handle_slot(unsafe loop.*.pfd_park, waiting).* = index;
+                waiting = waiting + 1;
+                if deadline >= 0 and (earliest < 0 or deadline < earliest) {
+                    earliest = deadline;
+                }
+            }
+        }
+        index = index + 1;
+    }
+    if waiting == 0 {
+        return false;
+    }
+    let budget = if settled { cast<i32>(0) } else { net_budget(net_remaining(earliest)) };
+    let ready = kizu_net_poll(unsafe loop.*.pfds, waiting, budget);
+    let code = if ready < 0 { errno_value() } else { cast<i32>(0) };
+    let expired_at = monotonic_millis();
+    index = 0;
+    while index < waiting {
+        let park = park_slot(loop, unsafe handle_slot(unsafe loop.*.pfd_park, index).*);
+        let deadline = unsafe park.*.deadline;
+        if ready > 0 and unsafe poll_slot(loop, index).*.returned != 0 {
+            settle_park(park, 0);
+        } else if ready < 0 and code != 4 {
+            settle_park(park, kizu_net_errno_failure(code));
+        } else if deadline >= 0 and deadline <= expired_at {
+            settle_park(park, KIZU_ERR_STD_NET_ERROR_TIMED_OUT);
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+fn turn_loop(address: usize) -> bool {
+    let loop = unsafe ptr_from_int<ptr<RuntimeLoop>>(address);
+    var ran = false;
+    var index = cast<usize>(0);
+    while index < unsafe loop.*.task_count {
+        let handle = unsafe handle_slot(unsafe loop.*.tasks, index).*;
+        let coro = coroutine(handle);
+        if handle != 0 and !unsafe coro.*.finished and !unsafe coro.*.parked and !unsafe coro.*.running {
+            ran = true;
+            let _ = std__internal__builtin__coro_resume(cast<i64>(handle));
+        }
+        index = index + 1;
+    }
+    if ran {
+        reap_task_sets(loop);
+        return true;
+    }
+    let polled = poll_parks(loop);
+    index = 0;
+    while index < unsafe loop.*.park_count {
+        let park = park_slot(loop, index);
+        if unsafe park.*.live and unsafe park.*.done {
+            let handle = unsafe park.*.coro;
+            if !unsafe coroutine(handle).*.running {
+                unsafe park.*.done = false;
+                let _ = std__internal__builtin__coro_resume(cast<i64>(handle));
+                ran = true;
+            }
+        }
+        index = index + 1;
+    }
+    reap_task_sets(loop);
+    return ran or polled;
+}
+
+fn track_loop(address: usize, handle: usize) -> bool {
+    let loop = unsafe ptr_from_int<ptr<RuntimeLoop>>(address);
+    let count = unsafe loop.*.task_count;
+    let cap = unsafe loop.*.task_cap;
+    if count == cap {
+        let want = if cap == 0 { cast<usize>(8) } else { cap * 2 };
+        let grown = kizu_rt_realloc(0, unsafe loop.*.tasks, cast<i64>(cap * 8), cast<i64>(want * 8));
+        if grown == 0 {
+            return false;
+        }
+        unsafe loop.*.tasks = grown;
+        unsafe loop.*.task_cap = want;
+    }
+    unsafe handle_slot(unsafe loop.*.tasks, count).* = handle;
+    unsafe loop.*.task_count = count + 1;
+    return true;
+}
+
+fn remove_task(tasks: usize, count: usize, handle: usize) -> bool {
+    var index = cast<usize>(0);
+    while index < count {
+        let slot = handle_slot(tasks, index);
+        if unsafe slot.* == handle {
+            unsafe slot.* = unsafe handle_slot(tasks, count - 1).*;
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn forget_loop(address: usize, handle: usize) -> void {
+    let loop = unsafe ptr_from_int<ptr<RuntimeLoop>>(address);
+    let count = unsafe loop.*.task_count;
+    if remove_task(unsafe loop.*.tasks, count, handle) {
+        unsafe loop.*.task_count = count - 1;
+    }
+}
+
+fn task_set(handle: i64) -> usize {
+    let address = cast<usize>(handle);
+    if address == 0 or unsafe ptr_from_int<ptr<const TaskSet>>(address).*.tag != task_set_tag {
+        return 0;
+    }
+    return address;
+}
+
+fn reserve_task(set: ptr<TaskSet>, allocator: usize) -> bool {
+    let cap = unsafe set.*.capacity;
+    if unsafe set.*.count < cap {
+        return true;
+    }
+    let want = if cap == 0 { cast<usize>(8) } else { cap * 2 };
+    let address = kizu_rt_realloc(allocator, unsafe set.*.tasks, cast<i64>(cap * 8), cast<i64>(want * 8));
+    if address == 0 {
+        return false;
+    }
+    unsafe set.*.tasks = address;
+    unsafe set.*.capacity = want;
+    return true;
+}
+
+fn forget_set(address: usize, handle: usize) -> void {
+    let set = unsafe ptr_from_int<ptr<TaskSet>>(address);
+    let count = unsafe set.*.count;
+    if remove_task(unsafe set.*.tasks, count, handle) {
+        unsafe set.*.count = count - 1;
+        unsafe set.*.departed = unsafe set.*.departed + 1;
+    }
+}
+
+fn release_task(handle: usize) -> void {
+    let coro = coroutine(handle);
+    let allocator = unsafe coro.*.allocator;
+    kizu_rt_free(allocator, unsafe coro.*.owned_state, unsafe coro.*.owned_size);
+    free_stack(unsafe coro.*.stack, allocator);
+    kizu_rt_free(allocator, handle, coro_bytes);
+}
+
+fn cancel_task(handle: usize) -> void {
+    if handle == 0 or unsafe coroutine(handle).*.finished {
+        return;
+    }
+    let coro = coroutine(handle);
+    unsafe coro.*.canceled = true;
+    let address = unsafe coro.*.loop;
+    if address == 0 {
+        return;
+    }
+    let loop = unsafe ptr_from_int<ptr<RuntimeLoop>>(address);
+    var index = cast<usize>(0);
+    while index < unsafe loop.*.park_count {
+        let park = park_slot(loop, index);
+        if unsafe park.*.live and unsafe park.*.coro == handle {
+            settle_park(park, KIZU_ERR_STD_NET_ERROR_CANCELED);
+        }
+        index = index + 1;
+    }
+    await_task(coro, address);
+}
+
+fn await_task(coro: ptr<Coroutine>, address: usize) -> void {
+    while !unsafe coro.*.finished {
+        if !turn_loop(address) {
+            return;
+        }
+    }
+}
+
+fn reap_task_sets(loop: ptr<RuntimeLoop>) -> void {
+    var index = cast<usize>(0);
+    while index < unsafe loop.*.task_count {
+        let tasks = unsafe loop.*.tasks;
+        let handle = unsafe handle_slot(tasks, index).*;
+        let coro = coroutine(handle);
+        if handle != 0 and unsafe coro.*.task_set != 0 and unsafe coro.*.finished and !unsafe coro.*.hold_reaping {
+            forget_set(unsafe coro.*.task_set, handle);
+            let last = unsafe loop.*.task_count - 1;
+            unsafe handle_slot(tasks, index).* = unsafe handle_slot(tasks, last).*;
+            unsafe loop.*.task_count = last;
+            release_task(handle);
+        } else {
+            index = index + 1;
+        }
+    }
+}
+
+fn cancel_held_task(handle: usize) -> void {
+    let coro = coroutine(handle);
+    unsafe coro.*.hold_reaping = true;
+    cancel_task(handle);
+    unsafe coro.*.hold_reaping = false;
+}
+
+export "c" fn kizu_loop_close_tasks(address: usize) -> void {
+    let loop = unsafe ptr_from_int<ptr<RuntimeLoop>>(address);
+    while unsafe loop.*.task_count > 0 {
+        let handle = unsafe handle_slot(unsafe loop.*.tasks, unsafe loop.*.task_count - 1).*;
+        cancel_held_task(handle);
+        forget_loop(address, handle);
+        let coro = coroutine(handle);
+        unsafe coro.*.loop = 0;
+        let set = unsafe coro.*.task_set;
+        if set != 0 {
+            forget_set(set, handle);
+            release_task(handle);
+        }
+    }
+}
+
+fn make_task(io: usize, allocator: usize, entry: usize, state: usize) -> usize {
+    let address = zero_alloc(allocator, coro_bytes);
+    if address != 0 {
+        let coro = coroutine(address);
+        unsafe coro.*.is_task = true;
+        unsafe coro.*.allocator = allocator;
+        unsafe coro.*.entry = entry;
+        unsafe coro.*.io = io;
+        unsafe coro.*.state = state;
+    }
+    return address;
+}
+
+fn schedule_task(handle: usize, address: usize, allocator: usize, stack_bytes: i64) -> i64 {
+    let oom = KIZU_ERR_STD_IO_ERROR_OUT_OF_MEMORY;
+    let failure = make_stack(coro_stack(handle), allocator, stack_bytes, oom, KIZU_ERR_STD_IO_ERROR_STACK_PROTECTION_FAILED);
+    if failure != 0 {
+        return failure;
+    }
+    if !track_loop(address, handle) {
+        return oom;
+    }
+    unsafe coroutine(handle).*.loop = address;
+    return 0;
+}
+
+export "c" fn std__internal__builtin__task_new(out: ptr<NetResult>, io: usize, allocator: usize, entry: usize, state: usize, stack_bytes: i64) -> void {
+    let handle = if entry == 0 { cast<usize>(0) } else { make_task(io, allocator, entry, state) };
+    if handle == 0 {
+        unsafe out.* = net_error(KIZU_ERR_STD_IO_ERROR_OUT_OF_MEMORY);
+        return;
+    }
+    let address = event_loop(io);
+    let coro = coroutine(handle);
+    if address == 0 {
+        unsafe coro.*.started = true;
+        unsafe coro.*.finished = true;
+        run_coroutine_task(coro);
+    } else {
+        let failure = schedule_task(handle, address, allocator, stack_bytes);
+        if failure != 0 {
+            release_task(handle);
+            unsafe out.* = net_error(failure);
+            return;
+        }
+    }
+    unsafe out.* = net_ok(cast<i64>(handle));
+}
+
+export "c" fn std__internal__builtin__task_await(_io: usize, handle: i64) -> void {
+    if handle != 0 {
+        let coro = coroutine(cast<usize>(handle));
+        let address = unsafe coro.*.loop;
+        if address != 0 {
+            await_task(coro, address);
+        }
+    }
+}
+
+export "c" fn std__internal__builtin__task_cancel(_io: usize, handle: i64) -> void {
+    cancel_task(cast<usize>(handle));
+}
+
+export "c" fn std__internal__builtin__task_finished(handle: i64) -> i64 {
+    return std__internal__builtin__coro_finished(handle);
+}
+
+export "c" fn std__internal__builtin__task_close(id: i64, allocator: usize) -> void {
+    if id == 0 {
+        return;
+    }
+    let handle = cast<usize>(id);
+    let coro = coroutine(handle);
+    if unsafe coro.*.allocator != allocator {
+        unsafe abort();
+    }
+    let loop = unsafe coro.*.loop;
+    if loop != 0 {
+        forget_loop(loop, handle);
+    }
+    let set = unsafe coro.*.task_set;
+    if set != 0 {
+        forget_set(set, handle);
+    }
+    release_task(handle);
+}
+
+export "c" fn std__internal__builtin__task_set_new(out: ptr<NetResult>, allocator: usize) -> void {
+    let handle = zero_alloc(allocator, task_set_bytes);
+    if handle == 0 {
+        unsafe out.* = net_error(KIZU_ERR_STD_IO_ERROR_OUT_OF_MEMORY);
+        return;
+    }
+    unsafe ptr_from_int<ptr<TaskSet>>(handle).*.tag = task_set_tag;
+    unsafe out.* = net_ok(cast<i64>(handle));
+}
+
+export "c" fn std__internal__builtin__task_set_spawn(out: ptr<TaskFailure>, id: i64, io: usize, allocator: usize, entry: usize, invoke: usize, state: usize, state_bytes: i64, stack_bytes: i64) -> void {
+    let oom = KIZU_ERR_STD_IO_ERROR_OUT_OF_MEMORY;
+    unsafe out.*.error = oom;
+    let set_address = task_set(id);
+    if set_address == 0 or entry == 0 or invoke == 0 or state == 0 or state_bytes < 0 or stack_bytes > stack_max {
+        return;
+    }
+    let set = unsafe ptr_from_int<ptr<TaskSet>>(set_address);
+    let loop = event_loop(io);
+    if loop != 0 and !reserve_task(set, allocator) {
+        return;
+    }
+    let handle = make_task(io, allocator, entry, 0);
+    if handle == 0 {
+        return;
+    }
+    let coro = coroutine(handle);
+    let bytes = if state_bytes > 0 { state_bytes } else { 1 };
+    let owned = kizu_rt_alloc(allocator, bytes);
+    if owned == 0 {
+        release_task(handle);
+        return;
+    }
+    unsafe coro.*.owned_size = bytes;
+    unsafe coro.*.owned_state = owned;
+    unsafe coro.*.state = owned;
+    unsafe coro.*.invoke = invoke;
+    if loop == 0 {
+        copy_bytes(owned, state, state_bytes);
+        run_coroutine_task(coro);
+        release_task(handle);
+    } else {
+        let failure = schedule_task(handle, loop, allocator, stack_bytes);
+        if failure != 0 {
+            release_task(handle);
+            unsafe out.*.error = failure;
+            return;
+        }
+        unsafe coro.*.task_set = set_address;
+        let count = unsafe set.*.count;
+        unsafe handle_slot(unsafe set.*.tasks, count).* = handle;
+        unsafe set.*.count = count + 1;
+        copy_bytes(owned, state, state_bytes);
+    }
+    unsafe out.*.error = 0;
+}
+
+export "c" fn std__internal__builtin__task_set_close(id: i64, allocator: usize) -> void {
+    let address = task_set(id);
+    if address == 0 {
+        return;
+    }
+    let set = unsafe ptr_from_int<ptr<TaskSet>>(address);
+    while unsafe set.*.count > 0 {
+        let handle = unsafe handle_slot(unsafe set.*.tasks, unsafe set.*.count - 1).*;
+        cancel_held_task(handle);
+        let loop = unsafe coroutine(handle).*.loop;
+        if loop != 0 {
+            forget_loop(loop, handle);
+        }
+        forget_set(address, handle);
+        release_task(handle);
+    }
+    unsafe set.*.tag = 0;
+    kizu_rt_free(allocator, unsafe set.*.tasks, cast<i64>(unsafe set.*.capacity * 8));
+    kizu_rt_free(allocator, address, task_set_bytes);
+}
+
+export "c" fn std__internal__builtin__task_set_running(id: i64) -> i64 {
+    let address = task_set(id);
+    return if address == 0 { 0 } else { cast<i64>(unsafe ptr_from_int<ptr<const TaskSet>>(address).*.count) };
+}
+
+export "c" fn std__internal__builtin__task_set_wait_one(out: ptr<TaskFailure>, io: usize, id: i64) -> void {
+    unsafe out.*.error = 0;
+    let address = task_set(id);
+    let loop = event_loop(io);
+    if address == 0 or loop == 0 {
+        return;
+    }
+    let set = unsafe ptr_from_int<ptr<const TaskSet>>(address);
+    if unsafe set.*.count == 0 {
+        return;
+    }
+    let caller = current_coroutine();
+    let seen = unsafe set.*.departed;
+    while unsafe set.*.departed == seen {
+        if caller != 0 and unsafe coroutine(caller).*.canceled {
+            unsafe out.*.error = KIZU_ERR_STD_IO_ERROR_CANCELED;
+            return;
+        }
+        if !turn_loop(loop) {
+            return;
+        }
+    }
+}

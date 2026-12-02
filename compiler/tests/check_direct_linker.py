@@ -1,5 +1,6 @@
 import argparse
 from glob import glob
+import io
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from zipfile import ZipFile
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -126,7 +128,25 @@ RUNTIME_SUPPORT_SYMBOLS = {
 }
 
 
-MIGRATED_RUNTIME_SYMBOLS = CORE_RUNTIME_SYMBOLS | OS_RUNTIME_SYMBOLS | NET_RUNTIME_SYMBOLS | RUNTIME_SUPPORT_SYMBOLS
+CONCURRENCY_RUNTIME_SYMBOLS = {
+    "std__internal__builtin__" + name for name in (
+        "coro_new", "coro_resume", "coro_suspend", "coro_finished", "coro_close",
+        "task_new", "task_await", "task_cancel", "task_finished", "task_close",
+        "task_set_new", "task_set_spawn", "task_set_wait_one", "task_set_running",
+        "task_set_close", "thread_cpu_count", "thread_pool_new", "thread_pool_each",
+        "thread_pool_each_shared", "thread_pool_each_lane", "thread_pool_each_lane_shared",
+        "thread_pool_close",
+    )
+}
+
+RUNTIME_EXPORTS = CORE_RUNTIME_SYMBOLS | OS_RUNTIME_SYMBOLS | NET_RUNTIME_SYMBOLS | CONCURRENCY_RUNTIME_SYMBOLS
+RUNTIME_SUPPORT_SYMBOLS |= {"kizu_rt_next_arena_instance", "kizu_loop_park_io", "kizu_loop_close_tasks"}
+
+C_COMPILERS = (
+    "clang", "cc", "gcc", "x86_64-w64-mingw32-clang", "x86_64-w64-mingw32-gcc",
+    "aarch64-w64-mingw32-clang", "aarch64-w64-mingw32-gcc",
+)
+
 
 
 def defined_symbols(nm, file):
@@ -134,54 +154,65 @@ def defined_symbols(nm, file):
     return {line.split()[-1].lstrip("_") for line in listing.splitlines() if len(line.split()) >= 3}
 
 
-def verify_runtime_objects(cache):
+def verify_runtime_objects(cache, windows, modes):
     nm = shutil.which("llvm-nm") or shutil.which("nm")
     if nm is None:
         raise RuntimeError("llvm-nm or nm is required to inspect the native runtime")
+    assert len(RUNTIME_EXPORTS) == 111
+    required = RUNTIME_EXPORTS | RUNTIME_SUPPORT_SYMBOLS
+    if windows:
+        required = required | {"kizu_console_write_stream"}
     direct_objects = []
-    c_objects = []
     for record in cache.glob("*.json"):
         artifact = json.loads(record.read_text(encoding="utf-8"))
-        if artifact["target"].startswith("native-runtime-direct/"):
+        target = artifact["target"]
+        if target.startswith("native-runtime-direct/"):
             direct_objects.append(cache / artifact["output"])
-        elif artifact["target"].startswith("native-runtime/"):
-            c_objects.append(cache / artifact["output"])
-    if len(direct_objects) != 2 or len(c_objects) != 2:
-        raise RuntimeError("expected one direct and one C runtime cache entry per optimization mode")
-    direct_symbols = set()
+        elif target.startswith("native-runtime/"):
+            raise RuntimeError(f"C runtime cache entry: {record.name}")
+    if len(direct_objects) != modes:
+        raise RuntimeError(f"expected {modes} direct runtime objects, got {len(direct_objects)}")
     for file in direct_objects:
-        symbols = defined_symbols(nm, file)
-        direct_symbols.update(symbols)
-        if missing := MIGRATED_RUNTIME_SYMBOLS - symbols:
+        if missing := required - defined_symbols(nm, file):
             raise RuntimeError(f"missing direct runtime definitions in {file.name}: {sorted(missing)}")
-    for file in c_objects:
-        if duplicates := direct_symbols & defined_symbols(nm, file):
-            raise RuntimeError(f"duplicate C runtime definitions in {file.name}: {sorted(duplicates)}")
-    print(f"direct runtime: {len(CORE_RUNTIME_SYMBOLS | OS_RUNTIME_SYMBOLS | NET_RUNTIME_SYMBOLS)} runtime exports and {len(RUNTIME_SUPPORT_SYMBOLS)} support symbols verified in both optimization modes")
+    print(f"direct runtime: {len(RUNTIME_EXPORTS)}/111 exports verified in {len(direct_objects)} objects")
 
 
-def restrict_clang(driver, directory, env):
-    real = shutil.which(driver)
-    if real is None:
-        raise RuntimeError(f"{driver} is required to compile the native runtime")
-    shim = directory / driver
-    shim.write_text(
-        f"#!{sys.executable}\n"
-        "import os, shlex, sys\n"
+def compiler_shims(directory, env, host):
+    directory.mkdir()
+    attempted = directory / "compiler-invoked"
+    script = (
         "from pathlib import Path\n"
-        "args = sys.argv[1:]\n"
-        "if args != ['--version']:\n"
-        "    if len(args) == 1 and args[0].startswith('@'):\n"
-        "        words = shlex.split(Path(args[0][1:]).read_text())\n"
-        "    else:\n"
-        "        words = args\n"
-        "    if '-c' not in words or not any(Path(w).name == 'runtime.c' for w in words):\n"
-        "        sys.exit('direct backend passed a non-runtime command to clang')\n"
-        f"os.execv({real!r}, [{real!r}, *args])\n",
-        encoding="utf-8",
+        "import sys\n"
+        f"Path({str(attempted)!r}).touch()\n"
+        "sys.exit('Kizu must not invoke any C compiler')\n"
     )
-    shim.chmod(0o755)
+    if host == "Windows":
+        from pip._vendor import distlib
+
+        launcher = Path(distlib.__file__).with_name("t64.exe").read_bytes()
+        archive = io.BytesIO()
+        with ZipFile(archive, "w") as package:
+            package.writestr("__main__.py", script)
+        interpreter = '#!"' + sys.executable + '"\n'
+        blocker = launcher + interpreter.encode("utf-8") + archive.getvalue()
+        for driver in C_COMPILERS:
+            (directory / (driver + ".exe")).write_bytes(blocker)
+    else:
+        for driver in C_COMPILERS:
+            shim = directory / driver
+            shim.write_text(f"#!{sys.executable}\n" + script, encoding="utf-8")
+            shim.chmod(0o755)
     env["PATH"] = os.pathsep.join([str(directory), env["PATH"]])
+    for driver in C_COMPILERS:
+        shim = shutil.which(driver, path=env["PATH"])
+        if shim is None or Path(shim).parent != directory:
+            raise RuntimeError(f"missing C compiler blocker: {driver}")
+        result = subprocess.run([shim, "--version"], env=env, capture_output=True, text=True)
+        if result.returncode != 1 or "Kizu must not invoke any C compiler" not in result.stderr:
+            raise RuntimeError(f"C compiler blocker failed for {driver}: {result.stderr}")
+    attempted.unlink()
+    return attempted
 
 
 def verify_removed_backend(kizu, source, env):
@@ -208,8 +239,7 @@ def verify(kizu, cross_windows):
             "KIZU_LIB_DIR": str(REPO / "lib" / "kizu"),
             "KIZU_CACHE_DIR": str(root / "cache"),
         }
-        if host != "Windows":
-            restrict_clang("x86_64-w64-mingw32-clang" if windows else "clang", root, env)
+        attempted = compiler_shims(root / "block-compilers", env, host)
         source = root / "hello direct.kizu"
         source.write_text('fn main() { print("hello direct"); }\n', encoding="utf-8")
         verify_removed_backend(kizu, source, env)
@@ -248,7 +278,25 @@ def verify(kizu, cross_windows):
                 if dwarfdump is None:
                     raise RuntimeError("llvm-dwarfdump is required to verify Linux debug info")
                 subprocess.run([dwarfdump, "--verify", output], check=True)
-        verify_runtime_objects(root / "cache")
+        verify_runtime_objects(root / "cache", windows, 2)
+        test = root / "direct_test.kizu"
+        test.write_text('import std::testing;\ntest "direct" { testing::expect(true); }\n', encoding="utf-8")
+        test_output = ["-o", str(root / "tests.exe")] if cross_windows else []
+        subprocess.run(
+            [kizu, "test", *target, *test_output, str(test)],
+            env=env | {"KIZU_CACHE_DIR": str(root / "test-cache")}, check=True,
+        )
+        verify_runtime_objects(root / "test-cache", windows, 1)
+        if not cross_windows:
+            run = subprocess.run(
+                [kizu, "run", str(source)], env=env | {"KIZU_CACHE_DIR": str(root / "run-cache")},
+                capture_output=True, text=True, check=True,
+            )
+            if run.stdout != "hello direct\n":
+                raise RuntimeError(f"unexpected run output: {run.stdout!r}")
+            verify_runtime_objects(root / "run-cache", windows, 1)
+        if attempted.exists():
+            raise RuntimeError("Kizu must not invoke any C compiler")
     print("direct platform linker: ok")
 
 

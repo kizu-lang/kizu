@@ -101,9 +101,9 @@ language core 周辺の tooling と検証:
 interpreter はありません。`kizu test` は `kizu run` が `main` をビルドして実行するのと
 同じ経路で test block をビルドして実行します。言語機能の実装は 1 つだけです。
 
-native build には libc、OS のリンカー、C runtime をコンパイルする `clang` が必要です。
+native build には libc と OS のリンカーが必要です。native runtime は Kizu が直接コンパイルします。
 
-Windows では `kizu` 自身がそのまま動き、既定で Windows 向けに build します。C runtime のコンパイルと COFF のリンクに使う
+Windows では `kizu` 自身がそのまま動き、既定で Windows 向けに build します。COFF のリンクと Windows ライブラリに使う
 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) の `bin` を PATH に入れてください。macOS / Linux
 からは同じ llvm-mingw を使い、`--triple x86_64-w64-windows-gnu` で cross build します。
 できた `.exe` は Windows 10 以降に最初からある DLL だけを使います。
@@ -179,7 +179,7 @@ just run examples/hello.kizu   # stage1 を build し直してから、それで
 ## 開発環境
 
 推奨する開発環境は Nix flake です。shell には pre-commit、just、
-wasmtime、Node.js と LLVM 21 の clang が入ります。
+wasmtime、Node.js と、bootstrap seed v0.15.0 用の LLVM 21 clang が入ります。
 
 ```sh
 nix develop
