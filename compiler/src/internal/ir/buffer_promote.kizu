@@ -1,0 +1,323 @@
+import std::array;
+import std::map;
+import std::mem;
+
+struct UnitLoop {
+    index: Value,
+    start: Value,
+    limit: i64,
+    preheader: i64,
+    body: i64,
+    latch: i64,
+    exit: i64,
+}
+
+fn unit_loop(
+    module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree, defs: map::Map<i64, Instr>, header: i64
+) -> ?UnitLoop {
+    var count = 0;
+    if preds.at(header) |incoming| {
+        count = incoming.len();
+    }
+    if count != 2 {
+        return null;
+    }
+    let term = module.block_terminator(blocks.block_at(header));
+    if term.op != TermOp::Branch or same_name(term.target, term.else_target) {
+        return null;
+    }
+    let body = blocks.position_of(term.target) orelse return null;
+    let exit = blocks.position_of(term.else_target) orelse return null;
+    if !entered_only_from(preds, body, header) or !entered_only_from(preds, exit, header) {
+        return null;
+    }
+    let test = block_last_definition(module, blocks.block_at(header), term.cond.name) orelse return null;
+    let cmp = module.instrs.at(test.node);
+    if cmp.op != Op::Binary or cmp.args.len() != 2 or !module.names.is(cmp.operand, "<") {
+        return null;
+    }
+    let index = cmp.args.get_or_panic(0);
+    if !module.names.is(index.type_name, "i64") {
+        return null;
+    }
+    let cap = constant_value(module, cmp.args.get_or_panic(1), defs) orelse return null;
+    let counter = block_last_definition(module, blocks.block_at(header), index.name) orelse return null;
+    let phi = module.instrs.at(counter.node);
+    if phi.op != Op::Phi or phi.incoming.len() != 2 {
+        return null;
+    }
+    var preheader = -1;
+    var latch = -1;
+    var start = empty_value();
+    var at = 0;
+    while phi.incoming.get(at) |incoming| {
+        at = at + 1;
+        let pred = blocks.position_of(incoming.block) orelse return null;
+        let edge = module.block_terminator(blocks.block_at(pred));
+        if edge.op != TermOp::Jump or !same_name(edge.target, blocks.name_at(header)) {
+            return null;
+        }
+        if tree.dominates(body, pred) {
+            let step = step_stride(module, defs, incoming.value) orelse return null;
+            if !same_name(step.from, index.name) or step.stride != 1 {
+                return null;
+            }
+            latch = pred;
+        } else if !tree.dominates(header, pred) {
+            preheader = pred;
+            start = incoming.value;
+        }
+    }
+    if preheader < 0 or latch < 0 {
+        return null;
+    }
+    return UnitLoop { index: index, start: start, limit: cap, preheader: preheader, body: body, latch: latch, exit: exit };
+}
+
+struct BufferElement {
+    base: Value,
+    index: Value,
+    reference: Value,
+}
+
+fn buffer_element(module: Module, instr: Instr) -> ?BufferElement {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::BufferAddr or node.args.len() != 2 {
+        return null;
+    }
+    return BufferElement { base: node.args.get_or_panic(0), index: node.args.get_or_panic(1), reference: node.result };
+}
+
+struct BufferFieldUse {
+    instr: Instr,
+    element: BufferElement,
+    field: Field,
+}
+
+fn buffer_field_use(module: Module, defs: map::Map<i64, Instr>, instr: Instr) -> ?BufferFieldUse {
+    let shape = field_shape(module, instr);
+    var ref = shape.reference;
+    var field_type = shape.result.type_name;
+    if shape.op == Op::Field and shape.count == 1 {
+        let read = defs.get(name_id(ref.name)) orelse return null;
+        let load = field_shape(module, read);
+        if load.op != Op::RefLoad or load.count != 1 {
+            return null;
+        }
+        ref = load.reference;
+    } else if shape.op == Op::FieldRefSet and shape.count == 2 {
+        field_type = shape.stored.type_name;
+    } else {
+        return null;
+    }
+    if !is_forward_scalar(module, field_type) {
+        return null;
+    }
+    let address = defs.get(name_id(ref.name)) orelse return null;
+    let elem = buffer_element(module, address) orelse return null;
+    return BufferFieldUse { instr: instr, element: elem, field: Field { name: shape.operand, type_name: field_type } };
+}
+
+fn scalar_loop_instr(module: Module, instr: Instr) -> bool {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Const and node.op != Op::Binary and node.op != Op::Unary and node.op != Op::Cast and
+        node.op != Op::FloatSqrt and node.op != Op::Id {
+        return false;
+    }
+    if !is_forward_scalar(module, node.result.type_name) {
+        return false;
+    }
+    var index = 0;
+    while node.args.get(index) |arg| {
+        index = index + 1;
+        if !is_forward_scalar(module, arg.type_name) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn promote_buffer_fields(var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function) -> void {
+    let blocks = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    let tree = build_dominator_tree(var scratch, module, function, blocks, preds);
+    let defs = instr_definitions(var scratch, module, function);
+    var header = 1;
+    while header < blocks.len() {
+        region loop_r(scratch) {
+            if unit_loop(module, blocks, preds, tree, defs, header) |inner| {
+                if promote_buffer_loop(var r, var loop_r, var module, function, blocks, preds, tree, defs, header, inner) {
+                    return;
+                }
+            }
+        }
+        header = header + 1;
+    }
+    return;
+}
+
+fn promote_buffer_loop(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function, blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>, tree: DominatorTree, defs: map::Map<i64, Instr>,
+    header: i64, inner: UnitLoop
+) -> bool {
+    let body = blocks.block_at(inner.body);
+    let body_term = module.block_terminator(body);
+    if body_term.op != TermOp::Jump or !same_name(body_term.target, blocks.name_at(inner.latch)) or
+        !entered_only_from(preds, inner.latch, inner.body) {
+        return false;
+    }
+    let entry = step_stride(module, defs, inner.start) orelse return false;
+    if entry.stride != 1 {
+        return false;
+    }
+    var outer_header = 1;
+    var in_range = false;
+    while outer_header < blocks.len() {
+        if tree.dominates(outer_header, inner.preheader) {
+            if unit_loop(module, blocks, preds, tree, defs, outer_header) |outer| {
+                if same_name(entry.from, outer.index.name) and tree.dominates(outer.body, inner.preheader) {
+                    let first = constant_value(module, outer.start, defs) orelse return false;
+                    in_range = first >= 0 and outer.limit <= inner.limit;
+                    break;
+                }
+            }
+        }
+        outer_header = outer_header + 1;
+    }
+    if !in_range {
+        return false;
+    }
+
+    var at = 0;
+    while block_instr_at(module, blocks.block_at(header), at) |instr| {
+        at = at + 1;
+        if !same_name(module.instr_result(instr).name, inner.index.name) and !scalar_loop_instr(module, instr) {
+            return false;
+        }
+    }
+    at = 0;
+    while block_instr_at(module, blocks.block_at(inner.latch), at) |instr| {
+        at = at + 1;
+        if !scalar_loop_instr(module, instr) {
+            return false;
+        }
+    }
+
+    var access = array::new<BufferFieldUse>(var scratch);
+    var writes = map::new<i64, bool>(var scratch);
+    var invariant = empty_value();
+    var base = empty_value();
+    at = 0;
+    while block_instr_at(module, body, at) |instr| {
+        at = at + 1;
+        let op = module.instr_op(instr);
+        if op == Op::BufferAddr or scalar_loop_instr(module, instr) {
+            continue;
+        }
+        var field_instr = instr;
+        if op == Op::RefLoad {
+            field_instr = block_instr_at(module, body, at) orelse return false;
+            let projection = field_shape(module, field_instr);
+            if projection.op != Op::Field or !same_name(projection.reference.name, module.instr_result(instr).name) {
+                return false;
+            }
+            at = at + 1;
+        } else if op != Op::FieldRefSet {
+            return false;
+        }
+        let use = buffer_field_use(module, defs, field_instr) orelse return false;
+        let element = use.element;
+        if is_empty(base.name) {
+            base = element.base;
+        } else if !same_name(base.name, element.base.name) {
+            return false;
+        }
+        if same_name(element.index.name, entry.from) {
+            invariant = element.reference;
+            if op == Op::FieldRefSet {
+                let _ = writes.put(var scratch, name_id(use.field.name), true);
+            }
+        } else if !same_name(element.index.name, inner.index.name) {
+            return false;
+        }
+        access.push(var scratch, use);
+    }
+    if is_empty(invariant.name) {
+        return false;
+    }
+    let size = local_buffer_size(module, defs, base) orelse return false;
+    if inner.limit > size {
+        return false;
+    }
+    at = 0;
+    while access.get(at) |use| {
+        at = at + 1;
+        if same_name(use.element.index.name, entry.from) and !writes.contains(name_id(use.field.name)) {
+            rewrite_buffer_loop(var r, var scratch, var module, function, blocks, defs, inner, invariant, writes, access);
+            return true;
+        }
+    }
+    return false;
+}
+
+fn local_buffer_size(module: Module, defs: map::Map<i64, Instr>, base: Value) -> ?i64 {
+    let root = defs.get(name_id(base.name)) orelse return null;
+    let slot = module.instrs.at(root.node);
+    if slot.op != Op::LocalSlot or slot.args.len() != 1 {
+        return null;
+    }
+    let typ = slot.args.get_or_panic(0).type_name;
+    if !module.names.is_buffer_type(typ) {
+        return null;
+    }
+    let text = name_text(module.names, typ);
+    let bytes = text.as_bytes();
+    return parse_i64(bytes[1..module.names.buffer_close_index(typ)]);
+}
+
+fn rewrite_buffer_loop(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function, blocks: BlockIndex,
+    defs: map::Map<i64, Instr>, inner: UnitLoop, invariant: Value,
+    writes: map::Map<i64, bool>, access: array::Array<BufferFieldUse>
+) -> void {
+    let preheader = blocks.block_at(inner.preheader);
+    let original = defs.get(name_id(invariant.name)) orelse return;
+    let address = module.names.prefixed(var r, "%buffer.hoisted.", invariant.name);
+    let reference = Value { name: address, type_name: invariant.type_name };
+    let moved = copy_instr_node(var r, module, original, reference);
+    let _ = module.add_instr(var r, preheader, move moved);
+    var loaded = map::new<i64, Value>(var scratch);
+    var replacements = map::new<i64, Value>(var scratch);
+    var varying = empty_value();
+    var at = 0;
+    while access.get(at) |use| {
+        at = at + 1;
+        let shape = field_shape(module, use.instr);
+        let key = name_id(use.field.name);
+        let moving = same_name(use.element.index.name, inner.index.name);
+        if moving or writes.contains(key) {
+            if moving and is_empty(varying.name) {
+                varying = use.element.reference;
+            }
+            if module.instrs.at_mut(use.instr.node) |node| {
+                node.args[0] = if moving { varying } else { reference };
+                if shape.op == Op::Field {
+                    node.op = Op::FieldRef;
+                }
+            }
+            continue;
+        }
+        var value = loaded.get(key) orelse empty_value();
+        if is_empty(value.name) {
+            let name = module.names.joined(var r, address, ".", use.field.name);
+            value = Value { name: name, type_name: use.field.type_name };
+            let _ = module.emit_instr1(var r, preheader, value, Op::FieldRef, use.field.name, empty_name(), reference);
+            let _ = loaded.put(var scratch, key, value);
+        }
+        let _ = replacements.put(var scratch, name_id(shape.result.name), value);
+    }
+    replace_function_values(var module, function, replacements);
+    return;
+}
