@@ -1,0 +1,325 @@
+import compiler::internal::ir;
+import compiler::internal::source;
+import std::array;
+import std::map;
+import std::mem;
+
+fn cv_signature_c13() -> i64 { return 4; }
+
+fn cv_debug_s_symbols() -> i64 { return 0xF1; }
+fn cv_debug_s_lines() -> i64 { return 0xF2; }
+fn cv_debug_s_stringtable() -> i64 { return 0xF3; }
+fn cv_debug_s_filechksms() -> i64 { return 0xF4; }
+
+fn cv_lf_arglist() -> i64 { return 0x1201; }
+fn cv_lf_procedure() -> i64 { return 0x1008; }
+
+fn cv_s_end() -> i64 { return 0x0006; }
+fn cv_s_frameproc() -> i64 { return 0x1012; }
+fn cv_s_objname() -> i64 { return 0x1101; }
+fn cv_s_lproc32() -> i64 { return 0x110F; }
+fn cv_s_gproc32() -> i64 { return 0x1110; }
+fn cv_s_compile3() -> i64 { return 0x113C; }
+fn cv_s_local() -> i64 { return 0x113E; }
+fn cv_s_defrange_framepointer_rel() -> i64 { return 0x1142; }
+
+fn (var self: Obj) write_codeview(
+    var r: mem::Region, var syms: SymTable, locations: array::Array<DebugLocation>, sources: source::SourceMap, module: ir::Module
+) -> void {
+    if self.debug_functions.len() == 0 {
+        return;
+    }
+    var functions = map::new<i64, ir::Function>(var r);
+    for 0..module.functions.len() |index| {
+        let func = module.functions.get_or_panic(index);
+        let _ = functions.put(var r, ir::name_id(module.function_name(func)), func);
+    }
+    self.enter(var r, var syms, SectionKind::CodeViewTypes);
+    self.align(var r, 2);
+    self.little(var r, cv_signature_c13(), 4);
+    for 0..self.debug_functions.len() |index| {
+        let debug = self.debug_functions.get_or_panic(index);
+        if functions.get(ir::name_id(debug.name)) |func| {
+            self.cv_procedure_type(var r, module, func, cv_arglist_index(index));
+        } else {
+            return self.fail_message(var r, "missing function for CodeView procedure");
+        }
+    }
+
+    self.enter(var r, var syms, SectionKind::CodeViewSymbols);
+    self.align(var r, 2);
+    self.little(var r, cv_signature_c13(), 4);
+    var files = map::new<i64, i64>(var r);
+    self.cv_files(var r, locations, sources, var files);
+    let symbols = self.cv_subsection(var r, cv_debug_s_symbols());
+    self.cv_compile_unit(var r);
+    for 0..self.debug_functions.len() |index| {
+        let function = self.debug_functions.get_or_panic(index);
+        self.cv_function(var r, syms, module.names, function, cv_arglist_index(index) + 1);
+    }
+    self.cv_end_subsection(var r, symbols);
+    for 0..self.debug_functions.len() |index| {
+        let function = self.debug_functions.get_or_panic(index);
+        self.cv_lines(var r, syms, function, locations, files);
+    }
+    return;
+}
+
+fn cv_arglist_index(function: i64) -> i64 {
+    return 0x1000 + 2 * function;
+}
+
+fn cv_simple_type(names: ir::NameTable, id: ir::Name) -> i64 {
+    let text = ir::name_text(names, id);
+    let name = text.as_bytes();
+    if ir::debug_referent(name) |_| {
+        return 0x0603;
+    }
+    if mem::equal_bytes(name, "void") { return 0x03; }
+    if mem::equal_bytes(name, "bool") { return 0x30; }
+    if mem::equal_bytes(name, "f32") { return 0x40; }
+    if mem::equal_bytes(name, "f64") { return 0x41; }
+    if mem::equal_bytes(name, "i8") { return 0x68; }
+    if mem::equal_bytes(name, "u8") { return 0x69; }
+    if mem::equal_bytes(name, "i16") { return 0x72; }
+    if mem::equal_bytes(name, "u16") { return 0x73; }
+    if mem::equal_bytes(name, "i32") { return 0x74; }
+    if mem::equal_bytes(name, "u32") { return 0x75; }
+    if mem::equal_bytes(name, "i64") or mem::equal_bytes(name, "isize") { return 0x76; }
+    if mem::equal_bytes(name, "u64") or mem::equal_bytes(name, "usize") { return 0x77; }
+    return 0;
+}
+
+fn (var self: Obj) cv_procedure_type(var r: mem::Region, module: ir::Module, func: ir::Function, arglist: i64) -> void {
+    let node = module.function_nodes.at(func.node);
+    let count = node.params.len();
+    let arguments = self.cv_record(var r, cv_lf_arglist());
+    self.little(var r, count, 4);
+    for 0..count |index| {
+        let param = node.params.get_or_panic(index);
+        self.little(var r, cv_simple_type(module.names, param.type_name), 4);
+    }
+    self.cv_end_record(var r, arguments);
+    let procedure = self.cv_record(var r, cv_lf_procedure());
+    self.little(var r, cv_simple_type(module.names, node.return_type), 4);
+    self.little(var r, 0, 2);
+    self.little(var r, count, 2);
+    self.little(var r, arglist, 4);
+    return self.cv_end_record(var r, procedure);
+}
+
+fn (var self: Obj) cv_subsection(var r: mem::Region, kind: i64) -> i64 {
+    self.little(var r, kind, 4);
+    let size_offset = self.here();
+    self.little(var r, 0, 4);
+    return size_offset;
+}
+
+fn (var self: Obj) cv_end_subsection(var r: mem::Region, size_offset: i64) -> void {
+    let size = self.here() - size_offset - 4;
+    let section = self.current;
+    self.patch(section, size_offset, size, 4);
+    return self.align(var r, 2);
+}
+
+fn (var self: Obj) cv_record(var r: mem::Region, kind: i64) -> i64 {
+    let start = self.here();
+    self.little(var r, 0, 2);
+    self.little(var r, kind, 2);
+    return start;
+}
+
+fn (var self: Obj) cv_end_record(var r: mem::Region, start: i64) -> void {
+    self.align(var r, 2);
+    let size = self.here() - start - 2;
+    if size > 0xFFFF {
+        return self.fail(var r, "CodeView record is too large:", size);
+    }
+    let section = self.current;
+    return self.patch(section, start, size, 2);
+}
+
+fn (var self: Obj) cv_name(var r: mem::Region, name: []u8) -> void {
+    self.bytes(var r, name);
+    return self.byte(var r, 0);
+}
+
+fn (var self: Obj) cv_files(
+    var r: mem::Region, locations: array::Array<DebugLocation>, sources: source::SourceMap, var files: map::Map<i64, i64>
+) -> void {
+    let strings = self.cv_subsection(var r, cv_debug_s_stringtable());
+    let strings_start = self.here();
+    self.byte(var r, 0);
+    var offsets = array::new<i64>(var r);
+    for 0..locations.len() |index| {
+        let location = locations.get_or_panic(index);
+        if files.contains(location.source_index) {
+            continue;
+        }
+        if sources.at(source::SourceId { index: location.source_index }) |unit| {
+            let _ = files.put(var r, location.source_index, offsets.len() * 8);
+            offsets.push(var r, self.here() - strings_start);
+            let spelling = unit.path.as_bytes();
+            self.cv_name(var r, spelling);
+        } else {
+            self.fail(var r, "missing CodeView source file:", location.source_index);
+        }
+    }
+    self.cv_end_subsection(var r, strings);
+    let checksums = self.cv_subsection(var r, cv_debug_s_filechksms());
+    for 0..offsets.len() |index| {
+        self.little(var r, offsets.get_or_panic(index), 4);
+        self.little(var r, 0, 4);
+    }
+    return self.cv_end_subsection(var r, checksums);
+}
+
+fn (var self: Obj) cv_compile_unit(var r: mem::Region) -> void {
+    let object = self.cv_record(var r, cv_s_objname());
+    self.little(var r, 0, 4);
+    self.cv_name(var r, "");
+    self.cv_end_record(var r, object);
+
+    let compile = self.cv_record(var r, cv_s_compile3());
+    let source_language_c = 0;
+    let machine_x64 = 0xD0;
+    self.little(var r, source_language_c, 4);
+    self.little(var r, machine_x64, 2);
+    self.little(var r, 0, 8);
+    self.little(var r, 0, 8);
+    self.cv_name(var r, "Kizu");
+    return self.cv_end_record(var r, compile);
+}
+
+fn (var self: Obj) cv_address(var r: mem::Region, syms: SymTable, symbol: Sym, offset: i64) -> void {
+    self.relocate_addend(var r, syms, symbol, reloc_coff_secrel(), offset);
+    self.little(var r, 0, 4);
+    self.relocate(var r, syms, symbol, reloc_coff_section());
+    return self.little(var r, 0, 2);
+}
+
+fn (var self: Obj) cv_function(var r: mem::Region, syms: SymTable, names: ir::NameTable, function: DebugFunction, type_index: i64) -> void {
+    let symbol_index = self.symbol_of(var r, syms, function.symbol);
+    let symbol = self.symbols.get_or_panic(symbol_index);
+    let procedure = self.cv_record(var r, if symbol.global { cv_s_gproc32() } else { cv_s_lproc32() });
+    self.little(var r, 0, 8);
+    self.little(var r, 0, 4);
+    let size = function.end - function.start;
+    self.little(var r, size, 4);
+    self.little(var r, 0, 8);
+    self.little(var r, type_index, 4);
+    self.cv_address(var r, syms, function.symbol, 0);
+    let has_frame = function.first_variable < function.last_variable;
+    self.byte(var r, if has_frame { 1 } else { 0 });
+    let text = ir::name_text(names, function.name);
+    let name = text.as_bytes();
+    self.cv_name(var r, name);
+    self.cv_end_record(var r, procedure);
+
+    let frame = self.cv_record(var r, cv_s_frameproc());
+    self.little(var r, 0, 8);
+    self.little(var r, 0, 8);
+    self.little(var r, 0, 6);
+    let frame_pointer = if has_frame { 2 } else { 0 };
+    self.little(var r, (frame_pointer << 14) | (frame_pointer << 16), 4);
+    self.cv_end_record(var r, frame);
+
+    for function.first_variable..function.last_variable |index| {
+        let variable = self.debug_variables.get_or_panic(index);
+        self.cv_variable(var r, syms, names, function, variable);
+    }
+    let end = self.cv_record(var r, cv_s_end());
+    return self.cv_end_record(var r, end);
+}
+
+fn (var self: Obj) cv_variable(var r: mem::Region, syms: SymTable, names: ir::NameTable, function: DebugFunction, variable: DebugVariable) -> void {
+    let binding = variable.binding;
+    let local = self.cv_record(var r, cv_s_local());
+    self.little(var r, cv_simple_type(names, binding.type_name), 4);
+    self.little(var r, if binding.argument != 0 { 1 } else { 0 }, 2);
+    let text = ir::name_text(names, binding.name);
+    let name = text.as_bytes();
+    self.cv_name(var r, name);
+    self.cv_end_record(var r, local);
+    if function.first_row == function.last_row {
+        return;
+    }
+    let first = self.debug_rows.get_or_panic(function.first_row);
+    var start = first.address;
+    while start < function.end {
+        let left = function.end - start;
+        let length = if left < 0xF000 { left } else { 0xF000 };
+        let range = self.cv_record(var r, cv_s_defrange_framepointer_rel());
+        self.little(var r, variable.offset, 4);
+        self.cv_address(var r, syms, function.symbol, start - function.start);
+        self.little(var r, length, 2);
+        self.cv_end_record(var r, range);
+        start = start + length;
+    }
+    return;
+}
+
+fn (var self: Obj) cv_lines(
+    var r: mem::Region, syms: SymTable, function: DebugFunction, locations: array::Array<DebugLocation>, files: map::Map<i64, i64>
+) -> void {
+    let lines = self.cv_subsection(var r, cv_debug_s_lines());
+    self.cv_address(var r, syms, function.symbol, 0);
+    self.little(var r, 1, 2);
+    self.little(var r, function.end - function.start, 4);
+
+    let decl = locations.get_or_panic(cast<i64>(function.loc_id) - 1);
+    let first = self.debug_rows.get(function.first_row) orelse DebugRow { address: function.end, loc_id: 0 };
+    if function.first_row == function.last_row or first.address > function.start {
+        self.cv_line_block(var r, files.get(decl.source_index) orelse 0, 1);
+        self.cv_line_row(var r, 0, decl.line);
+        self.cv_column(var r, decl.column);
+    }
+    var index = function.first_row;
+    while index < function.last_row {
+        let row = self.debug_rows.get_or_panic(index);
+        if row.address >= function.end {
+            break;
+        }
+        let location = locations.get_or_panic(cast<i64>(row.loc_id) - 1);
+        let source_index = location.source_index;
+        var end = index + 1;
+        while end < function.last_row {
+            let next = self.debug_rows.get_or_panic(end);
+            let next_location = locations.get_or_panic(cast<i64>(next.loc_id) - 1);
+            if next.address >= function.end or next_location.source_index != source_index {
+                break;
+            }
+            end = end + 1;
+        }
+        self.cv_line_block(var r, files.get(source_index) orelse 0, end - index);
+        for index..end |row_index| {
+            let entry = self.debug_rows.get_or_panic(row_index);
+            let loc = locations.get_or_panic(cast<i64>(entry.loc_id) - 1);
+            self.cv_line_row(var r, entry.address - function.start, loc.line);
+        }
+        for index..end |row_index| {
+            let entry = self.debug_rows.get_or_panic(row_index);
+            let loc = locations.get_or_panic(cast<i64>(entry.loc_id) - 1);
+            self.cv_column(var r, loc.column);
+        }
+        index = end;
+    }
+    return self.cv_end_subsection(var r, lines);
+}
+
+fn (var self: Obj) cv_line_block(var r: mem::Region, file: i64, count: i64) -> void {
+    self.little(var r, file, 4);
+    self.little(var r, count, 4);
+    return self.little(var r, 12 + count * 12, 4);
+}
+
+fn (var self: Obj) cv_line_row(var r: mem::Region, offset: i64, line: i64) -> void {
+    self.little(var r, offset, 4);
+    let line_number = if line < 0xFFFFFF { line } else { 0xFFFFFF };
+    return self.little(var r, 0x80000000 | line_number, 4);
+}
+
+fn (var self: Obj) cv_column(var r: mem::Region, column: i64) -> void {
+    self.little(var r, if column <= 0xFFFF { column } else { 0 }, 2);
+    return self.little(var r, 0, 2);
+}
