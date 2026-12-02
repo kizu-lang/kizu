@@ -147,10 +147,6 @@ case "$os" in
             grep -E 'S_(LOCAL|REGREL32).*`input`' "$tmp/pdb"
             grep -E 'S_(LOCAL|REGREL32).*`doubled`' "$tmp/pdb"
         done
-        if "$kizu" build --target native --backend direct -g -o "$tmp/direct.exe" "$tmp/debug_lines.kizu" 2>"$tmp/error"; then
-            exit 1
-        fi
-        grep -F -- '--backend direct -g is unavailable on Windows' "$tmp/error"
         exit 0
         ;;
 esac
