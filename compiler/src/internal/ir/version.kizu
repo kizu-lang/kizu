@@ -97,6 +97,7 @@ struct VersionedLoop {
     counter: Name,
     start: Value,
     limit: Value,
+    limit_constant: ?i64,
     step: i64,
     equality_stop: bool,
     checks: array::Array<BoundedCheck>,
@@ -137,6 +138,7 @@ fn versionable_loop(
         counter: empty_name(),
         start: empty_value(),
         limit: empty_value(),
+        limit_constant: null,
         step: 1,
         equality_stop: false,
         checks: array::new<BoundedCheck>(var r),
@@ -171,7 +173,57 @@ fn (var self: VersionedLoop) qualifies(
         return false;
     }
     self.find_checks(var r, module, blocks);
+    if self.answered.len() > 0 {
+        self.limit_constant = self.entry_limit_constant(module, blocks, preds);
+    }
     return self.answered.len() > 0 and (!self.side_exits or self.exports_only_on_edges(module, blocks));
+}
+
+fn (self: VersionedLoop) entry_limit_constant(
+    module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>
+) -> ?i64 {
+    var at = self.pre;
+    var left = 4;
+    while left > 0 {
+        left = left - 1;
+        var pred = -1;
+        if preds.at(at) |incoming| {
+            if incoming.len() == 1 {
+                pred = incoming.get_or_panic(0);
+            }
+        }
+        if pred < 0 {
+            return null;
+        }
+        let term = module.block_terminator(blocks.block_at(pred));
+        if term.op == TermOp::Jump {
+            at = pred;
+            continue;
+        }
+        if term.op != TermOp::Branch or same_name(term.target, term.else_target) {
+            return null;
+        }
+        let cmp = self.defs.get(name_id(term.cond.name)) orelse return null;
+        let node = module.instrs.at(cmp.node);
+        if node.op != Op::Binary or node.args.len() != 2 {
+            return null;
+        }
+        let taken = same_name(term.target, blocks.name_at(at));
+        if !(taken and module.names.is(node.operand, "==")) and
+            !(!taken and module.names.is(node.operand, "!=")) {
+            return null;
+        }
+        let lhs = node.args.get_or_panic(0);
+        let rhs = node.args.get_or_panic(1);
+        if same_name(lhs.name, self.limit.name) {
+            return constant_length(module, self.function, self.defs, rhs);
+        }
+        if same_name(rhs.name, self.limit.name) {
+            return constant_length(module, self.function, self.defs, lhs);
+        }
+        return null;
+    }
+    return null;
 }
 
 fn block_last_definition(module: Module, block: Block, name: Name) -> ?Instr {
@@ -894,12 +946,18 @@ fn (self: VersionedLoop) version(
             entry = module.block_name(fast);
         }
     }
-    w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
-    self.redirect_header_phis(var r, var module, header, pre_name, checks);
-    if self.side_exits {
-        self.extend_side_exit_phis(var r, var module, blocks, w);
+    if self.fixed_version_extent(module, blocks) |extent| {
+        let constants = checks.get_or_panic(checks.len() - 1);
+        w.copy_fixed_loop(var r, var module, self, blocks, constants, entry, pre_name, extent, var copies);
+        self.redirect_header_phis(var r, var module, header, pre_name, checks);
     } else {
-        self.join_exit(var r, var module, blocks, w, copy_header);
+        w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
+        self.redirect_header_phis(var r, var module, header, pre_name, checks);
+        if self.side_exits {
+            self.extend_side_exit_phis(var r, var module, blocks, w, true);
+        } else {
+            self.join_exit(var r, var module, blocks, w, copy_header);
+        }
     }
     var ordered = array::new<Block>(var r);
     var position = 0;
@@ -920,6 +978,108 @@ fn (self: VersionedLoop) version(
         ordered.push(var r, copied);
     }
     return set_function_blocks(var r, var module, self.function, ordered);
+}
+
+fn (self: VersionedLoop) fixed_version_extent(module: Module, blocks: BlockIndex) -> ?i64 {
+    let limit = self.limit_constant orelse return null;
+    if !self.side_exits or self.equality_stop or self.step != 1 or limit < 1 or limit > 8 {
+        return null;
+    }
+    let start = constant_value(module, self.start, self.defs) orelse return null;
+    if start != 0 {
+        return null;
+    }
+    if !block_only_computes(module, blocks.block_at(self.header)) {
+        return null;
+    }
+    var index = 0;
+    while block_instr_at(module, blocks.block_at(self.header), index) |instr| {
+        index = index + 1;
+        if module.instr_op(instr) == Op::Phi and !same_name(module.instr_result(instr).name, self.counter) {
+            return null;
+        }
+    }
+    var size = 0;
+    var position = 0;
+    while position < blocks.len() {
+        if self.is_inside(blocks.name_at(position)) {
+            size = size + block_instr_count(module, blocks.block_at(position)) + 1;
+        }
+        position = position + 1;
+    }
+    if size * limit > 384 {
+        return null;
+    }
+    return limit;
+}
+
+fn (var self: VersionWriter) copy_fixed_loop(
+    var r: mem::Region, var module: Module, loop: VersionedLoop, blocks: BlockIndex, constants: Block,
+    entry: Name, pre: Name, extent: i64, var copies: array::Array<Block>
+) -> void {
+    let prefix = self.prefix;
+    let head = blocks.name_at(loop.header);
+    let latch = blocks.name_at(loop.latch);
+    let end_prefix = fixed_iteration_prefix(var r, var module, prefix, extent);
+    let end_name = module.names.joined(var r, end_prefix, "", head);
+    var iteration = 0;
+    while iteration < extent {
+        self.prefix = fixed_iteration_prefix(var r, var module, prefix, iteration);
+        let value = self.emit_const_i64(var r, var module, constants, "index", iteration);
+        let _ = self.hoisted.put(var r, name_id(loop.counter), value);
+        let next_prefix = fixed_iteration_prefix(var r, var module, prefix, iteration + 1);
+        let next = module.names.joined(var r, next_prefix, "", head);
+        let copied_head = self.copied_block(var r, var module, loop, head);
+        let copied_latch = self.copied_block(var r, var module, loop, latch);
+        var index = copies.len();
+        self.copy_loop(var r, var module, loop, blocks, entry, pre, var copies);
+        while copies.get(index) |copy| {
+            index = index + 1;
+            let name = module.block_name(copy);
+            if same_name(name, copied_head) {
+                let term = module.block_terminator(copy);
+                module.set_terminator(copy, jump_terminator(term.target));
+            } else if same_name(name, copied_latch) {
+                module.set_terminator(copy, jump_terminator(next));
+            }
+        }
+        loop.extend_side_exit_phis(var r, var module, blocks, self, false);
+        iteration = iteration + 1;
+    }
+    self.prefix = end_prefix;
+    let value = self.emit_const_i64(var r, var module, constants, "index", extent);
+    let _ = self.hoisted.put(var r, name_id(loop.counter), value);
+    let end = new_detached_block(var r, var module, end_name);
+    let header = blocks.block_at(loop.header);
+    var index = 0;
+    while block_instr_at(module, header, index) |instr| {
+        index = index + 1;
+        if !self.hoisted.contains(name_id(module.instr_result(instr).name)) {
+            let clone = self.copy_instr(var r, var module, loop, instr, entry, pre);
+            append_block_instr(var r, var module, end, clone);
+        }
+    }
+    module.set_terminator(end, jump_terminator(loop.exit));
+    copies.push(var r, end);
+    if blocks.position_of(loop.exit) |target| {
+        self.extend_exit_phis(var r, var module, loop, blocks.block_at(target), head, end_name);
+    }
+    self.prefix = prefix;
+    return;
+}
+
+fn fixed_iteration_prefix(var r: mem::Region, var module: Module, prefix: Name, iteration: i64) -> Name {
+    if iteration == 0 {
+        return prefix;
+    }
+    region scratch(r) {
+        var spelled = string::new(var scratch);
+        module.names.append_to_in(var scratch, var spelled, prefix);
+        append_i64(var scratch, var spelled, iteration);
+        spelled.append_byte(var scratch, '.');
+        let bytes = spelled.as_bytes();
+        return module.names.intern(var r, bytes);
+    }
 }
 
 fn (var self: VersionWriter) fresh(var r: mem::Region, var module: Module, role: []u8, type_text: []u8) -> Value {
@@ -1064,7 +1224,11 @@ fn (var self: VersionWriter) write_checks(
         var cached_lengths = map::new<i64, Value>(var scratch);
         var remaining_lengths = map::new<i64, Value>(var scratch);
         self.check_non_negative_in(var r, var scratch, var module, loop, current, loop.start, var checked_nonneg, var ok);
-        let limit = self.hoist(var r, var module, loop, current, loop.limit);
+        var limit = self.hoist(var r, var module, loop, current, loop.limit);
+        if loop.limit_constant |bound| {
+            limit = self.emit_const_i64(var r, var module, current, "limit", bound);
+            let _ = self.hoisted.put(var r, name_id(loop.limit.name), limit);
+        }
         let at_most = module.names.intern(var r, "<=");
         if loop.equality_stop {
             let ordered = self.fresh(var r, var module, "ordered", "bool");
@@ -1117,6 +1281,19 @@ fn (var self: VersionWriter) write_checks(
                 }
             }
             if check.base_count == 0 and check.const_scale == 1 and is_empty(check.dyn_scale.name) and check.span == 1 {
+                if loop.limit_constant |bound| {
+                    if check.has_const_len and bound <= check.const_len {
+                        continue;
+                    }
+                    if check.view {
+                        let count = fixed_view_length(module, loop.function, loop.defs, check.container, 0);
+                        if count |known| {
+                            if bound <= known {
+                                continue;
+                            }
+                        }
+                    }
+                }
                 let fits = self.fresh(var r, var module, "fits", "bool");
                 add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, limit, length);
                 self.and_ok(var r, var module, current, var ok, fits);
@@ -1547,14 +1724,15 @@ fn (self: VersionedLoop) extend_side_exit_phis(
     var r: mem::Region,
     var module: Module,
     blocks: BlockIndex,
-    w: VersionWriter
+    w: VersionWriter,
+    include_header: bool
 ) -> void {
     var position = 0;
     while position < blocks.len() {
         let block = blocks.block_at(position);
         let source = blocks.name_at(position);
         position = position + 1;
-        if !self.is_inside(source) {
+        if !self.is_inside(source) or (!include_header and position - 1 == self.header) {
             continue;
         }
         let term = module.block_terminator(block);
