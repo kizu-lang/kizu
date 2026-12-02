@@ -60,12 +60,23 @@ fn equal_bytes(left: usize, right: usize, len: i64) -> bool {
     return unsafe memcmp(unsafe ptr_from_int<ptr<const u8>>(left), unsafe ptr_from_int<ptr<const u8>>(right), cast<usize>(len)) == 0;
 }
 
+struct WordPair {
+    first: u64,
+    second: u64,
+}
+
+fn compare_pair(left: usize, right: usize) -> u64 {
+    let a = unsafe ptr_from_int<ptr<const WordPair>>(left).*;
+    let b = unsafe ptr_from_int<ptr<const WordPair>>(right).*;
+    return (a.first ^ b.first) | (a.second ^ b.second);
+}
+
 export "c" fn kizu_bytes_equal(left: usize, left_len: i64, right: usize, right_len: i64) -> bool {
     if left_len != right_len {
         return false;
     }
-    if left_len <= 0 {
-        return left_len == 0;
+    if left_len == 0 {
+        return true;
     }
     if left == 0 {
         return false;
@@ -73,15 +84,15 @@ export "c" fn kizu_bytes_equal(left: usize, left_len: i64, right: usize, right_l
     if right == 0 {
         return false;
     }
+    let tail = cast<usize>(left_len) - 16;
+    if tail <= 16 {
+        return (compare_pair(left, right) | compare_pair(left + tail, right + tail)) == 0;
+    }
     if left_len == 8 {
         return read_word(left) == read_word(right);
     }
-    if left_len >= 16 and left_len <= 32 {
-        let tail = cast<usize>(left_len - 16);
-        return ((read_word(left) ^ read_word(right)) |
-            (read_word(left + 8) ^ read_word(right + 8)) |
-            (read_word(left + tail) ^ read_word(right + tail)) |
-            (read_word(left + tail + 8) ^ read_word(right + tail + 8))) == 0;
+    if left_len < 0 {
+        return false;
     }
     return equal_bytes(left, right, left_len);
 }
@@ -498,8 +509,14 @@ fn mix_final(hash: u64) -> u64 {
     return mixed ^ (mixed >> 32);
 }
 
+fn word_mix(word: u64) -> u64 {
+    let hash = (word ^ 256) * cast<u64>(map_hash_step);
+    return (hash ^ (hash >> 32)) * map_hash_final;
+}
+
 fn word_hash(word: u64) -> u64 {
-    return mix_final((word ^ 256) * cast<u64>(map_hash_step));
+    let mixed = word_mix(word);
+    return mixed ^ (mixed >> 32);
 }
 
 fn key_hash(key: usize, len: i64, short: u64) -> u64 {
@@ -596,19 +613,20 @@ fn map_slot(handle: ptr<MapHeader>, key: usize, len: i64, hash: u64, short: u64,
     return 0 - 1;
 }
 
-fn map_find(handle: ptr<MapHeader>, key: usize, len: i64, entry_size: i64) -> i64 {
+fn map_find_entry(handle: ptr<MapHeader>, key: usize, len: i64, entry_size: i64) -> usize {
     let cap = unsafe handle.*.index_cap;
     if cap == 0 {
-        return 0 - 1;
+        return 0;
     }
     let short = short_key(key, len);
     let hash = key_hash(key, len, short);
     let slot = map_slot(handle, key, len, hash, short, entry_size);
     let index = unsafe handle.*.index;
     if byte_at(index, slot) == cast<u8>(map_free) {
-        return 0 - 1;
+        return 0;
     }
-    return cast<i64>(unsafe index_number(index, cap, slot).*);
+    let number = cast<i64>(unsafe index_number(index, cap, slot).*);
+    return map_entry(unsafe handle.*.entries, number, entry_size);
 }
 
 fn put_index(map: MapHeader, hash: u64, slot: i64, number: i64) -> void {
@@ -808,22 +826,21 @@ fn map_get_word(handle: ptr<MapHeader>, key: usize, entry_size: i64) -> usize {
     let numbers = unsafe ptr_from_int<ptr<const u32>>(index + cast<usize>(cap));
     let mask = cap - 1;
     let word = read_word(key);
-    let hash = word_hash(word);
-    let tag = map_tag(hash);
+    let mixed = word_mix(word);
+    let hash = mixed ^ (mixed >> 32);
+    let tag = mixed >> 57;
     var slot = cast<i64>(hash & cast<u64>(mask));
     while true {
-        let control = byte_at(index, slot);
+        let control = cast<u64>(byte_at(index, slot));
         if control == tag {
             let number = cast<i64>(unsafe ptr_offset(numbers, slot).*);
             let addr = map_entry(entries, number, entry_size);
-            let entry = unsafe ptr_from_int<ptr<MapEntry>>(addr);
-            if unsafe entry.*.key_len == 8 {
-                if unsafe entry.*.key == word {
-                    return addr + cast<usize>(map_entry_header);
-                }
+            let stored = unsafe ptr_from_int<ptr<const WordPair>>(addr + 8).*;
+            if ((stored.first ^ 8) | (stored.second ^ word)) == 0 {
+                return addr + cast<usize>(map_entry_header);
             }
         }
-        if control == cast<u8>(map_free) {
+        if control == cast<u64>(map_free) {
             return 0;
         }
         slot = (slot + 1) & mask;
@@ -835,13 +852,11 @@ fn map_get_other(handle: ptr<MapHeader>, key: usize, len: i64, value_size: i64) 
     if !valid_key(key, len) {
         return 0;
     }
-    let entry_size = map_entry_size(value_size);
-    let number = map_find(handle, key, len, entry_size);
-    if number < 0 {
+    let entry = map_find_entry(handle, key, len, map_entry_size(value_size));
+    if entry == 0 {
         return 0;
     }
-    let entries = unsafe handle.*.entries;
-    return map_entry(entries, number, entry_size) + cast<usize>(map_entry_header);
+    return entry + cast<usize>(map_entry_header);
 }
 
 export "c" fn kizu_map_get(handle: ptr<MapHeader>, key: usize, len: i64, value_size: i64) -> usize {
@@ -867,17 +882,18 @@ export "c" fn kizu_map_remove(allocator: usize, handle: ptr<MapHeader>, key: usi
     }
     let entry_size = map_entry_size(value_size);
     let map = unsafe handle.*;
-    let number = map_find(handle, key, len, entry_size);
-    if number < 0 {
+    let addr = map_find_entry(handle, key, len, entry_size);
+    if addr == 0 {
         return false;
     }
-    let addr = map_entry(map.entries, number, entry_size);
     copy_bytes(out, addr + cast<usize>(map_entry_header), value_size);
     let entry = unsafe ptr_from_int<ptr<MapEntry>>(addr).*;
     if entry.key_len > 8 {
         release(allocator, cast<usize>(entry.key), entry.key_len);
     }
-    move_bytes(addr, addr + cast<usize>(entry_size), (map.len - number - 1) * entry_size);
+    let after = addr + cast<usize>(entry_size);
+    let end = map_entry(map.entries, map.len, entry_size);
+    move_bytes(addr, after, cast<i64>(end - after));
     unsafe handle.*.len = map.len - 1;
     fill_bytes(map.index, cast<i32>(map_free), map.index_cap);
     map_place_entries(unsafe handle.*, entry_size);
