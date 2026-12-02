@@ -14,6 +14,7 @@ struct Amd {
     xmm_saved: i64,
     xmm_area: i64,
     needed: bool,
+    local_call_frame: bool,
     live: i64,
     zf: i64,
     fcmp: i64,
@@ -35,6 +36,7 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         xmm_saved: 0,
         xmm_area: 0,
         needed: false,
+        local_call_frame: false,
         live: 0 - 1,
         zf: 0 - 1,
         fcmp: 0,
@@ -55,6 +57,10 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         }
     }
     amd.plan_frame(var func);
+    let call_block = if out.obj.debug_active { 0 - 1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
+    if call_block >= 0 {
+        amd.needed = false;
+    }
     if out.obj.debug_active {
         out.obj.debug_frame_distance = amd.frame_size + amd.saved * 8;
     }
@@ -83,6 +89,7 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         if func.blocks.at(block_id) |block| {
             let live_out = block_live_out(func, block_id, live_in);
             live_after(var mem_r, func, block, live_out, var after, var reads_buf);
+            amd.local_call_frame = block_id == call_block;
             amd.print_block(var mem_r, var out, func, block, following, allocation.saved, syms, var restore, var wrap, var reads_buf, after);
         }
     }
@@ -129,6 +136,9 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
     self.fcmp = 0;
     var inst_index = 0;
     while block.insts.at(inst_index) |inst| {
+        if block.term == Term::TailCall and inst_index + 1 == block.insts.len() {
+            break;
+        }
         if out.obj.debug_active {
             out.obj.debug_row(var mem_r, inst.loc_id);
         }
@@ -153,6 +163,17 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
         let index = inst_index;
         inst_index = inst_index + 1;
         self.live = after.get_or_panic(index);
+        if !out.obj.debug_active and !wrapped and inst.op == MOp::Add and
+            restore.get_or_panic(inst_index) < 0 and !wrap.get_or_panic(inst_index) {
+            if block.insts.get(inst_index) |next| {
+                if indexed_load_pair(inst, next, after.get_or_panic(inst_index)) |load| {
+                    self.live = after.get_or_panic(inst_index);
+                    self.inst(var mem_r, var out, func, load, syms);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+            }
+        }
         if !wrapped and (inst.op == MOp::SDiv or inst.op == MOp::UDiv) and restore.get_or_panic(inst_index) < 0 and
             !wrap.get_or_panic(inst_index) {
             if block.insts.at(inst_index) |next| {
@@ -235,9 +256,32 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             }
             self.bare(var mem_r, var out, "ret");
         },
+        TailCall => {
+            if self.needed {
+                self.epilogue(var mem_r, var out, saved);
+            }
+            let call = block.insts.get_or_panic(block.insts.len() - 1);
+            out.obj.x86_branch_symbol(var mem_r, syms, call.sym, false);
+        },
         Stop => {},
     }
     return;
+}
+
+fn indexed_load_pair(address: MInst, load: MInst, live_after: i64) -> ?MInst {
+    if load.op != MOp::Load or load.rn != address.rd or load.slot >= 0 or
+        (load.rd != address.rd and (live_after & reg_bit(address.rd)) != 0) or
+        address.rn == reg_sp() or address.rm == reg_sp() or is_zr(address.rn) or is_zr(address.rm) or
+        !fits_i32(load.imm) {
+        return null;
+    }
+    var indexed_load = load;
+    indexed_load.op = MOp::LoadIdx;
+    indexed_load.rn = address.rn;
+    indexed_load.rm = address.rm;
+    indexed_load.disp = load.imm;
+    indexed_load.imm = 0;
+    return indexed_load;
 }
 
 fn (var self: Amd) plan_frame(var func: MFunction) -> void {
@@ -862,6 +906,14 @@ fn (self: Amd) realign_bare(var mem_r: mem::Region, var out: Out) -> void {
     return self.ir(var mem_r, var out, "subq", below, reg_sp(), 8);
 }
 
+fn (self: Amd) restore_call_frame(var mem_r: mem::Region, var out: Out) -> void {
+    if self.local_call_frame {
+        let below = if self.windows { 40 } else { 8 };
+        self.ir(var mem_r, var out, "addq", below, reg_sp(), 8);
+    }
+    return;
+}
+
 fn (self: Amd) call(var mem_r: mem::Region, var out: Out, syms: SymTable, name: Sym) -> void {
     return out.obj.x86_call(var mem_r, syms, name);
 }
@@ -1246,6 +1298,7 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         Call => {
             self.realign_bare(var mem_r, var out);
             self.call(var mem_r, var out, syms, inst.sym);
+            self.restore_call_frame(var mem_r, var out);
             let text = sym_text(syms, inst.sym);
             let bytes = text.as_bytes();
             if mem::starts_with(bytes, "_kz") {
@@ -1256,6 +1309,7 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         CallReg => {
             self.realign_bare(var mem_r, var out);
             self.call_reg(var mem_r, var out, inst.rn);
+            self.restore_call_frame(var mem_r, var out);
             if inst.signed {
                 self.rr(var mem_r, var out, "movq", 8, 0, 8);
                 let rdx_arg_2 = self.rdx;
