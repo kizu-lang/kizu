@@ -88,6 +88,7 @@ fn callee_saved_last(arch: Arch) -> i64 {
 pub struct Allocation {
     pub order: array::Array<i64>,
     pub saved: array::Array<i64>,
+    deferred: DeferredFrame,
 }
 
 fn remove_dead(var mem_r: mem::Region, var func: MFunction) -> void {
@@ -165,7 +166,7 @@ fn case_branch(block: MBlock, first: bool) -> ?CaseBranch {
         return null;
     }
     let cmp = block.insts.get_or_panic(block.insts.len() - 1);
-    if cmp.op != MOp::CmpImm or !is_vreg(cmp.rn) or cmp.imm < 0 or cmp.imm > 4095 {
+    if cmp.op != MOp::CmpImm or cmp.imm < 0 or cmp.imm > 4095 {
         return null;
     }
     if block.cond == Cond::Eq {
@@ -218,6 +219,7 @@ fn collapse_case_ranges(var mem_r: mem::Region, var func: MFunction) -> bool {
         if func.blocks.at(here) |block| {
             first = case_branch(block, true) orelse continue;
         }
+        if !is_vreg(first.reg) { continue; }
         var low = first.value;
         var high = first.value;
         var miss = first.miss;
@@ -284,7 +286,7 @@ fn edge_register_copy(block: MBlock, copies: array::Array<Copy>) -> ?Copy {
     return null;
 }
 
-fn convert_float_diamonds(var mem_r: mem::Region, var func: MFunction) -> bool {
+fn convert_float_diamonds(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> bool {
     var changed = false;
     var b = 0;
     while b < func.blocks.len() {
@@ -338,8 +340,18 @@ fn convert_float_diamonds(var mem_r: mem::Region, var func: MFunction) -> bool {
         pick.cond = cond;
         pick.width = cmp.width;
         pick.loc_id = cmp.loc_id;
+        let strict = cond == Cond::Mi or cond == Cond::Gt;
+        let use_extremum = is_x86(arch) and strict and a != other_value;
+        if use_extremum {
+            pick.op = MOp::FBin;
+            pick.imm = if (cond == Cond::Mi) == (a == cmp.rn) { float_min() } else { float_max() };
+        }
         if func.blocks.at_mut(index) |current| {
-            current.insts.push(var mem_r, pick);
+            if use_extremum {
+                current.insts[current.insts.len() - 1] = pick;
+            } else {
+                current.insts.push(var mem_r, pick);
+            }
             current.term = Term::Jump;
             current.succ0 = join;
             current.succ1 = 0 - 1;
@@ -2366,7 +2378,11 @@ fn place_loop_test_after_latch(func: MFunction, cold: array::Array<bool>, depth:
             continue;
         }
         let body = if stays0 { body0 } else { body1 };
-        if body != latch or order.get_or_panic(h_pos + 1) == body {
+        if order.get_or_panic(h_pos + 1) == body {
+            if other < 0 or !cold_exit_chain(func, cold, order, h_pos + 1, i) {
+                continue;
+            }
+        } else if body != latch {
             continue;
         }
         for h_pos..i |p| {
@@ -2376,6 +2392,20 @@ fn place_loop_test_after_latch(func: MFunction, cold: array::Array<bool>, depth:
         return;
     }
     return;
+}
+
+fn cold_exit_chain(func: MFunction, cold: array::Array<bool>, order: array::Array<i64>, start: i64, end: i64) -> bool {
+    for start..end |pos| {
+        let block = order.get_or_panic(pos);
+        let next = order.get_or_panic(pos + 1);
+        let first = func.successor(block, 0);
+        let second = func.successor(block, 1);
+        let exit = if first == next { second } else { first };
+        if (first != next and second != next) or (exit >= 0 and !(cold.get(exit) orelse false)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn set_bit(var bits: array::Array<i64>, base: i64, bit: i64) -> void {
@@ -2588,6 +2618,10 @@ pub fn allocate(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> Allo
 }
 
 pub fn allocate_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym) -> Allocation {
+    return allocate_for_frame(var mem_r, var func, arch, symbol, false);
+}
+
+fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, use_x86_bp: bool) -> Allocation {
     run_passes_named(var mem_r, var func, arch, symbol);
     var cold_flags = array::new<bool>(var mem_r);
     var flag_index = 0;
@@ -2600,10 +2634,8 @@ pub fn allocate_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
     layout(var mem_r, func, cold_flags, var order, var allocation_depth);
     var float = array::new<bool>(var mem_r);
     float_registers(var mem_r, func, arch, var float);
-    var result = allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch);
-    if is_x86(arch) {
-        place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
-    }
+    var result = allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp);
+    place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
     return move result;
 }
 
@@ -2618,7 +2650,7 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     }
     thread_empty_jumps(var func);
     let collapsed_cases = collapse_case_ranges(var mem_r, var func);
-    let selected_floats = convert_float_diamonds(var mem_r, var func);
+    let selected_floats = convert_float_diamonds(var mem_r, var func, arch);
     if collapsed_cases or selected_floats {
         clear_unreachable(var mem_r, var func);
     }
@@ -3492,7 +3524,7 @@ fn fold_float_loads(var mem_r: mem::Region, var func: MFunction) -> bool {
             if fbin.op != MOp::FBin {
                 continue;
             }
-            if (fbin.width != 4 and fbin.width != 8) or fbin.imm < float_add() or fbin.imm > float_div() {
+            if (fbin.width != 4 and fbin.width != 8) or fbin.imm < float_add() or (fbin.imm > float_div() and fbin.imm != float_min() and fbin.imm != float_max()) {
                 continue;
             }
             if fbin.rn == fbin.rm {
@@ -3609,7 +3641,8 @@ fn note_exposed_use(var mem_r: mem::Region, vreg: i64, block: i64, def_block: ar
     return;
 }
 
-fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch) -> Allocation {
+fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch, use_x86_bp: bool) -> Allocation {
+    let last_saved = if use_x86_bp { 24 } else { callee_saved_last(arch) };
     var order = move order_in;
     let nv = func.vregs;
     let nb = func.blocks.len();
@@ -3647,7 +3680,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                 if inst.op == MOp::Call or inst.op == MOp::CallReg {
                     if !is_cold {
                         bits = bits | 3;
-                    } else if block.term != Term::Stop {
+                    } else if !block.ends_with_call_trap(inst_index - 1) {
                         cold_calls.push(var mem_r, k);
                     }
                     for 0..8 |r| {
@@ -4140,7 +4173,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                     candidates.push(var mem_r, r);
                 }
             }
-            for callee_saved_first()..callee_saved_last(arch) + 1 |r| {
+            for callee_saved_first()..last_saved + 1 |r| {
                 candidates.push(var mem_r, r);
             }
         }
@@ -4153,7 +4186,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         var candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, arch) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, arch, last_saved) {
                 continue;
             }
             if register_free(ranges, holders, copy_of, write_at, write_next, write_first, v, r) {
@@ -4181,7 +4214,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, arch) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, arch, last_saved) {
                 continue;
             }
             let cost = holders_weight(ranges, holders, weight, v, r);
@@ -4246,14 +4279,23 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     }
     if plan_loop_split(var mem_r, func, arch, depth, phys, spill, remat, used, block_first, dead) |var split| {
         split.restore = func.add_slot(var mem_r, 8, 8);
+        let slot = spill.get_or_panic(split.value);
+        var recipe = remat.get_or_panic(split.value);
+        if slot >= 0 {
+            recipe = spill_load(split.reg, slot);
+        }
+        for 0..split.calls.len() |i| {
+            let k = split.calls.get_or_panic(i);
+            cold_saves[k] = cold_saves.get_or_panic(k) | (1 << split.reg);
+        }
         rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, var save_slots, dead, split.members, split.value, split.reg);
-        insert_split_edges(var mem_r, var func, var order, split, remat.get_or_panic(split.value));
+        insert_split_edges(var mem_r, var func, var order, split, recipe);
     } else {
         let no_split = array::new<bool>(var mem_r);
         rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, var save_slots, dead, no_split, -1, -1);
     }
     var saved = array::new<i64>(var mem_r);
-    for callee_saved_first()..callee_saved_last(arch) + 1 |reg| {
+    for callee_saved_first()..last_saved + 1 |reg| {
         if used.get_or_panic(reg) {
             saved.push(var mem_r, reg);
         }
@@ -4263,7 +4305,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
             saved.push(var mem_r, reg);
         }
     }
-    return Allocation { order: move order, saved: move saved };
+    return Allocation { order: move order, saved: move saved, deferred: no_deferred_frame(var mem_r) };
 }
 
 fn coalesce_spills(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, partner: array::Array<i64>, copy_of: array::Array<i64>, write_at: array::Array<i64>, write_next: array::Array<i64>, write_first: array::Array<i64>, var spill: array::Array<i64>) -> void {
@@ -4358,7 +4400,7 @@ fn closes_cycle(avoid_first: array::Array<i64>, avoid_next: array::Array<i64>, a
     return false;
 }
 
-fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, arch: Arch) -> bool {
+fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, arch: Arch, last_saved: i64) -> bool {
     if float or is_float_reg(reg) {
         if !float or !is_float_reg(reg) {
             return false;
@@ -4375,7 +4417,7 @@ fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float
         return !marks.spans(ranges, v, 1 + reg);
     }
     return (reg >= caller_saved_first() and reg <= caller_saved_last(arch)) or
-        (reg >= callee_saved_first() and reg <= callee_saved_last(arch));
+        (reg >= callee_saved_first() and reg <= last_saved);
 }
 
 fn register_free(ranges: Ranges, holders: Holders, copy_of: array::Array<i64>, write_at: array::Array<i64>, write_next: array::Array<i64>, write_first: array::Array<i64>, v: i64, reg: i64) -> bool {
@@ -4643,12 +4685,15 @@ fn append_spill_load(var mem_r: mem::Region, var out: array::Array<MInst>, reg: 
             return;
         }
     }
+    return out.push(var mem_r, spill_load(reg, slot));
+}
+
+fn spill_load(reg: i64, slot: i64) -> MInst {
     var inst = blank(MOp::Load);
     inst.rd = reg;
     inst.rn = reg_frame();
     inst.slot = slot;
-    out.push(var mem_r, inst);
-    return;
+    return inst;
 }
 
 fn spill_store(reg: i64, slot: i64) -> MInst {
@@ -4670,7 +4715,9 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
         order_index = order_index + 1;
         let split = split_members.get(block_id) orelse false;
         var old_phys = -1;
+        var old_spill = -1;
         if split {
+            old_spill = spill.get_or_panic(split_value);
             old_phys = phys.get_or_panic(split_value);
             phys[split_value] = split_reg;
             spill[split_value] = -1;
@@ -4704,7 +4751,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
             }
             let mask = cold_saves.get(p) orelse 0;
             if (inst.op == MOp::Call or inst.op == MOp::CallReg) and mask != 0 {
-                for 9..first_vreg() |reg| {
+                for 4..first_vreg() |reg| {
                     if (mask & (1 << reg)) != 0 {
                         if save_slots.get_or_panic(reg) < 0 {
                             save_slots[reg] = func.add_slot(var mem_r, 8, 8);
@@ -4713,7 +4760,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                     }
                 }
                 rewrite_inst(var mem_r, inst, phys, spill, remat, var out);
-                for 9..first_vreg() |reg| {
+                for 4..first_vreg() |reg| {
                     if (mask & (1 << reg)) != 0 {
                         append_spill_load(var mem_r, var out, reg, save_slots.get_or_panic(reg));
                     }
@@ -4746,7 +4793,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
         }
         if split {
             phys[split_value] = old_phys;
-            spill[split_value] = -2;
+            spill[split_value] = old_spill;
         }
     }
     return;

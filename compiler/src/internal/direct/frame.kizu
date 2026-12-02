@@ -1,0 +1,191 @@
+import std::array;
+import std::mem;
+
+struct DeferredFrame {
+    entry: i64,
+    members: array::Array<bool>,
+}
+
+fn no_deferred_frame(var mem_r: mem::Region) -> DeferredFrame {
+    return DeferredFrame { entry: -1, members: array::new<bool>(var mem_r) };
+}
+
+fn frame_operand(reg: i64, fixed: i64) -> bool {
+    return reg == reg_sp() or reg == reg_frame() or reg == reg_inarg() or (reg_bit(reg) & fixed) != 0;
+}
+
+fn preserves_frame_arguments(inst: MInst) -> bool {
+    return match inst.op {
+        Mov => true,
+        MovImm => true,
+        Load => true,
+        Store => true,
+        Cmp => true,
+        CmpImm => fits_i32(inst.imm),
+        _ => false,
+    };
+}
+
+fn block_needs_frame(func: MFunction, id: i64, skip: i64, fixed: i64, aliased: i64, incoming: i64) -> bool {
+    if func.blocks.at(id) |block| {
+        if frame_operand(block.treg, fixed) {
+            return true;
+        }
+        var index = skip;
+        while block.insts.get(index) |inst| {
+            index = index + 1;
+            if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::FrameAddr or
+                inst.op == MOp::CopyToFrame or inst.op == MOp::ParCopy or is_vector(inst.op) or
+                (aliased != 0 and !preserves_frame_arguments(inst)) or
+                (writes_rd(inst.op) and (reg_bit(inst.rd) & (incoming | aliased)) != 0) or
+                frame_operand(inst.rd, fixed) or frame_operand(inst.rn, fixed) or
+                frame_operand(inst.rm, fixed) or frame_operand(inst.ra, fixed) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn frame_argument(reg: i64, copies: array::Array<MInst>) -> i64 {
+    for 0..copies.len() |index| {
+        let copy = copies.get_or_panic(index);
+        if reg == copy.rd {
+            return copy.rn;
+        }
+    }
+    return reg;
+}
+
+fn delay_frame_arguments(var mem_r: mem::Region, var func: MFunction, plan: DeferredFrame, copies: array::Array<MInst>) -> void {
+    if copies.len() == 0 {
+        return;
+    }
+    for 0..func.blocks.len() |id| {
+        if func.blocks.at_mut(id) |block| {
+            if id == plan.entry {
+                var index = block.insts.len();
+                for 0..copies.len() |copy| {
+                    block.insts.push(var mem_r, copies.get_or_panic(copy));
+                }
+                while index > 0 {
+                    index = index - 1;
+                    block.insts[index + copies.len()] = block.insts.get_or_panic(index);
+                }
+                for 0..copies.len() |copy| {
+                    block.insts[copy] = copies.get_or_panic(copy);
+                }
+            } else if !plan.members.get_or_panic(id) {
+                let skip = if id == 0 { copies.len() } else { 0 };
+                for skip..block.insts.len() |index| {
+                    var inst = block.insts.get_or_panic(index);
+                    inst.rd = frame_argument(inst.rd, copies);
+                    inst.rn = frame_argument(inst.rn, copies);
+                    inst.rm = frame_argument(inst.rm, copies);
+                    inst.ra = frame_argument(inst.ra, copies);
+                    block.insts[index - skip] = inst;
+                }
+                let count = block.insts.len() - skip;
+                if block.insts.truncate(mem::page_allocator(), count) {} else |_| {}
+                block.treg = frame_argument(block.treg, copies);
+            }
+        }
+    }
+    return;
+}
+
+fn defer_frame(var mem_r: mem::Region, var func: MFunction, allocation: Allocation, arch: Arch) -> ?DeferredFrame {
+    if allocation.order.len() < 3 {
+        return null;
+    }
+    var saved = 0;
+    for 0..allocation.saved.len() |index| {
+        saved = saved | reg_bit(allocation.saved.get_or_panic(index));
+    }
+    var fixed = saved;
+    var incoming = 0;
+    var copies = array::new<MInst>(var mem_r);
+    if func.blocks.at(0) |entry| {
+        if entry.term != Term::Zero and entry.term != Term::NonZero and entry.term != Term::Flags {
+            return null;
+        }
+        var index = 0;
+        while entry.insts.get(index) |inst| {
+            index = index + 1;
+            let reg = inst.rn;
+            let dest = reg_bit(inst.rd);
+            if inst.op != MOp::Mov or (dest & fixed) == 0 or is_float_reg(inst.rd) or
+                reg < 0 or (reg >= arg_regs(arch) and reg != 8) {
+                break;
+            }
+            incoming = incoming | reg_bit(reg);
+            fixed = fixed & ~dest;
+            copies.push(var mem_r, inst);
+        }
+    }
+    if block_needs_frame(func, 0, copies.len(), fixed, saved & ~fixed, incoming) {
+        return null;
+    }
+    var entry = -1;
+    for 1..allocation.order.len() |pos| {
+        let id = allocation.order.get_or_panic(pos);
+        if block_needs_frame(func, id, 0, fixed, saved & ~fixed, incoming) {
+            entry = id;
+            break;
+        }
+    }
+    if entry < 0 {
+        return null;
+    }
+    var members = array::new<bool>(var mem_r);
+    for 0..func.blocks.len() |_id| {
+        members.push(var mem_r, false);
+    }
+    var work = array::new<i64>(var mem_r);
+    work.push(var mem_r, entry);
+    members[entry] = true;
+    var pos = 0;
+    while work.get(pos) |id| {
+        pos = pos + 1;
+        for 0..2 |edge| {
+            let succ = func.successor(id, edge);
+            if succ == entry or succ == 0 {
+                return null;
+            }
+            if succ >= 0 and !members.get_or_panic(succ) {
+                members[succ] = true;
+                work.push(var mem_r, succ);
+            }
+        }
+    }
+    var early_exit = false;
+    for 0..allocation.order.len() |index| {
+        let id = allocation.order.get_or_panic(index);
+        if members.get_or_panic(id) {
+            continue;
+        }
+        let skip = if id == 0 { copies.len() } else { 0 };
+        if block_needs_frame(func, id, skip, fixed, saved & ~fixed, incoming) {
+            return null;
+        }
+        for 0..2 |edge| {
+            let succ = func.successor(id, edge);
+            if succ >= 0 and succ != entry and members.get_or_panic(succ) {
+                return null;
+            }
+        }
+        if func.blocks.at(id) |block| {
+            early_exit = early_exit or block.term == Term::Return;
+        }
+    }
+    if !early_exit {
+        return null;
+    }
+    let tables = plan_jump_tables(var mem_r, func, allocation.order, true);
+    if tables.tables.len() > 0 {
+        return null;
+    }
+    let plan = DeferredFrame { entry: entry, members: move members };
+    delay_frame_arguments(var mem_r, var func, plan, copies);
+    return move plan;
+}

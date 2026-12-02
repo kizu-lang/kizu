@@ -1,0 +1,198 @@
+import std::array;
+import std::mem;
+
+struct JumpTable {
+    reg: i64,
+    low: i64,
+    miss: i64,
+    start: i64,
+    count: i64,
+}
+
+struct JumpTables {
+    heads: array::Array<i64>,
+    omitted: array::Array<bool>,
+    tables: array::Array<JumpTable>,
+    targets: array::Array<i64>,
+}
+
+fn table_case(func: MFunction, id: i64, first: bool) -> ?CaseBranch {
+    if func.blocks.at(id) |block| {
+        return case_branch(block, first);
+    }
+    return null;
+}
+
+fn plan_jump_tables(var mem_r: mem::Region, func: MFunction, order: array::Array<i64>, enabled: bool) -> JumpTables {
+    var result = JumpTables {
+        heads: array::new<i64>(var mem_r),
+        omitted: array::new<bool>(var mem_r),
+        tables: array::new<JumpTable>(var mem_r),
+        targets: array::new<i64>(var mem_r)
+    };
+    if !enabled or order.len() < 6 {
+        return move result;
+    }
+    var branches = 0;
+    for 0..order.len() |i| {
+        if table_case(func, order.get_or_panic(i), false) |_| {
+            branches = branches + 1;
+            if branches == 4 { break; }
+        }
+    }
+    if branches < 4 {
+        return move result;
+    }
+    var predecessors = array::new<i64>(var mem_r);
+    for 0..func.blocks.len() |_b| {
+        predecessors.push(var mem_r, 0);
+        result.heads.push(var mem_r, -1);
+        result.omitted.push(var mem_r, false);
+    }
+    for 0..order.len() |i| {
+        let b = order.get_or_panic(i);
+        for 0..2 |edge| {
+            let succ = func.successor(b, edge);
+            if succ >= 0 {
+                bump(var predecessors, succ);
+            }
+        }
+    }
+    var cases = array::new<CaseBranch>(var mem_r);
+    var chain = array::new<i64>(var mem_r);
+    for 0..order.len() |i| {
+        let head = order.get_or_panic(i);
+        if result.omitted.get_or_panic(head) {
+            continue;
+        }
+        let first = table_case(func, head, true) orelse continue;
+        cases.clear(mem::page_allocator());
+        chain.clear(mem::page_allocator());
+        var current = head;
+        var arm = first;
+        var low = first.value;
+        var high = first.value;
+        var best = 0;
+        var table_low = 0;
+        var table_span = 0;
+        var seen_low: u64 = 0;
+        var seen_high: u64 = 0;
+        while true {
+            low = min(low, arm.value);
+            high = max(high, arm.value);
+            if high - low >= 128 {
+                break;
+            }
+            let bit = cast<u64>(1) << cast<u64>(arm.value & 63);
+            if (arm.value & 64) == 0 {
+                if (seen_low & bit) != 0 { break; }
+                seen_low = seen_low | bit;
+            } else {
+                if (seen_high & bit) != 0 { break; }
+                seen_high = seen_high | bit;
+            }
+            cases.push(var mem_r, arm);
+            chain.push(var mem_r, current);
+            let span = high - low + 1;
+            if cases.len() >= 5 and span <= 4 * cases.len() {
+                best = cases.len();
+                table_low = low;
+                table_span = span;
+            }
+            if arm.miss <= 0 or arm.miss == head or predecessors.get_or_panic(arm.miss) != 1 or
+                result.omitted.get_or_panic(arm.miss) or result.heads.get_or_panic(arm.miss) >= 0 {
+                break;
+            }
+            current = arm.miss;
+            arm = table_case(func, current, false) orelse break;
+            if arm.reg != first.reg { break; }
+        }
+        if best == 0 {
+            continue;
+        }
+        let start = result.targets.len();
+        let miss = cases.get_or_panic(best - 1).miss;
+        for 0..table_span |_case| {
+            result.targets.push(var mem_r, miss);
+        }
+        for 0..best |case_index| {
+            let item = cases.get_or_panic(case_index);
+            result.targets[start + item.value - table_low] = item.hit;
+        }
+        for 1..best |case_index| {
+            result.omitted[chain.get_or_panic(case_index)] = true;
+        }
+        result.heads[head] = result.tables.len();
+        result.tables.push(var mem_r, JumpTable {
+            reg: first.reg, low: table_low, miss: miss, start: start, count: table_span
+        });
+    }
+    return move result;
+}
+
+fn (self: JumpTables) next(order: array::Array<i64>, var index: i64) -> ?i64 {
+    while order.get(index) |block| {
+        if !(self.omitted.get(block) orelse false) {
+            return block;
+        }
+        index = index + 1;
+    }
+    return null;
+}
+
+fn (self: JumpTables) has(block: i64) -> bool {
+    return (self.heads.get(block) orelse -1) >= 0;
+}
+
+fn (self: JumpTables) at(block: i64) -> ?JumpTable {
+    let index = self.heads.get(block) orelse return null;
+    return self.tables.get(index);
+}
+
+struct JumpTableEntry {
+    anchor: i64,
+    target: i64,
+}
+
+fn (var self: Obj) begin_jump_table(var mem_r: mem::Region, var syms: SymTable, count: i64) -> Sym {
+    let symbol = local_label(var mem_r, var syms, "Lkz_jump.", self.symbols.len());
+    let text = self.current;
+    self.enter(var mem_r, var syms, SectionKind::TextConst);
+    self.align(var mem_r, 2);
+    self.define(var mem_r, syms, symbol);
+    for 0..count |_entry| {
+        self.datum(var mem_r, 0, 4);
+    }
+    self.jump_table_section = self.current;
+    self.current = text;
+    return symbol;
+}
+
+fn (var self: Obj) add_jump_table(var mem_r: mem::Region, anchor: i64, table: JumpTable, targets: array::Array<i64>) -> void {
+    for table.start..table.start + table.count |i| {
+        self.jump_table_entries.push(var mem_r, JumpTableEntry { anchor: anchor, target: targets.get_or_panic(i) });
+    }
+    return;
+}
+
+fn (var self: Obj) write_jump_tables(var mem_r: mem::Region) -> void {
+    if self.jump_table_entries.len() == 0 {
+        return;
+    }
+    let section = self.jump_table_section;
+    var end = 0;
+    if self.sections.at(section) |held| {
+        end = held.bytes.len();
+    }
+    let start = end - 4 * self.jump_table_entries.len();
+    for 0..self.jump_table_entries.len() |i| {
+        let entry = self.jump_table_entries.get_or_panic(i);
+        let target = self.block_at.get_or_panic(entry.target);
+        let offset = target - entry.anchor;
+        if target < 0 or offset < -2147483648 or offset > 2147483647 {
+            self.fail(var mem_r, "jump table target out of range", entry.target);
+        }
+        self.patch(section, start + 4 * i, offset, 4);
+    }
+    return;
+}

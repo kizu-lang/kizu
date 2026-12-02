@@ -14,6 +14,7 @@ struct Amd {
     xmm_saved: i64,
     xmm_area: i64,
     needed: bool,
+    frame_pointer: bool,
     local_call_frame: bool,
     live: i64,
     zf: i64,
@@ -21,7 +22,11 @@ struct Amd {
     orient: i64,
 }
 
-pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, syms: SymTable, arch: Arch, format: Format) -> void {
+fn amd64_omit_frame_pointer(out: Out, format: Format) -> bool {
+    return format == Format::Elf and out.optimized and !out.obj.debug_active;
+}
+
+pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, var syms: SymTable, arch: Arch, format: Format) -> void {
     let windows = arch == Arch::Amd64Windows;
     var amd = Amd {
         format: format,
@@ -36,6 +41,7 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         xmm_saved: 0,
         xmm_area: 0,
         needed: false,
+        frame_pointer: !amd64_omit_frame_pointer(out, format),
         local_call_frame: false,
         live: 0 - 1,
         zf: 0 - 1,
@@ -64,6 +70,10 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
     if out.obj.debug_active {
         out.obj.debug_frame_distance = amd.frame_size + amd.saved * 8;
     }
+    let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
+    if allocation.deferred.entry >= 0 {
+        amd.needed = false;
+    }
     if amd.needed {
         amd.prologue(var mem_r, var out, allocation.saved, syms);
     }
@@ -76,24 +86,52 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
     var heads = array::new<bool>(var mem_r);
     loop_heads(var mem_r, func, allocation.order, var heads);
     var order_index = 0;
-    while allocation.order.get(order_index) |block_id| {
+    while tables.next(allocation.order, var order_index) |block_id| {
         order_index = order_index + 1;
         var following = 0 - 1;
-        if allocation.order.get(order_index) |next| {
+        if tables.next(allocation.order, var order_index) |next| {
             following = next;
         }
         if heads.get_or_panic(block_id) {
             out.obj.x86_loop_head(var mem_r, block_id);
         }
         amd.place_block(var out, block_id);
+        if allocation.deferred.entry >= 0 {
+            amd.needed = allocation.deferred.members.get_or_panic(block_id);
+            if block_id == allocation.deferred.entry {
+                amd.push_frame(var mem_r, var out, allocation.saved);
+                if amd.frame_size > 0 {
+                    amd.mr(var mem_r, var out, "leaq", based(reg_sp(), -amd.frame_size), reg_sp());
+                }
+            }
+        }
         if func.blocks.at(block_id) |block| {
             let live_out = block_live_out(func, block_id, live_in);
             live_after(var mem_r, func, block, live_out, var after, var reads_buf);
             amd.local_call_frame = block_id == call_block;
-            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, syms, var restore, var wrap, var reads_buf, after);
+            let table = tables.at(block_id);
+            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, syms, var restore, var wrap, var reads_buf, after, tables.has(block_id));
+            if table |dispatch| {
+                amd.jump_table(var mem_r, var out, var syms, dispatch, tables.targets);
+            }
         }
     }
     return;
+}
+
+fn (self: Amd) jump_table(var mem_r: mem::Region, var out: Out, var syms: SymTable, table: JumpTable, targets: array::Array<i64>) -> void {
+    let index = scratch0();
+    let base = scratch1();
+    self.mr(var mem_r, var out, "leaq", based(table.reg, -table.low), index);
+    self.ir(var mem_r, var out, "cmpq", table.count - 1, index, 8);
+    self.jcc(var mem_r, var out, Cond::Hi, table.miss);
+    let symbol = out.obj.begin_jump_table(var mem_r, var syms, table.count);
+    self.sym_address(var mem_r, var out, syms, symbol, base);
+    self.mr(var mem_r, var out, "movslq", indexed(base, index, 2), index);
+    let anchor = out.obj.x86_anchor(var mem_r, self.number(base));
+    self.rr(var mem_r, var out, "addq", base, index, 8);
+    out.obj.x86_jump_reg(var mem_r, self.number(index));
+    return out.obj.add_jump_table(var mem_r, anchor, table, targets);
 }
 
 fn loop_heads(var mem_r: mem::Region, func: MFunction, layout: array::Array<i64>, var heads: array::Array<bool>) -> void {
@@ -135,7 +173,7 @@ fn loop_heads(var mem_r: mem::Region, func: MFunction, layout: array::Array<i64>
     return;
 }
 
-fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>) -> void {
+fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, dispatch: bool) -> void {
     let unsafe_window = plan_flags(var mem_r, block, func.copies, var restore, var wrap, var reads_buf);
     if unsafe_window {
         self.fail(var mem_r, var out, "amd64: flags live across a call");
@@ -143,8 +181,13 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
     self.zf = 0 - 1;
     self.fcmp = 0;
     var inst_index = 0;
+    let compare_index = block.insts.len() - 1;
+    var folded_compare = false;
     while block.insts.at(inst_index) |inst| {
-        if block.term == Term::TailCall and inst_index + 1 == block.insts.len() {
+        if folded_compare and inst_index == compare_index {
+            break;
+        }
+        if (dispatch or block.term == Term::TailCall) and inst_index + 1 == block.insts.len() {
             break;
         }
         if out.obj.debug_active {
@@ -159,12 +202,18 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             }
         }
         let wrapped = wrap.get_or_panic(inst_index);
-        if block.term == Term::Flags and !wrapped and inst_index + 2 == block.insts.len() and
-            restore.get_or_panic(inst_index + 1) < 0 and !wrap.get_or_panic(inst_index + 1) {
-            let cmp = block.insts.get_or_panic(inst_index + 1);
-            if (after.get_or_panic(inst_index + 1) & reg_bit(inst.rd)) == 0 and
+        if !dispatch and block.term == Term::Flags and !wrapped and !folded_compare and
+            inst_index < compare_index and (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and
+            (after.get_or_panic(compare_index) & reg_bit(inst.rd)) == 0 {
+            let cmp = block.insts.get_or_panic(compare_index);
+            let adjacent = inst_index + 1 == compare_index;
+            let gap_ok = adjacent or (out.optimized and !out.obj.debug_active and inst.width == 1 and cmp.op == MOp::CmpImm and
+                cmp.rn == inst.rd and compare_index - inst_index <= 4 and
+                byte_compare_gap(var mem_r, block, func.copies, var reads_buf, inst_index, compare_index, inst.rd));
+            if gap_ok and restore.get_or_panic(compare_index) < 0 and !wrap.get_or_panic(compare_index) and
                 self.branch_mem_compare(var mem_r, var out, func, inst, cmp, block.cond) {
-                inst_index = inst_index + 2;
+                folded_compare = true;
+                inst_index = inst_index + 1;
                 continue;
             }
         }
@@ -177,6 +226,56 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 if indexed_load_pair(inst, next, after.get_or_panic(inst_index)) |load| {
                     self.live = after.get_or_panic(inst_index);
                     self.inst(var mem_r, var out, func, load, syms);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+            }
+        }
+        if out.optimized and !wrapped and restore.get_or_panic(inst_index) < 0 and !wrap.get_or_panic(inst_index) {
+            if block.insts.get(inst_index) |next| {
+                if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and !out.obj.debug_active and
+                    fold_memory_pair(var mem_r, var self, var out, func, block, index, inst, next, restore, after.get_or_panic(inst_index)) {
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+                if !out.obj.debug_active and inst.op == MOp::MovImm and next.op == MOp::Store and
+                    next.rd == inst.rd and next.rn != inst.rd and !is_float_reg(inst.rd) and
+                    fits_i32(inst.imm) and (after.get_or_panic(inst_index) & reg_bit(inst.rd)) == 0 {
+                    var store = next;
+                    store.rd = reg_imm();
+                    store.vec = inst.imm;
+                    self.inst(var mem_r, var out, func, store, syms);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+                if can_reuse_binary_destination(inst, next, after.get_or_panic(inst_index)) {
+                    var first = block.insts.get_or_panic(index);
+                    first.rd = next.rd;
+                    var second = next;
+                    if second.rn == inst.rd {
+                        second.rn = next.rd;
+                    } else {
+                        second.rm = next.rd;
+                    }
+                    self.inst(var mem_r, var out, func, first, syms);
+                    if out.obj.debug_active {
+                        out.obj.debug_row(var mem_r, next.loc_id);
+                    }
+                    self.live = after.get_or_panic(inst_index);
+                    self.zf = -1;
+                    self.inst(var mem_r, var out, func, second, syms);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+                if redundant_load_extension(inst, next) {
+                    self.inst(var mem_r, var out, func, inst, syms);
+                    if out.obj.debug_active {
+                        out.obj.debug_row(var mem_r, next.loc_id);
+                    }
+                    self.mov(var mem_r, var out, next.rn, next.rd);
+                    if next.rd == self.zf {
+                        self.zf = -1;
+                    }
                     inst_index = inst_index + 1;
                     continue;
                 }
@@ -207,6 +306,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             self.zf = 0 - 1;
         }
     }
+    if dispatch { return; }
     let again = restore.get_or_panic(block.insts.len());
     if again >= 0 {
         if block.insts.at(again) |producer| {
@@ -280,6 +380,31 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
     return;
 }
 
+fn is_two_address_commutative(op: MOp) -> bool {
+    return op == MOp::And or op == MOp::Orr or op == MOp::Eor or op == MOp::Mul;
+}
+
+fn can_reuse_binary_destination(first: MInst, second: MInst, live_after: i64) -> bool {
+    if !is_two_address_commutative(first.op) or !is_two_address_commutative(second.op) or first.rd == second.rd or
+        (live_after & reg_bit(first.rd)) != 0 or (first.rn != second.rd and first.rm != second.rd) {
+        return false;
+    }
+    if second.rn == first.rd {
+        return second.rm != first.rd and second.rm != second.rd;
+    }
+    return second.rm == first.rd and second.rn != second.rd;
+}
+
+fn redundant_load_extension(load: MInst, extend: MInst) -> bool {
+    if (load.op != MOp::Load and load.op != MOp::LoadIdx) or extend.op != MOp::Extend or load.rd != extend.rn {
+        return false;
+    }
+    if load.width == extend.width {
+        return load.signed == extend.signed;
+    }
+    return load.width < extend.width and (!load.signed or extend.signed);
+}
+
 fn indexed_load_pair(address: MInst, load: MInst, live_after: i64) -> ?MInst {
     if load.op != MOp::Load or load.rn != address.rd or load.slot >= 0 or
         (load.rd != address.rd and (live_after & reg_bit(address.rd)) != 0) or
@@ -322,7 +447,8 @@ fn (var self: Amd) plan_frame(var func: MFunction) -> void {
         offset = offset + 16 * self.xmm_saved;
     }
     var size = round_up(offset, 8);
-    if (size + self.saved * 8) % 16 != 0 {
+    let frame_pointer_bytes = if self.frame_pointer { 8 } else { 0 };
+    if (size + self.saved * 8 + frame_pointer_bytes) % 16 != 8 {
         size = size + 8;
     }
     self.frame_size = size;
@@ -331,8 +457,16 @@ fn (var self: Amd) plan_frame(var func: MFunction) -> void {
 }
 
 fn (var self: Amd) prologue(var mem_r: mem::Region, var out: Out, saved: array::Array<i64>, syms: SymTable) -> void {
-    self.r1(var mem_r, var out, "pushq", 29, 8);
-    self.rr(var mem_r, var out, "movq", reg_sp(), 29, 8);
+    self.push_frame(var mem_r, var out, saved);
+    self.allocate_frame(var mem_r, var out, syms);
+    return self.move_saved_xmm(var mem_r, var out, saved, true);
+}
+
+fn (self: Amd) push_frame(var mem_r: mem::Region, var out: Out, saved: array::Array<i64>) -> void {
+    if self.frame_pointer {
+        self.r1(var mem_r, var out, "pushq", 29, 8);
+        self.rr(var mem_r, var out, "movq", reg_sp(), 29, 8);
+    }
     var index = 0;
     while saved.get(index) |reg| {
         index = index + 1;
@@ -340,8 +474,7 @@ fn (var self: Amd) prologue(var mem_r: mem::Region, var out: Out, saved: array::
             self.r1(var mem_r, var out, "pushq", reg, 8);
         }
     }
-    self.allocate_frame(var mem_r, var out, syms);
-    return self.move_saved_xmm(var mem_r, var out, saved, true);
+    return;
 }
 
 fn (var self: Amd) allocate_frame(var mem_r: mem::Region, var out: Out, syms: SymTable) -> void {
@@ -376,7 +509,10 @@ fn (var self: Amd) epilogue(var mem_r: mem::Region, var out: Out, saved: array::
         }
         index = index - 1;
     }
-    return self.r1(var mem_r, var out, "popq", 29, 8);
+    if self.frame_pointer {
+        self.r1(var mem_r, var out, "popq", 29, 8);
+    }
+    return;
 }
 
 fn (var self: Amd) move_saved_xmm(var mem_r: mem::Region, var out: Out, saved: array::Array<i64>, store: bool) -> void {
@@ -401,7 +537,7 @@ fn (var self: Amd) move_saved_xmm(var mem_r: mem::Region, var out: Out, saved: a
 }
 
 fn reg_bit(reg: i64) -> i64 {
-    if reg >= 0 and reg < 30 {
+    if (reg >= 0 and reg < 30) or is_float_reg(reg) {
         return 1 << reg;
     }
     return 0;
@@ -824,7 +960,7 @@ fn (self: Amd) number(reg: i64) -> i64 {
         }
         return reg - 8;
     }
-    if reg == 29 {
+    if reg == 29 or (reg == 24 and !self.windows) {
         return 5;
     }
     if reg == reg_sp() {
@@ -994,10 +1130,15 @@ fn (self: Amd) mem(func: MFunction, base: i64, disp: i64, slot: i64) -> Mem {
         at = reg_sp();
         offset = held.offset + disp;
     } else if base == reg_inarg() {
-        at = 29;
-        offset = 16 + disp;
-        if self.windows {
-            offset = offset + 32;
+        if self.frame_pointer {
+            at = 29;
+            offset = 16 + disp;
+            if self.windows {
+                offset = offset + 32;
+            }
+        } else {
+            at = reg_sp();
+            offset = self.frame_size + self.saved * 8 + 8 + disp;
         }
     } else if base == reg_sp() {
         offset = self.shadow + disp;
@@ -1513,6 +1654,97 @@ fn (self: Amd) add_imm(var mem_r: mem::Region, var out: Out, rd: i64, rn: i64, v
     return self.mr(var mem_r, var out, "leaq", based(rn, offset), rd);
 }
 
+fn fold_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock, index: i64, load: MInst, user: MInst, restore: array::Array<i64>, live_after: i64) -> bool {
+    if (live_after & reg_bit(load.rd)) != 0 and !(writes_rd(user.op) and user.rd == load.rd) {
+        return false;
+    }
+    var at = amd.mem(func, load.rn, load.imm, load.slot);
+    if load.op == MOp::LoadIdx {
+        if load.imm < 0 or load.imm > 3 or !fits_i32(load.disp) {
+            return false;
+        }
+        at = indexed(load.rn, load.rm, load.imm);
+        at.disp = load.disp;
+    }
+    if !fits_i32(at.disp) or (load.rd == user.rn and load.rd == user.rm) {
+        return false;
+    }
+    if user.op == MOp::FCmp {
+        let orient = float_orientation(block, index + 1);
+        let memory_source = if orient == 2 { user.rn } else { user.rm };
+        if orient == 0 or (memory_source != load.rd and !(orient == 3 and user.rn == load.rd)) or
+            load.width != user.width or load.signed {
+            return false;
+        }
+        var k = index + 2;
+        while restore.get(k) |producer| {
+            if producer == index + 1 {
+                return false;
+            }
+            if block.insts.at(k) |inst| {
+                if sets_flags(inst.op) {
+                    break;
+                }
+            }
+            k = k + 1;
+        }
+        let other = if user.rn == load.rd { user.rm } else { user.rn };
+        let dest = amd.xmm_source(var mem_r, var out, other, user.width, 15);
+        let mnemonic = if user.width == 8 { "ucomisd" } else { "ucomiss" };
+        amd.float_mx(var mem_r, var out, mnemonic, user.width, at, dest);
+        amd.fcmp = orient;
+        amd.zf = -1;
+        return true;
+    }
+    if user.op == MOp::FBin and (load.width == user.width or (load.width == 8 and user.width == 4)) and !load.signed {
+        let commute = user.imm == float_add() or user.imm == float_mul();
+        if user.rm != load.rd and (!commute or user.rn != load.rd) {
+            return false;
+        }
+        let other = if user.rm == load.rd { user.rn } else { user.rm };
+        let dest = amd.xmm_dest(user.rd);
+        amd.xmm_into(var mem_r, var out, other, dest, user.width);
+        amd.float_mx(var mem_r, var out, float_binary_mnemonic(user.imm), user.width, at, dest);
+        amd.xmm_result(var mem_r, var out, dest, user.rd, user.width);
+        amd.zf = -1;
+        return true;
+    }
+    if load.width != 8 or is_float_reg(load.rd) {
+        return false;
+    }
+    let mnemonic = match user.op {
+        Sub => "subq",
+        And => "andq",
+        Orr => "orq",
+        Eor => "xorq",
+        Mul => "imulq",
+        _ => "",
+    };
+    if mem::len(mnemonic) == 0 or (user.rm != load.rd and (user.op == MOp::Sub or user.rn != load.rd)) {
+        return false;
+    }
+    let other = if user.rm == load.rd { user.rn } else { user.rm };
+    if is_zr(other) or (user.rd != other and (user.rd == at.base or user.rd == at.index)) {
+        return false;
+    }
+    amd.mov(var mem_r, var out, other, user.rd);
+    amd.mr(var mem_r, var out, mnemonic, at, user.rd);
+    amd.zf = if user.op == MOp::Mul { -1 } else { user.rd };
+    return true;
+}
+
+fn byte_compare_gap(var mem_r: mem::Region, block: MBlock, copies: array::Array<Copy>, var reads_buf: array::Array<i64>, load_index: i64, compare_index: i64, reg: i64) -> bool {
+    let mask = reg_bit(reg);
+    for load_index + 1..compare_index |index| {
+        let inst = block.insts.get_or_panic(index);
+        if clobbers_flags(inst) or sets_flags(inst.op) or reads_flags(inst.op) or
+            ((machine_defs(inst) | machine_uses(var mem_r, inst, copies, var reads_buf)) & mask) != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn (var self: Amd) branch_mem_compare(var mem_r: mem::Region, var out: Out, func: MFunction, load: MInst, cmp: MInst, cond: Cond) -> bool {
     if (load.op != MOp::Load and load.op != MOp::LoadIdx) or load.rd < 0 or load.rd >= 30 {
         return false;
@@ -1523,9 +1755,14 @@ fn (var self: Amd) branch_mem_compare(var mem_r: mem::Region, var out: Out, func
         if !memory_on_left or !fits_i32(cmp.imm) {
             return false;
         }
-        if load.width != 8 and ((cond != Cond::Eq and cond != Cond::Ne) or load.signed or
-            cmp.imm < 0 or cmp.imm >= (1 << (8 * load.width))) {
-            return false;
+        if load.width != 8 {
+            if load.signed or cmp.imm < 0 or cmp.imm >= (1 << (8 * load.width)) {
+                return false;
+            }
+            if cond != Cond::Eq and cond != Cond::Ne and cond != Cond::Lo and cond != Cond::Ls and
+                cond != Cond::Hi and cond != Cond::Hs {
+                return false;
+            }
         }
     } else if cmp.op == MOp::Cmp {
         if memory_on_left {
@@ -1916,16 +2153,19 @@ fn (self: Amd) float_mx(var mem_r: mem::Region, var out: Out, mnemonic: []u8, wi
     return out.obj.x86_float_mx(var mem_r, mnemonic, width, self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, self.xmm_number(xmm));
 }
 
+fn float_binary_mnemonic(kind: i64) -> []u8 {
+    if kind == float_add() { return "add"; }
+    if kind == float_sub() { return "sub"; }
+    if kind == float_mul() { return "mul"; }
+    if kind == float_div() { return "div"; }
+    if kind == float_min() { return "min"; }
+    if kind == float_max() { return "max"; }
+    return "unknown float binary op";
+}
+
 fn (self: Amd) float_binary(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
-    var mnemonic = "div";
+    let mnemonic = float_binary_mnemonic(inst.imm);
     let commutative = inst.imm == float_add() or inst.imm == float_mul();
-    if inst.imm == float_add() {
-        mnemonic = "add";
-    } else if inst.imm == float_sub() {
-        mnemonic = "sub";
-    } else if inst.imm == float_mul() {
-        mnemonic = "mul";
-    }
     let width = inst.width;
     if commutative and is_float_reg(inst.rd) and is_float_reg(inst.rm) and inst.rm == inst.rd and inst.rn != inst.rd {
         let a = self.xmm_source(var mem_r, var out, inst.rn, width, 14);
@@ -1942,14 +2182,7 @@ fn (self: Amd) float_binary(var mem_r: mem::Region, var out: Out, inst: MInst) -
 }
 
 fn (self: Amd) float_binary_mem(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst, indexed_mem: bool) -> void {
-    var mnemonic = "div";
-    if inst.imm == float_add() {
-        mnemonic = "add";
-    } else if inst.imm == float_sub() {
-        mnemonic = "sub";
-    } else if inst.imm == float_mul() {
-        mnemonic = "mul";
-    }
+    let mnemonic = float_binary_mnemonic(inst.imm);
     let width = inst.width;
     let dest = self.xmm_dest(inst.rd);
     self.xmm_into(var mem_r, var out, inst.rn, dest, width);
