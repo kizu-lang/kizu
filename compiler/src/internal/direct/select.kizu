@@ -175,6 +175,8 @@ pub struct Selector {
     pub state_invokes: bool,
     pub shared_invoke_mask: i64,
     pub task_invokes: array::Array<ir::Name>,
+    direct_box_alloc: bool,
+    direct_box_free: bool,
     exports_c: bool,
     pub stacks_variadics: bool,
     fn_name: ir::Name,
@@ -227,6 +229,8 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         state_invokes: false,
         shared_invoke_mask: 0,
         task_invokes: array::new<ir::Name>(var mem_r),
+        direct_box_alloc: false,
+        direct_box_free: false,
         exports_c: false,
         stacks_variadics: true,
         fn_name: ir::empty_name(),
@@ -988,7 +992,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         self.find_ranges(var mem_r, module, node, order);
     }
     self.start_block(0);
-    if self.select_params(var mem_r, module, node.params) |failed| {
+    if self.select_params(var mem_r, module, node) |failed| {
         return move failed;
     }
     var order_index = 0;
@@ -1169,7 +1173,39 @@ fn (var self: Selector) bind_phi(var mem_r: mem::Region, module: ir::Module, nod
     }
 }
 
-fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module, params: array::Array<ir::Param>) -> ?diagnostic::Diagnostic {
+fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::FunctionNode) -> i64 {
+    let standard = arg_regs(self.arch);
+    if self.arch != Arch::Amd64 or node.params.len() < 4 or !module.optimized or module.debug_info or
+        !ir::is_empty(node.export_abi) or self.is_address_taken(node.name) or module.names.is(node.name, "main") {
+        return standard;
+    }
+    var words = 0;
+    var index = 0;
+    while node.params.get(index) |param| {
+        index = index + 1;
+        let shape = self.shapes.of(module, param.type_name);
+        if shape.class != Class::Void {
+            words = words + 1;
+            if is_slice(module, param.type_name) {
+                words = words + 1;
+            }
+        }
+        if words > 8 {
+            return standard;
+        }
+    }
+    if words <= standard {
+        return standard;
+    }
+    let result = self.shapes.of(module, node.return_type);
+    if result.class == Class::Aggregate and !is_slice(module, node.return_type) and
+        aggregate_result_words(module, node.return_type, result) == 0 {
+        return standard;
+    }
+    return 8;
+}
+
+fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> ?diagnostic::Diagnostic {
     if self.is_main {
         self.call_c(var mem_r, "kizu_runtime_init_args", 2);
         return null;
@@ -1179,9 +1215,11 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
         let sret_arg_1 = self.sret;
         self.mov(var mem_r, sret_arg_1, 8);
     }
+    let count = self.internal_arg_regs(module, node);
+    self.func.extended_args = self.arch == Arch::Amd64 and count > arg_regs(self.arch);
     var word = 0;
     var index = 0;
-    while params.get(index) |param| {
+    while node.params.get(index) |param| {
         index = index + 1;
         let shape = self.shapes.of(module, param.type_name);
         match shape.class {
@@ -1192,13 +1230,13 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
             _ => {},
         }
         if is_slice(module, param.type_name) {
-            let ptr = self.param_word(var mem_r, word);
-            let len = self.param_word(var mem_r, word + 1);
+            let ptr = self.param_word_at(var mem_r, word, count);
+            let len = self.param_word_at(var mem_r, word + 1, count);
             word = word + 2;
             self.set_val(var mem_r, param.name, pair_val(ptr, len));
             continue;
         }
-        var reg = self.param_word(var mem_r, word);
+        var reg = self.param_word_at(var mem_r, word, count);
         word = word + 1;
         if self.exports_c {
             reg = self.normalize(var mem_r, reg, shape);
@@ -1213,10 +1251,13 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
 }
 
 fn (var self: Selector) param_word(var mem_r: mem::Region, word: i64) -> i64 {
+    return self.param_word_at(var mem_r, word, arg_regs(self.arch));
+}
+
+fn (var self: Selector) param_word_at(var mem_r: mem::Region, word: i64, count: i64) -> i64 {
     let reg = self.func.new_vreg();
-    let count = arg_regs(self.arch);
     if word < count {
-        self.mov(var mem_r, reg, word);
+        self.mov(var mem_r, reg, arg_register(self.arch, word));
         return reg;
     }
     self.load(var mem_r, reg, reg_inarg(), (word - count) * 8, 8, false);
@@ -1240,8 +1281,19 @@ fn (var self: Selector) call_sym(var mem_r: mem::Region, sym: Sym, count: i64, s
     return self.inst(var mem_r, inst);
 }
 
+fn (var self: Selector) place_internal_words(var mem_r: mem::Region, module: ir::Module, callee: ir::FunctionNode, words: array::Array<i64>) -> i64 {
+    var count = arg_regs(self.arch);
+    if self.arch == Arch::Amd64 and words.len() > count and words.len() <= 8 {
+        count = self.internal_arg_regs(module, callee);
+    }
+    return self.place_words_at(var mem_r, words, count);
+}
+
 fn (var self: Selector) place_words(var mem_r: mem::Region, words: array::Array<i64>) -> i64 {
-    let count = arg_regs(self.arch);
+    return self.place_words_at(var mem_r, words, arg_regs(self.arch));
+}
+
+fn (var self: Selector) place_words_at(var mem_r: mem::Region, words: array::Array<i64>, count: i64) -> i64 {
     var index = 0;
     while words.get(index) |reg| {
         if index >= count {
@@ -1254,7 +1306,7 @@ fn (var self: Selector) place_words(var mem_r: mem::Region, words: array::Array<
         if index >= count {
             break;
         }
-        self.mov(var mem_r, index, reg);
+        self.mov(var mem_r, arg_register(self.arch, index), reg);
         index = index + 1;
     }
     let stack_words = words.len() - count;
@@ -1436,7 +1488,7 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
         slot = self.new_slot(var mem_r, shape);
     }
     let sret = if result_words == 0 { slot } else { reg_none() };
-    let count = self.place_words(var mem_r, words);
+    let count = self.place_internal_words(var mem_r, module, callee_node, words);
     if sret != reg_none() {
         self.mov(var mem_r, 8, sret);
     }

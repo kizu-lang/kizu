@@ -1,0 +1,77 @@
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+
+KIZU_SOURCE = """\
+extern "c" fn weight(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64
+
+fn direct(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    if a == 0 {
+        return b + 3 * c + 5 * d + 7 * e + 11 * f + 13 * g + 17 * h;
+    }
+    return a + direct(a - 1, c, d, e, f, g, h, b);
+}
+
+fn address_taken(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h;
+}
+
+fn apply(callback: fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64,
+    a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return callback(a, b, c, d, e, f, g, h);
+}
+
+export "c" fn exercise(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+    return direct(a, b, c, d, e, f, g, h) + apply(address_taken, a, b, c, d, e, f, g, h)
+        + unsafe weight(a, b, c, d, e, f, g, h);
+}
+"""
+
+
+C_SOURCE = """\
+#include <assert.h>
+#include <stdint.h>
+
+extern int64_t exercise(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+int64_t weight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
+    return 17*a + 13*b + 11*c + 7*d + 5*e + 3*f + 2*g + h;
+}
+
+int main(void) {
+    const int64_t rotated = 1 + 3 + 3*4 + 5*5 + 7*6 + 11*7 + 13*8 + 17*2;
+    const int64_t indirect = 1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 7*7 + 8*8;
+    assert(exercise(1, 2, 3, 4, 5, 6, 7, 8) ==
+           rotated + indirect + weight(1, 2, 3, 4, 5, 6, 7, 8));
+    return 0;
+}
+"""
+
+
+def verify(compiler):
+    with tempfile.TemporaryDirectory(prefix="kizu-direct-abi-") as directory:
+        work = Path(directory)
+        kizu_source = work / "abi.kizu"
+        kizu_source.write_text(KIZU_SOURCE, encoding="utf-8")
+        c_source = work / "driver.c"
+        c_source.write_text(C_SOURCE, encoding="utf-8")
+        for flags in ([], ["--opt"], ["-g"]):
+            obj = work / "abi.o"
+            binary = work / "driver"
+            subprocess.run(
+                [compiler, "build", "--target", "native", "--emit", "obj",
+                 *flags, "-o", obj, kizu_source],
+                check=True,
+            )
+            subprocess.run(
+                [os.environ.get("CC", "cc"), "-O3", c_source, obj, "-o", binary],
+                check=True,
+            )
+            subprocess.run([binary], check=True)
+
+
+if __name__ == "__main__":
+    verify(Path(sys.argv[1]).resolve())
