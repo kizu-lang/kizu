@@ -393,7 +393,7 @@ fn driver(var r: mem::Region, options: Options, arm64: bool) -> string::String {
             out.append_bytes(var r, "x86_64-w64-mingw32-");
         }
     }
-    if direct_tools(options) {
+    if options.direct {
         out.append_bytes(var r, "clang");
         return move out;
     }
@@ -579,8 +579,8 @@ fn append_toolchain_key(
             out.append_bytes(var r, "/-cpu/");
             out.append_string(var r, options.cpu);
         }
-        if direct_tools(options) {
-            out.append_bytes(var r, "/as+ld");
+        if options.direct {
+            out.append_bytes(var r, "/platform-linker-v1");
         }
         var flags = array::new<string::String>(var scratch);
         clang_optimization_flags(var scratch, options.opt, arm64, var flags);
@@ -594,19 +594,29 @@ fn append_toolchain_key(
             let flag_bytes = flag.as_bytes();
             out.append_bytes(var r, flag_bytes);
         }
-        if process::env("SDKROOT") |sdk| {
-            if mem::len(sdk) > 0 {
-                out.append_bytes(var r, "/SDKROOT=");
-                out.append_bytes(var r, sdk);
-            }
+        append_env_identity(var r, "SDKROOT", var out);
+        if options.direct {
+            append_env_identity(var r, "MACOSX_DEPLOYMENT_TARGET", var out);
+            append_env_identity(var r, "KIZU_SYSROOT", var out);
+            append_env_identity(var r, "NIX_CC", var out);
+            append_env_identity(var r, "KIZU_MINGW_ROOT", var out);
         }
+    }
+    return;
+}
+
+fn append_env_identity(var r: mem::Region, name: []u8, var out: string::String) -> void {
+    if process::env(name) |value| {
+        out.append_byte(var r, '/');
+        append_field(var r, var out, name);
+        append_field(var r, var out, value);
     }
     return;
 }
 
 pub fn clean_build_dir(io: Io, var r: mem::Region, dir: []u8) -> Error!void {
     try remove_temp_file(io, var r, dir, "runtime.c");
-    try remove_temp_file(io, var r, dir, "clang.args");
+    try remove_temp_file(io, var r, dir, "link.args");
     let found = try fs::exists(io, dir);
     if found {
         try fs::remove_dir(io, dir);
@@ -653,8 +663,8 @@ fn link(
     var command: array::Array<string::String>
 ) -> Error!?diagnostic::Diagnostic {
     let arm64 = target_is_arm64(options, host);
-    if direct_tools(options) {
-        if try link_with_tools(io, var r, dir, runtime_path, output, options, arm64, units, var command) |failed| {
+    if options.direct {
+        if try link_with_tools(io, var r, dir, runtime_path, output, pdb_name, options, arm64, units, var command) |failed| {
             try remove_unit_files(io, var r, dir, units.len());
             return move failed;
         }
@@ -895,7 +905,7 @@ fn prepare_unit(
     append_copy(var r, var command, object_bytes);
     let args_path = unit_file(var r, dir, index, ".args");
     let args_bytes = args_path.as_bytes();
-    let response = try write_response(io, var r, args_bytes, command);
+    let response = try write_response(io, var r, args_bytes, command, false, 1);
     let toolchain = driver(var r, options, arm64);
     return UnitJob { toolchain: move toolchain, response: move response, code: 0 };
 }
@@ -1166,11 +1176,7 @@ fn validate_options(
         return fail_parts(var r, "native error: --abi is not implemented yet", "", "");
     }
     let linker = options.linker.as_bytes();
-    if direct_tools(options) {
-        if validate_tools(var r, options) |failed| {
-            return move failed;
-        }
-    } else if !mem::equal_bytes(linker, "clang") {
+    if !mem::equal_bytes(linker, "clang") and !(options.direct and mem::equal_bytes(linker, "ld")) {
         return fail_parts(var r, "native error: --linker ", linker, " is not implemented yet");
     }
     if options.frameworks.at(0) |framework| {
@@ -1263,27 +1269,37 @@ fn compile_runtime(
     let name = driver(var r, options, arm64);
     command.push(var r, move name);
     clang_flags(var r, options, arm64, var command);
+    if options.direct and options.target == stdtarget::Target::NativeLinux {
+        append_copy(var r, var command, "-fPIC");
+    }
     append_copy(var r, var command, "-c");
     append_copy(var r, var command, source_bytes);
     append_copy(var r, var command, "-o");
     append_copy(var r, var command, object);
-    return spawn_clang(io, var r, dir, command);
+    return spawn_linker(io, var r, dir, command, false);
 }
 
-fn spawn_clang(
+fn spawn_linker(
     io: Io,
     var r: mem::Region,
     dir: []u8,
-    command: array::Array<string::String>
+    command: array::Array<string::String>,
+    windows: bool
 ) -> Error!?diagnostic::Diagnostic {
     region scratch(r) {
-        let args_path = fsutil::path_join(var scratch, dir, "clang.args");
+        let args_path = fsutil::path_join(var scratch, dir, "link.args");
         let args_bytes = args_path.as_bytes();
-        let response = try write_response(io, var scratch, args_bytes, command);
+        let coff_flavor = windows and explicit_linker_flavor(command);
+        let first = if coff_flavor { 3 } else { 1 };
+        let response = try write_response(io, var scratch, args_bytes, command, windows, first);
         let response_bytes = response.as_bytes();
         if command.at(0) |toolchain| {
             let linker = toolchain.as_bytes();
-            let code = try process::spawn_wait8(2, linker, response_bytes, "", "", "", "", "", "");
+            let code = if coff_flavor {
+                try process::spawn_wait8(4, linker, "-flavor", "link", response_bytes, "", "", "", "")
+            } else {
+                try process::spawn_wait8(2, linker, response_bytes, "", "", "", "", "", "")
+            };
             if code != 0 {
                 return fail_linker(var r, linker, code);
             }
@@ -1292,19 +1308,33 @@ fn spawn_clang(
     return null;
 }
 
+fn explicit_linker_flavor(command: array::Array<string::String>) -> bool {
+    if command.at(1) |arg| {
+        let bytes = arg.as_bytes();
+        return mem::equal_bytes(bytes, "-flavor");
+    }
+    return false;
+}
+
 fn write_response(
     io: Io,
     var r: mem::Region,
     args_path: []u8,
-    command: array::Array<string::String>
+    command: array::Array<string::String>,
+    windows: bool,
+    first: i64
 ) -> Error!string::String {
     region scratch(r) {
         var words = string::new(var scratch);
-        var index = 1;
+        var index = first;
         while command.at(index) |part| {
             index = index + 1;
             let bytes = part.as_bytes();
-            append_quoted_word(var scratch, var words, bytes);
+            if windows {
+                append_windows_response_word(var scratch, var words, bytes);
+            } else {
+                append_quoted_word(var scratch, var words, bytes);
+            }
             words.append_byte(var scratch, '\n');
         }
         let words_bytes = words.as_bytes();
@@ -1529,7 +1559,7 @@ fn run_clang(
     if !object {
         link_flags(var r, options, var command);
     }
-    if try spawn_clang(io, var r, dir, command) |failed| {
+    if try spawn_linker(io, var r, dir, command, false) |failed| {
         return move failed;
     }
     if !mem::equal_bytes(linked_bytes, output) {

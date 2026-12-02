@@ -2,14 +2,10 @@ import compiler::internal::diagnostic;
 import compiler::internal::fsutil;
 import compiler::internal::stdtarget;
 import std::array;
+import std::fs;
 import std::mem;
 import std::process;
 import std::string;
-
-fn direct_tools(options: Options) -> bool {
-    let linker = options.linker.as_bytes();
-    return mem::equal_bytes(linker, "ld");
-}
 
 fn link_with_tools(
     io: Io,
@@ -17,6 +13,7 @@ fn link_with_tools(
     dir: []u8,
     runtime_path: []u8,
     output: []u8,
+    pdb_name: []u8,
     options: Options,
     arm64: bool,
     units: array::Array<string::String>,
@@ -24,6 +21,35 @@ fn link_with_tools(
 ) -> Error!?diagnostic::Diagnostic {
     var objects = array::new<string::String>(var r);
     try direct_inputs(io, var r, dir, runtime_path, options, units, var objects);
+    append_copy(var r, var objects, runtime_path);
+    let emit = options.emit.as_bytes();
+    let relocatable = mem::equal_bytes(emit, "obj");
+    if options.target == stdtarget::Target::NativeDarwin {
+        if try darwin_link_command(io, var r, output, options, arm64, relocatable, objects, var command) |failed| {
+            return move failed;
+        }
+    } else if options.target == stdtarget::Target::NativeWindows {
+        if try windows_link_command(io, var r, output, pdb_name, options, relocatable, objects, var command) |failed| {
+            return move failed;
+        }
+    } else {
+        if try linux_link_command(io, var r, output, options, arm64, relocatable, objects, var command) |failed| {
+            return move failed;
+        }
+    }
+    return spawn_linker(io, var r, dir, command, options.target == stdtarget::Target::NativeWindows);
+}
+
+fn darwin_link_command(
+    io: Io,
+    var r: mem::Region,
+    output: []u8,
+    options: Options,
+    arm64: bool,
+    relocatable: bool,
+    objects: array::Array<string::String>,
+    var command: array::Array<string::String>
+) -> Error!?diagnostic::Diagnostic {
     var sdk = string::new(var r);
     if try sdk_root(var r, var sdk) |failed| {
         return move failed;
@@ -32,9 +58,7 @@ fn link_with_tools(
     if try sdk_version(io, var r, sdk, var version) |failed| {
         return move failed;
     }
-    append_copy(var r, var command, "ld");
-    let emit = options.emit.as_bytes();
-    let relocatable = mem::equal_bytes(emit, "obj");
+    append_copy(var r, var command, "/usr/bin/ld");
     if !relocatable and !options.opt {
         append_copy(var r, var command, "-no_deduplicate");
     }
@@ -48,7 +72,8 @@ fn link_with_tools(
     append_copy(var r, var command, "-platform_version");
     append_copy(var r, var command, "macos");
     let version_bytes = version.as_bytes();
-    append_copy(var r, var command, version_bytes);
+    let deployment = process::env("MACOSX_DEPLOYMENT_TARGET") orelse version_bytes;
+    append_copy(var r, var command, deployment);
     append_copy(var r, var command, version_bytes);
     append_copy(var r, var command, "-syslibroot");
     let sdk_bytes = sdk.as_bytes();
@@ -64,19 +89,62 @@ fn link_with_tools(
     if relocatable {
         append_copy(var r, var command, "-r");
     }
-    var object_index = 0;
-    while objects.at(object_index) |object| {
-        object_index = object_index + 1;
-        let object_bytes = object.as_bytes();
-        append_copy(var r, var command, object_bytes);
-    }
-    append_copy(var r, var command, runtime_path);
+    append_args(var r, objects, var command);
     if !relocatable {
         append_copy(var r, var command, "-reproducible");
         link_libraries(var r, options, var command);
         append_copy(var r, var command, "-lSystem");
     }
-    return spawn_clang(io, var r, dir, command);
+    return null;
+}
+
+fn append_args(var r: mem::Region, args: array::Array<string::String>, var out: array::Array<string::String>) -> void {
+    var index = 0;
+    while args.at(index) |arg| {
+        index = index + 1;
+        let bytes = arg.as_bytes();
+        append_copy(var r, var out, bytes);
+    }
+    return;
+}
+
+fn append_joined_arg(var r: mem::Region, prefix: []u8, value: []u8, var out: array::Array<string::String>) -> void {
+    var arg = string::from_bytes(var r, prefix);
+    arg.append_bytes(var r, value);
+    return out.push(var r, move arg);
+}
+
+fn append_file_arg(var r: mem::Region, dir: []u8, file: []u8, var out: array::Array<string::String>) -> void {
+    let arg = fsutil::path_join(var r, dir, file);
+    return out.push(var r, move arg);
+}
+
+fn has_file(io: Io, var r: mem::Region, dir: []u8, file: []u8) -> Error!bool {
+    region scratch(r) {
+        let candidate = fsutil::path_join(var scratch, dir, file);
+        let bytes = candidate.as_bytes();
+        return fs::exists(io, bytes);
+    }
+}
+
+fn find_on_path(io: Io, var r: mem::Region, file: []u8, windows: bool, var out: string::String) -> Error!bool {
+    let search = process::env("PATH") orelse "";
+    let separator = if windows { ';' } else { ':' };
+    var start = 0;
+    while start < mem::len(search) {
+        var end = start;
+        while end < mem::len(search) and search[end] != separator {
+            end = end + 1;
+        }
+        let dir = search[start..end];
+        start = end + 1;
+        if mem::len(dir) > 0 and try has_file(io, var r, dir, file) {
+            let candidate = fsutil::path_join(var r, dir, file);
+            out.append_string(var r, candidate);
+            return true;
+        }
+    }
+    return false;
 }
 
 fn sdk_root(var r: mem::Region, var out: string::String) -> Error!?diagnostic::Diagnostic {
@@ -147,11 +215,4 @@ fn link_libraries(var r: mem::Region, options: Options, var out: array::Array<st
         }
     }
     return;
-}
-
-fn validate_tools(var r: mem::Region, options: Options) -> ?diagnostic::Diagnostic {
-    if options.target != stdtarget::Target::NativeDarwin or !options.direct {
-        return fail_parts(var r, "native error: --linker ld links a Darwin build of --backend direct", "", "");
-    }
-    return null;
 }
