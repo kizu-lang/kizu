@@ -9,7 +9,6 @@ import compiler::internal::fsutil;
 import compiler::internal::ir;
 import compiler::internal::lexer;
 import compiler::internal::lint;
-import compiler::internal::llvm;
 import compiler::internal::manifest;
 import compiler::internal::msl;
 import compiler::internal::native;
@@ -113,7 +112,7 @@ fn main() -> CliError!process::ExitStatus {
             return exit_of(code);
         }
         if mem::equal_bytes(command, "ir") {
-            let code = try opt_file_command(io, var r, lib_dir_bytes, next + 1, count, Output::Ir);
+            let code = try ir_command(io, var r, lib_dir_bytes, next + 1, count);
             return exit_of(code);
         }
         if mem::equal_bytes(command, "run") {
@@ -250,7 +249,6 @@ fn exit_of(code: i64) -> process::ExitStatus {
 
 enum Output {
     Ir,
-    Llvm,
     Wasm,
     WasmBinary,
     WasmBrowser,
@@ -332,25 +330,24 @@ fn keep_native_roots(
     return null;
 }
 
-fn opt_file_command(
+fn ir_command(
     io: Io,
     var r: mem::Region,
     lib_dir: []u8,
     start: i64,
-    count: i64,
-    output: Output
+    count: i64
 ) -> CliError!i64 {
     if count - start == 1 {
         let only = try process::arg(start);
         if !mem::equal_bytes(only, "--opt") {
-            return lower_target(io, var r, lib_dir, only, false, output, "");
+            return lower_target(io, var r, lib_dir, only, false, Output::Ir, "");
         }
     }
     if count - start == 2 {
         let flag = try process::arg(start);
         if mem::equal_bytes(flag, "--opt") {
             let target = try process::arg(start + 1);
-            return lower_target(io, var r, lib_dir, target, true, output, "");
+            return lower_target(io, var r, lib_dir, target, true, Output::Ir, "");
         }
     }
     try usage(io);
@@ -359,16 +356,16 @@ fn opt_file_command(
 }
 
 fn build_command(io: Io, var r: mem::Region, lib_dir: []u8, next: i64, count: i64) -> CliError!i64 {
-    if count - next < 3 {
+    if count - next < 2 {
         try usage(io);
         try io::write_stderr_line(io, "error: invalid build command");
         return 1;
     }
     let kind = try process::arg(next + 1);
-    if mem::equal_bytes(kind, "--emit-llvm") {
-        return opt_file_command(io, var r, lib_dir, next + 2, count, Output::Llvm);
+    if mem::equal_bytes(kind, "--emit-llvm") or mem::equal_bytes(kind, "--thinlto") {
+        return removed_llvm_backend(io);
     }
-    if !mem::equal_bytes(kind, "--target") {
+    if count - next < 3 or !mem::equal_bytes(kind, "--target") {
         try usage(io);
         try io::write_stderr_line(io, "error: invalid build command");
         return 1;
@@ -626,17 +623,16 @@ fn version_command(io: Io, next: i64, count: i64) -> CliError!i64 {
 
 fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "usage: kizu <parse|run|check|test> <file> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu run [-g] [--backend direct|llvm] <file|package> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct|llvm] <file|package> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct|llvm] [--triple T] -o file <file|package>");
+    try io::write_stderr_line(io, "usage: kizu run [-g] [--backend direct] <file|package> [-- args...]");
+    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct] <file|package> [-- args...]");
+    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct] [--triple T] -o file <file|package>");
     try io::write_stderr_line(io, "usage: kizu init [path]");
     try io::write_stderr_line(io, "usage: kizu lsp");
     try io::write_stderr_line(io, "usage: kizu fmt [--write|--check] <file>...");
     try io::write_stderr_line(io, "usage: kizu lint [--fix] <file|dir|package>...");
     try io::write_stderr_line(io, "usage: kizu ir [--opt] <file>");
-    try io::write_stderr_line(io, "usage: kizu build --emit-llvm [--opt] <file>");
-    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--backend direct|llvm] [native-options] <file>");
-    try io::write_stderr_line(io, "       -g emits source lines and function names (DWARF on Linux and macOS, PDB via LLVM on Windows)");
+    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--backend direct] [native-options] <file>");
+    try io::write_stderr_line(io, "       -g emits source lines and function names (DWARF on Linux and macOS, CodeView and PDB on Windows)");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi [--emit wat] [--opt] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi --emit wasm -o file [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser [--emit wat] [--opt] [-o file] <file|package>");
@@ -1824,19 +1820,6 @@ fn lower_target(
                         try fs::write_file(io, output_file, word_bytes);
                         return 0;
                     }
-                    if output == Output::Llvm {
-                        keep_target_program(
-                            var r, var lowerer.module, "c"
-                        );
-                        var text = string::new(var r);
-                        if llvm::emit(var r, var lowerer.module, var text) |failed| {
-                            try report(io, var r, loader.sources, failed);
-                            return 1;
-                        }
-                        let text_bytes = text.as_bytes();
-                        try io::write_stdout_line(io, text_bytes);
-                        return 0;
-                    }
                     keep_target_program(var r, var lowerer.module, "c");
                     let rendered = ir::render_in_region(var r, lowerer.module);
                     let rendered_bytes = rendered.as_bytes();
@@ -2010,17 +1993,12 @@ fn default_native_options(var r: mem::Region) -> native::Options {
         output: string::new(var r),
         target: stdtarget::host(),
         triple: string::new(var r),
-        cpu: string::new(var r),
         abi: string::new(var r),
         libc: string::from_bytes(var r, "on"),
         runtime: string::from_bytes(var r, "hosted"),
         emit: string::from_bytes(var r, "exe"),
-        linker: string::from_bytes(var r, "clang"),
         opt: false,
         debug_info: false,
-        thinlto: false,
-        direct: false,
-        own_backend: true,
         libraries: array::new<string::String>(var r),
         frameworks: array::new<string::String>(var r),
         library_search: array::new<string::String>(var r),
@@ -2109,6 +2087,9 @@ fn run_command(io: Io, var r: mem::Region, lib_dir: []u8, next: i64, count: i64)
             path_index = path_index + 1;
             continue;
         }
+        if mem::equal_bytes(flag, "--thinlto") {
+            return removed_llvm_backend(io);
+        }
         if mem::equal_bytes(flag, "--backend") {
             var backend = string::new(var r);
             path_index = try take_flag_value(io, var r, path_index + 1, count, "--backend", var backend);
@@ -2116,7 +2097,7 @@ fn run_command(io: Io, var r: mem::Region, lib_dir: []u8, next: i64, count: i64)
                 return 1;
             }
             let backend_bytes = backend.as_bytes();
-            if !try select_backend(io, var r, backend_bytes, var options) {
+            if !try accept_backend(io, var r, backend_bytes) {
                 return 1;
             }
             continue;
@@ -2170,6 +2151,9 @@ fn test_command(io: Io, var r: mem::Region, lib_dir: []u8, next: i64, count: i64
             try io::write_stderr_line(io, text);
             return 1;
         }
+        if mem::equal_bytes(flag, "--thinlto") {
+            return removed_llvm_backend(io);
+        }
         if mem::equal_bytes(flag, "--backend") {
             var backend = string::new(var r);
             path_index = try take_flag_value(io, var r, path_index + 1, count, "--backend", var backend);
@@ -2177,7 +2161,7 @@ fn test_command(io: Io, var r: mem::Region, lib_dir: []u8, next: i64, count: i64
                 return 1;
             }
             let backend_bytes = backend.as_bytes();
-            if !try select_backend(io, var r, backend_bytes, var options) {
+            if !try accept_backend(io, var r, backend_bytes) {
                 return 1;
             }
             continue;
@@ -2471,8 +2455,7 @@ fn parse_native_build_args(
             continue;
         }
         if mem::equal_bytes(arg, "--thinlto") {
-            options.thinlto = true;
-            continue;
+            return removed_llvm_backend(io);
         }
         if mem::equal_bytes(arg, "--backend") {
             var backend = string::new(var r);
@@ -2481,7 +2464,7 @@ fn parse_native_build_args(
                 return 1;
             }
             let backend_bytes = backend.as_bytes();
-            if !try select_backend(io, var r, backend_bytes, var options) {
+            if !try accept_backend(io, var r, backend_bytes) {
                 return 1;
             }
             continue;
@@ -2495,13 +2478,6 @@ fn parse_native_build_args(
         }
         if mem::equal_bytes(arg, "--triple") {
             index = try take_flag_value(io, var r, index, count, "--triple", var options.triple);
-            if index < 0 {
-                return 1;
-            }
-            continue;
-        }
-        if mem::equal_bytes(arg, "--cpu") {
-            index = try take_flag_value(io, var r, index, count, "--cpu", var options.cpu);
             if index < 0 {
                 return 1;
             }
@@ -2535,13 +2511,6 @@ fn parse_native_build_args(
             }
             continue;
         }
-        if mem::equal_bytes(arg, "--linker") {
-            index = try take_flag_value(io, var r, index, count, "--linker", var options.linker);
-            if index < 0 {
-                return 1;
-            }
-            continue;
-        }
         if path.len() > 0 {
             try usage(io);
             try io::write_stderr_line(io, "error: invalid command arguments");
@@ -2562,20 +2531,21 @@ fn parse_native_build_args(
     return 0;
 }
 
-fn select_backend(io: Io, var r: mem::Region, name: []u8, var options: native::Options) -> CliError!bool {
-    options.own_backend = false;
+fn removed_llvm_backend(io: Io) -> CliError!i64 {
+    try io::write_stderr_line(io, "error: the LLVM backend was removed; Kizu uses the native direct backend");
+    return 1;
+}
+
+fn accept_backend(io: Io, var r: mem::Region, name: []u8) -> CliError!bool {
     if mem::equal_bytes(name, "direct") {
-        options.direct = true;
         return true;
     }
     if mem::equal_bytes(name, "llvm") {
-        options.direct = false;
-        return true;
+        let _ = try removed_llvm_backend(io);
+        return false;
     }
     if mem::equal_bytes(name, "asm") {
-        try io::write_stderr_line(
-            io, "error: --backend asm (assembly text) was removed; --backend direct takes a Darwin or Linux arm64, Linux or Windows x86_64, or Darwin x86_64 with -g"
-        );
+        try io::write_stderr_line(io, "error: --backend asm (assembly text) was removed; use --backend direct");
         return false;
     }
     try usage(io);
@@ -2618,9 +2588,6 @@ fn default_native_output(var r: mem::Region, path: []u8, emit: []u8, var out: st
     out.append_bytes(var r, name);
     if mem::equal_bytes(emit, "obj") {
         out.append_bytes(var r, ".o");
-    }
-    if mem::equal_bytes(emit, "llvm") {
-        out.append_bytes(var r, ".ll");
     }
     if mem::equal_bytes(emit, "unit-obj") {
         out.append_bytes(var r, ".o");
@@ -2757,10 +2724,6 @@ fn native_target_with(
         }
     }
     options.target = build_target;
-    if try native::validate_thinlto(var r, options) |failed| {
-        try report(io, var r, loader.sources, failed);
-        return 1;
-    }
     let lowering = try lower_native(io, var r, var loader, target, command, options, seed, build_target);
     match lowering {
         Failed(code) => return code,
@@ -2777,72 +2740,32 @@ fn native_target_with(
                 return 1;
             }
             let darwin = build_target == stdtarget::Target::NativeDarwin;
-            var arch = llvm::Arch::Other;
-            if build_target == stdtarget::Target::NativeWindows {
-                if native::target_is_x86_64(options, host) {
-                    arch = llvm::Arch::X86_64Windows;
-                }
-            } else if native::target_is_arm64(options, host) {
-                arch = llvm::Arch::Arm64;
-            } else if native::target_is_x86_64(options, host) {
-                arch = llvm::Arch::X86_64;
-            }
-            var split = llvm::Split::PerModule;
-            if options.thinlto {
-                split = llvm::Split::PerModuleLTO;
-            } else if options.opt {
-                split = llvm::Split::Whole;
-            }
-            var units = array::new<string::String>(var r);
             let linux = build_target == stdtarget::Target::NativeLinux;
             let windows = build_target == stdtarget::Target::NativeWindows;
-            let arm = (darwin or linux) and arch == llvm::Arch::Arm64;
-            let amd = (linux or (darwin and options.debug_info)) and arch == llvm::Arch::X86_64;
-            let amd_windows = windows and arch == llvm::Arch::X86_64Windows;
-            if options.own_backend and ((darwin and arm) or amd or amd_windows) and
-                !(options.debug_info and (options.thinlto or options.cpu.len() > 0)) {
-                options.direct = true;
-            }
-            if options.direct and options.thinlto {
-                try io::write_stderr_line(io, "error: --thinlto optimizes LLVM bitcode in the link; build with --backend llvm");
+            var arch = direct::Arch::Arm64;
+            if native::target_is_x86_64(options, host) and (windows or linux or darwin) {
+                if windows {
+                    arch = direct::Arch::Amd64Windows;
+                } else {
+                    arch = direct::Arch::Amd64;
+                }
+            } else if !native::target_is_arm64(options, host) or !(darwin or linux) {
+                try io::write_stderr_line(io, "error: the native direct backend supports macOS and Linux arm64 or x86_64, and Windows x86_64");
                 return 1;
             }
-            if options.direct and options.cpu.len() > 0 {
-                try io::write_stderr_line(io, "error: --cpu tunes LLVM code generation; build with --backend llvm");
-                return 1;
+            var format = direct::Format::MachO;
+            if linux {
+                format = direct::Format::Elf;
+            } else if windows {
+                format = direct::Format::Coff;
             }
-            if options.direct {
-                if !arm and !amd and !amd_windows {
-                    try io::write_stderr_line(io, "error: --backend direct needs a Darwin or Linux arm64, Linux or Windows x86_64, or Darwin x86_64 with -g");
-                    return 1;
-                }
-                var direct_arch = direct::Arch::Arm64;
-                if amd {
-                    direct_arch = direct::Arch::Amd64;
-                } else if amd_windows {
-                    direct_arch = direct::Arch::Amd64Windows;
-                }
-                var format = direct::Format::MachO;
-                if linux {
-                    format = direct::Format::Elf;
-                } else if windows {
-                    format = direct::Format::Coff;
-                }
-                var object = string::new(var r);
-                if try emit_direct_object(io, var r, lowered.module, loader.sources, direct_arch, format, var options, var object) |failed| {
-                    try report(io, var r, loader.sources, failed);
-                    return 1;
-                }
-                units.push(var r, move object);
-            } else {
-                let cpu = options.cpu.as_bytes();
-                if try emit_unit_texts(var r, var lowered.module, loader.sources, options, arch, cpu, split, var units) |failed| {
-                    try report(io, var r, loader.sources, failed);
-                    return 1;
-                }
+            var object = string::new(var r);
+            if try emit_direct_object(io, var r, lowered.module, loader.sources, arch, format, var options, var object) |failed| {
+                try report(io, var r, loader.sources, failed);
+                return 1;
             }
             if options.output.len() > 0 {
-                if try native::build(io, var r, var temps, options, host, units, lowered.std_errors.sets) |failed| {
+                if try native::build(io, var r, var temps, options, host, object, lowered.std_errors.sets) |failed| {
                     try report(io, var r, loader.sources, failed);
                     return 1;
                 }
@@ -2852,7 +2775,7 @@ fn native_target_with(
             }
             var exe = string::new(var r);
             var exe_key = string::new(var r);
-            if try native::executable_with_key(io, var r, var temps, options, host, units, lowered.std_errors.sets, var exe, var exe_key) |failed| {
+            if try native::executable_with_key(io, var r, var temps, options, host, object, lowered.std_errors.sets, var exe, var exe_key) |failed| {
                 try report(io, var r, loader.sources, failed);
                 return 1;
             }
@@ -2920,33 +2843,6 @@ fn emit_direct_object(
     let blob_bytes = blob.as_bytes();
     try fs::write_file(io, scratch, blob_bytes);
     try cache.finish_artifact(io, var r, pending);
-    return null;
-}
-
-fn emit_unit_texts(
-    var r: mem::Region,
-    var module: ir::Module,
-    sources: source::SourceMap,
-    options: native::Options,
-    arch: llvm::Arch,
-    cpu: []u8,
-    split: llvm::Split,
-    var texts: array::Array<string::String>
-) -> CliError!?diagnostic::Diagnostic {
-    var units = array::new<llvm::Unit>(var r);
-    let darwin = options.target == stdtarget::Target::NativeDarwin;
-    let windows = options.target == stdtarget::Target::NativeWindows;
-    let debug_target = llvm::DebugTarget { windows: windows, optimized: options.opt };
-    if llvm::emit_units_for_cpu(var r, var module, sources, debug_target, darwin, arch, cpu, split, var units) |failed| {
-        return move failed;
-    }
-    var index = 0;
-    while units.at(index) |unit| {
-        index = index + 1;
-        var text = string::new(var r);
-        text.append_string(var r, unit.text);
-        texts.push(var r, move text);
-    }
     return null;
 }
 

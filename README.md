@@ -36,41 +36,41 @@ and another way under `build` -- there is one lowering, not two.
 What a program is *supposed* to do is written at the end of the program itself,
 not in any one execution path.
 
-| Feature | Examples | check | run | llvm | wasm | wasm-opt | wasm-bin | browser |
-| --- | ---: | :--: | :--: | :--: | :--: | :--: | :--: | :--: |
-| fn / let / struct / literals (byte literals) | 57 | ✅ | ✅ | ✅ | 56/57 | 56/57 | 56/57 | 55/57 |
-| arithmetic / bitwise / float | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| while / break / continue / for / label | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| if / match | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 18/21 |
-| enum / union | 21 | ✅ | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 17/21 |
-| typed error union `E!T` / try / errdefer | 62 | ✅ | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
-| optional `?T` / orelse / capture | 30 | ✅ | ✅ | ✅ | 29/30 | 29/30 | 29/30 | 27/30 |
-| MVS (`let` / `var` / `move`) / `with` | 75 | ✅ | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
-| `region` / `resource` | 10 | ✅ | ✅ | ✅ | 9/10 | 9/10 | 9/10 | 9/10 |
-| deinit / defer | 25 | ✅ | ✅ | ✅ | 24/25 | 24/25 | 24/25 | 24/25 |
-| arena / handle | 10 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| comptime / reflection | 20 | ✅ | ✅ | ✅ | 18/20 | 18/20 | 18/20 | 18/20 |
-| cast / slice / stack buffer / box | 25 | ✅ | ✅ | ✅ | 23/25 | 23/25 | 23/25 | 23/25 |
-| unsafe / raw pointer / extern C | 18 | ✅ | ✅ | ✅ | 2/18 | 2/18 | 2/18 | 2/18 |
-| std::array | 28 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::string | 32 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::map | 17 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 16/17 |
-| std::mem / allocator | 22 | ✅ | ✅ | ✅ | 21/22 | 21/22 | 21/22 | 20/22 |
-| std::json | 18 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | 15/18 |
-| std::compress | 3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::sort | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::machine | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::float | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::math | 5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::rand | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::time | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::date | 2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::fmt | 7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::testing | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::fs / path / io / process | 35 | ✅ | ✅ | ✅ | 14/35 | 14/35 | 14/35 | 4/35 |
-| std::net / http | 24 | ✅ | ✅ | ✅ | 4/24 | 4/24 | 4/24 | 4/24 |
-| async / coro | 2 | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| std::thread | 3 | ✅ | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Feature | Examples | check | run | wasm | wasm-opt | wasm-bin | browser |
+| --- | ---: | :--: | :--: | :--: | :--: | :--: | :--: |
+| fn / let / struct / literals (byte literals) | 57 | ✅ | ✅ | 56/57 | 56/57 | 56/57 | 55/57 |
+| arithmetic / bitwise / float | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| while / break / continue / for / label | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| if / match | 21 | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 18/21 |
+| enum / union | 21 | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 17/21 |
+| typed error union `E!T` / try / errdefer | 62 | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
+| optional `?T` / orelse / capture | 30 | ✅ | ✅ | 29/30 | 29/30 | 29/30 | 27/30 |
+| MVS (`let` / `var` / `move`) / `with` | 75 | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
+| `region` / `resource` | 10 | ✅ | ✅ | 9/10 | 9/10 | 9/10 | 9/10 |
+| deinit / defer | 25 | ✅ | ✅ | 24/25 | 24/25 | 24/25 | 24/25 |
+| arena / handle | 10 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| comptime / reflection | 20 | ✅ | ✅ | 18/20 | 18/20 | 18/20 | 18/20 |
+| cast / slice / stack buffer / box | 25 | ✅ | ✅ | 23/25 | 23/25 | 23/25 | 23/25 |
+| unsafe / raw pointer / extern C | 18 | ✅ | ✅ | 2/18 | 2/18 | 2/18 | 2/18 |
+| std::array | 28 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::string | 32 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::map | 17 | ✅ | ✅ | ✅ | ✅ | ✅ | 16/17 |
+| std::mem / allocator | 22 | ✅ | ✅ | 21/22 | 21/22 | 21/22 | 20/22 |
+| std::json | 18 | ✅ | ✅ | ✅ | ✅ | ✅ | 15/18 |
+| std::compress | 3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::sort | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::machine | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::float | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::math | 5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::rand | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::time | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::date | 2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::fmt | 7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::testing | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
+| std::fs / path / io / process | 35 | ✅ | ✅ | 14/35 | 14/35 | 14/35 | 4/35 |
+| std::net / http | 24 | ✅ | ✅ | 4/24 | 4/24 | 4/24 | 4/24 |
+| async / coro | 2 | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
+| std::thread | 3 | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
 
 `✅` means every example in the row passes, a fraction means only some do, and
 `❌` means none do. A row counts every example that declares one of its feature
@@ -78,11 +78,9 @@ tags, so an example appears in more than one row. `run`, `wasm`,
 `wasm-opt`, `wasm-bin`, and `browser` are judged on the program's output: `run`
 executes the native build; `wasm` and `wasm-opt` load the default and optimized
 WAT with `wasmtime`; `wasm-bin` loads the binary module there; `browser` loads
-the browser binary with the JavaScript host adapter. `llvm` is judged on whether
-lowering succeeded, because `run` already builds the native target from the
-same text.
+the browser binary with the JavaScript host adapter.
 
-Every runnable example passes `check`, `run`, and `llvm`. The Wasm routes have
+Every runnable example passes `check` and `run`. The Wasm routes have
 no lowering failure. What they refuse is a capability the target does not
 have -- `std::net`, extern C, evented I/O, coroutines, threads, and on the
 browser also `std::fs` and process arguments -- with an explicit
@@ -112,15 +110,11 @@ There is no interpreter. `kizu test` builds and runs test blocks the same way
 `kizu run` builds and runs `main`, so a language feature has exactly one
 implementation.
 
-`kizu run` and `kizu test` need host `clang` and libc, the same requirement the
-native build path already had. The emitted LLVM IR uses opaque pointers, so
-`clang` must be 15 or newer; clang 14 rejects it with `expected type`. no-libc /
-freestanding builds are part of the accepted build policy but are not
-implemented.
+Native builds need libc, the platform linker, and `clang` to compile the C runtime.
 
 On Windows, `kizu` itself runs natively and builds for Windows by default.
-The link goes through [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)'s
-`x86_64-w64-mingw32-clang` instead of `clang`, so put its `bin` on PATH. A
+Put [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)'s `bin` on PATH
+for the runtime compiler and COFF linker. A
 cross build from macOS or Linux uses the same llvm-mingw with
 `--triple x86_64-w64-windows-gnu`. The `.exe` uses only DLLs that ship with
 Windows 10 and later. `kizu test --triple x86_64-w64-windows-gnu -o tests.exe <package>`
@@ -226,12 +220,11 @@ just wasi-smoke      # run the wasm examples under wasmtime
 - `kizu lint <file|dir|package>...` checks comment policy: ordinary `//` comments are rejected everywhere, and `///` doc comments are allowed only as a contiguous block with no blank line directly above an external public interface outside `internal` modules.
 - `kizu init [path]` scaffolds a package.
 - `kizu ir [--opt] <file>` prints typed SSA IR.
-- `kizu build --emit-llvm [--opt] <file>` emits LLVM IR text.
 - `kizu build --target wasm32-wasi [--opt] [--emit wat] [-o <out>] <file|package>` emits WASI-compatible WAT to stdout, or to `-o` when supplied.
 - `kizu build --target wasm32-wasi [--opt] --emit wasm -o <out> <file|package>` writes a binary `.wasm`; binary output never goes to the terminal implicitly.
 - `kizu build --target wasm32-browser [--opt] [--emit wat] [-o <out>] <file|package>` emits browser-hosted WAT for inspection.
 - `kizu build --target wasm32-browser [--opt] --emit wasm -o <out> <file|package>` writes the browser `.wasm`.
-- `kizu build --target native [-g] [--backend direct|llvm] [--opt [--thinlto]] [--triple <triple>] [--cpu <cpu>] [--abi <abi>] [--libc on|off] [--runtime hosted|freestanding] [--emit exe|obj|llvm] [--linker clang] [-o <out>] <file>` links a native executable. `--thinlto` builds an `--opt` executable one unit per module, each cached as bitcode, and optimizes across them in the link with ThinLTO; it needs Apple's linker on macOS or lld on Linux, and is refused for `--emit obj` and Windows. `--backend` picks the code generator: the default is `direct` (the compiler encodes machine code and writes the object itself) on darwin-arm64, linux-amd64 and windows-amd64 and `llvm` elsewhere; `--thinlto` needs `--backend llvm` where the default is `direct`. `kizu run` and `kizu test` take `--backend` too. `-g` adds source lines and function names to native builds, runs, and tests. With `-g`, the default is `direct` on Linux and macOS x86_64 and arm64. On Windows, `-g` selects LLVM and an explicit `--backend direct -g` reports an error. Executable builds write a `.dSYM` on macOS and an adjacent `.pdb` on Windows. Linux executables contain DWARF.
+- `kizu build --target native [-g] [--backend direct] [--opt] [--triple <triple>] [--emit exe|obj|unit-obj] [-o <out>] <file>` builds a native executable with the direct backend. `kizu run` and `kizu test` also accept `--backend direct`. `-g` adds source lines and function names. macOS executables get a `.dSYM`, Windows executables get a `.pdb`, and Linux executables contain DWARF.
 - `kizu cache status` / `kizu cache prune` show and clear the local build cache.
 - `kizu import-c-header <file>` converts supported C prototypes to Kizu externs.
 - `kizu version` prints what the binary is.

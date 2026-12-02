@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import difflib
 import os
+import re
 import resource
 import signal
 from pathlib import Path
@@ -114,7 +115,9 @@ def check_case(kizu, work, case, env, generated_cases=None):
         if generated_cases is not None and len(wasi.stdout.splitlines()) != 2 * generated_cases:
             return "FAIL", f"WASI did not report {generated_cases} cases (exit {wasi.returncode})\n{wasi.stderr!r}"
         native_env = build_env | dict(binding.split("=", 1) for binding in bindings)
-        for variant, flags in (("debug", []), ("opt", ["--opt"])):
+        for variant, flags in (
+            ("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])
+        ):
             build = run(
                 [kizu, "build", "--target", "native", "--backend", "direct", *flags,
                  "-o", native, source],
@@ -129,6 +132,11 @@ def check_case(kizu, work, case, env, generated_cases=None):
             for stream in ("stdout", "stderr"):
                 expected = getattr(wasi, stream)
                 actual = getattr(direct, stream)
+                if stream == "stderr" and "-g" in flags and must_fail:
+                    actual = re.sub(
+                        rb"^(runtime error: [^\n]+) at [1-9][0-9]*:[1-9][0-9]*(?=\n)",
+                        rb"\1", actual, count=1,
+                    )
                 if expected != actual:
                     diff = difflib.diff_bytes(
                         difflib.unified_diff,
@@ -196,7 +204,7 @@ def main():
             if result != "MATCH":
                 print(f"{result} {label}: {detail}", file=sys.stderr)
                 return 1
-            print(f"WASI difftest: {label} match (direct debug and opt)")
+            print(f"WASI difftest: {label} match (native default, --opt, and -g)")
             return 0
 
         cases = list(example_cases())
@@ -214,7 +222,7 @@ def main():
                 if detail:
                     print(f"{result} {case[0]}: {detail}", file=sys.stderr)
         print(f"WASI difftest: {counts['MATCH']} example cases match "
-              f"(direct debug and opt), {counts['SKIP']} skipped, {counts['FAIL']} failed")
+              f"(native default, --opt, and -g), {counts['SKIP']} skipped, {counts['FAIL']} failed")
         return int(counts["FAIL"] != 0 or counts["MATCH"] == 0)
 
 

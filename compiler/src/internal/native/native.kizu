@@ -13,25 +13,19 @@ import std::path;
 import std::process;
 import std::sort;
 import std::string;
-import std::thread;
 
-pub error Error = buildcache::Error or process::Error or thread::Error;
+pub error Error = buildcache::Error or process::Error;
 
 pub struct Options {
     pub output: string::String,
     pub target: stdtarget::Target,
     pub triple: string::String,
-    pub cpu: string::String,
     pub abi: string::String,
     pub libc: string::String,
     pub runtime: string::String,
     pub emit: string::String,
-    pub linker: string::String,
     pub opt: bool,
     pub debug_info: bool,
-    pub thinlto: bool,
-    pub direct: bool,
-    pub own_backend: bool,
     pub libraries: array::Array<string::String>,
     pub frameworks: array::Array<string::String>,
     pub library_search: array::Array<string::String>,
@@ -46,7 +40,7 @@ pub fn build(
     var temps: fsutil::TempDirs,
     options: Options,
     host: string::String,
-    units: array::Array<string::String>,
+    object: string::String,
     sets: map::Map<[]u8, map::Map<[]u8, i64>>
 ) -> Error!?diagnostic::Diagnostic {
     if options.output.len() == 0 {
@@ -80,16 +74,14 @@ pub fn build(
     let runtime_bytes = runtime_path.as_bytes();
     let emit = options.emit.as_bytes();
     if mem::equal_bytes(emit, "unit-obj") {
-        if units.at(0) |unit| {
-            var object = string::new(var r);
-            try stamp_object(io, var r, runtime_bytes, unit, var object);
-            let object_bytes = object.as_bytes();
-            try fs::write_file(io, output, object_bytes);
-        }
+        var stamped = string::new(var r);
+        try stamp_object(io, var r, runtime_bytes, object, var stamped);
+        let object_bytes = stamped.as_bytes();
+        try fs::write_file(io, output, object_bytes);
         try clean_build_dir(io, var r, dir_bytes);
         return null;
     }
-    if try link(io, var r, var cache, dir_bytes, runtime_bytes, output, options, host, version_bytes, units, output, var command) |failed| {
+    if try link(io, var r, dir_bytes, runtime_bytes, output, options, host, object, output, var command) |failed| {
         try clean_build_dir(io, var r, dir_bytes);
         return move failed;
     }
@@ -98,27 +90,13 @@ pub fn build(
     return null;
 }
 
-pub fn executable(
-    io: Io,
-    var r: mem::Region,
-    var temps: fsutil::TempDirs,
-    options: Options,
-    host: string::String,
-    units: array::Array<string::String>,
-    sets: map::Map<[]u8, map::Map<[]u8, i64>>,
-    var out_exe: string::String
-) -> Error!?diagnostic::Diagnostic {
-    var unused_key = string::new(var r);
-    return executable_with_key(io, var r, var temps, options, host, units, sets, var out_exe, var unused_key);
-}
-
 pub fn executable_with_key(
     io: Io,
     var r: mem::Region,
     var temps: fsutil::TempDirs,
     options: Options,
     host: string::String,
-    units: array::Array<string::String>,
+    object: string::String,
     sets: map::Map<[]u8, map::Map<[]u8, i64>>,
     var out_exe: string::String,
     var out_key: string::String
@@ -136,7 +114,9 @@ pub fn executable_with_key(
     executable_cache_target(var r, cache, options, host, source_bytes, var target_spelling);
     let target_bytes = target_spelling.as_bytes();
     var digests = string::new(var r);
-    append_unit_digests(var r, cache, units, var digests);
+    with object.as_bytes() |bytes| {
+        cache.append_content_hash(var r, bytes, var digests);
+    }
     let digest_bytes = digests.as_bytes();
     let plan = try cache.get_or_build_artifact_key(
         io,
@@ -173,7 +153,7 @@ pub fn executable_with_key(
             let runtime_bytes = runtime_path.as_bytes();
             var command = array::new<string::String>(var r);
             let stored = pending.output.as_bytes();
-            if try link(io, var r, var cache, dir_bytes, runtime_bytes, scratch_bytes, options, host, version_bytes, units, stored, var command) |failed| {
+            if try link(io, var r, dir_bytes, runtime_bytes, scratch_bytes, options, host, object, stored, var command) |failed| {
                 try cache.discard_artifact(io, var r, pending);
                 try clean_build_dir(io, var r, dir_bytes);
                 return move failed;
@@ -393,11 +373,7 @@ fn driver(var r: mem::Region, options: Options, arm64: bool) -> string::String {
             out.append_bytes(var r, "x86_64-w64-mingw32-");
         }
     }
-    if options.direct {
-        out.append_bytes(var r, "clang");
-        return move out;
-    }
-    out.append_string(var r, options.linker);
+    out.append_bytes(var r, "clang");
     return move out;
 }
 
@@ -462,8 +438,6 @@ fn append_common_identity(
     }
     let triple = options.triple.as_bytes();
     append_field(var r, var out, triple);
-    let cpu = options.cpu.as_bytes();
-    append_field(var r, var out, cpu);
     let abi = options.abi.as_bytes();
     append_field(var r, var out, abi);
     let libc = options.libc.as_bytes();
@@ -472,16 +446,7 @@ fn append_common_identity(
     append_field(var r, var out, runtime);
     let emit = options.emit.as_bytes();
     append_field(var r, var out, emit);
-    let linker = options.linker.as_bytes();
-    append_field(var r, var out, linker);
     append_field(var r, var out, optimization_mode_name(options));
-    if options.direct {
-        append_field(var r, var out, "direct");
-    } else if options.own_backend {
-        append_field(var r, var out, "default");
-    } else {
-        append_field(var r, var out, "llvm");
-    }
     append_fields(var r, var out, options.libraries);
     append_fields(var r, var out, options.frameworks);
     append_fields(var r, var out, options.library_search);
@@ -509,30 +474,6 @@ fn runtime_cache_target(
     out.append_byte(var r, '/');
     out.append_bytes(var r, version);
     return;
-}
-
-fn object_cache_target(
-    var r: mem::Region,
-    options: Options,
-    host: string::String,
-    version: []u8,
-    var out: string::String
-) -> void {
-    out.append_bytes(var r, unit_artifact_name(options));
-    if options.debug_info {
-        out.append_bytes(var r, "/-g");
-    }
-    append_toolchain_key(var r, options, host, var out);
-    out.append_byte(var r, '/');
-    out.append_bytes(var r, version);
-    return;
-}
-
-fn unit_artifact_name(options: Options) -> []u8 {
-    if options.thinlto {
-        return "native-bc";
-    }
-    return "native-obj";
 }
 
 fn executable_cache_target(
@@ -575,18 +516,13 @@ fn append_toolchain_key(
             out.append_bytes(var r, "/-target/");
             out.append_string(var r, options.triple);
         }
-        if options.cpu.len() > 0 {
-            out.append_bytes(var r, "/-cpu/");
-            out.append_string(var r, options.cpu);
-        }
-        if options.direct {
-            out.append_bytes(var r, "/platform-linker-v1");
-        }
+        out.append_bytes(var r, "/platform-linker-v1");
+        append_fields(var r, var out, options.libraries);
+        append_fields(var r, var out, options.frameworks);
+        append_fields(var r, var out, options.library_search);
+        append_fields(var r, var out, options.framework_search);
         var flags = array::new<string::String>(var scratch);
         clang_optimization_flags(var scratch, options.opt, arm64, var flags);
-        thinlto_compile_flags(var scratch, options, var flags);
-        thinlto_codegen_flags(var scratch, options, arm64, var flags);
-        link_flags(var scratch, options, var flags);
         var index = 0;
         while flags.at(index) |flag| {
             index = index + 1;
@@ -595,12 +531,10 @@ fn append_toolchain_key(
             out.append_bytes(var r, flag_bytes);
         }
         append_env_identity(var r, "SDKROOT", var out);
-        if options.direct {
-            append_env_identity(var r, "MACOSX_DEPLOYMENT_TARGET", var out);
-            append_env_identity(var r, "KIZU_SYSROOT", var out);
-            append_env_identity(var r, "NIX_CC", var out);
-            append_env_identity(var r, "KIZU_MINGW_ROOT", var out);
-        }
+        append_env_identity(var r, "MACOSX_DEPLOYMENT_TARGET", var out);
+        append_env_identity(var r, "KIZU_SYSROOT", var out);
+        append_env_identity(var r, "NIX_CC", var out);
+        append_env_identity(var r, "KIZU_MINGW_ROOT", var out);
     }
     return;
 }
@@ -614,9 +548,10 @@ fn append_env_identity(var r: mem::Region, name: []u8, var out: string::String) 
     return;
 }
 
-pub fn clean_build_dir(io: Io, var r: mem::Region, dir: []u8) -> Error!void {
+fn clean_build_dir(io: Io, var r: mem::Region, dir: []u8) -> Error!void {
     try remove_temp_file(io, var r, dir, "runtime.c");
     try remove_temp_file(io, var r, dir, "link.args");
+    try remove_temp_file(io, var r, dir, "program.o");
     let found = try fs::exists(io, dir);
     if found {
         try fs::remove_dir(io, dir);
@@ -636,341 +571,23 @@ fn remove_temp_file(io: Io, var r: mem::Region, dir: []u8, name: []u8) -> Error!
     return;
 }
 
-fn remove_temp_unit_file(io: Io, var r: mem::Region, dir: []u8, index: i64, extension: []u8) -> Error!void {
-    region scratch(r) {
-        let unit_path = unit_file(var scratch, dir, index, extension);
-        let path_bytes = unit_path.as_bytes();
-        let found = try fs::exists(io, path_bytes);
-        if found {
-            try fs::remove_file(io, path_bytes);
-        }
-    }
-    return;
-}
-
 fn link(
     io: Io,
     var r: mem::Region,
-    var cache: buildcache::Cache,
     dir: []u8,
     runtime_path: []u8,
     output: []u8,
     options: Options,
     host: string::String,
-    version: []u8,
-    units: array::Array<string::String>,
+    object: string::String,
     pdb_name: []u8,
     var command: array::Array<string::String>
 ) -> Error!?diagnostic::Diagnostic {
     let arm64 = target_is_arm64(options, host);
-    if options.direct {
-        if try link_with_tools(io, var r, dir, runtime_path, output, pdb_name, options, arm64, units, var command) |failed| {
-            try remove_unit_files(io, var r, dir, units.len());
-            return move failed;
-        }
-        if try link_debug_sidecar(var r, options, output) |failed| {
-            try remove_unit_files(io, var r, dir, units.len());
-            return move failed;
-        }
-        try remove_unit_files(io, var r, dir, units.len());
-        return null;
-    }
-    var inputs = array::new<string::String>(var r);
-    if try unit_inputs(io, var r, var cache, dir, runtime_path, options, host, version, units, var inputs) |failed| {
-        try remove_unit_files(io, var r, dir, units.len());
+    if try link_with_tools(io, var r, dir, runtime_path, output, pdb_name, options, arm64, object, var command) |failed| {
         return move failed;
     }
-    let cache_dir = cache.dir.as_bytes();
-    if try run_clang(io, var r, dir, cache_dir, options, arm64, inputs, runtime_path, output, pdb_name, var command) |failed| {
-        try clean_link_inputs(io, var r, dir, options, units.len());
-        return move failed;
-    }
-    try clean_link_inputs(io, var r, dir, options, units.len());
-    return null;
-}
-
-fn unit_inputs(
-    io: Io,
-    var r: mem::Region,
-    var cache: buildcache::Cache,
-    dir: []u8,
-    runtime_path: []u8,
-    options: Options,
-    host: string::String,
-    version: []u8,
-    units: array::Array<string::String>,
-    var inputs: array::Array<string::String>
-) -> Error!?diagnostic::Diagnostic {
-    var index = 0;
-    if options.direct {
-        try direct_inputs(io, var r, dir, runtime_path, options, units, var inputs);
-        return null;
-    }
-    if options.opt and !options.thinlto and !options.debug_info {
-        while units.at(index) |unit| {
-            region scratch(r) {
-                let unit_path = try unit_text_path(io, var scratch, dir, index, options);
-                var module = string::new(var scratch);
-                module_for_linker(var scratch, options.target, version, unit, var module);
-                let path_bytes = unit_path.as_bytes();
-                let text = module.as_bytes();
-                try fs::write_file(io, path_bytes, text);
-                let item = string::from_bytes(var r, path_bytes);
-                inputs.push(var r, move item);
-            }
-            index = index + 1;
-        }
-        return null;
-    }
-    var target_spelling = string::new(var r);
-    object_cache_target(var r, options, host, version, var target_spelling);
-    let target_bytes = target_spelling.as_bytes();
-    var jobs = array::new<UnitJob>(var r);
-    var pending_objects = array::new<buildcache::PendingArtifact>(var r);
-    while units.at(index) |unit| {
-        let unit_index = index;
-        index = index + 1;
-        var digest = string::new(var r);
-        let unit_bytes = unit.as_bytes();
-        cache.append_content_hash(var r, unit_bytes, var digest);
-        let digest_bytes = digest.as_bytes();
-        var object = string::new(var r);
-        let plan = try cache.get_or_build_artifact(
-            io,
-            var r,
-            unit_artifact_name(options),
-            target_bytes,
-            digest_bytes,
-            var object
-        );
-        match plan {
-            Hit => {},
-            Miss(pending) => {
-                var module = string::new(var r);
-                module_for_linker(var r, options.target, version, unit, var module);
-                let job = try prepare_unit(io, var r, dir, unit_index, module, pending.scratch, options, target_is_arm64(options, host));
-                jobs.push(var r, move job);
-                pending_objects.push(var r, move pending);
-            },
-        }
-        inputs.push(var r, move object);
-    }
-    if jobs.len() > 0 {
-        region pool_r(r) {
-            let alloc = mem::region_allocator(var pool_r);
-            var pool = try thread::init(io, alloc, thread::cpu_count(io));
-            defer pool.deinit(alloc);
-            region work_r(r) {
-                var states = array::new<UnitJobs>(var work_r);
-                for 0..pool.threads() |_thread| {
-                    let cloned = clone_jobs(var work_r, jobs);
-                    states.push(var work_r, move cloned);
-                }
-                var codes = array::new<i64>(var work_r);
-                for 0..jobs.len() |_job| {
-                    codes.push(var work_r, 0);
-                }
-                {
-                    let slots = codes.as_mut_slice();
-                    try thread::each_with<i64, UnitJobs, CompileFailure>(var pool, var slots, 1, var states, compile_units);
-                }
-                var code_index = 0;
-                while codes.get(code_index) |code| {
-                    if jobs.at_mut(code_index) |job| {
-                        job.code = code;
-                    }
-                    code_index = code_index + 1;
-                }
-            }
-        }
-    }
-    var job_index = 0;
-    while jobs.at(job_index) |job| {
-        job_index = job_index + 1;
-        if pending_objects.remove(0) |pending| {
-            if job.code != 0 {
-                let toolchain = job.toolchain.as_bytes();
-                let failed = fail_linker(var r, toolchain, job.code);
-                try cache.discard_artifact(io, var r, pending);
-                while pending_objects.pop() |rest| {
-                    try cache.discard_artifact(io, var r, rest);
-                }
-                return move failed;
-            }
-            try cache.finish_artifact(io, var r, pending);
-        } else |_| {}
-    }
-    return null;
-}
-
-fn append_unit_digests(
-    var r: mem::Region,
-    cache: buildcache::Cache,
-    units: array::Array<string::String>,
-    var out: string::String
-) -> void {
-    var index = 0;
-    while units.at(index) |unit| {
-        if index > 0 {
-            out.append_byte(var r, '\n');
-        }
-        index = index + 1;
-        let unit_bytes = unit.as_bytes();
-        cache.append_content_hash(var r, unit_bytes, var out);
-    }
-    return;
-}
-
-fn unit_dir(var r: mem::Region, dir: []u8, index: i64) -> string::String {
-    var name = string::from_bytes(var r, "unit");
-    stdfmt::append_i64(var r, var name, index);
-    let name_bytes = name.as_bytes();
-    return fsutil::path_join(var r, dir, name_bytes);
-}
-
-fn unit_file(var r: mem::Region, dir: []u8, index: i64, extension: []u8) -> string::String {
-    let unit = unit_dir(var r, dir, index);
-    var name = string::from_bytes(var r, "unit");
-    name.append_bytes(var r, extension);
-    let unit_bytes = unit.as_bytes();
-    let name_bytes = name.as_bytes();
-    return fsutil::path_join(var r, unit_bytes, name_bytes);
-}
-
-fn unit_text_path(io: Io, var r: mem::Region, dir: []u8, index: i64, options: Options) -> Error!string::String {
-    let unit = unit_dir(var r, dir, index);
-    let unit_bytes = unit.as_bytes();
-    try fs::create_dir(io, unit_bytes);
-    return unit_file(var r, dir, index, unit_extension(options));
-}
-
-fn unit_extension(options: Options) -> []u8 {
-    if options.direct {
-        return ".o";
-    }
-    return ".ll";
-}
-
-fn remove_unit_files(io: Io, var r: mem::Region, dir: []u8, count: i64) -> Error!void {
-    var index = 0;
-    while index < count {
-        try remove_temp_unit_file(io, var r, dir, index, ".ll");
-        try remove_temp_unit_file(io, var r, dir, index, ".args");
-        try remove_temp_unit_file(io, var r, dir, index, ".o");
-        region scratch(r) {
-            let unit = unit_dir(var scratch, dir, index);
-            let unit_bytes = unit.as_bytes();
-            let found = try fs::exists(io, unit_bytes);
-            if found {
-                try fs::remove_dir(io, unit_bytes);
-            }
-        }
-        index = index + 1;
-    }
-    return;
-}
-
-struct UnitJob {
-    toolchain: string::String,
-    response: string::String,
-    code: i64,
-}
-
-error CompileFailure = thread::Error or process::Error;
-
-fn prepare_unit(
-    io: Io,
-    var r: mem::Region,
-    dir: []u8,
-    index: i64,
-    text: string::String,
-    object: string::String,
-    options: Options,
-    arm64: bool
-) -> Error!UnitJob {
-    let unit_path = try unit_text_path(io, var r, dir, index, options);
-    let path_bytes = unit_path.as_bytes();
-    let text_bytes = text.as_bytes();
-    try fs::write_file(io, path_bytes, text_bytes);
-    var command = array::new<string::String>(var r);
-    let name = driver(var r, options, arm64);
-    command.push(var r, move name);
-    clang_flags(var r, options, arm64, var command);
-    thinlto_compile_flags(var r, options, var command);
-    append_copy(var r, var command, "-Wno-override-module");
-    append_copy(var r, var command, "-c");
-    append_copy(var r, var command, path_bytes);
-    append_copy(var r, var command, "-o");
-    let object_bytes = object.as_bytes();
-    append_copy(var r, var command, object_bytes);
-    let args_path = unit_file(var r, dir, index, ".args");
-    let args_bytes = args_path.as_bytes();
-    let response = try write_response(io, var r, args_bytes, command, false, 1);
-    let toolchain = driver(var r, options, arm64);
-    return UnitJob { toolchain: move toolchain, response: move response, code: 0 };
-}
-
-struct UnitJobs {
-    jobs: array::Array<UnitJob>,
-}
-
-fn clone_jobs(var r: mem::Region, jobs: array::Array<UnitJob>) -> UnitJobs {
-    var copies = array::new<UnitJob>(var r);
-    var index = 0;
-    while jobs.at(index) |job| {
-        index = index + 1;
-        let toolchain = job.toolchain.as_bytes();
-        let response = job.response.as_bytes();
-        let toolchain_copy = string::from_bytes(var r, toolchain);
-        let response_copy = string::from_bytes(var r, response);
-        copies.push(var r, UnitJob {
-            toolchain: move toolchain_copy,
-            response: move response_copy,
-            code: 0
-        });
-    }
-    return UnitJobs { jobs: move copies };
-}
-
-fn compile_units(var state: UnitJobs, var part: []i64, index: i64) -> CompileFailure!void {
-    if state.jobs.at(index) |job| {
-        let toolchain = job.toolchain.as_bytes();
-        let response = job.response.as_bytes();
-        part[0] = try process::spawn_wait8(2, toolchain, response, "", "", "", "", "", "");
-    }
-    return;
-}
-
-fn module_for_linker(
-    var r: mem::Region,
-    target: stdtarget::Target,
-    version: []u8,
-    llvm_ir: string::String,
-    var out: string::String
-) -> void {
-    let text = llvm_ir.as_bytes();
-    let inline_probe =
-        \\"probe-stack"="inline-asm"
-    ;
-    let apple_probe =
-        \\"probe-stack"="__chkstk_darwin"
-    ;
-    let size = mem::len(text);
-    let at = index_of(text, inline_probe) orelse -1;
-    if target == stdtarget::Target::NativeWindows and at >= 0 {
-        out.append_bytes(var r, text[0..at]);
-        out.append_bytes(var r, text[at + mem::len(inline_probe) + 1..size]);
-        return;
-    }
-    let apple = index_of(version, "Apple clang") orelse -1;
-    if target != stdtarget::Target::NativeDarwin or apple < 0 or at < 0 {
-        out.append_bytes(var r, text);
-        return;
-    }
-    out.append_bytes(var r, text[0..at]);
-    out.append_bytes(var r, apple_probe);
-    out.append_bytes(var r, text[at + mem::len(inline_probe)..size]);
-    return;
+    return link_debug_sidecar(var r, options, output);
 }
 
 fn ensure_linker_version(
@@ -1047,108 +664,6 @@ fn is_trimmed(byte: u8) -> bool {
     return byte == ' ' or byte == '\t' or byte == '\r';
 }
 
-pub fn validate_thinlto(var r: mem::Region, options: Options) -> Error!?diagnostic::Diagnostic {
-    if !options.thinlto {
-        return null;
-    }
-    if !options.opt {
-        return fail_parts(var r, "native error: --thinlto links an optimized build; add --opt", "", "");
-    }
-    let emit = options.emit.as_bytes();
-    if !mem::equal_bytes(emit, "exe") {
-        return fail_parts(var r,
-            "native error: --thinlto makes the code when an executable is linked; build --emit exe", "", "");
-    }
-    if options.target == stdtarget::Target::NativeDarwin {
-        return null;
-    }
-    if options.target == stdtarget::Target::NativeLinux {
-        region scratch(r) {
-            let name = driver(var scratch, options, false);
-            let linker = name.as_bytes();
-            region spawn_r(r) {
-                var argv = array::new<string::String>(var spawn_r);
-                let a0 = string::from_bytes(var spawn_r, linker);
-                argv.push(var spawn_r, move a0);
-                let a1 = string::from_bytes(var spawn_r, "-fuse-ld=lld");
-                argv.push(var spawn_r, move a1);
-                let a2 = string::from_bytes(var spawn_r, "-Wl,--version");
-                argv.push(var spawn_r, move a2);
-                let result = try process::run(var spawn_r, argv);
-                if result.status != 0 {
-                    var message = string::from_bytes(var scratch, "native error: --thinlto links with lld on Linux, and ");
-                    message.append_bytes(var scratch, linker);
-                    message.append_bytes(var scratch, " -fuse-ld=lld found none: exit status ");
-                    stdfmt::append_i64(var scratch, var message, result.status);
-                    let message_bytes = message.as_bytes();
-                    return fail_parts(var r, message_bytes, "", "");
-                }
-            }
-        }
-        return null;
-    }
-    let os = stdtarget::os_name(options.target);
-    return fail_parts(var r, "native error: --thinlto is not supported for ", os, " yet");
-}
-
-fn thinlto_compile_flags(
-    var r: mem::Region,
-    options: Options,
-    var out: array::Array<string::String>
-) -> void {
-    if options.thinlto {
-        append_copy(var r, var out, "-flto=thin");
-    }
-    return;
-}
-
-fn thinlto_codegen_flags(
-    var r: mem::Region,
-    options: Options,
-    arm64: bool,
-    var out: array::Array<string::String>
-) -> void {
-    if !options.thinlto {
-        return;
-    }
-    append_copy(var r, var out, "-flto=thin");
-    if options.target == stdtarget::Target::NativeLinux {
-        append_copy(var r, var out, "-fuse-ld=lld");
-    }
-    append_copy(var r, var out, "-Wl,-mllvm,-enable-tail-merge=false");
-    append_copy(var r, var out, "-Wl,-mllvm,-align-loops=32");
-    if arm64 {
-        append_copy(var r, var out, "-Wl,-mllvm,-force-target-max-vector-interleave=4");
-    }
-    return;
-}
-
-fn thinlto_link_flags(
-    var r: mem::Region,
-    options: Options,
-    arm64: bool,
-    cache_dir: []u8,
-    var out: array::Array<string::String>
-) -> void {
-    if !options.thinlto {
-        return;
-    }
-    thinlto_codegen_flags(var r, options, arm64, var out);
-    region scratch(r) {
-        let dir = fsutil::path_join(var scratch, cache_dir, "thinlto");
-        var flag = string::new(var scratch);
-        if options.target == stdtarget::Target::NativeLinux {
-            flag.append_bytes(var scratch, "-Wl,--thinlto-cache-dir=");
-        } else {
-            flag.append_bytes(var scratch, "-Wl,-cache_path_lto,");
-        }
-        flag.append_string(var scratch, dir);
-        let flag_bytes = flag.as_bytes();
-        append_copy(var r, var out, flag_bytes);
-    }
-    return;
-}
-
 fn validate_options(
     var r: mem::Region,
     options: Options
@@ -1162,22 +677,11 @@ fn validate_options(
         return fail_parts(var r, "native error: --runtime ", runtime_mode, " is not implemented yet");
     }
     let emit = options.emit.as_bytes();
-    if mem::equal_bytes(emit, "unit-obj") {
-        if !options.direct {
-            return fail_parts(var r, "native error: --emit unit-obj writes the object of --backend direct", "", "");
-        }
-    } else if !mem::equal_bytes(emit, "exe") and !mem::equal_bytes(emit, "obj") {
+    if !mem::equal_bytes(emit, "unit-obj") and !mem::equal_bytes(emit, "exe") and !mem::equal_bytes(emit, "obj") {
         return fail_parts(var r, "native error: --emit ", emit, " is not implemented yet");
-    }
-    if options.cpu.len() != 0 and options.direct {
-        return fail_parts(var r, "native error: --cpu tunes LLVM code generation; build with --backend llvm", "", "");
     }
     if options.abi.len() != 0 {
         return fail_parts(var r, "native error: --abi is not implemented yet", "", "");
-    }
-    let linker = options.linker.as_bytes();
-    if !mem::equal_bytes(linker, "clang") and !(options.direct and mem::equal_bytes(linker, "ld")) {
-        return fail_parts(var r, "native error: --linker ", linker, " is not implemented yet");
     }
     if options.frameworks.at(0) |framework| {
         if options.target != stdtarget::Target::NativeDarwin {
@@ -1269,7 +773,7 @@ fn compile_runtime(
     let name = driver(var r, options, arm64);
     command.push(var r, move name);
     clang_flags(var r, options, arm64, var command);
-    if options.direct and options.target == stdtarget::Target::NativeLinux {
+    if options.target == stdtarget::Target::NativeLinux {
         append_copy(var r, var command, "-fPIC");
     }
     append_copy(var r, var command, "-c");
@@ -1507,99 +1011,6 @@ fn camel_to_snake(var r: mem::Region, name: []u8) -> string::String {
     return move out;
 }
 
-fn run_clang(
-    io: Io,
-    var r: mem::Region,
-    dir: []u8,
-    cache_dir: []u8,
-    options: Options,
-    arm64: bool,
-    inputs: array::Array<string::String>,
-    runtime_path: []u8,
-    output: []u8,
-    pdb_name: []u8,
-    var command: array::Array<string::String>
-) -> Error!?diagnostic::Diagnostic {
-    let name = driver(var r, options, arm64);
-    command.push(var r, move name);
-    clang_flags(var r, options, arm64, var command);
-    let emit = options.emit.as_bytes();
-    let object = mem::equal_bytes(emit, "obj");
-    if object {
-        append_copy(var r, var command, "-r");
-        append_copy(var r, var command, "-nostdlib");
-    }
-    append_copy(var r, var command, "-Wno-override-module");
-    thinlto_link_flags(var r, options, arm64, cache_dir, var command);
-    if options.debug_info and options.target == stdtarget::Target::NativeWindows and !object {
-        append_pdb_link_flags(var r, output, pdb_name, var command);
-    }
-    if darwin_debug_lto(options) {
-        append_copy(var r, var command, "-Xlinker");
-        append_copy(var r, var command, "-object_path_lto");
-        append_copy(var r, var command, "-Xlinker");
-        let objects = fsutil::path_join(var r, dir, "debug-lto");
-        command.push(var r, move objects);
-    }
-    var input_index = 0;
-    while inputs.at(input_index) |input| {
-        input_index = input_index + 1;
-        let input_bytes = input.as_bytes();
-        append_copy(var r, var command, input_bytes);
-    }
-    append_copy(var r, var command, runtime_path);
-    append_copy(var r, var command, "-o");
-    var linked = string::from_bytes(var r, output);
-    if options.target == stdtarget::Target::NativeWindows and !object and
-        mem::len(path::extension(output)) == 0 {
-        linked.append_bytes(var r, ".exe");
-    }
-    let linked_bytes = linked.as_bytes();
-    append_copy(var r, var command, linked_bytes);
-    if !object {
-        link_flags(var r, options, var command);
-    }
-    if try spawn_linker(io, var r, dir, command, false) |failed| {
-        return move failed;
-    }
-    if !mem::equal_bytes(linked_bytes, output) {
-        try fs::rename(io, linked_bytes, output);
-    }
-    return link_debug_sidecar(var r, options, output);
-}
-
-fn link_flags(
-    var r: mem::Region,
-    options: Options,
-    var out: array::Array<string::String>
-) -> void {
-    let windows = options.target == stdtarget::Target::NativeWindows;
-    if windows {
-        append_copy(var r, var out, "-static");
-        append_copy(var r, var out, "-Wl,--stack,8388608");
-    }
-    if options.target == stdtarget::Target::NativeDarwin {
-        append_copy(var r, var out, "-Wl,-reproducible");
-    }
-    append_prefixed(var r, "-L", options.library_search, var out);
-    append_prefixed(var r, "-F", options.framework_search, var out);
-    append_prefixed(var r, "-l", options.libraries, var out);
-    var index = 0;
-    while options.frameworks.at(index) |framework| {
-        index = index + 1;
-        append_copy(var r, var out, "-framework");
-        let framework_bytes = framework.as_bytes();
-        append_copy(var r, var out, framework_bytes);
-    }
-    append_runtime_library(var r, options, "m", "-lm", var out);
-    append_runtime_library(var r, options, "pthread", "-lpthread", var out);
-    if windows {
-        append_runtime_library(var r, options, "ws2_32", "-lws2_32", var out);
-        append_runtime_library(var r, options, "bcrypt", "-lbcrypt", var out);
-    }
-    return;
-}
-
 fn append_runtime_library(
     var r: mem::Region,
     options: Options,
@@ -1646,16 +1057,6 @@ fn clang_flags(
         append_copy(var r, var out, "-target");
         let triple = options.triple.as_bytes();
         append_copy(var r, var out, triple);
-    }
-    if options.cpu.len() > 0 {
-        var cpu_flag = string::new(var r);
-        if arm64 {
-            cpu_flag.append_bytes(var r, "-mcpu=");
-        } else {
-            cpu_flag.append_bytes(var r, "-march=");
-        }
-        cpu_flag.append_string(var r, options.cpu);
-        out.push(var r, move cpu_flag);
     }
     clang_optimization_flags(var r, options.opt, arm64, var out);
     return;
@@ -1722,9 +1123,6 @@ fn fail_parts(var r: mem::Region, before: []u8, value: []u8, after: []u8) -> dia
 }
 
 fn optimization_mode_name(options: Options) -> []u8 {
-    if options.thinlto {
-        return "opt-thinlto";
-    }
     if options.opt {
         return "opt";
     }
@@ -1746,12 +1144,10 @@ fn write_metadata(
             try encoder.begin_object();
             try encoder.write_bytes_field("target", "native");
             try write_field(var encoder, "triple", options.triple);
-            try write_field(var encoder, "cpu", options.cpu);
             try write_field(var encoder, "abi", options.abi);
             try write_field(var encoder, "libc", options.libc);
             try write_field(var encoder, "runtime", options.runtime);
             try write_field(var encoder, "emit", options.emit);
-            try write_field(var encoder, "linker", options.linker);
             let mode = optimization_mode_name(options);
             try encoder.write_bytes_field("optimization_mode", mode);
             try write_field(var encoder, "output", options.output);
