@@ -102,6 +102,11 @@ native-smoke: stage1
 wasi-smoke:
     scripts/run-wasi-smoke.sh
 
+# Compare direct debug and optimized builds against WASI under Wasmtime.
+difftest-wasm: stage1
+    scripts/difftest-wasm.sh {{kizu}}
+    scripts/difftest-generated-wasm.sh {{kizu}}
+
 # The gate CI and pre-push run: the pinned seed and the stage1 it builds check
 # and test compiler/, then the harness and the self-rebuild (scripts/bootstrap.sh).
 selfhost:

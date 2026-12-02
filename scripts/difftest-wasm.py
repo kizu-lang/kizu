@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Compare native direct builds with wasm32-wasi under Wasmtime."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import difflib
+import os
+import resource
+import signal
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parent.parent
+WASI_UNSUPPORTED = {
+    b"evented std::io",
+    b"export `c`",
+    b"extern `c`",
+    b"std::coro",
+    b"std::net",
+    b"std::process::spawn_output8_alloc",
+    b"std::process::spawn_wait8",
+    b"std::thread",
+}
+WASI_LOWERING_GAPS = {
+    Path("examples/std_simd.kizu"): b"vector.sdot has no wasm lowering yet",
+    Path("examples/union_pointer_payload.kizu"):
+        b"type `?ptr<const u8>` cannot be loaded from linear memory",
+}
+TARGET_SPECIFIC = {
+    Path("examples/else_if.kizu"): "prints the compile-time target",
+    Path("examples/target_os.kizu"): "prints the compile-time target OS",
+}
+
+
+def example_cases():
+    for source in sorted(Path("examples").rglob("*.kizu")):
+        package = next((p for p in source.parents if (p / "kizu.toml").is_file()), None)
+        if package is not None and source != package / "src/main.kizu":
+            continue
+        block = []
+        for line in reversed(source.read_text().splitlines()):
+            if line == "//" or line.startswith("// "):
+                block.append(line[3:])
+            elif block or line.strip():
+                break
+        lines = list(reversed(block))
+        if not lines or not lines[0].strip():
+            continue
+        directive, *args = lines[0].split()
+        if directive not in ("run", "run-fails"):
+            continue
+        metadata = lines[1:]
+        if "output:" in metadata:
+            metadata = metadata[:metadata.index("output:")]
+        bindings = [line.removeprefix("env: ") for line in metadata if line.startswith("env: ")]
+        dirs = [line.removeprefix("dir: ") for line in metadata if line.startswith("dir: ")]
+        yield package or source, args[1:], bindings, dirs, directive == "run-fails"
+
+
+def run(command, env, timeout=60):
+    return subprocess.run(
+        command, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout
+    )
+
+
+def unsupported_reason(source, stderr):
+    prefix = b"error: wasm error: "
+    diagnostic = stderr.strip().removeprefix(prefix)
+    capability = diagnostic.removeprefix(b"target wasm32-wasi does not support ")
+    if capability in WASI_UNSUPPORTED or diagnostic == WASI_LOWERING_GAPS.get(source):
+        return diagnostic.decode()
+    return None
+
+
+def exit_status(result):
+    # Native runtime panics call abort. WASI panics use proc_exit(1).
+    if result.returncode == -signal.SIGABRT and result.stderr.startswith(b"runtime error: "):
+        return 1
+    return result.returncode
+
+
+def check_case(kizu, work, case, env, generated_cases=None):
+    source, args, bindings, dirs, must_fail = case
+    if source in TARGET_SPECIFIC:
+        return "SKIP", TARGET_SPECIFIC[source]
+    wat = work / "program.wat"
+    native = work / "program"
+    work.mkdir()
+    build_env = env | {"TMPDIR": str(work)}
+    try:
+        result = run([kizu, "build", "--target", "wasm32-wasi", source], build_env)
+        if result.returncode:
+            if generated_cases is None and (reason := unsupported_reason(source, result.stderr)):
+                return "SKIP", reason
+            return "FAIL", f"WASI build failed\n{result.stderr.decode(errors='replace')}"
+        wat.write_bytes(result.stdout)
+
+        wasi_command = ["wasmtime", "run", "-C", "parallel-compilation=n"]
+        for binding in bindings:
+            wasi_command.extend(["--env", binding])
+        for directory in dirs:
+            wasi_command.extend(["--dir", directory])
+        wasi = run([*wasi_command, wat, *args], build_env)
+        if generated_cases is not None and len(wasi.stdout.splitlines()) != 2 * generated_cases:
+            return "FAIL", f"WASI did not report {generated_cases} cases (exit {wasi.returncode})\n{wasi.stderr!r}"
+        native_env = build_env | dict(binding.split("=", 1) for binding in bindings)
+        for variant, flags in (("debug", []), ("opt", ["--opt"])):
+            build = run(
+                [kizu, "build", "--target", "native", "--backend", "direct", *flags,
+                 "-o", native, source],
+                build_env,
+            )
+            if build.returncode:
+                return "FAIL", f"direct {variant} build failed\n{build.stderr.decode(errors='replace')}"
+            direct = run([native, *args], native_env)
+            if exit_status(direct) != wasi.returncode:
+                return "FAIL", (f"direct {variant} exited {direct.returncode}, WASI exited {wasi.returncode}"
+                        f"\ndirect stderr: {direct.stderr!r}\nWASI stderr: {wasi.stderr!r}")
+            for stream in ("stdout", "stderr"):
+                expected = getattr(wasi, stream)
+                actual = getattr(direct, stream)
+                if expected != actual:
+                    diff = difflib.diff_bytes(
+                        difflib.unified_diff,
+                        expected.splitlines(keepends=True), actual.splitlines(keepends=True),
+                        b"WASI", b"direct",
+                    )
+                    lines = b"".join(line for _, line in zip(range(20), diff))
+                    detail = lines.decode(errors="replace")
+                    if generated_cases is not None and stream == "stdout":
+                        detail += first_generated_difference(source, expected, actual)
+                    return "FAIL", f"direct {variant} {stream} differs\n{detail}"
+        if (wasi.returncode != 0) != must_fail:
+            return "FAIL", f"unexpected exit {wasi.returncode}\nWASI stderr: {wasi.stderr!r}"
+    except subprocess.TimeoutExpired as error:
+        return "FAIL", f"timed out: {error.cmd}"
+    return "MATCH", ""
+
+
+def first_generated_difference(source, expected, actual):
+    for index, (wasi_line, native_line) in enumerate(zip(expected.splitlines(), actual.splitlines())):
+        if wasi_line != native_line:
+            case_id = index // 2
+            program = (source / "src/main.kizu").read_text()
+            _, _, remaining = program.partition(f"// case {case_id}\n")
+            body, _, _ = remaining.partition(f"// end {case_id}\n")
+            return f"first difference: generated case {case_id}\n{body}"
+    return ""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kizu", type=Path)
+    parser.add_argument("--generated", action="store_true")
+    parser.add_argument("--seed", default=1, type=int)
+    parser.add_argument("--cases", default=4000, type=int)
+    parser.add_argument("--jobs", default=min(os.cpu_count() or 1, 4), type=int)
+    args = parser.parse_args()
+    if args.jobs < 1 or args.cases < 1:
+        parser.error("--jobs and --cases must be positive")
+    if not shutil.which("wasmtime"):
+        parser.error("wasmtime is required; run inside nix develop")
+
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    kizu = args.kizu.resolve(strict=True)
+    os.chdir(ROOT)
+    with tempfile.TemporaryDirectory(prefix="kizu-difftest-wasm-") as scratch:
+        work = Path(scratch)
+        env = os.environ | {"KIZU_LIB_DIR": str(ROOT / "lib/kizu")}
+        env.setdefault("KIZU_CACHE_DIR", str(work / "cache"))
+        if args.generated:
+            program = work / "generated"
+            (program / "src/data").mkdir(parents=True)
+            subprocess.run(
+                [kizu, "run", "scripts/difftest-gen/main.kizu", "--",
+                 str(args.seed), str(args.cases), program],
+                env=env, check=True, timeout=60,
+            )
+            result, detail = check_case(
+                kizu, work / "run", (program, [], [], [], False), env, args.cases
+            )
+            label = f"generated seed {args.seed}, {args.cases} cases"
+            if result != "MATCH":
+                print(f"{result} {label}: {detail}", file=sys.stderr)
+                return 1
+            print(f"WASI difftest: {label} match (direct debug and opt)")
+            return 0
+
+        cases = list(example_cases())
+        if not cases:
+            parser.error("no runnable example cases discovered")
+
+        def check(job):
+            index, case = job
+            return check_case(kizu, work / str(index), case, env)
+
+        counts = {"MATCH": 0, "SKIP": 0, "FAIL": 0}
+        with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+            for case, (result, detail) in zip(cases, pool.map(check, enumerate(cases))):
+                counts[result] += 1
+                if detail:
+                    print(f"{result} {case[0]}: {detail}", file=sys.stderr)
+        print(f"WASI difftest: {counts['MATCH']} example cases match "
+              f"(direct debug and opt), {counts['SKIP']} skipped, {counts['FAIL']} failed")
+        return int(counts["FAIL"] != 0 or counts["MATCH"] == 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
