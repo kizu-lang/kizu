@@ -249,9 +249,9 @@ fn emit_selected(var mem_r: mem::Region, var out: Out, var selector: Selector, v
         let reloc_start = out.obj.reloc_count();
         let symbol_start = out.obj.symbols.len();
         if is_x86(arch) {
-            amd64_print_function(var mem_r, var out, var func, allocation, selector.syms, arch, format);
+            amd64_print_function(var mem_r, var out, var func, allocation, var selector.syms, arch, format);
         } else {
-            print_function(var mem_r, var out, var func, allocation, selector.syms);
+            print_function(var mem_r, var out, var func, allocation, var selector.syms);
         }
         if out.obj.debug_active {
             out.obj.record_debug_variables(var mem_r, func, selector.debug_slots);
@@ -605,7 +605,7 @@ fn bare(var mem_r: mem::Region, var out: Out, op: []u8, word: i64) -> void {
     return out.word(var mem_r, word, op);
 }
 
-fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, syms: SymTable) -> void {
+fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, var syms: SymTable) -> void {
     let frame = plan_frame(var func, allocation);
     let call_block = if !out.optimized { 0 - 1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
     let entry_frame = frame.needed and call_block < 0;
@@ -615,20 +615,22 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
     if entry_frame {
         print_prologue(var mem_r, var out, frame, allocation.saved);
     }
+    let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
     var order_index = 0;
-    while allocation.order.get(order_index) |block_id| {
+    while tables.next(allocation.order, var order_index) |block_id| {
         order_index = order_index + 1;
         var following = 0 - 1;
-        if allocation.order.get(order_index) |next| {
+        if tables.next(allocation.order, var order_index) |next| {
             following = next;
         }
         out.obj.place_block(block_id);
         if func.blocks.at(block_id) |block| {
+            let table = tables.at(block_id);
             var cache = empty_cache();
             var inst_index = 0;
             while block.insts.at(inst_index) |inst| {
                 inst_index = inst_index + 1;
-                if block.term == Term::TailCall and inst_index == block.insts.len() {
+                if (tables.has(block_id) or block.term == Term::TailCall) and inst_index == block.insts.len() {
                     break;
                 }
                 if redundant_spill_load(block, inst_index - 1, inst) {
@@ -661,6 +663,10 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
             }
             if out.obj.debug_active {
                 out.obj.debug_row(var mem_r, block.loc_id);
+            }
+            if table |dispatch| {
+                print_jump_table(var mem_r, var out, var syms, dispatch, tables.targets);
+                continue;
             }
             match block.term {
                 Open => bare(var mem_r, var out, "brk", enc_brk()),
@@ -699,6 +705,24 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
         }
     }
     return;
+}
+
+fn print_jump_table(var mem_r: mem::Region, var out: Out, var syms: SymTable, table: JumpTable, targets: array::Array<i64>) -> void {
+    let index = scratch0();
+    let base = scratch1();
+    out.word(var mem_r, enc_add_imm(true, false, index, table.reg, table.low), "sub");
+    flags_imm(var mem_r, var out, "cmp", index, table.count - 1);
+    branch_if(var mem_r, var out, Cond::Hi, table.miss);
+    var address = blank(MOp::SymAddr);
+    address.rd = base;
+    address.sym = out.obj.begin_jump_table(var mem_r, var syms, table.count);
+    symbol_address(var mem_r, var out, address, false, syms);
+    out.word(var mem_r, enc_mem_indexed(true, 4, true, index, base, index, true), "ldrsw");
+    let anchor = out.obj.here();
+    out.word(var mem_r, 0x10000000 | field(base), "adr");
+    out.word(var mem_r, enc_shifted(false, false, index, base, index, 0), "add");
+    out.word(var mem_r, 0xD61F0000 | (field(index) << 5), "br");
+    return out.obj.add_jump_table(var mem_r, anchor, table, targets);
 }
 
 fn print_test_branch(var mem_r: mem::Region, var out: Out, nonzero: bool, reg: i64, taken: i64, other: i64, following: i64) -> void {
@@ -864,10 +888,10 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
             return out.word(var mem_r, 0x9A9F07E0 | (cond_field(invert(inst.cond)) << 12) | field(inst.rd), "cset");
         },
         CSInc => return conditional(var mem_r, var out, true, inst),
-        FSelect => return float_select(var mem_r, var out, inst),
         CSel => {
             if is_float_reg(inst.rd) or is_float_reg(inst.rn) or is_float_reg(inst.rm) {
-                return float_select(var mem_r, var out, inst);
+                var cache = empty_cache();
+                return float_select(var mem_r, var out, inst, var cache);
             }
             return conditional(var mem_r, var out, false, inst);
         },
