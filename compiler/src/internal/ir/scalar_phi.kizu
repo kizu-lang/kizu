@@ -1,0 +1,287 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct ScalarPhi {
+    instr: Instr,
+    fields: [4]Field,
+    count: i64,
+}
+
+fn scalarize_aggregate_phis(var r: mem::Region, var module: Module, function: Function) -> void {
+    region scratch(r) {
+        var candidates = map::new<i64, ScalarPhi>(var scratch);
+        var ordered = array::new<Value>(var scratch);
+        var block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            var index = 0;
+            while block_instr_at(module, block, index) |instr| {
+                index = index + 1;
+                if module.instr_op(instr) != Op::Phi {
+                    break;
+                }
+                let value = module.instr_result(instr);
+                if scalar_phi_of(module, instr, value.type_name) |candidate| {
+                    let _ = candidates.put(var scratch, name_id(value.name), candidate);
+                    ordered.push(var scratch, value);
+                }
+            }
+        }
+        if ordered.len() == 0 {
+            return;
+        }
+        let blocked = escaping_aggregate_phis(var scratch, module, function, candidates, ordered);
+        if blocked.len() == ordered.len() {
+            return;
+        }
+        rewrite_aggregate_phis(var r, var scratch, var module, function, candidates, blocked);
+    }
+    return;
+}
+
+fn scalar_phi_of(module: Module, instr: Instr, typ: Name) -> ?ScalarPhi {
+    let spelled = name_text(module.names, typ);
+    let bytes = spelled.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        let count = declared.fields.len();
+        if count < 2 or count > 4 {
+            return null;
+        }
+        let blank = Field { name: empty_name(), type_name: empty_name() };
+        var fields = [4]Field{ blank, blank, blank, blank };
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            if !is_forward_scalar(module, field.type_name) {
+                return null;
+            }
+            fields[index] = field;
+            index = index + 1;
+        }
+        return ScalarPhi { instr: instr, fields: fields, count: count };
+    }
+    return null;
+}
+
+fn mark_escaping_phi(
+    var r: mem::Region, candidates: map::Map<i64, ScalarPhi>, var blocked: map::Map<i64, bool>, value: Value
+) -> void {
+    let id = name_id(value.name);
+    if candidates.contains(id) {
+        let _ = blocked.put(var r, id, true);
+    }
+    return;
+}
+
+fn escaping_aggregate_phis(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    candidates: map::Map<i64, ScalarPhi>,
+    ordered: array::Array<Value>
+) -> map::Map<i64, bool> {
+    var blocked = map::new<i64, bool>(var r);
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let op = module.instr_op(instr);
+            if op == Op::Field {
+                continue;
+            }
+            let value = module.instr_result(instr);
+            if op == Op::Phi and !candidates.contains(name_id(value.name)) {
+                var incoming_index = 0;
+                while phi_incoming_at(module, instr, incoming_index) |incoming| {
+                    incoming_index = incoming_index + 1;
+                    mark_escaping_phi(var r, candidates, var blocked, incoming.value);
+                }
+            }
+            var slot = 0;
+            while instr_read_at(module, instr, slot) |read| {
+                slot = slot + 1;
+                if op != Op::FieldRefSet or slot != 2 {
+                    mark_escaping_phi(var r, candidates, var blocked, read);
+                }
+            }
+        }
+        let term = module.block_terminator(block);
+        mark_escaping_phi(var r, candidates, var blocked, term.value);
+        mark_escaping_phi(var r, candidates, var blocked, term.cond);
+    }
+    var count = -1;
+    while count != blocked.len() {
+        count = blocked.len();
+        var index = 0;
+        while ordered.get(index) |value| {
+            index = index + 1;
+            let id = name_id(value.name);
+            if !blocked.contains(id) {
+                continue;
+            }
+            let source = candidates.get(id) orelse continue;
+            var incoming_index = 0;
+            while phi_incoming_at(module, source.instr, incoming_index) |incoming| {
+                incoming_index = incoming_index + 1;
+                mark_escaping_phi(var r, candidates, var blocked, incoming.value);
+            }
+        }
+    }
+    return move blocked;
+}
+
+fn scalar_phi_name(var r: mem::Region, var module: Module, source: Value, field: Field) -> Value {
+    let prefix = module.names.prefixed(var r, "%phi.field.", source.name);
+    return Value { name: module.names.joined(var r, prefix, ".", field.name), type_name: field.type_name };
+}
+
+fn rewrite_aggregate_phis(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    function: Function,
+    candidates: map::Map<i64, ScalarPhi>,
+    blocked: map::Map<i64, bool>
+) -> void {
+    let blocks = block_index(var scratch, module, function);
+    let defs = instr_definitions(var scratch, module, function);
+    var replacements = map::new<i64, Value>(var scratch);
+    var position = 0;
+    while position < blocks.len() {
+        let block = blocks.block_at(position);
+        position = position + 1;
+        region block_r(scratch) {
+            var output = array::new<Instr>(var block_r);
+            var changed = false;
+            var index = 0;
+            while block_instr_at(module, block, index) |instr| {
+                index = index + 1;
+                let op = module.instr_op(instr);
+                if op == Op::Phi {
+                    let value = module.instr_result(instr);
+                    let id = name_id(value.name);
+                    if candidates.get(id) |candidate| {
+                        if !blocked.contains(id) {
+                            emit_scalar_phis(var r, var block_r, var module, blocks, defs, candidates, blocked, value, candidate, var output);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                } else if op == Op::Field {
+                    let shape = field_shape(module, instr);
+                    let id = name_id(shape.reference.name);
+                    if candidates.contains(id) and !blocked.contains(id) {
+                        let field = Field { name: shape.operand, type_name: shape.result.type_name };
+                        let scalar = scalar_phi_name(var r, var module, shape.reference, field);
+                        let _ = replacements.put(var scratch, name_id(shape.result.name), scalar);
+                        changed = true;
+                        continue;
+                    }
+                }
+                if op == Op::FieldRefSet {
+                    let shape = field_shape(module, instr);
+                    let id = name_id(shape.stored.name);
+                    if candidates.get(id) |candidate| {
+                        if shape.count == 2 and !blocked.contains(id) {
+                            let packed = pack_scalar_phi(var r, var block_r, var module, block, index, shape.stored, candidate, var output);
+                            set_instr_read(var module, instr, 1, packed);
+                            changed = true;
+                        }
+                    }
+                }
+                output.push(var block_r, instr);
+            }
+            if changed {
+                set_block_instrs(var r, var module, block, output);
+            }
+        }
+    }
+    replace_function_values(var module, function, replacements);
+    return;
+}
+
+fn emit_scalar_phis(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    blocks: BlockIndex,
+    defs: map::Map<i64, Instr>,
+    candidates: map::Map<i64, ScalarPhi>,
+    blocked: map::Map<i64, bool>,
+    value: Value,
+    candidate: ScalarPhi,
+    var output: array::Array<Instr>
+) -> void {
+    var index = 0;
+    while index < candidate.count {
+        let field = candidate.fields[index];
+        index = index + 1;
+        let result = scalar_phi_name(var r, var module, value, field);
+        var phi = blank_instr_in(var r, result, Op::Phi, empty_name(), empty_name());
+        var incoming_index = 0;
+        while phi_incoming_at(module, candidate.instr, incoming_index) |incoming| {
+            incoming_index = incoming_index + 1;
+            let id = name_id(incoming.value.name);
+            var scalar = empty_value();
+            if candidates.contains(id) and !blocked.contains(id) {
+                scalar = scalar_phi_name(var r, var module, incoming.value, field);
+            } else {
+                scalar = scalar_phi_edge(var r, var module, blocks, defs, result, field, incoming);
+            }
+            phi.incoming.push(var r, Incoming { block: incoming.block, value: scalar });
+        }
+        output.push(var scratch, Instr { node: module.instrs.add(var r, move phi) });
+    }
+    return;
+}
+
+fn scalar_phi_edge(
+    var r: mem::Region, var module: Module, blocks: BlockIndex, defs: map::Map<i64, Instr>,
+    result: Value, field: Field, incoming: Incoming
+) -> Value {
+    if defs.get(name_id(incoming.value.name)) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::StructNew {
+            var index = 0;
+            while node.fields.get(index) |arg| {
+                index = index + 1;
+                if same_name(arg.name, field.name) {
+                    return arg.value;
+                }
+            }
+        }
+    }
+    let position = blocks.position_of(incoming.block) orelse return empty_value();
+    let name = module.names.joined(var r, result.name, ".edge.", incoming.block);
+    let scalar = Value { name: name, type_name: field.type_name };
+    var read = blank_instr_in(var r, scalar, Op::Field, field.name, empty_name());
+    read.args.push(var r, incoming.value);
+    let _ = module.add_instr(var r, blocks.block_at(position), move read);
+    return scalar;
+}
+
+fn pack_scalar_phi(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block, index: i64,
+    source: Value, candidate: ScalarPhi, var output: array::Array<Instr>
+) -> Value {
+    var spelled = string::from_bytes(var scratch, "%phi.pack.");
+    module.names.append_to_in(var scratch, var spelled, module.block_name(block));
+    spelled.append_byte(var scratch, '.');
+    append_i64(var scratch, var spelled, index);
+    let bytes = spelled.as_bytes();
+    let name = module.names.intern(var r, bytes);
+    let result = Value { name: name, type_name: source.type_name };
+    var packed = blank_instr_in(var r, result, Op::StructNew, empty_name(), empty_name());
+    var field_index = 0;
+    while field_index < candidate.count {
+        let field = candidate.fields[field_index];
+        field_index = field_index + 1;
+        let scalar = scalar_phi_name(var r, var module, source, field);
+        packed.fields.push(var r, FieldArg { name: field.name, value: scalar });
+    }
+    output.push(var scratch, Instr { node: module.instrs.add(var r, move packed) });
+    return result;
+}
