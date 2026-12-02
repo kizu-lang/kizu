@@ -1034,6 +1034,48 @@ fn loop_depths(var mem_r: mem::Region, func: MFunction, order: array::Array<i64>
     return;
 }
 
+fn allocation_loop_depths(var mem_r: mem::Region, func: MFunction, order: array::Array<i64>, var depth: array::Array<i64>) -> void {
+    let nb = func.blocks.len();
+    var place = array::new<i64>(var mem_r);
+    for 0..nb |_b| {
+        depth.push(var mem_r, 0);
+        place.push(var mem_r, 0 - 1);
+    }
+    for 0..order.len() |i| {
+        place[order.get_or_panic(i)] = i;
+    }
+    if !has_rpo_backedge(func, order, place) {
+        return;
+    }
+    var pred_start = array::new<i64>(var mem_r);
+    var preds = array::new<i64>(var mem_r);
+    var idom = array::new<i64>(var mem_r);
+    compute_idom_and_preds(var mem_r, func, order, place, var pred_start, var preds, var idom);
+    let entry = order.get_or_panic(0);
+    var in_loop = array::new<bool>(var mem_r);
+    for 0..nb |_b| {
+        in_loop.push(var mem_r, false);
+    }
+    var latches = array::new<i64>(var mem_r);
+    var stack = array::new<i64>(var mem_r);
+    for 0..order.len() |i| {
+        let header = order.get_or_panic(i);
+        for pred_start.get_or_panic(header)..pred_start.get_or_panic(header + 1) |at| {
+            let pred = preds.get_or_panic(at);
+            if place.get_or_panic(pred) >= i and dominates(idom, entry, header, pred) {
+                collect_loop(var mem_r, header, nb, entry, place, idom, pred_start, preds, var in_loop, var latches, var stack);
+                for 0..nb |b| {
+                    if in_loop.get_or_panic(b) {
+                        add_to(var depth, b, 1);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    return;
+}
+
 fn spill_place(var mem_r: mem::Region, var func: MFunction, remat: array::Array<MInst>, v: i64) -> i64 {
     if remat.get_or_panic(v).op != MOp::Trap {
         return 0 - 2;
@@ -1798,6 +1840,10 @@ fn max_promoted_slot_size() -> i64 {
     return 64;
 }
 
+fn max_wide_copy_size() -> i64 {
+    return 256;
+}
+
 fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
     let slots = func.slots.len();
     if slots == 0 {
@@ -1805,11 +1851,15 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
     }
     var promotable = array::new<bool>(var mem_r);
     var used = array::new<bool>(var mem_r);
+    var read_words = array::new<i64>(var mem_r);
+    var wide_copy = array::new<bool>(var mem_r);
     var base = array::new<i64>(var mem_r);
     for 0..slots |index| {
         let slot = func.slots.get_or_panic(index);
-        promotable.push(var mem_r, slot.size > 0 and slot.size <= max_promoted_slot_size() and !slot.debug);
+        promotable.push(var mem_r, slot.size > 0 and slot.size <= max_wide_copy_size() and !slot.debug);
         used.push(var mem_r, false);
+        read_words.push(var mem_r, 0);
+        wide_copy.push(var mem_r, false);
         base.push(var mem_r, 0 - 1);
     }
     var block_id = 0;
@@ -1818,7 +1868,16 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
         var inst_index = 0;
         while block.insts.at(inst_index) |inst| {
             inst_index = inst_index + 1;
-            if inst.op == MOp::FrameAddr or inst.op == MOp::CopyToFrame {
+            if inst.op == MOp::CopyToFrame {
+                used[inst.slot] = true;
+                wide_copy[inst.slot] = true;
+                let size = func.slots.get_or_panic(inst.slot).size;
+                if inst.disp < 0 or inst.disp % 8 != 0 or inst.disp > size - 16 {
+                    promotable[inst.slot] = false;
+                }
+                continue;
+            }
+            if inst.op == MOp::FrameAddr {
                 if inst.slot >= 0 and inst.slot < slots {
                     promotable[inst.slot] = false;
                     used[inst.slot] = true;
@@ -1831,12 +1890,15 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
                     let slot_size = func.slots.get_or_panic(inst.slot).size;
                     if inst.width != 8 or inst.imm % 8 != 0 or inst.imm < 0 or inst.imm + 8 > slot_size {
                         promotable[inst.slot] = false;
+                    } else if inst.op == MOp::Load and inst.imm < max_wide_copy_size() {
+                        read_words[inst.slot] = read_words.get_or_panic(inst.slot) | (1 << (inst.imm / 8));
                     }
                 }
             }
         }
     }
     var promoted_any = false;
+    var promoted_copy = false;
     var slot_index = 0;
     while slot_index < slots {
         let here = slot_index;
@@ -1849,11 +1911,15 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
             promotable[here] = false;
             continue;
         }
+        let size = func.slots.get_or_panic(here).size;
+        if size > max_promoted_slot_size() and !wide_copy.get_or_panic(here) {
+            promotable[here] = false;
+        }
         if !promotable.get_or_panic(here) {
             continue;
         }
         promoted_any = true;
-        let size = func.slots.get_or_panic(here).size;
+        promoted_copy = promoted_copy or wide_copy.get_or_panic(here);
         let first = func.vregs;
         func.vregs = func.vregs + (size + 7) / 8;
         base[here] = first_vreg() + first;
@@ -1864,6 +1930,9 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
     }
     if !promoted_any {
         return false;
+    }
+    if promoted_copy {
+        expand_promoted_copies(var mem_r, var func, base, read_words);
     }
     block_id = 0;
     while func.blocks.at_mut(block_id) |block| {
@@ -1894,7 +1963,50 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
     return true;
 }
 
-fn layout(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, var order: array::Array<i64>) -> void {
+fn expand_promoted_copies(var mem_r: mem::Region, var func: MFunction, base: array::Array<i64>, read_words: array::Array<i64>) -> void {
+    var out = array::new<MInst>(var mem_r);
+    var block_id = 0;
+    while func.blocks.at_mut(block_id) |block| {
+        block_id = block_id + 1;
+        var first = 0;
+        while block.insts.at(first) |inst| {
+            if inst.op == MOp::CopyToFrame and base.get_or_panic(inst.slot) >= 0 {
+                break;
+            }
+            first = first + 1;
+        }
+        if first == block.insts.len() {
+            continue;
+        }
+        out.clear(mem::page_allocator());
+        for first..block.insts.len() |index| {
+            let inst = block.insts.get_or_panic(index);
+            if inst.op != MOp::CopyToFrame or base.get_or_panic(inst.slot) < 0 {
+                out.push(var mem_r, inst);
+                continue;
+            }
+            for 0..2 |lane| {
+                let word = inst.disp / 8 + lane;
+                if (read_words.get_or_panic(inst.slot) & (1 << word)) != 0 {
+                    var load = blank(MOp::Load);
+                    load.rd = base.get_or_panic(inst.slot) + word;
+                    load.rn = inst.rn;
+                    load.imm = inst.imm + lane * 8;
+                    load.width = 8;
+                    load.loc_id = inst.loc_id;
+                    out.push(var mem_r, load);
+                }
+            }
+        }
+        if block.insts.truncate(mem::page_allocator(), first) {} else |_| {}
+        for 0..out.len() |index| {
+            block.insts.push(var mem_r, out.get_or_panic(index));
+        }
+    }
+    return;
+}
+
+fn layout(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, var order: array::Array<i64>, var allocation_depth: array::Array<i64>) -> void {
     let count = func.blocks.len();
     var state = array::new<i64>(var mem_r);
     var next = array::new<i64>(var mem_r);
@@ -1905,7 +2017,10 @@ fn layout(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, var
         next.push(var mem_r, 0);
     }
     var depth = array::new<i64>(var mem_r);
-    loop_blocks(var mem_r, func, var depth);
+    var cfg_order = array::new<i64>(var mem_r);
+    reverse_postorder(var mem_r, func, var cfg_order);
+    loop_depths(var mem_r, func, cfg_order, var depth);
+    allocation_loop_depths(var mem_r, func, cfg_order, var allocation_depth);
     stack.push(var mem_r, 0);
     state[0] = 1;
     while stack.len() > 0 {
@@ -2166,10 +2281,11 @@ pub fn allocate_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
         cold_flags.push(var mem_r, block.cold);
     }
     var order = array::new<i64>(var mem_r);
-    layout(var mem_r, func, cold_flags, var order);
+    var allocation_depth = array::new<i64>(var mem_r);
+    layout(var mem_r, func, cold_flags, var order, var allocation_depth);
     var float = array::new<bool>(var mem_r);
     float_registers(var mem_r, func, arch, var float);
-    return allocate_laid_out(var mem_r, var func, cold_flags, move order, float, arch);
+    return allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch);
 }
 
 fn run_passes(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
@@ -3167,7 +3283,7 @@ fn note_exposed_use(var mem_r: mem::Region, vreg: i64, block: i64, def_block: ar
     return;
 }
 
-fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, float: array::Array<bool>, arch: Arch) -> Allocation {
+fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch) -> Allocation {
     var order = move order_in;
     let nv = func.vregs;
     let nb = func.blocks.len();
@@ -3400,8 +3516,6 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
             }
         }
     }
-    var depth = array::new<i64>(var mem_r);
-    loop_depths(var mem_r, func, order, var depth);
     var weight = array::new<i64>(var mem_r);
     var def_count = array::new<i64>(var mem_r);
     var remat = array::new<MInst>(var mem_r);
@@ -3414,11 +3528,9 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     while order.get(order_index) |b| {
         order_index = order_index + 1;
         let block_depth = depth.get_or_panic(b);
-        var unit = 1;
-        for 0..block_depth |_level| {
-            if unit < 4096 {
-                unit = unit * 8;
-            }
+        var unit = 1 << (3 * min(block_depth, 4));
+        if cold.get_or_panic(b) {
+            unit = 1;
         }
         if func.blocks.at(b) |block| {
             var inst_index = 0;
@@ -3530,7 +3642,11 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         }
     }
     for 0..nv |v| {
-        weight[v] = weight.get_or_panic(v) * 256 / (ranges.size(v) + 50);
+        var size = ranges.size(v);
+        if size > 128 and remat.get_or_panic(v).op == MOp::Trap {
+            size = 128;
+        }
+        weight[v] = weight.get_or_panic(v) * 256 / (size + 50);
     }
     var by_start = array::new<i64>(var mem_r);
     var bucket = array::new<i64>(var mem_r);
