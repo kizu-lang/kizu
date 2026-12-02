@@ -350,7 +350,6 @@ fn new_emitter(var r: mem::Region, var module: ir::Module, darwin: bool, arch: A
         aggregates: map::new<[]u8, Sym>(var r),
         references: map::new<[]u8, i64>(var r),
         wrote_aggregate_phi: false,
-        wrote_open_trap: false,
         split: false,
         program_unit: false,
         program_error_names: false,
@@ -431,7 +430,6 @@ struct Emitter {
     aggregates: map::Map<[]u8, Sym>,
     references: map::Map<[]u8, i64>,
     wrote_aggregate_phi: bool,
-    wrote_open_trap: bool,
     split: bool,
     program_unit: bool,
     program_error_names: bool,
@@ -445,6 +443,7 @@ struct ValueInfo {
     typ: Sym,
     operand: Sym,
     addr: Sym,
+    parameter_slot: Sym,
     generation: i64,
 }
 
@@ -1096,7 +1095,6 @@ fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, so
     self.wrote_param_loads = false;
     self.wrote_phi_value_mark = false;
     self.wrote_aggregate_phi = false;
-    self.wrote_open_trap = false;
     self.precompute_niche_aliases(var r, module, node);
     self.collect_whole_values(var r, module, node);
     var return_type = self.llvm_type_of(var r, module, node.return_type);
@@ -1190,24 +1188,17 @@ fn (var self: Emitter) write_function(var r: mem::Region, module: ir::Module, so
         let value_name = self.own(var r, module, misread_arg_1);
         return self.fail2(var r, "llvm error: emitter bug: function `%s` reads `%s` whole, which is kept in memory", Arg::Str(fn_name), Arg::Str(value_name));
     }
-    var reachable = string::new(var r);
-    let resolved_text = resolved.as_bytes();
-    if self.wrote_open_trap {
-        drop_unreachable_tails(var r, resolved_text, var reachable);
-    } else {
-        reachable.append_bytes(var r, resolved_text);
-    }
     var return_llvm = self.names.copy(var r, return_type);
     let return_llvm_bytes = return_llvm.as_bytes();
     var unified = string::new(var r);
-    let reachable_bytes = reachable.as_bytes();
-    self.unify_aggregate_returns(var r, reachable_bytes, name_bytes, return_llvm_bytes, var unified);
+    let resolved_bytes = resolved.as_bytes();
+    self.unify_aggregate_returns(var r, resolved_bytes, name_bytes, return_llvm_bytes, var unified);
     var split = string::new(var r);
     let unified_bytes = unified.as_bytes();
     self.split_aggregate_phis(var r, unified_bytes, var split);
     var hoisted = string::new(var r);
-    let resolved_bytes = split.as_bytes();
-    if hoist_allocas_to_entry(var r, resolved_bytes, var hoisted) |failed| {
+    let split_bytes = split.as_bytes();
+    if hoist_allocas_to_entry(var r, split_bytes, var hoisted) |failed| {
         let fn_name = self.own(var r, module, node.name);
         return self.wrap(var r, "llvm error: function `%s`", Arg::Str(fn_name), Arg::None, move failed);
     }
@@ -1241,6 +1232,11 @@ fn (var self: Emitter) function_param_abi(var r: mem::Region, module: ir::Module
     self.entry_param_loads.append_byte(var r, '\n');
     if self.is_large_aggregate_of(var r, module, param.type_name) {
         self.set_value_info(var r, module, param.value(), param_name, addr_name);
+    } else {
+        self.set_value(var r, module, param.value(), param_name);
+        if self.values.at_mut(ir::name_id(param.name)) |var value| {
+            value.parameter_slot = addr_name;
+        }
     }
     return self.sprint2(var r, "ptr noalias nocapture readonly %s", Arg::Str(addr_name), Arg::None);
 }
@@ -2101,12 +2097,12 @@ fn (var self: Emitter) operand(var r: mem::Region, module: ir::Module, value: ir
     if self.niche_alias_source(value.name) |source| {
         let carried = self.operand(var r, module, source);
         return ValueInfo {
-            typ: typ_name, operand: carried.operand, addr: empty_sym(), generation: self.generation
+            typ: typ_name, operand: carried.operand, addr: empty_sym(), parameter_slot: empty_sym(), generation: self.generation
         };
     }
     let local = self.local_name(var r, module, value.name);
     return ValueInfo {
-        typ: typ_name, operand: local, addr: empty_sym(), generation: self.generation
+        typ: typ_name, operand: local, addr: empty_sym(), parameter_slot: empty_sym(), generation: self.generation
     };
 }
 
@@ -2217,12 +2213,12 @@ fn (var self: Emitter) set_value_info(var r: mem::Region, module: ir::Module, re
     let typ_name = self.own(var r, module, result.type_name);
     let id = ir::name_id(result.name);
     let stale = ValueInfo {
-        typ: empty_sym(), operand: empty_sym(), addr: empty_sym(), generation: -1
+        typ: empty_sym(), operand: empty_sym(), addr: empty_sym(), parameter_slot: empty_sym(), generation: -1
     };
     while self.values.len() <= id {
         self.values.push(var r, stale);
     }
-    self.values[id] = ValueInfo { typ: typ_name, operand: operand, addr: addr, generation: self.generation };
+    self.values[id] = ValueInfo { typ: typ_name, operand: operand, addr: addr, parameter_slot: empty_sym(), generation: self.generation };
     return;
 }
 
@@ -2322,10 +2318,19 @@ fn (var self: Emitter) write_null_failure(var r: mem::Region, module: ir::Module
     let ok_label = self.helper_label_local(var r, ptr_name, "ok");
     self.mark_current_block_exit(var r, module, ok_label);
     self.line2(var r, "  %s = icmp eq ptr %s, null", Arg::Str(null_name), Arg::Str(ptr_name));
-    self.line3(var r, "  br i1 %s, label %%%s, label %%%s", Arg::Str(null_name), Arg::Str(fail_label), Arg::Str(ok_label));
+    self.write_panic_branch(var r, null_name, fail_label, ok_label, true);
     self.line1(var r, "%s:", Arg::Str(fail_label));
     self.write_panic_call(var r, node, key, args);
     return self.line1(var r, "%s:", Arg::Str(ok_label));
+}
+
+fn (var self: Emitter) write_panic_branch(var r: mem::Region, cond: Sym, yes: Sym, no: Sym, true_panics: bool) -> void {
+    let weights = if true_panics {
+            \\!{!"branch_weights", i32 1, i32 2000}
+    } else {
+            \\!{!"branch_weights", i32 2000, i32 1}
+    };
+    return self.line4(var r, "  br i1 %s, label %%%s, label %%%s, !prof %s", Arg::Str(cond), Arg::Str(yes), Arg::Str(no), Arg::Lit(weights));
 }
 
 fn (var self: Emitter) write_panic_call(var r: mem::Region, node: ir::InstrNode, key: PanicKey, args: array::Array<Sym>) -> void {
