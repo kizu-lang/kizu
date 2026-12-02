@@ -2162,6 +2162,7 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
     }
     var promoted_any = false;
     var promoted_copy = false;
+    var promoted_copy_web = false;
     var slot_index = 0;
     while slot_index < slots {
         let here = slot_index;
@@ -2182,6 +2183,7 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
             continue;
         }
         promoted_any = true;
+        promoted_copy_web = promoted_copy_web or copied_word.get_or_panic(here);
         promoted_copy = promoted_copy or wide_copy.get_or_panic(here);
         let first = func.vregs;
         func.vregs = func.vregs + (size + 7) / 8;
@@ -2222,6 +2224,9 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
             }
             block.insts[inst_index - 1] = moved;
         }
+    }
+    if promoted_copy_web {
+        forward_copy_web(var mem_r, var func);
     }
     return true;
 }
@@ -2329,18 +2334,18 @@ fn layout(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, var
 fn place_loop_test_after_latch(func: MFunction, cold: array::Array<bool>, depth: array::Array<i64>, var order: array::Array<i64>) -> void {
     for 1..order.len() |i| {
         let latch = order.get_or_panic(i);
-        let loop_depth = depth.get_or_panic(latch);
+        let loop_depth = depth.get(latch) orelse 0;
         if loop_depth <= 0 or cold.get_or_panic(latch) {
             continue;
         }
         var h = func.successor(latch, 0);
         var other = func.successor(latch, 1);
-        if h >= 0 and cold.get_or_panic(h) {
+        if h >= 0 and (cold.get(h) orelse false) {
             let saved = h;
             h = other;
             other = saved;
         }
-        if h <= 0 or depth.get_or_panic(h) != loop_depth or (other >= 0 and !cold.get_or_panic(other)) {
+        if h <= 0 or (depth.get(h) orelse 0) != loop_depth or (other >= 0 and !(cold.get(other) orelse false)) {
             continue;
         }
         let body0 = func.successor(h, 0);
@@ -2348,8 +2353,8 @@ fn place_loop_test_after_latch(func: MFunction, cold: array::Array<bool>, depth:
         if body0 < 0 or body1 < 0 or body0 == body1 {
             continue;
         }
-        let stays0 = depth.get_or_panic(body0) == loop_depth;
-        let stays1 = depth.get_or_panic(body1) == loop_depth;
+        let stays0 = (depth.get(body0) orelse 0) == loop_depth;
+        let stays1 = (depth.get(body1) orelse 0) == loop_depth;
         if stays0 == stays1 {
             continue;
         }
@@ -4239,7 +4244,14 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     for 0..first_vreg() |_index| {
         save_slots.push(var mem_r, 0 - 1);
     }
-    rewrite(var mem_r, var func, order, phys, spill, remat, cold_saves, var save_slots, dead);
+    if plan_loop_split(var mem_r, func, arch, depth, phys, spill, remat, used, block_first, dead) |var split| {
+        split.restore = func.add_slot(var mem_r, 8, 8);
+        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, var save_slots, dead, split.members, split.value, split.reg);
+        insert_split_edges(var mem_r, var func, var order, split, remat.get_or_panic(split.value));
+    } else {
+        let no_split = array::new<bool>(var mem_r);
+        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, var save_slots, dead, no_split, -1, -1);
+    }
     var saved = array::new<i64>(var mem_r);
     for callee_saved_first()..callee_saved_last(arch) + 1 |reg| {
         if used.get_or_panic(reg) {
@@ -4508,6 +4520,7 @@ fn note_tied(func: MFunction, float: array::Array<bool>, var tied: array::Array<
                 continue;
             }
             if inst.op != MOp::FBin and inst.op != MOp::FBinMem and inst.op != MOp::FBinMemIdx and inst.op != MOp::FUn and
+                inst.op != MOp::FSelect and
                 inst.op != MOp::FCvt {
                 continue;
             }
@@ -4516,6 +4529,13 @@ fn note_tied(func: MFunction, float: array::Array<bool>, var tied: array::Array<
             }
             if is_vreg(inst.rn) {
                 tied[inst.rd - first_vreg()] = inst.rn;
+                let source = inst.rn - first_vreg();
+                if sink.get_or_panic(source) < 0 {
+                    sink[source] = inst.rd;
+                }
+            }
+            if inst.op == MOp::FSelect and is_vreg(inst.rm) {
+                tied2[inst.rd - first_vreg()] = inst.rm;
             }
             if inst.op == MOp::FBin and is_vreg(inst.rm) and inst.rm != inst.rn {
                 if inst.imm == float_add() or inst.imm == float_mul() {
@@ -4641,13 +4661,20 @@ fn spill_store(reg: i64, slot: i64) -> MInst {
     return inst;
 }
 
-fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>, phys: array::Array<i64>, spill: array::Array<i64>, remat: array::Array<MInst>, cold_saves: array::Array<i64>, var save_slots: array::Array<i64>, dead: array::Array<bool>) -> void {
+fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>, var phys: array::Array<i64>, var spill: array::Array<i64>, remat: array::Array<MInst>, cold_saves: array::Array<i64>, var save_slots: array::Array<i64>, dead: array::Array<bool>, split_members: array::Array<bool>, split_value: i64, split_reg: i64) -> void {
     var out = array::new<MInst>(var mem_r);
     var source = array::new<MInst>(var mem_r);
     var position = 0;
     var order_index = 0;
     while order.get(order_index) |block_id| {
         order_index = order_index + 1;
+        let split = split_members.get(block_id) orelse false;
+        var old_phys = -1;
+        if split {
+            old_phys = phys.get_or_panic(split_value);
+            phys[split_value] = split_reg;
+            spill[split_value] = -1;
+        }
         out.clear(mem::page_allocator());
         source.clear(mem::page_allocator());
         var treg = reg_none();
@@ -4668,7 +4695,8 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                 lower_copies(var mem_r, func.copies, inst, phys, spill, remat, var out);
                 continue;
             }
-            if writes_rd(inst.op) and is_vreg(inst.rd) and (spill.get(inst.rd - first_vreg()) orelse 0 - 1) == 0 - 2 {
+            if writes_rd(inst.op) and is_vreg(inst.rd) and
+                ((spill.get(inst.rd - first_vreg()) orelse -1) == -2 or (split and inst.rd == split_value + first_vreg())) {
                 continue;
             }
             if dead.get(p) orelse false {
@@ -4715,6 +4743,10 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                 block.insts.push(var mem_r, inst);
             }
             block.treg = treg;
+        }
+        if split {
+            phys[split_value] = old_phys;
+            spill[split_value] = -2;
         }
     }
     return;
