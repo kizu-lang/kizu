@@ -2443,6 +2443,9 @@ test "Windows frame copies preserve floating values live across the copy" {
             func.emit(var mem_r, entry, load_inst(value, source, 8 * index, 8, false));
         }
         let slot = func.add_slot(var mem_r, 16, 8);
+        if func.slots.at_mut(slot) |frame| {
+            frame.debug = true;
+        }
         var copy = blank(MOp::CopyToFrame);
         copy.rn = source;
         copy.slot = slot;
@@ -2457,10 +2460,12 @@ test "Windows frame copies preserve floating values live across the copy" {
         func.end(entry, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
         let _ = allocate(var mem_r, var func, Arch::Amd64Windows);
         var compared = 0;
+        var copied = false;
         if func.blocks.at(entry) |block| {
             var index = 0;
             while block.insts.at(index) |inst| {
                 index = index + 1;
+                copied = copied or inst.op == MOp::CopyToFrame;
                 if inst.op == MOp::FCmp {
                     testing::expect(is_float_reg(inst.rn));
                     testing::expect(inst.rn < first_float_reg() + 13);
@@ -2469,5 +2474,78 @@ test "Windows frame copies preserve floating values live across the copy" {
             }
         }
         testing::expect_equal<i64>(6, compared);
+        testing::expect(copied);
+    }
+}
+
+test "wide slot promotion captures only read words before subsequent source writes" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let entry = func.add_block(var mem_r);
+        let read = func.add_block(var mem_r);
+        let src = func.new_vreg();
+        let dst = func.new_vreg();
+        let slot = func.add_slot(var mem_r, 80, 8);
+        var copy = blank(MOp::CopyToFrame);
+        copy.rn = src;
+        copy.slot = slot;
+        copy.imm = 32;
+        copy.disp = 16;
+        func.emit(var mem_r, entry, copy);
+        func.emit(var mem_r, entry, store_inst(reg_zr(), src, 40, 8));
+        func.end(entry, Term::Jump, Cond::Eq, reg_none(), read, 0 - 1);
+        var load = load_inst(dst, reg_frame(), 24, 8, false);
+        load.slot = slot;
+        func.emit(var mem_r, read, load);
+        func.end(read, Term::Return, Cond::Eq, dst, 0 - 1, 0 - 1);
+        testing::expect(promote_slots(var mem_r, var func));
+        testing::expect_equal<i64>(0, func.slots.get_or_panic(slot).size);
+        if func.blocks.at(entry) |block| {
+            testing::expect_equal<i64>(2, block.insts.len());
+            let captured = block.insts.get_or_panic(0);
+            testing::expect(captured.op == MOp::Load);
+            testing::expect_equal<i64>(src, captured.rn);
+            testing::expect_equal<i64>(40, captured.imm);
+            testing::expect(block.insts.get_or_panic(1).op == MOp::Store);
+            if func.blocks.at(read) |consumer| {
+                let value = consumer.insts.get_or_panic(0);
+                testing::expect(value.op == MOp::Mov);
+                testing::expect_equal<i64>(captured.rd, value.rn);
+            }
+        }
+    }
+}
+
+test "spill weights count nested loops without counting an extra latch or terminal exit" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let entry = func.add_block(var mem_r);
+        let outer = func.add_block(var mem_r);
+        let inner = func.add_block(var mem_r);
+        let first_latch = func.add_block(var mem_r);
+        let second_latch = func.add_block(var mem_r);
+        let outer_latch = func.add_block(var mem_r);
+        let exit = func.add_block(var mem_r);
+        let fail = func.add_block(var mem_r);
+        func.end(entry, Term::Jump, Cond::Eq, reg_none(), outer, 0 - 1);
+        func.end(outer, Term::NonZero, Cond::Eq, 0, inner, exit);
+        func.end(inner, Term::NonZero, Cond::Eq, 0, first_latch, outer_latch);
+        func.end(first_latch, Term::NonZero, Cond::Eq, 0, inner, second_latch);
+        func.end(second_latch, Term::NonZero, Cond::Eq, 0, inner, fail);
+        func.end(outer_latch, Term::Jump, Cond::Eq, reg_none(), outer, 0 - 1);
+        func.end(exit, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        func.end(fail, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        var order = array::new<i64>(var mem_r);
+        reverse_postorder(var mem_r, func, var order);
+        var depth = array::new<i64>(var mem_r);
+        allocation_loop_depths(var mem_r, func, order, var depth);
+        testing::expect_equal<i64>(0, depth.get_or_panic(entry));
+        testing::expect_equal<i64>(1, depth.get_or_panic(outer));
+        testing::expect_equal<i64>(2, depth.get_or_panic(inner));
+        testing::expect_equal<i64>(2, depth.get_or_panic(first_latch));
+        testing::expect_equal<i64>(2, depth.get_or_panic(second_latch));
+        testing::expect_equal<i64>(1, depth.get_or_panic(outer_latch));
+        testing::expect_equal<i64>(0, depth.get_or_panic(exit));
+        testing::expect_equal<i64>(0, depth.get_or_panic(fail));
     }
 }
