@@ -58,7 +58,7 @@ unformatted_tmp="$(mktemp)"
 tables=""
 trap 'rm -f "$files_tmp" "$unformatted_tmp" "$tables"' EXIT
 
-find lib/kizu/std/src examples tests/behavior/src tests/unicode/src compiler/src compiler/tests/harness/src \
+find lib/kizu/std/src examples tests/behavior/src tests/unicode/src compiler/src compiler/runtime compiler/tests/harness/src \
   -path examples/negative -prune -o -name '*.kizu' -print | sort > "$files_tmp"
 
 fmt_status=0
