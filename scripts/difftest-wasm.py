@@ -75,6 +75,13 @@ def unsupported_reason(source, stderr):
     return None
 
 
+def native_command(executable, args, must_fail):
+    # glibc abort discards buffered stdout, while WASI writes before proc_exit.
+    if must_fail and sys.platform == "linux":
+        return ["stdbuf", "-o0", executable, *args]
+    return [executable, *args]
+
+
 def exit_status(result):
     # Native runtime panics call abort. WASI panics use proc_exit(1).
     if result.returncode == -signal.SIGABRT and result.stderr.startswith(b"runtime error: "):
@@ -115,7 +122,7 @@ def check_case(kizu, work, case, env, generated_cases=None):
             )
             if build.returncode:
                 return "FAIL", f"direct {variant} build failed\n{build.stderr.decode(errors='replace')}"
-            direct = run([native, *args], native_env)
+            direct = run(native_command(native, args, must_fail), native_env)
             if exit_status(direct) != wasi.returncode:
                 return "FAIL", (f"direct {variant} exited {direct.returncode}, WASI exited {wasi.returncode}"
                         f"\ndirect stderr: {direct.stderr!r}\nWASI stderr: {wasi.stderr!r}")
@@ -163,6 +170,9 @@ def main():
         parser.error("--jobs and --cases must be positive")
     if not shutil.which("wasmtime"):
         parser.error("wasmtime is required; run inside nix develop")
+
+    if not args.generated and sys.platform == "linux" and not shutil.which("stdbuf"):
+        parser.error("stdbuf is required for comparing Linux panic output")
 
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     kizu = args.kizu.resolve(strict=True)
