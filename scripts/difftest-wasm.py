@@ -132,7 +132,7 @@ def check_case(kizu, work, case, env, generated_cases=None):
             for stream in ("stdout", "stderr"):
                 expected = getattr(wasi, stream)
                 actual = getattr(direct, stream)
-                if stream == "stderr" and "-g" in flags and must_fail:
+                if expected != actual and stream == "stderr" and "-g" in flags and must_fail:
                     actual = re.sub(
                         rb"^(runtime error: [^\n]+) at [1-9][0-9]*:[1-9][0-9]*(?=\n)",
                         rb"\1", actual, count=1,
