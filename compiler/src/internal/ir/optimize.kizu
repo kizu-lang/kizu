@@ -96,8 +96,10 @@ fn fold_constants_in(var r: mem::Region, var module: Module, function: Function)
         var instr_index = 0;
         while block_instr_at(module, block, instr_index) |instr| {
             instr_index = instr_index + 1;
-            record_constant(var r, module, instr, var consts);
-            record_float_constant(var r, module, instr, var floats);
+            if module.instrs.at(instr.node).op == Op::Const {
+                record_constant(var r, module, instr, var consts);
+                record_float_constant(var r, module, instr, var floats);
+            }
         }
     }
     var folded = false;
@@ -111,13 +113,16 @@ fn fold_constants_in(var r: mem::Region, var module: Module, function: Function)
             var instr_index = 0;
             while block_instr_at(module, block, instr_index) |instr| {
                 instr_index = instr_index + 1;
-                if fold_instr(var r, var module, instr, var consts) {
+                let op = module.instrs.at(instr.node).op;
+                if op == Op::Phi {
+                    if fold_phi(var r, var module, instr, var consts, var floats) {
+                        changed = true;
+                        phis_folded = true;
+                    }
+                } else if op == Op::Binary and fold_instr(var r, var module, instr, var consts) {
                     changed = true;
-                } else if fold_float_instr(var r, var module, instr, var consts, var floats) {
+                } else if is_float_fold_candidate(op) and fold_float_instr(var r, var module, instr, var consts, var floats) {
                     changed = true;
-                } else if fold_phi(var r, var module, instr, var consts, var floats) {
-                    changed = true;
-                    phis_folded = true;
                 }
             }
         }
@@ -129,6 +134,11 @@ fn fold_constants_in(var r: mem::Region, var module: Module, function: Function)
         group_phis(var r, var module, function);
     }
     return folded;
+}
+
+fn is_float_fold_candidate(op: Op) -> bool {
+    return op == Op::Binary or op == Op::Cast or op == Op::Unary or op == Op::FloatTrunc or
+        op == Op::FloatFloor or op == Op::FloatCeil or op == Op::FloatSqrt;
 }
 
 fn group_phis(var r: mem::Region, var module: Module, function: Function) -> void {
@@ -163,7 +173,7 @@ fn copy_propagate(var r: mem::Region, var module: Module) -> void {
     while module.functions.get(index) |function| {
         index = index + 1;
         region scratch(r) {
-            var copies = map::new<[]u8, Value>(var scratch);
+            var copies = map::new<i64, Value>(var scratch);
             var block_index = 0;
             while function_block_at(module, function, block_index) |block| {
                 block_index = block_index + 1;
@@ -180,15 +190,13 @@ fn copy_propagate(var r: mem::Region, var module: Module) -> void {
     return;
 }
 
-fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map::Map<[]u8, Value>) -> void {
+fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map::Map<i64, Value>) -> void {
     let node = module.instrs.at(instr.node);
     if node.op != Op::Id or node.args.len() != 1 {
         return;
     }
     let source = node.args.get_or_panic(0);
-    let result_text = name_text(module.names, node.result.name);
-    let result_bytes = result_text.as_bytes();
-    let _ = copies.put(var r, result_bytes, source);
+    let _ = copies.put(var r, name_id(node.result.name), source);
     return;
 }
 
@@ -624,18 +632,18 @@ fn fold_comparison(module: Module, op: Op, operand: Name, left: i64, right: i64)
     return null;
 }
 
-fn replace_args(var module: Module, instr: Instr, copies: map::Map<[]u8, Value>) -> void {
+fn replace_args(var module: Module, instr: Instr, copies: map::Map<i64, Value>) -> void {
     if module.instrs.at_mut(instr.node) |node| {
         var index = 0;
         while node.args.get(index) |arg| {
-            if copy_of(module.names, copies, arg.name) |replacement| {
+            if copies.get(name_id(arg.name)) |replacement| {
                 node.args[index] = replacement;
             }
             index = index + 1;
         }
         index = 0;
         while node.incoming.get(index) |incoming| {
-            if copy_of(module.names, copies, incoming.value.name) |replacement| {
+            if copies.get(name_id(incoming.value.name)) |replacement| {
                 if node.incoming.at_mut(index) |slot| {
                     slot.value = replacement;
                 }
@@ -644,7 +652,7 @@ fn replace_args(var module: Module, instr: Instr, copies: map::Map<[]u8, Value>)
         }
         index = 0;
         while node.fields.get(index) |field| {
-            if copy_of(module.names, copies, field.value.name) |replacement| {
+            if copies.get(name_id(field.value.name)) |replacement| {
                 if node.fields.at_mut(index) |slot| {
                     slot.value = replacement;
                 }
@@ -656,7 +664,7 @@ fn replace_args(var module: Module, instr: Instr, copies: map::Map<[]u8, Value>)
             var arg_index = 0;
             while arg_index < cleanup.args_len {
                 if module.cleanup_args.get(cleanup.args_start + arg_index) |arg| {
-                    if copy_of(module.names, copies, arg.name) |replacement| {
+                    if copies.get(name_id(arg.name)) |replacement| {
                         module.cleanup_args[cleanup.args_start + arg_index] = replacement;
                     }
                 }
@@ -668,26 +676,20 @@ fn replace_args(var module: Module, instr: Instr, copies: map::Map<[]u8, Value>)
     return;
 }
 
-fn copy_of(names: NameTable, copies: map::Map<[]u8, Value>, name: Name) -> ?Value {
-    let retained = name_text(names, name);
-    let bytes = retained.as_bytes();
-    return copies.get(bytes);
-}
-
-fn replace_terminator_args(var module: Module, block: Block, copies: map::Map<[]u8, Value>) -> void {
+fn replace_terminator_args(var module: Module, block: Block, copies: map::Map<i64, Value>) -> void {
     var term = module.block_terminator(block);
-    if copy_of(module.names, copies, term.value.name) |replacement| {
+    if copies.get(name_id(term.value.name)) |replacement| {
         term.value = replacement;
     }
-    if copy_of(module.names, copies, term.cond.name) |replacement| {
+    if copies.get(name_id(term.cond.name)) |replacement| {
         term.cond = replacement;
     }
     module.set_terminator(block, term);
     return;
 }
 
-fn used_values(var r: mem::Region, module: Module, function: Function) -> map::Map<[]u8, bool> {
-    var used = map::new<[]u8, bool>(var r);
+fn used_values(var r: mem::Region, module: Module, function: Function) -> map::Map<i64, bool> {
+    var used = map::new<i64, bool>(var r);
     let node = module.function_nodes.at(function.node);
     var index = 0;
     while node.blocks.get(index) |block| {
@@ -700,17 +702,17 @@ fn used_values(var r: mem::Region, module: Module, function: Function) -> map::M
             var arg_index = 0;
             while instr_node.args.get(arg_index) |arg| {
                 arg_index = arg_index + 1;
-                mark_used(var r, module, var used, arg.name);
+                mark_used(var r, var used, arg.name);
             }
             arg_index = 0;
             while instr_node.incoming.get(arg_index) |incoming| {
                 arg_index = arg_index + 1;
-                mark_used(var r, module, var used, incoming.value.name);
+                mark_used(var r, var used, incoming.value.name);
             }
             arg_index = 0;
             while instr_node.fields.get(arg_index) |field| {
                 arg_index = arg_index + 1;
-                mark_used(var r, module, var used, field.value.name);
+                mark_used(var r, var used, field.value.name);
             }
             arg_index = 0;
             while instr_node.cleanups.get(arg_index) |cleanup| {
@@ -718,24 +720,24 @@ fn used_values(var r: mem::Region, module: Module, function: Function) -> map::M
                 var cleanup_arg = 0;
                 while module.cleanup_arg(cleanup, cleanup_arg) |arg| {
                     cleanup_arg = cleanup_arg + 1;
-                    mark_used(var r, module, var used, arg.name);
+                    mark_used(var r, var used, arg.name);
                 }
             }
         }
-        mark_used(var r, module, var used, block_node.terminator.value.name);
-        mark_used(var r, module, var used, block_node.terminator.cond.name);
+        mark_used(var r, var used, block_node.terminator.value.name);
+        mark_used(var r, var used, block_node.terminator.cond.name);
     }
     return move used;
 }
 
-fn mark_used(var r: mem::Region, module: Module, var used: map::Map<[]u8, bool>, name: Name) -> void {
-    let retained = name_text(module.names, name);
-    let bytes = retained.as_bytes();
-    let _ = used.put(var r, bytes, true);
+fn mark_used(var r: mem::Region, var used: map::Map<i64, bool>, name: Name) -> void {
+    if !is_empty(name) {
+        let _ = used.put(var r, name_id(name), true);
+    }
     return;
 }
 
-fn keep_live_instrs(var module: Module, block: Block, used: map::Map<[]u8, bool>) -> void {
+fn keep_live_instrs(var module: Module, block: Block, used: map::Map<i64, bool>) -> void {
     var count = 0;
     with module.blocks |blocks| {
         let block_node = blocks.at(block.node);
@@ -765,11 +767,9 @@ fn keep_live_instrs(var module: Module, block: Block, used: map::Map<[]u8, bool>
     return;
 }
 
-fn result_used(module: Module, used: map::Map<[]u8, bool>, instr: Instr) -> bool {
+fn result_used(module: Module, used: map::Map<i64, bool>, instr: Instr) -> bool {
     let result = module.instr_result(instr);
-    let retained = name_text(module.names, result.name);
-    let bytes = retained.as_bytes();
-    return used.contains(bytes);
+    return used.contains(name_id(result.name));
 }
 
 fn has_effect(module: Module, instr: Instr) -> bool {
