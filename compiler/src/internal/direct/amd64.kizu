@@ -221,6 +221,21 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
         }
         if out.optimized and !wrapped and restore.get_or_panic(inst_index) < 0 and !wrap.get_or_panic(inst_index) {
             if block.insts.get(inst_index) |next| {
+                if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and !out.obj.debug_active and
+                    fold_memory_pair(var mem_r, var self, var out, func, block, index, inst, next, restore, after.get_or_panic(inst_index)) {
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+                if !out.obj.debug_active and inst.op == MOp::MovImm and next.op == MOp::Store and
+                    next.rd == inst.rd and next.rn != inst.rd and !is_float_reg(inst.rd) and
+                    fits_i32(inst.imm) and (after.get_or_panic(inst_index) & reg_bit(inst.rd)) == 0 {
+                    var store = next;
+                    store.rd = reg_imm();
+                    store.vec = inst.imm;
+                    self.inst(var mem_r, var out, func, store, syms);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
                 if can_reuse_binary_destination(inst, next, after.get_or_panic(inst_index)) {
                     var first = block.insts.get_or_panic(index);
                     first.rd = next.rd;
@@ -505,7 +520,7 @@ fn (var self: Amd) move_saved_xmm(var mem_r: mem::Region, var out: Out, saved: a
 }
 
 fn reg_bit(reg: i64) -> i64 {
-    if reg >= 0 and reg < 30 {
+    if (reg >= 0 and reg < 30) or is_float_reg(reg) {
         return 1 << reg;
     }
     return 0;
@@ -1620,6 +1635,85 @@ fn (self: Amd) add_imm(var mem_r: mem::Region, var out: Out, rd: i64, rn: i64, v
         offset = offset + self.pushed;
     }
     return self.mr(var mem_r, var out, "leaq", based(rn, offset), rd);
+}
+
+fn fold_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock, index: i64, load: MInst, user: MInst, restore: array::Array<i64>, live_after: i64) -> bool {
+    if (live_after & reg_bit(load.rd)) != 0 and !(writes_rd(user.op) and user.rd == load.rd) {
+        return false;
+    }
+    var at = amd.mem(func, load.rn, load.imm, load.slot);
+    if load.op == MOp::LoadIdx {
+        if load.imm < 0 or load.imm > 3 or !fits_i32(load.disp) {
+            return false;
+        }
+        at = indexed(load.rn, load.rm, load.imm);
+        at.disp = load.disp;
+    }
+    if !fits_i32(at.disp) or (load.rd == user.rn and load.rd == user.rm) {
+        return false;
+    }
+    if user.op == MOp::FCmp {
+        let orient = float_orientation(block, index + 1);
+        let memory_source = if orient == 2 { user.rn } else { user.rm };
+        if orient == 0 or (memory_source != load.rd and !(orient == 3 and user.rn == load.rd)) or
+            load.width != user.width or load.signed {
+            return false;
+        }
+        var k = index + 2;
+        while restore.get(k) |producer| {
+            if producer == index + 1 {
+                return false;
+            }
+            if block.insts.at(k) |inst| {
+                if sets_flags(inst.op) {
+                    break;
+                }
+            }
+            k = k + 1;
+        }
+        let other = if user.rn == load.rd { user.rm } else { user.rn };
+        let dest = amd.xmm_source(var mem_r, var out, other, user.width, 15);
+        let mnemonic = if user.width == 8 { "ucomisd" } else { "ucomiss" };
+        amd.float_mx(var mem_r, var out, mnemonic, user.width, at, dest);
+        amd.fcmp = orient;
+        amd.zf = -1;
+        return true;
+    }
+    if user.op == MOp::FBin and (load.width == user.width or (load.width == 8 and user.width == 4)) and !load.signed {
+        let commute = user.imm == float_add() or user.imm == float_mul();
+        if user.rm != load.rd and (!commute or user.rn != load.rd) {
+            return false;
+        }
+        let other = if user.rm == load.rd { user.rn } else { user.rm };
+        let dest = amd.xmm_dest(user.rd);
+        amd.xmm_into(var mem_r, var out, other, dest, user.width);
+        amd.float_mx(var mem_r, var out, float_binary_mnemonic(user.imm), user.width, at, dest);
+        amd.xmm_result(var mem_r, var out, dest, user.rd, user.width);
+        amd.zf = -1;
+        return true;
+    }
+    if load.width != 8 or is_float_reg(load.rd) {
+        return false;
+    }
+    let mnemonic = match user.op {
+        Sub => "subq",
+        And => "andq",
+        Orr => "orq",
+        Eor => "xorq",
+        Mul => "imulq",
+        _ => "",
+    };
+    if mem::len(mnemonic) == 0 or (user.rm != load.rd and (user.op == MOp::Sub or user.rn != load.rd)) {
+        return false;
+    }
+    let other = if user.rm == load.rd { user.rn } else { user.rm };
+    if is_zr(other) or (user.rd != other and (user.rd == at.base or user.rd == at.index)) {
+        return false;
+    }
+    amd.mov(var mem_r, var out, other, user.rd);
+    amd.mr(var mem_r, var out, mnemonic, at, user.rd);
+    amd.zf = if user.op == MOp::Mul { -1 } else { user.rd };
+    return true;
 }
 
 fn byte_compare_gap(var mem_r: mem::Region, block: MBlock, copies: array::Array<Copy>, var reads_buf: array::Array<i64>, load_index: i64, compare_index: i64, reg: i64) -> bool {
