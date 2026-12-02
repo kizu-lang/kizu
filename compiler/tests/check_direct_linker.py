@@ -49,6 +49,58 @@ CORE_RUNTIME_SYMBOLS = {
 }
 
 
+OS_RUNTIME_SYMBOLS = {
+    "kizu_runtime_init_args",
+    "kizu_test_begin",
+    "kizu_test_mark",
+    "std__internal__builtin__crypto_random_into",
+    "std__internal__builtin__fs_create_dir",
+    "std__internal__builtin__fs_exists",
+    "std__internal__builtin__fs_metadata",
+    "std__internal__builtin__fs_read_dir",
+    "std__internal__builtin__fs_read_file_into",
+    "std__internal__builtin__fs_real_path_into",
+    "std__internal__builtin__fs_remove_dir",
+    "std__internal__builtin__fs_remove_file",
+    "std__internal__builtin__fs_rename",
+    "std__internal__builtin__fs_write_file",
+    "std__internal__builtin__io_blocking",
+    "std__internal__builtin__io_evented",
+    "std__internal__builtin__io_failing",
+    "std__internal__builtin__io_loop_close",
+    "std__internal__builtin__io_loop_new",
+    "std__internal__builtin__io_read_stdin_into",
+    "std__internal__builtin__io_write_stderr",
+    "std__internal__builtin__io_write_stdout",
+    "std__internal__builtin__mem_allocator_from",
+    "std__internal__builtin__mem_fixed_buffer",
+    "std__internal__builtin__mem_page_allocator",
+    "std__internal__builtin__process_arg",
+    "std__internal__builtin__process_arg_count",
+    "std__internal__builtin__process_env",
+    "std__internal__builtin__process_executable_path_into",
+    "std__internal__builtin__process_monotonic_millis",
+    "std__internal__builtin__process_spawn_output8",
+    "std__internal__builtin__process_spawn_wait8",
+    "std__internal__builtin__process_unix_millis",
+    "std__internal__builtin__test_seed",
+    "std__internal__builtin__test_seed_set",
+}
+
+
+RUNTIME_SUPPORT_SYMBOLS = {
+    "kizu_rt_alloc",
+    "kizu_rt_free",
+    "kizu_rt_realloc",
+    "kizu_rt_write_stderr",
+    "kizu_rt_write_stdout",
+    "kizu_array_reserve_storage",
+}
+
+
+MIGRATED_RUNTIME_SYMBOLS = CORE_RUNTIME_SYMBOLS | OS_RUNTIME_SYMBOLS | RUNTIME_SUPPORT_SYMBOLS
+
+
 def defined_symbols(nm, file):
     listing = subprocess.check_output([nm, "-g", "--defined-only", str(file)], text=True)
     return {line.split()[-1].lstrip("_") for line in listing.splitlines() if len(line.split()) >= 3}
@@ -69,12 +121,12 @@ def verify_runtime_objects(cache):
     if len(direct_objects) != 2 or len(c_objects) != 2:
         raise RuntimeError("expected one direct and one C runtime cache entry per optimization mode")
     for file in direct_objects:
-        if missing := CORE_RUNTIME_SYMBOLS - defined_symbols(nm, file):
+        if missing := MIGRATED_RUNTIME_SYMBOLS - defined_symbols(nm, file):
             raise RuntimeError(f"missing direct runtime definitions in {file.name}: {sorted(missing)}")
     for file in c_objects:
-        if duplicates := CORE_RUNTIME_SYMBOLS & defined_symbols(nm, file):
+        if duplicates := MIGRATED_RUNTIME_SYMBOLS & defined_symbols(nm, file):
             raise RuntimeError(f"duplicate C runtime definitions in {file.name}: {sorted(duplicates)}")
-    print(f"direct runtime: {len(CORE_RUNTIME_SYMBOLS)} migrated symbols verified in both optimization modes")
+    print(f"direct runtime: {len(CORE_RUNTIME_SYMBOLS) + len(OS_RUNTIME_SYMBOLS)} runtime exports and {len(RUNTIME_SUPPORT_SYMBOLS)} support symbols verified in both optimization modes")
 
 
 def restrict_clang(driver, directory, env):
