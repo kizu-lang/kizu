@@ -1,0 +1,180 @@
+import std::array;
+import std::mem;
+
+struct CopyWeb {
+    root: array::Array<i64>,
+    first: array::Array<i64>,
+    inputs: array::Array<i64>,
+    next: array::Array<i64>,
+    target: array::Array<i64>,
+    work: array::Array<i64>,
+}
+
+fn (var self: CopyWeb) merge(var mem_r: mem::Region, v: i64, origin: i64) -> void {
+    let previous = self.root.get_or_panic(v);
+    if previous == origin or previous == -2 {
+        return;
+    }
+    var merged = origin;
+    if previous >= 0 {
+        merged = -2;
+    }
+    self.root[v] = merged;
+    self.work.push(var mem_r, v);
+}
+
+fn (var self: CopyWeb) define(var mem_r: mem::Region, dst: i64, src: i64, repeated: bool) -> void {
+    if !is_vreg(dst) {
+        return;
+    }
+    let v = dst - first_vreg();
+    bump(var self.inputs, v);
+    if is_vreg(src) {
+        self.next.push(var mem_r, self.first.get_or_panic(src - first_vreg()));
+        self.target.push(var mem_r, v);
+        self.first[src - first_vreg()] = self.target.len() - 1;
+    } else if repeated or self.root.get_or_panic(v) != -1 {
+        self.merge(var mem_r, v, -2);
+    } else {
+        self.merge(var mem_r, v, v);
+    }
+}
+
+fn copy_web_reg(roots: array::Array<i64>, reg: i64) -> i64 {
+    if is_vreg(reg) {
+        let root = roots.get_or_panic(reg - first_vreg());
+        if root >= 0 {
+            return root + first_vreg();
+        }
+    }
+    return reg;
+}
+
+fn forward_copy_web(var mem_r: mem::Region, var func: MFunction) -> void {
+    var order = array::new<i64>(var mem_r);
+    reverse_postorder(var mem_r, func, var order);
+    var place = array::new<i64>(var mem_r);
+    var delta = array::new<i64>(var mem_r);
+    for 0..func.blocks.len() |_i| {
+        place.push(var mem_r, -1);
+        delta.push(var mem_r, 0);
+    }
+    delta.push(var mem_r, 0);
+    for 0..order.len() |i| {
+        place[order.get_or_panic(i)] = i;
+    }
+    for 0..order.len() |i| {
+        let block = order.get_or_panic(i);
+        for 0..2 |edge| {
+            let succ = func.successor(block, edge);
+            if succ >= 0 {
+                let to = place.get_or_panic(succ);
+                if to <= i {
+                    add_to(var delta, to, 1);
+                    add_to(var delta, i + 1, -1);
+                }
+            }
+        }
+    }
+    var web = CopyWeb {
+        root: array::new<i64>(var mem_r),
+        first: array::new<i64>(var mem_r),
+        inputs: array::new<i64>(var mem_r),
+        next: array::new<i64>(var mem_r),
+        target: array::new<i64>(var mem_r),
+        work: array::new<i64>(var mem_r)
+    };
+    for 0..func.vregs |_i| {
+        web.root.push(var mem_r, -1);
+        web.first.push(var mem_r, -1);
+        web.inputs.push(var mem_r, 0);
+    }
+    var depth = 0;
+    for 0..order.len() |pos| {
+        depth = depth + delta.get_or_panic(pos);
+        if func.blocks.at(order.get_or_panic(pos)) |block| {
+            var index = 0;
+            while block.insts.get(index) |inst| {
+                index = index + 1;
+                if inst.op == MOp::ParCopy {
+                    for 0..inst.imm |c| {
+                        let copy = func.copies.get_or_panic(inst.slot + c);
+                        var src = reg_none();
+                        if !copy.src_imm {
+                            src = copy.src;
+                        }
+                        web.define(var mem_r, copy.dst, src, depth > 0);
+                    }
+                } else if writes_rd(inst.op) and is_vreg(inst.rd) {
+                    var src = reg_none();
+                    if inst.op == MOp::Mov {
+                        src = inst.rn;
+                    }
+                    web.define(var mem_r, inst.rd, src, depth > 0 and inst.op != MOp::MovImm);
+                }
+            }
+        }
+    }
+    var index = 0;
+    while web.work.get(index) |v| {
+        index = index + 1;
+        let root = web.root.get_or_panic(v);
+        var edge = web.first.get_or_panic(v);
+        while edge >= 0 {
+            web.merge(var mem_r, web.target.get_or_panic(edge), root);
+            edge = web.next.get_or_panic(edge);
+        }
+    }
+    var found = false;
+    for 0..func.vregs |i| {
+        let root = web.root.get_or_panic(i);
+        if root >= 0 and root != i and web.inputs.get_or_panic(i) > 1 {
+            found = true;
+        } else {
+            web.root[i] = -1;
+        }
+    }
+    if !found {
+        return;
+    }
+    for 0..order.len() |pos| {
+        if func.blocks.at_mut(order.get_or_panic(pos)) |block| {
+            var read = 0;
+            var write = 0;
+            while block.insts.get(read) |inst| {
+                read = read + 1;
+                var rewritten = inst;
+                if inst.op == MOp::Mov and copy_web_reg(web.root, inst.rd) != inst.rd {
+                    continue;
+                }
+                rewritten.rn = copy_web_reg(web.root, inst.rn);
+                rewritten.rm = copy_web_reg(web.root, inst.rm);
+                rewritten.ra = copy_web_reg(web.root, inst.ra);
+                if inst.op == MOp::Store or inst.op == MOp::StoreIdx {
+                    rewritten.rd = copy_web_reg(web.root, inst.rd);
+                } else if inst.op == MOp::ParCopy {
+                    rewritten.slot = func.copies.len();
+                    rewritten.imm = 0;
+                    for 0..inst.imm |c| {
+                        var copy = func.copies.get_or_panic(inst.slot + c);
+                        if copy_web_reg(web.root, copy.dst) != copy.dst {
+                            continue;
+                        }
+                        if !copy.src_imm {
+                            copy.src = copy_web_reg(web.root, copy.src);
+                        }
+                        func.copies.push(var mem_r, copy);
+                        rewritten.imm = rewritten.imm + 1;
+                    }
+                    if rewritten.imm == 0 {
+                        continue;
+                    }
+                }
+                block.insts[write] = rewritten;
+                write = write + 1;
+            }
+            if block.insts.truncate(mem::page_allocator(), write) {} else |_| {}
+            block.treg = copy_web_reg(web.root, block.treg);
+        }
+    }
+}

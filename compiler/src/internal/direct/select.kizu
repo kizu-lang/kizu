@@ -900,7 +900,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         self.func.ret_words = 2;
         self.func.c_return = self.is_address_taken(node.name);
     } else if self.ret.class == Class::Aggregate {
-        self.func.ret_words = 0;
+        self.func.ret_words = aggregate_result_words(module, self.ret_type, self.ret);
         self.func.c_return = false;
     } else {
         self.func.ret_words = 1;
@@ -1153,7 +1153,7 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
         self.call_c(var mem_r, "kizu_runtime_init_args", 2);
         return null;
     }
-    if self.ret.class == Class::Aggregate and !is_slice(module, self.ret_type) {
+    if self.ret.class == Class::Aggregate and self.func.ret_words == 0 {
         self.sret = self.func.new_vreg();
         let sret_arg_1 = self.sret;
         self.mov(var mem_r, sret_arg_1, 8);
@@ -1298,6 +1298,39 @@ fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Modul
     return true;
 }
 
+fn aggregate_result_words(module: ir::Module, name: ir::Name, shape: Shape) -> i64 {
+    if !module.optimized or module.debug_info or shape.class != Class::Aggregate or
+        (shape.size != 8 and shape.size != 16) {
+        return 0;
+    }
+    let text = ir::name_text(module.names, name);
+    let bytes = text.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        if declared.fields.len() != shape.size / 8 {
+            return 0;
+        }
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let layout = shape_of(module, field.type_name);
+            if !is_word(layout) or layout.size != 8 {
+                return 0;
+            }
+        }
+        return shape.size / 8;
+    }
+    return 0;
+}
+
+fn (var self: Selector) bind_internal_result(var mem_r: mem::Region, module: ir::Module, result: ir::Value, slot: i64, words: i64) -> void {
+    if words > 0 {
+        for 0..words |word| {
+            self.store(var mem_r, word, slot, 8 * word, 8);
+        }
+    }
+    self.bind_result(var mem_r, module, result, slot, false);
+}
+
 fn (var self: Selector) bind_result(var mem_r: mem::Region, module: ir::Module, result: ir::Value, sret: i64, c_call: bool) -> void {
     let shape = self.shapes.of(module, result.type_name);
     if shape.class == Class::Void {
@@ -1364,17 +1397,19 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
     if shape.class == Class::Unsupported {
         return self.fail(var mem_r, module, "result type", node.result.type_name);
     }
-    var sret = dest;
-    if sret == reg_none() and shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) {
-        sret = self.new_slot(var mem_r, shape);
+    let result_words = aggregate_result_words(module, node.result.type_name, shape);
+    var slot = dest;
+    if slot == reg_none() and shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) {
+        slot = self.new_slot(var mem_r, shape);
     }
+    let sret = if result_words == 0 { slot } else { reg_none() };
     let count = self.place_words(var mem_r, words);
     if sret != reg_none() {
         self.mov(var mem_r, 8, sret);
     }
     let symbol = self.function_symbol(var mem_r, module, node.operand);
     self.call_sym(var mem_r, symbol, count, sret);
-    self.bind_result(var mem_r, module, node.result, sret, false);
+    self.bind_internal_result(var mem_r, module, node.result, slot, result_words);
     return null;
 }
 
@@ -1818,10 +1853,12 @@ fn (var self: Selector) select_indirect_call(var mem_r: mem::Region, module: ir:
     if shape.class == Class::Unsupported {
         return self.fail(var mem_r, module, "result type", node.result.type_name);
     }
-    var sret = reg_none();
+    let result_words = aggregate_result_words(module, node.result.type_name, shape);
+    var slot = reg_none();
     if shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) {
-        sret = self.new_slot(var mem_r, shape);
+        slot = self.new_slot(var mem_r, shape);
     }
+    let sret = if result_words == 0 { slot } else { reg_none() };
     let count = self.place_words(var mem_r, words);
     if sret != reg_none() {
         self.mov(var mem_r, 8, sret);
@@ -1832,7 +1869,7 @@ fn (var self: Selector) select_indirect_call(var mem_r: mem::Region, module: ir:
     inst.ra = sret;
     self.func.calls = true;
     self.inst(var mem_r, inst);
-    self.bind_result(var mem_r, module, node.result, sret, false);
+    self.bind_internal_result(var mem_r, module, node.result, slot, result_words);
     return null;
 }
 
