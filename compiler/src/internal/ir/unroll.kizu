@@ -1,0 +1,397 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct ShortLoop {
+    body: array::Array<i64>,
+    inside: map::Map<i64, bool>,
+    header: i64,
+    preheader: i64,
+    latch: i64,
+    trips: i64,
+}
+
+fn unroll_short_loops(var r: mem::Region, var module: Module) -> void {
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        region scratch(r) {
+            unroll_short_loop_in(var r, var scratch, var module, function);
+        }
+    }
+    return;
+}
+
+fn unroll_short_loop_in(var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function) -> void {
+    if function_block_count(module, function) < 4 {
+        return;
+    }
+    let blocks = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    var position = 1;
+    while position < blocks.len() {
+        let header = position;
+        position = position + 1;
+        let term = module.block_terminator(blocks.block_at(header));
+        if term.op != TermOp::Branch or !has_phi(module, blocks.block_at(header)) {
+            continue;
+        }
+        region candidate(scratch) {
+            if short_loop(var candidate, module, function, blocks, preds, header, term) |loop| {
+                expand_short_loop(var r, var candidate, var module, function, blocks, loop);
+                propagate_constants_in(var r, var module, function);
+                return;
+            }
+        }
+    }
+    return;
+}
+
+fn has_phi(module: Module, block: Block) -> bool {
+    let instr = block_instr_at(module, block, 0) orelse return false;
+    return module.instr_op(instr) == Op::Phi;
+}
+
+fn short_loop(
+    var r: mem::Region, module: Module, function: Function, blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>, header: i64, term: Terminator
+) -> ?ShortLoop {
+    var first_pred = -1;
+    var second_pred = -1;
+    if preds.at(header) |incoming| {
+        if incoming.len() == 2 {
+            first_pred = incoming.get_or_panic(0);
+            second_pred = incoming.get_or_panic(1);
+        }
+    }
+    if first_pred < 0 {
+        return null;
+    }
+    if !block_only_computes(module, blocks.block_at(header)) {
+        return null;
+    }
+    var header_index = 0;
+    while block_instr_at(module, blocks.block_at(header), header_index) |instr| {
+        header_index = header_index + 1;
+        let op = module.instr_op(instr);
+        if op != Op::Phi and op != Op::Const and op != Op::Binary {
+            return null;
+        }
+    }
+    let first = blocks.position_of(term.target) orelse return null;
+    let exit = blocks.position_of(term.else_target) orelse return null;
+    if first == header or first == exit or exit == header {
+        return null;
+    }
+    var loop = ShortLoop {
+        body: array::new<i64>(var r), inside: map::new<i64, bool>(var r),
+        header: header, preheader: -1, latch: -1, trips: 0
+    };
+    let _ = loop.inside.put(var r, header, true);
+    var stack = array::new<i64>(var r);
+    stack.push(var r, first);
+    var size = 0;
+    while stack.pop() |position| {
+        if loop.inside.contains(position) {
+            continue;
+        }
+        if position == exit or position == 0 or loop.body.len() >= 96 {
+            return null;
+        }
+        let _ = loop.inside.put(var r, position, true);
+        loop.body.push(var r, position);
+        let block = blocks.block_at(position);
+        let block_node = module.blocks.at(block.node);
+        size = size + block_node.instrs.len() + 1;
+        if size > 256 {
+            return null;
+        }
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            let op = module.instr_op(instr);
+            if op == Op::LocalSlot or op == Op::BufferNew {
+                return null;
+            }
+        }
+        let body_term = module.block_terminator(block);
+        var successor = 0;
+        while body_term.successor(successor) |target| {
+            successor = successor + 1;
+            let next = blocks.position_of(target) orelse return null;
+            stack.push(var r, next);
+        }
+    }
+    let first_inside = loop.inside.contains(first_pred);
+    if first_inside == loop.inside.contains(second_pred) {
+        return null;
+    }
+    loop.latch = second_pred;
+    loop.preheader = first_pred;
+    if first_inside {
+        loop.latch = first_pred;
+        loop.preheader = second_pred;
+    }
+    if loop.latch < 0 or loop.preheader < 0 or module.block_terminator(blocks.block_at(loop.latch)).op != TermOp::Jump {
+        return null;
+    }
+    var index = 0;
+    while loop.body.get(index) |position| {
+        index = index + 1;
+        if preds.at(position) |from| {
+            var pred_index = 0;
+            while from.get(pred_index) |pred| {
+                pred_index = pred_index + 1;
+                if !loop.inside.contains(pred) {
+                    return null;
+                }
+            }
+        }
+    }
+    if !body_is_acyclic(var r, module, blocks, loop.body, header) {
+        return null;
+    }
+    let defs = instr_definitions(var r, module, function);
+    let counter = short_loop_counter(module, defs, term.cond, blocks, loop) orelse return null;
+    loop.trips = counter.trips;
+    if loop.trips * size > 768 or !has_counter_branch(module, blocks, loop, defs, counter.value) {
+        return null;
+    }
+    return move loop;
+}
+
+struct ShortLoopCounter {
+    value: Value,
+    trips: i64,
+}
+
+fn short_loop_counter(
+    module: Module, defs: map::Map<i64, Instr>, condition: Value, blocks: BlockIndex, loop: ShortLoop
+) -> ?ShortLoopCounter {
+    let comparison = defs.get(name_id(condition.name)) orelse return null;
+    let cmp = module.instrs.at(comparison.node);
+    if cmp.op != Op::Binary or !module.names.is(cmp.operand, "<") or cmp.args.len() != 2 {
+        return null;
+    }
+    let counter = cmp.args.get_or_panic(0);
+    if !module.names.is(counter.type_name, "i64") {
+        return null;
+    }
+    let phi = defs.get(name_id(counter.name)) orelse return null;
+    var phi_index = 0;
+    var in_header = false;
+    while block_instr_at(module, blocks.block_at(loop.header), phi_index) |instr| {
+        phi_index = phi_index + 1;
+        if same_name(module.instr_result(instr).name, counter.name) {
+            in_header = true;
+            break;
+        }
+    }
+    if !in_header {
+        return null;
+    }
+    let initial = loop_phi_input(module, phi, blocks.name_at(loop.preheader)) orelse return null;
+    let next = loop_phi_input(module, phi, blocks.name_at(loop.latch)) orelse return null;
+    let start = constant_value(module, initial, defs) orelse return null;
+    let end = constant_value(module, cmp.args.get_or_panic(1), defs) orelse return null;
+    if end <= start {
+        return null;
+    }
+    let trips = cast<u64>(end) - cast<u64>(start);
+    if trips > 4 {
+        return null;
+    }
+    let add = defs.get(name_id(next.name)) orelse return null;
+    let step = module.instrs.at(add.node);
+    if step.op != Op::Binary or !module.names.is(step.operand, "+") or step.args.len() != 2 {
+        return null;
+    }
+    var other = step.args.get_or_panic(1);
+    if same_name(other.name, counter.name) {
+        other = step.args.get_or_panic(0);
+    } else if !same_name(step.args.get_or_panic(0).name, counter.name) {
+        return null;
+    }
+    let amount = constant_value(module, other, defs) orelse return null;
+    if amount != 1 {
+        return null;
+    }
+    return ShortLoopCounter { value: counter, trips: cast<i64>(trips) };
+}
+
+fn loop_phi_input(module: Module, phi: Instr, block: Name) -> ?Value {
+    if module.instr_op(phi) != Op::Phi {
+        return null;
+    }
+    var index = 0;
+    while phi_incoming_at(module, phi, index) |incoming| {
+        index = index + 1;
+        if same_name(incoming.block, block) {
+            return incoming.value;
+        }
+    }
+    return null;
+}
+
+fn has_counter_branch(module: Module, blocks: BlockIndex, loop: ShortLoop, defs: map::Map<i64, Instr>, counter: Value) -> bool {
+    var index = 0;
+    while loop.body.get(index) |position| {
+        index = index + 1;
+        let term = module.block_terminator(blocks.block_at(position));
+        if term.op != TermOp::Branch {
+            continue;
+        }
+        if defs.get(name_id(term.cond.name)) |instr| {
+            let cmp = module.instrs.at(instr.node);
+            if ordering_of(module, cmp.op, cmp.operand) == Ordering::None and
+                !(cmp.op == Op::Binary and (module.names.is(cmp.operand, "==") or module.names.is(cmp.operand, "!="))) {
+                continue;
+            }
+            if cmp.args.len() != 2 {
+                continue;
+            }
+            let left = cmp.args.get_or_panic(0);
+            let right = cmp.args.get_or_panic(1);
+            if same_name(left.name, counter.name) {
+                if constant_value(module, right, defs) |_| {
+                    return true;
+                }
+            }
+            if same_name(right.name, counter.name) {
+                if constant_value(module, left, defs) |_| {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn expand_short_loop(
+    var r: mem::Region, var scratch: mem::Region, var module: Module,
+    function: Function, blocks: BlockIndex, loop: ShortLoop
+) -> void {
+    let header = blocks.block_at(loop.header);
+    let original = module.block_terminator(header);
+    let header_name = module.block_name(header);
+    let mut_prefix = module.names.intern(var r, "unroll.");
+    let base = module.names.joined(var r, mut_prefix, ".", header_name);
+    var defined = map::new<i64, bool>(var scratch);
+    var position = 0;
+    while position < blocks.len() {
+        if loop.inside.contains(position) {
+            var index = 0;
+            while block_instr_at(module, blocks.block_at(position), index) |instr| {
+                index = index + 1;
+                let result = module.instr_result(instr);
+                let _ = defined.put(var scratch, name_id(result.name), true);
+            }
+        }
+        position = position + 1;
+    }
+    var clones = array::new<Block>(var scratch);
+    var params = map::new<i64, Value>(var scratch);
+    var index = 0;
+    while block_instr_at(module, header, index) |instr| {
+        index = index + 1;
+        if loop_phi_input(module, instr, blocks.name_at(loop.preheader)) |input| {
+            let _ = params.put(var scratch, name_id(module.instr_result(instr).name), input);
+        }
+    }
+    var previous_latch = header;
+    var iteration = 0;
+    while iteration <= loop.trips {
+        var digits = string::new(var scratch);
+        append_i64(var scratch, var digits, iteration);
+        digits.append_byte(var scratch, '.');
+        let digit_bytes = digits.as_bytes();
+        let suffix = module.names.intern(var r, digit_bytes);
+        let prefix = module.names.joined(var r, base, ".", suffix);
+        let copier = BodyCopier {
+            prefix: prefix, percent_prefix: module.names.prefixed(var r, "%", prefix),
+            params: move params, defined: move defined
+        };
+        let cloned_name = copier.block(var r, var module, header_name);
+        let cloned_header = new_detached_block(var r, var module, cloned_name);
+        module.set_terminator(previous_latch, jump_terminator(cloned_name));
+        var instrs = array::new<Instr>(var scratch);
+        var instr_index = 0;
+        while block_instr_at(module, header, instr_index) |instr| {
+            instr_index = instr_index + 1;
+            if module.instr_op(instr) != Op::Phi {
+                let copy = copier.copy_instr(var r, var module, instr);
+                instrs.push(var scratch, copy);
+            }
+        }
+        set_block_instrs(var r, var module, cloned_header, instrs);
+        clones.push(var scratch, cloned_header);
+        if iteration == loop.trips {
+            module.set_terminator(cloned_header, jump_terminator(original.else_target));
+            var replacements = map::new<i64, Value>(var scratch);
+            instr_index = 0;
+            while block_instr_at(module, header, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let result = module.instr_result(instr);
+                if !is_empty(result.name) {
+                    let value = copier.value(var r, var module, result);
+                    let _ = replacements.put(var scratch, name_id(result.name), value);
+                }
+            }
+            replace_function_values(var module, function, replacements);
+            retarget_phis(var module, function, header_name, cloned_name, jump_terminator(original.else_target));
+            break;
+        }
+        let body_name = copier.block(var r, var module, original.target);
+        module.set_terminator(cloned_header, jump_terminator(body_name));
+        position = 0;
+        while position < blocks.len() {
+            if position != loop.header and loop.inside.contains(position) {
+                let source = blocks.block_at(position);
+                let name = copier.block(var r, var module, module.block_name(source));
+                let block = new_detached_block(var r, var module, name);
+                var copied = array::new<Instr>(var scratch);
+                copier.copy_instrs(var r, var scratch, var module, source, var copied);
+                set_block_instrs(var r, var module, block, copied);
+                let term = copier.terminator(var r, var module, module.block_terminator(source));
+                module.set_terminator(block, term);
+                if position == loop.latch {
+                    previous_latch = block;
+                }
+                clones.push(var scratch, block);
+            }
+            position = position + 1;
+        }
+        var next = map::new<i64, Value>(var scratch);
+        instr_index = 0;
+        while block_instr_at(module, header, instr_index) |instr| {
+            instr_index = instr_index + 1;
+            if loop_phi_input(module, instr, blocks.name_at(loop.latch)) |input| {
+                let value = copier.value(var r, var module, input);
+                let _ = next.put(var scratch, name_id(module.instr_result(instr).name), value);
+            }
+        }
+        defined = move copier.defined;
+        params = move next;
+        iteration = iteration + 1;
+    }
+    let empty = array::new<Instr>(var scratch);
+    set_block_instrs(var r, var module, header, empty);
+    var updated = array::new<Block>(var scratch);
+    position = 0;
+    while position < blocks.len() {
+        if position == loop.header {
+            updated.push(var scratch, header);
+            var clone_index = 0;
+            while clones.get(clone_index) |block| {
+                clone_index = clone_index + 1;
+                updated.push(var scratch, block);
+            }
+        } else if !loop.inside.contains(position) {
+            updated.push(var scratch, blocks.block_at(position));
+        }
+        position = position + 1;
+    }
+    set_function_blocks(var r, var module, function, updated);
+    return;
+}
