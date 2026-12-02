@@ -1,0 +1,312 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct ScalarFlow {
+    last_write: Value,
+    live_in: bool,
+    entry: Value,
+    phi: ?Instr,
+}
+
+fn promote_struct_slots(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    scan: SlotScan,
+    var dead: map::Map<i64, bool>
+) -> void {
+    region scratch(r) {
+        var candidates = array::new<i64>(var scratch);
+        var root = 0;
+        while scan.slots.get(root) |slot| {
+            root = root + 1;
+            if promotable_struct_slot(module, scan, root - 1, slot) {
+                candidates.push(var scratch, root - 1);
+            }
+        }
+        if candidates.len() == 0 {
+            return;
+        }
+        let blocks = block_index(var scratch, module, function);
+        let order = reverse_postorder(var scratch, module, function, blocks);
+        if order.len() != blocks.len() {
+            return;
+        }
+        let preds = block_predecessors(var scratch, module, function, blocks);
+        var index = 0;
+        while candidates.get(index) |candidate| {
+            index = index + 1;
+            let slot = scan.slots.get_or_panic(candidate);
+            let init = scan.builds.get(name_id(slot.init.name)) orelse continue;
+            var field_index = 0;
+            while true {
+                let field = struct_init_field(module, init, field_index) orelse break;
+                field_index = field_index + 1;
+                region field_r(scratch) {
+                    promote_struct_field(var r, var field_r, var module, blocks, order, preds, slot.name, field);
+                }
+            }
+            let _ = dead.put(var r, -candidate - 1, true);
+        }
+    }
+    return;
+}
+
+fn struct_init_field(module: Module, init: Instr, index: i64) -> ?FieldArg {
+    let node = module.instrs.at(init.node);
+    return node.fields.get(index);
+}
+
+fn promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot) -> bool {
+    if slot.escaped {
+        return false;
+    }
+    let init = scan.builds.get(name_id(slot.init.name)) orelse return false;
+    let node = module.instrs.at(init.node);
+    if node.op != Op::StructNew or node.fields.len() == 0 or node.fields.len() > 4 {
+        return false;
+    }
+    var field_index = 0;
+    while node.fields.get(field_index) |field| {
+        field_index = field_index + 1;
+        if !is_forward_scalar(module, field.value.type_name) {
+            return false;
+        }
+    }
+    let reads = direct_field_access_count(module, scan.reads, root, slot.name, Op::FieldRef, init);
+    let writes = direct_field_access_count(module, scan.writes, root, slot.name, Op::FieldRefSet, init);
+    let uses = scan.uses.get(name_id(slot.name)) orelse 0;
+    return reads > 0 and writes > 0 and reads + writes == uses;
+}
+
+fn direct_field_access_count(
+    module: Module,
+    accesses: array::Array<SlotAccess>,
+    root: i64,
+    slot: Name,
+    op: Op,
+    init: Instr
+) -> i64 {
+    var index = 0;
+    var count = 0;
+    let literal = module.instrs.at(init.node);
+    while accesses.get(index) |access| {
+        index = index + 1;
+        if access.root != root {
+            continue;
+        }
+        let instr = access.instr orelse continue;
+        let node = module.instrs.at(instr.node);
+        if node.op != op or !same_name(node.args.get_or_panic(0).name, slot) {
+            continue;
+        }
+        var type_name = node.result.type_name;
+        if op == Op::FieldRefSet {
+            type_name = node.args.get_or_panic(1).type_name;
+        }
+        var field_index = 0;
+        while literal.fields.get(field_index) |field| {
+            field_index = field_index + 1;
+            if same_name(field.name, node.operand) and same_name(field.value.type_name, type_name) {
+                count = count + 1;
+                break;
+            }
+        }
+    }
+    return count;
+}
+
+fn promote_struct_field(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    blocks: BlockIndex,
+    order: array::Array<i64>,
+    preds: array::Array<array::Array<i64>>,
+    slot: Name,
+    field: FieldArg
+) -> void {
+    var flow = array::with_capacity<ScalarFlow>(var scratch, blocks.len());
+    var live = array::new<i64>(var scratch);
+    var updated = false;
+    var position = 0;
+    while position < blocks.len() {
+        let block = blocks.block_at(position);
+        var last = empty_value();
+        var live_in = false;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::LocalSlot and same_name(node.result.name, slot) {
+                last = field.value;
+            } else if accesses_scalar_field(node, slot, field.name) {
+                if node.op == Op::FieldRefSet {
+                    last = node.args.get_or_panic(1);
+                    updated = true;
+                } else if same_name(last.name, empty_name()) {
+                    live_in = true;
+                }
+            }
+        }
+        if live_in {
+            live.push(var scratch, position);
+        }
+        flow.push(var scratch, ScalarFlow { last_write: last, live_in: live_in, entry: empty_value(), phi: null });
+        position = position + 1;
+    }
+    if !updated {
+        position = 0;
+        while position < blocks.len() {
+            rewrite_scalar_reads(var r, var module, blocks.block_at(position), slot, field, field.value);
+            position = position + 1;
+        }
+        return;
+    }
+    mark_scalar_live_ins(var scratch, var flow, var live, preds);
+    var index = 0;
+    while order.get(index) |at| {
+        index = index + 1;
+        if flow.get_or_panic(at).live_in {
+            if preds.at(at) |incoming| {
+                if incoming.len() == 1 {
+                    let value = scalar_exit(flow, incoming.get_or_panic(0));
+                    set_scalar_entry(var flow, at, value, null);
+                } else {
+                    let result = scalar_phi_value(var r, var module, slot, field, at);
+                    let phi_node = blank_instr_in(var r, result, Op::Phi, empty_name(), empty_name());
+                    let phi = Instr { node: module.instrs.add(var r, move phi_node) };
+                    set_scalar_entry(var flow, at, result, phi);
+                }
+            }
+        }
+    }
+    position = 0;
+    while flow.get(position) |state| {
+        let block = blocks.block_at(position);
+        if state.phi |phi| {
+            if preds.at(position) |incoming| {
+                var pred_index = 0;
+                while incoming.get(pred_index) |pred| {
+                    pred_index = pred_index + 1;
+                    module.add_incoming(var r, phi, blocks.name_at(pred), scalar_exit(flow, pred));
+                }
+            }
+            prepend_scalar_phi(var r, var scratch, var module, block, phi);
+        }
+        rewrite_scalar_reads(var r, var module, block, slot, field, state.entry);
+        position = position + 1;
+    }
+    return;
+}
+
+fn accesses_scalar_field(node: InstrNode, slot: Name, field: Name) -> bool {
+    return (node.op == Op::FieldRef or node.op == Op::FieldRefSet) and
+        same_name(node.operand, field) and same_name(node.args.get_or_panic(0).name, slot);
+}
+
+fn mark_scalar_live_ins(
+    var r: mem::Region,
+    var flow: array::Array<ScalarFlow>,
+    var live: array::Array<i64>,
+    preds: array::Array<array::Array<i64>>
+) -> void {
+    while live.pop() |position| {
+        if preds.at(position) |incoming| {
+            var index = 0;
+            while incoming.get(index) |pred| {
+                index = index + 1;
+                if flow.at_mut(pred) |state| {
+                    if !state.live_in and same_name(state.last_write.name, empty_name()) {
+                        state.live_in = true;
+                        live.push(var r, pred);
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn scalar_exit(flow: array::Array<ScalarFlow>, position: i64) -> Value {
+    let state = flow.get_or_panic(position);
+    if !same_name(state.last_write.name, empty_name()) {
+        return state.last_write;
+    }
+    return state.entry;
+}
+
+fn set_scalar_entry(var flow: array::Array<ScalarFlow>, position: i64, value: Value, phi: ?Instr) -> void {
+    if flow.at_mut(position) |state| {
+        state.entry = value;
+        state.phi = phi;
+    }
+    return;
+}
+
+fn scalar_phi_value(var r: mem::Region, var module: Module, slot: Name, field: FieldArg, position: i64) -> Value {
+    region scratch(r) {
+        var text = string::from_bytes(var scratch, "%sroa.");
+        module.names.append_to_in(var scratch, var text, field.name);
+        text.append_byte(var scratch, '.');
+        append_local_name(var scratch, var text, module.names, slot);
+        text.append_byte(var scratch, '.');
+        append_i64(var scratch, var text, position);
+        let bytes = text.as_bytes();
+        let name = module.names.intern(var r, bytes);
+        return Value { name: name, type_name: field.value.type_name };
+    }
+}
+
+fn append_local_name(var r: mem::Region, var text: string::String, names: NameTable, name: Name) -> void {
+    let retained = name_text(names, name);
+    let bytes = retained.as_bytes();
+    if mem::len(bytes) > 0 and bytes[0] == '%' {
+        text.append_bytes(var r, bytes[1..]);
+    } else {
+        text.append_bytes(var r, bytes);
+    }
+    return;
+}
+
+fn replace_with_scalar_id(var r: mem::Region, var module: Module, instr: Instr, value: Value) -> void {
+    if module.instrs.at_mut(instr.node) |node| {
+        node.op = Op::Id;
+        node.operand = empty_name();
+        let _ = node.args.pop();
+        node.args.push(var r, value);
+    }
+    return;
+}
+
+fn prepend_scalar_phi(var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block, phi: Instr) -> void {
+    var instrs = array::new<Instr>(var scratch);
+    instrs.push(var scratch, phi);
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        instrs.push(var scratch, instr);
+    }
+    return set_block_instrs(var r, var module, block, instrs);
+}
+
+fn rewrite_scalar_reads(var r: mem::Region, var module: Module, block: Block, slot: Name, field: FieldArg, entry: Value) -> void {
+    var value = entry;
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        let shape = field_shape(module, instr);
+        if shape.op == Op::LocalSlot and same_name(shape.result.name, slot) {
+            value = field.value;
+        } else if same_name(shape.reference.name, slot) and same_name(shape.operand, field.name) {
+            if shape.op == Op::FieldRefSet {
+                value = shape.stored;
+            } else if shape.op == Op::FieldRef {
+                replace_with_scalar_id(var r, var module, instr, value);
+            }
+        }
+    }
+    return;
+}
