@@ -48,6 +48,7 @@ kizu-check file="examples/hello.kizu": stage1
 # Lint Kizu sources for comment rules.
 kizu-lint target="compiler": stage1
     {{kizu}} lint {{target}}
+    {{kizu}} lint compiler/runtime
 
 # Print stable formatted Kizu source.
 kizu-fmt file="examples/hello.kizu": stage1

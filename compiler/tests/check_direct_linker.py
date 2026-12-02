@@ -13,6 +13,70 @@ import tempfile
 REPO = Path(__file__).resolve().parents[2]
 
 
+CORE_RUNTIME_SYMBOLS = {
+    "kizu_arena_origin",
+    "kizu_bytes_equal",
+    "kizu_box_alloc",
+    "kizu_box_deinit",
+    "kizu_array_append",
+    "kizu_array_append_bytes",
+    "kizu_array_deinit",
+    "kizu_array_grow",
+    "kizu_array_reserve",
+    "kizu_map_contains",
+    "kizu_map_deinit",
+    "kizu_map_get",
+    "kizu_map_insert",
+    "kizu_map_key_at",
+    "kizu_map_len",
+    "kizu_map_remove",
+    "kizu_map_replace",
+    "kizu_map_value_at",
+    "kizu_panic_arena_empty",
+    "kizu_panic_arena_full",
+    "kizu_panic_arena_handle",
+    "kizu_panic_array_empty",
+    "kizu_panic_bounds",
+    "kizu_panic_expect_equal_bool",
+    "kizu_panic_expect_equal_bytes",
+    "kizu_panic_expect_equal_int",
+    "kizu_panic_fail",
+    "kizu_panic_range",
+    "kizu_panic_shift_negative",
+    "kizu_panic_test_fail",
+    "kizu_print_string",
+    "kizu_main_error_message",
+}
+
+
+def defined_symbols(nm, file):
+    listing = subprocess.check_output([nm, "-g", "--defined-only", str(file)], text=True)
+    return {line.split()[-1].lstrip("_") for line in listing.splitlines() if len(line.split()) >= 3}
+
+
+def verify_runtime_objects(cache):
+    nm = shutil.which("llvm-nm") or shutil.which("nm")
+    if nm is None:
+        raise RuntimeError("llvm-nm or nm is required to inspect the native runtime")
+    direct_objects = []
+    c_objects = []
+    for record in cache.glob("*.json"):
+        artifact = json.loads(record.read_text(encoding="utf-8"))
+        if artifact["target"].startswith("native-runtime-direct/"):
+            direct_objects.append(cache / artifact["output"])
+        elif artifact["target"].startswith("native-runtime/"):
+            c_objects.append(cache / artifact["output"])
+    if len(direct_objects) != 2 or len(c_objects) != 2:
+        raise RuntimeError("expected one direct and one C runtime cache entry per optimization mode")
+    for file in direct_objects:
+        if missing := CORE_RUNTIME_SYMBOLS - defined_symbols(nm, file):
+            raise RuntimeError(f"missing direct runtime definitions in {file.name}: {sorted(missing)}")
+    for file in c_objects:
+        if duplicates := CORE_RUNTIME_SYMBOLS & defined_symbols(nm, file):
+            raise RuntimeError(f"duplicate C runtime definitions in {file.name}: {sorted(duplicates)}")
+    print(f"direct runtime: {len(CORE_RUNTIME_SYMBOLS)} migrated symbols verified in both optimization modes")
+
+
 def restrict_clang(driver, directory, env):
     real = shutil.which(driver)
     if real is None:
@@ -79,6 +143,9 @@ def verify(kizu, cross_windows):
             explicit_coff = windows and linker in {"ld.lld", "ld.lld.exe"} and command[1:3] == ["-flavor", "link"]
             if linker not in expected and not explicit_coff:
                 raise RuntimeError(f"unexpected direct linker: {command[0]}")
+            runtime_file = "kizu_runtime.obj" if windows else "kizu_runtime.o"
+            if sum(Path(arg).name == runtime_file for arg in command) != 1:
+                raise RuntimeError(f"expected {runtime_file} as a platform linker input")
             if output.stat().st_size == 0:
                 raise RuntimeError(f"empty executable: {output}")
             if not cross_windows:
@@ -98,6 +165,7 @@ def verify(kizu, cross_windows):
                 if dwarfdump is None:
                     raise RuntimeError("llvm-dwarfdump is required to verify Linux debug info")
                 subprocess.run([dwarfdump, "--verify", output], check=True)
+        verify_runtime_objects(root / "cache")
     print("direct platform linker: ok")
 
 

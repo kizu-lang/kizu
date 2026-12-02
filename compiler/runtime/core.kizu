@@ -1,0 +1,955 @@
+const max_size = 9223372036854775807;
+const array_len_offset = cast<usize>(8);
+
+extern "c" fn malloc(size: usize) -> ptr<u8>
+extern "c" fn realloc(data: ptr<u8>, size: usize) -> ptr<u8>
+extern "c" fn free(data: ptr<u8>) -> void
+extern "c" fn memcpy(dst: ptr<u8>, src: ptr<const u8>, size: usize) -> ptr<u8>
+extern "c" fn memmove(dst: ptr<u8>, src: ptr<const u8>, size: usize) -> ptr<u8>
+extern "c" fn memset(dst: ptr<u8>, byte: i32, size: usize) -> ptr<u8>
+extern "c" fn memcmp(left: ptr<const u8>, right: ptr<const u8>, size: usize) -> i32
+extern "c" fn strlen(text: ptr<const u8>) -> usize
+extern "c" fn abort() -> void
+extern "c" fn kizu_rt_alloc(allocator: usize, size: i64) -> usize
+extern "c" fn kizu_rt_realloc(allocator: usize, data: usize, old_size: i64, new_size: i64) -> usize
+extern "c" fn kizu_rt_free(allocator: usize, data: usize, size: i64) -> void
+extern "c" fn kizu_rt_next_arena_instance() -> i64
+extern "c" fn kizu_rt_write_stdout(data: ptr<const u8>, len: i64) -> void
+extern "c" fn kizu_rt_write_stderr(data: ptr<const u8>, len: i64) -> void
+extern "c" fn kizu_rt_test_note() -> void
+extern "c" fn kizu_rt_test_seed_note() -> void
+fn allocate(allocator: usize, size: i64) -> usize {
+    if allocator == 0 {
+        return unsafe int_from_ptr<usize>(unsafe malloc(cast<usize>(size)));
+    }
+    return unsafe kizu_rt_alloc(allocator, size);
+}
+
+fn resize(allocator: usize, data: usize, old_size: i64, new_size: i64) -> usize {
+    if allocator == 0 {
+        return unsafe int_from_ptr<usize>(unsafe realloc(unsafe ptr_from_int<ptr<u8>>(data), cast<usize>(new_size)));
+    }
+    return unsafe kizu_rt_realloc(allocator, data, old_size, new_size);
+}
+
+fn release(allocator: usize, data: usize, size: i64) -> void {
+    if allocator == 0 {
+        unsafe free(unsafe ptr_from_int<ptr<u8>>(data));
+    } else {
+        unsafe kizu_rt_free(allocator, data, size);
+    }
+}
+
+fn copy_bytes(dst: usize, src: usize, size: i64) -> void {
+    if size == 8 {
+        unsafe ptr_from_int<ptr<u64>>(dst).* = read_word(src);
+        return;
+    }
+    let _ = unsafe memcpy(unsafe ptr_from_int<ptr<u8>>(dst), unsafe ptr_from_int<ptr<const u8>>(src), cast<usize>(size));
+}
+
+fn move_bytes(dst: usize, src: usize, size: i64) -> void {
+    let _ = unsafe memmove(unsafe ptr_from_int<ptr<u8>>(dst), unsafe ptr_from_int<ptr<const u8>>(src), cast<usize>(size));
+}
+
+fn fill_bytes(dst: usize, byte: i32, size: i64) -> void {
+    let _ = unsafe memset(unsafe ptr_from_int<ptr<u8>>(dst), byte, cast<usize>(size));
+}
+
+fn equal_bytes(left: usize, right: usize, len: i64) -> bool {
+    return unsafe memcmp(unsafe ptr_from_int<ptr<const u8>>(left), unsafe ptr_from_int<ptr<const u8>>(right), cast<usize>(len)) == 0;
+}
+
+struct WordPair {
+    first: u64,
+    second: u64,
+}
+
+fn compare_pair(left: usize, right: usize) -> u64 {
+    let a = unsafe ptr_from_int<ptr<const WordPair>>(left).*;
+    let b = unsafe ptr_from_int<ptr<const WordPair>>(right).*;
+    return (a.first ^ b.first) | (a.second ^ b.second);
+}
+
+export "c" fn kizu_bytes_equal(left: usize, left_len: i64, right: usize, right_len: i64) -> bool {
+    if left_len != right_len {
+        return false;
+    }
+    if left_len == 0 {
+        return true;
+    }
+    if left == 0 {
+        return false;
+    }
+    if right == 0 {
+        return false;
+    }
+    let tail = cast<usize>(left_len) - 16;
+    if tail <= 16 {
+        return (compare_pair(left, right) | compare_pair(left + tail, right + tail)) == 0;
+    }
+    if left_len == 8 {
+        return read_word(left) == read_word(right);
+    }
+    if left_len < 0 {
+        return false;
+    }
+    return equal_bytes(left, right, left_len);
+}
+
+export "c" fn kizu_box_alloc(allocator: usize, size: i64) -> usize {
+    if size <= 0 {
+        return 0;
+    }
+    return allocate(allocator, size);
+}
+
+export "c" fn kizu_box_deinit(allocator: usize, payload: usize, size: i64) -> void {
+    if payload != 0 and size > 0 {
+        release(allocator, payload, size);
+    }
+}
+
+struct ArrayHeader {
+    data: usize,
+    len: i64,
+    cap: i64,
+}
+
+struct ArrayStorage {
+    data: usize,
+    cap: i64,
+}
+
+fn array_capacity(needed: i64, elem_size: i64) -> i64 {
+    if needed > max_size / 2 {
+        return max_size;
+    }
+    var initial = 4;
+    if elem_size > 0 {
+        let fits = 64 / elem_size;
+        if fits > initial {
+            initial = fits;
+        }
+    }
+    if needed < 16 and initial > needed * 4 {
+        initial = needed * 4;
+    }
+    var next = needed * 2;
+    if next < initial {
+        next = initial;
+    }
+    if elem_size > 0 and next <= (max_size - 15) / elem_size {
+        next = ((next * elem_size + 15) & (0 - 16)) / elem_size;
+    }
+    return next;
+}
+
+fn grow_array(allocator: usize, data: usize, cap: i64, needed: i64, elem_size: i64) -> ArrayStorage {
+    let failure = ArrayStorage { data: data, cap: 0 - 1 };
+    if needed < 0 or cap < 0 or elem_size < 0 {
+        return failure;
+    }
+    if needed <= cap {
+        return ArrayStorage { data: data, cap: cap };
+    }
+    let next = array_capacity(needed, elem_size);
+    if elem_size == 0 {
+        return ArrayStorage { data: unsafe int_from_ptr<usize>(c""), cap: next };
+    }
+    if next > max_size / elem_size {
+        return failure;
+    }
+    let grown = resize(allocator, data, cap * elem_size, next * elem_size);
+    if grown == 0 {
+        return failure;
+    }
+    return ArrayStorage { data: grown, cap: next };
+}
+
+export "c" fn kizu_array_grow(out: ptr<ArrayStorage>, allocator: usize, data: usize, cap: i64, needed: i64, elem_size: i64) -> void {
+    unsafe out.* = grow_array(allocator, data, cap, needed, elem_size);
+}
+
+export "c" fn kizu_array_reserve_storage(allocator: usize, handle: ptr<ArrayHeader>, needed: i64, elem_size: i64) -> bool {
+    if unsafe int_from_ptr<usize>(handle) == 0 or needed < 0 or elem_size < 0 {
+        return false;
+    }
+    let array = unsafe handle.*;
+    if needed <= array.cap {
+        return true;
+    }
+    let grown = grow_array(allocator, array.data, array.cap, needed, elem_size);
+    if grown.cap < 0 {
+        return false;
+    }
+    unsafe handle.* = ArrayHeader { data: grown.data, len: array.len, cap: grown.cap };
+    return true;
+}
+
+export "c" fn kizu_array_append(allocator: usize, handle: ptr<ArrayHeader>, elem: usize, elem_size: i64) -> bool {
+    let address = unsafe int_from_ptr<usize>(handle);
+    if address == 0 {
+        return false;
+    }
+    if elem == 0 {
+        return false;
+    }
+    if elem_size < 0 {
+        return false;
+    }
+    let len = unsafe handle.*.len;
+    let cap = unsafe handle.*.cap;
+    if len >= cap {
+        if len == max_size {
+            return false;
+        }
+        let grown = grow_array(allocator, unsafe handle.*.data, cap, len + 1, elem_size);
+        if grown.cap < 0 {
+            return false;
+        }
+        unsafe handle.* = ArrayHeader { data: grown.data, len: len, cap: grown.cap };
+    }
+    if elem_size > 0 {
+        copy_bytes(unsafe handle.*.data + cast<usize>(len * elem_size), elem, elem_size);
+    }
+    unsafe ptr_from_int<ptr<i64>>(address + array_len_offset).* = len + 1;
+    return true;
+}
+
+export "c" fn kizu_array_append_bytes(allocator: usize, handle: ptr<ArrayHeader>, bytes: usize, length: i64) -> bool {
+    if unsafe int_from_ptr<usize>(handle) == 0 or length < 0 or (length > 0 and bytes == 0) {
+        return false;
+    }
+    if length == 0 {
+        return true;
+    }
+    let array = unsafe handle.*;
+    if length > max_size - array.len {
+        return false;
+    }
+    let needed = array.len + length;
+    var data = array.data;
+    var src = bytes;
+    if needed > array.cap {
+        let grown = grow_array(allocator, data, array.cap, needed, 1);
+        if grown.cap < 0 {
+            return false;
+        }
+        if bytes >= data and bytes - data < cast<usize>(array.len) {
+            src = grown.data + (bytes - data);
+        }
+        data = grown.data;
+        unsafe handle.*.data = data;
+        unsafe handle.*.cap = grown.cap;
+    }
+    move_bytes(data + cast<usize>(array.len), src, length);
+    unsafe ptr_from_int<ptr<i64>>(unsafe int_from_ptr<usize>(handle) + array_len_offset).* = needed;
+    return true;
+}
+
+export "c" fn kizu_array_reserve(allocator: usize, handle: ptr<ArrayHeader>, additional: i64, elem_size: i64) -> bool {
+    if unsafe int_from_ptr<usize>(handle) == 0 or additional < 0 {
+        return false;
+    }
+    let len = unsafe handle.*.len;
+    if additional > max_size - len {
+        return false;
+    }
+    return kizu_array_reserve_storage(allocator, handle, len + additional, elem_size);
+}
+
+export "c" fn kizu_array_deinit(allocator: usize, data: usize, bytes: i64) -> void {
+    if bytes > 0 {
+        release(allocator, data, bytes);
+    }
+}
+
+fn stderr(text: ptr<const u8>) -> void {
+    unsafe kizu_rt_write_stderr(text, cast<i64>(unsafe strlen(text)));
+}
+
+fn stderr_byte(byte: u8) -> void {
+    let bytes = [1]u8{ byte };
+    let view = bytes.as_bytes();
+    unsafe kizu_rt_write_stderr(ptr_of(view), 1);
+}
+
+fn stderr_text(text: ptr<const u8>, size: i64) -> void {
+    if size > 0 {
+        unsafe kizu_rt_write_stderr(text, size);
+    }
+}
+
+fn stderr_int(value: i64) -> void {
+    var buffer = [20]u8{};
+    let view = buffer.as_mut_bytes();
+    let data = mut_ptr_of(view);
+    var remaining = value;
+    if remaining > 0 {
+        remaining = 0 - remaining;
+    }
+    var first = 20;
+    while true {
+        first = first - 1;
+        unsafe ptr_offset(data, first).* = cast<u8>(48 - remaining % 10);
+        remaining = remaining / 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    if value < 0 {
+        first = first - 1;
+        unsafe ptr_offset(data, first).* = '-';
+    }
+    let start = unsafe int_from_ptr<usize>(data) + cast<usize>(first);
+    unsafe kizu_rt_write_stderr(unsafe ptr_from_int<ptr<const u8>>(start), 20 - first);
+}
+
+fn panic_at(line: i64, column: i64) -> void {
+    if line > 0 {
+        stderr(c" at ");
+        stderr_int(line);
+        stderr(c":");
+        stderr_int(column);
+    }
+    stderr_byte('\n');
+    unsafe kizu_rt_test_seed_note();
+}
+
+fn panic_summary(summary: ptr<const u8>, line: i64, column: i64) -> void {
+    stderr(c"runtime error: ");
+    stderr(summary);
+    panic_at(line, column);
+}
+
+fn panic_abort() -> void {
+    unsafe kizu_rt_test_note();
+    unsafe abort();
+}
+
+export "c" fn kizu_print_string(text: ptr<const u8>, size: i64) -> void {
+    if size > 0 {
+        unsafe kizu_rt_write_stdout(text, size);
+    }
+    let newline = [1]u8{ '\n' };
+    let view = newline.as_bytes();
+    unsafe kizu_rt_write_stdout(ptr_of(view), 1);
+}
+
+export "c" fn kizu_main_error_message(text: ptr<const u8>, size: i64) -> void {
+    stderr(c"runtime error: ");
+    stderr_text(text, size);
+    stderr_byte('\n');
+    unsafe kizu_rt_test_note();
+}
+
+export "c" fn kizu_arena_origin() -> i64 {
+    let instance = unsafe kizu_rt_next_arena_instance();
+    if instance > 0xFFFFFFFF {
+        stderr(c"runtime error: arena instances exhausted");
+        stderr_byte('\n');
+        panic_abort();
+    }
+    return (instance << 32) + 1;
+}
+
+export "c" fn kizu_panic_bounds(index: i64, length: i64, line: i64, column: i64) -> void {
+    panic_summary(c"index out of bounds", line, column);
+    stderr(c"note: index is ");
+    stderr_int(index);
+    stderr(c", length is ");
+    stderr_int(length);
+    stderr_byte('\n');
+    panic_abort();
+}
+
+export "c" fn kizu_panic_range(start: i64, end: i64, length: i64, line: i64, column: i64) -> void {
+    panic_summary(c"range out of bounds", line, column);
+    stderr(c"note: range is ");
+    stderr_int(start);
+    stderr(c"..");
+    stderr_int(end);
+    stderr(c", length is ");
+    stderr_int(length);
+    stderr_byte('\n');
+    panic_abort();
+}
+
+export "c" fn kizu_panic_array_empty(line: i64, column: i64) -> void {
+    panic_summary(c"array pop from empty", line, column);
+    panic_abort();
+}
+
+export "c" fn kizu_panic_arena_empty(line: i64, column: i64) -> void {
+    panic_summary(c"arena pop from empty", line, column);
+    panic_abort();
+}
+
+export "c" fn kizu_panic_arena_handle(line: i64, column: i64) -> void {
+    panic_summary(c"invalid arena handle", line, column);
+    panic_abort();
+}
+
+export "c" fn kizu_panic_arena_full(line: i64, column: i64) -> void {
+    panic_summary(c"arena is full", line, column);
+    panic_abort();
+}
+
+export "c" fn kizu_panic_shift_negative(line: i64, column: i64) -> void {
+    panic_summary(c"negative shift amount", line, column);
+    panic_abort();
+}
+
+fn panic_text(text: ptr<const u8>, size: i64, line: i64, column: i64) -> void {
+    stderr(c"runtime error: ");
+    stderr_text(text, size);
+    panic_at(line, column);
+    panic_abort();
+}
+
+export "c" fn kizu_panic_test_fail(text: ptr<const u8>, size: i64, line: i64, column: i64) -> void {
+    panic_text(text, size, line, column);
+}
+
+export "c" fn kizu_panic_fail(text: ptr<const u8>, size: i64, line: i64, column: i64) -> void {
+    panic_text(text, size, line, column);
+}
+
+export "c" fn kizu_panic_expect_equal_int(expected: i64, actual: i64, line: i64, column: i64) -> void {
+    stderr(c"runtime error: expected ");
+    stderr_int(expected);
+    stderr(c", got ");
+    stderr_int(actual);
+    panic_at(line, column);
+    panic_abort();
+}
+
+fn stderr_bool(value: bool) -> void {
+    if value {
+        stderr(c"true");
+    } else {
+        stderr(c"false");
+    }
+}
+
+export "c" fn kizu_panic_expect_equal_bool(expected: bool, actual: bool, line: i64, column: i64) -> void {
+    stderr(c"runtime error: expected ");
+    stderr_bool(expected);
+    stderr(c", got ");
+    stderr_bool(actual);
+    panic_at(line, column);
+    panic_abort();
+}
+
+export "c" fn kizu_panic_expect_equal_bytes(expected: ptr<const u8>, expected_len: i64, actual: ptr<const u8>, actual_len: i64, line: i64, column: i64) -> void {
+    stderr(c"runtime error: expected ");
+    stderr_byte('"');
+    stderr_text(expected, expected_len);
+    stderr_byte('"');
+    stderr(c", got ");
+    stderr_byte('"');
+    stderr_text(actual, actual_len);
+    stderr_byte('"');
+    panic_at(line, column);
+    panic_abort();
+}
+
+const map_free = 0x80;
+const map_entry_header = 24;
+const map_slot_bytes = 5;
+const map_max_len = 0xFFFFFFFF;
+const map_hash_step = 0x517cc1b727220a95;
+const map_hash_final = cast<u64>(0 - 2960836687051489901);
+
+struct MapHeader {
+    entries: usize,
+    len: i64,
+    cap: i64,
+    index: usize,
+    index_cap: i64,
+}
+
+struct MapEntry {
+    hash: u64,
+    key_len: i64,
+    key: u64,
+}
+
+struct OptionalKey {
+    has: bool,
+    data: usize,
+    len: i64,
+}
+
+fn byte_at(data: usize, index: i64) -> u8 {
+    let base = unsafe ptr_from_int<ptr<const u8>>(data);
+    return unsafe ptr_offset(base, index).*;
+}
+
+fn read_word(data: usize) -> u64 {
+    return unsafe ptr_from_int<ptr<const u64>>(data).*;
+}
+
+fn read_tail(data: usize, len: i64) -> u64 {
+    if len >= 4 {
+        let head = unsafe ptr_from_int<ptr<const u32>>(data).*;
+        let foot = unsafe ptr_from_int<ptr<const u32>>(data + cast<usize>(len - 4)).*;
+        return (cast<u64>(head) << 32) | cast<u64>(foot);
+    }
+    return (cast<u64>(byte_at(data, 0)) << 16) | (cast<u64>(byte_at(data, len >> 1)) << 8) | cast<u64>(byte_at(data, len - 1));
+}
+
+fn mix_step(hash: u64, word: u64) -> u64 {
+    return (((hash << 5) | (hash >> 59)) ^ word) * cast<u64>(map_hash_step);
+}
+
+fn mix_final(hash: u64) -> u64 {
+    let mixed = (hash ^ (hash >> 32)) * map_hash_final;
+    return mixed ^ (mixed >> 32);
+}
+
+fn word_mix(word: u64) -> u64 {
+    let hash = (word ^ 256) * cast<u64>(map_hash_step);
+    return (hash ^ (hash >> 32)) * map_hash_final;
+}
+
+fn word_hash(word: u64) -> u64 {
+    let mixed = word_mix(word);
+    return mixed ^ (mixed >> 32);
+}
+
+fn key_hash(key: usize, len: i64, short: u64) -> u64 {
+    if len == 8 {
+        return word_hash(short);
+    }
+    var hash = cast<u64>(len);
+    var offset = 0;
+    while len - offset >= 8 {
+        hash = mix_step(hash, read_word(key + cast<usize>(offset)));
+        offset = offset + 8;
+    }
+    if offset < len {
+        hash = mix_step(hash, read_tail(key + cast<usize>(offset), len - offset));
+    }
+    return mix_final(hash);
+}
+
+fn short_key(key: usize, len: i64) -> u64 {
+    if len == 8 {
+        return read_word(key);
+    }
+    if len > 8 {
+        return 0;
+    }
+    var word: u64 = 0;
+    var index = 0;
+    while index < len {
+        word = word | (cast<u64>(byte_at(key, index)) << cast<u64>(8 * index));
+        index = index + 1;
+    }
+    return word;
+}
+
+fn map_tag(hash: u64) -> u8 {
+    return cast<u8>(hash >> 57);
+}
+
+fn valid_map_value_size(value_size: i64) -> bool {
+    return value_size > 0 and value_size <= max_size - map_entry_header - 7;
+}
+
+fn map_entry_size(value_size: i64) -> i64 {
+    return map_entry_header + ((value_size + 7) & (0 - 8));
+}
+
+fn map_entry(entries: usize, number: i64, entry_size: i64) -> usize {
+    return entries + cast<usize>(number * entry_size);
+}
+
+fn entry_key(entry: usize, key_len: i64) -> usize {
+    let cell = entry + 16;
+    if key_len <= 8 {
+        return cell;
+    }
+    return unsafe ptr_from_int<ptr<usize>>(cell).*;
+}
+
+fn index_number(index: usize, cap: i64, slot: i64) -> ptr<u32> {
+    return unsafe ptr_from_int<ptr<u32>>(index + cast<usize>(cap + slot * 4));
+}
+
+fn map_slot(handle: ptr<MapHeader>, key: usize, len: i64, hash: u64, short: u64, entry_size: i64) -> i64 {
+    let cap = unsafe handle.*.index_cap;
+    let index = unsafe handle.*.index;
+    let entries = unsafe handle.*.entries;
+    let numbers = unsafe ptr_from_int<ptr<const u32>>(index + cast<usize>(cap));
+    let mask = cap - 1;
+    var slot = cast<i64>(hash & cast<u64>(mask));
+    let tag = map_tag(hash);
+    while true {
+        let control = byte_at(index, slot);
+        if control == tag {
+            let number = cast<i64>(unsafe ptr_offset(numbers, slot).*);
+            let addr = map_entry(entries, number, entry_size);
+            let entry = unsafe ptr_from_int<ptr<MapEntry>>(addr);
+            if unsafe entry.*.key_len == len {
+                if len <= 8 {
+                    if unsafe entry.*.key == short {
+                        return slot;
+                    }
+                } else if unsafe entry.*.hash == hash {
+                    if equal_bytes(cast<usize>(unsafe entry.*.key), key, len) {
+                        return slot;
+                    }
+                }
+            }
+        }
+        if control == cast<u8>(map_free) {
+            return slot;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return 0 - 1;
+}
+
+fn map_find_entry(handle: ptr<MapHeader>, key: usize, len: i64, entry_size: i64) -> usize {
+    let cap = unsafe handle.*.index_cap;
+    if cap == 0 {
+        return 0;
+    }
+    let short = short_key(key, len);
+    let hash = key_hash(key, len, short);
+    let slot = map_slot(handle, key, len, hash, short, entry_size);
+    let index = unsafe handle.*.index;
+    if byte_at(index, slot) == cast<u8>(map_free) {
+        return 0;
+    }
+    let number = cast<i64>(unsafe index_number(index, cap, slot).*);
+    return map_entry(unsafe handle.*.entries, number, entry_size);
+}
+
+fn put_index(map: MapHeader, hash: u64, slot: i64, number: i64) -> void {
+    unsafe ptr_from_int<ptr<u8>>(map.index + cast<usize>(slot)).* = map_tag(hash);
+    unsafe index_number(map.index, map.index_cap, slot).* = cast<u32>(number);
+}
+
+fn map_place_entries(map: MapHeader, entry_size: i64) -> void {
+    let mask = map.index_cap - 1;
+    var number = 0;
+    while number < map.len {
+        let addr = map_entry(map.entries, number, entry_size);
+        let hash = unsafe ptr_from_int<ptr<const u64>>(addr).*;
+        var slot = cast<i64>(hash & cast<u64>(mask));
+        while byte_at(map.index, slot) != cast<u8>(map_free) {
+            slot = (slot + 1) & mask;
+        }
+        put_index(map, hash, slot, number);
+        number = number + 1;
+    }
+}
+
+fn map_reindex(allocator: usize, handle: ptr<MapHeader>, needed: i64, entry_size: i64) -> bool {
+    if needed > map_max_len {
+        return false;
+    }
+    let map = unsafe handle.*;
+    var next = map.index_cap;
+    if next == 0 {
+        next = 8;
+    }
+    while needed * 4 > next * 3 {
+        next = next * 2;
+    }
+    if next == map.index_cap {
+        return true;
+    }
+    let index = allocate(allocator, next * map_slot_bytes);
+    if index == 0 {
+        return false;
+    }
+    fill_bytes(index, cast<i32>(map_free), next);
+    release(allocator, map.index, map.index_cap * map_slot_bytes);
+    unsafe handle.*.index = index;
+    unsafe handle.*.index_cap = next;
+    map_place_entries(unsafe handle.*, entry_size);
+    return true;
+}
+
+fn map_reserve(allocator: usize, handle: ptr<MapHeader>, needed: i64, entry_size: i64) -> bool {
+    let map = unsafe handle.*;
+    if needed <= map.cap {
+        return true;
+    }
+    var next = map.cap * 2;
+    if next == 0 {
+        next = 4;
+    }
+    while next < needed {
+        next = next * 2;
+    }
+    if next > max_size / entry_size {
+        return false;
+    }
+    let entries = resize(allocator, map.entries, map.cap * entry_size, next * entry_size);
+    if entries == 0 {
+        return false;
+    }
+    fill_bytes(entries + cast<usize>(map.cap * entry_size), 0, (next - map.cap) * entry_size);
+    unsafe handle.*.entries = entries;
+    unsafe handle.*.cap = next;
+    return true;
+}
+
+fn valid_key(key: usize, len: i64) -> bool {
+    return len >= 0 and (len == 0 or key != 0);
+}
+
+fn map_insert_new(allocator: usize, handle: ptr<MapHeader>, key: usize, len: i64, value: usize, value_size: i64, entry_size: i64, hash: u64, short: u64, slot: i64) -> bool {
+    var stored_key = short;
+    if len > 8 {
+        let copy = allocate(allocator, len);
+        if copy == 0 {
+            return false;
+        }
+        copy_bytes(copy, key, len);
+        stored_key = cast<u64>(copy);
+    }
+    let number = unsafe handle.*.len;
+    if !map_reserve(allocator, handle, number + 1, entry_size) {
+        if len > 8 {
+            release(allocator, cast<usize>(stored_key), len);
+        }
+        return false;
+    }
+    let map = unsafe handle.*;
+    let addr = map_entry(map.entries, number, entry_size);
+    unsafe ptr_from_int<ptr<MapEntry>>(addr).* = MapEntry { hash: hash, key_len: len, key: stored_key };
+    copy_bytes(addr + cast<usize>(map_entry_header), value, value_size);
+    put_index(map, hash, slot, number);
+    unsafe handle.*.len = number + 1;
+    return true;
+}
+
+export "c" fn kizu_map_insert(allocator: usize, handle: ptr<MapHeader>, key: usize, len: i64, value: usize, value_size: i64) -> bool {
+    if unsafe int_from_ptr<usize>(handle) == 0 {
+        return false;
+    }
+    if value == 0 {
+        return false;
+    }
+    if !valid_key(key, len) {
+        return false;
+    }
+    if !valid_map_value_size(value_size) {
+        return false;
+    }
+    let entry_size = map_entry_size(value_size);
+    let needed = unsafe handle.*.len + 1;
+    if needed > map_max_len {
+        return false;
+    }
+    if needed * 4 > (unsafe handle.*.index_cap) * 3 and !map_reindex(allocator, handle, needed, entry_size) {
+        return false;
+    }
+    let map = unsafe handle.*;
+    var short: u64 = 0;
+    var hash: u64 = 0;
+    if len == 8 {
+        short = read_word(key);
+        hash = word_hash(short);
+    } else {
+        short = short_key(key, len);
+        hash = key_hash(key, len, short);
+    }
+    let slot = map_slot(handle, key, len, hash, short, entry_size);
+    if byte_at(map.index, slot) != cast<u8>(map_free) {
+        let number = cast<i64>(unsafe index_number(map.index, map.index_cap, slot).*);
+        copy_bytes(map_entry(map.entries, number, entry_size) + cast<usize>(map_entry_header), value, value_size);
+        return true;
+    }
+    return map_insert_new(allocator, handle, key, len, value, value_size, entry_size, hash, short, slot);
+}
+
+fn swap_value(dst: usize, src: usize, size: i64) -> void {
+    var buffer = [64]u8{};
+    let view = buffer.as_mut_bytes();
+    let tmp = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    var offset = 0;
+    while offset < size {
+        var chunk = size - offset;
+        if chunk > 64 {
+            chunk = 64;
+        }
+        let to = dst + cast<usize>(offset);
+        let from = src + cast<usize>(offset);
+        copy_bytes(tmp, to, chunk);
+        copy_bytes(to, from, chunk);
+        copy_bytes(from, tmp, chunk);
+        offset = offset + chunk;
+    }
+}
+
+export "c" fn kizu_map_replace(allocator: usize, handle: ptr<MapHeader>, key: usize, len: i64, value: usize, value_size: i64) -> i64 {
+    if unsafe int_from_ptr<usize>(handle) == 0 or !valid_key(key, len) or value == 0 or !valid_map_value_size(value_size) {
+        return 0;
+    }
+    let entry_size = map_entry_size(value_size);
+    let original = unsafe handle.*;
+    let short = short_key(key, len);
+    let hash = key_hash(key, len, short);
+    if original.index_cap > 0 {
+        let slot = map_slot(handle, key, len, hash, short, entry_size);
+        if byte_at(original.index, slot) != cast<u8>(map_free) {
+            let number = cast<i64>(unsafe index_number(original.index, original.index_cap, slot).*);
+            swap_value(map_entry(original.entries, number, entry_size) + cast<usize>(map_entry_header), value, value_size);
+            return 2;
+        }
+    }
+    if !map_reindex(allocator, handle, original.len + 1, entry_size) {
+        return 0;
+    }
+    let slot = map_slot(handle, key, len, hash, short, entry_size);
+    if map_insert_new(allocator, handle, key, len, value, value_size, entry_size, hash, short, slot) {
+        return 1;
+    }
+    return 0;
+}
+
+fn map_get_word(handle: ptr<MapHeader>, key: usize, entry_size: i64) -> usize {
+    let cap = unsafe handle.*.index_cap;
+    if cap == 0 {
+        return 0;
+    }
+    let index = unsafe handle.*.index;
+    let entries = unsafe handle.*.entries;
+    let numbers = unsafe ptr_from_int<ptr<const u32>>(index + cast<usize>(cap));
+    let mask = cap - 1;
+    let word = read_word(key);
+    let mixed = word_mix(word);
+    let hash = mixed ^ (mixed >> 32);
+    let tag = mixed >> 57;
+    var slot = cast<i64>(hash & cast<u64>(mask));
+    while true {
+        let control = cast<u64>(byte_at(index, slot));
+        if control == tag {
+            let number = cast<i64>(unsafe ptr_offset(numbers, slot).*);
+            let addr = map_entry(entries, number, entry_size);
+            let stored = unsafe ptr_from_int<ptr<const WordPair>>(addr + 8).*;
+            if ((stored.first ^ 8) | (stored.second ^ word)) == 0 {
+                return addr + cast<usize>(map_entry_header);
+            }
+        }
+        if control == cast<u64>(map_free) {
+            return 0;
+        }
+        slot = (slot + 1) & mask;
+    }
+    return 0;
+}
+
+fn map_get_other(handle: ptr<MapHeader>, key: usize, len: i64, value_size: i64) -> usize {
+    if !valid_key(key, len) {
+        return 0;
+    }
+    let entry = map_find_entry(handle, key, len, map_entry_size(value_size));
+    if entry == 0 {
+        return 0;
+    }
+    return entry + cast<usize>(map_entry_header);
+}
+
+export "c" fn kizu_map_get(handle: ptr<MapHeader>, key: usize, len: i64, value_size: i64) -> usize {
+    if unsafe int_from_ptr<usize>(handle) == 0 {
+        return 0;
+    }
+    if len == 8 {
+        if key == 0 {
+            return 0;
+        }
+        return map_get_word(handle, key, map_entry_size(value_size));
+    }
+    return map_get_other(handle, key, len, value_size);
+}
+
+export "c" fn kizu_map_contains(handle: ptr<MapHeader>, key: usize, len: i64, value_size: i64) -> bool {
+    return kizu_map_get(handle, key, len, value_size) != 0;
+}
+
+export "c" fn kizu_map_remove(allocator: usize, handle: ptr<MapHeader>, key: usize, len: i64, out: usize, value_size: i64) -> bool {
+    if unsafe int_from_ptr<usize>(handle) == 0 or !valid_key(key, len) or out == 0 or !valid_map_value_size(value_size) {
+        return false;
+    }
+    let entry_size = map_entry_size(value_size);
+    let map = unsafe handle.*;
+    let addr = map_find_entry(handle, key, len, entry_size);
+    if addr == 0 {
+        return false;
+    }
+    copy_bytes(out, addr + cast<usize>(map_entry_header), value_size);
+    let entry = unsafe ptr_from_int<ptr<MapEntry>>(addr).*;
+    if entry.key_len > 8 {
+        release(allocator, cast<usize>(entry.key), entry.key_len);
+    }
+    let after = addr + cast<usize>(entry_size);
+    let end = map_entry(map.entries, map.len, entry_size);
+    move_bytes(addr, after, cast<i64>(end - after));
+    unsafe handle.*.len = map.len - 1;
+    fill_bytes(map.index, cast<i32>(map_free), map.index_cap);
+    map_place_entries(unsafe handle.*, entry_size);
+    return true;
+}
+
+export "c" fn kizu_map_value_at(handle: ptr<MapHeader>, index: i64, value_size: i64) -> usize {
+    if unsafe int_from_ptr<usize>(handle) == 0 or index < 0 or !valid_map_value_size(value_size) {
+        return 0;
+    }
+    let entry_size = map_entry_size(value_size);
+    let map = unsafe handle.*;
+    if index >= map.len {
+        return 0;
+    }
+    return map_entry(map.entries, index, entry_size) + cast<usize>(map_entry_header);
+}
+
+export "c" fn kizu_map_key_at(out: ptr<OptionalKey>, handle: ptr<MapHeader>, index: i64, value_size: i64) -> void {
+    if unsafe int_from_ptr<usize>(handle) == 0 or index < 0 or !valid_map_value_size(value_size) {
+        unsafe out.* = OptionalKey { has: false, data: 0, len: 0 };
+        return;
+    }
+    let entry_size = map_entry_size(value_size);
+    let map = unsafe handle.*;
+    if index >= map.len {
+        unsafe out.* = OptionalKey { has: false, data: 0, len: 0 };
+        return;
+    }
+    let addr = map_entry(map.entries, index, entry_size);
+    let len = unsafe ptr_from_int<ptr<MapEntry>>(addr).*.key_len;
+    unsafe out.* = OptionalKey { has: true, data: entry_key(addr, len), len: len };
+}
+
+export "c" fn kizu_map_len(handle: ptr<MapHeader>) -> i64 {
+    if unsafe int_from_ptr<usize>(handle) == 0 {
+        return 0;
+    }
+    return unsafe handle.*.len;
+}
+
+export "c" fn kizu_map_deinit(allocator: usize, handle: ptr<MapHeader>, value_size: i64) -> void {
+    if unsafe int_from_ptr<usize>(handle) == 0 or !valid_map_value_size(value_size) {
+        return;
+    }
+    let entry_size = map_entry_size(value_size);
+    let map = unsafe handle.*;
+    var number = 0;
+    while number < map.len {
+        let addr = map_entry(map.entries, number, entry_size);
+        let entry = unsafe ptr_from_int<ptr<MapEntry>>(addr).*;
+        if entry.key_len > 8 {
+            release(allocator, cast<usize>(entry.key), entry.key_len);
+        }
+        number = number + 1;
+    }
+    release(allocator, map.entries, map.cap * entry_size);
+    release(allocator, map.index, map.index_cap * map_slot_bytes);
+}

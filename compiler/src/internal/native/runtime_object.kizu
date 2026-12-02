@@ -1,0 +1,119 @@
+import compiler::internal::ast;
+import compiler::internal::buildcache;
+import compiler::internal::diagnostic;
+import compiler::internal::direct;
+import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::types;
+import std::fs;
+import std::map;
+import std::mem;
+import std::string;
+
+pub struct Machine {
+    pub arch: direct::Arch,
+    pub format: direct::Format,
+}
+
+fn direct_runtime_source() -> []u8 {
+    return @embed_file("runtime/core.kizu");
+}
+
+fn direct_runtime_filename(machine: Machine) -> []u8 {
+    if machine.format == direct::Format::Coff {
+        return "kizu_runtime.obj";
+    }
+    return "kizu_runtime.o";
+}
+
+fn compile_direct_runtime(
+    io: Io,
+    var r: mem::Region,
+    options: Options,
+    machine: Machine,
+    var out: string::String
+) -> Error!?diagnostic::Diagnostic {
+    region scratch(r) {
+        var tree = ast::new(var scratch);
+        var loader = project::new_loader(io, var scratch, "");
+        let loaded = try loader.load_runtime_source(var scratch, var tree, "compiler/runtime/core.kizu", direct_runtime_source());
+        var program = ast::new_program(var scratch);
+        match loaded {
+            Error(failed) => return failed_runtime(var r, failed, loader),
+            Program(parsed) => { program = move parsed; },
+        }
+        if types::check_runtime_in_region(var scratch, var tree, program, options.target) |failed| {
+            return failed_runtime(var r, failed, loader);
+        }
+        var checker = ownership::new_checker_for_target(var scratch, tree, program, options.target);
+        if checker.check_program(var scratch, var tree, program) |failed| {
+            return failed_runtime(var r, failed, loader);
+        }
+        var lowerer = ir::new_lowerer_for_target(var scratch, tree, program, checker, options.target);
+        let codes = project::StdErrorCodes { sets: map::new<[]u8, map::Map<[]u8, i64>>(var scratch), base: 0 };
+        if lowerer.lower(var scratch, var tree, program, codes, loader.sources) |failed| {
+            return failed_runtime(var r, failed, loader);
+        }
+        if options.opt {
+            if ir::optimize_in_region(var scratch, var lowerer.module, options.target) |failed| {
+                return failed_runtime(var r, failed, loader);
+            }
+        }
+        var reuse = direct::new_reuse(var scratch);
+        var object = string::new(var scratch);
+        if direct::emit_object(var scratch, lowerer.module, loader.sources, "", machine.arch, machine.format, var reuse, "", var object) |failed| {
+            return failed_runtime(var r, failed, loader);
+        }
+        out.append_string(var r, object);
+    }
+    return null;
+}
+
+fn failed_runtime(var r: mem::Region, failed: diagnostic::Diagnostic, loader: project::Loader) -> diagnostic::Diagnostic {
+    let rendered = failed.error_in(var r, loader.sources);
+    let text = rendered.as_bytes();
+    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), text);
+}
+
+fn read_direct_runtime(
+    io: Io,
+    var r: mem::Region,
+    options: Options,
+    machine: Machine,
+    var cache: buildcache::Cache,
+    var out: string::String
+) -> Error!?diagnostic::Diagnostic {
+    if options.compiler.len() == 0 {
+        return try compile_direct_runtime(io, var r, options, machine, var out);
+    }
+    var target = string::from_bytes(var r, "native-runtime-direct/");
+    target.append_bytes(var r, direct::object_target(machine.arch, machine.format));
+    target.append_byte(var r, '/');
+    target.append_bytes(var r, optimization_mode_name(options));
+    target.append_byte(var r, '/');
+    target.append_string(var r, options.compiler);
+    let target_bytes = target.as_bytes();
+    var stored = string::new(var r);
+    let plan = try cache.get_or_build_artifact(io, var r, direct_runtime_filename(machine), target_bytes, direct_runtime_source(), var stored);
+    match plan {
+        Hit => {
+            let file = stored.as_bytes();
+            let object = try fsutil::read_file(io, var r, file, mem::Limit::Unlimited);
+            out.append_string(var r, object);
+        },
+        Miss(pending) => {
+            if try compile_direct_runtime(io, var r, options, machine, var out) |failed| {
+                try cache.discard_artifact(io, var r, pending);
+                return move failed;
+            }
+            with pending.scratch.as_bytes() |scratch| {
+                let bytes = out.as_bytes();
+                try fs::write_file(io, scratch, bytes);
+            }
+            try cache.finish_artifact(io, var r, pending);
+        },
+    }
+    return null;
+}
