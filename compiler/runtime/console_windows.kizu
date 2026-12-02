@@ -1,0 +1,103 @@
+extern "c" fn _get_osfhandle(fd: i32) -> usize
+extern "c" fn GetConsoleMode(handle: usize, mode: ptr<u32>) -> i32
+extern "c" fn WriteConsoleW(handle: usize, text: usize, count: u32, wrote: ptr<u32>, reserved: usize) -> i32
+struct ConsoleCarry {
+    bytes: u32,
+    length: i32,
+}
+
+fn unfinished_utf8(text: usize, length: i64) -> i64 {
+    var back = 1;
+    while back <= 3 and back <= length {
+        let byte = unsafe ptr_from_int<ptr<const u8>>(text + cast<usize>(length - back)).*;
+        if (byte & 0xc0) != 0x80 {
+            let width = if byte >= 0xf0 { 4 } else if byte >= 0xe0 { 3 } else if byte >= 0xc0 { 2 } else { 1 };
+            return if width > back { back } else { 0 };
+        }
+        back = back + 1;
+    }
+    return 0;
+}
+
+fn console_write_wide(handle: usize, wide: usize, count: i32) -> bool {
+    var start = cast<i32>(0);
+    var written = [1]u32{};
+    let view = written.as_mut_slice();
+    let wrote = mut_ptr_of(view);
+    while start < count {
+        let left = count - start;
+        var chunk = if left > 8192 { cast<i32>(8192) } else { left };
+        let data = wide + cast<usize>(start) * 2;
+        if chunk < left {
+            let last = unsafe ptr_from_int<ptr<const u16>>(data + cast<usize>(chunk - 1) * 2).*;
+            if last >= 0xd800 and last <= 0xdbff {
+                chunk = chunk - 1;
+            }
+        }
+        if unsafe WriteConsoleW(handle, data, cast<u32>(chunk), wrote, 0) == 0 or unsafe wrote.* == 0 {
+            return false;
+        }
+        start = start + cast<i32>(unsafe wrote.*);
+    }
+    return true;
+}
+
+fn console_write_utf8(handle: usize, text: usize, length: i64) -> bool {
+    if length == 0 {
+        return true;
+    }
+    if length > 2147483647 {
+        return false;
+    }
+    let count = unsafe MultiByteToWideChar(65001, 0, text, cast<i32>(length), 0, 0);
+    if count <= 0 {
+        return false;
+    }
+    let wide = kizu_rt_alloc(0, cast<i64>(count) * 2);
+    if wide == 0 {
+        return false;
+    }
+    defer free_address(wide);
+    return unsafe MultiByteToWideChar(65001, 0, text, cast<i32>(length), wide, count) == count and console_write_wide(handle, wide, count);
+}
+
+export "c" fn kizu_console_write_stream(stream: usize, data: usize, length: usize) -> usize {
+    let index = if stream == standard_output() { 0 } else if stream == standard_error() { 1 } else { 0 - 1 };
+    if index < 0 {
+        return unsafe fwrite(data, 1, length, stream);
+    }
+    let handle = unsafe _get_osfhandle(unsafe _fileno(stream));
+    var mode = [1]u32{};
+    let view = mode.as_mut_slice();
+    if handle == cast<usize>(0) - 1 or unsafe GetConsoleMode(handle, mut_ptr_of(view)) == 0 {
+        return unsafe fwrite(data, 1, length, stream);
+    }
+    if length > cast<usize>(2147483647) {
+        return 0;
+    }
+    let storage = concurrency_storage();
+    let lock = storage + 32;
+    mutex_lock(lock);
+    defer mutex_unlock(lock);
+    let _ = unsafe fflush(stream);
+    let carry_address = storage + 40 + cast<usize>(index) * 8;
+    let carry = unsafe ptr_from_int<ptr<ConsoleCarry>>(carry_address);
+    let saved = cast<i64>(unsafe carry.*.length);
+    let total = saved + cast<i64>(length);
+    if total == 0 {
+        return length;
+    }
+    let text = kizu_rt_alloc(0, total);
+    if text == 0 {
+        return 0;
+    }
+    defer free_address(text);
+    copy_bytes(text, carry_address, saved);
+    copy_bytes(text + cast<usize>(saved), data, cast<i64>(length));
+    let keep = unfinished_utf8(text, total);
+    let size = total - keep;
+    let ok = console_write_utf8(handle, text, size);
+    copy_bytes(carry_address, text + cast<usize>(size), keep);
+    unsafe carry.*.length = cast<i32>(keep);
+    return if ok { length } else { cast<usize>(0) };
+}

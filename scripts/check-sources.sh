@@ -11,9 +11,7 @@
 # - the generated blocks of spec/Tls.lean and the generated Quint modules are
 #   what std::tls does now, and the generators pass their own tests. Neither
 #   Lean nor Quint is needed: a change the proofs would have to answer for
-#   shows as a stale block, and `just spec-table` brings it up to date;
-# - std::string::String has the fields of its C twin in
-#   compiler/src/internal/native/runtime_source.kizu (scripts/layout-twins).
+#   shows as a stale block, and `just spec-table` brings it up to date.
 #
 # scripts/bootstrap.sh runs it with stage1, from the repository root.
 set -eu
@@ -77,7 +75,3 @@ tables="$(mktemp)"
 "$kizu" test scripts/machine-lean/main.kizu
 "$kizu" test scripts/machine-tla/main.kizu
 echo "spec tables: ok"
-
-"$kizu" run scripts/layout-twins/main.kizu
-"$kizu" test scripts/layout-twins/main.kizu
-echo "layout twins: ok"

@@ -1,0 +1,134 @@
+const helper_outside_offset = helper_inside_offset + context_bytes;
+
+extern "c" fn GetSystemInfo(info: usize) -> void
+extern "c" fn GetActiveProcessorCount(group: u16) -> u32
+extern "c" fn VirtualProtect(address: usize, size: usize, protection: u32, previous: ptr<u32>) -> i32
+extern "c" fn TlsAlloc() -> u32
+extern "c" fn TlsGetValue(key: u32) -> usize
+extern "c" fn TlsSetValue(key: u32, value: usize) -> i32
+extern "c" fn InitOnceExecuteOnce(once: usize, init: usize, param: usize, context: usize) -> i32
+extern "c" fn InitializeSRWLock(lock: usize) -> void
+extern "c" fn AcquireSRWLockExclusive(lock: usize) -> void
+extern "c" fn ReleaseSRWLockExclusive(lock: usize) -> void
+extern "c" fn InitializeConditionVariable(cond: usize) -> void
+extern "c" fn SleepConditionVariableSRW(cond: usize, lock: usize, millis: u32, flags: u32) -> i32
+extern "c" fn WakeConditionVariable(cond: usize) -> void
+extern "c" fn WakeAllConditionVariable(cond: usize) -> void
+extern "c" fn CreateThread(attrs: usize, size: usize, entry: usize, arg: usize, flags: u32, id: usize) -> usize
+fn native_page_size() -> i64 {
+    var info = [6]u64{};
+    let view = info.as_mut_slice();
+    let address = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    unsafe GetSystemInfo(address);
+    return cast<i64>(unsafe ptr_from_int<ptr<const u32>>(address + 4).*);
+}
+
+fn native_cpu_count() -> i64 {
+    return cast<i64>(unsafe GetActiveProcessorCount(0xffff));
+}
+
+fn stack_protect(address: usize, size: usize, accessible: bool) -> bool {
+    var old = [1]u32{};
+    let view = old.as_mut_slice();
+    let protection = if accessible { cast<u32>(4) } else { cast<u32>(1) };
+    return unsafe VirtualProtect(address, size, protection, mut_ptr_of(view)) != 0;
+}
+
+fn make_standalone_stack(out: ptr<RuntimeStack>, requested: i64) -> i64 {
+    return make_stack(out, 0, requested, KIZU_ERR_STD_CORO_ERROR_OUT_OF_MEMORY, KIZU_ERR_STD_CORO_ERROR_STACK_PROTECTION_FAILED);
+}
+
+fn free_standalone_stack(stack: RuntimeStack) -> void {
+    free_stack(stack, 0);
+}
+
+export "c" fn kizu_rt_coro_key_init(_once: usize, _param: usize, _context: usize) -> i32 {
+    let key = unsafe TlsAlloc();
+    if key == 0xffffffff {
+        return 0;
+    }
+    unsafe ptr_from_int<ptr<u32>>(concurrency_storage() + 24).* = key;
+    return 1;
+}
+
+fn coroutine_key() -> u32 {
+    let storage = concurrency_storage();
+    let init = unsafe int_from_ptr<usize>(unsafe cast<ptr<u8>>(kizu_rt_coro_key_init));
+    if unsafe InitOnceExecuteOnce(storage + 8, init, 0, 0) == 0 {
+        unsafe abort();
+    }
+    return unsafe ptr_from_int<ptr<const u32>>(storage + 24).*;
+}
+
+fn current_coroutine() -> usize {
+    return unsafe TlsGetValue(coroutine_key());
+}
+
+fn set_current_coroutine(handle: usize) -> void {
+    if unsafe TlsSetValue(coroutine_key(), handle) == 0 {
+        unsafe abort();
+    }
+}
+
+fn mutex_init(mutex: usize) -> bool {
+    unsafe InitializeSRWLock(mutex);
+    return true;
+}
+
+fn mutex_release(_mutex: usize) -> void {}
+
+fn mutex_lock(mutex: usize) -> void {
+    unsafe AcquireSRWLockExclusive(mutex);
+}
+
+fn mutex_unlock(mutex: usize) -> void {
+    unsafe ReleaseSRWLockExclusive(mutex);
+}
+
+fn condition_init(cond: usize) -> bool {
+    unsafe InitializeConditionVariable(cond);
+    return true;
+}
+
+fn condition_release(_cond: usize) -> void {}
+
+fn condition_wait(cond: usize, mutex: usize) -> void {
+    let _ = unsafe SleepConditionVariableSRW(cond, mutex, 0xffffffff, 0);
+}
+
+fn condition_signal(cond: usize) -> void {
+    unsafe WakeConditionVariable(cond);
+}
+
+fn condition_broadcast(cond: usize) -> void {
+    unsafe WakeAllConditionVariable(cond);
+}
+
+export "c" fn kizu_rt_pool_helper_enter() -> void {
+    let helper = current_coroutine();
+    set_current_coroutine(0);
+    pool_helper_run(helper);
+    unsafe kizu_rt_machine_switch(helper + helper_inside_offset, helper + helper_outside_offset);
+    unsafe abort();
+}
+
+export "c" fn kizu_rt_pool_helper(helper: usize) -> u32 {
+    set_current_coroutine(helper);
+    unsafe kizu_rt_machine_switch(helper + helper_outside_offset, helper + helper_inside_offset);
+    return 0;
+}
+
+fn start_helper_thread(helper: usize, id: usize, stack: RuntimeStack) -> bool {
+    let boot = unsafe int_from_ptr<usize>(unsafe cast<ptr<u8>>(kizu_rt_pool_helper_enter));
+    prepare_stack(helper + helper_inside_offset, stack, boot);
+    let entry = unsafe int_from_ptr<usize>(unsafe cast<ptr<u8>>(kizu_rt_pool_helper));
+    let thread = unsafe CreateThread(0, 0, entry, helper, 0, 0);
+    unsafe ptr_from_int<ptr<usize>>(id).* = thread;
+    return thread != 0;
+}
+
+fn join_helper_thread(id: usize) -> void {
+    if unsafe WaitForSingleObject(id, 0xffffffff) != 0 or unsafe CloseHandle(id) == 0 {
+        unsafe abort();
+    }
+}

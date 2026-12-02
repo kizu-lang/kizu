@@ -1,0 +1,221 @@
+extern "c" fn kizu_rt_machine_switch(save: usize, restore: usize) -> void
+extern "c" fn kizu_rt_machine_atomic_add(address: usize, delta: i64) -> i64
+extern "c" fn kizu_rt_machine_atomic_load(address: usize) -> i64
+extern "c" fn kizu_rt_machine_atomic_store(address: usize, value: i64) -> void
+extern "c" fn kizu_rt_machine_atomic_compare(address: usize, expected: i64, value: i64) -> i64
+extern "c" fn kizu_rt_machine_spin() -> void
+const context_bytes = cast<usize>(272);
+
+const stack_min = 16384;
+const stack_max = 64 * 1024 * 1024;
+
+struct RuntimeStack {
+    base: usize,
+    size: i64,
+    allocation: usize,
+    allocation_size: i64,
+    guard: usize,
+    page: i64,
+}
+
+struct Coroutine {
+    inside: [34]u64,
+    outside: [34]u64,
+    stack: RuntimeStack,
+    entry: usize,
+    arg: i64,
+    invoke: usize,
+    io: usize,
+    state: usize,
+    owned_state: usize,
+    owned_size: i64,
+    allocator: usize,
+    task_set: usize,
+    loop: usize,
+    is_task: bool,
+    started: bool,
+    finished: bool,
+    running: bool,
+    parked: bool,
+    canceled: bool,
+    hold_reaping: bool,
+}
+
+const coro_bytes = 680;
+
+fn zero_alloc(allocator: usize, bytes: i64) -> usize {
+    let address = kizu_rt_alloc(allocator, bytes);
+    if address != 0 {
+        let _ = unsafe memset(unsafe ptr_from_int<ptr<u8>>(address), 0, cast<usize>(bytes));
+    }
+    return address;
+}
+
+fn make_stack(out: ptr<RuntimeStack>, allocator: usize, requested: i64, oom: i64, protection: i64) -> i64 {
+    let size = if requested < stack_min { stack_min } else { requested };
+    if size > stack_max {
+        return oom;
+    }
+    let page = native_page_size();
+    if (page < 4096) or page > (max_size - size) / 2 {
+        return protection;
+    }
+    let bytes = size + 2 * page;
+    let address = kizu_rt_alloc(allocator, bytes);
+    if address == 0 {
+        return oom;
+    }
+    let width = cast<usize>(page);
+    let guard = address + (width - address % width) % width;
+    if !stack_protect(guard, width, false) {
+        kizu_rt_free(allocator, address, bytes);
+        return protection;
+    }
+    unsafe out.* = RuntimeStack {
+        base: guard + width, size: size, allocation: address, allocation_size: bytes, guard: guard, page: page,
+    };
+    return 0;
+}
+
+fn free_stack(stack: RuntimeStack, allocator: usize) -> void {
+    if stack.allocation != 0 {
+        if !stack_protect(stack.guard, cast<usize>(stack.page), true) {
+            unsafe abort();
+        }
+        kizu_rt_free(allocator, stack.allocation, stack.allocation_size);
+    }
+}
+
+fn coroutine(handle: usize) -> ptr<Coroutine> {
+    return unsafe ptr_from_int<ptr<Coroutine>>(handle);
+}
+
+fn coro_stack(handle: usize) -> ptr<RuntimeStack> {
+    return unsafe ptr_from_int<ptr<RuntimeStack>>(handle + 2 * context_bytes);
+}
+
+fn run_coroutine_task(coro: ptr<Coroutine>) -> void {
+    let entry = unsafe coro.*.entry;
+    let io = unsafe coro.*.io;
+    let allocator = unsafe coro.*.allocator;
+    let state = unsafe coro.*.state;
+    let invoke = unsafe coro.*.invoke;
+    if invoke == 0 {
+        let run = unsafe cast<extern "c" fn(usize, usize, usize) -> void>(unsafe ptr_from_int<ptr<u8>>(entry));
+        unsafe run(io, allocator, state);
+    } else {
+        let run = unsafe cast<extern "c" fn(usize, usize, usize, usize) -> void>(unsafe ptr_from_int<ptr<u8>>(invoke));
+        unsafe run(entry, io, allocator, state);
+    }
+}
+
+export "c" fn kizu_rt_coroutine_entry() -> void {
+    let handle = current_coroutine();
+    let coro = coroutine(handle);
+    if unsafe coro.*.is_task {
+        run_coroutine_task(coro);
+    } else {
+        let entry = unsafe coro.*.entry;
+        let run = unsafe cast<extern "c" fn(i64) -> void>(unsafe ptr_from_int<ptr<u8>>(entry));
+        unsafe run(unsafe coro.*.arg);
+    }
+    unsafe coro.*.finished = true;
+    unsafe kizu_rt_machine_switch(handle, handle + context_bytes);
+    unsafe abort();
+}
+
+fn prepare_stack(context: usize, stack: RuntimeStack, entry: usize) -> void {
+    let top = (stack.base + cast<usize>(stack.size)) & (cast<usize>(0) - 16);
+    if context_is_arm != 0 {
+        unsafe ptr_from_int<ptr<usize>>(context + 88).* = entry;
+        unsafe ptr_from_int<ptr<usize>>(context + 96).* = top;
+    } else {
+        let stack_pointer = top - (if context_is_windows != 0 { cast<usize>(48) } else { cast<usize>(16) });
+        unsafe ptr_from_int<ptr<usize>>(stack_pointer).* = entry;
+        unsafe ptr_from_int<ptr<usize>>(stack_pointer + 8).* = 0;
+        unsafe ptr_from_int<ptr<usize>>(context + 64).* = stack_pointer;
+        unsafe ptr_from_int<ptr<u32>>(context + 72).* = 0x1f80;
+        unsafe ptr_from_int<ptr<u16>>(context + 76).* = 0x037f;
+        if context_is_windows != 0 {
+            unsafe ptr_from_int<ptr<usize>>(context + 240).* = top;
+            unsafe ptr_from_int<ptr<usize>>(context + 248).* = stack.base;
+            unsafe ptr_from_int<ptr<usize>>(context + 256).* = stack.guard;
+        }
+    }
+}
+
+export "c" fn std__internal__builtin__coro_new(out: ptr<NetResult>, entry: usize, arg: i64, stack_bytes: i64) -> void {
+    let oom = KIZU_ERR_STD_CORO_ERROR_OUT_OF_MEMORY;
+    if entry == 0 {
+        unsafe out.* = net_error(oom);
+        return;
+    }
+    let handle = zero_alloc(0, coro_bytes);
+    if handle == 0 {
+        unsafe out.* = net_error(oom);
+        return;
+    }
+    let failure = make_standalone_stack(coro_stack(handle), stack_bytes);
+    if failure != 0 {
+        kizu_rt_free(0, handle, coro_bytes);
+        unsafe out.* = net_error(failure);
+        return;
+    }
+    let coro = coroutine(handle);
+    unsafe coro.*.entry = entry;
+    unsafe coro.*.arg = arg;
+    unsafe out.* = net_ok(cast<i64>(handle));
+}
+
+export "c" fn std__internal__builtin__coro_resume(id: i64) -> i64 {
+    if id == 0 {
+        return 0;
+    }
+    let handle = cast<usize>(id);
+    let coro = coroutine(handle);
+    if unsafe coro.*.finished {
+        return 0;
+    }
+    if unsafe coro.*.running {
+        return 1;
+    }
+    let previous = current_coroutine();
+    set_current_coroutine(handle);
+    unsafe coro.*.running = true;
+    if !unsafe coro.*.started {
+        let entry = unsafe int_from_ptr<usize>(unsafe cast<ptr<u8>>(kizu_rt_coroutine_entry));
+        prepare_stack(handle, unsafe coro.*.stack, entry);
+        unsafe coro.*.started = true;
+    }
+    unsafe kizu_rt_machine_switch(handle + context_bytes, handle);
+    unsafe coro.*.running = false;
+    set_current_coroutine(previous);
+    return if unsafe coro.*.finished { 0 } else { 1 };
+}
+
+export "c" fn std__internal__builtin__coro_suspend() -> void {
+    let handle = current_coroutine();
+    if handle != 0 {
+        unsafe kizu_rt_machine_switch(handle, handle + context_bytes);
+    }
+}
+
+export "c" fn std__internal__builtin__coro_finished(id: i64) -> i64 {
+    return if id == 0 or unsafe coroutine(cast<usize>(id)).*.finished { 1 } else { 0 };
+}
+
+export "c" fn std__internal__builtin__coro_close(id: i64) -> void {
+    if id != 0 {
+        let handle = cast<usize>(id);
+        free_standalone_stack(unsafe coroutine(handle).*.stack);
+        kizu_rt_free(0, handle, coro_bytes);
+    }
+}
+
+fn concurrency_storage() -> usize {
+    return unsafe int_from_ptr<usize>(runtime_state()) + 96;
+}
+
+export "c" fn kizu_rt_next_arena_instance() -> i64 {
+    return unsafe kizu_rt_machine_atomic_add(concurrency_storage(), 1);
+}

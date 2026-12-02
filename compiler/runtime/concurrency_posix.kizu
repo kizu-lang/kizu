@@ -1,0 +1,162 @@
+extern "c" fn mmap(address: usize, size: usize, protection: i32, flags: i32, fd: i32, offset: i64) -> usize
+extern "c" fn munmap(address: usize, size: usize) -> i32
+extern "c" fn sysconf(name: i32) -> i64
+extern "c" fn mprotect(address: usize, size: usize, flags: i32) -> i32
+extern "c" fn pthread_key_create(key: usize, destructor: usize) -> i32
+extern "c" fn pthread_getspecific(key: usize) -> usize
+extern "c" fn pthread_setspecific(key: usize, value: usize) -> i32
+extern "c" fn pthread_once(once: usize, init: usize) -> i32
+extern "c" fn pthread_create(id: usize, attr: usize, entry: usize, arg: usize) -> i32
+extern "c" fn pthread_join(id: usize, result: usize) -> i32
+extern "c" fn pthread_attr_init(attr: usize) -> i32
+extern "c" fn pthread_attr_destroy(attr: usize) -> i32
+extern "c" fn pthread_attr_setstack(attr: usize, stack: usize, size: usize) -> i32
+extern "c" fn pthread_mutex_init(mutex: usize, attr: usize) -> i32
+extern "c" fn pthread_mutex_destroy(mutex: usize) -> i32
+extern "c" fn pthread_mutex_lock(mutex: usize) -> i32
+extern "c" fn pthread_mutex_unlock(mutex: usize) -> i32
+extern "c" fn pthread_cond_init(cond: usize, attr: usize) -> i32
+extern "c" fn pthread_cond_destroy(cond: usize) -> i32
+extern "c" fn pthread_cond_wait(cond: usize, mutex: usize) -> i32
+extern "c" fn pthread_cond_signal(cond: usize) -> i32
+extern "c" fn pthread_cond_broadcast(cond: usize) -> i32
+fn native_page_size() -> i64 {
+    return unsafe sysconf(cast<i32>(sysconf_page_size));
+}
+
+fn native_cpu_count() -> i64 {
+    return unsafe sysconf(cast<i32>(sysconf_cpu_count));
+}
+
+fn stack_protect(address: usize, size: usize, accessible: bool) -> bool {
+    return unsafe mprotect(address, size, if accessible { cast<i32>(3) } else { cast<i32>(0) }) == 0;
+}
+
+fn make_standalone_stack(out: ptr<RuntimeStack>, requested: i64) -> i64 {
+    let size = if requested < stack_min { stack_min } else { requested };
+    let oom = KIZU_ERR_STD_CORO_ERROR_OUT_OF_MEMORY;
+    let protection = KIZU_ERR_STD_CORO_ERROR_STACK_PROTECTION_FAILED;
+    if size > stack_max {
+        return oom;
+    }
+    let page = native_page_size();
+    if (page < 4096) or page > max_size - size {
+        return protection;
+    }
+    let bytes = size + page;
+    let flags = cast<i32>(mmap_anonymous | 2);
+    let address = unsafe mmap(0, cast<usize>(bytes), 0, flags, cast<i32>(0 - 1), 0);
+    if address == cast<usize>(0) - 1 {
+        return oom;
+    }
+    let base = address + cast<usize>(page);
+    if !stack_protect(base, cast<usize>(size), true) {
+        unmap_stack(address, bytes);
+        return protection;
+    }
+    unsafe out.* = RuntimeStack {
+        base: base, size: size, allocation: address, allocation_size: bytes, guard: address, page: page,
+    };
+    return 0;
+}
+
+fn unmap_stack(address: usize, size: i64) -> void {
+    if unsafe munmap(address, cast<usize>(size)) != 0 {
+        unsafe abort();
+    }
+}
+
+fn free_standalone_stack(stack: RuntimeStack) -> void {
+    unmap_stack(stack.allocation, stack.allocation_size);
+}
+
+export "c" fn kizu_rt_coro_key_init() -> void {
+    if unsafe pthread_key_create(concurrency_storage() + 24, 0) != 0 {
+        unsafe abort();
+    }
+}
+
+fn coroutine_key() -> usize {
+    let storage = concurrency_storage();
+    let init = unsafe int_from_ptr<usize>(unsafe cast<ptr<u8>>(kizu_rt_coro_key_init));
+    if unsafe pthread_once(storage + 8, init) != 0 {
+        unsafe abort();
+    }
+    return unsafe ptr_from_int<ptr<const usize>>(storage + 24).*;
+}
+
+fn current_coroutine() -> usize {
+    return unsafe pthread_getspecific(coroutine_key());
+}
+
+fn set_current_coroutine(handle: usize) -> void {
+    if unsafe pthread_setspecific(coroutine_key(), handle) != 0 {
+        unsafe abort();
+    }
+}
+
+fn mutex_init(mutex: usize) -> bool {
+    return unsafe pthread_mutex_init(mutex, 0) == 0;
+}
+
+fn mutex_release(mutex: usize) -> void {
+    let _ = unsafe pthread_mutex_destroy(mutex);
+}
+
+fn mutex_lock(mutex: usize) -> void {
+    let _ = unsafe pthread_mutex_lock(mutex);
+}
+
+fn mutex_unlock(mutex: usize) -> void {
+    let _ = unsafe pthread_mutex_unlock(mutex);
+}
+
+fn condition_init(cond: usize) -> bool {
+    return unsafe pthread_cond_init(cond, 0) == 0;
+}
+
+fn condition_release(cond: usize) -> void {
+    let _ = unsafe pthread_cond_destroy(cond);
+}
+
+fn condition_wait(cond: usize, mutex: usize) -> void {
+    let _ = unsafe pthread_cond_wait(cond, mutex);
+}
+
+fn condition_signal(cond: usize) -> void {
+    let _ = unsafe pthread_cond_signal(cond);
+}
+
+fn condition_broadcast(cond: usize) -> void {
+    let _ = unsafe pthread_cond_broadcast(cond);
+}
+
+export "c" fn kizu_rt_pool_helper(argument: usize) -> usize {
+    pool_helper_run(argument);
+    return 0;
+}
+
+fn destroy_thread_attr(attr: usize) -> void {
+    let _ = unsafe pthread_attr_destroy(attr);
+}
+
+fn start_helper_thread(helper: usize, id: usize, stack: RuntimeStack) -> bool {
+    var storage = [8]u64{};
+    let view = storage.as_mut_slice();
+    let attr = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    if unsafe pthread_attr_init(attr) != 0 {
+        return false;
+    }
+    defer destroy_thread_attr(attr);
+    if unsafe pthread_attr_setstack(attr, stack.base, cast<usize>(stack.size)) != 0 {
+        return false;
+    }
+    let entry = unsafe int_from_ptr<usize>(unsafe cast<ptr<u8>>(kizu_rt_pool_helper));
+    return unsafe pthread_create(id, attr, entry, helper) == 0;
+}
+
+fn join_helper_thread(id: usize) -> void {
+    if unsafe pthread_join(id, 0) != 0 {
+        unsafe abort();
+    }
+}
