@@ -33,10 +33,21 @@ fn main() {
     let text = "debug lines";
     var total = debug_twice(pair.x);
     total = total + pair.y;
-    if total == 42 {
+    if total == 42 and adjust(Wide { items: [4]i64{7, 0, 0, 0}, field: 11 }, 5) == 23 {
         print(text);
     }
     return;
+}
+
+struct Wide {
+    items: [4]i64,
+    field: i64,
+}
+
+fn adjust(s: Wide, k: i64) -> i64 {
+    var r = s;
+    r.field = r.field + k;
+    return r.field + r.items[0];
 }
 KIZU
 
