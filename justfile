@@ -54,9 +54,24 @@ kizu-lint target="compiler": stage1
     trap 'rm -rf "$runtime"' EXIT
     for platform in darwin linux windows; do
         cat compiler/runtime/core.kizu compiler/runtime/os.kizu compiler/runtime/fs.kizu \
-            compiler/runtime/spawn.kizu "compiler/runtime/$platform.kizu" > "$runtime/$platform.kizu"
+            compiler/runtime/spawn.kizu compiler/runtime/net.kizu compiler/runtime/net_poller.kizu \
+            compiler/runtime/net_child.kizu "compiler/runtime/$platform.kizu" \
+            "compiler/runtime/net_$platform.kizu" > "$runtime/$platform.kizu"
+        case "$platform" in
+            darwin)
+                printf '%s\n' 'const stat_mode_offset = cast<usize>(4);' \
+                    'const stat_size_offset = cast<usize>(96);' \
+                    'const dirent_name_offset = cast<usize>(21);' >> "$runtime/$platform.kizu"
+                ;;
+            linux)
+                printf '%s\n' 'const stat_mode_offset = cast<usize>(24);' \
+                    'const poller_event_size = cast<usize>(12);' >> "$runtime/$platform.kizu"
+                ;;
+        esac
         if [ "$platform" != windows ]; then
-            cat compiler/runtime/posix.kizu >> "$runtime/$platform.kizu"
+            cat compiler/runtime/posix.kizu compiler/runtime/net_posix.kizu \
+                compiler/runtime/net_poller_posix.kizu compiler/runtime/net_child_posix.kizu \
+                >> "$runtime/$platform.kizu"
         fi
     done
     {{kizu}} lint "$runtime/darwin.kizu" "$runtime/linux.kizu" "$runtime/windows.kizu"
