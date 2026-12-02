@@ -49,10 +49,11 @@ pub fn emit_object(
 pub struct Out {
     file: string::String,
     obj: Obj,
+    optimized: bool,
 }
 
 fn new_out(var mem_r: mem::Region, format: Format) -> Out {
-    return Out { file: string::new(var mem_r), obj: new_obj(var mem_r, format) };
+    return Out { file: string::new(var mem_r), obj: new_obj(var mem_r, format), optimized: false };
 }
 
 fn (var self: Out) word(var mem_r: mem::Region, value: i64, what: []u8) -> void {
@@ -60,6 +61,7 @@ fn (var self: Out) word(var mem_r: mem::Region, value: i64, what: []u8) -> void 
 }
 
 fn emit_into(var mem_r: mem::Region, module: ir::Module, sources: source::SourceMap, comp_dir: []u8, arch: Arch, format: Format, var reuse: Reuse, known: []u8, var out: Out) -> ?diagnostic::Diagnostic {
+    out.optimized = module.optimized and !module.debug_info;
     var selector = new_selector(var mem_r, arch);
     selector.index_functions(var mem_r, module);
     selector.shapes.cover(var mem_r, module);
@@ -191,10 +193,11 @@ fn emit_selected(var mem_r: mem::Region, var out: Out, var selector: Selector, v
             inliner.inline_into(var scratch, var func, symbol);
             inliner.remember(var mem_r, func, symbol);
         }
+        let c_only = out.optimized and is_x86(arch) and !is_empty_sym(exported) and !selector.called_internally(selector.fn_name);
         var key = string::new(var scratch);
         if reuse.enabled {
             with reuse.salt.as_bytes() |salt| {
-                function_key(var scratch, func, symbol, exported, selector.syms, arch, format, salt, var key);
+                function_key(var scratch, func, symbol, exported, selector.syms, arch, format, out.optimized, c_only, salt, var key);
             }
             let key_bytes = key.as_bytes();
             if reuse.reusable(key_bytes, known, selector.syms) |span| {
@@ -203,7 +206,11 @@ fn emit_selected(var mem_r: mem::Region, var out: Out, var selector: Selector, v
                 return out.obj.end_function(var mem_r);
             }
         }
+        let can_release_frame = !func.has_live_slots() and func.out_words == 0;
         let allocation = allocate_named(var scratch, var func, arch, symbol);
+        if out.optimized and can_release_frame {
+            mark_sibling_calls(var func, allocation.order, selector.syms, arch, c_only);
+        }
         begin_symbol(var mem_r, var out, func, symbol, exported, selector.syms);
         let start = out.obj.here();
         if out.obj.debug_active {
@@ -570,10 +577,12 @@ fn bare(var mem_r: mem::Region, var out: Out, op: []u8, word: i64) -> void {
 
 fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, syms: SymTable) -> void {
     let frame = plan_frame(var func, allocation);
+    let call_block = if !out.optimized { 0 - 1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
+    let entry_frame = frame.needed and call_block < 0;
     if out.obj.debug_active {
         out.obj.debug_frame_distance = frame.total - 16;
     }
-    if frame.needed {
+    if entry_frame {
         print_prologue(var mem_r, var out, frame, allocation.saved);
     }
     var order_index = 0;
@@ -589,6 +598,9 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
             var inst_index = 0;
             while block.insts.at(inst_index) |inst| {
                 inst_index = inst_index + 1;
+                if block.term == Term::TailCall and inst_index == block.insts.len() {
+                    break;
+                }
                 if redundant_spill_load(block, inst_index - 1, inst) {
                     continue;
                 }
@@ -608,7 +620,14 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
                         continue;
                     }
                 }
+                let save_link = block_id == call_block and (inst.op == MOp::Call or inst.op == MOp::CallReg);
+                if save_link {
+                    print_prologue(var mem_r, var out, frame, allocation.saved);
+                }
                 print_inst(var mem_r, var out, func, inst, syms);
+                if save_link {
+                    print_epilogue(var mem_r, var out, frame, allocation.saved);
+                }
             }
             if out.obj.debug_active {
                 out.obj.debug_row(var mem_r, block.loc_id);
@@ -633,10 +652,17 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
                 Zero => print_test_branch(var mem_r, var out, false, block.treg, block.succ0, block.succ1, following),
                 NonZero => print_test_branch(var mem_r, var out, true, block.treg, block.succ0, block.succ1, following),
                 Return => {
-                    if frame.needed {
+                    if entry_frame {
                         print_epilogue(var mem_r, var out, frame, allocation.saved);
                     }
                     bare(var mem_r, var out, "ret", enc_ret());
+                },
+                TailCall => {
+                    if entry_frame {
+                        print_epilogue(var mem_r, var out, frame, allocation.saved);
+                    }
+                    let call = block.insts.get_or_panic(block.insts.len() - 1);
+                    out.obj.branch_symbol(var mem_r, syms, call.sym, false);
                 },
                 Stop => {},
             }

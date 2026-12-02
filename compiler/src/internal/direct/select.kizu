@@ -180,6 +180,7 @@ pub struct Selector {
     fn_name: ir::Name,
     callees: array::Array<i64>,
     address_taken: array::Array<bool>,
+    internal_calls: array::Array<bool>,
     shapes: Shapes,
     pub arch: Arch,
 }
@@ -231,6 +232,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         fn_name: ir::empty_name(),
         callees: array::new<i64>(var mem_r),
         address_taken: array::new<bool>(var mem_r),
+        internal_calls: array::new<bool>(var mem_r),
         shapes: new_shapes(var mem_r),
         arch: arch
     };
@@ -239,6 +241,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
 pub fn (var self: Selector) index_functions(var mem_r: mem::Region, module: ir::Module) -> void {
     self.callees.clear(mem::page_allocator());
     self.address_taken.clear(mem::page_allocator());
+    self.internal_calls.clear(mem::page_allocator());
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
@@ -262,11 +265,21 @@ pub fn (var self: Selector) index_functions(var mem_r: mem::Region, module: ir::
                         self.address_taken.push(var mem_r, false);
                     }
                     self.address_taken[target_id] = true;
+                } else if module.optimized and is_x86(self.arch) and instr_node.op == ir::Op::Call and ir::is_empty(instr_node.extern_abi) {
+                    let target_id = ir::name_id(instr_node.operand);
+                    while self.internal_calls.len() <= target_id {
+                        self.internal_calls.push(var mem_r, false);
+                    }
+                    self.internal_calls[target_id] = true;
                 }
             }
         }
     }
     return;
+}
+
+fn (self: Selector) called_internally(name: ir::Name) -> bool {
+    return self.is_address_taken(name) or (self.internal_calls.get(ir::name_id(name)) orelse false);
 }
 
 fn (self: Selector) is_address_taken(name: ir::Name) -> bool {
@@ -999,6 +1012,15 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
                 let following_node = module.instrs.at(following.node);
                 next = following_node.result;
                 next_op = following_node.op;
+                if self.forwarding_callee(module, instr_node, following_node) |callee| {
+                    let pointer = following_node.args.get_or_panic(0);
+                    let dest = self.reg_nz(var mem_r, module, pointer) orelse return self.fail_op(var mem_r, module, following_node);
+                    if self.select_internal_call_to(var mem_r, module, instr_node, callee, dest) |failed| {
+                        return move failed;
+                    }
+                    instr_index = instr_index + 1;
+                    continue;
+                }
                 if following_node.op == ir::Op::CondFail {
                     next = following_node.args.get(0) orelse ir::empty_value();
                 }
@@ -1307,6 +1329,10 @@ fn (var self: Selector) bind_result(var mem_r: mem::Region, module: ir::Module, 
 }
 
 fn (var self: Selector) select_internal_call(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, callee: ir::Function) -> ?diagnostic::Diagnostic {
+    return self.select_internal_call_to(var mem_r, module, node, callee, reg_none());
+}
+
+fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, callee: ir::Function, dest: i64) -> ?diagnostic::Diagnostic {
     var words = array::new<i64>(var mem_r);
     let callee_node = module.function_nodes.at(callee.node);
     var index = 0;
@@ -1338,8 +1364,8 @@ fn (var self: Selector) select_internal_call(var mem_r: mem::Region, module: ir:
     if shape.class == Class::Unsupported {
         return self.fail(var mem_r, module, "result type", node.result.type_name);
     }
-    var sret = reg_none();
-    if shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) {
+    var sret = dest;
+    if sret == reg_none() and shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) {
         sret = self.new_slot(var mem_r, shape);
     }
     let count = self.place_words(var mem_r, words);
