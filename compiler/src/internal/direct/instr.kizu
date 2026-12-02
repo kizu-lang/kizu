@@ -2450,7 +2450,7 @@ fn fold_comparisons(left: Cond, a: i64, right: Cond, b: i64, either: bool) -> ?C
     return CompareFold { op: MOp::SubImm, imm: lo, bound: hi - lo, cond: cond };
 }
 
-fn (var self: Selector) fold_short_circuit(var mem_r: mem::Region, cond: Val, a: ir::Value, b: ir::Value, at: i64) -> ?i64 {
+fn (var self: Selector) fold_short_circuit(var mem_r: mem::Region, cond: Val, a: ir::Value, b: ir::Value, at: i64) -> ?Cond {
     if cond.kind != ValKind::Flags or cond.float != 0 or cond.test or cond.reg != reg_none() {
         return null;
     }
@@ -2502,12 +2502,57 @@ fn (var self: Selector) fold_short_circuit(var mem_r: mem::Region, cond: Val, a:
         self.inst(var mem_r, adjust);
     }
     self.cmp_imm_or_reg(var mem_r, compared, folded.bound);
-    let result = self.func.new_vreg();
-    var set = blank(MOp::CSet);
-    set.rd = result;
-    set.cond = folded.cond;
-    self.inst(var mem_r, set);
-    return result;
+    return folded.cond;
+}
+
+fn (var self: Selector) range_branch(var mem_r: mem::Region, module: ir::Module, join: i64, value: ir::Name, cond: Cond) -> bool {
+    if self.uses(value) != 1 {
+        return false;
+    }
+    var current = join;
+    var condition = value;
+    var flags = cond;
+    while self.ir_blocks.get(current) |held| {
+        let node = module.blocks.at(held.node);
+        if current == join {
+            if node.instrs.len() != 1 {
+                return false;
+            }
+        } else if node.instrs.len() != 0 {
+            if node.instrs.len() != 1 {
+                return false;
+            }
+            let instr = module.instrs.at(node.instrs.get_or_panic(0).node);
+            let arg = instr.args.get(0) orelse return false;
+            if instr.op != ir::Op::Unary or !module.names.is(instr.operand, "!") or
+                !ir::same_name(arg.name, condition) or self.uses(instr.result.name) != 1 {
+                return false;
+            }
+            condition = instr.result.name;
+            flags = invert(flags);
+        }
+        let next = node.terminator;
+        if next.op == ir::TermOp::Branch and ir::same_name(next.cond.name, condition) {
+            let yes = self.edge_block(var mem_r, module, node.name, next.target) orelse return false;
+            let no = self.edge_block(var mem_r, module, node.name, next.else_target) orelse return false;
+            self.func.end(self.current, Term::Flags, flags, reg_none(), yes, no);
+            var absorbed = join;
+            while absorbed != current {
+                self.absorbed[absorbed] = true;
+                absorbed = self.jump_target(module, absorbed);
+            }
+            self.absorbed[current] = true;
+            return true;
+        }
+        if next.op != ir::TermOp::Jump {
+            return false;
+        }
+        current = self.block(next.target);
+        if current < 0 or self.preds.get_or_panic(current) != 1 {
+            return false;
+        }
+    }
+    return false;
 }
 
 fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
@@ -2608,9 +2653,23 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
             }
             if single_phi {
                 if self.fold_short_circuit(var mem_r, cond_held, a, b, sides_from) |folded| {
+                    if self.range_branch(var mem_r, module, join, phi.result.name, folded) {
+                        if side_taken >= 0 {
+                            self.absorbed[side_taken] = true;
+                        }
+                        if side_other >= 0 {
+                            self.absorbed[side_other] = true;
+                        }
+                        return true;
+                    }
+                    let result = self.func.new_vreg();
+                    var set = blank(MOp::CSet);
+                    set.rd = result;
+                    set.cond = folded;
+                    self.inst(var mem_r, set);
                     picks_dst.push(var mem_r, self.val(phi.result.name).reg);
-                    picks_a.push(var mem_r, folded);
-                    picks_b.push(var mem_r, folded);
+                    picks_a.push(var mem_r, result);
+                    picks_b.push(var mem_r, result);
                     picks_bool.push(var mem_r, 0);
                     break;
                 }

@@ -657,8 +657,14 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
             let table = tables.at(block_id);
             var cache = empty_cache();
             var inst_index = 0;
+            var paired_load = -1;
             while block.insts.at(inst_index) |inst| {
                 inst_index = inst_index + 1;
+                if inst_index - 1 == paired_load {
+                    paired_load = -1;
+                    cache = empty_cache();
+                    continue;
+                }
                 if (tables.has(block_id) or block.term == Term::TailCall) and inst_index == block.insts.len() {
                     break;
                 }
@@ -673,11 +679,29 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
                     continue;
                 }
                 cache = empty_cache();
-                if block.insts.at(inst_index) |second| {
-                    if can_pair_memory(func, inst, second) {
+                if inst_index != paired_load {
+                    if block.insts.at(inst_index) |second| {
+                        if can_pair_memory(func, inst, second) {
+                            let place = resolve_base(func, inst);
+                            print_pair(var mem_r, var out, inst.op == MOp::Load, inst.rd, second.rd, place.total, place.saved_at);
+                            inst_index = inst_index + 1;
+                            continue;
+                        }
+                    }
+                }
+                if paired_load < 0 and out.optimized and !out.obj.debug_active and
+                    inst.op == MOp::Load and inst.rn == reg_frame() and inst.width == 8 and is_float_reg(inst.rd) {
+                    let other = find_frame_float_pair(func, block, inst_index, inst);
+                    if other >= 0 {
+                        let second = block.insts.get_or_panic(other);
                         let place = resolve_base(func, inst);
-                        print_pair(var mem_r, var out, inst.op == MOp::Load, inst.rd, second.rd, place.total, place.saved_at);
-                        inst_index = inst_index + 1;
+                        let next = resolve_base(func, second);
+                        if place.saved_at < next.saved_at {
+                            print_pair(var mem_r, var out, true, inst.rd, second.rd, place.total, place.saved_at);
+                        } else {
+                            print_pair(var mem_r, var out, true, second.rd, inst.rd, place.total, next.saved_at);
+                        }
+                        paired_load = other;
                         continue;
                     }
                 }
@@ -797,6 +821,32 @@ fn redundant_spill_load(block: MBlock, index: i64, load: MInst) -> bool {
     let earlier = block.insts.get_or_panic(index - 2);
     return earlier.op == MOp::Load and earlier.rd == load.rd and earlier.rn == load.rn and
         earlier.slot == load.slot and earlier.imm == load.imm and earlier.width == load.width;
+}
+
+fn find_frame_float_pair(func: MFunction, block: MBlock, start: i64, first: MInst) -> i64 {
+    let place = resolve_base(func, first);
+    var occupied = reg_bit(first.rd);
+    var index = start;
+    while index < start + 5 and index + 1 < block.insts.len() {
+        let inst = block.insts.get_or_panic(index);
+        if inst.op == MOp::Load and inst.rn == reg_frame() {
+            if inst.width == 8 and is_float_reg(inst.rd) and (occupied & reg_bit(inst.rd)) == 0 {
+                let next = resolve_base(func, inst);
+                if can_pair_memory(func, first, inst) or
+                    (next.saved_at + 8 == place.saved_at and can_pair_memory(func, inst, first)) {
+                    return index;
+                }
+            }
+        } else if (inst.op != MOp::FBin and inst.op != MOp::FUn) or
+            !is_float_reg(inst.rd) or !is_float_reg(inst.rn) or (inst.op == MOp::FBin and !is_float_reg(inst.rm)) {
+            break;
+        } else {
+            occupied = occupied | reg_bit(inst.rn) | reg_bit(inst.rm);
+        }
+        occupied = occupied | reg_bit(inst.rd);
+        index = index + 1;
+    }
+    return -1;
 }
 
 fn can_pair_memory(func: MFunction, first: MInst, second: MInst) -> bool {
@@ -1019,6 +1069,10 @@ fn print_vector(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
                 word = 0xFD400000;
             }
             return out.word(var mem_r, word | (field(inst.rn) << 5) | vd, "ldr");
+        },
+        VUAddPairwise => {
+            let size = power_of_two(inst.width);
+            return out.word(var mem_r, 0x6E202800 | (size << 22) | (vn << 5) | vd, "uaddlp");
         },
         VXtl => {
             return out.word(var mem_r, enc_vxtl(inst.signed, false, inst.width, vd, vn), "xtl");

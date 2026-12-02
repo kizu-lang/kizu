@@ -212,6 +212,50 @@ fn add_unique_vreg(var mem_r: mem::Region, var list: array::Array<i64>, reg: i64
     return;
 }
 
+fn widen_repeated_stores(var mem_r: mem::Region, var func: MFunction, entry: i64, var insts: array::Array<MInst>, const_valid: array::Array<bool>, const_val: array::Array<i64>) -> void {
+    let width = insts.len();
+    if width != 4 and width != 8 {
+        return;
+    }
+    let first = insts.get_or_panic(0);
+    if first.op != MOp::Store or first.width != 1 or first.slot >= 0 {
+        return;
+    }
+    for 1..width |i| {
+        let next = insts.get_or_panic(i);
+        if next.op != MOp::Store or next.width != 1 or next.slot >= 0 or
+            next.rn != first.rn or next.rd != first.rd or next.imm != first.imm + i {
+            return;
+        }
+    }
+    var data = reg_zr();
+    if !is_zr(first.rd) {
+        if !is_vreg(first.rd) {
+            return;
+        }
+        let index = first.rd - first_vreg();
+        if !(const_valid.get(index) orelse false) {
+            return;
+        }
+        let byte = const_val.get_or_panic(index) & 255;
+        if byte != 0 {
+            data = func.new_vreg();
+            var repeated = blank(MOp::MovImm);
+            repeated.rd = data;
+            repeated.imm = wrapping_mul(byte, 0x0101010101010101);
+            if width == 4 {
+                repeated.imm = repeated.imm & 0xffffffff;
+            }
+            func.emit(var mem_r, entry, repeated);
+        }
+    }
+    var wide = first;
+    wide.rd = data;
+    wide.width = width;
+    insts[0] = wide;
+    if insts.truncate(mem::page_allocator(), 1) {} else |_| {}
+}
+
 fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header: i64, old_nb: i64, old_nv: i64, pred_start: array::Array<i64>, preds: array::Array<i64>, place: array::Array<i64>, is_header: array::Array<bool>, in_loop: array::Array<bool>, latches: array::Array<i64>, def_count: array::Array<i64>, early_read: array::Array<bool>, use_count: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>, var reads_buf: array::Array<i64>) -> bool {
     if latches.len() != 1 {
         return false;
@@ -616,7 +660,16 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             return false;
         }
     }
-    let k = unroll_factor();
+    var k = unroll_factor();
+    if !is_x86(arch) and ctrl_is_const and ctrl_step == 1 and flat.len() == 2 {
+        let step = phi_step_flat.get_or_panic(ctrl_phi);
+        let store = flat.get_or_panic(1 - step);
+        if store.op == MOp::StoreIdx and store.width == 1 and store.imm == 0 and
+            store.rm == phi_dsts.get_or_panic(ctrl_phi) and
+            (is_zr(store.rd) or (is_vreg(store.rd) and (const_valid.get(store.rd - first_vreg()) orelse false))) {
+            k = 8;
+        }
+    }
     var known_limit = limit_is_imm;
     var known_limit_val = limit_imm;
     if !limit_is_imm and is_vreg(limit_reg) {
@@ -1056,6 +1109,9 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
         for 0..phi_dsts.len() |pi| {
             cur_phi[pi] = next_phi.get_or_panic(pi);
         }
+    }
+    if !is_x86(arch) and added_ptrs > 0 {
+        widen_repeated_stores(var mem_r, var func, unroll_entry, var unroll_insts, const_valid, const_val);
     }
     var ptr_next_regs = array::new<i64>(var mem_r);
     for 0..phi_dsts.len() |pi| {
