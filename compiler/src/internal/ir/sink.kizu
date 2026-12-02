@@ -1,0 +1,251 @@
+import std::array;
+import std::map;
+import std::mem;
+
+struct SinkUse {
+    block: i64,
+    multiple: bool,
+}
+
+struct SinkBlock {
+    block: Block,
+    parent: i64,
+    barrier: i64,
+}
+
+fn read_only_leaf(module: Module, callee: Name) -> bool {
+    let name = name_text(module.names, callee);
+    let bytes = name.as_bytes();
+    let function = module.function_named(bytes) orelse return false;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            if !is_pure_op(module.instr_op(instr)) {
+                return false;
+            }
+        }
+    }
+    return bi > 0;
+}
+
+fn sink_barrier(var scratch: mem::Region, module: Module, block: Block, var read_only: map::Map<i64, bool>) -> i64 {
+    var last = -1;
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Call and is_empty(node.extern_abi) {
+            let id = name_id(node.operand);
+            let known = read_only.get(id);
+            var safe = false;
+            if known |cached| {
+                safe = cached;
+            } else {
+                safe = read_only_leaf(module, node.operand);
+                let _ = read_only.put(var scratch, id, safe);
+            }
+            if !safe {
+                last = index;
+            }
+        } else if !is_pure_op(node.op) {
+            last = index;
+        }
+        index = index + 1;
+    }
+    return last;
+}
+
+fn sink_index_projections_in(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function,
+    projections: map::Map<i64, bool>
+) -> void {
+    var uses = map::new<i64, SinkUse>(var scratch);
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        if module.block_terminator(block).op != TermOp::Branch {
+            continue;
+        }
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let result = module.instr_result(instr);
+            let id = name_id(result.name);
+            if projections.contains(id) and scalar_type(module, result.type_name) {
+                let _ = uses.put(var scratch, id, SinkUse { block: -1, multiple: false });
+            }
+        }
+    }
+    if uses.len() == 0 {
+        return;
+    }
+    var blocks = array::new<SinkBlock>(var scratch);
+    var positions = map::new<i64, i64>(var scratch);
+    var read_only = map::new<i64, bool>(var scratch);
+    bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        let _ = positions.put(var scratch, name_id(module.block_name(block)), bi);
+        let barrier = sink_barrier(var scratch, module, block, var read_only);
+        blocks.push(var scratch, SinkBlock { block: block, parent: -1, barrier: barrier });
+        collect_sink_uses(var scratch, module, block, bi, var uses);
+        bi = bi + 1;
+    }
+    bi = 0;
+    while blocks.get(bi) |at| {
+        let term = module.block_terminator(at.block);
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            if positions.get(name_id(target)) |to| {
+                if to > 0 {
+                    if blocks.at_mut(to) |dest| {
+                        if dest.parent == -1 {
+                            dest.parent = bi;
+                        } else {
+                            dest.parent = -2;
+                        }
+                    }
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    var moves = map::new<i64, i64>(var scratch);
+    bi = 0;
+    while blocks.get(bi) |at| {
+        if module.block_terminator(at.block).op == TermOp::Branch {
+            var index = 0;
+            while block_instr_at(module, at.block, index) |instr| {
+                let write_safe = index > at.barrier;
+                index = index + 1;
+                if !write_safe {
+                    continue;
+                }
+                let id = name_id(module.instr_result(instr).name);
+                let use = uses.get(id) orelse continue;
+                if sink_path(blocks, bi, use) {
+                    let _ = moves.put(var scratch, id, use.block);
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    if moves.len() == 0 {
+        return;
+    }
+    var incoming = array::new<array::Array<Instr>>(var scratch);
+    bi = 0;
+    while bi < blocks.len() {
+        var list = array::new<Instr>(var scratch);
+        incoming.push(var scratch, move list);
+        bi = bi + 1;
+    }
+    bi = 0;
+    while blocks.get(bi) |at| {
+        bi = bi + 1;
+        var index = 0;
+        while block_instr_at(module, at.block, index) |instr| {
+            index = index + 1;
+            if moves.get(name_id(module.instr_result(instr).name)) |to| {
+                if incoming.at_mut(to) |list| {
+                    list.push(var scratch, instr);
+                }
+            }
+        }
+    }
+    bi = 0;
+    while blocks.get(bi) |at| {
+        if incoming.at(bi) |inserts| {
+            rewrite_sunk_block(var r, var scratch, var module, at.block, inserts, moves);
+        }
+        bi = bi + 1;
+    }
+    return;
+}
+
+fn rewrite_sunk_block(var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block,
+    inserts: array::Array<Instr>, moves: map::Map<i64, i64>
+) -> void {
+    var result = array::new<Instr>(var scratch);
+    var index = 0;
+    var inserted = false;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        if !inserted and module.instr_op(instr) != Op::Phi {
+            append_sink_instrs(var scratch, var result, inserts);
+            inserted = true;
+        }
+        if !moves.contains(name_id(module.instr_result(instr).name)) {
+            result.push(var scratch, instr);
+        }
+    }
+    if !inserted {
+        append_sink_instrs(var scratch, var result, inserts);
+    }
+    if inserts.len() > 0 or result.len() != index {
+        set_block_instrs(var r, var module, block, result);
+    }
+    return;
+}
+
+fn append_sink_instrs(var r: mem::Region, var output: array::Array<Instr>, inserts: array::Array<Instr>) -> void {
+    var index = 0;
+    while inserts.get(index) |instr| {
+        index = index + 1;
+        output.push(var r, instr);
+    }
+    return;
+}
+
+fn sink_path(blocks: array::Array<SinkBlock>, source: i64, use: SinkUse) -> bool {
+    if use.multiple or use.block <= source {
+        return false;
+    }
+    var parent = blocks.get_or_panic(use.block).parent;
+    var child = use.block;
+    while parent > source and parent < child {
+        let at = blocks.get_or_panic(parent);
+        if at.barrier >= 0 {
+            return false;
+        }
+        child = parent;
+        parent = at.parent;
+    }
+    return parent == source;
+}
+
+fn collect_sink_uses(var r: mem::Region, module: Module, block: Block, position: i64,
+    var uses: map::Map<i64, SinkUse>
+) -> void {
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        var slot = 0;
+        while instr_read_at(module, instr, slot) |read| {
+            slot = slot + 1;
+            record_sink_use(var r, var uses, read, position);
+        }
+        slot = 0;
+        while phi_incoming_at(module, instr, slot) |incoming| {
+            slot = slot + 1;
+            record_sink_use(var r, var uses, incoming.value, -2);
+        }
+    }
+    let term = module.block_terminator(block);
+    record_sink_use(var r, var uses, term.value, position);
+    record_sink_use(var r, var uses, term.cond, position);
+    return;
+}
+
+fn record_sink_use(var r: mem::Region, var uses: map::Map<i64, SinkUse>, value: Value, position: i64) -> void {
+    let id = name_id(value.name);
+    let old = uses.get(id) orelse return;
+    if !old.multiple and old.block != position {
+        let _ = uses.put(var r, id, SinkUse {
+            block: position, multiple: position < 0 or old.block >= 0
+        });
+    }
+    return;
+}
