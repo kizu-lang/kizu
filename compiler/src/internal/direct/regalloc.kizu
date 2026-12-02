@@ -51,7 +51,7 @@ fn float_caller_saved_end(arch: Arch) -> i64 {
     if is_x86(arch) {
         return first_float_reg() + 5;
     }
-    return first_vreg();
+    return physical_register_count();
 }
 
 fn float_named_end(arch: Arch) -> i64 {
@@ -68,7 +68,8 @@ fn is_cold_saved(reg: i64, arch: Arch) -> bool {
     if reg >= caller_saved_first() and reg <= caller_saved_last(arch) {
         return true;
     }
-    return reg >= float_caller_saved_first(arch) and reg < float_caller_saved_end(arch);
+    return (reg >= float_caller_saved_first(arch) and reg < float_caller_saved_end(arch)) or
+        (!is_x86(arch) and reg >= first_arg_float_reg() and reg < first_float_reg());
 }
 
 fn callee_saved_first() -> i64 {
@@ -2219,7 +2220,62 @@ fn max_wide_copy_size() -> i64 {
     return 256;
 }
 
+fn inline_frame_bytes(arch: Arch) -> i64 {
+    return if is_x86(arch) { max_wide_copy_size() } else { 512 };
+}
+
+fn has_wide_frame_slot(func: MFunction) -> bool {
+    for 0..func.slots.len() |index| {
+        let slot = func.slots.get_or_panic(index);
+        if slot.size > max_wide_copy_size() and slot.size <= inline_frame_bytes(Arch::Arm64) and !slot.debug {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
+    return promote_slots_with_limit(var mem_r, var func, max_wide_copy_size());
+}
+
+fn frequent_slot_words(var mem_r: mem::Region, func: MFunction, slot: i64, words: i64) -> i64 {
+    var counts = array::new<i64>(var mem_r);
+    for 0..words |_word| {
+        counts.push(var mem_r, 0);
+    }
+    let blocks = func.blocks.len();
+    for 0..blocks |id| {
+        if func.blocks.at(id) |block| {
+            var index = 0;
+            while block.insts.at(index) |inst| {
+                index = index + 1;
+                if (inst.op == MOp::Load or inst.op == MOp::Store) and inst.rn == reg_frame() and inst.slot == slot {
+                    bump(var counts, inst.imm / 8);
+                }
+            }
+        }
+    }
+    var selected = 0;
+    for 0..16 |_index| {
+        var best = -1;
+        var count = 0;
+        for 0..words |word| {
+            let uses = counts.get_or_panic(word);
+            if uses > count {
+                count = uses;
+                best = word;
+            }
+        }
+        if best < 0 {
+            break;
+        }
+        selected = selected | (1 << best);
+        counts[best] = 0;
+    }
+    return selected;
+}
+
+fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: i64) -> bool {
     let slots = func.slots.len();
     if slots == 0 {
         return false;
@@ -2230,14 +2286,16 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
     var wide_copy = array::new<bool>(var mem_r);
     var copied_word = array::new<bool>(var mem_r);
     var base = array::new<i64>(var mem_r);
+    var keep_words = array::new<i64>(var mem_r);
     for 0..slots |index| {
         let slot = func.slots.get_or_panic(index);
-        promotable.push(var mem_r, slot.size > 0 and slot.size <= max_wide_copy_size() and !slot.debug);
+        promotable.push(var mem_r, slot.size > 0 and slot.size <= limit and !slot.debug);
         used.push(var mem_r, false);
         read_words.push(var mem_r, 0);
         wide_copy.push(var mem_r, false);
         copied_word.push(var mem_r, false);
         base.push(var mem_r, 0 - 1);
+        keep_words.push(var mem_r, -1);
     }
     var block_id = 0;
     while func.blocks.at(block_id) |block| {
@@ -2267,7 +2325,7 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
                     let slot_size = func.slots.get_or_panic(inst.slot).size;
                     if inst.width != 8 or inst.imm % 8 != 0 or inst.imm < 0 or inst.imm + 8 > slot_size {
                         promotable[inst.slot] = false;
-                    } else if inst.op == MOp::Load and inst.imm < max_wide_copy_size() {
+                    } else if inst.op == MOp::Load and inst.imm < limit {
                         read_words[inst.slot] = read_words.get_or_panic(inst.slot) | (1 << (inst.imm / 8));
                         if block.insts.get(inst_index) |next| {
                             if next.op == MOp::Store and next.width == 8 and next.rd == inst.rd {
@@ -2298,7 +2356,9 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
             continue;
         }
         let size = func.slots.get_or_panic(here).size;
-        if size > max_promoted_slot_size() and !wide_copy.get_or_panic(here) and !copied_word.get_or_panic(here) {
+        let wide = size > max_wide_copy_size();
+        let copied = wide_copy.get_or_panic(here);
+        if (wide and copied) or (!wide and size > max_promoted_slot_size() and !copied and !copied_word.get_or_panic(here)) {
             promotable[here] = false;
         }
         if !promotable.get_or_panic(here) {
@@ -2310,7 +2370,9 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
         let first = func.vregs;
         func.vregs = func.vregs + (size + 7) / 8;
         base[here] = first_vreg() + first;
-        if func.slots.at_mut(here) |slot| {
+        if wide {
+            keep_words[here] = frequent_slot_words(var mem_r, func, here, (size + 7) / 8);
+        } else if func.slots.at_mut(here) |slot| {
             slot.size = 0;
             slot.align = 1;
         }
@@ -2331,7 +2393,7 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
             if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.rn != reg_frame() {
                 continue;
             }
-            if !promotable.get_or_panic(inst.slot) {
+            if !promotable.get_or_panic(inst.slot) or (keep_words.get_or_panic(inst.slot) & (1 << (inst.imm / 8))) == 0 {
                 continue;
             }
             let word = base.get_or_panic(inst.slot) + inst.imm / 8;
@@ -2668,7 +2730,7 @@ struct Marks {
     entries: array::Array<i64>,
 }
 
-fn build_marks(var mem_r: mem::Region, index_marks: array::Array<i64>) -> Marks {
+fn build_marks(var mem_r: mem::Region, index_marks: array::Array<i64>, rows: i64) -> Marks {
     var marks = Marks { rows: array::new<i64>(var mem_r), entries: array::new<i64>(var mem_r) };
     var any = 0;
     var index = 0;
@@ -2678,13 +2740,13 @@ fn build_marks(var mem_r: mem::Region, index_marks: array::Array<i64>) -> Marks 
     }
     let span = index_marks.len() + 2;
     var used_rows = 0;
-    for 0..10 |row| {
+    for 0..rows |row| {
         if ((any >> (2 * row)) & 3) != 0 {
             used_rows = used_rows + 1;
         }
     }
     marks.entries.reserve(var mem_r, used_rows * span);
-    for 0..10 |row| {
+    for 0..rows |row| {
         if ((any >> (2 * row)) & 3) == 0 {
             marks.rows.push(var mem_r, 0 - 1);
             continue;
@@ -2732,7 +2794,7 @@ pub fn allocate_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
 }
 
 fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, use_x86_bp: bool) -> Allocation {
-    run_passes_named(var mem_r, var func, arch, symbol);
+    let split_float_calls = run_passes_named(var mem_r, var func, arch, symbol);
     var parked = array::new<i64>(var mem_r);
     let split_entry = if use_x86_bp and func.extended_args { split_frame_live_ranges(var mem_r, var func, var parked) } else { -1 };
     var cold_flags = array::new<bool>(var mem_r);
@@ -2749,17 +2811,18 @@ fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
     for 0..parked.len() |index| {
         float[parked.get_or_panic(index)] = true;
     }
-    var result = allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp);
+    var result = allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp, split_float_calls);
     result.split_entry = split_entry;
     place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
     return move result;
 }
 
 fn run_passes(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
-    return run_passes_named(var mem_r, var func, arch, empty_sym());
+    let _ = run_passes_named(var mem_r, var func, arch, empty_sym());
 }
 
-fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym) -> void {
+fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym) -> bool {
+    var split_float_calls = false;
     hoist_constants(var mem_r, var func, arch);
     if arch == Arch::Amd64 {
         place_wide_and_float_constants(var mem_r, var func);
@@ -2788,7 +2851,7 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     if func.slots.len() > 0 {
         remove_dead(var mem_r, var func);
     }
-    if promote_slots(var mem_r, var func) {
+    if promote_slots_with_limit(var mem_r, var func, inline_frame_bytes(arch)) {
         var pass = 0;
         while pass < 2 and fold_constant_branches(var func) {
             clear_unreachable(var mem_r, var func);
@@ -2814,6 +2877,14 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     }
     if full_unroll_loops(var mem_r, var func, arch) {
         remove_dead(var mem_r, var func);
+        if !is_x86(arch) and has_wide_frame_slot(func) {
+            fold_frame_addresses(var mem_r, var func);
+            remove_dead(var mem_r, var func);
+            if promote_slots_with_limit(var mem_r, var func, inline_frame_bytes(arch)) {
+                split_float_calls = true;
+                remove_dead(var mem_r, var func);
+            }
+        }
     }
     if reduce_loop_strength(var mem_r, var func, arch) {
         remove_dead(var mem_r, var func);
@@ -2833,7 +2904,7 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
             remove_dead(var mem_r, var func);
         }
     }
-    return;
+    return split_float_calls;
 }
 
 fn fold_local_multiply_immediates(var func: MFunction) -> bool {
@@ -3826,7 +3897,7 @@ fn capture_extended_arguments(var func: MFunction) -> void {
     return;
 }
 
-fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch, use_x86_bp: bool) -> Allocation {
+fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch, use_x86_bp: bool, split_float_calls: bool) -> Allocation {
     if func.extended_args {
         capture_extended_arguments(var func);
     }
@@ -3853,6 +3924,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     }
     let positions = 2 * count + 2;
     var cold_calls = array::new<i64>(var mem_r);
+    var use_arg_float_regs = !is_x86(arch);
     var index_marks = array::new<i64>(var mem_r);
     index_marks.reserve(var mem_r, count);
     order_index = 0;
@@ -3868,12 +3940,20 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                 if inst.op == MOp::Call or inst.op == MOp::CallReg {
                     if !is_cold {
                         bits = bits | 3;
-                    } else if !block.ends_with_call_trap(inst_index - 1) {
+                    }
+                    let float_hot = !is_cold and (!split_float_calls or depth.get_or_panic(block_id) > 0);
+                    if split_float_calls and float_hot {
+                        bits = bits | (3 << 20);
+                    }
+                    if !float_hot and !block.ends_with_call_trap(inst_index - 1) {
                         cold_calls.push(var mem_r, k);
                     }
                     for 0..8 |r| {
                         bits = bits | (3 << (2 * (1 + r)));
                     }
+                }
+                if use_arg_float_regs and (inst.op == MOp::FArg or inst.op == MOp::FRet) {
+                    use_arg_float_regs = false;
                 }
                 if is_vector(inst.op) or (is_x86(arch) and names_float_args(inst.op)) or
                     (inst.op == MOp::CopyToFrame and arch == Arch::Amd64Windows) {
@@ -3884,7 +3964,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         }
         index_marks.push(var mem_r, 0);
     }
-    var marks = build_marks(var mem_r, index_marks);
+    var marks = build_marks(var mem_r, index_marks, if split_float_calls { 11 } else { 10 });
     var def_block = array::new<i64>(var mem_r);
     var global_of = array::new<i64>(var mem_r);
     for 0..nv |_index| {
@@ -4222,7 +4302,8 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     }
     var crosses_call = array::new<bool>(var mem_r);
     for 0..nv |v| {
-        var crosses = ranges.first.get_or_panic(v) >= 0 and marks.spans(ranges, v, 0);
+        let row = if split_float_calls and float.get_or_panic(v) { 10 } else { 0 };
+        var crosses = ranges.first.get_or_panic(v) >= 0 and marks.spans(ranges, v, row);
         if arch == Arch::Arm64 and float.get_or_panic(v) and !crosses {
             crosses = ranges.first.get_or_panic(v) >= 0 and marks.spans(ranges, v, 9);
         }
@@ -4236,7 +4317,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         prev: array::new<i64>(var mem_r),
         active: array::new<bool>(var mem_r)
     };
-    for 0..first_vreg() |_index| {
+    for 0..physical_register_count() |_index| {
         holders.first.push(var mem_r, 0 - 1);
     }
     for 0..nv |_index| {
@@ -4245,7 +4326,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         holders.active.push(var mem_r, false);
     }
     var used = array::new<bool>(var mem_r);
-    for 0..first_vreg() |_index| {
+    for 0..physical_register_count() |_index| {
         used.push(var mem_r, false);
     }
     var candidates = array::new<i64>(var mem_r);
@@ -4354,6 +4435,11 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
             for first_float_reg()..float_callee_saved_end(arch) |r| {
                 candidates.push(var mem_r, r);
             }
+            if !crosses and use_arg_float_regs {
+                for first_arg_float_reg()..first_float_reg() |r| {
+                    candidates.push(var mem_r, r);
+                }
+            }
         } else {
             if !crosses {
                 for caller_saved_first()..caller_saved_last(arch) + 1 |r| {
@@ -4432,39 +4518,41 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     for 0..count + 1 |_index| {
         cold_saves.push(var mem_r, 0);
     }
-    for 0..nv |v| {
-        let reg = phys.get_or_panic(v);
-        if !is_cold_saved(reg, arch) {
-            continue;
-        }
-        var at = ranges.first.get_or_panic(v);
-        while at >= 0 {
-            let from = ranges.seg_from.get_or_panic(at);
-            let to = ranges.seg_to.get_or_panic(at);
-            at = ranges.seg_next.get_or_panic(at);
-            var low = 0;
-            var high = cold_calls.len();
-            while low < high {
-                let middle = (low + high) / 2;
-                if 2 * cold_calls.get_or_panic(middle) < from {
-                    low = middle + 1;
-                } else {
-                    high = middle;
-                }
+    if cold_calls.len() > 0 {
+        for 0..nv |v| {
+            let reg = phys.get_or_panic(v);
+            if !is_cold_saved(reg, arch) {
+                continue;
             }
-            while cold_calls.get(low) |k| {
-                if 2 * k > to {
-                    break;
+            var at = ranges.first.get_or_panic(v);
+            while at >= 0 {
+                let from = ranges.seg_from.get_or_panic(at);
+                let to = ranges.seg_to.get_or_panic(at);
+                at = ranges.seg_next.get_or_panic(at);
+                var low = 0;
+                var high = cold_calls.len();
+                while low < high {
+                    let middle = (low + high) / 2;
+                    if 2 * cold_calls.get_or_panic(middle) < from {
+                        low = middle + 1;
+                    } else {
+                        high = middle;
+                    }
                 }
-                low = low + 1;
-                if 2 * k + 1 <= to or ranges.covers(v, 2 * k + 1) {
-                    cold_saves[k] = cold_saves.get_or_panic(k) | (1 << reg);
+                while cold_calls.get(low) |k| {
+                    if 2 * k > to {
+                        break;
+                    }
+                    low = low + 1;
+                    if 2 * k + 1 <= to or ranges.covers(v, 2 * k + 1) {
+                        cold_saves[k] = cold_saves.get_or_panic(k) | (1 << reg);
+                    }
                 }
             }
         }
     }
     var save_slots = array::new<i64>(var mem_r);
-    for 0..first_vreg() |_index| {
+    for 0..physical_register_count() |_index| {
         save_slots.push(var mem_r, 0 - 1);
     }
     if plan_loop_split(var mem_r, func, arch, depth, phys, spill, remat, used, block_first, dead) |var split| {
@@ -4594,6 +4682,9 @@ fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float
     if float or is_float_reg(reg) {
         if !float or !is_float_reg(reg) {
             return false;
+        }
+        if reg < first_float_reg() {
+            return !is_x86(arch) and !crosses and !marks.spans(ranges, v, 9);
         }
         if reg >= float_caller_saved_end(arch) {
             return reg < float_named_end(arch) and !marks.spans(ranges, v, 9);
@@ -4957,7 +5048,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                 }
                 let mask = cold_saves.get(p) orelse 0;
                 if (inst.op == MOp::Call or inst.op == MOp::CallReg) and mask != 0 {
-                    for 4..first_vreg() |reg| {
+                    for 4..physical_register_count() |reg| {
                         if (mask & (1 << reg)) != 0 {
                             if save_slots.get_or_panic(reg) < 0 {
                                 save_slots[reg] = add_slot_to(var mem_r, var func.slots, 8, 8);
@@ -4966,7 +5057,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                         }
                     }
                     rewrite_inst(var mem_r, inst, phys, spill, remat, var out);
-                    for 4..first_vreg() |reg| {
+                    for 4..physical_register_count() |reg| {
                         if (mask & (1 << reg)) != 0 {
                             append_spill_load(var mem_r, var out, reg, save_slots.get_or_panic(reg));
                         }
