@@ -22,6 +22,8 @@ fn constant_leaf_sites() -> i64 {
 struct CalleeShape {
     size: i64,
     calls: bool,
+    external_calls: i64,
+    other_calls: bool,
     eligible: bool,
 }
 
@@ -33,12 +35,13 @@ pub fn inline_calls_in_region(var r: mem::Region, var module: Module, unlimited:
         let _ = functions.put(var r, name_id(module.function_name(function)), function);
         return_tried_unions(var module, function);
     }
-    let order = callee_first_order(var r, module, functions);
+    var callers = map::new<i64, Name>(var r);
+    let order = callee_first_order(var r, module, functions, var callers);
     var shapes = map::new<i64, CalleeShape>(var r);
     index = 0;
     while order.get(index) |function| {
         index = index + 1;
-        inline_into(var r, var module, function, functions, shapes, unlimited);
+        inline_into(var r, var module, function, functions, shapes, callers, unlimited);
         let _ = shapes.put(var r, name_id(module.function_name(function)), callee_shape(module, function));
     }
     return;
@@ -53,7 +56,8 @@ struct OrderFrame {
 fn callee_first_order(
     var r: mem::Region,
     module: Module,
-    functions: map::Map<i64, Function>
+    functions: map::Map<i64, Function>,
+    var callers: map::Map<i64, Name>
 ) -> array::Array<Function> {
     var order = array::new<Function>(var r);
     region scratch(r) {
@@ -67,7 +71,7 @@ fn callee_first_order(
                 continue;
             }
             let _ = seen.put(var scratch, name_id(module.function_name(root)), true);
-            push_order_frame(var scratch, module, root, var pending, var stack);
+            push_order_frame(var scratch, var r, module, root, var pending, var stack, var callers);
             while stack.pop() |top| {
                 if pending.get(top.next) |callee_name| {
                     var advanced = top;
@@ -76,7 +80,7 @@ fn callee_first_order(
                     if functions.get(name_id(callee_name)) |callee| {
                         if !seen.contains(name_id(callee_name)) {
                             let _ = seen.put(var scratch, name_id(callee_name), true);
-                            push_order_frame(var scratch, module, callee, var pending, var stack);
+                            push_order_frame(var scratch, var r, module, callee, var pending, var stack, var callers);
                         }
                     }
                     continue;
@@ -93,10 +97,12 @@ fn callee_first_order(
 
 fn push_order_frame(
     var r: mem::Region,
+    var callers_r: mem::Region,
     module: Module,
     function: Function,
     var pending: array::Array<Name>,
-    var stack: array::Array<OrderFrame>
+    var stack: array::Array<OrderFrame>,
+    var callers: map::Map<i64, Name>
 ) -> void {
     let start = pending.len();
     region scratch(r) {
@@ -105,6 +111,12 @@ fn push_order_frame(
         while callees.get(index) |callee| {
             index = index + 1;
             pending.push(var r, callee);
+            let id = name_id(callee);
+            var caller = module.function_name(function);
+            if callers.contains(id) {
+                caller = empty_name();
+            }
+            let _ = callers.put(var callers_r, id, caller);
         }
     }
     stack.push(var r, OrderFrame { function: function, start: start, next: start });
@@ -157,6 +169,7 @@ fn inline_into(
     function: Function,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
+    callers: map::Map<i64, Name>,
     unlimited: bool
 ) -> void {
     var site = 0;
@@ -169,7 +182,7 @@ fn inline_into(
         var instr_index = 0;
         var split = false;
         while inline_instr_at(module, block, instr_index) |call| {
-            if inline_callee(module, function, call, functions, shapes, constants, results, constant_sites, unlimited) |callee| {
+            if inline_callee(module, function, call, functions, shapes, callers, constants, results, constant_sites, unlimited) |callee| {
                 if known_shape(module, shapes, callee).size > leaf_inline_limit() {
                     constant_sites = constant_sites - 1;
                 }
@@ -423,6 +436,7 @@ fn inline_callee(
     call: Instr,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
+    callers: map::Map<i64, Name>,
     constants: map::Map<i64, bool>,
     results: map::Map<i64, Value>,
     constant_sites: i64,
@@ -461,6 +475,12 @@ fn inline_callee(
     } else if !shape.calls {
         limit = leaf_inline_limit();
     }
+    if shape.size > limit and shape.size <= 128 and callee_node.blocks.len() <= 14 and
+        !shape.other_calls and shape.external_calls <= 1 and is_empty(callee_node.export_abi) and
+        same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
+        has_small_inline_arguments(module, callee_node.params) {
+        limit = 128;
+    }
     if unlimited {
         limit = 1048576;
     }
@@ -468,6 +488,22 @@ fn inline_callee(
         return null;
     }
     return callee;
+}
+
+fn has_small_inline_arguments(module: Module, params: array::Array<Param>) -> bool {
+    var index = 0;
+    while params.get(index) |param| {
+        index = index + 1;
+        let name = param.type_name;
+        if module.names.starts_with(name, "&[") or module.names.starts_with(name, "&var [") {
+            return false;
+        }
+        if !scalar_type(module, name) and !module.names.starts_with(name, "&") and
+            !module.names.starts_with(name, "[]") and !module.names.starts_with(name, "ptr<") {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn inline_argument_fits(module: Module, want: Name, got: Name) -> bool {
@@ -524,7 +560,7 @@ fn known_shape(module: Module, shapes: map::Map<i64, CalleeShape>, callee: Funct
 }
 
 fn callee_shape(module: Module, callee: Function) -> CalleeShape {
-    var shape = CalleeShape { size: 0, calls: false, eligible: false };
+    var shape = CalleeShape { size: 0, calls: false, external_calls: 0, other_calls: false, eligible: false };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
     let entry_name = module.block_name(entry);
@@ -546,6 +582,11 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
             }
             if instr_node.op == Op::Call or instr_node.op == Op::CallIndirect {
                 shape.calls = true;
+                if instr_node.op == Op::Call and !is_empty(instr_node.extern_abi) {
+                    shape.external_calls = shape.external_calls + 1;
+                } else {
+                    shape.other_calls = true;
+                }
                 if same_name(instr_node.operand, callee_node.name) {
                     return shape;
                 }
