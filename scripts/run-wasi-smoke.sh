@@ -129,6 +129,9 @@ env-ok
 
 run_example "hello" "examples/hello.kizu" "hello, kizu"
 run_example "functions" "examples/functions.kizu" "3"
+run_example "integer_cast_width" "examples/integer_cast_width.kizu" "255
+-1
+65535"
 run_example "float_bits_f32" "examples/float_bits_f32.kizu" "3217031168
 1.0
 true"

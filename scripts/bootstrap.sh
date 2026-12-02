@@ -17,9 +17,8 @@
 #   4. stage1 builds stage2, and the harness requires stage2 to rebuild
 #      itself byte for byte. Stage2 is the one asked: stage1 was compiled by
 #      the seed, and only a compiler the current source compiled is expected
-#      to reproduce itself. Both builds name --backend llvm: bootstrap stays
-#      on LLVM, which `kizu build` defaults to only where the direct backend
-#      is not the target's.
+#      to reproduce itself. Check LLVM, direct debug, and direct --opt.
+#      Both direct stage2 builds also run compiler tests and behavior.
 #
 # Step 1's test and steps 2-4 use nothing of each other, and once stage1 is
 # built, passes `check compiler`, and builds the harness, `stage1 test compiler`,
@@ -157,7 +156,22 @@ stage1_bootstrap_lane() {
   export TMPDIR="$lanes/stage1-bootstrap.tmp"
   mkdir -p "$TMPDIR" "$(dirname "$stage2")"
   "$stage1" build --target native --backend llvm -o "$stage2" compiler
-  "$harness" bootstrap "$stage2"
+  "$harness" bootstrap "$stage2" llvm
+  check_direct_bootstrap debug
+  check_direct_bootstrap opt --opt
+}
+
+check_direct_bootstrap() {
+  variant="$1"
+  shift
+  direct_stage2="$root/target/seed/stage2-direct-$variant/bin/kizu"
+  mkdir -p "$(dirname "$direct_stage2")"
+  echo "direct $variant: stage2 build from stage1"
+  "$stage1" build --target native --backend direct "$@" -o "$direct_stage2" compiler
+  echo "direct $variant: stage3 build from stage2"
+  "$harness" bootstrap "$direct_stage2" direct "$@"
+  "$direct_stage2" test compiler
+  "$harness" behavior "$direct_stage2"
 }
 
 lanes="$root/target/seed/lanes"
