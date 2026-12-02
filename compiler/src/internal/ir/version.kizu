@@ -90,6 +90,7 @@ struct VersionedLoop {
     pre: i64,
     latch: i64,
     exit: Name,
+    side_exits: bool,
     inside: map::Map<i64, bool>,
     defined: map::Map<i64, bool>,
     defs: map::Map<i64, Instr>,
@@ -128,6 +129,7 @@ fn versionable_loop(
         pre: -1,
         latch: -1,
         exit: term.else_target,
+        side_exits: false,
         inside: map::new<i64, bool>(var r),
         defined: map::new<i64, bool>(var r),
         defs: map::new<i64, Instr>(var r),
@@ -153,12 +155,12 @@ fn (var self: VersionedLoop) qualifies(
     term: Terminator
 ) -> bool {
     let body = self.split_entries(module, blocks, preds, tree, term) orelse return false;
-    if !self.collect_blocks(var r, module, blocks, tree, body) or !self.leaves_only_through_header(module, blocks, tree) or
+    if !self.collect_blocks(var r, module, blocks, tree, body) or !self.check_edges(module, blocks, tree) or
         !self.read_definitions(var r, module, blocks) or !self.find_counter(module, blocks) {
         return false;
     }
     self.find_checks(var r, module, blocks);
-    return self.answered.len() > 0;
+    return self.answered.len() > 0 and (!self.side_exits or self.exports_only_on_edges(module, blocks));
 }
 
 fn (var self: VersionedLoop) split_entries(
@@ -190,6 +192,7 @@ fn (var self: VersionedLoop) split_entries(
     }
     if entered_only_from(preds, body, self.header) and tree.dominates(body, self.latch) and
         !tree.dominates(body, exit) {
+        self.side_exits = !entered_only_from(preds, exit, self.header);
         return body;
     }
     return null;
@@ -230,7 +233,7 @@ fn (self: VersionedLoop) defines(name: Name) -> bool {
     return self.defined.contains(name_id(name));
 }
 
-fn (self: VersionedLoop) leaves_only_through_header(module: Module, blocks: BlockIndex, tree: DominatorTree) -> bool {
+fn (var self: VersionedLoop) check_edges(module: Module, blocks: BlockIndex, tree: DominatorTree) -> bool {
     let header = blocks.name_at(self.header);
     var position = 0;
     while position < blocks.len() {
@@ -253,10 +256,49 @@ fn (self: VersionedLoop) leaves_only_through_header(module: Module, blocks: Bloc
                 continue;
             }
             if !self.is_inside(target) {
-                return false;
+                self.side_exits = true;
+                continue;
             }
             if blocks.position_of(target) |target_pos| {
                 if tree.dominates(target_pos, at) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn (self: VersionedLoop) exports_only_on_edges(module: Module, blocks: BlockIndex) -> bool {
+    var position = 0;
+    while position < blocks.len() {
+        let block = blocks.block_at(position);
+        let inside = self.is_inside(blocks.name_at(position));
+        position = position + 1;
+        if inside {
+            continue;
+        }
+        let term = module.block_terminator(block);
+        if self.defines(term.value.name) or self.defines(term.cond.name) {
+            return false;
+        }
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            if module.instr_op(instr) == Op::Phi {
+                var edge = 0;
+                while phi_incoming_at(module, instr, edge) |incoming| {
+                    edge = edge + 1;
+                    if self.defines(incoming.value.name) and !self.is_inside(incoming.block) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            var slot = 0;
+            while instr_read_at(module, instr, slot) |read| {
+                slot = slot + 1;
+                if self.defines(read.name) {
                     return false;
                 }
             }
@@ -381,6 +423,9 @@ fn (self: VersionedLoop) invariant(module: Module, value: Value) -> bool {
         Const => return true,
         GpuIndex => return true,
         Id => {
+            computes = true;
+        },
+        Field => {
             computes = true;
         },
         Binary => {
@@ -709,9 +754,91 @@ fn (var self: VersionedLoop) find_view_check(var r: mem::Region, module: Module,
     return;
 }
 
+fn (self: VersionedLoop) shifted_check(module: Module, instr: Instr) -> ?i64 {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::SliceIndex {
+        return null;
+    }
+    let source = node.args.get_or_panic(0);
+    let index = node.args.get_or_panic(1);
+    let affine = self.parse_affine(module, index) orelse return null;
+    if affine.base_count != 1 or affine.const_scale != 1 {
+        return null;
+    }
+    let wanted = check_from_affine(source, 0, false, affine, 1, true);
+    var position = 0;
+    while self.checks.get(position) |check| {
+        if check.span == 1 and same_check_key(wanted, check) {
+            return position;
+        }
+        position = position + 1;
+    }
+    return null;
+}
+
+fn (var self: VersionWriter) prepare_shifted_views(
+    var r: mem::Region,
+    var module: Module,
+    loop: VersionedLoop,
+    blocks: BlockIndex,
+    checks: array::Array<Block>,
+    header: Name
+) -> ?Block {
+    var entry: ?Block = null;
+    region scratch(r) {
+        var views = map::new<i64, Value>(var scratch);
+        var position = 0;
+        while position < blocks.len() {
+            let block = blocks.block_at(position);
+            let inside = loop.is_inside(blocks.name_at(position));
+            position = position + 1;
+            if !inside {
+                continue;
+            }
+            var index = 0;
+            while block_instr_at(module, block, index) |instr| {
+                index = index + 1;
+                let key = loop.shifted_check(module, instr) orelse continue;
+                if views.get(key) |view| {
+                    let _ = self.shifted.put(var r, name_id(module.instr_result(instr).name), view);
+                    continue;
+                }
+                let check = loop.checks.get_or_panic(key);
+                let guard = checks.get_or_panic(checks.len() - 1);
+                let source = self.hoist(var r, var module, loop, guard, check.container);
+                let base = self.hoist(var r, var module, loop, guard, check.bases[0]);
+                let limit = self.hoist(var r, var module, loop, guard, loop.limit);
+                let fast_name = module.names.prefixed(var r, "fast.", header);
+                let fast = entry orelse new_detached_block(var r, var module, fast_name);
+                entry = fast;
+                let plus = module.names.intern(var r, "+");
+                let end = self.fresh(var r, var module, "end", "i64");
+                add_new_instr(var r, var module, fast, end, Op::Binary, plus, empty_name(), 2, base, limit);
+                let view = Value { name: self.fresh_name(var r, var module, "view"), type_name: source.type_name };
+                var node = blank_instr_in(var r, view, Op::SliceSlice, empty_name(), empty_name());
+                node.args.push(var r, source);
+                node.args.push(var r, base);
+                node.args.push(var r, end);
+                let _ = module.add_instr(var r, fast, move node);
+                let _ = views.put(var scratch, key, view);
+                let _ = self.shifted.put(var r, name_id(module.instr_result(instr).name), view);
+            }
+        }
+    }
+    if entry |fast| {
+        let guard = checks.get_or_panic(checks.len() - 1);
+        var term = module.block_terminator(guard);
+        term.target = module.block_name(fast);
+        module.set_terminator(guard, term);
+        module.set_terminator(fast, jump_terminator(header));
+    }
+    return entry;
+}
+
 struct VersionWriter {
     prefix: Name,
     hoisted: map::Map<i64, Value>,
+    shifted: map::Map<i64, Value>,
     next: i64,
 }
 
@@ -726,17 +853,29 @@ fn (self: VersionedLoop) version(
     let header_name = module.block_name(header);
     let pre = blocks.block_at(self.pre);
     let pre_name = module.block_name(pre);
-    var w = VersionWriter { prefix: prefix, hoisted: map::new<i64, Value>(var r), next: 0 };
+    var w = VersionWriter {
+        prefix: prefix, hoisted: map::new<i64, Value>(var r), shifted: map::new<i64, Value>(var r), next: 0
+    };
     var checks = array::new<Block>(var r);
     w.write_checks(var r, var module, self, header_name, copy_header, var checks);
     var pre_term = module.block_terminator(pre);
     pre_term.target = module.block_name(checks.get_or_panic(0));
     module.set_terminator(pre, pre_term);
     var copies = array::new<Block>(var r);
-    let last_check = module.block_name(checks.get_or_panic(checks.len() - 1));
-    w.copy_loop(var r, var module, self, blocks, last_check, pre_name, var copies);
+    var entry = module.block_name(checks.get_or_panic(checks.len() - 1));
+    if self.side_exits {
+        if w.prepare_shifted_views(var r, var module, self, blocks, checks, copy_header) |fast| {
+            copies.push(var r, fast);
+            entry = module.block_name(fast);
+        }
+    }
+    w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
     self.redirect_header_phis(var r, var module, header, pre_name, checks);
-    self.join_exit(var r, var module, blocks, w, copy_header);
+    if self.side_exits {
+        self.extend_side_exit_phis(var r, var module, blocks, w);
+    } else {
+        self.join_exit(var r, var module, blocks, w, copy_header);
+    }
     var ordered = array::new<Block>(var r);
     var position = 0;
     while position < blocks.len() {
@@ -759,6 +898,11 @@ fn (self: VersionedLoop) version(
 }
 
 fn (var self: VersionWriter) fresh(var r: mem::Region, var module: Module, role: []u8, type_text: []u8) -> Value {
+    let name = self.fresh_name(var r, var module, role);
+    return Value { name: name, type_name: module.names.intern(var r, type_text) };
+}
+
+fn (var self: VersionWriter) fresh_name(var r: mem::Region, var module: Module, role: []u8) -> Name {
     self.next = self.next + 1;
     region scratch(r) {
         var out = string::from_bytes(var scratch, "%");
@@ -767,8 +911,7 @@ fn (var self: VersionWriter) fresh(var r: mem::Region, var module: Module, role:
         out.append_bytes(var scratch, role);
         append_i64(var scratch, var out, self.next);
         let out_bytes = out.as_bytes();
-        let name = module.names.intern(var r, out_bytes);
-        return Value { name: name, type_name: module.names.intern(var r, type_text) };
+        return module.names.intern(var r, out_bytes);
     }
 }
 
@@ -894,6 +1037,7 @@ fn (var self: VersionWriter) write_checks(
     region scratch(r) {
         var checked_nonneg = map::new<i64, bool>(var scratch);
         var cached_lengths = map::new<i64, Value>(var scratch);
+        var remaining_lengths = map::new<i64, Value>(var scratch);
         self.check_non_negative_in(var r, var scratch, var module, loop, current, loop.start, var checked_nonneg, var ok);
         let limit = self.hoist(var r, var module, loop, current, loop.limit);
         if loop.step > 1 {
@@ -908,6 +1052,7 @@ fn (var self: VersionWriter) write_checks(
         let minus = module.names.intern(var r, "-");
         let divide = module.names.intern(var r, "/");
         let times = module.names.intern(var r, "*");
+        var u_limit = empty_value();
         var u_lim_m1 = empty_value();
         var index = 0;
         while loop.checks.get(index) |check| {
@@ -947,6 +1092,27 @@ fn (var self: VersionWriter) write_checks(
                 self.and_ok(var r, var module, current, var ok, fits);
                 continue;
             }
+            if check.base_count == 1 and check.const_scale == 1 and check.span == 1 {
+                if is_empty(u_limit.name) {
+                    u_limit = self.emit_cast_u64(var r, var module, current, "ulim", limit);
+                }
+                var remainder = remaining_lengths.get(name_id(length.name)) orelse empty_value();
+                if is_empty(remainder.name) {
+                    let u_length = self.emit_cast_u64(var r, var module, current, "ulen", length);
+                    let limit_fits = self.fresh(var r, var module, "lfit", "bool");
+                    add_new_instr(var r, var module, current, limit_fits, Op::Binary, at_most, empty_name(), 2, u_limit, u_length);
+                    self.and_ok(var r, var module, current, var ok, limit_fits);
+                    remainder = self.fresh(var r, var module, "urem", "u64");
+                    add_new_instr(var r, var module, current, remainder, Op::Binary, minus, empty_name(), 2, u_length, u_limit);
+                    let _ = remaining_lengths.put(var scratch, name_id(length.name), remainder);
+                }
+                let base = self.hoist(var r, var module, loop, current, check.bases[0]);
+                let u_base = self.emit_cast_u64(var r, var module, current, "ubase", base);
+                let fits = self.fresh(var r, var module, "bfit", "bool");
+                add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, u_base, remainder);
+                self.and_ok(var r, var module, current, var ok, fits);
+                continue;
+            }
             var u_rem = self.emit_cast_u64(var r, var module, current, "ulen", length);
             var base_index = 0;
             while base_index < check.base_count {
@@ -960,6 +1126,15 @@ fn (var self: VersionWriter) write_checks(
                 u_rem = next_rem;
                 base_index = base_index + 1;
             }
+            if check.const_scale == 1 and check.span == 1 {
+                if is_empty(u_limit.name) {
+                    u_limit = self.emit_cast_u64(var r, var module, current, "ulim", limit);
+                }
+                let fits = self.fresh(var r, var module, "fits", "bool");
+                add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, u_limit, u_rem);
+                self.and_ok(var r, var module, current, var ok, fits);
+                continue;
+            }
             let u_span = self.emit_const_u64(var r, var module, current, "uspan", check.span);
             let span_ok = self.fresh(var r, var module, "sfit", "bool");
             add_new_instr(var r, var module, current, span_ok, Op::Binary, at_least, empty_name(), 2, u_rem, u_span);
@@ -967,10 +1142,12 @@ fn (var self: VersionWriter) write_checks(
             let u_avail = self.fresh(var r, var module, "uavail", "u64");
             add_new_instr(var r, var module, current, u_avail, Op::Binary, minus, empty_name(), 2, u_rem, u_span);
             if is_empty(u_lim_m1.name) {
-                let u_lim = self.emit_cast_u64(var r, var module, current, "ulim", limit);
+                if is_empty(u_limit.name) {
+                    u_limit = self.emit_cast_u64(var r, var module, current, "ulim", limit);
+                }
                 let u_one = self.emit_const_u64(var r, var module, current, "uone", 1);
                 u_lim_m1 = self.fresh(var r, var module, "ulimm", "u64");
-                add_new_instr(var r, var module, current, u_lim_m1, Op::Binary, minus, empty_name(), 2, u_lim, u_one);
+                add_new_instr(var r, var module, current, u_lim_m1, Op::Binary, minus, empty_name(), 2, u_limit, u_one);
             }
             if check.const_scale >= 1 {
                 var u_bound = u_avail;
@@ -1157,6 +1334,9 @@ fn (self: VersionWriter) renamed(var r: mem::Region, var module: Module, loop: V
     if !loop.defines(value.name) {
         return value;
     }
+    if self.hoisted.get(name_id(value.name)) |hoisted| {
+        return hoisted;
+    }
     let name = percent_prefixed(var r, var module, self.prefix, "", value.name);
     return Value { name: name, type_name: value.type_name };
 }
@@ -1196,6 +1376,9 @@ fn (self: VersionWriter) copy_loop(
                 let answered = loop.answered.contains(instr_key(at, instr_index));
                 instr_index = instr_index + 1;
                 if answered and module.instr_op(instr) == Op::CondFail {
+                    continue;
+                }
+                if self.hoisted.contains(name_id(module.instr_result(instr).name)) {
                     continue;
                 }
                 let clone = self.copy_instr(var r, var module, loop, instr, entry, pre);
@@ -1241,6 +1424,13 @@ fn (self: VersionWriter) copy_instr(
     while node.args.get(index) |arg| {
         node.args[index] = self.renamed(var r, var module, loop, arg);
         index = index + 1;
+    }
+    if self.shifted.get(name_id(source_result.name)) |shifted| {
+        let counter = self.renamed(var r, var module, loop, Value {
+            name: loop.counter, type_name: node.args.get_or_panic(1).type_name
+        });
+        node.args[0] = shifted;
+        node.args[1] = counter;
     }
     index = 0;
     while node.fields.get(index) |field| {
@@ -1318,6 +1508,35 @@ fn (self: VersionWriter) extend_exit_phis(
                 module.add_incoming(var r, instr, copy_header, value);
                 break;
             }
+        }
+    }
+    return;
+}
+
+fn (self: VersionedLoop) extend_side_exit_phis(
+    var r: mem::Region,
+    var module: Module,
+    blocks: BlockIndex,
+    w: VersionWriter
+) -> void {
+    var position = 0;
+    while position < blocks.len() {
+        let block = blocks.block_at(position);
+        let source = blocks.name_at(position);
+        position = position + 1;
+        if !self.is_inside(source) {
+            continue;
+        }
+        let term = module.block_terminator(block);
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            if self.is_inside(target) or (edge == 2 and same_name(target, term.target)) {
+                continue;
+            }
+            let exit = blocks.position_of(target) orelse continue;
+            let copied = w.copied_block(var r, var module, self, source);
+            w.extend_exit_phis(var r, var module, self, blocks.block_at(exit), source, copied);
         }
     }
     return;
