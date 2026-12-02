@@ -8,7 +8,7 @@ pub fn eliminate_common_subexpressions_in_region(var r: mem::Region, var module:
     while module.functions.get(index) |function| {
         index = index + 1;
         region scratch(r) {
-            eliminate_common_subexpressions_in(var scratch, var module, function);
+            eliminate_common_subexpressions_in(var scratch, var module, function, false);
         }
     }
     return;
@@ -16,6 +16,7 @@ pub fn eliminate_common_subexpressions_in_region(var r: mem::Region, var module:
 
 struct Expressions {
     slots: map::Map<[]u8, i64>,
+    fields: map::Map<i64, i64>,
     results: array::Array<Value>,
     held: array::Array<bool>,
 }
@@ -26,14 +27,14 @@ struct ExpressionVisit {
     leave: bool,
 }
 
-fn eliminate_common_subexpressions_in(var r: mem::Region, var module: Module, function: Function) -> void {
+fn eliminate_common_subexpressions_in(var r: mem::Region, var module: Module, function: Function, fields_only: bool) -> void {
     if function_block_count(module, function) == 0 {
         return;
     }
     let blocks = block_index(var r, module, function);
     let preds = block_predecessors(var r, module, function, blocks);
-    let tree = build_dominator_tree(var r, module, function, blocks, preds);
     let order = reverse_postorder(var r, module, function, blocks);
+    let tree = build_dominator_tree_from_order(var r, blocks.len(), order, preds);
     var children = array::with_capacity<array::Array<i64>>(var r, blocks.len());
     var position = 0;
     while position < blocks.len() {
@@ -52,6 +53,7 @@ fn eliminate_common_subexpressions_in(var r: mem::Region, var module: Module, fu
     var replacements = map::new<i64, Value>(var r);
     var available = Expressions {
         slots: map::new<[]u8, i64>(var r),
+        fields: map::new<i64, i64>(var r),
         results: array::new<Value>(var r),
         held: array::new<bool>(var r)
     };
@@ -72,32 +74,47 @@ fn eliminate_common_subexpressions_in(var r: mem::Region, var module: Module, fu
         var instr_index = 0;
         while block_instr_at(module, block, instr_index) |instr| {
             instr_index = instr_index + 1;
-            var slot = 0;
-            while instr_read_at(module, instr, slot) |read| {
-                set_instr_read(var module, instr, slot, resolve_replacement(replacements, read));
-                slot = slot + 1;
-            }
-            key.clear();
-            if !expression_key(var r, module, instr, var key) {
-                continue;
-            }
-            let result = module.instr_result(instr);
-            let key_bytes = key.as_bytes();
-            if available.slots.get(key_bytes) |known| {
-                if available.held.get_or_panic(known) {
-                    let _ = replacements.put(var r, name_id(result.name), available.results.get_or_panic(known));
+            let next = available.results.len();
+            var slot = next;
+            if fields_only {
+                let field_key = value_field_key(module, instr, replacements) orelse continue;
+                if available.fields.get(field_key) |known| {
+                    slot = known;
+                } else {
+                    let _ = available.fields.put(var r, field_key, next);
+                }
+            } else {
+                if replacements.len() > 0 {
+                    var read_index = 0;
+                    while instr_read_at(module, instr, read_index) |read| {
+                        set_instr_read(var module, instr, read_index, resolve_replacement(replacements, read));
+                        read_index = read_index + 1;
+                    }
+                }
+                key.clear();
+                if !expression_key(var r, module, instr, var key) {
                     continue;
                 }
-                available.results[known] = result;
-                available.held[known] = true;
-                added.push(var r, known);
-                continue;
+                let key_bytes = key.as_bytes();
+                if available.slots.get(key_bytes) |known| {
+                    slot = known;
+                } else {
+                    let _ = available.slots.put(var r, key_bytes, next);
+                }
             }
-            let filed = available.results.len();
-            available.results.push(var r, result);
-            available.held.push(var r, true);
-            let _ = available.slots.put(var r, key_bytes, filed);
-            added.push(var r, filed);
+            let result = module.instr_result(instr);
+            if slot == next {
+                available.results.push(var r, result);
+                available.held.push(var r, true);
+            } else {
+                if available.held.get_or_panic(slot) {
+                    let _ = replacements.put(var r, name_id(result.name), available.results.get_or_panic(slot));
+                    continue;
+                }
+                available.results[slot] = result;
+                available.held[slot] = true;
+            }
+            added.push(var r, slot);
         }
         visits.push(var r, ExpressionVisit { position: visit.position, mark: mark, leave: true });
         if children.at(visit.position) |list| {
@@ -113,6 +130,17 @@ fn eliminate_common_subexpressions_in(var r: mem::Region, var module: Module, fu
         replace_function_values(var module, function, replacements);
     }
     return;
+}
+
+fn value_field_key(module: Module, instr: Instr, replacements: map::Map<i64, Value>) -> ?i64 {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Field or is_empty(node.result.name) or node.cleanups.len() != 0 or
+        module.names.is(node.result.type_name, "void") or module.names.starts_with(node.operand, "ref") {
+        return null;
+    }
+    let source = node.args.get_or_panic(0);
+    let receiver = resolve_replacement(replacements, source);
+    return pair_key(receiver.name, node.operand);
 }
 
 fn computes_from_operands(module: Module, node: InstrNode) -> bool {
