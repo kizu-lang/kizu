@@ -1,0 +1,172 @@
+import std::array;
+import std::mem;
+
+struct ByteBound {
+    value: Value,
+    bound: i64,
+}
+
+fn byte_comparison(module: Module, block: Block, result: Name, operator: []u8) -> ?ByteBound {
+    let instr = block_last_definition(module, block, result) orelse return null;
+    let cmp = module.instrs.at(instr.node);
+    if cmp.op != Op::Binary or cmp.args.len() != 2 or !module.names.is(cmp.operand, operator) {
+        return null;
+    }
+    let value = cmp.args.get_or_panic(0);
+    let right = cmp.args.get_or_panic(1);
+    if !module.names.is(value.type_name, "u8") or !same_name(value.type_name, right.type_name) {
+        return null;
+    }
+    let def = block_last_definition(module, block, right.name) orelse return null;
+    let bound_def = module.instrs.at(def.node);
+    var literal = def;
+    if bound_def.op == Op::Cast and bound_def.args.len() == 1 {
+        let input = bound_def.args.get_or_panic(0);
+        literal = block_last_definition(module, block, input.name) orelse return null;
+    }
+    let constant = module.instrs.at(literal.node);
+    if constant.op != Op::Const {
+        return null;
+    }
+    let text = name_text(module.names, constant.immediate);
+    let bytes = text.as_bytes();
+    let bound = parse_i64(bytes) orelse return null;
+    if bound < 0 or bound > 255 {
+        return null;
+    }
+    return ByteBound { value: value, bound: bound };
+}
+
+fn fold_byte_intervals(var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function) -> void {
+    var at = 0;
+    var changed = false;
+    let blocks = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    while function_block_at(module, function, at) |block| {
+        let source = at;
+        at = at + 1;
+        let term = module.block_terminator(block);
+        if term.op != TermOp::Branch {
+            continue;
+        }
+        let low = byte_comparison(module, block, term.cond.name, ">=") orelse continue;
+        let right = blocks.position_of(term.target) orelse continue;
+        let shortcut = blocks.position_of(term.else_target) orelse continue;
+        if !entered_only_from(preds, right, source) or !entered_only_from(preds, shortcut, source) {
+            continue;
+        }
+        let right_block = blocks.block_at(right);
+        let shortcut_block = blocks.block_at(shortcut);
+        let yes = module.block_terminator(right_block);
+        let no = module.block_terminator(shortcut_block);
+        if yes.op != TermOp::Jump or no.op != TermOp::Jump or !same_name(yes.target, no.target) {
+            continue;
+        }
+        let join = blocks.position_of(yes.target) orelse continue;
+        if fold_byte_interval(var r, var module, blocks, preds, source, right, shortcut, join, low) {
+            changed = true;
+        }
+    }
+    if changed {
+        remove_unreachable_blocks(var r, var module, function);
+    }
+    return;
+}
+
+fn fold_byte_interval(
+    var r: mem::Region, var module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    source: i64, right: i64, shortcut: i64, join: i64, low: ByteBound
+) -> bool {
+    if join == 0 or join == source or join == right or join == shortcut {
+        return false;
+    }
+    if preds.at(join) |incoming| {
+        if incoming.len() != 2 {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let test = match_byte_interval(module, blocks, right, shortcut, join, low) orelse return false;
+    let phi_instr = test.phi;
+    let result = module.instr_result(phi_instr);
+    let wide_type = module.names.intern(var r, "u64");
+    let offset = Value { name: module.names.prefixed(var r, "%interval.low.", result.name), type_name: wide_type };
+    let range = Value { name: module.names.prefixed(var r, "%interval.width.", result.name), type_name: wide_type };
+    let relative = Value { name: module.names.prefixed(var r, "%interval.offset.", result.name), type_name: wide_type };
+    let from = blocks.block_at(source);
+    let low_const = module.names.intern_i64(var r, low.bound);
+    let range_const = module.names.intern_i64(var r, test.width);
+    let _ = module.emit_instr0(var r, from, offset, Op::Const, empty_name(), low_const);
+    let _ = module.emit_instr0(var r, from, range, Op::Const, empty_name(), range_const);
+    let extended = Value { name: module.names.prefixed(var r, "%interval.extended.", result.name), type_name: wide_type };
+    let _ = module.emit_instr1(var r, from, extended, Op::Cast, wide_type, empty_name(), low.value);
+    let sub = module.names.intern(var r, "-");
+    let le = module.names.intern(var r, "<=");
+    let _ = module.emit_instr2(var r, from, relative, Op::Binary, sub, empty_name(), extended, offset);
+    if module.instrs.at_mut(phi_instr.node) |node| {
+        node.op = Op::Binary;
+        node.operand = le;
+        while node.incoming.pop() |_| {}
+        node.args.push(var r, relative);
+        node.args.push(var r, range);
+    }
+    module.set_terminator(from, jump_terminator(blocks.name_at(join)));
+    return true;
+}
+
+struct ByteInterval {
+    phi: Instr,
+    width: i64,
+}
+
+fn match_byte_interval(
+    module: Module, blocks: BlockIndex, right: i64, shortcut: i64, join: i64, low: ByteBound
+) -> ?ByteInterval {
+    let rhs = blocks.block_at(right);
+    let skip = blocks.block_at(shortcut);
+    let end = blocks.block_at(join);
+    if block_instr_count(module, skip) != 1 {
+        return null;
+    }
+    let shortcut_instr = block_instr_at(module, skip, 0) orelse return null;
+    let disabled = module.instrs.at(shortcut_instr.node);
+    if disabled.op != Op::Const or !module.names.is(disabled.result.type_name, "bool") or !module.names.is(disabled.immediate, "false") {
+        return null;
+    }
+    let cmp = last_block_instr(module, rhs) orelse return null;
+    let high = byte_comparison(module, rhs, module.instr_result(cmp).name, "<=") orelse return null;
+    if !same_name(low.value.name, high.value.name) or low.bound > high.bound {
+        return null;
+    }
+    var at = 0;
+    while block_instr_at(module, rhs, at) |instr| {
+        at = at + 1;
+        let op = module.instr_op(instr);
+        if op != Op::Const and op != Op::Cast and !same_name(module.instr_result(instr).name, module.instr_result(cmp).name) {
+            return null;
+        }
+    }
+    let phi_instr = block_instr_at(module, end, 0) orelse return null;
+    let phi = module.instrs.at(phi_instr.node);
+    if phi.op != Op::Phi or phi.incoming.len() != 2 or !module.names.is(phi.result.type_name, "bool") {
+        return null;
+    }
+    if block_instr_at(module, end, 1) |instr| {
+        if module.instr_op(instr) == Op::Phi {
+            return null;
+        }
+    }
+    at = 0;
+    while phi.incoming.get(at) |edge| {
+        at = at + 1;
+        if same_name(edge.block, blocks.name_at(right)) {
+            if !same_name(edge.value.name, module.instr_result(cmp).name) {
+                return null;
+            }
+        } else if !same_name(edge.block, blocks.name_at(shortcut)) or !same_name(edge.value.name, disabled.result.name) {
+            return null;
+        }
+    }
+    return ByteInterval { phi: phi_instr, width: high.bound - low.bound };
+}

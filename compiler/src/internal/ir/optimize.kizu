@@ -24,6 +24,8 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
     region pass_r(r) {
         var work = OptimizerWork {
             fields: array::new<Function>(var pass_r),
+            buffers: array::new<Function>(var pass_r),
+            byte_intervals: array::new<Function>(var pass_r),
             borrowed: array::new<Function>(var pass_r),
             indexes: array::new<Function>(var pass_r),
             stores: array::new<Function>(var pass_r),
@@ -40,6 +42,13 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
                 }
             }
             promote_scan_fields_in_region(var r, var pass_r, var module, work.bounds);
+            index = 0;
+            while work.byte_intervals.get(index) |function| {
+                index = index + 1;
+                region function_r(pass_r) {
+                    fold_byte_intervals(var r, var function_r, var module, function);
+                }
+            }
         }
         var index = 0;
         while work.forward.get(index) |function| {
@@ -78,6 +87,13 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
             thread_phi_branches(var r, var module);
         }
         if optimize_native {
+            var buffer_index = 0;
+            while work.buffers.get(buffer_index) |function| {
+                buffer_index = buffer_index + 1;
+                region function_r(pass_r) {
+                    promote_buffer_fields(var r, var function_r, var module, function);
+                }
+            }
             version_loops_for_bounds_in_region(var r, var module, work.bounds, true);
         }
     }
@@ -241,6 +257,8 @@ fn group_phis(var r: mem::Region, var module: Module, function: Function) -> voi
 
 struct OptimizerWork {
     fields: array::Array<Function>,
+    buffers: array::Array<Function>,
+    byte_intervals: array::Array<Function>,
     borrowed: array::Array<Function>,
     indexes: array::Array<Function>,
     stores: array::Array<Function>,
@@ -254,8 +272,11 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
         index = index + 1;
         region scratch(r) {
             var copies = map::new<i64, Value>(var scratch);
+            var has_copies = false;
             var fields = 0;
             var borrowed = false;
+            var buffer = false;
+            var byte_interval = false;
             var indexes = false;
             var stores = false;
             var updates = false;
@@ -274,11 +295,11 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
                     if !bounds and is_bounds_work(op) {
                         bounds = true;
                     }
-                    if copies.len() != 0 {
+                    if has_copies and op != Op::Const {
                         replace_args(var module, instr, copies);
                     }
                     if op == Op::Id {
-                        record_copy(var scratch, module, instr, var copies);
+                        has_copies = record_copy(var scratch, module, instr, var copies) or has_copies;
                     } else if collect_fields {
                         if op == Op::Field and fields < 2 {
                             fields = fields + 1;
@@ -291,12 +312,17 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
                                 indexes = indexes or op == Op::SliceIndex;
                                 borrowed = borrowed or op == Op::RefLoad;
                             }
+                        } else if op == Op::BufferAddr {
+                            buffer = true;
+                        } else if !byte_interval and op == Op::Binary {
+                            let shape = field_shape(module, instr);
+                            byte_interval = module.names.is(shape.reference.type_name, "u8") and module.names.is(shape.operand, ">=");
                         } else if op == Op::SliceStore and !stores {
                             stores = store_scalar_layout(module, index_snapshot_arg(module, instr, 2).type_name);
                         }
                     }
                 }
-                if copies.len() != 0 {
+                if has_copies {
                     replace_terminator_args(var module, block, copies);
                 }
             }
@@ -310,12 +336,18 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
                 work.borrowed.push(var r, function);
             }
             if fields == 2 {
+                if buffer and borrowed {
+                    work.buffers.push(var r, function);
+                }
                 work.fields.push(var r, function);
             }
             if forward {
                 work.forward.push(var r, function);
             }
             if bounds {
+                if byte_interval {
+                    work.byte_intervals.push(var r, function);
+                }
                 work.bounds.push(var r, function);
             }
         }
@@ -323,14 +355,14 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
     return;
 }
 
-fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map::Map<i64, Value>) -> void {
+fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map::Map<i64, Value>) -> bool {
     let node = module.instrs.at(instr.node);
     if node.args.len() != 1 {
-        return;
+        return false;
     }
     let source = node.args.get_or_panic(0);
     let _ = copies.put(var r, name_id(node.result.name), source);
-    return;
+    return true;
 }
 
 fn dead_code_eliminate(var r: mem::Region, var module: Module) -> void {
