@@ -11,22 +11,28 @@ struct FieldScan {
     input: Value,
     slices: array::Array<Value>,
     dirty: map::Map<i64, bool>,
+    skipped: map::Map<i64, bool>,
+    forwarded: map::Map<i64, Value>,
+    unequal: map::Map<i64, Name>,
+    readonly: bool,
 }
 
 fn field_scan(
     var scratch: mem::Region, module: Module, blocks: BlockIndex, loop: FieldLoop, field: LoopField,
     defs: map::Map<i64, Instr>
 ) -> ?FieldScan {
-    if !module.names.is(field.type_name, "i64") or has_phi(module, blocks.block_at(loop.header)) {
+    if !module.names.is(field.type_name, "i64") {
         return null;
     }
     var at = loop.header;
     var compare = module.block_terminator(blocks.block_at(at));
     var jumps = 0;
+    var prefix_defs = map::new<i64, bool>(var scratch);
     while compare.op == TermOp::Jump {
         if !scan_entry_computes(module, blocks.block_at(at), field) or jumps == 16 {
             return null;
         }
+        scan_record_definitions(var scratch, module, blocks.block_at(at), var prefix_defs);
         jumps = jumps + 1;
         at = blocks.position_of(compare.target) orelse return null;
         if !loop.inside.contains(at) {
@@ -57,8 +63,11 @@ fn field_scan(
         limit = field_scan_end(module, field, defs, second, first) orelse return null;
     }
     let compare_block = blocks.block_at(at);
-    let _ = block_last_definition(module, compare_block, first.name) orelse return null;
-    let _ = block_last_definition(module, compare_block, second.name) orelse return null;
+    let _ = block_last_definition(module, compare_block, compare.cond.name) orelse return null;
+    scan_record_definitions(var scratch, module, compare_block, var prefix_defs);
+    if !prefix_defs.contains(name_id(first.name)) or !prefix_defs.contains(name_id(second.name)) {
+        return null;
+    }
     var index = 0;
     while block_instr_at(module, compare_block, index) |instr| {
         index = index + 1;
@@ -69,14 +78,31 @@ fn field_scan(
     }
     var scan = FieldScan {
         position: field, end: limit, compare: at, advance: test, check: test, input: empty_value(),
-        slices: array::new<Value>(var scratch), dirty: map::new<i64, bool>(var scratch)
+        slices: array::new<Value>(var scratch), dirty: map::new<i64, bool>(var scratch),
+        skipped: map::new<i64, bool>(var scratch), forwarded: map::new<i64, Value>(var scratch),
+        unequal: map::new<i64, Name>(var scratch), readonly: false
     };
-    if !scan.find_advance(var scratch, module, blocks, loop, defs, unequal) or
-        !scan.collect_slices(var scratch, module, blocks, loop, defs) or
+    if !scan.find_advance(var scratch, module, blocks, loop, defs, unequal) and
+        !scan.find_readonly_advance(var scratch, module, blocks, loop, defs, unequal, var prefix_defs) {
+        return null;
+    }
+    if !scan.collect_slices(var scratch, module, blocks, loop, defs) or
         !scan.find_dirty_blocks(var scratch, module, blocks, loop) {
         return null;
     }
     return move scan;
+}
+
+fn scan_record_definitions(var scratch: mem::Region, module: Module, block: Block, var defs: map::Map<i64, bool>) -> void {
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        let result = module.instr_result(instr);
+        if !is_empty(result.name) {
+            let _ = defs.put(var scratch, name_id(result.name), true);
+        }
+    }
+    return;
 }
 
 fn scan_entry_computes(module: Module, block: Block, field: LoopField) -> bool {
@@ -155,6 +181,167 @@ fn (var self: FieldScan) find_advance(
             return false;
         }
         target = term.target;
+    }
+    return false;
+}
+
+struct ScanPath {
+    target: Name,
+    advanced: bool,
+    checked: bool,
+    byte: Value,
+}
+
+fn (var self: FieldScan) find_readonly_advance(
+    var scratch: mem::Region, module: Module, blocks: BlockIndex, loop: FieldLoop, defs: map::Map<i64, Instr>,
+    start: Name, var prefix_defs: map::Map<i64, bool>
+) -> bool {
+    var pending = array::new<ScanPath>(var scratch);
+    var seen = map::new<i64, ScanPath>(var scratch);
+    var reads = map::new<i64, bool>(var scratch);
+    var found_advance = false;
+    var found_check = false;
+    self.readonly = true;
+    pending.push(var scratch, ScanPath { target: start, advanced: false, checked: false, byte: empty_value() });
+    while pending.pop() |entry| {
+        let at = blocks.position_of(entry.target) orelse return false;
+        if !loop.inside.contains(at) or at == loop.header {
+            continue;
+        }
+        if at == self.compare or seen.len() >= version_limit() {
+            return false;
+        }
+        if seen.get(at) |previous| {
+            if previous.advanced != entry.advanced or previous.checked != entry.checked or
+                !same_name(previous.byte.name, entry.byte.name) {
+                return false;
+            }
+            continue;
+        }
+        let _ = seen.put(var scratch, at, entry);
+        var path = entry;
+        let block = blocks.block_at(at);
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let op = module.instr_op(instr);
+            let access = self.position.access(module, instr);
+            if access == FieldAccessKind::Write {
+                let info = step_stride(module, defs, field_shape(module, instr).stored) orelse return false;
+                if path.advanced or !path.checked or info.stride != 1 or
+                    !scan_initial_load(module, defs, reads, prefix_defs, self.position, info.from) or
+                    (found_advance and instr.node != self.advance.node) {
+                    return false;
+                }
+                self.advance = instr;
+                found_advance = true;
+                path.advanced = true;
+            } else if access == FieldAccessKind::Read or self.end.access(module, instr) == FieldAccessKind::Read {
+                if path.advanced {
+                    return false;
+                }
+                let _ = reads.put(var scratch, name_id(module.instr_result(instr).name), true);
+            } else if op == Op::CondFail {
+                if path.advanced {
+                    return false;
+                }
+                let checked_index = instr_read_at(module, instr, 1) orelse return false;
+                if !scan_initial_load(module, defs, reads, prefix_defs, self.position, checked_index.name) {
+                    return false;
+                }
+                let _ = reads.put(var scratch, name_id(checked_index.name), true);
+                let input = field_scan_bound(module, defs, reads, instr) orelse return false;
+                if !found_check {
+                    self.check = instr;
+                    self.input = input;
+                    found_check = true;
+                }
+                if !same_name(input.name, self.input.name) or (!path.checked and instr.node != self.check.node) {
+                    return false;
+                }
+                path.checked = true;
+                let _ = self.skipped.put(var scratch, instr_key(at, index), true);
+            } else if op == Op::SliceIndex {
+                let input = index_snapshot_arg(module, instr, 0);
+                let offset = index_snapshot_arg(module, instr, 1);
+                if path.advanced or !path.checked or !same_name(input.name, self.input.name) or
+                    !scan_initial_load(module, defs, reads, prefix_defs, self.position, offset.name) {
+                    return false;
+                }
+                if is_empty(path.byte.name) {
+                    path.byte = module.instr_result(instr);
+                } else {
+                    let _ = self.forwarded.put(var scratch, instr_key(at, index), path.byte);
+                }
+            } else if self.barrier(module, instr) or op == Op::FieldRefSet {
+                return false;
+            }
+        }
+        let term = module.block_terminator(block);
+        if !path.advanced and term.op == TermOp::Branch {
+            if self.repeated_scan_unequal(module, term, defs, reads, prefix_defs) |unequal| {
+                if !loop.inside.contains(blocks.position_of(unequal) orelse return false) {
+                    return false;
+                }
+                let _ = self.unequal.put(var scratch, at, unequal);
+                path.target = unequal;
+                pending.push(var scratch, path);
+                continue;
+            }
+        }
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            path.target = target;
+            pending.push(var scratch, path);
+        }
+    }
+    return found_advance and found_check;
+}
+
+fn scan_initial_load(
+    module: Module, defs: map::Map<i64, Instr>, reads: map::Map<i64, bool>, prefix: map::Map<i64, bool>,
+    field: LoopField, name: Name
+) -> bool {
+    if !reads.contains(name_id(name)) and !prefix.contains(name_id(name)) {
+        return false;
+    }
+    let instr = defs.get(name_id(name)) orelse return false;
+    return field.access(module, instr) == FieldAccessKind::Read;
+}
+
+fn (self: FieldScan) repeated_scan_unequal(
+    module: Module, term: Terminator, defs: map::Map<i64, Instr>, reads: map::Map<i64, bool>, prefix: map::Map<i64, bool>
+) -> ?Name {
+    let instr = defs.get(name_id(term.cond.name)) orelse return null;
+    let test = module.instrs.at(instr.node);
+    if test.op != Op::Binary or test.args.len() != 2 or same_name(term.target, term.else_target) {
+        return null;
+    }
+    let a = test.args.get_or_panic(0).name;
+    let b = test.args.get_or_panic(1).name;
+    let direct = scan_initial_load(module, defs, reads, prefix, self.position, a) and
+        scan_initial_load(module, defs, reads, prefix, self.end, b);
+    let reversed = scan_initial_load(module, defs, reads, prefix, self.position, b) and
+        scan_initial_load(module, defs, reads, prefix, self.end, a);
+    if !direct and !reversed {
+        return null;
+    }
+    if module.names.is(test.operand, "==") {
+        return term.else_target;
+    }
+    if module.names.is(test.operand, "!=") {
+        return term.target;
+    }
+    return null;
+}
+
+fn (self: FieldScan) removes_edge(module: Module, block: Block, at: i64, term: Terminator, target: Name) -> bool {
+    if at == self.compare {
+        return scan_skip_edge(module, block, term, target);
+    }
+    if self.unequal.get(at) |unequal| {
+        return !same_name(unequal, target);
     }
     return false;
 }
@@ -263,7 +450,7 @@ fn (var self: FieldScan) find_dirty_blocks(
         var edge = 0;
         while term.successor(edge) |target| {
             edge = edge + 1;
-            if at == self.compare and scan_skip_edge(module, block, term, target) {
+            if self.removes_edge(module, block, at, term, target) {
                 continue;
             }
             let to = blocks.position_of(target) orelse return false;
@@ -375,10 +562,180 @@ fn scan_version_plan(
             }
         }
     }
-    if !scan_body_is_acyclic(var scratch, module, blocks, body, loop) or !plan.exports_only_on_edges(module, blocks) {
+    if !scan_body_is_acyclic(var scratch, module, blocks, body, loop) {
         return null;
     }
     return move plan;
+}
+
+fn close_scan_exports(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, blocks: BlockIndex, loop: FieldLoop,
+    plan: VersionedLoop, tree: DominatorTree, preds: array::Array<array::Array<i64>>
+) -> bool {
+    var exit = -1;
+    var owners = map::new<i64, i64>(var scratch);
+    var position = 0;
+    while position < blocks.len() {
+        let at = position;
+        position = position + 1;
+        if !loop.inside.contains(at) {
+            continue;
+        }
+        let block = blocks.block_at(at);
+        let term = module.block_terminator(block);
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            if plan.is_inside(target) {
+                continue;
+            }
+            let to = blocks.position_of(target) orelse return false;
+            if exit >= 0 and exit != to {
+                return false;
+            }
+            exit = to;
+        }
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let value = module.instr_result(instr);
+            if !is_empty(value.name) {
+                let _ = owners.put(var scratch, name_id(value.name), at);
+            }
+        }
+    }
+    var incoming = array::new<i64>(var scratch);
+    if preds.at(exit) |parents| {
+        var edge = 0;
+        while parents.get(edge) |from| {
+            edge = edge + 1;
+            if !loop.inside.contains(from) {
+                return false;
+            }
+            incoming.push(var scratch, from);
+        }
+    } else {
+        return false;
+    }
+    var index = 0;
+    var exports = map::new<i64, Value>(var scratch);
+    position = 0;
+    while position < blocks.len() {
+        let at = position;
+        position = position + 1;
+        if loop.inside.contains(at) {
+            continue;
+        }
+        let block = blocks.block_at(at);
+        let term = module.block_terminator(block);
+        scan_record_export(var scratch, plan, term.value, var exports);
+        scan_record_export(var scratch, plan, term.cond, var exports);
+        index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            if module.instr_op(instr) == Op::Phi {
+                var edge = 0;
+                while phi_incoming_at(module, instr, edge) |item| {
+                    edge = edge + 1;
+                    if !plan.is_inside(item.block) {
+                        scan_record_export(var scratch, plan, item.value, var exports);
+                    }
+                }
+                continue;
+            }
+            var arg = 0;
+            while instr_read_at(module, instr, arg) |read| {
+                arg = arg + 1;
+                scan_record_export(var scratch, plan, read, var exports);
+            }
+        }
+    }
+    index = 0;
+    while exports.key_at(index) |key| {
+        index = index + 1;
+        let owner = owners.get(key) orelse return false;
+        var edge = 0;
+        while incoming.get(edge) |from| {
+            edge = edge + 1;
+            if !tree.dominates(owner, from) {
+                return false;
+            }
+        }
+    }
+    let exit_block = blocks.block_at(exit);
+    var phis = array::new<Instr>(var scratch);
+    var replacements = map::new<i64, Value>(var scratch);
+    index = 0;
+    while exports.key_at(index) |key| {
+        index = index + 1;
+        let value = exports.get(key) orelse return false;
+        let name = percent_prefixed(var r, var module, blocks.name_at(loop.header), ".exit.", value.name);
+        let result = Value { name: name, type_name: value.type_name };
+        let node = blank_instr_in(var r, result, Op::Phi, empty_name(), empty_name());
+        let phi = module.instrs.add(var r, move node);
+        let instr = Instr { node: phi };
+        var edge = 0;
+        var previous = -1;
+        while incoming.get(edge) |from| {
+            edge = edge + 1;
+            if previous != from {
+                module.add_incoming(var r, instr, blocks.name_at(from), value);
+            }
+            previous = from;
+        }
+        phis.push(var scratch, instr);
+        let _ = replacements.put(var scratch, key, result);
+    }
+    position = 0;
+    while position < blocks.len() {
+        let at = position;
+        position = position + 1;
+        if !loop.inside.contains(at) {
+            replace_scan_exports(var module, blocks.block_at(at), replacements, at != exit);
+        }
+    }
+    prepend_instrs(var r, var module, exit_block, phis);
+    return true;
+}
+
+fn replace_scan_exports(var module: Module, block: Block, replacements: map::Map<i64, Value>, replace_phis: bool) -> void {
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        if module.instr_op(instr) == Op::Phi {
+            if replace_phis {
+                if module.instrs.at_mut(instr.node) |node| {
+                    var edge = 0;
+                    while node.incoming.at_mut(edge) |incoming| {
+                        edge = edge + 1;
+                        incoming.value = resolve_replacement(replacements, incoming.value);
+                    }
+                }
+            }
+            continue;
+        }
+        var slot = 0;
+        while instr_read_at(module, instr, slot) |read| {
+            if replacements.get(name_id(read.name)) |value| {
+                set_instr_read(var module, instr, slot, value);
+            }
+            slot = slot + 1;
+        }
+    }
+    var term = module.block_terminator(block);
+    term.cond = resolve_replacement(replacements, term.cond);
+    term.value = resolve_replacement(replacements, term.value);
+    module.set_terminator(block, term);
+    return;
+}
+
+fn scan_record_export(
+    var r: mem::Region, plan: VersionedLoop, value: Value, var exports: map::Map<i64, Value>
+) -> void {
+    if plan.defines(value.name) {
+        let _ = exports.put(var r, name_id(value.name), value);
+    }
+    return;
 }
 
 fn (var self: VersionWriter) scan_binary(
@@ -567,7 +924,13 @@ fn rewrite_field_scan(
         var index = 0;
         while block_instr_at(module, source_block, index) |instr| {
             index = index + 1;
-            if instr.node == scan.check.node {
+            if instr.node == scan.check.node or scan.skipped.contains(instr_key(at, index)) {
+                continue;
+            }
+            if scan.forwarded.get(instr_key(at, index)) |value| {
+                let result = w.renamed(var r, var module, plan, module.instr_result(instr));
+                let forwarded = w.renamed(var r, var module, plan, value);
+                let _ = replacements.put(var scratch, name_id(result.name), forwarded);
                 continue;
             }
             let result = w.renamed(var r, var module, plan, module.instr_result(instr));
@@ -576,7 +939,7 @@ fn rewrite_field_scan(
                 let _ = replacements.put(var scratch, name_id(result.name), current);
                 continue;
             }
-            if at == scan.compare and scan.end.access(module, instr) == FieldAccessKind::Read {
+            if (at == scan.compare or scan.readonly) and scan.end.access(module, instr) == FieldAccessKind::Read {
                 let _ = replacements.put(var scratch, name_id(result.name), initial.limit);
                 continue;
             }
@@ -626,17 +989,26 @@ fn rewrite_field_scan(
                 term.cond = w.scan_binary(var r, var module, block, "inside", "<", "bool", unsigned_pos, unsigned_end);
             }
         }
+        if scan.unequal.get(at) |unequal| {
+            term = jump_terminator(w.copied_block(var r, var module, plan, unequal));
+        }
         while source_term.successor(edge) |target| {
+            if !condition and scan.removes_edge(module, source_block, at, source_term, target) {
+                edge = edge + 1;
+                continue;
+            }
             let bailout = edge == equal_edge;
             if !plan.is_inside(target) or bailout {
                 var dest = target;
                 if bailout {
                     dest = header;
                 }
-                let bridge = w.scan_exit(var r, var module, scan.position, current, dest, dirty or bailout);
+                let bridge = w.scan_exit(var r, var module, scan.position, current, dest, dirty or (bailout and !scan.readonly));
                 ordered.push(var scratch, bridge);
                 let bridge_name = module.block_name(bridge);
-                if !bailout {
+                if bailout {
+                    scan_resume_phis(var r, var module, plan, w, blocks.block_at(loop.header), bridge_name);
+                } else {
                     let target_pos = blocks.position_of(target) orelse return;
                     w.extend_exit_phis(var r, var module, plan, blocks.block_at(target_pos), source_name, bridge_name);
                 }
@@ -669,7 +1041,7 @@ fn rewrite_field_scan(
                 var value = initial.position;
                 if states.get(from) |internal| {
                     let term = module.block_terminator(blocks.block_at(from));
-                    if from == scan.compare and scan_skip_edge(module, blocks.block_at(from), term, blocks.name_at(at)) {
+                    if scan.removes_edge(module, blocks.block_at(from), from, term, blocks.name_at(at)) {
                         continue;
                     }
                     value = internal;
@@ -686,18 +1058,83 @@ fn rewrite_field_scan(
     }
     set_function_blocks(var r, var module, plan.function, ordered);
     retarget_scan_phis(var module, ordered, split_sources);
-    let source = blocks.block_at(scan.compare);
-    let source_term = module.block_terminator(source);
-    var removed = source_term.else_target;
-    if scan_skip_edge(module, source, source_term, source_term.target) {
-        removed = source_term.target;
+    scan_redirect_entry_phis(var r, var module, blocks.block_at(loop.header), pre_name, header, guards, alternatives);
+    pos = 0;
+    while pos < blocks.len() {
+        let at = pos;
+        pos = pos + 1;
+        if at != scan.compare and !scan.unequal.contains(at) {
+            continue;
+        }
+        let source = blocks.block_at(at);
+        let term = module.block_terminator(source);
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            if scan.removes_edge(module, source, at, term, target) and plan.is_inside(target) {
+                let from = tails.get(at) orelse empty_name();
+                let removed = w.copied_block(var r, var module, plan, target);
+                drop_incoming(var module, plan.function, removed, from);
+            }
+        }
     }
-    let fast_from = w.copied_block(var r, var module, plan, blocks.name_at(scan.compare));
-    let fast_removed = w.copied_block(var r, var module, plan, removed);
-    drop_incoming(var module, plan.function, fast_removed, fast_from);
+    drop_incoming(var module, plan.function, header, pre_name);
     remove_unreachable_blocks(var r, var module, plan.function);
     replace_function_values(var module, plan.function, replacements);
     fold_trivial_phis(var r, var module, plan.function);
+    return;
+}
+
+fn scan_resume_phis(
+    var r: mem::Region, var module: Module, plan: VersionedLoop, writer: VersionWriter, header: Block, bridge: Name
+) -> void {
+    var index = 0;
+    while block_instr_at(module, header, index) |instr| {
+        index = index + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        let value = writer.renamed(var r, var module, plan, module.instr_result(instr));
+        module.add_incoming(var r, instr, bridge, value);
+    }
+    return;
+}
+
+fn scan_redirect_entry_phis(
+    var r: mem::Region, var module: Module, header: Block, pre: Name, slow: Name,
+    guards: array::Array<Block>, alternatives: array::Array<Block>
+) -> void {
+    var index = 0;
+    while block_instr_at(module, header, index) |instr| {
+        index = index + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        var edge = 0;
+        while phi_incoming_at(module, instr, edge) |incoming| {
+            edge = edge + 1;
+            if !same_name(incoming.block, pre) {
+                continue;
+            }
+            scan_add_guard_incoming(var r, var module, instr, slow, incoming.value, guards);
+            scan_add_guard_incoming(var r, var module, instr, slow, incoming.value, alternatives);
+            break;
+        }
+    }
+    return;
+}
+
+fn scan_add_guard_incoming(
+    var r: mem::Region, var module: Module, phi: Instr, slow: Name, value: Value, guards: array::Array<Block>
+) -> void {
+    var index = 0;
+    while guards.get(index) |guard| {
+        index = index + 1;
+        let term = module.block_terminator(guard);
+        if term.op == TermOp::Branch and same_name(term.else_target, slow) {
+            module.add_incoming(var r, phi, module.block_name(guard), value);
+        }
+    }
     return;
 }
 
