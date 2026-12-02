@@ -480,7 +480,8 @@ fn inline_callee(
     while callee_node.params.get(index) |param| {
         let arg = node.args.get_or_panic(index);
         index = index + 1;
-        if !inline_argument_fits(module, param.type_name, arg.type_name) {
+        if !inline_argument_fits(module, param.type_name, arg.type_name) and
+            is_empty(by_value_borrow_load(module, callee, param, arg)) {
             return null;
         }
         if constants.contains(name_id(resolve_replacement(results, arg).name)) {
@@ -542,6 +543,48 @@ fn inline_argument_fits(module: Module, want: Name, got: Name) -> bool {
     let want_elem = want_bytes[1..mem::len(want_bytes)];
     let got_elem = got_bytes[5..mem::len(got_bytes)];
     return mem::equal_bytes(want_elem, got_elem);
+}
+
+fn by_value_borrow_load(module: Module, callee: Function, param: Param, arg: Value) -> Name {
+    if !module.names.starts_with(param.type_name, "&") or module.names.starts_with(param.type_name, "&var ") or
+        module.names.starts_with(arg.type_name, "&") or inline_block_count(module, callee) != 1 {
+        return empty_name();
+    }
+    let entry = inline_block_at(module, callee, 0) orelse return empty_name();
+    let body = module.blocks.at(entry.node);
+    if body.instrs.len() > inline_limit() or body.terminator.op != TermOp::Return or
+        same_name(body.terminator.value.name, param.name) {
+        return empty_name();
+    }
+    let first = body.instrs.get(0) orelse return empty_name();
+    let load = module.instrs.at(first.node);
+    if load.op != Op::RefLoad or !same_name(load.result.type_name, arg.type_name) or
+        load.args.len() != 1 or !same_name(load.args.get_or_panic(0).name, param.name) {
+        return empty_name();
+    }
+    var position = 1;
+    while body.instrs.get(position) |instr| {
+        position = position + 1;
+        let node = module.instrs.at(instr.node);
+        if node.incoming.len() != 0 or node.cleanups.len() != 0 {
+            return empty_name();
+        }
+        var index = 0;
+        while node.args.get(index) |input| {
+            index = index + 1;
+            if same_name(input.name, param.name) {
+                return empty_name();
+            }
+        }
+        index = 0;
+        while node.fields.get(index) |field| {
+            index = index + 1;
+            if same_name(field.value.name, param.name) {
+                return empty_name();
+            }
+        }
+    }
+    return load.result.name;
 }
 
 fn scalar_constants(var r: mem::Region, module: Module, function: Function) -> map::Map<i64, bool> {
@@ -658,7 +701,13 @@ fn new_body_copier(
     while callee_node.params.get(index) |param| {
         let arg = call_node.args.get_or_panic(index);
         index = index + 1;
-        let _ = copier.params.put(var scratch, name_id(param.name), arg);
+        var replaced = param.name;
+        if !same_name(param.type_name, arg.type_name) and !module.names.starts_with(arg.type_name, "&") {
+            let entry = callee_node.blocks.get_or_panic(0);
+            let body = module.blocks.at(entry.node);
+            replaced = module.instr_result(body.instrs.get_or_panic(0)).name;
+        }
+        let _ = copier.params.put(var scratch, name_id(replaced), arg);
     }
     var block_index = 0;
     while callee_node.blocks.get(block_index) |block| {
@@ -692,6 +741,11 @@ fn (self: BodyCopier) block(var r: mem::Region, var module: Module, name: Name) 
 
 fn (self: BodyCopier) copy_instrs(var r: mem::Region, var scratch: mem::Region, var module: Module, source: Block, var out: array::Array<Instr>) -> void {
     var index = 0;
+    if inline_instr_at(module, source, 0) |first| {
+        if self.params.contains(name_id(module.instr_result(first).name)) {
+            index = 1;
+        }
+    }
     while inline_instr_at(module, source, index) |instr| {
         index = index + 1;
         let copied = self.copy_instr(var r, var module, instr);
