@@ -89,6 +89,7 @@ pub struct Allocation {
     pub order: array::Array<i64>,
     pub saved: array::Array<i64>,
     deferred: DeferredFrame,
+    split_entry: i64,
 }
 
 fn remove_dead(var mem_r: mem::Region, var func: MFunction) -> void {
@@ -830,6 +831,24 @@ fn encodable_displacement(arch: Arch, width: i64, offset: i64) -> bool {
     return (offset >= 0 - 256 and offset < 256) or (offset >= 0 and offset % width == 0 and offset / width < 4096);
 }
 
+struct DisplacedBase {
+    base: i64,
+    offset: i64,
+}
+
+fn has_acyclic_control_flow(var mem_r: mem::Region, func: MFunction) -> bool {
+    var order = array::new<i64>(var mem_r);
+    reverse_postorder(var mem_r, func, var order);
+    var place = array::new<i64>(var mem_r);
+    for 0..func.blocks.len() |_id| {
+        place.push(var mem_r, -1);
+    }
+    for 0..order.len() |index| {
+        place[order.get_or_panic(index)] = index;
+    }
+    return !has_rpo_backedge(func, order, place);
+}
+
 fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
     let nv = func.vregs;
     if nv <= 0 {
@@ -840,6 +859,13 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
     var def_count = array::new<i64>(var mem_r);
     var def_block = array::new<i64>(var mem_r);
     var def_pos = array::new<i64>(var mem_r);
+    let cross_block = arch == Arch::Amd64 and func.extended_args and has_acyclic_control_flow(var mem_r, func);
+    var addresses = array::new<DisplacedBase>(var mem_r);
+    if cross_block {
+        for 0..nv |_index| {
+            addresses.push(var mem_r, DisplacedBase { base: -1, offset: 0 });
+        }
+    }
     for 0..nv |_index| {
         use_count.push(var mem_r, 0);
         def_count.push(var mem_r, 0);
@@ -863,6 +889,10 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
                 bump(var def_count, id);
                 def_block[id] = block_id;
                 def_pos[id] = inst_index;
+                if cross_block and is_vreg(inst.rn) and (inst.op == MOp::AddImm or inst.op == MOp::SubImm) and fits_frame_offset(inst.imm) {
+                    let offset = if inst.op == MOp::AddImm { inst.imm } else { -inst.imm };
+                    addresses[id] = DisplacedBase { base: inst.rn, offset: offset };
+                }
             }
             if inst.op == MOp::ParCopy {
                 var index = 0;
@@ -898,6 +928,17 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
                 continue;
             }
             if def_block.get_or_panic(id) != block_id {
+                if cross_block and fits_frame_offset(inst.imm) {
+                    let address = addresses.get_or_panic(id);
+                    let offset = inst.imm + address.offset;
+                    if is_vreg(address.base) and def_count.get_or_panic(address.base - first_vreg()) == 1 and
+                        encodable_displacement(arch, inst.width, offset) {
+                        var folded = inst;
+                        folded.rn = address.base;
+                        folded.imm = offset;
+                        block.insts[inst_index - 1] = folded;
+                    }
+                }
                 continue;
             }
             let pos = def_pos.get_or_panic(id);
@@ -2692,6 +2733,8 @@ pub fn allocate_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
 
 fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, use_x86_bp: bool) -> Allocation {
     run_passes_named(var mem_r, var func, arch, symbol);
+    var parked = array::new<i64>(var mem_r);
+    let split_entry = if use_x86_bp and func.extended_args { split_frame_live_ranges(var mem_r, var func, var parked) } else { -1 };
     var cold_flags = array::new<bool>(var mem_r);
     var flag_index = 0;
     while func.blocks.at(flag_index) |block| {
@@ -2703,7 +2746,11 @@ fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
     layout(var mem_r, func, cold_flags, var order, var allocation_depth);
     var float = array::new<bool>(var mem_r);
     float_registers(var mem_r, func, arch, var float);
+    for 0..parked.len() |index| {
+        float[parked.get_or_panic(index)] = true;
+    }
     var result = allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp);
+    result.split_entry = split_entry;
     place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
     return move result;
 }
@@ -4448,7 +4495,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
             saved.push(var mem_r, reg);
         }
     }
-    return Allocation { order: move order, saved: move saved, deferred: no_deferred_frame(var mem_r) };
+    return Allocation { order: move order, saved: move saved, deferred: no_deferred_frame(var mem_r), split_entry: -1 };
 }
 
 fn coalesce_spills(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, partner: array::Array<i64>, copy_of: array::Array<i64>, write_at: array::Array<i64>, write_next: array::Array<i64>, write_first: array::Array<i64>, var spill: array::Array<i64>) -> void {
@@ -4851,7 +4898,6 @@ fn spill_store(reg: i64, slot: i64) -> MInst {
 
 fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>, var phys: array::Array<i64>, var spill: array::Array<i64>, remat: array::Array<MInst>, cold_saves: array::Array<i64>, var save_slots: array::Array<i64>, dead: array::Array<bool>, split_members: array::Array<bool>, split_value: i64, split_reg: i64) -> void {
     var out = array::new<MInst>(var mem_r);
-    var source = array::new<MInst>(var mem_r);
     var position = 0;
     var order_index = 0;
     while order.get(order_index) |block_id| {
@@ -4866,51 +4912,45 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
             spill[split_value] = -1;
         }
         out.clear(mem::page_allocator());
-        source.clear(mem::page_allocator());
         var treg = reg_none();
         if func.blocks.at(block_id) |block| {
             treg = block.treg;
-            var copy_index = 0;
-            while block.insts.get(copy_index) |inst| {
-                copy_index = copy_index + 1;
-                source.push(var mem_r, inst);
-            }
-        }
-        var inst_index = 0;
-        while source.get(inst_index) |inst| {
-            inst_index = inst_index + 1;
-            let p = position;
-            position = position + 1;
-            if inst.op == MOp::ParCopy {
-                lower_copies(var mem_r, func.copies, inst, phys, spill, remat, var out);
-                continue;
-            }
-            if writes_rd(inst.op) and is_vreg(inst.rd) and
-                ((spill.get(inst.rd - first_vreg()) orelse -1) == -2 or (split and inst.rd == split_value + first_vreg())) {
-                continue;
-            }
-            if dead.get(p) orelse false {
-                continue;
-            }
-            let mask = cold_saves.get(p) orelse 0;
-            if (inst.op == MOp::Call or inst.op == MOp::CallReg) and mask != 0 {
-                for 4..first_vreg() |reg| {
-                    if (mask & (1 << reg)) != 0 {
-                        if save_slots.get_or_panic(reg) < 0 {
-                            save_slots[reg] = func.add_slot(var mem_r, 8, 8);
+            var inst_index = 0;
+            while block.insts.get(inst_index) |inst| {
+                inst_index = inst_index + 1;
+                let p = position;
+                position = position + 1;
+                if inst.op == MOp::ParCopy {
+                    lower_copies(var mem_r, func.copies, inst, phys, spill, remat, var out);
+                    continue;
+                }
+                if writes_rd(inst.op) and is_vreg(inst.rd) and
+                    ((spill.get(inst.rd - first_vreg()) orelse -1) == -2 or (split and inst.rd == split_value + first_vreg())) {
+                    continue;
+                }
+                if dead.get(p) orelse false {
+                    continue;
+                }
+                let mask = cold_saves.get(p) orelse 0;
+                if (inst.op == MOp::Call or inst.op == MOp::CallReg) and mask != 0 {
+                    for 4..first_vreg() |reg| {
+                        if (mask & (1 << reg)) != 0 {
+                            if save_slots.get_or_panic(reg) < 0 {
+                                save_slots[reg] = add_slot_to(var mem_r, var func.slots, 8, 8);
+                            }
+                            out.push(var mem_r, spill_store(reg, save_slots.get_or_panic(reg)));
                         }
-                        out.push(var mem_r, spill_store(reg, save_slots.get_or_panic(reg)));
                     }
+                    rewrite_inst(var mem_r, inst, phys, spill, remat, var out);
+                    for 4..first_vreg() |reg| {
+                        if (mask & (1 << reg)) != 0 {
+                            append_spill_load(var mem_r, var out, reg, save_slots.get_or_panic(reg));
+                        }
+                    }
+                    continue;
                 }
                 rewrite_inst(var mem_r, inst, phys, spill, remat, var out);
-                for 4..first_vreg() |reg| {
-                    if (mask & (1 << reg)) != 0 {
-                        append_spill_load(var mem_r, var out, reg, save_slots.get_or_panic(reg));
-                    }
-                }
-                continue;
             }
-            rewrite_inst(var mem_r, inst, phys, spill, remat, var out);
         }
         position = position + 1;
         if is_vreg(treg) {
