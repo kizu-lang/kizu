@@ -375,23 +375,28 @@ fn write_tables(var mem_r: mem::Region, var selector: Selector, var sink: Out) -
 }
 
 struct Frame {
-    needed: bool,
     total: i64,
     saved_at: i64,
+    record: bool,
+    save_link: bool,
 }
 
-fn plan_frame(var func: MFunction, allocation: Allocation) -> Frame {
+fn plan_frame(var func: MFunction, allocation: Allocation, omit_record: bool) -> Frame {
     let uses_inarg = func.reads_inarg();
-    var offset = round_up(func.place_slots(func.out_words * 8), 8);
-    let saved_at = offset;
-    offset = offset + allocation.saved.len() * 8;
-    let total = round_up(offset + 16, 16);
-    let needed = func.returns_from_calls() or uses_inarg or offset > 0;
-    return Frame { needed: needed, total: total, saved_at: saved_at };
+    let saved_at = round_up(func.place_slots(func.out_words * 8), 8);
+    let end = saved_at + allocation.saved.len() * 8;
+    let calls = func.returns_from_calls();
+    if !calls and !uses_inarg and end == 0 {
+        return Frame { total: 0, saved_at: 0, record: false, save_link: false };
+    }
+    if omit_record and !uses_inarg and end < 512 {
+        return Frame { total: round_up(end + (if calls { 8 } else { 0 }), 16), saved_at: saved_at, record: false, save_link: calls };
+    }
+    return Frame { total: round_up(end + 16, 16), saved_at: saved_at, record: true, save_link: false };
 }
 
 fn print_pair(var mem_r: mem::Region, var out: Out, load: bool, a: i64, b: i64, base: i64, offset: i64) -> void {
-    if offset >= 0 and offset <= 504 and offset % 8 == 0 {
+    if offset >= -512 and offset <= 504 and offset % 8 == 0 {
         return out.word(var mem_r, enc_pair(load, a, b, base, offset), "ldp/stp");
     }
     print_mem(var mem_r, var out, load, a, base, offset, 8, false);
@@ -399,15 +404,16 @@ fn print_pair(var mem_r: mem::Region, var out: Out, load: bool, a: i64, b: i64, 
 }
 
 fn print_saved(var mem_r: mem::Region, var out: Out, load: bool, saved: array::Array<i64>, frame: Frame) -> void {
+    let count = saved.len() + (if frame.save_link { 1 } else { 0 });
     var index = 0;
-    while index < saved.len() {
-        let first = saved.get_or_panic(index);
+    while index < count {
+        let first = saved.get(index) orelse 30;
         let offset = frame.saved_at + index * 8;
-        if index + 1 < saved.len() {
-            let second = saved.get_or_panic(index + 1);
+        if index + 1 < count {
+            let second = saved.get(index + 1) orelse 30;
             if is_float_reg(first) == is_float_reg(second) {
                 let from_fp = offset - (frame.total - 16);
-                if offset > 504 and from_fp >= 0 - 512 {
+                if frame.record and offset > 504 and from_fp >= 0 - 512 {
                     out.word(var mem_r, enc_pair(load, first, second, 29, from_fp), "ldp/stp");
                 } else {
                     print_pair(var mem_r, var out, load, first, second, reg_sp(), offset);
@@ -423,6 +429,9 @@ fn print_saved(var mem_r: mem::Region, var out: Out, load: bool, saved: array::A
 }
 
 fn print_prologue(var mem_r: mem::Region, var out: Out, frame: Frame, saved: array::Array<i64>) -> void {
+    if frame.save_link and frame.saved_at == 0 and saved.len() == 0 {
+        return out.word(var mem_r, 0xF81F0FFE, "str lr, [sp, #-16]!");
+    }
     if frame.total < 4096 {
         rri(var mem_r, var out, "sub", reg_sp(), reg_sp(), frame.total);
     } else {
@@ -430,6 +439,9 @@ fn print_prologue(var mem_r: mem::Region, var out: Out, frame: Frame, saved: arr
         rrr(var mem_r, var out, "sub", reg_sp(), reg_sp(), scratch_addr());
     }
     let record = frame.total - 16;
+    if !frame.record {
+        return print_saved(var mem_r, var out, false, saved, frame);
+    }
     if record <= 504 {
         print_pair(var mem_r, var out, false, 29, 30, reg_sp(), record);
         add_imm(var mem_r, var out, 29, reg_sp(), record);
@@ -442,13 +454,18 @@ fn print_prologue(var mem_r: mem::Region, var out: Out, frame: Frame, saved: arr
 }
 
 fn print_epilogue(var mem_r: mem::Region, var out: Out, frame: Frame, saved: array::Array<i64>) -> void {
+    if frame.save_link and frame.saved_at == 0 and saved.len() == 0 {
+        return out.word(var mem_r, 0xF84107FE, "ldr lr, [sp], #16");
+    }
     print_saved(var mem_r, var out, true, saved, frame);
-    let record = frame.total - 16;
-    if record <= 504 {
-        print_pair(var mem_r, var out, true, 29, 30, reg_sp(), record);
-    } else {
-        add_imm(var mem_r, var out, scratch_addr(), reg_sp(), record);
-        print_pair(var mem_r, var out, true, 29, 30, scratch_addr(), 0);
+    if frame.record {
+        let record = frame.total - 16;
+        if record <= 504 {
+            print_pair(var mem_r, var out, true, 29, 30, reg_sp(), record);
+        } else {
+            add_imm(var mem_r, var out, scratch_addr(), reg_sp(), record);
+            print_pair(var mem_r, var out, true, 29, 30, scratch_addr(), 0);
+        }
     }
     if frame.total < 4096 {
         return rri(var mem_r, var out, "add", reg_sp(), reg_sp(), frame.total);
@@ -628,10 +645,11 @@ fn bare(var mem_r: mem::Region, var out: Out, op: []u8, word: i64) -> void {
 }
 
 fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, var syms: SymTable) -> void {
-    let frame = plan_frame(var func, allocation);
+    let frame = plan_frame(var func, allocation, out.optimized and out.obj.format == Format::Elf);
+    let fp_offset = if frame.record { frame.total - 16 } else { -1 };
     let call_block = if !out.optimized { 0 - 1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
     let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
-    let entry_frame = frame.needed and call_block < 0 and allocation.deferred.entry < 0;
+    let entry_frame = frame.total > 0 and call_block < 0 and allocation.deferred.entry < 0;
     if out.obj.debug_active {
         out.obj.debug_frame_distance = frame.total - 16;
     }
@@ -657,11 +675,11 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
             let table = tables.at(block_id);
             var cache = empty_cache();
             var inst_index = 0;
-            var paired_load = -1;
+            var paired_memory = -1;
             while block.insts.at(inst_index) |inst| {
                 inst_index = inst_index + 1;
-                if inst_index - 1 == paired_load {
-                    paired_load = -1;
+                if inst_index - 1 == paired_memory {
+                    paired_memory = -1;
                     cache = empty_cache();
                     continue;
                 }
@@ -679,30 +697,33 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
                     continue;
                 }
                 cache = empty_cache();
-                if inst_index != paired_load {
-                    if block.insts.at(inst_index) |second| {
-                        if can_pair_memory(func, inst, second) {
-                            let place = resolve_base(func, inst);
-                            print_pair(var mem_r, var out, inst.op == MOp::Load, inst.rd, second.rd, place.total, place.saved_at);
-                            inst_index = inst_index + 1;
-                            continue;
+                if inst.op == MOp::Load and inst.width == 8 and out.optimized and !out.obj.debug_active and paired_memory < 0 and
+                    print_load_pair_through_copy(var mem_r, var out, func, block, inst_index, inst, fp_offset) {
+                    inst_index = inst_index + 2;
+                    continue;
+                }
+                if paired_memory_candidate(inst) {
+                    if inst_index != paired_memory {
+                        if block.insts.at(inst_index) |second| {
+                            let offset = memory_pair_offset(func, inst, second, fp_offset);
+                            if offset >= -512 {
+                                let place = resolve_base(func, inst);
+                                print_memory_pair(var mem_r, var out, inst, second, place, offset, fp_offset);
+                                inst_index = inst_index + 1;
+                                continue;
+                            }
                         }
                     }
-                }
-                if paired_load < 0 and out.optimized and !out.obj.debug_active and
-                    inst.op == MOp::Load and inst.rn == reg_frame() and inst.width == 8 and is_float_reg(inst.rd) {
-                    let other = find_frame_float_pair(func, block, inst_index, inst);
-                    if other >= 0 {
-                        let second = block.insts.get_or_panic(other);
-                        let place = resolve_base(func, inst);
-                        let next = resolve_base(func, second);
-                        if place.saved_at < next.saved_at {
-                            print_pair(var mem_r, var out, true, inst.rd, second.rd, place.total, place.saved_at);
-                        } else {
-                            print_pair(var mem_r, var out, true, second.rd, inst.rd, place.total, next.saved_at);
+                    if paired_memory < 0 and out.optimized and !out.obj.debug_active {
+                        let other = find_memory_pair(func, block, inst_index, inst, fp_offset);
+                        if other >= 0 {
+                            let second = block.insts.get_or_panic(other);
+                            let place = resolve_base(func, inst);
+                            let offset = memory_pair_offset(func, inst, second, fp_offset);
+                            print_memory_pair(var mem_r, var out, inst, second, place, offset, fp_offset);
+                            paired_memory = other;
+                            continue;
                         }
-                        paired_load = other;
-                        continue;
                     }
                 }
                 let save_link = block_id == call_block and (inst.op == MOp::Call or inst.op == MOp::CallReg);
@@ -798,15 +819,20 @@ fn test_branch(var mem_r: mem::Region, var out: Out, nonzero: bool, reg: i64, bl
     return out.obj.branch(var mem_r, word, block, false);
 }
 
-fn resolve_base(func: MFunction, inst: MInst) -> Frame {
+struct MemoryAddress {
+    base: i64,
+    offset: i64,
+}
+
+fn resolve_base(func: MFunction, inst: MInst) -> MemoryAddress {
     if inst.rn == reg_frame() {
         let slot = func.slots.get_or_panic(inst.slot);
-        return Frame { needed: true, total: reg_sp(), saved_at: slot.offset + inst.imm };
+        return MemoryAddress { base: reg_sp(), offset: slot.offset + inst.imm };
     }
     if inst.rn == reg_inarg() {
-        return Frame { needed: true, total: 29, saved_at: 16 + inst.imm };
+        return MemoryAddress { base: 29, offset: 16 + inst.imm };
     }
-    return Frame { needed: true, total: inst.rn, saved_at: inst.imm };
+    return MemoryAddress { base: inst.rn, offset: inst.imm };
 }
 
 fn redundant_spill_load(block: MBlock, index: i64, load: MInst) -> bool {
@@ -823,53 +849,129 @@ fn redundant_spill_load(block: MBlock, index: i64, load: MInst) -> bool {
         earlier.slot == load.slot and earlier.imm == load.imm and earlier.width == load.width;
 }
 
-fn find_frame_float_pair(func: MFunction, block: MBlock, start: i64, first: MInst) -> i64 {
+fn print_load_pair_through_copy(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, at: i64, first: MInst, fp_offset: i64) -> bool {
+    let copy = block.insts.get(at) orelse return false;
+    if copy.op != MOp::Mov or copy.rn != first.rd or is_float_reg(first.rd) != is_float_reg(copy.rd) {
+        return false;
+    }
+    let second = block.insts.get(at + 1) orelse return false;
     let place = resolve_base(func, first);
-    var occupied = reg_bit(first.rd);
+    if second.rd != first.rd or first.rd == place.base {
+        return false;
+    }
+    var renamed = first;
+    renamed.rd = copy.rd;
+    let offset = memory_pair_offset(func, renamed, second, fp_offset);
+    if offset < -512 {
+        return false;
+    }
+    print_memory_pair(var mem_r, var out, renamed, second, place, offset, fp_offset);
+    return true;
+}
+
+fn print_memory_pair(var mem_r: mem::Region, var out: Out, first: MInst, second: MInst, place: MemoryAddress, offset: i64, fp_offset: i64) -> void {
+    let base = if offset > 504 { 29 } else { place.base };
+    let disp = if offset > 504 { offset - fp_offset } else { offset };
+    if offset == place.offset {
+        return out.word(var mem_r, enc_pair(first.op == MOp::Load, first.rd, second.rd, base, disp), "ldp/stp");
+    }
+    return out.word(var mem_r, enc_pair(first.op == MOp::Load, second.rd, first.rd, base, disp), "ldp/stp");
+}
+
+fn pair_offset_fits(base: i64, offset: i64, fp_offset: i64) -> bool {
+    if offset % 8 != 0 or offset < -512 {
+        return false;
+    }
+    return offset <= 504 or (base == reg_sp() and fp_offset >= 0 and offset - fp_offset >= -512 and offset - fp_offset <= 504);
+}
+
+fn find_memory_pair(func: MFunction, block: MBlock, start: i64, first: MInst, fp_offset: i64) -> i64 {
+    let place = resolve_base(func, first);
+    if (!pair_offset_fits(place.base, place.offset, fp_offset) and
+        !pair_offset_fits(place.base, place.offset - 8, fp_offset)) or
+        (first.op == MOp::Load and first.rd == place.base) {
+        return -1;
+    }
+    let load = first.op == MOp::Load;
+    var occupied = 0;
     var index = start;
     while index < start + 5 and index + 1 < block.insts.len() {
         let inst = block.insts.get_or_panic(index);
-        if inst.op == MOp::Load and inst.rn == reg_frame() {
-            if inst.width == 8 and is_float_reg(inst.rd) and (occupied & reg_bit(inst.rd)) == 0 {
-                let next = resolve_base(func, inst);
-                if can_pair_memory(func, first, inst) or
-                    (next.saved_at + 8 == place.saved_at and can_pair_memory(func, inst, first)) {
-                    return index;
+        let dest = reg_bit(inst.rd);
+        if (dest & occupied) == 0 and memory_pair_offset(func, first, inst, fp_offset) >= -512 {
+            return index;
+        }
+        if inst.op == MOp::Load or inst.op == MOp::Store {
+            let next = resolve_base(func, inst);
+            if inst.op == MOp::Store or !load {
+                if next.base != place.base or (next.offset < place.offset + 16 and
+                    next.offset + inst.width > place.offset - 8) {
+                    break;
                 }
             }
-        } else if (inst.op != MOp::FBin and inst.op != MOp::FUn) or
-            !is_float_reg(inst.rd) or !is_float_reg(inst.rn) or (inst.op == MOp::FBin and !is_float_reg(inst.rm)) {
-            break;
+            if (next.offset < -256 or next.offset >= 256) and
+                (next.offset < 0 or next.offset % inst.width != 0 or next.offset / inst.width >= 4096) {
+                break;
+            }
+            if load {
+                occupied = occupied | reg_bit(next.base) | dest;
+            }
+        } else if inst.op == MOp::Mov or mov_imm_without_scratch(inst) {
+            if load {
+                occupied = occupied | reg_bit(inst.rn);
+            }
+        } else if (inst.op == MOp::FBin or inst.op == MOp::FUn) and
+            is_float_reg(inst.rd) and is_float_reg(inst.rn) and (inst.op == MOp::FUn or is_float_reg(inst.rm)) {
+            if load {
+                occupied = occupied | reg_bit(inst.rn) | reg_bit(inst.rm);
+            }
         } else {
-            occupied = occupied | reg_bit(inst.rn) | reg_bit(inst.rm);
+            break;
         }
-        occupied = occupied | reg_bit(inst.rd);
+        if writes_rd(inst.op) {
+            if inst.rd == place.base or (place.base == reg_sp() and place.offset > 504 and inst.rd == 29) {
+                break;
+            }
+            occupied = occupied | dest;
+        }
         index = index + 1;
     }
     return -1;
 }
 
-fn can_pair_memory(func: MFunction, first: MInst, second: MInst) -> bool {
-    if first.op != second.op or first.width != 8 or second.width != 8 {
-        return false;
+fn mov_imm_without_scratch(inst: MInst) -> bool {
+    return inst.op == MOp::MovImm and (!is_float_reg(inst.rd) or inst.imm == 0);
+}
+
+fn paired_memory_candidate(inst: MInst) -> bool {
+    return inst.width == 8 and (inst.op == MOp::Load or inst.op == MOp::Store);
+}
+
+fn memory_pair_offset(func: MFunction, first: MInst, second: MInst, fp_offset: i64) -> i64 {
+    if first.op != second.op or second.width != 8 {
+        return -513;
     }
     let load = first.op == MOp::Load;
-    if !load and first.op != MOp::Store {
-        return false;
-    }
     let float = is_float_reg(first.rd);
-    if float != is_float_reg(second.rd) {
-        return false;
-    }
-    if !float and (!pair_register(first.rd, load) or !pair_register(second.rd, load)) {
-        return false;
+    if float != is_float_reg(second.rd) or
+        (!float and (!pair_register(first.rd, load) or !pair_register(second.rd, load))) {
+        return -513;
     }
     let a = resolve_base(func, first);
     let b = resolve_base(func, second);
-    if a.total != b.total or (load and (first.rd == second.rd or first.rd == a.total)) {
-        return false;
+    if a.base != b.base or (load and (first.rd == second.rd or first.rd == a.base)) {
+        return -513;
     }
-    return b.saved_at == a.saved_at + 8 and a.saved_at >= 0 and a.saved_at <= 504 and a.saved_at % 8 == 0;
+    var offset = a.offset;
+    if b.offset == a.offset - 8 {
+        offset = b.offset;
+    } else if b.offset != a.offset + 8 {
+        return -513;
+    }
+    if !pair_offset_fits(a.base, offset, fp_offset) {
+        return -513;
+    }
+    return offset;
 }
 
 fn pair_register(reg: i64, load: bool) -> bool {
@@ -980,7 +1082,7 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
         },
         Load => {
             let place = resolve_base(func, inst);
-            return print_mem(var mem_r, var out, true, inst.rd, place.total, place.saved_at, inst.width, inst.signed);
+            return print_mem(var mem_r, var out, true, inst.rd, place.base, place.offset, inst.width, inst.signed);
         },
         CopyToFrame => {
             let slot = func.slots.get_or_panic(inst.slot);
@@ -989,7 +1091,7 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
         },
         Store => {
             let place = resolve_base(func, inst);
-            return print_mem(var mem_r, var out, false, inst.rd, place.total, place.saved_at, inst.width, false);
+            return print_mem(var mem_r, var out, false, inst.rd, place.base, place.offset, inst.width, false);
         },
         LoadIdx => return print_indexed(var mem_r, var out, true, inst),
         StoreIdx => return print_indexed(var mem_r, var out, false, inst),
