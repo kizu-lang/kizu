@@ -51,6 +51,19 @@ export "c" fn count_flags(first: i64, second: i64, byte: u8) -> i64 {
     return count_present(var flags);
 }
 
+export "c" fn count_strided(start: i64, stride: i64) -> i64 {
+    var flags = [77]bool{};
+    for 0..77 |i| {
+        flags[i] = true;
+    }
+    var i = start;
+    while i < 77 {
+        flags[i] = false;
+        i = i + stride;
+    }
+    return count_present(var flags);
+}
+
 export "c" fn exercise(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
     return direct(a, b, c, d, e, f, g, h, a + h) + apply(address_taken, a, b, c, d, e, f, g, h)
         + unsafe weight(a, b, c, d, e, f, g, h);
@@ -62,6 +75,7 @@ C_SOURCE = """\
 #include <assert.h>
 #include <stdint.h>
 
+extern int64_t count_strided(int64_t, int64_t);
 extern int64_t count_flags(int64_t, int64_t, uint8_t);
 extern int64_t exercise(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
@@ -78,6 +92,11 @@ int main(void) {
     assert(count_flags(31, 32, 48) == 75);
     assert(count_flags(64, 64, 57) == 76);
     assert(count_flags(16, 76, 58) == -75);
+    assert(count_strided(0, 1) == 0);
+    assert(count_strided(1, 2) == 39);
+    assert(count_strided(0, 4) == 57);
+    assert(count_strided(70, 15) == 76);
+    assert(count_strided(77, 1) == 77);
     return 0;
 }
 """
