@@ -61,10 +61,11 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
             }
         }
         index = 0;
+        var live = empty_live_values(var pass_r);
         while work.stores.get(index) |function| {
             index = index + 1;
             region function_r(pass_r) {
-                scalarize_slice_store_updates(var r, var function_r, var module, function);
+                scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
             }
         }
         index = 0;
@@ -333,16 +334,15 @@ fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map
 }
 
 fn dead_code_eliminate(var r: mem::Region, var module: Module) -> void {
+    var used = empty_live_values(var r);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        region scratch(r) {
-            let used = used_values(var scratch, module, function);
-            var block_index = 0;
-            while function_block_at(module, function, block_index) |block| {
-                block_index = block_index + 1;
-                keep_live_instrs(var module, block, used);
-            }
+        collect_live_values(var r, module, function, false, var used);
+        var block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            keep_live_instrs(var module, block, used);
         }
     }
     return;
@@ -820,12 +820,41 @@ fn replace_terminator_args(var module: Module, block: Block, copies: map::Map<i6
     return;
 }
 
-fn used_values(var r: mem::Region, module: Module, function: Function) -> map::Map<i64, bool> {
-    return used_values_in(var r, module, function, false);
+struct LiveValues {
+    generations: array::Array<i64>,
+    generation: i64,
 }
 
-fn used_values_in(var r: mem::Region, module: Module, function: Function, skip_branch_phis: bool) -> map::Map<i64, bool> {
-    var used = map::new<i64, bool>(var r);
+fn empty_live_values(var r: mem::Region) -> LiveValues {
+    return LiveValues { generations: array::new<i64>(var r), generation: 0 };
+}
+
+fn (var self: LiveValues) begin(var r: mem::Region, limit: i64) -> void {
+    if self.generations.len() < limit {
+        self.generations.reserve(var r, limit - self.generations.len());
+        while self.generations.len() < limit {
+            self.generations.push(var r, 0);
+        }
+    }
+    self.generation = self.generation + 1;
+    return;
+}
+
+fn (self: LiveValues) contains(name: Name) -> bool {
+    return !is_empty(name) and self.generations.get_or_panic(name_id(name)) == self.generation;
+}
+
+fn (var self: LiveValues) mark(name: Name) -> void {
+    if !is_empty(name) {
+        self.generations[name_id(name)] = self.generation;
+    }
+    return;
+}
+
+fn collect_live_values(
+    var r: mem::Region, module: Module, function: Function, skip_branch_phis: bool, var used: LiveValues
+) -> void {
+    used.begin(var r, module.names.id_limit());
     let node = module.function_nodes.at(function.node);
     var index = 0;
     while node.blocks.get(index) |block| {
@@ -838,17 +867,17 @@ fn used_values_in(var r: mem::Region, module: Module, function: Function, skip_b
             var arg_index = 0;
             while instr_node.args.get(arg_index) |arg| {
                 arg_index = arg_index + 1;
-                mark_used(var r, var used, arg.name);
+                used.mark(arg.name);
             }
             arg_index = 0;
             while instr_node.incoming.get(arg_index) |incoming| {
                 arg_index = arg_index + 1;
-                mark_used(var r, var used, incoming.value.name);
+                used.mark(incoming.value.name);
             }
             arg_index = 0;
             while instr_node.fields.get(arg_index) |field| {
                 arg_index = arg_index + 1;
-                mark_used(var r, var used, field.value.name);
+                used.mark(field.value.name);
             }
             arg_index = 0;
             while instr_node.cleanups.get(arg_index) |cleanup| {
@@ -856,29 +885,22 @@ fn used_values_in(var r: mem::Region, module: Module, function: Function, skip_b
                 var cleanup_arg = 0;
                 while module.cleanup_arg(cleanup, cleanup_arg) |arg| {
                     cleanup_arg = cleanup_arg + 1;
-                    mark_used(var r, var used, arg.name);
+                    used.mark(arg.name);
                 }
             }
         }
-        mark_used(var r, var used, block_node.terminator.value.name);
+        used.mark(block_node.terminator.value.name);
         if skip_branch_phis {
             if branch_phi(module, block) |_| {
                 continue;
             }
         }
-        mark_used(var r, var used, block_node.terminator.cond.name);
-    }
-    return move used;
-}
-
-fn mark_used(var r: mem::Region, var used: map::Map<i64, bool>, name: Name) -> void {
-    if !is_empty(name) {
-        let _ = used.put(var r, name_id(name), true);
+        used.mark(block_node.terminator.cond.name);
     }
     return;
 }
 
-fn keep_live_instrs(var module: Module, block: Block, used: map::Map<i64, bool>) -> void {
+fn keep_live_instrs(var module: Module, block: Block, used: LiveValues) -> void {
     var count = 0;
     with module.blocks |blocks| {
         let block_node = blocks.at(block.node);
@@ -889,7 +911,7 @@ fn keep_live_instrs(var module: Module, block: Block, used: map::Map<i64, bool>)
     while read < count {
         let instr = block_instr_at(module, block, read) orelse break;
         read = read + 1;
-        if has_effect(module, instr) or result_used(module, used, instr) {
+        if has_effect(module, instr) or used.contains(module.instr_result(instr).name) {
             if write != read - 1 {
                 if module.blocks.at_mut(block.node) |node| {
                     node.instrs[write] = instr;
@@ -906,11 +928,6 @@ fn keep_live_instrs(var module: Module, block: Block, used: map::Map<i64, bool>)
         }
     }
     return;
-}
-
-fn result_used(module: Module, used: map::Map<i64, bool>, instr: Instr) -> bool {
-    let result = module.instr_result(instr);
-    return used.contains(name_id(result.name));
 }
 
 fn has_effect(module: Module, instr: Instr) -> bool {
