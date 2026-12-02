@@ -238,9 +238,15 @@ fn emit_selected(var mem_r: mem::Region, var out: Out, var selector: Selector, v
         }
         let can_release_frame = !func.has_live_slots() and func.out_words == 0;
         let use_x86_bp = arch == Arch::Amd64 and amd64_omit_frame_pointer(out, format);
-        let allocation = allocate_for_frame(var scratch, var func, arch, symbol, use_x86_bp);
+        var allocation = allocate_for_frame(var scratch, var func, arch, symbol, use_x86_bp);
         if out.optimized and can_release_frame {
             mark_sibling_calls(var func, allocation.order, selector.syms, arch, c_only);
+        }
+        if out.optimized and !out.obj.debug_active and (arch == Arch::Arm64 or use_x86_bp) and
+            (allocation.saved.len() > 0 or func.has_live_slots()) {
+            if defer_frame(var scratch, var func, allocation, arch) |plan| {
+                allocation.deferred = move plan;
+            }
         }
         begin_symbol(var mem_r, var out, func, symbol, exported, selector.syms);
         let start = out.obj.here();
@@ -609,14 +615,14 @@ fn bare(var mem_r: mem::Region, var out: Out, op: []u8, word: i64) -> void {
 fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, var syms: SymTable) -> void {
     let frame = plan_frame(var func, allocation);
     let call_block = if !out.optimized { 0 - 1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
-    let entry_frame = frame.needed and call_block < 0;
+    let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
+    let entry_frame = frame.needed and call_block < 0 and allocation.deferred.entry < 0;
     if out.obj.debug_active {
         out.obj.debug_frame_distance = frame.total - 16;
     }
     if entry_frame {
         print_prologue(var mem_r, var out, frame, allocation.saved);
     }
-    let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
     var order_index = 0;
     while tables.next(allocation.order, var order_index) |block_id| {
         order_index = order_index + 1;
@@ -625,6 +631,13 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
             following = next;
         }
         out.obj.place_block(block_id);
+        var framed = entry_frame;
+        if allocation.deferred.entry >= 0 {
+            framed = allocation.deferred.members.get_or_panic(block_id);
+            if block_id == allocation.deferred.entry {
+                print_prologue(var mem_r, var out, frame, allocation.saved);
+            }
+        }
         if func.blocks.at(block_id) |block| {
             let table = tables.at(block_id);
             var cache = empty_cache();
@@ -689,13 +702,13 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
                 Zero => print_test_branch(var mem_r, var out, false, block.treg, block.succ0, block.succ1, following),
                 NonZero => print_test_branch(var mem_r, var out, true, block.treg, block.succ0, block.succ1, following),
                 Return => {
-                    if entry_frame {
+                    if framed {
                         print_epilogue(var mem_r, var out, frame, allocation.saved);
                     }
                     bare(var mem_r, var out, "ret", enc_ret());
                 },
                 TailCall => {
-                    if entry_frame {
+                    if framed {
                         print_epilogue(var mem_r, var out, frame, allocation.saved);
                     }
                     let call = block.insts.get_or_panic(block.insts.len() - 1);
