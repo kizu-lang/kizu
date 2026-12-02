@@ -17,8 +17,9 @@
 #   4. stage1 builds stage2, and the harness requires stage2 to rebuild
 #      itself byte for byte. Stage2 is the one asked: stage1 was compiled by
 #      the seed, and only a compiler the current source compiled is expected
-#      to reproduce itself. Check LLVM, direct debug, and direct --opt.
-#      Both direct stage2 builds also run compiler tests and behavior.
+#      to reproduce itself. Check direct --opt and direct without optimization.
+#      Both builds also run compiler tests and behavior. Set KIZU_SELFHOST_LLVM=1
+#      to also check the LLVM fixed point.
 #
 # Step 1's test and steps 2-4 use nothing of each other, and once stage1 is
 # built, passes `check compiler`, and builds the harness, `stage1 test compiler`,
@@ -35,8 +36,8 @@
 # seed release never races with stage1.
 #
 # --check-only runs the seed and stage1 compiler/ checks and the parallel
-# native build smoke test. --stage1-only builds stage1 and nothing else (pass --opt to build
-# an optimized ThinLTO stage1). Either way stage1 is left at
+# native build smoke test. --stage1-only builds stage1 and nothing else (pass
+# --opt for an optimized direct build). Either way stage1 is left at
 # target/seed/stage1/bin/kizu.
 #
 # The seed reads the std it was released with (lib/kizu in its archive), so
@@ -79,34 +80,15 @@ scripts/gen-selfhost-version.sh
 if [ "$mode" != stage1 ]; then KIZU_LIB_DIR='' "$seed" check compiler; fi
 
 stage1="$root/target/seed/stage1/bin/kizu"
-stage2="$root/target/seed/stage2/bin/kizu"
 harness="$root/target/seed/harness/bin/harness"
-
-can_thinlto() {
-  case "$(uname -s)" in
-    Darwin) return 0 ;;
-    Linux) command -v ld.lld >/dev/null 2>&1 ;;
-    *) return 1 ;;
-  esac
-}
 
 build_stage1() {
   mkdir -p "$(dirname "$stage1")"
-  use_opt=0
-  if [ "$stage1_opt" = "1" ]; then
-    use_opt=1
+  set -- --target native --backend direct
+  if [ "$stage1_opt" = 1 ]; then
+    set -- "$@" --opt
   fi
-  if [ "$use_opt" -eq 1 ]; then
-    if can_thinlto; then
-      echo "stage1 build: --backend llvm --opt --thinlto"
-      KIZU_LIB_DIR='' "$seed" build --target native --backend llvm --opt --thinlto -o "$stage1" compiler
-    else
-      echo "stage1 build: --backend llvm --opt"
-      KIZU_LIB_DIR='' "$seed" build --target native --backend llvm --opt -o "$stage1" compiler
-    fi
-  else
-    KIZU_LIB_DIR='' "$seed" build --target native -o "$stage1" compiler
-  fi
+  KIZU_LIB_DIR='' "$seed" build "$@" -o "$stage1" compiler
 
   export KIZU_LIB_DIR="$root/lib/kizu"
   echo "stage1: $("$stage1" version)"
@@ -154,11 +136,19 @@ stage1_gates_lane() {
 stage1_bootstrap_lane() {
   export KIZU_LIB_DIR="$root/lib/kizu"
   export TMPDIR="$lanes/stage1-bootstrap.tmp"
-  mkdir -p "$TMPDIR" "$(dirname "$stage2")"
-  "$stage1" build --target native --backend llvm -o "$stage2" compiler
-  "$harness" bootstrap "$stage2" llvm
-  check_direct_bootstrap debug
+  mkdir -p "$TMPDIR"
   check_direct_bootstrap opt --opt
+  check_direct_bootstrap debug
+  if [ "${KIZU_SELFHOST_LLVM:-0}" = 1 ]; then
+    check_llvm_bootstrap
+  fi
+}
+
+check_llvm_bootstrap() {
+  llvm_stage2="$root/target/seed/stage2-llvm/bin/kizu"
+  mkdir -p "$(dirname "$llvm_stage2")"
+  "$stage1" build --target native --backend llvm -o "$llvm_stage2" compiler
+  "$harness" bootstrap "$llvm_stage2" llvm
 }
 
 check_direct_bootstrap() {

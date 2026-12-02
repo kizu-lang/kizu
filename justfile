@@ -108,7 +108,7 @@ difftest-wasm: stage1
     scripts/difftest-generated-wasm.sh {{kizu}}
 
 # The gate CI and pre-push run: the pinned seed and the stage1 it builds check
-# and test compiler/, then the harness and the self-rebuild (scripts/bootstrap.sh).
+# and test compiler/, then the harness and the direct --opt and debug self-rebuilds.
 selfhost:
     scripts/bootstrap.sh
 
