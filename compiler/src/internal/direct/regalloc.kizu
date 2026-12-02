@@ -94,50 +94,53 @@ fn remove_dead(var mem_r: mem::Region, var func: MFunction) -> void {
     var reads_buf = array::new<i64>(var mem_r);
     var count = array::new<i64>(var mem_r);
     count.reserve(var mem_r, func.vregs);
+    for 0..func.vregs |_index| {
+        count.push(var mem_r, 0);
+    }
+    var block_index = 0;
+    while func.blocks.at(block_index) |block| {
+        block_index = block_index + 1;
+        var inst_index = 0;
+        while block.insts.at(inst_index) |inst| {
+            inst_index = inst_index + 1;
+            reads(inst, var reads_buf, var mem_r, func.copies);
+            var read_index = 0;
+            while reads_buf.get(read_index) |reg| {
+                read_index = read_index + 1;
+                if is_vreg(reg) {
+                    bump(var count, reg - first_vreg());
+                }
+            }
+        }
+        if is_vreg(block.treg) {
+            bump(var count, block.treg - first_vreg());
+        }
+    }
     var changed = true;
     while changed {
         changed = false;
-        count.clear(mem::page_allocator());
-        for 0..func.vregs |_index| {
-            count.push(var mem_r, 0);
-        }
-        var block_index = 0;
-        while func.blocks.at(block_index) |block| {
-            block_index = block_index + 1;
-            var inst_index = 0;
-            while block.insts.at(inst_index) |inst| {
-                inst_index = inst_index + 1;
-                reads(inst, var reads_buf, var mem_r, func.copies);
-                var read_index = 0;
-                while reads_buf.get(read_index) |reg| {
-                    read_index = read_index + 1;
-                    if is_vreg(reg) {
-                        let id = reg - first_vreg();
-                        count[id] = count.get_or_panic(id) + 1;
-                    }
-                }
-            }
-            if is_vreg(block.treg) {
-                let id = block.treg - first_vreg();
-                count[id] = count.get_or_panic(id) + 1;
-            }
-        }
         block_index = 0;
         while func.blocks.at_mut(block_index) |block| {
             block_index = block_index + 1;
             var write = 0;
             var read = 0;
-            while read < block.insts.len() {
+            while block.insts.get(read) |inst| {
                 let previous = read;
                 read = read + 1;
-                if block.insts.at(previous) |inst| {
-                    if is_vreg(inst.rd) and count.get_or_panic(inst.rd - first_vreg()) == 0 and writes_rd(inst.op) and !has_effect(inst.op) {
-                        changed = true;
-                        continue;
+                if is_vreg(inst.rd) and count.get_or_panic(inst.rd - first_vreg()) == 0 and writes_rd(inst.op) and !has_effect(inst.op) {
+                    changed = true;
+                    reads(inst, var reads_buf, var mem_r, func.copies);
+                    var read_index = 0;
+                    while reads_buf.get(read_index) |reg| {
+                        read_index = read_index + 1;
+                        if is_vreg(reg) {
+                            add_to(var count, reg - first_vreg(), 0 - 1);
+                        }
                     }
+                    continue;
                 }
                 if write != previous {
-                    block.insts[write] = block.insts.get_or_panic(previous);
+                    block.insts[write] = inst;
                 }
                 write = write + 1;
             }
@@ -147,6 +150,203 @@ fn remove_dead(var mem_r: mem::Region, var func: MFunction) -> void {
         }
     }
     return;
+}
+
+struct CaseBranch {
+    reg: i64,
+    value: i64,
+    hit: i64,
+    miss: i64,
+}
+
+fn case_branch(block: MBlock, first: bool) -> ?CaseBranch {
+    if block.term != Term::Flags or (block.cond != Cond::Eq and block.cond != Cond::Ne) or
+        block.insts.len() == 0 or (!first and block.insts.len() != 1) {
+        return null;
+    }
+    let cmp = block.insts.get_or_panic(block.insts.len() - 1);
+    if cmp.op != MOp::CmpImm or !is_vreg(cmp.rn) or cmp.imm < 0 or cmp.imm > 4095 {
+        return null;
+    }
+    if block.cond == Cond::Eq {
+        return CaseBranch { reg: cmp.rn, value: cmp.imm, hit: block.succ0, miss: block.succ1 };
+    }
+    return CaseBranch { reg: cmp.rn, value: cmp.imm, hit: block.succ1, miss: block.succ0 };
+}
+
+fn immediate_edge_value(block: MBlock, copies: array::Array<Copy>) -> ?Copy {
+    if block.term != Term::Jump or block.insts.len() != 1 {
+        return null;
+    }
+    let inst = block.insts.get_or_panic(0);
+    if inst.op == MOp::MovImm {
+        return Copy { dst: inst.rd, src: reg_none(), imm: inst.imm, src_imm: true };
+    }
+    if inst.op == MOp::ParCopy and inst.imm == 1 {
+        let copy = copies.get_or_panic(inst.slot);
+        if copy.src_imm {
+            return copy;
+        }
+    }
+    return null;
+}
+
+fn equivalent_case_arm(func: MFunction, a: i64, b: i64) -> bool {
+    if a == b {
+        return true;
+    }
+    if func.blocks.at(a) |left| {
+        if func.blocks.at(b) |right| {
+            if left.succ0 != right.succ0 {
+                return false;
+            }
+            let x = immediate_edge_value(left, func.copies) orelse return false;
+            let y = immediate_edge_value(right, func.copies) orelse return false;
+            return x.dst == y.dst and x.imm == y.imm;
+        }
+    }
+    return false;
+}
+
+fn collapse_case_ranges(var mem_r: mem::Region, var func: MFunction) -> bool {
+    var changed = false;
+    var index = 0;
+    while index < func.blocks.len() {
+        let here = index;
+        index = index + 1;
+        var first = CaseBranch { reg: reg_none(), value: 0, hit: 0 - 1, miss: 0 - 1 };
+        if func.blocks.at(here) |block| {
+            first = case_branch(block, true) orelse continue;
+        }
+        var low = first.value;
+        var high = first.value;
+        var miss = first.miss;
+        while miss != here {
+            var next = first;
+            if func.blocks.at(miss) |block| {
+                next = case_branch(block, false) orelse break;
+            } else {
+                break;
+            }
+            if next.reg != first.reg or (next.value != low - 1 and next.value != high + 1) or
+                !equivalent_case_arm(func, first.hit, next.hit) {
+                break;
+            }
+            low = min(low, next.value);
+            high = max(high, next.value);
+            miss = next.miss;
+        }
+        if high - low < 2 {
+            continue;
+        }
+        var adjusted = first.reg;
+        if low != 0 {
+            adjusted = func.new_vreg();
+        }
+        if func.blocks.at_mut(here) |block| {
+            let last = block.insts.len() - 1;
+            var cmp = block.insts.get_or_panic(last);
+            if low != 0 {
+                var sub = blank(MOp::SubImm);
+                sub.rd = adjusted;
+                sub.rn = first.reg;
+                sub.imm = low;
+                sub.loc_id = cmp.loc_id;
+                block.insts[last] = sub;
+                block.insts.push(var mem_r, cmp);
+            }
+            cmp.rn = adjusted;
+            cmp.imm = high - low;
+            block.insts[block.insts.len() - 1] = cmp;
+            block.cond = Cond::Ls;
+            block.succ0 = first.hit;
+            block.succ1 = miss;
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+fn edge_register_copy(block: MBlock, copies: array::Array<Copy>) -> ?Copy {
+    if block.term != Term::Jump or block.insts.len() != 1 {
+        return null;
+    }
+    let inst = block.insts.get_or_panic(0);
+    if inst.op == MOp::Mov and is_vreg(inst.rd) and is_vreg(inst.rn) {
+        return Copy { dst: inst.rd, src: inst.rn, imm: 0, src_imm: false };
+    }
+    if inst.op == MOp::ParCopy and inst.imm == 1 {
+        let copy = copies.get_or_panic(inst.slot);
+        if !copy.src_imm and is_vreg(copy.dst) and is_vreg(copy.src) {
+            return copy;
+        }
+    }
+    return null;
+}
+
+fn convert_float_diamonds(var mem_r: mem::Region, var func: MFunction) -> bool {
+    var changed = false;
+    var b = 0;
+    while b < func.blocks.len() {
+        let index = b;
+        b = b + 1;
+        var taken_id = 0 - 1;
+        var other_id = 0 - 1;
+        var cmp = blank(MOp::Trap);
+        var cond = Cond::Eq;
+        if func.blocks.at(index) |block| {
+            if block.term != Term::Flags or block.insts.len() == 0 or
+                block.cond == Cond::Eq or block.cond == Cond::Ne {
+                continue;
+            }
+            cmp = block.insts.get_or_panic(block.insts.len() - 1);
+            taken_id = block.succ0;
+            other_id = block.succ1;
+            cond = block.cond;
+        }
+        if cmp.op != MOp::FCmp {
+            continue;
+        }
+        var join = 0 - 1;
+        var dst = reg_none();
+        var a = reg_none();
+        var other_value = reg_none();
+        if func.blocks.at(taken_id) |taken| {
+            if func.blocks.at(other_id) |other| {
+                if taken.succ0 != other.succ0 or taken.succ0 == index {
+                    continue;
+                }
+                let yes = edge_register_copy(taken, func.copies) orelse continue;
+                let no = edge_register_copy(other, func.copies) orelse continue;
+                if yes.dst != no.dst or
+                    !((yes.src == cmp.rn and no.src == cmp.rm) or (yes.src == cmp.rm and no.src == cmp.rn)) {
+                    continue;
+                }
+                join = taken.succ0;
+                dst = yes.dst;
+                a = yes.src;
+                other_value = no.src;
+            }
+        }
+        if join < 0 {
+            continue;
+        }
+        var pick = blank(MOp::FSelect);
+        pick.rd = dst;
+        pick.rn = a;
+        pick.rm = other_value;
+        pick.cond = cond;
+        pick.width = cmp.width;
+        pick.loc_id = cmp.loc_id;
+        if func.blocks.at_mut(index) |current| {
+            current.insts.push(var mem_r, pick);
+            current.term = Term::Jump;
+            current.succ0 = join;
+            current.succ1 = 0 - 1;
+            changed = true;
+        }
+    }
+    return changed;
 }
 
 fn duplicate_tails(var mem_r: mem::Region, var func: MFunction) -> void {
@@ -2345,6 +2545,11 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
         place_wide_and_float_constants(var mem_r, var func);
     }
     thread_empty_jumps(var func);
+    let collapsed_cases = collapse_case_ranges(var mem_r, var func);
+    let selected_floats = convert_float_diamonds(var mem_r, var func);
+    if collapsed_cases or selected_floats {
+        clear_unreachable(var mem_r, var func);
+    }
     duplicate_tails(var mem_r, var func);
     if fold_constant_branches(var func) {
         clear_unreachable(var mem_r, var func);
@@ -2360,7 +2565,9 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     fuse_multiply_adds(var mem_r, var func);
     fold_frame_addresses(var mem_r, var func);
     fold_indexed_addresses(var mem_r, var func, arch);
-    remove_dead(var mem_r, var func);
+    if func.slots.len() > 0 {
+        remove_dead(var mem_r, var func);
+    }
     if promote_slots(var mem_r, var func) {
         var pass = 0;
         while pass < 2 and fold_constant_branches(var func) {
@@ -3563,6 +3770,12 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
             }
         }
     }
+    var write_at = array::new<i64>(var mem_r);
+    var write_next = array::new<i64>(var mem_r);
+    var write_first = array::new<i64>(var mem_r);
+    for 0..nv |_index| {
+        write_first.push(var mem_r, 0 - 1);
+    }
     var weight = array::new<i64>(var mem_r);
     var def_count = array::new<i64>(var mem_r);
     var remat = array::new<MInst>(var mem_r);
@@ -3600,10 +3813,14 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                 while defs_buf.get(def_index) |reg| {
                     def_index = def_index + 1;
                     if is_vreg(reg) {
-                        add_to(var weight, reg - first_vreg(), unit);
-                        add_to(var def_count, reg - first_vreg(), 1);
+                        let id = reg - first_vreg();
+                        add_to(var weight, id, unit);
+                        add_to(var def_count, id, 1);
+                        write_at.push(var mem_r, 2 * k + 1);
+                        write_next.push(var mem_r, write_first.get_or_panic(id));
+                        write_first[id] = write_at.len() - 1;
                         if inst.op == MOp::MovImm or inst.op == MOp::FrameAddr {
-                            remat[reg - first_vreg()] = inst;
+                            remat[id] = inst;
                         }
                     }
                 }
@@ -3621,8 +3838,12 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         }
         copy_of.push(var mem_r, source);
     }
-    var avoid_src = array::new<i64>(var mem_r);
+    var avoid_first = array::new<i64>(var mem_r);
+    var avoid_next = array::new<i64>(var mem_r);
     var avoid_dst = array::new<i64>(var mem_r);
+    for 0..nv |_index| {
+        avoid_first.push(var mem_r, 0 - 1);
+    }
     var pair_block = 0;
     while func.blocks.at(pair_block) |block| {
         pair_block = pair_block + 1;
@@ -3640,39 +3861,10 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                 for 0..inst.imm |b| {
                     let other = func.copies.get_or_panic(inst.slot + b);
                     if b != a and is_vreg(other.dst) and other.dst != copy.src {
-                        avoid_src.push(var mem_r, copy.src - first_vreg());
+                        let source = copy.src - first_vreg();
+                        avoid_next.push(var mem_r, avoid_first.get_or_panic(source));
+                        avoid_first[source] = avoid_dst.len();
                         avoid_dst.push(var mem_r, other.dst - first_vreg());
-                    }
-                }
-            }
-        }
-    }
-    var write_at = array::new<i64>(var mem_r);
-    var write_next = array::new<i64>(var mem_r);
-    var write_first = array::new<i64>(var mem_r);
-    for 0..nv |_index| {
-        write_first.push(var mem_r, 0 - 1);
-    }
-    order_index = 0;
-    while order.get(order_index) |b| {
-        order_index = order_index + 1;
-        if func.blocks.at(b) |block| {
-            var inst_index = 0;
-            while block.insts.get(inst_index) |inst| {
-                let k = block_first.get_or_panic(b) + inst_index;
-                inst_index = inst_index + 1;
-                if dead.get_or_panic(k) {
-                    continue;
-                }
-                defs(inst, var defs_buf, var mem_r, func.copies);
-                var def_index = 0;
-                while defs_buf.get(def_index) |reg| {
-                    def_index = def_index + 1;
-                    if is_vreg(reg) {
-                        let id = reg - first_vreg();
-                        write_at.push(var mem_r, 2 * k + 1);
-                        write_next.push(var mem_r, write_first.get_or_panic(id));
-                        write_first[id] = write_at.len() - 1;
                     }
                 }
             }
@@ -3892,7 +4084,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                 continue;
             }
             if register_free(ranges, holders, copy_of, write_at, write_next, write_first, v, r) {
-                if deferred < 0 and (r == shun or closes_cycle(avoid_src, avoid_dst, phys, v, r)) {
+                if deferred < 0 and (r == shun or closes_cycle(avoid_first, avoid_next, avoid_dst, phys, v, r)) {
                     deferred = r;
                     continue;
                 }
@@ -3937,6 +4129,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         next_change = min(next_change, first_to + 1);
         used[best_reg] = true;
     }
+    coalesce_spills(var mem_r, var func, ranges, partner, copy_of, write_at, write_next, write_first, var spill);
     var cold_saves = array::new<i64>(var mem_r);
     for 0..count + 1 |_index| {
         cold_saves.push(var mem_r, 0);
@@ -3991,6 +4184,65 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     return Allocation { order: move order, saved: move saved };
 }
 
+fn coalesce_spills(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, partner: array::Array<i64>, copy_of: array::Array<i64>, write_at: array::Array<i64>, write_next: array::Array<i64>, write_first: array::Array<i64>, var spill: array::Array<i64>) -> void {
+    var head = array::new<i64>(var mem_r);
+    var next = array::new<i64>(var mem_r);
+    for 0..spill.len() |v| {
+        head.push(var mem_r, v);
+        next.push(var mem_r, 0 - 1);
+    }
+    for 0..spill.len() |v| {
+        let source = partner.get_or_panic(v);
+        if source < 0 or spill.get_or_panic(v) < 0 {
+            continue;
+        }
+        let other = source - first_vreg();
+        if spill.get_or_panic(other) < 0 {
+            continue;
+        }
+        let from = head.get_or_panic(v);
+        let to = head.get_or_panic(other);
+        if from == to {
+            continue;
+        }
+        var a = from;
+        var tail = from;
+        var conflict = false;
+        while a >= 0 and !conflict {
+            var b = to;
+            while b >= 0 {
+                if ranges.intersect(a, b) and
+                    !shares_value(ranges, copy_of, write_at, write_next, write_first, a, b) {
+                    conflict = true;
+                    break;
+                }
+                b = next.get_or_panic(b);
+            }
+            tail = a;
+            a = next.get_or_panic(a);
+        }
+        if conflict {
+            continue;
+        }
+        let keep = spill.get_or_panic(to);
+        let drop = spill.get_or_panic(from);
+        if func.slots.at_mut(drop) |slot| {
+            slot.size = 0;
+            slot.align = 1;
+        }
+        a = from;
+        while a >= 0 {
+            head[a] = to;
+            spill[a] = keep;
+            a = next.get_or_panic(a);
+        }
+        let after = next.get_or_panic(to);
+        next[tail] = after;
+        next[to] = from;
+    }
+    return;
+}
+
 fn remat_discount(recipe: MInst, arch: Arch) -> i64 {
     if is_x86(arch) or recipe.op != MOp::MovImm {
         return 4;
@@ -4013,13 +4265,13 @@ fn arm64_immediate_words(imm: i64) -> i64 {
     return max(1, min(nonzero, nonones));
 }
 
-fn closes_cycle(avoid_src: array::Array<i64>, avoid_dst: array::Array<i64>, phys: array::Array<i64>, v: i64, reg: i64) -> bool {
-    var index = 0;
-    while avoid_src.get(index) |source| {
-        if source == v and phys.get_or_panic(avoid_dst.get_or_panic(index)) == reg {
+fn closes_cycle(avoid_first: array::Array<i64>, avoid_next: array::Array<i64>, avoid_dst: array::Array<i64>, phys: array::Array<i64>, v: i64, reg: i64) -> bool {
+    var index = avoid_first.get_or_panic(v);
+    while index >= 0 {
+        if phys.get_or_panic(avoid_dst.get_or_panic(index)) == reg {
             return true;
         }
-        index = index + 1;
+        index = avoid_next.get_or_panic(index);
     }
     return false;
 }
