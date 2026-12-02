@@ -8,11 +8,11 @@ import tempfile
 KIZU_SOURCE = """\
 extern "c" fn weight(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64
 
-fn direct(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
+fn direct(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64, i: i64) -> i64 {
     if a == 0 {
-        return b + 3 * c + 5 * d + 7 * e + 11 * f + 13 * g + 17 * h;
+        return b + 3 * c + 5 * d + 7 * e + 11 * f + 13 * g + 17 * h + 19 * i;
     }
-    return a + direct(a - 1, c, d, e, f, g, h, b);
+    return a + direct(a - 1, c, d, e, f, g, h, i, b);
 }
 
 fn address_taken(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
@@ -25,7 +25,7 @@ fn apply(callback: fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64,
 }
 
 export "c" fn exercise(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h: i64) -> i64 {
-    return direct(a, b, c, d, e, f, g, h) + apply(address_taken, a, b, c, d, e, f, g, h)
+    return direct(a, b, c, d, e, f, g, h, a + h) + apply(address_taken, a, b, c, d, e, f, g, h)
         + unsafe weight(a, b, c, d, e, f, g, h);
 }
 """
@@ -42,7 +42,7 @@ int64_t weight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f,
 }
 
 int main(void) {
-    const int64_t rotated = 1 + 3 + 3*4 + 5*5 + 7*6 + 11*7 + 13*8 + 17*2;
+    const int64_t rotated = 1 + 3 + 3*4 + 5*5 + 7*6 + 11*7 + 13*8 + 17*9 + 19*2;
     const int64_t indirect = 1 + 2*2 + 3*3 + 4*4 + 5*5 + 6*6 + 7*7 + 8*8;
     assert(exercise(1, 2, 3, 4, 5, 6, 7, 8) ==
            rotated + indirect + weight(1, 2, 3, 4, 5, 6, 7, 8));
