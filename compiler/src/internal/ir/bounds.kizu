@@ -25,8 +25,15 @@ struct LengthFact {
     headers: i64,
 }
 
+struct UpperRelation {
+    upper: Name,
+    strict: bool,
+}
+
 struct BoundsFacts {
     less: map::Map<i64, bool>,
+    upper: map::Map<i64, UpperRelation>,
+    length_floor: map::Map<i64, i64>,
     headroom: map::Map<i64, i64>,
     less_const: map::Map<i64, i64>,
     nonneg: map::Map<i64, bool>,
@@ -39,6 +46,8 @@ struct BoundsFacts {
 fn new_bounds_facts(var r: mem::Region) -> BoundsFacts {
     return BoundsFacts {
         less: map::new<i64, bool>(var r),
+        upper: map::new<i64, UpperRelation>(var r),
+        length_floor: map::new<i64, i64>(var r),
         headroom: map::new<i64, i64>(var r),
         less_const: map::new<i64, i64>(var r),
         nonneg: map::new<i64, bool>(var r),
@@ -55,6 +64,20 @@ fn (self: BoundsFacts) copy_facts(var r: mem::Region) -> BoundsFacts {
     while self.less.key_at(index) |key| {
         index = index + 1;
         let _ = out.less.put(var r, key, true);
+    }
+    index = 0;
+    while self.upper.key_at(index) |key| {
+        index = index + 1;
+        if self.upper.get(key) |value| {
+            let _ = out.upper.put(var r, key, value);
+        }
+    }
+    index = 0;
+    while self.length_floor.key_at(index) |key| {
+        index = index + 1;
+        if self.length_floor.get(key) |value| {
+            let _ = out.length_floor.put(var r, key, value);
+        }
     }
     index = 0;
     while self.headroom.key_at(index) |key| {
@@ -126,6 +149,25 @@ fn (var self: BoundsFacts) add_less(var r: mem::Region, left: Name, right: Name)
     let _ = self.less.put(var r, pair_key(left, right), true);
     self.add_headroom(var r, left, 1);
     return;
+}
+
+fn (self: BoundsFacts) proves_less(left: Name, right: Name) -> bool {
+    var current = left;
+    var strict = false;
+    var steps = 0;
+    while steps < 8 {
+        if self.less.contains(pair_key(current, right)) {
+            return true;
+        }
+        let edge = self.upper.get(name_id(current)) orelse return false;
+        strict = strict or edge.strict;
+        current = edge.upper;
+        if same_name(current, right) {
+            return strict;
+        }
+        steps = steps + 1;
+    }
+    return false;
 }
 
 fn (var self: BoundsFacts) add_less_const(var r: mem::Region, left: Name, bound: i64) -> void {
@@ -585,6 +627,23 @@ fn (self: BoundsWalker) learn_less(
     if strict {
         facts.add_less(var r, low, high);
     }
+    if !same_name(low, high) {
+        if constant_value(module, low_arg, self.defs) |floor| {
+            if self.defs.get(name_id(high_arg.name)) |high_instr| {
+                if module.instr_op(high_instr) == Op::SliceLen {
+                    var least = floor;
+                    if strict and least < 9223372036854775807 {
+                        least = least + 1;
+                    }
+                    if least > (facts.length_floor.get(name_id(high)) orelse 0) {
+                        let _ = facts.length_floor.put(var r, name_id(high), least);
+                    }
+                }
+            }
+        } else if !non_negative_constant(module, high_arg, self.defs) {
+            let _ = facts.upper.put(var r, name_id(low), UpperRelation { upper: high, strict: strict });
+        }
+    }
     if self.non_negative(module, counters, plan, facts, low_arg) {
         let _ = facts.nonneg.put(var r, name_id(high), true);
     } else if strict {
@@ -876,8 +935,7 @@ fn (self: BoundsWalker) visit_cond_fail(
                     }
                 }
                 if module.names.is(cond_node.operand, ">=") {
-                    let pair = pair_key(self.fact_name(plan, left.name), self.fact_name(plan, right.name));
-                    if facts.less.contains(pair) {
+                    if facts.proves_less(self.fact_name(plan, left.name), self.fact_name(plan, right.name)) {
                         let _ = plan.drops.put(var plan_r, key, true);
                         return;
                     }
@@ -918,17 +976,18 @@ fn (self: BoundsWalker) visit_unsigned_check(
     length: Value,
     key: i64
 ) -> void {
-    if self.upper_bound_in(module, counters, plan, facts, index, 0) |most| {
-        if constant_length(module, self.function, self.defs, length) |count| {
-            if most < count {
+    let index_name = self.fact_name(plan, index.name);
+    let length_name = self.fact_name(plan, length.name);
+    let const_count = constant_length(module, self.function, self.defs, length);
+    let least = const_count orelse (facts.length_floor.get(name_id(length_name)) orelse 0);
+    if least > 0 {
+        if self.upper_bound_in(module, counters, plan, facts, index, 0) |most| {
+            if most < least {
                 let _ = plan.drops.put(var plan_r, key, true);
                 return;
             }
         }
     }
-    let index_name = self.fact_name(plan, index.name);
-    let length_name = self.fact_name(plan, length.name);
-    let const_count = constant_length(module, self.function, self.defs, length);
     if self.non_negative(module, counters, plan, facts, index) {
         if const_count |count| {
             if facts.less_const.get(name_id(index_name)) |bound| {
@@ -938,8 +997,7 @@ fn (self: BoundsWalker) visit_unsigned_check(
                 }
             }
         }
-        let pair = pair_key(index_name, length_name);
-        if facts.less.contains(pair) {
+        if facts.proves_less(index_name, length_name) {
             let _ = plan.drops.put(var plan_r, key, true);
             return;
         }
@@ -1371,10 +1429,19 @@ fn (self: BoundsWalker) upper_bound_in(
     if node.op != Op::Binary or node.args.len() != 2 {
         return limit;
     }
-    let widest = integer_max(module, node.result.type_name) orelse return limit;
     let left = node.args.get_or_panic(0);
     let right = node.args.get_or_panic(1);
     if module.names.is(node.operand, "&") {
+        if integer_immediate(module, right, self.defs) |mask| {
+            if mask >= 0 {
+                return self.tighten_upper_bound(plan, facts, value, mask, limit);
+            }
+        }
+        if integer_immediate(module, left, self.defs) |mask| {
+            if mask >= 0 {
+                return self.tighten_upper_bound(plan, facts, value, mask, limit);
+            }
+        }
         let left_most = self.upper_bound_in(module, counters, plan, facts, left, depth + 1);
         let right_most = self.upper_bound_in(module, counters, plan, facts, right, depth + 1);
         if left_most |l| {
@@ -1391,6 +1458,7 @@ fn (self: BoundsWalker) upper_bound_in(
         }
         return limit;
     }
+    let widest = integer_max(module, node.result.type_name) orelse return limit;
     let left_most = self.upper_bound_in(module, counters, plan, facts, left, depth + 1) orelse return limit;
     if module.names.is(node.operand, "|") {
         let right_most = self.upper_bound_in(module, counters, plan, facts, right, depth + 1) orelse return limit;
@@ -1466,6 +1534,11 @@ fn fixed_view_length(module: Module, function: Function, defs: map::Map<i64, Ins
     }
     let instr = defs.get(name_id(view.name)) orelse return null;
     let node = module.instrs.at(instr.node);
+    if node.op == Op::Const and module.names.is(view.type_name, "[]u8") {
+        let text = name_text(module.names, node.immediate);
+        let bytes = text.as_bytes();
+        return bytes_literal_length(bytes);
+    }
     if node.op == Op::Id and node.args.len() == 1 {
         return fixed_view_length(module, function, defs, node.args.get_or_panic(0), depth + 1);
     }
@@ -1520,6 +1593,32 @@ fn fixed_view_length(module: Module, function: Function, defs: map::Map<i64, Ins
         return null;
     }
     return parse_i64(storage[start + 1..close]);
+}
+
+fn bytes_literal_length(bytes: []u8) -> ?i64 {
+    let end = mem::len(bytes) - 1;
+    if end < 1 or bytes[0] != '\x22' or bytes[end] != '\x22' {
+        return null;
+    }
+    var length = 0;
+    var index = 1;
+    while index < end {
+        if bytes[index] == '\x5c' {
+            index = index + 1;
+            if index >= end {
+                return null;
+            }
+            if bytes[index] == 'x' {
+                index = index + 2;
+            }
+        }
+        length = length + 1;
+        index = index + 1;
+    }
+    if index != end {
+        return null;
+    }
+    return length;
 }
 
 fn only_loaded(module: Module, function: Function, slot: Name) -> bool {
