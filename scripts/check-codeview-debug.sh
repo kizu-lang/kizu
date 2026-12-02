@@ -80,15 +80,13 @@ for mode in unoptimized optimized; do
     build "$@" -g --emit unit-obj -o "$tmp/default.obj"
     build "$@" --backend direct -g --emit unit-obj -o "$tmp/direct.obj"
     cmp "$tmp/default.obj" "$tmp/direct.obj"
-    build "$@" --backend direct --emit unit-obj -o "$tmp/no-debug.obj"
+    KIZU_CACHE_DIR="$KIZU_CACHE_DIR/no-debug-$mode" \
+        build "$@" --backend direct --emit unit-obj -o "$tmp/no-debug.obj"
+    KIZU_CACHE_DIR="$KIZU_CACHE_DIR/no-debug-$mode-repeat" \
+        build "$@" --backend direct --emit unit-obj -o "$tmp/no-debug-repeat.obj"
+    cmp "$tmp/no-debug.obj" "$tmp/no-debug-repeat.obj"
     llvm-readobj --sections "$tmp/no-debug.obj" > "$tmp/sections"
     if grep -F '.debug$' "$tmp/sections"; then exit 1; fi
-    if [ -n "${KIZU_DEBUG_BASELINE:-}" ]; then
-        "$KIZU_DEBUG_BASELINE" build --target native --triple x86_64-w64-windows-gnu \
-            --backend direct "$@" --emit unit-obj -o "$tmp/base.obj" "$tmp/debug_lines.kizu"
-        cmp "$tmp/base.obj" "$tmp/no-debug.obj"
-        echo "COFF without -g ($mode) is byte-identical to the PR base"
-    fi
 done
 
 if "$windows"; then

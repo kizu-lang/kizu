@@ -157,19 +157,17 @@ for mode in unoptimized optimized; do
     "$kizu" build --target native --backend direct "$@" -g --emit unit-obj -o "$tmp/direct.o" "$tmp/debug_lines.kizu"
     cmp "$tmp/default.o" "$tmp/direct.o"
 
-    "$kizu" build --target native "$@" --emit unit-obj -o "$tmp/no-debug.o" "$tmp/debug_lines.kizu"
+    KIZU_CACHE_DIR="$KIZU_CACHE_DIR/no-debug-$mode" \
+        "$kizu" build --target native "$@" --emit unit-obj -o "$tmp/no-debug.o" "$tmp/debug_lines.kizu"
+    KIZU_CACHE_DIR="$KIZU_CACHE_DIR/no-debug-$mode-repeat" \
+        "$kizu" build --target native "$@" --emit unit-obj -o "$tmp/no-debug-repeat.o" "$tmp/debug_lines.kizu"
+    cmp "$tmp/no-debug.o" "$tmp/no-debug-repeat.o"
     case "$os" in
         Darwin) otool -l "$tmp/no-debug.o" > "$tmp/sections" ;;
         Linux) readelf --sections --wide "$tmp/no-debug.o" > "$tmp/sections" ;;
     esac
     if grep -E '(__|[.])debug_' "$tmp/sections"; then
         exit 1
-    fi
-    if [ -n "${KIZU_DEBUG_BASELINE:-}" ]; then
-        "$KIZU_DEBUG_BASELINE" build --target native --backend direct "$@" \
-            --emit unit-obj -o "$tmp/base.o" "$tmp/debug_lines.kizu"
-        cmp "$tmp/base.o" "$tmp/no-debug.o"
-        echo "Direct object without -g ($mode) is byte-identical to the PR base"
     fi
 done
 
