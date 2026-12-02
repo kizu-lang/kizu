@@ -567,6 +567,13 @@ fn indexed_shift_valid(arch: Arch, width: i64, shift: i64) -> bool {
     return width > 1 and (1 << shift) == width;
 }
 
+fn encodable_displacement(arch: Arch, width: i64, offset: i64) -> bool {
+    if is_x86(arch) {
+        return fits_i32(offset);
+    }
+    return (offset >= 0 - 256 and offset < 256) or (offset >= 0 and offset % width == 0 and offset / width < 4096);
+}
+
 fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
     let nv = func.vregs;
     if nv <= 0 {
@@ -624,7 +631,7 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
         while inst_index < block.insts.len() {
             let inst = block.insts.get_or_panic(inst_index);
             inst_index = inst_index + 1;
-            if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.imm != 0 or inst.slot >= 0 or !is_vreg(inst.rn) {
+            if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.slot >= 0 or !is_vreg(inst.rn) {
                 continue;
             }
             if inst.op == MOp::Store and inst.rd == inst.rn {
@@ -642,7 +649,8 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
                 continue;
             }
             let earlier = block.insts.get_or_panic(pos);
-            if earlier.op != MOp::AddShift and earlier.op != MOp::Add {
+            let immediate = earlier.op == MOp::AddImm or earlier.op == MOp::SubImm;
+            if !immediate and (inst.imm != 0 or (earlier.op != MOp::AddShift and earlier.op != MOp::Add)) {
                 continue;
             }
             if earlier.disp != 0 and (!is_x86(arch) or !fits_i32(earlier.disp)) {
@@ -655,8 +663,22 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
             if !indexed_shift_valid(arch, inst.width, shift) {
                 continue;
             }
-            if !valid_index_reg(earlier.rn) or !valid_index_reg(earlier.rm) {
+            if !valid_index_reg(earlier.rn) or (!immediate and !valid_index_reg(earlier.rm)) {
                 continue;
+            }
+            var offset = inst.imm;
+            if immediate {
+                if !fits_frame_offset(earlier.imm) or !fits_frame_offset(offset) {
+                    continue;
+                }
+                if earlier.op == MOp::AddImm {
+                    offset = offset + earlier.imm;
+                } else {
+                    offset = offset - earlier.imm;
+                }
+                if !encodable_displacement(arch, inst.width, offset) {
+                    continue;
+                }
             }
             var clean = true;
             var between = pos + 1;
@@ -676,15 +698,19 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
                 continue;
             }
             var folded = inst;
-            if inst.op == MOp::Load {
-                folded.op = MOp::LoadIdx;
-            } else {
-                folded.op = MOp::StoreIdx;
-            }
             folded.rn = earlier.rn;
-            folded.rm = earlier.rm;
-            folded.imm = shift;
-            folded.disp = earlier.disp;
+            if immediate {
+                folded.imm = offset;
+            } else {
+                if inst.op == MOp::Load {
+                    folded.op = MOp::LoadIdx;
+                } else {
+                    folded.op = MOp::StoreIdx;
+                }
+                folded.rm = earlier.rm;
+                folded.imm = shift;
+                folded.disp = earlier.disp;
+            }
             block.insts[inst_index - 1] = folded;
             use_count[id] = 0;
         }
@@ -1208,7 +1234,7 @@ fn computes_float(op: MOp) -> bool {
     return op == MOp::FBin or op == MOp::FBinMem or op == MOp::FBinMemIdx or op == MOp::FUn or op == MOp::FMAdd or op == MOp::FCmp or op == MOp::FCvt;
 }
 
-fn place_float_constants(var mem_r: mem::Region, var func: MFunction) -> void {
+fn place_wide_and_float_constants(var mem_r: mem::Region, var func: MFunction) -> void {
     let nv = func.vregs;
     let nb = func.blocks.len();
     var def_count = array::new<i64>(var mem_r);
@@ -1254,7 +1280,8 @@ fn place_float_constants(var mem_r: mem::Region, var func: MFunction) -> void {
             inst_index = inst_index + 1;
             if inst.op == MOp::MovImm and is_vreg(inst.rd) {
                 let v = inst.rd - first_vreg();
-                if def_count.get_or_panic(v) == 1 and float_read.get_or_panic(v) {
+                let wide = inst.imm < 0 - 2147483648 or inst.imm > 4294967295;
+                if def_count.get_or_panic(v) == 1 and (wide or float_read.get_or_panic(v)) {
                     wanted[v] = true;
                     any = true;
                 }
@@ -1853,6 +1880,7 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
     var used = array::new<bool>(var mem_r);
     var read_words = array::new<i64>(var mem_r);
     var wide_copy = array::new<bool>(var mem_r);
+    var copied_word = array::new<bool>(var mem_r);
     var base = array::new<i64>(var mem_r);
     for 0..slots |index| {
         let slot = func.slots.get_or_panic(index);
@@ -1860,6 +1888,7 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
         used.push(var mem_r, false);
         read_words.push(var mem_r, 0);
         wide_copy.push(var mem_r, false);
+        copied_word.push(var mem_r, false);
         base.push(var mem_r, 0 - 1);
     }
     var block_id = 0;
@@ -1892,6 +1921,14 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
                         promotable[inst.slot] = false;
                     } else if inst.op == MOp::Load and inst.imm < max_wide_copy_size() {
                         read_words[inst.slot] = read_words.get_or_panic(inst.slot) | (1 << (inst.imm / 8));
+                        if block.insts.get(inst_index) |next| {
+                            if next.op == MOp::Store and next.width == 8 and next.rd == inst.rd {
+                                copied_word[inst.slot] = true;
+                                if next.rn == reg_frame() and next.slot >= 0 and next.slot < slots {
+                                    copied_word[next.slot] = true;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1912,7 +1949,7 @@ fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
             continue;
         }
         let size = func.slots.get_or_panic(here).size;
-        if size > max_promoted_slot_size() and !wide_copy.get_or_panic(here) {
+        if size > max_promoted_slot_size() and !wide_copy.get_or_panic(here) and !copied_word.get_or_panic(here) {
             promotable[here] = false;
         }
         if !promotable.get_or_panic(here) {
@@ -2295,7 +2332,7 @@ fn run_passes(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
 fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym) -> void {
     hoist_constants(var mem_r, var func, arch);
     if arch == Arch::Amd64 {
-        place_float_constants(var mem_r, var func);
+        place_wide_and_float_constants(var mem_r, var func);
     }
     thread_empty_jumps(var func);
     duplicate_tails(var mem_r, var func);
