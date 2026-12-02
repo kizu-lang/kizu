@@ -14,8 +14,13 @@ struct IndexedSnapshot {
     escapes: bool,
 }
 
-fn narrow_index_projections(
-    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function
+struct IndexedAddress {
+    name: Name,
+    block: i64,
+}
+
+fn narrow_snapshot_projections(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function, load_op: Op
 ) -> void {
     var snapshots = map::new<i64, IndexedSnapshot>(var scratch);
     var projections = array::new<IndexedProjection>(var scratch);
@@ -54,19 +59,44 @@ fn narrow_index_projections(
     var loads = map::new<i64, IndexedSnapshot>(var scratch);
     var moved = map::new<i64, bool>(var scratch);
     var replacements = map::new<i64, Value>(var scratch);
+    var addresses = map::new<i64, IndexedAddress>(var scratch);
+    var shared = map::new<i64, Name>(var scratch);
+    var dominators = DominatorTree {
+        place: array::new<i64>(var scratch), idom: array::new<i64>(var scratch),
+        enter: array::new<i64>(var scratch), exit: array::new<i64>(var scratch)
+    };
     block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
         var index = 0;
         while block_instr_at(module, block, index) |instr| {
             index = index + 1;
-            if module.instr_op(instr) != Op::SliceIndex {
+            if module.instr_op(instr) != load_op {
+                continue;
+            }
+            if load_op == Op::RefLoad and !is_mutable_snapshot_parameter(module, function, index_snapshot_arg(module, instr, 0)) {
                 continue;
             }
             let id = name_id(module.instr_result(instr).name);
             let snapshot = snapshots.get(id) orelse continue;
             if snapshot.escapes or snapshot.count > 6 {
                 continue;
+            }
+            if load_op == Op::SliceIndex {
+                let slice = index_snapshot_arg(module, instr, 0);
+                let subscript = index_snapshot_arg(module, instr, 1);
+                let key = pair_key(slice.name, subscript.name);
+                let result = module.instr_result(instr);
+                let position = block_index - 1;
+                if addresses.get(key) |first| {
+                    if first.block == position or index_address_dominates(
+                        var scratch, module, function, first.block, position, var dominators
+                    ) {
+                        let _ = shared.put(var scratch, id, first.name);
+                    }
+                } else {
+                    let _ = addresses.put(var scratch, key, IndexedAddress { name: result.name, block: position });
+                }
             }
             let _ = loads.put(var scratch, id, snapshot);
             var projection = snapshot.first;
@@ -90,10 +120,39 @@ fn narrow_index_projections(
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
         region block_r(scratch) {
-            rewrite_index_snapshots(var r, var block_r, var module, block, loads, moved, projections);
+            rewrite_index_snapshots(var r, var block_r, var module, block, loads, moved, projections, shared);
         }
     }
+    if load_op == Op::SliceIndex {
+        sink_index_projections_in(var r, var scratch, var module, function, moved);
+    }
     return;
+}
+
+fn index_address_dominates(
+    var r: mem::Region, module: Module, function: Function, first: i64, next: i64,
+    var tree: DominatorTree
+) -> bool {
+    if tree.place.len() == 0 {
+        let blocks = block_index(var r, module, function);
+        let preds = block_predecessors(var r, module, function, blocks);
+        tree = build_dominator_tree(var r, module, function, blocks, preds);
+    }
+    return tree.dominates(first, next);
+}
+
+fn is_mutable_snapshot_parameter(module: Module, function: Function, reference: Value) -> bool {
+    if !module.names.starts_with(reference.type_name, "&var ") {
+        return false;
+    }
+    var index = 0;
+    while module.function_param(function, index) |param| {
+        index = index + 1;
+        if same_name(param.name, reference.name) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn mark_index_snapshot_escapes(
@@ -140,7 +199,8 @@ fn escape_index_snapshot(var r: mem::Region, var snapshots: map::Map<i64, Indexe
 
 fn rewrite_index_snapshots(
     var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block,
-    loads: map::Map<i64, IndexedSnapshot>, moved: map::Map<i64, bool>, projections: array::Array<IndexedProjection>
+    loads: map::Map<i64, IndexedSnapshot>, moved: map::Map<i64, bool>, projections: array::Array<IndexedProjection>,
+    shared: map::Map<i64, Name>
 ) -> void {
     var output = array::new<Instr>(var scratch);
     var index = 0;
@@ -160,10 +220,17 @@ fn rewrite_index_snapshots(
             }
         }
         if load |snapshot| {
-            let source = module.instr_result(instr);
-            let slice = index_snapshot_arg(module, instr, 0);
-            let index = index_snapshot_arg(module, instr, 1);
-            let reference = index_snapshot_address(var r, var scratch, var module, source, slice, index, false, var output);
+            var reference = index_snapshot_arg(module, instr, 0);
+            if module.instr_op(instr) == Op::SliceIndex {
+                let source = module.instr_result(instr);
+                if shared.get(id) |address| {
+                    let reference_type = module.names.prefixed(var r, "&", source.type_name);
+                    reference = Value { name: address, type_name: reference_type };
+                } else {
+                    let index = index_snapshot_arg(module, instr, 1);
+                    reference = index_snapshot_address(var r, var scratch, var module, source, reference, index, false, var output);
+                }
+            }
             var projection = snapshot.first;
             while projections.get(projection) |at| {
                 projection = at.next;

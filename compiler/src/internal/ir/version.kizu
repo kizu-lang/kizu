@@ -7,9 +7,9 @@ fn version_limit() -> i64 {
     return 256;
 }
 
-pub fn version_loops_for_bounds_in_region(var r: mem::Region, var module: Module) -> void {
+fn version_loops_for_bounds_in_region(var r: mem::Region, var module: Module, candidates: array::Array<Function>) -> void {
     var index = 0;
-    while module.functions.get(index) |function| {
+    while candidates.get(index) |function| {
         index = index + 1;
         version_loops_in(var r, var module, function);
     }
@@ -98,6 +98,7 @@ struct VersionedLoop {
     start: Value,
     limit: Value,
     step: i64,
+    equality_stop: bool,
     checks: array::Array<BoundedCheck>,
     answered: map::Map<i64, bool>,
 }
@@ -137,6 +138,7 @@ fn versionable_loop(
         start: empty_value(),
         limit: empty_value(),
         step: 1,
+        equality_stop: false,
         checks: array::new<BoundedCheck>(var r),
         answered: map::new<i64, bool>(var r)
     };
@@ -154,13 +156,34 @@ fn (var self: VersionedLoop) qualifies(
     tree: DominatorTree,
     term: Terminator
 ) -> bool {
-    let body = self.split_entries(module, blocks, preds, tree, term) orelse return false;
+    var arms = term;
+    let test = block_last_definition(module, blocks.block_at(self.header), term.cond.name) orelse return false;
+    let op = module.instr_op(test);
+    let operand = module.instrs.at(test.node).operand;
+    if op == Op::Binary and module.names.is(operand, "==") {
+        arms.target = term.else_target;
+        arms.else_target = term.target;
+    }
+    self.exit = arms.else_target;
+    let body = self.split_entries(module, blocks, preds, tree, arms) orelse return false;
     if !self.collect_blocks(var r, module, blocks, tree, body) or !self.check_edges(module, blocks, tree) or
         !self.read_definitions(var r, module, blocks) or !self.find_counter(module, blocks) {
         return false;
     }
     self.find_checks(var r, module, blocks);
     return self.answered.len() > 0 and (!self.side_exits or self.exports_only_on_edges(module, blocks));
+}
+
+fn block_last_definition(module: Module, block: Block, name: Name) -> ?Instr {
+    var index = block_instr_count(module, block);
+    while index > 0 {
+        index = index - 1;
+        let instr = block_instr_at(module, block, index) orelse return null;
+        if same_name(module.instr_result(instr).name, name) {
+            return instr;
+        }
+    }
+    return null;
 }
 
 fn (var self: VersionedLoop) split_entries(
@@ -373,7 +396,8 @@ fn (var self: VersionedLoop) find_counter(module: Module, blocks: BlockIndex) ->
     let header_term = module.block_terminator(blocks.block_at(self.header));
     let cond = self.defs.get(name_id(header_term.cond.name)) orelse return false;
     let cond_node = module.instrs.at(cond.node);
-    if cond_node.op != Op::Binary or !module.names.is(cond_node.operand, "<") or cond_node.args.len() != 2 {
+    let equality = module.names.is(cond_node.operand, "==") or module.names.is(cond_node.operand, "!=");
+    if cond_node.op != Op::Binary or (!equality and !module.names.is(cond_node.operand, "<")) or cond_node.args.len() != 2 {
         return false;
     }
     let counted = cond_node.args.get_or_panic(0);
@@ -398,7 +422,7 @@ fn (var self: VersionedLoop) find_counter(module: Module, blocks: BlockIndex) ->
         }
         if same_name(incoming.block, latch) {
             let info = step_stride(module, self.defs, incoming.value) orelse return false;
-            if !same_name(info.from, counter_node.result.name) {
+            if !same_name(info.from, counter_node.result.name) or (equality and info.stride != 1) {
                 return false;
             }
             stride = info.stride;
@@ -409,6 +433,7 @@ fn (var self: VersionedLoop) find_counter(module: Module, blocks: BlockIndex) ->
     self.counter = counter_node.result.name;
     self.limit = limit;
     self.step = stride;
+    self.equality_stop = equality;
     return !is_empty(self.start.name) and !self.defines(self.start.name);
 }
 
@@ -1040,6 +1065,12 @@ fn (var self: VersionWriter) write_checks(
         var remaining_lengths = map::new<i64, Value>(var scratch);
         self.check_non_negative_in(var r, var scratch, var module, loop, current, loop.start, var checked_nonneg, var ok);
         let limit = self.hoist(var r, var module, loop, current, loop.limit);
+        let at_most = module.names.intern(var r, "<=");
+        if loop.equality_stop {
+            let ordered = self.fresh(var r, var module, "ordered", "bool");
+            add_new_instr(var r, var module, current, ordered, Op::Binary, at_most, empty_name(), 2, loop.start, limit);
+            self.and_ok(var r, var module, current, var ok, ordered);
+        }
         if loop.step > 1 {
             let max_limit = self.emit_const_i64(var r, var module, current, "smax", 9223372036854775807 - (loop.step - 1));
             let step_ok = self.fresh(var r, var module, "step", "bool");
@@ -1047,7 +1078,6 @@ fn (var self: VersionWriter) write_checks(
             add_new_instr(var r, var module, current, step_ok, Op::Binary, at_most, empty_name(), 2, limit, max_limit);
             self.and_ok(var r, var module, current, var ok, step_ok);
         }
-        let at_most = module.names.intern(var r, "<=");
         let at_least = module.names.intern(var r, ">=");
         let minus = module.names.intern(var r, "-");
         let divide = module.names.intern(var r, "/");

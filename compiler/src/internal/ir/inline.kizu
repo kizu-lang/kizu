@@ -24,10 +24,11 @@ struct CalleeShape {
     calls: bool,
     external_calls: i64,
     other_calls: bool,
+    scalar_ref_write: bool,
     eligible: bool,
 }
 
-pub fn inline_calls_in_region(var r: mem::Region, var module: Module, unlimited: bool) -> void {
+pub fn inline_calls_in_region(var r: mem::Region, var module: Module, unlimited: bool, promote_fields: bool) -> void {
     var functions = map::new<i64, Function>(var r);
     var index = 0;
     while module.functions.get(index) |function| {
@@ -39,10 +40,16 @@ pub fn inline_calls_in_region(var r: mem::Region, var module: Module, unlimited:
     let order = callee_first_order(var r, module, functions, var callers);
     var shapes = map::new<i64, CalleeShape>(var r);
     index = 0;
+    var field_helpers = false;
     while order.get(index) |function| {
         index = index + 1;
-        inline_into(var r, var module, function, functions, shapes, callers, unlimited);
-        let _ = shapes.put(var r, name_id(module.function_name(function)), callee_shape(module, function));
+        inline_into(var r, var module, function, functions, shapes, callers, unlimited, field_helpers);
+        var shape = callee_shape(module, function);
+        if promote_fields and scalar_helper_budget(shape) and has_mutable_struct_parameter(module, function) {
+            shape.scalar_ref_write = has_scalar_ref_write(module, function);
+            field_helpers = field_helpers or shape.scalar_ref_write;
+        }
+        let _ = shapes.put(var r, name_id(module.function_name(function)), shape);
     }
     return;
 }
@@ -170,19 +177,32 @@ fn inline_into(
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
     callers: map::Map<i64, Name>,
-    unlimited: bool
+    unlimited: bool,
+    field_helpers: bool
 ) -> void {
     var site = 0;
     var results = map::new<i64, Value>(var r);
     var constants = scalar_constants(var r, module, function);
     var constant_sites = constant_leaf_sites();
+    var loop_blocks = map::new<i64, bool>(var r);
+    if field_helpers and has_mutable_struct_parameter(module, function) {
+        loop_blocks = inline_loop_sites(var r, module, function, shapes);
+    }
+    let has_loop_sites = loop_blocks.len() > 0;
     var block_index = 0;
+    var continuation_in_loop = false;
     while inline_block_at(module, function, block_index) |block| {
+        let in_loop = has_loop_sites and (continuation_in_loop or loop_blocks.contains(name_id(module.block_name(block))));
+        continuation_in_loop = false;
         var advance = 1;
         var instr_index = 0;
         var split = false;
         while inline_instr_at(module, block, instr_index) |call| {
-            if inline_callee(module, function, call, functions, shapes, callers, constants, results, constant_sites, unlimited) |callee| {
+            if module.instr_op(call) != Op::Call {
+                instr_index = instr_index + 1;
+                continue;
+            }
+            if inline_callee(module, function, call, functions, shapes, callers, constants, results, constant_sites, unlimited, in_loop) |callee| {
                 if known_shape(module, shapes, callee).size > leaf_inline_limit() {
                     constant_sites = constant_sites - 1;
                 }
@@ -202,6 +222,7 @@ fn inline_into(
                     } else {
                         advance = split_at_inlined_call(var r, var site_r, var module, function, block_index, instr_index, callee, copier, var results, var constants);
                         split = true;
+                        continuation_in_loop = in_loop;
                     }
                 }
             } else {
@@ -217,6 +238,106 @@ fn inline_into(
         replace_function_values(var module, function, results);
     }
     return;
+}
+
+fn inline_loop_sites(
+    var r: mem::Region, module: Module, function: Function, shapes: map::Map<i64, CalleeShape>
+) -> map::Map<i64, bool> {
+    var sites = map::new<i64, i64>(var r);
+    if function_block_count(module, function) < 4 {
+        return map::new<i64, bool>(var r);
+    }
+    var index = 0;
+    while function_block_at(module, function, index) |block| {
+        index = index + 1;
+        var at = 0;
+        while block_instr_at(module, block, at) |instr| {
+            at = at + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Call {
+                if shapes.get(name_id(node.operand)) |shape| {
+                    if shape.scalar_ref_write {
+                        let _ = sites.put(var r, name_id(module.block_name(block)), index - 1);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if sites.len() == 0 {
+        return map::new<i64, bool>(var r);
+    }
+    region scratch(r) {
+        let blocks = block_index(var scratch, module, function);
+        let preds = block_predecessors(var scratch, module, function, blocks);
+        let tree = build_dominator_tree(var scratch, module, function, blocks, preds);
+        var header = 1;
+        var hot = map::new<i64, bool>(var r);
+        while header < blocks.len() {
+            region loop_r(scratch) {
+                if field_natural_loop(var loop_r, module, blocks, preds, tree, header) |loop| {
+                    if leading_inline_site(module, blocks, loop, sites) |name| {
+                        let _ = hot.put(var r, name, true);
+                    } else if single_inline_site(loop, sites) |name| {
+                        let _ = hot.put(var r, name, true);
+                    }
+                }
+            }
+            header = header + 1;
+        }
+        return move hot;
+    }
+}
+
+fn single_inline_site(loop: FieldLoop, sites: map::Map<i64, i64>) -> ?i64 {
+    var candidate: ?i64 = null;
+    var index = 0;
+    while sites.key_at(index) |name| {
+        index = index + 1;
+        let position = sites.get(name) orelse continue;
+        if loop.inside.contains(position) {
+            if candidate |_| {
+                return null;
+            }
+            candidate = name;
+        }
+    }
+    return candidate;
+}
+
+fn leading_inline_site(
+    module: Module, blocks: BlockIndex, loop: FieldLoop, sites: map::Map<i64, i64>
+) -> ?i64 {
+    var pos = loop.header;
+    var budget = 16;
+    while budget > 0 and loop.inside.contains(pos) {
+        budget = budget - 1;
+        let block = blocks.block_at(pos);
+        let name = name_id(blocks.name_at(pos));
+        if sites.contains(name) {
+            return name;
+        }
+        let term = module.block_terminator(block);
+        var target = term.target;
+        if term.op == TermOp::Branch {
+            let cond = block_last_definition(module, block, term.cond.name) orelse return null;
+            if module.instr_op(cond) != Op::Const {
+                return null;
+            }
+            if module.names.is(module.instrs.at(cond.node).immediate, "false") {
+                target = term.else_target;
+            }
+        } else if term.op != TermOp::Jump {
+            return null;
+        }
+        pos = blocks.position_of(target) orelse return null;
+    }
+    return null;
+}
+
+fn scalar_helper_budget(shape: CalleeShape) -> bool {
+    return shape.eligible and !shape.other_calls and shape.external_calls == 1 and
+        shape.size > inline_limit() and shape.size <= leaf_inline_limit();
 }
 
 fn inline_block_at(module: Module, function: Function, index: i64) -> ?Block {
@@ -459,10 +580,11 @@ fn inline_callee(
     constants: map::Map<i64, bool>,
     results: map::Map<i64, Value>,
     constant_sites: i64,
-    unlimited: bool
+    unlimited: bool,
+    in_loop: bool
 ) -> ?Function {
     let node = module.instrs.at(call.node);
-    if !is_empty(node.extern_abi) or node.op != Op::Call {
+    if !is_empty(node.extern_abi) {
         return null;
     }
     let caller_name = module.function_name(function);
@@ -493,6 +615,8 @@ fn inline_callee(
     if !shape.calls and constant_args and constant_sites > 0 {
         limit = constant_leaf_inline_limit();
     } else if !shape.calls {
+        limit = leaf_inline_limit();
+    } else if in_loop and shape.scalar_ref_write {
         limit = leaf_inline_limit();
     }
     if shape.size > limit and shape.size <= 128 and callee_node.blocks.len() <= 14 and
@@ -622,7 +746,9 @@ fn known_shape(module: Module, shapes: map::Map<i64, CalleeShape>, callee: Funct
 }
 
 fn callee_shape(module: Module, callee: Function) -> CalleeShape {
-    var shape = CalleeShape { size: 0, calls: false, external_calls: 0, other_calls: false, eligible: false };
+    var shape = CalleeShape {
+        size: 0, calls: false, external_calls: 0, other_calls: false, scalar_ref_write: false, eligible: false
+    };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
     let entry_name = module.block_name(entry);

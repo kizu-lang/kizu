@@ -1,0 +1,233 @@
+import std::array;
+import std::map;
+import std::mem;
+
+struct FieldLoop {
+    header: i64,
+    preheader: i64,
+    inside: map::Map<i64, bool>,
+}
+
+struct LoopField {
+    reference: Value,
+    name: Name,
+    type_name: Name,
+}
+
+fn has_mutable_struct_parameter(module: Module, function: Function) -> bool {
+    var index = 0;
+    while module.function_param(function, index) |param| {
+        index = index + 1;
+        if !module.names.starts_with(param.type_name, "&var ") {
+            continue;
+        }
+        let name = name_text(module.names, param.type_name);
+        let bytes = name.as_bytes();
+        let base = bytes[5..mem::len(bytes)];
+        if module.structs.at(base) |_| {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn has_scalar_ref_write(module: Module, function: Function) -> bool {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            if module.instr_op(instr) == Op::FieldRefSet {
+                let shape = field_shape(module, instr);
+                if shape.count == 2 and is_forward_scalar(module, shape.stored.type_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn promote_scan_fields_in_region(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, candidates: array::Array<Function>
+) -> void {
+    var index = 0;
+    while candidates.get(index) |function| {
+        index = index + 1;
+        if function_block_count(module, function) < 4 or !has_mutable_struct_parameter(module, function) or
+            !has_scalar_ref_write(module, function) {
+            continue;
+        }
+        region function_r(scratch) {
+            promote_loop_fields(var r, var function_r, var module, function);
+        }
+    }
+    return;
+}
+
+fn promote_loop_fields(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function
+) -> void {
+    let blocks = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    let order = reverse_postorder(var scratch, module, function, blocks);
+    let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
+    var header = 1;
+    while header < blocks.len() {
+        region loop_r(scratch) {
+            if field_natural_loop(var loop_r, module, blocks, preds, tree, header) |loop| {
+                if promoted_loop_field(module, function, blocks, loop) |field| {
+                    let defs = instr_definitions(var loop_r, module, function);
+                    if field_scan(var loop_r, module, blocks, loop, field, defs) |scan| {
+                        if scan_version_plan(var loop_r, module, function, blocks, loop) |plan| {
+                            rewrite_field_scan(var r, var loop_r, var module, blocks, preds, loop, plan, scan);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        header = header + 1;
+    }
+    return;
+}
+
+fn field_natural_loop(
+    var r: mem::Region, module: Module, blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>, tree: DominatorTree, header: i64
+) -> ?FieldLoop {
+    var pending = array::new<i64>(var r);
+    var preheader = -1;
+    var index = 0;
+    if preds.at(header) |incoming| {
+        while incoming.get(index) |pred| {
+            index = index + 1;
+            if tree.dominates(header, pred) {
+                pending.push(var r, pred);
+            } else {
+                if preheader >= 0 or module.block_terminator(blocks.block_at(pred)).op != TermOp::Jump {
+                    return null;
+                }
+                preheader = pred;
+            }
+        }
+    }
+    if pending.len() == 0 or preheader < 0 {
+        return null;
+    }
+    var inside = map::new<i64, bool>(var r);
+    let _ = inside.put(var r, header, true);
+    while pending.pop() |pos| {
+        if inside.contains(pos) {
+            continue;
+        }
+        if !tree.dominates(header, pos) {
+            return null;
+        }
+        let _ = inside.put(var r, pos, true);
+        if preds.at(pos) |parents| {
+            index = 0;
+            while parents.get(index) |parent| {
+                index = index + 1;
+                pending.push(var r, parent);
+            }
+        }
+    }
+    return FieldLoop { header: header, preheader: preheader, inside: move inside };
+}
+
+fn promoted_loop_field(module: Module, function: Function, blocks: BlockIndex, loop: FieldLoop) -> ?LoopField {
+    var pos = 0;
+    while pos < blocks.len() {
+        let block = blocks.block_at(pos);
+        let inside = loop.inside.contains(pos);
+        pos = pos + 1;
+        if !inside {
+            continue;
+        }
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            if module.instr_op(instr) != Op::FieldRefSet {
+                continue;
+            }
+            let shape = field_shape(module, instr);
+            if shape.count != 2 or !is_forward_scalar(module, shape.stored.type_name) {
+                continue;
+            }
+            var param_index = 0;
+            while module.function_param(function, param_index) |param| {
+                param_index = param_index + 1;
+                if same_name(param.name, shape.reference.name) and module.names.starts_with(param.type_name, "&var ") {
+                    let field = LoopField { reference: shape.reference, name: shape.operand, type_name: shape.stored.type_name };
+                    return field;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn (self: LoopField) access(module: Module, instr: Instr) -> FieldAccessKind {
+    let op = module.instr_op(instr);
+    if op != Op::FieldRef and op != Op::FieldRefSet {
+        return FieldAccessKind::Other;
+    }
+    let shape = field_shape(module, instr);
+    if !same_name(shape.reference.name, self.reference.name) or !same_name(shape.operand, self.name) {
+        return FieldAccessKind::Other;
+    }
+    if op == Op::FieldRef and shape.count == 1 and same_name(shape.result.type_name, self.type_name) {
+        return FieldAccessKind::Read;
+    }
+    if op == Op::FieldRefSet and shape.count == 2 and same_name(shape.stored.type_name, self.type_name) {
+        return FieldAccessKind::Write;
+    }
+    return FieldAccessKind::Other;
+}
+
+fn (self: LoopField) barrier(module: Module, instr: Instr) -> bool {
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::FieldRef and node.args.len() == 1 {
+        return !same_name(node.args.get_or_panic(0).name, self.reference.name);
+    }
+    if node.op == Op::FieldRefSet and node.args.len() == 2 {
+        let base = node.args.get_or_panic(0);
+        return !same_name(base.name, self.reference.name) or !is_forward_scalar(module, node.args.get_or_panic(1).type_name);
+    }
+    return match node.op {
+        Const => false,
+        Phi => false,
+        Id => false,
+        Unary => false,
+        Binary => false,
+        Cast => false,
+        SliceLen => false,
+        ErrorOk => false,
+        ErrorError => false,
+        ErrorHas => false,
+        ErrorValue => false,
+        ErrorCode => false,
+        OptNull => false,
+        OptSome => false,
+        OptHas => false,
+        OptValue => false,
+        _ => true,
+    };
+}
+
+fn (self: LoopField) load(var r: mem::Region, var module: Module, result: Value) -> Instr {
+    var node = blank_instr_in(var r, result, Op::FieldRef, self.name, empty_name());
+    node.args.push(var r, self.reference);
+    return Instr { node: module.instrs.add(var r, move node) };
+}
+
+fn (self: LoopField) store(var r: mem::Region, var module: Module, value: Value) -> Instr {
+    let void_type = module.names.intern(var r, "void");
+    let no_result = Value { name: empty_name(), type_name: void_type };
+    var node = blank_instr_in(var r, no_result, Op::FieldRefSet, self.name, empty_name());
+    node.args.push(var r, self.reference);
+    node.args.push(var r, value);
+    return Instr { node: module.instrs.add(var r, move node) };
+}

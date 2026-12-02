@@ -10,8 +10,9 @@ import std::mem;
 
 pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtarget::Target) -> ?diagnostic::Diagnostic {
     module.optimized = true;
+    let optimize_native = stdtarget::is_native(target) and !module.debug_info;
     if !module.debug_info {
-        inline_calls_in_region(var r, var module, stdtarget::evaluate(target, stdtarget::Predicate::IsGpu));
+        inline_calls_in_region(var r, var module, stdtarget::evaluate(target, stdtarget::Predicate::IsGpu), optimize_native);
     }
     eliminate_tail_recursion_in_region(var r, var module);
     propagate_constants(var r, var module);
@@ -20,42 +21,64 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
     }
     fold_constant_tables_in_region(var r, var module);
     forward_slot_reads_in_region(var r, var module);
-    let optimize_native = stdtarget::is_native(target) and !module.debug_info;
     region pass_r(r) {
-        var field_candidates = array::new<Function>(var pass_r);
-        var index_candidates = array::new<Function>(var pass_r);
-        var store_candidates = array::new<Function>(var pass_r);
-        copy_propagate(var pass_r, var module, optimize_native, var field_candidates, var index_candidates, var store_candidates);
-        forward_field_loads_in_region(var r, var module);
+        var work = OptimizerWork {
+            fields: array::new<Function>(var pass_r),
+            borrowed: array::new<Function>(var pass_r),
+            indexes: array::new<Function>(var pass_r),
+            stores: array::new<Function>(var pass_r),
+            forward: array::new<Function>(var pass_r),
+            bounds: array::new<Function>(var pass_r)
+        };
+        copy_propagate(var pass_r, var module, optimize_native, var work);
+        if optimize_native {
+            var index = 0;
+            while work.borrowed.get(index) |function| {
+                index = index + 1;
+                region function_r(pass_r) {
+                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::RefLoad);
+                }
+            }
+            promote_scan_fields_in_region(var r, var pass_r, var module, work.bounds);
+        }
         var index = 0;
-        while field_candidates.get(index) |function| {
+        while work.forward.get(index) |function| {
+            index = index + 1;
+            forward_field_loads_in(var r, var module, function);
+        }
+        index = 0;
+        while work.fields.get(index) |function| {
             index = index + 1;
             region function_r(pass_r) {
                 eliminate_common_subexpressions_in(var function_r, var module, function, true);
             }
         }
         index = 0;
-        while index_candidates.get(index) |function| {
+        while work.indexes.get(index) |function| {
             index = index + 1;
             region function_r(pass_r) {
-                narrow_index_projections(var r, var function_r, var module, function);
+                narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
             }
         }
         index = 0;
-        while store_candidates.get(index) |function| {
+        while work.stores.get(index) |function| {
             index = index + 1;
             region function_r(pass_r) {
                 scalarize_slice_store_updates(var r, var function_r, var module, function);
             }
         }
-    }
-    eliminate_bounds_checks_in_region(var r, var module);
-    simplify_branches_in_region(var r, var module);
-    if !module.debug_info {
-        thread_phi_branches(var r, var module);
-    }
-    if optimize_native {
-        version_loops_for_bounds_in_region(var r, var module);
+        index = 0;
+        while work.bounds.get(index) |function| {
+            index = index + 1;
+            eliminate_bounds_checks_in(var r, var module, function);
+        }
+        simplify_branches_in_region(var r, var module);
+        if !module.debug_info {
+            thread_phi_branches(var r, var module);
+        }
+        if optimize_native {
+            version_loops_for_bounds_in_region(var r, var module, work.bounds);
+        }
     }
     remove_empty_loops_in_region(var r, var module);
     if optimize_native {
@@ -74,9 +97,12 @@ pub fn reshape_for_engine_in_region(var r: mem::Region, var module: Module) -> v
     region pass_r(r) {
         eliminate_common_subexpressions_in_region(var pass_r, var module);
     }
-    eliminate_bounds_checks_in_region(var r, var module);
-    simplify_branches_in_region(var r, var module);
-    version_loops_for_bounds_in_region(var r, var module);
+    region pass_r(r) {
+        var candidates = array::new<Function>(var pass_r);
+        eliminate_bounds_checks_in_region(var r, var pass_r, var module, var candidates);
+        simplify_branches_in_region(var r, var module);
+        version_loops_for_bounds_in_region(var r, var module, candidates);
+    }
     simplify_branches_in_region(var r, var module);
     rotate_loops_in_region(var r, var module);
     constant_fold(var r, var module);
@@ -208,19 +234,28 @@ fn group_phis(var r: mem::Region, var module: Module, function: Function) -> voi
     return;
 }
 
-fn copy_propagate(
-    var r: mem::Region, var module: Module, collect_fields: bool, var field_candidates: array::Array<Function>,
-    var index_candidates: array::Array<Function>, var store_candidates: array::Array<Function>
-) -> void {
+struct OptimizerWork {
+    fields: array::Array<Function>,
+    borrowed: array::Array<Function>,
+    indexes: array::Array<Function>,
+    stores: array::Array<Function>,
+    forward: array::Array<Function>,
+    bounds: array::Array<Function>,
+}
+
+fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, var work: OptimizerWork) -> void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
         region scratch(r) {
             var copies = map::new<i64, Value>(var scratch);
             var fields = 0;
+            var borrowed = false;
             var indexes = false;
             var stores = false;
             var updates = false;
+            var forward = false;
+            var bounds = false;
             var block_index = 0;
             while function_block_at(module, function, block_index) |block| {
                 block_index = block_index + 1;
@@ -228,6 +263,12 @@ fn copy_propagate(
                 while block_instr_at(module, block, instr_index) |instr| {
                     instr_index = instr_index + 1;
                     let op = module.instr_op(instr);
+                    if !forward and is_forwardable_read(module, instr, op) {
+                        forward = true;
+                    }
+                    if !bounds and is_bounds_work(op) {
+                        bounds = true;
+                    }
                     if copies.len() != 0 {
                         replace_args(var module, instr, copies);
                     }
@@ -238,11 +279,12 @@ fn copy_propagate(
                             fields = fields + 1;
                         } else if op == Op::FieldSet {
                             updates = true;
-                        } else if op == Op::SliceIndex and !indexes {
+                        } else if (op == Op::SliceIndex and !indexes) or (op == Op::RefLoad and !borrowed) {
                             let spelled = name_text(module.names, module.instr_result(instr).type_name);
                             let bytes = spelled.as_bytes();
                             if module.structs.at(bytes) |_| {
-                                indexes = true;
+                                indexes = indexes or op == Op::SliceIndex;
+                                borrowed = borrowed or op == Op::RefLoad;
                             }
                         } else if op == Op::SliceStore and !stores {
                             stores = store_scalar_layout(module, index_snapshot_arg(module, instr, 2).type_name);
@@ -254,13 +296,22 @@ fn copy_propagate(
                 }
             }
             if stores and updates {
-                store_candidates.push(var r, function);
+                work.stores.push(var r, function);
             }
             if fields > 0 and indexes {
-                index_candidates.push(var r, function);
+                work.indexes.push(var r, function);
+            }
+            if fields > 0 and borrowed and has_mutable_struct_parameter(module, function) {
+                work.borrowed.push(var r, function);
             }
             if fields == 2 {
-                field_candidates.push(var r, function);
+                work.fields.push(var r, function);
+            }
+            if forward {
+                work.forward.push(var r, function);
+            }
+            if bounds {
+                work.bounds.push(var r, function);
             }
         }
     }
