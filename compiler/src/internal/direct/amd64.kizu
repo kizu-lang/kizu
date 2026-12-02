@@ -446,27 +446,38 @@ fn term_uses(func: MFunction, block: MBlock) -> i64 {
 fn machine_liveness(var mem_r: mem::Region, func: MFunction, var live_in: array::Array<i64>, var buf: array::Array<i64>) -> void {
     live_in.clear(mem::page_allocator());
     let count = func.blocks.len();
-    for 0..count |_index| {
-        live_in.push(var mem_r, 0);
+    var uses = array::new<i64>(var mem_r);
+    var defs = array::new<i64>(var mem_r);
+    live_in.reserve(var mem_r, count);
+    uses.reserve(var mem_r, count);
+    defs.reserve(var mem_r, count);
+    var b = 0;
+    while func.blocks.at(b) |block| {
+        b = b + 1;
+        var used = term_uses(func, block);
+        var defined = 0;
+        var index = block.insts.len() - 1;
+        while index >= 0 {
+            if block.insts.at(index) |inst| {
+                let written = machine_defs(inst);
+                defined = defined | written;
+                used = (used & ~written) | machine_uses(var mem_r, inst, func.copies, var buf);
+            }
+            index = index - 1;
+        }
+        uses.push(var mem_r, used);
+        defs.push(var mem_r, defined);
+        live_in.push(var mem_r, used);
     }
     var changed = true;
     while changed {
         changed = false;
-        var b = count - 1;
+        b = count - 1;
         while b >= 0 {
-            if func.blocks.at(b) |block| {
-                var live = block_live_out(func, b, live_in) | term_uses(func, block);
-                var index = block.insts.len() - 1;
-                while index >= 0 {
-                    if block.insts.at(index) |inst| {
-                        live = (live & ~machine_defs(inst)) | machine_uses(var mem_r, inst, func.copies, var buf);
-                    }
-                    index = index - 1;
-                }
-                if live != live_in.get_or_panic(b) {
-                    live_in[b] = live;
-                    changed = true;
-                }
+            let live = uses.get_or_panic(b) | (block_live_out(func, b, live_in) & ~defs.get_or_panic(b));
+            if live != live_in.get_or_panic(b) {
+                live_in[b] = live;
+                changed = true;
             }
             b = b - 1;
         }
@@ -1485,14 +1496,28 @@ fn (self: Amd) add_imm(var mem_r: mem::Region, var out: Out, rd: i64, rn: i64, v
 }
 
 fn (var self: Amd) branch_mem_compare(var mem_r: mem::Region, var out: Out, func: MFunction, load: MInst, cmp: MInst, cond: Cond) -> bool {
-    if (load.op != MOp::Load and load.op != MOp::LoadIdx) or load.rd < 0 or load.rd >= 30 or
-        cmp.op != MOp::CmpImm or cmp.rn != load.rd or !fits_i32(cmp.imm) {
+    if (load.op != MOp::Load and load.op != MOp::LoadIdx) or load.rd < 0 or load.rd >= 30 {
         return false;
     }
-    if load.width != 8 {
-        if (cond != Cond::Eq and cond != Cond::Ne) or load.signed or cmp.imm < 0 or cmp.imm >= (1 << (8 * load.width)) {
+    let memory_on_left = cmp.rn == load.rd;
+    var other = cmp.rn;
+    if cmp.op == MOp::CmpImm {
+        if !memory_on_left or !fits_i32(cmp.imm) {
             return false;
         }
+        if load.width != 8 and ((cond != Cond::Eq and cond != Cond::Ne) or load.signed or
+            cmp.imm < 0 or cmp.imm >= (1 << (8 * load.width))) {
+            return false;
+        }
+    } else if cmp.op == MOp::Cmp {
+        if memory_on_left {
+            other = cmp.rm;
+        }
+        if load.width != 8 or (!memory_on_left and cmp.rm != load.rd) or other < 0 or other >= 30 or other == load.rd {
+            return false;
+        }
+    } else {
+        return false;
     }
     var at = self.mem(func, load.rn, load.imm, load.slot);
     if load.op == MOp::LoadIdx {
@@ -1507,7 +1532,13 @@ fn (var self: Amd) branch_mem_compare(var mem_r: mem::Region, var out: Out, func
     }
     self.zf = 0 - 1;
     self.fcmp = 0;
-    out.obj.x86_cmp_mem_imm(var mem_r, cmp.imm, self.number(at.base), self.number_or_none(at.index), at.shift, at.disp, load.width);
+    if cmp.op == MOp::CmpImm {
+        out.obj.x86_cmp_mem_imm(var mem_r, cmp.imm, self.number(at.base), self.number_or_none(at.index), at.shift, at.disp, load.width);
+    } else if memory_on_left {
+        self.rm(var mem_r, var out, "cmpq", other, at);
+    } else {
+        self.mr(var mem_r, var out, "cmpq", at, other);
+    }
     return true;
 }
 
