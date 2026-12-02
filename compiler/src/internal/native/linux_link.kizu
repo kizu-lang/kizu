@@ -1,0 +1,201 @@
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
+import std::array;
+import std::fs;
+import std::mem;
+import std::path;
+import std::process;
+import std::string;
+
+fn linux_link_command(
+    io: Io,
+    var r: mem::Region,
+    output: []u8,
+    options: Options,
+    arm64: bool,
+    relocatable: bool,
+    objects: array::Array<string::String>,
+    var command: array::Array<string::String>
+) -> Error!?diagnostic::Diagnostic {
+    var linker = string::new(var r);
+    if !try find_on_path(io, var r, "ld.lld", false, var linker) and
+        !try find_on_path(io, var r, "ld", false, var linker) {
+        return fail_parts(var r, "native error: Linux linking requires ld.lld or ld in PATH", "", "");
+    }
+    command.push(var r, move linker);
+    append_copy(var r, var command, "-m");
+    append_copy(var r, var command, if arm64 { "aarch64linux" } else { "elf_x86_64" });
+    append_copy(var r, var command, "-o");
+    append_copy(var r, var command, output);
+    if relocatable {
+        append_copy(var r, var command, "-r");
+        append_args(var r, objects, var command);
+        return null;
+    }
+
+    let root = process::env("KIZU_SYSROOT") orelse "/";
+    let multiarch = if arm64 { "aarch64-linux-gnu" } else { "x86_64-linux-gnu" };
+    let redhat = if arm64 { "aarch64-redhat-linux" } else { "x86_64-redhat-linux" };
+    var crt = string::new(var r);
+    var loader = string::new(var r);
+    try linux_libc(io, var r, root, multiarch, arm64, var crt, var loader);
+    if crt.len() == 0 or loader.len() == 0 {
+        return fail_parts(var r, "native error: Linux glibc startup objects or dynamic loader not found under ", root,
+            "; set KIZU_SYSROOT to a glibc development sysroot");
+    }
+    if !mem::equal_bytes(root, "/") {
+        append_joined_arg(var r, "--sysroot=", root, var command);
+    }
+    let crt_dir = crt.as_bytes();
+    let loader_path = loader.as_bytes();
+    let pie = try has_file(io, var r, crt_dir, "Scrt1.o");
+    if pie {
+        append_copy(var r, var command, "-pie");
+    }
+    append_copy(var r, var command, "--dynamic-linker");
+    append_copy(var r, var command, loader_path);
+    append_copy(var r, var command, "--eh-frame-hdr");
+    append_copy(var r, var command, "-z");
+    append_copy(var r, var command, "noexecstack");
+    append_prefixed(var r, "-L", options.library_search, var command);
+    append_joined_arg(var r, "-L", crt_dir, var command);
+    if mem::starts_with(loader_path, "/nix/store/") {
+        append_copy(var r, var command, "-rpath");
+        append_copy(var r, var command, path::dirname(loader_path));
+    }
+    append_file_arg(var r, crt_dir, if pie { "Scrt1.o" } else { "crt1.o" }, var command);
+    append_file_arg(var r, crt_dir, "crti.o", var command);
+    let begin = if pie { "crtbeginS.o" } else { "crtbegin.o" };
+    let end = if pie { "crtendS.o" } else { "crtend.o" };
+    var gcc = string::new(var r);
+    let gcc_root = fsutil::path_join(var r, root, "usr/lib/gcc");
+    let gcc_root_bytes = gcc_root.as_bytes();
+    if !try gcc_crt(io, var r, gcc_root_bytes, multiarch, begin, end, var gcc) {
+        try gcc_crt(io, var r, gcc_root_bytes, redhat, begin, end, var gcc);
+    }
+    let gcc_dir = gcc.as_bytes();
+    if gcc.len() > 0 {
+        append_file_arg(var r, gcc_dir, begin, var command);
+    }
+    append_args(var r, objects, var command);
+    append_prefixed(var r, "-l", options.libraries, var command);
+    append_runtime_library(var r, options, "pthread", "-lpthread", var command);
+    append_runtime_library(var r, options, "m", "-lm", var command);
+    if gcc.len() > 0 and try has_file(io, var r, gcc_dir, "libgcc.a") {
+        append_file_arg(var r, gcc_dir, "libgcc.a", var command);
+    }
+    append_runtime_library(var r, options, "c", "-lc", var command);
+    if gcc.len() > 0 {
+        append_file_arg(var r, gcc_dir, end, var command);
+    }
+    append_file_arg(var r, crt_dir, "crtn.o", var command);
+    return null;
+}
+
+fn linux_libc(
+    io: Io, var r: mem::Region, root: []u8, multiarch: []u8, arm64: bool,
+    var crt: string::String, var loader: string::String
+) -> Error!void {
+    let interpreter = if arm64 { "/lib/ld-linux-aarch64.so.1" } else { "/lib64/ld-linux-x86-64.so.2" };
+    if mem::equal_bytes(root, "/") {
+        if process::env("NIX_CC") |nix_cc| {
+            if try nix_libc(io, var r, nix_cc, path::basename(interpreter), var crt, var loader) {
+                return;
+            }
+        }
+    }
+    let usr_lib = fsutil::path_join(var r, root, "usr/lib");
+    let usr_lib_bytes = usr_lib.as_bytes();
+    let multi = fsutil::path_join(var r, usr_lib_bytes, multiarch);
+    let multi_bytes = multi.as_bytes();
+    let usr_lib64 = fsutil::path_join(var r, root, "usr/lib64");
+    let usr_lib64_bytes = usr_lib64.as_bytes();
+    if try is_libc_dir(io, var r, multi_bytes) {
+        crt.append_string(var r, multi);
+    } else if try is_libc_dir(io, var r, usr_lib64_bytes) {
+        crt.append_string(var r, usr_lib64);
+    } else if try is_libc_dir(io, var r, usr_lib_bytes) {
+        crt.append_string(var r, usr_lib);
+    }
+    if try has_file(io, var r, root, interpreter) {
+        loader.append_bytes(var r, interpreter);
+    }
+    return;
+}
+
+fn is_libc_dir(io: Io, var r: mem::Region, dir: []u8) -> Error!bool {
+    return try has_file(io, var r, dir, "crti.o") and
+        try has_file(io, var r, dir, "crtn.o") and
+        try has_file(io, var r, dir, "libc.so") and
+        (try has_file(io, var r, dir, "Scrt1.o") or try has_file(io, var r, dir, "crt1.o"));
+}
+
+fn nix_libc(io: Io, var r: mem::Region, nix_cc: []u8, interpreter: []u8, var crt: string::String, var loader: string::String) -> Error!bool {
+    let orig = fsutil::path_join(var r, nix_cc, "nix-support/orig-libc");
+    let orig_path = orig.as_bytes();
+    if !try fs::exists(io, orig_path) {
+        return false;
+    }
+    let libc = try fsutil::read_file(io, var r, orig_path, mem::Limit::Unlimited);
+    let libc_bytes = libc.as_bytes();
+    let lib = fsutil::path_join(var r, trim_tool_line(libc_bytes), "lib");
+    let lib_bytes = lib.as_bytes();
+    let dynamic = fsutil::path_join(var r, lib_bytes, interpreter);
+    let loader_bytes = dynamic.as_bytes();
+    if !try is_libc_dir(io, var r, lib_bytes) or !try fs::exists(io, loader_bytes) {
+        return false;
+    }
+    crt.append_string(var r, lib);
+    loader.append_bytes(var r, loader_bytes);
+    return true;
+}
+
+fn trim_tool_line(bytes: []u8) -> []u8 {
+    var end = mem::len(bytes);
+    while end > 0 and is_space_end(bytes[end - 1]) {
+        end = end - 1;
+    }
+    return bytes[0..end];
+}
+
+fn gcc_crt(
+    io: Io, var r: mem::Region, base: []u8, triple: []u8, begin: []u8, end: []u8,
+    var out: string::String
+) -> Error!bool {
+    let root = fsutil::path_join(var r, base, triple);
+    let bytes = root.as_bytes();
+    if !try fs::exists(io, bytes) {
+        return false;
+    }
+    let dirs = try fs::list_dir(var r, io, bytes);
+    var index = 0;
+    var best = string::new(var r);
+    while dirs.at(index) |entry| {
+        index = index + 1;
+        let dir = entry.path.as_bytes();
+        if entry.is_dir and prefer_tool_version(dir, best) and
+            try has_file(io, var r, dir, begin) and try has_file(io, var r, dir, end) {
+            best = string::from_bytes(var r, dir);
+        }
+    }
+    out.append_string(var r, best);
+    return best.len() > 0;
+}
+
+fn prefer_tool_version(candidate: []u8, version: string::String) -> bool {
+    let current = version.as_bytes();
+    let next = tool_major_version(candidate);
+    let best = tool_major_version(current);
+    return next > best or (next == best and mem::compare(candidate, current) > 0);
+}
+
+fn tool_major_version(dir: []u8) -> i64 {
+    let name = path::basename(dir);
+    var major = 0;
+    var index = 0;
+    while index < mem::len(name) and index < 4 and name[index] >= '0' and name[index] <= '9' {
+        major = major * 10 + cast<i64>(name[index] - '0');
+        index = index + 1;
+    }
+    return major;
+}

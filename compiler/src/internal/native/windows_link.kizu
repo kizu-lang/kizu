@@ -1,0 +1,199 @@
+import compiler::internal::buildcache;
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
+import std::array;
+import std::fs;
+import std::mem;
+import std::path;
+import std::process;
+import std::string;
+
+fn windows_link_command(
+    io: Io,
+    var r: mem::Region,
+    output: []u8,
+    pdb_name: []u8,
+    options: Options,
+    relocatable: bool,
+    objects: array::Array<string::String>,
+    var command: array::Array<string::String>
+) -> Error!?diagnostic::Diagnostic {
+    if relocatable {
+        return fail_parts(var r, "native error: lld-link cannot combine relocatable COFF objects; use --emit unit-obj", "", "");
+    }
+    var windows = false;
+    comptime if std::target::is_windows() {
+        windows = true;
+    }
+    let linker_name = if windows { "lld-link.exe" } else { "lld-link" };
+    var root = string::new(var r);
+    if process::env("KIZU_MINGW_ROOT") |override| {
+        let absolute = try fsutil::absolute(io, var r, override);
+        root.append_string(var r, absolute);
+    } else {
+        let marker = "x86_64-w64-mingw32-ld";
+        var target_linker_path = string::new(var r);
+        if try find_on_path(io, var r, marker, windows, var target_linker_path) {
+            let target_linker_bytes = target_linker_path.as_bytes();
+            root.append_bytes(var r, path::dirname(path::dirname(target_linker_bytes)));
+        }
+    }
+    if root.len() == 0 {
+        return fail_parts(var r, "native error: llvm-mingw sysroot not found; set KIZU_MINGW_ROOT", "", "");
+    }
+    let root_bytes = root.as_bytes();
+    let bin = fsutil::path_join(var r, root_bytes, "bin");
+    let bin_bytes = bin.as_bytes();
+    if try has_file(io, var r, bin_bytes, linker_name) {
+        append_file_arg(var r, bin_bytes, linker_name, var command);
+    } else {
+        let lld = if windows { "ld.lld.exe" } else { "ld.lld" };
+        if !try has_file(io, var r, bin_bytes, lld) {
+            return fail_parts(var r, "native error: llvm-mingw linker missing in ", bin_bytes, "");
+        }
+        append_file_arg(var r, bin_bytes, lld, var command);
+        append_copy(var r, var command, "-flavor");
+        append_copy(var r, var command, "link");
+    }
+    let lib = fsutil::path_join(var r, root_bytes, "x86_64-w64-mingw32/lib");
+    let lib_bytes = lib.as_bytes();
+    if !try has_file(io, var r, lib_bytes, "crt2.o") or
+        !try has_file(io, var r, lib_bytes, "crtbegin.o") or
+        !try has_file(io, var r, lib_bytes, "crtend.o") {
+        return fail_parts(var r, "native error: llvm-mingw startup objects missing in ", lib_bytes, "");
+    }
+    var builtins = string::new(var r);
+    if !try mingw_builtins(io, var r, root_bytes, var builtins) {
+        return fail_parts(var r, "native error: llvm-mingw compiler-rt builtins missing in ", root_bytes, "");
+    }
+    append_copy(var r, var command, "/lldmingw");
+    append_copy(var r, var command, "/machine:x64");
+    append_copy(var r, var command, "/subsystem:console");
+    append_copy(var r, var command, "/entry:mainCRTStartup");
+    append_copy(var r, var command, "/stack:8388608");
+    append_copy(var r, var command, "/timestamp:0");
+    append_joined_arg(var r, "/out:", output, var command);
+    if options.debug_info {
+        append_copy(var r, var command, "/debug");
+        let sidecar = buildcache::sidecar_path(var r, output, ".pdb");
+        let sidecar_bytes = sidecar.as_bytes();
+        append_joined_arg(var r, "/pdb:", sidecar_bytes, var command);
+        var reference = string::from_bytes(var r, path::basename(pdb_name));
+        reference.append_bytes(var r, ".pdb");
+        let reference_bytes = reference.as_bytes();
+        append_joined_arg(var r, "/pdbaltpath:", reference_bytes, var command);
+    }
+    append_file_arg(var r, lib_bytes, "crt2.o", var command);
+    append_file_arg(var r, lib_bytes, "crtbegin.o", var command);
+    append_args(var r, objects, var command);
+
+    var index = 0;
+    while options.libraries.at(index) |library| {
+        index = index + 1;
+        let name = library.as_bytes();
+        var file = string::new(var r);
+        if !try mingw_library(io, var r, options.library_search, lib_bytes, name, var file) {
+            return fail_parts(var r, "native error: Windows library not found: ", name, "");
+        }
+        command.push(var r, move file);
+    }
+    append_file_arg(var r, lib_bytes, "libm.a", var command);
+    append_file_arg(var r, lib_bytes, "libpthread.a", var command);
+    append_file_arg(var r, lib_bytes, "libws2_32.a", var command);
+    append_file_arg(var r, lib_bytes, "libbcrypt.a", var command);
+    append_file_arg(var r, lib_bytes, "libmingw32.a", var command);
+    command.push(var r, move builtins);
+    append_file_arg(var r, lib_bytes, "libunwind.a", var command);
+    append_file_arg(var r, lib_bytes, "libmoldname.a", var command);
+    append_file_arg(var r, lib_bytes, "libmingwex.a", var command);
+    append_file_arg(var r, lib_bytes, "libmsvcrt.a", var command);
+    append_file_arg(var r, lib_bytes, "libadvapi32.a", var command);
+    append_file_arg(var r, lib_bytes, "libshell32.a", var command);
+    append_file_arg(var r, lib_bytes, "libuser32.a", var command);
+    append_file_arg(var r, lib_bytes, "libkernel32.a", var command);
+    append_file_arg(var r, lib_bytes, "crtend.o", var command);
+    return null;
+}
+
+fn mingw_builtins(io: Io, var r: mem::Region, root: []u8, var out: string::String) -> Error!bool {
+    let base = fsutil::path_join(var r, root, "lib/clang");
+    let base_bytes = base.as_bytes();
+    if !try fs::exists(io, base_bytes) {
+        return false;
+    }
+    let versions = try fs::list_dir(var r, io, base_bytes);
+    var index = 0;
+    var best = string::new(var r);
+    let archive = "lib/windows/libclang_rt.builtins-x86_64.a";
+    while versions.at(index) |entry| {
+        index = index + 1;
+        let dir = entry.path.as_bytes();
+        if entry.is_dir and prefer_tool_version(dir, best) and try has_file(io, var r, dir, archive) {
+            best = string::from_bytes(var r, dir);
+        }
+    }
+    if best.len() == 0 {
+        return false;
+    }
+    let best_bytes = best.as_bytes();
+    let file = fsutil::path_join(var r, best_bytes, archive);
+    out.append_string(var r, file);
+    return true;
+}
+
+fn mingw_library(
+    io: Io, var r: mem::Region, search: array::Array<string::String>, system: []u8,
+    name: []u8, var out: string::String
+) -> Error!bool {
+    var archive = string::from_bytes(var r, "lib");
+    archive.append_bytes(var r, name);
+    archive.append_bytes(var r, ".a");
+    let archive_bytes = archive.as_bytes();
+    var library = string::from_bytes(var r, name);
+    library.append_bytes(var r, ".lib");
+    let library_bytes = library.as_bytes();
+    var index = 0;
+    while search.at(index) |item| {
+        index = index + 1;
+        let dir = item.as_bytes();
+        if try find_mingw_library(io, var r, dir, archive_bytes, library_bytes, var out) {
+            return true;
+        }
+    }
+    return find_mingw_library(io, var r, system, archive_bytes, library_bytes, var out);
+}
+
+fn find_mingw_library(
+    io: Io, var r: mem::Region, dir: []u8, archive: []u8, library: []u8, var out: string::String
+) -> Error!bool {
+    let name = if try has_file(io, var r, dir, archive) { archive } else { library };
+    if !try has_file(io, var r, dir, name) {
+        return false;
+    }
+    let file = fsutil::path_join(var r, dir, name);
+    out.append_string(var r, file);
+    return true;
+}
+
+fn append_windows_response_word(var r: mem::Region, var out: string::String, bytes: []u8) -> void {
+    out.append_byte(var r, '"');
+    var backslashes = 0;
+    for 0..mem::len(bytes) |index| {
+        let byte = bytes[index];
+        if byte == '\\' {
+            backslashes = backslashes + 1;
+            continue;
+        }
+        let escapes = if byte == '"' { backslashes * 2 + 1 } else { backslashes };
+        for 0..escapes |_escape| {
+            out.append_byte(var r, '\\');
+        }
+        backslashes = 0;
+        out.append_byte(var r, byte);
+    }
+    for 0..backslashes * 2 |_escape| {
+        out.append_byte(var r, '\\');
+    }
+    out.append_byte(var r, '"');
+    return;
+}

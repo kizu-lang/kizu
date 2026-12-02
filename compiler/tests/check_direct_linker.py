@@ -1,0 +1,91 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def restrict_clang(driver, directory, env):
+    real = shutil.which(driver)
+    if real is None:
+        raise RuntimeError(f"{driver} is required to compile the native runtime")
+    shim = directory / driver
+    shim.write_text(
+        f"#!{sys.executable}\n"
+        "import os, shlex, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args != ['--version']:\n"
+        "    if len(args) == 1 and args[0].startswith('@'):\n"
+        "        words = shlex.split(Path(args[0][1:]).read_text())\n"
+        "    else:\n"
+        "        words = args\n"
+        "    if '-c' not in words or not any(Path(w).name == 'runtime.c' for w in words):\n"
+        "        sys.exit('direct backend passed a non-runtime command to clang')\n"
+        f"os.execv({real!r}, [{real!r}, *args])\n",
+        encoding="utf-8",
+    )
+    shim.chmod(0o755)
+    env["PATH"] = os.pathsep.join([str(directory), env["PATH"]])
+
+
+def verify(kizu, cross_windows):
+    host = platform.system()
+    windows = host == "Windows" or cross_windows
+    target = ["--triple", "x86_64-w64-windows-gnu"] if cross_windows else []
+    expected = (
+        {"lld-link", "lld-link.exe"} if windows else
+        {"ld"} if host == "Darwin" else {"ld", "ld.lld"}
+    )
+    with tempfile.TemporaryDirectory(prefix="kizu-direct-link-") as scratch:
+        root = Path(scratch)
+        env = os.environ | {
+            "KIZU_LIB_DIR": str(REPO / "lib" / "kizu"),
+            "KIZU_CACHE_DIR": str(root / "cache"),
+        }
+        if host != "Windows":
+            restrict_clang("x86_64-w64-mingw32-clang" if windows else "clang", root, env)
+        source = root / "hello direct.kizu"
+        source.write_text('fn main() { print("hello direct"); }\n', encoding="utf-8")
+        for name, mode in (("default", []), ("optimized", ["--opt"]), ("debug", ["-g"])):
+            output = root / (name + " direct" + (".exe" if windows else ""))
+            subprocess.run(
+                [kizu, "build", "--target", "native", "--backend", "direct",
+                 *target, *mode, "-o", str(output), str(source)],
+                env=env, check=True,
+            )
+            metadata = Path(str(output) + ".kizu-build.json")
+            command = json.loads(metadata.read_text(encoding="utf-8"))["command"]
+            linker = Path(command[0]).name
+            explicit_coff = windows and linker in {"ld.lld", "ld.lld.exe"} and command[1:3] == ["-flavor", "link"]
+            if linker not in expected and not explicit_coff:
+                raise RuntimeError(f"unexpected direct linker: {command[0]}")
+            if output.stat().st_size == 0:
+                raise RuntimeError(f"empty executable: {output}")
+            if not cross_windows:
+                result = subprocess.run([output], capture_output=True, text=True, check=True)
+                if result.stdout != "hello direct\n":
+                    raise RuntimeError(f"unexpected output: {result.stdout!r}")
+            if name == "debug" and windows:
+                subprocess.run(
+                    ["llvm-pdbutil", "dump", "--summary", str(output) + ".pdb"],
+                    check=True, stdout=subprocess.DEVNULL,
+                )
+            elif name == "debug" and host == "Darwin":
+                subprocess.run(["dwarfdump", "--verify", str(output) + ".dSYM"], check=True)
+    print("direct platform linker: ok")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("kizu", type=Path)
+    parser.add_argument("--cross-windows", action="store_true")
+    args = parser.parse_args()
+    verify(str(args.kizu.resolve()), args.cross_windows)
