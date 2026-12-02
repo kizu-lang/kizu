@@ -212,6 +212,112 @@ fn add_unique_vreg(var mem_r: mem::Region, var list: array::Array<i64>, reg: i64
     return;
 }
 
+fn widen_repeated_stores(var mem_r: mem::Region, var func: MFunction, entry: i64, var insts: array::Array<MInst>, const_valid: array::Array<bool>, const_val: array::Array<i64>) -> void {
+    let count = insts.len();
+    if count != 4 and count != 8 and count != 16 {
+        return;
+    }
+    let width = min(count, 8);
+    let first = insts.get_or_panic(0);
+    if first.op != MOp::Store or first.width != 1 or first.slot >= 0 {
+        return;
+    }
+    for 1..count |i| {
+        let next = insts.get_or_panic(i);
+        if next.op != MOp::Store or next.width != 1 or next.slot >= 0 or
+            next.rn != first.rn or next.rd != first.rd or next.imm != first.imm + i {
+            return;
+        }
+    }
+    var data = reg_zr();
+    if !is_zr(first.rd) {
+        if !is_vreg(first.rd) {
+            return;
+        }
+        let index = first.rd - first_vreg();
+        if !(const_valid.get(index) orelse false) {
+            return;
+        }
+        let byte = const_val.get_or_panic(index) & 255;
+        if byte != 0 {
+            data = func.new_vreg();
+            var repeated = blank(MOp::MovImm);
+            repeated.rd = data;
+            repeated.imm = wrapping_mul(byte, 0x0101010101010101);
+            if width == 4 {
+                repeated.imm = repeated.imm & 0xffffffff;
+            }
+            func.emit(var mem_r, entry, repeated);
+        }
+    }
+    var wide = first;
+    wide.rd = data;
+    wide.width = width;
+    insts[0] = wide;
+    if count > width {
+        wide.imm = wide.imm + width;
+        insts[1] = wide;
+    }
+    if insts.truncate(mem::page_allocator(), count / width) {} else |_| {}
+}
+
+fn unroll_binary(var mem_r: mem::Region, var func: MFunction, block: i64, op: MOp, left: i64, right: i64) -> i64 {
+    let dest = func.new_vreg();
+    var inst = blank(op);
+    inst.rd = dest;
+    inst.rn = left;
+    inst.rm = right;
+    func.emit(var mem_r, block, inst);
+    return dest;
+}
+
+fn store_group(var mem_r: mem::Region, var func: MFunction, start: i64, loop: i64, tail: i64, store: MInst, stride: i64, iv: i64, bound: i64, count: i64) -> void {
+    let step = unroll_binary(var mem_r, var func, start, MOp::Add, stride, stride);
+    let shift = power_of_two(count);
+    let group = func.new_vreg();
+    var scale = blank(MOp::LslImm);
+    scale.rd = group;
+    scale.rn = stride;
+    scale.imm = shift;
+    func.emit(var mem_r, start, scale);
+    let diff = unroll_binary(var mem_r, var func, start, MOp::Sub, bound, iv);
+    let before = func.new_vreg();
+    func.emit(var mem_r, start, emit_step_imm_inst(before, diff, -1));
+    let whole = unroll_binary(var mem_r, var func, start, MOp::UDiv, before, group);
+    let remaining = func.new_vreg();
+    func.emit(var mem_r, start, emit_step_imm_inst(remaining, whole, 1));
+    let ptr = unroll_binary(var mem_r, var func, start, MOp::Add, store.rn, iv);
+    func.end(start, Term::Jump, Cond::Eq, reg_none(), loop, -1);
+    var at = ptr;
+    for 0..count / 2 |_pair| {
+        var first = store;
+        first.op = MOp::Store;
+        first.rn = at;
+        first.rm = reg_none();
+        func.emit(var mem_r, loop, first);
+        var second = store;
+        second.rn = at;
+        second.rm = stride;
+        func.emit(var mem_r, loop, second);
+        at = unroll_binary(var mem_r, var func, loop, MOp::Add, at, step);
+    }
+    let next = func.new_vreg();
+    func.emit(var mem_r, loop, emit_step_imm_inst(next, remaining, -1));
+    let slot = func.copies.len();
+    func.copies.push(var mem_r, Copy { dst: ptr, src: at, imm: 0, src_imm: false });
+    func.copies.push(var mem_r, Copy { dst: remaining, src: next, imm: 0, src_imm: false });
+    var copy = blank(MOp::ParCopy);
+    copy.slot = slot;
+    copy.imm = 2;
+    func.emit(var mem_r, loop, copy);
+    func.end(loop, Term::NonZero, Cond::Ne, remaining, loop, tail);
+    var restore = blank(MOp::Sub);
+    restore.rd = iv;
+    restore.rn = ptr;
+    restore.rm = store.rn;
+    func.emit(var mem_r, tail, restore);
+}
+
 fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header: i64, old_nb: i64, old_nv: i64, pred_start: array::Array<i64>, preds: array::Array<i64>, place: array::Array<i64>, is_header: array::Array<bool>, in_loop: array::Array<bool>, latches: array::Array<i64>, def_count: array::Array<i64>, early_read: array::Array<bool>, use_count: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>, var reads_buf: array::Array<i64>) -> bool {
     if latches.len() != 1 {
         return false;
@@ -616,7 +722,25 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             return false;
         }
     }
-    let k = unroll_factor();
+    var k = unroll_factor();
+    var strided = false;
+    var store = blank(MOp::Trap);
+    if !is_x86(arch) and flat.len() == 2 and phi_dsts.len() == 1 {
+        let step = phi_step_flat.get_or_panic(ctrl_phi);
+        store = flat.get_or_panic(1 - step);
+        if store.op == MOp::StoreIdx and store.width == 1 and store.imm == 0 and
+            store.rm == phi_dsts.get_or_panic(ctrl_phi) and is_vreg(store.rn) and
+            store.rn != store.rm and store.rd != store.rm and
+            find_in_list(def_vregs, store.rn) < 0 and find_in_list(def_vregs, store.rd) < 0 {
+            if ctrl_is_const and ctrl_step == 1 and
+                (is_zr(store.rd) or (is_vreg(store.rd) and (const_valid.get(store.rd - first_vreg()) orelse false))) {
+                k = 16;
+            } else if !ctrl_is_const and (norm_cond == Cond::Lt or norm_cond == Cond::Lo) {
+                strided = true;
+                k = 16;
+            }
+        }
+    }
     var known_limit = limit_is_imm;
     var known_limit_val = limit_imm;
     if !limit_is_imm and is_vreg(limit_reg) {
@@ -866,7 +990,7 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             var asr = blank(MOp::AsrImm);
             asr.rd = shifted;
             asr.rn = ctrl_step_reg;
-            asr.imm = 60;
+            asr.imm = if strided { 59 } else { 60 };
             gh.insts.push(var mem_r, asr);
         }
         let guard_sub = func.add_block(var mem_r);
@@ -876,14 +1000,28 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
         if limit_is_imm {
             lim_v = func.new_vreg();
         }
+        let scaled = if strided { func.new_vreg() } else { reg_none() };
         if func.blocks.at_mut(guard_sub) |gs| {
             gs.cold = header_cold;
-            var mul3 = blank(MOp::AddShift);
-            mul3.rd = d_reg;
-            mul3.rn = ctrl_step_reg;
-            mul3.rm = ctrl_step_reg;
-            mul3.imm = 1;
-            gs.insts.push(var mem_r, mul3);
+            if strided {
+                var mul = blank(MOp::LslImm);
+                mul.rd = scaled;
+                mul.rn = ctrl_step_reg;
+                mul.imm = 4;
+                gs.insts.push(var mem_r, mul);
+                var delta = blank(MOp::Sub);
+                delta.rd = d_reg;
+                delta.rn = scaled;
+                delta.rm = ctrl_step_reg;
+                gs.insts.push(var mem_r, delta);
+            } else {
+                var mul3 = blank(MOp::AddShift);
+                mul3.rd = d_reg;
+                mul3.rn = ctrl_step_reg;
+                mul3.rm = ctrl_step_reg;
+                mul3.imm = 1;
+                gs.insts.push(var mem_r, mul3);
+            }
             if limit_is_imm {
                 var ml = blank(MOp::MovImm);
                 ml.rd = lim_v;
@@ -911,6 +1049,22 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             emit_cmp_bound(var mem_r, var gi, ctrl_iv, false, 0, u_reg);
         }
         cur_guard = guard_iv;
+    }
+    if strided {
+        let setup = func.add_block(var mem_r);
+        let loop = func.add_block(var mem_r);
+        let tail = func.add_block(var mem_r);
+        if func.blocks.at_mut(setup) |block| { block.cold = header_cold; }
+        if func.blocks.at_mut(loop) |block| { block.cold = header_cold; }
+        if func.blocks.at_mut(tail) |block| { block.cold = header_cold; }
+        store_group(var mem_r, var func, setup, loop, tail, store, ctrl_step_reg, ctrl_iv, u_reg, k);
+        func.end(cur_guard, Term::Flags, norm_cond, reg_none(), setup, header);
+        if func.blocks.at_mut(tail) |block| {
+            emit_cmp_bound(var mem_r, var block, ctrl_iv, limit_is_imm, limit_imm, limit_reg);
+        }
+        func.end(tail, Term::Flags, norm_cond, reg_none(), header, exit_block);
+        retarget_unroll_entries(var func, old_nb, in_loop, header, preheader_entry);
+        return true;
     }
     var unroll_entry = 0 - 1;
     let unroll_blk = func.add_block(var mem_r);
@@ -1057,6 +1211,9 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             cur_phi[pi] = next_phi.get_or_panic(pi);
         }
     }
+    if !is_x86(arch) and added_ptrs > 0 {
+        widen_repeated_stores(var mem_r, var func, unroll_entry, var unroll_insts, const_valid, const_val);
+    }
     var ptr_next_regs = array::new<i64>(var mem_r);
     for 0..phi_dsts.len() |pi| {
         ptr_next_regs.push(var mem_r, reg_none());
@@ -1112,6 +1269,11 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
         emit_cmp_bound(var mem_r, var ublk, ctrl_iv, u_is_imm, u_imm_val, u_reg);
     }
     func.end(unroll_blk, Term::Flags, norm_cond, reg_none(), unroll_blk, bridge_blk);
+    retarget_unroll_entries(var func, old_nb, in_loop, header, preheader_entry);
+    return true;
+}
+
+fn retarget_unroll_entries(var func: MFunction, old_nb: i64, in_loop: array::Array<bool>, header: i64, preheader_entry: i64) -> void {
     for 0..old_nb |e| {
         if in_loop.get_or_panic(e) {
             continue;
@@ -1125,7 +1287,7 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             }
         }
     }
-    return true;
+    return;
 }
 
 fn unroll_loops(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> bool {

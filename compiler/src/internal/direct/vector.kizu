@@ -46,6 +46,7 @@ struct Plan {
     load: ir::Name,
     elem: i64,
     elem_signed: bool,
+    bool_count: bool,
     width: i64,
     acc_signed: bool,
     acc_type: ir::Name,
@@ -191,6 +192,7 @@ fn (var self: Selector) vectorize_entry(var mem_r: mem::Region, module: ir::Modu
         load: ir::empty_name(),
         elem: 0,
         elem_signed: false,
+        bool_count: false,
         width: 0,
         acc_signed: false,
         acc_type: ir::empty_name(),
@@ -360,6 +362,9 @@ fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, fr
     if plan.float and !is_x86(self.arch) and self.plan_float_lanes(var mem_r, module, var plan, var tables) {
         return true;
     }
+    var buffer_addr = ir::empty_name();
+    var buffer = ir::empty_value();
+
     var body_phis = 0;
     var compares = 0;
     body_index = 0;
@@ -389,6 +394,47 @@ fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, fr
                     if !self.plan_load(var mem_r, module, node, true, var plan, var tables) {
                         return false;
                     }
+                },
+                BufferAddr => {
+                    if is_x86(self.arch) or mir != entry or !ir::is_empty(buffer_addr) or self.uses(node.result.name) != 1 {
+                        return false;
+                    }
+                    buffer = node.args.get(0) orelse return false;
+                    let position = node.args.get(1) orelse return false;
+                    if role_of(tables, buffer.name) != Role::Outside or !ir::same_name(position.name, plan.k) or
+                        self.val(buffer.name).kind != ValKind::Reg {
+                        return false;
+                    }
+                    let ty = ir::name_text(module.names, buffer.type_name);
+                    let ty_bytes = ty.as_bytes();
+                    let storage = deref_bytes(ty_bytes);
+                    let length = buffer_count(storage) orelse return false;
+                    if length <= 0 {
+                        return false;
+                    }
+                    let pointee = ir::name_text(module.names, node.result.type_name);
+                    let pointee_bytes = pointee.as_bytes();
+                    if !mem::equal_bytes(buffer_elem(storage), deref_bytes(pointee_bytes)) {
+                        return false;
+                    }
+                    buffer_addr = node.result.name;
+                },
+                RefLoad => {
+                    let addr = node.args.get(0) orelse return false;
+                    if mir != entry or ir::is_empty(buffer_addr) or !ir::same_name(addr.name, buffer_addr) or
+                        !module.names.is(node.result.type_name, "bool") or !ir::is_empty(plan.load) or
+                        self.uses(node.result.name) != 1 {
+                        return false;
+                    }
+                    plan.load = node.result.name;
+                    plan.array = buffer;
+                    plan.elem = 1;
+                    plan.bool_count = true;
+                    tables.loads.push(var mem_r, Load {
+                        name: node.result.name, source: buffer, slice: false, elem: 1, signed: false
+                    });
+                    set_role(var mem_r, var tables, node.result.name, Role::Mask);
+                    compares = compares + 1;
                 },
                 Binary => {
                     let role = self.plan_binary(var mem_r, module, node, var plan, var tables) orelse return false;
@@ -480,6 +526,19 @@ fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, fr
     }
     if plan.uses_index and plan.width != 8 {
         return false;
+    }
+    if plan.bool_count {
+        if plan.width != 8 or plan.uses_index or tables.loads.len() != 1 or tables.accs.len() != 1 or
+            tables.elems.len() != 0 or tables.invs.len() != 0 {
+            return false;
+        }
+        let acc = tables.accs.get_or_panic(0);
+        if !counts_one(self, acc) or !ir::same_name(acc.cond, plan.load) {
+            return false;
+        }
+        plan.unroll = 2;
+        plan.group = 2;
+        return true;
     }
     if plan.float or plan.multiplies or tables.loads.len() > 1 or is_x86(self.arch) {
         let budget = word_budget(self.arch, plan.float);
@@ -982,11 +1041,13 @@ fn (var self: Selector) plan_select(var mem_r: mem::Region, module: ir::Module, 
     let here = self.block(block_name);
     let block = self.ir_blocks.get(here) orelse return null;
     let block_node = module.blocks.at(block.node);
+    let bool_load = plan.bool_count and ir::same_name(term.cond.name, plan.load);
     var compare = ir::empty_value();
     var compare_lhs = ir::empty_value();
     var compare_op = ir::empty_name();
     var index = 0;
-    while block_node.instrs.get(index) |instr| {
+    while !bool_load and index < block_node.instrs.len() {
+        let instr = block_node.instrs.get_or_panic(index);
         index = index + 1;
         let node = module.instrs.at(instr.node);
         if ir::same_name(node.result.name, term.cond.name) {
@@ -995,7 +1056,7 @@ fn (var self: Selector) plan_select(var mem_r: mem::Region, module: ir::Module, 
             compare_op = node.operand;
         }
     }
-    if ir::is_empty(compare_op) {
+    if !bool_load and ir::is_empty(compare_op) {
         return null;
     }
     let taken = self.block(term.target);
@@ -1023,8 +1084,11 @@ fn (var self: Selector) plan_select(var mem_r: mem::Region, module: ir::Module, 
     }
     let join_block = self.ir_blocks.get(join) orelse return null;
     let join_node = module.blocks.at(join_block.node);
-    let signed = shape_of(module, compare_lhs.type_name).signed;
-    let cond = comparison(module, compare_op, signed) orelse return null;
+    var cond = Cond::Eq;
+    if !bool_load {
+        let signed = shape_of(module, compare_lhs.type_name).signed;
+        cond = comparison(module, compare_op, signed) orelse return null;
+    }
     var phis = 0;
     index = 0;
     while join_node.instrs.get(index) |instr| {
@@ -1228,7 +1292,10 @@ fn (var self: Selector) emit_vector_loop(var mem_r: mem::Region, module: ir::Mod
     let width = plan.width;
     let unroll = plan.unroll;
     let lanes = 16 / width;
-    let step = lanes * unroll;
+    var step = lanes * unroll;
+    if plan.bool_count {
+        step = 16 * unroll;
+    }
     let bytes = step * plan.elem;
     let shift = power_of_two(plan.elem);
     let k = self.val(plan.k).reg;
@@ -1333,11 +1400,28 @@ fn (var self: Selector) emit_vector_loop(var mem_r: mem::Region, module: ir::Mod
         }
         index = index + 1;
     }
+    if plan.bool_count {
+        let one = self.imm_reg(var mem_r, 1);
+        self.dup(var mem_r, pool.invs, one, 1);
+    }
     let body = self.new_vector_block(var mem_r);
     let fold = self.new_vector_block(var mem_r);
     self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), body, 0 - 1);
     self.start_block(body);
-    self.load_lanes(var mem_r, plan, ptr, bytes);
+    if plan.bool_count {
+        var load = blank(MOp::VLdp);
+        load.rn = ptr;
+        load.vec = vec_regs(pool_reg(0), pool_reg(1), 0);
+        self.inst(var mem_r, load);
+        for 0..unroll |u| {
+            self.vop(var mem_r, MOp::VUMin, 1, u, u, pool.invs);
+            self.vop(var mem_r, MOp::VUAddPairwise, 1, u, u, 0);
+            self.vop(var mem_r, MOp::VUAddPairwise, 2, u, u, 0);
+            self.vop(var mem_r, MOp::VUAddPairwise, 4, u, u, 0);
+        }
+    } else {
+        self.load_lanes(var mem_r, plan, ptr, bytes);
+    }
     self.op_imm(var mem_r, MOp::AddImm, ptr, ptr, bytes);
     let each = plan.group;
     for 0..unroll / each |turn| {
@@ -1429,6 +1513,15 @@ fn (var self: Selector) emit_guard(var mem_r: mem::Region, module: ir::Module, p
     var index = 0;
     while tables.loads.get(index) |load| {
         index = index + 1;
+        if plan.bool_count {
+            let base = self.val(load.source.name).reg;
+            let ty = ir::name_text(module.names, load.source.type_name);
+            let ty_bytes = ty.as_bytes();
+            let length = buffer_count(deref_bytes(ty_bytes)) orelse 0;
+            let bound = self.imm_reg_nz(var mem_r, length);
+            sources.push(var mem_r, pair_val(base, bound));
+            continue;
+        }
         if load.slice {
             let regs = self.slice_regs(var mem_r, module, load.source) orelse pair_val(reg_none(), reg_none());
             sources.push(var mem_r, regs);
@@ -1867,6 +1960,9 @@ fn (var self: Selector) extend_lanes(var mem_r: mem::Region, op: MOp, size: i64,
 
 fn (var self: Selector) update_lanes(var mem_r: mem::Region, acc: Acc, plan: Plan, pool: Pool, tables: Tables, reg: i64, u: i64) -> void {
     let width = plan.width;
+    if plan.bool_count {
+        return self.vop(var mem_r, MOp::VAdd, width, reg, reg, u);
+    }
     if ir::is_empty(acc.cond) {
         return self.combine(var mem_r, acc.kind, width, reg, lane_reg(plan, pool, tables, acc.x, u), pool.scratch + pool.copy(u));
     }
