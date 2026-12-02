@@ -27,7 +27,7 @@ struct LengthFact {
 
 struct UpperRelation {
     upper: Name,
-    strict: bool,
+    margin: i64,
 }
 
 struct BoundsFacts {
@@ -152,15 +152,25 @@ fn (var self: BoundsFacts) add_less(var r: mem::Region, left: Name, right: Name)
 }
 
 fn (self: BoundsFacts) proves_less(left: Name, right: Name) -> bool {
+    return self.proves_offset_less(left, right, 0);
+}
+
+fn (self: BoundsFacts) proves_offset_less(left: Name, right: Name, offset: i64) -> bool {
     var current = left;
+    var remaining = offset;
     var strict = false;
     var steps = 0;
     while steps < 8 {
-        if self.less.contains(pair_key(current, right)) {
+        if remaining == 0 and self.less.contains(pair_key(current, right)) {
             return true;
         }
         let edge = self.upper.get(name_id(current)) orelse return false;
-        strict = strict or edge.strict;
+        if edge.margin > remaining {
+            strict = true;
+            remaining = 0;
+        } else {
+            remaining = remaining - edge.margin;
+        }
         current = edge.upper;
         if same_name(current, right) {
             return strict;
@@ -243,7 +253,7 @@ fn (self: LoopCounters) is_counter(name: Name) -> bool {
 struct BoundsWalker {
     function: Function,
     defs: map::Map<i64, Instr>,
-    constants: map::Map<i64, Name>,
+    equivalent: map::Map<i64, Name>,
     blocks: BlockIndex,
     preds: array::Array<array::Array<i64>>,
     tree: DominatorTree,
@@ -255,7 +265,7 @@ fn eliminate_bounds_checks_in(var r: mem::Region, var module: Module, function: 
         return;
     }
     let defs = instr_definitions(var r, module, function);
-    let constants = first_constants(var r, module, function, defs);
+    let equivalent = equivalent_values(var r, module, function, defs);
     let blocks = block_index(var r, module, function);
     let preds = block_predecessors(var r, module, function, blocks);
     let tree = build_dominator_tree(var r, module, function, blocks, preds);
@@ -263,7 +273,7 @@ fn eliminate_bounds_checks_in(var r: mem::Region, var module: Module, function: 
     let w = BoundsWalker {
         function: function,
         defs: move defs,
-        constants: move constants,
+        equivalent: move equivalent,
         blocks: move blocks,
         preds: move preds,
         tree: move tree,
@@ -307,36 +317,78 @@ fn instr_definitions(var r: mem::Region, module: Module, function: Function) -> 
     return move defs;
 }
 
-fn first_constants(
+struct OffsetValue {
+    base: Value,
+    offset: i64,
+    value: Name,
+}
+
+fn equivalent_values(
     var r: mem::Region,
     module: Module,
     function: Function,
     defs: map::Map<i64, Instr>
 ) -> map::Map<i64, Name> {
-    var constants = map::new<i64, Name>(var r);
+    var equivalent = map::new<i64, Name>(var r);
     region scratch(r) {
         var first = map::new<i64, Name>(var scratch);
+        var offsets = map::new<i64, OffsetValue>(var scratch);
         var block_index_at = 0;
         while function_block_at(module, function, block_index_at) |block| {
             block_index_at = block_index_at + 1;
             var instr_index = 0;
             while block_instr_at(module, block, instr_index) |instr| {
                 instr_index = instr_index + 1;
-                let result = module.instr_result(instr);
-                if is_empty(result.name) {
-                    continue;
-                }
-                if constant_value(module, result, defs) |number| {
-                    if !first.contains(number) {
-                        let _ = first.put(var scratch, number, result.name);
+                let node = module.instrs.at(instr.node);
+                let result = node.result;
+                if node.op == Op::Const and module.names.is(result.type_name, "i64") {
+                    let immediate = name_text(module.names, node.immediate);
+                    let bytes = immediate.as_bytes();
+                    if parse_i64(bytes) |number| {
+                        if first.get(number) |canonical| {
+                            let _ = equivalent.put(var r, name_id(result.name), canonical);
+                        } else {
+                            let _ = first.put(var scratch, number, result.name);
+                        }
                     }
-                    let canonical = first.get(number) orelse result.name;
-                    let _ = constants.put(var r, name_id(result.name), canonical);
+                } else if node.op == Op::Binary {
+                    let offset = constant_offset(module, defs, instr) orelse continue;
+                    let key = name_id(offset.base.name) * 1099511628211 + offset.offset;
+                    if offsets.get(key) |prior| {
+                        if same_name(prior.base.name, offset.base.name) and prior.offset == offset.offset {
+                            let _ = equivalent.put(var r, name_id(result.name), prior.value);
+                        }
+                    } else {
+                        let _ = offsets.put(var scratch, key, offset);
+                    }
                 }
             }
         }
     }
-    return move constants;
+    return move equivalent;
+}
+
+fn constant_offset(module: Module, defs: map::Map<i64, Instr>, instr: Instr) -> ?OffsetValue {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Binary or node.args.len() != 2 or !module.names.is(node.result.type_name, "i64") {
+        return null;
+    }
+    let plus = module.names.is(node.operand, "+");
+    if !plus and !module.names.is(node.operand, "-") {
+        return null;
+    }
+    let left = node.args.get_or_panic(0);
+    let right = node.args.get_or_panic(1);
+    if constant_value(module, right, defs) |offset| {
+        let delta = if plus { offset } else { 0 - offset };
+        return OffsetValue { base: left, offset: delta, value: node.result.name };
+    }
+    if plus {
+        if constant_value(module, left, defs) |offset| {
+            return OffsetValue { base: right, offset: offset, value: node.result.name };
+        }
+    }
+    return null;
 }
 
 fn loop_counters(
@@ -641,7 +693,11 @@ fn (self: BoundsWalker) learn_less(
                 }
             }
         } else if !non_negative_constant(module, high_arg, self.defs) {
-            let _ = facts.upper.put(var r, name_id(low), UpperRelation { upper: high, strict: strict });
+            var margin = 0;
+            if strict {
+                margin = 1;
+            }
+            let _ = facts.upper.put(var r, name_id(low), UpperRelation { upper: high, margin: margin });
         }
     }
     if self.non_negative(module, counters, plan, facts, low_arg) {
@@ -689,6 +745,19 @@ fn (self: BoundsWalker) learn_less(
                         }
                     }
                 }
+            }
+        }
+    }
+    if positive_constant_offset(module, self.defs, low_arg) |sum| {
+        let base = self.fact_name(plan, sum.base.name);
+        if !same_name(base, high) and self.non_negative(module, counters, plan, facts, sum.base) {
+            if facts.headroom_of(base) >= sum.offset or self.non_negative(module, counters, plan, facts, low_arg) {
+                var margin = sum.offset;
+                if strict and margin < 9223372036854775807 {
+                    margin = margin + 1;
+                }
+                let _ = facts.upper.put(var r, name_id(base), UpperRelation { upper: high, margin: margin });
+                facts.add_headroom(var r, base, margin);
             }
         }
     }
@@ -949,7 +1018,7 @@ fn (self: BoundsWalker) visit_cond_fail(
 
 fn (self: BoundsWalker) fact_name(plan: BoundsPlan, name: Name) -> Name {
     let resolved = plan.resolved_name(name);
-    return self.constants.get(name_id(resolved)) orelse resolved;
+    return self.equivalent.get(name_id(resolved)) orelse resolved;
 }
 
 fn unsigned_of(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?Value {
@@ -1002,6 +1071,13 @@ fn (self: BoundsWalker) visit_unsigned_check(
             return;
         }
     }
+    if positive_constant_offset(module, self.defs, index) |sum| {
+        let base = self.fact_name(plan, sum.base.name);
+        if facts.proves_offset_less(base, length_name, sum.offset) and self.non_negative(module, counters, plan, facts, sum.base) {
+            let _ = plan.drops.put(var plan_r, key, true);
+            return;
+        }
+    }
     if self.non_negative(module, counters, plan, facts, length) {
         let _ = facts.nonneg.put(var facts_r, name_id(index_name), true);
         self.learn_less(var facts_r, module, counters, plan, var facts, index, length, true);
@@ -1010,6 +1086,15 @@ fn (self: BoundsWalker) visit_unsigned_check(
         }
     }
     return;
+}
+
+fn positive_constant_offset(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?OffsetValue {
+    let instr = defs.get(name_id(value.name)) orelse return null;
+    let sum = constant_offset(module, defs, instr) orelse return null;
+    if sum.offset <= 0 {
+        return null;
+    }
+    return sum;
 }
 
 fn (self: BoundsWalker) direct_non_negative(
