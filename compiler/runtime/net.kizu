@@ -1,0 +1,389 @@
+struct NetResult {
+    error: i64,
+    value: i64,
+}
+
+fn net_ok(value: i64) -> NetResult {
+    return NetResult { error: 0, value: value };
+}
+
+fn net_error(code: i64) -> NetResult {
+    return NetResult { error: code, value: 1 };
+}
+
+export "c" fn kizu_net_errno_failure(code: i32) -> i64 {
+    if code == net_addr_in_use {
+        return KIZU_ERR_STD_NET_ERROR_ADDRESS_IN_USE;
+    }
+    if code == 13 or code == 1 {
+        return KIZU_ERR_STD_NET_ERROR_PERMISSION_DENIED;
+    }
+    if code == net_refused {
+        return KIZU_ERR_STD_NET_ERROR_CONNECTION_REFUSED;
+    }
+    if code == net_reset or code == net_not_connected or code == 32 {
+        return KIZU_ERR_STD_NET_ERROR_CONNECTION_RESET;
+    }
+    if code == 24 or code == 23 {
+        return KIZU_ERR_STD_NET_ERROR_TOO_MANY_OPEN_FILES;
+    }
+    if code == net_timed_out {
+        return KIZU_ERR_STD_NET_ERROR_TIMED_OUT;
+    }
+    if code == net_address_unavailable or code == net_bad_family {
+        return KIZU_ERR_STD_NET_ERROR_INVALID_ADDRESS;
+    }
+    if code == 12 {
+        return KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY;
+    }
+    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+}
+
+fn net_failure() -> i64 {
+    return kizu_net_errno_failure(errno_value());
+}
+
+fn net_would_block(code: i32) -> bool {
+    return code == net_again;
+}
+
+fn net_deadline(timeout: i64) -> i64 {
+    if timeout < 0 {
+        return 0 - 1;
+    }
+    let now = monotonic_millis();
+    return if timeout > max_size - now { max_size } else { now + timeout };
+}
+
+fn net_remaining(deadline: i64) -> i64 {
+    if deadline < 0 {
+        return 0 - 1;
+    }
+    let left = deadline - monotonic_millis();
+    return if left < 0 { 0 } else { left };
+}
+
+fn net_budget(remaining: i64) -> i32 {
+    return if remaining > 2147483647 { cast<i32>(2147483647) } else { cast<i32>(remaining) };
+}
+
+extern "c" fn kizu_loop_park_io(io: usize, fd: i64, events: i16, deadline: i64, out: ptr<i64>) -> i32
+fn net_wait(io: usize, fd: i64, events: i16, deadline: i64) -> i64 {
+    while true {
+        let remaining = net_remaining(deadline);
+        var parked = [1]i64{};
+        let parked_view = parked.as_mut_slice();
+        let out = mut_ptr_of(parked_view);
+        if unsafe kizu_loop_park_io(io, fd, events, deadline, out) != 0 {
+            let result = unsafe out.*;
+            if result == 0 - 1 {
+                continue;
+            }
+            return result;
+        }
+        var descriptor = [1]NetPollFd{ NetPollFd { fd: net_poll_descriptor(fd), events: events, returned: 0 } };
+        let descriptor_view = descriptor.as_mut_slice();
+        let descriptors = unsafe int_from_ptr<usize>(mut_ptr_of(descriptor_view));
+        let ready = kizu_net_poll(descriptors, 1, net_budget(remaining));
+        if ready > 0 {
+            return 0;
+        }
+        if ready == 0 {
+            return KIZU_ERR_STD_NET_ERROR_TIMED_OUT;
+        }
+        if errno_value() != 4 {
+            return net_failure();
+        }
+    }
+    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+}
+
+extern "c" fn getaddrinfo(host: usize, service: usize, hints: ptr<const NetAddrInfo>, out: ptr<usize>) -> i32
+extern "c" fn freeaddrinfo(list: usize) -> void
+fn net_resolve(host: RuntimeSlice, port: i64, passive: bool) -> NetResult {
+    if port < 0 or port > 65535 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_INVALID_ADDRESS);
+    }
+    var service = [6]u8{};
+    var start = 5;
+    var digits = port;
+    while true {
+        start = start - 1;
+        service[start] = cast<u8>(48 + digits % 10);
+        digits = digits / 10;
+        if digits == 0 {
+            break;
+        }
+    }
+    let service_view = service.as_bytes();
+    let service_address = unsafe int_from_ptr<usize>(ptr_of(service_view)) + cast<usize>(start);
+    var node: usize = 0;
+    if host.len > 0 {
+        node = c_string(host);
+        if node == 0 {
+            return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+        }
+    }
+    let hints = [1]NetAddrInfo{
+        NetAddrInfo {
+            flags: if passive { cast<i32>(1) } else { cast<i32>(0) },
+            family: 0, socket_type: 1, protocol: 0, length: 0, address: 0, canonical_name: 0, next: 0
+        }
+    };
+    var list = [1]usize{};
+    let hints_view = hints.as_slice();
+    let list_view = list.as_mut_slice();
+    let output = mut_ptr_of(list_view);
+    let result = unsafe getaddrinfo(node, service_address, ptr_of(hints_view), output);
+    free_address(node);
+    if result == net_eai_memory {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    if result != 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_ADDRESS_NOT_FOUND);
+    }
+    return net_ok(cast<i64>(unsafe output.*));
+}
+
+fn net_open(io: usize, host: RuntimeSlice, port: i64, passive: bool, timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    let resolved = net_resolve(host, port, passive);
+    if resolved.error != 0 {
+        return resolved;
+    }
+    let list = cast<usize>(resolved.value);
+    let deadline = net_deadline(timeout);
+    var entry = list;
+    var result = net_error(KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED);
+    while entry != 0 {
+        let address = unsafe ptr_from_int<ptr<const NetAddrInfo>>(entry).*;
+        entry = address.next;
+        let fd = net_socket(address.family, address.socket_type, address.protocol);
+        if fd < 0 {
+            result = net_error(net_failure());
+            continue;
+        }
+        let length = cast<u32>(address.length);
+        var failure = net_configure(fd);
+        if failure == 0 {
+            failure = if passive { net_start_listener(fd, address.address, length) } else {
+                net_start_connection(io, fd, address.address, length, deadline)
+            };
+        }
+        if failure == 0 {
+            result = net_ok(fd);
+            break;
+        }
+        net_close(fd);
+        result = net_error(failure);
+    }
+    unsafe freeaddrinfo(list);
+    return result;
+}
+
+fn net_start_listener(fd: i64, address: usize, length: u32) -> i64 {
+    net_set_option(fd, net_socket_level, net_reuse_address, 1);
+    if net_bind(fd, address, length) != 0 or net_listen(fd, 128) != 0 {
+        return net_failure();
+    }
+    return 0;
+}
+
+fn net_start_connection(io: usize, fd: i64, address: usize, length: u32, deadline: i64) -> i64 {
+    while net_connect(fd, address, length) != 0 {
+        let code = errno_value();
+        if code == 4 {
+            continue;
+        }
+        if code != net_in_progress and !net_would_block(code) {
+            return kizu_net_errno_failure(code);
+        }
+        let waited = net_wait(io, fd, net_poll_write, deadline);
+        if waited != 0 {
+            return waited;
+        }
+        let pending = net_pending_error(fd);
+        if pending != 0 {
+            return pending;
+        }
+        break;
+    }
+    net_set_option(fd, 6, 1, 1);
+    return 0;
+}
+
+fn net_accept_result(io: usize, fd: i64, timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    if fd < 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_CLOSED);
+    }
+    let deadline = net_deadline(timeout);
+    while true {
+        let waited = net_wait(io, fd, net_poll_read, deadline);
+        if waited != 0 {
+            return net_error(waited);
+        }
+        let connection = net_accept(fd);
+        if connection >= 0 {
+            let failure = net_configure(connection);
+            if failure != 0 {
+                net_close(connection);
+                return net_error(failure);
+            }
+            net_set_option(connection, 6, 1, 1);
+            return net_ok(connection);
+        }
+        let code = errno_value();
+        if code != 4 and !net_would_block(code) {
+            return net_error(kizu_net_errno_failure(code));
+        }
+    }
+    return net_error(KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED);
+}
+
+fn net_local_port(fd: i64) -> NetResult {
+    if fd < 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_CLOSED);
+    }
+    var storage = [16]u64{};
+    let storage_view = storage.as_mut_slice();
+    let address = unsafe int_from_ptr<usize>(mut_ptr_of(storage_view));
+    if net_local_address(fd, address) != 0 {
+        return net_error(net_failure());
+    }
+    let family = unsafe ptr_from_int<ptr<const u8>>(address + net_family_offset).*;
+    if family != 2 and family != net_ipv6 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_INVALID_ADDRESS);
+    }
+    let high = unsafe ptr_from_int<ptr<const u8>>(address + 2).*;
+    let low = unsafe ptr_from_int<ptr<const u8>>(address + 3).*;
+    return net_ok(cast<i64>(high) * 256 + cast<i64>(low));
+}
+
+const net_chunk = 65536;
+
+fn net_read_result(io: usize, allocator: usize, fd: i64, dst: usize, max: i64, timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    if max <= 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_INVALID_LENGTH);
+    }
+    if dst == 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_READ_FAILED);
+    }
+    if fd < 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_CLOSED);
+    }
+    let array = unsafe ptr_from_int<ptr<ArrayHeader>>(dst);
+    let length = unsafe array.*.len;
+    let want = if max < net_chunk { max } else { net_chunk };
+    if want > max_size - length or !kizu_array_reserve_storage(allocator, array, length + want, 1) {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    let deadline = net_deadline(timeout);
+    while true {
+        let got = net_recv(fd, unsafe array.*.data + cast<usize>(length), want);
+        if got >= 0 {
+            unsafe array.*.len = length + got;
+            return net_ok(got);
+        }
+        let code = errno_value();
+        if code == 4 {
+            continue;
+        }
+        if !net_would_block(code) {
+            return net_error(kizu_net_errno_failure(code));
+        }
+        let waited = net_wait(io, fd, net_poll_read, deadline);
+        if waited != 0 {
+            return net_error(waited);
+        }
+    }
+    return net_error(KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED);
+}
+
+fn net_write_result(io: usize, fd: i64, bytes: RuntimeSlice, all: bool, timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    if bytes.len < 0 or (bytes.len > 0 and bytes.data == 0) {
+        return net_error(KIZU_ERR_STD_NET_ERROR_WRITE_FAILED);
+    }
+    if fd < 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_CLOSED);
+    }
+    let deadline = net_deadline(timeout);
+    var sent = 0;
+    while sent < bytes.len {
+        let left = bytes.len - sent;
+        let want = if left < net_chunk { left } else { net_chunk };
+        let wrote = net_send(fd, bytes.data + cast<usize>(sent), want);
+        if wrote > 0 {
+            sent = sent + wrote;
+            if !all {
+                break;
+            }
+            continue;
+        }
+        let code = errno_value();
+        if wrote < 0 and code == 4 {
+            continue;
+        }
+        if wrote < 0 and !net_would_block(code) {
+            return net_error(kizu_net_errno_failure(code));
+        }
+        if !all {
+            break;
+        }
+        let waited = net_wait(io, fd, net_poll_write, deadline);
+        if waited != 0 {
+            return net_error(waited);
+        }
+    }
+    return net_ok(sent);
+}
+
+export "c" fn std__internal__builtin__net_listen(out: ptr<NetResult>, io: usize, host: ptr<const RuntimeSlice>, port: i64) -> void {
+    unsafe out.* = net_open(io, unsafe host.*, port, true, 0 - 1);
+}
+
+export "c" fn std__internal__builtin__net_connect(out: ptr<NetResult>, io: usize, host: ptr<const RuntimeSlice>, port: i64, timeout: i64) -> void {
+    unsafe out.* = net_open(io, unsafe host.*, port, false, timeout);
+}
+
+export "c" fn std__internal__builtin__net_accept(out: ptr<NetResult>, io: usize, fd: i64, timeout: i64) -> void {
+    unsafe out.* = net_accept_result(io, fd, timeout);
+}
+
+export "c" fn std__internal__builtin__net_local_port(out: ptr<NetResult>, fd: i64) -> void {
+    unsafe out.* = net_local_port(fd);
+}
+
+export "c" fn std__internal__builtin__net_read(out: ptr<NetResult>, io: usize, allocator: usize, fd: i64, dst: usize, max: i64, timeout: i64) -> void {
+    unsafe out.* = net_read_result(io, allocator, fd, dst, max, timeout);
+}
+
+export "c" fn std__internal__builtin__net_write_some(out: ptr<NetResult>, io: usize, fd: i64, bytes: ptr<const RuntimeSlice>) -> void {
+    unsafe out.* = net_write_result(io, fd, unsafe bytes.*, false, 0 - 1);
+}
+
+export "c" fn std__internal__builtin__net_write_all(out: ptr<i64>, io: usize, fd: i64, bytes: ptr<const RuntimeSlice>, timeout: i64) -> void {
+    unsafe out.* = net_write_result(io, fd, unsafe bytes.*, true, timeout).error;
+}
+
+export "c" fn std__internal__builtin__net_close(fd: i64) -> void {
+    if fd >= 0 {
+        net_close(fd);
+    }
+}
+
+export "c" fn std__internal__builtin__net_shutdown_write(fd: i64) -> void {
+    if fd >= 0 {
+        net_shutdown_write(fd);
+    }
+}

@@ -88,7 +88,35 @@ OS_RUNTIME_SYMBOLS = {
 }
 
 
+NET_RUNTIME_SYMBOLS = {
+    "std__internal__builtin__net_listen",
+    "std__internal__builtin__net_local_port",
+    "std__internal__builtin__net_accept",
+    "std__internal__builtin__net_connect",
+    "std__internal__builtin__net_read",
+    "std__internal__builtin__net_write_some",
+    "std__internal__builtin__net_write_all",
+    "std__internal__builtin__net_shutdown_write",
+    "std__internal__builtin__net_close",
+    "std__internal__builtin__net_poller_new",
+    "std__internal__builtin__net_poller_add",
+    "std__internal__builtin__net_poller_remove",
+    "std__internal__builtin__net_poller_wait",
+    "std__internal__builtin__net_poller_token",
+    "std__internal__builtin__net_poller_flags",
+    "std__internal__builtin__net_poller_close",
+    "std__internal__builtin__net_child_spawn",
+    "std__internal__builtin__net_child_fd",
+    "std__internal__builtin__net_child_close_fd",
+    "std__internal__builtin__net_child_wait",
+    "std__internal__builtin__net_child_kill",
+    "std__internal__builtin__net_child_close",
+}
+
+
 RUNTIME_SUPPORT_SYMBOLS = {
+    "kizu_net_errno_failure",
+    "kizu_net_poll",
     "kizu_rt_alloc",
     "kizu_rt_free",
     "kizu_rt_realloc",
@@ -98,7 +126,7 @@ RUNTIME_SUPPORT_SYMBOLS = {
 }
 
 
-MIGRATED_RUNTIME_SYMBOLS = CORE_RUNTIME_SYMBOLS | OS_RUNTIME_SYMBOLS | RUNTIME_SUPPORT_SYMBOLS
+MIGRATED_RUNTIME_SYMBOLS = CORE_RUNTIME_SYMBOLS | OS_RUNTIME_SYMBOLS | NET_RUNTIME_SYMBOLS | RUNTIME_SUPPORT_SYMBOLS
 
 
 def defined_symbols(nm, file):
@@ -120,13 +148,16 @@ def verify_runtime_objects(cache):
             c_objects.append(cache / artifact["output"])
     if len(direct_objects) != 2 or len(c_objects) != 2:
         raise RuntimeError("expected one direct and one C runtime cache entry per optimization mode")
+    direct_symbols = set()
     for file in direct_objects:
-        if missing := MIGRATED_RUNTIME_SYMBOLS - defined_symbols(nm, file):
+        symbols = defined_symbols(nm, file)
+        direct_symbols.update(symbols)
+        if missing := MIGRATED_RUNTIME_SYMBOLS - symbols:
             raise RuntimeError(f"missing direct runtime definitions in {file.name}: {sorted(missing)}")
     for file in c_objects:
-        if duplicates := MIGRATED_RUNTIME_SYMBOLS & defined_symbols(nm, file):
+        if duplicates := direct_symbols & defined_symbols(nm, file):
             raise RuntimeError(f"duplicate C runtime definitions in {file.name}: {sorted(duplicates)}")
-    print(f"direct runtime: {len(CORE_RUNTIME_SYMBOLS) + len(OS_RUNTIME_SYMBOLS)} runtime exports and {len(RUNTIME_SUPPORT_SYMBOLS)} support symbols verified in both optimization modes")
+    print(f"direct runtime: {len(CORE_RUNTIME_SYMBOLS | OS_RUNTIME_SYMBOLS | NET_RUNTIME_SYMBOLS)} runtime exports and {len(RUNTIME_SUPPORT_SYMBOLS)} support symbols verified in both optimization modes")
 
 
 def restrict_clang(driver, directory, env):
