@@ -531,7 +531,7 @@ fn (self: BoundsWalker) starting_facts(
         if direct {
             let term = module.block_terminator(self.blocks.block_at(idom));
             self.learn_edge(var r, module, counters, plan, var facts, term, self.blocks.name_at(position));
-        } else {
+        } else if facts.length.len() > 0 or facts.checked.len() > 0 {
             if self.paths_may_write_headers(var r, module, position, idom) {
                 facts.forget_headers();
             }
@@ -661,34 +661,34 @@ fn (self: BoundsWalker) learn_condition(
     if node.args.len() != 2 {
         return;
     }
-    let left_arg = node.args.get_or_panic(0);
-    let right_arg = node.args.get_or_panic(1);
-    if !module.names.is(left_arg.type_name, "i64") {
+    var left = node.args.get_or_panic(0);
+    var right = node.args.get_or_panic(1);
+    let signed = module.names.is(left.type_name, "i64");
+    if !signed and !module.names.is(left.type_name, "u64") {
         return;
     }
     var ordering = ordering_of(module, node.op, node.operand);
     if !holds {
         ordering = negated_ordering(ordering);
     }
-    match ordering {
-        Less => {
-            self.learn_less(var r, module, counters, plan, var facts, left_arg, right_arg, true);
-            return;
-        },
-        Greater => {
-            self.learn_less(var r, module, counters, plan, var facts, right_arg, left_arg, true);
-            return;
-        },
-        LessEqual => {
-            self.learn_less(var r, module, counters, plan, var facts, left_arg, right_arg, false);
-            return;
-        },
-        GreaterEqual => {
-            self.learn_less(var r, module, counters, plan, var facts, right_arg, left_arg, false);
-            return;
-        },
-        None => {},
+    if ordering == Ordering::None {
+        return;
     }
+    if ordering == Ordering::Greater or ordering == Ordering::GreaterEqual {
+        let swapped = left;
+        left = right;
+        right = swapped;
+    }
+    let strict = ordering == Ordering::Less or ordering == Ordering::Greater;
+    if !signed {
+        left = unsigned_of(module, self.defs, left) orelse return;
+        right = unsigned_of(module, self.defs, right) orelse return;
+        if !self.non_negative(module, counters, plan, facts, right) {
+            return;
+        }
+        let _ = facts.nonneg.put(var r, name_id(self.fact_name(plan, left.name)), true);
+    }
+    self.learn_less(var r, module, counters, plan, var facts, left, right, strict);
     return;
 }
 
@@ -1106,6 +1106,10 @@ fn (self: BoundsWalker) visit_unsigned_check(
             return;
         }
     }
+    if self.masked_index_fits(module, counters, plan, facts, index, length_name) {
+        let _ = plan.drops.put(var plan_r, key, true);
+        return;
+    }
     if self.non_negative(module, counters, plan, facts, length) {
         let _ = facts.nonneg.put(var facts_r, name_id(index_name), true);
         self.learn_less(var facts_r, module, counters, plan, var facts, index, length, true);
@@ -1114,6 +1118,35 @@ fn (self: BoundsWalker) visit_unsigned_check(
         }
     }
     return;
+}
+
+fn (self: BoundsWalker) masked_index_fits(
+    module: Module, counters: LoopCounters, plan: BoundsPlan, facts: BoundsFacts, index: Value, length: Name
+) -> bool {
+    let instr = self.defs.get(name_id(index.name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Binary or node.args.len() != 2 or !module.names.is(node.operand, "&") {
+        return false;
+    }
+    var arg = 0;
+    while node.args.get(arg) |mask| {
+        arg = arg + 1;
+        if facts.proves_less(self.fact_name(plan, mask.name), length) and
+            self.non_negative(module, counters, plan, facts, mask) {
+            return true;
+        }
+        let def = self.defs.get(name_id(mask.name)) orelse continue;
+        let offset = constant_offset(module, self.defs, def) orelse continue;
+        if offset.offset != -1 {
+            continue;
+        }
+        let base = self.fact_name(plan, offset.base.name);
+        if (facts.length_floor.get(name_id(base)) orelse 0) > 0 and
+            (same_name(base, length) or facts.proves_less(base, length)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn positive_constant_offset(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?OffsetValue {

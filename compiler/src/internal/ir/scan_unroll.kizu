@@ -1,0 +1,262 @@
+import std::array;
+import std::map;
+import std::mem;
+
+fn scan_unroll_width() -> i64 {
+    return 24;
+}
+
+struct CheckedScan {
+    body: Block,
+    check: Instr,
+    counter: Instr,
+    length: Instr,
+    view: Value,
+}
+
+fn checked_scan(module: Module, blocks: BlockIndex, plan: VersionedLoop, body: Block) -> ?CheckedScan {
+    let header = blocks.block_at(plan.header);
+    let name = blocks.name_at(plan.header);
+    let from = module.block_name(body);
+    var index = 0;
+    while block_instr_at(module, header, index) |instr| {
+        index = index + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op != Op::CondFail or !module.names.is(node.immediate, "bounds") or node.args.len() != 3 {
+            continue;
+        }
+        let pos = node.args.get_or_panic(1);
+        let len = node.args.get_or_panic(2);
+        let counter = plan.defs.get(name_id(pos.name)) orelse continue;
+        let len_def = plan.defs.get(name_id(len.name)) orelse continue;
+        let condition = plan.defs.get(name_id(node.args.get_or_panic(0).name)) orelse continue;
+        let cmp = module.instrs.at(condition.node);
+        if module.instr_op(counter) != Op::Phi or module.instr_op(len_def) != Op::SliceLen or
+            cmp.op != Op::Binary or !module.names.is(cmp.operand, ">=") or cmp.args.len() != 2 {
+            continue;
+        }
+        let lhs = unsigned_of(module, plan.defs, cmp.args.get_or_panic(0)) orelse continue;
+        let rhs = unsigned_of(module, plan.defs, cmp.args.get_or_panic(1)) orelse continue;
+        if !same_name(lhs.name, pos.name) or !same_name(rhs.name, len.name) {
+            continue;
+        }
+        let view = index_snapshot_arg(module, len_def, 0);
+        if plan.defines(view.name) {
+            continue;
+        }
+        let _ = block_last_definition(module, header, pos.name) orelse continue;
+        let next = loop_phi_input(module, counter, from) orelse continue;
+        let step = step_stride(module, plan.defs, next) orelse continue;
+        if step.stride == 1 and same_name(step.from, pos.name) and
+            same_name(module.block_terminator(body).target, name) {
+            return CheckedScan { body: body, check: instr, counter: counter, length: len_def, view: view };
+        }
+    }
+    return null;
+}
+
+fn maybe_unroll_checked_scan(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function,
+    blocks: BlockIndex, preds: array::Array<array::Array<i64>>, tree: DominatorTree, at: i64
+) -> bool {
+    let head = blocks.block_at(at);
+    let term = module.block_terminator(head);
+    if at == 0 or term.op != TermOp::Branch or same_name(term.target, term.else_target) or
+        block_instr_count(module, head) > 20 or !has_phi(module, head) {
+        return false;
+    }
+    var has_check = false;
+    var scan_at = 0;
+    while block_instr_at(module, head, scan_at) |instr| {
+        scan_at = scan_at + 1;
+        if module.instr_op(instr) == Op::CondFail {
+            has_check = true;
+            break;
+        }
+    }
+    if !has_check {
+        return false;
+    }
+    var body: ?Block = null;
+    var edge = 0;
+    while term.successor(edge) |target| {
+        edge = edge + 1;
+        let to = blocks.position_of(target) orelse continue;
+        let candidate = blocks.block_at(to);
+        let next = module.block_terminator(candidate);
+        if to != at and next.op == TermOp::Jump and same_name(next.target, blocks.name_at(at)) {
+            body = candidate;
+        }
+    }
+    let latch = body orelse return false;
+    if block_instr_count(module, latch) > 12 {
+        return false;
+    }
+    let loop = field_natural_loop(var scratch, module, blocks, preds, tree, at) orelse return false;
+    if loop.inside.len() != 2 {
+        return false;
+    }
+    let plan = scan_version_plan(var scratch, module, function, blocks, loop) orelse return false;
+    let scan = checked_scan(module, blocks, plan, latch) orelse return false;
+    if !plan.exports_only_on_edges(module, blocks) and
+        !close_scan_exports(var r, var scratch, var module, blocks, loop, plan, tree, preds) {
+        return false;
+    }
+    unroll_checked_scan(var r, var scratch, var module, blocks, plan, scan);
+    return true;
+}
+
+fn unroll_checked_scan(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, blocks: BlockIndex,
+    plan: VersionedLoop, scan: CheckedScan
+) -> void {
+    let head = blocks.block_at(plan.header);
+    let original = module.block_name(head);
+    let latch = module.block_name(scan.body);
+    let pre = blocks.name_at(plan.pre);
+    let original_term = module.block_terminator(head);
+    var exit_name = original_term.else_target;
+    if same_name(latch, exit_name) {
+        exit_name = original_term.target;
+    }
+    let exit = blocks.block_at(blocks.position_of(exit_name) orelse return);
+    let prefix = module.names.prefixed(var r, "scan.unroll.", original);
+    var w = VersionWriter {
+        prefix: prefix, hoisted: map::new<i64, Value>(var r), shifted: map::new<i64, Value>(var r), next: 0
+    };
+    var added = array::new<Block>(var scratch);
+    let batch = w.begin_check(var r, var module, var added);
+    let batch_name = module.block_name(batch);
+    var limit_block = blocks.block_at(plan.pre);
+    var param = 0;
+    while module.function_param(plan.function, param) |argument| {
+        param = param + 1;
+        if same_name(argument.name, scan.view.name) {
+            limit_block = blocks.block_at(0);
+            break;
+        }
+    }
+    let len = w.fresh(var r, var module, "len", "i64");
+    add_new_instr(var r, var module, limit_block, len, Op::SliceLen, empty_name(), empty_name(), 1, scan.view, empty_value());
+    let old_length = module.instr_result(scan.length);
+    let _ = w.hoisted.put(var r, name_id(old_length.name), len);
+    let reach = w.emit_const_i64(var r, var module, limit_block, "reach", scan_unroll_width() - 1);
+    let limit = w.scan_binary(var r, var module, limit_block, "end", "-", "i64", len, reach);
+    let shift = w.emit_const_i64(var r, var module, limit_block, "shift", 63);
+    let sign = w.scan_binary(var r, var module, limit_block, "sign", ">>", "i64", limit, shift);
+    let all_bits = w.emit_const_i64(var r, var module, limit_block, "ones", -1);
+    let mask = w.scan_binary(var r, var module, limit_block, "mask", "^", "i64", sign, all_bits);
+    let upper = w.scan_binary(var r, var module, limit_block, "upper", "&", "i64", limit, mask);
+    let unsigned_limit = w.emit_cast_u64(var r, var module, limit_block, "maxindex", upper);
+    module.set_terminator(blocks.block_at(plan.pre), jump_terminator(batch_name));
+
+    var carried = array::new<Instr>(var scratch);
+    var index = 0;
+    var counter = empty_value();
+    while block_instr_at(module, head, index) |instr| {
+        index = index + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        let value = module.instr_result(instr);
+        let start = loop_phi_input(module, instr, pre) orelse return;
+        let name = w.fresh_name(var r, var module, "carried");
+        let result = Value { name: name, type_name: value.type_name };
+        let node = blank_instr_in(var r, result, Op::Phi, empty_name(), empty_name());
+        let phi = module.add_instr(var r, batch, move node);
+        module.add_incoming(var r, phi, pre, start);
+        carried.push(var scratch, phi);
+        scan_replace_phi_edge(var module, instr, pre, batch_name, result);
+        let _ = w.hoisted.put(var r, name_id(value.name), result);
+        if instr.node == scan.counter.node {
+            counter = result;
+        }
+    }
+    let first = w.emit_cast_u64(var r, var module, batch, "first", counter);
+    let fits = w.scan_binary(var r, var module, batch, "fits", "<", "bool", first, unsigned_limit);
+    var iteration = 0;
+    var last = batch;
+    while iteration < scan_unroll_width() {
+        w.prefix = fixed_iteration_prefix(var r, var module, prefix, iteration);
+        let head_name = w.copied_block(var r, var module, plan, original);
+        let body_name = w.copied_block(var r, var module, plan, latch);
+        let copy_head = new_detached_block(var r, var module, head_name);
+        let copy_body = new_detached_block(var r, var module, body_name);
+        added.push(var scratch, copy_head);
+        added.push(var scratch, copy_body);
+        if iteration == 0 {
+            module.set_terminator(batch, branch_terminator(fits, head_name, original));
+        } else {
+            module.set_terminator(last, jump_terminator(head_name));
+        }
+        index = 0;
+        while block_instr_at(module, head, index) |instr| {
+            index = index + 1;
+            if instr.node != scan.check.node and instr.node != scan.length.node and module.instr_op(instr) != Op::Phi {
+                let copy = w.copy_instr(var r, var module, plan, instr, batch_name, pre);
+                append_block_instr(var r, var module, copy_head, copy);
+            }
+        }
+        index = 0;
+        while block_instr_at(module, scan.body, index) |instr| {
+            index = index + 1;
+            let copy = w.copy_instr(var r, var module, plan, instr, batch_name, pre);
+            append_block_instr(var r, var module, copy_body, copy);
+        }
+        let term = w.copy_terminator(var r, var module, plan, original_term);
+        module.set_terminator(copy_head, term);
+        w.extend_exit_phis(var r, var module, plan, exit, original, head_name);
+        var next = map::new<i64, Value>(var r);
+        let _ = next.put(var r, name_id(old_length.name), len);
+        index = 0;
+        while carried.get(index) |phi| {
+            let original_phi = block_instr_at(module, head, index) orelse return;
+            let value = module.instr_result(original_phi);
+            let incoming = loop_phi_input(module, original_phi, latch) orelse return;
+            let step = w.renamed(var r, var module, plan, incoming);
+            let _ = next.put(var r, name_id(value.name), step);
+            if iteration + 1 == scan_unroll_width() {
+                module.add_incoming(var r, phi, body_name, step);
+            }
+            index = index + 1;
+        }
+        w.hoisted = move next;
+        last = copy_body;
+        iteration = iteration + 1;
+    }
+    module.set_terminator(last, jump_terminator(batch_name));
+    var ordered = array::new<Block>(var scratch);
+    var at = 0;
+    while at < blocks.len() {
+        ordered.push(var scratch, blocks.block_at(at));
+        at = at + 1;
+    }
+    index = 0;
+    while added.get(index) |block| {
+        index = index + 1;
+        ordered.push(var scratch, block);
+    }
+    set_function_blocks(var r, var module, plan.function, ordered);
+    var aliases = map::new<i64, Value>(var scratch);
+    let _ = aliases.put(var scratch, name_id(old_length.name), len);
+    replace_function_values(var module, plan.function, aliases);
+    fold_trivial_phis(var r, var module, plan.function);
+    return;
+}
+
+fn scan_replace_phi_edge(var module: Module, phi: Instr, from: Name, to: Name, value: Value) -> void {
+    var index = 0;
+    while phi_incoming_at(module, phi, index) |edge| {
+        if same_name(edge.block, from) {
+            if module.instrs.at_mut(phi.node) |node| {
+                if node.incoming.at_mut(index) |slot| {
+                    slot.block = to;
+                    slot.value = value;
+                }
+            }
+            return;
+        }
+        index = index + 1;
+    }
+    return;
+}
