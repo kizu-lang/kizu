@@ -2350,6 +2350,140 @@ fn (self: Selector) jump_target(module: ir::Module, mir: i64) -> i64 {
     return self.block(node.terminator.target);
 }
 
+fn lower_bound(cond: Cond, imm: i64) -> ?i64 {
+    if cond == Cond::Hs or cond == Cond::Ge {
+        return imm;
+    }
+    if cond == Cond::Hi or cond == Cond::Gt {
+        return imm + 1;
+    }
+    return null;
+}
+
+fn upper_bound(cond: Cond, imm: i64) -> ?i64 {
+    if cond == Cond::Ls or cond == Cond::Le {
+        return imm;
+    }
+    if cond == Cond::Lo or cond == Cond::Lt {
+        return imm - 1;
+    }
+    return null;
+}
+
+fn signed_order(cond: Cond) -> bool {
+    return cond == Cond::Lt or cond == Cond::Le or cond == Cond::Ge or cond == Cond::Gt;
+}
+
+struct CompareFold {
+    op: MOp,
+    imm: i64,
+    bound: i64,
+    cond: Cond,
+}
+
+fn fold_comparisons(left: Cond, a: i64, right: Cond, b: i64, either: bool) -> ?CompareFold {
+    if a < 0 or a >= 4096 or b < 0 or b >= 4096 {
+        return null;
+    }
+    if (either and left == Cond::Eq and right == Cond::Eq) or
+        (!either and left == Cond::Ne and right == Cond::Ne) {
+        let bit = a ^ b;
+        if power_of_two(bit) >= 0 {
+            var cond = Cond::Eq;
+            if !either {
+                cond = Cond::Ne;
+            }
+            return CompareFold { op: MOp::AndImm, imm: (0 - 1) ^ bit, bound: a & b, cond: cond };
+        }
+    }
+    var first = left;
+    var second = right;
+    if either {
+        first = invert(first);
+        second = invert(second);
+    }
+    if signed_order(first) != signed_order(second) {
+        return null;
+    }
+    var lo = 0;
+    var hi = 0;
+    if lower_bound(first, a) |lower| {
+        lo = lower;
+        hi = upper_bound(second, b) orelse return null;
+    } else {
+        lo = lower_bound(second, b) orelse return null;
+        hi = upper_bound(first, a) orelse return null;
+    }
+    if lo > hi {
+        return null;
+    }
+    var cond = Cond::Ls;
+    if either {
+        cond = Cond::Hi;
+    }
+    return CompareFold { op: MOp::SubImm, imm: lo, bound: hi - lo, cond: cond };
+}
+
+fn (var self: Selector) fold_short_circuit(var mem_r: mem::Region, cond: Val, a: ir::Value, b: ir::Value, at: i64) -> ?i64 {
+    if cond.kind != ValKind::Flags or cond.float != 0 or cond.test or cond.reg != reg_none() {
+        return null;
+    }
+    let av = self.val(a.name);
+    let bv = self.val(b.name);
+    let either = av.kind == ValKind::Const and av.imm == 1 and bv.kind == ValKind::Reg and self.uses(b.name) == 1;
+    if !either and !(bv.kind == ValKind::Const and bv.imm == 0 and av.kind == ValKind::Reg and self.uses(a.name) == 1) {
+        return null;
+    }
+    let left = self.val(cond.lhs.name);
+    let right = self.val(cond.rhs.name);
+    var source = left;
+    var constant = right;
+    var cc = cond.cond;
+    if left.kind == ValKind::Const {
+        source = right;
+        constant = left;
+        cc = swap_cond(cc);
+    }
+    if source.kind != ValKind::Reg or constant.kind != ValKind::Const or !is_vreg(source.reg) {
+        return null;
+    }
+    var rhs = av.reg;
+    if either {
+        rhs = bv.reg;
+    }
+    var folded = CompareFold { op: MOp::Trap, imm: 0, bound: 0, cond: Cond::Eq };
+    if self.func.blocks.at_mut(self.current) |block| {
+        if block.insts.len() != at + 2 {
+            return null;
+        }
+        let cmp = block.insts.get_or_panic(at);
+        let set = block.insts.get_or_panic(at + 1);
+        if cmp.op != MOp::CmpImm or cmp.rn != source.reg or set.op != MOp::CSet or set.rd != rhs {
+            return null;
+        }
+        folded = fold_comparisons(cc, constant.imm, set.cond, cmp.imm, either) orelse return null;
+        if block.insts.truncate(mem::page_allocator(), at) {} else |_| { return null; }
+    } else {
+        return null;
+    }
+    var compared = source.reg;
+    if folded.imm != 0 {
+        compared = self.func.new_vreg();
+        var adjust = blank(folded.op);
+        adjust.rd = compared;
+        adjust.rn = source.reg;
+        adjust.imm = folded.imm;
+        self.inst(var mem_r, adjust);
+    }
+    self.cmp_imm_or_reg(var mem_r, compared, folded.bound);
+    let result = self.func.new_vreg();
+    var set = blank(MOp::CSet);
+    set.rd = result;
+    set.cond = folded.cond;
+    self.inst(var mem_r, set);
+    return result;
+}
+
 fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
     let taken = self.block(term.target);
     let other = self.block(term.else_target);
@@ -2441,6 +2575,21 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
         }
         let a = find_incoming(phi, taken_from) orelse return false;
         let b = find_incoming(phi, other_from) orelse return false;
+        if index == 1 and self.preds.get_or_panic(join) == 2 and module.names.is(phi.result.type_name, "bool") {
+            var single_phi = true;
+            if join_node.instrs.get(1) |second| {
+                single_phi = module.instrs.at(second.node).op != ir::Op::Phi;
+            }
+            if single_phi {
+                if self.fold_short_circuit(var mem_r, cond_held, a, b, sides_from) |folded| {
+                    picks_dst.push(var mem_r, self.val(phi.result.name).reg);
+                    picks_a.push(var mem_r, folded);
+                    picks_b.push(var mem_r, folded);
+                    picks_bool.push(var mem_r, 0);
+                    break;
+                }
+            }
+        }
         let av = self.val(a.name);
         let bv = self.val(b.name);
         var bool_kind = 0;
