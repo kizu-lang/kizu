@@ -20,28 +20,30 @@ pub fn optimize_in_region(var r: mem::Region, var module: Module, target: stdtar
     }
     fold_constant_tables_in_region(var r, var module);
     forward_slot_reads_in_region(var r, var module);
+    let optimize_native = stdtarget::is_native(target) and !module.debug_info;
     region pass_r(r) {
-        copy_propagate(var pass_r, var module);
-    }
-    forward_field_loads_in_region(var r, var module);
-    if stdtarget::is_native(target) and !module.debug_info {
-        eliminate_redundant_fields_in_region(var r, var module);
+        var field_candidates = array::new<Function>(var pass_r);
+        copy_propagate(var pass_r, var module, optimize_native, var field_candidates);
+        forward_field_loads_in_region(var r, var module);
+        var index = 0;
+        while field_candidates.get(index) |function| {
+            index = index + 1;
+            region function_r(pass_r) {
+                eliminate_common_subexpressions_in(var function_r, var module, function, true);
+            }
+        }
     }
     eliminate_bounds_checks_in_region(var r, var module);
     simplify_branches_in_region(var r, var module);
     if !module.debug_info {
         thread_phi_branches(var r, var module);
     }
-    if stdtarget::is_native(target) and !module.debug_info {
+    if optimize_native {
         version_loops_for_bounds_in_region(var r, var module);
     }
     remove_empty_loops_in_region(var r, var module);
-    if stdtarget::is_native(target) and !module.debug_info {
-        var index = 0;
-        while module.functions.get(index) |function| {
-            index = index + 1;
-            scalarize_aggregate_phis(var r, var module, function);
-        }
+    if optimize_native {
+        scalarize_aggregate_phis_in_region(var r, var module);
     }
     region pass_r(r) {
         dead_code_eliminate(var pass_r, var module);
@@ -190,22 +192,37 @@ fn group_phis(var r: mem::Region, var module: Module, function: Function) -> voi
     return;
 }
 
-fn copy_propagate(var r: mem::Region, var module: Module) -> void {
+fn copy_propagate(
+    var r: mem::Region, var module: Module, collect_fields: bool, var field_candidates: array::Array<Function>
+) -> void {
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
         region scratch(r) {
             var copies = map::new<i64, Value>(var scratch);
+            var fields = 0;
             var block_index = 0;
             while function_block_at(module, function, block_index) |block| {
                 block_index = block_index + 1;
                 var instr_index = 0;
                 while block_instr_at(module, block, instr_index) |instr| {
                     instr_index = instr_index + 1;
-                    replace_args(var module, instr, copies);
-                    record_copy(var scratch, module, instr, var copies);
+                    let op = module.instr_op(instr);
+                    if copies.len() != 0 {
+                        replace_args(var module, instr, copies);
+                    }
+                    if op == Op::Id {
+                        record_copy(var scratch, module, instr, var copies);
+                    } else if collect_fields and op == Op::Field and fields < 2 {
+                        fields = fields + 1;
+                    }
                 }
-                replace_terminator_args(var module, block, copies);
+                if copies.len() != 0 {
+                    replace_terminator_args(var module, block, copies);
+                }
+            }
+            if fields == 2 {
+                field_candidates.push(var r, function);
             }
         }
     }
@@ -214,7 +231,7 @@ fn copy_propagate(var r: mem::Region, var module: Module) -> void {
 
 fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map::Map<i64, Value>) -> void {
     let node = module.instrs.at(instr.node);
-    if node.op != Op::Id or node.args.len() != 1 {
+    if node.args.len() != 1 {
         return;
     }
     let source = node.args.get_or_panic(0);
