@@ -1,0 +1,207 @@
+import std::array;
+import std::map;
+import std::mem;
+
+struct SlicePatchPosition {
+    block: i64,
+    before: i64,
+}
+
+fn slice_patch_key(block: Name, position: i64) -> i64 {
+    return name_id(block) * 4294967296 + position;
+}
+
+fn slice_patch_plans(
+    var r: mem::Region, module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    defs: map::Map<i64, Instr>, graph: map::Map<i64, bool>
+) -> map::Map<i64, i64> {
+    var plans = map::new<i64, i64>(var r);
+    region scratch(r) {
+        var locations = map::new<i64, SlicePatchPosition>(var scratch);
+        var position = 0;
+        while position < blocks.len() {
+            var index = 0;
+            while block_instr_at(module, blocks.block_at(position), index) |instr| {
+                let name = module.instr_result(instr).name;
+                if !is_empty(name) {
+                    let _ = locations.put(var scratch, name_id(name), SlicePatchPosition { block: position, before: index });
+                }
+                index = index + 1;
+            }
+            position = position + 1;
+        }
+        position = 0;
+        while position < blocks.len() {
+            var index = 0;
+            while block_instr_at(module, blocks.block_at(position), index) |instr| {
+                if module.instr_op(instr) == Op::SliceStore {
+                    let source = index_snapshot_arg(module, instr, 2);
+                    if graph.contains(name_id(source.name)) {
+                        region patch_r(scratch) {
+                            let at = SlicePatchPosition { block: position, before: index };
+                            let fields = find_slice_patch(var patch_r, module, blocks, preds, defs, locations, instr, source, at);
+                            if fields > 0 {
+                                let key = slice_patch_key(blocks.name_at(position), index);
+                                let _ = plans.put(var r, key, fields);
+                            }
+                        }
+                    }
+                }
+                index = index + 1;
+            }
+            position = position + 1;
+        }
+    }
+    return move plans;
+}
+
+struct SlicePatchUse {
+    source: Value,
+    at: SlicePatchPosition,
+}
+
+fn find_slice_patch(
+    var r: mem::Region, module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    defs: map::Map<i64, Instr>, locations: map::Map<i64, SlicePatchPosition>, store: Instr, source: Value,
+    at: SlicePatchPosition
+) -> i64 {
+    let slice = index_snapshot_arg(module, store, 0);
+    let address_index = index_snapshot_arg(module, store, 1);
+    var base = empty_value();
+    var seen = map::new<i64, bool>(var r);
+    var changed = map::new<i64, bool>(var r);
+    var pending = array::new<SlicePatchUse>(var r);
+    pending.push(var r, SlicePatchUse { source: source, at: at });
+    while pending.pop() |use| {
+        let id = name_id(use.source.name);
+        let def = locations.get(id) orelse return 0;
+        region edge_r(r) {
+            if slice_patch_crosses_effect(var edge_r, module, blocks, preds, use.at, def, slice, address_index) {
+                return 0;
+            }
+        }
+        if seen.contains(id) {
+            continue;
+        }
+        let _ = seen.put(var r, id, true);
+        let instr = defs.get(id) orelse return 0;
+        let node = module.instrs.at(instr.node);
+        match node.op {
+            Phi => {
+                if same_block_definition(locations, slice, def.block) or same_block_definition(locations, address_index, def.block) {
+                    return 0;
+                }
+                var index = 0;
+                while node.incoming.get(index) |incoming| {
+                    index = index + 1;
+                    let parent = blocks.position_of(incoming.block) orelse return 0;
+                    let end = block_instr_count(module, blocks.block_at(parent));
+                    let at = SlicePatchPosition { block: parent, before: end };
+                    pending.push(var r, SlicePatchUse { source: incoming.value, at: at });
+                }
+            },
+            FieldSet => {
+                let _ = changed.put(var r, name_id(node.operand), true);
+                pending.push(var r, SlicePatchUse { source: node.args.get_or_panic(0), at: def });
+            },
+            SliceIndex => {
+                if !is_empty(base.name) and !same_value(base, use.source) {
+                    return 0;
+                }
+                if !same_value(node.args.get_or_panic(0), slice) or !same_value(node.args.get_or_panic(1), address_index) {
+                    return 0;
+                }
+                base = use.source;
+            },
+            _ => return 0,
+        }
+    }
+    if is_empty(base.name) {
+        return 0;
+    }
+    var fields = 0;
+    var index = 0;
+    while store_update_field(module, source.type_name, index) |field| {
+        if changed.contains(name_id(field.name)) {
+            fields = fields | (1 << index);
+        }
+        index = index + 1;
+    }
+    return fields;
+}
+
+fn same_block_definition(locations: map::Map<i64, SlicePatchPosition>, value: Value, block: i64) -> bool {
+    if locations.get(name_id(value.name)) |def| {
+        return def.block == block;
+    }
+    return false;
+}
+
+fn slice_patch_crosses_effect(
+    var r: mem::Region, module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    start: SlicePatchPosition, def: SlicePatchPosition, slice: Value, address_index: Value
+) -> bool {
+    var seen = map::new<i64, bool>(var r);
+    var pending = array::new<SlicePatchPosition>(var r);
+    pending.push(var r, start);
+    while pending.pop() |position| {
+        let block = blocks.block_at(position.block);
+        var index = position.before;
+        while index > 0 {
+            index = index - 1;
+            if position.block == def.block and index == def.before {
+                break;
+            }
+            let instr = block_instr_at(module, block, index) orelse return true;
+            let defined = module.instr_result(instr).name;
+            if same_name(defined, slice.name) or same_name(defined, address_index.name) {
+                return true;
+            }
+            if has_effect(module, instr) and module.instr_op(instr) != Op::CondFail {
+                return true;
+            }
+        }
+        if position.block == def.block and position.before > def.before {
+            continue;
+        }
+        if position.block == 0 {
+            return true;
+        }
+        if preds.at(position.block) |parents| {
+            var at = 0;
+            while parents.get(at) |parent| {
+                at = at + 1;
+                if !seen.contains(parent) {
+                    let _ = seen.put(var r, parent, true);
+                    let before = block_instr_count(module, blocks.block_at(parent));
+                    pending.push(var r, SlicePatchPosition { block: parent, before: before });
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn emit_slice_patch(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, defs: map::Map<i64, Instr>,
+    store: Instr, source: Value, result: Value, fields: i64, var output: array::Array<Instr>
+) -> void {
+    let slice = index_snapshot_arg(module, store, 0);
+    let index = index_snapshot_arg(module, store, 1);
+    let reference = index_snapshot_address(var r, var scratch, var module, result, slice, index, true, var output);
+    let void_type = module.names.intern(var r, "void");
+    let no_result = Value { name: empty_name(), type_name: void_type };
+    var at = 0;
+    while store_update_field(module, source.type_name, at) |field| {
+        if (fields & (1 << at)) != 0 {
+            let fallback = scalar_phi_name(var r, var module, result, field);
+            let value = materialized_store_component(var r, var scratch, var module, defs, source, field, fallback, var output);
+            var patch = blank_instr_in(var r, no_result, Op::FieldRefSet, field.name, empty_name());
+            patch.args.push(var r, reference);
+            patch.args.push(var r, value);
+            output.push(var scratch, Instr { node: module.instrs.add(var r, move patch) });
+        }
+        at = at + 1;
+    }
+    return;
+}
