@@ -2286,6 +2286,7 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
     var wide_copy = array::new<bool>(var mem_r);
     var copied_word = array::new<bool>(var mem_r);
     var base = array::new<i64>(var mem_r);
+    let partial = limit > max_wide_copy_size();
     var keep_words = array::new<i64>(var mem_r);
     for 0..slots |index| {
         let slot = func.slots.get_or_panic(index);
@@ -2295,7 +2296,9 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
         wide_copy.push(var mem_r, false);
         copied_word.push(var mem_r, false);
         base.push(var mem_r, 0 - 1);
-        keep_words.push(var mem_r, -1);
+        if partial {
+            keep_words.push(var mem_r, -1);
+        }
     }
     var block_id = 0;
     while func.blocks.at(block_id) |block| {
@@ -2393,7 +2396,7 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
             if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.rn != reg_frame() {
                 continue;
             }
-            if !promotable.get_or_panic(inst.slot) or (keep_words.get_or_panic(inst.slot) & (1 << (inst.imm / 8))) == 0 {
+            if !promotable.get_or_panic(inst.slot) or (partial and (keep_words.get_or_panic(inst.slot) & (1 << (inst.imm / 8))) == 0) {
                 continue;
             }
             let word = base.get_or_panic(inst.slot) + inst.imm / 8;
@@ -4515,10 +4518,8 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         coalesce_spills(var mem_r, var func, ranges, partner, copy_of, write_at, write_next, write_first, var spill);
     }
     var cold_saves = array::new<i64>(var mem_r);
-    for 0..count + 1 |_index| {
-        cold_saves.push(var mem_r, 0);
-    }
     if cold_calls.len() > 0 {
+        init_cold_saves(var mem_r, var cold_saves, count);
         for 0..nv |v| {
             let reg = phys.get_or_panic(v);
             if !is_cold_saved(reg, arch) {
@@ -4551,10 +4552,6 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
             }
         }
     }
-    var save_slots = array::new<i64>(var mem_r);
-    for 0..physical_register_count() |_index| {
-        save_slots.push(var mem_r, 0 - 1);
-    }
     if plan_loop_split(var mem_r, func, arch, depth, phys, spill, remat, used, block_first, dead) |var split| {
         split.restore = func.add_slot(var mem_r, 8, 8);
         let slot = spill.get_or_panic(split.value);
@@ -4562,15 +4559,18 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         if slot >= 0 {
             recipe = spill_load(split.reg, slot);
         }
+        if split.calls.len() > 0 and cold_saves.len() == 0 {
+            init_cold_saves(var mem_r, var cold_saves, count);
+        }
         for 0..split.calls.len() |i| {
             let k = split.calls.get_or_panic(i);
             cold_saves[k] = cold_saves.get_or_panic(k) | (1 << split.reg);
         }
-        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, var save_slots, dead, split.members, split.value, split.reg);
+        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, dead, split.members, split.value, split.reg);
         insert_split_edges(var mem_r, var func, var order, split, recipe);
     } else {
         let no_split = array::new<bool>(var mem_r);
-        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, var save_slots, dead, no_split, -1, -1);
+        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, dead, no_split, -1, -1);
     }
     var saved = array::new<i64>(var mem_r);
     for callee_saved_first()..last_saved + 1 |reg| {
@@ -4584,6 +4584,13 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         }
     }
     return Allocation { order: move order, saved: move saved, deferred: no_deferred_frame(var mem_r), split_entry: -1 };
+}
+
+fn init_cold_saves(var mem_r: mem::Region, var saves: array::Array<i64>, instructions: i64) -> void {
+    saves.reserve(var mem_r, instructions + 1);
+    for 0..instructions + 1 |_index| {
+        saves.push(var mem_r, 0);
+    }
 }
 
 fn coalesce_spills(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, partner: array::Array<i64>, copy_of: array::Array<i64>, write_at: array::Array<i64>, write_next: array::Array<i64>, write_first: array::Array<i64>, var spill: array::Array<i64>) -> void {
@@ -5011,8 +5018,14 @@ fn spill_store(reg: i64, slot: i64) -> MInst {
     return inst;
 }
 
-fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>, var phys: array::Array<i64>, var spill: array::Array<i64>, remat: array::Array<MInst>, cold_saves: array::Array<i64>, var save_slots: array::Array<i64>, dead: array::Array<bool>, split_members: array::Array<bool>, split_value: i64, split_reg: i64) -> void {
+fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>, var phys: array::Array<i64>, var spill: array::Array<i64>, remat: array::Array<MInst>, cold_saves: array::Array<i64>, dead: array::Array<bool>, split_members: array::Array<bool>, split_value: i64, split_reg: i64) -> void {
     var out = array::new<MInst>(var mem_r);
+    var save_slots = array::new<i64>(var mem_r);
+    if cold_saves.len() > 0 {
+        for 0..physical_register_count() |_index| {
+            save_slots.push(var mem_r, -1);
+        }
+    }
     var position = 0;
     var order_index = 0;
     while order.get(order_index) |block_id| {
