@@ -6,6 +6,8 @@ import compiler::internal::fsutil;
 import compiler::internal::ir;
 import compiler::internal::ownership;
 import compiler::internal::project;
+import compiler::internal::stdfmt;
+import compiler::internal::stdtarget;
 import compiler::internal::types;
 import std::fs;
 import std::map;
@@ -17,8 +19,55 @@ pub struct Machine {
     pub format: direct::Format,
 }
 
-fn direct_runtime_source() -> []u8 {
-    return @embed_file("runtime/core.kizu");
+fn direct_runtime_source(
+    var r: mem::Region,
+    options: Options,
+    machine: Machine,
+    sets: map::Map<[]u8, map::Map<[]u8, i64>>
+) -> string::String {
+    var source = string::new(var r);
+    source.append_bytes(var r, @embed_file("runtime/core.kizu"));
+    source.append_bytes(var r, @embed_file("runtime/os.kizu"));
+    source.append_bytes(var r, @embed_file("runtime/fs.kizu"));
+    source.append_bytes(var r, @embed_file("runtime/spawn.kizu"));
+    if options.target == stdtarget::Target::NativeDarwin {
+        source.append_bytes(var r, @embed_file("runtime/darwin.kizu"));
+        if machine.arch == direct::Arch::Arm64 {
+            append_runtime_offset(var r, var source, "stat_mode_offset", 4);
+            append_runtime_offset(var r, var source, "stat_size_offset", 96);
+            append_runtime_offset(var r, var source, "dirent_name_offset", 21);
+        } else {
+            append_runtime_offset(var r, var source, "stat_mode_offset", 8);
+            append_runtime_offset(var r, var source, "stat_size_offset", 72);
+            append_runtime_offset(var r, var source, "dirent_name_offset", 8);
+        }
+    } else if options.target == stdtarget::Target::NativeWindows {
+        source.append_bytes(var r, @embed_file("runtime/windows.kizu"));
+    } else {
+        source.append_bytes(var r, @embed_file("runtime/linux.kizu"));
+        if machine.arch == direct::Arch::Amd64 {
+            append_runtime_offset(var r, var source, "stat_mode_offset", 24);
+        } else {
+            append_runtime_offset(var r, var source, "stat_mode_offset", 16);
+        }
+    }
+    if options.target != stdtarget::Target::NativeWindows {
+        source.append_bytes(var r, @embed_file("runtime/posix.kizu"));
+    }
+    var out = string::new(var r);
+    let bytes = source.as_bytes();
+    error_set_constants(var r, sets, true, bytes, var out);
+    out.append_string(var r, source);
+    return move out;
+}
+
+fn append_runtime_offset(var r: mem::Region, var source: string::String, name: []u8, offset: i64) -> void {
+    source.append_bytes(var r, "const ");
+    source.append_bytes(var r, name);
+    source.append_bytes(var r, " = cast<usize>(");
+    stdfmt::append_i64(var r, var source, offset);
+    source.append_bytes(var r, ");");
+    source.append_byte(var r, '\n');
 }
 
 fn direct_runtime_filename(machine: Machine) -> []u8 {
@@ -33,12 +82,13 @@ fn compile_direct_runtime(
     var r: mem::Region,
     options: Options,
     machine: Machine,
+    source: []u8,
     var out: string::String
 ) -> Error!?diagnostic::Diagnostic {
     region scratch(r) {
         var tree = ast::new(var scratch);
         var loader = project::new_loader(io, var scratch, "");
-        let loaded = try loader.load_runtime_source(var scratch, var tree, "compiler/runtime/core.kizu", direct_runtime_source());
+        let loaded = try loader.load_runtime_source(var scratch, var tree, "compiler/runtime/core.kizu", source);
         var program = ast::new_program(var scratch);
         match loaded {
             Error(failed) => return failed_runtime(var r, failed, loader),
@@ -82,11 +132,14 @@ fn read_direct_runtime(
     var r: mem::Region,
     options: Options,
     machine: Machine,
+    sets: map::Map<[]u8, map::Map<[]u8, i64>>,
     var cache: buildcache::Cache,
     var out: string::String
 ) -> Error!?diagnostic::Diagnostic {
+    let source = direct_runtime_source(var r, options, machine, sets);
+    let bytes = source.as_bytes();
     if options.compiler.len() == 0 {
-        return try compile_direct_runtime(io, var r, options, machine, var out);
+        return try compile_direct_runtime(io, var r, options, machine, bytes, var out);
     }
     var target = string::from_bytes(var r, "native-runtime-direct/");
     target.append_bytes(var r, direct::object_target(machine.arch, machine.format));
@@ -96,7 +149,7 @@ fn read_direct_runtime(
     target.append_string(var r, options.compiler);
     let target_bytes = target.as_bytes();
     var stored = string::new(var r);
-    let plan = try cache.get_or_build_artifact(io, var r, direct_runtime_filename(machine), target_bytes, direct_runtime_source(), var stored);
+    let plan = try cache.get_or_build_artifact(io, var r, direct_runtime_filename(machine), target_bytes, bytes, var stored);
     match plan {
         Hit => {
             let file = stored.as_bytes();
@@ -104,7 +157,7 @@ fn read_direct_runtime(
             out.append_string(var r, object);
         },
         Miss(pending) => {
-            if try compile_direct_runtime(io, var r, options, machine, var out) |failed| {
+            if try compile_direct_runtime(io, var r, options, machine, bytes, var out) |failed| {
                 try cache.discard_artifact(io, var r, pending);
                 return move failed;
             }

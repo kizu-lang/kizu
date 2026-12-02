@@ -47,8 +47,19 @@ kizu-check file="examples/hello.kizu": stage1
 
 # Lint Kizu sources for comment rules.
 kizu-lint target="compiler": stage1
-    {{kizu}} lint {{target}}
-    {{kizu}} lint compiler/runtime
+    #!/usr/bin/env sh
+    set -eu
+    {{kizu}} lint "{{target}}"
+    runtime="$(mktemp -d)"
+    trap 'rm -rf "$runtime"' EXIT
+    for platform in darwin linux windows; do
+        cat compiler/runtime/core.kizu compiler/runtime/os.kizu compiler/runtime/fs.kizu \
+            compiler/runtime/spawn.kizu "compiler/runtime/$platform.kizu" > "$runtime/$platform.kizu"
+        if [ "$platform" != windows ]; then
+            cat compiler/runtime/posix.kizu >> "$runtime/$platform.kizu"
+        fi
+    done
+    {{kizu}} lint "$runtime/darwin.kizu" "$runtime/linux.kizu" "$runtime/windows.kizu"
 
 # Print stable formatted Kizu source.
 kizu-fmt file="examples/hello.kizu": stage1

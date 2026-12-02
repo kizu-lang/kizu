@@ -1,0 +1,504 @@
+struct RuntimeSlice {
+    data: usize,
+    len: i64,
+}
+
+struct FixedBuffer {
+    kind: i64,
+    data: usize,
+    cap: i64,
+    offset: i64,
+}
+
+struct UserAllocator {
+    kind: i64,
+    state: usize,
+    alloc: extern "c" fn(usize, i64) -> usize,
+    release: extern "c" fn(usize, usize, i64) -> void,
+}
+
+const empty_fixed = cast<usize>(1);
+
+export "c" fn std__internal__builtin__mem_allocator_from(
+    state: usize,
+    alloc: usize,
+    release: usize
+) -> usize {
+    let user = unsafe ptr_from_int<ptr<UserAllocator>>(state);
+    unsafe user.* = UserAllocator {
+        kind: 2, state: state,
+        alloc: unsafe cast<extern "c" fn(usize, i64) -> usize>(unsafe ptr_from_int<ptr<u8>>(alloc)),
+        release: unsafe cast<extern "c" fn(usize, usize, i64) -> void>(unsafe ptr_from_int<ptr<u8>>(release))
+    };
+    return state;
+}
+
+export "c" fn std__internal__builtin__mem_fixed_buffer(out: ptr<usize>, view: ptr<const RuntimeSlice>) -> void {
+    let input = unsafe view.*;
+    let header = (input.data + 15) & (0 - cast<usize>(16));
+    let data = header + 32;
+    if input.data == 0 or input.len <= 0 or data > input.data + cast<usize>(input.len) {
+        unsafe out.* = empty_fixed;
+        return;
+    }
+    let buffer = unsafe ptr_from_int<ptr<FixedBuffer>>(header);
+    unsafe buffer.* = FixedBuffer {
+        kind: 1, data: data, cap: cast<i64>(input.data + cast<usize>(input.len) - data), offset: 0
+    };
+    unsafe out.* = header;
+}
+
+export "c" fn std__internal__builtin__mem_page_allocator() -> usize {
+    return 0;
+}
+
+const io_working = cast<usize>(1);
+const io_failing = cast<usize>(2);
+
+export "c" fn std__internal__builtin__io_blocking() -> usize {
+    return io_working;
+}
+
+export "c" fn std__internal__builtin__io_failing() -> usize {
+    return io_failing;
+}
+
+export "c" fn std__internal__builtin__io_evented(handle: i64) -> usize {
+    return if handle == 0 { io_failing } else { cast<usize>(handle) };
+}
+
+export "c" fn std__internal__builtin__crypto_random_into(
+    out: ptr<i64>, io: usize, allocator: usize, dst: usize, count: i64
+) -> void {
+    unsafe out.* = random_into(io, allocator, dst, count);
+}
+
+fn random_into(io: usize, allocator: usize, dst: usize, count: i64) -> i64 {
+    if io == io_failing {
+        return KIZU_ERR_STD_CRYPTO_ERROR_IO_FAILING;
+    }
+    if dst == 0 {
+        return KIZU_ERR_STD_CRYPTO_ERROR_READ_FAILED;
+    }
+    if count <= 0 {
+        return 0;
+    }
+    let array = unsafe ptr_from_int<ptr<ArrayHeader>>(dst);
+    let start = unsafe array.*.len;
+    if count > max_size - start or !kizu_array_reserve_storage(allocator, array, start + count, 1) {
+        return KIZU_ERR_STD_CRYPTO_ERROR_OUT_OF_MEMORY;
+    }
+    let data = unsafe array.*.data + cast<usize>(start);
+    if !random_bytes(data, count) {
+        return KIZU_ERR_STD_CRYPTO_ERROR_READ_FAILED;
+    }
+    unsafe array.*.len = start + count;
+    return 0;
+}
+
+extern "c" struct Timespec {
+    seconds: i64,
+    nanos: i64,
+}
+
+extern "c" fn clock_gettime(clock: i32, var time: Timespec) -> i32
+fn read_clock(clock: i32, subdivisions: i64) -> i64 {
+    var time = Timespec { seconds: 0, nanos: 0 };
+    if unsafe clock_gettime(clock, var time) != 0 {
+        return 0;
+    }
+    return time.seconds * subdivisions + time.nanos / (1000000000 / subdivisions);
+}
+
+export "c" fn std__internal__builtin__process_monotonic_millis() -> i64 {
+    return monotonic_millis();
+}
+
+export "c" fn std__internal__builtin__process_unix_millis() -> i64 {
+    return read_clock(0, 1000);
+}
+
+fn fixed_alignment(size: i64) -> i64 {
+    var alignment = 1;
+    while alignment < size and alignment < 16 {
+        alignment = alignment * 2;
+    }
+    return alignment;
+}
+
+export "c" fn kizu_rt_alloc(allocator: usize, size: i64) -> usize {
+    if size < 0 or allocator == empty_fixed {
+        return 0;
+    }
+    if allocator == 0 {
+        return unsafe int_from_ptr<usize>(unsafe malloc(cast<usize>(size)));
+    }
+    if unsafe ptr_from_int<ptr<const i64>>(allocator).* == 2 {
+        let user = unsafe ptr_from_int<ptr<const UserAllocator>>(allocator).*;
+        let allocate = user.alloc;
+        return unsafe allocate(user.state, size);
+    }
+    let fixed = unsafe ptr_from_int<ptr<FixedBuffer>>(allocator);
+    let alignment = fixed_alignment(size);
+    let offset = (unsafe fixed.*.offset + alignment - 1) & (0 - alignment);
+    if offset > unsafe fixed.*.cap - size {
+        return 0;
+    }
+    unsafe fixed.*.offset = offset + size;
+    return unsafe fixed.*.data + cast<usize>(offset);
+}
+
+export "c" fn kizu_rt_free(allocator: usize, data: usize, size: i64) -> void {
+    if allocator == 0 {
+        unsafe free(unsafe ptr_from_int<ptr<u8>>(data));
+        return;
+    }
+    if allocator != empty_fixed and data != 0 and unsafe ptr_from_int<ptr<const i64>>(allocator).* == 2 {
+        let user = unsafe ptr_from_int<ptr<const UserAllocator>>(allocator).*;
+        let release = user.release;
+        unsafe release(user.state, data, size);
+    }
+}
+
+export "c" fn kizu_rt_realloc(allocator: usize, data: usize, old_size: i64, new_size: i64) -> usize {
+    if old_size < 0 or new_size < 0 or allocator == empty_fixed {
+        return 0;
+    }
+    if allocator == 0 {
+        return unsafe int_from_ptr<usize>(unsafe realloc(unsafe ptr_from_int<ptr<u8>>(data), cast<usize>(new_size)));
+    }
+    if unsafe ptr_from_int<ptr<const i64>>(allocator).* != 2 {
+        let fixed = unsafe ptr_from_int<ptr<FixedBuffer>>(allocator);
+        let offset = unsafe fixed.*.offset;
+        if data != 0 and data + cast<usize>(old_size) == unsafe fixed.*.data + cast<usize>(offset) {
+            let start = offset - old_size;
+            if start > unsafe fixed.*.cap - new_size {
+                return 0;
+            }
+            unsafe fixed.*.offset = start + new_size;
+            return data;
+        }
+    }
+    let grown = kizu_rt_alloc(allocator, new_size);
+    if grown != 0 and data != 0 {
+        copy_bytes(grown, data, if old_size < new_size { old_size } else { new_size });
+        kizu_rt_free(allocator, data, old_size);
+    }
+    return grown;
+}
+
+extern "c" fn calloc(count: usize, size: usize) -> usize
+extern "c" fn kizu_loop_close_tasks(loop: usize) -> void
+struct RuntimeLoop {
+    tag: u64,
+    parks: usize,
+    park_count: usize,
+    park_cap: usize,
+    tasks: usize,
+    task_count: usize,
+    task_cap: usize,
+    pfds: usize,
+    pfd_park: usize,
+    pfd_cap: usize,
+}
+
+export "c" fn std__internal__builtin__io_loop_new() -> i64 {
+    let allocated = unsafe calloc(1, 80);
+    if allocated != 0 {
+        unsafe ptr_from_int<ptr<RuntimeLoop>>(allocated).*.tag = 0x4b697a754c6f6f70;
+    }
+    return cast<i64>(allocated);
+}
+
+export "c" fn std__internal__builtin__io_loop_close(handle: i64) -> void {
+    if handle == 0 {
+        return;
+    }
+    let address = cast<usize>(handle);
+    unsafe kizu_loop_close_tasks(address);
+    let loop = unsafe ptr_from_int<ptr<const RuntimeLoop>>(address).*;
+    free_address(loop.parks);
+    free_address(loop.pfds);
+    free_address(loop.pfd_park);
+    free_address(loop.tasks);
+    free_address(address);
+}
+
+fn free_address(address: usize) -> void {
+    unsafe free(unsafe ptr_from_int<ptr<u8>>(address));
+}
+
+extern "c" fn fread(data: usize, size: usize, count: usize, stream: usize) -> usize
+extern "c" fn fwrite(data: usize, size: usize, count: usize, stream: usize) -> usize
+extern "c" fn ferror(stream: usize) -> i32
+extern "c" fn fflush(stream: usize) -> i32
+fn write_stream(stream: usize, io: usize, bytes: RuntimeSlice) -> i64 {
+    if io == io_failing {
+        return KIZU_ERR_STD_IO_ERROR_IO_FAILING;
+    }
+    if bytes.len < 0 or (bytes.len > 0 and bytes.data == 0) {
+        return KIZU_ERR_STD_IO_ERROR_WRITE_FAILED;
+    }
+    if bytes.len > 0 and (!write_stream_bytes(stream, bytes.data, bytes.len) or unsafe fflush(stream) != 0) {
+        return KIZU_ERR_STD_IO_ERROR_WRITE_FAILED;
+    }
+    return 0;
+}
+
+export "c" fn std__internal__builtin__io_write_stdout(out: ptr<i64>, io: usize, bytes: ptr<const RuntimeSlice>) -> void {
+    unsafe out.* = write_stream(standard_output(), io, unsafe bytes.*);
+}
+
+export "c" fn std__internal__builtin__io_write_stderr(out: ptr<i64>, io: usize, bytes: ptr<const RuntimeSlice>) -> void {
+    unsafe out.* = write_stream(standard_error(), io, unsafe bytes.*);
+}
+
+export "c" fn kizu_rt_write_stdout(data: ptr<const u8>, len: i64) -> void {
+    let _ = write_stream_bytes(standard_output(), unsafe int_from_ptr<usize>(data), len);
+}
+
+export "c" fn kizu_rt_write_stderr(data: ptr<const u8>, len: i64) -> void {
+    let _ = write_stream_bytes(standard_error(), unsafe int_from_ptr<usize>(data), len);
+}
+
+struct ReadErrors {
+    limit: i64,
+    oom: i64,
+    failed: i64,
+}
+
+fn read_stream(stream: usize, allocator: usize, dst: usize, max: i64, hint: i64, errors: ReadErrors) -> i64 {
+    if dst == 0 {
+        return errors.failed;
+    }
+    let array = unsafe ptr_from_int<ptr<ArrayHeader>>(dst);
+    let start = unsafe array.*.len;
+    var reserve = hint;
+    if max >= 0 and max < reserve {
+        reserve = max + 1;
+    }
+    if reserve > 0 and (reserve > max_size - start or !kizu_array_reserve_storage(allocator, array, start + reserve, 1)) {
+        return errors.oom;
+    }
+    var length = start;
+    while true {
+        let total = length - start;
+        var want = 65536;
+        if max >= 0 and max - total < want {
+            want = max - total + 1;
+        }
+        if want > max_size - length or !kizu_array_reserve_storage(allocator, array, length + want, 1) {
+            unsafe array.*.len = start;
+            return errors.oom;
+        }
+        let data = unsafe array.*.data + cast<usize>(length);
+        let got = cast<i64>(unsafe fread(data, 1, cast<usize>(want), stream));
+        if got == 0 {
+            if unsafe ferror(stream) != 0 {
+                unsafe array.*.len = start;
+                return errors.failed;
+            }
+            return 0;
+        }
+        length = length + got;
+        if max >= 0 and length - start > max {
+            unsafe array.*.len = start;
+            return errors.limit;
+        }
+        unsafe array.*.len = length;
+    }
+    return errors.failed;
+}
+
+export "c" fn std__internal__builtin__io_read_stdin_into(
+    out: ptr<i64>, io: usize, allocator: usize, dst: usize, max: i64
+) -> void {
+    if io == io_failing {
+        unsafe out.* = KIZU_ERR_STD_IO_ERROR_IO_FAILING;
+        return;
+    }
+    let errors = ReadErrors {
+        limit: KIZU_ERR_STD_IO_ERROR_LIMIT_EXCEEDED,
+        oom: KIZU_ERR_STD_IO_ERROR_OUT_OF_MEMORY,
+        failed: KIZU_ERR_STD_IO_ERROR_READ_FAILED
+    };
+    unsafe out.* = read_stream(standard_input(), allocator, dst, max, 0, errors);
+}
+
+struct RuntimeState {
+    environment_once: usize,
+    argc: i64,
+    argv: usize,
+    environment: usize,
+    test_name: usize,
+    test_name_len: i64,
+    test_file: usize,
+    test_file_len: i64,
+    test_line: i64,
+    test_column: i64,
+    seed: i64,
+    seed_given: bool,
+    seed_used: bool,
+}
+
+extern "c" fn kizu_runtime_storage() -> void
+fn runtime_state() -> ptr<RuntimeState> {
+    return unsafe cast<ptr<RuntimeState>>(kizu_runtime_storage);
+}
+
+export "c" fn kizu_runtime_init_args(argc: i32, argv: usize) -> void {
+    let state = runtime_state();
+    unsafe state.*.argc = cast<i64>(argc);
+    unsafe state.*.argv = argv;
+    initialize_platform(state);
+}
+
+export "c" fn kizu_test_begin(name: usize, name_len: i64, file: usize, file_len: i64) -> void {
+    let state = runtime_state();
+    unsafe state.*.test_name = name;
+    unsafe state.*.test_name_len = name_len;
+    unsafe state.*.test_file = file;
+    unsafe state.*.test_file_len = file_len;
+    unsafe state.*.test_line = 0;
+    unsafe state.*.test_column = 0;
+}
+
+export "c" fn kizu_test_mark(line: i64, column: i64) -> void {
+    let state = runtime_state();
+    unsafe state.*.test_line = line;
+    unsafe state.*.test_column = column;
+}
+
+fn kizu_rt_test_note() -> void {
+    let state = unsafe runtime_state().*;
+    if state.test_name == 0 {
+        return;
+    }
+    stderr(c"note: in test ");
+    stderr_byte(34);
+    stderr_text(unsafe ptr_from_int<ptr<const u8>>(state.test_name), state.test_name_len);
+    stderr_byte(34);
+    if state.test_line > 0 {
+        stderr(c" at ");
+        if state.test_file_len > 0 {
+            stderr_text(unsafe ptr_from_int<ptr<const u8>>(state.test_file), state.test_file_len);
+            stderr(c":");
+        }
+        stderr_int(state.test_line);
+        stderr(c":");
+        stderr_int(state.test_column);
+    }
+    stderr_byte(10);
+}
+
+export "c" fn std__internal__builtin__test_seed_set(seed: i64) -> void {
+    let state = runtime_state();
+    unsafe state.*.seed = seed;
+    unsafe state.*.seed_given = true;
+}
+
+export "c" fn std__internal__builtin__test_seed() -> i64 {
+    let state = runtime_state();
+    if !unsafe state.*.seed_used {
+        if !unsafe state.*.seed_given {
+            let now = read_clock(0, 1000000);
+            unsafe state.*.seed = if now <= 0 { 1 } else { now };
+        }
+        unsafe state.*.seed_used = true;
+    }
+    return unsafe state.*.seed;
+}
+
+fn kizu_rt_test_seed_note() -> void {
+    let state = unsafe runtime_state().*;
+    if state.seed_used {
+        stderr(c"note: seed ");
+        stderr_int(state.seed);
+        stderr(c" (rerun with `kizu test --seed ");
+        stderr_int(state.seed);
+        stderr(c"`)");
+        stderr_byte(10);
+    }
+}
+
+struct ErrorSlice {
+    error: i64,
+    value: RuntimeSlice,
+}
+
+struct OptionalSlice {
+    has: bool,
+    value: RuntimeSlice,
+}
+
+fn c_string_address(text: ptr<const u8>) -> usize {
+    return unsafe int_from_ptr<usize>(text);
+}
+
+fn c_length(text: usize) -> i64 {
+    return cast<i64>(unsafe strlen(unsafe ptr_from_int<ptr<const u8>>(text)));
+}
+
+fn c_string(value: RuntimeSlice) -> usize {
+    if value.len < 0 or (value.len > 0 and value.data == 0) {
+        return 0;
+    }
+    let text = unsafe int_from_ptr<usize>(unsafe malloc(cast<usize>(value.len) + 1));
+    if text == 0 {
+        return 0;
+    }
+    if value.len > 0 {
+        copy_bytes(text, value.data, value.len);
+    }
+    unsafe ptr_from_int<ptr<u8>>(text + cast<usize>(value.len)).* = 0;
+    return text;
+}
+
+fn empty_slice() -> RuntimeSlice {
+    return RuntimeSlice { data: c_string_address(c""), len: 0 };
+}
+
+export "c" fn std__internal__builtin__process_arg_count() -> i64 {
+    let count = unsafe runtime_state().*.argc;
+    return if count > 0 { count - 1 } else { 0 };
+}
+
+export "c" fn std__internal__builtin__process_arg(out: ptr<ErrorSlice>, index: i64) -> void {
+    if index < 0 or index >= std__internal__builtin__process_arg_count() {
+        unsafe out.* = ErrorSlice { error: KIZU_ERR_STD_PROCESS_ERROR_ARG_INDEX_OUT_OF_BOUNDS, value: empty_slice() };
+        return;
+    }
+    let argv = unsafe runtime_state().*.argv;
+    let value = unsafe ptr_from_int<ptr<const usize>>(argv + cast<usize>(index + 1) * 8).*;
+    unsafe out.* = ErrorSlice { error: 0, value: RuntimeSlice { data: value, len: c_length(value) } };
+}
+
+export "c" fn std__internal__builtin__process_env(out: ptr<OptionalSlice>, name: ptr<const RuntimeSlice>) -> void {
+    let key = c_string(unsafe name.*);
+    if key != 0 {
+        let value = environment_value(key);
+        free_address(key);
+        if value != 0 {
+            unsafe out.* = OptionalSlice { has: true, value: RuntimeSlice { data: value, len: c_length(value) } };
+            return;
+        }
+    }
+    unsafe out.* = OptionalSlice { has: false, value: empty_slice() };
+}
+
+export "c" fn std__internal__builtin__process_executable_path_into(out: ptr<i64>, allocator: usize, dst: ptr<ArrayHeader>) -> void {
+    let start = unsafe dst.*.len;
+    let room = 4096;
+    if start > max_size - room or !kizu_array_reserve_storage(allocator, dst, start + room, 1) {
+        unsafe out.* = KIZU_ERR_STD_PROCESS_ERROR_OUT_OF_MEMORY;
+        return;
+    }
+    let buffer = unsafe dst.*.data + cast<usize>(start);
+    let length = executable_path(buffer, room);
+    if length <= 0 or length >= room {
+        unsafe out.* = KIZU_ERR_STD_PROCESS_ERROR_EXECUTABLE_PATH_UNKNOWN;
+        return;
+    }
+    unsafe dst.*.len = start + length;
+    unsafe out.* = 0;
+}
