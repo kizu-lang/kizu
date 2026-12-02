@@ -5,6 +5,7 @@ import std::mem;
 struct IndexedProjection {
     instr: Instr,
     next: i64,
+    canonical: Value,
 }
 
 struct IndexedSnapshot {
@@ -18,6 +19,7 @@ fn narrow_index_projections(
 ) -> void {
     var snapshots = map::new<i64, IndexedSnapshot>(var scratch);
     var projections = array::new<IndexedProjection>(var scratch);
+    var fields = map::new<i64, Value>(var scratch);
     var block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
@@ -29,10 +31,19 @@ fn narrow_index_projections(
                 let source = node.args.get_or_panic(0);
                 let id = name_id(source.name);
                 let old = snapshots.get(id) orelse IndexedSnapshot { first: -1, count: 0, escapes: false };
+                let key = pair_key(source.name, node.operand);
+                var canonical = node.result;
+                var count = old.count;
+                if fields.get(key) |first| {
+                    canonical = first;
+                } else {
+                    count = count + 1;
+                    let _ = fields.put(var scratch, key, canonical);
+                }
                 let _ = snapshots.put(var scratch, id, IndexedSnapshot {
-                    first: projections.len(), count: old.count + 1, escapes: false
+                    first: projections.len(), count: count, escapes: false
                 });
-                projections.push(var scratch, IndexedProjection { instr: instr, next: old.first });
+                projections.push(var scratch, IndexedProjection { instr: instr, next: old.first, canonical: canonical });
             }
         }
     }
@@ -42,6 +53,7 @@ fn narrow_index_projections(
     mark_index_snapshot_escapes(var scratch, module, function, var snapshots);
     var loads = map::new<i64, IndexedSnapshot>(var scratch);
     var moved = map::new<i64, bool>(var scratch);
+    var replacements = map::new<i64, Value>(var scratch);
     block_index = 0;
     while function_block_at(module, function, block_index) |block| {
         block_index = block_index + 1;
@@ -53,19 +65,26 @@ fn narrow_index_projections(
             }
             let id = name_id(module.instr_result(instr).name);
             let snapshot = snapshots.get(id) orelse continue;
-            if snapshot.escapes or snapshot.count > 3 {
+            if snapshot.escapes or snapshot.count > 6 {
                 continue;
             }
             let _ = loads.put(var scratch, id, snapshot);
             var projection = snapshot.first;
             while projections.get(projection) |field| {
-                let _ = moved.put(var scratch, name_id(module.instr_result(field.instr).name), true);
+                let result = module.instr_result(field.instr);
+                let _ = moved.put(var scratch, name_id(result.name), true);
+                if !same_name(result.name, field.canonical.name) {
+                    let _ = replacements.put(var scratch, name_id(result.name), field.canonical);
+                }
                 projection = field.next;
             }
         }
     }
     if loads.len() == 0 {
         return;
+    }
+    if replacements.len() > 0 {
+        replace_function_values(var module, function, replacements);
     }
     block_index = 0;
     while function_block_at(module, function, block_index) |block| {
@@ -147,12 +166,15 @@ fn rewrite_index_snapshots(
             let reference = index_snapshot_address(var r, var scratch, var module, source, slice, index, false, var output);
             var projection = snapshot.first;
             while projections.get(projection) |at| {
+                projection = at.next;
+                if !same_name(module.instr_result(at.instr).name, at.canonical.name) {
+                    continue;
+                }
                 if module.instrs.at_mut(at.instr.node) |node| {
                     node.op = Op::FieldRef;
                     node.args[0] = reference;
                 }
                 output.push(var scratch, at.instr);
-                projection = at.next;
             }
         } else if changed and !field {
             output.push(var scratch, instr);
