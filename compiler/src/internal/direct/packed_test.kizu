@@ -1,0 +1,250 @@
+import std::array;
+import std::fs;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::testing;
+
+fn packed_test_store(val: i64, rn: i64, offset: i64, width: i64) -> MInst {
+    var inst = blank(MOp::Store);
+    inst.rd = val;
+    inst.rn = rn;
+    inst.imm = offset;
+    inst.width = width;
+    return inst;
+}
+
+fn packed_test_imm(rd: i64, imm: i64) -> MInst {
+    var inst = blank(MOp::MovImm);
+    inst.rd = rd;
+    inst.imm = imm;
+    return inst;
+}
+
+fn check_packed_spills(var mem_r: mem::Region, arch: Arch) -> void {
+    var func = new_function(var mem_r);
+    var values = array::new<i64>(var mem_r);
+    let block = func.add_block(var mem_r);
+    for 0..24 |index| {
+        let lo = func.new_vreg();
+        let hi = func.new_vreg();
+        func.emit(var mem_r, block, packed_test_imm(lo, 0x3ff0000000000000 + index));
+        func.emit(var mem_r, block, packed_test_imm(hi, 0x4000000000000000 + index));
+        let reg = func.new_vector(var mem_r);
+        var pack = blank(MOp::PackF64);
+        pack.width = 16;
+        pack.rd = reg;
+        pack.rn = lo;
+        pack.rm = hi;
+        func.emit(var mem_r, block, pack);
+        values.push(var mem_r, reg);
+    }
+    func.calls = true;
+    func.emit(var mem_r, block, blank(MOp::Call));
+    for 0..values.len() |index| {
+        for 0..2 |lane| {
+            let scalar = func.new_vreg();
+            var extract = blank(MOp::ExtractF64);
+            extract.rd = scalar;
+            extract.rn = values.get_or_panic(index);
+            extract.imm = lane;
+            func.emit(var mem_r, block, extract);
+            func.emit(var mem_r, block, packed_test_store(scalar, 0, (index * 2 + lane) * 8, 8));
+        }
+    }
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate(var mem_r, var func, arch);
+    if arch == Arch::Amd64Windows {
+        var saved_vectors = 0;
+        for 0..allocation.saved.len() |index| {
+            if is_float_reg(allocation.saved.get_or_panic(index)) {
+                saved_vectors = saved_vectors + 1;
+            }
+        }
+        testing::expect_equal<i64>(10, saved_vectors);
+    }
+    var wide_slots = 0;
+    for 0..func.slots.len() |index| {
+        let slot = func.slots.get_or_panic(index);
+        if slot.size == 16 {
+            testing::expect_equal<i64>(16, slot.align);
+            wide_slots = wide_slots + 1;
+        }
+    }
+    testing::expect(wide_slots > 0);
+    var wide_reloads = 0;
+    var wide_stores = 0;
+    for 0..func.blocks.len() |id| {
+        if func.blocks.at(id) |body| {
+            for 0..body.insts.len() |index| {
+                let inst = body.insts.get_or_panic(index);
+                if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.rn != reg_frame() or inst.slot < 0 {
+                    continue;
+                }
+                if func.slots.get_or_panic(inst.slot).size != 16 {
+                    continue;
+                }
+                testing::expect_equal<i64>(16, inst.width);
+                testing::expect(is_float_reg(inst.rd));
+                if inst.op == MOp::Load {
+                    wide_reloads = wide_reloads + 1;
+                } else {
+                    wide_stores = wide_stores + 1;
+                }
+            }
+        }
+    }
+    testing::expect(wide_reloads >= wide_slots);
+    testing::expect(wide_stores >= wide_slots);
+    return;
+}
+
+test "packed live ranges use full-width spills across calls" {
+    region mem_r(mem::page_backing()) {
+        check_packed_spills(var mem_r, Arch::Amd64);
+        check_packed_spills(var mem_r, Arch::Arm64);
+        check_packed_spills(var mem_r, Arch::Amd64Windows);
+    }
+}
+
+fn packed_fixture_value(index: i64, lane: i64) -> i64 {
+    return 0x3ff1234567890000 + index * 257 + lane * 0x100000000000;
+}
+
+fn packed_fixture_call(var r: mem::Region, var out: Out, var syms: SymTable, name: Sym, exported: Sym, callee: Sym, count: i64, arch: Arch, format: Format) -> void {
+    var function = new_function(var r);
+    let block = function.add_block(var r);
+    var values = array::new<i64>(var r);
+    for 0..count |index| {
+        let low = function.new_vreg();
+        let high = function.new_vreg();
+        let vector = function.new_vector(var r);
+        function.emit(var r, block, packed_test_imm(low, packed_fixture_value(index, 0)));
+        function.emit(var r, block, packed_test_imm(high, packed_fixture_value(index, 1)));
+        var pack = blank(MOp::PackF64);
+        pack.width = 16;
+        pack.rd = vector;
+        pack.rn = low;
+        pack.rm = high;
+        function.emit(var r, block, pack);
+        values.push(var r, vector);
+    }
+    var call = blank(MOp::Call);
+    call.sym = callee;
+    function.calls = true;
+    function.emit(var r, block, call);
+    let combined = function.new_vreg();
+    var returned = blank(MOp::Mov);
+    returned.rd = combined;
+    returned.rn = 0;
+    function.emit(var r, block, returned);
+    for 0..count |index| {
+        for 0..2 |lane| {
+            let scalar = function.new_vreg();
+            let expected = function.new_vreg();
+            var extract = blank(MOp::ExtractF64);
+            extract.rd = scalar;
+            extract.rn = values.get_or_panic(index);
+            extract.imm = lane;
+            function.emit(var r, block, extract);
+            function.emit(var r, block, packed_test_imm(expected, packed_fixture_value(index, lane)));
+            var difference = blank(MOp::Eor);
+            difference.rd = scalar;
+            difference.rn = scalar;
+            difference.rm = expected;
+            function.emit(var r, block, difference);
+            var merge = blank(MOp::Orr);
+            merge.rd = combined;
+            merge.rn = combined;
+            merge.rm = scalar;
+            function.emit(var r, block, merge);
+        }
+    }
+    returned.rd = 0;
+    returned.rn = combined;
+    function.emit(var r, block, returned);
+    function.ret_words = 1;
+    function.c_return = !is_empty_sym(exported);
+    function.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate(var r, var function, arch);
+    begin_symbol(var r, var out, function, name, exported, syms);
+    if is_x86(arch) {
+        amd64_print_function(var r, var out, var function, allocation, var syms, arch, format);
+    } else {
+        print_function(var r, var out, var function, allocation, var syms);
+    }
+    return out.obj.end_function(var r);
+}
+
+fn packed_fixture_clobber(var r: mem::Region, var out: Out, name: Sym, arch: Arch, syms: SymTable) -> void {
+    out.obj.define(var r, syms, name);
+    if is_x86(arch) {
+        let count = if arch == Arch::Amd64Windows { 6 } else { 16 };
+        for 0..count |xmm| {
+            out.obj.x86_xx(var r, "xorps", 0, xmm, xmm);
+        }
+        out.obj.byte(var r, 0x31);
+        out.obj.byte(var r, if arch == Arch::Amd64Windows { 0xc9 } else { 0xff });
+        out.obj.byte(var r, 0xc3);
+        return;
+    }
+    for 0..32 |reg| {
+        if reg < 8 or reg >= 16 {
+            out.word(var r, 0x4f00e400 | reg, "movi");
+        } else {
+            out.word(var r, 0x4e181c00 | (31 << 5) | reg, "ins");
+        }
+    }
+    out.word(var r, 0xd2800000, "mov");
+    return out.word(var r, enc_ret(), "ret");
+}
+
+fn write_packed_fixture(var r: mem::Region, path: []u8, arch: Arch, format: Format) -> fs::Error!void {
+    var out = new_out(var r, format);
+    var syms = new_sym_table(var r);
+    out.obj.x86 = is_x86(arch);
+    out.obj.enter(var r, var syms, SectionKind::Text);
+    let clobber = syms.intern(var r, "_kz_packed_clobber");
+    let pressure = syms.intern(var r, "_kz_packed_pressure");
+    let caller = syms.intern(var r, "_kz_packed_caller");
+    let exported = syms.intern(var r, if format == Format::MachO { "_packed_call_test" } else { "packed_call_test" });
+    packed_fixture_clobber(var r, var out, clobber, arch, syms);
+    packed_fixture_call(var r, var out, var syms, pressure, empty_sym(), clobber, 24, arch, format);
+    packed_fixture_call(var r, var out, var syms, caller, exported, pressure, 10, arch, format);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    var object = string::new(var r);
+    if format == Format::Coff {
+        out.obj.write_coff(var r, syms, var object);
+    } else if format == Format::MachO {
+        out.obj.write_macho(var r, syms, 0, var object);
+    } else {
+        out.obj.enter(var r, var syms, SectionKind::Note);
+        out.obj.write_elf(var r, syms, var object);
+    }
+    let bytes = object.as_bytes();
+    return fs::write_file(io::blocking(), path, bytes);
+}
+
+test "emit native packed call stress fixture on request" {
+    if process::env("KIZU_PACKED_CALL_X86") |path| {
+        region r(mem::page_backing()) {
+            try write_packed_fixture(var r, path, Arch::Amd64, Format::Elf);
+        }
+    }
+    if process::env("KIZU_PACKED_CALL_ARM") |path| {
+        region r(mem::page_backing()) {
+            try write_packed_fixture(var r, path, Arch::Arm64, Format::Elf);
+        }
+    }
+    if process::env("KIZU_PACKED_CALL_DARWIN") |path| {
+        region r(mem::page_backing()) {
+            try write_packed_fixture(var r, path, Arch::Arm64, Format::MachO);
+        }
+    }
+    if process::env("KIZU_PACKED_CALL_WINDOWS") |path| {
+        region r(mem::page_backing()) {
+            try write_packed_fixture(var r, path, Arch::Amd64Windows, Format::Coff);
+        }
+    }
+}
