@@ -390,7 +390,18 @@ fn plan_frame(var func: MFunction, allocation: Allocation, omit_record: bool) ->
         return Frame { total: 0, saved_at: 0, record: false, save_link: false };
     }
     if omit_record and !uses_inarg and end < 512 {
-        return Frame { total: round_up(end + (if calls { 8 } else { 0 }), 16), saved_at: saved_at, record: false, save_link: calls };
+        let save_bytes = allocation.saved.len() * 8 + (if calls { 8 } else { 0 });
+        let frame = Frame { total: round_up(saved_at + save_bytes, 16), saved_at: saved_at, record: false, save_link: calls };
+        let writeback = Frame { total: frame.total, saved_at: 0, record: false, save_link: calls };
+        if func.out_words == 0 and saved_at > 0 and
+            (stack_writeback_pair(writeback, allocation.saved) or
+            (calls and allocation.saved.len() == 0 and frame.total <= 240)) {
+            if func.place_slots(save_bytes) <= frame.total {
+                return writeback;
+            }
+            func.place_slots(0);
+        }
+        return frame;
     }
     return Frame { total: round_up(end + 16, 16), saved_at: saved_at, record: true, save_link: false };
 }
@@ -436,7 +447,7 @@ fn stack_writeback_pair(frame: Frame, saved: array::Array<i64>) -> bool {
 
 fn print_prologue(var mem_r: mem::Region, var out: Out, frame: Frame, saved: array::Array<i64>) -> void {
     if frame.save_link and frame.saved_at == 0 and saved.len() == 0 {
-        return out.word(var mem_r, 0xF81F0FFE, "str lr, [sp, #-16]!");
+        return out.word(var mem_r, 0xF8000FFE | (((0 - frame.total) & 511) << 12), "str lr pre-index");
     }
     if stack_writeback_pair(frame, saved) {
         let pair = enc_pair(false, saved.get_or_panic(0), saved.get(1) orelse 30, reg_sp(), 0 - frame.total);
@@ -466,7 +477,7 @@ fn print_prologue(var mem_r: mem::Region, var out: Out, frame: Frame, saved: arr
 
 fn print_epilogue(var mem_r: mem::Region, var out: Out, frame: Frame, saved: array::Array<i64>) -> void {
     if frame.save_link and frame.saved_at == 0 and saved.len() == 0 {
-        return out.word(var mem_r, 0xF84107FE, "ldr lr, [sp], #16");
+        return out.word(var mem_r, 0xF84007FE | (frame.total << 12), "ldr lr post-index");
     }
     if stack_writeback_pair(frame, saved) {
         print_saved(var mem_r, var out, true, saved, frame, 2);
@@ -705,6 +716,18 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
                 if redundant_spill_load(block, inst_index - 1, inst) {
                     continue;
                 }
+                if inst.op == MOp::Load and inst.rn == reg_frame() and paired_memory < 0 and
+                    out.optimized and !out.obj.debug_active and
+                    print_paired_frame_updates(var mem_r, var out, func, block, inst_index - 1, inst, fp_offset) {
+                    inst_index = inst_index + 7;
+                    cache = empty_cache();
+                    continue;
+                }
+                if inst.op == MOp::FCmp and paired_memory < 0 and out.optimized and !out.obj.debug_active and
+                    print_shared_float_compare(var mem_r, var out, block, inst_index - 1, inst, var cache) {
+                    inst_index = inst_index + 5;
+                    continue;
+                }
                 if out.obj.debug_active {
                     out.obj.debug_row(var mem_r, inst.loc_id);
                 }
@@ -863,6 +886,102 @@ fn redundant_spill_load(block: MBlock, index: i64, load: MInst) -> bool {
     let earlier = block.insts.get_or_panic(index - 2);
     return earlier.op == MOp::Load and earlier.rd == load.rd and earlier.rn == load.rn and
         earlier.slot == load.slot and earlier.imm == load.imm and earlier.width == load.width;
+}
+
+fn register_float_select(inst: MInst) -> bool {
+    return inst.op == MOp::FSelect and is_float_reg(inst.rd) and is_float_reg(inst.rn) and is_float_reg(inst.rm);
+}
+
+fn float_register_binary(inst: MInst) -> bool {
+    return inst.op == MOp::FBin and inst.width == 8 and is_float_reg(inst.rd) and is_float_reg(inst.rn) and is_float_reg(inst.rm);
+}
+
+fn print_paired_frame_updates(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, at: i64, first: MInst, fp_offset: i64) -> bool {
+    let reg = first.rd;
+    if first.width != 8 or !is_float_reg(reg) or at + 7 >= block.insts.len() {
+        return false;
+    }
+    let first_calc = block.insts.get_or_panic(at + 1);
+    let first_result = block.insts.get_or_panic(at + 2);
+    let first_store = block.insts.get_or_panic(at + 3);
+    let second = block.insts.get_or_panic(at + 4);
+    let second_calc = block.insts.get_or_panic(at + 5);
+    let second_result = block.insts.get_or_panic(at + 6);
+    let second_store = block.insts.get_or_panic(at + 7);
+    if !float_register_binary(first_calc) or !float_register_binary(first_result) or
+        !float_register_binary(second_calc) or !float_register_binary(second_result) or
+        first_calc.rd == reg or first_result.rd != reg or second_result.rd != reg or
+        !frame_update_store(first, first_store) or second.op != MOp::Load or second.rd != reg or
+        !frame_update_store(second, second_store) {
+        return false;
+    }
+    let scratch = first_float_reg() + 8;
+    let used = reg_bit(reg) | reg_bit(first_calc.rd) | reg_bit(first_calc.rn) | reg_bit(first_calc.rm) |
+        reg_bit(first_result.rn) | reg_bit(first_result.rm) | reg_bit(second_calc.rd) | reg_bit(second_calc.rn) |
+        reg_bit(second_calc.rm) | reg_bit(second_result.rn) | reg_bit(second_result.rm);
+    if (used & reg_bit(scratch)) != 0 {
+        return false;
+    }
+    var load = first;
+    load.rd = scratch;
+    let offset = memory_pair_offset(func, load, second, fp_offset);
+    if offset < -512 {
+        return false;
+    }
+    let place = resolve_base(func, load);
+    print_memory_pair(var mem_r, var out, load, second, place, offset, fp_offset);
+    var float_cache = empty_cache();
+    var operation = first_calc;
+    if operation.rn == reg { operation.rn = scratch; }
+    if operation.rm == reg { operation.rm = scratch; }
+    print_float(var mem_r, var out, operation, var float_cache);
+    operation = first_result;
+    operation.rd = scratch;
+    if operation.rn == reg { operation.rn = scratch; }
+    if operation.rm == reg { operation.rm = scratch; }
+    print_float(var mem_r, var out, operation, var float_cache);
+    print_float(var mem_r, var out, second_calc, var float_cache);
+    print_float(var mem_r, var out, second_result, var float_cache);
+    var store = first_store;
+    store.rd = scratch;
+    print_memory_pair(var mem_r, var out, store, second_store, place, offset, fp_offset);
+    return true;
+}
+
+fn frame_update_store(load: MInst, store: MInst) -> bool {
+    return load.rn == reg_frame() and load.width == 8 and !load.signed and store.op == MOp::Store and
+        store.rn == load.rn and store.slot == load.slot and store.imm == load.imm and
+        store.rd == load.rd and store.width == load.width;
+}
+
+fn print_shared_float_compare(var mem_r: mem::Region, var out: Out, block: MBlock, at: i64, first: MInst, var cache: FloatCache) -> bool {
+    let next = block.insts.get(at + 6) orelse return false;
+    if next.op != MOp::FCmp or !is_float_reg(first.rn) or !is_float_reg(first.rm) {
+        return false;
+    }
+    let pick = block.insts.get_or_panic(at + 1);
+    let compare = block.insts.get_or_panic(at + 2);
+    let middle = block.insts.get_or_panic(at + 3);
+    let repeated = block.insts.get_or_panic(at + 4);
+    let last = block.insts.get_or_panic(at + 5);
+    if !register_float_select(pick) or compare.op != MOp::FCmp or !register_float_select(middle) or
+        !register_float_select(last) or repeated.op != MOp::FCmp or
+        repeated.rn != first.rn or repeated.rm != first.rm or repeated.width != first.width {
+        return false;
+    }
+    let earlier_writes = reg_bit(pick.rd) | reg_bit(middle.rd);
+    let compared = reg_bit(first.rn) | reg_bit(first.rm);
+    let middle_reads = reg_bit(compare.rn) | reg_bit(compare.rm) | reg_bit(middle.rn) | reg_bit(middle.rm);
+    if (earlier_writes & compared) != 0 or middle.rd == last.rn or middle.rd == last.rm or
+        middle.rd == last.rd or (middle_reads & reg_bit(last.rd)) != 0 {
+        return false;
+    }
+    print_float(var mem_r, var out, first, var cache);
+    print_float(var mem_r, var out, pick, var cache);
+    print_float(var mem_r, var out, last, var cache);
+    print_float(var mem_r, var out, compare, var cache);
+    print_float(var mem_r, var out, middle, var cache);
+    return true;
 }
 
 fn print_load_pair_through_copy(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, at: i64, first: MInst, fp_offset: i64) -> bool {
