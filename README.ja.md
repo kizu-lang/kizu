@@ -4,133 +4,24 @@
   <img src="docs/assets/kizu-logo.svg" alt="Kizu logo" width="180">
 </p>
 
-Kizu は、明示的で、メモリ安全なシステムプログラミング言語のプロトタイプです。
+Kizu は、明示性を重視するメモリ安全なシステムプログラミング言語です。
 
-名前の Kizu は日本語の「傷」に由来します。
+名前は、傷や擦り傷を意味する日本語の「傷」に由来します。
 
 > 傷を作らない。傷を隠さない。
 
-Kizu は Rust の安全性の考え方を一部参考にしますが、Rust clone ではありません。
-Rust より単純で、safe code では C/C++/Zig より安全で、CI とビルドキャッシュが重くなりにくい言語を探索します。
-
 [English README](README.md)
 
-## 現在の状態
+- **セルフホストするコンパイラ。** [`compiler/`](compiler/) のコンパイラは LLVM バックエンドや C コンパイラを使わず、x86-64・ARM64 の機械語を直接生成します。WebAssembly と、Metal・SPIR-V 向けの GPU カーネルも出力できます。ネイティブビルドではプラットフォームのリンカーを直接呼び出します。約 7〜9 MB の単一バイナリにコンパイラ、`fmt`、`lint`、`lsp`、`test` が入っています。リリースの圧縮アーカイブは約 3 MB です。
+- **明示的な安全性。** MVS の引数は、読み取り専用の借用 (`x: T`)、可変借用 (`var x: T`)、所有権の移譲 (`move x: T`) を宣言で区別します。字句スコープでの凍結、`with` による射影、スコープ付きの `region` メモリ、線形な `resource` 型、型付きエラー共用体 (`E!T`)、オプショナル (`?T`) も備えます。[コアの TLA+ モデル](spec/core/kizu_core_v1.tla)の健全性は TLC で検査します。
+- **高速なネイティブバイナリと容量上限のあるキャッシュ。** 直接コードを生成するバックエンドでは、型付き SSA の最適化を有効にできます。ローカルビルドキャッシュには容量上限があり、内容に基づいて成果物を識別します。[決定的なベンチマークの最新結果](https://kizu-lang.github.io/bench/)を公開しています。
+- **Kizu だけで書いた標準ライブラリ。** `std::tls` は外部の暗号ライブラリに依存せず、TLS 1.3 を実装します。既定では [RFC 10024](https://www.rfc-editor.org/info/rfc10024/) のハイブリッドグループ `X25519MLKEM768` を優先し、同じハンドシェイクで `X25519` も提示して 1 RTT でフォールバックできます。`std::crypto` は SHA-3/SHAKE、ML-KEM、ML-DSA、SHAKE ベースの SLH-DSA を備えます。`std::io` はゼロコピーの `Scanner` とバッファ付きの `StdinReader`、`StdoutWriter` を提供します。
 
-Kizu は初期プロトタイプで、自分自身を compile します。release が配る binary は
-`compiler/` にある Kizu 製の Kizu compiler で、それを build する seed は前のリリース
-(`scripts/seed.txt`)です。`just selfhost` は、self-build した
-compiler が自分自身を byte 単位で再現することを要求します。
+**開発状況。** Kizu は実験段階 (0.x) にあり、構文や内部実装は変わり得ます。`just selfhost` は [`scripts/seed.txt`](scripts/seed.txt) で固定したリリースからブートストラップし、stage2 コンパイラが自分自身をバイト単位で同一に再ビルドできることを検査します。
 
-このリポジトリはまだ実験的です。言語設計の検証中は、構文と実装の詳細が変わり得ます。
+## クイックサンプル
 
-### 今動くもの
-
-`kizu run` は `kizu build --target native` が書き出すのと同じ native 実行ファイルを
-作り、それを実行します。2 つのコマンドの違いは「実行するかどうか」だけです。
-lowering は 1 本しかないため、同じプログラムが `run` と `build` で違う挙動を示すことは
-原理的に起きません。プログラムが「どう動くべきか」を定義するのは
-プログラム自身の末尾に書かれた case であり、特定の実行経路ではありません。
-
-| 機能 | 例の数 | check | run | wasm | wasm-opt | wasm-bin | browser |
-| --- | ---: | :--: | :--: | :--: | :--: | :--: | :--: |
-| fn / let / struct / literals (byte literal 含む) | 57 | ✅ | ✅ | 56/57 | 56/57 | 56/57 | 55/57 |
-| arithmetic / bitwise / float | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| while / break / continue / for / label | 11 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| if / match | 21 | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 18/21 |
-| enum / union | 21 | ✅ | ✅ | 20/21 | 20/21 | 20/21 | 17/21 |
-| 型付き error union `E!T` / try / errdefer | 62 | ✅ | ✅ | 39/62 | 39/62 | 39/62 | 36/62 |
-| optional `?T` / orelse / capture | 30 | ✅ | ✅ | 29/30 | 29/30 | 29/30 | 27/30 |
-| MVS (`let` / `var` / `move`) / `with` | 75 | ✅ | ✅ | 71/75 | 71/75 | 71/75 | 71/75 |
-| `region` / `resource` | 10 | ✅ | ✅ | 9/10 | 9/10 | 9/10 | 9/10 |
-| deinit / defer | 25 | ✅ | ✅ | 24/25 | 24/25 | 24/25 | 24/25 |
-| arena / handle | 10 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| comptime / reflection | 20 | ✅ | ✅ | 18/20 | 18/20 | 18/20 | 18/20 |
-| cast / slice / stack buffer / box | 25 | ✅ | ✅ | 23/25 | 23/25 | 23/25 | 23/25 |
-| unsafe / raw pointer / extern C | 18 | ✅ | ✅ | 2/18 | 2/18 | 2/18 | 2/18 |
-| std::array | 28 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::string | 32 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::map | 17 | ✅ | ✅ | ✅ | ✅ | ✅ | 16/17 |
-| std::mem / allocator | 22 | ✅ | ✅ | 21/22 | 21/22 | 21/22 | 20/22 |
-| std::json | 18 | ✅ | ✅ | ✅ | ✅ | ✅ | 15/18 |
-| std::compress | 3 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::sort | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::machine | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::float | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::math | 5 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::rand | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::time | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::date | 2 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::fmt | 7 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::testing | 1 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| std::fs / path / io / process | 35 | ✅ | ✅ | 14/35 | 14/35 | 14/35 | 4/35 |
-| std::net / http | 24 | ✅ | ✅ | 4/24 | 4/24 | 4/24 | 4/24 |
-| async / coro | 2 | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-| std::thread | 3 | ✅ | ✅ | ❌ | ❌ | ❌ | ❌ |
-
-`✅` はその行の example が全て通ること、分数は一部だけ通ること、`❌` は 1 つも
-通らないことを表します。各行は自分の feature tag を宣言した example を数えるので、
-1 つの example は複数の行に現れます。`run`、`wasm`、`wasm-opt`、`wasm-bin`、
-`browser` はプログラムの出力で判定します。`run` は native build を実行し、`wasm` と
-`wasm-opt` は既定と最適化後の WAT を、`wasm-bin` は binary module を `wasmtime` で、
-`browser` は browser binary を JavaScript host adapter で読み込みます。
-
-runnable example はすべて `check` と `run` を通ります。Wasm の経路に lowering
-failure はありません。通らないのは target が持たない capability —— `std::net`、
-extern C、evented I/O、coroutine、thread、browser ではさらに `std::fs` と process 引数
-—— で、明示的な target 非対応の error になります。出力が違う 2 件は build した
-target の名前を出力する example(`else_if.kizu`、`target_os.kizu`)で、違うのが正しい
-動作です。
-browser 列は JavaScript engine の広い検証で、実 page の fixture は `tests/browser/smoke.html` です。
-browser向けにはbinary単体に加え、次のcommandで隣り合う`app.wasm`と`app.mjs`を
-directoryへ出力できます。moduleのimportだけではprogramを開始しません。
-
-```sh
-kizu build --target wasm32-browser --emit esm -o dist app.kizu
-```
-
-language core 周辺の tooling と検証:
-
-- MVS パラメータ(読み取り専用借用は `x: T`、可変借用は `var x: T`、所有権移動は `move x: T`)、lexical freeze、`with` 射影、スコープ付き `region`、線形 `resource`、型付き error union(`E!T`)
-- typed SSA IR と opt-in の最適化 pipeline
-- 上限付きローカルビルドキャッシュ(artifact が何でできているかで content-addressed)
-- extern function 宣言向けの限定的な C header import
-- 機械検証されるコア健全性仕様(`spec/core/kizu_core_v1.tla`、plain TLA+/TLC による全状態探索と 6 mutant 検証)
-- `lib/kizu/std/` のKizu標準ライブラリと`lib/kizu/browser/`のbrowser host runtime
-
-interpreter はありません。`kizu test` は `kizu run` が `main` をビルドして実行するのと
-同じ経路で test block をビルドして実行します。言語機能の実装は 1 つだけです。
-
-native build には libc と OS のリンカーが必要です。native runtime は Kizu が直接コンパイルします。
-
-Windows では `kizu` 自身がそのまま動き、既定で Windows 向けに build します。COFF のリンクと Windows ライブラリに使う
-[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) の `bin` を PATH に入れてください。macOS / Linux
-からは同じ llvm-mingw を使い、`--triple x86_64-w64-windows-gnu` で cross build します。
-できた `.exe` は Windows 10 以降に最初からある DLL だけを使います。
-`kizu test --triple x86_64-w64-windows-gnu -o tests.exe <package>` は test の executable を
-実行せずに build するので、それを Windows 機で実行します。test がすべて通れば exit 0 です。
-
-## Roadmap
-
-上の表は「今動くもの」を測った結果です。ここには予定・進行中・意図的に採らないものを
-書きます。両者を混同しないためです。
-
-| 機能 | 状態 |
-| --- | --- |
-| 並列処理のための thread | **進行中。** `std::thread::Pool` は slice を重ならない塊に切って 1 つの関数を複数の thread で同時に走らせ、全部の塊が終わってから返ります(native のみ)。`each_lane` は行列の列のように一定間隔で並ぶ要素の列に対して同じことをします。worker は呼び出しが名指した set で失敗でき、最初の失敗が呼び出しの戻り値になります。coroutine(`std::coro`)と evented な `Io` は 1 thread 上の並行性であって並列性ではありません |
-| GPU kernel | **進行中。** `export "gpu" fn` の本体を `build --target metal` で Metal Shading Language に、`build --target spirv -o out.spv` で Vulkan 向けの SPIR-V module にします。conformance の実行環境に GPU が無いので、`gpu_export.kizu` は check だけで実行しません |
-| 現在の subset を超える wasm backend | **進行中。** Wasm の経路で動かない example は、すべて target が持たない capability として拒否されます |
-| raw pointer の実行時操作 | **check のみ。** `pointer_policy.kizu` と `raw_pointer_deref.kizu` は検査だけで実行しません |
-| type alias | **未着手** |
-| HTTP の middleware | **未着手。** middleware は closure 待ちです。`std::http` は平文 TCP か TLS 1.3(`std::tls`)の上で HTTP/1 の server と client を持ちます |
-| full generics | **その形では予定しません。** 明示的な static 引数のみ。推論・bounds・HKT は入れません |
-| `async fn` / `await` 構文 | **採用しません。** function coloring はこの言語が払わないコストです |
-| Rust の `Send` / `Sync` trait | **採用しません。** 代わりに置くものは、ユーザーが読める 1 つの規則であって、手書きの whitelist ではありません |
-
-ここで「実装済み」と呼ぶのは、conformance case がそれを実行して出力を検査している
-場合だけです。checker だけが強制する規則は機能に数えません。
-
-## 例
+`examples/hello.kizu`
 
 ```kizu
 fn main() {
@@ -138,93 +29,75 @@ fn main() {
 }
 ```
 
-```sh
-kizu run examples/hello.kizu
-```
-
-test block は `main` を通らずに同じ経路で走ります。
+`examples/std_testing.kizu` を短くした、`std::testing` を使うテストブロックです。
 
 ```kizu
+import std::testing;
+
 test "std testing assertions" {
-    std::testing::expect(true);
+    testing::expect_equal<i64>(3, 1 + 2);
 }
 ```
 
 ```sh
+kizu run examples/hello.kizu
 kizu test examples/std_testing.kizu
-kizu run examples/std_io_process.kizu -- input.kizu   # process 引数は -- 以降
 ```
 
-[`examples/`](examples/README.md) は機能ごとに読めるプログラムを 1 つずつ、
-`examples/negative/` は言語が拒否する規則を 1 つずつ持ちます。
-すべての例は末尾に自分の case -- どのコマンドで実行し、何を出力すべきか -- を
-書いており、conformance test はそれを読みます。
+[`examples/`](examples/README.md) に実行できる例、[`examples/negative/`](examples/negative/) にコンパイラが拒否する例があります。
 
-## binary の入手
+## ターゲットと標準ライブラリ
 
-prebuilt binary は [GitHub Releases](https://github.com/kizu-lang/kizu/releases)
-に添付します。それぞれ `kizu version` で自分の version を名乗るので、古い binary が
-新しい source に対して不可解な parse error を出す代わりに、自分が古いことを言います。
-Windows 版は `bin/kizu.exe` を含む zip です。link に llvm-mingw を使うので、上のとおり
-PATH に入れてください。
+| ターゲット | 出力 |
+| --- | --- |
+| ネイティブ | リリース対象は `linux-amd64`、`linux-arm64`、`darwin-arm64`、`windows-amd64`。macOS は `ld`、Linux は `ld.lld` または `ld`、Windows の COFF には llvm-mingw を使います。`--emit unit-obj` はリンカーを呼ばずにオブジェクトを出力します。 |
+| WebAssembly | WASI 向けは `wasm32-wasi`。`wasm32-browser --emit esm` はブラウザー向けモジュールと JavaScript ローダーを出力します。 |
+| GPU | `--target metal` は Metal Shading Language、`--target spirv` は Vulkan 向けの SPIR-V モジュールを出力します。 |
 
-開発中は pin した種のリリース(`scripts/seed.txt`)で
-`compiler/` を `target/seed/stage1/bin/kizu` に build し、`just` の recipe はそれを
-使います。compiler の変更が recipe 1 回で試せます。
+[標準ライブラリ](lib/kizu/std/)には `std::http`、`std::tls`、`std::crypto`、`std::json`、`std::compress`、`std::io` のほか、`std::array` や `std::map` などのコレクションがあります。
 
-```sh
-just run examples/hello.kizu   # stage1 を build し直してから、それで実行する
-```
+## バイナリの入手と開発
 
-## 開発環境
-
-推奨する開発環境は Nix flake です。shell には pre-commit、just、
-wasmtime、Node.js と、bootstrap seed v0.15.0 用の LLVM 21 clang が入ります。
+ビルド済みアーカイブは [GitHub Releases](https://github.com/kizu-lang/kizu/releases) から入手できます。Windows でリンクするには、[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) の `bin` ディレクトリを `PATH` に追加してください。
 
 ```sh
 nix develop
 pre-commit install
-```
-
-recipe の一覧は `just --list` です。よく使うもの:
-
-```sh
-just verify          # just check + just selfhost
-just check           # pre-commit run --all-files(commit gate)
-just selfhost        # 種 -> stage1 で compiler/ の check / test、harness、self-rebuild
-just stage1          # 種で compiler/ を target/seed/stage1/bin/kizu に build する
-just spec-core       # spec/core/kizu_core_v1.tla と 6 mutant を TLC で検証する
-just perf            # build と cache の計測
-just wasi-smoke      # wasm の例を wasmtime で走らせる
+just run examples/hello.kizu  # stage1 をビルドして例を実行
+just check                   # コミット時の検査を実行
+just selfhost                # ブートストラップの全検査を実行
+just spec-core               # コアモデルを TLC で検査
+just --list                  # レシピを一覧表示
 ```
 
 ## CLI
 
-- `kizu parse <file>` は `.kizu` source file を parse します。
-- `kizu check <file-or-package>` は type / MVS ownership / lexical freeze / region / resource / arena check を実行します。
-- `kizu run <file-or-package>` は native 実行ファイルを作って実行します。
-- `kizu test <file-or-package>` は check 済みの top-level test block を、`main` を呼ばずに実行します。
-- `kizu fmt [--write|-w] <file>` は formatter の出力を表示、または書き込みます。決めるのは空白、indent、複数行宣言の末尾 comma です。改行は書いた人が置いた場所に残るので、1 行で書いた block は 1 行のまま、文の間の空行は 1 行まで保たれ、comment は自分の行と column を保ちます。
-- `kizu lint <file|dir|package>...` はコメント規約を検査します。通常の `//` コメントはすべてエラーとし、`///` doc comment は `internal` ではない module の外部公開インターフェースの直前に空行なしで置かれた連続ブロックだけを許可します。
-- `kizu init [path]` は package の雛形を作ります。
-- `kizu ir [--opt] <file>` は typed SSA IR を表示します。
-- `kizu build --target wasm32-wasi [--opt] [--emit wat] [-o <out>] <file|package>` は WASI-compatible WAT を stdout、または指定した `-o` へ出力します。
-- `kizu build --target wasm32-wasi [--opt] --emit wasm -o <out> <file|package>` は binary `.wasm` を書きます。binary を暗黙に terminal へ出力することはありません。
-- `kizu build --target wasm32-browser [--opt] [--emit wat] [-o <out>] <file|package>` は inspection 用の browser-hosted WAT を出力します。
-- `kizu build --target wasm32-browser [--opt] --emit wasm -o <out> <file|package>` は browser 用 `.wasm` を書きます。
-- `kizu build --target native [-g] [--backend direct] [--opt] [--triple <triple>] [--emit exe|obj|unit-obj] [-o <out>] <file>` は direct backend で実行ファイルを作ります。`kizu run` と `kizu test` も `--backend direct` を受け付けます。`-g` はソース行と関数名を追加します。macOS では `.dSYM`、Windows では `.pdb` を生成し、Linux では実行ファイルに DWARF を格納します。
-- `kizu cache status` / `kizu cache prune` はローカルビルドキャッシュの表示と削除です。
-- `kizu import-c-header <file>` は対応する C prototype を Kizu extern に変換します。
-- `kizu version` は binary が何であるかを表示します。
+| コマンド | 用途 |
+| --- | --- |
+| `kizu run` | ネイティブ実行ファイルをビルドして実行。 |
+| `kizu test` | トップレベルのテストブロックをビルドして実行。 |
+| `kizu check` | 型、所有権、借用を検査。 |
+| `kizu build` | ネイティブ、WebAssembly、GPU 向けの成果物を生成。 |
+| `kizu fmt` | ソースを整形、または整形済みか検査。 |
+| `kizu lint` | ソースのコメント規則を検査。 |
+| `kizu lsp` | 言語サーバーを起動。 |
+| `kizu init` | パッケージのひな形を生成。 |
+| `kizu cache status` / `kizu cache prune` | ローカルビルドキャッシュの状態表示・削除。 |
+| `kizu version` | コンパイラのバージョンを表示。 |
 
-## プロジェクト文書
+コマンドの使い方とフラグは `kizu --help` で確認できます。
 
-- [docs/principles.md](docs/principles.md): すべての判断を照らす設計原理
-- [examples/](examples/README.md): 機能ごとの読めるプログラムと、`negative/` の拒否例
-- [spec/](spec/README.md): 機械検証される形式仕様(plain TLA+/TLC `spec/core/kizu_core_v1.tla` / Lean / TLA+ / Quint)
-- [CONTRIBUTING.md](CONTRIBUTING.md): コントリビューション方針(PR・issue は保守者のみ、質問や不具合報告は [GitHub Discussions](https://github.com/kizu-lang/kizu/discussions) へ)
-- [AGENTS.md](AGENTS.md): contributor / coding agent 向けの実装ルール
+## 設計上の非目標と関連文書
 
-## License
+Kizu の設計では次の仕組みを採用しません。
 
-Kizu は [MIT License](LICENSE) で公開します。
+- `async fn` / `await` による関数の色分け
+- Rust のような `Send` / `Sync` トレイト
+- 暗黙のメモリ確保やソースに現れないランタイム処理
+
+- [設計原則](docs/principles.md)
+- [実行できるサンプル](examples/README.md)
+- [形式モデルと検証](spec/README.md)
+- [コントリビューション方針](CONTRIBUTING.md)。PR と Issue を作成できるのはメンテナーです。[GitHub Discussions](https://github.com/kizu-lang/kizu/discussions) は誰でも投稿できます。
+- [コントリビューターとエージェント向けの作業ルール](AGENTS.md)
+- [MIT ライセンス](LICENSE)
