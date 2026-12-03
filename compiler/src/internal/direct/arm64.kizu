@@ -244,21 +244,25 @@ fn emit_selected(var mem_r: mem::Region, var out: Out, var selector: Selector, v
         }
         let can_release_frame = !func.has_live_slots() and func.out_words == 0;
         let use_x86_bp = arch == Arch::Amd64 and amd64_omit_frame_pointer(out, format);
+        let first_spill = func.slots.len();
         var allocation = allocate_for_frame(var scratch, var func, arch, symbol, use_x86_bp);
         if out.optimized and !out.obj.debug_active {
             remove_allocated_jump_stubs(var scratch, var func, var allocation.order);
+            if func.slots.len() > first_spill and func.ret_words > 0 and arch != Arch::Amd64Windows {
+                reuse_return_spills(var func, allocation.order, first_spill, arch);
+            }
         }
         if out.optimized and can_release_frame {
             mark_sibling_calls(var func, allocation.order, selector.syms, arch, c_only);
         }
         if out.optimized and !out.obj.debug_active and (arch == Arch::Arm64 or use_x86_bp) and
-            (allocation.saved.len() > 0 or func.has_live_slots()) {
+            (allocation.saved.len() > 0 or func.has_live_slots() or (arch == Arch::Arm64 and func.calls)) {
             if defer_split_frame(var scratch, func, allocation.split_entry, allocation.order, allocation.saved) |plan| {
                 allocation.deferred = move plan;
             } else if defer_frame(var scratch, var func, allocation, arch) |plan| {
                 allocation.deferred = move plan;
             } else if arch == Arch::Arm64 {
-                if defer_arm_call_frame(var scratch, var func, allocation) |plan| {
+                if defer_arm_call_frame(var scratch, var func, var allocation) |plan| {
                     allocation.deferred = move plan;
                 }
             }
@@ -674,7 +678,7 @@ fn bare(var mem_r: mem::Region, var out: Out, op: []u8, word: i64) -> void {
 fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, var syms: SymTable) -> void {
     let frame = plan_frame(var func, allocation, out.optimized and out.obj.format == Format::Elf);
     let fp_offset = if frame.record { frame.total - 16 } else { -1 };
-    let call_block = if !out.optimized { 0 - 1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
+    let call_block = if !out.optimized or allocation.deferred.entry >= 0 { -1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
     let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
     let entry_frame = frame.total > 0 and call_block < 0 and allocation.deferred.entry < 0;
     if out.obj.debug_active {
@@ -886,6 +890,64 @@ fn redundant_spill_load(block: MBlock, index: i64, load: MInst) -> bool {
     let earlier = block.insts.get_or_panic(index - 2);
     return earlier.op == MOp::Load and earlier.rd == load.rd and earlier.rn == load.rn and
         earlier.slot == load.slot and earlier.imm == load.imm and earlier.width == load.width;
+}
+
+fn reusable_return_spill(inst: MInst, slot: i64) -> bool {
+    return inst.op == MOp::Load and inst.rn == reg_frame() and inst.slot == slot and
+        inst.imm == 0 and inst.width == 8 and inst.loc_id == 0;
+}
+
+fn reuse_return_spills(var func: MFunction, order: array::Array<i64>, first_spill: i64, arch: Arch) -> void {
+    for 0..order.len() |pos| {
+        if func.blocks.at_mut(order.get_or_panic(pos)) |block| {
+            let last = block.insts.len() - 1;
+            if block.term != Term::Return or last < 1 {
+                continue;
+            }
+            let result = block.insts.get_or_panic(last);
+            if result.rd != 0 or result.slot < first_spill or !reusable_return_spill(result, result.slot) {
+                continue;
+            }
+            let scratch = scratch0();
+            var index = last - 1;
+            var result_free = true;
+            while index >= 0 and index >= last - 16 {
+                let inst = block.insts.get_or_panic(index);
+                result_free = result_free and inst.rd != 0 and inst.rn != 0 and inst.rm != 0 and inst.ra != 0;
+                if inst.rd == scratch and reusable_return_spill(inst, result.slot) {
+                    if !result_free {
+                        var forwarded = blank(MOp::Mov);
+                        forwarded.rd = result.rd;
+                        forwarded.rn = scratch;
+                        block.insts[last] = forwarded;
+                        break;
+                    }
+                    var load = inst;
+                    load.rd = result.rd;
+                    block.insts[index] = load;
+                    for index + 1..last |use_index| {
+                        var use = block.insts.get_or_panic(use_index);
+                        if use.rd == scratch { use.rd = result.rd; }
+                        if use.rn == scratch { use.rn = result.rd; }
+                        if use.rm == scratch { use.rm = result.rd; }
+                        if use.ra == scratch { use.ra = result.rd; }
+                        block.insts[use_index] = use;
+                    }
+                    if block.insts.truncate(mem::page_allocator(), last) {} else |_| {}
+                    break;
+                }
+                if (writes_rd(inst.op) and inst.rd == scratch) or
+                    (inst.op == MOp::Store and (inst.rn == reg_sp() or (inst.rn == reg_frame() and inst.slot == result.slot))) or
+                    (inst.op == MOp::MAdd and is_x86(arch) and inst.rd == inst.ra) or
+                    (inst.op != MOp::Load and inst.op != MOp::Store and inst.op != MOp::MAdd and
+                    inst.op != MOp::Mov and inst.op != MOp::MovImm) {
+                    break;
+                }
+                index = index - 1;
+            }
+        }
+    }
+    return;
 }
 
 fn register_float_select(inst: MInst) -> bool {
