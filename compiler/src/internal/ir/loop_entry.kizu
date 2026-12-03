@@ -1,0 +1,165 @@
+import std::array;
+import std::mem;
+
+fn guard_loop_initial_return(
+    var r: mem::Region, var module: Module, blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>, tree: DominatorTree, header: i64, term: Terminator
+) -> bool {
+    let head = blocks.block_at(header);
+    var exit = blocks.position_of(term.else_target) orelse return false;
+    var body = blocks.position_of(term.target) orelse return false;
+    var test = returning_phi(module, head, blocks.block_at(exit));
+    if test |_| {} else {
+        let other = exit;
+        exit = body;
+        body = other;
+        test = returning_phi(module, head, blocks.block_at(exit));
+    }
+    let phi = test orelse return false;
+    let entries = loop_entry_edges(preds, tree, header) orelse return false;
+    if !tree.dominates(body, entries.latch) or tree.dominates(exit, entries.latch) {
+        return false;
+    }
+    let pre = blocks.block_at(entries.pre);
+    let pre_term = module.block_terminator(pre);
+    if pre_term.op != TermOp::Jump or !same_name(pre_term.target, module.block_name(head)) {
+        return false;
+    }
+    let selected = initial_loop_return(module, blocks, pre, blocks.block_at(exit), phi) orelse return false;
+    let comparison = block_last_definition(module, head, term.cond.name) orelse return false;
+    let shape = field_shape(module, comparison);
+    if shape.op != Op::Binary or shape.count != 2 or
+        !same_name(shape.reference.type_name, shape.stored.type_name) or
+        !is_wrapping_integer(module, shape.reference.type_name) {
+        return false;
+    }
+    var at = 0;
+    while block_instr_at(module, head, at) |instr| {
+        at = at + 1;
+        let node = module.instrs.at(instr.node);
+        if node.cleanups.len() > 0 or (node.op != Op::Phi and node.op != Op::Const and instr.node != comparison.node) {
+            return false;
+        }
+    }
+    let left = loop_entry_operand(module, head, pre, shape.reference) orelse return false;
+    let right = loop_entry_operand(module, head, pre, shape.stored) orelse return false;
+    let lhs = emit_loop_entry_operand(var r, var module, pre, left);
+    var rhs = lhs;
+    if !same_name(left.value.name, right.value.name) {
+        rhs = emit_loop_entry_operand(var r, var module, pre, right);
+    }
+    let result = Value { name: module.names.prefixed(var r, "%first.", term.cond.name), type_name: term.cond.type_name };
+    add_new_instr(var r, var module, pre, result, Op::Binary, shape.operand, empty_name(), 2, lhs, rhs);
+    var guard = branch_terminator(result, pre_term.target, selected);
+    if same_name(term.target, blocks.name_at(exit)) {
+        guard = branch_terminator(result, selected, pre_term.target);
+    }
+    module.set_terminator(pre, guard);
+    return true;
+}
+
+struct LoopEntryEdges {
+    pre: i64,
+    latch: i64,
+}
+
+fn loop_entry_edges(preds: array::Array<array::Array<i64>>, tree: DominatorTree, header: i64) -> ?LoopEntryEdges {
+    if preds.at(header) |into| {
+        if into.len() == 2 {
+            let first = into.get_or_panic(0);
+            let second = into.get_or_panic(1);
+            let first_latch = tree.dominates(header, first);
+            if first_latch != tree.dominates(header, second) {
+                if first_latch {
+                    return LoopEntryEdges { pre: second, latch: first };
+                }
+                return LoopEntryEdges { pre: first, latch: second };
+            }
+        }
+    }
+    return null;
+}
+
+fn returning_phi(module: Module, head: Block, exit: Block) -> ?Instr {
+    let term = module.block_terminator(exit);
+    if term.op != TermOp::Branch {
+        return null;
+    }
+    let def = block_last_definition(module, head, term.cond.name) orelse return null;
+    if module.instr_op(def) == Op::Phi and constant_only(module, exit) {
+        return def;
+    }
+    return null;
+}
+
+fn initial_loop_return(module: Module, blocks: BlockIndex, pre: Block, exit: Block, phi: Instr) -> ?Name {
+    let incoming = loop_phi_input(module, phi, module.block_name(pre)) orelse return null;
+    let def = block_last_definition(module, pre, incoming.name) orelse return null;
+    let node = module.instrs.at(def.node);
+    if node.op != Op::Const or !module.names.is(incoming.type_name, "bool") {
+        return null;
+    }
+    let term = module.block_terminator(exit);
+    var target = term.else_target;
+    if module.names.is(node.immediate, "true") {
+        target = term.target;
+    }
+    var hops = 0;
+    while hops < 8 {
+        hops = hops + 1;
+        let block = blocks.block_at(blocks.position_of(target) orelse return null);
+        if !constant_only(module, block) {
+            return null;
+        }
+        let next = module.block_terminator(block);
+        if next.op == TermOp::Return and module.names.is(next.value.type_name, "void") {
+            return target;
+        }
+        if next.op != TermOp::Jump {
+            return null;
+        }
+        target = next.target;
+    }
+    return null;
+}
+
+fn constant_only(module: Module, block: Block) -> bool {
+    var at = 0;
+    while block_instr_at(module, block, at) |instr| {
+        at = at + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op != Op::Const or node.cleanups.len() > 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct LoopEntryOperand {
+    value: Value,
+    literal: Name,
+}
+
+fn loop_entry_operand(module: Module, head: Block, pre: Block, value: Value) -> ?LoopEntryOperand {
+    if block_last_definition(module, head, value.name) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Const {
+            return LoopEntryOperand { value: value, literal: node.immediate };
+        }
+        if node.op != Op::Phi {
+            return null;
+        }
+        let incoming = loop_phi_input(module, instr, module.block_name(pre)) orelse return null;
+        return LoopEntryOperand { value: incoming, literal: empty_name() };
+    }
+    return LoopEntryOperand { value: value, literal: empty_name() };
+}
+
+fn emit_loop_entry_operand(var r: mem::Region, var module: Module, pre: Block, op: LoopEntryOperand) -> Value {
+    if is_empty(op.literal) {
+        return op.value;
+    }
+    let value = Value { name: module.names.prefixed(var r, "%first.", op.value.name), type_name: op.value.type_name };
+    let _ = module.emit_instr0(var r, pre, value, Op::Const, empty_name(), op.literal);
+    return value;
+}

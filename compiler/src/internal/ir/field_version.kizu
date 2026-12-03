@@ -762,7 +762,7 @@ struct ScanEntry {
 }
 
 fn (var self: VersionWriter) scan_guard(
-    var r: mem::Region, var module: Module, block: Block, scan: FieldScan, slow: Name, fast: Name,
+    var r: mem::Region, var module: Module, block: Block, scan: FieldScan, slow: Name, fast: Name, copy_end: ?LoopField,
     var guards: array::Array<Block>, var alternatives: array::Array<Block>
 ) -> ScanEntry {
     let pos = self.fresh(var r, var module, "initial", "i64");
@@ -804,7 +804,7 @@ fn (var self: VersionWriter) scan_guard(
         let past_slice = self.scan_binary(var r, var module, current, "past", "+", "u64", base, len);
         let below = self.scan_binary(var r, var module, current, "below", "<=", "bool", past_slice, first);
         module.set_terminator(current, branch_terminator(below, accepted, above_name));
-        self.scan_guard_above(var r, var module, above, scan, base, accepted, slow);
+        self.scan_guard_above(var r, var module, above, scan, base, accepted, slow, copy_end);
         current = continuation;
     }
     module.set_terminator(current, jump_terminator(fast));
@@ -812,9 +812,16 @@ fn (var self: VersionWriter) scan_guard(
 }
 
 fn (var self: VersionWriter) scan_guard_above(
-    var r: mem::Region, var module: Module, block: Block, scan: FieldScan, base: Value, accepted: Name, slow: Name
+    var r: mem::Region, var module: Module, block: Block, scan: FieldScan, base: Value, accepted: Name, slow: Name, copy_end: ?LoopField
 ) -> void {
     let width = self.emit_const_u64(var r, var module, block, "width", 8);
+    if copy_end |field| {
+        let address = self.scan_address(var r, var module, block, field);
+        let past = self.scan_binary(var r, var module, block, "pastfields", "+", "u64", address, width);
+        let disjoint = self.scan_binary(var r, var module, block, "abovefields", "<=", "bool", past, base);
+        module.set_terminator(block, branch_terminator(disjoint, accepted, slow));
+        return;
+    }
     let pos_addr = self.scan_address(var r, var module, block, scan.position);
     let end_addr = self.scan_address(var r, var module, block, scan.end);
     let past_pos = self.scan_binary(var r, var module, block, "pastpos", "+", "u64", pos_addr, width);
@@ -870,6 +877,23 @@ fn rewrite_field_scan(
     var r: mem::Region, var scratch: mem::Region, var module: Module, blocks: BlockIndex,
     preds: array::Array<array::Array<i64>>, loop: FieldLoop, plan: VersionedLoop, scan: FieldScan
 ) -> void {
+    if checked_copy_batch(var scratch, module, blocks, loop, plan, scan) |batch| {
+        if copy_last_field(var r, var module, scan, batch) |last| {
+            return write_scan_version(var r, var scratch, var module, blocks, preds, loop, plan, scan, batch, last);
+        }
+    }
+    let disabled = CopyBatch {
+        output: empty_value(), written: scan.position, capacity: scan.end, low: 0, high: 0, reserve: 0,
+        excluded: array::new<i64>(var scratch)
+    };
+    return write_scan_version(var r, var scratch, var module, blocks, preds, loop, plan, scan, disabled, null);
+}
+
+fn write_scan_version(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>, loop: FieldLoop, plan: VersionedLoop, scan: FieldScan,
+    batch: CopyBatch, copy_end: ?LoopField
+) -> void {
     let header = blocks.name_at(loop.header);
     let pre = blocks.block_at(loop.preheader);
     let pre_name = module.block_name(pre);
@@ -882,7 +906,7 @@ fn rewrite_field_scan(
     let guard = w.begin_check(var r, var module, var guards);
     let guard_name = module.block_name(guard);
     let fast_header = w.copied_block(var r, var module, plan, header);
-    let initial = w.scan_guard(var r, var module, guard, scan, header, fast_header, var guards, var alternatives);
+    let initial = w.scan_guard(var r, var module, guard, scan, header, fast_header, copy_end, var guards, var alternatives);
     module.set_terminator(pre, jump_terminator(guard_name));
 
     var ordered = array::new<Block>(var scratch);
@@ -1055,6 +1079,11 @@ fn rewrite_field_scan(
     while alternatives.get(pos) |alternative| {
         pos = pos + 1;
         ordered.push(var scratch, alternative);
+    }
+    if copy_end |_| {
+        if entries.get(loop.header) |position_phi| {
+            w.copy_batch(var r, var module, scan, batch, initial, fast_header, position_phi, var ordered);
+        }
     }
     set_function_blocks(var r, var module, plan.function, ordered);
     retarget_scan_phis(var module, ordered, split_sources);

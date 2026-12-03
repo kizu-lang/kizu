@@ -1,0 +1,502 @@
+import std::array;
+import std::map;
+import std::math;
+import std::mem;
+
+struct CopyBatch {
+    output: Value,
+    written: LoopField,
+    capacity: LoopField,
+    reserve: i64,
+    low: i64,
+    high: i64,
+    excluded: array::Array<i64>,
+}
+
+struct CopyPath {
+    batch: CopyBatch,
+    byte: Value,
+    capacity_start: Name,
+    checked_view: Value,
+    checked_index: Name,
+    stored_index: Name,
+    advanced: bool,
+}
+
+fn checked_copy_batch(
+    var scratch: mem::Region, module: Module, blocks: BlockIndex, loop: FieldLoop,
+    plan: VersionedLoop, scan: FieldScan
+) -> ?CopyBatch {
+    if scan.readonly or scan.slices.len() != 2 or has_phi(module, blocks.block_at(loop.header)) {
+        return null;
+    }
+    let comparison = module.block_terminator(blocks.block_at(scan.compare));
+    let test = plan.defs.get(name_id(comparison.cond.name)) orelse return null;
+    var start = comparison.target;
+    if module.names.is(module.instrs.at(test.node).operand, "==") {
+        start = comparison.else_target;
+    }
+    var candidate = 0;
+    while candidate < 128 {
+        let byte = candidate;
+        candidate = candidate + 1;
+        region attempt(scratch) {
+            if copy_batch_path(var attempt, module, blocks, loop, plan, scan, start, byte) |batch| {
+                var excluded = array::new<i64>(var scratch);
+                var at = 0;
+                while batch.excluded.get(at) |value| {
+                    at = at + 1;
+                    excluded.push(var scratch, value);
+                }
+                return CopyBatch {
+                    output: batch.output, written: batch.written, capacity: batch.capacity, reserve: batch.reserve,
+                    low: batch.low, high: batch.high, excluded: move excluded
+                };
+            }
+        }
+    }
+    return null;
+}
+
+fn copy_batch_path(
+    var scratch: mem::Region, module: Module, blocks: BlockIndex, loop: FieldLoop, plan: VersionedLoop,
+    scan: FieldScan, start: Name, byte: i64
+) -> ?CopyBatch {
+    var path = CopyPath {
+        batch: CopyBatch {
+            output: empty_value(), written: scan.position, capacity: scan.end,
+            low: 0, high: 255, reserve: -1, excluded: array::new<i64>(var scratch)
+        },
+        byte: empty_value(), capacity_start: empty_name(), checked_view: empty_value(),
+        checked_index: empty_name(), stored_index: empty_name(), advanced: false
+    };
+    var aliases = map::new<i64, Value>(var scratch);
+    var reads = map::new<i64, bool>(var scratch);
+    var from = blocks.name_at(scan.compare);
+    var target = start;
+    var hops = 0;
+    while !same_name(target, blocks.name_at(loop.header)) {
+        let pos = blocks.position_of(target) orelse return null;
+        if !loop.inside.contains(pos) or pos == scan.compare or hops == 64 {
+            return null;
+        }
+        hops = hops + 1;
+        let block = blocks.block_at(pos);
+        var at = 0;
+        while block_instr_at(module, block, at) |instr| {
+            at = at + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op != Op::CondFail and node.cleanups.len() != 0 {
+                return null;
+            }
+            match node.op {
+                Const => {},
+                Cast => {},
+                Binary => {
+                    if !copy_integer_operation(module, instr) {
+                        return null;
+                    }
+                },
+                SliceLen => {},
+                Id => {
+                    let input = index_snapshot_arg(module, instr, 0);
+                    let _ = aliases.put(var scratch, name_id(node.result.name), resolve_replacement(aliases, input));
+                },
+                Phi => {
+                    let incoming = loop_phi_input(module, instr, from) orelse return null;
+                    let _ = aliases.put(var scratch, name_id(node.result.name), resolve_replacement(aliases, incoming));
+                },
+                FieldRef => {
+                    if node.args.len() != 1 or !same_name(node.args.get_or_panic(0).name, scan.position.reference.name) or
+                        !module.names.is(node.result.type_name, "i64") {
+                        return null;
+                    }
+                    let _ = reads.put(var scratch, name_id(node.result.name), true);
+                },
+                SliceIndex => {
+                    if !is_empty(path.byte.name) or !same_name(index_snapshot_arg(module, instr, 0).name, scan.input.name) {
+                        return null;
+                    }
+                    let index = index_snapshot_arg(module, instr, 1);
+                    let check = index_snapshot_arg(module, scan.check, 1);
+                    if !same_name(index.name, check.name) or !module.names.is(node.result.type_name, "u8") {
+                        return null;
+                    }
+                    path.byte = node.result;
+                },
+                CondFail => {
+                    if instr.node != scan.check.node {
+                        if !is_empty(path.checked_index) or !is_empty(path.stored_index) {
+                            return null;
+                        }
+                        path.checked_view = field_scan_bound(module, plan.defs, reads, instr) orelse return null;
+                        path.checked_index = index_snapshot_arg(module, instr, 1).name;
+                    }
+                },
+                SliceStore => {
+                    if !is_empty(path.stored_index) or !path.advanced or is_empty(path.byte.name) or
+                        !is_empty(path.batch.output.name) or path.batch.reserve < 0 {
+                        return null;
+                    }
+                    let view = index_snapshot_arg(module, instr, 0);
+                    let index = index_snapshot_arg(module, instr, 1);
+                    let value = index_snapshot_arg(module, instr, 2);
+                    if !same_name(view.name, path.checked_view.name) or !same_name(index.name, path.checked_index) or
+                        !same_name(index.name, path.capacity_start) or !module.names.is(view.type_name, "[]u8") or
+                        !copy_byte_origin(module, plan.defs, aliases, value, path.byte) {
+                        return null;
+                    }
+                    path.stored_index = index.name;
+                    path.batch.output = view;
+                },
+                FieldRefSet => {
+                    if instr.node == scan.advance.node and !path.advanced and !is_empty(path.byte.name) {
+                        path.advanced = true;
+                    } else {
+                        if is_empty(path.stored_index) or !same_name(node.operand, path.batch.written.name) or
+                            !same_name(index_snapshot_arg(module, instr, 0).name, scan.position.reference.name) or
+                            node.args.len() != 2 {
+                            return null;
+                        }
+                        let step = step_stride(module, plan.defs, index_snapshot_arg(module, instr, 1)) orelse return null;
+                        if step.stride != 1 or !same_name(step.from, path.stored_index) {
+                            return null;
+                        }
+                        path.stored_index = empty_name();
+                    }
+                },
+                _ => return null,
+            }
+        }
+        let term = module.block_terminator(block);
+        from = target;
+        target = term.target;
+        if term.op == TermOp::Branch {
+            if is_empty(path.byte.name) or !is_empty(path.batch.output.name) {
+                return null;
+            }
+            let condition = plan.defs.get(name_id(term.cond.name)) orelse return null;
+            if copy_branch(var scratch, module, plan, scan, condition, aliases, byte, var path) |taken| {
+                if !taken {
+                    target = term.else_target;
+                }
+            } else {
+                return null;
+            }
+        } else if term.op != TermOp::Jump {
+            return null;
+        }
+    }
+    if !is_empty(path.stored_index) or is_empty(path.batch.output.name) or path.batch.high >= 128 or
+        path.batch.high - path.batch.low < 15 or path.batch.excluded.len() > 2 {
+        return null;
+    }
+    return move path.batch;
+}
+
+fn copy_byte_origin(module: Module, defs: map::Map<i64, Instr>, aliases: map::Map<i64, Value>, value: Value, byte: Value) -> bool {
+    var current = resolve_replacement(aliases, value);
+    var depth = 0;
+    while depth < 5 {
+        if same_name(current.name, byte.name) {
+            return true;
+        }
+        if !module.names.is(current.type_name, "i64") and !module.names.is(current.type_name, "u8") {
+            return false;
+        }
+        let instr = defs.get(name_id(current.name)) orelse return false;
+        if module.instr_op(instr) != Op::Cast {
+            return false;
+        }
+        current = resolve_replacement(aliases, index_snapshot_arg(module, instr, 0));
+        depth = depth + 1;
+    }
+    return false;
+}
+
+fn copy_branch(
+    var scratch: mem::Region, module: Module, plan: VersionedLoop, scan: FieldScan, instr: Instr,
+    aliases: map::Map<i64, Value>, byte: i64, var path: CopyPath
+) -> ?bool {
+    let cmp = field_shape(module, instr);
+    if cmp.op != Op::Binary or cmp.count != 2 {
+        return null;
+    }
+    if copy_byte_origin(module, plan.defs, aliases, cmp.reference, path.byte) {
+        let rhs = resolve_replacement(aliases, cmp.stored);
+        let bound = copy_byte_constant(module, plan.defs, rhs) orelse return null;
+        if module.names.is(cmp.operand, "<") {
+            if byte < bound {
+                path.batch.high = math::min<i64>(path.batch.high, bound - 1);
+                return true;
+            }
+            path.batch.low = math::max<i64>(path.batch.low, bound);
+            return false;
+        }
+        if module.names.is(cmp.operand, ">=") {
+            if byte >= bound {
+                path.batch.low = math::max<i64>(path.batch.low, bound);
+                return true;
+            }
+            path.batch.high = math::min<i64>(path.batch.high, bound - 1);
+            return false;
+        }
+        if byte != bound and (module.names.is(cmp.operand, "==") or module.names.is(cmp.operand, "!=")) {
+            if bound >= path.batch.low and bound <= path.batch.high {
+                path.batch.excluded.push(var scratch, bound);
+            }
+            return module.names.is(cmp.operand, "!=");
+        }
+        return null;
+    }
+    if path.batch.reserve >= 0 or !module.names.is(cmp.operand, ">") or
+        !module.names.is(cmp.reference.type_name, "i64") or !module.names.is(cmp.stored.type_name, "i64") {
+        return null;
+    }
+    let step = step_stride(module, plan.defs, cmp.reference) orelse return null;
+    if step.stride < 1 or step.stride > 32 {
+        return null;
+    }
+    let written = copy_field(module, plan, scan, step.from) orelse return null;
+    let capacity = copy_field(module, plan, scan, cmp.stored.name) orelse return null;
+    if same_name(written.name, capacity.name) {
+        return null;
+    }
+    path.batch.written = written;
+    path.batch.capacity = capacity;
+    path.batch.reserve = step.stride;
+    path.capacity_start = step.from;
+    return false;
+}
+
+fn copy_byte_constant(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?i64 {
+    var source = value;
+    let def = defs.get(name_id(value.name)) orelse return null;
+    if module.instr_op(def) == Op::Cast and module.names.is(value.type_name, "u8") {
+        source = index_snapshot_arg(module, def, 0);
+    }
+    let literal = defs.get(name_id(source.name)) orelse return null;
+    let node = module.instrs.at(literal.node);
+    if node.op != Op::Const or (!module.names.is(source.type_name, "u8") and !module.names.is(source.type_name, "i64")) {
+        return null;
+    }
+    let spelling = name_text(module.names, node.immediate);
+    let bytes = spelling.as_bytes();
+    let bound = parse_i64(bytes) orelse return null;
+    if bound < 0 or bound > 255 {
+        return null;
+    }
+    return bound;
+}
+
+fn copy_field(module: Module, plan: VersionedLoop, scan: FieldScan, name: Name) -> ?LoopField {
+    let def = plan.defs.get(name_id(name)) orelse return null;
+    let shape = field_shape(module, def);
+    if shape.op != Op::FieldRef or shape.count != 1 or
+        !same_name(shape.reference.name, scan.position.reference.name) or !module.names.is(shape.result.type_name, "i64") or
+        same_name(shape.operand, scan.position.name) or same_name(shape.operand, scan.end.name) {
+        return null;
+    }
+    return LoopField { reference: shape.reference, name: shape.operand, type_name: shape.result.type_name };
+}
+
+fn copy_integer_operation(module: Module, instr: Instr) -> bool {
+    let shape = field_shape(module, instr);
+    let operand = shape.operand;
+    return shape.count == 2 and
+        (module.names.is(operand, "+") or module.names.is(operand, "<") or module.names.is(operand, ">=") or
+        module.names.is(operand, ">") or module.names.is(operand, "==") or module.names.is(operand, "!=")) and
+        (module.names.is(shape.reference.type_name, "i64") or module.names.is(shape.reference.type_name, "u8") or
+        module.names.is(shape.reference.type_name, "u64"));
+}
+
+fn copy_word_width() -> i64 {
+    return 4;
+}
+
+fn (var self: VersionWriter) copy_batch(
+    var r: mem::Region, var module: Module, scan: FieldScan, batch: CopyBatch,
+    initial: ScanEntry, fast: Name, position_phi: Instr, var ordered: array::Array<Block>
+) -> void {
+    let entry = batch_block(ordered, module, initial.predecessor) orelse return;
+    let output = self.fresh(var r, var module, "copy.written", "i64");
+    let capacity = self.fresh(var r, var module, "copy.capacity", "i64");
+    let source_ptr = self.fresh(var r, var module, "copy.src", "ptr<const u8>");
+    let dest_ptr = self.fresh(var r, var module, "copy.dst", "ptr<u8>");
+    let dest_len = self.fresh(var r, var module, "copy.dst.len", "i64");
+    add_new_instr(var r, var module, entry, source_ptr, Op::SlicePtr, empty_name(), empty_name(), 1, scan.input, empty_value());
+    add_new_instr(var r, var module, entry, dest_ptr, Op::SlicePtr, empty_name(), empty_name(), 1, batch.output, empty_value());
+    add_new_instr(var r, var module, entry, dest_len, Op::SliceLen, empty_name(), empty_name(), 1, batch.output, empty_value());
+    let prepare = self.begin_check(var r, var module, var ordered);
+    module.set_terminator(entry, jump_terminator(module.block_name(prepare)));
+
+    let output_load = batch.written.load(var r, var module, output);
+    append_block_instr(var r, var module, prepare, output_load);
+    let count = self.emit_const_i64(var r, var module, prepare, "copy.width", copy_word_width());
+    let miss = self.begin_check(var r, var module, var ordered);
+    let miss_name = module.block_name(miss);
+    module.set_terminator(miss, jump_terminator(fast));
+    let output_check = self.begin_check(var r, var module, var ordered);
+    let reserve_check = self.begin_check(var r, var module, var ordered);
+    let classify = self.begin_check(var r, var module, var ordered);
+    let source_left = self.scan_binary(var r, var module, prepare, "copy.input.left", "-", "i64", initial.limit, initial.position);
+    let first_ok = self.scan_binary(var r, var module, prepare, "copy.input.fits", ">=", "bool", source_left, count);
+    module.set_terminator(prepare, branch_terminator(first_ok, module.block_name(output_check), miss_name));
+
+    let dest_at = self.emit_cast_u64(var r, var module, output_check, "copy.output", output);
+    let width = self.emit_const_u64(var r, var module, output_check, "copy.width", copy_word_width());
+    let written = self.scan_binary(var r, var module, output_check, "copy.written.next", "+", "u64", dest_at, width);
+    let no_wrap = self.scan_binary(var r, var module, output_check, "copy.output.no_wrap", ">=", "bool", written, width);
+    let view_check = self.begin_check(var r, var module, var ordered);
+    module.set_terminator(output_check, branch_terminator(no_wrap, module.block_name(view_check), miss_name));
+    let view_len = self.emit_cast_u64(var r, var module, view_check, "copy.output.limit", dest_len);
+    let in_view = self.scan_binary(var r, var module, view_check, "copy.output.fits", "<=", "bool", written, view_len);
+    module.set_terminator(view_check, branch_terminator(in_view, module.block_name(reserve_check), miss_name));
+
+    let capacity_load = batch.capacity.load(var r, var module, capacity);
+    append_block_instr(var r, var module, reserve_check, capacity_load);
+    let extra = self.emit_const_i64(var r, var module, reserve_check, "copy.extra", batch.reserve - 1);
+    let has_reserve = self.scan_binary(var r, var module, reserve_check, "copy.capacity.reserved", ">=", "bool", capacity, extra);
+    let capacity_check = self.begin_check(var r, var module, var ordered);
+    module.set_terminator(reserve_check, branch_terminator(has_reserve, module.block_name(capacity_check), miss_name));
+    let limit = self.scan_binary(var r, var module, capacity_check, "copy.capacity.rest", "-", "i64", capacity, extra);
+    let cap = self.emit_cast_u64(var r, var module, capacity_check, "copy.capacity.limit", limit);
+    let third_ok = self.scan_binary(var r, var module, capacity_check, "copy.capacity.fits", "<=", "bool", written, cap);
+    module.set_terminator(capacity_check, branch_terminator(third_ok, module.block_name(classify), miss_name));
+
+    let addr = self.copy_word_address(var r, var module, classify, source_ptr, initial.position, "ptr<const u8>", "ptr<const u32>");
+    let dst_addr = self.copy_word_address(var r, var module, classify, dest_ptr, output, "ptr<u8>", "ptr<u32>");
+    let src_address = self.emit_cast_u64(var r, var module, classify, "copy.src.addr", addr);
+    let dst_address = self.emit_cast_u64(var r, var module, classify, "copy.dst.addr", dst_addr);
+    let distance = self.scan_binary(var r, var module, classify, "copy.distance", "-", "u64", dst_address, src_address);
+    let independent = self.scan_binary(var r, var module, classify, "copy.independent", ">=", "bool", distance, width);
+    let load = self.begin_check(var r, var module, var ordered);
+    module.set_terminator(classify, branch_terminator(independent, module.block_name(load), miss_name));
+    let word = self.fresh(var r, var module, "copy.word", "u32");
+    add_new_instr(var r, var module, load, word, Op::RefLoad, empty_name(), empty_name(), 1, addr, empty_value());
+    let store = self.begin_check(var r, var module, var ordered);
+    self.copy_word_test(var r, var module, load, word, batch, store, miss, var ordered);
+
+    let no_result = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+    add_new_instr(var r, var module, store, no_result, Op::RefStore, empty_name(), empty_name(), 2, dst_addr, word);
+    let next_in = self.scan_binary(var r, var module, store, "copy.input.next", "+", "i64", initial.position, count);
+    let next_out = self.fresh(var r, var module, "copy.output.next", "i64");
+    add_new_instr(var r, var module, store, next_out, Op::Cast, empty_name(), empty_name(), 1, written, empty_value());
+    let commit = batch.written.store(var r, var module, next_out);
+    append_block_instr(var r, var module, store, commit);
+    module.set_terminator(store, jump_terminator(fast));
+    if module.instrs.at_mut(position_phi.node) |phi| {
+        var index = 0;
+        while phi.incoming.get(index) |incoming| {
+            if same_name(incoming.block, initial.predecessor) {
+                remove_incoming_at(var phi.incoming, index);
+                break;
+            }
+            index = index + 1;
+        }
+    }
+    module.add_incoming(var r, position_phi, module.block_name(store), next_in);
+    module.add_incoming(var r, position_phi, miss_name, initial.position);
+    return;
+}
+
+fn batch_block(blocks: array::Array<Block>, module: Module, name: Name) -> ?Block {
+    var at = 0;
+    while blocks.get(at) |block| {
+        at = at + 1;
+        if same_name(module.block_name(block), name) {
+            return block;
+        }
+    }
+    return null;
+}
+
+fn copy_last_field(var r: mem::Region, var module: Module, scan: FieldScan, batch: CopyBatch) -> ?LoopField {
+    let strct = module.names.deref_type(var r, batch.written.reference.type_name);
+    return copy_last_field_in(module, strct, scan, batch);
+}
+
+fn copy_last_field_in(module: Module, strct: Name, scan: FieldScan, batch: CopyBatch) -> ?LoopField {
+    let text = name_text(module.names, strct);
+    let bytes = text.as_bytes();
+    if module.structs.at(bytes) |layout| {
+        var at = layout.fields.len() - 1;
+        while layout.fields.get(at) |field| {
+            at = at - 1;
+            if same_name(field.name, scan.position.name) {
+                return scan.position;
+            }
+            if same_name(field.name, scan.end.name) {
+                return scan.end;
+            }
+            if same_name(field.name, batch.written.name) {
+                return batch.written;
+            }
+            if same_name(field.name, batch.capacity.name) {
+                return batch.capacity;
+            }
+        }
+    }
+    return null;
+}
+
+fn (var self: VersionWriter) copy_word_address(
+    var r: mem::Region, var module: Module, block: Block, base: Value, at: Value, bytes: []u8, word: []u8
+) -> Value {
+    let pointer = self.fresh(var r, var module, "copy.address", bytes);
+    add_new_instr(var r, var module, block, pointer, Op::PtrOffset, empty_name(), empty_name(), 2, base, at);
+    let dest = self.fresh(var r, var module, "copy.word.address", word);
+    add_new_instr(var r, var module, block, dest, Op::Cast, empty_name(), empty_name(), 1, pointer, empty_value());
+    return dest;
+}
+
+fn (var self: VersionWriter) copy_word_constant(
+    var r: mem::Region, var module: Module, block: Block, byte: i64
+) -> Value {
+    let word = self.fresh(var r, var module, "copy.constant", "u32");
+    let literal = module.names.intern_i64(var r, byte * 16843009);
+    add_new_instr(var r, var module, block, word, Op::Const, empty_name(), literal, 0, empty_value(), empty_value());
+    return word;
+}
+
+fn (var self: VersionWriter) copy_word_test(
+    var r: mem::Region, var module: Module, block: Block, word: Value, batch: CopyBatch, store: Block, done: Block, var ordered: array::Array<Block>
+) -> void {
+    let high_bits = self.copy_word_constant(var r, var module, block, 128);
+    let high = self.scan_binary(var r, var module, block, "copy.high", "&", "u32", word, high_bits);
+    let zero = self.copy_word_constant(var r, var module, block, 0);
+    let narrow = self.scan_binary(var r, var module, block, "copy.narrow", "==", "bool", high, zero);
+    let name = self.fresh_name(var r, var module, "copy.classify");
+    let classify = new_detached_block(var r, var module, name);
+    let mut_index = module.block_name(store);
+    let stop = module.block_name(done);
+    module.set_terminator(block, branch_terminator(narrow, name, stop));
+    var good_bits = high_bits;
+    if batch.low > 0 {
+        let offset = self.copy_word_constant(var r, var module, classify, 128 - batch.low);
+        good_bits = self.scan_binary(var r, var module, classify, "copy.above.low", "+", "u32", word, offset);
+    }
+    if batch.high < 127 {
+        let offset = self.copy_word_constant(var r, var module, classify, 127 - batch.high);
+        let over = self.scan_binary(var r, var module, classify, "copy.above.high", "+", "u32", word, offset);
+        let inverted = self.scan_binary(var r, var module, classify, "copy.below.high", "^", "u32", over, high_bits);
+        good_bits = self.scan_binary(var r, var module, classify, "copy.in.range", "&", "u32", good_bits, inverted);
+    }
+    var index = 0;
+    while batch.excluded.get(index) |excluded| {
+        index = index + 1;
+        if excluded < batch.low or excluded > batch.high {
+            continue;
+        }
+        let pattern = self.copy_word_constant(var r, var module, classify, excluded);
+        let relative = self.scan_binary(var r, var module, classify, "copy.relative", "^", "u32", word, pattern);
+        let high_offset = self.copy_word_constant(var r, var module, classify, 127);
+        let different = self.scan_binary(var r, var module, classify, "copy.nonzero", "+", "u32", relative, high_offset);
+        good_bits = self.scan_binary(var r, var module, classify, "copy.allowed", "&", "u32", good_bits, different);
+    }
+    let progress = self.scan_binary(var r, var module, classify, "copy.lanes", "&", "u32", good_bits, high_bits);
+    let allowed = self.scan_binary(var r, var module, classify, "copy.valid", "==", "bool", progress, high_bits);
+    module.set_terminator(classify, branch_terminator(allowed, mut_index, stop));
+    ordered.push(var r, classify);
+    return;
+}
