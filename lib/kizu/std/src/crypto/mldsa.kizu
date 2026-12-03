@@ -1,0 +1,663 @@
+struct DsaParameters {
+    rows: i64,
+    columns: i64,
+    eta: u32,
+    eta_bits: u32,
+    tau: i64,
+    beta: u32,
+    omega: i64,
+    challenge_bytes: i64,
+}
+
+/// The supported FIPS 204 ML-DSA parameter sets.
+pub enum MlDsa {
+    MlDsa65,
+    MlDsa87,
+}
+
+fn dsa_parameters(scheme: MlDsa) -> DsaParameters {
+    return match scheme {
+        MlDsa65 => DsaParameters { rows: 6, columns: 5, eta: 4, eta_bits: 4, tau: 49, beta: 196, omega: 55, challenge_bytes: 48 },
+        MlDsa87 => DsaParameters { rows: 8, columns: 7, eta: 2, eta_bits: 3, tau: 60, beta: 120, omega: 75, challenge_bytes: 64 },
+    };
+}
+
+/// Returns the exact length of an encoded verification key.
+pub fn (self: MlDsa) public_key_length() -> i64 {
+    return 32 + 320 * dsa_parameters(self).rows;
+}
+
+/// Returns the exact length of an encoded signing key.
+pub fn (self: MlDsa) secret_key_length() -> i64 {
+    let params = dsa_parameters(self);
+    return 128 + 32 * cast<i64>(params.eta_bits) * (params.columns + params.rows) + 416 * params.rows;
+}
+
+/// Returns the exact length of an encoded signature.
+pub fn (self: MlDsa) signature_length() -> i64 {
+    let params = dsa_parameters(self);
+    return params.challenge_bytes + 640 * params.columns + params.omega + params.rows;
+}
+
+/// Generates an encoded key pair from fresh host entropy.
+pub fn mldsa_keygen(scheme: MlDsa, io: Io, allocator: Allocator, var pk: []u8, var sk: []u8) -> Error!void {
+    try dsa_check_key_lengths(scheme, std::mem::len(pk), std::mem::len(sk));
+    var random = try random_bytes(io, allocator, 32);
+    defer random.deinit(allocator);
+    let seed = random.as_mut_bytes();
+    defer wipe(var seed);
+    dsa_keygen(dsa_parameters(scheme), seed, var pk, var sk);
+    return;
+}
+
+/// Generates an encoded key pair from a 32-byte secret seed.
+/// The caller owns the seed and must erase it when it is no longer needed.
+pub fn mldsa_keygen_from_seed(scheme: MlDsa, xi: []u8, var pk: []u8, var sk: []u8) -> Error!void {
+    try dsa_check_key_lengths(scheme, std::mem::len(pk), std::mem::len(sk));
+    if std::mem::len(xi) != 32 {
+        return Error::InvalidKey;
+    }
+    dsa_keygen(dsa_parameters(scheme), xi, var pk, var sk);
+    return;
+}
+
+/// Signs a message and context with fresh 32-byte signing randomness.
+pub fn mldsa_sign(scheme: MlDsa, io: Io, allocator: Allocator, sk: []u8, msg: []u8, ctx: []u8, var sig: []u8) -> Error!void {
+    try dsa_check_sign_lengths(scheme, sk, ctx, std::mem::len(sig));
+    var random = try random_bytes(io, allocator, 32);
+    defer random.deinit(allocator);
+    let rnd = random.as_mut_bytes();
+    defer wipe(var rnd);
+    try dsa_sign(dsa_parameters(scheme), sk, msg, ctx, rnd, var sig);
+    return;
+}
+
+/// Signs a message and context with caller-provided 32-byte randomness.
+/// Use all zeros for deterministic FIPS 204 signing.
+pub fn mldsa_sign_deterministic(scheme: MlDsa, sk: []u8, msg: []u8, ctx: []u8, rnd: []u8, var sig: []u8) -> Error!void {
+    try dsa_check_sign_lengths(scheme, sk, ctx, std::mem::len(sig));
+    if std::mem::len(rnd) != 32 {
+        return Error::InvalidKey;
+    }
+    try dsa_sign(dsa_parameters(scheme), sk, msg, ctx, rnd, var sig);
+    return;
+}
+
+/// Verifies a signature over the message and context. Contexts longer than
+/// 255 bytes return InvalidKey. Invalid keys and signatures return false.
+pub fn mldsa_verify(scheme: MlDsa, pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> Error!bool {
+    if std::mem::len(ctx) > 255 {
+        return Error::InvalidKey;
+    }
+    if std::mem::len(pk) != scheme.public_key_length() or std::mem::len(sig) != scheme.signature_length() {
+        return false;
+    }
+    return dsa_verify(dsa_parameters(scheme), pk, msg, ctx, sig);
+}
+
+fn dsa_check_key_lengths(scheme: MlDsa, pk_length: i64, sk_length: i64) -> Error!void {
+    if pk_length != scheme.public_key_length() or sk_length != scheme.secret_key_length() {
+        return Error::InvalidKey;
+    }
+    return;
+}
+
+fn dsa_check_sign_lengths(scheme: MlDsa, sk: []u8, ctx: []u8, sig_length: i64) -> Error!void {
+    if std::mem::len(sk) != scheme.secret_key_length() or std::mem::len(ctx) > 255 or
+        sig_length != scheme.signature_length() {
+        return Error::InvalidKey;
+    }
+    return;
+}
+
+fn dsa_copy(bytes: []u8, var out: []u8, offset: i64) -> void {
+    for 0..std::mem::len(bytes) |index| {
+        out[offset + index] = bytes[index];
+    }
+    return;
+}
+
+fn dsa_store_poly(poly: []u32, var vector: []u32, position: i64) -> void {
+    let offset = position * dsa_n;
+    for 0..dsa_n |index| {
+        vector[offset + index] = poly[index];
+    }
+    return;
+}
+
+fn dsa_pack(poly: []u32, bits: u32, var out: []u8, offset: i64) -> void {
+    var pending: u32 = 0;
+    var held: u32 = 0;
+    var at = offset;
+    for 0..dsa_n |index| {
+        pending = pending | (poly[index] << held);
+        held = held + bits;
+        while held >= 8 {
+            out[at] = cast<u8>(pending);
+            pending = pending >> 8;
+            held = held - 8;
+            at = at + 1;
+        }
+    }
+    return;
+}
+
+fn dsa_unpack(var poly: []u32, bits: u32, bytes: []u8, offset: i64) -> void {
+    let mask = (cast<u32>(1) << bits) - 1;
+    var pending: u32 = 0;
+    var held: u32 = 0;
+    var at = offset;
+    for 0..dsa_n |index| {
+        while held < bits {
+            pending = pending | (cast<u32>(bytes[at]) << held);
+            held = held + 8;
+            at = at + 1;
+        }
+        poly[index] = pending & mask;
+        pending = pending >> bits;
+        held = held - bits;
+    }
+    return;
+}
+
+fn dsa_recenter(var poly: []u32, upper: u32) -> void {
+    for 0..dsa_n |index| {
+        poly[index] = dsa_sub(upper, poly[index]);
+    }
+    return;
+}
+
+fn dsa_sample_ntt(var poly: []u32, rho: []u8, row: i64, column: i64) -> void {
+    let suffix = [2]u8{ cast<u8>(column), cast<u8>(row) };
+    var xof = new_shake128();
+    xof.absorb(rho);
+    let suffix_view = suffix.as_bytes();
+    xof.absorb(suffix_view);
+    var block = [168]u8{};
+    let bytes = block.as_mut_bytes();
+    var at = 0;
+    while at < dsa_n {
+        xof.squeeze(var bytes);
+        for 0..56 |group| {
+            let index = group * 3;
+            let candidate = cast<u32>(bytes[index]) | (cast<u32>(bytes[index + 1]) << 8) |
+                ((cast<u32>(bytes[index + 2]) & 127) << 16);
+            if at < dsa_n and candidate < cast<u32>(dsa_q) {
+                poly[at] = candidate;
+                at = at + 1;
+            }
+        }
+    }
+    xof.wipe();
+    return;
+}
+
+fn dsa_seed_nonce(var xof: Shake, seed: []u8, nonce: i64) -> void {
+    let suffix = [2]u8{ cast<u8>(nonce), cast<u8>(nonce >> 8) };
+    xof.absorb(seed);
+    let suffix_view = suffix.as_bytes();
+    xof.absorb(suffix_view);
+    return;
+}
+
+fn dsa_sample_secret(var poly: []u32, params: DsaParameters, seed: []u8, nonce: i64) -> void {
+    var xof = new_shake256();
+    defer xof.wipe();
+    dsa_seed_nonce(var xof, seed, nonce);
+    var block = [544]u8{};
+    let bytes = block.as_mut_bytes();
+    defer wipe(var bytes);
+    var at: u32 = 0;
+    while at < cast<u32>(dsa_n) {
+        xof.squeeze(var bytes);
+        for 0..1088 |index| {
+            let nibble = (cast<u32>(bytes[index >> 1]) >> cast<u32>((index & 1) * 4)) & 15;
+            var value = nibble;
+            var limit: u32 = 9;
+            if params.eta == 2 {
+                value = nibble - ((nibble * 13) >> 6) * 5;
+                limit = 15;
+            }
+            let valid = 1 ^ dsa_at_least(nibble, limit);
+            for 0..dsa_n |coefficient| {
+                let select = valid & (1 ^ dsa_nonzero(at ^ cast<u32>(coefficient)));
+                poly[coefficient] = poly[coefficient] | (select * value);
+            }
+            at = at + valid;
+        }
+    }
+    return;
+}
+
+fn dsa_sample_mask(var poly: []u32, seed: []u8, nonce: i64) -> void {
+    var xof = new_shake256();
+    defer xof.wipe();
+    dsa_seed_nonce(var xof, seed, nonce);
+    var block = [640]u8{};
+    let bytes = block.as_mut_bytes();
+    defer wipe(var bytes);
+    xof.squeeze(var bytes);
+    dsa_unpack(var poly, 20, bytes, 0);
+    dsa_recenter(var poly, cast<u32>(dsa_gamma1));
+    return;
+}
+
+fn dsa_sample_challenge(var poly: []u32, challenge: []u8, tau: i64) -> void {
+    var xof = new_shake256();
+    defer xof.wipe();
+    xof.absorb(challenge);
+    var sign_buffer = [8]u8{};
+    let sign_bytes = sign_buffer.as_mut_bytes();
+    xof.squeeze(var sign_bytes);
+    var signs: u64 = 0;
+    for 0..8 |index| {
+        signs = signs | (cast<u64>(sign_bytes[index]) << cast<u64>(8 * index));
+    }
+    wipe(var sign_bytes);
+    var block = [272]u8{};
+    let bytes = block.as_mut_bytes();
+    defer wipe(var bytes);
+    for 0..dsa_n |index| {
+        poly[index] = 0;
+    }
+    let weight = cast<u32>(tau);
+    var filled: u32 = 0;
+    while filled < weight {
+        xof.squeeze(var bytes);
+        for 0..272 |index| {
+            let position = cast<u32>(bytes[index]);
+            let last = 256 - weight + filled;
+            let take = dsa_at_least(last, position) & dsa_at_least(weight - 1, filled);
+            var displaced: u32 = 0;
+            for 0..dsa_n |coefficient| {
+                let at_position = 1 ^ dsa_nonzero(cast<u32>(coefficient) ^ position);
+                displaced = displaced | (at_position * poly[coefficient]);
+            }
+            let sign = cast<u32>((signs >> cast<u64>(filled)) & 1);
+            let value = 1 + sign * (cast<u32>(dsa_q) - 2);
+            for 0..dsa_n |coefficient| {
+                let at_position = 1 ^ dsa_nonzero(cast<u32>(coefficient) ^ position);
+                let at_last = 1 ^ dsa_nonzero(cast<u32>(coefficient) ^ last);
+                let write_sign = take & at_position;
+                let write_displaced = take & at_last & (1 ^ at_position);
+                poly[coefficient] = poly[coefficient] * (1 ^ (write_sign | write_displaced)) |
+                    (value * write_sign) | (displaced * write_displaced);
+            }
+            filled = filled + take;
+        }
+    }
+    dsa_ntt(var poly);
+    return;
+}
+
+fn dsa_expand_matrix(var matrix: []u32, params: DsaParameters, rho: []u8) -> void {
+    var buffer = [256]u32{};
+    let poly = buffer.as_mut_slice();
+    for 0..params.rows |row| {
+        for 0..params.columns |column| {
+            dsa_sample_ntt(var poly, rho, row, column);
+            dsa_store_poly(poly, var matrix, row * params.columns + column);
+        }
+    }
+    return;
+}
+
+fn dsa_matrix_row(var out: []u32, matrix: []u32, vector: []u32, row: i64, columns: i64) -> void {
+    for 0..dsa_n |index| {
+        var sum: u32 = 0;
+        for 0..columns |column| {
+            sum = dsa_reduce(sum + dsa_mul(matrix[(row * columns + column) * dsa_n + index], vector[column * dsa_n + index]));
+        }
+        out[index] = sum;
+    }
+    return;
+}
+
+fn dsa_keygen(params: DsaParameters, xi: []u8, var pk: []u8, var sk: []u8) -> void {
+    var xof = new_shake256();
+    let domain = [2]u8{ cast<u8>(params.rows), cast<u8>(params.columns) };
+    var expansion = [128]u8{};
+    let seeds = expansion.as_mut_bytes();
+    defer wipe(var seeds);
+    xof.absorb(xi);
+    let domain_view = domain.as_bytes();
+    xof.absorb(domain_view);
+    xof.squeeze(var seeds);
+    xof.wipe();
+
+    var matrix_storage = [14336]u32{};
+    let matrix = matrix_storage.as_mut_slice();
+    dsa_expand_matrix(var matrix, params, seeds[0..32]);
+    var secrets_buffer = [2048]u32{};
+    let secrets = secrets_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var secrets);
+    var small_buffer = [256]u32{};
+    let small = small_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var small);
+    var sum_buffer = [256]u32{};
+    let sum = sum_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var sum);
+    var upper_buffer = [256]u32{};
+    let upper = upper_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var upper);
+    let eta_bytes = 32 * cast<i64>(params.eta_bits);
+    let t0_offset = 128 + eta_bytes * (params.columns + params.rows);
+    for 0..params.columns + params.rows |nonce| {
+        for 0..dsa_n |index| {
+            small[index] = 0;
+        }
+        dsa_sample_secret(var small, params, seeds[32..96], nonce);
+        dsa_pack(small, params.eta_bits, var sk, 128 + nonce * eta_bytes);
+        dsa_recenter(var small, params.eta);
+        if nonce < params.columns {
+            dsa_ntt(var small);
+            dsa_store_poly(small, var secrets, nonce);
+            continue;
+        }
+        let row = nonce - params.columns;
+        dsa_matrix_row(var sum, matrix, secrets, row, params.columns);
+        dsa_inverse_ntt(var sum);
+        for 0..dsa_n |index| {
+            let value = dsa_reduce(sum[index] + small[index]);
+            let high = dsa_power2_high(value);
+            upper[index] = high;
+            sum[index] = dsa_sub(4096, dsa_sub(value, high << 13));
+        }
+        dsa_pack(upper, 10, var pk, 32 + row * 320);
+        dsa_pack(sum, 13, var sk, t0_offset + row * 416);
+    }
+    dsa_copy(seeds[0..32], var pk, 0);
+    dsa_copy(seeds[0..32], var sk, 0);
+    dsa_copy(seeds[96..128], var sk, 32);
+    var tr_buffer = [64]u8{};
+    let tr = tr_buffer.as_mut_bytes();
+    shake256(pk, var tr);
+    dsa_copy(tr, var sk, 64);
+    wipe(var tr);
+    return;
+}
+
+fn dsa_message_digest(tr: []u8, msg: []u8, ctx: []u8, var mu: []u8) -> void {
+    let frame = [2]u8{ 0, cast<u8>(std::mem::len(ctx)) };
+    var xof = new_shake256();
+    defer xof.wipe();
+    xof.absorb(tr);
+    let frame_view = frame.as_bytes();
+    xof.absorb(frame_view);
+    xof.absorb(ctx);
+    xof.absorb(msg);
+    xof.squeeze(var mu);
+    return;
+}
+
+fn dsa_challenge_digest(mu: []u8, packed: []u8, var challenge: []u8) -> void {
+    var xof = new_shake256();
+    defer xof.wipe();
+    xof.absorb(mu);
+    xof.absorb(packed);
+    xof.squeeze(var challenge);
+    return;
+}
+
+fn dsa_decode_secret(var poly: []u32, params: DsaParameters, sk: []u8, offset: i64) -> u32 {
+    dsa_unpack(var poly, params.eta_bits, sk, offset);
+    var invalid: u32 = 0;
+    for 0..dsa_n |index| {
+        invalid = invalid | dsa_at_least(poly[index], 2 * params.eta + 1);
+    }
+    dsa_recenter(var poly, params.eta);
+    dsa_ntt(var poly);
+    return invalid;
+}
+
+fn dsa_sign(params: DsaParameters, sk: []u8, msg: []u8, ctx: []u8, rnd: []u8, var sig: []u8) -> Error!void {
+    var mu_buffer = [64]u8{};
+    let mu = mu_buffer.as_mut_bytes();
+    defer wipe(var mu);
+    dsa_message_digest(sk[64..128], msg, ctx, var mu);
+
+    var seed_buffer = [64]u8{};
+    let seed = seed_buffer.as_mut_bytes();
+    defer wipe(var seed);
+    var xof = new_shake256();
+    xof.absorb(sk[32..64]);
+    xof.absorb(rnd);
+    xof.absorb(mu);
+    xof.squeeze(var seed);
+    xof.wipe();
+
+    var matrix_storage = [14336]u32{};
+    let matrix = matrix_storage.as_mut_slice();
+    dsa_expand_matrix(var matrix, params, sk[0..32]);
+    var s1_buffer = [2048]u32{};
+    let s1 = s1_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var s1);
+    var s2_buffer = [2048]u32{};
+    let s2 = s2_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var s2);
+    var t0_buffer = [2048]u32{};
+    let t0 = t0_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var t0);
+    let eta_bytes = 32 * cast<i64>(params.eta_bits);
+    let t0_offset = 128 + eta_bytes * (params.columns + params.rows);
+    var work_buffer = [dsa_n]u32{};
+    let work = work_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var work);
+    var invalid_key: u32 = 0;
+    for 0..params.columns |column| {
+        invalid_key = invalid_key | dsa_decode_secret(var work, params, sk, 128 + column * eta_bytes);
+        dsa_store_poly(work, var s1, column);
+    }
+    for 0..params.rows |row| {
+        invalid_key = invalid_key | dsa_decode_secret(var work, params, sk, 128 + (params.columns + row) * eta_bytes);
+        dsa_store_poly(work, var s2, row);
+        dsa_unpack(var work, 13, sk, t0_offset + row * 416);
+        dsa_recenter(var work, 4096);
+        dsa_ntt(var work);
+        dsa_store_poly(work, var t0, row);
+    }
+    if invalid_key != 0 {
+        return Error::InvalidKey;
+    }
+
+    var z_buffer = [2048]u32{};
+    let z = z_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var z);
+    var y_ntt_buffer = [2048]u32{};
+    let y_ntt = y_ntt_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var y_ntt);
+    var w_buffer = [2048]u32{};
+    let w = w_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var w);
+    var hints_buffer = [2048]u32{};
+    let hints = hints_buffer.as_mut_slice();
+    defer dsa_wipe_vector(var hints);
+    var high_buffer = [256]u32{};
+    let high = high_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var high);
+    var product_buffer = [256]u32{};
+    let product = product_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var product);
+    var correction_buffer = [256]u32{};
+    let correction = correction_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var correction);
+    var challenge_buffer = [256]u32{};
+    let challenge = challenge_buffer.as_mut_slice();
+    defer dsa_wipe_poly(var challenge);
+    var commit_buffer = [64]u8{};
+    let commit = commit_buffer.as_mut_bytes();
+    defer wipe(var commit);
+    var packed_buffer = [1024]u8{};
+    let packed = packed_buffer.as_mut_bytes();
+    defer wipe(var packed);
+    var nonce = 0;
+    while nonce + params.columns <= 65536 {
+        for 0..params.columns |column| {
+            dsa_sample_mask(var work, seed, nonce + column);
+            dsa_store_poly(work, var z, column);
+            dsa_ntt(var work);
+            dsa_store_poly(work, var y_ntt, column);
+        }
+        nonce = nonce + params.columns;
+        for 0..params.rows |row| {
+            dsa_matrix_row(var work, matrix, y_ntt, row, params.columns);
+            dsa_inverse_ntt(var work);
+            dsa_store_poly(work, var w, row);
+            for 0..dsa_n |index| {
+                high[index] = dsa_high(work[index]);
+            }
+            dsa_pack(high, 4, var packed, row * 128);
+        }
+        dsa_challenge_digest(mu, packed[0..params.rows * 128], var commit);
+        dsa_sample_challenge(var challenge, commit[0..params.challenge_bytes], params.tau);
+        let c = challenge;
+
+        var reject: u32 = 0;
+        for 0..params.columns |column| {
+            let s1_view = s1[column * dsa_n..column * dsa_n + dsa_n];
+            dsa_product(var product, s1_view, c);
+            for 0..dsa_n |index| {
+                let value = dsa_reduce(z[column * dsa_n + index] + product[index]);
+                reject = reject | dsa_outside(value, cast<u32>(dsa_gamma1) - params.beta);
+                z[column * dsa_n + index] = dsa_sub(cast<u32>(dsa_gamma1), value);
+            }
+        }
+        var weight: u32 = 0;
+        for 0..params.rows |row| {
+            let s2_view = s2[row * dsa_n..row * dsa_n + dsa_n];
+            dsa_product(var product, s2_view, c);
+            let t0_view = t0[row * dsa_n..row * dsa_n + dsa_n];
+            dsa_product(var correction, t0_view, c);
+            for 0..dsa_n |index| {
+                let r = dsa_sub(w[row * dsa_n + index], product[index]);
+                reject = reject | dsa_outside(dsa_low(r, dsa_high(r)), cast<u32>(dsa_gamma2) - params.beta);
+                reject = reject | dsa_outside(correction[index], cast<u32>(dsa_gamma2));
+                let adjusted = dsa_reduce(r + correction[index]);
+                let hint = dsa_nonzero(dsa_high(adjusted) ^ dsa_high(w[row * dsa_n + index]));
+                hints[row * dsa_n + index] = hint;
+                weight = weight + hint;
+            }
+        }
+        reject = reject | dsa_at_least(weight, cast<u32>(params.omega + 1));
+        if reject == 0 {
+            dsa_copy(commit[0..params.challenge_bytes], var sig, 0);
+            for 0..params.columns |column| {
+                let z_view = z[column * dsa_n..column * dsa_n + dsa_n];
+                dsa_pack(z_view, 20, var sig, params.challenge_bytes + column * 640);
+            }
+            let hint_offset = params.challenge_bytes + params.columns * 640;
+            dsa_pack_hints(hints, params, var sig, hint_offset);
+            return;
+        }
+    }
+    return Error::InvalidKey;
+}
+
+fn dsa_pack_hints(hints: []u32, params: DsaParameters, var out: []u8, offset: i64) -> void {
+    for 0..params.omega |index| {
+        out[offset + index] = 0;
+    }
+    var count = 0;
+    for 0..params.rows |row| {
+        for 0..dsa_n |index| {
+            if hints[row * dsa_n + index] != 0 {
+                out[offset + count] = cast<u8>(index);
+                count = count + 1;
+            }
+        }
+        out[offset + params.omega + row] = cast<u8>(count);
+    }
+    return;
+}
+
+fn dsa_unpack_hints(var hints: []u32, params: DsaParameters, encoded: []u8) -> bool {
+    var count = 0;
+    for 0..params.rows |row| {
+        let end = cast<i64>(encoded[params.omega + row]);
+        if end < count or end > params.omega {
+            return false;
+        }
+        var previous = -1;
+        for count..end |index| {
+            let position = cast<i64>(encoded[index]);
+            if position <= previous {
+                return false;
+            }
+            hints[row * dsa_n + position] = 1;
+            previous = position;
+        }
+        count = end;
+    }
+    for count..params.omega |index| {
+        if encoded[index] != 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn dsa_verify(params: DsaParameters, pk: []u8, msg: []u8, ctx: []u8, sig: []u8) -> bool {
+    var hints_buffer = [2048]u32{};
+    let hints = hints_buffer.as_mut_slice();
+    let hint_offset = params.challenge_bytes + params.columns * 640;
+    if !dsa_unpack_hints(var hints, params, sig[hint_offset..hint_offset + params.omega + params.rows]) {
+        return false;
+    }
+
+    var z_buffer = [2048]u32{};
+    let z = z_buffer.as_mut_slice();
+    var work_buffer = [dsa_n]u32{};
+    let work = work_buffer.as_mut_slice();
+    var reject: u32 = 0;
+    for 0..params.columns |column| {
+        dsa_unpack(var work, 20, sig, params.challenge_bytes + column * 640);
+        dsa_recenter(var work, cast<u32>(dsa_gamma1));
+        for 0..dsa_n |index| {
+            reject = reject | dsa_outside(work[index], cast<u32>(dsa_gamma1) - params.beta);
+        }
+        dsa_ntt(var work);
+        dsa_store_poly(work, var z, column);
+    }
+    if reject != 0 {
+        return false;
+    }
+
+    var matrix_storage = [14336]u32{};
+    let matrix = matrix_storage.as_mut_slice();
+    dsa_expand_matrix(var matrix, params, pk[0..32]);
+    var challenge_buffer = [256]u32{};
+    let challenge = challenge_buffer.as_mut_slice();
+    dsa_sample_challenge(var challenge, sig[0..params.challenge_bytes], params.tau);
+    var sum_buffer = [256]u32{};
+    let sum = sum_buffer.as_mut_slice();
+    var t1_buffer = [256]u32{};
+    let t1 = t1_buffer.as_mut_slice();
+    var packed_buffer = [1024]u8{};
+    let packed = packed_buffer.as_mut_bytes();
+    for 0..params.rows |row| {
+        dsa_unpack(var t1, 10, pk, 32 + row * 320);
+        for 0..dsa_n |index| {
+            t1[index] = t1[index] << 13;
+        }
+        dsa_ntt(var t1);
+        dsa_matrix_row(var sum, matrix, z, row, params.columns);
+        for 0..dsa_n |index| {
+            sum[index] = dsa_sub(sum[index], dsa_mul(challenge[index], t1[index]));
+        }
+        dsa_inverse_ntt(var sum);
+        for 0..dsa_n |index| {
+            sum[index] = dsa_use_hint(sum[index], hints[row * dsa_n + index]);
+        }
+        dsa_pack(sum, 4, var packed, row * 128);
+    }
+    var tr_buffer = [64]u8{};
+    let tr = tr_buffer.as_mut_bytes();
+    var mu_buffer = [64]u8{};
+    let mu = mu_buffer.as_mut_bytes();
+    var output_buffer = [64]u8{};
+    let output = output_buffer.as_mut_bytes();
+    shake256(pk, var tr);
+    dsa_message_digest(tr, msg, ctx, var mu);
+    dsa_challenge_digest(mu, packed[0..params.rows * 128], var output);
+    return equal_constant_time(output[0..params.challenge_bytes], sig[0..params.challenge_bytes]);
+}
