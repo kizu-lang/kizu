@@ -79,8 +79,82 @@ fn pack_recursive_function(var r: mem::Region, var scratch: mem::Region, var mod
             }
         }
     }
-    if calls.len() > 0 {
+    if calls.len() > 0 and retain_profitable_recursive_parameters(var scratch, module, function, calls.len(), var invariant) {
         build_recursive_worker(var r, var scratch, var module, function, invariant, calls);
+    }
+    return;
+}
+
+struct RecursiveParameterUse {
+    position: i64,
+    words: i64,
+    block: i64,
+    count: i64,
+}
+
+fn retain_profitable_recursive_parameters(
+    var scratch: mem::Region, module: Module, function: Function, calls: i64, var invariant: array::Array<i64>
+) -> bool {
+    var uses = map::new<i64, RecursiveParameterUse>(var scratch);
+    var words = 0;
+    for 0..invariant.len() |position| {
+        let width = invariant.get_or_panic(position);
+        words = words + width;
+        if width > 0 {
+            let param = module.function_param(function, position) orelse continue;
+            let _ = uses.put(var scratch, name_id(param.name), RecursiveParameterUse {
+                position: position, words: width, block: -1, count: 0
+            });
+        }
+    }
+    if uses.len() == 0 {
+        return words >= 4;
+    }
+    let budget = 3 + 4 * calls;
+    let name = module.function_name(function);
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Call and same_name(node.operand, name) {
+                continue;
+            }
+            var slot = 0;
+            while instr_read_at(module, instr, slot) |read| {
+                slot = slot + 1;
+                count_recursive_parameter_use(var uses, block_index, read);
+            }
+            slot = 0;
+            while node.incoming.get(slot) |incoming| {
+                slot = slot + 1;
+                count_recursive_parameter_use(var uses, block_index, incoming.value);
+            }
+        }
+        let term = module.block_terminator(block);
+        count_recursive_parameter_use(var uses, block_index, term.cond);
+        count_recursive_parameter_use(var uses, block_index, term.value);
+    }
+    var index = 0;
+    while uses.key_at(index) |key| {
+        index = index + 1;
+        let use = uses.get(key) orelse continue;
+        if use.count > budget * (2 * use.words - 1) {
+            invariant[use.position] = 0;
+            words = words - use.words;
+        }
+    }
+    return words >= 4;
+}
+
+fn count_recursive_parameter_use(var uses: map::Map<i64, RecursiveParameterUse>, block: i64, value: Value) -> void {
+    if uses.at_mut(name_id(value.name)) |use| {
+        if use.block != block {
+            use.block = block;
+            use.count = use.count + 1;
+        }
     }
     return;
 }
@@ -192,6 +266,7 @@ struct RecursionLoads {
     fields: map::Map<i64, Name>,
     loaded: map::Map<i64, Value>,
     roots: array::Array<i64>,
+    parents: array::Array<i64>,
     pending: array::Array<array::Array<Instr>>,
 }
 
@@ -200,9 +275,19 @@ fn insert_recursion_loads(
     invariant: array::Array<i64>, context: Value
 ) -> void {
     let blocks = block_index(var scratch, module, worker);
+    let preds = block_predecessors(var scratch, module, worker, blocks);
+    var order = reverse_postorder(var scratch, module, worker, blocks);
+    let dominators = build_dominator_tree_from_order(var scratch, blocks.len(), order, preds);
+    let recursive = recursive_call_blocks(var scratch, module, worker, blocks);
+    for 0..blocks.len() |position| {
+        if dominators.place.get_or_panic(position) < 0 {
+            order.push(var scratch, position);
+        }
+    }
     var loads = RecursionLoads {
         context: context, fields: map::new<i64, Name>(var scratch), loaded: map::new<i64, Value>(var scratch),
-        roots: recursion_load_roots(var scratch, module, worker, blocks),
+        roots: recursion_load_roots(var scratch, module, blocks, preds, dominators, recursive),
+        parents: recursion_load_parents(var scratch, blocks, preds, dominators, recursive),
         pending: array::new<array::Array<Instr>>(var scratch)
     };
     for 0..blocks.len() |_| {
@@ -216,7 +301,9 @@ fn insert_recursion_loads(
             let _ = loads.fields.put(var scratch, name_id(param.name), field);
         }
     }
-    for 0..blocks.len() |position| {
+    var ordered = 0;
+    while order.get(ordered) |position| {
+        ordered = ordered + 1;
         let block = blocks.block_at(position);
         var index = 0;
         while block_instr_at(module, block, index) |instr| {
@@ -267,6 +354,17 @@ fn (var self: RecursionLoads) read(
     if self.loaded.get(key) |existing| {
         return existing;
     }
+    if root == position and module.names.is_slice_type(value.type_name) {
+        var parent = self.parents.get_or_panic(position);
+        while parent >= 0 {
+            let ancestor = self.roots.get_or_panic(parent);
+            let ancestor_key = pair_key(blocks.name_at(ancestor), value.name);
+            if self.loaded.get(ancestor_key) |existing| {
+                return existing;
+            }
+            parent = self.parents.get_or_panic(parent);
+        }
+    }
     let prefix = module.names.prefixed(var r, "%rec.read.", block_name);
     let name = module.names.joined(var r, prefix, ".", value.name);
     let result = Value { name: name, type_name: value.type_name };
@@ -304,14 +402,10 @@ fn prepend_recursion_loads(
     return;
 }
 
-fn recursion_load_roots(var r: mem::Region, module: Module, worker: Function, blocks: BlockIndex) -> array::Array<i64> {
-    let preds = block_predecessors(var r, module, worker, blocks);
-    let dominators = build_dominator_tree(var r, module, worker, blocks, preds);
+fn recursive_call_blocks(var r: mem::Region, module: Module, worker: Function, blocks: BlockIndex) -> array::Array<i64> {
     let name = module.function_name(worker);
-    var roots = array::new<i64>(var r);
     var recursive = array::new<i64>(var r);
     for 0..blocks.len() |position| {
-        roots.push(var r, position);
         var index = 0;
         while block_instr_at(module, blocks.block_at(position), index) |instr| {
             index = index + 1;
@@ -321,6 +415,43 @@ fn recursion_load_roots(var r: mem::Region, module: Module, worker: Function, bl
                 break;
             }
         }
+    }
+    return move recursive;
+}
+
+fn recursion_load_parents(
+    var r: mem::Region, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    dominators: DominatorTree, recursive: array::Array<i64>
+) -> array::Array<i64> {
+    var parents = array::new<i64>(var r);
+    var barriers = flags(var r, blocks.len());
+    var index = 0;
+    while recursive.get(index) |position| {
+        index = index + 1;
+        barriers[position] = true;
+    }
+    for 0..blocks.len() |position| {
+        var parent = -1;
+        if preds.at(position) |incoming| {
+            if incoming.len() == 1 {
+                let pred = incoming.get_or_panic(0);
+                if pred != position and !barriers.get_or_panic(pred) and dominators.dominates(pred, position) {
+                    parent = pred;
+                }
+            }
+        }
+        parents.push(var r, parent);
+    }
+    return move parents;
+}
+
+fn recursion_load_roots(
+    var r: mem::Region, module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    dominators: DominatorTree, recursive: array::Array<i64>
+) -> array::Array<i64> {
+    var roots = array::new<i64>(var r);
+    for 0..blocks.len() |position| {
+        roots.push(var r, position);
     }
     for 0..blocks.len() |header| {
         region loop_r(r) {

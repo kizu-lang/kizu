@@ -26,7 +26,6 @@ struct CalleeShape {
     other_calls: bool,
     scalar_ref_write: bool,
     eligible: bool,
-    self_recursive: bool,
 }
 
 fn inline_calls_in_region(
@@ -40,7 +39,7 @@ fn inline_calls_in_region(
         return_tried_unions(var module, function);
     }
     var callers = map::new<i64, Name>(var r);
-    let order = callee_first_order(var r, module, functions, var callers);
+    let order = callee_first_order(var r, module, functions, !unlimited, var callers, var recursive);
     var shapes = map::new<i64, CalleeShape>(var r);
     index = 0;
     var field_helpers = false;
@@ -48,9 +47,6 @@ fn inline_calls_in_region(
         index = index + 1;
         inline_into(var r, var module, function, functions, shapes, callers, unlimited, field_helpers);
         var shape = callee_shape(module, function);
-        if shape.self_recursive and !unlimited {
-            recursive.push(var r, function);
-        }
         if promote_fields and scalar_helper_budget(shape) and has_mutable_struct_parameter(module, function) {
             shape.scalar_ref_write = has_scalar_ref_write(module, function);
             field_helpers = field_helpers or shape.scalar_ref_write;
@@ -69,8 +65,8 @@ struct OrderFrame {
 fn callee_first_order(
     var r: mem::Region,
     module: Module,
-    functions: map::Map<i64, Function>,
-    var callers: map::Map<i64, Name>
+    functions: map::Map<i64, Function>, collect_recursive: bool,
+    var callers: map::Map<i64, Name>, var recursive: array::Array<Function>
 ) -> array::Array<Function> {
     var order = array::new<Function>(var r);
     region scratch(r) {
@@ -84,7 +80,7 @@ fn callee_first_order(
                 continue;
             }
             let _ = seen.put(var scratch, name_id(module.function_name(root)), true);
-            push_order_frame(var scratch, var r, module, root, var pending, var stack, var callers);
+            push_order_frame(var scratch, var r, module, root, var pending, var stack, collect_recursive, var callers, var recursive);
             while stack.pop() |top| {
                 if pending.get(top.next) |callee_name| {
                     var advanced = top;
@@ -93,7 +89,7 @@ fn callee_first_order(
                     if functions.get(name_id(callee_name)) |callee| {
                         if !seen.contains(name_id(callee_name)) {
                             let _ = seen.put(var scratch, name_id(callee_name), true);
-                            push_order_frame(var scratch, var r, module, callee, var pending, var stack, var callers);
+                            push_order_frame(var scratch, var r, module, callee, var pending, var stack, collect_recursive, var callers, var recursive);
                         }
                     }
                     continue;
@@ -114,21 +110,22 @@ fn push_order_frame(
     module: Module,
     function: Function,
     var pending: array::Array<Name>,
-    var stack: array::Array<OrderFrame>,
-    var callers: map::Map<i64, Name>
+    var stack: array::Array<OrderFrame>, collect_recursive: bool,
+    var callers: map::Map<i64, Name>, var recursive: array::Array<Function>
 ) -> void {
     let start = pending.len();
-    region scratch(r) {
-        let callees = direct_callees_in_region(var scratch, module, function);
-        var index = 0;
-        while callees.get(index) |callee| {
-            index = index + 1;
-            pending.push(var r, callee);
-            let id = name_id(callee);
-            var caller = module.function_name(function);
-            if callers.contains(id) {
-                caller = empty_name();
-            }
+    let self_recursive = append_direct_callees(var r, module, function, var pending);
+    if self_recursive and collect_recursive {
+        recursive.push(var callers_r, function);
+    }
+    let caller = module.function_name(function);
+    var index = start;
+    while pending.get(index) |callee| {
+        index = index + 1;
+        let id = name_id(callee);
+        if callers.at_mut(id) |var known| {
+            known = empty_name();
+        } else {
             let _ = callers.put(var callers_r, id, caller);
         }
     }
@@ -188,7 +185,7 @@ fn inline_into(
 ) -> void {
     var site = 0;
     var results = map::new<i64, Value>(var r);
-    var constants = scalar_constants(var r, module, function);
+    var constants = InlineConstants { ready: false, values: map::new<i64, bool>(var r) };
     var constant_sites = constant_leaf_sites();
     var loop_blocks = map::new<i64, bool>(var r);
     if field_helpers and has_mutable_struct_parameter(module, function) {
@@ -208,7 +205,7 @@ fn inline_into(
                 instr_index = instr_index + 1;
                 continue;
             }
-            if inline_callee(module, function, call, functions, shapes, callers, constants, results, constant_sites, unlimited, in_loop) |callee| {
+            if inline_callee(var r, module, function, call, functions, shapes, callers, var constants, results, constant_sites, unlimited, in_loop) |callee| {
                 if known_shape(module, shapes, callee).size > leaf_inline_limit() {
                     constant_sites = constant_sites - 1;
                 }
@@ -371,12 +368,12 @@ fn splice_inlined_call(
     call: Instr,
     copier: BodyCopier,
     var results: map::Map<i64, Value>,
-    var constants: map::Map<i64, bool>
+    var constants: InlineConstants
 ) -> i64 {
     let callee_block = inline_block_at(module, callee, 0) orelse return 0;
     var body = array::new<Instr>(var scratch);
     copier.copy_instrs(var r, var scratch, var module, callee_block, var body);
-    note_constants(var r, module, body, var constants);
+    constants.note(var r, module, body);
     splice_block_instrs(var r, var module, block, instr_index, call, body);
     let call_result = module.instr_result(call);
     if !module.names.is(call_result.type_name, "void") {
@@ -432,7 +429,7 @@ fn split_at_inlined_call(
     callee: Function,
     copier: BodyCopier,
     var results: map::Map<i64, Value>,
-    var constants: map::Map<i64, bool>
+    var constants: InlineConstants
 ) -> i64 {
     let block = inline_block_at(module, function, block_index) orelse return 0;
     let call = inline_instr_at(module, block, instr_index) orelse return 0;
@@ -466,7 +463,7 @@ fn split_at_inlined_call(
         let copied = new_detached_block(var r, var module, copied_name);
         var instrs = array::new<Instr>(var scratch);
         copier.copy_instrs(var r, var scratch, var module, source, var instrs);
-        note_constants(var r, module, instrs, var constants);
+        constants.note(var r, module, instrs);
         set_block_instrs(var r, var module, copied, instrs);
         let source_terminator = module.block_terminator(source);
         let terminator = copier.terminator(var r, var module, source_terminator);
@@ -577,13 +574,13 @@ fn retarget_phis(var module: Module, function: Function, from: Name, to: Name, t
 }
 
 fn inline_callee(
-    module: Module,
+    var r: mem::Region, module: Module,
     function: Function,
     call: Instr,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
     callers: map::Map<i64, Name>,
-    constants: map::Map<i64, bool>,
+    var constants: InlineConstants,
     results: map::Map<i64, Value>,
     constant_sites: i64,
     unlimited: bool,
@@ -603,7 +600,6 @@ fn inline_callee(
         callee_node.params.len() != node.args.len() {
         return null;
     }
-    var constant_args = false;
     var index = 0;
     while callee_node.params.get(index) |param| {
         let arg = node.args.get_or_panic(index);
@@ -612,16 +608,15 @@ fn inline_callee(
             is_empty(by_value_borrow_load(module, callee, param, arg)) {
             return null;
         }
-        if constants.contains(name_id(resolve_replacement(results, arg).name)) {
-            constant_args = true;
-        }
     }
     let shape = known_shape(module, shapes, callee);
     var limit = inline_limit();
-    if !shape.calls and constant_args and constant_sites > 0 {
-        limit = constant_leaf_inline_limit();
-    } else if !shape.calls {
+    if !shape.calls {
         limit = leaf_inline_limit();
+        if shape.eligible and !unlimited and shape.size > limit and shape.size <= constant_leaf_inline_limit() and
+            constant_sites > 0 and constants.has_argument(var r, module, function, node.args, results) {
+            limit = constant_leaf_inline_limit();
+        }
     } else if in_loop and shape.scalar_ref_write {
         limit = leaf_inline_limit();
     }
@@ -717,15 +712,37 @@ fn by_value_borrow_load(module: Module, callee: Function, param: Param, arg: Val
     return load.result.name;
 }
 
-fn scalar_constants(var r: mem::Region, module: Module, function: Function) -> map::Map<i64, bool> {
-    var constants = map::new<i64, bool>(var r);
-    var block_index = 0;
-    while inline_block_at(module, function, block_index) |block| {
-        block_index = block_index + 1;
-        let block_node = module.blocks.at(block.node);
-        note_constants(var r, module, block_node.instrs, var constants);
+struct InlineConstants {
+    ready: bool,
+    values: map::Map<i64, bool>,
+}
+
+fn (var self: InlineConstants) has_argument(
+    var r: mem::Region, module: Module, function: Function, args: array::Array<Value>, results: map::Map<i64, Value>
+) -> bool {
+    if !self.ready {
+        self.ready = true;
+        var block_index = 0;
+        while inline_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            self.note(var r, module, module.blocks.at(block.node).instrs);
+        }
     }
-    return move constants;
+    var index = 0;
+    while args.get(index) |arg| {
+        index = index + 1;
+        if self.values.contains(name_id(resolve_replacement(results, arg).name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: InlineConstants) note(var r: mem::Region, module: Module, instrs: array::Array<Instr>) -> void {
+    if self.ready {
+        note_constants(var r, module, instrs, var self.values);
+    }
+    return;
 }
 
 fn note_constants(var r: mem::Region, module: Module, instrs: array::Array<Instr>, var constants: map::Map<i64, bool>) -> void {
@@ -753,7 +770,7 @@ fn known_shape(module: Module, shapes: map::Map<i64, CalleeShape>, callee: Funct
 
 fn callee_shape(module: Module, callee: Function) -> CalleeShape {
     var shape = CalleeShape {
-        size: 0, calls: false, external_calls: 0, other_calls: false, scalar_ref_write: false, eligible: false, self_recursive: false
+        size: 0, calls: false, external_calls: 0, other_calls: false, scalar_ref_write: false, eligible: false
     };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
@@ -782,7 +799,6 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
                     shape.other_calls = true;
                 }
                 if same_name(instr_node.operand, callee_node.name) {
-                    shape.self_recursive = instr_node.op == Op::Call and is_empty(instr_node.extern_abi);
                     return shape;
                 }
             }
