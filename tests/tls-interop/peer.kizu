@@ -1,0 +1,109 @@
+import std::array;
+import std::crypto::x509;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::mem;
+import std::net;
+import std::process;
+import std::string;
+import std::tls;
+
+error Failure = tls::Failure or x509::Failure or fs::Error or process::Error or io::Error or mem::Error;
+
+fn read_pem(io: Io, allocator: Allocator, path: []u8, label: []u8) -> Failure!string::String {
+    let pem = try fs::read_file_alloc(io, allocator, path, mem::Limit::Unlimited);
+    defer pem.deinit(allocator);
+    let bytes = pem.as_bytes();
+    return x509::decode_pem(allocator, bytes, label);
+}
+
+fn require_hybrid(connection: tls::Connection) -> tls::Error!void {
+    let group = connection.negotiated_group() orelse return tls::Error::UnexpectedMessage;
+    if group != tls::NamedGroup::X25519MLKEM768 {
+        return tls::Error::IllegalParameter;
+    }
+    return;
+}
+
+fn serve(io: Io, allocator: Allocator, chain: array::Array<string::String>, key_path: []u8) -> Failure!void {
+    let key_der = try read_pem(io, allocator, key_path, "PRIVATE KEY");
+    defer key_der.deinit(allocator);
+    let key_bytes = key_der.as_bytes();
+    let key = try x509::parse_private_key(key_bytes);
+    var listener = try net::tcp_listen(io, "127.0.0.1:0");
+    defer listener.deinit();
+    var port = string::new_alloc(allocator);
+    defer port.deinit(allocator);
+    try fmt::append_i64_alloc(allocator, var port, try listener.local_port());
+    let port_bytes = port.as_bytes();
+    try io::write_stdout_line(io, port_bytes);
+    var stream = try listener.accept(io);
+    stream.set_read_deadline(net::deadline_in_millis(5000));
+    var connection = try tls::accept(io, allocator, move stream, chain, key);
+    defer connection.deinit(allocator);
+    try require_hybrid(connection);
+    var request = string::new_alloc(allocator);
+    defer request.deinit(allocator);
+    while request.len() < 4 {
+        let remaining = 4 - request.len();
+        if try connection.read_into(io, allocator, var request, remaining) == 0 {
+            return tls::Error::Closed;
+        }
+    }
+    let received = request.as_bytes();
+    if !mem::equal_bytes(received, "ping") {
+        return tls::Error::UnexpectedMessage;
+    }
+    try connection.write(io, allocator, "pong");
+    try connection.close(io, allocator);
+    print("X25519MLKEM768");
+    return;
+}
+
+fn connect(io: Io, allocator: Allocator, roots: array::Array<string::String>, address: []u8) -> Failure!void {
+    var connection = try tls::connect(io, allocator, address, "localhost", roots, 1893456000);
+    defer connection.deinit(allocator);
+    try require_hybrid(connection);
+    connection.set_read_deadline(net::deadline_in_millis(5000));
+    var request = string::new_alloc(allocator);
+    defer request.deinit(allocator);
+    try request.append_bytes_alloc(allocator, "GET / HTTP/1.0");
+    for 0..2 |_| {
+        try request.append_byte_alloc(allocator, 13);
+        try request.append_byte_alloc(allocator, 10);
+    }
+    let request_bytes = request.as_bytes();
+    try connection.write(io, allocator, request_bytes);
+    var reply = string::new_alloc(allocator);
+    defer reply.deinit(allocator);
+    while reply.len() < 12 {
+        let remaining = 12 - reply.len();
+        if try connection.read_into(io, allocator, var reply, remaining) == 0 {
+            return tls::Error::Closed;
+        }
+    }
+    let received = reply.as_bytes();
+    if !mem::equal_bytes(received, "HTTP/1.0 200") {
+        return tls::Error::UnexpectedMessage;
+    }
+    try connection.close(io, allocator);
+    print("X25519MLKEM768");
+    return;
+}
+
+fn main() -> Failure!void {
+    let mode = try process::arg(0);
+    let cert_path = try process::arg(1);
+    let parameter = try process::arg(2);
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    var chain = array::new_alloc<string::String>(allocator);
+    defer chain.deinit(allocator);
+    let cert = try read_pem(io, allocator, cert_path, "CERTIFICATE");
+    try chain.append_alloc(allocator, move cert);
+    if mem::equal_bytes(mode, "server") {
+        return serve(io, allocator, chain, parameter);
+    }
+    return connect(io, allocator, chain, parameter);
+}

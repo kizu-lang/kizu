@@ -1,9 +1,9 @@
-// accept completes a TLS 1.3 handshake as the server over `stream`, a
-// connection a listener accepted, presenting `chain` -- the server's
-// certificate first, then its issuers, each as DER -- and signing with
-// `key`, the chain's private key as `std::crypto::x509::parse_private_key`
-// read it. The connection is ready for application data when this
-// returns. It is `accepting` followed by `accept_wait`.
+/// accept completes a TLS 1.3 handshake as the server over `stream`, a
+/// connection a listener accepted, presenting `chain` -- the server's
+/// certificate first, then its issuers, each as DER -- and signing with
+/// `key`, the chain's private key as `std::crypto::x509::parse_private_key`
+/// read it. The connection is ready for application data when this
+/// returns. It is `accepting` followed by `accept_wait`.
 pub fn accept(
     io: Io,
     allocator: Allocator,
@@ -17,25 +17,36 @@ pub fn accept(
     return move connection;
 }
 
-// accepting is a server's connection over `stream` with the handshake not
-// begun, for a caller that must not wait: `accept_ready` moves it on by
-// what has arrived, and the caller's poller says when to call again.
+/// accepting is a server's connection over `stream` with the handshake not
+/// begun, for a caller that must not wait: `accept_ready` moves it on by
+/// what has arrived, and the caller's poller says when to call again.
 pub fn accepting(allocator: Allocator, move stream: std::net::TcpStream) -> std::tls::Connection {
     return accepting_with(allocator, move stream, system_entropy());
 }
 
-// accepting_with is `accepting` drawing the handshake's randomness from
-// `entropy` rather than the host's source.
+/// accepting_with is `accepting` drawing the handshake's randomness from
+/// `entropy` rather than the host's source.
 pub fn accepting_with(
     allocator: Allocator,
     move stream: std::net::TcpStream,
     move entropy: std::tls::Entropy
 ) -> std::tls::Connection {
-    return new_connection(allocator, move stream, Role::Server, move entropy);
+    return accepting_with_group(allocator, move stream, move entropy, std::tls::NamedGroup::X25519MLKEM768);
 }
 
-// accept_wait runs the handshake of an accepting connection to the end,
-// waiting on the socket for each of the client's messages.
+/// Creates a server connection with the given entropy and group preference.
+/// X25519MLKEM768 also accepts X25519. X25519 accepts the classical group alone.
+pub fn accepting_with_group(
+    allocator: Allocator,
+    move stream: std::net::TcpStream,
+    move entropy: std::tls::Entropy,
+    group: std::tls::NamedGroup
+) -> std::tls::Connection {
+    var connection = new_connection(allocator, move stream, Role::Server, move entropy);
+    connection.preferred_group = group;
+    return move connection;
+}
+
 pub fn (var self: Connection) accept_wait(
     io: Io,
     allocator: Allocator,
@@ -49,11 +60,6 @@ pub fn (var self: Connection) accept_wait(
     return;
 }
 
-// accept_ready moves an accepting connection's handshake on by what has
-// already arrived and answers whether it is done: the ClientHello, once
-// whole, is answered with the server's whole flight; the client's
-// Finished, once whole, connects. It never waits for the socket. A
-// connection that failed and closed is `Error::Closed`.
 pub fn (var self: Connection) accept_ready(
     io: Io,
     allocator: Allocator,
@@ -103,11 +109,7 @@ fn (var self: Connection) take_client_hello(
     try self.server_name.append_bytes_alloc(allocator, hello_bytes[offered.server_name_start..offered.server_name_end]);
     try self.transcript.append_bytes_alloc(allocator, hello_bytes);
 
-    let random = try self.entropy.draw(io, allocator, 64);
-    defer random.deinit(allocator);
-    let drawn = random.as_bytes();
-    try self.send_server_hello(io, allocator, hello_bytes, offered, drawn);
-    try self.install_handshake_keys(allocator, drawn[32..64], hello_bytes[offered.key_share_start..offered.key_share_end]);
+    try self.exchange_client_hello(io, allocator, hello_bytes, offered);
 
     var extensions = std::string::new_alloc(allocator);
     defer extensions.deinit(allocator);
@@ -157,7 +159,7 @@ fn (var self: Connection) choose_or_alert(
         self.suite = std::tls::CipherSuite::Chacha20Poly1305Sha256;
     }
     let scheme = choose_scheme(algorithm, offered.schemes) orelse 0;
-    if (!offered.aes and !offered.chacha) or offered.key_share_end == 0 or scheme == 0 {
+    if (!offered.aes and !offered.chacha) or scheme == 0 {
         try self.fail(io, allocator, alert_handshake_failure());
         return std::tls::Error::Unsupported;
     }
@@ -192,23 +194,63 @@ fn choose_scheme(algorithm: std::crypto::x509::KeyAlgorithm, schemes: i64) -> ?i
     return null;
 }
 
-fn (var self: Connection) send_server_hello(
+fn (var self: Connection) exchange_client_hello(
     io: Io,
     allocator: Allocator,
     client_hello: []u8,
-    offered: std::tls::ClientHello,
-    drawn: []u8
+    offered: std::tls::ClientHello
 ) -> std::tls::Failure!void {
-    var share_buffer = [32]u8{};
-    {
-        let share = share_buffer.as_mut_bytes();
-        std::crypto::x25519_base(drawn[32..64], var share);
+    let hybrid = self.preferred_group == std::tls::NamedGroup::X25519MLKEM768 and offered.hybrid_share_end != 0;
+    if !hybrid and offered.key_share_end == 0 {
+        try self.fail(io, allocator, alert_handshake_failure());
+        return std::tls::Error::Unsupported;
     }
-    let share_bytes = share_buffer.as_bytes();
+    let count = if hybrid { 96 } else { 64 };
+    var random = try self.entropy.draw(io, allocator, count);
+    defer random.deinit(allocator);
+    let drawn = random.as_mut_bytes();
+    defer std::crypto::wipe(var drawn);
+    let session_id = client_hello[offered.session_id_start..offered.session_id_end];
+    if hybrid {
+        var share_buffer = [hybrid_server_share_length]u8{};
+        let share = share_buffer.as_mut_bytes();
+        var shared_buffer = [64]u8{};
+        let shared = shared_buffer.as_mut_bytes();
+        defer std::crypto::wipe(var shared);
+        let peer = client_hello[offered.hybrid_share_start..offered.hybrid_share_end];
+        if std::crypto::x25519_mlkem768_encaps_from_seed(drawn[32..96], peer, var share, var shared) {
+            try self.send_server_hello(io, allocator, drawn[0..32], session_id, std::tls::NamedGroup::X25519MLKEM768, share);
+        } else |err| {
+            try self.fail(io, allocator, alert_illegal_parameter());
+            return err;
+        }
+        try self.install_handshake_keys(allocator, var shared);
+    } else {
+        var share_buffer = [32]u8{};
+        let share = share_buffer.as_mut_bytes();
+        var shared_buffer = [32]u8{};
+        let shared = shared_buffer.as_mut_bytes();
+        defer std::crypto::wipe(var shared);
+        let peer = client_hello[offered.key_share_start..offered.key_share_end];
+        try self.agree_or_alert(io, allocator, drawn[32..64], peer, var shared);
+        std::crypto::x25519_base(drawn[32..64], var share);
+        try self.send_server_hello(io, allocator, drawn[0..32], session_id, std::tls::NamedGroup::X25519, share);
+        try self.install_handshake_keys(allocator, var shared);
+    }
+    return;
+}
+
+fn (var self: Connection) send_server_hello(
+    io: Io,
+    allocator: Allocator,
+    random: []u8,
+    session_id: []u8,
+    group: std::tls::NamedGroup,
+    share: []u8
+) -> std::tls::Failure!void {
     var hello = std::string::new_alloc(allocator);
     defer hello.deinit(allocator);
-    let session_id = client_hello[offered.session_id_start..offered.session_id_end];
-    try std::tls::write_server_hello(allocator, var hello, drawn[0..32], session_id, self.suite, share_bytes);
+    try std::tls::write_server_hello_share(allocator, var hello, random, session_id, self.suite, group, share);
     let hello_bytes = hello.as_bytes();
     try self.transcript.append_bytes_alloc(allocator, hello_bytes);
     try self.send_plain(io, allocator, std::tls::content_handshake(), hello_bytes);
@@ -219,42 +261,7 @@ fn (var self: Connection) send_server_hello(
     }
     let spec_bytes = spec.as_bytes();
     try self.send_plain(io, allocator, content_change_cipher_spec(), spec_bytes);
-    return;
-}
-
-fn (var self: Connection) install_handshake_keys(
-    allocator: Allocator,
-    private_key: []u8,
-    peer_share: []u8
-) -> std::tls::Failure!void {
-    var shared_buffer = [32]u8{};
-    {
-        let shared = shared_buffer.as_mut_bytes();
-        try std::crypto::x25519(private_key, peer_share, var shared);
-    }
-    let shared_bytes = shared_buffer.as_bytes();
-    var early_buffer = [32]u8{};
-    {
-        let early = early_buffer.as_mut_bytes();
-        std::tls::early_secret(var early);
-    }
-    let early_bytes = early_buffer.as_bytes();
-    var handshake_buffer = [32]u8{};
-    {
-        let handshake_secret = handshake_buffer.as_mut_bytes();
-        std::tls::handshake_secret(early_bytes, shared_bytes, var handshake_secret);
-    }
-    let handshake_bytes = handshake_buffer.as_bytes();
-    self.handshake_secret.clear();
-    try self.handshake_secret.append_bytes_alloc(allocator, handshake_bytes);
-    var hash_buffer = [32]u8{};
-    {
-        let hash = hash_buffer.as_mut_bytes();
-        self.hash_transcript(var hash);
-    }
-    let hash_bytes = hash_buffer.as_bytes();
-    try self.install_write_secret(allocator, handshake_bytes, "s hs traffic", hash_bytes);
-    try self.install_read_secret(allocator, handshake_bytes, "c hs traffic", hash_bytes);
+    self.group = group;
     return;
 }
 

@@ -42,23 +42,25 @@ fn content_change_cipher_spec() -> u8 {
     return 20;
 }
 
-// A Role is which side of the handshake a connection is: the client
-// that sent the ClientHello, or the server that answered it. Each side
-// has its own state machine; the record layer, the key schedule, and
-// what happens after the handshake are the same.
+/// A Role is which side of the handshake a connection is: the client
+/// that sent the ClientHello, or the server that answered it. Each side
+/// has its own state machine; the record layer, the key schedule, and
+/// what happens after the handshake are the same.
 pub enum Role {
     Client,
     Server,
 }
 
-// A Connection is one TLS connection, after `connect` or `accept`
-// completed the handshake. It owns the socket and the keys.
+/// A Connection is one TLS connection, after `connect` or `accept`
+/// completed the handshake. It owns the socket and the keys.
 pub resource struct Connection {
     stream: std::net::TcpStream,
     role: std::tls::Role,
     state: std::tls::State,
     server_state: std::tls::ServerState,
     suite: std::tls::CipherSuite,
+    preferred_group: std::tls::NamedGroup,
+    group: std::tls::NamedGroup,
     transcript: std::string::String,
     inbound: std::string::String,
     inbound_at: i64,
@@ -94,6 +96,8 @@ fn new_connection(
         state: std::tls::State::WaitServerHello,
         server_state: std::tls::ServerState::WaitClientHello,
         suite: std::tls::CipherSuite::Aes128GcmSha256,
+        preferred_group: std::tls::NamedGroup::X25519MLKEM768,
+        group: std::tls::NamedGroup::X25519,
         transcript: std::string::new_alloc(allocator),
         inbound: std::string::new_alloc(allocator),
         inbound_at: 0,
@@ -138,8 +142,8 @@ fn (var self: Connection) set_closed() -> void {
     return;
 }
 
-// server_name is the host the client asked for, on a server's
-// connection; empty when it asked for none, and on a client's.
+/// server_name is the host the client asked for, on a server's
+/// connection; empty when it asked for none, and on a client's.
 pub fn (self: Connection) server_name() -> []u8 {
     let name = self.server_name.as_bytes();
     return name;
@@ -164,9 +168,17 @@ fn (move self: Connection) deinit(allocator: Allocator) -> void {
     return;
 }
 
-// cipher_suite is the suite the handshake settled on.
+/// cipher_suite is the suite the handshake settled on.
 pub fn (self: Connection) cipher_suite() -> std::tls::CipherSuite {
     return self.suite;
+}
+
+/// Returns the negotiated key exchange group after the handshake completes.
+pub fn (self: Connection) negotiated_group() -> ?std::tls::NamedGroup {
+    if !self.connected() {
+        return null;
+    }
+    return self.group;
 }
 
 fn (var self: Connection) advance_with(
@@ -251,6 +263,30 @@ fn (var self: Connection) agree_or_alert(
         try self.fail(io, allocator, alert_illegal_parameter());
         return err;
     }
+}
+
+fn (var self: Connection) install_handshake_keys(allocator: Allocator, var shared: []u8) -> std::mem::Error!void {
+    var early_buffer = [32]u8{};
+    let early = early_buffer.as_mut_bytes();
+    std::tls::early_secret(var early);
+    var handshake_buffer = [32]u8{};
+    let handshake = handshake_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var handshake);
+    std::tls::handshake_secret(early, shared, var handshake);
+    std::crypto::wipe(var shared);
+    self.handshake_secret.clear();
+    try self.handshake_secret.append_bytes_alloc(allocator, handshake);
+    var hash_buffer = [32]u8{};
+    let hash = hash_buffer.as_mut_bytes();
+    self.hash_transcript(var hash);
+    if self.role == Role::Client {
+        try self.install_read_secret(allocator, handshake, "s hs traffic", hash);
+        try self.install_write_secret(allocator, handshake, "c hs traffic", hash);
+    } else {
+        try self.install_write_secret(allocator, handshake, "s hs traffic", hash);
+        try self.install_read_secret(allocator, handshake, "c hs traffic", hash);
+    }
+    return;
 }
 
 fn (var self: Connection) install_read_secret(
@@ -804,7 +840,7 @@ fn (var self: Connection) fail(io: Io, allocator: Allocator, description: u8) ->
     }
 }
 
-// write sends application data, one record per 16384 bytes.
+/// write sends application data, one record per 16384 bytes.
 pub fn (var self: Connection) write(io: Io, allocator: Allocator, bytes: []u8) -> std::tls::Failure!void {
     if !self.connected() {
         return std::tls::Error::Closed;
@@ -822,9 +858,9 @@ pub fn (var self: Connection) write(io: Io, allocator: Allocator, bytes: []u8) -
     return;
 }
 
-// read_into appends up to `max` bytes of application data to `out` and
-// returns how many; zero is the peer's close_notify, the clean end.
-// Session tickets and key updates from the peer are taken on the way.
+/// read_into appends up to `max` bytes of application data to `out` and
+/// returns how many; zero is the peer's close_notify, the clean end.
+/// Session tickets and key updates from the peer are taken on the way.
 pub fn (var self: Connection) read_into(
     io: Io,
     allocator: Allocator,
@@ -849,10 +885,10 @@ pub fn (var self: Connection) read_into(
     return count;
 }
 
-// read_ready is `read_into` for a caller that must not wait: it appends the
-// application data a whole record that has already arrived holds, and
-// answers null when no whole record has; zero is still the close_notify.
-// The bytes of a record still arriving are kept for the next call.
+/// read_ready is `read_into` for a caller that must not wait: it appends the
+/// application data a whole record that has already arrived holds, and
+/// answers null when no whole record has; zero is still the close_notify.
+/// The bytes of a record still arriving are kept for the next call.
 pub fn (var self: Connection) read_ready(
     io: Io,
     allocator: Allocator,
@@ -953,8 +989,8 @@ fn (var self: Connection) take_post_handshake(io: Io, allocator: Allocator) -> s
     return;
 }
 
-// The socket underneath, for what a stream over it needs to say to the
-// socket itself: the deadlines a phase runs under, and a poller's watch.
+/// The socket underneath, for what a stream over it needs to say to the
+/// socket itself: the deadlines a phase runs under, and a poller's watch.
 pub fn (var self: Connection) set_read_deadline(at: i64) -> void {
     self.stream.set_read_deadline(at);
     return;
@@ -990,8 +1026,8 @@ pub fn (self: Connection) forget(io: Io, var poller: std::net::Poller) -> std::t
     return;
 }
 
-// close sends close_notify and half-closes the socket; the peer's own
-// close_notify, if it answers with one, is read as the end.
+/// close sends close_notify and half-closes the socket; the peer's own
+/// close_notify, if it answers with one, is read as the end.
 pub fn (var self: Connection) close(io: Io, allocator: Allocator) -> std::tls::Failure!void {
     if self.connected() {
         let alert = [2]u8{ 1, alert_close_notify() };
