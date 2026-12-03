@@ -1,0 +1,433 @@
+import std::array;
+import std::map;
+import std::mem;
+
+struct PromotedField {
+    field: LoopField,
+    initial: Instr,
+    reads: i64,
+    written: bool,
+}
+
+fn promote_parameter_fields(var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function) -> void {
+    if function_block_count(module, function) < 2 {
+        return;
+    }
+    if !is_empty(module.function_nodes.at(function.node).export_abi) {
+        return;
+    }
+    var reference = empty_value();
+    var pi = 0;
+    while module.function_param(function, pi) |param| {
+        pi = pi + 1;
+        if module.names.starts_with(param.type_name, "&var ") {
+            if !is_empty(reference.name) {
+                return;
+            }
+            reference = Value { name: param.name, type_name: param.type_name };
+        }
+    }
+    if is_empty(reference.name) {
+        return;
+    }
+    var fields = array::new<PromotedField>(var scratch);
+    collect_parameter_fields(var scratch, module, function, reference, var fields);
+    if fields.len() == 0 {
+        return;
+    }
+    var observable = false;
+    var scalar_callees = map::new<i64, bool>(var scratch);
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        let term = module.block_terminator(block);
+        if same_name(term.value.name, reference.name) or same_name(term.cond.name, reference.name) {
+            return;
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let op = module.instr_op(instr);
+            if op == Op::FieldRef or op == Op::FieldRefSet {
+                let shape = field_shape(module, instr);
+                if same_value(shape.reference, reference) {
+                    let index = promoted_field_index(fields, shape.operand) orelse return;
+                    if fields.at_mut(index) |candidate| {
+                        let access = candidate.field.access(module, instr);
+                        if access == FieldAccessKind::Read {
+                            candidate.reads = candidate.reads + 1;
+                        } else if access == FieldAccessKind::Write and !same_name(shape.stored.name, reference.name) {
+                            candidate.written = true;
+                        } else {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+            }
+            if !parameter_instruction_allowed(module, instr, reference) {
+                return;
+            }
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Call and is_empty(node.extern_abi) and !scalar_callees.contains(name_id(node.operand)) {
+                let _ = scalar_callees.put(var scratch, name_id(node.operand), scalar_parameter_callee(module, node.operand));
+            }
+            observable = observable or (parameter_observer(module, instr) and !parameter_scalar_call(module, instr, scalar_callees));
+        }
+    }
+    let blocks = block_index(var scratch, module, function);
+    let order = reverse_postorder(var scratch, module, function, blocks);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    if order.len() != blocks.len() {
+        return;
+    }
+    if preds.at(0) |entry_preds| {
+        if entry_preds.len() != 0 {
+            return;
+        }
+    }
+    var replacements = map::new<i64, Value>(var scratch);
+    var writer = VersionWriter {
+        prefix: module.names.intern(var r, "parameter.field."),
+        hoisted: map::new<i64, Value>(var scratch),
+        shifted: map::new<i64, Value>(var scratch),
+        next: 0
+    };
+    var index = 0;
+    while fields.get(index) |candidate| {
+        index = index + 1;
+        if candidate.reads > 1 {
+            region field_r(scratch) {
+                rewrite_parameter_field(var r, var field_r, var scratch, var module, var writer, blocks, order, preds,
+                    candidate, scalar_callees, !observable and candidate.written, var replacements);
+            }
+        }
+    }
+    if replacements.len() != 0 {
+        replace_function_values(var module, function, replacements);
+        fold_trivial_phis(var r, var module, function);
+    }
+    return;
+}
+
+fn collect_parameter_fields(
+    var scratch: mem::Region, module: Module, function: Function, reference: Value, var fields: array::Array<PromotedField>
+) -> void {
+    let text = name_text(module.names, reference.type_name);
+    let bytes = text.as_bytes();
+    if module.structs.at(bytes[5..mem::len(bytes)]) |declared| {
+        let entry = function_block_at(module, function, 0) orelse return;
+        var ii = 0;
+        while block_instr_at(module, entry, ii) |instr| {
+            ii = ii + 1;
+            let op = module.instr_op(instr);
+            if op != Op::Phi and op != Op::Const and op != Op::FieldRef {
+                break;
+            }
+            if op == Op::FieldRef {
+                let shape = field_shape(module, instr);
+                if shape.count == 1 and same_value(shape.reference, reference) and is_forward_scalar(module, shape.result.type_name) {
+                    let field = LoopField { reference: reference, name: shape.operand, type_name: shape.result.type_name };
+                    if declared_field_matches(declared, field) and (promoted_field_index(fields, field.name) orelse -1) < 0 {
+                        fields.push(var scratch, PromotedField { field: field, initial: instr, reads: 0, written: false });
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn declared_field_matches(declared: Struct, field: LoopField) -> bool {
+    var index = 0;
+    while declared.fields.get(index) |member| {
+        index = index + 1;
+        if same_name(member.name, field.name) {
+            return same_name(member.type_name, field.type_name);
+        }
+    }
+    return false;
+}
+
+fn promoted_field_index(fields: array::Array<PromotedField>, name: Name) -> ?i64 {
+    var index = 0;
+    while fields.get(index) |candidate| {
+        if same_name(candidate.field.name, name) {
+            return index;
+        }
+        index = index + 1;
+    }
+    return null;
+}
+
+fn parameter_instruction_allowed(module: Module, instr: Instr, reference: Value) -> bool {
+    let node = module.instrs.at(instr.node);
+    if node.cleanups.len() != 0 {
+        return false;
+    }
+    var index = 0;
+    while node.args.get(index) |value| {
+        index = index + 1;
+        if same_name(value.name, reference.name) {
+            return false;
+        }
+    }
+    index = 0;
+    while node.fields.get(index) |field| {
+        index = index + 1;
+        if same_name(field.value.name, reference.name) {
+            return false;
+        }
+    }
+    index = 0;
+    while node.incoming.get(index) |incoming| {
+        index = index + 1;
+        if same_name(incoming.value.name, reference.name) {
+            return false;
+        }
+    }
+    return match node.op {
+        SliceIndex => true,
+        CondFail => true,
+        Call => true,
+        Binary => true,
+        Field => true,
+        FieldSet => true,
+        _ => !parameter_observer(module, instr),
+    };
+}
+
+fn parameter_observer(module: Module, instr: Instr) -> bool {
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Binary {
+        return module.names.is(node.operand, "/") or module.names.is(node.operand, "%");
+    }
+    return match node.op {
+        Const => false,
+        Id => false,
+        Phi => false,
+        Cast => false,
+        StructNew => false,
+        Unary => false,
+        SliceLen => false,
+        OptNull => false,
+        OptSome => false,
+        OptHas => false,
+        OptValue => false,
+        ErrorOk => false,
+        ErrorError => false,
+        ErrorHas => false,
+        ErrorValue => false,
+        ErrorCode => false,
+        _ => true,
+    };
+}
+
+fn scalar_parameter_callee(module: Module, name: Name) -> bool {
+    let text = name_text(module.names, name);
+    let bytes = text.as_bytes();
+    let callee = module.function_named(bytes) orelse return false;
+    let function = module.function_nodes.at(callee.node);
+    if !is_empty(function.export_abi) or !is_forward_scalar(module, function.return_type) {
+        return false;
+    }
+    var pi = 0;
+    while function.params.get(pi) |param| {
+        pi = pi + 1;
+        if param.passing != Passing::Value or !is_forward_scalar(module, param.type_name) {
+            return false;
+        }
+    }
+    var bi = 0;
+    while function_block_at(module, callee, bi) |block| {
+        bi = bi + 1;
+        let term = module.block_terminator(block);
+        if term.op == TermOp::Unreachable {
+            return false;
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if parameter_observer(module, instr) or node.cleanups.len() != 0 {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn parameter_scalar_call(module: Module, instr: Instr, scalar_callees: map::Map<i64, bool>) -> bool {
+    let node = module.instrs.at(instr.node);
+    return node.op == Op::Call and is_empty(node.extern_abi) and (scalar_callees.get(name_id(node.operand)) orelse false);
+}
+
+fn parameter_unknown_entries(
+    var scratch: mem::Region, module: Module, blocks: BlockIndex, field: LoopField, scalar_callees: map::Map<i64, bool>
+) -> array::Array<bool> {
+    var unknown = array::with_capacity<bool>(var scratch, blocks.len());
+    var inherits = array::with_capacity<bool>(var scratch, blocks.len());
+    var queue = array::new<i64>(var scratch);
+    var pos = 0;
+    while pos < blocks.len() {
+        unknown.push(var scratch, false);
+        let block = blocks.block_at(pos);
+        var last = FieldAccessKind::Other;
+        var killed = false;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let access = field.access(module, instr);
+            if access != FieldAccessKind::Other {
+                last = access;
+                killed = false;
+            } else if module.instr_op(instr) == Op::Call and !parameter_scalar_call(module, instr, scalar_callees) {
+                killed = true;
+            }
+        }
+        inherits.push(var scratch, !killed and last == FieldAccessKind::Other);
+        if killed {
+            queue.push(var scratch, pos);
+        }
+        pos = pos + 1;
+    }
+    while queue.pop() |from| {
+        let term = module.block_terminator(blocks.block_at(from));
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            let to = blocks.position_of(target) orelse continue;
+            if !unknown.get_or_panic(to) {
+                unknown[to] = true;
+                if inherits.get_or_panic(to) {
+                    queue.push(var scratch, to);
+                }
+            }
+        }
+    }
+    return move unknown;
+}
+
+fn parameter_definitely_written(
+    var scratch: mem::Region, module: Module, blocks: BlockIndex, order: array::Array<i64>,
+    preds: array::Array<array::Array<i64>>, field: LoopField
+) -> bool {
+    var written = array::with_capacity<bool>(var scratch, blocks.len());
+    var pos = 0;
+    while pos < blocks.len() {
+        written.push(var scratch, false);
+        pos = pos + 1;
+    }
+    var index = 0;
+    while order.get(index) |at| {
+        index = index + 1;
+        var all = at != 0;
+        if preds.at(at) |incoming| {
+            var pi = 0;
+            while all {
+                let pred = incoming.get(pi) orelse break;
+                pi = pi + 1;
+                all = written.get_or_panic(pred);
+            }
+        }
+        let block = blocks.block_at(at);
+        var ii = 0;
+        while !all {
+            let instr = block_instr_at(module, block, ii) orelse break;
+            ii = ii + 1;
+            all = field.access(module, instr) == FieldAccessKind::Write;
+        }
+        written[at] = all;
+        let term = module.block_terminator(block);
+        if !all and (term.op == TermOp::Return or term.op == TermOp::Unreachable) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn rewrite_parameter_field(
+    var r: mem::Region, var scratch: mem::Region, var replacements_r: mem::Region, var module: Module,
+    var writer: VersionWriter, blocks: BlockIndex, order: array::Array<i64>, preds: array::Array<array::Array<i64>>,
+    candidate: PromotedField, scalar_callees: map::Map<i64, bool>, delayed: bool, var replacements: map::Map<i64, Value>
+) -> void {
+    let field = candidate.field;
+    let initial = module.instr_result(candidate.initial);
+    let writeback = delayed and parameter_definitely_written(var scratch, module, blocks, order, preds, field);
+    let unknown = parameter_unknown_entries(var scratch, module, blocks, field, scalar_callees);
+    var states = array::with_capacity<Value>(var scratch, blocks.len());
+    var phis = map::new<i64, Instr>(var scratch);
+    var index = 0;
+    while index < blocks.len() {
+        states.push(var scratch, empty_value());
+        index = index + 1;
+    }
+    index = 0;
+    while order.get(index) |pos| {
+        index = index + 1;
+        let block = blocks.block_at(pos);
+        var kept = array::new<Instr>(var scratch);
+        var value = initial;
+        if preds.at(pos) |incoming| {
+            if unknown.get_or_panic(pos) {
+                value = empty_value();
+            } else if incoming.len() == 1 {
+                value = states.get_or_panic(incoming.get_or_panic(0));
+            } else if incoming.len() > 1 {
+                value = Value { name: writer.fresh_name(var r, var module, "phi"), type_name: field.type_name };
+                let node = blank_instr_in(var r, value, Op::Phi, empty_name(), empty_name());
+                let phi = Instr { node: module.instrs.add(var r, move node) };
+                let _ = phis.put(var scratch, pos, phi);
+                kept.push(var scratch, phi);
+            }
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let access = field.access(module, instr);
+            if access == FieldAccessKind::Read {
+                let result = module.instr_result(instr);
+                if !is_empty(value.name) and instr.node != candidate.initial.node {
+                    let _ = replacements.put(var replacements_r, name_id(result.name), value);
+                    continue;
+                }
+                value = result;
+            }
+            if access == FieldAccessKind::Write {
+                value = field_shape(module, instr).stored;
+                if writeback {
+                    continue;
+                }
+            }
+            kept.push(var scratch, instr);
+            if module.instr_op(instr) == Op::Call and !parameter_scalar_call(module, instr, scalar_callees) {
+                value = empty_value();
+            }
+        }
+        let term = module.block_terminator(block);
+        if writeback and (term.op == TermOp::Return or term.op == TermOp::Unreachable) {
+            let store = field.store(var r, var module, value);
+            kept.push(var scratch, Instr { node: store.node });
+        }
+        states[pos] = value;
+        set_block_instrs(var r, var module, block, kept);
+    }
+    index = 0;
+    while index < blocks.len() {
+        let pos = index;
+        index = index + 1;
+        let phi = phis.get(pos) orelse continue;
+        if preds.at(pos) |incoming| {
+            var pi = 0;
+            var previous = -1;
+            while incoming.get(pi) |pred| {
+                pi = pi + 1;
+                if pred != previous {
+                    module.add_incoming(var r, phi, blocks.name_at(pred), states.get_or_panic(pred));
+                }
+                previous = pred;
+            }
+        }
+    }
+    return;
+}
