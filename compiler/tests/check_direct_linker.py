@@ -11,6 +11,8 @@ import sys
 import tempfile
 from zipfile import ZipFile
 
+from check_stdio import verify_stdio
+
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -71,7 +73,7 @@ OS_RUNTIME_SYMBOLS = {
     "std__internal__builtin__io_failing",
     "std__internal__builtin__io_loop_close",
     "std__internal__builtin__io_loop_new",
-    "std__internal__builtin__io_read_stdin_into",
+    "std__internal__builtin__io_read_stdin_some",
     "std__internal__builtin__io_write_stderr",
     "std__internal__builtin__io_write_stdout",
     "std__internal__builtin__mem_allocator_from",
@@ -295,6 +297,14 @@ def verify(kizu, cross_windows):
             if run.stdout != "hello direct\n":
                 raise RuntimeError(f"unexpected run output: {run.stdout!r}")
             verify_runtime_objects(root / "run-cache", windows, 1)
+        stdio = root / ("stdio.exe" if windows else "stdio")
+        subprocess.run(
+            [kizu, "build", "--target", "native", *target, "-o", str(stdio),
+             str(REPO / "compiler/tests/fixtures/stdio.kizu")],
+            env=env, check=True,
+        )
+        if not cross_windows:
+            verify_stdio([str(stdio)], env)
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
     print("direct platform linker: ok")

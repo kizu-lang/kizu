@@ -166,6 +166,26 @@ def first_generated_difference(source, expected, actual):
     return ""
 
 
+def verify_wasi_stdio(kizu, work, env):
+    source = ROOT / "compiler/tests/fixtures/stdio.kizu"
+    build = run([kizu, "build", "--target", "wasm32-wasi", source], env)
+    if build.returncode:
+        print(build.stderr.decode(errors="replace"), file=sys.stderr)
+        return False
+    wat = work / "stdio.wat"
+    wat.write_bytes(build.stdout)
+    check = run(
+        [sys.executable, ROOT / "compiler/tests/check_stdio.py",
+         "wasmtime", "run", "-C", "parallel-compilation=n", wat],
+        env,
+    )
+    if check.returncode:
+        print(check.stderr.decode(errors="replace"), file=sys.stderr)
+        return False
+    print("WASI stdio: ok")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kizu", type=Path)
@@ -206,6 +226,9 @@ def main():
                 return 1
             print(f"WASI difftest: {label} match (native default, --opt, and -g)")
             return 0
+
+        if not verify_wasi_stdio(kizu, work, env):
+            return 1
 
         cases = list(example_cases())
         if not cases:
