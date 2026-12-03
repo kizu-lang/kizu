@@ -22,10 +22,13 @@ struct CorrelatedGraph {
 
 struct CorrelatedPath {
     source: i64,
+    edge: i64,
+    checked_read: FieldShape,
     skipped: array::Array<i64>,
     forwarded: map::Map<i64, Value>,
     target: i64,
     decided: bool,
+    reused_read: bool,
 }
 
 fn thread_correlated_branches(var r: mem::Region, var module: Module, function: Function) -> void {
@@ -137,19 +140,33 @@ fn thread_correlated_edge(
             continue;
         }
         let term = module.block_terminator(graph.blocks.block_at(source));
-        if term.op != TermOp::Jump {
+        var read = FieldShape {
+            op: Op::SliceIndex, operand: empty_name(), count: 0,
+            reference: empty_value(), stored: empty_value(), result: empty_value()
+        };
+        if term.op == TermOp::Branch {
+            let checked = correlated_checked_read(module, graph, source) orelse continue;
+            read = field_shape(module, checked);
+            if same_name(term.target, term.else_target) {
+                continue;
+            }
+        } else if term.op != TermOp::Jump {
             continue;
         }
-        let target = graph.blocks.position_of(term.target) orelse continue;
-        region edge(scratch) {
-            var path = CorrelatedPath {
-                source: source, target: target, decided: false,
-                skipped: array::new<i64>(var edge), forwarded: map::new<i64, Value>(var edge)
-            };
-            follow_correlated_path(var edge, module, graph, var path);
-            if path.decided and thread_correlated_path(var r, var edge, var module, function, graph, path) {
-                return source;
+        var edge = 0;
+        while term.successor(edge) |name| {
+            let target = graph.blocks.position_of(name) orelse break;
+            region edge_r(scratch) {
+                var path = CorrelatedPath {
+                    source: source, edge: edge, target: target, decided: false, checked_read: read, reused_read: false,
+                    skipped: array::new<i64>(var edge_r), forwarded: map::new<i64, Value>(var edge_r)
+                };
+                follow_correlated_path(var edge_r, module, graph, var path);
+                if path.decided and (term.op == TermOp::Jump or path.reused_read) and thread_correlated_path(var r, var edge_r, var module, function, graph, path) {
+                    return source;
+                }
             }
+            edge = edge + 1;
         }
     }
     return null;
@@ -175,9 +192,11 @@ fn follow_correlated_path(var r: mem::Region, module: Module, graph: CorrelatedG
         if term.op != TermOp::Jump and term.op != TermOp::Branch {
             return;
         }
-        if !correlated_pure_block(module, block) {
+        let forwarded_before = path.forwarded.len();
+        if !correlated_skip_block(var r, module, graph, block, var path) {
             return;
         }
+        let reused_read = path.forwarded.len() > forwarded_before;
         var index = 0;
         while block_instr_at(module, block, index) |instr| {
             index = index + 1;
@@ -201,10 +220,162 @@ fn follow_correlated_path(var r: mem::Region, module: Module, graph: CorrelatedG
         }
         let target = graph.blocks.position_of(next) orelse return;
         path.skipped.push(var r, current);
+        path.reused_read = path.reused_read or reused_read;
         path.target = target;
         from = current;
     }
     return;
+}
+
+fn correlated_checked_read(module: Module, graph: CorrelatedGraph, source: i64) -> ?Instr {
+    let block = graph.blocks.block_at(source);
+    var index = 0;
+    var candidate: ?Instr = null;
+    var checked: ?FieldShape = null;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        let node = module.instrs.at(instr.node);
+        if node.cleanups.len() > 0 {
+            candidate = null;
+            checked = null;
+            continue;
+        }
+        if node.op == Op::CondFail {
+            checked = correlated_bounds(module, graph, instr);
+        } else if node.op == Op::SliceIndex and node.args.len() == 2 and is_forward_scalar(module, node.result.type_name) {
+            let load = field_shape(module, instr);
+            if checked |bounds| {
+                if same_value(load.reference, bounds.reference) and same_value(load.stored, bounds.stored) {
+                    candidate = instr;
+                }
+            }
+        } else if node.op != Op::SliceLen and !correlated_pure(module, instr) {
+            candidate = null;
+            checked = null;
+        }
+    }
+    return candidate;
+}
+
+fn correlated_bounds(module: Module, graph: CorrelatedGraph, instr: Instr) -> ?FieldShape {
+    let check = module.instrs.at(instr.node);
+    if !module.names.is(check.immediate, "bounds") or check.args.len() != 3 {
+        return null;
+    }
+    let index = check.args.get_or_panic(1);
+    let length = check.args.get_or_panic(2);
+    let length_def = graph.definitions.get(name_id(length.name)) orelse return null;
+    let cmp_def = graph.definitions.get(name_id(check.args.get_or_panic(0).name)) orelse return null;
+    let len = module.instrs.at(length_def.instr.node);
+    let cmp = module.instrs.at(cmp_def.instr.node);
+    if len.op != Op::SliceLen or len.args.len() != 1 or cmp.op != Op::Binary or cmp.args.len() != 2 or
+        !module.names.is(cmp.operand, ">=") {
+        return null;
+    }
+    let a = graph.definitions.get(name_id(cmp.args.get_or_panic(0).name)) orelse return null;
+    let b = graph.definitions.get(name_id(cmp.args.get_or_panic(1).name)) orelse return null;
+    if !correlated_unsigned_cast(module, a.instr, index) or !correlated_unsigned_cast(module, b.instr, length) {
+        return null;
+    }
+    return FieldShape {
+        op: Op::CondFail, operand: empty_name(), count: 2, reference: len.args.get_or_panic(0),
+        stored: index, result: empty_value()
+    };
+}
+
+fn correlated_unsigned_cast(module: Module, instr: Instr, original: Value) -> bool {
+    let node = module.instrs.at(instr.node);
+    return node.op == Op::Cast and module.names.is(node.result.type_name, "u64") and
+        node.args.len() == 1 and same_value(node.args.get_or_panic(0), original);
+}
+
+fn correlated_skip_block(var r: mem::Region, module: Module, graph: CorrelatedGraph, block: Block, var path: CorrelatedPath) -> bool {
+    if is_empty(path.checked_read.result.name) {
+        return correlated_pure_block(module, block);
+    }
+    let known = path.checked_read;
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        if correlated_pure(module, instr) {
+            continue;
+        }
+        let node = module.instrs.at(instr.node);
+        if node.cleanups.len() != 0 {
+            return false;
+        }
+        match node.op {
+            SliceLen => {},
+            CondFail => {
+                let bounds = correlated_bounds(module, graph, instr) orelse return false;
+                if !same_value(known.reference, bounds.reference) or !same_value(known.stored, bounds.stored) {
+                    return false;
+                }
+            },
+            SliceIndex => {
+                let load = field_shape(module, instr);
+                if load.count != 2 or !same_value(known.reference, load.reference) or
+                    !same_value(known.stored, load.stored) or !same_name(known.result.type_name, load.result.type_name) {
+                    return false;
+                }
+                let _ = path.forwarded.put(var r, name_id(load.result.name), known.result);
+            },
+            _ => return false,
+        }
+    }
+    return true;
+}
+
+fn correlated_ordered_comparison(module: Module, graph: CorrelatedGraph, path: CorrelatedPath, instr: Instr) -> ?i64 {
+    let node = module.instrs.at(instr.node);
+    let left = node.args.get_or_panic(0);
+    let right = node.args.get_or_panic(1);
+    if !module.names.is_integer_type(left.type_name) or !same_name(left.type_name, right.type_name) or
+        (!module.names.is(node.operand, "==") and !module.names.is(node.operand, "!=")) {
+        return null;
+    }
+    var at = path.source;
+    let left_def = graph.definitions.get(name_id(left.name));
+    let right_def = graph.definitions.get(name_id(right.name));
+    for 0..8 |_| {
+        if left_def |def| {
+            if at == def.block {
+                return null;
+            }
+        }
+        if right_def |def| {
+            if at == def.block {
+                return null;
+            }
+        }
+        var pred = -1;
+        if graph.predecessors.at(at) |incoming| {
+            if incoming.len() == 1 {
+                pred = incoming.get_or_panic(0);
+            }
+        }
+        if pred < 0 or !graph.dom.dominates(pred, at) {
+            return null;
+        }
+        let term = module.block_terminator(graph.blocks.block_at(pred));
+        if term.op == TermOp::Branch and !same_name(term.target, term.else_target) {
+            if graph.definitions.get(name_id(term.cond.name)) |def| {
+                let guard = module.instrs.at(def.instr.node);
+                if guard.op == Op::Binary and guard.args.len() == 2 {
+                    let a = guard.args.get_or_panic(0);
+                    let b = guard.args.get_or_panic(1);
+                    let taken = same_name(term.target, graph.blocks.name_at(at));
+                    let strict = (taken and (module.names.is(guard.operand, "<") or module.names.is(guard.operand, ">"))) or
+                        (!taken and (module.names.is(guard.operand, "<=") or module.names.is(guard.operand, ">=")));
+                    if strict and ((same_value(left, a) and same_value(right, b)) or (same_value(left, b) and same_value(right, a))) {
+                        return correlated_bool(module.names.is(node.operand, "!="));
+                    }
+                }
+            }
+        }
+        at = pred;
+    }
+    return null;
 }
 
 fn correlated_successor(module: Module, graph: CorrelatedGraph, path: CorrelatedPath, term: Terminator) -> ?Name {
@@ -358,6 +529,11 @@ fn correlated_value(module: Module, graph: CorrelatedGraph, path: CorrelatedPath
             return CorrelatedFacts { first: first, second: second };
         }
         if node.op == Op::Binary and correlated_pure(module, definition.instr) {
+            if !is_empty(path.checked_read.result.name) {
+                if correlated_ordered_comparison(module, graph, path, definition.instr) |value| {
+                    return CorrelatedFacts { first: value, second: value };
+                }
+            }
             let lhs = node.args.get_or_panic(0);
             let left = correlated_value(module, graph, path, lhs, depth - 1) orelse return null;
             let right = correlated_value(module, graph, path, node.args.get_or_panic(1), depth - 1) orelse return null;
@@ -599,7 +775,23 @@ fn thread_correlated_path(
     }
     let source = graph.blocks.block_at(path.source);
     let old_jump = module.block_terminator(source);
-    let new_jump = jump_terminator(graph.blocks.name_at(path.target));
+    let destination = graph.blocks.name_at(path.target);
+    var new_jump = old_jump;
+    if old_jump.op == TermOp::Branch {
+        if path.edge == 0 {
+            if same_name(old_jump.else_target, destination) {
+                return false;
+            }
+            new_jump.target = destination;
+        } else {
+            if same_name(old_jump.target, destination) {
+                return false;
+            }
+            new_jump.else_target = destination;
+        }
+    } else {
+        new_jump = jump_terminator(destination);
+    }
     module.set_terminator(source, new_jump);
     let preds_after = block_predecessors(var scratch, module, function, graph.blocks);
     let dom_after = build_dominator_tree(var scratch, module, function, graph.blocks, preds_after);
@@ -721,7 +913,7 @@ fn thread_correlated_path(
         index = index + 1;
         remove_correlated_incoming(var module, instr, source_name);
     }
-    module.set_terminator(graph.blocks.block_at(path.source), jump_terminator(target_name));
+    module.set_terminator(source, new_jump);
     return true;
 }
 
