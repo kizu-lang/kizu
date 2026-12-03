@@ -1452,19 +1452,32 @@ fn allocation_loop_depths(var mem_r: mem::Region, func: MFunction, order: array:
     let nb = func.blocks.len();
     var place = array::new<i64>(var mem_r);
     for 0..nb |_b| {
-        depth.push(var mem_r, 0);
         place.push(var mem_r, 0 - 1);
     }
     for 0..order.len() |i| {
         place[order.get_or_panic(i)] = i;
     }
     if !has_rpo_backedge(func, order, place) {
+        for 0..nb |_b| {
+            depth.push(var mem_r, 0);
+        }
         return;
     }
     var pred_start = array::new<i64>(var mem_r);
     var preds = array::new<i64>(var mem_r);
     var idom = array::new<i64>(var mem_r);
     compute_idom_and_preds(var mem_r, func, order, place, var pred_start, var preds, var idom);
+    return natural_loop_depths(var mem_r, order, place, idom, pred_start, preds, var depth);
+}
+
+fn natural_loop_depths(var mem_r: mem::Region, order: array::Array<i64>, place: array::Array<i64>, idom: array::Array<i64>, pred_start: array::Array<i64>, preds: array::Array<i64>, var depth: array::Array<i64>) -> void {
+    let nb = place.len();
+    for 0..nb |_b| {
+        depth.push(var mem_r, 0);
+    }
+    if order.len() == 0 {
+        return;
+    }
     let entry = order.get_or_panic(0);
     var in_loop = array::new<bool>(var mem_r);
     for 0..nb |_b| {
@@ -2607,6 +2620,68 @@ fn has_conditional_load(func: MFunction) -> bool {
     return false;
 }
 
+struct LoadGuard {
+    left: i64,
+    right: i64,
+}
+
+fn branch_load_guard(block: MBlock, first: i64) -> LoadGuard {
+    var left = block.treg;
+    var right = reg_none();
+    var index = block.insts.len() - 1;
+    if block.term == Term::Flags {
+        while index >= first {
+            let inst = block.insts.get_or_panic(index);
+            if is_comparison(inst.op) {
+                left = inst.rn;
+                right = inst.rm;
+                index = index - 1;
+                break;
+            }
+            index = index - 1;
+        }
+    }
+    var left_load = blank(MOp::Trap);
+    var right_load = blank(MOp::Trap);
+    while index >= first and (left != reg_none() or right != reg_none()) {
+        let inst = block.insts.get_or_panic(index);
+        index = index - 1;
+        if !writes_rd(inst.op) {
+            continue;
+        }
+        if inst.rd == left {
+            if is_sinkable_load(inst) and inst.width == 8 {
+                left_load = inst;
+            }
+            left = if inst.op == MOp::Mov { inst.rn } else { reg_none() };
+        }
+        if inst.rd == right {
+            if is_sinkable_load(inst) and inst.width == 8 {
+                right_load = inst;
+            }
+            right = if inst.op == MOp::Mov { inst.rn } else { reg_none() };
+        }
+    }
+    return LoadGuard {
+        left: guard_load_base(block, first, left_load),
+        right: guard_load_base(block, first, right_load),
+    };
+}
+
+fn guard_load_base(block: MBlock, first: i64, guard: MInst) -> i64 {
+    if guard.op != MOp::Load {
+        return reg_none();
+    }
+    for first..block.insts.len() |index| {
+        let inst = block.insts.get_or_panic(index);
+        if inst.op == MOp::Load and inst.width == 8 and inst.rn == guard.rn and
+            (inst.imm == guard.imm + 8 or inst.imm == guard.imm - 8) {
+            return guard.rn;
+        }
+    }
+    return reg_none();
+}
+
 fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
     if !has_conditional_load(func) {
         return;
@@ -2614,9 +2689,18 @@ fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
     var order = array::new<i64>(var mem_r);
     reverse_postorder(var mem_r, func, var order);
     var place = array::new<i64>(var mem_r);
+    for 0..func.blocks.len() |_b| {
+        place.push(var mem_r, -1);
+    }
+    for 0..order.len() |i| {
+        place[order.get_or_panic(i)] = i;
+    }
     var idom = array::new<i64>(var mem_r);
-    var looped = array::new<bool>(var mem_r);
-    dominators(var mem_r, func, order, var place, var idom, var looped);
+    var pred_start = array::new<i64>(var mem_r);
+    var preds = array::new<i64>(var mem_r);
+    compute_idom_and_preds(var mem_r, func, order, place, var pred_start, var preds, var idom);
+    var loop_depth = array::new<i64>(var mem_r);
+    natural_loop_depths(var mem_r, order, place, idom, pred_start, preds, var loop_depth);
     var def_count = array::new<i64>(var mem_r);
     var use_count = array::new<i64>(var mem_r);
     var use_block = array::new<i64>(var mem_r);
@@ -2625,22 +2709,14 @@ fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
         use_count.push(var mem_r, 0);
         use_block.push(var mem_r, -1);
     }
-    var predecessor_count = array::new<i64>(var mem_r);
     var pending = array::new<array::Array<MInst>>(var mem_r);
     for 0..func.blocks.len() |_b| {
-        predecessor_count.push(var mem_r, 0);
         var loads = array::new<MInst>(var mem_r);
         pending.push(var mem_r, move loads);
     }
     var operands = array::new<i64>(var mem_r);
     for 0..order.len() |position| {
         let b = order.get_or_panic(position);
-        for 0..2 |edge| {
-            let target = func.successor(b, edge);
-            if target >= 0 {
-                bump(var predecessor_count, target);
-            }
-        }
         if func.blocks.at(b) |block| {
             note_sink_use(var use_count, var use_block, place, idom, block.treg, b);
             for 0..block.insts.len() |index| {
@@ -2671,12 +2747,14 @@ fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
             while first > 0 and is_load_sink_barrier_free(block.insts.get_or_panic(first - 1).op) {
                 first = first - 1;
             }
+            let guard = branch_load_guard(block, first);
             var write = first;
             var index = first;
             while block.insts.get(index) |inst| {
                 index = index + 1;
                 var moved = false;
-                if is_sinkable_load(inst) and def_count.get_or_panic(inst.rn - first_vreg()) == 1 and
+                if is_sinkable_load(inst) and (inst.width != 8 or (inst.rn != guard.left and inst.rn != guard.right)) and
+                    def_count.get_or_panic(inst.rn - first_vreg()) == 1 and
                     def_count.get_or_panic(inst.rd - first_vreg()) == 1 {
                     var load = inst;
                     if use_count.get_or_panic(inst.rd - first_vreg()) == 1 {
@@ -2690,7 +2768,8 @@ fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
                     let used = use_block.get_or_panic(load.rd - first_vreg());
                     for 0..2 |edge| {
                         let target = if edge == 0 { taken } else { other };
-                        if used >= 0 and predecessor_count.get_or_panic(target) == 1 and
+                        let predecessors = pred_start.get_or_panic(target + 1) - pred_start.get_or_panic(target);
+                        if used >= 0 and predecessors == 1 and loop_depth.get_or_panic(target) <= loop_depth.get_or_panic(b) and
                             place.get_or_panic(target) > position and dominates(idom, 0, target, used) {
                             if pending.at_mut(target) |var loads| {
                                 loads.push(var mem_r, load);
