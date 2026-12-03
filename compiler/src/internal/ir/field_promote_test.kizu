@@ -1,0 +1,235 @@
+import std::array;
+import std::mem;
+import std::testing;
+
+fn field_test_value(var r: mem::Region, var module: Module, name: []u8, ty: []u8) -> Value {
+    return Value { name: module.names.intern(var r, name), type_name: module.names.intern(var r, ty) };
+}
+
+fn field_test_param(var r: mem::Region, var module: Module, function: Function, value: Value) -> void {
+    if module.function_nodes.at_mut(function.node) |node| {
+        node.params.push(var r, Param { name: value.name, type_name: value.type_name, passing: Passing::Value });
+    }
+    return;
+}
+
+fn field_test_declare(var r: mem::Region, var module: Module, function: Function) -> LoopField {
+    let reference = field_test_value(var r, var module, "%ref", "&var Pair");
+    let member = module.names.intern(var r, "current");
+    let pair = module.names.intern(var r, "Pair");
+    let integer = module.names.intern(var r, "i64");
+    var fields = array::new<Field>(var r);
+    fields.push(var r, Field { name: member, type_name: integer });
+    let limit = module.names.intern(var r, "limit");
+    fields.push(var r, Field { name: limit, type_name: integer });
+    if module.structs.put(var r, "Pair", Struct { name: pair, fields: move fields }) |_| {}
+    field_test_param(var r, var module, function, reference);
+    return LoopField { reference: reference, name: member, type_name: integer };
+}
+
+fn field_test_count(module: Module, block: Block, op: Op) -> i64 {
+    var count = 0;
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        if module.instr_op(instr) == op {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+test "parameter fields carry scalar state through a loop and write back on both exits" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let field = field_test_declare(var r, var module, function);
+        let limit = LoopField { reference: field.reference, name: module.names.intern(var r, "limit"), type_name: field.type_name };
+        let cond = field_test_value(var r, var module, "%cond", "bool");
+        field_test_param(var r, var module, function, cond);
+        let entry = entry_block(module);
+        let header_name = module.names.intern(var r, "header");
+        let left_name = module.names.intern(var r, "left");
+        let right_name = module.names.intern(var r, "right");
+        let exit_name = module.names.intern(var r, "exit");
+        let exit = module.add_block(var r, function, exit_name);
+        let header = module.add_block(var r, function, header_name);
+        let left = module.add_block(var r, function, left_name);
+        let right = module.add_block(var r, function, right_name);
+        let start = field_test_value(var r, var module, "%start", "i64");
+        let end = field_test_value(var r, var module, "%end", "i64");
+        let current = field_test_value(var r, var module, "%current", "i64");
+        let next = field_test_value(var r, var module, "%next", "i64");
+        let updated = field_test_value(var r, var module, "%updated", "i64");
+        let returned = field_test_value(var r, var module, "%returned", "i64");
+        let instr_start = field.load(var r, var module, start);
+        append_block_instr(var r, var module, entry, instr_start);
+        let initial_limit = limit.load(var r, var module, end);
+        append_block_instr(var r, var module, entry, initial_limit);
+        let instr_current = field.load(var r, var module, current);
+        append_block_instr(var r, var module, header, instr_current);
+        let repeated_limit = limit.load(var r, var module, next);
+        append_block_instr(var r, var module, header, repeated_limit);
+        let plus = module.names.intern(var r, "+");
+        var add = blank_instr_in(var r, updated, Op::Binary, plus, empty_name());
+        add.args.push(var r, current);
+        add.args.push(var r, next);
+        let _ = module.add_instr(var r, header, move add);
+        let update = field.store(var r, var module, updated);
+        append_block_instr(var r, var module, header, update);
+        let instr_returned = field.load(var r, var module, returned);
+        append_block_instr(var r, var module, left, instr_returned);
+        module.set_terminator(entry, jump_terminator(header_name));
+        module.set_terminator(header, branch_terminator(cond, left_name, right_name));
+        module.set_terminator(left, return_terminator(returned));
+        module.set_terminator(right, branch_terminator(cond, header_name, exit_name));
+        module.set_terminator(exit, return_terminator(next));
+
+        region scratch(r) {
+            promote_parameter_fields(var r, var scratch, var module, function);
+        }
+        testing::expect(field_test_count(module, entry, Op::FieldRef) == 2);
+        testing::expect(field_test_count(module, header, Op::Phi) == 1);
+        testing::expect(field_test_count(module, header, Op::FieldRef) == 0);
+        testing::expect(field_test_count(module, header, Op::FieldRefSet) == 0);
+        testing::expect(field_test_count(module, left, Op::FieldRefSet) == 1);
+        testing::expect(field_test_count(module, exit, Op::FieldRefSet) == 1);
+        testing::expect(same_value(module.block_terminator(left).value, updated));
+        testing::expect(same_value(module.block_terminator(exit).value, end));
+        if verify_in_region(var r, module) |_| {
+            testing::fail("field promotion produced invalid SSA");
+        }
+    }
+}
+
+test "parameter fields keep stores and forget cached reads across unknown calls" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let field = field_test_declare(var r, var module, function);
+        let entry = entry_block(module);
+        let tail_name = module.names.intern(var r, "tail");
+        let tail = module.add_block(var r, function, tail_name);
+        let start = field_test_value(var r, var module, "%start", "i64");
+        let later = field_test_value(var r, var module, "%later", "i64");
+        let repeated = field_test_value(var r, var module, "%repeated", "i64");
+        let instr_start = field.load(var r, var module, start);
+        append_block_instr(var r, var module, entry, instr_start);
+        let store_start = field.store(var r, var module, start);
+        append_block_instr(var r, var module, entry, store_start);
+        let callee = module.names.intern(var r, "observe");
+        let call = blank_instr_in(var r, empty_value(), Op::Call, callee, empty_name());
+        let _ = module.add_instr(var r, entry, move call);
+        let instr_later = field.load(var r, var module, later);
+        append_block_instr(var r, var module, tail, instr_later);
+        let instr_repeated = field.load(var r, var module, repeated);
+        append_block_instr(var r, var module, tail, instr_repeated);
+        module.set_terminator(entry, jump_terminator(tail_name));
+        module.set_terminator(tail, return_terminator(repeated));
+
+        region scratch(r) {
+            promote_parameter_fields(var r, var scratch, var module, function);
+        }
+        testing::expect(field_test_count(module, entry, Op::FieldRef) == 1);
+        testing::expect(field_test_count(module, entry, Op::FieldRefSet) == 1);
+        testing::expect(field_test_count(module, tail, Op::FieldRef) == 1);
+        testing::expect(same_value(module.block_terminator(tail).value, later));
+    }
+}
+
+test "parameter fields reject another mutable parameter and any pointer escape" {
+    region r(mem::page_backing()) {
+        var scenario = 0;
+        while scenario < 4 {
+            region trial(r) {
+                var module = caller_module(var trial, "i64");
+                let function = module.functions.get_or_panic(0);
+                let field = field_test_declare(var trial, var module, function);
+                let entry = entry_block(module);
+                let exit_name = module.names.intern(var trial, "exit");
+                let exit = module.add_block(var trial, function, exit_name);
+                let start = field_test_value(var trial, var module, "%start", "i64");
+                let later = field_test_value(var trial, var module, "%later", "i64");
+                let instr_start = field.load(var trial, var module, start);
+                append_block_instr(var trial, var module, entry, instr_start);
+                if scenario == 0 {
+                    let other = field_test_value(var trial, var module, "%other", "&var Pair");
+                    field_test_param(var trial, var module, function, other);
+                } else if scenario == 3 {
+                    let narrow = field_test_value(var trial, var module, "%narrow", "i32");
+                    let instr_narrow = field.store(var trial, var module, narrow);
+                    append_block_instr(var trial, var module, entry, instr_narrow);
+                } else {
+                    var op = Op::Call;
+                    if scenario == 2 {
+                        op = Op::PtrOffset;
+                    }
+                    var escape = blank_instr_in(var trial, empty_value(), op, empty_name(), empty_name());
+                    escape.args.push(var trial, field.reference);
+                    let _ = module.add_instr(var trial, entry, move escape);
+                }
+                let instr_later = field.load(var trial, var module, later);
+                append_block_instr(var trial, var module, exit, instr_later);
+                module.set_terminator(entry, jump_terminator(exit_name));
+                module.set_terminator(exit, return_terminator(later));
+                region scratch(trial) {
+                    promote_parameter_fields(var trial, var scratch, var module, function);
+                }
+                testing::expect(field_test_count(module, exit, Op::FieldRef) == 1);
+                testing::expect(same_value(module.block_terminator(exit).value, later));
+            }
+            scenario = scenario + 1;
+        }
+    }
+}
+
+test "a scalar leaf call preserves the promoted field value" {
+    region r(mem::page_backing()) {
+        var module = caller_module(var r, "i64");
+        let function = module.functions.get_or_panic(0);
+        let field = field_test_declare(var r, var module, function);
+        let entry = entry_block(module);
+        let exit_name = module.names.intern(var r, "exit");
+        let exit = module.add_block(var r, function, exit_name);
+        let leaf_name = module.names.intern(var r, "leaf");
+        let leaf_node = FunctionNode {
+            name: leaf_name,
+            params: array::new<Param>(var r),
+            return_type: field.type_name,
+            blocks: array::new<Block>(var r),
+            export_abi: empty_name(),
+            export_name: empty_name(),
+            module: empty_name(),
+            instance: false
+        };
+        let leaf = Function { node: module.function_nodes.add(var r, move leaf_node) };
+        module.functions.push(var r, leaf);
+        let leaf_entry_name = module.names.intern(var r, "entry");
+        let leaf_entry = module.add_block(var r, leaf, leaf_entry_name);
+        let arg = field_test_value(var r, var module, "%arg", "i64");
+        field_test_param(var r, var module, leaf, arg);
+        module.set_terminator(leaf_entry, return_terminator(arg));
+        let initial = field_test_value(var r, var module, "%initial", "i64");
+        let called = field_test_value(var r, var module, "%called", "i64");
+        let result = field_test_value(var r, var module, "%result", "i64");
+        let load = field.load(var r, var module, initial);
+        append_block_instr(var r, var module, entry, load);
+        let store = field.store(var r, var module, initial);
+        append_block_instr(var r, var module, entry, store);
+        var call = blank_instr_in(var r, called, Op::Call, leaf_name, empty_name());
+        call.args.push(var r, initial);
+        let _ = module.add_instr(var r, entry, move call);
+        let reload = field.load(var r, var module, result);
+        append_block_instr(var r, var module, exit, reload);
+        module.set_terminator(entry, jump_terminator(exit_name));
+        module.set_terminator(exit, return_terminator(result));
+
+        region scratch(r) {
+            promote_parameter_fields(var r, var scratch, var module, function);
+        }
+        testing::expect(field_test_count(module, entry, Op::FieldRefSet) == 0);
+        testing::expect(field_test_count(module, exit, Op::FieldRefSet) == 1);
+        testing::expect(field_test_count(module, exit, Op::FieldRef) == 0);
+        testing::expect(same_value(module.block_terminator(exit).value, initial));
+    }
+}
