@@ -1,0 +1,409 @@
+const kem_polynomial_bytes = 384;
+
+struct KemParameters {
+    rank: i64,
+    u_bits: i64,
+    v_bits: i64,
+}
+
+/// The two supported FIPS 203 parameter sets.
+pub enum MlKem {
+    MlKem768,
+    MlKem1024,
+}
+
+fn kem_parameters(scheme: MlKem) -> KemParameters {
+    return match scheme {
+        MlKem768 => KemParameters { rank: 3, u_bits: 10, v_bits: 4 },
+        MlKem1024 => KemParameters { rank: 4, u_bits: 11, v_bits: 5 },
+    };
+}
+
+/// Returns the exact length of an encoded encapsulation key.
+pub fn (self: MlKem) encapsulation_key_length() -> i64 {
+    return kem_parameters(self).rank * kem_polynomial_bytes + 32;
+}
+
+/// Returns the exact length of an encoded decapsulation key.
+pub fn (self: MlKem) decapsulation_key_length() -> i64 {
+    return 2 * self.encapsulation_key_length() + 32;
+}
+
+/// Returns the exact length of an encoded ciphertext.
+pub fn (self: MlKem) ciphertext_length() -> i64 {
+    let params = kem_parameters(self);
+    return (params.rank * params.u_bits + params.v_bits) * 32;
+}
+
+/// Generates encoded encapsulation and decapsulation keys using host entropy.
+/// Both output views must have the exact key lengths for the parameter set.
+pub fn mlkem_keygen(scheme: MlKem, io: Io, allocator: Allocator, var ek: []u8, var dk: []u8) -> Error!void {
+    try kem_check_key_lengths(scheme, std::mem::len(ek), std::mem::len(dk));
+    var random = try random_bytes(io, allocator, 64);
+    defer random.deinit(allocator);
+    let seed = random.as_mut_bytes();
+    defer wipe(var seed);
+    kem_keygen(kem_parameters(scheme), seed[0..32], seed[32..64], var ek, var dk);
+    return;
+}
+
+/// Generates encoded keys from the two 32-byte FIPS 203 seeds d and z.
+/// Use fresh, independently generated secret seeds for every key pair.
+pub fn mlkem_keygen_from_seed(scheme: MlKem, d: []u8, z: []u8, var ek: []u8, var dk: []u8) -> Error!void {
+    try kem_check_key_lengths(scheme, std::mem::len(ek), std::mem::len(dk));
+    if std::mem::len(d) != 32 or std::mem::len(z) != 32 {
+        return Error::InvalidKey;
+    }
+    kem_keygen(kem_parameters(scheme), d, z, var ek, var dk);
+    return;
+}
+
+/// Encapsulates using fresh host entropy. The shared secret output is 32 bytes.
+pub fn mlkem_encaps(scheme: MlKem, io: Io, allocator: Allocator, ek: []u8, var ct: []u8, var shared: []u8) -> Error!void {
+    try kem_check_encaps(scheme, ek, std::mem::len(ct), std::mem::len(shared));
+    var random = try random_bytes(io, allocator, 32);
+    defer random.deinit(allocator);
+    let message = random.as_mut_bytes();
+    defer wipe(var message);
+    kem_encaps(kem_parameters(scheme), ek, message, var ct, var shared);
+    return;
+}
+
+/// Encapsulates using the 32-byte FIPS 203 message m.
+/// Every encapsulation requires a fresh, unpredictable message.
+pub fn mlkem_encaps_deterministic(scheme: MlKem, ek: []u8, message: []u8, var ct: []u8, var shared: []u8) -> Error!void {
+    try kem_check_encaps(scheme, ek, std::mem::len(ct), std::mem::len(shared));
+    if std::mem::len(message) != 32 {
+        return Error::InvalidKey;
+    }
+    kem_encaps(kem_parameters(scheme), ek, message, var ct, var shared);
+    return;
+}
+
+/// Validates the encoded key and derives a 32-byte shared secret.
+/// Invalid ciphertext contents produce the FIPS 203 implicit rejection secret.
+pub fn mlkem_decaps(scheme: MlKem, dk: []u8, ct: []u8, var shared: []u8) -> Error!void {
+    if std::mem::len(dk) != scheme.decapsulation_key_length() or
+        std::mem::len(ct) != scheme.ciphertext_length() or std::mem::len(shared) != 32 {
+        return Error::InvalidKey;
+    }
+    let params = kem_parameters(scheme);
+    let secret_bytes = params.rank * kem_polynomial_bytes;
+    let hash_offset = 2 * secret_bytes + 32;
+    let ek = dk[secret_bytes..hash_offset];
+    let expected = dk[hash_offset..hash_offset + 32];
+    if !kem_canonical(ek, secret_bytes) {
+        return Error::InvalidKey;
+    }
+    var hash = [32]u8{};
+    let digest = hash.as_mut_bytes();
+    sha3_256(ek, var digest);
+    if !equal_constant_time(digest, expected) {
+        return Error::InvalidKey;
+    }
+    kem_decaps(params, dk, ct, ek, expected, dk[hash_offset + 32..hash_offset + 64], var shared);
+    return;
+}
+
+fn kem_check_key_lengths(scheme: MlKem, ek: i64, dk: i64) -> Error!void {
+    if ek != scheme.encapsulation_key_length() or dk != scheme.decapsulation_key_length() {
+        return Error::InvalidKey;
+    }
+    return;
+}
+
+fn kem_check_encaps(scheme: MlKem, ek: []u8, ct: i64, shared: i64) -> Error!void {
+    if std::mem::len(ek) != scheme.encapsulation_key_length() or
+        ct != scheme.ciphertext_length() or shared != 32 {
+        return Error::InvalidKey;
+    }
+    if !kem_canonical(ek, std::mem::len(ek) - 32) {
+        return Error::InvalidKey;
+    }
+    return;
+}
+
+fn kem_canonical(key: []u8, count: i64) -> bool {
+    var offset = 0;
+    while offset < count {
+        let middle = cast<u32>(key[offset + 1]);
+        let first = cast<u32>(key[offset]) | ((middle & 15) << 8);
+        let second = (middle >> 4) | (cast<u32>(key[offset + 2]) << 4);
+        if first >= cast<u32>(kem_q) or second >= cast<u32>(kem_q) {
+            return false;
+        }
+        offset = offset + 3;
+    }
+    return true;
+}
+
+fn kem_wipe_poly(var poly: [256]u32) -> void {
+    let view = poly.as_mut_slice();
+    wipe_elements<u32>(var view, kem_n, 0);
+    return;
+}
+
+fn kem_encode(poly: [256]u32, bits: u32, var out: []u8, offset: i64) -> void {
+    var pending: u32 = 0;
+    var held: u32 = 0;
+    var at = offset;
+    for 0..kem_n |index| {
+        var value = poly[index];
+        if bits != 12 {
+            value = kem_compress(value, bits);
+        }
+        pending = pending | (value << held);
+        held = held + bits;
+        while held >= 8 {
+            out[at] = cast<u8>(pending);
+            pending = pending >> 8;
+            held = held - 8;
+            at = at + 1;
+        }
+    }
+    return;
+}
+
+fn kem_decode(var poly: [256]u32, bits: u32, bytes: []u8, offset: i64) -> void {
+    let mask = (cast<u32>(1) << bits) - 1;
+    var pending: u32 = 0;
+    var held: u32 = 0;
+    var at = offset;
+    for 0..kem_n |index| {
+        while held < bits {
+            pending = pending | (cast<u32>(bytes[at]) << held);
+            held = held + 8;
+            at = at + 1;
+        }
+        let value = pending & mask;
+        if bits == 12 {
+            poly[index] = kem_reduce_once(value);
+        } else {
+            poly[index] = kem_decompress(value, bits);
+        }
+        pending = pending >> bits;
+        held = held - bits;
+    }
+    return;
+}
+
+fn kem_sample_ntt(var poly: [256]u32, rho: []u8, column: i64, row: i64) -> void {
+    var suffix = [2]u8{ cast<u8>(column), cast<u8>(row) };
+    var xof = new_shake128();
+    xof.absorb(rho);
+    let domain = suffix.as_bytes();
+    xof.absorb(domain);
+    var block = [3]u8{};
+    let bytes = block.as_mut_bytes();
+    var index = 0;
+    while index < kem_n {
+        xof.squeeze(var bytes);
+        let middle = cast<u32>(bytes[1]);
+        let first = cast<u32>(bytes[0]) | ((middle & 15) << 8);
+        let second = (middle >> 4) | (cast<u32>(bytes[2]) << 4);
+        if first < cast<u32>(kem_q) {
+            poly[index] = first;
+            index = index + 1;
+        }
+        if index < kem_n and second < cast<u32>(kem_q) {
+            poly[index] = second;
+            index = index + 1;
+        }
+    }
+    xof.wipe();
+    return;
+}
+
+fn kem_sample_noise(var poly: [256]u32, seed: []u8, nonce: i64) -> void {
+    var suffix = [1]u8{ cast<u8>(nonce) };
+    var xof = new_shake256();
+    xof.absorb(seed);
+    let domain = suffix.as_bytes();
+    xof.absorb(domain);
+    var block = [128]u8{};
+    let bytes = block.as_mut_bytes();
+    xof.squeeze(var bytes);
+    xof.wipe();
+    for 0..kem_n |index| {
+        let nibble = cast<u32>(bytes[index >> 1]) >> cast<u32>((index & 1) * 4);
+        let positive = (nibble & 1) + ((nibble >> 1) & 1);
+        let negative = ((nibble >> 2) & 1) + ((nibble >> 3) & 1);
+        poly[index] = kem_reduce_once(positive + cast<u32>(kem_q) - negative);
+    }
+    wipe(var bytes);
+    return;
+}
+
+fn kem_keygen(params: KemParameters, d: []u8, z: []u8, var ek: []u8, var dk: []u8) -> void {
+    var domain = [1]u8{ cast<u8>(params.rank) };
+    var expansion = [64]u8{};
+    let seeds = expansion.as_mut_bytes();
+    var hash = new_sha3_512();
+    hash.absorb(d);
+    let rank_byte = domain.as_bytes();
+    hash.absorb(rank_byte);
+    hash.finish(var seeds);
+    {
+        let rho = seeds[0..32];
+        let sigma = seeds[32..64];
+        var secret = [256]u32{};
+        var sum = [256]u32{};
+        var matrix = [256]u32{};
+        for 0..params.rank |index| {
+            kem_sample_noise(var secret, sigma, index);
+            kem_ntt(var secret);
+            kem_encode(secret, 12, var dk, index * kem_polynomial_bytes);
+        }
+        for 0..params.rank |row| {
+            kem_sample_noise(var sum, sigma, params.rank + row);
+            kem_ntt(var sum);
+            for 0..params.rank |column| {
+                kem_sample_ntt(var matrix, rho, column, row);
+                let left = matrix.as_slice();
+                kem_decode(var secret, 12, dk, column * kem_polynomial_bytes);
+                let right = secret.as_slice();
+                kem_ntt_mul_add(var sum, left, right);
+            }
+            kem_encode(sum, 12, var ek, row * kem_polynomial_bytes);
+        }
+        kem_wipe_poly(var secret);
+        kem_wipe_poly(var sum);
+        let secret_bytes = params.rank * kem_polynomial_bytes;
+        kem_copy(rho, var ek, secret_bytes);
+        kem_copy(ek, var dk, secret_bytes);
+        var ek_hash = [32]u8{};
+        let digest = ek_hash.as_mut_bytes();
+        sha3_256(ek, var digest);
+        let hash_offset = 2 * secret_bytes + 32;
+        kem_copy(digest, var dk, hash_offset);
+        kem_copy(z, var dk, hash_offset + 32);
+    }
+    wipe(var seeds);
+    return;
+}
+
+fn kem_copy(bytes: []u8, var out: []u8, offset: i64) -> void {
+    for 0..std::mem::len(bytes) |index| {
+        out[offset + index] = bytes[index];
+    }
+    return;
+}
+
+fn kem_encaps(params: KemParameters, ek: []u8, message: []u8, var ct: []u8, var shared: []u8) -> void {
+    var public_hash = [32]u8{};
+    let digest = public_hash.as_mut_bytes();
+    sha3_256(ek, var digest);
+    var expansion = [64]u8{};
+    let secrets = expansion.as_mut_bytes();
+    kem_expand(message, digest, var secrets);
+    kem_encrypt(params, ek, message, secrets[32..64], var ct);
+    kem_copy(secrets[0..32], var shared, 0);
+    wipe(var secrets);
+    return;
+}
+
+fn kem_expand(message: []u8, digest: []u8, var out: []u8) -> void {
+    var hash = new_sha3_512();
+    hash.absorb(message);
+    hash.absorb(digest);
+    hash.finish(var out);
+    return;
+}
+
+fn kem_encrypt(params: KemParameters, ek: []u8, message: []u8, randomness: []u8, var ct: []u8) -> void {
+    let key_tail = params.rank * kem_polynomial_bytes;
+    let rho = ek[key_tail..key_tail + 32];
+    var encoded = [1536]u8{};
+    let ephemeral = encoded.as_mut_bytes();
+    var secret = [256]u32{};
+    var sum = [256]u32{};
+    var operand = [256]u32{};
+    for 0..params.rank |index| {
+        kem_sample_noise(var secret, randomness, index);
+        kem_ntt(var secret);
+        kem_encode(secret, 12, var ephemeral, index * kem_polynomial_bytes);
+    }
+    for 0..params.rank |column| {
+        kem_sample_noise(var sum, randomness, params.rank + column);
+        kem_ntt(var sum);
+        for 0..params.rank |row| {
+            kem_sample_ntt(var operand, rho, column, row);
+            let left = operand.as_slice();
+            kem_decode(var secret, 12, ephemeral, row * kem_polynomial_bytes);
+            let right = secret.as_slice();
+            kem_ntt_mul_add(var sum, left, right);
+        }
+        kem_inverse_ntt(var sum);
+        kem_encode(sum, cast<u32>(params.u_bits), var ct, column * params.u_bits * 32);
+    }
+    kem_sample_noise(var sum, randomness, 2 * params.rank);
+    kem_ntt(var sum);
+    for 0..params.rank |index| {
+        kem_decode(var operand, 12, ek, index * kem_polynomial_bytes);
+        let left = operand.as_slice();
+        kem_decode(var secret, 12, ephemeral, index * kem_polynomial_bytes);
+        let right = secret.as_slice();
+        kem_ntt_mul_add(var sum, left, right);
+    }
+    kem_inverse_ntt(var sum);
+    kem_decode(var operand, 1, message, 0);
+    for 0..kem_n |index| {
+        sum[index] = kem_reduce_once(sum[index] + operand[index]);
+    }
+    kem_encode(sum, cast<u32>(params.v_bits), var ct, params.rank * params.u_bits * 32);
+    kem_wipe_poly(var sum);
+    kem_wipe_poly(var operand);
+    kem_wipe_poly(var secret);
+    wipe(var ephemeral);
+    return;
+}
+
+fn kem_decrypt(params: KemParameters, dk: []u8, ct: []u8, var message: []u8) -> void {
+    var sum = [256]u32{};
+    var secret = [256]u32{};
+    var operand = [256]u32{};
+    for 0..params.rank |index| {
+        kem_decode(var secret, 12, dk, index * kem_polynomial_bytes);
+        kem_decode(var operand, cast<u32>(params.u_bits), ct, index * params.u_bits * 32);
+        kem_ntt(var operand);
+        let left = secret.as_slice();
+        let right = operand.as_slice();
+        kem_ntt_mul_add(var sum, left, right);
+    }
+    kem_inverse_ntt(var sum);
+    kem_decode(var operand, cast<u32>(params.v_bits), ct, params.rank * params.u_bits * 32);
+    for 0..kem_n |index| {
+        sum[index] = kem_reduce_once(operand[index] + cast<u32>(kem_q) - sum[index]);
+    }
+    kem_encode(sum, 1, var message, 0);
+    kem_wipe_poly(var secret);
+    kem_wipe_poly(var operand);
+    kem_wipe_poly(var sum);
+    return;
+}
+
+fn kem_decaps(params: KemParameters, dk: []u8, ct: []u8, ek: []u8, digest: []u8, z: []u8, var shared: []u8) -> void {
+    var plaintext = [32]u8{};
+    let message = plaintext.as_mut_bytes();
+    kem_decrypt(params, dk, ct, var message);
+    var expansion = [64]u8{};
+    let secrets = expansion.as_mut_bytes();
+    kem_expand(message, digest, var secrets);
+    var reencryption = [1568]u8{};
+    let candidate = reencryption.as_mut_bytes();
+    kem_encrypt(params, ek, message, secrets[32..64], var candidate);
+    let mask = equal_mask(ct, candidate[0..std::mem::len(ct)]);
+
+    var fallback = new_shake256();
+    fallback.absorb(z);
+    fallback.absorb(ct);
+    fallback.squeeze(var shared);
+    fallback.wipe();
+    for 0..32 |index| {
+        shared[index] = (secrets[index] & mask) | (shared[index] & ~mask);
+    }
+    wipe(var message);
+    wipe(var secrets);
+    wipe(var candidate);
+    return;
+}
