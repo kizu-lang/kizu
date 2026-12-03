@@ -1,13 +1,16 @@
 import std::array;
+import std::map;
 import std::mem;
 
-fn thread_phi_branches(var r: mem::Region, var module: Module) -> void {
+fn thread_phi_branches(var r: mem::Region, var module: Module, var threaded: array::Array<Function>) -> void {
     var index = 0;
     var used = empty_live_values(var r);
     while module.functions.get(index) |function| {
         index = index + 1;
         region scratch(r) {
-            thread_phi_branches_in(var r, var scratch, var module, function, var used);
+            if thread_phi_branches_in(var r, var scratch, var module, function, var used) {
+                threaded.push(var r, function);
+            }
         }
     }
     return;
@@ -28,7 +31,7 @@ fn branch_phi(module: Module, block: Block) -> ?Instr {
 
 fn thread_phi_branches_in(
     var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function, var used: LiveValues
-) -> void {
+) -> bool {
     var candidates = array::new<Block>(var scratch);
     var index = 1;
     while function_block_at(module, function, index) |block| {
@@ -38,7 +41,7 @@ fn thread_phi_branches_in(
         }
     }
     if candidates.len() == 0 {
-        return;
+        return false;
     }
     let blocks = block_index(var scratch, module, function);
     collect_live_values(var r, module, function, true, var used);
@@ -78,7 +81,7 @@ fn thread_phi_branches_in(
     if changed {
         remove_unreachable_blocks(var r, var module, function);
     }
-    return;
+    return changed;
 }
 
 fn can_thread_phi(
@@ -129,4 +132,221 @@ fn threadable_target(module: Module, blocks: BlockIndex, target: Name, source: N
 fn last_block_instr(module: Module, block: Block) -> ?Instr {
     let node = module.blocks.at(block.node);
     return node.instrs.get(node.instrs.len() - 1);
+}
+
+struct ByteBranch {
+    test: ByteBound,
+    equal: Name,
+    different: Name,
+}
+
+fn byte_branch(module: Module, block: Block) -> ?ByteBranch {
+    let term = module.block_terminator(block);
+    if term.op != TermOp::Branch {
+        return null;
+    }
+    let last = last_block_instr(module, block) orelse return null;
+    let comparison = module.instrs.at(last.node);
+    if comparison.op != Op::Binary or !same_name(comparison.result.name, term.cond.name) or
+        !module.names.is(comparison.args.get_or_panic(0).type_name, "u8") {
+        return null;
+    }
+    if byte_comparison(module, block, term.cond.name, "!=") |test| {
+        return ByteBranch { test: test, equal: term.else_target, different: term.target };
+    }
+    if byte_comparison(module, block, term.cond.name, "==") |test| {
+        return ByteBranch { test: test, equal: term.target, different: term.else_target };
+    }
+    return null;
+}
+
+fn byte_branch_destination(module: Module, blocks: BlockIndex, target: Name) -> Name {
+    var name = target;
+    var jumps = 0;
+    while jumps < 8 {
+        let position = blocks.position_of(name) orelse return name;
+        let block = blocks.block_at(position);
+        let term = module.block_terminator(block);
+        if term.op != TermOp::Jump or block_instr_count(module, block) != 0 {
+            return name;
+        }
+        name = term.target;
+        jumps = jumps + 1;
+    }
+    return name;
+}
+
+fn byte_branch_is_local(module: Module, block: Block) -> bool {
+    let count = block_instr_count(module, block);
+    if count < 2 or count > 3 or !block_only_computes(module, block) {
+        return false;
+    }
+    let last = last_block_instr(module, block) orelse return false;
+    let cmp = module.instrs.at(last.node);
+    let rhs = cmp.args.get_or_panic(1);
+    let def = block_last_definition(module, block, rhs.name) orelse return false;
+    let op = module.instr_op(def);
+    return (count == 2 and op == Op::Const) or (count == 3 and op == Op::Cast);
+}
+
+struct ByteBranchSet {
+    hit: Name,
+    miss: Name,
+    mask: u64,
+    highest: i64,
+    lowest: i64,
+    value: Value,
+}
+
+fn byte_branch_set(module: Module, blocks: BlockIndex, source: Block) -> ?ByteBranchSet {
+    let first = byte_branch(module, source) orelse return null;
+    let hit = byte_branch_destination(module, blocks, first.equal);
+    if !threadable_target(module, blocks, hit, module.block_name(source)) {
+        return null;
+    }
+    var bounds = [8]i64{};
+    bounds[0] = first.test.bound;
+    var highest = first.test.bound;
+    var lowest = first.test.bound;
+    var next = first.different;
+    var matches = 1;
+    while matches < 8 {
+        let name = byte_branch_destination(module, blocks, next);
+        let position = blocks.position_of(name) orelse return null;
+        let block = blocks.block_at(position);
+        let branch = byte_branch(module, block) orelse break;
+        if !same_name(branch.test.value.name, first.test.value.name) or
+            !same_name(byte_branch_destination(module, blocks, branch.equal), hit) or
+            !byte_branch_is_local(module, block) {
+            break;
+        }
+        bounds[matches] = branch.test.bound;
+        if highest < branch.test.bound {
+            highest = branch.test.bound;
+        }
+        if lowest > branch.test.bound {
+            lowest = branch.test.bound;
+        }
+        next = branch.different;
+        matches = matches + 1;
+    }
+    let miss = byte_branch_destination(module, blocks, next);
+    if matches < 4 or highest - lowest >= 64 or same_name(hit, miss) or
+        !threadable_target(module, blocks, miss, module.block_name(source)) {
+        return null;
+    }
+    if highest < 64 {
+        lowest = 0;
+    }
+    var mask: u64 = 0;
+    var index = 0;
+    while index < matches {
+        mask = mask | (cast<u64>(1) << cast<u64>(bounds[index] - lowest));
+        index = index + 1;
+    }
+    return ByteBranchSet { hit: hit, miss: miss, mask: mask, highest: highest, lowest: lowest, value: first.test.value };
+}
+
+fn fold_byte_branches(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function, blocks: BlockIndex
+) -> bool {
+    var index = 0;
+    var changed = false;
+    var uses = map::new<i64, i64>(var scratch);
+    while function_block_at(module, function, index) |source| {
+        index = index + 1;
+        let set = byte_branch_set(module, blocks, source) orelse continue;
+        if uses.len() == 0 {
+            collect_byte_branch_uses(var scratch, module, function, var uses);
+        }
+        if !byte_branch_skips_are_local(module, blocks, source, set, uses) {
+            continue;
+        }
+        let prefix = module.names.prefixed(var r, "byte.set.", module.block_name(source));
+        var w = VersionWriter {
+            prefix: prefix, hoisted: map::new<i64, Value>(var r), shifted: map::new<i64, Value>(var r), next: 0
+        };
+        let value = w.emit_cast_u64(var r, var module, source, "byte", set.value);
+        let name = w.fresh_name(var r, var module, "test");
+        let block = module.add_block(var r, function, name);
+        var offset = value;
+        var limit = set.highest;
+        if set.lowest > 0 {
+            let low = w.emit_const_u64(var r, var module, source, "low", set.lowest);
+            offset = w.scan_binary(var r, var module, source, "offset", "-", "u64", value, low);
+            limit = set.highest - set.lowest;
+        }
+        let bound = w.emit_const_u64(var r, var module, source, "limit", limit);
+        let within = w.scan_binary(var r, var module, source, "within", "<=", "bool", offset, bound);
+        module.set_terminator(source, branch_terminator(within, name, set.miss));
+        let mask = w.emit_const_u64(var r, var module, block, "mask", cast<i64>(set.mask));
+        let shifted = w.scan_binary(var r, var module, block, "shifted", ">>", "u64", mask, offset);
+        let one = w.emit_const_u64(var r, var module, block, "one", 1);
+        let bit = w.scan_binary(var r, var module, block, "bit", "&", "u64", shifted, one);
+        let member = w.scan_binary(var r, var module, block, "member", "==", "bool", bit, one);
+        module.set_terminator(block, branch_terminator(member, set.hit, set.miss));
+        changed = true;
+    }
+    return changed;
+}
+
+fn byte_branch_skips_are_local(
+    module: Module, blocks: BlockIndex, source: Block, set: ByteBranchSet, uses: map::Map<i64, i64>
+) -> bool {
+    let first = byte_branch(module, source) orelse return false;
+    var next = byte_branch_destination(module, blocks, first.different);
+    var hops = 0;
+    while !same_name(next, set.miss) {
+        if hops >= 7 {
+            return false;
+        }
+        hops = hops + 1;
+        let position = blocks.position_of(next) orelse return false;
+        let block = blocks.block_at(position);
+        let branch = byte_branch(module, block) orelse return false;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let id = name_id(module.instr_result(instr).name);
+            if (uses.get(id) orelse 0) != 1 {
+                return false;
+            }
+        }
+        next = byte_branch_destination(module, blocks, branch.different);
+    }
+    return true;
+}
+
+fn collect_byte_branch_uses(var r: mem::Region, module: Module, function: Function, var uses: map::Map<i64, i64>) -> void {
+    var position = 0;
+    while function_block_at(module, function, position) |block| {
+        position = position + 1;
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            var read = 0;
+            while instr_read_at(module, instr, read) |value| {
+                read = read + 1;
+                count_byte_branch_use(var r, var uses, value);
+            }
+            read = 0;
+            while phi_incoming_at(module, instr, read) |edge| {
+                read = read + 1;
+                count_byte_branch_use(var r, var uses, edge.value);
+            }
+        }
+        let term = module.block_terminator(block);
+        count_byte_branch_use(var r, var uses, term.cond);
+        count_byte_branch_use(var r, var uses, term.value);
+    }
+    return;
+}
+
+fn count_byte_branch_use(var r: mem::Region, var uses: map::Map<i64, i64>, value: Value) -> void {
+    if !is_empty(value.name) {
+        let id = name_id(value.name);
+        let count = uses.get(id) orelse 0;
+        let _ = uses.put(var r, id, count + 1);
+    }
+    return;
 }
