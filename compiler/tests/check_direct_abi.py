@@ -77,7 +77,13 @@ export "c" fn recursive_paths(depth: i64, leaf: i64) -> i64 {
 }
 
 fn guarded_walk(limit: i64, step: i64, seed: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
-    let start = if seed < 0 { 0 - seed } else { seed };
+    var start = seed;
+    if start < 0 {
+        start = 0 - start;
+        if step == 0 {
+            return start + b;
+        }
+    }
     if limit <= start {
         return start + a;
     }
@@ -137,6 +143,7 @@ int main(void) {
     assert(recursive_paths(7, 7) == 160);
     assert(guarded_entry(2, 1, -3, 1) == 14);
     assert(guarded_entry(6, 0, 2, 1) == 15);
+    assert(guarded_entry(6, 0, -2, 1) == 15);
     assert(guarded_entry(6, 2, 1, 2) == 79);
     assert(guarded_entry(6, 2, -1, 3) == 77 + weight(3, 2, -1, 11, 13, 3, 23, 6));
     return 0;

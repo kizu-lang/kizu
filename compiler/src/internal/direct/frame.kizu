@@ -252,6 +252,49 @@ fn block_uses_stack(block: MBlock, allow_initializers: bool) -> bool {
     return false;
 }
 
+fn block_defines_register(var mem_r: mem::Region, block: MBlock, reg: i64, copies: array::Array<Copy>, var operands: array::Array<i64>) -> bool {
+    var index = 0;
+    while block.insts.get(index) |inst| {
+        index = index + 1;
+        defs(inst, var operands, var mem_r, copies);
+        for 0..operands.len() |operand| {
+            if operands.get_or_panic(operand) == reg {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn defined_on_all_setup_paths(var mem_r: mem::Region, func: MFunction, order: array::Array<i64>, setup: i64, reg: i64) -> bool {
+    var missing = array::new<bool>(var mem_r);
+    for 0..func.blocks.len() |_id| {
+        missing.push(var mem_r, false);
+    }
+    missing[0] = true;
+    var operands = array::new<i64>(var mem_r);
+    for 0..order.len() |index| {
+        let id = order.get_or_panic(index);
+        if id == setup {
+            return !missing.get_or_panic(id);
+        }
+        if missing.get_or_panic(id) {
+            if func.blocks.at(id) |block| {
+                if block_defines_register(var mem_r, block, reg, func.copies, var operands) {
+                    continue;
+                }
+            }
+            for 0..2 |edge| {
+                let next = func.successor(id, edge);
+                if next >= 0 {
+                    missing[next] = true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var parked: array::Array<i64>, arch: Arch) -> i64 {
     if func.blocks.len() < 3 or !func.calls {
         return -1;
@@ -322,6 +365,8 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
         let no_copies = array::new<MInst>(var mem_r);
         setup = separate_frame_paths(var mem_r, var func, var order, entry, prefix, var members, no_copies);
     }
+    let defined_in_frame = -2;
+    let multiple_prefix_definitions = -3;
     var definitions = array::new<i64>(var mem_r);
     var replacements = array::new<i64>(var mem_r);
     var definition_indices = array::new<i64>(var mem_r);
@@ -349,9 +394,17 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
                     let reg = operands.get_or_panic(operand);
                     if is_vreg(reg) {
                         let v = reg - first_vreg();
-                        definitions[v] = if inside or definitions.get_or_panic(v) != -1 { -2 } else { id };
+                        let previous = definitions.get_or_panic(v);
+                        definitions[v] = if inside or previous == defined_in_frame {
+                            defined_in_frame
+                        } else if previous == -1 {
+                            id
+                        } else {
+                            multiple_prefix_definitions
+                        };
                         definition_indices[v] = index - 1;
-                        can_park[v] = inst.op == MOp::Mov or (inst.op == MOp::Load and inst.width == 8);
+                        let supports_parking = inst.op == MOp::Mov or (inst.op == MOp::Load and inst.width == 8);
+                        can_park[v] = supports_parking and (previous == -1 or can_park.get_or_panic(v));
                     }
                 }
                 reads(inst, var operands, var mem_r, func.copies);
@@ -374,7 +427,11 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
     var copies = array::new<MInst>(var mem_r);
     for 0..definitions.len() |v| {
         let def = definitions.get_or_panic(v);
-        if def >= 0 and used.get_or_panic(v) and dominates(idom, 0, def, entry) {
+        if !used.get_or_panic(v) {
+            continue;
+        }
+        if (def >= 0 and dominates(idom, 0, def, entry)) or
+            (def == multiple_prefix_definitions and defined_on_all_setup_paths(var mem_r, func, order, setup, first_vreg() + v)) {
             let reg = func.new_vreg();
             replacements[v] = reg;
             var copy = blank(MOp::Mov);
