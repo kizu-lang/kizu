@@ -335,6 +335,10 @@ def verify(kizu, cross_windows):
                 kizu, env, root, windows, "snapshot_projection", "snapshot projection ok\n",
                 (((), "index is -1, length is 1"), (("one", "two"), "index is 1, length is 1")),
             )
+            verify_direct_fixture(
+                kizu, env, root, windows, "direct_float_literals", "float literals ok\n",
+                ((("one", "two"), "index is 2, length is 2"),),
+            )
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
     print("direct platform linker: ok")
