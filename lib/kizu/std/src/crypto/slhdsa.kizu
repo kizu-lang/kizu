@@ -1,0 +1,543 @@
+/// The six pure SLH-DSA parameter sets instantiated with SHAKE256.
+pub enum SlhDsa {
+    SlhDsaShake128s,
+    SlhDsaShake128f,
+    SlhDsaShake192s,
+    SlhDsaShake192f,
+    SlhDsaShake256s,
+    SlhDsaShake256f,
+}
+
+struct SlhParameters {
+    n: i64,
+    h: i64,
+    d: i64,
+    subtree_height: i64,
+    fors_height: i64,
+    fors_trees: i64,
+    digest_bytes: i64,
+}
+
+fn slh_parameters(scheme: SlhDsa) -> SlhParameters {
+    return match scheme {
+        SlhDsaShake128s => SlhParameters { n: 16, h: 63, d: 7, subtree_height: 9, fors_height: 12, fors_trees: 14, digest_bytes: 30 },
+        SlhDsaShake128f => SlhParameters { n: 16, h: 66, d: 22, subtree_height: 3, fors_height: 6, fors_trees: 33, digest_bytes: 34 },
+        SlhDsaShake192s => SlhParameters { n: 24, h: 63, d: 7, subtree_height: 9, fors_height: 14, fors_trees: 17, digest_bytes: 39 },
+        SlhDsaShake192f => SlhParameters { n: 24, h: 66, d: 22, subtree_height: 3, fors_height: 8, fors_trees: 33, digest_bytes: 42 },
+        SlhDsaShake256s => SlhParameters { n: 32, h: 64, d: 8, subtree_height: 8, fors_height: 14, fors_trees: 22, digest_bytes: 47 },
+        SlhDsaShake256f => SlhParameters { n: 32, h: 68, d: 17, subtree_height: 4, fors_height: 9, fors_trees: 35, digest_bytes: 49 },
+    };
+}
+
+/// Returns the size of the encoded PK.seed || PK.root public key.
+pub fn (self: SlhDsa) public_key_length() -> i64 {
+    return 2 * slh_parameters(self).n;
+}
+
+/// Returns the size of the encoded SK.seed || SK.prf || PK secret key.
+pub fn (self: SlhDsa) secret_key_length() -> i64 {
+    return 4 * slh_parameters(self).n;
+}
+
+/// Returns the exact size of a pure SLH-DSA signature.
+pub fn (self: SlhDsa) signature_length() -> i64 {
+    let p = slh_parameters(self);
+    return p.n * (1 + p.fors_trees * (p.fors_height + 1) + p.h + p.d * slh_wots_len(p.n));
+}
+
+/// Generates an encoded key pair from fresh host entropy into exact-length output slices.
+pub fn slhdsa_keygen(scheme: SlhDsa, io: Io, allocator: Allocator, var pk: []u8, var sk: []u8) -> Error!void {
+    if std::mem::len(pk) != scheme.public_key_length() or std::mem::len(sk) != scheme.secret_key_length() {
+        return Error::InvalidKey;
+    }
+    let n = slh_parameters(scheme).n;
+    var random = try random_bytes(io, allocator, 3 * n);
+    defer random.deinit(allocator);
+    let seeds = random.as_mut_bytes();
+    defer wipe(var seeds);
+    try slhdsa_keygen_from_seed(scheme, seeds[0..n], seeds[n..2 * n], seeds[2 * n..3 * n], var pk, var sk);
+    return;
+}
+
+/// Derives an encoded key pair from three independent seeds of length public_key_length() / 2.
+pub fn slhdsa_keygen_from_seed(scheme: SlhDsa, sk_seed: []u8, sk_prf: []u8, pk_seed: []u8, var pk: []u8, var sk: []u8) -> Error!void {
+    let p = slh_parameters(scheme);
+    let n = p.n;
+    if std::mem::len(pk) != 2 * n or std::mem::len(sk) != 4 * n or
+        std::mem::len(sk_seed) != n or std::mem::len(sk_prf) != n or std::mem::len(pk_seed) != n {
+        return Error::InvalidKey;
+    }
+    let address = slh_address(p.d - 1, 0);
+    var unused_path_buffer = [1]u8{};
+    let unused_path = unused_path_buffer.as_mut_bytes();
+    slh_tree(sk_seed, pk_seed, address, SlhTree::Xmss, 0, p.subtree_height, -1, var unused_path[0..0], var pk[n..2 * n]);
+    slh_copy(pk_seed, var pk);
+    slh_copy(sk_seed, var sk);
+    slh_copy(sk_prf, var sk[n..2 * n]);
+    slh_copy(pk, var sk[2 * n..4 * n]);
+    return;
+}
+
+/// Signs a message with a context of at most 255 bytes and fresh host entropy.
+pub fn slhdsa_sign(scheme: SlhDsa, io: Io, allocator: Allocator, sk: []u8, message: []u8, context: []u8, var sig: []u8) -> Error!void {
+    try slh_sign_lengths(scheme, sk, context, std::mem::len(sig));
+    let n = slh_parameters(scheme).n;
+    var random = try random_bytes(io, allocator, n);
+    defer random.deinit(allocator);
+    let opt_rand = random.as_mut_bytes();
+    defer wipe(var opt_rand);
+    slh_sign(slh_parameters(scheme), sk, message, context, opt_rand, var sig);
+    return;
+}
+
+/// Signs a message with a context of at most 255 bytes using PK.seed as opt_rand.
+pub fn slhdsa_sign_deterministic(scheme: SlhDsa, sk: []u8, message: []u8, context: []u8, var sig: []u8) -> Error!void {
+    try slh_sign_lengths(scheme, sk, context, std::mem::len(sig));
+    let p = slh_parameters(scheme);
+    slh_sign(p, sk, message, context, sk[2 * p.n..3 * p.n], var sig);
+    return;
+}
+
+/// Signs with caller-supplied opt_rand of length public_key_length() / 2.
+/// Use fresh random bytes for hedged signing.
+pub fn slhdsa_sign_with_randomness(scheme: SlhDsa, sk: []u8, message: []u8, context: []u8, opt_rand: []u8, var sig: []u8) -> Error!void {
+    try slh_sign_lengths(scheme, sk, context, std::mem::len(sig));
+    let p = slh_parameters(scheme);
+    if std::mem::len(opt_rand) != p.n {
+        return Error::InvalidKey;
+    }
+    slh_sign(p, sk, message, context, opt_rand, var sig);
+    return;
+}
+
+/// Verifies a pure SLH-DSA signature. Invalid input lengths return InvalidKey.
+pub fn slhdsa_verify(scheme: SlhDsa, pk: []u8, message: []u8, context: []u8, sig: []u8) -> Error!bool {
+    if std::mem::len(pk) != scheme.public_key_length() or std::mem::len(sig) != scheme.signature_length() or std::mem::len(context) > 255 {
+        return Error::InvalidKey;
+    }
+    let p = slh_parameters(scheme);
+    let n = p.n;
+    let seed = pk[0..n];
+    var digest_buffer = [49]u8{};
+    let digest_buffer_view = digest_buffer.as_mut_bytes();
+    slh_message_digest(sig[0..n], pk, message, context, var digest_buffer_view[0..p.digest_bytes]);
+    let indices = slh_indices(p, digest_buffer_view[0..p.digest_bytes]);
+    var address = slh_address(0, indices.tree);
+    slh_word(var address, 20, cast<u32>(indices.leaf));
+    var root_buffer = [32]u8{};
+    let root_buffer_view = root_buffer.as_mut_bytes();
+    let fors_end = n + slh_fors_bytes(p);
+    slh_fors_root(p, seed, digest_buffer_view[0..p.digest_bytes], address, sig[n..fors_end], var root_buffer_view[0..n]);
+    slh_ht_root(p, seed, indices, sig[fors_end..std::mem::len(sig)], var root_buffer_view[0..n]);
+    return equal_constant_time(root_buffer_view[0..n], pk[n..2 * n]);
+}
+
+fn slh_sign_lengths(scheme: SlhDsa, sk: []u8, context: []u8, sig_len: i64) -> Error!void {
+    if std::mem::len(sk) != scheme.secret_key_length() or sig_len != scheme.signature_length() or std::mem::len(context) > 255 {
+        return Error::InvalidKey;
+    }
+    return;
+}
+
+fn slh_copy(src: []u8, var out: []u8) -> void {
+    for 0..std::mem::len(src) |i| {
+        out[i] = src[i];
+    }
+    return;
+}
+
+const slh_wots_hash = cast<u8>(0);
+const slh_wots_pk = cast<u8>(1);
+const slh_tree_hash = cast<u8>(2);
+const slh_fors_tree = cast<u8>(3);
+const slh_fors_roots = cast<u8>(4);
+const slh_wots_prf = cast<u8>(5);
+const slh_fors_prf = cast<u8>(6);
+
+fn slh_word(var address: [32]u8, offset: i64, word: u32) -> void {
+    address[offset] = cast<u8>(word >> 24);
+    address[offset + 1] = cast<u8>(word >> 16);
+    address[offset + 2] = cast<u8>(word >> 8);
+    address[offset + 3] = cast<u8>(word);
+    return;
+}
+
+fn slh_address(layer: i64, tree: u64) -> [32]u8 {
+    var address = [32]u8{};
+    slh_word(var address, 0, cast<u32>(layer));
+    slh_word(var address, 8, cast<u32>(tree >> 32));
+    slh_word(var address, 12, cast<u32>(tree));
+    return address;
+}
+
+fn slh_address_copy(base: [32]u8) -> [32]u8 {
+    var address = [32]u8{};
+    for 0..32 |i| {
+        address[i] = base[i];
+    }
+    return address;
+}
+
+fn slh_type(var address: [32]u8, kind: u8, keypair: i64) -> void {
+    address[19] = kind;
+    slh_word(var address, 20, cast<u32>(keypair));
+    slh_word(var address, 24, 0);
+    slh_word(var address, 28, 0);
+    return;
+}
+
+fn slh_absorb_address(var sponge: Shake, address: [32]u8) -> void {
+    var bytes = [32]u8{};
+    for 0..32 |i| {
+        bytes[i] = address[i];
+    }
+    let view = bytes.as_mut_bytes();
+    sponge.absorb(view);
+    return;
+}
+
+fn slh_hash(seed: []u8, address: [32]u8, input: []u8, var out: []u8) -> void {
+    var sponge = new_shake256();
+    sponge.absorb(seed);
+    slh_absorb_address(var sponge, address);
+    sponge.absorb(input);
+    sponge.squeeze(var out);
+    sponge.wipe();
+    return;
+}
+
+fn slh_chain(seed: []u8, var address: [32]u8, start: i64, end: i64, var value: []u8) -> void {
+    for start..end |i| {
+        address[31] = cast<u8>(i);
+        var sponge = new_shake256();
+        sponge.absorb(seed);
+        slh_absorb_address(var sponge, address);
+        sponge.absorb(value);
+        sponge.squeeze(var value);
+        sponge.wipe();
+    }
+    return;
+}
+
+fn slh_wots_len(n: i64) -> i64 {
+    return 2 * n + 3;
+}
+
+fn slh_wots_digits(message: []u8) -> [67]u8 {
+    let n = std::mem::len(message);
+    var digits = [67]u8{};
+    var checksum: i64 = 0;
+    for 0..n |i| {
+        let high = message[i] >> 4;
+        let low = message[i] & 15;
+        digits[2 * i] = high;
+        digits[2 * i + 1] = low;
+        checksum = checksum + 30 - cast<i64>(high) - cast<i64>(low);
+    }
+    digits[2 * n] = cast<u8>(checksum >> 8);
+    digits[2 * n + 1] = cast<u8>((checksum >> 4) & 15);
+    digits[2 * n + 2] = cast<u8>(checksum & 15);
+    return digits;
+}
+
+fn slh_wots_secret(sk_seed: []u8, seed: []u8, var address: [32]u8, chain: i64, var out: []u8) -> void {
+    address[19] = slh_wots_prf;
+    address[27] = cast<u8>(chain);
+    address[31] = 0;
+    slh_hash(seed, address, sk_seed, var out);
+    address[19] = slh_wots_hash;
+    return;
+}
+
+fn slh_wots_pk_gen(sk_seed: []u8, seed: []u8, base: [32]u8, keypair: i64, var out: []u8) -> void {
+    let n = std::mem::len(seed);
+    let len = slh_wots_len(n);
+    var address = slh_address_copy(base);
+    slh_type(var address, slh_wots_hash, keypair);
+    var pk_buffer = [2144]u8{};
+    let pk_buffer_view = pk_buffer.as_mut_bytes();
+    for 0..len |i| {
+        slh_wots_secret(sk_seed, seed, var address, i, var pk_buffer_view[i * n..(i + 1) * n]);
+        slh_chain(seed, var address, 0, 15, var pk_buffer_view[i * n..(i + 1) * n]);
+    }
+    slh_type(var address, slh_wots_pk, keypair);
+    slh_hash(seed, address, pk_buffer_view[0..len * n], var out);
+    wipe(var pk_buffer_view[0..len * n]);
+    return;
+}
+
+fn slh_wots_sign(sk_seed: []u8, seed: []u8, base: [32]u8, keypair: i64, message: []u8, var sig: []u8) -> void {
+    let n = std::mem::len(seed);
+    let digits = slh_wots_digits(message);
+    var address = slh_address_copy(base);
+    slh_type(var address, slh_wots_hash, keypair);
+    var value_buffer = [32]u8{};
+    let value = value_buffer.as_mut_bytes();
+    for 0..slh_wots_len(n) |i| {
+        slh_wots_secret(sk_seed, seed, var address, i, var value[0..n]);
+        slh_chain(seed, var address, 0, cast<i64>(digits[i]), var value[0..n]);
+        slh_copy(value[0..n], var sig[i * n..(i + 1) * n]);
+        wipe(var value[0..n]);
+    }
+    return;
+}
+
+fn slh_wots_pk_from_sig(seed: []u8, base: [32]u8, keypair: i64, message: []u8, sig: []u8, var out: []u8) -> void {
+    let n = std::mem::len(seed);
+    let len = slh_wots_len(n);
+    let digits = slh_wots_digits(message);
+    var address = slh_address_copy(base);
+    slh_type(var address, slh_wots_hash, keypair);
+    var pk_buffer = [2144]u8{};
+    let pk_buffer_view = pk_buffer.as_mut_bytes();
+    slh_copy(sig, var pk_buffer_view[0..len * n]);
+    for 0..len |i| {
+        address[27] = cast<u8>(i);
+        slh_chain(seed, var address, cast<i64>(digits[i]), 15, var pk_buffer_view[i * n..(i + 1) * n]);
+    }
+    slh_type(var address, slh_wots_pk, keypair);
+    slh_hash(seed, address, pk_buffer_view[0..len * n], var out);
+    return;
+}
+
+enum SlhTree {
+    Xmss,
+    Fors,
+}
+
+fn slh_fors_secret(sk_seed: []u8, seed: []u8, base: [32]u8, index: i64, var out: []u8) -> void {
+    var address = slh_address_copy(base);
+    address[19] = slh_fors_prf;
+    slh_word(var address, 28, cast<u32>(index));
+    slh_hash(seed, address, sk_seed, var out);
+    return;
+}
+
+fn slh_tree_leaf(kind: SlhTree, sk_seed: []u8, seed: []u8, base: [32]u8, index: i64, var out: []u8) -> void {
+    match kind {
+        Xmss => slh_wots_pk_gen(sk_seed, seed, base, index, var out),
+        Fors => {
+            let n = std::mem::len(seed);
+            var secret_buffer = [32]u8{};
+            let secret_buffer_view = secret_buffer.as_mut_bytes();
+            slh_fors_secret(sk_seed, seed, base, index, var secret_buffer_view[0..n]);
+            var address = slh_address_copy(base);
+            slh_word(var address, 28, cast<u32>(index));
+            slh_hash(seed, address, secret_buffer_view[0..n], var out);
+            wipe(var secret_buffer_view[0..n]);
+        },
+    }
+    return;
+}
+
+fn slh_tree(sk_seed: []u8, seed: []u8, base: [32]u8, kind: SlhTree, first: i64, height: i64, target: i64, var path: []u8, var root: []u8) -> void {
+    let n = std::mem::len(seed);
+    var address = slh_address_copy(base);
+    if kind == SlhTree::Xmss {
+        slh_type(var address, slh_tree_hash, 0);
+    }
+    var stack_buffer = [448]u8{};
+    let stack = stack_buffer.as_mut_bytes();
+    var node_buffer = [32]u8{};
+    let node_buffer_view = node_buffer.as_mut_bytes();
+    var pair_buffer = [64]u8{};
+    let pair = pair_buffer.as_mut_bytes();
+    let count = cast<i64>(1) << height;
+    for first..first + count |leaf| {
+        slh_tree_leaf(kind, sk_seed, seed, base, leaf, var node_buffer_view[0..n]);
+        var index = leaf;
+        var level = 0;
+        while level < height {
+            if target >= 0 and index == ((target >> level) ^ 1) {
+                slh_copy(node_buffer_view[0..n], var path[level * n..(level + 1) * n]);
+            }
+            if (index & 1) == 0 {
+                slh_copy(node_buffer_view[0..n], var stack[level * n..(level + 1) * n]);
+                break;
+            }
+            slh_copy(stack[level * n..(level + 1) * n], var pair[0..n]);
+            slh_copy(node_buffer_view[0..n], var pair[n..2 * n]);
+            index = index >> 1;
+            level = level + 1;
+            slh_word(var address, 24, cast<u32>(level));
+            slh_word(var address, 28, cast<u32>(index));
+            slh_hash(seed, address, pair[0..2 * n], var node_buffer_view[0..n]);
+        }
+    }
+    slh_copy(node_buffer_view[0..n], var root);
+    return;
+}
+
+fn slh_root_from_path(seed: []u8, var address: [32]u8, leaf: i64, height: i64, path: []u8, var root: []u8) -> void {
+    let n = std::mem::len(seed);
+    var pair_buffer = [64]u8{};
+    let pair = pair_buffer.as_mut_bytes();
+    for 0..height |level| {
+        let index = leaf >> level;
+        let side = (index & 1) * n;
+        let other = n - side;
+        slh_copy(root, var pair[side..side + n]);
+        slh_copy(path[level * n..(level + 1) * n], var pair[other..other + n]);
+        slh_word(var address, 24, cast<u32>(level + 1));
+        slh_word(var address, 28, cast<u32>(index >> 1));
+        slh_hash(seed, address, pair[0..2 * n], var root);
+    }
+    return;
+}
+
+fn slh_fors_bytes(p: SlhParameters) -> i64 {
+    return p.fors_trees * (p.fors_height + 1) * p.n;
+}
+
+fn slh_fors_index(digest: []u8, height: i64, tree: i64) -> i64 {
+    var value: i64 = 0;
+    for tree * height..(tree + 1) * height |bit| {
+        value = (value << 1) | cast<i64>((digest[bit / 8] >> cast<u8>(7 - bit % 8)) & 1);
+    }
+    return (tree << height) + value;
+}
+
+fn slh_fors_sign(p: SlhParameters, sk_seed: []u8, seed: []u8, digest: []u8, base: [32]u8, var sig: []u8, var out: []u8) -> void {
+    let n = p.n;
+    let height = p.fors_height;
+    let stride = (height + 1) * n;
+    var roots_buffer = [1120]u8{};
+    let roots = roots_buffer.as_mut_bytes();
+    var address = slh_address_copy(base);
+    address[19] = slh_fors_tree;
+    for 0..p.fors_trees |i| {
+        let index = slh_fors_index(digest, height, i);
+        slh_fors_secret(sk_seed, seed, address, index, var sig[i * stride..i * stride + n]);
+        slh_tree(sk_seed, seed, address, SlhTree::Fors, i << height, height, index, var sig[i * stride + n..(i + 1) * stride], var roots[i * n..(i + 1) * n]);
+    }
+    address[19] = slh_fors_roots;
+    slh_hash(seed, address, roots[0..p.fors_trees * n], var out);
+    return;
+}
+
+fn slh_fors_root(p: SlhParameters, seed: []u8, digest: []u8, base: [32]u8, sig: []u8, var out: []u8) -> void {
+    let n = p.n;
+    let height = p.fors_height;
+    let stride = (height + 1) * n;
+    var roots_buffer = [1120]u8{};
+    let roots = roots_buffer.as_mut_bytes();
+    for 0..p.fors_trees |i| {
+        let index = slh_fors_index(digest, height, i);
+        var address = slh_address_copy(base);
+        address[19] = slh_fors_tree;
+        slh_word(var address, 28, cast<u32>(index));
+        slh_hash(seed, address, sig[i * stride..i * stride + n], var roots[i * n..(i + 1) * n]);
+        slh_root_from_path(seed, var address, index, height, sig[i * stride + n..(i + 1) * stride], var roots[i * n..(i + 1) * n]);
+    }
+    var address = slh_address_copy(base);
+    address[19] = slh_fors_roots;
+    slh_hash(seed, address, roots[0..p.fors_trees * n], var out);
+    return;
+}
+
+struct SlhIndices {
+    tree: u64,
+    leaf: i64,
+}
+
+fn slh_read_be(bytes: []u8) -> u64 {
+    var number: u64 = 0;
+    for 0..std::mem::len(bytes) |i| {
+        number = (number << 8) | cast<u64>(bytes[i]);
+    }
+    return number;
+}
+
+fn slh_indices(p: SlhParameters, digest: []u8) -> SlhIndices {
+    let fors_bytes = (p.fors_height * p.fors_trees + 7) / 8;
+    let tree_bits = p.h - p.subtree_height;
+    let tree_end = fors_bytes + (tree_bits + 7) / 8;
+    let tree_mask = ((cast<u64>(0xffffffff) << 32) | cast<u64>(0xffffffff)) >> cast<u64>(64 - tree_bits);
+    let leaf_mask = (cast<u64>(1) << cast<u64>(p.subtree_height)) - 1;
+    return SlhIndices {
+        tree: slh_read_be(digest[fors_bytes..tree_end]) & tree_mask,
+        leaf: cast<i64>(slh_read_be(digest[tree_end..p.digest_bytes]) & leaf_mask),
+    };
+}
+
+fn slh_next_indices(indices: SlhIndices, height: i64) -> SlhIndices {
+    let leaf_mask = (cast<u64>(1) << cast<u64>(height)) - 1;
+    return SlhIndices { tree: indices.tree >> cast<u64>(height), leaf: cast<i64>(indices.tree & leaf_mask) };
+}
+
+fn slh_ht_sign(p: SlhParameters, sk_seed: []u8, seed: []u8, initial: SlhIndices, var root: []u8, var sig: []u8) -> void {
+    let wots_bytes = slh_wots_len(p.n) * p.n;
+    let stride = wots_bytes + p.subtree_height * p.n;
+    var indices = initial;
+    for 0..p.d |layer| {
+        let address = slh_address(layer, indices.tree);
+        let offset = layer * stride;
+        slh_wots_sign(sk_seed, seed, address, indices.leaf, root, var sig[offset..offset + wots_bytes]);
+        slh_tree(sk_seed, seed, address, SlhTree::Xmss, 0, p.subtree_height, indices.leaf, var sig[offset + wots_bytes..offset + stride], var root);
+        indices = slh_next_indices(indices, p.subtree_height);
+    }
+    return;
+}
+
+fn slh_ht_root(p: SlhParameters, seed: []u8, initial: SlhIndices, sig: []u8, var root: []u8) -> void {
+    let wots_bytes = slh_wots_len(p.n) * p.n;
+    let stride = wots_bytes + p.subtree_height * p.n;
+    var indices = initial;
+    var leaf_buffer = [32]u8{};
+    let leaf_buffer_view = leaf_buffer.as_mut_bytes();
+    for 0..p.d |layer| {
+        var address = slh_address(layer, indices.tree);
+        let offset = layer * stride;
+        slh_wots_pk_from_sig(seed, address, indices.leaf, root, sig[offset..offset + wots_bytes], var leaf_buffer_view[0..p.n]);
+        slh_copy(leaf_buffer_view[0..p.n], var root);
+        slh_type(var address, slh_tree_hash, 0);
+        slh_root_from_path(seed, var address, indices.leaf, p.subtree_height, sig[offset + wots_bytes..offset + stride], var root);
+        indices = slh_next_indices(indices, p.subtree_height);
+    }
+    return;
+}
+
+fn slh_absorb_message(var sponge: Shake, message: []u8, context: []u8) -> void {
+    var prefix = [2]u8{};
+    prefix[1] = cast<u8>(std::mem::len(context));
+    let view = prefix.as_mut_bytes();
+    sponge.absorb(view);
+    sponge.absorb(context);
+    sponge.absorb(message);
+    return;
+}
+
+fn slh_message_digest(randomizer: []u8, pk: []u8, message: []u8, context: []u8, var digest: []u8) -> void {
+    var sponge = new_shake256();
+    sponge.absorb(randomizer);
+    sponge.absorb(pk);
+    slh_absorb_message(var sponge, message, context);
+    sponge.squeeze(var digest);
+    sponge.wipe();
+    return;
+}
+
+fn slh_sign(p: SlhParameters, sk: []u8, message: []u8, context: []u8, opt_rand: []u8, var sig: []u8) -> void {
+    let n = p.n;
+    let sk_seed = sk[0..n];
+    let pk = sk[2 * n..4 * n];
+    let seed = pk[0..n];
+    var sponge = new_shake256();
+    sponge.absorb(sk[n..2 * n]);
+    sponge.absorb(opt_rand);
+    slh_absorb_message(var sponge, message, context);
+    sponge.squeeze(var sig[0..n]);
+    sponge.wipe();
+    var digest_buffer = [49]u8{};
+    let digest_buffer_view = digest_buffer.as_mut_bytes();
+    slh_message_digest(sig[0..n], pk, message, context, var digest_buffer_view[0..p.digest_bytes]);
+    let indices = slh_indices(p, digest_buffer_view[0..p.digest_bytes]);
+    var address = slh_address(0, indices.tree);
+    slh_word(var address, 20, cast<u32>(indices.leaf));
+    var root_buffer = [32]u8{};
+    let root_buffer_view = root_buffer.as_mut_bytes();
+    let fors_end = n + slh_fors_bytes(p);
+    slh_fors_sign(p, sk_seed, seed, digest_buffer_view[0..p.digest_bytes], address, var sig[n..fors_end], var root_buffer_view[0..n]);
+    slh_ht_sign(p, sk_seed, seed, indices, var root_buffer_view[0..n], var sig[fors_end..std::mem::len(sig)]);
+    return;
+}
