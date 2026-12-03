@@ -2,66 +2,17 @@ import std::array;
 import std::map;
 import std::mem;
 
-struct SinkUse {
-    block: i64,
-    multiple: bool,
-}
-
 struct SinkBlock {
     block: Block,
     parent: i64,
     barrier: i64,
 }
 
-fn read_only_leaf(module: Module, callee: Name) -> bool {
-    let name = name_text(module.names, callee);
-    let bytes = name.as_bytes();
-    let function = module.function_named(bytes) orelse return false;
-    var bi = 0;
-    while function_block_at(module, function, bi) |block| {
-        bi = bi + 1;
-        var index = 0;
-        while block_instr_at(module, block, index) |instr| {
-            index = index + 1;
-            if !is_pure_op(module.instr_op(instr)) {
-                return false;
-            }
-        }
-    }
-    return bi > 0;
-}
-
-fn sink_barrier(var scratch: mem::Region, module: Module, block: Block, var read_only: map::Map<i64, bool>) -> i64 {
-    var last = -1;
-    var index = 0;
-    while block_instr_at(module, block, index) |instr| {
-        let node = module.instrs.at(instr.node);
-        if node.op == Op::Call and is_empty(node.extern_abi) {
-            let id = name_id(node.operand);
-            let known = read_only.get(id);
-            var safe = false;
-            if known |cached| {
-                safe = cached;
-            } else {
-                safe = read_only_leaf(module, node.operand);
-                let _ = read_only.put(var scratch, id, safe);
-            }
-            if !safe {
-                last = index;
-            }
-        } else if !is_pure_op(node.op) {
-            last = index;
-        }
-        index = index + 1;
-    }
-    return last;
-}
-
 fn sink_index_projections_in(
     var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function,
     projections: map::Map<i64, bool>
 ) -> void {
-    var uses = map::new<i64, SinkUse>(var scratch);
+    var uses = map::new<i64, i64>(var scratch);
     var bi = 0;
     while function_block_at(module, function, bi) |block| {
         bi = bi + 1;
@@ -73,8 +24,8 @@ fn sink_index_projections_in(
             index = index + 1;
             let result = module.instr_result(instr);
             let id = name_id(result.name);
-            if projections.contains(id) and scalar_type(module, result.type_name) {
-                let _ = uses.put(var scratch, id, SinkUse { block: -1, multiple: false });
+            if projections.contains(id) and module.instr_op(instr) == Op::FieldRef {
+                let _ = uses.put(var scratch, id, -1);
             }
         }
     }
@@ -82,34 +33,20 @@ fn sink_index_projections_in(
         return;
     }
     var blocks = array::new<SinkBlock>(var scratch);
-    var positions = map::new<i64, i64>(var scratch);
-    var read_only = map::new<i64, bool>(var scratch);
+    let graph = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, graph);
+    let order = reverse_postorder(var scratch, module, function, graph);
+    let dom = build_dominator_tree_from_order(var scratch, graph.len(), order, preds);
     bi = 0;
     while function_block_at(module, function, bi) |block| {
-        let _ = positions.put(var scratch, name_id(module.block_name(block)), bi);
-        let barrier = sink_barrier(var scratch, module, block, var read_only);
-        blocks.push(var scratch, SinkBlock { block: block, parent: -1, barrier: barrier });
-        collect_sink_uses(var scratch, module, block, bi, var uses);
-        bi = bi + 1;
-    }
-    bi = 0;
-    while blocks.get(bi) |at| {
-        let term = module.block_terminator(at.block);
-        var edge = 0;
-        while term.successor(edge) |target| {
-            edge = edge + 1;
-            if positions.get(name_id(target)) |to| {
-                if to > 0 {
-                    if blocks.at_mut(to) |dest| {
-                        if dest.parent == -1 {
-                            dest.parent = bi;
-                        } else {
-                            dest.parent = -2;
-                        }
-                    }
-                }
+        var parent = -1;
+        if preds.at(bi) |incoming| {
+            if incoming.len() == 1 and bi != 0 {
+                parent = incoming.get_or_panic(0);
             }
         }
+        let barrier = collect_sink_uses(var scratch, module, graph, dom, block, bi, var uses);
+        blocks.push(var scratch, SinkBlock { block: block, parent: parent, barrier: barrier });
         bi = bi + 1;
     }
     var moves = map::new<i64, i64>(var scratch);
@@ -125,8 +62,9 @@ fn sink_index_projections_in(
                 }
                 let id = name_id(module.instr_result(instr).name);
                 let use = uses.get(id) orelse continue;
-                if sink_path(blocks, bi, use) {
-                    let _ = moves.put(var scratch, id, use.block);
+                let target = order.get(use) orelse continue;
+                if sink_path(blocks, dom, order, bi, target) |dest| {
+                    let _ = moves.put(var scratch, id, dest);
                 }
             }
         }
@@ -199,53 +137,69 @@ fn append_sink_instrs(var r: mem::Region, var output: array::Array<Instr>, inser
     return;
 }
 
-fn sink_path(blocks: array::Array<SinkBlock>, source: i64, use: SinkUse) -> bool {
-    if use.multiple or use.block <= source {
-        return false;
-    }
-    var parent = blocks.get_or_panic(use.block).parent;
-    var child = use.block;
-    while parent > source and parent < child {
-        let at = blocks.get_or_panic(parent);
-        if at.barrier >= 0 {
-            return false;
+fn sink_path(blocks: array::Array<SinkBlock>, dom: DominatorTree, order: array::Array<i64>, source: i64, target: i64) -> ?i64 {
+    var at = target;
+    var dest = target;
+    var budget = 16;
+    while at != source and budget > 0 {
+        budget = budget - 1;
+        let position = dom.place.get_or_panic(at);
+        let parent = order.get_or_panic(dom.idom.get_or_panic(position));
+        if at == parent {
+            return null;
         }
-        child = parent;
-        parent = at.parent;
+        if blocks.get_or_panic(at).parent != parent {
+            dest = parent;
+        }
+        if parent != source and blocks.get_or_panic(parent).barrier >= 0 {
+            dest = parent;
+        }
+        at = parent;
     }
-    return parent == source;
+    if at != source or dest == source {
+        return null;
+    }
+    return dest;
 }
 
-fn collect_sink_uses(var r: mem::Region, module: Module, block: Block, position: i64,
-    var uses: map::Map<i64, SinkUse>
-) -> void {
+fn collect_sink_uses(
+    var r: mem::Region, module: Module, graph: BlockIndex, dom: DominatorTree, block: Block,
+    position: i64, var uses: map::Map<i64, i64>
+) -> i64 {
+    var barrier = -1;
     var index = 0;
     while block_instr_at(module, block, index) |instr| {
+        if !is_pure_op(module.instr_op(instr)) {
+            barrier = index;
+        }
         index = index + 1;
         var slot = 0;
         while instr_read_at(module, instr, slot) |read| {
             slot = slot + 1;
-            record_sink_use(var r, var uses, read, position);
+            record_sink_use(var r, dom, var uses, read, position);
         }
         slot = 0;
         while phi_incoming_at(module, instr, slot) |incoming| {
             slot = slot + 1;
-            record_sink_use(var r, var uses, incoming.value, -2);
+            record_sink_use(var r, dom, var uses, incoming.value, graph.position_of(incoming.block) orelse -1);
         }
     }
     let term = module.block_terminator(block);
-    record_sink_use(var r, var uses, term.value, position);
-    record_sink_use(var r, var uses, term.cond, position);
-    return;
+    record_sink_use(var r, dom, var uses, term.value, position);
+    record_sink_use(var r, dom, var uses, term.cond, position);
+    return barrier;
 }
 
-fn record_sink_use(var r: mem::Region, var uses: map::Map<i64, SinkUse>, value: Value, position: i64) -> void {
+fn record_sink_use(var r: mem::Region, dom: DominatorTree, var uses: map::Map<i64, i64>, value: Value, position: i64) -> void {
     let id = name_id(value.name);
     let old = uses.get(id) orelse return;
-    if !old.multiple and old.block != position {
-        let _ = uses.put(var r, id, SinkUse {
-            block: position, multiple: position < 0 or old.block >= 0
-        });
+    let at = dom.place.get(position) orelse -1;
+    if at >= 0 and old != at {
+        var meet = at;
+        if old >= 0 {
+            meet = dom.meet(old, at);
+        }
+        let _ = uses.put(var r, id, meet);
     }
     return;
 }

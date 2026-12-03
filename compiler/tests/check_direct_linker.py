@@ -228,7 +228,7 @@ def verify_removed_backend(kizu, source, env):
                 raise RuntimeError(f"unexpected result for {command} {flag}: {result.stderr}")
 
 
-def verify_direct_fixture(kizu, env, root, windows, name, expected, bounds):
+def verify_direct_fixture(kizu, env, root, windows, name, expected, traps):
     source = REPO / "compiler/tests/fixtures" / f"{name}.kizu"
     for label, mode in (("default", []), ("optimized", ["--opt"]), ("debug", ["-g"])):
         program = root / (f"{name}-{label}" + (".exe" if windows else ""))
@@ -239,9 +239,10 @@ def verify_direct_fixture(kizu, env, root, windows, name, expected, bounds):
         normal = subprocess.run([program, "normal"], capture_output=True, text=True, check=True)
         if normal.stdout != expected:
             raise RuntimeError(f"unexpected {name} output: {normal.stdout!r}")
-        trapped = subprocess.run([program, "one", "two"], capture_output=True, text=True)
-        if trapped.returncode == 0 or "index out of bounds" not in trapped.stderr or bounds not in trapped.stderr:
-            raise RuntimeError(f"unexpected {name} trap: {trapped.stderr!r}")
+        for args, bounds in traps:
+            trapped = subprocess.run([program, *args], capture_output=True, text=True)
+            if trapped.returncode == 0 or "index out of bounds" not in trapped.stderr or bounds not in trapped.stderr:
+                raise RuntimeError(f"unexpected {name} trap: {trapped.stderr!r}")
 
 
 def verify(kizu, cross_windows):
@@ -324,11 +325,15 @@ def verify(kizu, cross_windows):
             verify_stdio([str(stdio)], env)
             verify_direct_fixture(
                 kizu, env, root, windows, "direct_integer_loop", "integer loop ok\n",
-                "index is 4, length is 4",
+                ((("one", "two"), "index is 4, length is 4"),),
             )
             verify_direct_fixture(
                 kizu, env, root, windows, "direct_recursive_aggregate", "recursive aggregate ok\n",
-                "index is 3, length is 3",
+                ((("one", "two"), "index is 3, length is 3"),),
+            )
+            verify_direct_fixture(
+                kizu, env, root, windows, "snapshot_projection", "snapshot projection ok\n",
+                (((), "index is -1, length is 1"), (("one", "two"), "index is 1, length is 1")),
             )
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
