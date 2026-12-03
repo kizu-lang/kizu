@@ -399,6 +399,70 @@ fn convert_float_diamonds(var mem_r: mem::Region, var func: MFunction, arch: Arc
     return changed;
 }
 
+fn join_float_select_edges(var mem_r: mem::Region, var func: MFunction) -> void {
+    var predecessors = array::with_capacity<i64>(var mem_r, func.blocks.len());
+    for 0..func.blocks.len() |_id| {
+        predecessors.push(var mem_r, 0);
+    }
+    for 0..func.blocks.len() |id| {
+        for 0..2 |edge| {
+            let next = func.successor(id, edge);
+            if next >= 0 {
+                bump(var predecessors, next);
+            }
+        }
+    }
+    var copied = array::new<MInst>(var mem_r);
+    for 0..func.blocks.len() |id| {
+        while true {
+            var next = -1;
+            var cold = false;
+            if func.blocks.at(id) |block| {
+                let last = block.insts.get(block.insts.len() - 1) orelse break;
+                next = block.succ0;
+                cold = block.cold;
+                if block.term != Term::Jump or last.op != MOp::FSelect or next <= id or predecessors.get_or_panic(next) != 1 {
+                    break;
+                }
+            }
+            var term = Term::Open;
+            var cond = Cond::Eq;
+            var treg = reg_none();
+            var first = -1;
+            var second = -1;
+            var location: u32 = 0;
+            if func.blocks.at(next) |target| {
+                let cmp = target.insts.get(0) orelse break;
+                if cmp.op != MOp::FCmp or target.cold != cold {
+                    break;
+                }
+                copied.clear(mem::page_allocator());
+                for 0..target.insts.len() |index| {
+                    copied.push(var mem_r, target.insts.get_or_panic(index));
+                }
+                term = target.term;
+                cond = target.cond;
+                treg = target.treg;
+                first = target.succ0;
+                second = target.succ1;
+                location = target.loc_id;
+            }
+            if func.blocks.at_mut(id) |source| {
+                source.loc_id = location;
+                for 0..copied.len() |index| {
+                    source.insts.push(var mem_r, copied.get_or_panic(index));
+                }
+            }
+            func.end(id, term, cond, treg, first, second);
+            if func.blocks.at_mut(next) |target| {
+                target.insts.clear(mem::page_allocator());
+            }
+            func.end(next, Term::Open, Cond::Eq, reg_none(), -1, -1);
+        }
+    }
+    return;
+}
+
 fn duplicate_tails(var mem_r: mem::Region, var func: MFunction) -> void {
     var copied = array::new<MInst>(var mem_r);
     var block_id = 0;
@@ -838,16 +902,40 @@ struct DisplacedBase {
 }
 
 fn has_acyclic_control_flow(var mem_r: mem::Region, func: MFunction) -> bool {
-    var order = array::new<i64>(var mem_r);
-    reverse_postorder(var mem_r, func, var order);
-    var place = array::new<i64>(var mem_r);
-    for 0..func.blocks.len() |_id| {
-        place.push(var mem_r, -1);
+    let count = func.blocks.len();
+    if count == 0 {
+        return true;
     }
-    for 0..order.len() |index| {
-        place[order.get_or_panic(index)] = index;
+    var next_edge = array::with_capacity<i64>(var mem_r, count);
+    for 0..count |_index| {
+        next_edge.push(var mem_r, -1);
     }
-    return !has_rpo_backedge(func, order, place);
+    var stack = array::new<i64>(var mem_r);
+    stack.push(var mem_r, 0);
+    next_edge[0] = 0;
+    while stack.get(stack.len() - 1) |block| {
+        let edge = next_edge.get_or_panic(block);
+        if edge == 2 {
+            next_edge[block] = 3;
+            let _ = stack.pop();
+            continue;
+        }
+        next_edge[block] = edge + 1;
+        let target = func.successor(block, edge);
+        if target < 0 {
+            continue;
+        }
+        let visited = next_edge.get_or_panic(target);
+        if visited == 3 {
+            continue;
+        }
+        if visited >= 0 {
+            return false;
+        }
+        next_edge[target] = 0;
+        stack.push(var mem_r, target);
+    }
+    return true;
 }
 
 fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
@@ -860,7 +948,7 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
     var def_count = array::new<i64>(var mem_r);
     var def_block = array::new<i64>(var mem_r);
     var def_pos = array::new<i64>(var mem_r);
-    let cross_block = arch == Arch::Amd64 and func.extended_args and has_acyclic_control_flow(var mem_r, func);
+    let cross_block = (arch == Arch::Arm64 or (arch == Arch::Amd64 and func.extended_args)) and has_acyclic_control_flow(var mem_r, func);
     var addresses = array::new<DisplacedBase>(var mem_r);
     if cross_block {
         for 0..nv |_index| {
@@ -2846,6 +2934,9 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     if collapsed_cases or selected_floats {
         clear_unreachable(var mem_r, var func);
     }
+    if selected_floats and arch == Arch::Arm64 {
+        join_float_select_edges(var mem_r, var func);
+    }
     duplicate_tails(var mem_r, var func);
     if fold_constant_branches(var func) {
         clear_unreachable(var mem_r, var func);
@@ -3961,9 +4052,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                     if !float_hot and !block.ends_with_call_trap(inst_index - 1) {
                         cold_calls.push(var mem_r, k);
                     }
-                    for 0..8 |r| {
-                        bits = bits | (3 << (2 * (1 + r)));
-                    }
+                    bits = bits | 0x3FFFC;
                 }
                 if use_arg_float_regs and (inst.op == MOp::FArg or inst.op == MOp::FRet) {
                     use_arg_float_regs = false;
