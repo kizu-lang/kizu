@@ -25,6 +25,7 @@ struct CalleeShape {
     external_calls: i64,
     other_calls: bool,
     scalar_ref_write: bool,
+    wraps_scalar_ref_write: bool,
     eligible: bool,
 }
 
@@ -50,6 +51,10 @@ fn inline_calls_in_region(
         if promote_fields and scalar_helper_budget(shape) and has_mutable_struct_parameter(module, function) {
             shape.scalar_ref_write = has_scalar_ref_write(module, function);
             field_helpers = field_helpers or shape.scalar_ref_write;
+        }
+        if promote_fields and field_helpers and shape.eligible and shape.other_calls and
+            shape.size <= inline_limit() and inline_block_count(module, function) > 1 {
+            shape.wraps_scalar_ref_write = wraps_scalar_helper(module, function, shapes);
         }
         let _ = shapes.put(var r, name_id(module.function_name(function)), shape);
     }
@@ -194,14 +199,20 @@ fn inline_into(
     let has_loop_sites = loop_blocks.len() > 0;
     var block_index = 0;
     var continuation_in_loop = false;
+    var wrapper_end = 0;
     while inline_block_at(module, function, block_index) |block| {
-        let in_loop = has_loop_sites and (continuation_in_loop or loop_blocks.contains(name_id(module.block_name(block))));
+        let in_wrapper = block_index < wrapper_end;
+        let in_loop = has_loop_sites and (in_wrapper or continuation_in_loop or loop_blocks.contains(name_id(module.block_name(block))));
         continuation_in_loop = false;
         var advance = 1;
         var instr_index = 0;
         var split = false;
         while inline_instr_at(module, block, instr_index) |call| {
             if module.instr_op(call) != Op::Call {
+                instr_index = instr_index + 1;
+                continue;
+            }
+            if in_wrapper and !scalar_helper_call(module, call, shapes) {
                 instr_index = instr_index + 1;
                 continue;
             }
@@ -226,6 +237,12 @@ fn inline_into(
                         advance = split_at_inlined_call(var r, var site_r, var module, function, block_index, instr_index, callee, copier, var results, var constants);
                         split = true;
                         continuation_in_loop = in_loop;
+                        if in_wrapper {
+                            wrapper_end = wrapper_end + advance;
+                        } else if in_loop and known_shape(module, shapes, callee).wraps_scalar_ref_write {
+                            wrapper_end = block_index + advance;
+                            advance = 1;
+                        }
                     }
                 }
             } else {
@@ -259,7 +276,7 @@ fn inline_loop_sites(
             let node = module.instrs.at(instr.node);
             if node.op == Op::Call {
                 if shapes.get(name_id(node.operand)) |shape| {
-                    if shape.scalar_ref_write {
+                    if shape.scalar_ref_write or shape.wraps_scalar_ref_write {
                         let _ = sites.put(var r, name_id(module.block_name(block)), index - 1);
                         break;
                     }
@@ -336,6 +353,38 @@ fn leading_inline_site(
         pos = blocks.position_of(target) orelse return null;
     }
     return null;
+}
+
+fn scalar_helper_call(module: Module, call: Instr, shapes: map::Map<i64, CalleeShape>) -> bool {
+    let node = module.instrs.at(call.node);
+    if node.op != Op::Call or !is_empty(node.extern_abi) {
+        return false;
+    }
+    let shape = shapes.get(name_id(node.operand)) orelse return false;
+    return shape.scalar_ref_write;
+}
+
+fn wraps_scalar_helper(module: Module, function: Function, shapes: map::Map<i64, CalleeShape>) -> bool {
+    var found = false;
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::CallIndirect {
+                return false;
+            }
+            if node.op == Op::Call and is_empty(node.extern_abi) {
+                if found or !scalar_helper_call(module, instr, shapes) {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    return found;
 }
 
 fn scalar_helper_budget(shape: CalleeShape) -> bool {
@@ -770,7 +819,7 @@ fn known_shape(module: Module, shapes: map::Map<i64, CalleeShape>, callee: Funct
 
 fn callee_shape(module: Module, callee: Function) -> CalleeShape {
     var shape = CalleeShape {
-        size: 0, calls: false, external_calls: 0, other_calls: false, scalar_ref_write: false, eligible: false
+        size: 0, calls: false, external_calls: 0, other_calls: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
     };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
