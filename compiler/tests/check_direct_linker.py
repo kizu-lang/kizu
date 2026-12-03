@@ -227,6 +227,27 @@ def verify_removed_backend(kizu, source, env):
             if result.returncode != 1 or diagnostic not in result.stderr:
                 raise RuntimeError(f"unexpected result for {command} {flag}: {result.stderr}")
 
+
+def verify_integer_loop(kizu, env, root, windows):
+    source = REPO / "compiler/tests/fixtures/direct_integer_loop.kizu"
+    for name, mode in (("optimized", "--opt"), ("debug", "-g")):
+        program = root / (f"integer-loop-{name}" + (".exe" if windows else ""))
+        subprocess.run(
+            [kizu, "build", "--target", "native", mode, "-o", program, source],
+            env=env, check=True,
+        )
+        normal = subprocess.run([program, "normal"], capture_output=True, text=True, check=True)
+        if normal.stdout != "integer loop ok\n":
+            raise RuntimeError(f"unexpected integer loop output: {normal.stdout!r}")
+        trapped = subprocess.run([program, "no", "sentinel"], capture_output=True, text=True)
+        if (
+            trapped.returncode == 0
+            or "index out of bounds" not in trapped.stderr
+            or "index is 4, length is 4" not in trapped.stderr
+        ):
+            raise RuntimeError(f"unexpected integer loop trap: {trapped.stderr!r}")
+
+
 def verify(kizu, cross_windows):
     host = platform.system()
     windows = host == "Windows" or cross_windows
@@ -305,6 +326,7 @@ def verify(kizu, cross_windows):
         )
         if not cross_windows:
             verify_stdio([str(stdio)], env)
+            verify_integer_loop(kizu, env, root, windows)
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
     print("direct platform linker: ok")

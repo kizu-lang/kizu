@@ -2663,6 +2663,38 @@ fn place_loop_test_after_latch(func: MFunction, cold: array::Array<bool>, depth:
     return;
 }
 
+fn prefer_hot_branches(var func: MFunction, order: array::Array<i64>, cold: array::Array<bool>, depth: array::Array<i64>) -> void {
+    for 0..order.len() |i| {
+        let id = order.get_or_panic(i);
+        let taken = func.successor(id, 0);
+        let other = func.successor(id, 1);
+        let following = order.get(i + 1) orelse -1;
+        if taken < 0 or other < 0 or taken == following or other == following {
+            continue;
+        }
+        let cold_taken = cold.get(taken) orelse false;
+        let cold_other = cold.get(other) orelse false;
+        let exits_loop = (depth.get(taken) orelse 0) < (depth.get(id) orelse 0) and
+            (depth.get(other) orelse 0) >= (depth.get(id) orelse 0);
+        if !cold_other and (cold_taken or exits_loop) {
+            if func.blocks.at_mut(id) |block| {
+                if block.term == Term::Flags {
+                    block.cond = invert(block.cond);
+                } else if block.term == Term::Zero {
+                    block.term = Term::NonZero;
+                } else if block.term == Term::NonZero {
+                    block.term = Term::Zero;
+                } else {
+                    continue;
+                }
+                block.succ0 = other;
+                block.succ1 = taken;
+            }
+        }
+    }
+    return;
+}
+
 fn cold_exit_chain(func: MFunction, cold: array::Array<bool>, order: array::Array<i64>, start: i64, end: i64) -> bool {
     for start..end |pos| {
         let block = order.get_or_panic(pos);
@@ -2915,6 +2947,7 @@ fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
     var result = allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp, split_float_calls);
     result.split_entry = split_entry;
     place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
+    prefer_hot_branches(var func, result.order, cold_flags, allocation_depth);
     return move result;
 }
 
@@ -3004,14 +3037,45 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
             remove_dead(var mem_r, var func);
         }
         sink_lea_to_csel(var mem_r, var func);
-        if fold_local_multiply_immediates(var func) {
+        if fold_multiply_immediates(var mem_r, var func) {
             remove_dead(var mem_r, var func);
         }
     }
     return split_float_calls;
 }
 
-fn fold_local_multiply_immediates(var func: MFunction) -> bool {
+fn entry_immediates(var mem_r: mem::Region, func: MFunction) -> array::Array<i64> {
+    let unavailable = 2147483648;
+    var values = array::with_capacity<i64>(var mem_r, func.vregs);
+    for 0..func.vregs |_index| {
+        values.push(var mem_r, unavailable);
+    }
+    var writes = array::new<i64>(var mem_r);
+    var block_id = 0;
+    while func.blocks.at(block_id) |block| {
+        var index = 0;
+        while block.insts.get(index) |inst| {
+            index = index + 1;
+            defs(inst, var writes, var mem_r, func.copies);
+            for 0..writes.len() |i| {
+                let reg = writes.get_or_panic(i);
+                if is_vreg(reg) {
+                    let id = reg - first_vreg();
+                    if block_id == 0 and values.get_or_panic(id) == unavailable and inst.op == MOp::MovImm and fits_i32(inst.imm) {
+                        values[id] = inst.imm;
+                    } else {
+                        values[id] = unavailable + 1;
+                    }
+                }
+            }
+        }
+        block_id = block_id + 1;
+    }
+    return move values;
+}
+
+fn fold_multiply_immediates(var mem_r: mem::Region, var func: MFunction) -> bool {
+    let entry = entry_immediates(var mem_r, func);
     var changed = false;
     var id = 0;
     while func.blocks.at_mut(id) |block| {
@@ -3019,8 +3083,22 @@ fn fold_local_multiply_immediates(var func: MFunction) -> bool {
         var index = 0;
         while block.insts.get(index) |inst| {
             index = index + 1;
-            if inst.op != MOp::MAdd or !is_vreg(inst.rn) or !is_vreg(inst.rm) {
+            if (inst.op != MOp::Mul and inst.op != MOp::MAdd and inst.op != MOp::MSub) or
+                !is_vreg(inst.rn) or !is_vreg(inst.rm) or inst.rn == inst.rm {
                 continue;
+            }
+            if id > 1 {
+                let right = entry.get_or_panic(inst.rm - first_vreg());
+                let left = entry.get_or_panic(inst.rn - first_vreg());
+                if fits_i32(right) or fits_i32(left) {
+                    var folded = inst;
+                    folded.rn = if fits_i32(right) { inst.rn } else { inst.rm };
+                    folded.rm = reg_imm();
+                    folded.imm = if fits_i32(right) { right } else { left };
+                    block.insts[index - 1] = folded;
+                    changed = true;
+                    continue;
+                }
             }
             var left = inst.rn;
             var right = inst.rm;
