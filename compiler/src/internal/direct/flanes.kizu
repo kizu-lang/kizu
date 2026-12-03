@@ -21,6 +21,7 @@ struct FVal {
 
 enum FForm {
     Bin,
+    Sqrt,
     Cvt,
     Load,
 }
@@ -174,9 +175,15 @@ fn is_number(tables: Tables, value: i64) -> bool {
     return held.kind != FKind::Index;
 }
 
-fn (var self: Selector) plan_float_lanes(var mem_r: mem::Region, module: ir::Module, var plan: Plan, var tables: Tables) -> bool {
+fn (var self: Selector) plan_float_lanes(var mem_r: mem::Region, module: ir::Module, var plan: Plan, var tables: Tables, packed_edge: bool) -> bool {
     if self.plan_float_body(var mem_r, module, var plan, var tables) {
-        if self.plan_float_pool(var mem_r, var plan, var tables) {
+        if tables.loads.len() > 0 and packed_profitable(tables) {
+            plan.copies = 2;
+            plan.lanes = true;
+            plan.packed_float = true;
+            return true;
+        }
+        if !packed_edge and !is_x86(self.arch) and self.plan_float_pool(var mem_r, var plan, var tables) {
             plan.lanes = true;
             return true;
         }
@@ -186,6 +193,37 @@ fn (var self: Selector) plan_float_lanes(var mem_r: mem::Region, module: ir::Mod
     plan.array = ir::empty_value();
     plan.elem = 0;
     return false;
+}
+
+fn unused_float_setup(module: ir::Module, node: ir::InstrNode) -> bool {
+    return node.op == ir::Op::Cast or node.op == ir::Op::SliceLen or
+        (node.op == ir::Op::Binary and module.names.is(node.result.type_name, "bool"));
+}
+
+fn (self: Selector) ignore_unused_float_setup(var mem_r: mem::Region, module: ir::Module, var tables: Tables) -> void {
+    var dead_reads = map::new<i64, i64>(var mem_r);
+    var body_index = tables.body.len();
+    while body_index > 0 {
+        body_index = body_index - 1;
+        let mir = tables.body.get_or_panic(body_index);
+        let block = self.ir_blocks.get_or_panic(mir);
+        let block_node = module.blocks.at(block.node);
+        var index = block_node.instrs.len();
+        while index > 0 {
+            index = index - 1;
+            let node = module.instrs.at(block_node.instrs.get_or_panic(index).node);
+            if !unused_float_setup(module, node) or
+                self.uses(node.result.name) != (dead_reads.get(ir::name_id(node.result.name)) orelse 0) {
+                continue;
+            }
+            set_role(var mem_r, var tables, node.result.name, Role::Dead);
+            for 0..node.args.len() |arg_index| {
+                let id = ir::name_id(node.args.get_or_panic(arg_index).name);
+                let _ = dead_reads.put(var mem_r, id, (dead_reads.get(id) orelse 0) + 1);
+            }
+        }
+    }
+    return;
 }
 
 fn (var self: Selector) plan_float_body(var mem_r: mem::Region, module: ir::Module, var plan: Plan, var tables: Tables) -> bool {
@@ -204,6 +242,12 @@ fn (var self: Selector) plan_float_body(var mem_r: mem::Region, module: ir::Modu
             if node.fields.len() > 0 or node.cleanups.len() > 0 {
                 return false;
             }
+            if node.op == ir::Op::SliceLen and role_of(tables, node.result.name) != Role::Dead {
+                self.ignore_unused_float_setup(var mem_r, module, var tables);
+            }
+            if role_of(tables, node.result.name) == Role::Dead {
+                continue;
+            }
             match node.op {
                 Const => {
                     if !self.plan_const(var mem_r, module, node, var tables) {
@@ -219,6 +263,18 @@ fn (var self: Selector) plan_float_body(var mem_r: mem::Region, module: ir::Modu
                     if !self.plan_float_load(var mem_r, module, node, true, var plan, var tables) {
                         return false;
                     }
+                },
+                FloatSqrt => {
+                    let source = node.args.get(0) orelse return false;
+                    if !is_double(module, source.type_name) or !is_double(module, node.result.type_name) {
+                        return false;
+                    }
+                    let value = self.caller_fval(var mem_r, var tables, source.name);
+                    if !is_number(tables, value) {
+                        return false;
+                    }
+                    let made = add_fop(var mem_r, var tables, FForm::Sqrt, 0, value, -1);
+                    bind_fval(var mem_r, var tables.fnames, node.result.name, made);
                 },
                 Cast => {
                     if inner_uses(tables, node.result.name) == 0 and !ir::same_name(node.result.name, plan.inc) {
@@ -440,6 +496,16 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
             bind_fval(var mem_r, var scope, inner.result.name, value);
             continue;
         }
+        if inner.op == ir::Op::FloatSqrt {
+            let source = inner.args.get(0) orelse return false;
+            let value = fval_of(scope, source.name);
+            if value < 0 or !is_double(module, source.type_name) {
+                return false;
+            }
+            let made = add_fop(var mem_r, var tables, FForm::Sqrt, 0, value, -1);
+            bind_fval(var mem_r, var scope, inner.result.name, made);
+            continue;
+        }
         if inner.op != ir::Op::Binary {
             return false;
         }
@@ -462,11 +528,29 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
     return true;
 }
 
+fn packed_profitable(tables: Tables) -> bool {
+    for 0..tables.fvals.len() |index| {
+        if tables.fvals.get_or_panic(index).kind == FKind::Index {
+            return false;
+        }
+    }
+    for 0..tables.fops.len() |index| {
+        let op = tables.fops.get_or_panic(index);
+        if op.form == FForm::Sqrt or (op.form == FForm::Bin and op.kind == float_div()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn (var self: Selector) plan_float_pool(var mem_r: mem::Region, var plan: Plan, var tables: Tables) -> bool {
     var busy = array::new<bool>(var mem_r);
     var index = 0;
     while tables.fops.get(index) |op| {
         index = index + 1;
+        if op.form == FForm::Sqrt {
+            return false;
+        }
         if op.form == FForm::Load {
             take_slot(var mem_r, var tables, var busy, op.dst);
         }
@@ -588,6 +672,9 @@ fn (var self: Selector) emit_float_lanes(var mem_r: mem::Region, module: ir::Mod
         at.imm = 3;
         self.inst(var mem_r, at);
         ptrs.push(var mem_r, ptr);
+    }
+    if plan.packed_float {
+        return self.emit_packed_float_loop(var mem_r, plan, tables, ptrs, k, count);
     }
     var counter = 0 - 1;
     let end = self.func.new_vreg();
@@ -811,4 +898,107 @@ fn (var self: Selector) fold_lane(var mem_r: mem::Region, acc: FAcc, reg: i64, x
         return self.lane_inst(var mem_r, MOp::VFScalar, acc.kind, reg, x, reg);
     }
     return self.lane_inst(var mem_r, MOp::VFScalar, acc.kind, reg, reg, x);
+}
+
+fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Plan, tables: Tables, ptrs: array::Array<i64>, k: i64, count: i64) -> void {
+    let first = ptrs.get_or_panic(0);
+    let end = self.func.new_vreg();
+    var past = blank(MOp::AddShift);
+    past.rd = end;
+    past.rn = first;
+    past.rm = count;
+    past.imm = 3;
+    self.inst(var mem_r, past);
+    var regs = array::new<i64>(var mem_r);
+    for 0..tables.fvals.len() |index| {
+        let value = tables.fvals.get_or_panic(index);
+        var reg = reg_none();
+        if value.kind == FKind::Uniform {
+            let scalar = self.func.new_vreg();
+            if value.constant {
+                self.mov_imm(var mem_r, scalar, value.bits);
+            } else {
+                self.mov(var mem_r, scalar, self.val(value.name).reg);
+            }
+            reg = self.func.new_vector(var mem_r);
+            var pack = blank(MOp::PackF64);
+            pack.rd = reg;
+            pack.rn = scalar;
+            pack.rm = scalar;
+            self.inst(var mem_r, pack);
+        }
+        for 0..plan.copies |_copy| {
+            regs.push(var mem_r, reg);
+        }
+    }
+    var sums = array::new<i64>(var mem_r);
+    for 0..tables.faccs.len() |index| {
+        let acc = tables.faccs.get_or_panic(index);
+        let sum = self.func.new_vreg();
+        self.mov(var mem_r, sum, self.val(acc.phi).reg);
+        sums.push(var mem_r, sum);
+    }
+    let body = self.new_vector_block(var mem_r);
+    let exit = self.new_vector_block(var mem_r);
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), body, -1);
+    self.start_block(body);
+    for 0..tables.fops.len() |index| {
+        let op = tables.fops.get_or_panic(index);
+        for 0..plan.copies |u| {
+            let result = self.func.new_vector(var mem_r);
+            regs[op.dst * plan.copies + u] = result;
+            var inst = blank(MOp::PackedLoadF64);
+            inst.rd = result;
+            inst.width = 16;
+            if op.form == FForm::Load {
+                inst.rn = ptrs.get_or_panic(op.a);
+                inst.imm = 16 * u;
+            } else {
+                inst.rn = regs.get_or_panic(op.a * plan.copies + u);
+                if op.form == FForm::Sqrt {
+                    inst.op = MOp::PackedFSqrt;
+                } else {
+                    inst.op = MOp::PackedFBin;
+                    inst.rm = regs.get_or_panic(op.b * plan.copies + u);
+                    inst.imm = op.kind;
+                }
+            }
+            self.inst(var mem_r, inst);
+        }
+    }
+    for 0..ptrs.len() |index| {
+        let ptr = ptrs.get_or_panic(index);
+        self.op_imm(var mem_r, MOp::AddImm, ptr, ptr, 16 * plan.copies);
+    }
+    for 0..plan.copies |u| {
+        for 0..2 |lane| {
+            for 0..tables.faccs.len() |index| {
+                let acc = tables.faccs.get_or_panic(index);
+                let sum = sums.get_or_panic(index);
+                let vector = regs.get_or_panic(acc.x * plan.copies + u);
+                var scalar = vector;
+                if lane != 0 {
+                    scalar = self.func.new_vreg();
+                    var extract = blank(MOp::ExtractF64);
+                    extract.rd = scalar;
+                    extract.rn = vector;
+                    extract.imm = lane;
+                    self.inst(var mem_r, extract);
+                }
+                let lhs = if acc.x_first { scalar } else { sum };
+                let rhs = if acc.x_first { sum } else { scalar };
+                self.float_op(var mem_r, MOp::FBin, acc.kind, 8, sum, lhs, rhs);
+            }
+        }
+    }
+    self.op3(var mem_r, MOp::Cmp, reg_none(), first, end);
+    self.func.end(self.current, Term::Flags, Cond::Lo, reg_none(), body, exit);
+    self.start_block(exit);
+    for 0..tables.faccs.len() |index| {
+        let acc = tables.faccs.get_or_panic(index);
+        self.mov(var mem_r, self.val(acc.phi).reg, sums.get_or_panic(index));
+    }
+    self.op3(var mem_r, MOp::Add, k, k, count);
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), plan.header, -1);
+    return;
 }

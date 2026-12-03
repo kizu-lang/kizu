@@ -245,6 +245,42 @@ def verify_direct_fixture(kizu, env, root, windows, name, expected, traps):
                 raise RuntimeError(f"unexpected {name} trap: {trapped.stderr!r}")
 
 
+
+def verify_packed_call(kizu, root, host, env):
+    if host == "Windows":
+        architecture, cc = "WINDOWS", "x86_64-w64-mingw32-clang"
+    elif platform.machine() in {"aarch64", "arm64"}:
+        architecture, cc = ("DARWIN" if host == "Darwin" else "ARM"), "cc"
+    elif platform.machine() == "x86_64" and host == "Linux":
+        architecture, cc = "X86", "cc"
+    else:
+        return
+    source = root / "packed.c"
+    source.write_text(
+        "#include <stdint.h>\n"
+        "extern uint64_t packed_call_test(void);\n"
+        "int main(void) { return packed_call_test() != 0; }\n",
+        encoding="utf-8",
+    )
+    obj = root / ("packed.obj" if host == "Windows" else "packed.o")
+    exe = root / ("packed.exe" if host == "Windows" else "packed")
+    compiler = root / "compiler"
+    compiler.mkdir()
+    shutil.copy2(REPO / "compiler/kizu.toml", compiler)
+    shutil.copytree(
+        REPO / "compiler/src", compiler / "src",
+        ignore=lambda _, files: [file for file in files
+                                 if file.endswith("_test.kizu") and file != "packed_test.kizu"],
+    )
+    shutil.copytree(REPO / "compiler/runtime", compiler / "runtime")
+    subprocess.run(
+        [kizu, "test", compiler], cwd=REPO,
+        env=env | {f"KIZU_PACKED_CALL_{architecture}": str(obj)}, check=True,
+    )
+    subprocess.run([cc, source, obj, "-o", exe], check=True)
+    subprocess.run([exe], check=True)
+
+
 def verify(kizu, cross_windows):
     host = platform.system()
     windows = host == "Windows" or cross_windows
@@ -339,8 +375,14 @@ def verify(kizu, cross_windows):
                 kizu, env, root, windows, "direct_float_literals", "float literals ok\n",
                 ((("one", "two"), "index is 2, length is 2"),),
             )
+            verify_direct_fixture(
+                kizu, env, root, windows, "direct_float_lanes", "float lanes ok\n",
+                ((("one", "two"), "index is 7, length is 7"),),
+            )
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
+        if not cross_windows:
+            verify_packed_call(kizu, root, host, env | {"PATH": os.environ["PATH"]})
     print("direct platform linker: ok")
 
 
@@ -348,5 +390,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("kizu", type=Path)
     parser.add_argument("--cross-windows", action="store_true")
+    parser.add_argument("--packed-only", action="store_true")
     args = parser.parse_args()
-    verify(str(args.kizu.resolve()), args.cross_windows)
+    kizu = str(args.kizu.resolve())
+    if args.packed_only:
+        with tempfile.TemporaryDirectory(prefix="kizu-packed-") as scratch:
+            verify_packed_call(kizu, Path(scratch), platform.system(), os.environ)
+    else:
+        verify(kizu, args.cross_windows)

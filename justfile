@@ -16,6 +16,7 @@ stage1:
 # Run the full commit gate.
 check:
     pre-commit run --all-files
+    python3 compiler/tests/check_direct_linker.py {{kizu}} --packed-only
 
 # Install VSCode extension dependencies.
 vscode-extension-install:

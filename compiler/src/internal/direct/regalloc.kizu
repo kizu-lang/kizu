@@ -1507,7 +1507,8 @@ fn spill_place(var mem_r: mem::Region, var func: MFunction, remat: array::Array<
     if remat.get_or_panic(v).op != MOp::Trap {
         return 0 - 2;
     }
-    return func.add_slot(var mem_r, 8, 8);
+    let size = if is_wide(func.wide_regs, v + first_vreg()) { 16 } else { 8 };
+    return func.add_slot(var mem_r, size, size);
 }
 
 fn hoist_constants(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
@@ -4359,6 +4360,7 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     let positions = 2 * count + 2;
     var cold_calls = array::new<i64>(var mem_r);
     var use_arg_float_regs = !is_x86(arch);
+    let has_wide = func.wide_regs.len() > 0;
     var index_marks = array::new<i64>(var mem_r);
     index_marks.reserve(var mem_r, count);
     order_index = 0;
@@ -4383,6 +4385,9 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                         cold_calls.push(var mem_r, k);
                     }
                     bits = bits | 0x3FFFC;
+                    if has_wide {
+                        bits = bits | (2 << 22);
+                    }
                 }
                 if use_arg_float_regs and (inst.op == MOp::FArg or inst.op == MOp::FRet) {
                     use_arg_float_regs = false;
@@ -4396,7 +4401,8 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         }
         index_marks.push(var mem_r, 0);
     }
-    var marks = build_marks(var mem_r, index_marks, if split_float_calls { 11 } else { 10 });
+    let mark_rows = if has_wide { 12 } else if split_float_calls { 11 } else { 10 };
+    var marks = build_marks(var mem_r, index_marks, mark_rows);
     var def_block = array::new<i64>(var mem_r);
     var global_of = array::new<i64>(var mem_r);
     for 0..nv |_index| {
@@ -4741,7 +4747,9 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
     for 0..nv |v| {
         let row = if split_float_calls and float.get_or_panic(v) { 10 } else { 0 };
         var crosses = ranges.first.get_or_panic(v) >= 0 and marks.spans(ranges, v, row);
-        if arch == Arch::Arm64 and float.get_or_panic(v) and !crosses {
+        if has_wide and is_wide(func.wide_regs, v + first_vreg()) {
+            crosses = ranges.first.get_or_panic(v) >= 0 and (marks.spans(ranges, v, 11) or (arch == Arch::Arm64 and marks.spans(ranges, v, 9)));
+        } else if arch == Arch::Arm64 and float.get_or_panic(v) and !crosses {
             crosses = ranges.first.get_or_panic(v) >= 0 and marks.spans(ranges, v, 9);
         }
         crosses_call.push(var mem_r, crosses);
@@ -4825,6 +4833,11 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
         }
         let first_to = ranges.seg_to.get_or_panic(ranges.first.get_or_panic(v));
         let crosses = crosses_call.get_or_panic(v);
+        let wide = has_wide and is_wide(func.wide_regs, v + first_vreg());
+        if wide and crosses and arch != Arch::Amd64Windows {
+            spill[v] = spill_place(var mem_r, var func, remat, v);
+            continue;
+        }
         let wants_float = float.get_or_panic(v) and !(crosses and float_callee_saved_end(arch) == first_float_reg());
         candidates.clear(mem::page_allocator());
         let mate = partner.get_or_panic(v);
@@ -5000,11 +5013,11 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
             let k = split.calls.get_or_panic(i);
             cold_saves[k] = cold_saves.get_or_panic(k) | (1 << split.reg);
         }
-        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, dead, split.members, split.value, split.reg);
+        rewrite(var mem_r, var func, arch, order, move phys, move spill, move remat, cold_saves, dead, split.members, split.value, split.reg);
         insert_split_edges(var mem_r, var func, var order, split, recipe);
     } else {
         let no_split = array::new<bool>(var mem_r);
-        rewrite(var mem_r, var func, order, var phys, var spill, remat, cold_saves, dead, no_split, -1, -1);
+        rewrite(var mem_r, var func, arch, order, move phys, move spill, move remat, cold_saves, dead, no_split, -1, -1);
     }
     var saved = array::new<i64>(var mem_r);
     for callee_saved_first()..last_saved + 1 |reg| {
@@ -5040,7 +5053,8 @@ fn coalesce_spills(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, 
             continue;
         }
         let other = source - first_vreg();
-        if spill.get_or_panic(other) < 0 {
+        if spill.get_or_panic(other) < 0 or
+            is_wide(func.wide_regs, v + first_vreg()) != is_wide(func.wide_regs, source) {
             continue;
         }
         let from = head.get_or_panic(v);
@@ -5284,8 +5298,8 @@ fn note_tied(func: MFunction, float: array::Array<bool>, var tied: array::Array<
                 continue;
             }
             if inst.op != MOp::FBin and inst.op != MOp::FBinMem and inst.op != MOp::FBinMemIdx and inst.op != MOp::FUn and
-                inst.op != MOp::FSelect and
-                inst.op != MOp::FCvt {
+                inst.op != MOp::FSelect and inst.op != MOp::PackedFBin and inst.op != MOp::PackedFSqrt and
+                inst.op != MOp::PackF64 and inst.op != MOp::ExtractF64 and inst.op != MOp::FCvt {
                 continue;
             }
             if !is_vreg(inst.rd) or !float.get_or_panic(inst.rd - first_vreg()) {
@@ -5300,6 +5314,9 @@ fn note_tied(func: MFunction, float: array::Array<bool>, var tied: array::Array<
             }
             if inst.op == MOp::FSelect and is_vreg(inst.rm) {
                 tied2[inst.rd - first_vreg()] = inst.rm;
+            }
+            if inst.op == MOp::PackedFBin and is_vreg(inst.rm) and inst.rm != inst.rn {
+                shunned[inst.rd - first_vreg()] = inst.rm;
             }
             if inst.op == MOp::FBin and is_vreg(inst.rm) and inst.rm != inst.rn {
                 if inst.imm == float_add() or inst.imm == float_mul() {
@@ -5452,7 +5469,23 @@ fn spill_store(reg: i64, slot: i64) -> MInst {
     return inst;
 }
 
-fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>, var phys: array::Array<i64>, var spill: array::Array<i64>, remat: array::Array<MInst>, cold_saves: array::Array<i64>, dead: array::Array<bool>, split_members: array::Array<bool>, split_value: i64, split_reg: i64) -> void {
+struct AssignedLocations {
+    phys: array::Array<i64>,
+    spill: array::Array<i64>,
+    remat: array::Array<MInst>,
+    arch: Arch,
+    wide_floor: i64,
+}
+
+fn (self: AssignedLocations) at(reg: i64) -> Loc {
+    return loc_of(self.phys, self.spill, self.remat, reg);
+}
+
+fn rewrite(var mem_r: mem::Region, var func: MFunction, arch: Arch, order: array::Array<i64>, move phys: array::Array<i64>, move spill: array::Array<i64>, move remat: array::Array<MInst>, cold_saves: array::Array<i64>, dead: array::Array<bool>, split_members: array::Array<bool>, split_value: i64, split_reg: i64) -> void {
+    let wide_floor = func.wide_regs.get(0) orelse (first_vreg() + func.vregs);
+    var locations = AssignedLocations {
+        phys: move phys, spill: move spill, remat: move remat, arch: arch, wide_floor: wide_floor
+    };
     var out = array::new<MInst>(var mem_r);
     var save_slots = array::new<i64>(var mem_r);
     if cold_saves.len() > 0 {
@@ -5468,10 +5501,10 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
         var old_phys = -1;
         var old_spill = -1;
         if split {
-            old_spill = spill.get_or_panic(split_value);
-            old_phys = phys.get_or_panic(split_value);
-            phys[split_value] = split_reg;
-            spill[split_value] = -1;
+            old_spill = locations.spill.get_or_panic(split_value);
+            old_phys = locations.phys.get_or_panic(split_value);
+            locations.phys[split_value] = split_reg;
+            locations.spill[split_value] = -1;
         }
         out.clear(mem::page_allocator());
         var treg = reg_none();
@@ -5483,11 +5516,11 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                 let p = position;
                 position = position + 1;
                 if inst.op == MOp::ParCopy {
-                    lower_copies(var mem_r, func.copies, inst, phys, spill, remat, var out);
+                    lower_copies(var mem_r, func.copies, func.wide_regs, inst, locations, var out);
                     continue;
                 }
                 if writes_rd(inst.op) and is_vreg(inst.rd) and
-                    ((spill.get(inst.rd - first_vreg()) orelse -1) == -2 or (split and inst.rd == split_value + first_vreg())) {
+                    ((locations.spill.get(inst.rd - first_vreg()) orelse -1) == -2 or (split and inst.rd == split_value + first_vreg())) {
                     continue;
                 }
                 if dead.get(p) orelse false {
@@ -5503,7 +5536,7 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                             out.push(var mem_r, spill_store(reg, save_slots.get_or_panic(reg)));
                         }
                     }
-                    rewrite_inst(var mem_r, inst, phys, spill, remat, var out);
+                    rewrite_inst(var mem_r, inst, func.wide_regs, locations, var out);
                     for 4..physical_register_count() |reg| {
                         if (mask & (1 << reg)) != 0 {
                             append_spill_load(var mem_r, var out, reg, save_slots.get_or_panic(reg));
@@ -5511,12 +5544,12 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                     }
                     continue;
                 }
-                rewrite_inst(var mem_r, inst, phys, spill, remat, var out);
+                rewrite_inst(var mem_r, inst, func.wide_regs, locations, var out);
             }
         }
         position = position + 1;
         if is_vreg(treg) {
-            let place = loc_of(phys, spill, remat, treg);
+            let place = locations.at(treg);
             if place.remat {
                 out.push(var mem_r, remade(place, scratch0()));
                 treg = scratch0();
@@ -5527,30 +5560,52 @@ fn rewrite(var mem_r: mem::Region, var func: MFunction, order: array::Array<i64>
                 treg = place.reg;
             }
         }
-        if func.blocks.at_mut(block_id) |block| {
-            block.insts.clear(mem::page_allocator());
-            var copy_index = 0;
-            while out.get(copy_index) |inst| {
-                copy_index = copy_index + 1;
-                block.insts.push(var mem_r, inst);
-            }
-            block.treg = treg;
+        var replacement = MBlock {
+            insts: move out, term: Term::Open, cond: Cond::Eq, treg: treg,
+            succ0: -1, succ1: -1, cold: false, loc_id: 0
+        };
+        if func.blocks.at(block_id) |block| {
+            replacement.term = block.term;
+            replacement.cond = block.cond;
+            replacement.succ0 = block.succ0;
+            replacement.succ1 = block.succ1;
+            replacement.cold = block.cold;
+            replacement.loc_id = block.loc_id;
         }
+        let previous = func.blocks.replace(block_id, move replacement);
+        out = move previous.insts;
         if split {
-            phys[split_value] = old_phys;
-            spill[split_value] = old_spill;
+            locations.phys[split_value] = old_phys;
+            locations.spill[split_value] = old_spill;
         }
     }
     return;
 }
 
-fn map_read(var mem_r: mem::Region, reg: i64, phys: array::Array<i64>, spill: array::Array<i64>, remat: array::Array<MInst>, var loaded: array::Array<i64>, var out: array::Array<MInst>) -> i64 {
-    if !is_vreg(reg) {
-        return reg;
+fn vector_scratch(arch: Arch, index: i64) -> i64 {
+    if is_x86(arch) {
+        return first_float_reg() + 13 + index;
     }
-    let place = loc_of(phys, spill, remat, reg);
-    if place.slot < 0 and !place.remat {
-        return place.reg;
+    return first_arg_float_reg() + 16 + index * 3;
+}
+
+fn vector_reload(var mem_r: mem::Region, var out: array::Array<MInst>, reg: i64, slot: i64) -> void {
+    var inst = spill_load(reg, slot);
+    inst.width = 16;
+    return out.push(var mem_r, inst);
+}
+
+fn vector_spill(var mem_r: mem::Region, var out: array::Array<MInst>, reg: i64, slot: i64) -> void {
+    var inst = spill_store(reg, slot);
+    inst.width = 16;
+    return out.push(var mem_r, inst);
+}
+
+fn map_read(var mem_r: mem::Region, reg: i64, wide_regs: array::Array<i64>, locations: AssignedLocations, var loaded: array::Array<i64>, var out: array::Array<MInst>) -> i64 {
+    let id = reg - first_vreg();
+    let slot = locations.spill.get_or_panic(id);
+    if slot == -1 {
+        return locations.phys.get_or_panic(id);
     }
     var index = 0;
     while index + 1 < loaded.len() {
@@ -5567,21 +5622,32 @@ fn map_read(var mem_r: mem::Region, reg: i64, phys: array::Array<i64>, spill: ar
     if taken >= 2 {
         scratch = 8;
     }
-    if place.remat {
-        out.push(var mem_r, remade(place, scratch));
+    if reg >= locations.wide_floor and is_wide(wide_regs, reg) {
+        scratch = vector_scratch(locations.arch, taken);
+        vector_reload(var mem_r, var out, scratch, slot);
+    } else if slot == -2 {
+        var recipe = locations.remat.get_or_panic(id);
+        recipe.rd = scratch;
+        out.push(var mem_r, recipe);
     } else {
-        append_spill_load(var mem_r, var out, scratch, place.slot);
+        append_spill_load(var mem_r, var out, scratch, slot);
     }
     loaded.push(var mem_r, reg);
     loaded.push(var mem_r, scratch);
     return scratch;
 }
 
-fn rewrite_inst(var mem_r: mem::Region, inst: MInst, phys: array::Array<i64>, spill: array::Array<i64>, remat: array::Array<MInst>, var out: array::Array<MInst>) -> void {
+fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64>, locations: AssignedLocations, var out: array::Array<MInst>) -> void {
     var fixed = inst;
     if inst.op == MOp::Mov {
-        let dst = loc_of(phys, spill, remat, inst.rd);
-        let src = loc_of(phys, spill, remat, inst.rn);
+        let dst = locations.at(inst.rd);
+        let src = locations.at(inst.rn);
+        if inst.rd >= locations.wide_floor and is_wide(wide_regs, inst.rd) {
+            if !same_loc(dst, src) {
+                emit_vector_move(var mem_r, dst, src, locations.arch, var out);
+            }
+            return;
+        }
         if src.remat {
             if dst.slot >= 0 {
                 out.push(var mem_r, remade(src, scratch0()));
@@ -5611,20 +5677,32 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, phys: array::Array<i64>, sp
     }
     var loaded = array::new<i64>(var mem_r);
     let stores = inst.op == MOp::Store or inst.op == MOp::StoreIdx;
-    if stores {
-        fixed.rd = map_read(var mem_r, inst.rd, phys, spill, remat, var loaded, var out);
+    if stores and is_vreg(inst.rd) {
+        fixed.rd = map_read(var mem_r, inst.rd, wide_regs, locations, var loaded, var out);
     }
-    fixed.rn = map_read(var mem_r, inst.rn, phys, spill, remat, var loaded, var out);
-    fixed.rm = map_read(var mem_r, inst.rm, phys, spill, remat, var loaded, var out);
-    fixed.ra = map_read(var mem_r, inst.ra, phys, spill, remat, var loaded, var out);
+    if is_vreg(inst.rn) {
+        fixed.rn = map_read(var mem_r, inst.rn, wide_regs, locations, var loaded, var out);
+    }
+    if is_vreg(inst.rm) {
+        fixed.rm = map_read(var mem_r, inst.rm, wide_regs, locations, var loaded, var out);
+    }
+    if is_vreg(inst.ra) {
+        fixed.ra = map_read(var mem_r, inst.ra, wide_regs, locations, var loaded, var out);
+    }
     if !stores and writes_rd(inst.op) and is_vreg(inst.rd) {
-        let place = loc_of(phys, spill, remat, inst.rd);
-        if place.slot >= 0 {
+        let id = inst.rd - first_vreg();
+        let slot = locations.spill.get_or_panic(id);
+        if slot >= 0 {
+            if inst.rd >= locations.wide_floor and is_wide(wide_regs, inst.rd) {
+                fixed.rd = vector_scratch(locations.arch, 0);
+                out.push(var mem_r, fixed);
+                return vector_spill(var mem_r, var out, fixed.rd, slot);
+            }
             fixed.rd = scratch0();
             out.push(var mem_r, fixed);
-            return out.push(var mem_r, spill_store(scratch0(), place.slot));
+            return out.push(var mem_r, spill_store(scratch0(), slot));
         }
-        fixed.rd = place.reg;
+        fixed.rd = locations.phys.get_or_panic(id);
     }
     return out.push(var mem_r, fixed);
 }
@@ -5634,6 +5712,7 @@ struct Move {
     src: Loc,
     imm: i64,
     src_imm: bool,
+    wide: bool,
 }
 
 fn reads_nothing(item: Move) -> bool {
@@ -5650,7 +5729,29 @@ fn same_loc(a: Loc, b: Loc) -> bool {
     return a.reg == b.reg;
 }
 
-fn emit_move(var mem_r: mem::Region, item: Move, var out: array::Array<MInst>) -> void {
+fn emit_vector_move(var mem_r: mem::Region, dst: Loc, src: Loc, arch: Arch, var out: array::Array<MInst>) -> void {
+    if dst.slot >= 0 and src.slot >= 0 {
+        let scratch = vector_scratch(arch, 0);
+        vector_reload(var mem_r, var out, scratch, src.slot);
+        return vector_spill(var mem_r, var out, scratch, dst.slot);
+    }
+    if src.slot >= 0 {
+        return vector_reload(var mem_r, var out, dst.reg, src.slot);
+    }
+    if dst.slot >= 0 {
+        return vector_spill(var mem_r, var out, src.reg, dst.slot);
+    }
+    var inst = blank(MOp::Mov);
+    inst.width = 16;
+    inst.rd = dst.reg;
+    inst.rn = src.reg;
+    return out.push(var mem_r, inst);
+}
+
+fn emit_move(var mem_r: mem::Region, item: Move, arch: Arch, var out: array::Array<MInst>) -> void {
+    if item.wide {
+        return emit_vector_move(var mem_r, item.dst, item.src, arch, var out);
+    }
     if item.src.remat {
         if item.dst.slot >= 0 {
             out.push(var mem_r, remade(item.src, scratch0()));
@@ -5688,24 +5789,24 @@ fn emit_move(var mem_r: mem::Region, item: Move, var out: array::Array<MInst>) -
     return out.push(var mem_r, inst);
 }
 
-fn lower_copies(var mem_r: mem::Region, copies: array::Array<Copy>, inst: MInst, phys: array::Array<i64>, spill: array::Array<i64>, remat: array::Array<MInst>, var out: array::Array<MInst>) -> void {
+fn lower_copies(var mem_r: mem::Region, copies: array::Array<Copy>, wide_regs: array::Array<i64>, inst: MInst, locations: AssignedLocations, var out: array::Array<MInst>) -> void {
     var pending = array::new<Move>(var mem_r);
     var index = 0;
     while index < inst.imm {
         let copy = copies.get_or_panic(inst.slot + index);
         index = index + 1;
-        let dst = loc_of(phys, spill, remat, copy.dst);
+        let dst = locations.at(copy.dst);
         if dst.reg < 0 and dst.slot < 0 {
             continue;
         }
         var src = slot_loc(0 - 1);
         if !copy.src_imm {
-            src = loc_of(phys, spill, remat, copy.src);
+            src = locations.at(copy.src);
             if same_loc(dst, src) {
                 continue;
             }
         }
-        pending.push(var mem_r, Move { dst: dst, src: src, imm: copy.imm, src_imm: copy.src_imm });
+        pending.push(var mem_r, Move { wide: copy.dst >= locations.wide_floor and is_wide(wide_regs, copy.dst), dst: dst, src: src, imm: copy.imm, src_imm: copy.src_imm });
     }
     while pending.len() > 0 {
         var emitted = false;
@@ -5721,7 +5822,7 @@ fn lower_copies(var mem_r: mem::Region, copies: array::Array<Copy>, inst: MInst,
                 other = other + 1;
             }
             if !blocked {
-                emit_move(var mem_r, item, var out);
+                emit_move(var mem_r, item, locations.arch, var out);
                 if pending.remove(pick) |_| {} else |_| {}
                 emitted = true;
                 break;
@@ -5732,8 +5833,16 @@ fn lower_copies(var mem_r: mem::Region, copies: array::Array<Copy>, inst: MInst,
             continue;
         }
         let first = pending.get_or_panic(0);
-        let temp = reg_loc(scratch1());
-        emit_move(var mem_r, Move { dst: temp, src: first.dst, imm: 0, src_imm: false }, var out);
+        var wide = false;
+        for 0..pending.len() |reader| {
+            let item = pending.get_or_panic(reader);
+            if item.wide and same_loc(item.src, first.dst) {
+                wide = true;
+                break;
+            }
+        }
+        let temp = reg_loc(if wide { vector_scratch(locations.arch, 1) } else { scratch1() });
+        emit_move(var mem_r, Move { wide: wide, dst: temp, src: first.dst, imm: 0, src_imm: false }, locations.arch, var out);
         var fix = 0;
         while pending.at_mut(fix) |item| {
             fix = fix + 1;

@@ -4,6 +4,7 @@ import std::map;
 import std::mem;
 
 enum Role {
+    Dead,
     Outside,
     Index,
     Acc,
@@ -58,6 +59,7 @@ struct Plan {
     float: bool,
     group: i64,
     lanes: bool,
+    packed_float: bool,
     copies: i64,
 }
 
@@ -162,9 +164,27 @@ fn pool_size() -> i64 {
     return 24;
 }
 
-fn (var self: Selector) vectorize_entry(var mem_r: mem::Region, module: ir::Module, from: ir::Name, target: ir::Name) -> bool {
+fn (self: Selector) has_double_phi(module: ir::Module, header: i64) -> bool {
+    let block = self.ir_blocks.get_or_panic(header);
+    let node = module.blocks.at(block.node);
+    for 0..node.instrs.len() |index| {
+        let phi = module.instrs.at(node.instrs.get_or_panic(index).node);
+        if phi.op != ir::Op::Phi {
+            break;
+        }
+        if is_double(module, phi.result.type_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: Selector) vectorize_entry(var mem_r: mem::Region, module: ir::Module, from: ir::Name, target: ir::Name, packed_edge: bool) -> bool {
     let header = self.block(target);
     if header < 0 or (self.preds.get(header) orelse 0) != 2 or !self.has_phis(module, target) {
+        return false;
+    }
+    if packed_edge and !self.has_double_phi(module, header) {
         return false;
     }
     var tables = Tables {
@@ -203,13 +223,13 @@ fn (var self: Selector) vectorize_entry(var mem_r: mem::Region, module: ir::Modu
         scalar: false,
         float: false,
         group: 1,
-        lanes: false,
+        lanes: false, packed_float: false,
         copies: 1
     };
-    if !self.plan_loop(var mem_r, module, from, var plan, var tables) {
+    if !self.plan_loop(var mem_r, module, from, var plan, var tables, packed_edge) {
         return false;
     }
-    if is_x86(self.arch) and !plan.scalar {
+    if is_x86(self.arch) and !plan.scalar and !plan.lanes {
         return false;
     }
     if plan.lanes {
@@ -222,7 +242,7 @@ fn (var self: Selector) vectorize_entry(var mem_r: mem::Region, module: ir::Modu
     return true;
 }
 
-fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, from: ir::Name, var plan: Plan, var tables: Tables) -> bool {
+fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, from: ir::Name, var plan: Plan, var tables: Tables, packed_edge: bool) -> bool {
     let header_block = self.ir_blocks.get(plan.header) orelse return false;
     let header_node = module.blocks.at(header_block.node);
     let header_term = header_node.terminator;
@@ -359,8 +379,11 @@ fn (var self: Selector) plan_loop(var mem_r: mem::Region, module: ir::Module, fr
         }
         note_use(var mem_r, var tables, block_node.terminator.cond.name);
     }
-    if plan.float and !is_x86(self.arch) and self.plan_float_lanes(var mem_r, module, var plan, var tables) {
+    if plan.float and self.plan_float_lanes(var mem_r, module, var plan, var tables, packed_edge) {
         return true;
+    }
+    if packed_edge {
+        return false;
     }
     var buffer_addr = ir::empty_name();
     var buffer = ir::empty_value();
