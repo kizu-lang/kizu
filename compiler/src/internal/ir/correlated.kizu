@@ -46,13 +46,16 @@ fn thread_correlated_branches(var r: mem::Region, var module: Module, function: 
     region scratch(r) {
         var rounds = 0;
         var next_source = 0;
-        while rounds < 16 {
+        while rounds < 32 {
             rounds = rounds + 1;
             region cfg(scratch) {
                 let blocks = block_index(var cfg, module, function);
                 let predecessors = block_predecessors(var cfg, module, function, blocks);
                 let order = reverse_postorder(var cfg, module, function, blocks);
                 let dom = build_dominator_tree_from_order(var cfg, blocks.len(), order, predecessors);
+                if next_source == 0 and !has_correlated_target(module, blocks, predecessors, order, dom) {
+                    return;
+                }
                 var definitions = map::new<i64, CorrelatedDefinition>(var cfg);
                 var position = 0;
                 while function_block_at(module, function, position) |block| {
@@ -79,6 +82,47 @@ fn thread_correlated_branches(var r: mem::Region, var module: Module, function: 
         }
     }
     return;
+}
+
+fn has_correlated_target(
+    module: Module, blocks: BlockIndex, predecessors: array::Array<array::Array<i64>>,
+    order: array::Array<i64>, dom: DominatorTree
+) -> bool {
+    var index = 0;
+    while order.get(index) |position| {
+        index = index + 1;
+        let block = blocks.block_at(position);
+        if module.block_terminator(block).op == TermOp::Branch and !correlated_loop_header(predecessors, dom, position) {
+            if correlated_pure_block(module, block) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn correlated_loop_header(predecessors: array::Array<array::Array<i64>>, dom: DominatorTree, position: i64) -> bool {
+    if predecessors.at(position) |preds| {
+        var index = 0;
+        while preds.get(index) |pred| {
+            index = index + 1;
+            if dom.dominates(position, pred) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn correlated_pure_block(module: Module, block: Block) -> bool {
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        if !correlated_pure(module, instr) {
+            return false;
+        }
+    }
+    return true;
 }
 
 fn thread_correlated_edge(
@@ -131,14 +175,10 @@ fn follow_correlated_path(var r: mem::Region, module: Module, graph: CorrelatedG
         if term.op != TermOp::Jump and term.op != TermOp::Branch {
             return;
         }
-        var index = 0;
-        while block_instr_at(module, block, index) |instr| {
-            index = index + 1;
-            if !correlated_pure(module, instr) {
-                return;
-            }
+        if !correlated_pure_block(module, block) {
+            return;
         }
-        index = 0;
+        var index = 0;
         while block_instr_at(module, block, index) |instr| {
             index = index + 1;
             if module.instr_op(instr) != Op::Phi {
@@ -150,12 +190,12 @@ fn follow_correlated_path(var r: mem::Region, module: Module, graph: CorrelatedG
         }
         var next = term.target;
         if term.op == TermOp::Branch {
-            let known = correlated_value(module, graph, path, term.cond, 12) orelse return;
-            if known.first != known.second {
-                return;
-            }
-            if known.first == 0 {
-                next = term.else_target;
+            if correlated_successor(module, graph, path, term) |known| {
+                next = known;
+            } else {
+                if !correlated_branch_join(module, graph, path, term) {
+                    return;
+                }
             }
             path.decided = true;
         }
@@ -165,6 +205,58 @@ fn follow_correlated_path(var r: mem::Region, module: Module, graph: CorrelatedG
         from = current;
     }
     return;
+}
+
+fn correlated_successor(module: Module, graph: CorrelatedGraph, path: CorrelatedPath, term: Terminator) -> ?Name {
+    let known = correlated_value(module, graph, path, term.cond, 12) orelse return null;
+    if known.first != known.second {
+        return null;
+    }
+    if known.first == 0 {
+        return term.else_target;
+    }
+    return term.target;
+}
+
+struct CorrelatedArm {
+    end: Name,
+    decided: bool,
+}
+
+fn correlated_arm_end(module: Module, graph: CorrelatedGraph, path: CorrelatedPath, arm: Name) -> CorrelatedArm {
+    let direct = CorrelatedArm { end: arm, decided: false };
+    let at = graph.blocks.position_of(arm) orelse return direct;
+    let block = graph.blocks.block_at(at);
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        if !correlated_pure(module, instr) or module.instr_op(instr) == Op::Phi {
+            return direct;
+        }
+    }
+    let term = module.block_terminator(block);
+    if term.op == TermOp::Jump {
+        return CorrelatedArm { end: term.target, decided: false };
+    }
+    if term.op == TermOp::Branch {
+        let next = correlated_successor(module, graph, path, term) orelse return direct;
+        return CorrelatedArm { end: next, decided: true };
+    }
+    return direct;
+}
+
+fn correlated_branch_join(module: Module, graph: CorrelatedGraph, path: CorrelatedPath, term: Terminator) -> bool {
+    let first = correlated_arm_end(module, graph, path, term.target);
+    let second = correlated_arm_end(module, graph, path, term.else_target);
+    if (!first.decided and !second.decided) or !same_name(first.end, second.end) {
+        return false;
+    }
+    let position = graph.blocks.position_of(first.end) orelse return false;
+    let block = graph.blocks.block_at(position);
+    if block_instr_at(module, block, 0) |instr| {
+        return module.instr_op(instr) != Op::Phi;
+    }
+    return true;
 }
 
 fn correlated_incoming(module: Module, instr: Instr, from: Name) -> ?Value {
@@ -251,6 +343,14 @@ fn correlated_value(module: Module, graph: CorrelatedGraph, path: CorrelatedPath
     let def = graph.definitions.get(name_id(value.name));
     if def |definition| {
         let node = module.instrs.at(definition.instr.node);
+        if node.op == Op::Field and module.has_enum_or_error_set(value.type_name) {
+            let base = resolve_replacement(path.forwarded, node.args.get_or_panic(0));
+            if graph.definitions.get(name_id(base.name)) |producer| {
+                if correlated_return_field(module, producer.instr, node.operand, value.type_name) |facts| {
+                    return facts;
+                }
+            }
+        }
         if node.op == Op::Cast and correlated_pure(module, definition.instr) {
             let arg = correlated_value(module, graph, path, node.args.get_or_panic(0), depth - 1) orelse return null;
             let first = correlated_cast(module.names, value.type_name, arg.first) orelse return null;
@@ -270,7 +370,104 @@ fn correlated_value(module: Module, graph: CorrelatedGraph, path: CorrelatedPath
         }
     }
     var budget = 40;
-    return correlated_fact_at(module, graph, value, path.source, var budget);
+    if correlated_fact_at(module, graph, value, path.source, var budget) |fact| {
+        return fact;
+    }
+    if def |definition| {
+        if module.instr_op(definition.instr) == Op::Phi {
+            return correlated_phi_facts(module, graph.definitions, definition.instr, depth - 1);
+        }
+    }
+    return null;
+}
+
+fn correlated_return_field(module: Module, call: Instr, field: Name, field_type: Name) -> ?CorrelatedFacts {
+    let node = module.instrs.at(call.node);
+    if node.op != Op::Call or !is_empty(node.extern_abi) {
+        return null;
+    }
+    let callee = name_text(module.names, node.operand);
+    let bytes = callee.as_bytes();
+    let function = module.function_named(bytes) orelse return null;
+    var facts: ?CorrelatedFacts = null;
+    var index = 0;
+    while function_block_at(module, function, index) |block| {
+        index = index + 1;
+        let term = module.block_terminator(block);
+        if term.op != TermOp::Return {
+            continue;
+        }
+        let constant = correlated_struct_field(module, block, term.value, field, field_type) orelse return null;
+        let next = CorrelatedFacts { first: constant, second: constant };
+        if facts |previous| {
+            facts = merge_correlated_facts(previous, next) orelse return null;
+        } else {
+            facts = next;
+        }
+    }
+    return facts;
+}
+
+fn correlated_struct_field(module: Module, block: Block, aggregate: Value, field: Name, field_type: Name) -> ?i64 {
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        let node = module.instrs.at(instr.node);
+        if !same_name(node.result.name, aggregate.name) {
+            continue;
+        }
+        if node.op != Op::StructNew {
+            return null;
+        }
+        var at = 0;
+        while node.fields.get(at) |init| {
+            at = at + 1;
+            if same_name(init.name, field) and same_name(init.value.type_name, field_type) {
+                var earlier = 0;
+                while earlier < index - 1 {
+                    let value = block_instr_at(module, block, earlier) orelse return null;
+                    earlier = earlier + 1;
+                    let def = module.instrs.at(value.node);
+                    if def.op == Op::Const and same_name(def.result.name, init.value.name) {
+                        let literal = name_text(module.names, def.immediate);
+                        let bytes = literal.as_bytes();
+                        return parse_i64(bytes);
+                    }
+                }
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+fn correlated_phi_facts(
+    module: Module, definitions: map::Map<i64, CorrelatedDefinition>, instr: Instr, depth: i64
+) -> ?CorrelatedFacts {
+    if depth == 0 {
+        return null;
+    }
+    var facts: ?CorrelatedFacts = null;
+    var index = 0;
+    while phi_incoming_at(module, instr, index) |incoming| {
+        index = index + 1;
+        var next: CorrelatedFacts = CorrelatedFacts { first: 0, second: 0 };
+        if correlated_literal(module, definitions, incoming.value, 4) |constant| {
+            next = CorrelatedFacts { first: constant, second: constant };
+        } else {
+            let def = definitions.get(name_id(incoming.value.name)) orelse return null;
+            if module.instr_op(def.instr) != Op::Phi {
+                return null;
+            }
+            next = correlated_phi_facts(module, definitions, def.instr, depth - 1) orelse return null;
+        }
+        if facts |previous| {
+            facts = merge_correlated_facts(previous, next) orelse return null;
+        } else {
+            facts = next;
+        }
+    }
+    return facts;
 }
 
 fn correlated_binary(names: NameTable, op: Name, type_name: Name, a: i64, b: i64) -> ?i64 {
@@ -315,19 +512,6 @@ fn correlated_fact_at(module: Module, graph: CorrelatedGraph, value: Value, at: 
         if preds.len() == 1 {
             return correlated_fact_on(module, graph, value, preds.get_or_panic(0), at, var budget);
         }
-        if preds.len() == 2 {
-            let left = preds.get_or_panic(0);
-            let right = preds.get_or_panic(1);
-            if !graph.dom.dominates(at, left) and !graph.dom.dominates(at, right) {
-                if correlated_fact_on(module, graph, value, left, at, var budget) |a| {
-                    if correlated_fact_on(module, graph, value, right, at, var budget) |b| {
-                        if merge_correlated_facts(a, b) |merged| {
-                            return merged;
-                        }
-                    }
-                }
-            }
-        }
     }
     let place = graph.dom.place.get_or_panic(at);
     if place <= 0 {
@@ -339,7 +523,21 @@ fn correlated_fact_at(module: Module, graph: CorrelatedGraph, value: Value, at: 
             return null;
         }
     }
-    return correlated_fact_at(module, graph, value, parent, var budget);
+    if correlated_fact_at(module, graph, value, parent, var budget) |known| {
+        return known;
+    }
+    if graph.predecessors.at(at) |preds| {
+        if preds.len() == 2 {
+            let left = preds.get_or_panic(0);
+            let right = preds.get_or_panic(1);
+            if !graph.dom.dominates(at, left) and !graph.dom.dominates(at, right) {
+                let a = correlated_fact_on(module, graph, value, left, at, var budget) orelse return null;
+                let b = correlated_fact_on(module, graph, value, right, at, var budget) orelse return null;
+                return merge_correlated_facts(a, b);
+            }
+        }
+    }
+    return null;
 }
 
 fn correlated_fact_on(module: Module, graph: CorrelatedGraph, value: Value, from: i64, to: i64, var budget: i64) -> ?CorrelatedFacts {
