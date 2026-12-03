@@ -228,24 +228,20 @@ def verify_removed_backend(kizu, source, env):
                 raise RuntimeError(f"unexpected result for {command} {flag}: {result.stderr}")
 
 
-def verify_integer_loop(kizu, env, root, windows):
-    source = REPO / "compiler/tests/fixtures/direct_integer_loop.kizu"
-    for name, mode in (("optimized", "--opt"), ("debug", "-g")):
-        program = root / (f"integer-loop-{name}" + (".exe" if windows else ""))
+def verify_direct_fixture(kizu, env, root, windows, name, expected, bounds):
+    source = REPO / "compiler/tests/fixtures" / f"{name}.kizu"
+    for label, mode in (("default", []), ("optimized", ["--opt"]), ("debug", ["-g"])):
+        program = root / (f"{name}-{label}" + (".exe" if windows else ""))
         subprocess.run(
-            [kizu, "build", "--target", "native", mode, "-o", program, source],
+            [kizu, "build", "--target", "native", *mode, "-o", program, source],
             env=env, check=True,
         )
         normal = subprocess.run([program, "normal"], capture_output=True, text=True, check=True)
-        if normal.stdout != "integer loop ok\n":
-            raise RuntimeError(f"unexpected integer loop output: {normal.stdout!r}")
-        trapped = subprocess.run([program, "no", "sentinel"], capture_output=True, text=True)
-        if (
-            trapped.returncode == 0
-            or "index out of bounds" not in trapped.stderr
-            or "index is 4, length is 4" not in trapped.stderr
-        ):
-            raise RuntimeError(f"unexpected integer loop trap: {trapped.stderr!r}")
+        if normal.stdout != expected:
+            raise RuntimeError(f"unexpected {name} output: {normal.stdout!r}")
+        trapped = subprocess.run([program, "one", "two"], capture_output=True, text=True)
+        if trapped.returncode == 0 or "index out of bounds" not in trapped.stderr or bounds not in trapped.stderr:
+            raise RuntimeError(f"unexpected {name} trap: {trapped.stderr!r}")
 
 
 def verify(kizu, cross_windows):
@@ -326,7 +322,14 @@ def verify(kizu, cross_windows):
         )
         if not cross_windows:
             verify_stdio([str(stdio)], env)
-            verify_integer_loop(kizu, env, root, windows)
+            verify_direct_fixture(
+                kizu, env, root, windows, "direct_integer_loop", "integer loop ok\n",
+                "index is 4, length is 4",
+            )
+            verify_direct_fixture(
+                kizu, env, root, windows, "direct_recursive_aggregate", "recursive aggregate ok\n",
+                "index is 3, length is 3",
+            )
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
     print("direct platform linker: ok")

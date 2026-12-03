@@ -2557,6 +2557,173 @@ fn expand_promoted_copies(var mem_r: mem::Region, var func: MFunction, base: arr
     return;
 }
 
+fn is_sinkable_load(inst: MInst) -> bool {
+    return inst.op == MOp::Load and is_vreg(inst.rd) and is_vreg(inst.rn);
+}
+
+fn note_sink_use(var use_count: array::Array<i64>, var use_block: array::Array<i64>, place: array::Array<i64>, idom: array::Array<i64>, reg: i64, block: i64) -> void {
+    if !is_vreg(reg) {
+        return;
+    }
+    let v = reg - first_vreg();
+    bump(var use_count, v);
+    let previous = use_block.get_or_panic(v);
+    use_block[v] = if previous < 0 { block } else { common_dominator(place, idom, previous, block) };
+    return;
+}
+
+fn has_two_normal_successors(func: MFunction, b: i64) -> bool {
+    for 0..2 |edge| {
+        if func.blocks.at(func.successor(b, edge)) |target| {
+            if target.cold or target.term == Term::Stop {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn has_conditional_load(func: MFunction) -> bool {
+    for 0..func.blocks.len() |b| {
+        if !has_two_normal_successors(func, b) {
+            continue;
+        }
+        if func.blocks.at(b) |block| {
+            var index = block.insts.len();
+            while index > 0 {
+                index = index - 1;
+                let inst = block.insts.get_or_panic(index);
+                if !is_load_sink_barrier_free(inst.op) {
+                    break;
+                }
+                if is_sinkable_load(inst) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn sink_conditional_loads(var mem_r: mem::Region, var func: MFunction) -> void {
+    if !has_conditional_load(func) {
+        return;
+    }
+    var order = array::new<i64>(var mem_r);
+    reverse_postorder(var mem_r, func, var order);
+    var place = array::new<i64>(var mem_r);
+    var idom = array::new<i64>(var mem_r);
+    var looped = array::new<bool>(var mem_r);
+    dominators(var mem_r, func, order, var place, var idom, var looped);
+    var def_count = array::new<i64>(var mem_r);
+    var use_count = array::new<i64>(var mem_r);
+    var use_block = array::new<i64>(var mem_r);
+    for 0..func.vregs |_v| {
+        def_count.push(var mem_r, 0);
+        use_count.push(var mem_r, 0);
+        use_block.push(var mem_r, -1);
+    }
+    var predecessor_count = array::new<i64>(var mem_r);
+    var pending = array::new<array::Array<MInst>>(var mem_r);
+    for 0..func.blocks.len() |_b| {
+        predecessor_count.push(var mem_r, 0);
+        var loads = array::new<MInst>(var mem_r);
+        pending.push(var mem_r, move loads);
+    }
+    var operands = array::new<i64>(var mem_r);
+    for 0..order.len() |position| {
+        let b = order.get_or_panic(position);
+        for 0..2 |edge| {
+            let target = func.successor(b, edge);
+            if target >= 0 {
+                bump(var predecessor_count, target);
+            }
+        }
+        if func.blocks.at(b) |block| {
+            note_sink_use(var use_count, var use_block, place, idom, block.treg, b);
+            for 0..block.insts.len() |index| {
+                let inst = block.insts.get_or_panic(index);
+                defs(inst, var operands, var mem_r, func.copies);
+                for 0..operands.len() |operand| {
+                    let reg = operands.get_or_panic(operand);
+                    if is_vreg(reg) {
+                        bump(var def_count, reg - first_vreg());
+                    }
+                }
+                reads(inst, var operands, var mem_r, func.copies);
+                for 0..operands.len() |operand| {
+                    note_sink_use(var use_count, var use_block, place, idom, operands.get_or_panic(operand), b);
+                }
+            }
+        }
+    }
+    for 0..order.len() |position| {
+        let b = order.get_or_panic(position);
+        let taken = func.successor(b, 0);
+        let other = func.successor(b, 1);
+        if !has_two_normal_successors(func, b) {
+            continue;
+        }
+        if func.blocks.at_mut(b) |block| {
+            var first = block.insts.len();
+            while first > 0 and is_load_sink_barrier_free(block.insts.get_or_panic(first - 1).op) {
+                first = first - 1;
+            }
+            var write = first;
+            var index = first;
+            while block.insts.get(index) |inst| {
+                index = index + 1;
+                var moved = false;
+                if is_sinkable_load(inst) and def_count.get_or_panic(inst.rn - first_vreg()) == 1 and
+                    def_count.get_or_panic(inst.rd - first_vreg()) == 1 {
+                    var load = inst;
+                    if use_count.get_or_panic(inst.rd - first_vreg()) == 1 {
+                        if block.insts.get(index) |copy| {
+                            if copy.op == MOp::Mov and copy.rn == inst.rd and is_vreg(copy.rd) and
+                                def_count.get_or_panic(copy.rd - first_vreg()) == 1 {
+                                load.rd = copy.rd;
+                            }
+                        }
+                    }
+                    let used = use_block.get_or_panic(load.rd - first_vreg());
+                    for 0..2 |edge| {
+                        let target = if edge == 0 { taken } else { other };
+                        if used >= 0 and predecessor_count.get_or_panic(target) == 1 and
+                            place.get_or_panic(target) > position and dominates(idom, 0, target, used) {
+                            if pending.at_mut(target) |var loads| {
+                                loads.push(var mem_r, load);
+                                if load.rd != inst.rd {
+                                    index = index + 1;
+                                }
+                                moved = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if !moved {
+                    block.insts[write] = inst;
+                    write = write + 1;
+                }
+            }
+            if block.insts.truncate(mem::page_allocator(), write) {} else |_| {}
+        }
+    }
+    for 0..order.len() |position| {
+        let b = order.get_or_panic(position);
+        if pending.at(b) |loads| {
+            if loads.len() > 0 {
+                if func.blocks.at_mut(b) |block| {
+                    prepend_frame_moves(var mem_r, var block.insts, loads);
+                }
+            }
+        }
+    }
+    return;
+}
+
 fn layout(var mem_r: mem::Region, func: MFunction, cold: array::Array<bool>, var order: array::Array<i64>, var allocation_depth: array::Array<i64>) -> void {
     let count = func.blocks.len();
     var next_edge = array::with_capacity<i64>(var mem_r, count);
@@ -3032,6 +3199,7 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     if forward_local_mem(var mem_r, var func, arch) {
         remove_dead(var mem_r, var func);
     }
+    sink_conditional_loads(var mem_r, var func);
     if is_x86(arch) {
         if fold_float_loads(var mem_r, var func) {
             remove_dead(var mem_r, var func);
