@@ -219,26 +219,35 @@ fn widen_repeated_stores(var mem_r: mem::Region, var func: MFunction, entry: i64
     }
     let width = min(count, 8);
     let first = insts.get_or_panic(0);
-    if first.op != MOp::Store or first.width != 1 or first.slot >= 0 {
+    let indexed = first.op == MOp::StoreIdx;
+    if (!indexed and first.op != MOp::Store) or first.width != 1 or first.slot >= 0 {
         return;
     }
     for 1..count |i| {
         let next = insts.get_or_panic(i);
-        if next.op != MOp::Store or next.width != 1 or next.slot >= 0 or
-            next.rn != first.rn or next.rd != first.rd or next.imm != first.imm + i {
+        if next.op != first.op or next.width != 1 or next.slot >= 0 or
+            next.rn != first.rn or next.rd != first.rd or next.rm != first.rm or
+            (first.rd == reg_imm() and next.vec != first.vec) {
+            return;
+        }
+        if indexed and (next.imm != first.imm or next.disp != first.disp + i) or
+            !indexed and next.imm != first.imm + i {
             return;
         }
     }
     var data = reg_zr();
     if !is_zr(first.rd) {
-        if !is_vreg(first.rd) {
-            return;
+        var byte = first.vec & 255;
+        if first.rd != reg_imm() {
+            if !is_vreg(first.rd) {
+                return;
+            }
+            let index = first.rd - first_vreg();
+            if !(const_valid.get(index) orelse false) {
+                return;
+            }
+            byte = const_val.get_or_panic(index) & 255;
         }
-        let index = first.rd - first_vreg();
-        if !(const_valid.get(index) orelse false) {
-            return;
-        }
-        let byte = const_val.get_or_panic(index) & 255;
         if byte != 0 {
             data = func.new_vreg();
             var repeated = blank(MOp::MovImm);
@@ -255,7 +264,11 @@ fn widen_repeated_stores(var mem_r: mem::Region, var func: MFunction, entry: i64
     wide.width = width;
     insts[0] = wide;
     if count > width {
-        wide.imm = wide.imm + width;
+        if indexed {
+            wide.disp = wide.disp + width;
+        } else {
+            wide.imm = wide.imm + width;
+        }
         insts[1] = wide;
     }
     if insts.truncate(mem::page_allocator(), count / width) {} else |_| {}
@@ -269,6 +282,57 @@ fn unroll_binary(var mem_r: mem::Region, var func: MFunction, block: i64, op: MO
     inst.rm = right;
     func.emit(var mem_r, block, inst);
     return dest;
+}
+
+fn balance_unrolled_sum(var insts: array::Array<MInst>, copies: array::Array<Copy>, acc: i64, result: i64) -> void {
+    if insts.len() != 12 {
+        return;
+    }
+    let first = insts.get_or_panic(0);
+    var prior = acc;
+    for 0..4 |i| {
+        let load = insts.get_or_panic(3 * i);
+        let add = insts.get_or_panic(3 * i + 1);
+        let transfer = insts.get_or_panic(3 * i + 2);
+        if load.op != MOp::LoadIdx or load.rn != first.rn or load.rm != first.rm or add.op != MOp::Add or
+            !(add.rn == prior and add.rm == load.rd or add.rm == prior and add.rn == load.rd) or
+            transfer.op != MOp::ParCopy or transfer.imm != 1 {
+            return;
+        }
+        let copy = copies.get_or_panic(transfer.slot);
+        if copy.src_imm or copy.src != add.rd {
+            return;
+        }
+        prior = copy.dst;
+    }
+    if prior != result {
+        return;
+    }
+    var left = insts.get_or_panic(1);
+    let second = insts.get_or_panic(3);
+    var subtotal = insts.get_or_panic(4);
+    let third = insts.get_or_panic(6);
+    var right = insts.get_or_panic(7);
+    let fourth = insts.get_or_panic(9);
+    var total = insts.get_or_panic(10);
+    let transfer = insts.get_or_panic(11);
+    left.rn = first.rd;
+    left.rm = second.rd;
+    right.rn = third.rd;
+    right.rm = fourth.rd;
+    subtotal.rn = left.rd;
+    subtotal.rm = right.rd;
+    total.rn = acc;
+    total.rm = subtotal.rd;
+    insts[1] = second;
+    insts[2] = left;
+    insts[3] = third;
+    insts[4] = fourth;
+    insts[5] = right;
+    insts[6] = subtotal;
+    insts[7] = total;
+    insts[8] = transfer;
+    if insts.truncate(mem::page_allocator(), 9) {} else |_| {}
 }
 
 fn store_group(var mem_r: mem::Region, var func: MFunction, start: i64, loop: i64, tail: i64, store: MInst, stride: i64, iv: i64, bound: i64, count: i64) -> void {
@@ -725,19 +789,27 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
     var k = unroll_factor();
     var strided = false;
     var store = blank(MOp::Trap);
-    if !is_x86(arch) and flat.len() == 2 and phi_dsts.len() == 1 {
+    if flat.len() == 2 and phi_dsts.len() == 1 {
         let step = phi_step_flat.get_or_panic(ctrl_phi);
         store = flat.get_or_panic(1 - step);
-        if store.op == MOp::StoreIdx and store.width == 1 and store.imm == 0 and
+        if store.op == MOp::StoreIdx and store.width == 1 and store.imm == 0 and store.disp == 0 and
             store.rm == phi_dsts.get_or_panic(ctrl_phi) and is_vreg(store.rn) and
             store.rn != store.rm and store.rd != store.rm and
             find_in_list(def_vregs, store.rn) < 0 and find_in_list(def_vregs, store.rd) < 0 {
-            if ctrl_is_const and ctrl_step == 1 and
-                (is_zr(store.rd) or (is_vreg(store.rd) and (const_valid.get(store.rd - first_vreg()) orelse false))) {
+            let fill_byte = if is_x86(arch) {
+                store.rd == reg_imm() and (store.vec & 255) != 0
+            } else {
+                is_zr(store.rd) or (is_vreg(store.rd) and (const_valid.get(store.rd - first_vreg()) orelse false))
+            };
+            if ctrl_is_const and ctrl_step == 1 and fill_byte {
                 k = 16;
             } else if !ctrl_is_const and (norm_cond == Cond::Lt or norm_cond == Cond::Lo) {
-                strided = true;
-                k = 16;
+                if is_x86(arch) {
+                    return false;
+                } else {
+                    strided = true;
+                    k = 16;
+                }
             }
         }
     }
@@ -1219,7 +1291,19 @@ fn unroll_one_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, head
             cur_phi[pi] = next_phi.get_or_panic(pi);
         }
     }
-    if !is_x86(arch) and added_ptrs > 0 {
+    if is_x86(arch) {
+        if k == 16 {
+            widen_repeated_stores(var mem_r, var func, cur_guard, var unroll_insts, const_valid, const_val);
+        }
+        if flat.len() == 4 and k == 4 and phi_dsts.len() == 2 and fold_mode.get_or_panic(ctrl_phi) == 1 {
+            let sum_phi = 1 - ctrl_phi;
+            let sum_src = phi_srcs.get_or_panic(sum_phi);
+            let sum_di = find_in_list(def_vregs, sum_src);
+            if sum_di >= 0 and def_loop_uses.get_or_panic(sum_di) == 1 {
+                balance_unrolled_sum(var unroll_insts, func.copies, phi_dsts.get_or_panic(sum_phi), cur_phi.get_or_panic(sum_phi));
+            }
+        }
+    } else if added_ptrs > 0 {
         widen_repeated_stores(var mem_r, var func, unroll_entry, var unroll_insts, const_valid, const_val);
     }
     var ptr_next_regs = array::new<i64>(var mem_r);
