@@ -1,9 +1,16 @@
 import std::array;
+import std::map;
 import std::mem;
 
 struct ByteBound {
     value: Value,
     bound: i64,
+}
+
+struct ByteOffset {
+    source: i64,
+    bound: ByteBound,
+    value: Value,
 }
 
 fn byte_comparison(module: Module, block: Block, result: Name, operator: []u8) -> ?ByteBound {
@@ -39,7 +46,7 @@ fn byte_comparison(module: Module, block: Block, result: Name, operator: []u8) -
 
 fn fold_byte_intervals(var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function) -> void {
     var at = 0;
-    var changed = false;
+    var offsets = array::new<ByteOffset>(var scratch);
     let blocks = block_index(var scratch, module, function);
     let preds = block_predecessors(var scratch, module, function, blocks);
     while function_block_at(module, function, at) |block| {
@@ -63,11 +70,31 @@ fn fold_byte_intervals(var r: mem::Region, var scratch: mem::Region, var module:
             continue;
         }
         let join = blocks.position_of(yes.target) orelse continue;
-        if fold_byte_interval(var r, var module, blocks, preds, source, right, shortcut, join, low) {
-            changed = true;
+        if fold_byte_interval(var r, var module, blocks, preds, source, right, shortcut, join, low) |offset| {
+            offsets.push(var scratch, ByteOffset { source: source, bound: low, value: offset });
         }
     }
-    if changed {
+    if offsets.len() > 0 {
+        let order = reverse_postorder(var scratch, module, function, blocks);
+        let updated_preds = block_predecessors(var scratch, module, function, blocks);
+        let tree = build_dominator_tree_from_order(var scratch, blocks.len(), order, updated_preds);
+        let defs = instr_definitions(var scratch, module, function);
+        for 0..order.len() |index| {
+            let position = order.get_or_panic(index);
+            let block = blocks.block_at(position);
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                let value = equivalent_byte_offset(module, instr, defs, offsets, tree, position) orelse continue;
+                if module.instrs.at_mut(instr.node) |rewritten| {
+                    rewritten.op = Op::Cast;
+                    rewritten.operand = empty_name();
+                    rewritten.immediate = rewritten.result.type_name;
+                    rewritten.args[0] = value;
+                    let _ = rewritten.args.pop();
+                }
+            }
+        }
         remove_unreachable_blocks(var r, var module, function);
     }
     return;
@@ -76,18 +103,18 @@ fn fold_byte_intervals(var r: mem::Region, var scratch: mem::Region, var module:
 fn fold_byte_interval(
     var r: mem::Region, var module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
     source: i64, right: i64, shortcut: i64, join: i64, low: ByteBound
-) -> bool {
+) -> ?Value {
     if join == 0 or join == source or join == right or join == shortcut {
-        return false;
+        return null;
     }
     if preds.at(join) |incoming| {
         if incoming.len() != 2 {
-            return false;
+            return null;
         }
     } else {
-        return false;
+        return null;
     }
-    let test = match_byte_interval(module, blocks, right, shortcut, join, low) orelse return false;
+    let test = match_byte_interval(module, blocks, right, shortcut, join, low) orelse return null;
     let phi_instr = test.phi;
     let result = module.instr_result(phi_instr);
     let wide_type = module.names.intern(var r, "u64");
@@ -112,7 +139,46 @@ fn fold_byte_interval(
         node.args.push(var r, range);
     }
     module.set_terminator(from, jump_terminator(blocks.name_at(join)));
-    return true;
+    return relative;
+}
+
+fn equivalent_byte_offset(
+    module: Module, instr: Instr, defs: map::Map<i64, Instr>, offsets: array::Array<ByteOffset>,
+    tree: DominatorTree, position: i64
+) -> ?Value {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Binary or !module.names.is(node.result.type_name, "i64") or
+        !module.names.is(node.operand, "-") or node.args.len() != 2 or node.cleanups.len() != 0 {
+        return null;
+    }
+    let left = node.args.get_or_panic(0);
+    let right = node.args.get_or_panic(1);
+    if !same_name(left.type_name, node.result.type_name) or !same_name(right.type_name, node.result.type_name) {
+        return null;
+    }
+    let left_def = defs.get(name_id(left.name)) orelse return null;
+    let right_def = defs.get(name_id(right.name)) orelse return null;
+    let extend = module.instrs.at(left_def.node);
+    let constant = module.instrs.at(right_def.node);
+    if extend.op != Op::Cast or constant.op != Op::Const {
+        return null;
+    }
+    let input = extend.args.get(0) orelse return null;
+    if !module.names.is(input.type_name, "u8") {
+        return null;
+    }
+    let literal = name_text(module.names, constant.immediate);
+    let bytes = literal.as_bytes();
+    let bias = parse_i64(bytes) orelse return null;
+    var oi = 0;
+    while offsets.get(oi) |offset| {
+        oi = oi + 1;
+        if same_value(offset.bound.value, input) and bias == offset.bound.bound and
+            offset.source != position and tree.dominates(offset.source, position) {
+            return offset.value;
+        }
+    }
+    return null;
 }
 
 struct ByteInterval {
