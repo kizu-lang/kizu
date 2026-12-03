@@ -2,10 +2,30 @@ import std::array;
 import std::map;
 import std::mem;
 
-struct SinkBlock {
-    block: Block,
-    parent: i64,
-    barrier: i64,
+fn sink_writes_memory(module: Module, instr: Instr) -> bool {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Call or !is_empty(node.extern_abi) {
+        return !is_pure_op(node.op);
+    }
+    var index = 0;
+    while module.functions.get(index) |callee| {
+        index = index + 1;
+        if same_name(module.function_name(callee), node.operand) {
+            return !sink_read_only(module, callee);
+        }
+    }
+    return true;
+}
+
+fn sink_read_only(module: Module, callee: Function) -> bool {
+    var bi = 0;
+    while function_block_at(module, callee, bi) |block| {
+        bi = bi + 1;
+        if !block_only_computes(module, block) {
+            return false;
+        }
+    }
+    return bi > 0;
 }
 
 fn sink_index_projections_in(
@@ -24,7 +44,7 @@ fn sink_index_projections_in(
             index = index + 1;
             let result = module.instr_result(instr);
             let id = name_id(result.name);
-            if projections.contains(id) and module.instr_op(instr) == Op::FieldRef {
+            if projections.contains(id) {
                 let _ = uses.put(var scratch, id, -1);
             }
         }
@@ -32,39 +52,40 @@ fn sink_index_projections_in(
     if uses.len() == 0 {
         return;
     }
-    var blocks = array::new<SinkBlock>(var scratch);
+    var barriers = array::new<i64>(var scratch);
     let graph = block_index(var scratch, module, function);
     let preds = block_predecessors(var scratch, module, function, graph);
     let order = reverse_postorder(var scratch, module, function, graph);
     let dom = build_dominator_tree_from_order(var scratch, graph.len(), order, preds);
     bi = 0;
     while function_block_at(module, function, bi) |block| {
-        var parent = -1;
-        if preds.at(bi) |incoming| {
-            if incoming.len() == 1 and bi != 0 {
-                parent = incoming.get_or_panic(0);
-            }
-        }
         let barrier = collect_sink_uses(var scratch, module, graph, dom, block, bi, var uses);
-        blocks.push(var scratch, SinkBlock { block: block, parent: parent, barrier: barrier });
+        barriers.push(var scratch, barrier);
         bi = bi + 1;
     }
-    var moves = map::new<i64, i64>(var scratch);
+    var moves = map::new<i64, bool>(var scratch);
+    var incoming = array::new<array::Array<Instr>>(var scratch);
     bi = 0;
-    while blocks.get(bi) |at| {
-        if module.block_terminator(at.block).op == TermOp::Branch {
-            var index = 0;
-            while block_instr_at(module, at.block, index) |instr| {
-                let write_safe = index > at.barrier;
+    while barriers.get(bi) |barrier| {
+        let block = graph.block_at(bi);
+        if module.block_terminator(block).op == TermOp::Branch {
+            var index = barrier + 1;
+            while block_instr_at(module, block, index) |instr| {
                 index = index + 1;
-                if !write_safe {
-                    continue;
-                }
                 let id = name_id(module.instr_result(instr).name);
                 let use = uses.get(id) orelse continue;
-                let target = order.get(use) orelse continue;
-                if sink_path(blocks, dom, order, bi, target) |dest| {
-                    let _ = moves.put(var scratch, id, dest);
+                let dest = sink_path(barriers, preds, dom, order, bi, use);
+                if dest != bi {
+                    if moves.len() == 0 {
+                        for 0..graph.len() |_position| {
+                            var list = array::new<Instr>(var scratch);
+                            incoming.push(var scratch, move list);
+                        }
+                    }
+                    let _ = moves.put(var scratch, id, true);
+                    if incoming.at_mut(dest) |list| {
+                        list.push(var scratch, instr);
+                    }
                 }
             }
         }
@@ -73,30 +94,10 @@ fn sink_index_projections_in(
     if moves.len() == 0 {
         return;
     }
-    var incoming = array::new<array::Array<Instr>>(var scratch);
     bi = 0;
-    while bi < blocks.len() {
-        var list = array::new<Instr>(var scratch);
-        incoming.push(var scratch, move list);
-        bi = bi + 1;
-    }
-    bi = 0;
-    while blocks.get(bi) |at| {
-        bi = bi + 1;
-        var index = 0;
-        while block_instr_at(module, at.block, index) |instr| {
-            index = index + 1;
-            if moves.get(name_id(module.instr_result(instr).name)) |to| {
-                if incoming.at_mut(to) |list| {
-                    list.push(var scratch, instr);
-                }
-            }
-        }
-    }
-    bi = 0;
-    while blocks.get(bi) |at| {
+    while function_block_at(module, function, bi) |block| {
         if incoming.at(bi) |inserts| {
-            rewrite_sunk_block(var r, var scratch, var module, at.block, inserts, moves);
+            rewrite_sunk_block(var r, var scratch, var module, block, inserts, moves);
         }
         bi = bi + 1;
     }
@@ -104,23 +105,30 @@ fn sink_index_projections_in(
 }
 
 fn rewrite_sunk_block(var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block,
-    inserts: array::Array<Instr>, moves: map::Map<i64, i64>
+    inserts: array::Array<Instr>, moves: map::Map<i64, bool>
 ) -> void {
     var result = array::new<Instr>(var scratch);
     var index = 0;
-    var inserted = false;
-    while block_instr_at(module, block, index) |instr| {
-        index = index + 1;
-        if !inserted and module.instr_op(instr) != Op::Phi {
-            append_sink_instrs(var scratch, var result, inserts);
-            inserted = true;
-        }
-        if !moves.contains(name_id(module.instr_result(instr).name)) {
+    with module.blocks |arena| {
+        let original = arena.at(block.node);
+        while original.instrs.get(index) |instr| {
+            if module.instr_op(instr) != Op::Phi {
+                break;
+            }
             result.push(var scratch, instr);
+            index = index + 1;
         }
-    }
-    if !inserted {
-        append_sink_instrs(var scratch, var result, inserts);
+        var added = 0;
+        while inserts.get(added) |instr| {
+            result.push(var scratch, instr);
+            added = added + 1;
+        }
+        while original.instrs.get(index) |instr| {
+            index = index + 1;
+            if !moves.contains(name_id(module.instr_result(instr).name)) {
+                result.push(var scratch, instr);
+            }
+        }
     }
     if inserts.len() > 0 or result.len() != index {
         set_block_instrs(var r, var module, block, result);
@@ -128,38 +136,34 @@ fn rewrite_sunk_block(var r: mem::Region, var scratch: mem::Region, var module: 
     return;
 }
 
-fn append_sink_instrs(var r: mem::Region, var output: array::Array<Instr>, inserts: array::Array<Instr>) -> void {
-    var index = 0;
-    while inserts.get(index) |instr| {
-        index = index + 1;
-        output.push(var r, instr);
+fn sink_path(
+    barriers: array::Array<i64>, preds: array::Array<array::Array<i64>>, dom: DominatorTree,
+    order: array::Array<i64>, source: i64, target: i64
+) -> i64 {
+    if target < 0 {
+        return source;
     }
-    return;
-}
-
-fn sink_path(blocks: array::Array<SinkBlock>, dom: DominatorTree, order: array::Array<i64>, source: i64, target: i64) -> ?i64 {
+    let origin = dom.place.get_or_panic(source);
     var at = target;
-    var dest = target;
-    var budget = 16;
-    while at != source and budget > 0 {
-        budget = budget - 1;
-        let position = dom.place.get_or_panic(at);
-        let parent = order.get_or_panic(dom.idom.get_or_panic(position));
-        if at == parent {
-            return null;
+    var dest = order.get_or_panic(at);
+    for 0..16 |_step| {
+        if at == origin {
+            return dest;
         }
-        if blocks.get_or_panic(at).parent != parent {
-            dest = parent;
+        if at <= origin or at == 0 {
+            return source;
         }
-        if parent != source and blocks.get_or_panic(parent).barrier >= 0 {
-            dest = parent;
+        let parent = dom.idom.get_or_panic(at);
+        let block = order.get_or_panic(at);
+        let next = order.get_or_panic(parent);
+        if preds.at(block) |incoming| {
+            if incoming.len() != 1 or (next != source and barriers.get_or_panic(next) >= 0) {
+                dest = next;
+            }
         }
         at = parent;
     }
-    if at != source or dest == source {
-        return null;
-    }
-    return dest;
+    return source;
 }
 
 fn collect_sink_uses(
@@ -169,7 +173,7 @@ fn collect_sink_uses(
     var barrier = -1;
     var index = 0;
     while block_instr_at(module, block, index) |instr| {
-        if !is_pure_op(module.instr_op(instr)) {
+        if sink_writes_memory(module, instr) {
             barrier = index;
         }
         index = index + 1;
