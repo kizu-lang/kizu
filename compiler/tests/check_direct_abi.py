@@ -68,6 +68,13 @@ export "c" fn exercise(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64, h
     return direct(a, b, c, d, e, f, g, h, a + h) + apply(address_taken, a, b, c, d, e, f, g, h)
         + unsafe weight(a, b, c, d, e, f, g, h);
 }
+
+export "c" fn recursive_paths(depth: i64, leaf: i64) -> i64 {
+    if depth < 2 {
+        return leaf + depth;
+    }
+    return recursive_paths(depth - 1, leaf) + recursive_paths(depth - 2, leaf);
+}
 """
 
 
@@ -78,6 +85,7 @@ C_SOURCE = """\
 extern int64_t count_strided(int64_t, int64_t);
 extern int64_t count_flags(int64_t, int64_t, uint8_t);
 extern int64_t exercise(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t recursive_paths(int64_t, int64_t);
 
 int64_t weight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
     return 17*a + 13*b + 11*c + 7*d + 5*e + 3*f + 2*g + h;
@@ -97,6 +105,10 @@ int main(void) {
     assert(count_strided(0, 4) == 57);
     assert(count_strided(70, 15) == 76);
     assert(count_strided(77, 1) == 77);
+    assert(recursive_paths(0, 7) == 7);
+    assert(recursive_paths(1, 7) == 8);
+    assert(recursive_paths(2, 7) == 15);
+    assert(recursive_paths(7, 7) == 160);
     return 0;
 }
 """
