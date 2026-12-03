@@ -75,6 +75,37 @@ export "c" fn recursive_paths(depth: i64, leaf: i64) -> i64 {
     }
     return recursive_paths(depth - 1, leaf) + recursive_paths(depth - 2, leaf);
 }
+
+fn guarded_walk(limit: i64, step: i64, seed: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {
+    var start = seed;
+    if start < 0 {
+        start = 0 - start;
+        if step == 0 {
+            return start + b;
+        }
+    }
+    if limit <= start {
+        return start + a;
+    }
+    if step <= 0 {
+        return start + b;
+    }
+    var total = seed;
+    var i = start;
+    while i < limit {
+        if i == c {
+            total = total + unsafe weight(i, step, seed, a, b, c, d, limit);
+        }
+        total = total + i + d;
+        i = i + step;
+    }
+    return total;
+}
+
+export "c" fn guarded_entry(limit: i64, step: i64, seed: i64, trigger: i64) -> i64 {
+    return guarded_walk(limit, step, seed, 11, 13, trigger, 23);
+}
+
 """
 
 
@@ -86,6 +117,7 @@ extern int64_t count_strided(int64_t, int64_t);
 extern int64_t count_flags(int64_t, int64_t, uint8_t);
 extern int64_t exercise(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t recursive_paths(int64_t, int64_t);
+extern int64_t guarded_entry(int64_t, int64_t, int64_t, int64_t);
 
 int64_t weight(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g, int64_t h) {
     return 17*a + 13*b + 11*c + 7*d + 5*e + 3*f + 2*g + h;
@@ -109,6 +141,11 @@ int main(void) {
     assert(recursive_paths(1, 7) == 8);
     assert(recursive_paths(2, 7) == 15);
     assert(recursive_paths(7, 7) == 160);
+    assert(guarded_entry(2, 1, -3, 1) == 14);
+    assert(guarded_entry(6, 0, 2, 1) == 15);
+    assert(guarded_entry(6, 0, -2, 1) == 15);
+    assert(guarded_entry(6, 2, 1, 2) == 79);
+    assert(guarded_entry(6, 2, -1, 3) == 77 + weight(3, 2, -1, 11, 13, 3, 23, 6));
     return 0;
 }
 """
