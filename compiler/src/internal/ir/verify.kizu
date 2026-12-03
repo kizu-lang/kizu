@@ -9,7 +9,7 @@ import std::string;
 pub fn verify_in_region(var r: mem::Region, module: Module) -> ?diagnostic::Diagnostic {
     var failed = array::new<diagnostic::Diagnostic>(var r);
     region scratch(r) {
-        var verifier = new_verifier(var scratch, module);
+        var verifier = new_verifier(var scratch, module, module.names.id_limit(), true);
         var index = 0;
         while module.functions.get(index) |function| {
             index = index + 1;
@@ -28,7 +28,8 @@ pub fn verify_in_region(var r: mem::Region, module: Module) -> ?diagnostic::Diag
 pub fn verify_appended_in_region(var r: mem::Region, module: Module, function: Function) -> ?diagnostic::Diagnostic {
     var failed = array::new<diagnostic::Diagnostic>(var r);
     region scratch(r) {
-        var verifier = new_verifier(var scratch, module);
+        let work = appended_verification_work(module, function);
+        var verifier = new_verifier(var scratch, module, work.name_limit, work.index_calls);
         if verifier.verify_function(var r, var scratch, module, function) {
             if verifier.failed.at(0) |diag| {
                 let cloned = diag.clone(var r);
@@ -39,9 +40,49 @@ pub fn verify_appended_in_region(var r: mem::Region, module: Module, function: F
     return failed.pop();
 }
 
-fn new_verifier(var r: mem::Region, module: Module) -> Verifier {
-    let limit = module.names.id_limit();
-    var func_index = array::with_capacity<i64>(var r, limit);
+struct AppendedVerificationWork {
+    name_limit: i64,
+    index_calls: bool,
+}
+
+fn appended_verification_work(module: Module, function: Function) -> AppendedVerificationWork {
+    var work = AppendedVerificationWork { name_limit: 1, index_calls: false };
+    var direct_calls = 0;
+    var at = 0;
+    while function_block_at(module, function, at) |block| {
+        at = at + 1;
+        let id = name_id(module.block_name(block));
+        if id >= work.name_limit {
+            work.name_limit = id + 1;
+        }
+        var step = 0;
+        while block_instr_at(module, block, step) |instr| {
+            step = step + 1;
+            let node = module.instrs.at(instr.node);
+            let id = name_id(node.result.name);
+            if id >= work.name_limit {
+                work.name_limit = id + 1;
+            }
+            if node.op == Op::Call {
+                direct_calls = direct_calls + 1;
+            }
+        }
+    }
+    work.index_calls = direct_calls > 1;
+    return work;
+}
+
+fn new_verifier(var r: mem::Region, module: Module, limit: i64, index_calls: bool) -> Verifier {
+    var slots = 0;
+    if index_calls {
+        slots = module.names.id_limit();
+    }
+    var func_index = array::with_capacity<i64>(var r, slots);
+    var call_slot = 0;
+    while call_slot < slots {
+        func_index.push(var r, -1);
+        call_slot = call_slot + 1;
+    }
     var block_gen = array::with_capacity<i64>(var r, limit);
     var block_pos = array::with_capacity<i64>(var r, limit);
     var defined_gen = array::with_capacity<i64>(var r, limit);
@@ -49,7 +90,6 @@ fn new_verifier(var r: mem::Region, module: Module) -> Verifier {
     var defined_step = array::with_capacity<i64>(var r, limit);
     var slot = 0;
     while slot < limit {
-        func_index.push(var r, -1);
         block_gen.push(var r, 0);
         block_pos.push(var r, 0);
         defined_gen.push(var r, 0);
@@ -88,11 +128,14 @@ fn new_verifier(var r: mem::Region, module: Module) -> Verifier {
         fn_return: empty_name(),
         block_name: empty_name()
     };
+    if !index_calls {
+        return move verifier;
+    }
     var index = 0;
     while module.functions.get(index) |function| {
         let name = module.function_name(function);
         let id = name_id(name);
-        if id > 0 and id < limit {
+        if id > 0 and id < slots {
             verifier.func_index[id] = index;
         }
         index = index + 1;
@@ -369,16 +412,27 @@ fn (var self: Verifier) verify_indirect_call(
     return false;
 }
 
-fn (var self: Verifier) verify_call(var out_r: mem::Region, var scratch: mem::Region, module: Module, node: InstrNode, callee: Name) -> bool {
+fn (self: Verifier) declared_callee(module: Module, callee: Name) -> ?Function {
     let id = name_id(callee);
-    if id <= 0 or id >= self.func_index.len() {
-        return false;
+    if id <= 0 {
+        return null;
     }
-    let fn_idx = self.func_index.get_or_panic(id);
-    if fn_idx < 0 {
-        return false;
+    if self.func_index.len() > 0 {
+        let fn_idx = self.func_index.get(id) orelse return null;
+        return module.functions.get(fn_idx);
     }
-    let declared = module.functions.get_or_panic(fn_idx);
+    var index = module.functions.len() - 1;
+    while module.functions.get(index) |function| {
+        index = index - 1;
+        if same_name(module.function_name(function), callee) {
+            return function;
+        }
+    }
+    return null;
+}
+
+fn (var self: Verifier) verify_call(var out_r: mem::Region, var scratch: mem::Region, module: Module, node: InstrNode, callee: Name) -> bool {
+    let declared = self.declared_callee(module, callee) orelse return false;
     let declared_node = module.function_nodes.at(declared.node);
     if declared_node.params.len() != node.args.len() {
         return false;
