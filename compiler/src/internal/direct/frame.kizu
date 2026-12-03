@@ -232,12 +232,32 @@ fn deferred_call_entry(func: MFunction, order: array::Array<i64>, place: array::
     return entry;
 }
 
-fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var parked: array::Array<i64>) -> i64 {
-    if func.blocks.len() < 3 or func.has_live_slots() or !func.returns_from_calls() or func.reads_inarg() {
+fn initializes_frame_slot(inst: MInst) -> bool {
+    return inst.op == MOp::Store and inst.rn == reg_frame() and inst.slot >= 0 and
+        (inst.rd == reg_zr() or (inst.rd == reg_imm() and inst.vec == 0));
+}
+
+fn block_uses_stack(block: MBlock, allow_initializers: bool) -> bool {
+    var index = 0;
+    while block.insts.get(index) |inst| {
+        index = index + 1;
+        if allow_initializers and initializes_frame_slot(inst) {
+            continue;
+        }
+        if inst.op == MOp::FrameAddr or inst.op == MOp::CopyToFrame or
+            frame_operand(inst.rd, 0) or frame_operand(inst.rn, 0) or frame_operand(inst.rm, 0) or frame_operand(inst.ra, 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var parked: array::Array<i64>, arch: Arch) -> i64 {
+    if func.blocks.len() < 3 or !func.calls {
         return -1;
     }
     if func.blocks.at(0) |first| {
-        if frame_returning_call(first) {
+        if frame_returning_call(first) or block_uses_stack(first, true) {
             return -1;
         }
     }
@@ -247,38 +267,70 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
     var idom = array::new<i64>(var mem_r);
     var looped = array::new<bool>(var mem_r);
     dominators(var mem_r, func, order, var place, var idom, var looped);
-    let entry = deferred_call_entry(func, order, place, idom);
-    if entry <= 0 or looped.get_or_panic(entry) {
+    var entry = deferred_call_entry(func, order, place, idom);
+    if entry <= 0 {
         return -1;
     }
-    var members = array::new<bool>(var mem_r);
-    for 0..func.blocks.len() |id| {
-        members.push(var mem_r, place.get_or_panic(id) >= 0 and dominates(idom, 0, entry, id));
-    }
-    var early_exit = false;
-    for 0..order.len() |position| {
-        let id = order.get_or_panic(position);
-        if members.get_or_panic(id) {
-            for 0..2 |edge| {
-                let next = func.successor(id, edge);
-                if next >= 0 and (next == entry or !members.get_or_panic(next)) {
+    for 1..order.len() |pos| {
+        let id = order.get_or_panic(pos);
+        if func.blocks.at(id) |block| {
+            if block_uses_stack(block, false) {
+                entry = common_dominator(place, idom, entry, id);
+                if entry == 0 {
                     return -1;
                 }
             }
-        } else if func.blocks.at(id) |block| {
+        }
+    }
+    while looped.get_or_panic(entry) and idom.get_or_panic(entry) > 0 {
+        entry = idom.get_or_panic(entry);
+    }
+    let prefix = frame_reachable(var mem_r, func, 0, entry);
+    var members = frame_reachable(var mem_r, func, entry, -1);
+    var early_exit = false;
+    var branches = 0;
+    var shared_cost = 0;
+    for 0..order.len() |position| {
+        let id = order.get_or_panic(position);
+        if !prefix.get_or_panic(id) {
+            continue;
+        }
+        if func.blocks.at(id) |block| {
+            if members.get_or_panic(id) {
+                shared_cost = shared_cost + block.insts.len() + 1;
+                if shared_cost > 16 {
+                    return -1;
+                }
+            }
+            for 0..2 |edge| {
+                let next = func.successor(id, edge);
+                if next >= 0 and next != entry and place.get_or_panic(next) <= position {
+                    return -1;
+                }
+            }
+            if block.term == Term::Flags or block.term == Term::Zero or block.term == Term::NonZero {
+                branches = branches + 1;
+            }
             early_exit = early_exit or block.term == Term::Return;
         }
     }
-    if !early_exit {
+    if !early_exit or members.get_or_panic(0) or (branches < 2 and (arch != Arch::Amd64 or !func.extended_args)) {
         return -1;
+    }
+    var setup = entry;
+    if shared_cost > 0 or looped.get_or_panic(entry) {
+        let no_copies = array::new<MInst>(var mem_r);
+        setup = separate_frame_paths(var mem_r, var func, var order, entry, prefix, var members, no_copies);
     }
     var definitions = array::new<i64>(var mem_r);
     var replacements = array::new<i64>(var mem_r);
+    var definition_indices = array::new<i64>(var mem_r);
     var used = array::new<bool>(var mem_r);
     var prefix_used = array::new<bool>(var mem_r);
     var can_park = array::new<bool>(var mem_r);
     for 0..func.vregs |index| {
         definitions.push(var mem_r, -1);
+        definition_indices.push(var mem_r, -1);
         replacements.push(var mem_r, first_vreg() + index);
         used.push(var mem_r, false);
         prefix_used.push(var mem_r, false);
@@ -297,7 +349,8 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
                     let reg = operands.get_or_panic(operand);
                     if is_vreg(reg) {
                         let v = reg - first_vreg();
-                        definitions[v] = if inside or definitions.get_or_panic(v) != -1 or inst.op == MOp::MovImm { -2 } else { id };
+                        definitions[v] = if inside or definitions.get_or_panic(v) != -1 { -2 } else { id };
+                        definition_indices[v] = index - 1;
                         can_park[v] = inst.op == MOp::Mov or (inst.op == MOp::Load and inst.width == 8);
                     }
                 }
@@ -326,15 +379,35 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
             replacements[v] = reg;
             var copy = blank(MOp::Mov);
             copy.rn = first_vreg() + v;
+            if func.blocks.at(def) |block| {
+                let definition = block.insts.get_or_panic(definition_indices.get_or_panic(v));
+                if definition.op == MOp::MovImm {
+                    copy = definition;
+                }
+            }
             copy.rd = reg;
             copies.push(var mem_r, copy);
-            if !prefix_used.get_or_panic(v) and can_park.get_or_panic(v) {
+            if arch == Arch::Amd64 and !prefix_used.get_or_panic(v) and can_park.get_or_panic(v) {
                 parked.push(var mem_r, v);
             }
         }
     }
+    if func.blocks.at_mut(0) |first| {
+        var read = 0;
+        var write = 0;
+        while first.insts.get(read) |inst| {
+            read = read + 1;
+            if initializes_frame_slot(inst) {
+                copies.push(var mem_r, inst);
+            } else {
+                first.insts[write] = inst;
+                write = write + 1;
+            }
+        }
+        if first.insts.truncate(mem::page_allocator(), write) {} else |_| {}
+    }
     if copies.len() == 0 {
-        return -1;
+        return setup;
     }
     for 0..order.len() |position| {
         let id = order.get_or_panic(position);
@@ -364,15 +437,15 @@ fn split_frame_live_ranges(var mem_r: mem::Region, var func: MFunction, var park
                 index = index + 1;
             }
             block.treg = renamed(replacements, block.treg);
-            if id == entry {
+            if id == setup {
                 prepend_frame_moves(var mem_r, var block.insts, copies);
             }
         }
     }
-    return entry;
+    return setup;
 }
 
-fn defer_split_frame(var mem_r: mem::Region, func: MFunction, entry: i64, order: array::Array<i64>, saved: array::Array<i64>) -> ?DeferredFrame {
+fn defer_split_frame(var mem_r: mem::Region, func: MFunction, entry: i64, order: array::Array<i64>, saved: array::Array<i64>, arch: Arch) -> ?DeferredFrame {
     if entry < 0 {
         return null;
     }
@@ -436,6 +509,14 @@ fn defer_split_frame(var mem_r: mem::Region, func: MFunction, entry: i64, order:
     let tables = plan_jump_tables(var mem_r, func, order, true);
     if tables.tables.len() != 0 {
         return null;
+    }
+    if arch == Arch::Arm64 {
+        for 0..saved.len() |index| {
+            if (seen & reg_bit(saved.get_or_panic(index))) != 0 {
+                return null;
+            }
+        }
+        return DeferredFrame { entry: entry, members: move members, volatile_saves: 0, float_zero: -1 };
     }
     var live = array::new<i64>(var mem_r);
     var reads_buf = array::new<i64>(var mem_r);
