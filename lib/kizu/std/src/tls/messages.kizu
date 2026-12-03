@@ -1,4 +1,4 @@
-// Handshake message types (RFC 8446 §4).
+/// Handshake message types (RFC 8446 §4).
 pub fn handshake_client_hello() -> u8 {
     return 1;
 }
@@ -42,14 +42,36 @@ fn suite_code(suite: std::tls::CipherSuite) -> i64 {
     return 0x1303;
 }
 
-fn group_x25519() -> i64 {
+/// TLS 1.3 key exchange groups supported by this implementation.
+pub enum NamedGroup {
+    X25519,
+    X25519MLKEM768,
+}
+
+fn group_code(group: std::tls::NamedGroup) -> i64 {
+    if group == std::tls::NamedGroup::X25519MLKEM768 {
+        return 0x11ec;
+    }
     return 0x001d;
 }
 
-// The SignatureSchemes this client can verify (RFC 8446 §4.2.3): ECDSA
-// on P-256 over SHA-256 and on P-384 over SHA-384, and RSA-PSS over
-// each of three hashes, for a CertificateVerify; and RSA PKCS #1 v1.5
-// over the same three, which TLS 1.3 allows only on a certificate.
+fn read_group(code: i64) -> ?std::tls::NamedGroup {
+    if code == group_code(std::tls::NamedGroup::X25519MLKEM768) {
+        return std::tls::NamedGroup::X25519MLKEM768;
+    }
+    if code == group_code(std::tls::NamedGroup::X25519) {
+        return std::tls::NamedGroup::X25519;
+    }
+    return null;
+}
+
+const hybrid_client_share_length = 1216;
+const hybrid_server_share_length = 1120;
+
+/// The SignatureSchemes this client can verify (RFC 8446 §4.2.3): ECDSA
+/// on P-256 over SHA-256 and on P-384 over SHA-384, and RSA-PSS over
+/// each of three hashes, for a CertificateVerify; and RSA PKCS #1 v1.5
+/// over the same three, which TLS 1.3 allows only on a certificate.
 pub fn signature_ecdsa_secp256r1_sha256() -> i64 {
     return 0x0403;
 }
@@ -82,12 +104,12 @@ pub fn signature_rsa_pkcs1_sha512() -> i64 {
     return 0x0601;
 }
 
-// write_client_hello appends a ClientHello handshake message: TLS 1.3
-// only, the two suites std::tls has, x25519 with the given share, the
-// signature schemes this client verifies, and the host as the server
-// name. `random` and `session_id` are 32 bytes each; the
-// session id is echoed by the server and is what makes middleboxes take
-// the handshake for TLS 1.2 (§D.4).
+/// write_client_hello appends a ClientHello handshake message: TLS 1.3
+/// only, the two suites std::tls has, x25519 with the given share, the
+/// signature schemes this client verifies, and the host as the server
+/// name. `random` and `session_id` are 32 bytes each; the
+/// session id is echoed by the server and is what makes middleboxes take
+/// the handshake for TLS 1.2 (§D.4).
 pub fn write_client_hello(
     allocator: Allocator,
     var out: std::string::String,
@@ -96,6 +118,20 @@ pub fn write_client_hello(
     host: []u8,
     key_share: []u8
 ) -> std::mem::Error!void {
+    return write_client_hello_shares(allocator, var out, random, session_id, host, key_share, "");
+}
+
+/// Appends a ClientHello with X25519 and an optional preferred X25519MLKEM768 share.
+pub fn write_client_hello_shares(
+    allocator: Allocator,
+    var out: std::string::String,
+    random: []u8,
+    session_id: []u8,
+    host: []u8,
+    x25519: []u8,
+    hybrid: []u8
+) -> std::mem::Error!void {
+    let has_hybrid = std::mem::len(hybrid) != 0;
     let start = out.len();
     try append_u8(allocator, var out, handshake_client_hello());
     try append_u24(allocator, var out, 0);
@@ -118,9 +154,13 @@ pub fn write_client_hello(
     try append_u16(allocator, var out, host_length);
     try out.append_bytes_alloc(allocator, host);
     try append_u16(allocator, var out, 10);
-    try append_u16(allocator, var out, 4);
-    try append_u16(allocator, var out, 2);
-    try append_u16(allocator, var out, group_x25519());
+    let groups_length = if has_hybrid { 4 } else { 2 };
+    try append_u16(allocator, var out, groups_length + 2);
+    try append_u16(allocator, var out, groups_length);
+    if has_hybrid {
+        try append_u16(allocator, var out, group_code(std::tls::NamedGroup::X25519MLKEM768));
+    }
+    try append_u16(allocator, var out, group_code(std::tls::NamedGroup::X25519));
     try append_u16(allocator, var out, 13);
     try append_u16(allocator, var out, 18);
     try append_u16(allocator, var out, 16);
@@ -136,19 +176,21 @@ pub fn write_client_hello(
     try append_u16(allocator, var out, 3);
     try append_u8(allocator, var out, 2);
     try append_u16(allocator, var out, 0x0304);
+    let shares_length = 4 + std::mem::len(x25519) + if has_hybrid { 4 + std::mem::len(hybrid) } else { 0 };
     try append_u16(allocator, var out, 51);
-    try append_u16(allocator, var out, 38);
-    try append_u16(allocator, var out, 36);
-    try append_u16(allocator, var out, group_x25519());
-    try append_u16(allocator, var out, 32);
-    try out.append_bytes_alloc(allocator, key_share);
+    try append_u16(allocator, var out, shares_length + 2);
+    try append_u16(allocator, var out, shares_length);
+    if has_hybrid {
+        try write_share(allocator, var out, std::tls::NamedGroup::X25519MLKEM768, hybrid);
+    }
+    try write_share(allocator, var out, std::tls::NamedGroup::X25519, x25519);
     let end = out.len();
     set_u16(var out, extensions_at, end - extensions_at - 2);
     set_u24(var out, start + 1, end - start - 4);
     return;
 }
 
-// write_finished appends a Finished handshake message with `verify_data`.
+/// write_finished appends a Finished handshake message with `verify_data`.
 pub fn write_finished(
     allocator: Allocator,
     var out: std::string::String,
@@ -160,9 +202,9 @@ pub fn write_finished(
     return;
 }
 
-// write_empty_certificate appends the Certificate a client without a
-// certificate answers a CertificateRequest with: an empty context and
-// an empty list.
+/// write_empty_certificate appends the Certificate a client without a
+/// certificate answers a CertificateRequest with: an empty context and
+/// an empty list.
 pub fn write_empty_certificate(allocator: Allocator, var out: std::string::String) -> std::mem::Error!void {
     try append_u8(allocator, var out, handshake_certificate());
     try append_u24(allocator, var out, 4);
@@ -171,7 +213,7 @@ pub fn write_empty_certificate(allocator: Allocator, var out: std::string::Strin
     return;
 }
 
-// write_key_update appends a KeyUpdate that asks for none in return.
+/// write_key_update appends a KeyUpdate that asks for none in return.
 pub fn write_key_update(allocator: Allocator, var out: std::string::String) -> std::mem::Error!void {
     try append_u8(allocator, var out, handshake_key_update());
     try append_u24(allocator, var out, 1);
@@ -179,9 +221,9 @@ pub fn write_key_update(allocator: Allocator, var out: std::string::String) -> s
     return;
 }
 
-// message_length is the whole length of the handshake message at the
-// front of `bytes`, header and body, or null when the bytes do not yet
-// hold the whole message.
+/// message_length is the whole length of the handshake message at the
+/// front of `bytes`, header and body, or null when the bytes do not yet
+/// hold the whole message.
 pub fn message_length(bytes: []u8) -> ?i64 {
     if std::mem::len(bytes) < 4 {
         return null;
@@ -193,20 +235,22 @@ pub fn message_length(bytes: []u8) -> ?i64 {
     return 4 + body;
 }
 
-// A ServerHello, read: the suite the server chose, where its x25519
-// share is in the message, and whether it is a HelloRetryRequest.
+/// A ServerHello, read: the suite the server chose, where its x25519
+/// share is in the message, and whether it is a HelloRetryRequest.
 pub struct ServerHello {
     pub suite: std::tls::CipherSuite,
+    /// The server-selected group for a non-retry ServerHello.
+    pub group: std::tls::NamedGroup,
     pub key_share_start: i64,
     pub key_share_end: i64,
     pub retry: bool,
 }
 
-// read_server_hello reads a ServerHello (RFC 8446 §4.1.3). The session
-// id must echo the client's (`session_id`, of whatever length it sent),
-// the suite and group must be ones the client offered, and
-// supported_versions must say 1.3. A message that does not fit is
-// `Error::IllegalParameter`.
+/// read_server_hello reads a ServerHello (RFC 8446 §4.1.3). The session
+/// id must echo the client's (`session_id`, of whatever length it sent),
+/// the suite and group must be ones the client offered, and
+/// supported_versions must say 1.3. A message that does not fit is
+/// `Error::IllegalParameter`.
 pub fn read_server_hello(message: []u8, session_id: []u8) -> std::tls::Error!std::tls::ServerHello {
     let length = std::mem::len(message);
     if length < 4 + 2 + 32 + 1 or message[0] != handshake_server_hello() or read_u24(message, 1) != length - 4 {
@@ -251,6 +295,7 @@ pub fn read_server_hello(message: []u8, session_id: []u8) -> std::tls::Error!std
         return std::tls::Error::IllegalParameter;
     }
     var version_seen = false;
+    var selected = std::tls::NamedGroup::X25519;
     var share_start = 0;
     var share_end = 0;
     while at < length {
@@ -273,18 +318,24 @@ pub fn read_server_hello(message: []u8, session_id: []u8) -> std::tls::Error!std
             if retry {
                 return std::tls::Error::Unsupported;
             }
-            if size != 36 or read_u16(message, body) != group_x25519() or read_u16(message, body + 2) != 32 {
+            if size < 4 or share_end != 0 {
                 return std::tls::Error::IllegalParameter;
             }
+            let group = read_group(read_u16(message, body)) orelse return std::tls::Error::IllegalParameter;
+            let expected = if group == std::tls::NamedGroup::X25519MLKEM768 { hybrid_server_share_length } else { 32 };
+            if size != 4 + expected or read_u16(message, body + 2) != expected {
+                return std::tls::Error::IllegalParameter;
+            }
+            selected = group;
             share_start = body + 4;
-            share_end = body + 36;
+            share_end = share_start + expected;
         }
         at = body + size;
     }
     if !version_seen or (!retry and share_end == 0) {
         return std::tls::Error::IllegalParameter;
     }
-    return ServerHello { suite: suite, key_share_start: share_start, key_share_end: share_end, retry: retry };
+    return ServerHello { suite: suite, group: selected, key_share_start: share_start, key_share_end: share_end, retry: retry };
 }
 
 fn hello_retry_request_random() -> []u8 {
@@ -314,9 +365,9 @@ fn hex_value(byte: u8) -> i64 {
     return value - 48;
 }
 
-// read_certificate reads a Certificate (RFC 8446 §4.4.2) and appends
-// each certificate's DER to `chain`, the server's first. The request
-// context must be empty, since the client asked for nothing.
+/// read_certificate reads a Certificate (RFC 8446 §4.4.2) and appends
+/// each certificate's DER to `chain`, the server's first. The request
+/// context must be empty, since the client asked for nothing.
 pub fn read_certificate(
     allocator: Allocator,
     message: []u8,
@@ -358,15 +409,15 @@ pub fn read_certificate(
     return;
 }
 
-// A CertificateVerify, read: the signature scheme and where the
-// signature is.
+/// A CertificateVerify, read: the signature scheme and where the
+/// signature is.
 pub struct CertificateVerify {
     pub scheme: i64,
     pub signature_start: i64,
     pub signature_end: i64,
 }
 
-// read_certificate_verify reads a CertificateVerify (RFC 8446 §4.4.3).
+/// read_certificate_verify reads a CertificateVerify (RFC 8446 §4.4.3).
 pub fn read_certificate_verify(message: []u8) -> std::tls::Error!std::tls::CertificateVerify {
     let length = std::mem::len(message);
     if length < 8 or message[0] != handshake_certificate_verify() or read_u24(message, 1) != length - 4 {
@@ -380,11 +431,11 @@ pub fn read_certificate_verify(message: []u8) -> std::tls::Error!std::tls::Certi
     return CertificateVerify { scheme: scheme, signature_start: 8, signature_end: length };
 }
 
-// A ClientHello, read by a server: what the client offered that this
-// server can take. `session_id` is echoed; `key_share` is the x25519
-// share, or empty when none was offered; `schemes` is the signature
-// schemes the client accepts, as a bit per scheme `scheme_bit` names;
-// `server_name` is the host the client asked for, or empty.
+/// A ClientHello, read by a server: what the client offered that this
+/// server can take. `session_id` is echoed; `key_share` is the x25519
+/// share, or empty when none was offered; `schemes` is the signature
+/// schemes the client accepts, as a bit per scheme `scheme_bit` names;
+/// `server_name` is the host the client asked for, or empty.
 pub struct ClientHello {
     pub session_id_start: i64,
     pub session_id_end: i64,
@@ -392,13 +443,16 @@ pub struct ClientHello {
     pub chacha: bool,
     pub key_share_start: i64,
     pub key_share_end: i64,
+    /// The hybrid share bounds, or zero when absent.
+    pub hybrid_share_start: i64,
+    pub hybrid_share_end: i64,
     pub schemes: i64,
     pub server_name_start: i64,
     pub server_name_end: i64,
 }
 
-// scheme_bit is the bit of `ClientHello.schemes` for a signature scheme
-// a server can sign with, or 0 for one it cannot.
+/// scheme_bit is the bit of `ClientHello.schemes` for a signature scheme
+/// a server can sign with, or 0 for one it cannot.
 pub fn scheme_bit(scheme: i64) -> i64 {
     if scheme == signature_ecdsa_secp256r1_sha256() {
         return 1;
@@ -418,11 +472,11 @@ pub fn scheme_bit(scheme: i64) -> i64 {
     return 0;
 }
 
-// read_client_hello reads a ClientHello (RFC 8446 §4.1.2). A message
-// that does not fit the shape is `IllegalParameter`; one that offers
-// no TLS 1.3, no suite this server has, no x25519 share, or no scheme
-// the server signs with is read all the same, and the server decides
-// from what it holds.
+/// read_client_hello reads a ClientHello (RFC 8446 §4.1.2). A message
+/// that does not fit the shape is `IllegalParameter`; one that offers
+/// no TLS 1.3, no suite this server has, no x25519 share, or no scheme
+/// the server signs with is read all the same, and the server decides
+/// from what it holds.
 pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::ClientHello {
     let length = std::mem::len(message);
     if length < 4 + 2 + 32 + 1 or message[0] != handshake_client_hello() or read_u24(message, 1) != length - 4 {
@@ -444,6 +498,8 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::ClientHello
         chacha: false,
         key_share_start: 0,
         key_share_end: 0,
+        hybrid_share_start: 0,
+        hybrid_share_end: 0,
         schemes: 0,
         server_name_start: 0,
         server_name_end: 0,
@@ -479,6 +535,9 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::ClientHello
         return std::tls::Error::IllegalParameter;
     }
     var version_seen = false;
+    var groups_seen = false;
+    var hybrid_supported = false;
+    var shares_seen = false;
     while at < length {
         if at + 4 > length {
             return std::tls::Error::IllegalParameter;
@@ -492,6 +551,17 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::ClientHello
         if kind == 0 {
             try read_server_name(message, body, body + size, var hello);
         }
+        if kind == 10 {
+            if groups_seen or size < 4 or size & 1 == 1 or read_u16(message, body) != size - 2 {
+                return std::tls::Error::IllegalParameter;
+            }
+            groups_seen = true;
+            for 0..(size - 2) / 2 |index| {
+                if read_u16(message, body + 2 + index * 2) == group_code(std::tls::NamedGroup::X25519MLKEM768) {
+                    hybrid_supported = true;
+                }
+            }
+        }
         if kind == 13 {
             hello.schemes = try read_schemes(message, body, body + size);
         }
@@ -499,12 +569,19 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::ClientHello
             version_seen = try read_versions(message, body, body + size);
         }
         if kind == 51 {
+            if shares_seen {
+                return std::tls::Error::IllegalParameter;
+            }
+            shares_seen = true;
             try read_key_shares(message, body, body + size, var hello);
         }
         at = body + size;
     }
     if !version_seen {
         return std::tls::Error::Unsupported;
+    }
+    if hello.hybrid_share_end != 0 and !hybrid_supported {
+        return std::tls::Error::IllegalParameter;
     }
     return hello;
 }
@@ -575,27 +652,47 @@ fn read_key_shares(message: []u8, start: i64, end: i64, var hello: std::tls::Cli
         if at + size > end {
             return std::tls::Error::IllegalParameter;
         }
-        if group == group_x25519() {
-            if size != 32 {
+        if group == group_code(std::tls::NamedGroup::X25519) {
+            if size != 32 or hello.key_share_end != 0 {
                 return std::tls::Error::IllegalParameter;
             }
             hello.key_share_start = at;
             hello.key_share_end = at + 32;
+        }
+        if group == group_code(std::tls::NamedGroup::X25519MLKEM768) {
+            if size != hybrid_client_share_length or hello.hybrid_share_end != 0 {
+                return std::tls::Error::IllegalParameter;
+            }
+            hello.hybrid_share_start = at;
+            hello.hybrid_share_end = at + size;
         }
         at = at + size;
     }
     return;
 }
 
-// write_server_hello appends a ServerHello (RFC 8446 §4.1.3): the
-// client's session id echoed, the suite chosen, and supported_versions
-// and key_share with the server's x25519 share.
+/// write_server_hello appends a ServerHello (RFC 8446 §4.1.3): the
+/// client's session id echoed, the suite chosen, and supported_versions
+/// and key_share with the server's x25519 share.
 pub fn write_server_hello(
     allocator: Allocator,
     var out: std::string::String,
     random: []u8,
     session_id: []u8,
     suite: std::tls::CipherSuite,
+    key_share: []u8
+) -> std::mem::Error!void {
+    return write_server_hello_share(allocator, var out, random, session_id, suite, std::tls::NamedGroup::X25519, key_share);
+}
+
+/// Appends a ServerHello containing the selected group's key share.
+pub fn write_server_hello_share(
+    allocator: Allocator,
+    var out: std::string::String,
+    random: []u8,
+    session_id: []u8,
+    suite: std::tls::CipherSuite,
+    group: std::tls::NamedGroup,
     key_share: []u8
 ) -> std::mem::Error!void {
     let start = out.len();
@@ -607,12 +704,11 @@ pub fn write_server_hello(
     try out.append_bytes_alloc(allocator, session_id);
     try append_u16(allocator, var out, suite_code(suite));
     try append_u8(allocator, var out, 0);
-    try append_u16(allocator, var out, 46);
+    let share_length = std::mem::len(key_share);
+    try append_u16(allocator, var out, 14 + share_length);
     try append_u16(allocator, var out, 51);
-    try append_u16(allocator, var out, 36);
-    try append_u16(allocator, var out, group_x25519());
-    try append_u16(allocator, var out, 32);
-    try out.append_bytes_alloc(allocator, key_share);
+    try append_u16(allocator, var out, 4 + share_length);
+    try write_share(allocator, var out, group, key_share);
     try append_u16(allocator, var out, 43);
     try append_u16(allocator, var out, 2);
     try append_u16(allocator, var out, 0x0304);
@@ -621,8 +717,8 @@ pub fn write_server_hello(
     return;
 }
 
-// write_encrypted_extensions appends an EncryptedExtensions with no
-// extensions: this server negotiates nothing after the hello.
+/// write_encrypted_extensions appends an EncryptedExtensions with no
+/// extensions: this server negotiates nothing after the hello.
 pub fn write_encrypted_extensions(allocator: Allocator, var out: std::string::String) -> std::mem::Error!void {
     try append_u8(allocator, var out, handshake_encrypted_extensions());
     try append_u24(allocator, var out, 2);
@@ -630,9 +726,9 @@ pub fn write_encrypted_extensions(allocator: Allocator, var out: std::string::St
     return;
 }
 
-// write_certificate appends a Certificate (RFC 8446 §4.4.2) carrying
-// `chain`, the server's own first, each with no extensions, under an
-// empty request context.
+/// write_certificate appends a Certificate (RFC 8446 §4.4.2) carrying
+/// `chain`, the server's own first, each with no extensions, under an
+/// empty request context.
 pub fn write_certificate(
     allocator: Allocator,
     var out: std::string::String,
@@ -658,8 +754,8 @@ pub fn write_certificate(
     return;
 }
 
-// write_certificate_verify appends a CertificateVerify (RFC 8446 §4.4.3)
-// with `signature` under `scheme`.
+/// write_certificate_verify appends a CertificateVerify (RFC 8446 §4.4.3)
+/// with `signature` under `scheme`.
 pub fn write_certificate_verify(
     allocator: Allocator,
     var out: std::string::String,
@@ -675,8 +771,8 @@ pub fn write_certificate_verify(
     return;
 }
 
-// read_finished checks a Finished message's shape and returns its 32
-// bytes of verify_data.
+/// read_finished checks a Finished message's shape and returns its 32
+/// bytes of verify_data.
 pub fn read_finished(message: []u8) -> std::tls::Error![]u8 {
     let length = std::mem::len(message);
     if length != 36 or message[0] != handshake_finished() or read_u24(message, 1) != 32 {
@@ -685,8 +781,8 @@ pub fn read_finished(message: []u8) -> std::tls::Error![]u8 {
     return message[4..36];
 }
 
-// read_key_update reads a KeyUpdate and reports whether the peer asked
-// for one in return.
+/// read_key_update reads a KeyUpdate and reports whether the peer asked
+/// for one in return.
 pub fn read_key_update(message: []u8) -> std::tls::Error!bool {
     let length = std::mem::len(message);
     if length != 5 or message[0] != handshake_key_update() or read_u24(message, 1) != 1 or message[4] > 1 {
@@ -733,5 +829,17 @@ fn set_u24(var out: std::string::String, at: i64, value: i64) -> void {
     bytes[at] = cast<u8>((value >> 16) & 255);
     bytes[at + 1] = cast<u8>((value >> 8) & 255);
     bytes[at + 2] = cast<u8>(value & 255);
+    return;
+}
+
+fn write_share(
+    allocator: Allocator,
+    var out: std::string::String,
+    group: std::tls::NamedGroup,
+    share: []u8
+) -> std::mem::Error!void {
+    try append_u16(allocator, var out, group_code(group));
+    try append_u16(allocator, var out, std::mem::len(share));
+    try out.append_bytes_alloc(allocator, share);
     return;
 }

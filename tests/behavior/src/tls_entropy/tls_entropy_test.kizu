@@ -1,4 +1,5 @@
 import std::array;
+import std::crypto;
 import std::crypto::x509;
 import std::fmt;
 import std::http;
@@ -187,18 +188,19 @@ struct Source {
     system: bool,
     seed: i64,
     child: i64,
+    classical: bool,
 }
 
 fn system() -> Source {
-    return Source { system: true, seed: 0, child: -1 };
+    return Source { system: true, seed: 0, child: -1, classical: false };
 }
 
 fn seeded(seed: i64) -> Source {
-    return Source { system: false, seed: seed, child: -1 };
+    return Source { system: false, seed: seed, child: -1, classical: false };
 }
 
 fn split_of(seed: i64, child: i64) -> Source {
-    return Source { system: false, seed: seed, child: child };
+    return Source { system: false, seed: seed, child: child, classical: false };
 }
 
 fn entropy_of(source: Source) -> tls::Entropy {
@@ -247,6 +249,9 @@ resource struct ServerJob {
     source: Source,
     heard: string::String,
     failed: bool,
+    group: tls::NamedGroup,
+    mutation: Mutation,
+    rejected: bool,
 }
 
 fn (move self: ServerJob) deinit(allocator: Allocator) -> void {
@@ -258,8 +263,10 @@ fn (move self: ServerJob) deinit(allocator: Allocator) -> void {
 fn serve(handle: Io, allocator: Allocator, var job: ServerJob) -> void {
     if serve_one(handle, allocator, var job) {
         return;
-    } else |_| {
+    } else |err| {
         job.failed = true;
+        job.rejected = (job.mutation == Mutation::NonCanonicalEncapsulationKey and err == crypto::Error::InvalidKey)
+            or (job.mutation == Mutation::LowOrderClientPoint and err == crypto::Error::LowOrderPoint);
     }
     return;
 }
@@ -273,15 +280,18 @@ fn serve_one(handle: Io, allocator: Allocator, var job: ServerJob) -> Failure!vo
     let key = try x509::parse_private_key(der_bytes);
     var stream = try job.listener.accept(handle);
     stream.set_read_deadline(in_a_while());
-    var connection = if job.source.system {
+    var connection = if job.source.classical {
+        tls::accepting_with_group(allocator, move stream, entropy_of(job.source), tls::NamedGroup::X25519)
+    } else if job.source.system {
         try tls::accept(handle, allocator, move stream, chain, key)
     } else {
         tls::accepting_with(allocator, move stream, entropy_of(job.source))
     };
     defer connection.deinit(allocator);
-    if !job.source.system {
+    if job.source.classical or !job.source.system {
         try connection.accept_wait(handle, allocator, chain, key);
     }
+    job.group = connection.negotiated_group() orelse return tls::Error::UnexpectedMessage;
     while job.heard.len() < 14 {
         let got = try connection.read_into(handle, allocator, var job.heard, 64);
         if got == 0 {
@@ -311,6 +321,9 @@ struct ClientJob {
     source: Source,
     reply: string::String,
     failed: bool,
+    group: tls::NamedGroup,
+    mutation: Mutation,
+    rejected: bool,
 }
 
 fn (move self: ClientJob) deinit(allocator: Allocator) -> void {
@@ -322,8 +335,10 @@ fn (move self: ClientJob) deinit(allocator: Allocator) -> void {
 fn talk(handle: Io, allocator: Allocator, var job: ClientJob) -> void {
     if talk_once(handle, allocator, var job) {
         return;
-    } else |_| {
+    } else |err| {
         job.failed = true;
+        job.rejected = (job.mutation == Mutation::LowOrderServerPoint and err == crypto::Error::LowOrderPoint)
+            or (job.mutation == Mutation::ChangedCiphertext and err == tls::Error::BadRecord);
     }
     return;
 }
@@ -332,13 +347,17 @@ fn talk_once(handle: Io, allocator: Allocator, var job: ClientJob) -> Failure!vo
     var roots = try chain_of(allocator, job.kind);
     defer roots.deinit(allocator);
     let address = job.address.as_bytes();
-    var client = if job.source.system {
+    var client = if job.source.classical {
+        try tls::connect_with_group(handle, allocator, address, "localhost", roots, jan_2030(),
+            entropy_of(job.source), tls::NamedGroup::X25519)
+    } else if job.source.system {
         try tls::connect(handle, allocator, address, "localhost", roots, jan_2030())
     } else {
         try tls::connect_with(handle, allocator, address, "localhost", roots, jan_2030(),
             entropy_of(job.source))
     };
     defer client.deinit(allocator);
+    job.group = client.negotiated_group() orelse return tls::Error::UnexpectedMessage;
     client.set_read_deadline(in_a_while());
     try client.write(handle, allocator, "hello over tls");
     while true {
@@ -355,11 +374,20 @@ fn talk_once(handle: Io, allocator: Allocator, var job: ClientJob) -> Failure!vo
 // is kept in `outbound`, what the server sends comes back and is kept in
 // `inbound`. It listens to each side for a moment in turn, so the bytes it
 // keeps are each direction's whole stream however they were cut.
+enum Mutation {
+    None,
+    NonCanonicalEncapsulationKey,
+    LowOrderClientPoint,
+    LowOrderServerPoint,
+    ChangedCiphertext,
+}
+
 resource struct RelayJob {
     listener: net::TcpListener,
     upstream: string::String,
     outbound: string::String,
     inbound: string::String,
+    mutation: Mutation,
     failed: bool,
 }
 
@@ -386,6 +414,16 @@ fn relay_once(handle: Io, allocator: Allocator, var job: RelayJob) -> Failure!vo
     let address = job.upstream.as_bytes();
     var up = try net::tcp_connect(handle, address);
     defer up.deinit();
+    if job.mutation == Mutation::NonCanonicalEncapsulationKey or job.mutation == Mutation::LowOrderClientPoint {
+        down.set_read_deadline(in_a_while());
+        try relay_hello(handle, allocator, var down, var up, var job.outbound, job.mutation);
+    }
+    if job.mutation == Mutation::LowOrderServerPoint or job.mutation == Mutation::ChangedCiphertext {
+        down.set_read_deadline(in_a_while());
+        up.set_read_deadline(in_a_while());
+        try relay_hello(handle, allocator, var down, var up, var job.outbound, Mutation::None);
+        try relay_hello(handle, allocator, var up, var down, var job.inbound, job.mutation);
+    }
     let give_up = in_a_while();
     var down_open = true;
     var up_open = true;
@@ -398,6 +436,66 @@ fn relay_once(handle: Io, allocator: Allocator, var job: RelayJob) -> Failure!vo
         }
         if up_open {
             up_open = try pass(handle, allocator, var up, var down, var job.inbound);
+        }
+    }
+    return;
+}
+
+fn relay_hello(
+    handle: Io,
+    allocator: Allocator,
+    var from: net::TcpStream,
+    var to: net::TcpStream,
+    var kept: string::String,
+    mutation: Mutation
+) -> Failure!void {
+    try read_record_bytes(handle, allocator, var from, var kept, 5);
+    var length = 0;
+    {
+        let header = kept.as_bytes();
+        length = cast<i64>(header[3]) * 256 + cast<i64>(header[4]);
+    }
+    try read_record_bytes(handle, allocator, var from, var kept, 5 + length);
+    let bytes = kept.as_mut_bytes();
+    if mutation == Mutation::NonCanonicalEncapsulationKey or mutation == Mutation::LowOrderClientPoint {
+        let hello = try tls::read_client_hello(bytes[5..5 + length]);
+        let start = 5 + hello.hybrid_share_start;
+        if mutation == Mutation::NonCanonicalEncapsulationKey {
+            bytes[start] = 255;
+            bytes[start + 1] = bytes[start + 1] | 15;
+        } else {
+            for start + 1184..start + 1216 |index| {
+                bytes[index] = 0;
+            }
+        }
+    }
+    if mutation == Mutation::LowOrderServerPoint or mutation == Mutation::ChangedCiphertext {
+        let id_length = cast<i64>(bytes[5 + 38]);
+        let hello = try tls::read_server_hello(bytes[5..5 + length], bytes[5 + 39..5 + 39 + id_length]);
+        let start = 5 + hello.key_share_start;
+        if mutation == Mutation::ChangedCiphertext {
+            bytes[start] = bytes[start] ^ 1;
+        } else {
+            for start + 1088..start + 1120 |index| {
+                bytes[index] = 0;
+            }
+        }
+    }
+    try to.write_all(handle, bytes);
+    return;
+}
+
+fn read_record_bytes(
+    handle: Io,
+    allocator: Allocator,
+    var stream: net::TcpStream,
+    var kept: string::String,
+    length: i64
+) -> Failure!void {
+    while kept.len() < length {
+        let remaining = length - kept.len();
+        if try stream.read_into(handle, allocator, var kept, remaining) == 0 {
+            return tls::Error::Closed;
         }
     }
     return;
@@ -465,6 +563,17 @@ fn exchange(
     server: Source,
     var wire: Wire
 ) -> Failure!void {
+    return exchange_with_mutation(allocator, kind, client, server, var wire, Mutation::None);
+}
+
+fn exchange_with_mutation(
+    allocator: Allocator,
+    kind: KeyKind,
+    client: Source,
+    server: Source,
+    var wire: Wire,
+    mutation: Mutation
+) -> Failure!void {
     var loop = try io::loop_new();
     defer loop.deinit();
     let handle = io::evented(var loop);
@@ -486,11 +595,15 @@ fn exchange(
         source: server,
         heard: string::new_alloc(allocator),
         failed: false,
+        group: tls::NamedGroup::X25519,
+        mutation: mutation,
+        rejected: false,
     };
     defer serving.deinit(allocator);
     var relaying = RelayJob {
         listener: move relay_listener,
         upstream: move upstream,
+        mutation: mutation,
         outbound: string::new_alloc(allocator),
         inbound: string::new_alloc(allocator),
         failed: false,
@@ -502,6 +615,9 @@ fn exchange(
         source: client,
         reply: string::new_alloc(allocator),
         failed: false,
+        group: tls::NamedGroup::X25519,
+        mutation: mutation,
+        rejected: false,
     };
     defer talking.deinit(allocator);
 
@@ -517,9 +633,20 @@ fn exchange(
     served.await();
     served.deinit(allocator);
 
-    testing::expect(!serving.failed);
-    testing::expect(!relaying.failed);
-    testing::expect(!talking.failed);
+    if mutation == Mutation::None {
+        testing::expect(!relaying.failed);
+        let expected = if client.classical or server.classical { tls::NamedGroup::X25519 } else { tls::NamedGroup::X25519MLKEM768 };
+        testing::expect(serving.group == expected);
+        testing::expect(talking.group == expected);
+        testing::expect(!serving.failed);
+        testing::expect(!talking.failed);
+    } else {
+        testing::expect(serving.rejected or talking.rejected);
+        testing::expect(serving.failed);
+        testing::expect(talking.failed);
+        testing::expect(serving.heard.len() == 0);
+        testing::expect(talking.reply.len() == 0);
+    }
     let outbound = relaying.outbound.as_bytes();
     try wire.outbound.append_bytes_alloc(allocator, outbound);
     let inbound = relaying.inbound.as_bytes();
@@ -597,6 +724,30 @@ test "the same seeds send the same bytes both ways under a P-256 key" {
 
 test "the same seeds send the same bytes both ways under an RSA key" {
     try expect_same_twice(mem::page_allocator(), KeyKind::Rsa);
+}
+
+test "hybrid TLS aborts on a noncanonical key, low-order points, or altered ciphertext" {
+    let allocator = mem::page_allocator();
+    var wire = wire_new(allocator);
+    defer wire.deinit(allocator);
+    try exchange_with_mutation(allocator, KeyKind::P256, seeded(1), seeded(2), var wire, Mutation::NonCanonicalEncapsulationKey);
+    try exchange_with_mutation(allocator, KeyKind::P256, seeded(1), seeded(2), var wire, Mutation::LowOrderClientPoint);
+    try exchange_with_mutation(allocator, KeyKind::P256, seeded(1), seeded(2), var wire, Mutation::LowOrderServerPoint);
+    try exchange_with_mutation(allocator, KeyKind::P256, seeded(1), seeded(2), var wire, Mutation::ChangedCiphertext);
+}
+
+test "either TLS peer can use X25519 with the default peer" {
+    let allocator = mem::page_allocator();
+    var classical = system();
+    classical.classical = true;
+    var first = wire_new(allocator);
+    defer first.deinit(allocator);
+    try exchange(allocator, KeyKind::P256, system(), classical, var first);
+    expect_talked(first);
+    var second = wire_new(allocator);
+    defer second.deinit(allocator);
+    try exchange(allocator, KeyKind::P256, classical, system(), var second);
+    expect_talked(second);
 }
 
 test "the host's source sends different bytes each time and still connects" {
@@ -789,6 +940,7 @@ fn http_exchange(allocator: Allocator, client: Source, server: Source, var wire:
         upstream: move upstream,
         outbound: string::new_alloc(allocator),
         inbound: string::new_alloc(allocator),
+        mutation: Mutation::None,
         failed: false,
     };
     defer relaying.deinit(allocator);
