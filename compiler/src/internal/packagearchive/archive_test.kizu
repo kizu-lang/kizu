@@ -1,0 +1,101 @@
+import compiler::internal::fsutil;
+import std::compress;
+import std::fs;
+import std::io;
+import std::mem;
+import std::testing;
+
+fn tar_header(name: []u8, kind: u8, size: i64, var header: []u8) -> void {
+    for 0..mem::len(name) |i| {
+        header[i] = name[i];
+    }
+    for 124..135 |i| {
+        header[i] = '0';
+    }
+    header[134] = cast<u8>(48 + size);
+    header[156] = kind;
+    for 148..156 |i| {
+        header[i] = ' ';
+    }
+    var sum = 0;
+    for 0..512 |i| {
+        sum = sum + cast<i64>(header[i]);
+    }
+    var digit = 153;
+    while digit >= 148 {
+        header[digit] = cast<u8>(48 + sum % 8);
+        sum = sum / 8;
+        digit = digit - 1;
+    }
+    header[154] = 0;
+    return;
+}
+
+test "gzip tar writes regular files under a common directory" {
+    var tar = [2560]u8{};
+    {
+        let bytes = tar.as_mut_bytes();
+        tar_header("release/", '5', 0, var bytes[0..512]);
+        tar_header("release/src/file", '0', 2, var bytes[512..1024]);
+        bytes[1024] = 'o';
+        bytes[1025] = 'k';
+    }
+    let bytes = tar.as_bytes();
+    let io = io::blocking();
+    region r(mem::page_backing()) {
+        let staging = try fsutil::create_temp_dir(var r, "kizu-archive-test");
+        let root = staging.as_bytes();
+        region gzip(r) {
+            let allocator = mem::region_allocator(var gzip);
+            let compressed = try compress::gzip(allocator, bytes);
+            defer compressed.deinit(allocator);
+            let contents = compressed.as_bytes();
+            try extract(io, var r, contents, root);
+            if extract(io, var r, contents[0..mem::len(contents) - 8], root) {
+                testing::fail("truncated gzip accepted");
+            } else |issue| {
+                testing::expect(issue == compress::Error::Truncated);
+            }
+        }
+        let file = fsutil::path_join(var r, root, "src/file");
+        let file_path = file.as_bytes();
+        let result = try fs::read_file(var r, io, file_path, mem::Limit::Bytes(2));
+        let output = result.as_bytes();
+        testing::expect_equal<[]u8>("ok", output);
+        try remove_staging(io, var r, root);
+    }
+}
+
+fn reject_entry(name: []u8, kind: u8, expected: InvalidArchive) -> void {
+    var tar = [1536]u8{};
+    {
+        let bytes = tar.as_mut_bytes();
+        tar_header(name, kind, 0, var bytes[0..512]);
+    }
+    let bytes = tar.as_bytes();
+    region r(mem::page_backing()) {
+        if read_entries(var r, bytes) |_| {
+            testing::fail("invalid tar entry accepted");
+        } else |issue| {
+            testing::expect(issue == expected);
+        }
+    }
+}
+
+test "tar rejects unsupported types and nonportable paths" {
+    reject_entry("../invalid", '0', InvalidArchive::InvalidPath);
+    reject_entry("/invalid", '0', InvalidArchive::InvalidPath);
+    reject_entry("C:invalid", '0', InvalidArchive::InvalidPath);
+    let backslash_path = [3]u8{ 'a', '\\', 'b' };
+    let with_backslash = backslash_path.as_bytes();
+    reject_entry(with_backslash, '0', InvalidArchive::InvalidPath);
+    let nul_path = [3]u8{ 'a', 0, 'b' };
+    let with_nul = nul_path.as_bytes();
+    reject_entry(with_nul, '0', InvalidArchive::InvalidPath);
+    reject_entry("dir/COM1.txt", '0', InvalidArchive::InvalidPath);
+    reject_entry("file", '1', InvalidArchive::UnsupportedEntry);
+    reject_entry("file", '2', InvalidArchive::UnsupportedEntry);
+    reject_entry("file", '3', InvalidArchive::UnsupportedEntry);
+    reject_entry("file", '4', InvalidArchive::UnsupportedEntry);
+    reject_entry("file", '6', InvalidArchive::UnsupportedEntry);
+}

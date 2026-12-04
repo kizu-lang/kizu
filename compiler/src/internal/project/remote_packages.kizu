@@ -1,0 +1,368 @@
+import compiler::internal::buildcache;
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
+import compiler::internal::manifest;
+import compiler::internal::packagearchive;
+import compiler::internal::sha256;
+import std::array;
+import std::compress;
+import std::crypto::x509;
+import std::fs;
+import std::http;
+import std::mem;
+import std::process;
+import std::string;
+import std::tls;
+
+fn (var self: Loader) remote_directory(
+    var r: mem::Region, dependency: manifest::Dependency, var result: string::String
+) -> Error!?diagnostic::Diagnostic {
+    let name = dependency.name.as_bytes();
+    let pin = dependency.sha256.as_bytes();
+    if mem::len(pin) == 0 and !self.fetch_remote {
+        return dependency_error(var r, name, " requires a pinned sha256; run 'kizu fetch' to compute it");
+    }
+    var cache = string::new(var r);
+    buildcache::append_cache_dir_best_effort(self.io, var r, var cache);
+    if cache.len() == 0 {
+        return dependency_error(var r, name, " requires a package cache; set KIZU_CACHE_DIR");
+    }
+    let cache_dir = cache.as_bytes();
+    let packages = fsutil::path_join(var r, cache_dir, "packages");
+    let parent = packages.as_bytes();
+    let destination = fsutil::path_join(var r, parent, pin);
+    let dir = destination.as_bytes();
+    let marker = fsutil::path_join(var r, dir, ".kizu-verified");
+    let stamp = marker.as_bytes();
+    if mem::len(pin) > 0 and verified(self.io, var r, stamp, pin) {
+        self.inputs.add_file(var r, stamp, pin);
+        result.append_bytes(var r, dir);
+        return null;
+    }
+    if !self.fetch_remote {
+        return dependency_error(var r, name, " is not fetched; run 'kizu fetch'");
+    }
+    if fetch_dependency(self.io, var r, dependency, parent, dir, stamp) |failed| {
+        return move failed;
+    }
+    result.append_bytes(var r, dir);
+    return null;
+}
+
+fn verified(io: Io, var r: mem::Region, stamp: []u8, pin: []u8) -> bool {
+    region scratch(r) {
+        let found = fsutil::read_file(io, var scratch, stamp, mem::Limit::Bytes(64)) catch return false;
+        return text_is(found, pin);
+    }
+}
+
+fn dependency_message(var r: mem::Region, name: []u8, reason: []u8) -> string::String {
+    var message = package_error_text(var r);
+    message.append_bytes(var r, "dependency '");
+    message.append_bytes(var r, name);
+    message.append_byte(var r, '\'');
+    message.append_bytes(var r, reason);
+    return move message;
+}
+
+fn dependency_error(var r: mem::Region, name: []u8, reason: []u8) -> diagnostic::Diagnostic {
+    let message = dependency_message(var r, name, reason);
+    return module_error(var r, move message);
+}
+
+fn fetch_dependency(
+    io: Io, var r: mem::Region, dependency: manifest::Dependency, parent: []u8, dir: []u8, stamp: []u8
+) -> ?diagnostic::Diagnostic {
+    let name = dependency.name.as_bytes();
+    let pin = dependency.sha256.as_bytes();
+    region download(r) {
+        let roots = load_roots(io, var download) catch
+            return dependency_error(var r, name, " cannot load TLS roots; set KIZU_CA_CERT to a PEM CA bundle");
+        let url = archive_url(var download, dependency);
+        let url_bytes = url.as_bytes();
+        var body = string::new(var download);
+        if download_archive(io, var download, roots, url_bytes, var body) |reason| {
+            return dependency_error(var r, name, reason);
+        }
+        let bytes = body.as_bytes();
+        var digest = string::new(var download);
+        sha256::append_hex_digest_in(var download, bytes, var digest);
+        let actual = digest.as_bytes();
+        if mem::len(pin) == 0 {
+            var message = dependency_message(var r, name, " requires a pin. Add to [dependencies.");
+            message.append_bytes(var r, name);
+            message.append_bytes(var r, "]: sha256 = ");
+            message.append_byte(var r, '\x22');
+            message.append_bytes(var r, actual);
+            message.append_byte(var r, '\x22');
+            return module_error(var r, move message);
+        }
+        if !mem::equal_bytes(actual, pin) {
+            var message = dependency_message(var r, name, " sha256 mismatch: expected ");
+            message.append_bytes(var r, pin);
+            message.append_bytes(var r, ", actual ");
+            message.append_bytes(var r, actual);
+            return module_error(var r, move message);
+        }
+        return publish_archive(io, var r, parent, dir, stamp, bytes, name, pin);
+    }
+}
+
+fn publish_archive(
+    io: Io, var r: mem::Region, parent: []u8, dir: []u8, stamp: []u8, bytes: []u8, name: []u8, pin: []u8
+) -> ?diagnostic::Diagnostic {
+    packagearchive::ensure_directory(io, parent) catch
+        return dependency_error(var r, name, " cannot create package cache");
+    var prefix = string::from_bytes(var r, ".staging-");
+    prefix.append_bytes(var r, pin);
+    let prefix_bytes = prefix.as_bytes();
+    var temps = fsutil::temp_dirs_in(var r, parent, prefix_bytes);
+    let staging = temps.claim_dir(var r) catch
+        return dependency_error(var r, name, " cannot create package staging directory");
+    let root = staging.as_bytes();
+    if populate_archive(io, var r, root, bytes, name, pin) |failed| {
+        if packagearchive::remove_staging(io, var r, root) {} else |_| {
+            return dependency_error(var r, name, " cannot clean up failed package staging directory");
+        }
+        return move failed;
+    }
+    if fs::rename(io, root, dir) {
+        return null;
+    } else |_| {}
+    if packagearchive::remove_staging(io, var r, root) {} else |_| {
+        return dependency_error(var r, name, " cannot remove package staging directory");
+    }
+    if !verified(io, var r, stamp, pin) {
+        return dependency_error(var r, name, " cannot publish package cache directory");
+    }
+    return null;
+}
+
+fn populate_archive(
+    io: Io, var r: mem::Region, root: []u8, bytes: []u8, name: []u8, pin: []u8
+) -> ?diagnostic::Diagnostic {
+    region extract(r) {
+        if packagearchive::extract(io, var extract, bytes, root) {} else |issue| {
+            let reason = match issue {
+                packagearchive::InvalidArchive::InvalidPath => " cannot extract archive with an unsafe path",
+                UnsupportedEntry => " cannot extract archive with an unsupported entry type",
+                TooManyEntries => " archive exceeds the entry limit",
+                DuplicateFile => " archive contains duplicate files",
+                compress::Error::Truncated => " cannot extract a truncated gzip archive",
+                compress::Error::LimitExceeded => " archive exceeds the 256 MiB decompressed limit",
+                _ => " cannot extract invalid or unreadable archive",
+            };
+            return dependency_error(var r, name, reason);
+        }
+    }
+    let candidate = fsutil::path_join(var r, root, manifest_file_name());
+    let file = candidate.as_bytes();
+    let data = fsutil::read_file(io, var r, file, mem::Limit::Bytes(1048576)) catch
+        return dependency_error(var r, name, " archive must contain a readable kizu.toml");
+    let content = data.as_bytes();
+    match manifest::parse_manifest_in(var r, content) {
+        Error(message) => {
+            let reason = message.as_bytes();
+            return package_path_error(var r, reason, file);
+        },
+        Manifest(parsed) => {
+            if !text_is(parsed.package_name, name) {
+                return dependency_error(var r, name, " archive package name does not match dependency name");
+            }
+            let canonical = fsutil::real_path(io, var r, root) catch
+                return dependency_error(var r, name, " cannot resolve package staging directory");
+            let scope = canonical.as_bytes();
+            if !remote_paths_are_contained(io, var r, scope, parsed) {
+                return dependency_error(var r, name, " module and native search paths must remain inside their package");
+            }
+            var index = 0;
+            while parsed.dependencies.at(index) |dependency| {
+                index = index + 1;
+                if dependency.path.len() == 0 {
+                    continue;
+                }
+                let relative = dependency.path.as_bytes();
+                let dependency_name = dependency.name.as_bytes();
+                if !contained_relative(var r, scope, relative, scope) {
+                    return dependency_error(var r, dependency_name, " path must remain inside the remote package root");
+                }
+                let dir = dependency_path(var r, scope, relative);
+                let candidate = dir.as_bytes();
+                let actual = fsutil::real_path(io, var r, candidate) catch
+                    return dependency_error(var r, name, " cannot resolve local dependency inside the archive");
+                let resolved = actual.as_bytes();
+                if !inside_package(scope, resolved) {
+                    return dependency_error(var r, dependency_name, " path must remain inside the remote package root");
+                }
+            }
+        },
+    }
+    let marker = fsutil::path_join(var r, root, ".kizu-verified");
+    let target = marker.as_bytes();
+    fs::write_file(io, target, pin) catch
+        return dependency_error(var r, name, " cannot write package completion marker");
+    return null;
+}
+
+fn archive_url(var r: mem::Region, dependency: manifest::Dependency) -> string::String {
+    if dependency.url.len() > 0 {
+        return copy_string(var r, dependency.url);
+    }
+    var url = string::from_bytes(var r, "https://github.com/");
+    url.append_string(var r, dependency.github);
+    url.append_bytes(var r, "/archive/");
+    url.append_string(var r, dependency.rev);
+    url.append_bytes(var r, ".tar.gz");
+    return move url;
+}
+
+error TrustError {
+    NoCertificates,
+}
+
+error TrustFailure = TrustError or fs::Error or x509::Failure;
+
+fn load_roots(io: Io, var r: mem::Region) -> TrustFailure!array::Array<string::String> {
+    var bundle = process::env("KIZU_CA_CERT") orelse "";
+    if mem::len(bundle) == 0 {
+        bundle = process::env("SSL_CERT_FILE") orelse "";
+    }
+    if mem::len(bundle) == 0 {
+        bundle = "/etc/ssl/cert.pem";
+        if !try fs::exists(io, bundle) {
+            bundle = "/etc/ssl/certs/ca-certificates.crt";
+        }
+        if !try fs::exists(io, bundle) {
+            bundle = "/etc/pki/tls/certs/ca-bundle.crt";
+        }
+    }
+    let pem = try fsutil::read_file(io, var r, bundle, mem::Limit::Bytes(4194304));
+    let bytes = pem.as_bytes();
+    var roots = array::new<string::String>(var r);
+    var pos = 0;
+    while x509::next_pem_block(bytes, pos) |block| {
+        pos = block.next;
+        if mem::equal_bytes(block.label(bytes), "CERTIFICATE") {
+            region certificate(r) {
+                let allocator = mem::region_allocator(var certificate);
+                let der = try x509::decode_pem_block(allocator, bytes, block);
+                defer der.deinit(allocator);
+
+                let copy = copy_string(var r, der);
+                roots.push(var r, move copy);
+            }
+        }
+    }
+    if roots.len() == 0 {
+        return TrustError::NoCertificates;
+    }
+    return move roots;
+}
+
+fn download_archive(
+    io: Io, var r: mem::Region, roots: array::Array<string::String>, source: []u8, var body: string::String
+) -> ?[]u8 {
+    var url = string::from_bytes(var r, source);
+    for 0..6 |hop| {
+        var next = string::new(var r);
+        region request(r) {
+            let address = url.as_bytes();
+            if !manifest::valid_https(address) {
+                return " refused a non-HTTPS or invalid archive URL";
+            }
+            let allocator = mem::region_allocator(var request);
+            let headers = http::headers_new(allocator);
+            defer headers.deinit(allocator);
+            if http::fetch_with(
+                io, allocator, "GET", address, headers, "", roots, http::default_limits(), 67108864
+            ) |response| {
+                defer response.deinit(allocator);
+                if response.status == 200 {
+                    body.append_string(var r, response.body);
+                    return null;
+                }
+                if !redirect_status(response.status) {
+                    return " archive server returned an unsuccessful HTTP status";
+                }
+                if hop == 5 {
+                    return " exceeded five HTTPS redirects";
+                }
+                if response.headers.find("Location") |field| {
+                    let location = field.value.as_bytes();
+                    next = redirect_url(var r, address, location);
+                } else {
+                    return " archive redirect has no Location";
+                }
+            } else |issue| {
+                return match issue {
+                    NameMismatch => " HTTPS download failed: certificate hostname mismatch",
+                    Expired => " HTTPS download failed: certificate expired or not yet valid",
+                    UnknownIssuer => " HTTPS download failed: certificate issuer is untrusted",
+                    Malformed => " HTTPS download failed: malformed certificate",
+                    tls::Error::Unsupported => " HTTPS download failed: unsupported TLS parameters",
+                    tls::Error::BadSignature => " HTTPS download failed: invalid TLS signature",
+                    ConnectionRefused => " HTTPS download failed: connection refused",
+                    Alert => " HTTPS download failed: peer sent a TLS alert",
+                    UnexpectedMessage => " HTTPS download failed: unexpected TLS message",
+                    IllegalParameter => " HTTPS download failed: illegal TLS parameter",
+                    tls::Error::Closed => " HTTPS download failed: unexpected end of stream",
+                    _ => " HTTPS download failed (check TLS trust, connection, and 64 MiB download limit)",
+                };
+            }
+        }
+        url = move next;
+    }
+    return " exceeded five HTTPS redirects";
+}
+
+fn redirect_status(status: i64) -> bool {
+    return status == 301 or status == 302 or status == 303 or status == 307 or status == 308;
+}
+
+fn redirect_url(var r: mem::Region, current: []u8, location: []u8) -> string::String {
+    if mem::starts_with(location, "//") {
+        var result = string::from_bytes(var r, "https:");
+        result.append_bytes(var r, location);
+        return move result;
+    }
+    let length = mem::len(location);
+    if length == 0 {
+        return string::new(var r);
+    }
+    var index = 0;
+    while index < length and location[index] != '/' and location[index] != '?' and location[index] != '#' {
+        if location[index] == ':' {
+            return string::from_bytes(var r, location);
+        }
+        index = index + 1;
+    }
+    var authority = 8;
+    while authority < mem::len(current) and current[authority] != '/' {
+        authority = authority + 1;
+    }
+    if location[0] == '/' {
+        var result = string::from_bytes(var r, current[0..authority]);
+        result.append_bytes(var r, location);
+        return move result;
+    }
+    var end = authority;
+    var last_slash = authority;
+    while end < mem::len(current) and current[end] != '?' and current[end] != '#' {
+        if current[end] == '/' {
+            last_slash = end;
+        }
+        end = end + 1;
+    }
+    if location[0] == '?' {
+        var result = string::from_bytes(var r, current[0..end]);
+        if end == authority {
+            result.append_byte(var r, '/');
+        }
+        result.append_bytes(var r, location);
+        return move result;
+    }
+    var result = string::from_bytes(var r, current[0..last_slash]);
+    result.append_byte(var r, '/');
+    result.append_bytes(var r, location);
+    return move result;
+}

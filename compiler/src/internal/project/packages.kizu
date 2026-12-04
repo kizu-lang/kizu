@@ -60,14 +60,14 @@ fn (var self: Loader) prepare_packages(var r: mem::Region, graph: Graph) -> Erro
         chain.push(var r, move active);
     }
     let root = graph.root.as_bytes();
-    if try self.register_dependencies(var r, root, graph.dependencies, var chain) |failed| {
+    if try self.register_dependencies(var r, root, graph.dependencies, "", var chain) |failed| {
         return move failed;
     }
     if chain.pop() |_| {}
     var index = 0;
     while self.copy_package_path(var r, index) |directory| {
         index = index + 1;
-        if try self.register_package(var r, directory, "", var chain, false) |failed| {
+        if try self.register_package(var r, directory, "", "", false, var chain, false) |failed| {
             return move failed;
         }
     }
@@ -103,19 +103,86 @@ fn (var self: Loader) register_dependencies(
     var r: mem::Region,
     root: []u8,
     dependencies: array::Array<manifest::Dependency>,
+    boundary: []u8,
     var chain: array::Array<string::String>
 ) -> Error!?diagnostic::Diagnostic {
     var index = 0;
     while dependencies.at(index) |dependency| {
         index = index + 1;
-        let relative = dependency.path.as_bytes();
         let name = dependency.name.as_bytes();
-        let directory = dependency_path(var r, root, relative);
-        if try self.register_package(var r, directory, name, var chain, false) |failed| {
+        let remote = dependency.path.len() == 0;
+        var directory = string::new(var r);
+        if remote {
+            if try self.remote_directory(var r, dependency, var directory) |failed| {
+                return move failed;
+            }
+        } else {
+            let relative = dependency.path.as_bytes();
+            if mem::len(boundary) > 0 and !contained_relative(var r, root, relative, boundary) {
+                return dependency_error(var r, name, " path must remain inside the remote package root");
+            }
+            directory = dependency_path(var r, root, relative);
+        }
+        if try self.register_package(var r, directory, name, boundary, remote, var chain, false) |failed| {
             return move failed;
         }
     }
     return null;
+}
+
+fn relative_package_path(relative: []u8) -> bool {
+    if mem::starts_with(relative, "/") {
+        return false;
+    }
+    for 0..mem::len(relative) |i| {
+        if relative[i] == '\\' or relative[i] == ':' or relative[i] == 0 {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn contained_relative(var r: mem::Region, root: []u8, relative: []u8, boundary: []u8) -> bool {
+    if !relative_package_path(relative) {
+        return false;
+    }
+    region scratch(r) {
+        let normalized = fsutil::path_join(var scratch, root, relative);
+        let candidate = normalized.as_bytes();
+        return inside_package(boundary, candidate);
+    }
+}
+
+fn inside_package(root: []u8, candidate: []u8) -> bool {
+    let length = mem::len(root);
+    return mem::equal_bytes(root, candidate) or
+        (mem::len(candidate) > length and mem::starts_with(candidate, root) and
+        (candidate[length] == '/' or candidate[length] == '\\'));
+}
+
+pub fn fetch_packages(io: Io, var r: mem::Region, directory: []u8) -> Error!?diagnostic::Diagnostic {
+    let file_path = dependency_path(var r, directory, manifest_file_name());
+    let file = file_path.as_bytes();
+    let data = fsutil::read_file(io, var r, file, mem::Limit::Bytes(1048576)) catch
+        return package_path_error(var r, "cannot read package manifest", file);
+    let bytes = data.as_bytes();
+    match manifest::parse_manifest_in(var r, bytes) {
+        Error(message) => {
+            let reason = message.as_bytes();
+            return package_path_error(var r, reason, file);
+        },
+        Manifest(parsed) => {
+            var loader = new_loader(io, var r, "");
+            loader.fetch_remote = true;
+            let graph = Graph {
+                package_name: move parsed.package_name,
+                dependencies: move parsed.dependencies,
+                modules: array::new<Module>(var r),
+                root: string::from_bytes(var r, directory)
+            };
+            return loader.prepare_packages(var r, graph);
+        },
+    }
 }
 
 fn package_error_text(var r: mem::Region) -> string::String {
@@ -139,6 +206,8 @@ fn (var self: Loader) register_package(
     var r: mem::Region,
     directory: string::String,
     expected: []u8,
+    boundary: []u8,
+    remote: bool,
     var chain: array::Array<string::String>,
     optional: bool
 ) -> Error!?diagnostic::Diagnostic {
@@ -153,6 +222,10 @@ fn (var self: Loader) register_package(
     let root = fsutil::real_path(self.io, var r, dir) catch
         return package_path_error(var r, "cannot resolve package directory", dir);
     let canonical = root.as_bytes();
+    if !remote and mem::len(boundary) > 0 and !inside_package(boundary, canonical) {
+        return dependency_error(var r, expected, " path must remain inside the remote package root");
+    }
+    let scope = if remote { canonical } else { boundary };
     self.inputs.add_path(var r, dir, canonical);
     if self.local_packages.at(expected) |known| {
         let previous = known.root.as_bytes();
@@ -196,6 +269,9 @@ fn (var self: Loader) register_package(
                 let previous = root_real.as_bytes();
                 return package_revisit(var r, name, canonical, previous, chain);
             }
+            if mem::len(scope) > 0 and !remote_paths_are_contained(self.io, var r, canonical, parsed) {
+                return dependency_error(var r, name, " module and native search paths must remain inside their package");
+            }
             let active = string::from_bytes(var r, name);
             chain.push(var r, move active);
             let dependencies = manifest::copy_dependencies(var r, parsed.dependencies);
@@ -203,13 +279,57 @@ fn (var self: Loader) register_package(
             if self.local_packages.put(var r, name, LocalPackage {
                 root: move retained, manifest: move parsed, used: false
             }) |_| {}
-            if try self.register_dependencies(var r, canonical, dependencies, var chain) |failed| {
+            if try self.register_dependencies(var r, canonical, dependencies, scope, var chain) |failed| {
                 return move failed;
             }
             if chain.pop() |_| {}
             return null;
         },
     }
+}
+
+fn remote_paths_are_contained(io: Io, var r: mem::Region, root: []u8, parsed: manifest::Manifest) -> bool {
+    return contained_paths(io, var r, root, parsed.paths) and
+        contained_search_paths(io, var r, root, parsed.native) and
+        contained_search_paths(io, var r, root, parsed.native_darwin) and
+        contained_search_paths(io, var r, root, parsed.native_linux) and
+        contained_search_paths(io, var r, root, parsed.native_windows);
+}
+
+fn contained_search_paths(io: Io, var r: mem::Region, root: []u8, paths: manifest::SearchPaths) -> bool {
+    return contained_paths(io, var r, root, paths.libraries) and
+        contained_paths(io, var r, root, paths.frameworks);
+}
+
+fn contained_paths(
+    io: Io, var r: mem::Region, root: []u8, paths: array::Array<string::String>
+) -> bool {
+    var index = 0;
+    while paths.at(index) |item| {
+        index = index + 1;
+        let relative = item.as_bytes();
+        if !relative_package_path(relative) {
+            return false;
+        }
+        region scratch(r) {
+            let joined = fsutil::path_join(var scratch, root, relative);
+            let target = joined.as_bytes();
+            if !inside_package(root, target) {
+                return false;
+            }
+            if fsutil::real_path(io, var scratch, target) |real| {
+                let actual = real.as_bytes();
+                if !inside_package(root, actual) {
+                    return false;
+                }
+            } else |issue| {
+                if issue != fs::Error::NotFound {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
 }
 
 fn package_revisit(
@@ -334,7 +454,7 @@ fn (var self: Loader) load_local_import(
         if self.missing_packages.contains(name) {
             return null;
         }
-        if try self.register_package(var r, directory, name, var chain, true) |failed| {
+        if try self.register_package(var r, directory, name, "", false, var chain, true) |failed| {
             return move failed;
         }
     }
