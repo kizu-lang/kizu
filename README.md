@@ -46,6 +46,8 @@ kizu test examples/std_testing.kizu
 
 Browse [`examples/`](examples/README.md) for runnable programs and [`examples/negative/`](examples/negative/) for programs the compiler rejects.
 
+[Competitive programming cookbook](examples/competitive/README.md) has nine standalone stdin-to-stdout programs.
+
 ## Targets and standard library
 
 | Target | Output |
