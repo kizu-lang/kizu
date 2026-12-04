@@ -39,6 +39,12 @@ def remote(name, url, digest=None):
     return f'\n[dependencies.{name}]\nurl = "{url}"\n{pin}'
 
 
+def long_windows_path(path):
+    if os.name == "nt":
+        return Path("\\\\?\\" + str(path))
+    return path
+
+
 def exercise(kizu, root, lib):
     ca, ca_key = root / "ca.pem", root / "ca-key.pem"
     cert, key, request = root / "leaf.pem", root / "leaf-key.pem", root / "leaf.csr"
@@ -205,8 +211,8 @@ def exercise(kizu, root, lib):
             assert requests == before
             invoke("fetch", app)
             assert cached() == {geom, leaf}
-            assert (packages / geom / long_path).read_text() == "PAX long name"
-            assert (packages / leaf / long_path).read_text() == "GNU long name"
+            assert long_windows_path(packages / geom / long_path).read_text() == "PAX long name"
+            assert long_windows_path(packages / leaf / long_path).read_text() == "GNU long name"
             before = requests.copy()
             invoke("fetch", app)
             assert requests == before
@@ -230,5 +236,8 @@ def exercise(kizu, root, lib):
 if __name__ == "__main__":
     kizu = Path(shutil.which(sys.argv[1]) or sys.argv[1]).resolve()
     lib = Path(os.environ.get("KIZU_LIB_DIR", "lib/kizu")).resolve()
-    with tempfile.TemporaryDirectory(prefix="kizu-remote-packages-") as temp:
-        exercise(kizu, Path(temp), lib)
+    temp = Path(tempfile.mkdtemp(prefix="kizu-remote-packages-"))
+    try:
+        exercise(kizu, temp, lib)
+    finally:
+        shutil.rmtree(long_windows_path(temp))
