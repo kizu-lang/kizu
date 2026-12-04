@@ -34,6 +34,7 @@ pub struct Module {
 
 pub struct Graph {
     pub package_name: string::String,
+    pub dependencies: array::Array<manifest::Dependency>,
     pub modules: array::Array<Module>,
     pub root: string::String,
 }
@@ -162,6 +163,7 @@ pub fn resolve_modules(
     let root = string::from_bytes(var r, base_dir);
     return GraphResult::Graph(Graph {
         package_name: copy_string(var r, parsed.package_name),
+        dependencies: manifest::copy_dependencies(var r, parsed.dependencies),
         modules: move modules,
         root: move root
     });
@@ -470,6 +472,13 @@ pub struct Loader {
     order: array::Array<arena::Handle<ModuleGroup>>,
     files: arena::Arena<ModuleFile>,
     packages: map::Map<[]u8, bool>,
+    local_packages: map::Map<[]u8, LocalPackage>,
+    missing_packages: map::Map<[]u8, bool>,
+    local_imports: map::Map<[]u8, bool>,
+    package_paths: array::Array<string::String>,
+    used_packages: array::Array<string::String>,
+    root_package: string::String,
+    root_directory: string::String,
     std_modules: map::Map<[]u8, bool>,
     types: map::Map<[]u8, Export>,
     functions: map::Map<[]u8, Export>,
@@ -502,6 +511,13 @@ pub fn new_loader(io: Io, var r: mem::Region, lib_dir: []u8) -> Loader {
         order: array::new<arena::Handle<ModuleGroup>>(var r),
         files: arena::new<ModuleFile>(var r),
         packages: map::new<[]u8, bool>(var r),
+        local_packages: map::new<[]u8, LocalPackage>(var r),
+        missing_packages: map::new<[]u8, bool>(var r),
+        local_imports: map::new<[]u8, bool>(var r),
+        package_paths: array::new<string::String>(var r),
+        used_packages: array::new<string::String>(var r),
+        root_package: string::new(var r),
+        root_directory: string::new(var r),
         std_modules: map::new<[]u8, bool>(var r),
         types: map::new<[]u8, Export>(var r),
         functions: map::new<[]u8, Export>(var r),
@@ -621,6 +637,7 @@ fn single_source_graph(var r: mem::Region, file: []u8) -> Graph {
     };
     modules.push(var r, move mod_entry);
     return Graph {
+        dependencies: array::new<manifest::Dependency>(var r),
         package_name: string::new(var r),
         modules: move modules,
         root: string::new(var r)
@@ -707,7 +724,13 @@ fn (var self: Loader) load_program_with_sources(
     graph: Graph,
     include_tests: bool
 ) -> Error!LoadResult {
+    if try self.prepare_packages(var r, graph) |failed| {
+        return LoadResult::Error(move failed);
+    }
     if try self.load_package(var r, var tree, graph, include_tests, false) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if try self.load_local_imports(var r, var tree) |failed| {
         return LoadResult::Error(move failed);
     }
     if try self.load_std(var r, var tree) |failed| {
@@ -733,7 +756,13 @@ fn (var self: Loader) load_program_with_cache(
     include_tests: bool,
     cache: StdCache
 ) -> Error!LoadResult {
+    if try self.prepare_packages(var r, graph) |failed| {
+        return LoadResult::Error(move failed);
+    }
     if try self.load_package(var r, var tree, graph, include_tests, false) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if try self.load_local_imports(var r, var tree) |failed| {
         return LoadResult::Error(move failed);
     }
     if try self.load_std_cached(var r, var tree, cache) |failed| {
@@ -749,10 +778,6 @@ fn (var self: Loader) load_package(
     include_tests: bool,
     std: bool
 ) -> Error!?diagnostic::Diagnostic {
-    if graph.package_name.len() > 0 {
-        let package_name = graph.package_name.as_bytes();
-        if self.packages.put(var r, package_name, true) |_| {}
-    }
     var index = 0;
     while graph.modules.at(index) |module| {
         index = index + 1;
@@ -901,14 +926,28 @@ fn (var self: Loader) embed_file(
         return self.embed_error(var r, path_bytes, span,
             "module error: @embed_file(", ") needs a package: the path is relative to its kizu.toml");
     }
-    if mem::len(path_bytes) > 0 and path_bytes[0] == '/' {
+    if package_path_is_absolute(path_bytes) {
         return self.embed_error(var r, path_bytes, span,
             "module error: @embed_file path ", " is absolute; write it relative to kizu.toml");
     }
-    let joined = fsutil::path_join(var r, root, path_bytes);
+    let joined = dependency_path(var r, root, path_bytes);
     let joined_bytes = joined.as_bytes();
-    if fsutil::read_file(self.io, var r, joined_bytes, mem::Limit::Unlimited) |data| {
-        self.inputs.add_text(var r, joined_bytes, data);
+    let canonical_root = try fsutil::real_path(self.io, var r, root);
+    let root_bytes = canonical_root.as_bytes();
+    self.inputs.add_path(var r, root, root_bytes);
+    let resolved = fsutil::real_path(self.io, var r, joined_bytes) catch
+        return self.embed_error(var r, path_bytes, span,
+        "module error: @embed_file cannot read ", "");
+    let resolved_bytes = resolved.as_bytes();
+    self.inputs.add_path(var r, joined_bytes, resolved_bytes);
+    let root_len = mem::len(root_bytes);
+    if !mem::starts_with(resolved_bytes, root_bytes) or mem::len(resolved_bytes) <= root_len or
+        (root_bytes[root_len - 1] != '/' and resolved_bytes[root_len] != '/') {
+        return self.embed_error(var r, path_bytes, span,
+            "module error: @embed_file path ", " is outside its package");
+    }
+    if fsutil::read_file(self.io, var r, resolved_bytes, mem::Limit::Unlimited) |data| {
+        self.inputs.add_text(var r, resolved_bytes, data);
         if embedded_string_text(tree, expression) |text_handle| {
             if tree.texts.at_mut(text_handle.node) |var slot| {
                 let data_bytes = data.as_bytes();

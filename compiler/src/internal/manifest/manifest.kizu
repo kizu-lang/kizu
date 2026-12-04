@@ -1,4 +1,5 @@
 import compiler::internal::stdtarget;
+import compiler::internal::token;
 import std::array;
 import std::mem;
 import std::string;
@@ -7,10 +8,16 @@ pub struct Manifest {
     pub package_name: string::String,
     pub version: string::String,
     pub paths: array::Array<string::String>,
+    pub dependencies: array::Array<Dependency>,
     pub native: SearchPaths,
     pub native_darwin: SearchPaths,
     pub native_linux: SearchPaths,
     pub native_windows: SearchPaths,
+}
+
+pub struct Dependency {
+    pub name: string::String,
+    pub path: string::String,
 }
 
 pub struct SearchPaths {
@@ -72,6 +79,7 @@ enum Section {
     NativeDarwin,
     NativeLinux,
     NativeWindows,
+    Dependency,
 }
 
 struct LineCursor {
@@ -93,6 +101,7 @@ fn parse_in(var r: mem::Region, source: []u8, allow_reserved_name: bool) -> Pars
         package_name: string::new(var r),
         version: string::new(var r),
         paths: array::new<string::String>(var r),
+        dependencies: array::new<Dependency>(var r),
         native: search_paths_in_region(var r),
         native_darwin: search_paths_in_region(var r),
         native_linux: search_paths_in_region(var r),
@@ -118,7 +127,7 @@ fn parse_into(
             continue;
         }
         if mem::starts_with(line, "[") {
-            if parse_section(var r, line, cursor.number, var section) |failure| {
+            if parse_section(var r, line, cursor.number, var section, var manifest.dependencies) |failure| {
                 return move failure;
             }
             continue;
@@ -179,16 +188,31 @@ fn collect_multiline_array(
 }
 
 fn strip_comment(line: []u8) -> []u8 {
-    return line[0..find_byte(line, 0, '#')];
+    var quoted = false;
+    var index = 0;
+    while index < mem::len(line) {
+        if line[index] == '"' {
+            quoted = !quoted;
+        } else if line[index] == '#' and !quoted {
+            return line[0..index];
+        }
+        index = index + 1;
+    }
+    return line;
 }
 
 fn parse_section(
-    var r: mem::Region, line: []u8, line_no: i64, var section: Section
+    var r: mem::Region, line: []u8, line_no: i64, var section: Section,
+    var dependencies: array::Array<Dependency>
 ) -> ?string::String {
     if !ends_with(line, "]") {
         return line_error(var r, line_no, "invalid section header");
     }
     let name = mem::trim_ascii(line[1..mem::len(line) - 1]);
+    if mem::starts_with(name, "dependencies.") {
+        section = Section::Dependency;
+        return add_dependency(var r, var dependencies, name[13..mem::len(name)], line_no);
+    }
     if mem::equal_bytes(name, "package") {
         section = Section::Package;
         return null;
@@ -217,6 +241,37 @@ fn parse_section(
     failure.append_bytes(var r, name);
     failure.append_bytes(var r, "`");
     return move failure;
+}
+
+fn add_dependency(
+    var r: mem::Region,
+    var dependencies: array::Array<Dependency>,
+    name: []u8,
+    line_no: i64
+) -> ?string::String {
+    if !valid_package_name(name) {
+        return line_error(var r, line_no, "invalid dependency package name");
+    }
+    if mem::equal_bytes(name, "std") {
+        return line_error(var r, line_no, "dependency name `std` is reserved");
+    }
+    var index = 0;
+    while dependencies.at(index) |dependency| {
+        index = index + 1;
+        let previous = dependency.name.as_bytes();
+        if mem::equal_bytes(previous, name) {
+            var failure = line_error(var r, line_no, "duplicate dependency section `dependencies.");
+            failure.append_bytes(var r, name);
+            failure.append_byte(var r, '`');
+            return move failure;
+        }
+    }
+    let dependency = Dependency {
+        name: string::from_bytes(var r, name),
+        path: string::new(var r)
+    };
+    dependencies.push(var r, move dependency);
+    return null;
 }
 
 fn native_section(target: stdtarget::Target) -> Section {
@@ -253,6 +308,20 @@ fn assign_manifest_value(
     if section == Section::Modules and mem::equal_bytes(key, "paths") {
         manifest.paths = array::new<string::String>(var r);
         return parse_string_list(var r, value, line_no, var manifest.paths);
+    }
+    if section == Section::Dependency and mem::equal_bytes(key, "path") {
+        if manifest.dependencies.at_mut(manifest.dependencies.len() - 1) |dependency| {
+            if dependency.path.len() > 0 {
+                return line_error(var r, line_no, "duplicate dependency path");
+            }
+            if parse_string_value(var r, value, line_no, var dependency.path) |failure| {
+                return move failure;
+            }
+            if dependency.path.len() == 0 {
+                return line_error(var r, line_no, "dependency path must be a non-empty string");
+            }
+        }
+        return null;
     }
     if is_native_section(section) {
         return assign_native_value(var r, var manifest, section, key, value, line_no);
@@ -326,6 +395,7 @@ fn section_spelling(section: Section) -> []u8 {
         NativeDarwin => "native.darwin",
         NativeLinux => "native.linux",
         NativeWindows => "native.windows",
+        Dependency => "dependencies",
     };
 }
 
@@ -334,7 +404,7 @@ fn parse_string_value(
 ) -> ?string::String {
     let length = mem::len(value);
     let quote = '"';
-    if length >= 2 and value[0] == quote and value[length - 1] == quote {
+    if length >= 2 and value[0] == quote and find_byte(value, 1, quote) == length - 1 {
         out.append_bytes(var r, value[1..length - 1]);
         return null;
     }
@@ -377,11 +447,47 @@ fn validate_manifest(
     if mem::equal_bytes(name, "std") and !allow_reserved_name {
         return string::from_bytes(var r, "manifest error: package name `std` is reserved");
     }
+    if !valid_package_name(name) {
+        return string::from_bytes(var r, "manifest error: invalid package name");
+    }
+    var index = 0;
+    while manifest.dependencies.at(index) |dependency| {
+        index = index + 1;
+        if dependency.path.len() == 0 {
+            var failure = string::from_bytes(var r, "manifest error: missing path in [dependencies.");
+            failure.append_string(var r, dependency.name);
+            failure.append_byte(var r, ']');
+            return move failure;
+        }
+    }
     if manifest.paths.len() == 0 {
         let src = string::from_bytes(var r, "src");
         manifest.paths.push(var r, move src);
     }
     return null;
+}
+
+pub fn valid_package_name(name: []u8) -> bool {
+    if mem::len(name) == 0 {
+        return false;
+    }
+    let first = name[0];
+    if !((first >= 'a' and first <= 'z') or
+        first == '_') {
+        return false;
+    }
+    var index = 1;
+    while index < mem::len(name) {
+        let current = name[index];
+        if (current >= 'a' and current <= 'z') or
+            (current >= '0' and current <= '9') or
+            current == '_' {
+            index = index + 1;
+            continue;
+        }
+        return false;
+    }
+    return token::lookup_ident(name) == token::Kind::Ident;
 }
 
 fn line_error(var r: mem::Region, line_no: i64, text: []u8) -> string::String {
@@ -435,4 +541,23 @@ fn ends_with(bytes: []u8, suffix: []u8) -> bool {
         return false;
     }
     return mem::equal_bytes(bytes[length - suffix_len..length], suffix);
+}
+
+pub fn copy_dependencies(
+    var r: mem::Region,
+    dependencies: array::Array<Dependency>
+) -> array::Array<Dependency> {
+    var out = array::new<Dependency>(var r);
+    var index = 0;
+    while dependencies.at(index) |dependency| {
+        index = index + 1;
+        let name = dependency.name.as_bytes();
+        let path = dependency.path.as_bytes();
+        let cloned = Dependency {
+            name: string::from_bytes(var r, name),
+            path: string::from_bytes(var r, path)
+        };
+        out.push(var r, move cloned);
+    }
+    return move out;
 }

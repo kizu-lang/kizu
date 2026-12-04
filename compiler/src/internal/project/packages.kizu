@@ -1,0 +1,486 @@
+import compiler::internal::ast;
+import compiler::internal::buildplan;
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
+import compiler::internal::manifest;
+import std::arena;
+import std::array;
+import std::fs;
+import std::map;
+import std::mem;
+import std::path;
+import std::sort;
+import std::string;
+
+struct LocalPackage {
+    root: string::String,
+    manifest: manifest::Manifest,
+    used: bool,
+}
+
+pub struct Libraries {
+    pub dir: []u8,
+    pub packages: array::Array<[]u8>,
+}
+
+pub fn loader_with_libraries(io: Io, var r: mem::Region, libraries: Libraries) -> Loader {
+    var loader = new_loader(io, var r, libraries.dir);
+    var index = 0;
+    while libraries.packages.get(index) |directory| {
+        index = index + 1;
+        let spec = string::from_bytes(var r, directory);
+        loader.package_paths.push(var r, move spec);
+    }
+    return move loader;
+}
+
+pub fn (self: Loader) has_local_packages() -> bool {
+    return self.local_packages.len() > 0;
+}
+
+fn (self: Loader) module_is_local_package(file: arena::Handle<ModuleFile>) -> bool {
+    let group = self.groups.at(self.files.at(file).group);
+    let pkg = group.pkg.as_bytes();
+    return self.local_packages.contains(pkg);
+}
+
+fn (var self: Loader) prepare_packages(var r: mem::Region, graph: Graph) -> Error!?diagnostic::Diagnostic {
+    let name = graph.package_name.as_bytes();
+    if mem::len(name) > 0 {
+        if self.packages.put(var r, name, true) |_| {}
+    }
+    self.root_package.append_bytes(var r, name);
+    self.root_directory.append_string(var r, graph.root);
+    if graph.dependencies.len() == 0 and self.package_paths.len() == 0 {
+        return null;
+    }
+    var chain = array::new<string::String>(var r);
+    if mem::len(name) > 0 {
+        let active = string::from_bytes(var r, name);
+        chain.push(var r, move active);
+    }
+    let root = graph.root.as_bytes();
+    if try self.register_dependencies(var r, root, graph.dependencies, var chain) |failed| {
+        return move failed;
+    }
+    if chain.pop() |_| {}
+    var index = 0;
+    while self.copy_package_path(var r, index) |directory| {
+        index = index + 1;
+        if try self.register_package(var r, directory, "", var chain, false) |failed| {
+            return move failed;
+        }
+    }
+    return null;
+}
+
+fn (self: Loader) copy_package_path(var r: mem::Region, index: i64) -> ?string::String {
+    if self.package_paths.at(index) |spec| {
+        return copy_string(var r, spec);
+    }
+    return null;
+}
+
+fn package_path_is_absolute(value: []u8) -> bool {
+    return mem::starts_with(value, "/") or mem::starts_with(value, "\\") or
+        (mem::len(value) >= 3 and value[1] == ':' and
+        (value[2] == '/' or value[2] == '\\'));
+}
+
+fn dependency_path(var r: mem::Region, root: []u8, relative: []u8) -> string::String {
+    if package_path_is_absolute(relative) {
+        return string::from_bytes(var r, relative);
+    }
+    var joined = string::from_bytes(var r, root);
+    if joined.len() > 0 {
+        joined.append_byte(var r, '/');
+    }
+    joined.append_bytes(var r, relative);
+    return move joined;
+}
+
+fn (var self: Loader) register_dependencies(
+    var r: mem::Region,
+    root: []u8,
+    dependencies: array::Array<manifest::Dependency>,
+    var chain: array::Array<string::String>
+) -> Error!?diagnostic::Diagnostic {
+    var index = 0;
+    while dependencies.at(index) |dependency| {
+        index = index + 1;
+        let relative = dependency.path.as_bytes();
+        let name = dependency.name.as_bytes();
+        let directory = dependency_path(var r, root, relative);
+        if try self.register_package(var r, directory, name, var chain, false) |failed| {
+            return move failed;
+        }
+    }
+    return null;
+}
+
+fn package_error_text(var r: mem::Region) -> string::String {
+    return string::from_bytes(var r, "package error: ");
+}
+
+pub fn is_package_error(problem: diagnostic::Diagnostic) -> bool {
+    return text_is(problem.category, "package error");
+}
+
+fn package_path_error(var r: mem::Region, prefix: []u8, file: []u8) -> diagnostic::Diagnostic {
+    var text = package_error_text(var r);
+    text.append_bytes(var r, prefix);
+    text.append_bytes(var r, " `");
+    text.append_bytes(var r, file);
+    text.append_byte(var r, '`');
+    return module_error(var r, move text);
+}
+
+fn (var self: Loader) register_package(
+    var r: mem::Region,
+    directory: string::String,
+    expected: []u8,
+    var chain: array::Array<string::String>,
+    optional: bool
+) -> Error!?diagnostic::Diagnostic {
+    let dir = directory.as_bytes();
+    let candidate = dependency_path(var r, dir, manifest_file_name());
+    let file = candidate.as_bytes();
+    if optional and !try fs::exists(self.io, file) {
+        self.inputs.add_path(var r, file, "");
+        if self.missing_packages.put(var r, expected, true) |_| {}
+        return null;
+    }
+    let root = fsutil::real_path(self.io, var r, dir) catch
+        return package_path_error(var r, "cannot resolve package directory", dir);
+    let canonical = root.as_bytes();
+    self.inputs.add_path(var r, dir, canonical);
+    if self.local_packages.at(expected) |known| {
+        let previous = known.root.as_bytes();
+        if mem::equal_bytes(previous, canonical) {
+            return package_revisit(var r, expected, canonical, previous, chain);
+        }
+    }
+    let manifest_path = fsutil::path_join(var r, canonical, manifest_file_name());
+    let manifest_file = manifest_path.as_bytes();
+    let data = fsutil::read_file(self.io, var r, manifest_file, mem::Limit::Unlimited) catch
+        return package_path_error(var r, "cannot read package manifest", file);
+    self.inputs.add_text(var r, manifest_file, data);
+    let bytes = data.as_bytes();
+    match manifest::parse_manifest_in(var r, bytes) {
+        Error(message) => {
+            let reason = message.as_bytes();
+            return package_path_error(var r, reason, file);
+        },
+        Manifest(parsed) => {
+            let package_name = copy_string(var r, parsed.package_name);
+            let name = package_name.as_bytes();
+            if mem::len(expected) > 0 and !mem::equal_bytes(name, expected) {
+                var text = package_error_text(var r);
+                text.append_bytes(var r, "package name mismatch in `");
+                text.append_bytes(var r, file);
+                text.append_bytes(var r, "`: expected `");
+                text.append_bytes(var r, expected);
+                text.append_bytes(var r, "`, found `");
+                text.append_bytes(var r, name);
+                text.append_byte(var r, '`');
+                return module_error(var r, move text);
+            }
+            if self.local_packages.at(name) |registered| {
+                let previous = registered.root.as_bytes();
+                return package_revisit(var r, name, canonical, previous, chain);
+            }
+            if text_is(self.root_package, name) {
+                let dir_bytes = self.root_directory.as_bytes();
+                let root_real = fsutil::real_path(self.io, var r, dir_bytes) catch
+                    return package_path_error(var r, "cannot resolve root package directory", dir_bytes);
+                let previous = root_real.as_bytes();
+                return package_revisit(var r, name, canonical, previous, chain);
+            }
+            let active = string::from_bytes(var r, name);
+            chain.push(var r, move active);
+            let dependencies = manifest::copy_dependencies(var r, parsed.dependencies);
+            let retained = string::from_bytes(var r, canonical);
+            if self.local_packages.put(var r, name, LocalPackage {
+                root: move retained, manifest: move parsed, used: false
+            }) |_| {}
+            if try self.register_dependencies(var r, canonical, dependencies, var chain) |failed| {
+                return move failed;
+            }
+            if chain.pop() |_| {}
+            return null;
+        },
+    }
+}
+
+fn package_revisit(
+    var r: mem::Region,
+    name: []u8,
+    directory: []u8,
+    previous: []u8,
+    chain: array::Array<string::String>
+) -> ?diagnostic::Diagnostic {
+    if !mem::equal_bytes(directory, previous) {
+        var text = package_error_text(var r);
+        text.append_bytes(var r, "conflicting directories for package `");
+        text.append_bytes(var r, name);
+        text.append_bytes(var r, "`: `");
+        text.append_bytes(var r, previous);
+        text.append_bytes(var r, "` and `");
+        text.append_bytes(var r, directory);
+        text.append_byte(var r, '`');
+        return module_error(var r, move text);
+    }
+    var start = 0;
+    while chain.at(start) |active| {
+        if text_is(active, name) {
+            var text = package_error_text(var r);
+            text.append_bytes(var r, "package dependency cycle: ");
+            var index = start;
+            while chain.at(index) |part| {
+                index = index + 1;
+                text.append_string(var r, part);
+                text.append_bytes(var r, " -> ");
+            }
+            text.append_bytes(var r, name);
+            return module_error(var r, move text);
+        }
+        start = start + 1;
+    }
+    return null;
+}
+
+fn (var self: Loader) load_local_imports(var r: mem::Region, var tree: ast::Ast) -> Error!?diagnostic::Diagnostic {
+    var group_index = 0;
+    while self.order.get(group_index) |group_handle| {
+        group_index = group_index + 1;
+        var file_index = 0;
+        while self.local_import_file(group_handle, file_index) |file| {
+            file_index = file_index + 1;
+            let imports = self.local_import_paths(var r, tree, file);
+            var index = 0;
+            while imports.at(index) |imported| {
+                index = index + 1;
+                let module_path = imported.path.as_bytes();
+                let name = module_path[0..imported.name_len];
+                if try self.load_local_import(var r, var tree, file, name, module_path) |failed| {
+                    return diagnostic::locate(move failed, imported.span);
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn (self: Loader) local_import_file(
+    group: arena::Handle<ModuleGroup>,
+    index: i64
+) -> ?arena::Handle<ModuleFile> {
+    let entry = self.groups.at(group);
+    return entry.files.get(index);
+}
+
+struct LocalImport {
+    path: string::String,
+    name_len: i64,
+    span: ast::Span,
+}
+
+fn (self: Loader) local_import_paths(
+    var r: mem::Region,
+    tree: ast::Ast,
+    file: arena::Handle<ModuleFile>
+) -> array::Array<LocalImport> {
+    var imports = array::new<LocalImport>(var r);
+    let entry = self.files.at(file);
+    var index = 0;
+    while entry.program.declarations.at(index) |declaration| {
+        index = index + 1;
+        match tree.declarations.at(declaration.node) {
+            Import(value) => {
+                let first = value.path.get_or_panic(0);
+                let name = tree.texts.at(first.node);
+                let pkg = name.as_bytes();
+                if mem::equal_bytes(pkg, std_root()) or self.packages.contains(pkg) {
+                    continue;
+                }
+                let item = LocalImport {
+                    path: join_import_path(var r, tree, value),
+                    name_len: mem::len(pkg),
+                    span: tree.declaration_span(declaration)
+                };
+                imports.push(var r, move item);
+            },
+            _ => {},
+        }
+    }
+    return move imports;
+}
+
+fn (self: Loader) local_package_directory(var r: mem::Region, name: []u8) -> string::String {
+    let lib_dir = self.lib_dir.as_bytes();
+    return fsutil::path_join(var r, lib_dir, name);
+}
+
+fn (var self: Loader) load_local_import(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    file: arena::Handle<ModuleFile>,
+    name: []u8,
+    imported: []u8
+) -> Error!?diagnostic::Diagnostic {
+    if !self.local_packages.contains(name) {
+        let directory = self.local_package_directory(var r, name);
+        var chain = array::new<string::String>(var r);
+        if self.missing_packages.contains(name) {
+            return null;
+        }
+        if try self.register_package(var r, directory, name, var chain, true) |failed| {
+            return move failed;
+        }
+    }
+    if !self.local_packages.contains(name) {
+        return null;
+    }
+    if !self.reachable(var r, file, imported) {
+        return self.internal_module_error(var r, imported, file);
+    }
+    if self.local_imports.contains(imported) {
+        return null;
+    }
+    if self.local_imports.put(var r, imported, true) |_| {}
+    if try self.local_module_graph(var r, name, imported) |graph| {
+        if self.local_packages.at_mut(name) |package| {
+            package.used = true;
+        }
+        return self.load_package(var r, var tree, graph, false, false);
+    }
+    return null;
+}
+
+fn (var self: Loader) local_module_graph(
+    var r: mem::Region,
+    name: []u8,
+    imported: []u8
+) -> Error!?Graph {
+    if self.local_packages.at(name) |package| {
+        let root = package.root.as_bytes();
+        let sources = try local_module_files(
+            self.io, var r, root, package.manifest.paths, name, imported, var self.inputs
+        );
+        if sources.len() == 0 {
+            return null;
+        }
+        if !package.used {
+            let used = string::from_bytes(var r, name);
+            self.used_packages.push(var r, move used);
+        }
+        var modules = array::new<Module>(var r);
+        let module = Module {
+            path: string::from_bytes(var r, imported),
+            files: move sources,
+            test_files: array::new<string::String>(var r)
+        };
+        modules.push(var r, move module);
+        let graph = Graph {
+            package_name: string::from_bytes(var r, name),
+            dependencies: array::new<manifest::Dependency>(var r),
+            modules: move modules,
+            root: string::from_bytes(var r, root)
+        };
+        return move graph;
+    }
+    return null;
+}
+
+fn local_module_files(
+    io: Io,
+    var r: mem::Region,
+    root: []u8,
+    paths: array::Array<string::String>,
+    package_name: []u8,
+    imported: []u8,
+    var inputs: buildplan::InputLog
+) -> Error!array::Array<string::String> {
+    var relative = string::new(var r);
+    var index = mem::len(package_name);
+    while index < mem::len(imported) {
+        relative.append_byte(var r, '/');
+        index = index + 2;
+        while index < mem::len(imported) and imported[index] != ':' {
+            relative.append_byte(var r, imported[index]);
+            index = index + 1;
+        }
+    }
+    var files = array::new<string::String>(var r);
+    var seen = map::new<[]u8, bool>(var r);
+    index = 0;
+    while paths.at(index) |source| {
+        index = index + 1;
+        let source_bytes = source.as_bytes();
+        var directory = dependency_path(var r, root, source_bytes);
+        directory.append_string(var r, relative);
+        let dir = directory.as_bytes();
+        if fsutil::real_path(io, var r, dir) |resolved| {
+            let canonical = resolved.as_bytes();
+            inputs.add_path(var r, dir, canonical);
+            region listing(r) {
+                let entries = try fs::list_dir(var listing, io, canonical);
+                inputs.add_dir(var r, canonical, entries);
+                var entry_index = 0;
+                while entries.at(entry_index) |entry| {
+                    entry_index = entry_index + 1;
+                    let file = entry.path.as_bytes();
+                    if !entry.is_dir and mem::equal_bytes(path::extension(file), ".kizu") and
+                        !is_test_file(file) and !seen.contains(file) {
+                        if seen.put(var r, file, true) |_| {}
+                        let copied = string::from_bytes(var r, file);
+                        files.push(var r, move copied);
+                    }
+                }
+            }
+        } else |err| {
+            match err {
+                NotFound => inputs.add_path(var r, dir, ""),
+                _ => return err,
+            }
+        }
+    }
+    if sort::strings(var files) {} else |_| {}
+    return move files;
+}
+
+pub fn (self: Loader) append_package_search(
+    var r: mem::Region,
+    os: []u8,
+    var libraries: array::Array<string::String>,
+    var frameworks: array::Array<string::String>
+) -> void {
+    var index = 0;
+    while self.used_packages.at(index) |package_name| {
+        index = index + 1;
+        let name = package_name.as_bytes();
+        if self.local_packages.at(name) |package| {
+            let root = package.root.as_bytes();
+            let search = package.manifest.native_search_in(var r, os);
+            append_package_dirs(var r, root, search.libraries, var libraries);
+            append_package_dirs(var r, root, search.frameworks, var frameworks);
+        }
+    }
+    return;
+}
+
+fn append_package_dirs(
+    var r: mem::Region,
+    root: []u8,
+    dirs: array::Array<string::String>,
+    var out: array::Array<string::String>
+) -> void {
+    var index = 0;
+    while dirs.at(index) |dir| {
+        index = index + 1;
+        let bytes = dir.as_bytes();
+        let resolved = dependency_path(var r, root, bytes);
+        out.push(var r, move resolved);
+    }
+    return;
+}
