@@ -126,6 +126,7 @@ stage1_gates_lane() {
   "$stage1" test compiler/tests/harness
   "$harness" behavior "$stage1"
   "$harness" rebuild "$stage1"
+  python3 compiler/tests/check_local_packages.py "$stage1"
   "$harness" lsp "$stage1"
   "$harness" lint "$stage1"
   scripts/check-unicode.sh "$stage1"
