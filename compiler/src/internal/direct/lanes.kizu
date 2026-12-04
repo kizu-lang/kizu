@@ -26,6 +26,28 @@ fn is_vector_type(module: ir::Module, type_name: ir::Name) -> bool {
 }
 
 fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if module.names.is(node.result.type_name, "$v2f64") {
+        let low = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
+        let high = node.args.get(1) orelse return self.fail_op(var mem_r, module, node);
+        if node.args.len() != 2 or !module.names.is(low.type_name, "f64") or !module.names.is(high.type_name, "f64") {
+            return self.fail_op(var mem_r, module, node);
+        }
+        let left = self.val(low.name);
+        let right = self.val(high.name);
+        if is_x86(self.arch) and left.kind == ValKind::Const and right.kind == ValKind::Const {
+            let bits = val_packed_bits(left.imm, right.imm);
+            let reg = self.packed_literal_inst(var mem_r, bits, reg_none(), 0);
+            var held = reg_val(reg);
+            held.kind = ValKind::PackedConst;
+            held.imm = left.imm;
+            held.reg2 = right.imm;
+            self.set_val(var mem_r, node.result.name, held);
+            return null;
+        }
+        let a = self.reg(var mem_r, module, low) orelse return self.fail_op(var mem_r, module, node);
+        let b = self.reg(var mem_r, module, high) orelse return self.fail_op(var mem_r, module, node);
+        return self.bind_packed(var mem_r, node.result, MOp::PackF64, 0, a, b);
+    }
     let lane = vector_lane(module, node.result.type_name) orelse return self.fail_op(var mem_r, module, node);
     if node.args.len() != lane.count {
         return self.fail_op(var mem_r, module, node);
@@ -45,6 +67,26 @@ fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Mo
 
 fn (var self: Selector) select_vector_lane(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let vector = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
+    if module.names.is(vector.type_name, "$v2f64") {
+        let high = module.names.is(node.immediate, "1");
+        if !module.names.is(node.result.type_name, "f64") or (!high and !module.names.is(node.immediate, "0")) {
+            return self.fail_op(var mem_r, module, node);
+        }
+        let literal = self.val(vector.name);
+        if literal.kind == ValKind::PackedConst {
+            self.set_val(var mem_r, node.result.name, const_val(if high { literal.reg2 } else { literal.imm }));
+            return null;
+        }
+        let source = self.reg(var mem_r, module, vector) orelse return self.fail_op(var mem_r, module, node);
+        if !high {
+            self.set_val(var mem_r, node.result.name, reg_val(source));
+            return null;
+        }
+        let dst = self.func.new_vreg();
+        self.float_op(var mem_r, MOp::ExtractF64, 1, 8, dst, source, reg_none());
+        self.set_val(var mem_r, node.result.name, reg_val(dst));
+        return null;
+    }
     let lane = vector_lane(module, vector.type_name) orelse return self.fail_op(var mem_r, module, node);
     let index_text = ir::name_text(module.names, node.immediate);
     let index_bytes = index_text.as_bytes();
@@ -57,6 +99,72 @@ fn (var self: Selector) select_vector_lane(var mem_r: mem::Region, module: ir::M
         return self.fail_op(var mem_r, module, node);
     self.set_val(var mem_r, node.result.name, held);
     return null;
+}
+
+fn (var self: Selector) select_vector_pair(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let low = node.args.get_or_panic(0);
+    let high = node.args.get_or_panic(1);
+    let text = ir::name_text(module.names, node.immediate);
+    let bytes = text.as_bytes();
+    let lanes = parse_integer(bytes) orelse return self.fail_op(var mem_r, module, node);
+    if lanes < 0 or lanes > 3 or !module.names.is(node.result.type_name, "$v2f64") or
+        !ir::same_name(low.type_name, node.result.type_name) or !ir::same_name(high.type_name, node.result.type_name) {
+        return self.fail_op(var mem_r, module, node);
+    }
+    let a = self.reg(var mem_r, module, low) orelse return self.fail_op(var mem_r, module, node);
+    let b = self.reg(var mem_r, module, high) orelse return self.fail_op(var mem_r, module, node);
+    return self.bind_packed(var mem_r, node.result, MOp::PackF64, lanes + 1, a, b);
+}
+
+fn (var self: Selector) bind_packed(var mem_r: mem::Region, result: ir::Value, op: MOp, kind: i64, a: i64, b: i64) -> ?diagnostic::Diagnostic {
+    let dst = self.func.new_vector(var mem_r);
+    self.float_op(var mem_r, op, kind, 16, dst, a, b);
+    self.set_val(var mem_r, result.name, reg_val(dst));
+    return null;
+}
+
+fn (var self: Selector) select_packed_binary(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, left: ir::Value, right: ir::Value) -> ?diagnostic::Diagnostic {
+    let kind = float_kind(module, node.operand);
+    if kind < 0 or !ir::same_name(left.type_name, node.result.type_name) or !ir::same_name(right.type_name, node.result.type_name) {
+        return self.fail_op(var mem_r, module, node);
+    }
+    let lhs = self.val(left.name);
+    let rhs = self.val(right.name);
+    let commute = kind == float_add() or kind == float_mul();
+    if rhs.kind == ValKind::PackedConst {
+        let a = self.reg(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+        let reg = self.packed_literal_inst(var mem_r, val_packed_bits(rhs.imm, rhs.reg2), a, kind);
+        self.set_val(var mem_r, node.result.name, reg_val(reg));
+        return null;
+    }
+    if commute and finite_packed_constant(lhs) {
+        let b = self.reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+        let reg = self.packed_literal_inst(var mem_r, val_packed_bits(lhs.imm, lhs.reg2), b, kind);
+        self.set_val(var mem_r, node.result.name, reg_val(reg));
+        return null;
+    }
+    let a = self.reg(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+    let b = self.reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+    return self.bind_packed(var mem_r, node.result, MOp::PackedFBin, kind, a, b);
+}
+
+struct PackedBits {
+    lo: i64,
+    hi: i64,
+}
+
+fn val_packed_bits(lo: i64, hi: i64) -> PackedBits {
+    return PackedBits { lo: lo, hi: hi };
+}
+
+fn finite_packed_constant(value: Val) -> bool {
+    return value.kind == ValKind::PackedConst and finite_f64_bits(value.imm) and finite_f64_bits(value.reg2);
+}
+
+fn (var self: Selector) packed_literal_inst(var mem_r: mem::Region, bits: PackedBits, source: i64, kind: i64) -> i64 {
+    let dst = self.func.new_vector(var mem_r);
+    self.float_literal_inst(var mem_r, dst, source, kind, 16, bits.lo, bits.hi);
+    return dst;
 }
 
 fn (var self: Selector) select_vector_binary(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {

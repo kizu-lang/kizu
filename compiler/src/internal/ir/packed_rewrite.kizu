@@ -1,0 +1,168 @@
+import std::array;
+import std::mem;
+
+struct PackedEmitter {
+    prefix: Name,
+    next: i64,
+    scalar: Name,
+    vector: Name,
+}
+
+fn (var self: PackedEmitter) value(var r: mem::Region, var module: Module, type_name: Name) -> Value {
+    let serial = module.names.intern_i64(var r, self.next);
+    self.next = self.next + 1;
+    let name = module.names.joined(var r, self.prefix, ".", serial);
+    return Value { name: name, type_name: type_name };
+}
+
+fn (var self: PackedEmitter) read(
+    var r: mem::Region, var module: Module, block: Block, trace: PackedLoopTrace, cell: TraceCell
+) -> Value {
+    let i64_type = module.names.intern(var r, "i64");
+    let index = self.value(var r, var module, i64_type);
+    let literal = module.names.intern_i64(var r, cell.element);
+    let _ = module.emit_instr0(var r, block, index, Op::Const, empty_name(), literal);
+    let ref = self.value(var r, var module, trace.reference);
+    let _ = module.emit_instr2(var r, block, ref, Op::BufferAddr, empty_name(), empty_name(), trace.local, index);
+    let scalar = self.scalar;
+    let result = self.value(var r, var module, scalar);
+    let _ = module.emit_instr1(var r, block, result, Op::FieldRef, cell.field, empty_name(), ref);
+    return result;
+}
+
+fn (var self: PackedEmitter) write(
+    var r: mem::Region, var module: Module, block: Block, trace: PackedLoopTrace, cell: TraceCell, value: Value
+) -> void {
+    let i64_type = module.names.intern(var r, "i64");
+    let index = self.value(var r, var module, i64_type);
+    let literal = module.names.intern_i64(var r, cell.element);
+    let _ = module.emit_instr0(var r, block, index, Op::Const, empty_name(), literal);
+    let ref = self.value(var r, var module, trace.reference);
+    let _ = module.emit_instr2(var r, block, ref, Op::BufferAddr, empty_name(), empty_name(), trace.local, index);
+    let void_type = module.names.intern(var r, "void");
+    let result = Value { name: empty_name(), type_name: void_type };
+    let _ = module.emit_instr2(var r, block, result, Op::FieldRefSet, cell.field, empty_name(), ref, value);
+    return;
+}
+
+fn (var self: PackedEmitter) extract(
+    var r: mem::Region, var module: Module, block: Block, value: Value, index: i64
+) -> Value {
+    let scalar = self.scalar;
+    let result = self.value(var r, var module, scalar);
+    let literal = module.names.intern_i64(var r, index);
+    let _ = module.emit_instr1(var r, block, result, Op::VectorLane, empty_name(), literal, value);
+    return result;
+}
+
+fn (var self: PackedEmitter) emit(
+    var r: mem::Region, var module: Module, block: Block, inst: ScheduledFloat, values: array::Array<Value>
+) -> Value {
+    if inst.op == Op::Id {
+        return inst.external;
+    }
+    if inst.op == Op::VectorLane {
+        return self.extract(var r, var module, block, values.get_or_panic(inst.a), inst.b);
+    }
+    let type_name = if inst.packed { self.vector } else { self.scalar };
+    let result = self.value(var r, var module, type_name);
+    if inst.op == Op::VectorPair {
+        let immediate = module.names.intern_i64(var r, inst.shuffle);
+        let _ = module.emit_instr2(var r, block, result, inst.op, empty_name(), immediate,
+            values.get_or_panic(inst.a), values.get_or_panic(inst.b));
+    } else if inst.a < 0 {
+        let _ = module.emit_instr0(var r, block, result, inst.op, inst.operand, inst.immediate);
+    } else if inst.b < 0 {
+        let _ = module.emit_instr1(var r, block, result, inst.op, inst.operand, inst.immediate, values.get_or_panic(inst.a));
+    } else {
+        let _ = module.emit_instr2(var r, block, result, inst.op, inst.operand, inst.immediate,
+            values.get_or_panic(inst.a), values.get_or_panic(inst.b));
+    }
+    return result;
+}
+
+fn rewrite_packed_iteration(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function,
+    blocks: BlockIndex, iteration: PackedIteration, schedule: PackedSchedule
+) -> void {
+    let header = blocks.block_at(iteration.header);
+    let header_name = module.block_name(header);
+    let preheader = blocks.block_at(iteration.preheader);
+    let latch_name = blocks.name_at(iteration.latch);
+    var term = module.block_terminator(header);
+    let body_name = module.names.prefixed(var r, "packed.body.", header_name);
+    let exit_name = module.names.prefixed(var r, "packed.exit.", header_name);
+    let body = module.add_block(var r, function, body_name);
+    let exit = module.add_block(var r, function, exit_name);
+    let prefix = module.names.prefixed(var r, "%packed.", header_name);
+    let scalar = module.names.intern(var r, "f64");
+    let vector = module.names.intern(var r, "$v2f64");
+    var emitter = PackedEmitter { prefix: prefix, next: 0, scalar: scalar, vector: vector };
+    with iteration.trace |trace| {
+        var values = array::new<Value>(var scratch);
+        var initial = array::new<Value>(var scratch);
+        for 0..schedule.groups.len() |index| {
+            let group = schedule.groups.get_or_panic(index);
+            let first = trace.cells.get_or_panic(group.first);
+            var input = emitter.read(var r, var module, preheader, trace, first);
+            if group.second >= 0 {
+                let second = trace.cells.get_or_panic(group.second);
+                let other = emitter.read(var r, var module, preheader, trace, second);
+                let packed = emitter.value(var r, var module, vector);
+                let _ = module.emit_instr2(var r, preheader, packed, Op::VectorNew, empty_name(), empty_name(), input, other);
+                input = packed;
+            }
+            initial.push(var scratch, input);
+            if group.output != group.input {
+                input = emitter.value(var r, var module, input.type_name);
+            }
+            values.push(var scratch, input);
+        }
+        for schedule.groups.len()..schedule.instructions.len() |index| {
+            let inst = schedule.instructions.get_or_panic(index);
+            let block = if inst.invariant { preheader } else { body };
+            let value = emitter.emit(var r, var module, block, inst, values);
+            values.push(var scratch, value);
+        }
+        let phis = new_detached_block(var r, var module, empty_name());
+        for 0..schedule.groups.len() |index| {
+            let group = schedule.groups.get_or_panic(index);
+            if group.output == group.input {
+                continue;
+            }
+            let previous = values.get_or_panic(group.input);
+            let updated = values.get_or_panic(group.output);
+            let _ = module.emit_phi2(var r, phis, previous, blocks.name_at(iteration.preheader), initial.get_or_panic(index), latch_name, updated);
+            let first = trace.cells.get_or_panic(group.first);
+            if group.second >= 0 {
+                let second = trace.cells.get_or_panic(group.second);
+                let low = emitter.extract(var r, var module, exit, previous, 0);
+                let high = emitter.extract(var r, var module, exit, previous, 1);
+                emitter.write(var r, var module, exit, trace, first, low);
+                emitter.write(var r, var module, exit, trace, second, high);
+            } else {
+                emitter.write(var r, var module, exit, trace, first, previous);
+            }
+        }
+        var instrs = array::new<Instr>(var scratch);
+        var index = 0;
+        while block_instr_at(module, phis, index) |instr| {
+            index = index + 1;
+            instrs.push(var scratch, instr);
+        }
+        index = 0;
+        while block_instr_at(module, header, index) |instr| {
+            index = index + 1;
+            instrs.push(var scratch, instr);
+        }
+        set_block_instrs(var r, var module, header, instrs);
+    }
+    let old_exit = term.else_target;
+    retarget_phis(var module, function, header_name, exit_name, jump_terminator(old_exit));
+    term.target = body_name;
+    term.else_target = exit_name;
+    module.set_terminator(header, term);
+    module.set_terminator(body, jump_terminator(latch_name));
+    module.set_terminator(exit, jump_terminator(old_exit));
+    return remove_unreachable_blocks(var r, var module, function);
+}

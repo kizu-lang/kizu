@@ -1,0 +1,139 @@
+import std::map;
+import std::mem;
+
+fn packed_init_argument(module: Module, instr: Instr) -> ?Value {
+    let node = module.instrs.at(instr.node);
+    return node.args.get(0);
+}
+
+fn packed_init_elements(
+    var scratch: mem::Region, var module: Module, function: Function, blocks: BlockIndex,
+    defs: map::Map<i64, Instr>, locations: map::Map<i64, LoopDef>, local: Value
+) -> ?map::Map<i64, Value> {
+    let slot = defs.get(name_id(local.name)) orelse return null;
+    let init = packed_init_argument(module, slot) orelse return null;
+    let snapshot = locations.get(name_id(init.name)) orelse return null;
+    if module.instr_op(snapshot.instr) != Op::RefLoad {
+        return null;
+    }
+    let source = packed_init_argument(module, snapshot.instr) orelse return null;
+    if !same_name(source.type_name, local.type_name) {
+        return null;
+    }
+    var scan = new_slot_scan(var scratch);
+    scan_slot_defs(var scratch, var module, function, var scan);
+    scan_slot_uses(var scratch, module, function, var scan);
+    let root = scan.roots.get(name_id(source.name)) orelse return null;
+    if scan.slots.get_or_panic(root).escaped {
+        return null;
+    }
+    var writes = map::new<i64, i64>(var scratch);
+    for 0..scan.writes.len() |index| {
+        let access = scan.writes.get_or_panic(index);
+        if access.root != root {
+            continue;
+        }
+        let instr = access.instr orelse return null;
+        if access.len != 1 or module.instr_op(instr) != Op::RefStore {
+            return null;
+        }
+        let step = scan.paths.get_or_panic(access.start);
+        if step % 2 != 1 {
+            return null;
+        }
+        let node = module.instrs.at(instr.node);
+        let address = node.args.get(0) orelse return null;
+        let _ = writes.put(var scratch, name_id(address.name), step / 2);
+    }
+    var elements = map::new<i64, Value>(var scratch);
+    let block = blocks.block_at(snapshot.block);
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        if instr.node == snapshot.instr.node {
+            return move elements;
+        }
+        index = index + 1;
+        if module.instr_op(instr) != Op::RefStore {
+            continue;
+        }
+        let node = module.instrs.at(instr.node);
+        let address = node.args.get(0) orelse continue;
+        if writes.get(name_id(address.name)) |element| {
+            let value = node.args.get(1) orelse return null;
+            let _ = elements.put(var scratch, element, value);
+        }
+    }
+    return null;
+}
+
+fn packed_literal(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?Name {
+    let instr = defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Const or !module.names.is(value.type_name, "f64") {
+        return null;
+    }
+    return node.immediate;
+}
+
+fn packed_constant_inputs(
+    var scratch: mem::Region, var module: Module, function: Function, blocks: BlockIndex,
+    defs: map::Map<i64, Instr>, locations: map::Map<i64, LoopDef>, var trace: PackedLoopTrace
+) -> void {
+    for 0..trace.floats.len() |index| {
+        if trace.floats.at_mut(index) |node| {
+            if node.op == Op::Id {
+                if packed_literal(module, defs, node.external) |literal| {
+                    node.op = Op::Const;
+                    node.immediate = literal;
+                }
+            }
+        }
+    }
+    let local = trace.local;
+    let elements = packed_init_elements(var scratch, var module, function, blocks, defs, locations, local) orelse return;
+    var written = map::new<i64, bool>(var scratch);
+    for 0..blocks.len() |position| {
+        var index = 0;
+        while block_instr_at(module, blocks.block_at(position), index) |instr| {
+            index = index + 1;
+            if module.instr_op(instr) != Op::FieldRefSet {
+                continue;
+            }
+            let node = module.instrs.at(instr.node);
+            let address = node.args.get_or_panic(0);
+            let origin = defs.get(name_id(address.name)) orelse continue;
+            if buffer_element(module, origin) |place| {
+                if same_value(place.base, local) {
+                    let _ = written.put(var scratch, name_id(node.operand), true);
+                }
+            }
+        }
+    }
+    for 0..trace.cells.len() |index| {
+        let cell = trace.cells.get_or_panic(index);
+        if cell.input != cell.output or written.contains(name_id(cell.field)) {
+            continue;
+        }
+        let element = elements.get(cell.element) orelse continue;
+        let instr = defs.get(name_id(element.name)) orelse continue;
+        let build = module.instrs.at(instr.node);
+        if build.op != Op::StructNew {
+            continue;
+        }
+        var field = 0;
+        while build.fields.get(field) |arg| {
+            field = field + 1;
+            if same_name(arg.name, cell.field) {
+                let literal = packed_literal(module, defs, arg.value) orelse break;
+                if trace.floats.at_mut(cell.input) |node| {
+                    node.op = Op::Const;
+                    node.operand = empty_name();
+                    node.immediate = literal;
+                    node.a = -1;
+                }
+                break;
+            }
+        }
+    }
+    return;
+}

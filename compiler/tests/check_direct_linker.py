@@ -379,6 +379,9 @@ def verify(kizu, cross_windows):
                 kizu, env, root, windows, "direct_float_lanes", "float lanes ok\n",
                 ((("one", "two"), "index is 7, length is 7"),),
             )
+            verify_direct_fixture(
+                kizu, env, root, windows, "direct_packed_aggregate", "packed aggregate ok\n", (),
+            )
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
         if not cross_windows:
