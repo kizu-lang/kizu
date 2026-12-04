@@ -17,6 +17,7 @@ stage1:
 check:
     pre-commit run --all-files
     python3 compiler/tests/check_direct_linker.py {{kizu}} --packed-only
+    python3 compiler/tests/check_competitive_examples.py {{kizu}}
 
 # Install VSCode extension dependencies.
 vscode-extension-install:

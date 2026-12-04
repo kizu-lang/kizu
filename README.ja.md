@@ -46,6 +46,8 @@ kizu test examples/std_testing.kizu
 
 [`examples/`](examples/README.md) に実行できる例、[`examples/negative/`](examples/negative/) にコンパイラが拒否する例があります。
 
+[競技プログラミング例題集](examples/competitive/README.md) に標準入出力で動く単一ファイルの例が 9 本あります。
+
 ## ターゲットと標準ライブラリ
 
 | ターゲット | 出力 |

@@ -6,11 +6,9 @@ An example is a program a person can read start to finish and learn one thing
 from. A language assertion that is not such a program belongs in
 `tests/behavior/` instead, where the whole suite links and runs once.
 
-Every example ends with the case it declares -- the command to run it with, the
-feature tags it covers, and what that has to produce. The test harness
-(`compiler/tests/harness`) walks this directory and reads those blocks, so no
-list here has to be kept in step with the directory. The grammar of a case is
-documented at the top of
+Conformance examples end with the command to run, the feature tags they cover,
+and the expected result. The test harness (`compiler/tests/harness`) discovers
+these cases and reads their blocks. The case grammar is documented at the top of
 `compiler/tests/harness/src/conformance/conformance.kizu`.
 
 ```
@@ -27,6 +25,8 @@ does Kizu not let me do*.
 
 `modules/` needs a package root, so those run as `kizu check <package-root>`
 and declare their case in `src/main.kizu`.
+
+[Competitive programming cookbook](competitive/README.md) has standalone submissions verified with piped stdin and exact stdout.
 
 Run them the way the project gate does:
 
