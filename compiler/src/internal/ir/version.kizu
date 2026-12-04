@@ -1045,19 +1045,24 @@ fn (self: VersionedLoop) version(
         }
         self.redirect_header_phis(var r, var module, header, pre_name, checks);
     } else {
-        w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
-        self.redirect_header_phis(var r, var module, header, pre_name, checks);
-        if self.side_exits {
-            self.extend_side_exit_phis(var r, var module, blocks, w, true);
-            if compare_bytes and w.shifted.len() == 2 {
-                if self.byte_comparison(module, blocks, w.shifted) |comparison| {
-                    let fast = copies.get_or_panic(0);
-                    let wide = w.compare_short_bytes(var r, var module, self, blocks, fast, copy_header, comparison);
-                    copies.push(var r, wide);
-                }
-            }
+        if self.constant_slice_fill(module, blocks) |fill| {
+            w.emit_slice_fill(var r, var module, self, copy_header, fill, var copies);
+            self.redirect_header_phis(var r, var module, header, pre_name, checks);
         } else {
-            self.join_exit(var r, var module, blocks, w, copy_header);
+            w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
+            self.redirect_header_phis(var r, var module, header, pre_name, checks);
+            if self.side_exits {
+                self.extend_side_exit_phis(var r, var module, blocks, w, true);
+                if compare_bytes and w.shifted.len() == 2 {
+                    if self.byte_comparison(module, blocks, w.shifted) |comparison| {
+                        let fast = copies.get_or_panic(0);
+                        let wide = w.compare_short_bytes(var r, var module, self, blocks, fast, copy_header, comparison);
+                        copies.push(var r, wide);
+                    }
+                }
+            } else {
+                self.join_exit(var r, var module, blocks, w, copy_header);
+            }
         }
     }
     var ordered = array::new<Block>(var r);
@@ -1079,6 +1084,200 @@ fn (self: VersionedLoop) version(
         ordered.push(var r, copied);
     }
     return set_function_blocks(var r, var module, self.function, ordered);
+}
+
+struct SliceFillPlan {
+    slice: Value,
+    elem_type: Name,
+    fill_byte: i64,
+}
+
+fn (self: VersionedLoop) constant_slice_fill(module: Module, blocks: BlockIndex) -> ?SliceFillPlan {
+    if self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
+        return null;
+    }
+    let check = self.checks.get_or_panic(0);
+    if !check.view or check.base_count != 0 or check.const_scale != 1 or !is_empty(check.dyn_scale.name) or check.span != 1 {
+        return null;
+    }
+    var store_seen = false;
+    var fill_slice = empty_value();
+    var fill_elem = empty_name();
+    var fill_byte = 0;
+    var pos = 0;
+    while pos < blocks.len() {
+        let block = blocks.block_at(pos);
+        let bname = blocks.name_at(pos);
+        let at = pos;
+        pos = pos + 1;
+        if !self.is_inside(bname) {
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                var slot = 0;
+                while instr_read_at(module, instr, slot) |read| {
+                    slot = slot + 1;
+                    if !is_empty(read.name) and self.defined.contains(name_id(read.name)) {
+                        return null;
+                    }
+                }
+                slot = 0;
+                while phi_incoming_at(module, instr, slot) |inc| {
+                    slot = slot + 1;
+                    if self.is_inside(inc.block) or (!is_empty(inc.value.name) and self.defined.contains(name_id(inc.value.name))) {
+                        return null;
+                    }
+                }
+            }
+            let term = module.block_terminator(block);
+            if (!is_empty(term.cond.name) and self.defined.contains(name_id(term.cond.name))) or
+                (!is_empty(term.value.name) and self.defined.contains(name_id(term.value.name))) {
+                return null;
+            }
+            continue;
+        }
+        let term = module.block_terminator(block);
+        if at != self.header and term.op != TermOp::Jump {
+            return null;
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            let idx = ii;
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.cleanups.len() != 0 {
+                return null;
+            }
+            if node.op == Op::Phi {
+                if at != self.header or !same_name(node.result.name, self.counter) {
+                    return null;
+                }
+                continue;
+            }
+            if node.op == Op::SliceStore {
+                if store_seen or node.args.len() != 3 {
+                    return null;
+                }
+                let slice = node.args.get_or_panic(0);
+                let index = node.args.get_or_panic(1);
+                let value = node.args.get_or_panic(2);
+                if !same_name(slice.name, check.container.name) or !same_name(index.name, self.counter) or
+                    self.defined.contains(name_id(slice.name)) {
+                    return null;
+                }
+                let byte = self.constant_fill_byte(module, value, slice.type_name, 4) orelse return null;
+                store_seen = true;
+                fill_slice = slice;
+                fill_elem = value.type_name;
+                fill_byte = byte;
+                continue;
+            }
+            if node.op == Op::CondFail {
+                if !self.answered.contains(instr_key(at, idx)) {
+                    return null;
+                }
+                continue;
+            }
+            if !is_fill_safe_op(module, node) {
+                return null;
+            }
+        }
+    }
+    if !store_seen {
+        return null;
+    }
+    return SliceFillPlan { slice: fill_slice, elem_type: fill_elem, fill_byte: fill_byte };
+}
+
+fn is_fill_safe_op(module: Module, node: InstrNode) -> bool {
+    if node.op == Op::Binary {
+        if module.names.is(node.operand, "/") or module.names.is(node.operand, "%") {
+            return false;
+        }
+        return true;
+    }
+    return match node.op {
+        Const => true,
+        Id => true,
+        Cast => true,
+        StructNew => true,
+        SliceLen => true,
+        Unary => true,
+        Field => true,
+        _ => false,
+    };
+}
+
+fn (self: VersionedLoop) constant_fill_byte(module: Module, value: Value, slice_type: Name, depth: i64) -> ?i64 {
+    if depth <= 0 or is_empty(value.name) {
+        return null;
+    }
+    let def = self.defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(def.node);
+    if node.op == Op::Const {
+        if module.names.starts_with(value.type_name, "[]") {
+            return null;
+        }
+        let spelling = name_text(module.names, node.immediate);
+        let bytes = spelling.as_bytes();
+        if module.names.is(slice_type, "[]u8") and module.names.is(value.type_name, "u8") {
+            let parsed = parse_i64(bytes) orelse return null;
+            if parsed >= 0 and parsed <= 255 {
+                return parsed;
+            }
+            return null;
+        }
+        if mem::equal_bytes(bytes, "0") or mem::equal_bytes(bytes, "0.0") or mem::equal_bytes(bytes, "false") {
+            return 0;
+        }
+        return null;
+    }
+    if node.op == Op::Cast and node.args.len() == 1 {
+        let inner = self.constant_fill_byte(module, node.args.get_or_panic(0), slice_type, depth - 1) orelse return null;
+        if inner == 0 or (module.names.is(slice_type, "[]u8") and module.names.is(value.type_name, "u8")) {
+            return inner;
+        }
+        return null;
+    }
+    if node.op == Op::StructNew {
+        var fi = 0;
+        while node.fields.get(fi) |field| {
+            fi = fi + 1;
+            let fb = self.constant_fill_byte(module, field.value, empty_name(), depth - 1) orelse return null;
+            if fb != 0 {
+                return null;
+            }
+        }
+        return 0;
+    }
+    return null;
+}
+
+fn (var self: VersionWriter) emit_slice_fill(
+    var r: mem::Region, var module: Module, loop: VersionedLoop, copy_header: Name, fill: SliceFillPlan,
+    var copies: array::Array<Block>
+) -> void {
+    let check_block = new_detached_block(var r, var module, copy_header);
+    let fill_name = self.fresh_name(var r, var module, "fill");
+    let fill_block = new_detached_block(var r, var module, fill_name);
+    let positive = self.scan_binary(var r, var module, check_block, "fill.pos", "<", "bool", loop.start, loop.limit);
+    module.set_terminator(check_block, branch_terminator(positive, fill_name, loop.exit));
+
+    let count = self.scan_binary(var r, var module, fill_block, "fill.count", "-", "i64", loop.limit, loop.start);
+    let byte_val = self.fresh(var r, var module, "fill.byte", "u8");
+    let byte_lit = module.names.intern_i64(var r, fill.fill_byte);
+    add_new_instr(var r, var module, fill_block, byte_val, Op::Const, empty_name(), byte_lit, 0, empty_value(), empty_value());
+    let void_val = Value { name: empty_name(), type_name: module.names.intern(var r, "void") };
+    var fill_node = blank_instr_in(var r, void_val, Op::SliceFill, fill.elem_type, empty_name());
+    fill_node.args.push(var r, fill.slice);
+    fill_node.args.push(var r, loop.start);
+    fill_node.args.push(var r, count);
+    fill_node.args.push(var r, byte_val);
+    let _ = module.add_instr(var r, fill_block, move fill_node);
+    module.set_terminator(fill_block, jump_terminator(loop.exit));
+    copies.push(var r, check_block);
+    copies.push(var r, fill_block);
+    return;
 }
 
 fn (self: VersionedLoop) fixed_version_extent(module: Module, blocks: BlockIndex) -> ?i64 {

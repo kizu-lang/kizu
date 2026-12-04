@@ -1033,6 +1033,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         }
         let block = node.blocks.get_or_panic(mir);
         let block_node = module.blocks.at(block.node);
+        var stopped = false;
         var instr_index = 0;
         while block_node.instrs.get(instr_index) |instr| {
             instr_index = instr_index + 1;
@@ -1083,13 +1084,39 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
             if self.select_instr(var mem_r, module, instr_node, next, next_op) |failed| {
                 return move failed;
             }
+            if is_c_noreturn_call(module, instr_node) and
+                (instr_index == block_node.instrs.len() or
+                block_node.terminator.op == ir::TermOp::Return or
+                block_node.terminator.op == ir::TermOp::Unreachable) {
+                self.inst(var mem_r, blank(MOp::Trap));
+                if self.current != 0 {
+                    self.cold[self.current] = true;
+                }
+                self.func.end(self.current, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+                stopped = true;
+                break;
+            }
         }
-        if self.select_terminator(var mem_r, module, block_node.name, block_node.terminator) |failed| {
-            return move failed;
+        if !stopped {
+            if self.select_terminator(var mem_r, module, block_node.name, block_node.terminator) |failed| {
+                return move failed;
+            }
         }
     }
     self.place_entry_constants(var mem_r);
     return null;
+}
+
+fn is_c_noreturn_call(module: ir::Module, node: ir::InstrNode) -> bool {
+    if node.op != ir::Op::Call or !module.names.is(node.extern_abi, "c") or
+        !module.names.is(node.result.type_name, "void") or node.args.len() > 1 {
+        return false;
+    }
+    return module.names.is(node.extern_name, "abort") or
+        module.names.is(node.extern_name, "exit") or
+        module.names.is(node.extern_name, "_exit") or
+        module.names.is(node.extern_name, "_Exit") or
+        module.names.is(node.extern_name, "quick_exit");
 }
 
 fn (self: Selector) is_main_wrapper() -> bool {
@@ -1207,15 +1234,18 @@ fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::Function
         !ir::is_empty(node.export_abi) or self.is_address_taken(node.name) or module.names.is(node.name, "main") {
         return standard;
     }
+    let reg_params = self.uses_register_params(module, node);
     var words = 0;
     var index = 0;
     while node.params.get(index) |param| {
         index = index + 1;
         let shape = self.shapes.of(module, param.type_name);
         if shape.class != Class::Void {
-            words = words + 1;
             if is_slice(module, param.type_name) {
-                words = words + 1;
+                words = words + 2;
+            } else {
+                let agg_words = if reg_params { aggregate_param_words(module, param, shape) } else { 0 };
+                words = words + if agg_words > 0 { agg_words } else { 1 };
             }
         }
         if words > 9 {
@@ -1233,6 +1263,97 @@ fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::Function
     return if words == 9 { 9 } else { 8 };
 }
 
+fn is_primitive_scalar_field(module: ir::Module, name: ir::Name) -> bool {
+    return module.names.is(name, "i64") or module.names.is(name, "u64") or
+        module.names.is(name, "f64") or module.names.is(name, "isize") or
+        module.names.is(name, "usize") or module.names.is(name, "bool");
+}
+
+fn aggregate_param_words(module: ir::Module, param: ir::Param, shape: Shape) -> i64 {
+    if param.passing != ir::Passing::Value or shape.class != Class::Aggregate or
+        (shape.size != 8 and shape.size != 16) {
+        return 0;
+    }
+    let text = ir::name_text(module.names, param.type_name);
+    let bytes = text.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        if declared.fields.len() != shape.size / 8 {
+            return 0;
+        }
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let layout = shape_of(module, field.type_name);
+            if !is_word(layout) or layout.size != 8 or !is_primitive_scalar_field(module, field.type_name) {
+                return 0;
+            }
+        }
+        return shape.size / 8;
+    }
+    return 0;
+}
+
+fn (var self: Selector) uses_register_params(module: ir::Module, node: ir::FunctionNode) -> bool {
+    if !module.optimized or module.debug_info or !ir::is_empty(node.export_abi) or
+        self.is_address_taken(node.name) or module.names.is(node.name, "main") {
+        return false;
+    }
+    var words = 0;
+    var has_agg = false;
+    var index = 0;
+    while node.params.get(index) |param| {
+        index = index + 1;
+        let shape = self.shapes.of(module, param.type_name);
+        if shape.class == Class::Void {
+            continue;
+        }
+        if is_slice(module, param.type_name) {
+            words = words + 2;
+        } else {
+            let agg_words = aggregate_param_words(module, param, shape);
+            if agg_words > 0 {
+                has_agg = true;
+                words = words + agg_words;
+            } else {
+                words = words + 1;
+            }
+        }
+    }
+    let limit = if self.arch == Arch::Amd64Windows { 4 } else { 6 };
+    if !has_agg or words > limit {
+        return false;
+    }
+    return projects_aggregate_param(module, node);
+}
+
+fn projects_aggregate_param(module: ir::Module, node: ir::FunctionNode) -> bool {
+    var b = 0;
+    while node.blocks.get(b) |block| {
+        b = b + 1;
+        let block_node = module.blocks.at(block.node);
+        var i = 0;
+        while block_node.instrs.get(i) |instr| {
+            i = i + 1;
+            let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == ir::Op::Field {
+                if instr_node.args.get(0) |arg| {
+                    var p = 0;
+                    while node.params.get(p) |param| {
+                        p = p + 1;
+                        if ir::same_name(arg.name, param.name) {
+                            let shape = shape_of(module, param.type_name);
+                            if aggregate_param_words(module, param, shape) > 0 {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
 fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> ?diagnostic::Diagnostic {
     if self.is_main {
         self.call_c(var mem_r, "kizu_runtime_init_args", 2);
@@ -1245,6 +1366,7 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
     }
     let count = self.internal_arg_regs(module, node);
     self.func.extended_args = self.arch == Arch::Amd64 and count > arg_regs(self.arch);
+    let reg_params = self.uses_register_params(module, node);
     var word = 0;
     var index = 0;
     while node.params.get(index) |param| {
@@ -1263,6 +1385,19 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
             word = word + 2;
             self.set_val(var mem_r, param.name, pair_val(ptr, len));
             continue;
+        }
+        if reg_params {
+            let agg_words = aggregate_param_words(module, param, shape);
+            if agg_words > 0 {
+                let slot = self.new_slot(var mem_r, shape);
+                for 0..agg_words |w| {
+                    let reg = self.param_word_at(var mem_r, word + w, count);
+                    self.store(var mem_r, reg, slot, w * 8, 8);
+                }
+                word = word + agg_words;
+                self.set_val(var mem_r, param.name, fresh_val(slot));
+                continue;
+            }
         }
         var reg = self.param_word_at(var mem_r, word, count);
         word = word + 1;
@@ -1401,7 +1536,7 @@ fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Modul
 
 fn aggregate_result_words(module: ir::Module, name: ir::Name, shape: Shape) -> i64 {
     if !module.optimized or module.debug_info or shape.class != Class::Aggregate or
-        (shape.size != 8 and shape.size != 16) {
+        (shape.size != 8 and shape.size != 16 and shape.size != 24) {
         return 0;
     }
     let text = ir::name_text(module.names, name);
@@ -1422,6 +1557,7 @@ fn aggregate_result_words(module: ir::Module, name: ir::Name, shape: Shape) -> i
         if declared.fields.len() != shape.size / 8 {
             return 0;
         }
+        var floats = 0;
         var index = 0;
         while declared.fields.get(index) |field| {
             index = index + 1;
@@ -1429,6 +1565,12 @@ fn aggregate_result_words(module: ir::Module, name: ir::Name, shape: Shape) -> i
             if !is_word(layout) or layout.size != 8 {
                 return 0;
             }
+            if layout.class == Class::Float {
+                floats = floats + 1;
+            }
+        }
+        if shape.size == 24 and floats > 1 {
+            return 0;
         }
         return shape.size / 8;
     }
@@ -1478,14 +1620,32 @@ fn (var self: Selector) select_internal_call(var mem_r: mem::Region, module: ir:
     return self.select_internal_call_to(var mem_r, module, node, callee, reg_none());
 }
 
+fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, held: Val, agg_words: i64, var words: array::Array<i64>) -> bool {
+    if held.kind != ValKind::Agg {
+        return false;
+    }
+    for 0..agg_words |w| {
+        let reg = self.func.new_vreg();
+        self.load(var mem_r, reg, held.reg, w * 8, 8, false);
+        words.push(var mem_r, reg);
+    }
+    return true;
+}
+
 fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, callee: ir::Function, dest: i64) -> ?diagnostic::Diagnostic {
     var words = array::new<i64>(var mem_r);
     let callee_node = module.function_nodes.at(callee.node);
+    let reg_params = self.uses_register_params(module, callee_node);
     var index = 0;
     while node.args.get(index) |arg| {
         var takes_address = false;
+        var agg_words = 0;
         if callee_node.params.get(index) |param| {
             takes_address = takes_address_of(module, param, arg.type_name);
+            if reg_params and !takes_address {
+                let param_shape = self.shapes.of(module, param.type_name);
+                agg_words = aggregate_param_words(module, param, param_shape);
+            }
         }
         index = index + 1;
         if takes_address {
@@ -1500,6 +1660,12 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
                 return self.fail_op(var mem_r, module, node);
             }
             words.push(var mem_r, address);
+            continue;
+        }
+        if agg_words > 0 {
+            if !self.push_agg_param_words(var mem_r, self.val(arg.name), agg_words, var words) {
+                return self.fail(var mem_r, module, "argument type", arg.type_name);
+            }
             continue;
         }
         if !self.push_words(var mem_r, module, arg, var words) {

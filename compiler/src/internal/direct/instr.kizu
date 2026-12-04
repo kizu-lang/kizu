@@ -61,6 +61,7 @@ fn (var self: Selector) select_instr(var mem_r: mem::Region, module: ir::Module,
         },
         SliceIndex => return self.select_slice_index(var mem_r, module, node),
         SliceStore => return self.select_slice_store(var mem_r, module, node),
+        SliceFill => return self.select_slice_fill(var mem_r, module, node),
         SliceSlice => return self.select_slice_slice(var mem_r, module, node),
         ErrorOk => return self.select_error_ok(var mem_r, module, node),
         ErrorError => return self.select_error_error(var mem_r, module, node),
@@ -583,8 +584,8 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
         return null;
     }
     let rhs = self.reg_nz(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
-    self.op_imm(var mem_r, MOp::CmpImm, reg_none(), rhs, bits);
     if !shift_left and left_shape.signed {
+        self.op_imm(var mem_r, MOp::CmpImm, reg_none(), rhs, bits);
         let limit = self.imm_reg(var mem_r, 63);
         let amount = self.func.new_vreg();
         var pick = blank(MOp::CSel);
@@ -602,6 +603,7 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
     } else {
         self.op3(var mem_r, MOp::Lsr, raw, lhs, rhs);
     }
+    self.op_imm(var mem_r, MOp::CmpImm, reg_none(), rhs, bits);
     var pick = blank(MOp::CSel);
     pick.rd = rd;
     pick.rn = raw;
@@ -1583,6 +1585,34 @@ fn (var self: Selector) select_slice_store(var mem_r: mem::Region, module: ir::M
     return null;
 }
 
+fn (var self: Selector) select_slice_fill(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
+    let start = node.args.get(1) orelse return self.fail_op(var mem_r, module, node);
+    let count = node.args.get(2) orelse return self.fail_op(var mem_r, module, node);
+    let byte = node.args.get(3) orelse return self.fail_op(var mem_r, module, node);
+    let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+    let shape = self.shapes.of(module, node.operand);
+    if shape.size <= 0 {
+        self.set_val(var mem_r, node.result.name, no_val());
+        return null;
+    }
+    let dst = self.element_addr(var mem_r, module, regs.reg, start, shape.size) orelse return self.fail_op(var mem_r, module, node);
+    let count_reg = self.reg(var mem_r, module, count) orelse return self.fail_op(var mem_r, module, node);
+    var bytes_reg = count_reg;
+    if shape.size != 1 {
+        let size_reg = self.imm_reg(var mem_r, shape.size);
+        bytes_reg = self.func.new_vreg();
+        self.op3(var mem_r, MOp::Mul, bytes_reg, count_reg, size_reg);
+    }
+    let byte_reg = self.reg(var mem_r, module, byte) orelse return self.fail_op(var mem_r, module, node);
+    self.mov(var mem_r, 0, dst);
+    self.mov(var mem_r, 1, byte_reg);
+    self.mov(var mem_r, 2, bytes_reg);
+    self.call_c(var mem_r, "memset", 3);
+    self.set_val(var mem_r, node.result.name, no_val());
+    return null;
+}
+
 fn (var self: Selector) select_slice_slice(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
     let start = node.args.get(1) orelse return self.fail_op(var mem_r, module, node);
@@ -1952,13 +1982,19 @@ fn (var self: Selector) run_cleanups(var mem_r: mem::Region, module: ir::Module,
         }
         let callee = self.callee(module, cleanup.operand) orelse return self.fail(var mem_r, module, "cleanup call", cleanup.operand);
         let callee_node = module.function_nodes.at(callee.node);
+        let reg_params = self.uses_register_params(module, callee_node);
         var words = array::new<i64>(var mem_r);
         var value_index = 0;
         while vals.get(value_index) |held| {
             let type_name = types.get_or_panic(value_index);
             var takes_address = false;
+            var agg_words = 0;
             if callee_node.params.get(value_index) |param| {
                 takes_address = takes_address_of(module, param, type_name);
+                if reg_params and !takes_address {
+                    let param_shape = self.shapes.of(module, param.type_name);
+                    agg_words = aggregate_param_words(module, param, param_shape);
+                }
             }
             value_index = value_index + 1;
             if takes_address and held.kind == ValKind::Agg {
@@ -1967,6 +2003,12 @@ fn (var self: Selector) run_cleanups(var mem_r: mem::Region, module: ir::Module,
             }
             if takes_address {
                 return self.fail(var mem_r, module, "cleanup argument", type_name);
+            }
+            if agg_words > 0 {
+                if !self.push_agg_param_words(var mem_r, held, agg_words, var words) {
+                    return self.fail(var mem_r, module, "cleanup argument", type_name);
+                }
+                continue;
             }
             if !self.push_val_words(var mem_r, module, held, type_name, var words) {
                 return self.fail(var mem_r, module, "cleanup argument", type_name);

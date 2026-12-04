@@ -1,0 +1,799 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct UnswitchLoop {
+    header: i64,
+    preheader: i64,
+    exit_src: i64,
+    exit: i64,
+    inside: map::Map<i64, bool>,
+}
+
+struct UnswitchPlan {
+    branch_block: i64,
+    cond: Value,
+    small_is_true: bool,
+    small_target: i64,
+    large_target: i64,
+    reach_small: map::Map<i64, bool>,
+    reach_large: map::Map<i64, bool>,
+}
+
+fn has_loop_backedge(module: Module, function: Function) -> bool {
+    let count = function_block_count(module, function);
+    if count < 8 {
+        return false;
+    }
+    if count > 64 {
+        return true;
+    }
+    let fn_node = module.function_nodes.at(function.node);
+    var bi = 0;
+    while fn_node.blocks.get(bi) |block| {
+        let term = module.block_terminator(block);
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            var prev = 0;
+            while prev <= bi {
+                if fn_node.blocks.get(prev) |pblk| {
+                    if same_name(module.block_name(pblk), target) {
+                        return true;
+                    }
+                }
+                prev = prev + 1;
+            }
+        }
+        bi = bi + 1;
+    }
+    return false;
+}
+
+fn unswitch_invariant_loops_in_region(var r: mem::Region, var module: Module) -> void {
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        if !has_loop_backedge(module, function) {
+            continue;
+        }
+        unswitch_invariant_loops_in(var r, var module, function);
+    }
+    return;
+}
+
+fn unswitch_invariant_loops_in(var r: mem::Region, var module: Module, function: Function) -> void {
+    var done = 0;
+    while done < 4 {
+        var changed = false;
+        region scratch(r) {
+            let blocks = block_index(var scratch, module, function);
+            let preds = block_predecessors(var scratch, module, function, blocks);
+            var has_merge = false;
+            var bi = 1;
+            while bi < blocks.len() {
+                if preds.at(bi) |into| {
+                    if into.len() >= 2 {
+                        has_merge = true;
+                        break;
+                    }
+                }
+                bi = bi + 1;
+            }
+            if !has_merge {
+                return;
+            }
+            let tree = build_dominator_tree(var scratch, module, function, blocks, preds);
+            var header = 1;
+            while header < blocks.len() {
+                region loop_r(scratch) {
+                    if unswitch_natural_loop(var loop_r, module, blocks, preds, tree, header) |loop| {
+                        var defined = map::new<i64, Instr>(var loop_r);
+                        collect_loop_defs(var loop_r, module, blocks, loop.inside, var defined);
+                        if find_unswitch_plan(var loop_r, module, blocks, loop, defined) |plan| {
+                            done = done + 1;
+                            apply_unswitch(var r, var loop_r, var module, function, blocks, loop, defined, plan, done);
+                            changed = true;
+                            break;
+                        }
+                    }
+                }
+                header = header + 1;
+            }
+        }
+        if !changed {
+            return;
+        }
+        remove_unreachable_blocks(var r, var module, function);
+        fold_trivial_phis(var r, var module, function);
+    }
+    return;
+}
+
+fn unswitch_natural_loop(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    header: i64
+) -> ?UnswitchLoop {
+    var pending = array::new<i64>(var r);
+    var preheader = -1;
+    if preds.at(header) |incoming| {
+        var index = 0;
+        while incoming.get(index) |pred| {
+            index = index + 1;
+            if tree.dominates(header, pred) {
+                pending.push(var r, pred);
+            } else {
+                if preheader >= 0 {
+                    return null;
+                }
+                let pterm = module.block_terminator(blocks.block_at(pred));
+                if pterm.op != TermOp::Jump and pterm.op != TermOp::Branch {
+                    return null;
+                }
+                if pterm.op == TermOp::Branch and same_name(pterm.target, pterm.else_target) {
+                    return null;
+                }
+                preheader = pred;
+            }
+        }
+    }
+    if pending.len() == 0 or preheader < 0 {
+        return null;
+    }
+    var inside = map::new<i64, bool>(var r);
+    let _ = inside.put(var r, header, true);
+    while pending.pop() |pos| {
+        if inside.contains(pos) {
+            continue;
+        }
+        if !tree.dominates(header, pos) {
+            return null;
+        }
+        let _ = inside.put(var r, pos, true);
+        if preds.at(pos) |parents| {
+            var pi = 0;
+            while parents.get(pi) |parent| {
+                pi = pi + 1;
+                pending.push(var r, parent);
+            }
+        }
+    }
+    if inside.len() < 4 {
+        return null;
+    }
+    var exit_src = -1;
+    var exit = -1;
+    var pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if !inside.contains(cur) {
+            continue;
+        }
+        let term = module.block_terminator(blocks.block_at(cur));
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            let to = blocks.position_of(target) orelse return null;
+            if inside.contains(to) {
+                continue;
+            }
+            if exit_src >= 0 and exit_src != cur {
+                return null;
+            }
+            if exit >= 0 and exit != to {
+                return null;
+            }
+            exit_src = cur;
+            exit = to;
+        }
+    }
+    if exit < 0 or exit_src < 0 {
+        return null;
+    }
+    var single_exit_pred = false;
+    if preds.at(exit) |into| {
+        if into.len() == 1 and into.get_or_panic(0) == exit_src {
+            single_exit_pred = true;
+        }
+    }
+    if !single_exit_pred {
+        return null;
+    }
+    return UnswitchLoop { header: header, preheader: preheader, exit_src: exit_src, exit: exit, inside: move inside };
+}
+
+fn collect_loop_defs(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    inside: map::Map<i64, bool>,
+    var defined: map::Map<i64, Instr>
+) -> void {
+    var pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if !inside.contains(cur) {
+            continue;
+        }
+        let block = blocks.block_at(cur);
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let res = module.instr_result(instr);
+            if !is_empty(res.name) {
+                let _ = defined.put(var r, name_id(res.name), instr);
+            }
+        }
+    }
+    return;
+}
+
+fn can_hoist_cond(module: Module, defined: map::Map<i64, Instr>, value: Value, depth: i64) -> bool {
+    if is_empty(value.name) {
+        return false;
+    }
+    let def = defined.get(name_id(value.name)) orelse return true;
+    if depth >= 3 {
+        return false;
+    }
+    let node = module.instrs.at(def.node);
+    if node.cleanups.len() != 0 {
+        return false;
+    }
+    if node.op == Op::Const {
+        return true;
+    }
+    if node.op == Op::Binary {
+        if module.names.is(node.operand, "/") or module.names.is(node.operand, "%") {
+            return false;
+        }
+    } else if node.op != Op::Unary and node.op != Op::Cast and node.op != Op::Field {
+        return false;
+    }
+    var ai = 0;
+    while node.args.get(ai) |arg| {
+        ai = ai + 1;
+        if !can_hoist_cond(module, defined, arg, depth + 1) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn reachable_inside(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    inside: map::Map<i64, bool>,
+    header: i64,
+    forced_block: i64,
+    forced_target: i64
+) -> map::Map<i64, bool> {
+    var reach = map::new<i64, bool>(var r);
+    var stack = array::new<i64>(var r);
+    let _ = reach.put(var r, header, true);
+    stack.push(var r, header);
+    while stack.pop() |cur| {
+        if cur == forced_block {
+            if inside.contains(forced_target) and !reach.contains(forced_target) {
+                let _ = reach.put(var r, forced_target, true);
+                stack.push(var r, forced_target);
+            }
+            continue;
+        }
+        let term = module.block_terminator(blocks.block_at(cur));
+        var edge = 0;
+        while term.successor(edge) |target| {
+            edge = edge + 1;
+            let to = blocks.position_of(target) orelse continue;
+            if inside.contains(to) and !reach.contains(to) {
+                let _ = reach.put(var r, to, true);
+                stack.push(var r, to);
+            }
+        }
+    }
+    return move reach;
+}
+
+fn small_clone_within_budget(module: Module, blocks: BlockIndex, inside: map::Map<i64, bool>, reach: map::Map<i64, bool>) -> bool {
+    var total_instrs = 0;
+    var pos = 0;
+    while pos < blocks.len() {
+        if inside.contains(pos) {
+            let block = blocks.block_at(pos);
+            let bnode = module.blocks.at(block.node);
+            if reach.contains(pos) {
+                total_instrs = total_instrs + bnode.instrs.len();
+                if total_instrs > 120 {
+                    return false;
+                }
+            }
+            var at = 0;
+            while bnode.instrs.get(at) |instr| {
+                at = at + 1;
+                let inode = module.instrs.at(instr.node);
+                if inode.op == Op::Call and !is_empty(inode.extern_abi) {
+                    return false;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    return true;
+}
+
+fn find_unswitch_plan(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    loop: UnswitchLoop,
+    defined: map::Map<i64, Instr>
+) -> ?UnswitchPlan {
+    var pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if cur == loop.header or !loop.inside.contains(cur) {
+            continue;
+        }
+        let term = module.block_terminator(blocks.block_at(cur));
+        if term.op != TermOp::Branch or same_name(term.target, term.else_target) {
+            continue;
+        }
+        let t_true = blocks.position_of(term.target) orelse continue;
+        let t_false = blocks.position_of(term.else_target) orelse continue;
+        if !loop.inside.contains(t_true) or !loop.inside.contains(t_false) {
+            continue;
+        }
+        if !can_hoist_cond(module, defined, term.cond, 0) {
+            continue;
+        }
+        var r_true = reachable_inside(var r, module, blocks, loop.inside, loop.header, cur, t_true);
+        var r_false = reachable_inside(var r, module, blocks, loop.inside, loop.header, cur, t_false);
+        if !r_true.contains(loop.exit_src) or !r_false.contains(loop.exit_src) {
+            continue;
+        }
+        let small_is_true = r_true.len() <= r_false.len();
+        let small_len = if small_is_true { r_true.len() } else { r_false.len() };
+        let large_len = if small_is_true { r_false.len() } else { r_true.len() };
+        if small_len > 40 or small_len + 2 > loop.inside.len() or large_len >= loop.inside.len() {
+            continue;
+        }
+        let budget_ok = if small_is_true {
+            small_clone_within_budget(module, blocks, loop.inside, r_true)
+        } else {
+            small_clone_within_budget(module, blocks, loop.inside, r_false)
+        };
+        if !budget_ok {
+            continue;
+        }
+        if small_is_true {
+            return UnswitchPlan {
+                branch_block: cur,
+                cond: term.cond,
+                small_is_true: true,
+                small_target: t_true,
+                large_target: t_false,
+                reach_small: move r_true,
+                reach_large: move r_false
+            };
+        }
+        return UnswitchPlan {
+            branch_block: cur,
+            cond: term.cond,
+            small_is_true: false,
+            small_target: t_false,
+            large_target: t_true,
+            reach_small: move r_false,
+            reach_large: move r_true
+        };
+    }
+    return null;
+}
+
+fn unswitch_prefix(var r: mem::Region, var module: Module, id: i64) -> Name {
+    var text = string::from_bytes(var r, "unsw");
+    append_i64(var r, var text, id);
+    text.append_byte(var r, '.');
+    let bytes = text.as_bytes();
+    return module.names.intern(var r, bytes);
+}
+
+fn hoist_cond_value(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    prefix: Name,
+    pre_block: Block,
+    defined: map::Map<i64, Instr>,
+    value: Value,
+    var hoisted: map::Map<i64, Value>
+) -> Value {
+    if hoisted.get(name_id(value.name)) |known| {
+        return known;
+    }
+    let def = defined.get(name_id(value.name)) orelse return value;
+    var op = Op::Const;
+    var operand = empty_name();
+    var immediate = empty_name();
+    var extern_abi = empty_name();
+    var res = empty_value();
+    var raw_args = array::new<Value>(var scratch);
+    with module.instrs |instrs| {
+        let orig = instrs.at(def.node);
+        op = orig.op;
+        operand = orig.operand;
+        immediate = orig.immediate;
+        extern_abi = orig.extern_abi;
+        res = orig.result;
+        var ai = 0;
+        while orig.args.get(ai) |arg| {
+            ai = ai + 1;
+            raw_args.push(var scratch, arg);
+        }
+    }
+    var copy_args = array::new<Value>(var scratch);
+    var ai = 0;
+    while raw_args.get(ai) |arg| {
+        ai = ai + 1;
+        let h = hoist_cond_value(var r, var scratch, var module, prefix, pre_block, defined, arg, var hoisted);
+        copy_args.push(var scratch, h);
+    }
+    let new_name = percent_prefixed(var r, var module, prefix, "h.", res.name);
+    let new_val = Value { name: new_name, type_name: res.type_name };
+    var node = blank_instr_in(var r, new_val, op, operand, immediate);
+    node.extern_abi = extern_abi;
+    ai = 0;
+    while copy_args.get(ai) |arg| {
+        ai = ai + 1;
+        node.args.push(var r, arg);
+    }
+    let _ = module.add_instr(var r, pre_block, move node);
+    let _ = hoisted.put(var scratch, name_id(value.name), new_val);
+    return new_val;
+}
+
+fn unswitch_renamed_val(
+    var r: mem::Region,
+    var module: Module,
+    prefix: Name,
+    small_defs: map::Map<i64, bool>,
+    value: Value
+) -> Value {
+    if is_empty(value.name) or !small_defs.contains(name_id(value.name)) {
+        return value;
+    }
+    return Value { name: percent_prefixed(var r, var module, prefix, "", value.name), type_name: value.type_name };
+}
+
+fn unswitch_renamed_block(
+    var r: mem::Region,
+    var module: Module,
+    prefix: Name,
+    blocks: BlockIndex,
+    reach_small: map::Map<i64, bool>,
+    name: Name
+) -> Name {
+    let pos = blocks.position_of(name) orelse return name;
+    if !reach_small.contains(pos) {
+        return name;
+    }
+    return module.names.joined(var r, prefix, "", name);
+}
+
+fn apply_unswitch(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    function: Function,
+    blocks: BlockIndex,
+    loop: UnswitchLoop,
+    defined: map::Map<i64, Instr>,
+    plan: UnswitchPlan,
+    id: i64
+) -> void {
+    let prefix = unswitch_prefix(var r, var module, id);
+    let pre_word = module.names.intern(var r, "pre");
+    let pre_name = module.names.joined(var r, prefix, "", pre_word);
+    let pre_block = new_detached_block(var r, var module, pre_name);
+    var hoisted = map::new<i64, Value>(var scratch);
+    let hcond = hoist_cond_value(var r, var scratch, var module, prefix, pre_block, defined, plan.cond, var hoisted);
+
+    let header_name = blocks.name_at(loop.header);
+    let preheader_block = blocks.block_at(loop.preheader);
+    let preheader_name = blocks.name_at(loop.preheader);
+    var pterm = module.block_terminator(preheader_block);
+    if same_name(pterm.target, header_name) {
+        pterm.target = pre_name;
+    }
+    if pterm.op == TermOp::Branch and same_name(pterm.else_target, header_name) {
+        pterm.else_target = pre_name;
+    }
+    module.set_terminator(preheader_block, pterm);
+
+    let header_block = blocks.block_at(loop.header);
+    var ii = 0;
+    while block_instr_at(module, header_block, ii) |instr| {
+        ii = ii + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        if module.instrs.at_mut(instr.node) |phi| {
+            var pi = 0;
+            while phi.incoming.at_mut(pi) |inc| {
+                pi = pi + 1;
+                if same_name(inc.block, preheader_name) {
+                    inc.block = pre_name;
+                }
+            }
+        }
+    }
+
+    var small_defs = map::new<i64, bool>(var scratch);
+    var pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if !plan.reach_small.contains(cur) {
+            continue;
+        }
+        let blk = blocks.block_at(cur);
+        ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            let res = module.instr_result(instr);
+            if !is_empty(res.name) {
+                let _ = small_defs.put(var scratch, name_id(res.name), true);
+            }
+        }
+    }
+
+    let clone_header_name = module.names.joined(var r, prefix, "", header_name);
+    if plan.small_is_true {
+        module.set_terminator(pre_block, branch_terminator(hcond, clone_header_name, header_name));
+    } else {
+        module.set_terminator(pre_block, branch_terminator(hcond, header_name, clone_header_name));
+    }
+
+    var clones = array::new<Block>(var scratch);
+    pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if !plan.reach_small.contains(cur) {
+            continue;
+        }
+        let orig_block = blocks.block_at(cur);
+        let orig_name = blocks.name_at(cur);
+        let c_name = module.names.joined(var r, prefix, "", orig_name);
+        let c_block = new_detached_block(var r, var module, c_name);
+        var c_instrs = array::new<Instr>(var scratch);
+        ii = 0;
+        while block_instr_at(module, orig_block, ii) |instr| {
+            ii = ii + 1;
+            let orig_op = module.instr_op(instr);
+            let orig_res = module.instr_result(instr);
+            let new_res = unswitch_renamed_val(var r, var module, prefix, small_defs, orig_res);
+            if orig_op == Op::Phi {
+                var raw_inc = array::new<Incoming>(var scratch);
+                var pi = 0;
+                while phi_incoming_at(module, instr, pi) |inc| {
+                    pi = pi + 1;
+                    raw_inc.push(var scratch, inc);
+                }
+                var node = blank_instr_in(var r, new_res, Op::Phi, empty_name(), empty_name());
+                pi = 0;
+                while raw_inc.get(pi) |inc| {
+                    pi = pi + 1;
+                    if cur == loop.header and same_name(inc.block, pre_name) {
+                        node.incoming.push(var r, Incoming { block: pre_name, value: inc.value });
+                        continue;
+                    }
+                    let inc_pos = blocks.position_of(inc.block) orelse continue;
+                    if plan.reach_small.contains(inc_pos) {
+                        let rb = module.names.joined(var r, prefix, "", inc.block);
+                        let rv = unswitch_renamed_val(var r, var module, prefix, small_defs, inc.value);
+                        node.incoming.push(var r, Incoming { block: rb, value: rv });
+                    }
+                }
+                let c_instr = Instr { node: module.instrs.add(var r, move node) };
+                c_instrs.push(var scratch, c_instr);
+            } else {
+                var node = copy_instr_node(var r, module, instr, new_res);
+                var ai = 0;
+                while node.args.get(ai) |arg| {
+                    node.args[ai] = unswitch_renamed_val(var r, var module, prefix, small_defs, arg);
+                    ai = ai + 1;
+                }
+                var fi = 0;
+                while node.fields.get(fi) |field| {
+                    let fval = unswitch_renamed_val(var r, var module, prefix, small_defs, field.value);
+                    if node.fields.at_mut(fi) |slot| {
+                        slot.value = fval;
+                    }
+                    fi = fi + 1;
+                }
+                var ci = 0;
+                while node.cleanups.get(ci) |cleanup| {
+                    if cleanup.args_len > 0 {
+                        var renamed_args = array::new<Value>(var scratch);
+                        var cai = 0;
+                        while module.cleanup_arg(cleanup, cai) |carg| {
+                            cai = cai + 1;
+                            renamed_args.push(var scratch, unswitch_renamed_val(var r, var module, prefix, small_defs, carg));
+                        }
+                        let start = module.add_cleanup_args(var r, renamed_args);
+                        if node.cleanups.at_mut(ci) |slot| {
+                            slot.args_start = start;
+                        }
+                    }
+                    ci = ci + 1;
+                }
+                let c_instr = Instr { node: module.instrs.add(var r, move node) };
+                c_instrs.push(var scratch, c_instr);
+            }
+        }
+        set_block_instrs(var r, var module, c_block, c_instrs);
+        if cur == plan.branch_block {
+            let sm_name = module.names.joined(var r, prefix, "", blocks.name_at(plan.small_target));
+            module.set_terminator(c_block, jump_terminator(sm_name));
+        } else {
+            var cterm = module.block_terminator(orig_block);
+            cterm.value = unswitch_renamed_val(var r, var module, prefix, small_defs, cterm.value);
+            cterm.cond = unswitch_renamed_val(var r, var module, prefix, small_defs, cterm.cond);
+            cterm.target = unswitch_renamed_block(var r, var module, prefix, blocks, plan.reach_small, cterm.target);
+            cterm.else_target = unswitch_renamed_block(var r, var module, prefix, blocks, plan.reach_small, cterm.else_target);
+            module.set_terminator(c_block, cterm);
+        }
+        clones.push(var scratch, c_block);
+    }
+
+    module.set_terminator(blocks.block_at(plan.branch_block), jump_terminator(blocks.name_at(plan.large_target)));
+    pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if !plan.reach_large.contains(cur) {
+            continue;
+        }
+        let blk = blocks.block_at(cur);
+        ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            if module.instr_op(instr) != Op::Phi {
+                break;
+            }
+            if module.instrs.at_mut(instr.node) |phi| {
+                var pi = 0;
+                while pi < phi.incoming.len() {
+                    let inc = phi.incoming.get_or_panic(pi);
+                    var drop = false;
+                    if blocks.position_of(inc.block) |inc_pos| {
+                        if loop.inside.contains(inc_pos) and !plan.reach_large.contains(inc_pos) {
+                            drop = true;
+                        }
+                    }
+                    if drop {
+                        remove_incoming_at(var phi.incoming, pi);
+                    } else {
+                        pi = pi + 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let exit_src_name = blocks.name_at(loop.exit_src);
+    let clone_exit_src_name = module.names.joined(var r, prefix, "", exit_src_name);
+    let exit_block = blocks.block_at(loop.exit);
+    ii = 0;
+    while block_instr_at(module, exit_block, ii) |instr| {
+        ii = ii + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        var pi = 0;
+        while phi_incoming_at(module, instr, pi) |inc| {
+            pi = pi + 1;
+            if same_name(inc.block, exit_src_name) {
+                let rv = unswitch_renamed_val(var r, var module, prefix, small_defs, inc.value);
+                module.add_incoming(var r, instr, clone_exit_src_name, rv);
+                break;
+            }
+        }
+    }
+
+    var joins = map::new<i64, Value>(var scratch);
+    var added_exit = array::new<Instr>(var scratch);
+    pos = 0;
+    while pos < blocks.len() {
+        let cur = pos;
+        pos = pos + 1;
+        if loop.inside.contains(cur) {
+            continue;
+        }
+        let blk = blocks.block_at(cur);
+        ii = 0;
+        while block_instr_at(module, blk, ii) |instr| {
+            ii = ii + 1;
+            if module.instr_op(instr) == Op::Phi {
+                var pi = 0;
+                while phi_incoming_at(module, instr, pi) |inc| {
+                    if !same_name(inc.block, exit_src_name) and !same_name(inc.block, clone_exit_src_name) {
+                        let joined = unswitch_join_val(var r, var scratch, var module, prefix, exit_src_name, clone_exit_src_name, small_defs, var joins, var added_exit, inc.value);
+                        set_incoming_value(var module, instr, pi, joined);
+                    }
+                    pi = pi + 1;
+                }
+                continue;
+            }
+            var slot = 0;
+            while instr_read_at(module, instr, slot) |read| {
+                let joined = unswitch_join_val(var r, var scratch, var module, prefix, exit_src_name, clone_exit_src_name, small_defs, var joins, var added_exit, read);
+                set_instr_read(var module, instr, slot, joined);
+                slot = slot + 1;
+            }
+        }
+        var term = module.block_terminator(blk);
+        term.value = unswitch_join_val(var r, var scratch, var module, prefix, exit_src_name, clone_exit_src_name, small_defs, var joins, var added_exit, term.value);
+        term.cond = unswitch_join_val(var r, var scratch, var module, prefix, exit_src_name, clone_exit_src_name, small_defs, var joins, var added_exit, term.cond);
+        module.set_terminator(blk, term);
+    }
+    if added_exit.len() > 0 {
+        prepend_instrs(var r, var module, exit_block, added_exit);
+    }
+
+    var ordered = array::new<Block>(var scratch);
+    pos = 0;
+    while pos < blocks.len() {
+        if pos == loop.header {
+            ordered.push(var scratch, pre_block);
+            var ci = 0;
+            while clones.get(ci) |cblk| {
+                ci = ci + 1;
+                ordered.push(var scratch, cblk);
+            }
+        }
+        ordered.push(var scratch, blocks.block_at(pos));
+        pos = pos + 1;
+    }
+    set_function_blocks(var r, var module, function, ordered);
+    return;
+}
+
+fn unswitch_join_val(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    prefix: Name,
+    header_name: Name,
+    clone_header_name: Name,
+    small_defs: map::Map<i64, bool>,
+    var joins: map::Map<i64, Value>,
+    var added: array::Array<Instr>,
+    value: Value
+) -> Value {
+    if is_empty(value.name) or !small_defs.contains(name_id(value.name)) {
+        return value;
+    }
+    if joins.get(name_id(value.name)) |known| {
+        return known;
+    }
+    let jname = percent_prefixed(var r, var module, prefix, "x.", value.name);
+    let result = Value { name: jname, type_name: value.type_name };
+    let cloned = Value { name: percent_prefixed(var r, var module, prefix, "", value.name), type_name: value.type_name };
+    var node = blank_instr_in(var r, result, Op::Phi, empty_name(), empty_name());
+    node.incoming.push(var r, Incoming { block: header_name, value: value });
+    node.incoming.push(var r, Incoming { block: clone_header_name, value: cloned });
+    let phi = Instr { node: module.instrs.add(var r, move node) };
+    let _ = joins.put(var scratch, name_id(value.name), result);
+    added.push(var scratch, phi);
+    return result;
+}
