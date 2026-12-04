@@ -77,6 +77,9 @@ test "root test" { testing::expect(dsu::value() == 42); }
     invoke("test", app, output="test: ok")
     invoke("check", "--package", acl, "--package", extra, app)
     invoke("lint", "--package", acl, source)
+    invoke("fmt", "--package", acl, source)
+    for command in ("check", "lint", "fmt"):
+        invoke(command, "--package", root / "missing", source, error="cannot resolve package directory")
     invoke("check", source, error="missing import `acl::dsu`")
 
     protected = [acl, *acl.rglob("*")]
