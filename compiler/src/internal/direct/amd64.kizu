@@ -1,5 +1,6 @@
 import std::array;
 import std::mem;
+import std::string;
 
 struct Amd {
     format: Format,
@@ -70,6 +71,9 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         } else {
             amd.saved = amd.saved + 1;
         }
+    }
+    if func.wide_regs.len() > 0 {
+        bind_fp_literal_symbols(var mem_r, var out, var syms, var func, allocation.order);
     }
     amd.plan_frame(var func);
     let call_block = if !out.optimized or allocation.deferred.entry >= 0 { -1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
@@ -1646,6 +1650,9 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         Load => {
             let at = self.mem(func, inst.rn, inst.imm, inst.slot);
             if is_float_reg(inst.rd) {
+                if inst.width == 16 and inst.rn == reg_frame() and at.disp % 16 == 0 {
+                    return out.obj.x86_mx(var mem_r, "movapd", self.number(at.base), -1, 0, at.disp, self.xmm_number(self.xmm_of(inst.rd)));
+                }
                 return self.xmm_load(var mem_r, var out, inst, at);
             }
             return self.mr(var mem_r, var out, load_mnemonic(inst.width, inst.signed), at, inst.rd);
@@ -1660,6 +1667,9 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         Store => {
             let at = self.mem(func, inst.rn, inst.imm, inst.slot);
             if is_float_reg(inst.rd) {
+                if inst.width == 16 and inst.rn == reg_frame() and at.disp % 16 == 0 {
+                    return out.obj.x86_xm(var mem_r, "movapd", self.xmm_number(self.xmm_of(inst.rd)), self.number(at.base), -1, 0, at.disp);
+                }
                 return self.xmm_store(var mem_r, var out, inst, at);
             }
             if inst.rd == reg_imm() {
@@ -1748,16 +1758,46 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         ParCopy => return,
         PackedLoadF64 => return self.xmm_load(var mem_r, var out, inst, self.mem(func, inst.rn, inst.imm, inst.slot)),
         PackF64 => {
+            if inst.rm == reg_frame() {
+                let dst = self.xmm_of(inst.rd);
+                self.xmm_into(var mem_r, var out, inst.rn, dst, 8);
+                let at = self.mem(func, inst.rm, inst.disp, inst.slot);
+                return out.obj.x86_pack_mx(var mem_r, self.number(at.base), at.disp, self.xmm_number(dst), inst.imm);
+            }
+            if inst.imm != 0 {
+                let dst = self.xmm_of(inst.rd);
+                let lhs = self.xmm_of(inst.rn);
+                let rhs = self.xmm_of(inst.rm);
+                if lhs == rhs {
+                    let lanes = inst.imm - 1;
+                    let control = 0x44 + 10 * (lanes % 2) + 160 * (lanes / 2);
+                    return out.obj.x86_shuffle_dwords(var mem_r, self.xmm_number(lhs), self.xmm_number(dst), control);
+                }
+                if dst == rhs and inst.imm == 3 {
+                    return self.xx(var mem_r, var out, "movsd", lhs, dst);
+                }
+                let work = if dst == rhs { if dst == 15 { 14 } else { 15 } } else { dst };
+                self.xmm_copy(var mem_r, var out, lhs, work);
+                out.obj.x86_shuffle_doubles(var mem_r, self.xmm_number(rhs), self.xmm_number(work), inst.imm - 1);
+                return self.xmm_copy(var mem_r, var out, work, dst);
+            }
             let dst = self.xmm_of(inst.rd);
             if inst.rn == inst.rm {
                 self.xmm_into(var mem_r, var out, inst.rn, dst, 8);
                 return self.xx(var mem_r, var out, "unpcklpd", dst, dst);
             }
-            var hi = self.xmm_source(var mem_r, var out, inst.rm, 8, 14);
-            if hi == dst and inst.rn != inst.rm {
+            if !is_float_reg(inst.rm) {
+                self.xmm_into(var mem_r, var out, inst.rn, dst, 8);
                 let temp = if dst == 14 { 15 } else { 14 };
-                self.xmm_copy(var mem_r, var out, hi, temp);
-                hi = temp;
+                let hi = self.xmm_source(var mem_r, var out, inst.rm, 8, temp);
+                return self.xx(var mem_r, var out, "unpcklpd", hi, dst);
+            }
+            let hi = self.xmm_of(inst.rm);
+            if hi == dst {
+                let temp = if dst == 14 { 15 } else { 14 };
+                let low = self.xmm_source(var mem_r, var out, inst.rn, 8, temp);
+                self.xx(var mem_r, var out, "unpcklpd", low, dst);
+                return out.obj.x86_shuffle_dwords(var mem_r, self.xmm_number(dst), self.xmm_number(dst), 0x4E);
             }
             self.xmm_into(var mem_r, var out, inst.rn, dst, 8);
             return self.xx(var mem_r, var out, "unpcklpd", hi, dst);
@@ -1768,7 +1808,7 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
                 return self.xmm_result(var mem_r, var out, src, inst.rd, 8);
             }
             let dst = self.xmm_dest(inst.rd);
-            self.xx(var mem_r, var out, "movhlps", src, dst);
+            out.obj.x86_shuffle_dwords(var mem_r, self.xmm_number(src), self.xmm_number(dst), 0xEE);
             return self.xmm_result(var mem_r, var out, dst, inst.rd, 8);
         },
         PackedFBin => {
@@ -1785,7 +1825,12 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         },
         PackedFSqrt => return self.float_rr(var mem_r, var out, "sqrt", 16, self.xmm_of(inst.rn), self.xmm_of(inst.rd)),
         FBin => return self.float_binary(var mem_r, var out, inst),
-        FBinMem => return self.float_binary_mem(var mem_r, var out, func, inst, false),
+        FBinMem => {
+            if uses_fp_literal(inst) {
+                return self.float_literal_operand(var mem_r, var out, syms, inst);
+            }
+            return self.float_binary_mem(var mem_r, var out, func, inst, false);
+        },
         FBinMemIdx => return self.float_binary_mem(var mem_r, var out, func, inst, true),
         FUn => return self.float_unary(var mem_r, var out, inst),
         FCmp => return self.float_compare(var mem_r, var out, inst),
@@ -2483,7 +2528,7 @@ fn (self: Amd) xr(var mem_r: mem::Region, var out: Out, mnemonic: []u8, xmm: i64
 
 fn (self: Amd) xmm_of(reg: i64) -> i64 {
     if reg >= first_float_reg() + 13 {
-        return 14 + reg - (first_float_reg() + 13);
+        return reg - first_float_reg();
     }
     let index = reg - first_float_reg();
     if self.windows {
@@ -2595,24 +2640,23 @@ fn (self: Amd) float_binary(var mem_r: mem::Region, var out: Out, inst: MInst) -
     let commutative = inst.imm == float_add() or inst.imm == float_mul();
     let width = inst.width;
     if commutative and is_float_reg(inst.rd) and is_float_reg(inst.rm) and inst.rm == inst.rd and inst.rn != inst.rd {
-        let a = self.xmm_source(var mem_r, var out, inst.rn, width, 14);
-        return self.float_rr(var mem_r, var out, mnemonic, width, a, self.xmm_of(inst.rd));
+        let dest = self.xmm_of(inst.rd);
+        let a = self.xmm_source(var mem_r, var out, inst.rn, width, if dest == 14 { 15 } else { 14 });
+        return self.float_rr(var mem_r, var out, mnemonic, width, a, dest);
     }
     var dest = 15;
     if is_float_reg(inst.rd) and !(is_float_reg(inst.rm) and inst.rm == inst.rd and inst.rn != inst.rd) {
         dest = self.xmm_of(inst.rd);
     }
     self.xmm_into(var mem_r, var out, inst.rn, dest, width);
-    let b = self.xmm_source(var mem_r, var out, inst.rm, width, 14);
+    let b = self.xmm_source(var mem_r, var out, inst.rm, width, if dest == 14 { 15 } else { 14 });
     self.float_rr(var mem_r, var out, mnemonic, width, b, dest);
     return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
 }
 
 fn (self: Amd) float_binary_mem(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst, indexed_mem: bool) -> void {
-    let mnemonic = float_binary_mnemonic(inst.imm);
     let width = inst.width;
     let dest = self.xmm_dest(inst.rd);
-    self.xmm_into(var mem_r, var out, inst.rn, dest, width);
     var at = based(reg_none(), 0);
     if indexed_mem {
         at = indexed(inst.rm, inst.ra, inst.vec);
@@ -2620,25 +2664,81 @@ fn (self: Amd) float_binary_mem(var mem_r: mem::Region, var out: Out, func: MFun
     } else {
         at = self.mem(func, inst.rm, inst.disp, inst.slot);
     }
-    self.float_mx(var mem_r, var out, mnemonic, width, at, dest);
+    if inst.imm == float_sqrt() {
+        if width != 16 {
+            self.xx(var mem_r, var out, "xorps", dest, dest);
+        }
+        self.float_mx(var mem_r, var out, "sqrt", width, at, dest);
+        return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
+    }
+    self.xmm_into(var mem_r, var out, inst.rn, dest, width);
+    self.float_mx(var mem_r, var out, float_binary_mnemonic(inst.imm), width, at, dest);
     return self.xmm_result(var mem_r, var out, dest, inst.rd, width);
 }
 
-fn (var self: Amd) float_binary_literal(var mem_r: mem::Region, var out: Out, var syms: SymTable, inst: MInst, bits: i64) -> void {
-    let symbol = local_label(var mem_r, var syms, if inst.width == 4 { "Lkz_f32." } else { "Lkz_f64." }, bits);
+fn bind_fp_literal_symbols(var mem_r: mem::Region, var out: Out, var syms: SymTable, var func: MFunction, order: array::Array<i64>) -> void {
+    for 0..order.len() |at| {
+        let index = order.get_or_panic(at);
+        if func.blocks.at_mut(index) |block| {
+            var position = 0;
+            while block.insts.at_mut(position) |inst| {
+                position = position + 1;
+                if uses_fp_literal(inst) {
+                    let bits = inst.vec;
+                    let hi = inst.disp;
+                    let width = inst.width;
+                    inst.sym = fp_literal_symbol(var mem_r, var out, var syms, width, bits, hi);
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn fp_literal_symbol(var mem_r: mem::Region, var out: Out, var syms: SymTable, width: i64, low: i64, high: i64) -> Sym {
+    var symbol = empty_sym();
+    if width == 16 {
+        var label = string::from_bytes(var mem_r, "Lkz_v2f64.");
+        append_i64(var mem_r, var label, low);
+        label.append_byte(var mem_r, '.');
+        append_i64(var mem_r, var label, high);
+        let bytes = label.as_bytes();
+        symbol = syms.intern(var mem_r, bytes);
+    } else {
+        symbol = local_label(var mem_r, var syms, if width == 4 { "Lkz_f32." } else { "Lkz_f64." }, low);
+    }
     let index = out.obj.symbol_of(var mem_r, syms, symbol);
     if out.obj.symbols.get_or_panic(index).section < 0 {
         let text = out.obj.current;
         out.obj.enter(var mem_r, var syms, SectionKind::TextConst);
-        out.obj.align(var mem_r, if inst.width == 4 { 2 } else { 3 });
+        out.obj.align(var mem_r, if width == 16 { 4 } else if width == 4 { 2 } else { 3 });
         out.obj.define(var mem_r, syms, symbol);
-        out.obj.datum(var mem_r, bits, inst.width);
+        if width == 16 {
+            out.obj.datum(var mem_r, low, 8);
+            out.obj.datum(var mem_r, high, 8);
+        } else {
+            out.obj.datum(var mem_r, low, width);
+        }
         out.obj.current = text;
     }
+    return symbol;
+}
+
+fn (self: Amd) float_literal_operand(var mem_r: mem::Region, var out: Out, syms: SymTable, inst: MInst) -> void {
     let dest = self.xmm_dest(inst.rd);
-    self.xmm_into(var mem_r, var out, inst.rn, dest, inst.width);
-    out.obj.x86_float_rip(var mem_r, syms, float_binary_mnemonic(inst.imm), inst.width, self.xmm_number(dest), symbol);
-    self.xmm_result(var mem_r, var out, dest, inst.rd, inst.width);
+    var mnemonic = "movapd";
+    if inst.rn != reg_none() {
+        self.xmm_into(var mem_r, var out, inst.rn, dest, inst.width);
+        mnemonic = float_binary_mnemonic(inst.imm);
+    }
+    out.obj.x86_float_rip(var mem_r, syms, mnemonic, inst.width, self.xmm_number(dest), inst.sym);
+    return self.xmm_result(var mem_r, var out, dest, inst.rd, inst.width);
+}
+
+fn (var self: Amd) float_binary_literal(var mem_r: mem::Region, var out: Out, var syms: SymTable, inst: MInst, bits: i64) -> void {
+    var literal = inst;
+    literal.sym = fp_literal_symbol(var mem_r, var out, var syms, inst.width, bits, 0);
+    self.float_literal_operand(var mem_r, var out, syms, literal);
     self.zf = -1;
     return;
 }

@@ -1,0 +1,529 @@
+import std::array;
+import std::map;
+import std::mem;
+
+enum TraceKind {
+    Integer,
+    Float,
+    Address,
+    Snapshot,
+}
+
+struct TraceValue {
+    kind: TraceKind,
+    id: i64,
+}
+
+struct TraceFloat {
+    op: Op,
+    operand: Name,
+    immediate: Name,
+    external: Value,
+    a: i64,
+    b: i64,
+    depth: i64,
+}
+
+struct TraceCell {
+    element: i64,
+    field: Name,
+    input: i64,
+    output: i64,
+}
+
+struct TraceSnapshot {
+    element: i64,
+    writes: i64,
+}
+
+struct TraceWrite {
+    cell: i64,
+    old: i64,
+}
+
+struct PackedLoopTrace {
+    values: map::Map<i64, TraceValue>,
+    floats: array::Array<TraceFloat>,
+    cells: array::Array<TraceCell>,
+    snapshots: array::Array<TraceSnapshot>,
+    writes: array::Array<TraceWrite>,
+    local: Value,
+    reference: Name,
+    size: i64,
+}
+
+fn empty_packed_trace(var r: mem::Region) -> PackedLoopTrace {
+    return PackedLoopTrace {
+        values: map::new<i64, TraceValue>(var r), floats: array::new<TraceFloat>(var r),
+        cells: array::new<TraceCell>(var r), snapshots: array::new<TraceSnapshot>(var r),
+        writes: array::new<TraceWrite>(var r), local: empty_value(), reference: empty_name(), size: 0
+    };
+}
+
+fn (var self: PackedLoopTrace) bind(var r: mem::Region, name: Name, kind: TraceKind, id: i64) -> void {
+    let _ = self.values.put(var r, name_id(name), TraceValue { kind: kind, id: id });
+    return;
+}
+
+fn (self: PackedLoopTrace) integer(value: Value) -> ?i64 {
+    let held = self.values.get(name_id(value.name)) orelse return null;
+    if held.kind != TraceKind::Integer {
+        return null;
+    }
+    return held.id;
+}
+
+fn (var self: PackedLoopTrace) float_arg(var r: mem::Region, value: Value, inside: map::Map<i64, bool>) -> ?i64 {
+    if self.values.get(name_id(value.name)) |known| {
+        if known.kind == TraceKind::Float {
+            return known.id;
+        }
+        return null;
+    }
+    if inside.contains(name_id(value.name)) {
+        return null;
+    }
+    let id = self.floats.len();
+    self.floats.push(var r, TraceFloat {
+        op: Op::Id, operand: empty_name(), immediate: empty_name(), external: value, a: -1, b: -1, depth: 0
+    });
+    self.bind(var r, value.name, TraceKind::Float, id);
+    return id;
+}
+
+fn (var self: PackedLoopTrace) cell(var r: mem::Region, element: i64, field: Name) -> i64 {
+    var at = 0;
+    while self.cells.get(at) |cell| {
+        if cell.element == element and same_name(cell.field, field) {
+            return at;
+        }
+        at = at + 1;
+    }
+    let id = self.floats.len();
+    self.floats.push(var r, TraceFloat {
+        op: Op::FieldRef, operand: field, immediate: empty_name(), external: empty_value(), a: at, b: -1, depth: 0
+    });
+    self.cells.push(var r, TraceCell { element: element, field: field, input: id, output: id });
+    return at;
+}
+
+fn (var self: PackedLoopTrace) address(var r: mem::Region, module: Module, defs: map::Map<i64, Instr>, node: InstrNode) -> bool {
+    let base = node.args.get_or_panic(0);
+    let index = self.integer(node.args.get_or_panic(1)) orelse return false;
+    if is_empty(self.local.name) {
+        self.size = local_buffer_size(module, defs, base) orelse return false;
+        self.local = base;
+        self.reference = node.result.type_name;
+    }
+    if !same_value(base, self.local) or !same_name(node.result.type_name, self.reference) or index < 0 or index >= self.size {
+        return false;
+    }
+    self.bind(var r, node.result.name, TraceKind::Address, index);
+    return true;
+}
+
+fn (var self: PackedLoopTrace) memory(var r: mem::Region, module: Module, node: InstrNode, inside: map::Map<i64, bool>) -> bool {
+    let place = self.values.get(name_id(node.args.get_or_panic(0).name)) orelse return false;
+    if node.op == Op::RefLoad {
+        if place.kind != TraceKind::Address {
+            return false;
+        }
+        let id = self.snapshots.len();
+        self.snapshots.push(var r, TraceSnapshot { element: place.id, writes: self.writes.len() });
+        self.bind(var r, node.result.name, TraceKind::Snapshot, id);
+        return true;
+    }
+    if node.op == Op::FieldRefSet {
+        if place.kind != TraceKind::Address {
+            return false;
+        }
+        let arg = node.args.get_or_panic(1);
+        if !module.names.is(arg.type_name, "f64") {
+            return false;
+        }
+        let value = self.float_arg(var r, arg, inside) orelse return false;
+        let cell = self.cell(var r, place.id, node.operand);
+        if self.cells.at_mut(cell) |state| {
+            self.writes.push(var r, TraceWrite { cell: cell, old: state.output });
+            state.output = value;
+        }
+        return true;
+    }
+    if !module.names.is(node.result.type_name, "f64") {
+        return false;
+    }
+    var snapshot = TraceSnapshot { element: place.id, writes: self.writes.len() };
+    if node.op == Op::Field and place.kind == TraceKind::Snapshot {
+        snapshot = self.snapshots.get_or_panic(place.id);
+    } else if node.op != Op::FieldRef or place.kind != TraceKind::Address {
+        return false;
+    }
+    let cell = self.cell(var r, snapshot.element, node.operand);
+    var value = self.cells.get_or_panic(cell).output;
+    var at = self.writes.len();
+    while at > snapshot.writes {
+        at = at - 1;
+        let write = self.writes.get_or_panic(at);
+        if write.cell == cell {
+            value = write.old;
+        }
+    }
+    self.bind(var r, node.result.name, TraceKind::Float, value);
+    return true;
+}
+
+fn (var self: PackedLoopTrace) math(var r: mem::Region, module: Module, node: InstrNode, inside: map::Map<i64, bool>) -> bool {
+    var a = -1;
+    var b = -1;
+    var depth = 0;
+    if node.op != Op::Const {
+        a = self.float_arg(var r, node.args.get_or_panic(0), inside) orelse return false;
+        depth = self.floats.get_or_panic(a).depth + 1;
+    }
+    if node.op == Op::Binary {
+        if !module.names.is(node.operand, "+") and !module.names.is(node.operand, "-") and
+            !module.names.is(node.operand, "*") and !module.names.is(node.operand, "/") {
+            return false;
+        }
+        b = self.float_arg(var r, node.args.get_or_panic(1), inside) orelse return false;
+        let other_depth = self.floats.get_or_panic(b).depth + 1;
+        if other_depth > depth {
+            depth = other_depth;
+        }
+    }
+    let id = self.floats.len();
+    self.floats.push(var r, TraceFloat {
+        op: node.op, operand: node.operand, immediate: node.immediate, external: empty_value(), a: a, b: b, depth: depth
+    });
+    self.bind(var r, node.result.name, TraceKind::Float, id);
+    return true;
+}
+
+fn (var self: PackedLoopTrace) instruction(
+    var r: mem::Region, module: Module, instr: Instr,
+    defs: map::Map<i64, Instr>, inside: map::Map<i64, bool>
+) -> bool {
+    let node = module.instrs.at(instr.node);
+    if node.cleanups.len() > 0 {
+        return false;
+    }
+    let result = node.result;
+    match node.op {
+        Const => {
+            if module.names.is(result.type_name, "f64") {
+                return self.math(var r, module, node, inside);
+            }
+            if module.names.is(result.type_name, "i64") {
+                let literal = name_text(module.names, node.immediate);
+                let bytes = literal.as_bytes();
+                let value = parse_i64(bytes) orelse return false;
+                self.bind(var r, result.name, TraceKind::Integer, value);
+            } else if module.names.is(result.type_name, "bool") {
+                self.bind(var r, result.name, TraceKind::Integer, if module.names.is(node.immediate, "true") { 1 } else { 0 });
+            } else {
+                return false;
+            }
+        },
+        Binary => {
+            if module.names.is(result.type_name, "f64") {
+                return self.math(var r, module, node, inside);
+            }
+            let left = node.args.get_or_panic(0);
+            let right = node.args.get_or_panic(1);
+            let signed = module.names.is(left.type_name, "i64");
+            if !same_name(left.type_name, right.type_name) or (!signed and !module.names.is(left.type_name, "u64")) {
+                return false;
+            }
+            let a = self.integer(left) orelse return false;
+            let b = self.integer(right) orelse return false;
+            if signed and module.names.is(result.type_name, "i64") {
+                let value = fold_binary(module, node.operand, a, b) orelse return false;
+                self.bind(var r, result.name, TraceKind::Integer, value);
+            } else if module.names.is(result.type_name, "bool") {
+                let bias = if signed { 0 } else { -9223372036854775807 - 1 };
+                let value = fold_comparison(module, node.operand, a ^ bias, b ^ bias) orelse return false;
+                self.bind(var r, result.name, TraceKind::Integer, if value { 1 } else { 0 });
+            } else {
+                return false;
+            }
+        },
+        Cast => {
+            let arg = node.args.get_or_panic(0);
+            if !module.names.is(arg.type_name, "i64") or !module.names.is(result.type_name, "u64") {
+                return false;
+            }
+            let value = self.integer(arg) orelse return false;
+            self.bind(var r, result.name, TraceKind::Integer, value);
+        },
+        CondFail => {
+            let condition = self.integer(node.args.get_or_panic(0)) orelse return false;
+            return condition == 0;
+        },
+        FloatSqrt => return self.math(var r, module, node, inside),
+        BufferAddr => return self.address(var r, module, defs, node),
+        FieldRef => return self.memory(var r, module, node, inside),
+        FieldRefSet => return self.memory(var r, module, node, inside),
+        Field => return self.memory(var r, module, node, inside),
+        RefLoad => return self.memory(var r, module, node, inside),
+        Id => {
+            let arg = node.args.get_or_panic(0);
+            let known = self.values.get(name_id(arg.name)) orelse return false;
+            self.bind(var r, result.name, known.kind, known.id);
+        },
+        _ => return false,
+    }
+    return true;
+}
+
+struct PackedIteration {
+    header: i64,
+    preheader: i64,
+    latch: i64,
+    trace: PackedLoopTrace,
+}
+
+fn packed_loop_candidate(module: Module, function: Function) -> bool {
+    let count = function_block_count(module, function);
+    if count < 4 or count > 128 {
+        return false;
+    }
+    for 0..count |position| {
+        let block = function_block_at(module, function, position) orelse return false;
+        let node = module.blocks.at(block.node);
+        for 0..node.instrs.len() |index| {
+            if module.instr_op(node.instrs.get_or_panic(index)) == Op::FloatSqrt {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn promote_packed_loop(var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function, arm64: bool) -> void {
+    if !packed_loop_candidate(module, function) {
+        return;
+    }
+    let blocks = block_index(var scratch, module, function);
+    let preds = block_predecessors(var scratch, module, function, blocks);
+    let tree = build_dominator_tree(var scratch, module, function, blocks, preds);
+    let defs = instr_definitions(var scratch, module, function);
+    var retired = map::new<i64, LoopDef>(var scratch);
+    for 0..blocks.len() |position| {
+        var index = 0;
+        while block_instr_at(module, blocks.block_at(position), index) |instr| {
+            index = index + 1;
+            let result = module.instr_result(instr);
+            if !is_empty(result.name) {
+                let _ = retired.put(var scratch, name_id(result.name), LoopDef { instr: instr, block: position });
+            }
+        }
+    }
+    for 1..blocks.len() |header| {
+        if module.block_terminator(blocks.block_at(header)).op != TermOp::Branch {
+            continue;
+        }
+        region attempt(scratch) {
+            let loop = field_natural_loop(var attempt, module, blocks, preds, tree, header) orelse continue;
+            var iteration = trace_packed_iteration(var attempt, module, blocks, preds, defs, retired, loop) orelse continue;
+            let exit_name = module.block_terminator(blocks.block_at(header)).else_target;
+            let exit = blocks.position_of(exit_name) orelse continue;
+            if !packed_slot_uses(var attempt, module, blocks, tree, exit, iteration.trace.local) {
+                continue;
+            }
+            if !arm64 {
+                packed_constant_inputs(var attempt, var module, function, blocks, defs, retired, var iteration.trace);
+            }
+            if plan_packed_schedule(var attempt, module, iteration.trace, arm64) |schedule| {
+                rewrite_packed_iteration(var r, var attempt, var module, function, blocks, iteration, schedule);
+                return;
+            }
+        }
+    }
+    return;
+}
+
+fn trace_packed_iteration(
+    var r: mem::Region, module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    defs: map::Map<i64, Instr>, locations: map::Map<i64, LoopDef>, loop: FieldLoop
+) -> ?PackedIteration {
+    let header = blocks.block_at(loop.header);
+    let term = module.block_terminator(header);
+    let first = blocks.position_of(term.target) orelse return null;
+    let exit = blocks.position_of(term.else_target) orelse return null;
+    if !loop.inside.contains(first) or loop.inside.contains(exit) or !packed_loop_boundary(module, header, true) {
+        return null;
+    }
+    var latch = -1;
+    if preds.at(loop.header) |incoming| {
+        if incoming.len() == 2 {
+            latch = if incoming.get_or_panic(0) == loop.preheader { incoming.get_or_panic(1) } else { incoming.get_or_panic(0) };
+        }
+    }
+    if latch < 0 {
+        return null;
+    }
+    if first == latch or first == loop.header or module.block_terminator(blocks.block_at(latch)).op != TermOp::Jump {
+        return null;
+    }
+    var inside = map::new<i64, bool>(var r);
+    var removed = map::new<i64, bool>(var r);
+    for 0..blocks.len() |position| {
+        if position == loop.header or position == latch or !loop.inside.contains(position) {
+            continue;
+        }
+        let _ = removed.put(var r, position, true);
+        var index = 0;
+        while block_instr_at(module, blocks.block_at(position), index) |instr| {
+            index = index + 1;
+            let result = module.instr_result(instr);
+            if !is_empty(result.name) {
+                let _ = inside.put(var r, name_id(result.name), true);
+            }
+        }
+    }
+    if loop_value_read_outside(module, blocks, locations, removed) or !packed_loop_boundary(module, blocks.block_at(latch), false) {
+        return null;
+    }
+    var trace = empty_packed_trace(var r);
+    var block_count = 0;
+    var previous = loop.header;
+    var position = first;
+    while position != latch {
+        block_count = block_count + 1;
+        if block_count > 128 or !removed.contains(position) or trace.floats.len() > 512 {
+            return null;
+        }
+        let block = blocks.block_at(position);
+        var index = 0;
+        region incoming_r(r) {
+            var incoming = array::new<TraceValue>(var incoming_r);
+            while block_instr_at(module, block, index) |instr| {
+                if module.instr_op(instr) != Op::Phi {
+                    break;
+                }
+                let input = loop_phi_input(module, instr, blocks.name_at(previous)) orelse return null;
+                let value = trace.values.get(name_id(input.name)) orelse return null;
+                incoming.push(var incoming_r, value);
+                index = index + 1;
+            }
+            for 0..index |phi_index| {
+                let phi = block_instr_at(module, block, phi_index) orelse return null;
+                let value = incoming.get_or_panic(phi_index);
+                trace.bind(var r, module.instr_result(phi).name, value.kind, value.id);
+            }
+        }
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            if !trace.instruction(var r, module, instr, defs, inside) {
+                return null;
+            }
+        }
+        let branch = module.block_terminator(block);
+        var target = branch.target;
+        if branch.op == TermOp::Branch {
+            let condition = trace.integer(branch.cond) orelse return null;
+            if condition == 0 {
+                target = branch.else_target;
+            }
+        } else if branch.op != TermOp::Jump {
+            return null;
+        }
+        previous = position;
+        position = blocks.position_of(target) orelse return null;
+    }
+    let root = locations.get(name_id(trace.local.name)) orelse return null;
+    if loop.inside.contains(root.block) or trace.cells.len() > 48 or trace.writes.len() == 0 {
+        return null;
+    }
+    return PackedIteration { header: loop.header, preheader: loop.preheader, latch: latch, trace: move trace };
+}
+
+fn packed_loop_boundary(module: Module, block: Block, phis: bool) -> bool {
+    var index = 0;
+    while block_instr_at(module, block, index) |instr| {
+        index = index + 1;
+        let node = module.instrs.at(instr.node);
+        if node.cleanups.len() > 0 or
+            (node.op != Op::Const and node.op != Op::Binary and node.op != Op::Id and (node.op != Op::Phi or !phis)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn packed_borrow(module: Module, node: InstrNode, position: i64) -> bool {
+    if node.op != Op::Call or !is_empty(node.extern_abi) {
+        return false;
+    }
+    let name = name_text(module.names, node.operand);
+    let bytes = name.as_bytes();
+    let function = module.function_named(bytes) orelse return false;
+    let param = module.function_param(function, position) orelse return false;
+    return module.names.is_reference_type(param.type_name) and !module.names.is_mutable_reference_type(param.type_name);
+}
+
+fn packed_slot_uses(
+    var r: mem::Region, module: Module, blocks: BlockIndex, tree: DominatorTree, exit: i64, local: Value
+) -> bool {
+    var places = map::new<i64, bool>(var r);
+    for 0..blocks.len() |position| {
+        var index = 0;
+        while block_instr_at(module, blocks.block_at(position), index) |instr| {
+            index = index + 1;
+            if buffer_element(module, instr) |element| {
+                if same_value(element.base, local) {
+                    let _ = places.put(var r, name_id(element.reference.name), true);
+                }
+            }
+        }
+    }
+    let _ = places.put(var r, name_id(local.name), true);
+    for 0..blocks.len() |position| {
+        let block = blocks.block_at(position);
+        let term = module.block_terminator(block);
+        if places.contains(name_id(term.value.name)) {
+            return false;
+        }
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            var arg_index = 0;
+            while node.args.get(arg_index) |arg| {
+                let at = arg_index;
+                arg_index = arg_index + 1;
+                if !places.contains(name_id(arg.name)) {
+                    continue;
+                }
+                if same_value(arg, local) {
+                    if (at == 0 and node.op == Op::BufferAddr) or (tree.dominates(exit, position) and packed_borrow(module, node, at)) {
+                        continue;
+                    }
+                } else if at == 0 and (node.op == Op::FieldRef or node.op == Op::FieldRefSet or node.op == Op::RefLoad) {
+                    continue;
+                }
+                return false;
+            }
+            for 0..node.incoming.len() |edge| {
+                if places.contains(name_id(node.incoming.get_or_panic(edge).value.name)) {
+                    return false;
+                }
+            }
+            for 0..node.fields.len() |field| {
+                if places.contains(name_id(node.fields.get_or_panic(field).value.name)) {
+                    return false;
+                }
+            }
+            for 0..node.cleanups.len() |index| {
+                let cleanup = node.cleanups.get_or_panic(index);
+                for 0..cleanup.args_len |arg| {
+                    let value = module.cleanup_arg(cleanup, arg) orelse return false;
+                    if places.contains(name_id(value.name)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}

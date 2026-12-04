@@ -1,0 +1,265 @@
+import std::array;
+import std::map;
+import std::mem;
+
+struct ScheduledFloat {
+    op: Op,
+    operand: Name,
+    immediate: Name,
+    external: Value,
+    a: i64,
+    b: i64,
+    packed: bool,
+    shuffle: i64,
+    invariant: bool,
+}
+
+struct PackedGroup {
+    first: i64,
+    second: i64,
+    input: i64,
+    output: i64,
+}
+
+struct PackedSchedule {
+    instructions: array::Array<ScheduledFloat>,
+    groups: array::Array<PackedGroup>,
+    scalars: array::Array<i64>,
+    vectors: array::Array<i64>,
+    lanes: array::Array<i64>,
+    pairs: map::Map<i64, i64>,
+    packed_ops: i64,
+    conversions: i64,
+    expensive_pairs: i64,
+}
+
+fn append_scheduled(var r: mem::Region, var schedule: PackedSchedule, inst: ScheduledFloat) -> i64 {
+    let id = schedule.instructions.len();
+    schedule.instructions.push(var r, inst);
+    return id;
+}
+
+fn packed_pair_key(a: i64, b: i64) -> i64 {
+    return a * 1024 + b;
+}
+
+fn register_pair(var r: mem::Region, var schedule: PackedSchedule, a: i64, b: i64, id: i64) -> void {
+    let _ = schedule.pairs.put(var r, packed_pair_key(a, b), id);
+    schedule.vectors[a] = id;
+    schedule.lanes[a] = 0;
+    schedule.vectors[b] = id;
+    schedule.lanes[b] = 1;
+    return;
+}
+
+fn plan_packed_schedule(var r: mem::Region, module: Module, trace: PackedLoopTrace, arm64: bool) -> ?PackedSchedule {
+    if trace.floats.len() >= 1024 {
+        return null;
+    }
+    var schedule = PackedSchedule {
+        instructions: array::new<ScheduledFloat>(var r), groups: array::new<PackedGroup>(var r),
+        scalars: array::new<i64>(var r), vectors: array::new<i64>(var r), lanes: array::new<i64>(var r),
+        pairs: map::new<i64, i64>(var r), packed_ops: 0, conversions: 0, expensive_pairs: 0
+    };
+    for 0..trace.floats.len() |_index| {
+        schedule.scalars.push(var r, -1);
+        schedule.vectors.push(var r, -1);
+        schedule.lanes.push(var r, -1);
+    }
+    var paired = flags(var r, trace.cells.len());
+    var live_state = 0;
+    for 0..trace.cells.len() |index| {
+        if paired.get_or_panic(index) {
+            continue;
+        }
+        let cell = trace.cells.get_or_panic(index);
+        if trace.floats.get_or_panic(cell.input).op == Op::Const {
+            continue;
+        }
+        let invariant = cell.input == cell.output;
+        var second = -1;
+        for (index + 1)..trace.cells.len() |other| {
+            let next = trace.cells.get_or_panic(other);
+            if !paired.get_or_panic(other) and trace.floats.get_or_panic(next.input).op != Op::Const and
+                same_name(next.field, cell.field) and
+                (next.input == next.output) == invariant {
+                second = other;
+                paired[other] = true;
+                break;
+            }
+        }
+        if !invariant {
+            live_state = live_state + 1;
+        }
+        let input = append_scheduled(var r, var schedule, ScheduledFloat {
+            op: Op::FieldRef, operand: empty_name(), immediate: empty_name(), external: empty_value(),
+            a: index, b: second, packed: second >= 0, shuffle: 0, invariant: invariant
+        });
+        schedule.groups.push(var r, PackedGroup { first: index, second: second, input: input, output: input });
+        if second < 0 {
+            schedule.scalars[cell.input] = input;
+        } else {
+            register_pair(var r, var schedule, cell.input, trace.cells.get_or_panic(second).input, input);
+        }
+    }
+    let register_budget = if arm64 { 24 } else { 18 };
+    if live_state > register_budget {
+        return null;
+    }
+    for 0..schedule.groups.len() |index| {
+        let group = schedule.groups.get_or_panic(index);
+        let first = trace.cells.get_or_panic(group.first);
+        if first.input == first.output {
+            continue;
+        }
+        var output = -1;
+        if group.second < 0 {
+            output = schedule_scalar(var r, module, trace, var schedule, first.output);
+        } else {
+            let second = trace.cells.get_or_panic(group.second);
+            output = schedule_pair(var r, module, trace, var schedule, first.output, second.output);
+        }
+        if schedule.groups.at_mut(index) |entry| {
+            entry.output = output;
+        }
+    }
+    let expensive_gain = if arm64 { 1 } else { 4 };
+    if (!arm64 and schedule.expensive_pairs == 0) or schedule.packed_ops < 4 or
+        schedule.packed_ops + expensive_gain * schedule.expensive_pairs <= schedule.conversions {
+        return null;
+    }
+    return move schedule;
+}
+
+fn trace_depends(trace: PackedLoopTrace, id: i64, target: i64, target_depth: i64) -> bool {
+    if id == target {
+        return true;
+    }
+    let node = trace.floats.get_or_panic(id);
+    if node.depth <= target_depth {
+        return false;
+    }
+    if node.a >= 0 and trace_depends(trace, node.a, target, target_depth) {
+        return true;
+    }
+    return node.b >= 0 and trace_depends(trace, node.b, target, target_depth);
+}
+
+fn schedule_invariant(schedule: PackedSchedule, a: i64, b: i64) -> bool {
+    return (a < 0 or schedule.instructions.get_or_panic(a).invariant) and
+        (b < 0 or schedule.instructions.get_or_panic(b).invariant);
+}
+
+fn schedule_scalar(var r: mem::Region, module: Module, trace: PackedLoopTrace, var schedule: PackedSchedule, id: i64) -> i64 {
+    let known = schedule.scalars.get_or_panic(id);
+    if known >= 0 {
+        return known;
+    }
+    let vector = schedule.vectors.get_or_panic(id);
+    if vector >= 0 {
+        if !schedule_invariant(schedule, vector, -1) {
+            schedule.conversions = schedule.conversions + 1;
+        }
+        let lane = schedule.lanes.get_or_panic(id);
+        let invariant = schedule_invariant(schedule, vector, -1);
+        let index = append_scheduled(var r, var schedule, ScheduledFloat {
+            op: Op::VectorLane, operand: empty_name(), immediate: empty_name(), external: empty_value(),
+            a: vector, b: lane, packed: false, shuffle: 0, invariant: invariant
+        });
+        schedule.scalars[id] = index;
+        return index;
+    }
+    let node = trace.floats.get_or_panic(id);
+    var a = -1;
+    var b = -1;
+    if node.a >= 0 {
+        a = schedule_scalar(var r, module, trace, var schedule, node.a);
+    }
+    if node.b >= 0 {
+        b = schedule_scalar(var r, module, trace, var schedule, node.b);
+    }
+    let invariant = schedule_invariant(schedule, a, b);
+    let index = append_scheduled(var r, var schedule, ScheduledFloat {
+        op: node.op, operand: node.operand, immediate: node.immediate, external: node.external,
+        a: a, b: b, packed: false, shuffle: 0, invariant: invariant
+    });
+    schedule.scalars[id] = index;
+    return index;
+}
+
+fn schedule_has_value(schedule: PackedSchedule, id: i64) -> bool {
+    return schedule.scalars.get_or_panic(id) >= 0 or schedule.vectors.get_or_panic(id) >= 0;
+}
+
+fn schedule_pair(var r: mem::Region, module: Module, trace: PackedLoopTrace, var schedule: PackedSchedule, a: i64, b: i64) -> i64 {
+    if schedule.pairs.get(packed_pair_key(a, b)) |known| {
+        return known;
+    }
+    let lhs = trace.floats.get_or_panic(a);
+    let rhs = trace.floats.get_or_panic(b);
+    let mixed = lhs.op == Op::Binary and rhs.op == Op::Binary and
+        ((module.names.is(lhs.operand, "+") and module.names.is(rhs.operand, "-")) or
+        (module.names.is(lhs.operand, "-") and module.names.is(rhs.operand, "+"))) and
+        lhs.a >= 0 and rhs.a >= 0 and (schedule.pairs.contains(packed_pair_key(lhs.a, rhs.a)) or
+        trace.floats.get_or_panic(lhs.a).op == Op::Binary and trace.floats.get_or_panic(rhs.a).op == Op::Binary);
+    if a != b and lhs.op == rhs.op and (lhs.op == Op::Binary or lhs.op == Op::FloatSqrt) and
+        (mixed or same_name(lhs.operand, rhs.operand)) and !schedule_has_value(schedule, a) and !schedule_has_value(schedule, b) and
+        !trace_depends(trace, a, b, rhs.depth) and !trace_depends(trace, b, a, lhs.depth) {
+        let left = schedule_pair(var r, module, trace, var schedule, lhs.a, rhs.a);
+        var right = -1;
+        if lhs.b >= 0 {
+            right = schedule_pair(var r, module, trace, var schedule, lhs.b, rhs.b);
+        }
+        let invariant = schedule_invariant(schedule, left, right);
+        var id = append_scheduled(var r, var schedule, ScheduledFloat {
+            op: lhs.op, operand: lhs.operand, immediate: empty_name(), external: empty_value(),
+            a: left, b: right, packed: true, shuffle: 0, invariant: invariant
+        });
+        if mixed {
+            let second = append_scheduled(var r, var schedule, ScheduledFloat {
+                op: rhs.op, operand: rhs.operand, immediate: empty_name(), external: empty_value(),
+                a: left, b: right, packed: true, shuffle: 0, invariant: invariant
+            });
+            let first = id;
+            id = append_scheduled(var r, var schedule, ScheduledFloat {
+                op: Op::VectorPair, operand: empty_name(), immediate: empty_name(), external: empty_value(),
+                a: first, b: second, packed: true, shuffle: 2, invariant: invariant
+            });
+            schedule.conversions = schedule.conversions + 1;
+        } else {
+            schedule.packed_ops = schedule.packed_ops + 1;
+        }
+        if lhs.op == Op::FloatSqrt or module.names.is(lhs.operand, "/") {
+            schedule.expensive_pairs = schedule.expensive_pairs + 1;
+        }
+        register_pair(var r, var schedule, a, b, id);
+        return id;
+    }
+    let low_vector = schedule.vectors.get_or_panic(a);
+    let high_vector = schedule.vectors.get_or_panic(b);
+    if low_vector >= 0 and high_vector >= 0 {
+        let lanes = schedule.lanes.get_or_panic(a) + 2 * schedule.lanes.get_or_panic(b);
+        let invariant = schedule_invariant(schedule, low_vector, high_vector);
+        let id = append_scheduled(var r, var schedule, ScheduledFloat {
+            op: Op::VectorPair, operand: empty_name(), immediate: empty_name(), external: empty_value(),
+            a: low_vector, b: high_vector, packed: true, shuffle: lanes, invariant: invariant
+        });
+        if !invariant {
+            schedule.conversions = schedule.conversions + 1;
+        }
+        let _ = schedule.pairs.put(var r, packed_pair_key(a, b), id);
+        return id;
+    }
+    let left = schedule_scalar(var r, module, trace, var schedule, a);
+    let right = schedule_scalar(var r, module, trace, var schedule, b);
+    let invariant = schedule_invariant(schedule, left, right);
+    if !invariant {
+        schedule.conversions = schedule.conversions + 1;
+    }
+    let id = append_scheduled(var r, var schedule, ScheduledFloat {
+        op: Op::VectorNew, operand: empty_name(), immediate: empty_name(), external: empty_value(),
+        a: left, b: right, packed: true, shuffle: 0, invariant: invariant
+    });
+    let _ = schedule.pairs.put(var r, packed_pair_key(a, b), id);
+    return id;
+}
