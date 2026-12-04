@@ -18,6 +18,10 @@ pub struct Manifest {
 pub struct Dependency {
     pub name: string::String,
     pub path: string::String,
+    pub github: string::String,
+    pub rev: string::String,
+    pub url: string::String,
+    pub sha256: string::String,
 }
 
 pub struct SearchPaths {
@@ -268,7 +272,11 @@ fn add_dependency(
     }
     let dependency = Dependency {
         name: string::from_bytes(var r, name),
-        path: string::new(var r)
+        path: string::new(var r),
+        github: string::new(var r),
+        rev: string::new(var r),
+        url: string::new(var r),
+        sha256: string::new(var r)
     };
     dependencies.push(var r, move dependency);
     return null;
@@ -309,19 +317,24 @@ fn assign_manifest_value(
         manifest.paths = array::new<string::String>(var r);
         return parse_string_list(var r, value, line_no, var manifest.paths);
     }
-    if section == Section::Dependency and mem::equal_bytes(key, "path") {
+    if section == Section::Dependency {
         if manifest.dependencies.at_mut(manifest.dependencies.len() - 1) |dependency| {
-            if dependency.path.len() > 0 {
-                return line_error(var r, line_no, "duplicate dependency path");
+            if mem::equal_bytes(key, "path") {
+                return assign_dependency_string(var r, var dependency.path, value, line_no);
             }
-            if parse_string_value(var r, value, line_no, var dependency.path) |failure| {
-                return move failure;
+            if mem::equal_bytes(key, "github") {
+                return assign_dependency_string(var r, var dependency.github, value, line_no);
             }
-            if dependency.path.len() == 0 {
-                return line_error(var r, line_no, "dependency path must be a non-empty string");
+            if mem::equal_bytes(key, "rev") {
+                return assign_dependency_string(var r, var dependency.rev, value, line_no);
+            }
+            if mem::equal_bytes(key, "url") {
+                return assign_dependency_string(var r, var dependency.url, value, line_no);
+            }
+            if mem::equal_bytes(key, "sha256") {
+                return assign_dependency_string(var r, var dependency.sha256, value, line_no);
             }
         }
-        return null;
     }
     if is_native_section(section) {
         return assign_native_value(var r, var manifest, section, key, value, line_no);
@@ -332,6 +345,21 @@ fn assign_manifest_value(
     failure.append_bytes(var r, key);
     failure.append_bytes(var r, "`");
     return move failure;
+}
+
+fn assign_dependency_string(
+    var r: mem::Region, var out: string::String, value: []u8, line_no: i64
+) -> ?string::String {
+    if out.len() > 0 {
+        return line_error(var r, line_no, "duplicate dependency key");
+    }
+    if parse_string_value(var r, value, line_no, var out) |failure| {
+        return move failure;
+    }
+    if out.len() == 0 {
+        return line_error(var r, line_no, "dependency value must be a non-empty string");
+    }
+    return null;
 }
 
 fn assign_native_value(
@@ -453,8 +481,11 @@ fn validate_manifest(
     var index = 0;
     while manifest.dependencies.at(index) |dependency| {
         index = index + 1;
-        if dependency.path.len() == 0 {
-            var failure = string::from_bytes(var r, "manifest error: missing path in [dependencies.");
+        let reason = dependency_error(dependency);
+        if mem::len(reason) > 0 {
+            var failure = string::from_bytes(var r, "manifest error: ");
+            failure.append_bytes(var r, reason);
+            failure.append_bytes(var r, " in [dependencies.");
             failure.append_string(var r, dependency.name);
             failure.append_byte(var r, ']');
             return move failure;
@@ -465,6 +496,120 @@ fn validate_manifest(
         manifest.paths.push(var r, move src);
     }
     return null;
+}
+
+fn dependency_error(dependency: Dependency) -> []u8 {
+    let local = dependency.path.len() > 0;
+    let github = dependency.github.len() > 0;
+    let url = dependency.url.len() > 0;
+    if !local and !github and !url {
+        return "expected path, github, or url";
+    }
+    if (local and (github or url)) or (github and url) {
+        return "expected exactly one of path, github, or url";
+    }
+    if github {
+        let repository = dependency.github.as_bytes();
+        if !valid_github(repository) {
+            return "invalid github repository (expected owner/repo)";
+        }
+        let rev = dependency.rev.as_bytes();
+        if !valid_rev(rev) {
+            return "github requires a valid rev";
+        }
+    } else if dependency.rev.len() > 0 {
+        return "rev is only allowed with github";
+    }
+    if url {
+        let address = dependency.url.as_bytes();
+        if !valid_https(address) {
+            return "expected an HTTPS url without whitespace or control bytes";
+        }
+    }
+    if dependency.sha256.len() > 0 {
+        if local {
+            return "sha256 is only allowed with github or url";
+        }
+        let digest = dependency.sha256.as_bytes();
+        if !valid_sha256(digest) {
+            return "sha256 must be 64 lowercase hexadecimal digits";
+        }
+    }
+    return "";
+}
+
+fn ref_byte(byte: u8) -> bool {
+    return (byte >= 'A' and byte <= 'Z') or (byte >= 'a' and byte <= 'z') or
+        (byte >= '0' and byte <= '9') or byte == '.' or byte == '_' or byte == '-';
+}
+
+fn github_component(value: []u8) -> bool {
+    if mem::len(value) == 0 or mem::equal_bytes(value, ".") or mem::equal_bytes(value, "..") {
+        return false;
+    }
+    var i = 0;
+    while i < mem::len(value) {
+        if !ref_byte(value[i]) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn valid_github(value: []u8) -> bool {
+    let slash = find_byte(value, 0, '/');
+    return slash < mem::len(value) and github_component(value[0..slash]) and
+        github_component(value[slash + 1..mem::len(value)]);
+}
+
+fn valid_rev(value: []u8) -> bool {
+    let length = mem::len(value);
+    if length == 0 or value[0] == '/' or value[length - 1] == '/' {
+        return false;
+    }
+    var i = 0;
+    while i < length {
+        let byte = value[i];
+        if !ref_byte(byte) and byte != '/' {
+            return false;
+        }
+        if i > 0 and byte == value[i - 1] and (byte == '.' or byte == '/') {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn valid_https(value: []u8) -> bool {
+    if mem::len(value) <= 8 or !mem::starts_with(value, "https://") {
+        return false;
+    }
+    var i = 8;
+    while i < mem::len(value) {
+        let byte = value[i];
+        if byte <= 32 or byte == 127 {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn valid_sha256(value: []u8) -> bool {
+    if mem::len(value) != 64 {
+        return false;
+    }
+    var i = 0;
+    while i < 64 {
+        let byte = value[i];
+        if !((byte >= '0' and byte <= '9') or (byte >= 'a' and byte <= 'f')) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
 }
 
 pub fn valid_package_name(name: []u8) -> bool {
@@ -551,13 +696,20 @@ pub fn copy_dependencies(
     var index = 0;
     while dependencies.at(index) |dependency| {
         index = index + 1;
-        let name = dependency.name.as_bytes();
-        let path = dependency.path.as_bytes();
         let cloned = Dependency {
-            name: string::from_bytes(var r, name),
-            path: string::from_bytes(var r, path)
+            name: clone_string(var r, dependency.name),
+            path: clone_string(var r, dependency.path),
+            github: clone_string(var r, dependency.github),
+            rev: clone_string(var r, dependency.rev),
+            url: clone_string(var r, dependency.url),
+            sha256: clone_string(var r, dependency.sha256)
         };
         out.push(var r, move cloned);
     }
     return move out;
+}
+
+fn clone_string(var r: mem::Region, value: string::String) -> string::String {
+    let bytes = value.as_bytes();
+    return string::from_bytes(var r, bytes);
 }

@@ -21,7 +21,9 @@
           packages = [
             pkgs.just
             pkgs.nodejs
+            pkgs.openssl
             pkgs.pre-commit
+            pkgs.python3
             pkgs.wasmtime
           ];
 
