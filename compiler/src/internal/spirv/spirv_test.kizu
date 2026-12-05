@@ -116,6 +116,131 @@ fn has_spirv_opcode(words: []u8, opcode: i64) -> bool {
     return false;
 }
 
+fn count_function_variables(words: []u8) -> i64 {
+    let n = mem::len(words);
+    var pos: i64 = 20;
+    var count: i64 = 0;
+    while pos + 4 <= n {
+        let w = cast<i64>(words[pos]) |
+            (cast<i64>(words[pos + 1]) << 8) |
+            (cast<i64>(words[pos + 2]) << 16) |
+            (cast<i64>(words[pos + 3]) << 24);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if op == 59 and wc >= 4 and pos + 16 <= n {
+            let cls = cast<i64>(words[pos + 12]) |
+                (cast<i64>(words[pos + 13]) << 8) |
+                (cast<i64>(words[pos + 14]) << 16) |
+                (cast<i64>(words[pos + 15]) << 24);
+            if cls == 7 {
+                count = count + 1;
+            }
+        }
+        if wc <= 0 {
+            return count;
+        }
+        pos = pos + wc * 4;
+    }
+    return count;
+}
+
+test "spirv emit lowers loop and branch phi to SSA without function variables" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let pn = module.names.intern(var r, "%n");
+        let po = module.names.intern(var r, "%out");
+        let ti64 = module.names.intern(var r, "i64");
+        let sf32 = module.names.intern(var r, "[]f32");
+        let tf32 = module.names.intern(var r, "f32");
+        let tbool = module.names.intern(var r, "bool");
+        params.push(var r, ir::Param { name: pn, type_name: ti64, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: po, type_name: sf32, passing: ir::Passing::Value });
+        let kernel = make_spirv_kernel(var r, var module, "ssa_loop_k", params);
+        let entry = add_spirv_block(var r, var module, kernel, "entry");
+        let header = add_spirv_block(var r, var module, kernel, "header");
+        let body = add_spirv_block(var r, var module, kernel, "body");
+        let then_b = add_spirv_block(var r, var module, kernel, "then");
+        let merge_b = add_spirv_block(var r, var module, kernel, "merge");
+        let exit = add_spirv_block(var r, var module, kernel, "exit");
+
+        let b_entry = module.names.intern(var r, "entry");
+        let b_header = module.names.intern(var r, "header");
+        let b_body = module.names.intern(var r, "body");
+        let b_then = module.names.intern(var r, "then");
+        let b_merge = module.names.intern(var r, "merge");
+        let b_exit = module.names.intern(var r, "exit");
+
+        let c0 = add_spirv_const(var r, var module, entry, "%c0", "i64", "0");
+        let c1 = add_spirv_const(var r, var module, entry, "%c1", "i64", "1");
+        let f0 = add_spirv_const(var r, var module, entry, "%f0", "f32", "0.0");
+        let f1 = add_spirv_const(var r, var module, entry, "%f1", "f32", "1.0");
+        module.set_terminator(entry, ir::jump_terminator(b_header));
+
+        let vi = ir::Value { name: module.names.intern(var r, "%i"), type_name: ti64 };
+        let vacc = ir::Value { name: module.names.intern(var r, "%acc"), type_name: tf32 };
+        let vi_next = ir::Value { name: module.names.intern(var r, "%i_next"), type_name: ti64 };
+        let vacc_next = ir::Value { name: module.names.intern(var r, "%acc_next"), type_name: tf32 };
+        var phi_i = ir::blank_instr_in(var r, vi, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        phi_i.incoming.push(var r, ir::Incoming { block: b_entry, value: c0 });
+        phi_i.incoming.push(var r, ir::Incoming { block: b_merge, value: vi_next });
+        let _ = module.add_instr(var r, header, move phi_i);
+        var phi_acc = ir::blank_instr_in(var r, vacc, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        phi_acc.incoming.push(var r, ir::Incoming { block: b_entry, value: f0 });
+        phi_acc.incoming.push(var r, ir::Incoming { block: b_merge, value: vacc_next });
+        let _ = module.add_instr(var r, header, move phi_acc);
+        let op_lt = module.names.intern(var r, "<");
+        let op_gt = module.names.intern(var r, ">");
+        let op_add = module.names.intern(var r, "+");
+        let cond = ir::Value { name: module.names.intern(var r, "%cond"), type_name: tbool };
+        var cmp = ir::blank_instr_in(var r, cond, ir::Op::Binary, op_lt, ir::empty_name());
+        cmp.args.push(var r, vi);
+        cmp.args.push(var r, ir::Value { name: pn, type_name: ti64 });
+        let _ = module.add_instr(var r, header, move cmp);
+        module.set_terminator(header, ir::branch_terminator(cond, b_body, b_exit));
+
+        let gt0 = ir::Value { name: module.names.intern(var r, "%gt0"), type_name: tbool };
+        var cmp2 = ir::blank_instr_in(var r, gt0, ir::Op::Binary, op_gt, ir::empty_name());
+        cmp2.args.push(var r, vi);
+        cmp2.args.push(var r, c0);
+        let _ = module.add_instr(var r, body, move cmp2);
+        module.set_terminator(body, ir::branch_terminator(gt0, b_then, b_merge));
+
+        let added = ir::Value { name: module.names.intern(var r, "%added"), type_name: tf32 };
+        var fadd = ir::blank_instr_in(var r, added, ir::Op::Binary, op_add, ir::empty_name());
+        fadd.args.push(var r, vacc);
+        fadd.args.push(var r, f1);
+        let _ = module.add_instr(var r, then_b, move fadd);
+        module.set_terminator(then_b, ir::jump_terminator(b_merge));
+
+        var phi_m = ir::blank_instr_in(var r, vacc_next, ir::Op::Phi, ir::empty_name(), ir::empty_name());
+        phi_m.incoming.push(var r, ir::Incoming { block: b_body, value: vacc });
+        phi_m.incoming.push(var r, ir::Incoming { block: b_then, value: added });
+        let _ = module.add_instr(var r, merge_b, move phi_m);
+        var iadd = ir::blank_instr_in(var r, vi_next, ir::Op::Binary, op_add, ir::empty_name());
+        iadd.args.push(var r, vi);
+        iadd.args.push(var r, c1);
+        let _ = module.add_instr(var r, merge_b, move iadd);
+        module.set_terminator(merge_b, ir::jump_terminator(b_header));
+
+        let void_res = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var st = ir::blank_instr_in(var r, void_res, ir::Op::SliceStore, ir::empty_name(), ir::empty_name());
+        st.args.push(var r, ir::Value { name: po, type_name: sf32 });
+        st.args.push(var r, c0);
+        st.args.push(var r, vacc);
+        let _ = module.add_instr(var r, exit, move st);
+        set_spirv_return_void(var r, var module, exit);
+
+        var words = string::new(var r);
+        if emit_in_region(var r, module, var words) |_| {
+            testing::fail("expected spirv::emit to succeed for SSA loop with branch phi");
+        }
+        let bytes = words.as_bytes();
+        testing::expect(has_spirv_opcode(bytes, 245));
+        testing::expect(count_function_variables(bytes) == 0);
+    }
+}
+
 test "spirv emit supports cooperative matrix 8x8 and 16x16" {
     region r(mem::page_backing()) {
         var module = ir::new_module(var r);
@@ -186,6 +311,7 @@ test "spirv emit supports cooperative matrix 8x8 and 16x16" {
         testing::expect(has_spirv_opcode(bytes, 4457));
         testing::expect(has_spirv_opcode(bytes, 4458));
         testing::expect(has_spirv_opcode(bytes, 4459));
+        testing::expect(count_function_variables(bytes) == 0);
     }
 }
 
