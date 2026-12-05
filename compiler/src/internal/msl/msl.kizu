@@ -197,6 +197,8 @@ enum MslScalar {
     F32,
     SimdMatrix8x8F32,
     SimdMatrix8x8F16,
+    SimdMatrix16x16F32,
+    SimdMatrix16x16F16,
 }
 
 struct MslShape {
@@ -227,11 +229,22 @@ fn matrix_scalar_kind(type_name: []u8) -> ?MslScalar {
     if mem::equal_bytes(type_name, "std::gpu::SimdMatrix8x8F16") {
         return MslScalar::SimdMatrix8x8F16;
     }
+    if mem::equal_bytes(type_name, "std::gpu::SimdMatrix16x16F32") {
+        return MslScalar::SimdMatrix16x16F32;
+    }
+    if mem::equal_bytes(type_name, "std::gpu::SimdMatrix16x16F16") {
+        return MslScalar::SimdMatrix16x16F16;
+    }
     return null;
 }
 
 fn is_simd_matrix(kind: MslScalar) -> bool {
-    return kind == MslScalar::SimdMatrix8x8F32 or kind == MslScalar::SimdMatrix8x8F16;
+    return kind == MslScalar::SimdMatrix8x8F32 or kind == MslScalar::SimdMatrix8x8F16 or
+        kind == MslScalar::SimdMatrix16x16F32 or kind == MslScalar::SimdMatrix16x16F16;
+}
+
+fn is_simd_matrix_16(kind: MslScalar) -> bool {
+    return kind == MslScalar::SimdMatrix16x16F32 or kind == MslScalar::SimdMatrix16x16F16;
 }
 
 fn msl_spelling(kind: MslScalar) -> []u8 {
@@ -248,6 +261,8 @@ fn msl_spelling(kind: MslScalar) -> []u8 {
         F32 => "float",
         SimdMatrix8x8F32 => "simdgroup_float8x8",
         SimdMatrix8x8F16 => "simdgroup_half8x8",
+        SimdMatrix16x16F32 => "KzSimdMatrix16x16F32",
+        SimdMatrix16x16F16 => "KzSimdMatrix16x16F16",
     };
 }
 
@@ -308,6 +323,7 @@ struct Emitter {
     role: Role,
     returns_value: bool,
     uses_simdgroup_matrix: bool,
+    uses_simdgroup_matrix_16: bool,
     generation: i64,
 }
 
@@ -387,6 +403,7 @@ pub fn emit_in_region(
         role: Role::Kernel,
         returns_value: false,
         uses_simdgroup_matrix: false,
+        uses_simdgroup_matrix_16: false,
         generation: 0
     };
     var index = 0;
@@ -423,6 +440,10 @@ pub fn emit_in_region(
     }
     append_line(var r, var out, "using namespace metal;");
     append_line(var r, var out, "#pragma METAL fp contract(off)");
+    if emitter.uses_simdgroup_matrix_16 {
+        append_line(var r, var out, "struct KzSimdMatrix16x16F32 { simdgroup_float8x8 m00; simdgroup_float8x8 m01; simdgroup_float8x8 m10; simdgroup_float8x8 m11; };");
+        append_line(var r, var out, "struct KzSimdMatrix16x16F16 { simdgroup_half8x8 m00; simdgroup_half8x8 m01; simdgroup_half8x8 m10; simdgroup_half8x8 m11; };");
+    }
     append_line(var r, var out, "struct KzIds { uint thread_id; uint group_id; uint local_id; uint simdgroup_id; uint lane_id; };");
     out.append_string(var r, emitter.prototypes);
     out.append_string(var r, emitter.helpers);
@@ -909,6 +930,9 @@ fn (var self: Emitter) emit_signature(
             }
             if is_simd_matrix(shape.element) {
                 self.uses_simdgroup_matrix = true;
+                if is_simd_matrix_16(shape.element) {
+                    self.uses_simdgroup_matrix_16 = true;
+                }
             }
             self.text(var r, msl_spelling(shape.element));
         } else {
@@ -924,6 +948,9 @@ fn (var self: Emitter) emit_signature(
             "a kernel parameter has type `", param.type_name);
         if is_simd_matrix(shape.element) {
             self.uses_simdgroup_matrix = true;
+            if is_simd_matrix_16(shape.element) {
+                self.uses_simdgroup_matrix_16 = true;
+            }
         }
         if shape.form == Form::View {
             let space = self.space_of(param.name) orelse Space::Device;
@@ -1072,6 +1099,9 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
         "a kernel computes a value of type `", result.type_name);
     if is_simd_matrix(shape.element) {
         self.uses_simdgroup_matrix = true;
+        if is_simd_matrix_16(shape.element) {
+            self.uses_simdgroup_matrix_16 = true;
+        }
     }
     let space = self.space_of(result.name) orelse Space::Thread;
     let element = msl_spelling(shape.element);
@@ -1202,27 +1232,80 @@ fn (var self: Emitter) emit_copy(var r: mem::Region, target: ir::Name, target_su
     return;
 }
 
-fn (var self: Emitter) emit_matrix_bounds_check(var r: mem::Region, slice: ir::Name, offset: ir::Name, stride: ir::Name) -> void {
+fn (var self: Emitter) emit_matrix_bounds_check(var r: mem::Region, slice: ir::Name, offset: ir::Name, stride: ir::Name, dim: i64) -> void {
     self.text(var r, "            if (");
     self.value(var r, offset);
     self.text(var r, " < 0 || ");
     self.value(var r, stride);
-    self.text(var r, " < 8 || ");
+    self.text(var r, " < ");
+    self.number(var r, dim);
+    self.text(var r, " || ");
     self.view_length(var r, slice);
-    self.text(var r, " < 8 || ");
+    self.text(var r, " < ");
+    self.number(var r, dim);
+    self.text(var r, " || ");
     self.value(var r, offset);
     self.text(var r, " > ");
     self.view_length(var r, slice);
-    self.text(var r, " - 8 || ");
+    self.text(var r, " - ");
+    self.number(var r, dim);
+    self.text(var r, " || ");
     self.value(var r, stride);
     self.text(var r, " > (");
     self.view_length(var r, slice);
-    self.text(var r, " - 8 - ");
+    self.text(var r, " - ");
+    self.number(var r, dim);
+    self.text(var r, " - ");
     self.value(var r, offset);
-    self.text(var r, ") / 7) {");
+    self.text(var r, ") / ");
+    self.number(var r, dim - 1);
+    self.text(var r, ") {");
     self.end_line(var r);
     self.emit_fail_action(var r, "                ");
     self.line(var r, "            ", "}");
+    return;
+}
+
+fn (var self: Emitter) emit_mma16_tile(
+    var r: mem::Region,
+    result: ir::Name,
+    acc: ir::Name,
+    left: ir::Name,
+    right: ir::Name,
+    dst_field: []u8,
+    a0: []u8,
+    b0: []u8,
+    a1: []u8,
+    b1: []u8
+) -> void {
+    self.text(var r, "            simdgroup_multiply_accumulate(");
+    self.value(var r, result);
+    self.text(var r, dst_field);
+    self.text(var r, ", ");
+    self.value(var r, left);
+    self.text(var r, a0);
+    self.text(var r, ", ");
+    self.value(var r, right);
+    self.text(var r, b0);
+    self.text(var r, ", ");
+    self.value(var r, acc);
+    self.text(var r, dst_field);
+    self.text(var r, ");");
+    self.end_line(var r);
+    self.text(var r, "            simdgroup_multiply_accumulate(");
+    self.value(var r, result);
+    self.text(var r, dst_field);
+    self.text(var r, ", ");
+    self.value(var r, left);
+    self.text(var r, a1);
+    self.text(var r, ", ");
+    self.value(var r, right);
+    self.text(var r, b1);
+    self.text(var r, ", ");
+    self.value(var r, result);
+    self.text(var r, dst_field);
+    self.text(var r, ");");
+    self.end_line(var r);
     return;
 }
 
@@ -1271,6 +1354,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         },
         GpuSimdMatrixLoadF16 => {
             self.uses_simdgroup_matrix = true;
+            let wide = module.names.is(node.result.type_name, "std::gpu::SimdMatrix16x16F16");
+            if wide {
+                self.uses_simdgroup_matrix_16 = true;
+            }
             let src = node.args.get_or_panic(0);
             let offset = node.args.get_or_panic(1);
             let stride = node.args.get_or_panic(2);
@@ -1280,7 +1367,33 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 return fail(var r, module, node.span, "`", node.result.type_name,
                     "` load requires device or threadgroup memory");
             }
-            self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name);
+            if wide {
+                self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 16);
+                self.text(var r, "            { const ");
+                self.text(var r, space_spelling(space));
+                self.text(var r, " half *kz_mp = (const ");
+                self.text(var r, space_spelling(space));
+                self.text(var r, " half *)(");
+                self.view_pointer(var r, src.name);
+                self.text(var r, " + ");
+                self.value(var r, offset.name);
+                self.text(var r, "); ulong kz_ms = ulong(");
+                self.value(var r, stride.name);
+                self.text(var r, "); bool kz_mt = ");
+                self.value(var r, transpose.name);
+                self.text(var r, "; simdgroup_load(");
+                self.value(var r, result);
+                self.text(var r, ".m00, kz_mp, kz_ms, ulong2(0, 0), kz_mt); simdgroup_load(");
+                self.value(var r, result);
+                self.text(var r, ".m01, kz_mp + (kz_mt ? 8ul * kz_ms : 8ul), kz_ms, ulong2(0, 0), kz_mt); simdgroup_load(");
+                self.value(var r, result);
+                self.text(var r, ".m10, kz_mp + (kz_mt ? 8ul : 8ul * kz_ms), kz_ms, ulong2(0, 0), kz_mt); simdgroup_load(");
+                self.value(var r, result);
+                self.text(var r, ".m11, kz_mp + 8ul * kz_ms + 8ul, kz_ms, ulong2(0, 0), kz_mt); }");
+                self.end_line(var r);
+                return null;
+            }
+            self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 8);
             self.text(var r, "            simdgroup_load(");
             self.value(var r, result);
             self.text(var r, ", (const ");
@@ -1299,9 +1412,18 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         },
         GpuSimdMatrixMmaF16 => {
             self.uses_simdgroup_matrix = true;
+            let wide = module.names.is(node.result.type_name, "std::gpu::SimdMatrix16x16F32");
             let acc = node.args.get_or_panic(0);
             let left = node.args.get_or_panic(1);
             let right = node.args.get_or_panic(2);
+            if wide {
+                self.uses_simdgroup_matrix_16 = true;
+                self.emit_mma16_tile(var r, result, acc.name, left.name, right.name, ".m00", ".m00", ".m00", ".m01", ".m10");
+                self.emit_mma16_tile(var r, result, acc.name, left.name, right.name, ".m01", ".m00", ".m01", ".m01", ".m11");
+                self.emit_mma16_tile(var r, result, acc.name, left.name, right.name, ".m10", ".m10", ".m00", ".m11", ".m10");
+                self.emit_mma16_tile(var r, result, acc.name, left.name, right.name, ".m11", ".m10", ".m01", ".m11", ".m11");
+                return null;
+            }
             self.text(var r, "            simdgroup_multiply_accumulate(");
             self.value(var r, result);
             self.text(var r, ", ");
@@ -1317,6 +1439,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         GpuSimdMatrixStoreF32 => {
             self.uses_simdgroup_matrix = true;
             let acc = node.args.get_or_panic(0);
+            let wide = module.names.is(acc.type_name, "std::gpu::SimdMatrix16x16F32");
+            if wide {
+                self.uses_simdgroup_matrix_16 = true;
+            }
             let dst = node.args.get_or_panic(1);
             let offset = node.args.get_or_panic(2);
             let stride = node.args.get_or_panic(3);
@@ -1325,7 +1451,29 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 return fail(var r, module, node.span, "`", acc.type_name,
                     "` store requires device or threadgroup memory");
             }
-            self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name);
+            if wide {
+                self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
+                self.text(var r, "            { ");
+                self.text(var r, space_spelling(space));
+                self.text(var r, " float *kz_dp = ");
+                self.view_pointer(var r, dst.name);
+                self.text(var r, " + ");
+                self.value(var r, offset.name);
+                self.text(var r, "; ulong kz_ds = ulong(");
+                self.value(var r, stride.name);
+                self.text(var r, "); simdgroup_store(");
+                self.value(var r, acc.name);
+                self.text(var r, ".m00, kz_dp, kz_ds, ulong2(0, 0), false); simdgroup_store(");
+                self.value(var r, acc.name);
+                self.text(var r, ".m01, kz_dp + 8ul, kz_ds, ulong2(0, 0), false); simdgroup_store(");
+                self.value(var r, acc.name);
+                self.text(var r, ".m10, kz_dp + 8ul * kz_ds, kz_ds, ulong2(0, 0), false); simdgroup_store(");
+                self.value(var r, acc.name);
+                self.text(var r, ".m11, kz_dp + 8ul * kz_ds + 8ul, kz_ds, ulong2(0, 0), false); }");
+                self.end_line(var r);
+                return null;
+            }
+            self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 8);
             self.text(var r, "            simdgroup_store(");
             self.value(var r, acc.name);
             self.text(var r, ", ");
@@ -1665,7 +1813,12 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
         },
         GpuSimdMatrixZeroF32 => {
             self.uses_simdgroup_matrix = true;
-            self.text(var r, "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)");
+            if module.names.is(node.result.type_name, "std::gpu::SimdMatrix16x16F32") {
+                self.uses_simdgroup_matrix_16 = true;
+                self.text(var r, "KzSimdMatrix16x16F32 { make_filled_simdgroup_matrix<float, 8, 8>(0.0f), make_filled_simdgroup_matrix<float, 8, 8>(0.0f), make_filled_simdgroup_matrix<float, 8, 8>(0.0f), make_filled_simdgroup_matrix<float, 8, 8>(0.0f) }");
+            } else {
+                self.text(var r, "make_filled_simdgroup_matrix<float, 8, 8>(0.0f)");
+            }
         },
         FloatBits => {
             self.text(var r, "as_type<uint>(");

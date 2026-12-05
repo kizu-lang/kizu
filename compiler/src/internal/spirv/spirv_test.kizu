@@ -77,22 +77,161 @@ test "spirv emit supports gpu simd_sum" {
     }
 }
 
-test "spirv emit rejects simdgroup_matrix" {
+fn add_spirv_const(
+    var r: mem::Region,
+    var module: ir::Module,
+    block: ir::Block,
+    name: []u8,
+    type_name: []u8,
+    literal: []u8
+) -> ir::Value {
+    let result = ir::Value {
+        name: module.names.intern(var r, name),
+        type_name: module.names.intern(var r, type_name)
+    };
+    let imm = module.names.intern(var r, literal);
+    let node = ir::blank_instr_in(var r, result, ir::Op::Const, ir::empty_name(), imm);
+    let _ = module.add_instr(var r, block, move node);
+    return result;
+}
+
+fn has_spirv_opcode(words: []u8, opcode: i64) -> bool {
+    let n = mem::len(words);
+    var pos: i64 = 20;
+    while pos + 4 <= n {
+        let w = cast<i64>(words[pos]) |
+            (cast<i64>(words[pos + 1]) << 8) |
+            (cast<i64>(words[pos + 2]) << 16) |
+            (cast<i64>(words[pos + 3]) << 24);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if op == opcode {
+            return true;
+        }
+        if wc <= 0 {
+            return false;
+        }
+        pos = pos + wc * 4;
+    }
+    return false;
+}
+
+test "spirv emit supports cooperative matrix 8x8 and 16x16" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let pa = module.names.intern(var r, "%a");
+        let pb = module.names.intern(var r, "%b");
+        let pc = module.names.intern(var r, "%c");
+        let su16 = module.names.intern(var r, "[]u16");
+        let sf32 = module.names.intern(var r, "[]f32");
+        params.push(var r, ir::Param { name: pa, type_name: su16, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pb, type_name: su16, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pc, type_name: sf32, passing: ir::Passing::Value });
+        let kernel = make_spirv_kernel(var r, var module, "mat16_k", params);
+        let entry = add_spirv_block(var r, var module, kernel, "entry");
+        let c0 = add_spirv_const(var r, var module, entry, "%c0", "i64", "0");
+        let c16 = add_spirv_const(var r, var module, entry, "%c16", "i64", "16");
+        let cfalse = add_spirv_const(var r, var module, entry, "%cf", "bool", "false");
+        let ctrue = add_spirv_const(var r, var module, entry, "%ct", "bool", "true");
+        let acc0 = ir::Value {
+            name: module.names.intern(var r, "%acc0"),
+            type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F32")
+        };
+        let n0 = ir::blank_instr_in(var r, acc0, ir::Op::GpuSimdMatrixZeroF32, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move n0);
+        let ma = ir::Value {
+            name: module.names.intern(var r, "%ma"),
+            type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F16")
+        };
+        var n1 = ir::blank_instr_in(var r, ma, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n1.args.push(var r, ir::Value { name: pa, type_name: su16 });
+        n1.args.push(var r, c0);
+        n1.args.push(var r, c16);
+        n1.args.push(var r, cfalse);
+        let _ = module.add_instr(var r, entry, move n1);
+        let mb = ir::Value {
+            name: module.names.intern(var r, "%mb"),
+            type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F16")
+        };
+        var n2 = ir::blank_instr_in(var r, mb, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n2.args.push(var r, ir::Value { name: pb, type_name: su16 });
+        n2.args.push(var r, c0);
+        n2.args.push(var r, c16);
+        n2.args.push(var r, ctrue);
+        let _ = module.add_instr(var r, entry, move n2);
+        let acc1 = ir::Value {
+            name: module.names.intern(var r, "%acc1"),
+            type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F32")
+        };
+        var n3 = ir::blank_instr_in(var r, acc1, ir::Op::GpuSimdMatrixMmaF16, ir::empty_name(), ir::empty_name());
+        n3.args.push(var r, acc0);
+        n3.args.push(var r, ma);
+        n3.args.push(var r, mb);
+        let _ = module.add_instr(var r, entry, move n3);
+        let void_res = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var n4 = ir::blank_instr_in(var r, void_res, ir::Op::GpuSimdMatrixStoreF32, ir::empty_name(), ir::empty_name());
+        n4.args.push(var r, acc1);
+        n4.args.push(var r, ir::Value { name: pc, type_name: sf32 });
+        n4.args.push(var r, c0);
+        n4.args.push(var r, c16);
+        let _ = module.add_instr(var r, entry, move n4);
+        set_spirv_return_void(var r, var module, entry);
+        var words = string::new(var r);
+        if emit_in_region(var r, module, var words) |_| {
+            testing::fail("expected spirv::emit to succeed for cooperative matrix");
+        }
+        let bytes = words.as_bytes();
+        testing::expect(has_spirv_opcode(bytes, 4456));
+        testing::expect(has_spirv_opcode(bytes, 4457));
+        testing::expect(has_spirv_opcode(bytes, 4458));
+        testing::expect(has_spirv_opcode(bytes, 4459));
+    }
+}
+
+test "spirv emit rejects cooperative matrix load from private array" {
     region r(mem::page_backing()) {
         var module = ir::new_module(var r);
         let params = array::new<ir::Param>(var r);
-        let kernel = make_spirv_kernel(var r, var module, "mat_k", params);
+        let kernel = make_spirv_kernel(var r, var module, "bad_mat", params);
         let entry = add_spirv_block(var r, var module, kernel, "entry");
-        let mat_result = ir::Value {
-            name: module.names.intern(var r, "%acc"),
-            type_name: module.names.intern(var r, "std::gpu::SimdMatrix8x8F32")
+        let local_arr = ir::Value {
+            name: module.names.intern(var r, "%local"),
+            type_name: module.names.intern(var r, "[64]u16")
         };
-        let node = ir::blank_instr_in(var r, mat_result, ir::Op::GpuSimdMatrixZeroF32, ir::empty_name(), ir::empty_name());
-        let _ = module.add_instr(var r, entry, move node);
+        let n_arr = ir::blank_instr_in(var r, local_arr, ir::Op::BufferNew, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move n_arr);
+        let slot = ir::Value {
+            name: module.names.intern(var r, "%slot"),
+            type_name: module.names.intern(var r, "&var [64]u16")
+        };
+        var n_slot = ir::blank_instr_in(var r, slot, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name());
+        n_slot.args.push(var r, local_arr);
+        let _ = module.add_instr(var r, entry, move n_slot);
+        let view = ir::Value {
+            name: module.names.intern(var r, "%view"),
+            type_name: module.names.intern(var r, "[]u16")
+        };
+        var n_view = ir::blank_instr_in(var r, view, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        n_view.args.push(var r, slot);
+        let _ = module.add_instr(var r, entry, move n_view);
+        let c0 = add_spirv_const(var r, var module, entry, "%c0", "i64", "0");
+        let c8 = add_spirv_const(var r, var module, entry, "%c8", "i64", "8");
+        let cf = add_spirv_const(var r, var module, entry, "%cf", "bool", "false");
+        let m = ir::Value {
+            name: module.names.intern(var r, "%m"),
+            type_name: module.names.intern(var r, "std::gpu::SimdMatrix8x8F16")
+        };
+        var n_load = ir::blank_instr_in(var r, m, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n_load.args.push(var r, view);
+        n_load.args.push(var r, c0);
+        n_load.args.push(var r, c8);
+        n_load.args.push(var r, cf);
+        let _ = module.add_instr(var r, entry, move n_load);
         set_spirv_return_void(var r, var module, entry);
         var words = string::new(var r);
         if emit_in_region(var r, module, var words) |_| {} else {
-            testing::fail("expected spirv::emit to reject simdgroup_matrix");
+            testing::fail("expected spirv::emit to reject private-memory cooperative matrix load");
         }
     }
 }

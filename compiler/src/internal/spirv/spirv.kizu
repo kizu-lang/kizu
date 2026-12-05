@@ -24,6 +24,13 @@ struct Home {
     first: i64,
     first_type: i64,
     second: i64,
+    second_type: i64,
+}
+
+struct MatrixShape {
+    dim: i64,
+    f16: bool,
+    pointer: bool,
 }
 
 struct Access {
@@ -70,6 +77,8 @@ struct Emitter {
     direct: map::Map<i64, i64>,
     uses: map::Map<i64, i64>,
     wide_constants: map::Map<i64, ir::Name>,
+    bool_literals: map::Map<i64, bool>,
+    matrix_roles: map::Map<i64, i64>,
     builtins: map::Map<i64, i64>,
     instance_functions: array::Array<ir::Function>,
     instance_ids: array::Array<i64>,
@@ -102,6 +111,9 @@ struct Emitter {
     subgroup: bool,
     arithmetic: bool,
     shuffle: bool,
+    float16: bool,
+    coop_matrix: bool,
+    return_matrix_role: i64,
 }
 
 fn parse_float_in(var r: mem::Region, text: []u8) -> ?f64 {
@@ -142,6 +154,8 @@ pub fn emit_in_region(
         direct: map::new<i64, i64>(var r),
         uses: map::new<i64, i64>(var r),
         wide_constants: map::new<i64, ir::Name>(var r),
+        bool_literals: map::new<i64, bool>(var r),
+        matrix_roles: map::new<i64, i64>(var r),
         builtins: map::new<i64, i64>(var r),
         instance_functions: array::new<ir::Function>(var r),
         instance_ids: array::new<i64>(var r),
@@ -173,7 +187,10 @@ pub fn emit_in_region(
         device16: false,
         subgroup: false,
         arithmetic: false,
-        shuffle: false
+        shuffle: false,
+        float16: false,
+        coop_matrix: false,
+        return_matrix_role: 0
     };
     emitter.glsl = emitter.fresh();
     emitter.declare_workgroup_size(var r);
@@ -414,6 +431,100 @@ fn (var self: Emitter) int_type(var r: mem::Region, width: i64) -> i64 {
 
 fn (var self: Emitter) float_type(var r: mem::Region) -> i64 {
     return self.simple_type(var r, 1200, 22, 32, 0, 1);
+}
+
+fn (var self: Emitter) float16_type(var r: mem::Region) -> i64 {
+    self.float16 = true;
+    return self.simple_type(var r, 1201, 22, 16, 0, 1);
+}
+
+fn matrix_shape_of(text: []u8) -> ?MatrixShape {
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix8x8F32") {
+        return MatrixShape { dim: 8, f16: false, pointer: false };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix8x8F16") {
+        return MatrixShape { dim: 8, f16: true, pointer: false };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F32") {
+        return MatrixShape { dim: 16, f16: false, pointer: false };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F16") {
+        return MatrixShape { dim: 16, f16: true, pointer: false };
+    }
+    let length = mem::len(text);
+    if length > 0 and text[0] == '&' {
+        var start = 1;
+        if length > 5 and text[1] == 'v' and text[2] == 'a' and text[3] == 'r' and text[4] == ' ' {
+            start = 5;
+        }
+        let inner = text[start..length];
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix8x8F32") {
+            return MatrixShape { dim: 8, f16: false, pointer: true };
+        }
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix8x8F16") {
+            return MatrixShape { dim: 8, f16: true, pointer: true };
+        }
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F32") {
+            return MatrixShape { dim: 16, f16: false, pointer: true };
+        }
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F16") {
+            return MatrixShape { dim: 16, f16: true, pointer: true };
+        }
+    }
+    return null;
+}
+
+fn matrix_shape_named(module: ir::Module, type_name: ir::Name) -> ?MatrixShape {
+    let retained = ir::name_text(module.names, type_name);
+    let bytes = retained.as_bytes();
+    return matrix_shape_of(bytes);
+}
+
+fn (var self: Emitter) coop_matrix_type(var r: mem::Region, f16: bool, dim: i64, use_kind: i64) -> i64 {
+    self.coop_matrix = true;
+    var f16_bit: i64 = 0;
+    if f16 {
+        f16_bit = 1;
+    }
+    let key = 9007199254740992 + f16_bit * 1048576 + dim * 16 + use_kind;
+    if self.types.get(key) |id| {
+        return id;
+    }
+    var component: i64 = 0;
+    if f16 {
+        component = self.float16_type(var r);
+    } else {
+        component = self.float_type(var r);
+    }
+    let scope = self.int_constant(var r, 32, 3);
+    let rows = self.int_constant(var r, 32, dim);
+    let cols = self.int_constant(var r, 32, dim);
+    let use_id = self.int_constant(var r, 32, use_kind);
+    let id = self.fresh();
+    self.global_start(var r);
+    self.global_put(var r, id);
+    self.global_put(var r, component);
+    self.global_put(var r, scope);
+    self.global_put(var r, rows);
+    self.global_put(var r, cols);
+    self.global_put(var r, use_id);
+    self.global_end(4456);
+    let _ = self.types.put(var r, key, id);
+    return id;
+}
+
+fn (var self: Emitter) add_matrix_role(var r: mem::Region, name: ir::Name, bits: i64) -> void {
+    let key = self.key(name);
+    let existing = self.matrix_roles.get(key) orelse 0;
+    let combined = existing | bits;
+    if combined != existing {
+        let _ = self.matrix_roles.put(var r, key, combined);
+    }
+    return;
+}
+
+fn (self: Emitter) matrix_role(name: ir::Name) -> i64 {
+    return self.matrix_roles.get(self.key(name)) orelse 0;
 }
 
 fn (var self: Emitter) vector3_type(var r: mem::Region) -> i64 {
@@ -864,13 +975,34 @@ fn (var self: Emitter) emit_function(
     self.function = id;
     self.role = role;
     self.returns_value = !module.names.is(node.return_type, "void");
+    self.return_matrix_role = 0;
     if self.returns_value {
-        let shape = msl::shape_named(module, node.return_type) orelse return unsupported(var r, module, ast::zero_span(),
-            "a kernel calls a function returning `", node.return_type);
-        if shape.form != msl::Form::Value {
-            return unsupported(var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
+        if matrix_shape_named(module, node.return_type) |mshape| {
+            if mshape.pointer {
+                return unsupported(var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
+            }
+            if !mshape.f16 {
+                self.return_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            } else {
+                var ret_role: i64 = 1;
+                if codes.len() > 0 {
+                    ret_role = codes.get_or_panic(codes.len() - 1);
+                }
+                self.return_matrix_role = ret_role;
+                var use_kind: i64 = 0;
+                if ret_role == 2 {
+                    use_kind = 1;
+                }
+                self.return_type = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+            }
+        } else {
+            let shape = msl::shape_named(module, node.return_type) orelse return unsupported(var r, module, ast::zero_span(),
+                "a kernel calls a function returning `", node.return_type);
+            if shape.form != msl::Form::Value {
+                return unsupported(var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
+            }
+            self.return_type = self.scalar_type(var r, shape.element);
         }
-        self.return_type = self.scalar_type(var r, shape.element);
     } else {
         self.return_type = self.void_type(var r);
     }
@@ -882,15 +1014,45 @@ fn (var self: Emitter) emit_function(
     var param_ids = array::new<i64>(var r);
     let wide = self.i64_type(var r);
     var position = 0;
+    var code_pos = 0;
     while node.params.get(position) |param| {
         position = position + 1;
+        if matrix_shape_named(module, param.type_name) |mshape| {
+            var type_id: i64 = 0;
+            if !mshape.f16 {
+                type_id = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            } else {
+                var prole: i64 = 1;
+                if role == Role::Helper {
+                    prole = codes.get_or_panic(code_pos);
+                    code_pos = code_pos + 1;
+                }
+                var use_kind: i64 = 0;
+                if prole == 2 {
+                    use_kind = 1;
+                }
+                type_id = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+            }
+            let variable = self.function_variable(var r, type_id);
+            let param_key = self.key(param.name);
+            let _ = self.homes.put(var r, param_key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
+            if role == Role::Helper {
+                param_types.push(var r, type_id);
+                let param_id = self.fresh();
+                param_ids.push(var r, param_id);
+            }
+            continue;
+        }
         let shape = msl::shape_named(module, param.type_name) orelse return unsupported(var r, module, ast::zero_span(),
             "a kernel parameter has type `", param.type_name);
         if shape.form == msl::Form::View {
+            if role == Role::Helper {
+                code_pos = code_pos + 1;
+            }
             let first = self.function_variable(var r, wide);
             let second = self.function_variable(var r, wide);
             let param_key = self.key(param.name);
-            let _ = self.homes.put(var r, param_key, Home { first: first, first_type: wide, second: second });
+            let _ = self.homes.put(var r, param_key, Home { first: first, first_type: wide, second: second, second_type: wide });
             if role == Role::Helper {
                 param_types.push(var r, wide);
                 param_types.push(var r, wide);
@@ -903,7 +1065,7 @@ fn (var self: Emitter) emit_function(
             let type_id = self.scalar_type(var r, shape.element);
             let variable = self.function_variable(var r, type_id);
             let param_key = self.key(param.name);
-            let _ = self.homes.put(var r, param_key, Home { first: variable, first_type: type_id, second: 0 });
+            let _ = self.homes.put(var r, param_key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
             if role == Role::Helper {
                 param_types.push(var r, type_id);
                 let param_id = self.fresh();
@@ -972,6 +1134,17 @@ fn (var self: Emitter) assign_param_roots(
     var view_position = 0;
     while node.params.get(position) |param| {
         position = position + 1;
+        if matrix_shape_named(module, param.type_name) |mshape| {
+            if self.role == Role::Kernel or mshape.pointer {
+                return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
+            }
+            if mshape.f16 {
+                let role_code = codes.get_or_panic(view_position);
+                self.add_matrix_role(var r, param.name, role_code);
+                view_position = view_position + 1;
+            }
+            continue;
+        }
         let shape = msl::shape_named(module, param.type_name) orelse return unsupported(var r, module, ast::zero_span(),
             "a kernel parameter has type `", param.type_name);
         if shape.form == msl::Form::Value {
@@ -1020,9 +1193,13 @@ fn (var self: Emitter) study_values(var r: mem::Region, module: ir::Module, node
         let terminator = block_node.terminator;
         self.count_use(var r, terminator.value.name);
         self.count_use(var r, terminator.cond.name);
+        if self.return_matrix_role > 0 and terminator.op == ir::TermOp::Return {
+            let ret_role = self.return_matrix_role;
+            self.add_matrix_role(var r, terminator.value.name, ret_role);
+        }
     }
     var round = 0;
-    while round < 3 {
+    while round < 4 {
         round = round + 1;
         block_index = 0;
         while node.blocks.get(block_index) |block| {
@@ -1048,7 +1225,29 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
         }
         return;
     }
+    if node.op == ir::Op::Const and module.names.is(node.result.type_name, "bool") {
+        let key = self.key(result);
+        if !self.bool_literals.contains(key) {
+            let literal_text = ir::name_text(module.names, node.immediate);
+            let literal_bytes = literal_text.as_bytes();
+            let _ = self.bool_literals.put(var r, key, mem::equal_bytes(literal_bytes, "true"));
+        }
+        return;
+    }
     match node.op {
+        GpuSimdMatrixMmaF16 => {
+            if node.args.len() >= 3 {
+                self.add_matrix_role(var r, node.args.get_or_panic(1).name, 1);
+                self.add_matrix_role(var r, node.args.get_or_panic(2).name, 2);
+            }
+        },
+        Call => {
+            if (module.names.is(node.operand, "std::gpu::simd_matrix_mma_f16") or
+                module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16")) and node.args.len() >= 3 {
+                self.add_matrix_role(var r, node.args.get_or_panic(1).name, 1);
+                self.add_matrix_role(var r, node.args.get_or_panic(2).name, 2);
+            }
+        },
         GpuGroupArray => {
             let shape = msl::shape_named(module, node.result.type_name) orelse return;
             self.new_root(var r, result, shape.element, shape.count, 4);
@@ -1060,6 +1259,15 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
             }
         },
         RefLoad => {
+            if matrix_shape_named(module, node.result.type_name) |mshape| {
+                if mshape.f16 {
+                    let role = self.matrix_role(result);
+                    if role > 0 {
+                        self.add_matrix_role(var r, node.args.get_or_panic(0).name, role);
+                    }
+                }
+                return;
+            }
             let shape = msl::shape_named(module, node.result.type_name) orelse return;
             if shape.form == msl::Form::View {
                 self.inherit_root(var r, node);
@@ -1069,8 +1277,31 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
                 self.new_root(var r, result, shape.element, shape.count, 6);
             }
         },
+        RefStore => {
+            if node.args.len() >= 2 {
+                let pointer = node.args.get_or_panic(0).name;
+                let stored = node.args.get_or_panic(1);
+                if matrix_shape_named(module, stored.type_name) |mshape| {
+                    if mshape.f16 {
+                        let role = self.matrix_role(pointer);
+                        if role > 0 {
+                            self.add_matrix_role(var r, stored.name, role);
+                        }
+                    }
+                }
+            }
+        },
         LocalSlot => {
             let source = node.args.get_or_panic(0);
+            if matrix_shape_named(module, source.type_name) |mshape| {
+                if mshape.f16 {
+                    let role = self.matrix_role(result);
+                    if role > 0 {
+                        self.add_matrix_role(var r, source.name, role);
+                    }
+                }
+                return;
+            }
             let shape = msl::shape_named(module, source.type_name) orelse return;
             if shape.form == msl::Form::View {
                 self.inherit_root(var r, node);
@@ -1096,14 +1327,27 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
         BufferAddr => self.inherit_root(var r, node),
         BufferAsBytes => self.inherit_root(var r, node),
         SliceSlice => self.inherit_root(var r, node),
-        Id => self.inherit_root(var r, node),
+        Id => {
+            self.inherit_root(var r, node);
+            let source = node.args.get_or_panic(0).name;
+            if self.bool_literals.get(self.key(source)) |flag| {
+                let _ = self.bool_literals.put(var r, self.key(result), flag);
+            }
+            let role = self.matrix_role(result);
+            if role > 0 {
+                self.add_matrix_role(var r, source, role);
+            }
+        },
         Phi => {
+            let role = self.matrix_role(result);
             var incoming_index = 0;
             while node.incoming.get(incoming_index) |incoming| {
                 incoming_index = incoming_index + 1;
+                if role > 0 {
+                    self.add_matrix_role(var r, incoming.value.name, role);
+                }
                 if self.root_of(incoming.value.name) |root| {
                     self.set_root(var r, result, root);
-                    return;
                 }
             }
         },
@@ -1135,8 +1379,55 @@ fn (var self: Emitter) declare_values(var r: mem::Region, module: ir::Module, no
     return null;
 }
 
+fn (var self: Emitter) declare_matrix(var r: mem::Region, node: ir::InstrNode, mshape: MatrixShape) -> void {
+    let key = self.key(node.result.name);
+    if !mshape.f16 {
+        let type_id = self.coop_matrix_type(var r, false, mshape.dim, 2);
+        let variable = self.function_variable(var r, type_id);
+        let _ = self.homes.put(var r, key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
+        if node.op == ir::Op::Phi {
+            let input = self.function_variable(var r, type_id);
+            let _ = self.phi_homes.put(var r, key, Home { first: input, first_type: type_id, second: 0, second_type: 0 });
+        }
+        return;
+    }
+    let role = self.matrix_role(node.result.name);
+    if role == 3 {
+        let type_a = self.coop_matrix_type(var r, true, mshape.dim, 0);
+        let type_b = self.coop_matrix_type(var r, true, mshape.dim, 1);
+        let first = self.function_variable(var r, type_a);
+        let second = self.function_variable(var r, type_b);
+        let _ = self.homes.put(var r, key, Home { first: first, first_type: type_a, second: second, second_type: type_b });
+        if node.op == ir::Op::Phi {
+            let input_a = self.function_variable(var r, type_a);
+            let input_b = self.function_variable(var r, type_b);
+            let _ = self.phi_homes.put(var r, key, Home { first: input_a, first_type: type_a, second: input_b, second_type: type_b });
+        }
+        return;
+    }
+    var use_kind: i64 = 0;
+    if role == 2 {
+        use_kind = 1;
+    }
+    let type_id = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+    let variable = self.function_variable(var r, type_id);
+    let _ = self.homes.put(var r, key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
+    if node.op == ir::Op::Phi {
+        let input = self.function_variable(var r, type_id);
+        let _ = self.phi_homes.put(var r, key, Home { first: input, first_type: type_id, second: 0, second_type: 0 });
+    }
+    return;
+}
+
 fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let result = node.result;
+    if matrix_shape_named(module, result.type_name) |mshape| {
+        if mshape.pointer and node.op == ir::Op::Phi {
+            return unsupported(var r, module, node.span, "a kernel joins values of type `", result.type_name);
+        }
+        self.declare_matrix(var r, node, mshape);
+        return null;
+    }
     let shape = msl::shape_named(module, result.type_name) orelse return unsupported(var r, module, node.span,
         "a kernel computes a value of type `", result.type_name);
     let key = self.key(result.name);
@@ -1168,10 +1459,10 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
             }
             let type_id = self.scalar_type(var r, shape.element);
             let variable = self.function_variable(var r, type_id);
-            let _ = self.homes.put(var r, key, Home { first: variable, first_type: type_id, second: 0 });
+            let _ = self.homes.put(var r, key, Home { first: variable, first_type: type_id, second: 0, second_type: 0 });
             if node.op == ir::Op::Phi {
                 let input = self.function_variable(var r, type_id);
-                let _ = self.phi_homes.put(var r, key, Home { first: input, first_type: type_id, second: 0 });
+                let _ = self.phi_homes.put(var r, key, Home { first: input, first_type: type_id, second: 0, second_type: 0 });
             }
         },
         View => self.declare_view(var r, node, wide),
@@ -1194,7 +1485,7 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
                 return unsupported(var r, module, node.span, "a kernel cannot tell where a pointer of type `", result.type_name);
             }
             let variable = self.function_variable(var r, wide);
-            let _ = self.homes.put(var r, key, Home { first: variable, first_type: wide, second: 0 });
+            let _ = self.homes.put(var r, key, Home { first: variable, first_type: wide, second: 0, second_type: 0 });
         },
     }
     return null;
@@ -1204,11 +1495,11 @@ fn (var self: Emitter) declare_view(var r: mem::Region, node: ir::InstrNode, wid
     let key = self.key(node.result.name);
     let first = self.function_variable(var r, wide);
     let second = self.function_variable(var r, wide);
-    let _ = self.homes.put(var r, key, Home { first: first, first_type: wide, second: second });
+    let _ = self.homes.put(var r, key, Home { first: first, first_type: wide, second: second, second_type: wide });
     if node.op == ir::Op::Phi {
         let input_first = self.function_variable(var r, wide);
         let input_second = self.function_variable(var r, wide);
-        let _ = self.phi_homes.put(var r, key, Home { first: input_first, first_type: wide, second: input_second });
+        let _ = self.phi_homes.put(var r, key, Home { first: input_first, first_type: wide, second: input_second, second_type: wide });
     }
     return;
 }
@@ -1277,7 +1568,7 @@ fn (var self: Emitter) constant_value(var r: mem::Region, module: ir::Module, no
 }
 
 fn (self: Emitter) home_of(name: ir::Name) -> Home {
-    return self.homes.get(self.key(name)) orelse Home { first: 0, first_type: 0, second: 0 };
+    return self.homes.get(self.key(name)) orelse Home { first: 0, first_type: 0, second: 0, second_type: 0 };
 }
 
 fn (var self: Emitter) read(var r: mem::Region, name: ir::Name) -> i64 {
@@ -1297,14 +1588,39 @@ fn (var self: Emitter) write(var r: mem::Region, name: ir::Name, value: i64) -> 
 
 fn (var self: Emitter) read_first(var r: mem::Region, name: ir::Name) -> i64 {
     let home = self.home_of(name);
-    let wide = self.i64_type(var r);
-    return self.load(var r, wide, home.first);
+    return self.load(var r, home.first_type, home.first);
 }
 
 fn (var self: Emitter) read_second(var r: mem::Region, name: ir::Name) -> i64 {
     let home = self.home_of(name);
-    let wide = self.i64_type(var r);
-    return self.load(var r, wide, home.second);
+    return self.load(var r, home.second_type, home.second);
+}
+
+fn (var self: Emitter) read_matrix(var r: mem::Region, name: ir::Name, use_kind: i64) -> i64 {
+    let home = self.home_of(name);
+    if use_kind == 1 and home.second > 0 {
+        return self.load(var r, home.second_type, home.second);
+    }
+    return self.load(var r, home.first_type, home.first);
+}
+
+fn (var self: Emitter) copy_matrix(var r: mem::Region, target: ir::Name, source: ir::Name) -> void {
+    let dst = self.home_of(target);
+    if dst.second > 0 {
+        let a_val = self.read_matrix(var r, source, 0);
+        let b_val = self.read_matrix(var r, source, 1);
+        self.store(var r, dst.first, a_val);
+        self.store(var r, dst.second, b_val);
+        return;
+    }
+    let role = self.matrix_role(target);
+    var use_kind: i64 = 0;
+    if role == 2 {
+        use_kind = 1;
+    }
+    let val = self.read_matrix(var r, source, use_kind);
+    self.store(var r, dst.first, val);
+    return;
 }
 
 fn (var self: Emitter) offset_of(var r: mem::Region, name: ir::Name) -> i64 {
@@ -1463,6 +1779,12 @@ fn (var self: Emitter) store_helper_params(var r: mem::Region, module: ir::Modul
     var id_index = 0;
     while node.params.get(position) |param| {
         position = position + 1;
+        if matrix_shape_named(module, param.type_name) |_| {
+            let home = self.home_of(param.name);
+            self.store(var r, home.first, ids.get_or_panic(id_index));
+            id_index = id_index + 1;
+            continue;
+        }
         let shape = msl::shape_named(module, param.type_name) orelse return;
         let home = self.home_of(param.name);
         self.store(var r, home.first, ids.get_or_panic(id_index));
@@ -1693,8 +2015,7 @@ fn (var self: Emitter) emit_phi_entry(var r: mem::Region, node: ir::InstrNode) -
     let first = self.load(var r, input.first_type, input.first);
     self.store(var r, home.first, first);
     if input.second > 0 {
-        let wide = self.i64_type(var r);
-        let second = self.load(var r, wide, input.second);
+        let second = self.load(var r, input.second_type, input.second);
         self.store(var r, home.second, second);
     }
     return;
@@ -1757,6 +2078,17 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.end(224);
             return null;
         },
+        GpuSimdMatrixZeroF32 => {
+            let mshape = matrix_shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel computes a value of type `", node.result.type_name);
+            let mat_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            let zero = self.null_constant(var r, mat_type);
+            self.write(var r, result, zero);
+            return null;
+        },
+        GpuSimdMatrixLoadF16 => return self.emit_coop_matrix_load(var r, module, node),
+        GpuSimdMatrixMmaF16 => return self.emit_coop_matrix_mma(var r, module, node),
+        GpuSimdMatrixStoreF32 => return self.emit_coop_matrix_store(var r, module, node),
         BufferNew => {
             let root = self.root_of(result) orelse return null;
             let storage = self.root_type(var r, root);
@@ -1767,6 +2099,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         LocalSlot => return self.emit_local_slot(var r, module, node),
         RefLoad => {
             let pointer = node.args.get_or_panic(0).name;
+            if matrix_shape_named(module, node.result.type_name) |_| {
+                self.copy_matrix(var r, result, pointer);
+                return null;
+            }
             let shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel loads a value of type `", node.result.type_name);
             if shape.form == msl::Form::Array {
@@ -1784,6 +2120,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         RefStore => {
             let pointer = node.args.get_or_panic(0).name;
             let stored = node.args.get_or_panic(1);
+            if matrix_shape_named(module, stored.type_name) |_| {
+                self.copy_matrix(var r, pointer, stored.name);
+                return null;
+            }
             let shape = msl::shape_named(module, stored.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel stores a value of type `", stored.type_name);
             if shape.form == msl::Form::Array {
@@ -1847,6 +2187,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         },
         Id => {
             let source = node.args.get_or_panic(0);
+            if matrix_shape_named(module, source.type_name) |_| {
+                self.copy_matrix(var r, result, source.name);
+                return null;
+            }
             let shape = msl::shape_named(module, source.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel copies a value of type `", source.type_name);
             if shape.form == msl::Form::View or shape.form == msl::Form::ViewSlot {
@@ -1867,6 +2211,173 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         let produced = self.produced;
         self.write(var r, result, produced);
     }
+    return null;
+}
+
+fn (var self: Emitter) emit_matrix_bounds_check(
+    var r: mem::Region,
+    view: ir::Name,
+    offset: i64,
+    stride: i64,
+    dim: i64
+) -> void {
+    let wide = self.i64_type(var r);
+    let bool_id = self.bool_type(var r);
+    let length = self.read_second(var r, view);
+    let zero = self.int_constant(var r, 64, 0);
+    let dim_c = self.int_constant(var r, 64, dim);
+    let dm1_c = self.int_constant(var r, 64, dim - 1);
+    let c1 = self.op2(var r, 177, bool_id, offset, zero);
+    let c2 = self.op2(var r, 177, bool_id, stride, dim_c);
+    let c3 = self.op2(var r, 177, bool_id, length, dim_c);
+    let max_off = self.op2(var r, 130, wide, length, dim_c);
+    let c4 = self.op2(var r, 173, bool_id, offset, max_off);
+    let rem = self.op2(var r, 130, wide, max_off, offset);
+    let max_stride = self.op2(var r, 135, wide, rem, dm1_c);
+    let c5 = self.op2(var r, 173, bool_id, stride, max_stride);
+    let b12 = self.op2(var r, 166, bool_id, c1, c2);
+    let b123 = self.op2(var r, 166, bool_id, b12, c3);
+    let b1234 = self.op2(var r, 166, bool_id, b123, c4);
+    let bad = self.op2(var r, 166, bool_id, b1234, c5);
+    self.fail_when(var r, bad);
+    return;
+}
+
+fn (var self: Emitter) emit_coop_load_raw(
+    var r: mem::Region,
+    mat_type: i64,
+    access: Access,
+    stride32: i64,
+    layout: i64
+) -> i64 {
+    let layout_id = self.int_constant(var r, 32, layout);
+    let id = self.fresh();
+    self.start(var r);
+    self.put(var r, mat_type);
+    self.put(var r, id);
+    self.put(var r, access.pointer);
+    self.put(var r, layout_id);
+    self.put(var r, stride32);
+    if access.aligned > 0 {
+        self.put(var r, 2);
+        self.put(var r, access.aligned);
+    }
+    self.end(4457);
+    return id;
+}
+
+fn (var self: Emitter) emit_coop_load_one(
+    var r: mem::Region,
+    mat_type: i64,
+    access: Access,
+    stride32: i64,
+    transpose_name: ir::Name
+) -> i64 {
+    if self.bool_literals.get(self.key(transpose_name)) |tr| {
+        var layout: i64 = 0;
+        if tr {
+            layout = 1;
+        }
+        return self.emit_coop_load_raw(var r, mat_type, access, stride32, layout);
+    }
+    let cond = self.read(var r, transpose_name);
+    let col_label = self.fresh();
+    let row_label = self.fresh();
+    let merge_label = self.fresh();
+    self.selection(var r, cond, col_label, row_label, merge_label);
+    self.label(var r, col_label);
+    let col_val = self.emit_coop_load_raw(var r, mat_type, access, stride32, 1);
+    self.branch(var r, merge_label);
+    self.label(var r, row_label);
+    let row_val = self.emit_coop_load_raw(var r, mat_type, access, stride32, 0);
+    self.branch(var r, merge_label);
+    self.label(var r, merge_label);
+    let merged = self.fresh();
+    self.start(var r);
+    self.put(var r, mat_type);
+    self.put(var r, merged);
+    self.put(var r, col_val);
+    self.put(var r, col_label);
+    self.put(var r, row_val);
+    self.put(var r, row_label);
+    self.end(245);
+    return merged;
+}
+
+fn (var self: Emitter) emit_coop_matrix_load(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let mshape = matrix_shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+        "a kernel computes a value of type `", node.result.type_name);
+    let src = node.args.get_or_panic(0);
+    let offset = self.read(var r, node.args.get_or_panic(1).name);
+    let stride = self.read(var r, node.args.get_or_panic(2).name);
+    let transpose = node.args.get_or_panic(3);
+    if self.root_of(src.name) |root| {
+        if root.class != 4 {
+            return fail(var r, module, node.span, "`", node.result.type_name,
+                "` load requires device or workgroup memory");
+        }
+    }
+    self.emit_matrix_bounds_check(var r, src.name, offset, stride, mshape.dim);
+    let access = self.element_access(var r, src.name, msl::Scalar::U16, offset);
+    let word_type = self.int_type(var r, 32);
+    let stride32 = self.op1(var r, 113, word_type, stride);
+    let home = self.home_of(node.result.name);
+    if home.second > 0 {
+        let a_val = self.emit_coop_load_one(var r, home.first_type, access, stride32, transpose.name);
+        let b_val = self.emit_coop_load_one(var r, home.second_type, access, stride32, transpose.name);
+        self.store(var r, home.first, a_val);
+        self.store(var r, home.second, b_val);
+        return null;
+    }
+    let val = self.emit_coop_load_one(var r, home.first_type, access, stride32, transpose.name);
+    self.write(var r, node.result.name, val);
+    return null;
+}
+
+fn (var self: Emitter) emit_coop_matrix_mma(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let mshape = matrix_shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+        "a kernel computes a value of type `", node.result.type_name);
+    let acc = node.args.get_or_panic(0);
+    let left = node.args.get_or_panic(1);
+    let right = node.args.get_or_panic(2);
+    let acc_val = self.read(var r, acc.name);
+    let a_val = self.read_matrix(var r, left.name, 0);
+    let b_val = self.read_matrix(var r, right.name, 1);
+    let mat_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
+    let id = self.op3(var r, 4459, mat_type, a_val, b_val, acc_val);
+    self.write(var r, node.result.name, id);
+    return null;
+}
+
+fn (var self: Emitter) emit_coop_matrix_store(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let acc = node.args.get_or_panic(0);
+    let mshape = matrix_shape_named(module, acc.type_name) orelse return unsupported(var r, module, node.span,
+        "a kernel stores a value of type `", acc.type_name);
+    let dst = node.args.get_or_panic(1);
+    let offset = self.read(var r, node.args.get_or_panic(2).name);
+    let stride = self.read(var r, node.args.get_or_panic(3).name);
+    if self.root_of(dst.name) |root| {
+        if root.class != 4 {
+            return fail(var r, module, node.span, "`", acc.type_name,
+                "` store requires device or workgroup memory");
+        }
+    }
+    self.emit_matrix_bounds_check(var r, dst.name, offset, stride, mshape.dim);
+    let access = self.element_access(var r, dst.name, msl::Scalar::F32, offset);
+    let acc_val = self.read(var r, acc.name);
+    let word_type = self.int_type(var r, 32);
+    let stride32 = self.op1(var r, 113, word_type, stride);
+    let layout_id = self.int_constant(var r, 32, 0);
+    self.start(var r);
+    self.put(var r, access.pointer);
+    self.put(var r, acc_val);
+    self.put(var r, layout_id);
+    self.put(var r, stride32);
+    if access.aligned > 0 {
+        self.put(var r, 2);
+        self.put(var r, access.aligned);
+    }
+    self.end(4458);
     return null;
 }
 
@@ -1898,6 +2409,10 @@ fn (var self: Emitter) copy_array(
 fn (var self: Emitter) emit_local_slot(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let result = node.result.name;
     let source = node.args.get_or_panic(0);
+    if matrix_shape_named(module, source.type_name) |_| {
+        self.copy_matrix(var r, result, source.name);
+        return null;
+    }
     let shape = msl::shape_named(module, source.type_name) orelse return unsupported(var r, module, node.span,
         "a kernel takes the address of a value of type `", source.type_name);
     if shape.form == msl::Form::View {
@@ -1935,7 +2450,31 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
         var arguments = array::new<i64>(var scratch);
         var index = 0;
         while node.args.get(index) |arg| {
+            let arg_pos = index;
             index = index + 1;
+            if matrix_shape_named(module, arg.type_name) |mshape| {
+                if mshape.pointer {
+                    return unsupported(var r, module, node.span, "a kernel passes a value of type `", arg.type_name);
+                }
+                if !mshape.f16 {
+                    arguments.push(var scratch, self.read(var r, arg.name));
+                    continue;
+                }
+                var role_code: i64 = 1;
+                if (module.names.is(node.operand, "std::gpu::simd_matrix_mma_f16") or
+                    module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16")) and arg_pos == 2 {
+                    role_code = 2;
+                } else if self.matrix_role(arg.name) == 2 {
+                    role_code = 2;
+                }
+                codes.push(var scratch, role_code);
+                var use_kind: i64 = 0;
+                if role_code == 2 {
+                    use_kind = 1;
+                }
+                arguments.push(var scratch, self.read_matrix(var r, arg.name, use_kind));
+                continue;
+            }
             let shape = msl::shape_named(module, arg.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel passes a value of type `", arg.type_name);
             if shape.form == msl::Form::View {
@@ -1953,15 +2492,41 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             }
             arguments.push(var scratch, self.read(var r, arg.name));
         }
-        let callee_id = self.request_instance(var r, callee, codes);
+        var dual_ret = false;
+        var ret_mshape_dim: i64 = 0;
         var result_type: i64 = 0;
         if module.names.is(callee_node.return_type, "void") {
             result_type = self.void_type(var r);
+        } else if matrix_shape_named(module, callee_node.return_type) |mshape| {
+            if mshape.pointer {
+                return unsupported(var r, module, node.span, "a kernel calls a function returning `", callee_node.return_type);
+            }
+            if !mshape.f16 {
+                result_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            } else {
+                let res_role = self.matrix_role(node.result.name);
+                if res_role == 3 {
+                    dual_ret = true;
+                    ret_mshape_dim = mshape.dim;
+                    codes.push(var scratch, 1);
+                    result_type = self.coop_matrix_type(var r, true, mshape.dim, 0);
+                } else {
+                    var rcode: i64 = 1;
+                    var use_kind: i64 = 0;
+                    if res_role == 2 {
+                        rcode = 2;
+                        use_kind = 1;
+                    }
+                    codes.push(var scratch, rcode);
+                    result_type = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+                }
+            }
         } else {
             let shape = msl::shape_named(module, callee_node.return_type) orelse return unsupported(var r, module, node.span,
                 "a kernel calls a function returning `", callee_node.return_type);
             result_type = self.scalar_type(var r, shape.element);
         }
+        let callee_id = self.request_instance(var r, callee, codes);
         let id = self.fresh();
         self.start(var r);
         self.put(var r, result_type);
@@ -1982,6 +2547,26 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
         let bool_id = self.bool_type(var r);
         let failed = self.load(var r, bool_id, flag);
         self.fail_when(var r, failed);
+        if dual_ret {
+            let _ = codes.pop();
+            codes.push(var scratch, 2);
+            let callee_id_b = self.request_instance(var r, callee, codes);
+            let type_b = self.coop_matrix_type(var r, true, ret_mshape_dim, 1);
+            let id_b = self.fresh();
+            self.start(var r);
+            self.put(var r, type_b);
+            self.put(var r, id_b);
+            self.put(var r, callee_id_b);
+            argument_index = 0;
+            while arguments.get(argument_index) |argument| {
+                argument_index = argument_index + 1;
+                self.put(var r, argument);
+            }
+            self.end(57);
+            self.calls.push(var r, Pair { from: caller, to: callee_id_b });
+            let dst_home = self.home_of(node.result.name);
+            self.store(var r, dst_home.second, id_b);
+        }
     }
     return null;
 }
@@ -2547,6 +3132,16 @@ fn (self: Emitter) assemble(var r: mem::Region, var out: array::Array<u32>) -> v
     if self.shuffle {
         capability(var r, var out, 65);
     }
+    if self.float16 {
+        capability(var r, var out, 9);
+    }
+    if self.coop_matrix {
+        capability(var r, var out, 5345);
+        capability(var r, var out, 6022);
+        let ext_at = begin(var r, var out);
+        text_words(var r, var out, "SPV_KHR_cooperative_matrix");
+        finish(var out, ext_at, 10);
+    }
     let import_at = begin(var r, var out);
     let glsl = self.glsl;
     word(var r, var out, glsl);
@@ -2554,7 +3149,11 @@ fn (self: Emitter) assemble(var r: mem::Region, var out: array::Array<u32>) -> v
     finish(var out, import_at, 11);
     let memory_at = begin(var r, var out);
     word(var r, var out, 5348);
-    word(var r, var out, 1);
+    if self.coop_matrix {
+        word(var r, var out, 3);
+    } else {
+        word(var r, var out, 1);
+    }
     finish(var out, memory_at, 14);
     append_words(var r, var out, entries);
     append_words(var r, var out, modes);
