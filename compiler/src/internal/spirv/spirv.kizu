@@ -384,6 +384,8 @@ fn width_of(kind: msl::Scalar) -> i64 {
         U32 => 32,
         U64 => 64,
         F32 => 32,
+        F32x4 => 128,
+        U32x4 => 128,
     };
 }
 
@@ -602,6 +604,16 @@ fn (var self: Emitter) vector2_type(var r: mem::Region) -> i64 {
     return self.simple_type(var r, 1301, 23, element, 2, 2);
 }
 
+fn (var self: Emitter) vector4_float_type(var r: mem::Region) -> i64 {
+    let element = self.float_type(var r);
+    return self.simple_type(var r, 1302, 23, element, 4, 2);
+}
+
+fn (var self: Emitter) vector4_uint_type(var r: mem::Region) -> i64 {
+    let element = self.int_type(var r, 32);
+    return self.simple_type(var r, 1303, 23, element, 4, 2);
+}
+
 fn (var self: Emitter) pointer_type(var r: mem::Region, class: i64, pointee: i64) -> i64 {
     return self.simple_type(var r, class * 4294967296 + pointee, 32, class, pointee, 2);
 }
@@ -617,6 +629,12 @@ fn (var self: Emitter) scalar_type(var r: mem::Region, kind: msl::Scalar) -> i64
     }
     if kind == msl::Scalar::F32 {
         return self.float_type(var r);
+    }
+    if kind == msl::Scalar::F32x4 {
+        return self.vector4_float_type(var r);
+    }
+    if kind == msl::Scalar::U32x4 {
+        return self.vector4_uint_type(var r);
     }
     return self.int_type(var r, width_of(kind));
 }
@@ -1247,7 +1265,8 @@ fn (var self: Emitter) assign_param_roots(
         let shape = msl::shape_named(module, param.type_name) orelse return unsupported(var r, module, ast::zero_span(),
             "a kernel parameter has type `", param.type_name);
         if shape.form == msl::Form::Value {
-            if shape.element == msl::Scalar::Bool and self.role == Role::Kernel {
+            if (shape.element == msl::Scalar::Bool or shape.element == msl::Scalar::F32x4 or shape.element == msl::Scalar::U32x4) and
+                self.role == Role::Kernel {
                 return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
             }
             continue;
@@ -2896,6 +2915,8 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         GpuSimdMatrixLoadF16 => return self.emit_coop_matrix_load(var r, module, node),
         GpuSimdMatrixMmaF16 => return self.emit_coop_matrix_mma(var r, module, node),
         GpuSimdMatrixStoreF32 => return self.emit_coop_matrix_store(var r, module, node),
+        GpuLoadPacked => return self.emit_gpu_load_packed(var r, module, node),
+        GpuStorePacked => return self.emit_gpu_store_packed(var r, module, node),
         BufferNew => {
             let root = self.root_of(result) orelse return null;
             let storage = self.root_type(var r, root);
@@ -3184,6 +3205,224 @@ fn (var self: Emitter) emit_coop_matrix_store(var r: mem::Region, module: ir::Mo
         self.put(var r, access.aligned);
     }
     self.end(4458);
+    return null;
+}
+
+fn (var self: Emitter) emit_packed_bounds_check(
+    var r: mem::Region,
+    view: ir::Name,
+    offset: i64,
+    elem_count: i64,
+    align_val: i64,
+    align_mask: i64
+) -> void {
+    let wide = self.i64_type(var r);
+    let bool_id = self.bool_type(var r);
+    let length = self.read_second(var r, view);
+    let zero = self.int_constant(var r, 64, 0);
+    let count_c = self.int_constant(var r, 64, elem_count);
+    let mask_c = self.int_constant(var r, 64, align_mask);
+    let c1 = self.op2(var r, 177, bool_id, offset, zero);
+    let c2 = self.op2(var r, 177, bool_id, length, count_c);
+    let max_off = self.op2(var r, 130, wide, length, count_c);
+    let c3 = self.op2(var r, 173, bool_id, offset, max_off);
+    let masked = self.op2(var r, 199, wide, align_val, mask_c);
+    let c4 = self.op2(var r, 171, bool_id, masked, zero);
+    let b12 = self.op2(var r, 166, bool_id, c1, c2);
+    let b123 = self.op2(var r, 166, bool_id, b12, c3);
+    let bad = self.op2(var r, 166, bool_id, b123, c4);
+    self.fail_when(var r, bad);
+    return;
+}
+
+fn (var self: Emitter) load_root_int_packed(var r: mem::Region, root: Root, base: i64, out_bits: i64) -> i64 {
+    let wide = self.i64_type(var r);
+    let elem_bits = width_of(root.element);
+    let count = out_bits / elem_bits;
+    let out_type = self.int_type(var r, out_bits);
+    var acc: i64 = 0;
+    var i: i64 = 0;
+    while i < count {
+        let ic = self.int_constant(var r, 64, i);
+        let idx = self.op2(var r, 128, wide, base, ic);
+        let access = self.root_element(var r, root, idx);
+        let raw = self.load_access(var r, access);
+        var part = self.op1(var r, 113, out_type, raw);
+        if i > 0 {
+            let shift = self.int_constant(var r, out_bits, i * elem_bits);
+            part = self.op2(var r, 196, out_type, part, shift);
+            acc = self.op2(var r, 197, out_type, acc, part);
+        } else {
+            acc = part;
+        }
+        i = i + 1;
+    }
+    return acc;
+}
+
+fn (var self: Emitter) store_root_int_packed(var r: mem::Region, root: Root, base: i64, out_bits: i64, value: i64) -> void {
+    let wide = self.i64_type(var r);
+    let elem_bits = width_of(root.element);
+    let count = out_bits / elem_bits;
+    let out_type = self.int_type(var r, out_bits);
+    let elem_type = self.scalar_type(var r, root.element);
+    var i: i64 = 0;
+    while i < count {
+        var shifted = value;
+        if i > 0 {
+            let shift = self.int_constant(var r, out_bits, i * elem_bits);
+            shifted = self.op2(var r, 194, out_type, value, shift);
+        }
+        let narrowed = self.op1(var r, 113, elem_type, shifted);
+        let ic = self.int_constant(var r, 64, i);
+        let idx = self.op2(var r, 128, wide, base, ic);
+        let access = self.root_element(var r, root, idx);
+        self.store_access(var r, access, narrowed);
+        i = i + 1;
+    }
+    return;
+}
+
+fn (var self: Emitter) emit_gpu_load_packed(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let src = node.args.get_or_panic(0);
+    let offset = self.read(var r, node.args.get_or_panic(1).name);
+    let src_shape = msl::shape_named(module, src.type_name) orelse return unsupported(var r, module, node.span,
+        "a kernel loads from a value of type `", src.type_name);
+    let dst_shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+        "a kernel loads a value of type `", node.result.type_name);
+    let wide = self.i64_type(var r);
+    let elem_bytes = width_of(src_shape.element) / 8;
+    let pack_bytes = width_of(dst_shape.element) / 8;
+    let elem_count = pack_bytes / elem_bytes;
+    if self.root_of(src.name) |root| {
+        self.emit_packed_bounds_check(var r, src.name, offset, elem_count, offset, elem_count - 1);
+        let view_off = self.read_first(var r, src.name);
+        let base = self.op2(var r, 128, wide, view_off, offset);
+        if dst_shape.element == msl::Scalar::F32x4 {
+            let a0 = self.root_element(var r, root, base);
+            let e0 = self.load_access(var r, a0);
+            let c1 = self.int_constant(var r, 64, 1);
+            let i1 = self.op2(var r, 128, wide, base, c1);
+            let a1 = self.root_element(var r, root, i1);
+            let e1 = self.load_access(var r, a1);
+            let c2 = self.int_constant(var r, 64, 2);
+            let i2 = self.op2(var r, 128, wide, base, c2);
+            let a2 = self.root_element(var r, root, i2);
+            let e2 = self.load_access(var r, a2);
+            let c3 = self.int_constant(var r, 64, 3);
+            let i3 = self.op2(var r, 128, wide, base, c3);
+            let a3 = self.root_element(var r, root, i3);
+            let e3 = self.load_access(var r, a3);
+            let vt = self.vector4_float_type(var r);
+            let vec_id = self.fresh();
+            self.start(var r);
+            self.put(var r, vt);
+            self.put(var r, vec_id);
+            self.put(var r, e0);
+            self.put(var r, e1);
+            self.put(var r, e2);
+            self.put(var r, e3);
+            self.end(80);
+            self.write(var r, node.result.name, vec_id);
+            return null;
+        }
+        if dst_shape.element == msl::Scalar::U32x4 {
+            let step = 4 / elem_bytes;
+            let w0 = self.load_root_int_packed(var r, root, base, 32);
+            let s1 = self.int_constant(var r, 64, step);
+            let b1 = self.op2(var r, 128, wide, base, s1);
+            let w1 = self.load_root_int_packed(var r, root, b1, 32);
+            let s2 = self.int_constant(var r, 64, step * 2);
+            let b2 = self.op2(var r, 128, wide, base, s2);
+            let w2 = self.load_root_int_packed(var r, root, b2, 32);
+            let s3 = self.int_constant(var r, 64, step * 3);
+            let b3 = self.op2(var r, 128, wide, base, s3);
+            let w3 = self.load_root_int_packed(var r, root, b3, 32);
+            let vt = self.vector4_uint_type(var r);
+            let vec_id = self.fresh();
+            self.start(var r);
+            self.put(var r, vt);
+            self.put(var r, vec_id);
+            self.put(var r, w0);
+            self.put(var r, w1);
+            self.put(var r, w2);
+            self.put(var r, w3);
+            self.end(80);
+            self.write(var r, node.result.name, vec_id);
+            return null;
+        }
+        let packed = self.load_root_int_packed(var r, root, base, pack_bytes * 8);
+        self.write(var r, node.result.name, packed);
+        return null;
+    }
+    let address = self.read_first(var r, src.name);
+    let scale = self.int_constant(var r, 64, elem_bytes);
+    let scaled = self.op2(var r, 132, wide, offset, scale);
+    let byte_addr = self.op2(var r, 128, wide, address, scaled);
+    self.emit_packed_bounds_check(var r, src.name, offset, elem_count, byte_addr, pack_bytes - 1);
+    let val_type = self.scalar_type(var r, dst_shape.element);
+    let ptr_type = self.pointer_type(var r, 5349, val_type);
+    let ptr = self.op1(var r, 120, ptr_type, byte_addr);
+    let loaded = self.load_access(var r, Access { pointer: ptr, element_type: val_type, aligned: pack_bytes });
+    self.write(var r, node.result.name, loaded);
+    return null;
+}
+
+fn (var self: Emitter) emit_gpu_store_packed(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let dst = node.args.get_or_panic(0);
+    let offset = self.read(var r, node.args.get_or_panic(1).name);
+    let val_arg = node.args.get_or_panic(2);
+    let dst_shape = msl::shape_named(module, dst.type_name) orelse return unsupported(var r, module, node.span,
+        "a kernel stores into a value of type `", dst.type_name);
+    let val_shape = msl::shape_named(module, val_arg.type_name) orelse return unsupported(var r, module, node.span,
+        "a kernel stores a value of type `", val_arg.type_name);
+    let value = self.read(var r, val_arg.name);
+    let wide = self.i64_type(var r);
+    let elem_bytes = width_of(dst_shape.element) / 8;
+    let pack_bytes = width_of(val_shape.element) / 8;
+    let elem_count = pack_bytes / elem_bytes;
+    if self.root_of(dst.name) |root| {
+        self.emit_packed_bounds_check(var r, dst.name, offset, elem_count, offset, elem_count - 1);
+        let view_off = self.read_first(var r, dst.name);
+        let base = self.op2(var r, 128, wide, view_off, offset);
+        if val_shape.element == msl::Scalar::F32x4 {
+            let ft = self.float_type(var r);
+            var lane: i64 = 0;
+            while lane < 4 {
+                let elem = self.op2(var r, 81, ft, value, lane);
+                let lc = self.int_constant(var r, 64, lane);
+                let idx = self.op2(var r, 128, wide, base, lc);
+                let acc = self.root_element(var r, root, idx);
+                self.store_access(var r, acc, elem);
+                lane = lane + 1;
+            }
+            return null;
+        }
+        if val_shape.element == msl::Scalar::U32x4 {
+            let ut = self.int_type(var r, 32);
+            let step = 4 / elem_bytes;
+            var lane: i64 = 0;
+            while lane < 4 {
+                let w = self.op2(var r, 81, ut, value, lane);
+                let lc = self.int_constant(var r, 64, lane * step);
+                let idx = self.op2(var r, 128, wide, base, lc);
+                self.store_root_int_packed(var r, root, idx, 32, w);
+                lane = lane + 1;
+            }
+            return null;
+        }
+        self.store_root_int_packed(var r, root, base, pack_bytes * 8, value);
+        return null;
+    }
+    let address = self.read_first(var r, dst.name);
+    let scale = self.int_constant(var r, 64, elem_bytes);
+    let scaled = self.op2(var r, 132, wide, offset, scale);
+    let byte_addr = self.op2(var r, 128, wide, address, scaled);
+    self.emit_packed_bounds_check(var r, dst.name, offset, elem_count, byte_addr, pack_bytes - 1);
+    let val_type = self.scalar_type(var r, val_shape.element);
+    let ptr_type = self.pointer_type(var r, 5349, val_type);
+    let ptr = self.op1(var r, 120, ptr_type, byte_addr);
+    self.store_access(var r, Access { pointer: ptr, element_type: val_type, aligned: pack_bytes }, value);
     return null;
 }
 
@@ -3580,6 +3819,29 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
                 self.produced = self.op1(var r, 113, half_word, packed);
                 return null;
             }
+            if module.names.is(node.immediate, "pack_half2") {
+                let pair_type = self.vector2_type(var r);
+                let word = self.int_type(var r, 32);
+                let lo = self.read(var r, node.args.get_or_panic(0).name);
+                let hi = self.read(var r, node.args.get_or_panic(1).name);
+                let pair = self.op2(var r, 80, pair_type, lo, hi);
+                let glsl = self.glsl;
+                self.produced = self.op3(var r, 12, word, glsl, 58, pair);
+                return null;
+            }
+            if module.names.is(node.immediate, "unpack_half2_lo") or module.names.is(node.immediate, "unpack_half2_hi") {
+                let float_id = self.float_type(var r);
+                let pair_type = self.vector2_type(var r);
+                let packed = self.read(var r, node.args.get_or_panic(0).name);
+                let glsl = self.glsl;
+                let pair = self.op3(var r, 12, pair_type, glsl, 62, packed);
+                var lane: i64 = 0;
+                if module.names.is(node.immediate, "unpack_half2_hi") {
+                    lane = 1;
+                }
+                self.produced = self.op2(var r, 81, float_id, pair, lane);
+                return null;
+            }
             if module.names.is(node.immediate, "pow") {
                 let float_id = self.float_type(var r);
                 let base = self.read(var r, node.args.get_or_panic(0).name);
@@ -3650,6 +3912,41 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
         Cast => return self.emit_cast(var r, module, node),
         Unary => return self.emit_unary(var r, module, node),
         Binary => return self.emit_binary(var r, module, node),
+        VectorNew => {
+            let shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel constructs a value of type `", node.result.type_name);
+            let vec_type = self.scalar_type(var r, shape.element);
+            region scratch(r) {
+                var lane_ids = array::new<i64>(var scratch);
+                var arg_index = 0;
+                while node.args.get(arg_index) |arg| {
+                    arg_index = arg_index + 1;
+                    lane_ids.push(var scratch, self.read(var r, arg.name));
+                }
+                let id = self.fresh();
+                self.start(var r);
+                self.put(var r, vec_type);
+                self.put(var r, id);
+                var lane_index = 0;
+                while lane_ids.get(lane_index) |lane_val| {
+                    lane_index = lane_index + 1;
+                    self.put(var r, lane_val);
+                }
+                self.end(80);
+                self.produced = id;
+            }
+        },
+        VectorLane => {
+            let shape = msl::shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel extracts a lane of type `", node.result.type_name);
+            let lane_type = self.scalar_type(var r, shape.element);
+            let lane_text = ir::name_text(module.names, node.immediate);
+            let lane_bytes = lane_text.as_bytes();
+            let lane = parse_integer(lane_bytes) orelse return fail(var r, module, node.span,
+                "a kernel has an invalid vector lane `", node.immediate, "`");
+            let vec_val = self.read(var r, node.args.get_or_panic(0).name);
+            self.produced = self.op2(var r, 81, lane_type, vec_val, lane);
+        },
         SliceLen => {
             self.produced = self.read_second(var r, node.args.get_or_panic(0).name);
         },
@@ -3744,7 +4041,7 @@ fn (var self: Emitter) emit_unary(var r: mem::Region, module: ir::Module, node: 
     var opcode: i64 = 0;
     if module.names.is(node.operand, "-") {
         opcode = 126;
-        if shape.element == msl::Scalar::F32 {
+        if shape.element == msl::Scalar::F32 or shape.element == msl::Scalar::F32x4 {
             opcode = 127;
         }
     }
@@ -3766,7 +4063,7 @@ fn (var self: Emitter) emit_unary(var r: mem::Region, module: ir::Module, node: 
 }
 
 fn binary_opcode(operator: []u8, kind: msl::Scalar) -> i64 {
-    let float = kind == msl::Scalar::F32;
+    let float = kind == msl::Scalar::F32 or kind == msl::Scalar::F32x4;
     let boolean = kind == msl::Scalar::Bool;
     let signed = is_signed(kind);
     if mem::equal_bytes(operator, "+") {

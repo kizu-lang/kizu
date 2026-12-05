@@ -19,6 +19,8 @@ pub enum Scalar {
     U32,
     U64,
     F32,
+    F32x4,
+    U32x4,
 }
 
 fn scalar_kind(type_name: []u8) -> ?Scalar {
@@ -52,6 +54,12 @@ fn scalar_kind(type_name: []u8) -> ?Scalar {
     if mem::equal_bytes(type_name, "f32") {
         return Scalar::F32;
     }
+    if mem::equal_bytes(type_name, "f32x4") {
+        return Scalar::F32x4;
+    }
+    if mem::equal_bytes(type_name, "u32x4") {
+        return Scalar::U32x4;
+    }
     return null;
 }
 
@@ -67,6 +75,25 @@ fn spelling(kind: Scalar) -> []u8 {
         U32 => "uint",
         U64 => "ulong",
         F32 => "float",
+        F32x4 => "float4",
+        U32x4 => "uint4",
+    };
+}
+
+fn scalar_bytes(kind: Scalar) -> i64 {
+    return match kind {
+        Bool => 1,
+        I8 => 1,
+        U8 => 1,
+        I16 => 2,
+        U16 => 2,
+        I32 => 4,
+        U32 => 4,
+        F32 => 4,
+        I64 => 8,
+        U64 => 8,
+        F32x4 => 16,
+        U32x4 => 16,
     };
 }
 
@@ -145,7 +172,7 @@ fn array_shape(text: []u8, start: i64, form: Form) -> ?Shape {
     }
     if start + 1 < length and text[start + 1] == ']' {
         let element = scalar_kind(text[start + 2..length]) orelse return null;
-        if element == Scalar::Bool {
+        if element == Scalar::Bool or element == Scalar::F32x4 or element == Scalar::U32x4 {
             return null;
         }
         return Shape { form: Form::View, element: element, count: 0 };
@@ -195,6 +222,8 @@ enum MslScalar {
     U32,
     U64,
     F32,
+    F32x4,
+    U32x4,
     SimdMatrix8x8F32,
     SimdMatrix8x8F16,
     SimdMatrix16x16F32,
@@ -219,6 +248,8 @@ fn lift_scalar(kind: Scalar) -> MslScalar {
         U32 => MslScalar::U32,
         U64 => MslScalar::U64,
         F32 => MslScalar::F32,
+        F32x4 => MslScalar::F32x4,
+        U32x4 => MslScalar::U32x4,
     };
 }
 
@@ -259,6 +290,8 @@ fn msl_spelling(kind: MslScalar) -> []u8 {
         U32 => "uint",
         U64 => "ulong",
         F32 => "float",
+        F32x4 => "float4",
+        U32x4 => "uint4",
         SimdMatrix8x8F32 => "simdgroup_float8x8",
         SimdMatrix8x8F16 => "simdgroup_half8x8",
         SimdMatrix16x16F32 => "KzSimdMatrix16x16F32",
@@ -1170,7 +1203,7 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
                 self.value(var r, result.name);
                 self.text(var r, ";");
             } else {
-                self.text(var r, "    ");
+                self.text(var r, "    alignas(16) ");
                 self.text(var r, space_spelling(space));
                 self.text(var r, " ");
                 self.text(var r, element);
@@ -1490,6 +1523,97 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.text(var r, ", ulong(");
             self.value(var r, stride.name);
             self.text(var r, "), ulong2(0, 0), false);");
+            self.end_line(var r);
+            return null;
+        },
+        GpuLoadPacked => {
+            let src = node.args.get_or_panic(0);
+            let offset = node.args.get_or_panic(1);
+            let src_shape = shape_named(module, src.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel loads from a value of type `", src.type_name);
+            let dst_shape = shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel loads a value of type `", node.result.type_name);
+            let elem_bytes = scalar_bytes(src_shape.element);
+            let pack_bytes = scalar_bytes(dst_shape.element);
+            let elem_count = pack_bytes / elem_bytes;
+            let space = self.space_of(src.name) orelse Space::Device;
+            self.text(var r, "            if (");
+            self.value(var r, offset.name);
+            self.text(var r, " < 0 || ");
+            self.view_length(var r, src.name);
+            self.text(var r, " < ");
+            self.number(var r, elem_count);
+            self.text(var r, " || ");
+            self.value(var r, offset.name);
+            self.text(var r, " > ");
+            self.view_length(var r, src.name);
+            self.text(var r, " - ");
+            self.number(var r, elem_count);
+            self.text(var r, " || (");
+            self.value(var r, offset.name);
+            self.text(var r, " & ");
+            self.number(var r, elem_count - 1);
+            self.text(var r, ") != 0) {");
+            self.end_line(var r);
+            self.emit_fail_action(var r, "                ");
+            self.line(var r, "            ", "}");
+            self.text(var r, "            ");
+            self.value(var r, result);
+            self.text(var r, " = *(const ");
+            self.text(var r, space_spelling(space));
+            self.text(var r, " ");
+            self.text(var r, spelling(dst_shape.element));
+            self.text(var r, " *)(");
+            self.view_pointer(var r, src.name);
+            self.text(var r, " + ");
+            self.value(var r, offset.name);
+            self.text(var r, ");");
+            self.end_line(var r);
+            return null;
+        },
+        GpuStorePacked => {
+            let dst = node.args.get_or_panic(0);
+            let offset = node.args.get_or_panic(1);
+            let val = node.args.get_or_panic(2);
+            let dst_shape = shape_named(module, dst.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel stores into a value of type `", dst.type_name);
+            let val_shape = shape_named(module, val.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel stores a value of type `", val.type_name);
+            let elem_bytes = scalar_bytes(dst_shape.element);
+            let pack_bytes = scalar_bytes(val_shape.element);
+            let elem_count = pack_bytes / elem_bytes;
+            let space = self.space_of(dst.name) orelse Space::Device;
+            self.text(var r, "            if (");
+            self.value(var r, offset.name);
+            self.text(var r, " < 0 || ");
+            self.view_length(var r, dst.name);
+            self.text(var r, " < ");
+            self.number(var r, elem_count);
+            self.text(var r, " || ");
+            self.value(var r, offset.name);
+            self.text(var r, " > ");
+            self.view_length(var r, dst.name);
+            self.text(var r, " - ");
+            self.number(var r, elem_count);
+            self.text(var r, " || (");
+            self.value(var r, offset.name);
+            self.text(var r, " & ");
+            self.number(var r, elem_count - 1);
+            self.text(var r, ") != 0) {");
+            self.end_line(var r);
+            self.emit_fail_action(var r, "                ");
+            self.line(var r, "            ", "}");
+            self.text(var r, "            *(");
+            self.text(var r, space_spelling(space));
+            self.text(var r, " ");
+            self.text(var r, spelling(val_shape.element));
+            self.text(var r, " *)(");
+            self.view_pointer(var r, dst.name);
+            self.text(var r, " + ");
+            self.value(var r, offset.name);
+            self.text(var r, ") = ");
+            self.value(var r, val.name);
+            self.text(var r, ";");
             self.end_line(var r);
             return null;
         },
@@ -1816,6 +1940,26 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
                 self.text(var r, "))");
                 return null;
             }
+            if module.names.is(node.immediate, "pack_half2") {
+                self.text(var r, "as_type<uint>(half2(");
+                self.value(var r, node.args.get_or_panic(0).name);
+                self.text(var r, ", ");
+                self.value(var r, node.args.get_or_panic(1).name);
+                self.text(var r, "))");
+                return null;
+            }
+            if module.names.is(node.immediate, "unpack_half2_lo") {
+                self.text(var r, "float(as_type<half2>(");
+                self.value(var r, node.args.get_or_panic(0).name);
+                self.text(var r, ").x)");
+                return null;
+            }
+            if module.names.is(node.immediate, "unpack_half2_hi") {
+                self.text(var r, "float(as_type<half2>(");
+                self.value(var r, node.args.get_or_panic(0).name);
+                self.text(var r, ").y)");
+                return null;
+            }
             self.text(var r, "metal::");
             let function = ir::name_text(module.names, node.immediate);
             self.out.append_string(var r, function);
@@ -1879,6 +2023,28 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
             self.out.append_string(var r, operator_text);
             self.text(var r, " ");
             self.value(var r, node.args.get_or_panic(1).name);
+        },
+        VectorNew => {
+            let shape = shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel constructs a value of type `", node.result.type_name);
+            self.text(var r, spelling(shape.element));
+            self.text(var r, "(");
+            var arg_index = 0;
+            while node.args.get(arg_index) |arg| {
+                if arg_index > 0 {
+                    self.text(var r, ", ");
+                }
+                arg_index = arg_index + 1;
+                self.value(var r, arg.name);
+            }
+            self.text(var r, ")");
+        },
+        VectorLane => {
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, "[");
+            let lane_text = ir::name_text(module.names, node.immediate);
+            self.out.append_string(var r, lane_text);
+            self.text(var r, "]");
         },
         SliceLen => self.view_length(var r, node.args.get_or_panic(0).name),
         SliceIndex => {
