@@ -34,7 +34,8 @@ struct TypePair {
 
 struct MatrixShape {
     dim: i64,
-    f16: bool,
+    elem: i64,
+    is_ab: bool,
     pointer: bool,
 }
 
@@ -138,6 +139,7 @@ struct Emitter {
     float16: bool,
     coop_matrix: bool,
     return_matrix_role: i64,
+    unchecked: bool,
 }
 
 fn parse_float_in(var r: mem::Region, text: []u8) -> ?f64 {
@@ -152,6 +154,15 @@ pub fn emit_in_region(
     var r: mem::Region,
     module: ir::Module,
     var out: string::String
+) -> ?diagnostic::Diagnostic {
+    return emit_in_region_opt(var r, module, var out, false);
+}
+
+pub fn emit_in_region_opt(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    unchecked: bool
 ) -> ?diagnostic::Diagnostic {
     var emitter = Emitter {
         next: 1,
@@ -233,7 +244,8 @@ pub fn emit_in_region(
         shuffle: false,
         float16: false,
         coop_matrix: false,
-        return_matrix_role: 0
+        return_matrix_role: 0,
+        unchecked: unchecked
     };
     emitter.glsl = emitter.fresh();
     var any_explicit_wg = false;
@@ -496,6 +508,16 @@ fn (var self: Emitter) int_type(var r: mem::Region, width: i64) -> i64 {
     return self.simple_type(var r, 1000 + width, 21, width, 0, 2);
 }
 
+fn (var self: Emitter) signed_int_type(var r: mem::Region, width: i64) -> i64 {
+    if width == 8 {
+        self.int8 = true;
+    }
+    if width == 16 {
+        self.int16 = true;
+    }
+    return self.simple_type(var r, 1100 + width, 21, width, 1, 2);
+}
+
 fn (var self: Emitter) float_type(var r: mem::Region) -> i64 {
     return self.simple_type(var r, 1200, 22, 32, 0, 1);
 }
@@ -507,16 +529,25 @@ fn (var self: Emitter) float16_type(var r: mem::Region) -> i64 {
 
 fn matrix_shape_of(text: []u8) -> ?MatrixShape {
     if mem::equal_bytes(text, "std::gpu::SimdMatrix8x8F32") {
-        return MatrixShape { dim: 8, f16: false, pointer: false };
+        return MatrixShape { dim: 8, elem: 0, is_ab: false, pointer: false };
     }
     if mem::equal_bytes(text, "std::gpu::SimdMatrix8x8F16") {
-        return MatrixShape { dim: 8, f16: true, pointer: false };
+        return MatrixShape { dim: 8, elem: 1, is_ab: true, pointer: false };
     }
     if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F32") {
-        return MatrixShape { dim: 16, f16: false, pointer: false };
+        return MatrixShape { dim: 16, elem: 0, is_ab: false, pointer: false };
     }
     if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F16") {
-        return MatrixShape { dim: 16, f16: true, pointer: false };
+        return MatrixShape { dim: 16, elem: 1, is_ab: true, pointer: false };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F16Acc") {
+        return MatrixShape { dim: 16, elem: 1, is_ab: false, pointer: false };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16I8") {
+        return MatrixShape { dim: 16, elem: 2, is_ab: true, pointer: false };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16I32") {
+        return MatrixShape { dim: 16, elem: 3, is_ab: false, pointer: false };
     }
     let length = mem::len(text);
     if length > 0 and text[0] == '&' {
@@ -526,16 +557,25 @@ fn matrix_shape_of(text: []u8) -> ?MatrixShape {
         }
         let inner = text[start..length];
         if mem::equal_bytes(inner, "std::gpu::SimdMatrix8x8F32") {
-            return MatrixShape { dim: 8, f16: false, pointer: true };
+            return MatrixShape { dim: 8, elem: 0, is_ab: false, pointer: true };
         }
         if mem::equal_bytes(inner, "std::gpu::SimdMatrix8x8F16") {
-            return MatrixShape { dim: 8, f16: true, pointer: true };
+            return MatrixShape { dim: 8, elem: 1, is_ab: true, pointer: true };
         }
         if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F32") {
-            return MatrixShape { dim: 16, f16: false, pointer: true };
+            return MatrixShape { dim: 16, elem: 0, is_ab: false, pointer: true };
         }
         if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F16") {
-            return MatrixShape { dim: 16, f16: true, pointer: true };
+            return MatrixShape { dim: 16, elem: 1, is_ab: true, pointer: true };
+        }
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F16Acc") {
+            return MatrixShape { dim: 16, elem: 1, is_ab: false, pointer: true };
+        }
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16I8") {
+            return MatrixShape { dim: 16, elem: 2, is_ab: true, pointer: true };
+        }
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16I32") {
+            return MatrixShape { dim: 16, elem: 3, is_ab: false, pointer: true };
         }
     }
     return null;
@@ -547,25 +587,34 @@ fn matrix_shape_named(module: ir::Module, type_name: ir::Name) -> ?MatrixShape {
     return matrix_shape_of(bytes);
 }
 
-fn (var self: Emitter) coop_matrix_type(var r: mem::Region, f16: bool, dim: i64, use_kind: i64) -> i64 {
+fn (var self: Emitter) coop_matrix_type(var r: mem::Region, elem: i64, dim: i64, use_kind: i64) -> i64 {
     self.coop_matrix = true;
-    var f16_bit: i64 = 0;
-    if f16 {
-        f16_bit = 1;
-    }
-    let key = 9007199254740992 + f16_bit * 1048576 + dim * 16 + use_kind;
+    let key = 9007199254740992 + elem * 1048576 + dim * 16 + use_kind;
     if self.types.get(key) |id| {
         return id;
     }
     var component: i64 = 0;
-    if f16 {
+    if elem == 1 {
         component = self.float16_type(var r);
+    } else if elem == 2 {
+        component = self.signed_int_type(var r, 8);
+    } else if elem == 3 {
+        component = self.signed_int_type(var r, 32);
     } else {
         component = self.float_type(var r);
     }
     let scope = self.int_constant(var r, 32, 3);
-    let rows = self.int_constant(var r, 32, dim);
-    let cols = self.int_constant(var r, 32, dim);
+    var r_dim = dim;
+    var c_dim = dim;
+    if elem == 2 {
+        if use_kind == 0 {
+            c_dim = dim * 2;
+        } else if use_kind == 1 {
+            r_dim = dim * 2;
+        }
+    }
+    let rows = self.int_constant(var r, 32, r_dim);
+    let cols = self.int_constant(var r, 32, c_dim);
     let use_id = self.int_constant(var r, 32, use_kind);
     let id = self.fresh();
     self.global_start(var r);
@@ -1097,8 +1146,8 @@ fn (var self: Emitter) emit_function(
             if mshape.pointer {
                 return unsupported(var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
             }
-            if !mshape.f16 {
-                self.return_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            if !mshape.is_ab {
+                self.return_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 2);
             } else {
                 var ret_role: i64 = 1;
                 if codes.len() > 0 {
@@ -1109,7 +1158,7 @@ fn (var self: Emitter) emit_function(
                 if ret_role == 2 {
                     use_kind = 1;
                 }
-                self.return_type = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+                self.return_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, use_kind);
             }
         } else {
             let shape = msl::shape_named(module, node.return_type) orelse return unsupported(var r, module, ast::zero_span(),
@@ -1135,8 +1184,8 @@ fn (var self: Emitter) emit_function(
         position = position + 1;
         if matrix_shape_named(module, param.type_name) |mshape| {
             var type_id: i64 = 0;
-            if !mshape.f16 {
-                type_id = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            if !mshape.is_ab {
+                type_id = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 2);
             } else {
                 var prole: i64 = 1;
                 if role == Role::Helper {
@@ -1147,7 +1196,7 @@ fn (var self: Emitter) emit_function(
                 if prole == 2 {
                     use_kind = 1;
                 }
-                type_id = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+                type_id = self.coop_matrix_type(var r, mshape.elem, mshape.dim, use_kind);
             }
             let param_key = self.key(param.name);
             let _ = self.value_types.put(var r, param_key, TypePair { first_type: type_id, second_type: 0 });
@@ -1255,7 +1304,7 @@ fn (var self: Emitter) assign_param_roots(
             if self.role == Role::Kernel or mshape.pointer {
                 return unsupported(var r, module, ast::zero_span(), "a kernel parameter has type `", param.type_name);
             }
-            if mshape.f16 {
+            if mshape.is_ab {
                 let role_code = codes.get_or_panic(view_position);
                 self.add_matrix_role(var r, param.name, role_code);
                 view_position = view_position + 1;
@@ -1361,7 +1410,9 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
         },
         Call => {
             if (module.names.is(node.operand, "std::gpu::simd_matrix_mma_f16") or
-                module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16")) and node.args.len() >= 3 {
+                module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16") or
+                module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16_acc16") or
+                module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_i8")) and node.args.len() >= 3 {
                 self.add_matrix_role(var r, node.args.get_or_panic(1).name, 1);
                 self.add_matrix_role(var r, node.args.get_or_panic(2).name, 2);
             }
@@ -1378,7 +1429,7 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
         },
         RefLoad => {
             if matrix_shape_named(module, node.result.type_name) |mshape| {
-                if mshape.f16 {
+                if mshape.is_ab {
                     let role = self.matrix_role(result);
                     if role > 0 {
                         self.add_matrix_role(var r, node.args.get_or_panic(0).name, role);
@@ -1400,7 +1451,7 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
                 let pointer = node.args.get_or_panic(0).name;
                 let stored = node.args.get_or_panic(1);
                 if matrix_shape_named(module, stored.type_name) |mshape| {
-                    if mshape.f16 {
+                    if mshape.is_ab {
                         let role = self.matrix_role(pointer);
                         if role > 0 {
                             self.add_matrix_role(var r, stored.name, role);
@@ -1412,7 +1463,7 @@ fn (var self: Emitter) study_root(var r: mem::Region, module: ir::Module, node: 
         LocalSlot => {
             let source = node.args.get_or_panic(0);
             if matrix_shape_named(module, source.type_name) |mshape| {
-                if mshape.f16 {
+                if mshape.is_ab {
                     let role = self.matrix_role(result);
                     if role > 0 {
                         self.add_matrix_role(var r, source.name, role);
@@ -1710,8 +1761,8 @@ fn (var self: Emitter) declare_values(var r: mem::Region, module: ir::Module, no
 fn (var self: Emitter) declare_matrix(var r: mem::Region, node: ir::InstrNode, mshape: MatrixShape) -> void {
     let key = self.key(node.result.name);
     let need_home = mshape.pointer or self.escaped.contains(key);
-    if !mshape.f16 {
-        let type_id = self.coop_matrix_type(var r, false, mshape.dim, 2);
+    if !mshape.is_ab {
+        let type_id = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 2);
         let _ = self.value_types.put(var r, key, TypePair { first_type: type_id, second_type: 0 });
         if need_home {
             let variable = self.function_variable(var r, type_id);
@@ -1721,8 +1772,8 @@ fn (var self: Emitter) declare_matrix(var r: mem::Region, node: ir::InstrNode, m
     }
     let role = self.matrix_role(node.result.name);
     if role == 3 {
-        let type_a = self.coop_matrix_type(var r, true, mshape.dim, 0);
-        let type_b = self.coop_matrix_type(var r, true, mshape.dim, 1);
+        let type_a = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 0);
+        let type_b = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 1);
         let _ = self.value_types.put(var r, key, TypePair { first_type: type_a, second_type: type_b });
         if need_home {
             let first = self.function_variable(var r, type_a);
@@ -1735,7 +1786,7 @@ fn (var self: Emitter) declare_matrix(var r: mem::Region, node: ir::InstrNode, m
     if role == 2 {
         use_kind = 1;
     }
-    let type_id = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+    let type_id = self.coop_matrix_type(var r, mshape.elem, mshape.dim, use_kind);
     let _ = self.value_types.put(var r, key, TypePair { first_type: type_id, second_type: 0 });
     if need_home {
         let variable = self.function_variable(var r, type_id);
@@ -2888,6 +2939,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
     }
     match node.op {
         CondFail => {
+            if self.unchecked {
+                return null;
+            }
             let condition = self.read(var r, node.args.get_or_panic(0).name);
             self.fail_when(var r, condition);
             return null;
@@ -2907,7 +2961,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
         GpuSimdMatrixZeroF32 => {
             let mshape = matrix_shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
                 "a kernel computes a value of type `", node.result.type_name);
-            let mat_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            let mat_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 2);
             let zero = self.null_constant(var r, mat_type);
             self.write(var r, result, zero);
             return null;
@@ -3049,21 +3103,36 @@ fn (var self: Emitter) emit_matrix_bounds_check(
     stride: i64,
     dim: i64
 ) -> void {
+    self.emit_matrix_bounds_check_rect(var r, view, offset, stride, dim, dim);
+    return;
+}
+
+fn (var self: Emitter) emit_matrix_bounds_check_rect(
+    var r: mem::Region,
+    view: ir::Name,
+    offset: i64,
+    stride: i64,
+    rows: i64,
+    cols: i64
+) -> void {
+    if self.unchecked {
+        return;
+    }
     let wide = self.i64_type(var r);
     let bool_id = self.bool_type(var r);
     let length = self.read_second(var r, view);
     let zero = self.int_constant(var r, 64, 0);
-    let dim_c = self.int_constant(var r, 64, dim);
-    let dm1_c = self.int_constant(var r, 64, dim - 1);
-    let max_safe_c = self.int_constant(var r, 64, 9223372036854775807 / (dim - 1));
+    let cols_c = self.int_constant(var r, 64, cols);
+    let rm1_c = self.int_constant(var r, 64, rows - 1);
+    let max_safe_c = self.int_constant(var r, 64, 9223372036854775807 / (rows - 1));
     let c1 = self.op2(var r, 177, bool_id, offset, zero);
-    let c2 = self.op2(var r, 177, bool_id, stride, dim_c);
+    let c2 = self.op2(var r, 177, bool_id, stride, cols_c);
     let c2b = self.op2(var r, 173, bool_id, stride, max_safe_c);
-    let c3 = self.op2(var r, 177, bool_id, length, dim_c);
-    let max_off = self.op2(var r, 130, wide, length, dim_c);
+    let c3 = self.op2(var r, 177, bool_id, length, cols_c);
+    let max_off = self.op2(var r, 130, wide, length, cols_c);
     let c4 = self.op2(var r, 173, bool_id, offset, max_off);
     let rem = self.op2(var r, 130, wide, max_off, offset);
-    let span = self.op2(var r, 132, wide, dm1_c, stride);
+    let span = self.op2(var r, 132, wide, rm1_c, stride);
     let c5 = self.op2(var r, 173, bool_id, span, rem);
     let b12 = self.op2(var r, 166, bool_id, c1, c2);
     let b12b = self.op2(var r, 166, bool_id, b12, c2b);
@@ -3148,8 +3217,21 @@ fn (var self: Emitter) emit_coop_matrix_load(var r: mem::Region, module: ir::Mod
                 "` load requires device or workgroup memory");
         }
     }
-    self.emit_matrix_bounds_check(var r, src.name, offset, stride, mshape.dim);
-    let access = self.element_access(var r, src.name, msl::Scalar::U16, offset);
+    let src_is_i32 = module.names.is(src.type_name, "[]i32");
+    if src_is_i32 {
+        self.emit_matrix_bounds_check_rect(var r, src.name, offset, stride, mshape.dim, 8);
+    } else if mshape.elem == 2 {
+        self.emit_matrix_bounds_check_rect(var r, src.name, offset, stride, mshape.dim, mshape.dim * 2);
+    } else {
+        self.emit_matrix_bounds_check(var r, src.name, offset, stride, mshape.dim);
+    }
+    var elem_scalar = msl::Scalar::U16;
+    if src_is_i32 {
+        elem_scalar = msl::Scalar::I32;
+    } else if mshape.elem == 2 {
+        elem_scalar = msl::Scalar::U8;
+    }
+    let access = self.element_access(var r, src.name, elem_scalar, offset);
     let word_type = self.int_type(var r, 32);
     let stride32 = self.op1(var r, 113, word_type, stride);
     let vtype = self.value_type_of(node.result.name);
@@ -3173,8 +3255,21 @@ fn (var self: Emitter) emit_coop_matrix_mma(var r: mem::Region, module: ir::Modu
     let acc_val = self.read(var r, acc.name);
     let a_val = self.read_matrix(var r, left.name, 0);
     let b_val = self.read_matrix(var r, right.name, 1);
-    let mat_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
-    let id = self.op3(var r, 4459, mat_type, a_val, b_val, acc_val);
+    let mat_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 2);
+    var id: i64 = 0;
+    if mshape.elem == 3 {
+        id = self.fresh();
+        self.start(var r);
+        self.put(var r, mat_type);
+        self.put(var r, id);
+        self.put(var r, a_val);
+        self.put(var r, b_val);
+        self.put(var r, acc_val);
+        self.put(var r, 15);
+        self.end(4459);
+    } else {
+        id = self.op3(var r, 4459, mat_type, a_val, b_val, acc_val);
+    }
     self.write(var r, node.result.name, id);
     return null;
 }
@@ -3193,7 +3288,13 @@ fn (var self: Emitter) emit_coop_matrix_store(var r: mem::Region, module: ir::Mo
         }
     }
     self.emit_matrix_bounds_check(var r, dst.name, offset, stride, mshape.dim);
-    let access = self.element_access(var r, dst.name, msl::Scalar::F32, offset);
+    var dst_scalar = msl::Scalar::F32;
+    if mshape.elem == 1 {
+        dst_scalar = msl::Scalar::U16;
+    } else if mshape.elem == 3 {
+        dst_scalar = msl::Scalar::I32;
+    }
+    let access = self.element_access(var r, dst.name, dst_scalar, offset);
     let acc_val = self.read(var r, acc.name);
     let word_type = self.int_type(var r, 32);
     let stride32 = self.op1(var r, 113, word_type, stride);
@@ -3219,6 +3320,9 @@ fn (var self: Emitter) emit_packed_bounds_check(
     align_val: i64,
     align_mask: i64
 ) -> void {
+    if self.unchecked {
+        return;
+    }
     let wide = self.i64_type(var r);
     let bool_id = self.bool_type(var r);
     let length = self.read_second(var r, view);
@@ -3250,7 +3354,10 @@ fn (var self: Emitter) load_root_int_packed(var r: mem::Region, root: Root, base
         let idx = self.op2(var r, 128, wide, base, ic);
         let access = self.root_element(var r, root, idx);
         let raw = self.load_access(var r, access);
-        var part = self.op1(var r, 113, out_type, raw);
+        var part = raw;
+        if elem_bits != out_bits {
+            part = self.op1(var r, 113, out_type, raw);
+        }
         if i > 0 {
             let shift = self.int_constant(var r, out_bits, i * elem_bits);
             part = self.op2(var r, 196, out_type, part, shift);
@@ -3276,7 +3383,10 @@ fn (var self: Emitter) store_root_int_packed(var r: mem::Region, root: Root, bas
             let shift = self.int_constant(var r, out_bits, i * elem_bits);
             shifted = self.op2(var r, 194, out_type, value, shift);
         }
-        let narrowed = self.op1(var r, 113, elem_type, shifted);
+        var narrowed = shifted;
+        if elem_bits != out_bits {
+            narrowed = self.op1(var r, 113, elem_type, shifted);
+        }
         let ic = self.int_constant(var r, 64, i);
         let idx = self.op2(var r, 128, wide, base, ic);
         let access = self.root_element(var r, root, idx);
@@ -3504,13 +3614,15 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
                 if mshape.pointer {
                     return unsupported(var r, module, node.span, "a kernel passes a value of type `", arg.type_name);
                 }
-                if !mshape.f16 {
+                if !mshape.is_ab {
                     arguments.push(var scratch, self.read(var r, arg.name));
                     continue;
                 }
                 var role_code: i64 = 1;
                 if (module.names.is(node.operand, "std::gpu::simd_matrix_mma_f16") or
-                    module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16")) and arg_pos == 2 {
+                    module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16") or
+                    module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_f16_acc16") or
+                    module.names.is(node.operand, "std::gpu::simd_matrix_16x16_mma_i8")) and arg_pos == 2 {
                     role_code = 2;
                 } else if self.matrix_role(arg.name) == 2 {
                     role_code = 2;
@@ -3542,6 +3654,7 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
         }
         var dual_ret = false;
         var ret_mshape_dim: i64 = 0;
+        var ret_mshape_elem: i64 = 0;
         var result_type: i64 = 0;
         if module.names.is(callee_node.return_type, "void") {
             result_type = self.void_type(var r);
@@ -3549,15 +3662,16 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             if mshape.pointer {
                 return unsupported(var r, module, node.span, "a kernel calls a function returning `", callee_node.return_type);
             }
-            if !mshape.f16 {
-                result_type = self.coop_matrix_type(var r, false, mshape.dim, 2);
+            if !mshape.is_ab {
+                result_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 2);
             } else {
                 let res_role = self.matrix_role(node.result.name);
                 if res_role == 3 {
                     dual_ret = true;
                     ret_mshape_dim = mshape.dim;
+                    ret_mshape_elem = mshape.elem;
                     codes.push(var scratch, 1);
-                    result_type = self.coop_matrix_type(var r, true, mshape.dim, 0);
+                    result_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, 0);
                 } else {
                     var rcode: i64 = 1;
                     var use_kind: i64 = 0;
@@ -3566,7 +3680,7 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
                         use_kind = 1;
                     }
                     codes.push(var scratch, rcode);
-                    result_type = self.coop_matrix_type(var r, true, mshape.dim, use_kind);
+                    result_type = self.coop_matrix_type(var r, mshape.elem, mshape.dim, use_kind);
                 }
             }
         } else {
@@ -3591,15 +3705,17 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
         if !ir::is_empty(node.result.name) and !module.names.is(node.result.type_name, "void") {
             self.write(var r, node.result.name, id);
         }
-        let flag = self.failed_flag(var r);
-        let bool_id = self.bool_type(var r);
-        let failed = self.load(var r, bool_id, flag);
-        self.fail_when(var r, failed);
+        if !self.unchecked {
+            let flag = self.failed_flag(var r);
+            let bool_id = self.bool_type(var r);
+            let failed = self.load(var r, bool_id, flag);
+            self.fail_when(var r, failed);
+        }
         if dual_ret {
             let _ = codes.pop();
             codes.push(var scratch, 2);
             let callee_id_b = self.request_instance(var r, callee, codes);
-            let type_b = self.coop_matrix_type(var r, true, ret_mshape_dim, 1);
+            let type_b = self.coop_matrix_type(var r, ret_mshape_elem, ret_mshape_dim, 1);
             let id_b = self.fresh();
             self.start(var r);
             self.put(var r, type_b);
