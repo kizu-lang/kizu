@@ -2,6 +2,7 @@ import std::array;
 import std::float;
 import std::math;
 import std::mem;
+import std::string;
 import std::testing;
 
 extern "c" fn malloc(size: usize) -> ptr<u8>
@@ -652,4 +653,246 @@ test "byte count and scan handle 256-bit multi-chunk buffers exceeding 7680 byte
     testing::expect_equal<i64>(want, count_eq_u8(view, 0x7E));
     testing::expect_equal<i64>(8200 - want, count_ne_u8(view, 0x7E));
     testing::expect_equal<i64>(8191, index_of_u8(view, 0x99));
+}
+
+fn offset_axpy_f64(var c: []f64, b: []f64, ci: i64, bk: i64, n: i64, aik: f64) -> void {
+    var j: i64 = 0;
+    while j < n {
+        c[ci + j] = c[ci + j] + aik * b[bk + j];
+        j = j + 1;
+    }
+    return;
+}
+
+fn conditional_store_i32(var dst: []i32, src: []i32, lo: i32, hi: i32, a: i32, b: i32, c: i32) -> void {
+    for 0..mem::count<i32>(dst) |i| {
+        let v = src[i];
+        if v < lo {
+            dst[i] = a;
+        } else if v > hi {
+            dst[i] = b;
+        } else {
+            dst[i] = c;
+        }
+    }
+    return;
+}
+
+fn conditional_store_i64(var dst: []i64, src: []i64, target: i64, rep: i64) -> void {
+    for 0..mem::count<i64>(dst) |i| {
+        let v = src[i];
+        if v == target {
+            dst[i] = rep;
+        } else {
+            dst[i] = v;
+        }
+    }
+    return;
+}
+
+fn widen_stencil_sqrt_clamp(src: []u8, var dst: []u8, row_up: i64, row_mid: i64, row_dn: i64, w: i64) -> void {
+    var x: i64 = 1;
+    while x < w - 1 {
+        let p00 = cast<i32>(src[row_up + x - 1]);
+        let p01 = cast<i32>(src[row_up + x]);
+        let p02 = cast<i32>(src[row_up + x + 1]);
+        let p10 = cast<i32>(src[row_mid + x - 1]);
+        let p12 = cast<i32>(src[row_mid + x + 1]);
+        let p20 = cast<i32>(src[row_dn + x - 1]);
+        let p21 = cast<i32>(src[row_dn + x]);
+        let p22 = cast<i32>(src[row_dn + x + 1]);
+        let gx = -p00 + p02 - 2 * p10 + 2 * p12 - p20 + p22;
+        let gy = -p00 - 2 * p01 - p02 + p20 + 2 * p21 + p22;
+        let sq = cast<f64>(gx * gx + gy * gy);
+        var mag = cast<i32>(math::sqrt<f64>(sq));
+        if mag > 255 {
+            mag = 255;
+        }
+        dst[row_mid + x] = cast<u8>(mag);
+        x = x + 1;
+    }
+    return;
+}
+
+fn widen_negative_trunc_u8(src: []u8, var dst: []u8, bias: i32) -> void {
+    for 0..mem::len(dst) |i| {
+        let v = cast<i32>(src[i]) - bias;
+        dst[i] = cast<u8>(v);
+    }
+    return;
+}
+
+fn hist_u8_counts(src: []u8, var hist: []u64) -> void {
+    for 0..mem::len(src) |i| {
+        let b = cast<i64>(src[i]);
+        hist[b] = hist[b] + 1;
+    }
+    return;
+}
+
+test "offset f64 axpy preserves strict IEEE-754 parity and handles overlapping slices" {
+    region r(mem::page_backing()) {
+        var b_arr = array::new<f64>(var r);
+        var c_arr = array::new<f64>(var r);
+        var ref_arr = array::new<f64>(var r);
+        for 0..96 |i| {
+            b_arr.push(var r, cast<f64>(i) * 0.125 + 1.0 + float::from_bits(0x3CB0000000000000));
+            let init = cast<f64>(96 - i) * 0.25 - 3.5;
+            c_arr.push(var r, init);
+            ref_arr.push(var r, init);
+        }
+        let b = b_arr.as_slice();
+        var c = c_arr.as_mut_slice();
+        var ref_s = ref_arr.as_mut_slice();
+        let scale = 1.0 + float::from_bits(0x3CB0000000000000);
+        for 0..68 |n| {
+            let ci = 7;
+            let bk = 13;
+            offset_axpy_f64(var c, b, ci, bk, n, scale);
+            for 0..n |j| {
+                let prod = scale * b[bk + j];
+                ref_s[ci + j] = ref_s[ci + j] + prod;
+                testing::expect_equal<u64>(float::bits(ref_s[ci + j]), float::bits(c[ci + j]));
+            }
+        }
+    }
+    let raw = unsafe malloc(cast<usize>(64 * 8));
+    let ptr_f = unsafe cast<ptr<f64>>(raw);
+    let buf = unsafe mut_view_from_ptr(ptr_f, 64);
+    for 0..64 |i| {
+        buf[i] = cast<f64>(i + 1);
+    }
+    let src_alias = unsafe view_from_ptr(ptr_f, 64);
+    var dst_alias = unsafe mut_view_from_ptr(ptr_f, 64);
+    offset_axpy_f64(var dst_alias, src_alias, 1, 0, 35, 2.0);
+    var expected: [64]f64 = [64]f64{};
+    for 0..64 |i| {
+        expected[i] = cast<f64>(i + 1);
+    }
+    for 0..35 |j| {
+        expected[1 + j] = expected[1 + j] + 2.0 * expected[j];
+    }
+    for 0..64 |i| {
+        testing::expect_equal<u64>(float::bits(expected[i]), float::bits(buf[i]));
+    }
+    unsafe free(raw);
+}
+
+test "conditional store sinking and 4-acc reductions match scalar across all lengths" {
+    region r(mem::page_backing()) {
+        for 0..145 |n| {
+            region inner(r) {
+                var u8_src = string::new(var inner);
+                var u8_dst = string::new(var inner);
+                var i32_src = array::new<i32>(var inner);
+                var i32_dst = array::new<i32>(var inner);
+                var i64_src = array::new<i64>(var inner);
+                var i64_dst = array::new<i64>(var inner);
+                for 0..n |i| {
+                    u8_src.append_byte(var inner, cast<u8>((i * 17) & 255));
+                    u8_dst.append_byte(var inner, 0);
+                    i32_src.push(var inner, cast<i32>((i % 11) - 5));
+                    i32_dst.push(var inner, 0);
+                    i64_src.push(var inner, (i % 7) - 3);
+                    i64_dst.push(var inner, 0);
+                }
+                let us = u8_src.as_bytes();
+                var ud = u8_dst.as_mut_bytes();
+                let s32 = i32_src.as_slice();
+                var d32 = i32_dst.as_mut_slice();
+                let s64 = i64_src.as_slice();
+                var d64 = i64_dst.as_mut_slice();
+                replace_u8_slice(var ud, us, 0, 99);
+                for 0..n |i| {
+                    let want = if us[i] == 0 { cast<u8>(99) } else { us[i] };
+                    testing::expect_equal<u8>(want, ud[i]);
+                }
+                conditional_store_i32(var d32, s32, -2, 2, -100, 100, 7);
+                for 0..n |i| {
+                    let want: i32 = if s32[i] < -2 { -100 } else if s32[i] > 2 { 100 } else { 7 };
+                    testing::expect_equal<i32>(want, d32[i]);
+                }
+                conditional_store_i64(var d64, s64, 0, 424242);
+                for 0..n |i| {
+                    let want = if s64[i] == 0 { 424242 } else { s64[i] };
+                    testing::expect_equal<i64>(want, d64[i]);
+                }
+                var want32: i32 = 0;
+                var want64: i64 = 17;
+                var wantu8: i64 = 0;
+                for 0..n |i| {
+                    want32 = want32 + s32[i];
+                    want64 = want64 + s64[i];
+                    wantu8 = wantu8 + cast<i64>(us[i]);
+                }
+                testing::expect_equal<i32>(want32, sum_i32_slice(s32));
+                testing::expect_equal<i64>(want64, sum_i64_slice(s64));
+                testing::expect_equal<i64>(wantu8, widen_sum_u8_to_i64(us));
+            }
+        }
+    }
+}
+
+test "widening stencil sqrt clamp narrowing truncation and bounded histogram match scalar" {
+    region r(mem::page_backing()) {
+        let w: i64 = 75;
+        let h: i64 = 5;
+        var src_arr = string::new(var r);
+        var dst_arr = string::new(var r);
+        var hist_arr = array::new<u64>(var r);
+        for 0..(w * h) |i| {
+            let px = cast<u8>(((i * 37 + (i / w) * 71) ^ (i * 13)) & 255);
+            src_arr.append_byte(var r, px);
+            dst_arr.append_byte(var r, 0);
+        }
+        for 0..256 |_| {
+            hist_arr.push(var r, 0);
+        }
+        let src = src_arr.as_bytes();
+        var dst = dst_arr.as_mut_bytes();
+        for 1..(h - 1) |y| {
+            widen_stencil_sqrt_clamp(src, var dst, (y - 1) * w, y * w, (y + 1) * w, w);
+            for 1..(w - 1) |x| {
+                let p00 = cast<i32>(src[(y - 1) * w + x - 1]);
+                let p01 = cast<i32>(src[(y - 1) * w + x]);
+                let p02 = cast<i32>(src[(y - 1) * w + x + 1]);
+                let p10 = cast<i32>(src[y * w + x - 1]);
+                let p12 = cast<i32>(src[y * w + x + 1]);
+                let p20 = cast<i32>(src[(y + 1) * w + x - 1]);
+                let p21 = cast<i32>(src[(y + 1) * w + x]);
+                let p22 = cast<i32>(src[(y + 1) * w + x + 1]);
+                let gx = -p00 + p02 - 2 * p10 + 2 * p12 - p20 + p22;
+                let gy = -p00 - 2 * p01 - p02 + p20 + 2 * p21 + p22;
+                var mag = cast<i32>(math::sqrt<f64>(cast<f64>(gx * gx + gy * gy)));
+                if mag > 255 {
+                    mag = 255;
+                }
+                testing::expect_equal<u8>(cast<u8>(mag), dst[y * w + x]);
+            }
+        }
+        var hist = hist_arr.as_mut_slice();
+        hist_u8_counts(dst, var hist);
+        var want_hist = [256]u64{};
+        for 0..mem::len(dst) |i| {
+            let b = cast<i64>(dst[i]);
+            want_hist[b] = want_hist[b] + 1;
+        }
+        for 0..256 |i| {
+            testing::expect_equal<u64>(want_hist[i], hist[i]);
+        }
+
+        var trunc_in = string::new(var r);
+        var trunc_out = string::new(var r);
+        for 0..37 |i| {
+            trunc_in.append_byte(var r, cast<u8>(i));
+            trunc_out.append_byte(var r, 0);
+        }
+        let tin = trunc_in.as_bytes();
+        var td = trunc_out.as_mut_bytes();
+        widen_negative_trunc_u8(tin, var td, 10);
+        for 0..37 |i| {
+            let want = cast<u8>(cast<i32>(i) - 10);
+            testing::expect_equal<u8>(want, td[i]);
+        }
+    }
 }
