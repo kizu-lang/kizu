@@ -323,3 +323,157 @@ test "emit native packed call stress fixture on request" {
         }
     }
 }
+
+fn count_vzeroupper(bytes: []u8) -> i64 {
+    var count = 0;
+    let n = mem::len(bytes);
+    var i = 0;
+    while i + 2 < n {
+        if bytes[i] == 0xC5 and bytes[i + 1] == 0xF8 and bytes[i + 2] == 0x77 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn check_ymm_call_spills_and_vzeroupper(var mem_r: mem::Region, arch: Arch, format: Format) -> void {
+    var func = new_function(var mem_r);
+    var values = array::new<i64>(var mem_r);
+    let block = func.add_block(var mem_r);
+    for 0..16 |index| {
+        let scalar = func.new_vreg();
+        func.emit(var mem_r, block, packed_test_imm(scalar, 100 + index));
+        let reg = func.new_ymm(var mem_r);
+        var splat = blank(MOp::PackedSplat);
+        splat.rd = reg;
+        splat.rn = scalar;
+        splat.width = 4;
+        splat.vec = 32;
+        func.emit(var mem_r, block, splat);
+        values.push(var mem_r, reg);
+    }
+    var syms = new_sym_table(var mem_r);
+    let callee = syms.intern(var mem_r, "_kz_ymm_callee");
+    var call = blank(MOp::Call);
+    call.sym = callee;
+    func.calls = true;
+    func.emit(var mem_r, block, call);
+    var acc = values.get_or_panic(0);
+    for 1..values.len() |index| {
+        let next = func.new_ymm(var mem_r);
+        var add = blank(MOp::PackedIBin);
+        add.rd = next;
+        add.rn = acc;
+        add.rm = values.get_or_panic(index);
+        add.width = 4;
+        add.vec = 32;
+        add.imm = packed_add();
+        func.emit(var mem_r, block, add);
+        acc = next;
+    }
+    let reduced = func.new_vreg();
+    var red = blank(MOp::PackedReduce);
+    red.rd = reduced;
+    red.rn = acc;
+    red.width = 4;
+    red.vec = 32;
+    red.imm = 0;
+    red.signed = true;
+    func.emit(var mem_r, block, red);
+    var st = blank(MOp::PackedStore);
+    st.rd = acc;
+    st.rn = 0;
+    st.imm = 0;
+    st.width = 32;
+    func.emit(var mem_r, block, st);
+    func.emit(var mem_r, block, packed_test_store(reduced, 0, 32, 8));
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate_for_frame(var mem_r, var func, arch, empty_sym(), true, false, true, true);
+    var ymm_slots = 0;
+    for 0..func.slots.len() |index| {
+        let slot = func.slots.get_or_panic(index);
+        if slot.size == 32 {
+            testing::expect_equal<i64>(16, slot.align);
+            ymm_slots = ymm_slots + 1;
+        }
+    }
+    testing::expect(ymm_slots >= 16);
+    var ymm_reloads = 0;
+    var ymm_stores = 0;
+    for 0..func.blocks.len() |id| {
+        if func.blocks.at(id) |body| {
+            for 0..body.insts.len() |index| {
+                let inst = body.insts.get_or_panic(index);
+                if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.rn != reg_frame() or inst.slot < 0 {
+                    continue;
+                }
+                if func.slots.get_or_panic(inst.slot).size != 32 {
+                    continue;
+                }
+                testing::expect_equal<i64>(32, inst.width);
+                testing::expect(is_float_reg(inst.rd));
+                if inst.op == MOp::Load {
+                    ymm_reloads = ymm_reloads + 1;
+                } else {
+                    ymm_stores = ymm_stores + 1;
+                }
+            }
+        }
+    }
+    testing::expect(ymm_reloads >= 16);
+    testing::expect(ymm_stores >= 16);
+    var out = new_out(var mem_r, format);
+    out.cpu = Cpu::X86_64V3;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let fn_sym = syms.intern(var mem_r, "_kz_ymm_test");
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    if out.obj.sections.at(0) |section| {
+        with section.bytes.as_bytes() |code| {
+            testing::expect(count_vzeroupper(code) >= 2);
+        }
+    }
+    return;
+}
+
+test "avx2 ymm vectors spill 32 bytes across calls and emit vzeroupper on sysv and windows" {
+    region mem_r(mem::page_backing()) {
+        check_ymm_call_spills_and_vzeroupper(var mem_r, Arch::Amd64, Format::Elf);
+        check_ymm_call_spills_and_vzeroupper(var mem_r, Arch::Amd64Windows, Format::Coff);
+    }
+}
+
+test "avx2 non-ymm function emits no vzeroupper" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let block = func.add_block(var mem_r);
+        let x = func.new_vreg();
+        func.emit(var mem_r, block, packed_test_imm(x, 42));
+        var ret_mov = blank(MOp::Mov);
+        ret_mov.rd = 0;
+        ret_mov.rn = x;
+        func.emit(var mem_r, block, ret_mov);
+        func.ret_words = 1;
+        func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let allocation = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), true, false, true, true);
+        var syms = new_sym_table(var mem_r);
+        var out = new_out(var mem_r, Format::Elf);
+        out.cpu = Cpu::X86_64V3;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let fn_sym = syms.intern(var mem_r, "_kz_scalar_v3");
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            with section.bytes.as_bytes() |code| {
+                testing::expect_equal<i64>(0, count_vzeroupper(code));
+            }
+        }
+    }
+}

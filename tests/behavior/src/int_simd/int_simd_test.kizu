@@ -1,4 +1,6 @@
 import std::array;
+import std::float;
+import std::math;
 import std::mem;
 import std::testing;
 
@@ -516,4 +518,138 @@ test "vector values remain intact across calls and explicit integer simd works" 
     let qdiff = q1 - q2;
     testing::expect_equal<i64>(999999999993, qdiff[0]);
     testing::expect_equal<i64>(-500000000009, qdiff[1]);
+}
+
+fn saxpy_f64_slices(var dst: []f64, x: []f64, y: []f64, a: f64) -> void {
+    let n = mem::count<f64>(dst);
+    for 0..n |i| {
+        dst[i] = a * x[i] + y[i];
+    }
+    return;
+}
+
+fn elem_f64_ops(var dst: []f64, a: []f64, b: []f64) -> void {
+    let n = mem::count<f64>(dst);
+    for 0..n |i| {
+        dst[i] = math::sqrt<f64>(a[i] * a[i] + b[i]) - (-b[i]) / (a[i] + 2.0);
+    }
+    return;
+}
+
+fn dot_f64_slices(a: []f64, b: []f64) -> f64 {
+    var acc: f64 = 0.0;
+    let n = mem::count<f64>(a);
+    for 0..n |i| {
+        acc = acc + a[i] * b[i];
+    }
+    return acc;
+}
+
+fn var_shift_i64(x: i64, s: i64) -> i64 {
+    return (x << s) ^ (x >> s);
+}
+
+fn var_shift_u64(x: u64, s: u64) -> u64 {
+    return (x << s) ^ (x >> s);
+}
+
+test "f64 elementwise map, dot, aliasing, explicit fma, rounding, and bmi2 shifts" {
+    let lengths = [19]i64{ 0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 97, 130 };
+    let raw_d = unsafe malloc(1100);
+    let ptr_d = unsafe cast<ptr<f64>>(raw_d);
+    region r(mem::page_backing()) {
+        var a_arr = array::new<f64>(var r);
+        var b_arr = array::new<f64>(var r);
+        for 0..136 |i| {
+            let fi = cast<f64>(i);
+            a_arr.push(var r, 1.25 + fi * 0.375);
+            b_arr.push(var r, 0.5 + cast<f64>((i * 7) % 19) * 0.125);
+        }
+        let a_all = a_arr.as_slice();
+        let b_all = b_arr.as_slice();
+        for 0..19 |li| {
+            let n = lengths[li];
+            let a = a_all[0..n];
+            let b = b_all[0..n];
+            let d = unsafe mut_view_from_ptr(ptr_d, n);
+            saxpy_f64_slices(var d, a, b, 2.75);
+            var want_dot: f64 = 0.0;
+            for 0..n |i| {
+                let want = 2.75 * a[i] + b[i];
+                testing::expect_equal<u64>(float::bits(want), float::bits(d[i]));
+                want_dot = want_dot + a[i] * b[i];
+            }
+            let got_dot = dot_f64_slices(a, b);
+            testing::expect_equal<u64>(float::bits(want_dot), float::bits(got_dot));
+            elem_f64_ops(var d, a, b);
+            for 0..n |i| {
+                let want = math::sqrt<f64>(a[i] * a[i] + b[i]) - (-b[i]) / (a[i] + 2.0);
+                testing::expect_equal<u64>(float::bits(want), float::bits(d[i]));
+            }
+        }
+        let unaligned_a = a_all[1..66];
+        let unaligned_b = b_all[3..68];
+        let unaligned_d = unsafe mut_view_from_ptr(ptr_d, 65);
+        saxpy_f64_slices(var unaligned_d, unaligned_a, unaligned_b, -1.5);
+        for 0..65 |i| {
+            let want = -1.5 * unaligned_a[i] + unaligned_b[i];
+            testing::expect_equal<u64>(float::bits(want), float::bits(unaligned_d[i]));
+        }
+    }
+    let overlap_buf = unsafe mut_view_from_ptr(ptr_d, 34);
+    for 0..34 |i| {
+        overlap_buf[i] = cast<f64>(i + 1);
+    }
+    let src_ov = unsafe view_from_ptr(ptr_d, 32);
+    let dst_ov_ptr = unsafe cast<ptr<f64>>(unsafe ptr_offset(raw_d, 8));
+    let dst_ov = unsafe mut_view_from_ptr(dst_ov_ptr, 32);
+    saxpy_f64_slices(var dst_ov, src_ov, src_ov, 1.0);
+    testing::expect_equal<u64>(float::bits(1.0), float::bits(overlap_buf[0]));
+    var cur: f64 = 1.0;
+    for 1..33 |i| {
+        cur = 1.0 * cur + cur;
+        testing::expect_equal<u64>(float::bits(cur), float::bits(overlap_buf[i]));
+    }
+    unsafe free(raw_d);
+
+    let eps = float::from_bits(0x3CB0000000000000);
+    let one_plus = 1.0 + eps;
+    let fma_exact = math::fma<f64>(one_plus, one_plus, -(1.0 + 2.0 * eps));
+    let eps_sq = eps * eps;
+    testing::expect_equal<u64>(float::bits(eps_sq), float::bits(fma_exact));
+    let f32_fma = math::fma<f32>(3.5, 4.0, -2.25);
+    testing::expect_equal<u32>(float::bits_f32(11.75), float::bits_f32(f32_fma));
+    testing::expect_equal<u64>(float::bits(-3.0), float::bits(math::floor<f64>(-2.25)));
+    testing::expect_equal<u64>(float::bits(-2.0), float::bits(math::ceil<f64>(-2.25)));
+    testing::expect_equal<u64>(float::bits(-2.0), float::bits(math::trunc<f64>(-2.75)));
+    testing::expect_equal<u32>(float::bits_f32(-3.0), float::bits_f32(math::floor<f32>(-2.25)));
+    testing::expect_equal<u32>(float::bits_f32(-2.0), float::bits_f32(math::ceil<f32>(-2.25)));
+    testing::expect_equal<u32>(float::bits_f32(-2.0), float::bits_f32(math::trunc<f32>(-2.75)));
+
+    let neg_x: i64 = -0x123456789ABCDEF;
+    let pos_u: u64 = cast<u64>(0x7EDCBA9876543210) | (cast<u64>(1) << 63);
+    for 0..64 |s| {
+        let si = var_shift_i64(neg_x, s);
+        let su = var_shift_u64(pos_u, cast<u64>(s));
+        testing::expect_equal<i64>((neg_x << s) ^ (neg_x >> s), si);
+        testing::expect_equal<u64>((pos_u << cast<u64>(s)) ^ (pos_u >> cast<u64>(s)), su);
+    }
+}
+
+test "byte count and scan handle 256-bit multi-chunk buffers exceeding 7680 bytes" {
+    var big = [8200]u8{};
+    var want: i64 = 0;
+    for 0..8200 |i| {
+        if i % 5 == 0 {
+            big[i] = 0x7E;
+            want = want + 1;
+        } else {
+            big[i] = 0x22;
+        }
+    }
+    big[8191] = 0x99;
+    let view = big.as_bytes();
+    testing::expect_equal<i64>(want, count_eq_u8(view, 0x7E));
+    testing::expect_equal<i64>(8200 - want, count_ne_u8(view, 0x7E));
+    testing::expect_equal<i64>(8191, index_of_u8(view, 0x99));
 }

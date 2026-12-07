@@ -177,7 +177,8 @@ fn is_number(tables: Tables, value: i64) -> bool {
 
 fn (var self: Selector) plan_float_lanes(var mem_r: mem::Region, module: ir::Module, var plan: Plan, var tables: Tables, packed_edge: bool) -> bool {
     if self.plan_float_body(var mem_r, module, var plan, var tables) {
-        if tables.loads.len() > 0 and packed_profitable(tables) {
+        let avx2 = self.cpu == Cpu::X86_64V3 and is_x86(self.arch);
+        if tables.loads.len() > 0 and packed_profitable(tables, avx2) {
             plan.copies = 2;
             plan.lanes = true;
             plan.packed_float = true;
@@ -528,7 +529,7 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
     return true;
 }
 
-fn packed_profitable(tables: Tables) -> bool {
+fn packed_profitable(tables: Tables, avx2: bool) -> bool {
     for 0..tables.fvals.len() |index| {
         if tables.fvals.get_or_panic(index).kind == FKind::Index {
             return false;
@@ -539,6 +540,9 @@ fn packed_profitable(tables: Tables) -> bool {
         if op.form == FForm::Sqrt or (op.form == FForm::Bin and op.kind == float_div()) {
             return true;
         }
+    }
+    if avx2 and tables.loads.len() >= 1 and tables.fops.len() >= 2 {
+        return true;
     }
     return false;
 }
@@ -654,7 +658,8 @@ fn (var self: Selector) lane_inst(var mem_r: mem::Region, op: MOp, kind: i64, vd
 
 fn (var self: Selector) emit_float_lanes(var mem_r: mem::Region, module: ir::Module, plan: Plan, var tables: Tables) -> void {
     let copies = plan.copies;
-    let step = 2 * copies;
+    let lanes = if plan.packed_float and self.cpu == Cpu::X86_64V3 and is_x86(self.arch) { 4 } else { 2 };
+    let step = lanes * copies;
     let k = self.val(plan.k).reg;
     var sources = array::new<Val>(var mem_r);
     let rest = self.emit_guard(var mem_r, module, plan, tables, step, var sources);
@@ -901,6 +906,8 @@ fn (var self: Selector) fold_lane(var mem_r: mem::Region, acc: FAcc, reg: i64, x
 }
 
 fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Plan, tables: Tables, ptrs: array::Array<i64>, k: i64, count: i64) -> void {
+    let vbytes = if self.cpu == Cpu::X86_64V3 and is_x86(self.arch) { 32 } else { 16 };
+    let lanes = vbytes / 8;
     let first = ptrs.get_or_panic(0);
     let end = self.func.new_vreg();
     var past = blank(MOp::AddShift);
@@ -920,11 +927,12 @@ fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Pla
             } else {
                 self.mov(var mem_r, scalar, self.val(value.name).reg);
             }
-            reg = self.func.new_vector(var mem_r);
+            reg = if vbytes == 32 { self.func.new_ymm(var mem_r) } else { self.func.new_vector(var mem_r) };
             var pack = blank(MOp::PackF64);
             pack.rd = reg;
             pack.rn = scalar;
             pack.rm = scalar;
+            pack.width = vbytes;
             self.inst(var mem_r, pack);
         }
         for 0..plan.copies |_copy| {
@@ -945,14 +953,14 @@ fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Pla
     for 0..tables.fops.len() |index| {
         let op = tables.fops.get_or_panic(index);
         for 0..plan.copies |u| {
-            let result = self.func.new_vector(var mem_r);
+            let result = if vbytes == 32 { self.func.new_ymm(var mem_r) } else { self.func.new_vector(var mem_r) };
             regs[op.dst * plan.copies + u] = result;
             var inst = blank(MOp::PackedLoadF64);
             inst.rd = result;
-            inst.width = 16;
+            inst.width = vbytes;
             if op.form == FForm::Load {
                 inst.rn = ptrs.get_or_panic(op.a);
-                inst.imm = 16 * u;
+                inst.imm = vbytes * u;
             } else {
                 inst.rn = regs.get_or_panic(op.a * plan.copies + u);
                 if op.form == FForm::Sqrt {
@@ -968,10 +976,10 @@ fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Pla
     }
     for 0..ptrs.len() |index| {
         let ptr = ptrs.get_or_panic(index);
-        self.op_imm(var mem_r, MOp::AddImm, ptr, ptr, 16 * plan.copies);
+        self.op_imm(var mem_r, MOp::AddImm, ptr, ptr, vbytes * plan.copies);
     }
     for 0..plan.copies |u| {
-        for 0..2 |lane| {
+        for 0..lanes |lane| {
             for 0..tables.faccs.len() |index| {
                 let acc = tables.faccs.get_or_panic(index);
                 let sum = sums.get_or_panic(index);
