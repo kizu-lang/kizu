@@ -42,6 +42,7 @@ struct BoundsFacts {
     less: map::Map<i64, bool>,
     upper: map::Map<i64, UpperRelation>,
     length_floor: map::Map<i64, i64>,
+    slice_length_floor: map::Map<i64, i64>,
     headroom: map::Map<i64, i64>,
     less_const: map::Map<i64, i64>,
     lower_const: map::Map<i64, i64>,
@@ -57,6 +58,7 @@ fn new_bounds_facts(var r: mem::Region) -> BoundsFacts {
         less: map::new<i64, bool>(var r),
         upper: map::new<i64, UpperRelation>(var r),
         length_floor: map::new<i64, i64>(var r),
+        slice_length_floor: map::new<i64, i64>(var r),
         headroom: map::new<i64, i64>(var r),
         less_const: map::new<i64, i64>(var r),
         lower_const: map::new<i64, i64>(var r),
@@ -87,6 +89,13 @@ fn (self: BoundsFacts) copy_facts(var r: mem::Region) -> BoundsFacts {
         index = index + 1;
         if self.length_floor.get(key) |value| {
             let _ = out.length_floor.put(var r, key, value);
+        }
+    }
+    index = 0;
+    while self.slice_length_floor.key_at(index) |key| {
+        index = index + 1;
+        if self.slice_length_floor.get(key) |value| {
+            let _ = out.slice_length_floor.put(var r, key, value);
         }
     }
     index = 0;
@@ -540,6 +549,7 @@ fn (self: BoundsWalker) starting_facts(
         if direct {
             let term = module.block_terminator(self.blocks.block_at(idom));
             self.learn_edge(var r, module, counters, plan, var facts, term, self.blocks.name_at(position));
+            self.learn_counted_loop_exit_floors(var r, module, counters, var facts, idom, term, self.blocks.name_at(position));
         } else if facts.length.len() > 0 or facts.checked.len() > 0 {
             if self.paths_may_write_headers(var r, module, position, idom) {
                 facts.forget_headers();
@@ -601,6 +611,93 @@ fn leaves_headers(op: Op) -> bool {
         FieldRefSet => true,
         _ => is_pure_op(op),
     };
+}
+
+fn (self: BoundsWalker) learn_counted_loop_exit_floors(
+    var r: mem::Region,
+    module: Module,
+    counters: LoopCounters,
+    var facts: BoundsFacts,
+    header_pos: i64,
+    term: Terminator,
+    target: Name
+) -> void {
+    if term.op != TermOp::Branch or !same_name(term.else_target, target) or same_name(term.target, term.else_target) {
+        return;
+    }
+    let cond_instr = self.defs.get(name_id(term.cond.name)) orelse return;
+    let cond_node = module.instrs.at(cond_instr.node);
+    if cond_node.op != Op::Binary or cond_node.args.len() != 2 or !module.names.is(cond_node.operand, "<") {
+        return;
+    }
+    let counter_val = cond_node.args.get_or_panic(0);
+    let limit_val = cond_node.args.get_or_panic(1);
+    let limit_const = constant_value(module, limit_val, self.defs) orelse return;
+    if limit_const <= 0 or !counters.is_counter(counter_val.name) {
+        return;
+    }
+    let phi_instr = self.defs.get(name_id(counter_val.name)) orelse return;
+    let phi_node = module.instrs.at(phi_instr.node);
+    if phi_node.op != Op::Phi or phi_node.incoming.len() != 2 {
+        return;
+    }
+    let body_pos = self.blocks.position_of(term.target) orelse return;
+    var latch_pos = 0 - 1;
+    var has_start = false;
+    var edge = 0;
+    while phi_node.incoming.get(edge) |inc| {
+        edge = edge + 1;
+        let pred_pos = self.blocks.position_of(inc.block) orelse return;
+        if self.tree.dominates(header_pos, pred_pos) {
+            if !self.tree.dominates(body_pos, pred_pos) {
+                return;
+            }
+            let step_instr = self.defs.get(name_id(inc.value.name)) orelse return;
+            let step = constant_offset(module, self.defs, step_instr) orelse return;
+            if !same_name(step.base.name, counter_val.name) or step.offset != 1 {
+                return;
+            }
+            latch_pos = pred_pos;
+        } else {
+            let start = constant_value(module, inc.value, self.defs) orelse return;
+            if start < 0 or start >= limit_const {
+                return;
+            }
+            has_start = true;
+        }
+    }
+    if latch_pos < 0 or !has_start {
+        return;
+    }
+    let body_block = self.blocks.block_at(body_pos);
+    var ii = 0;
+    while block_instr_at(module, body_block, ii) |instr| {
+        ii = ii + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op != Op::CondFail or node.args.len() < 1 {
+            continue;
+        }
+        let cmp = self.defs.get(name_id(node.args.get_or_panic(0).name)) orelse continue;
+        let cmp_node = module.instrs.at(cmp.node);
+        if cmp_node.op != Op::Binary or cmp_node.args.len() != 2 or !module.names.is(cmp_node.operand, ">=") {
+            continue;
+        }
+        let idx = unsigned_of(module, self.defs, cmp_node.args.get_or_panic(0)) orelse continue;
+        let len = unsigned_of(module, self.defs, cmp_node.args.get_or_panic(1)) orelse continue;
+        if !same_name(idx.name, counter_val.name) {
+            continue;
+        }
+        let len_instr = self.defs.get(name_id(len.name)) orelse continue;
+        let len_node = module.instrs.at(len_instr.node);
+        if len_node.op == Op::SliceLen and len_node.args.len() == 1 {
+            let slice_id = name_id(len_node.args.get_or_panic(0).name);
+            let existing = facts.slice_length_floor.get(slice_id) orelse 0;
+            if limit_const > existing {
+                let _ = facts.slice_length_floor.put(var r, slice_id, limit_const);
+            }
+        }
+    }
+    return;
 }
 
 fn (self: BoundsWalker) learn_edge(
@@ -763,12 +860,27 @@ fn (self: BoundsWalker) learn_less(
         } else {
             facts.add_headroom(var r, low, high_margin);
         }
+    } else if strict {
+        facts.add_headroom(var r, low, 1);
     }
     if self.defs.get(name_id(high_arg.name)) |high_instr| {
         let high_node = module.instrs.at(high_instr.node);
         if high_node.op == Op::Binary and module.names.is(high_node.operand, "-") and high_node.args.len() == 2 {
             let base = high_node.args.get_or_panic(0);
             let sub = high_node.args.get_or_panic(1);
+            if strict {
+                if constant_value(module, low_arg, self.defs) |floor| {
+                    if floor >= 0 and self.non_negative(module, counters, plan, facts, base) and
+                        self.non_negative(module, counters, plan, facts, sub) {
+                        let sub_name = self.fact_name(plan, sub.name);
+                        let base_name = self.fact_name(plan, base.name);
+                        if !same_name(sub_name, base_name) {
+                            facts.add_less(var r, sub_name, base_name);
+                            let _ = facts.upper.put(var r, name_id(sub_name), UpperRelation { upper: base_name, margin: 1 });
+                        }
+                    }
+                }
+            }
             if self.non_negative(module, counters, plan, facts, base) {
                 if constant_value(module, sub, self.defs) |offset| {
                     if offset >= 0 {
@@ -1088,7 +1200,16 @@ fn (self: BoundsWalker) visit_unsigned_check(
     let index_name = self.fact_name(plan, index.name);
     let length_name = self.fact_name(plan, length.name);
     let const_count = constant_length(module, self.function, self.defs, length);
-    let least = const_count orelse (facts.length_floor.get(name_id(length_name)) orelse 0);
+    var least = const_count orelse (facts.length_floor.get(name_id(length_name)) orelse 0);
+    if self.defs.get(name_id(length.name)) |len_instr| {
+        let len_node = module.instrs.at(len_instr.node);
+        if len_node.op == Op::SliceLen and len_node.args.len() == 1 {
+            let slice_floor = facts.slice_length_floor.get(name_id(len_node.args.get_or_panic(0).name)) orelse 0;
+            if slice_floor > least {
+                least = slice_floor;
+            }
+        }
+    }
     if least > 0 {
         if self.upper_bound_in(module, counters, plan, facts, index, 0) |most| {
             if most < least {
@@ -1130,6 +1251,10 @@ fn (self: BoundsWalker) visit_unsigned_check(
         let _ = plan.drops.put(var plan_r, key, true);
         return;
     }
+    if self.sum_bound_fits(module, counters, plan, facts, index, length_name) {
+        let _ = plan.drops.put(var plan_r, key, true);
+        return;
+    }
     if self.non_negative(module, counters, plan, facts, length) {
         let _ = facts.nonneg.put(var facts_r, name_id(index_name), true);
         self.learn_less(var facts_r, module, counters, plan, var facts, index, length, true);
@@ -1138,6 +1263,115 @@ fn (self: BoundsWalker) visit_unsigned_check(
         }
     }
     return;
+}
+
+fn (self: BoundsWalker) diff_limit_base(
+    module: Module, plan: BoundsPlan, value_name: Name, length_name: Name, depth: i64
+) -> ?Name {
+    if depth > 2 {
+        return null;
+    }
+    let instr = self.defs.get(name_id(value_name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "-") {
+        let lhs = self.fact_name(plan, node.args.get_or_panic(0).name);
+        if same_name(lhs, length_name) {
+            return self.fact_name(plan, node.args.get_or_panic(1).name);
+        }
+        return null;
+    }
+    if node.op == Op::Phi and node.incoming.len() == 2 {
+        let a = node.incoming.get_or_panic(0);
+        let b = node.incoming.get_or_panic(1);
+        var diff_arm = a;
+        var cap_arm = b;
+        var base_opt = self.diff_limit_base(module, plan, a.value.name, length_name, depth + 1);
+        if base_opt |_| {} else {
+            diff_arm = b;
+            cap_arm = a;
+            base_opt = self.diff_limit_base(module, plan, b.value.name, length_name, depth + 1);
+        }
+        let base = base_opt orelse return null;
+        let cap_const = constant_value(module, cap_arm.value, self.defs) orelse return null;
+        if cap_const < 0 {
+            return null;
+        }
+        let cap_pos = self.blocks.position_of(cap_arm.block) orelse return null;
+        var br_pos = 0 - 1;
+        if self.preds.at(cap_pos) |preds_cap| {
+            if preds_cap.len() == 1 {
+                br_pos = preds_cap.get_or_panic(0);
+            }
+        }
+        if br_pos < 0 {
+            return null;
+        }
+        let term = module.block_terminator(self.blocks.block_at(br_pos));
+        if term.op != TermOp::Branch {
+            return null;
+        }
+        let cmp = self.defs.get(name_id(term.cond.name)) orelse return null;
+        let cmp_node = module.instrs.at(cmp.node);
+        if cmp_node.op != Op::Binary or cmp_node.args.len() != 2 {
+            return null;
+        }
+        var ord = ordering_of(module, cmp_node.op, cmp_node.operand);
+        if !same_name(term.target, cap_arm.block) {
+            ord = negated_ordering(ord);
+        }
+        let lhs = cmp_node.args.get_or_panic(0);
+        let rhs = cmp_node.args.get_or_panic(1);
+        let diff_fact = self.fact_name(plan, diff_arm.value.name);
+        if same_name(self.fact_name(plan, lhs.name), diff_fact) {
+            if constant_value(module, rhs, self.defs) |k| {
+                if k == cap_const and (ord == Ordering::Greater or ord == Ordering::GreaterEqual) {
+                    return base;
+                }
+            }
+        }
+        if same_name(self.fact_name(plan, rhs.name), diff_fact) {
+            if constant_value(module, lhs, self.defs) |k| {
+                if k == cap_const and (ord == Ordering::Less or ord == Ordering::LessEqual) {
+                    return base;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn (self: BoundsWalker) sum_bound_fits(
+    module: Module, counters: LoopCounters, plan: BoundsPlan, facts: BoundsFacts, index: Value, length_name: Name
+) -> bool {
+    let instr = self.defs.get(name_id(index.name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Binary or node.args.len() != 2 or !module.names.is(node.operand, "+") {
+        return false;
+    }
+    let lhs = node.args.get_or_panic(0);
+    let rhs = node.args.get_or_panic(1);
+    if !self.non_negative(module, counters, plan, facts, lhs) or
+        !self.non_negative(module, counters, plan, facts, rhs) {
+        return false;
+    }
+    for 0..2 |side| {
+        let base_val = if side == 0 { lhs } else { rhs };
+        let off_val = if side == 0 { rhs } else { lhs };
+        let base_name = self.fact_name(plan, base_val.name);
+        let off_name = self.fact_name(plan, off_val.name);
+        if facts.upper.get(name_id(off_name)) |rel| {
+            if rel.margin >= 1 {
+                if self.diff_limit_base(module, plan, rel.upper, length_name, 0) |limit_base| {
+                    if same_name(base_name, limit_base) or facts.proves_less(base_name, limit_base) {
+                        if facts.proves_less(limit_base, length_name) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false;
 }
 
 fn (self: BoundsWalker) masked_index_fits(
@@ -1256,6 +1490,15 @@ fn (self: BoundsWalker) direct_non_negative(
             if non_negative_constant(module, node.args.get_or_panic(0), self.defs) or
                 non_negative_constant(module, node.args.get_or_panic(1), self.defs) {
                 return true;
+            }
+        }
+        if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "%") {
+            if constant_length(module, self.function, self.defs, node.args.get_or_panic(1)) |divisor| {
+                if divisor > 0 {
+                    current = node.args.get_or_panic(0);
+                    depth = depth + 1;
+                    continue;
+                }
             }
         }
         return false;
@@ -1640,6 +1883,14 @@ fn (self: BoundsWalker) upper_bound_in(
     }
     let left = node.args.get_or_panic(0);
     let right = node.args.get_or_panic(1);
+    if module.names.is(node.operand, "%") {
+        if constant_length(module, self.function, self.defs, right) |divisor| {
+            if divisor > 0 and self.non_negative(module, counters, plan, facts, left) {
+                return self.tighten_upper_bound(plan, facts, value, divisor - 1, limit);
+            }
+        }
+        return limit;
+    }
     if module.names.is(node.operand, "&") {
         if integer_immediate(module, right, self.defs) |mask| {
             if mask >= 0 {
