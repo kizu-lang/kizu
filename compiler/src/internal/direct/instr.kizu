@@ -361,6 +361,13 @@ fn (var self: Selector) flags_compare(var mem_r: mem::Region, module: ir::Module
         return self.float_compare(var mem_r, module, held);
     }
     if held.test {
+        if held.reg2 != reg_none() {
+            var bt = blank(MOp::TstImm);
+            bt.rn = held.reg;
+            bt.rm = held.reg2;
+            self.inst(var mem_r, bt);
+            return held.cond;
+        }
         self.op_imm(var mem_r, MOp::TstImm, reg_none(), held.reg, held.imm);
         return held.cond;
     }
@@ -396,10 +403,26 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
             held.rhs = right;
             let left_held = self.val(left.name);
             let right_held = self.val(right.name);
-            if (cond == Cond::Eq or cond == Cond::Ne) and left_held.mask > 0 and right_held.kind == ValKind::Const and right_held.imm == 0 {
-                held.reg = left_held.masked;
-                held.imm = left_held.mask;
-                held.test = true;
+            if (cond == Cond::Eq or cond == Cond::Ne) and right_held.kind == ValKind::Const {
+                if module.optimized and is_x86(self.arch) and self.bit_val_reg != reg_none() and
+                    left_held.kind == ValKind::Reg and left_held.reg == self.bit_val_reg and left_held.mask == 1 and
+                    (right_held.imm == 0 or right_held.imm == 1) {
+                    let want_one = (cond == Cond::Eq and right_held.imm == 1) or (cond == Cond::Ne and right_held.imm == 0);
+                    held.reg = self.bit_base;
+                    held.reg2 = self.bit_index;
+                    held.cond = if want_one { Cond::Lo } else { Cond::Hs };
+                    held.test = true;
+                } else if left_held.mask > 0 and right_held.imm == 0 {
+                    held.reg = left_held.masked;
+                    held.imm = left_held.mask;
+                    held.test = true;
+                } else if left_held.mask > 0 and right_held.imm == left_held.mask and
+                    (left_held.mask & (left_held.mask - 1)) == 0 {
+                    held.reg = left_held.masked;
+                    held.imm = left_held.mask;
+                    held.cond = invert(cond);
+                    held.test = true;
+                }
             }
             return self.bind_flags(var mem_r, module, node.result, held, next, next_op);
         }
@@ -505,7 +528,15 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
     } else if module.names.is(op, "&") and right_val.kind == ValKind::Const and logical_imm_ok(right_val.imm) {
         let lhs = self.reg_nz(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
         self.op_imm(var mem_r, MOp::AndImm, rd, lhs, right_val.imm);
-        narrow = false;
+        var held = reg_val(rd);
+        held.masked = lhs;
+        held.mask = right_val.imm;
+        if module.optimized and right_val.imm == 1 and self.bit_val_reg != reg_none() and
+            left_val.kind == ValKind::Reg and left_val.reg == self.bit_val_reg {
+            self.bit_val_reg = rd;
+        }
+        self.set_val(var mem_r, node.result.name, held);
+        return null;
     } else if module.names.is(op, "&") or module.names.is(op, "|") or module.names.is(op, "^") {
         let lhs = self.reg_nz(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
         let rhs = self.reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
@@ -519,10 +550,7 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
         self.op3(var mem_r, logic, rd, lhs, rhs);
         narrow = false;
     } else if module.names.is(op, "<<") or module.names.is(op, ">>") {
-        if self.select_shift(var mem_r, module, node, rd, shape) |failed| {
-            return move failed;
-        }
-        narrow = module.names.is(op, "<<");
+        return self.select_shift(var mem_r, module, node, rd, shape);
     } else {
         return self.fail_op(var mem_r, module, node);
     }
@@ -566,6 +594,8 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
             } else {
                 self.op_imm(var mem_r, MOp::LslImm, rd, lhs, amount);
             }
+            let out = self.normalize(var mem_r, rd, shape);
+            self.set_val(var mem_r, node.result.name, reg_val(out));
             return null;
         }
         if left_shape.signed {
@@ -574,6 +604,7 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
                 clamped = 63;
             }
             self.op_imm(var mem_r, MOp::AsrImm, rd, lhs, clamped);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
             return null;
         }
         if amount >= bits {
@@ -581,10 +612,17 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
         } else {
             self.op_imm(var mem_r, MOp::LsrImm, rd, lhs, amount);
         }
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
         return null;
     }
     let rhs = self.reg_nz(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+    let in_bounds = module.optimized and self.ranges.shift_in_bounds(node.result.name, bits);
     if !shift_left and left_shape.signed {
+        if in_bounds {
+            self.op3(var mem_r, MOp::Asr, rd, lhs, rhs);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
+            return null;
+        }
         self.op_imm(var mem_r, MOp::CmpImm, reg_none(), rhs, bits);
         let limit = self.imm_reg(var mem_r, 63);
         let amount = self.func.new_vreg();
@@ -595,6 +633,23 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
         pick.cond = Cond::Lo;
         self.inst(var mem_r, pick);
         self.op3(var mem_r, MOp::Asr, rd, lhs, amount);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return null;
+    }
+    if in_bounds {
+        if shift_left {
+            self.op3(var mem_r, MOp::Lsl, rd, lhs, rhs);
+            let out = self.normalize(var mem_r, rd, shape);
+            self.set_val(var mem_r, node.result.name, reg_val(out));
+            return null;
+        }
+        self.op3(var mem_r, MOp::Lsr, rd, lhs, rhs);
+        if module.optimized and is_x86(self.arch) and bits == 64 {
+            self.bit_val_reg = rd;
+            self.bit_base = lhs;
+            self.bit_index = rhs;
+        }
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
         return null;
     }
     let raw = self.func.new_vreg();
@@ -610,6 +665,8 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
     pick.rm = reg_zr();
     pick.cond = Cond::Lo;
     self.inst(var mem_r, pick);
+    let out = if shift_left { self.normalize(var mem_r, rd, shape) } else { rd };
+    self.set_val(var mem_r, node.result.name, reg_val(out));
     return null;
 }
 

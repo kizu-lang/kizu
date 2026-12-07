@@ -939,6 +939,10 @@ fn has_acyclic_control_flow(var mem_r: mem::Region, func: MFunction) -> bool {
 }
 
 fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
+    fold_indexed_addresses_opt(var mem_r, var func, arch, true);
+}
+
+fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch: Arch, optimized: bool) -> void {
     let nv = func.vregs;
     if nv <= 0 {
         return;
@@ -1006,7 +1010,38 @@ fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arc
         while inst_index < block.insts.len() {
             let inst = block.insts.get_or_panic(inst_index);
             inst_index = inst_index + 1;
-            if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.slot >= 0 or !is_vreg(inst.rn) {
+            if inst.op != MOp::Load and inst.op != MOp::Store {
+                if !optimized or (inst.op != MOp::AddImm and inst.op != MOp::SubImm) or !is_vreg(inst.rn) or !fits_frame_offset(inst.imm) {
+                    continue;
+                }
+                let id = inst.rn - first_vreg();
+                if def_count.get_or_panic(id) == 1 and def_block.get_or_panic(id) == block_id {
+                    let pos = def_pos.get_or_panic(id);
+                    if pos >= 0 and pos < inst_index - 1 {
+                        let earlier = block.insts.get_or_panic(pos);
+                        if (earlier.op == MOp::AddImm or earlier.op == MOp::SubImm) and is_vreg(earlier.rn) and
+                            fits_frame_offset(earlier.imm) and def_count.get_or_panic(earlier.rn - first_vreg()) == 1 {
+                            let off1 = if earlier.op == MOp::AddImm { earlier.imm } else { 0 - earlier.imm };
+                            let off2 = if inst.op == MOp::AddImm { inst.imm } else { 0 - inst.imm };
+                            let combined = off1 + off2;
+                            if combined != 0 and step_imm_fits(arch, combined) {
+                                var folded = inst;
+                                folded.rn = earlier.rn;
+                                if combined > 0 or is_x86(arch) {
+                                    folded.op = MOp::AddImm;
+                                    folded.imm = combined;
+                                } else {
+                                    folded.op = MOp::SubImm;
+                                    folded.imm = 0 - combined;
+                                }
+                                block.insts[inst_index - 1] = folded;
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            if inst.slot >= 0 or !is_vreg(inst.rn) {
                 continue;
             }
             if inst.op == MOp::Store and inst.rd == inst.rn {
@@ -1512,6 +1547,50 @@ fn spill_place(var mem_r: mem::Region, var func: MFunction, remat: array::Array<
 }
 
 fn hoist_constants(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
+    let nb = func.blocks.len();
+    if nb < 2 or func.vregs <= 0 {
+        return;
+    }
+    var order = array::new<i64>(var mem_r);
+    reverse_postorder(var mem_r, func, var order);
+    var place = array::new<i64>(var mem_r);
+    var looped = array::new<i64>(var mem_r);
+    for 0..nb |_index| {
+        place.push(var mem_r, 0 - 1);
+        looped.push(var mem_r, 0);
+    }
+    var oi = 0;
+    while order.get(oi) |b| {
+        place[b] = oi;
+        oi = oi + 1;
+    }
+    var has_loop = false;
+    oi = 0;
+    while order.get(oi) |b| {
+        let here = oi;
+        oi = oi + 1;
+        var position = 0;
+        while position < 2 {
+            let succ = func.successor(b, position);
+            position = position + 1;
+            if succ < 0 {
+                continue;
+            }
+            let there = place.get_or_panic(succ);
+            if there >= 0 and there <= here {
+                has_loop = true;
+                var inner = there;
+                while inner <= here {
+                    let c = order.get_or_panic(inner);
+                    looped[c] = looped.get_or_panic(c) + 1;
+                    inner = inner + 1;
+                }
+            }
+        }
+    }
+    if !has_loop {
+        return;
+    }
     var def_count = array::new<i64>(var mem_r);
     var float_read = array::new<bool>(var mem_r);
     for 0..func.vregs |_index| {
@@ -1544,8 +1623,6 @@ fn hoist_constants(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> v
             }
         }
     }
-    var looped = array::new<i64>(var mem_r);
-    loop_blocks(var mem_r, func, var looped);
     var rename = array::new<i64>(var mem_r);
     for 0..func.vregs |v| {
         rename.push(var mem_r, first_vreg() + v);
@@ -1558,12 +1635,14 @@ fn hoist_constants(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> v
     while func.blocks.at_mut(block_id) |block| {
         let in_loop = block_id > 0 and looped.get_or_panic(block_id) > 0 and !block.cold;
         block_id = block_id + 1;
+        if !in_loop {
+            continue;
+        }
         var write = 0;
         var read = 0;
         while block.insts.get(read) |inst| {
             read = read + 1;
-            let wide = !(inst.imm >= 0 - 65536 and inst.imm < 65536) or in_loop;
-            if inst.op == MOp::MovImm and wide and is_vreg(inst.rd) and def_count.get_or_panic(inst.rd - first_vreg()) == 1 and
+            if inst.op == MOp::MovImm and is_vreg(inst.rd) and def_count.get_or_panic(inst.rd - first_vreg()) == 1 and
                 !float_read.get_or_panic(inst.rd - first_vreg()) {
                 moved_any = true;
                 var known = 0 - 1;
@@ -2017,12 +2096,6 @@ fn common_dominator(place: array::Array<i64>, idom: array::Array<i64>, a_in: i64
         }
     }
     return a;
-}
-
-fn loop_blocks(var mem_r: mem::Region, func: MFunction, var depth: array::Array<i64>) -> void {
-    var order = array::new<i64>(var mem_r);
-    reverse_postorder(var mem_r, func, var order);
-    return loop_depths(var mem_r, func, order, var depth);
 }
 
 fn reverse_postorder(var mem_r: mem::Region, func: MFunction, var order: array::Array<i64>) -> void {
@@ -3170,11 +3243,11 @@ pub fn allocate(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> Allo
 }
 
 pub fn allocate_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym) -> Allocation {
-    return allocate_for_frame(var mem_r, var func, arch, symbol, false, false);
+    return allocate_for_frame(var mem_r, var func, arch, symbol, false, false, true);
 }
 
-fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, use_x86_bp: bool, split_frame: bool) -> Allocation {
-    let split_float_calls = run_passes_named(var mem_r, var func, arch, symbol);
+fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, use_x86_bp: bool, split_frame: bool, optimized: bool) -> Allocation {
+    let split_float_calls = run_passes_named(var mem_r, var func, arch, symbol, optimized);
     var parked = array::new<i64>(var mem_r);
     let split_entry = if split_frame { split_frame_live_ranges(var mem_r, var func, var parked, arch) } else { -1 };
     var cold_flags = array::new<bool>(var mem_r);
@@ -3191,7 +3264,7 @@ fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
     for 0..parked.len() |index| {
         float[parked.get_or_panic(index)] = true;
     }
-    var result = allocate_laid_out(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp, split_float_calls);
+    var result = allocate_laid_out_opt(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp, split_float_calls, optimized);
     result.split_entry = split_entry;
     place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
     prefer_hot_branches(var func, result.order, cold_flags, allocation_depth);
@@ -3199,10 +3272,104 @@ fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
 }
 
 fn run_passes(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
-    let _ = run_passes_named(var mem_r, var func, arch, empty_sym());
+    let _ = run_passes_named(var mem_r, var func, arch, empty_sym(), true);
 }
 
-fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym) -> bool {
+fn fold_imm_phys_moves(var mem_r: mem::Region, var func: MFunction) -> bool {
+    let nv = func.vregs;
+    if nv <= 0 {
+        return false;
+    }
+    var def_count = array::new<i64>(var mem_r);
+    var const_imm = array::new<i64>(var mem_r);
+    var is_const = array::new<bool>(var mem_r);
+    for 0..nv |_i| {
+        def_count.push(var mem_r, 0);
+        const_imm.push(var mem_r, 0);
+        is_const.push(var mem_r, false);
+    }
+    var any = false;
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::ParCopy {
+                for 0..inst.imm |ci| {
+                    let copy = func.copies.get_or_panic(inst.slot + ci);
+                    if is_vreg(copy.dst) {
+                        add_to(var def_count, copy.dst - first_vreg(), 1);
+                    }
+                }
+            } else if writes_rd(inst.op) and is_vreg(inst.rd) {
+                let id = inst.rd - first_vreg();
+                add_to(var def_count, id, 1);
+                if inst.op == MOp::MovImm and inst.imm >= 0 and inst.imm <= 65535 {
+                    is_const[id] = true;
+                    const_imm[id] = inst.imm;
+                    any = true;
+                } else if inst.op == MOp::Mov and inst.rn == reg_zr() {
+                    is_const[id] = true;
+                    const_imm[id] = 0;
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        return false;
+    }
+    var pass = 0;
+    while pass < 3 {
+        pass = pass + 1;
+        var prop = false;
+        bi = 0;
+        while func.blocks.at(bi) |block| {
+            bi = bi + 1;
+            var ii = 0;
+            while block.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst.op == MOp::Mov and is_vreg(inst.rd) and is_vreg(inst.rn) {
+                    let dst_id = inst.rd - first_vreg();
+                    let src_id = inst.rn - first_vreg();
+                    if def_count.get_or_panic(dst_id) == 1 and !is_const.get_or_panic(dst_id) and
+                        def_count.get_or_panic(src_id) == 1 and is_const.get_or_panic(src_id) {
+                        is_const[dst_id] = true;
+                        const_imm[dst_id] = const_imm.get_or_panic(src_id);
+                        prop = true;
+                    }
+                }
+            }
+        }
+        if !prop {
+            break;
+        }
+    }
+    var changed = false;
+    bi = 0;
+    while func.blocks.at_mut(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.get(ii) |inst| {
+            if inst.op == MOp::Mov and inst.rd >= 0 and inst.rd < first_arg_float_reg() and is_vreg(inst.rn) {
+                let id = inst.rn - first_vreg();
+                if def_count.get_or_panic(id) == 1 and is_const.get_or_panic(id) {
+                    var repl = blank(MOp::MovImm);
+                    repl.rd = inst.rd;
+                    repl.imm = const_imm.get_or_panic(id);
+                    repl.loc_id = inst.loc_id;
+                    block.insts[ii] = repl;
+                    changed = true;
+                }
+            }
+            ii = ii + 1;
+        }
+    }
+    return changed;
+}
+
+fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, optimized: bool) -> bool {
     var split_float_calls = false;
     hoist_constants(var mem_r, var func, arch);
     if arch == Arch::Amd64 {
@@ -3231,7 +3398,7 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     fold_increments(var mem_r, var func);
     fuse_multiply_adds(var mem_r, var func);
     fold_frame_addresses(var mem_r, var func);
-    fold_indexed_addresses(var mem_r, var func, arch);
+    fold_indexed_addresses_opt(var mem_r, var func, arch, optimized);
     if func.slots.len() > 0 {
         remove_dead(var mem_r, var func);
     }
@@ -3276,7 +3443,18 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     if unroll_loops(var mem_r, var func, arch) {
         remove_dead(var mem_r, var func);
     }
-    if forward_local_mem(var mem_r, var func, arch) {
+    if optimized and !is_x86(arch) and eliminate_common_step_ivs(var mem_r, var func) {
+        remove_dead(var mem_r, var func);
+    }
+    if forward_local_mem_mode(var mem_r, var func, arch, optimized and !is_x86(arch)) {
+        remove_dead(var mem_r, var func);
+        if optimized and fold_constant_branches(var func) {
+            clear_unreachable(var mem_r, var func);
+            thread_empty_jumps(var func);
+            remove_dead(var mem_r, var func);
+        }
+    }
+    if optimized and fold_imm_phys_moves(var mem_r, var func) {
         remove_dead(var mem_r, var func);
     }
     sink_conditional_loads(var mem_r, var func);
@@ -4333,6 +4511,10 @@ fn capture_extended_arguments(var func: MFunction) -> void {
 }
 
 fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch, use_x86_bp: bool, split_float_calls: bool) -> Allocation {
+    return allocate_laid_out_opt(var mem_r, var func, cold, move order_in, depth, float, arch, use_x86_bp, split_float_calls, true);
+}
+
+fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch, use_x86_bp: bool, split_float_calls: bool, optimized: bool) -> Allocation {
     if func.extended_args {
         capture_extended_arguments(var func);
     }
@@ -4636,7 +4818,9 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
                         write_next.push(var mem_r, write_first.get_or_panic(id));
                         write_first[id] = write_at.len() - 1;
                         if inst.op == MOp::MovImm or inst.op == MOp::FrameAddr or
-                            (inst.op == MOp::Load and inst.rn == reg_inarg()) {
+                            (inst.op == MOp::Load and inst.rn == reg_inarg()) or
+                            (optimized and ((inst.op == MOp::SymAddr and is_x86(arch)) or
+                            (uses_fp_literal(inst) and inst.rn == reg_none() and inst.width == 16))) {
                             remat[id] = inst;
                         }
                     }
@@ -5123,6 +5307,9 @@ fn coalesce_spills(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, 
 }
 
 fn remat_discount(recipe: MInst, arch: Arch) -> i64 {
+    if uses_fp_literal(recipe) {
+        return 2;
+    }
     if is_x86(arch) or recipe.op != MOp::MovImm {
         return 4;
     }
@@ -5646,7 +5833,13 @@ fn map_read(var mem_r: mem::Region, reg: i64, wide_regs: array::Array<i64>, loca
     }
     if reg >= locations.wide_floor and is_wide(wide_regs, reg) {
         scratch = vector_scratch(locations.arch, taken);
-        vector_reload(var mem_r, var out, scratch, slot);
+        if slot == -2 {
+            var recipe = locations.remat.get_or_panic(id);
+            recipe.rd = scratch;
+            out.push(var mem_r, recipe);
+        } else {
+            vector_reload(var mem_r, var out, scratch, slot);
+        }
     } else if slot == -2 {
         var recipe = locations.remat.get_or_panic(id);
         recipe.rd = scratch;
@@ -5691,7 +5884,13 @@ fn recent_fp_spill(out: array::Array<MInst>, reg: i64, slot: i64, width: i64) ->
 
 fn read_spilled_fp(var mem_r: mem::Region, place: Loc, width: i64, temp: i64, var out: array::Array<MInst>) -> i64 {
     if place.remat {
-        let reg = if temp == vector_scratch(Arch::Amd64, 0) { scratch0() } else { scratch1() };
+        let reg = if uses_fp_literal(place.def) {
+            temp
+        } else if temp == vector_scratch(Arch::Amd64, 0) {
+            scratch0()
+        } else {
+            scratch1()
+        };
         out.push(var mem_r, remade(place, reg));
         return reg;
     }
@@ -5737,16 +5936,44 @@ fn rewrite_fp_inst(
     let high = if inst.op == MOp::PackF64 and inst.imm == 0 { 8 } else { inst.width };
     let left_width = fp_spill_width(wide_regs, locations.wide_floor, inst.rn, low);
     let right_width = fp_spill_width(wide_regs, locations.wide_floor, inst.rm, high);
+    let right_lit = binary and right.remat and uses_fp_literal(right.def) and inst.rn != inst.rm and right.def.width == inst.width;
+    let left_lit_comm = binary and !right_lit and left.remat and uses_fp_literal(left.def) and inst.rn != inst.rm and
+        left.def.width == inst.width and (inst.imm == float_add() or inst.imm == float_mul()) and
+        ((left.def.vec >> 52) & 2047) != 2047 and ((left.def.disp >> 52) & 2047) != 2047 and
+        !right.remat and right.slot < 0;
     let rhs_reload = binary and right.slot >= 0 and inst.rn != inst.rm and right_width == inst.width;
     var left_temp = temp;
-    if left.slot >= 0 and is_float_reg(fixed.rd) and (inst.rn == inst.rm or fixed.rd != right.reg) and
+    if (left.slot >= 0 or (left.remat and uses_fp_literal(left.def))) and is_float_reg(fixed.rd) and
+        (inst.rn == inst.rm or fixed.rd != right.reg) and
         (binary or uses_fp_literal(inst) or inst.op == MOp::PackF64) and
-        !recent_fp_spill(out, temp, left.slot, left_width) {
+        (left.remat or !recent_fp_spill(out, temp, left.slot, left_width)) {
         left_temp = fixed.rd;
     }
-    if rhs_reload and recent_fp_spill(out, alternate, right.slot, right_width) {
+    if right_lit {
+        fixed.op = MOp::FBinMem;
+        fixed.rm = reg_none();
+        fixed.vec = right.def.vec;
+        fixed.disp = right.def.disp;
+        fixed.slot = 0 - 1;
+        fixed.rn = read_spilled_fp(var mem_r, left, left_width, left_temp, var out);
+    } else if left_lit_comm {
+        fixed.op = MOp::FBinMem;
+        fixed.rm = reg_none();
+        fixed.vec = left.def.vec;
+        fixed.disp = left.def.disp;
+        fixed.slot = 0 - 1;
+        fixed.rn = right.reg;
+    } else if rhs_reload and recent_fp_spill(out, alternate, right.slot, right_width) {
         fixed.rn = read_spilled_fp(var mem_r, left, left_width, left_temp, var out);
         fixed.rm = alternate;
+    } else if rhs_reload and (left.slot < 0 or left_temp != temp) and
+        !(left.remat and uses_fp_literal(left.def) and left_temp == temp) and
+        recent_fp_spill(out, temp, right.slot, right_width) {
+        if dst.slot >= 0 and fixed.rd == temp and left.slot < 0 and !left.remat {
+            fixed.rd = alternate;
+        }
+        fixed.rn = read_spilled_fp(var mem_r, left, left_width, left_temp, var out);
+        fixed.rm = temp;
     } else if rhs_reload or (sqrt and left.slot >= 0 and left_width == inst.width and !recent_fp_spill(out, temp, left.slot, left_width)) {
         fixed.op = MOp::FBinMem;
         fixed.rm = reg_frame();
@@ -5771,7 +5998,7 @@ fn rewrite_fp_inst(
     }
     out.push(var mem_r, fixed);
     if dst.slot >= 0 {
-        var store = spill_store(temp, dst.slot);
+        var store = spill_store(fixed.rd, dst.slot);
         store.width = spill_width;
         out.push(var mem_r, store);
     }
@@ -5874,6 +6101,14 @@ fn same_loc(a: Loc, b: Loc) -> bool {
 }
 
 fn emit_vector_move(var mem_r: mem::Region, dst: Loc, src: Loc, arch: Arch, var out: array::Array<MInst>) -> void {
+    if src.remat {
+        if dst.slot >= 0 {
+            let scratch = vector_scratch(arch, 0);
+            out.push(var mem_r, remade(src, scratch));
+            return vector_spill(var mem_r, var out, scratch, dst.slot);
+        }
+        return out.push(var mem_r, remade(src, dst.reg));
+    }
     if dst.slot >= 0 and src.slot >= 0 {
         let scratch = vector_scratch(arch, 0);
         vector_reload(var mem_r, var out, scratch, src.slot);

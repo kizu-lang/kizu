@@ -81,18 +81,35 @@ fn block_needs_frame(func: MFunction, id: i64, skip: i64, fixed: i64, aliased: i
         if frame_operand(block.treg, fixed) {
             return true;
         }
+        let is_exit = block.term == Term::Return or block.term == Term::Stop;
+        var clobbered_incoming = 0;
         var index = skip;
         while block.insts.get(index) |inst| {
             index = index + 1;
+            if clobbered_incoming != 0 and
+                ((reg_bit(inst.rn) | reg_bit(inst.rm) | reg_bit(inst.ra)) & aliased) != 0 {
+                return true;
+            }
+            if clobbered_incoming != 0 and !writes_rd(inst.op) and (reg_bit(inst.rd) & aliased) != 0 {
+                return true;
+            }
+            let writes_in = writes_rd(inst.op) and (reg_bit(inst.rd) & incoming) != 0;
             if ((inst.op == MOp::Call or inst.op == MOp::CallReg) and
                 !(allow_trap and block.ends_with_call_trap(index - 1) and inst.imm <= 6)) or inst.op == MOp::FrameAddr or
                 inst.op == MOp::CopyToFrame or inst.op == MOp::ParCopy or is_vector(inst.op) or
                 (aliased != 0 and !preserves_frame_arguments(inst)) or
-                (writes_rd(inst.op) and (reg_bit(inst.rd) & (incoming | aliased)) != 0) or
+                (writes_rd(inst.op) and (reg_bit(inst.rd) & aliased) != 0) or
+                (writes_in and !is_exit) or
                 frame_operand(inst.rd, fixed) or frame_operand(inst.rn, fixed) or
                 frame_operand(inst.rm, fixed) or frame_operand(inst.ra, fixed) {
                 return true;
             }
+            if writes_in {
+                clobbered_incoming = clobbered_incoming | reg_bit(inst.rd);
+            }
+        }
+        if clobbered_incoming != 0 and (reg_bit(block.treg) & aliased) != 0 {
+            return true;
         }
     }
     return false;
@@ -808,9 +825,63 @@ fn separate_frame_paths(var mem_r: mem::Region, var func: MFunction, var order: 
     return setup;
 }
 
-fn defer_arm_call_frame(var mem_r: mem::Region, var func: MFunction, var allocation: Allocation) -> ?DeferredFrame {
+fn x86_prefix_clobbers_fixed(op: MOp) -> bool {
+    return match op {
+        SDiv => true,
+        UDiv => true,
+        SMulH => true,
+        UMulH => true,
+        Lsl => true,
+        Lsr => true,
+        Asr => true,
+        FArg => true,
+        FRet => true,
+        _ => false,
+    };
+}
+
+fn next_call_frame_spare(arch: Arch, cursor: i64, forbidden: i64) -> i64 {
+    if arch == Arch::Arm64 {
+        var reg = if cursor < caller_saved_first() { caller_saved_first() } else { cursor };
+        while reg <= caller_saved_last(Arch::Arm64) and (forbidden & reg_bit(reg)) != 0 {
+            reg = reg + 1;
+        }
+        if reg > caller_saved_last(Arch::Arm64) {
+            return -1;
+        }
+        return reg;
+    }
+    var idx = cursor;
+    while idx < 6 {
+        let reg = if idx == 0 { 2 }
+        else if idx == 1 { 3 }
+        else if idx == 2 { 4 }
+        else if idx == 3 { 5 }
+        else if idx == 4 { 1 }
+        else { 0 };
+        if (forbidden & reg_bit(reg)) == 0 {
+            return idx;
+        }
+        idx = idx + 1;
+    }
+    return -1;
+}
+
+fn call_frame_spare_reg(arch: Arch, slot: i64) -> i64 {
+    if arch == Arch::Arm64 {
+        return slot;
+    }
+    if slot == 0 { return 2; }
+    if slot == 1 { return 3; }
+    if slot == 2 { return 4; }
+    if slot == 3 { return 5; }
+    if slot == 4 { return 1; }
+    return 0;
+}
+
+fn defer_call_frame(var mem_r: mem::Region, var func: MFunction, var allocation: Allocation, arch: Arch) -> ?DeferredFrame {
     if func.blocks.len() < 3 or func.has_live_slots() or func.out_words != 0 or
-        !func.returns_from_calls() or func.reads_inarg() {
+        !func.returns_from_calls() or func.reads_inarg() or func.extended_args {
         return null;
     }
     if func.blocks.at(0) |first| {
@@ -844,6 +915,7 @@ fn defer_arm_call_frame(var mem_r: mem::Region, var func: MFunction, var allocat
         }
         saved = saved | reg_bit(reg);
     }
+    let max_arg = arg_regs(arch);
     var incoming = array::new<MInst>(var mem_r);
     if func.blocks.at(0) |first| {
         var index = 0;
@@ -852,7 +924,7 @@ fn defer_arm_call_frame(var mem_r: mem::Region, var func: MFunction, var allocat
             if inst.op == MOp::MovImm {
                 continue;
             }
-            if inst.op != MOp::Mov or inst.rn < 0 or inst.rn >= 8 {
+            if inst.op != MOp::Mov or inst.rn < 0 or (inst.rn >= max_arg and !(is_x86(arch) and inst.rn == 8)) {
                 break;
             }
             if (reg_bit(inst.rd) & saved) != 0 {
@@ -861,6 +933,20 @@ fn defer_arm_call_frame(var mem_r: mem::Region, var func: MFunction, var allocat
         }
     }
     var seen = 0;
+    if is_x86(arch) {
+        var live_in = array::new<i64>(var mem_r);
+        var reads_buf = array::new<i64>(var mem_r);
+        machine_liveness(var mem_r, func, var live_in, var reads_buf);
+        seen = live_in.get_or_panic(0) | live_in.get_or_panic(entry);
+        if func.c_return {
+            if func.ret_words >= 1 {
+                seen = seen | reg_bit(8);
+            }
+            if func.ret_words >= 2 {
+                seen = seen | reg_bit(2);
+            }
+        }
+    }
     var written = 0;
     var reassigned = 0;
     var exit_written = 0;
@@ -881,6 +967,9 @@ fn defer_arm_call_frame(var mem_r: mem::Region, var func: MFunction, var allocat
             }
             early_exit = early_exit or block.term == Term::Return;
             seen = seen | reg_bit(block.treg);
+            if block.term == Term::Return {
+                seen = seen | term_uses(func, block);
+            }
             var index = 0;
             while block.insts.get(index) |inst| {
                 let at = index;
@@ -889,7 +978,21 @@ fn defer_arm_call_frame(var mem_r: mem::Region, var func: MFunction, var allocat
                     if !block.ends_with_call_trap(at) and (block.term != Term::TailCall or index != block.insts.len()) {
                         return null;
                     }
+                    if is_x86(arch) {
+                        if block.ends_with_call_trap(at) and inst.imm > 6 {
+                            return null;
+                        }
+                        var arg_i = 0;
+                        while arg_i < inst.imm and arg_i < max_arg {
+                            seen = seen | reg_bit(arg_i);
+                            arg_i = arg_i + 1;
+                        }
+                        if inst.ra != reg_none() {
+                            seen = seen | reg_bit(inst.ra);
+                        }
+                    }
                 } else if inst.op == MOp::FrameAddr or inst.op == MOp::CopyToFrame or inst.op == MOp::ParCopy or is_vector(inst.op) or
+                    (is_x86(arch) and x86_prefix_clobbers_fixed(inst.op)) or
                     frame_operand(inst.rd, 0) or frame_operand(inst.rn, 0) or frame_operand(inst.rm, 0) or frame_operand(inst.ra, 0) {
                     return null;
                 }
@@ -920,23 +1023,24 @@ fn defer_arm_call_frame(var mem_r: mem::Region, var func: MFunction, var allocat
             replacements.push(var mem_r, copy);
         }
     }
-    var spare = caller_saved_first();
+    var spare_cursor = if arch == Arch::Arm64 { caller_saved_first() } else { 0 };
+    var forbidden = seen | assigned;
     for 0..allocation.saved.len() |index| {
         let reg = allocation.saved.get_or_panic(index);
         if (reg_bit(reg) & (seen & ~assigned)) == 0 {
             continue;
         }
-        while spare <= caller_saved_last(Arch::Arm64) and (seen & reg_bit(spare)) != 0 {
-            spare = spare + 1;
-        }
-        if spare > caller_saved_last(Arch::Arm64) {
+        let found = next_call_frame_spare(arch, spare_cursor, forbidden);
+        if found < 0 {
             return null;
         }
+        let spare = call_frame_spare_reg(arch, found);
+        forbidden = forbidden | reg_bit(spare);
         var transfer = blank(MOp::Mov);
         transfer.rn = spare;
         transfer.rd = reg;
         replacements.push(var mem_r, transfer);
-        spare = spare + 1;
+        spare_cursor = found + 1;
     }
     let tables = plan_jump_tables(var mem_r, func, allocation.order, true);
     if tables.tables.len() != 0 {

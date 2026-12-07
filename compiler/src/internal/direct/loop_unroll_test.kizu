@@ -455,3 +455,199 @@ test "unroll_loops rejects unsafe or ineligible loops" {
         }
     }
 }
+
+test "unroll_loops unrolls arm64 strided float dot loop 8x with hoisted stride and paired loads" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let entry = func.add_block(var mem_r);
+        let body = func.add_block(var mem_r);
+        let exit_b = func.add_block(var mem_r);
+        let a_row = func.new_vreg();
+        let b_base = func.new_vreg();
+        let k = func.new_vreg();
+        let b_idx = func.new_vreg();
+        let sum = func.new_vreg();
+        let va = func.new_vreg();
+        let vb = func.new_vreg();
+        let prod = func.new_vreg();
+        let sum_next = func.new_vreg();
+        let k_next = func.new_vreg();
+        let b_next = func.new_vreg();
+        func.emit(var mem_r, entry, mov_reg_inst(a_row, 0));
+        func.emit(var mem_r, entry, mov_reg_inst(b_base, 1));
+        let init_slot = func.copies.len();
+        func.copies.push(var mem_r, Copy { dst: k, src: reg_none(), imm: 0, src_imm: true });
+        func.copies.push(var mem_r, Copy { dst: b_idx, src: reg_none(), imm: 0, src_imm: true });
+        func.copies.push(var mem_r, Copy { dst: sum, src: reg_none(), imm: 0, src_imm: true });
+        var init_pc = blank(MOp::ParCopy);
+        init_pc.slot = init_slot;
+        init_pc.imm = 3;
+        func.emit(var mem_r, entry, init_pc);
+        func.emit(var mem_r, entry, cmp_imm_inst(k, 200));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        func.emit(var mem_r, body, load_idx_inst(va, a_row, k, 3, 8));
+        func.emit(var mem_r, body, load_idx_inst(vb, b_base, b_idx, 3, 8));
+        func.emit(var mem_r, body, fbin_inst(float_mul(), 8, prod, va, vb));
+        func.emit(var mem_r, body, fbin_inst(float_add(), 8, sum_next, sum, prod));
+        func.emit(var mem_r, body, add_imm_inst(k_next, k, 1));
+        func.emit(var mem_r, body, add_imm_inst(b_next, b_idx, 200));
+        let back_slot = func.copies.len();
+        func.copies.push(var mem_r, Copy { dst: k, src: k_next, imm: 0, src_imm: false });
+        func.copies.push(var mem_r, Copy { dst: b_idx, src: b_next, imm: 0, src_imm: false });
+        func.copies.push(var mem_r, Copy { dst: sum, src: sum_next, imm: 0, src_imm: false });
+        var back_pc = blank(MOp::ParCopy);
+        back_pc.slot = back_slot;
+        back_pc.imm = 3;
+        func.emit(var mem_r, body, back_pc);
+        func.emit(var mem_r, body, cmp_imm_inst(k, 200));
+        func.end(body, Term::Flags, Cond::Lt, reg_none(), body, exit_b);
+        func.emit(var mem_r, exit_b, mov_reg_inst(0, b_idx));
+        func.end(exit_b, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(unroll_loops(var mem_r, var func, Arch::Arm64));
+        var found_unroll = false;
+        var bi = 0;
+        while func.blocks.at(bi) |blk| {
+            if blk.term == Term::Flags and blk.succ0 == bi {
+                var total_loads = 0;
+                var paired_adj = 0;
+                var prev_off = 0 - 1;
+                var prev_base = reg_none();
+                var has_add_stride = false;
+                var ii = 0;
+                while blk.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    if inst.op == MOp::Load and inst.width == 8 {
+                        total_loads = total_loads + 1;
+                        if prev_base == inst.rn and prev_off + 8 == inst.imm {
+                            paired_adj = paired_adj + 1;
+                            prev_base = reg_none();
+                            prev_off = 0 - 1;
+                        } else {
+                            prev_base = inst.rn;
+                            prev_off = inst.imm;
+                        }
+                    } else {
+                        prev_base = reg_none();
+                        prev_off = 0 - 1;
+                    }
+                    if inst.op == MOp::Add {
+                        has_add_stride = true;
+                    }
+                }
+                if total_loads == 16 {
+                    found_unroll = true;
+                    testing::expect_equal<i64>(4, paired_adj);
+                    testing::expect(has_add_stride);
+                }
+            }
+            bi = bi + 1;
+        }
+        testing::expect(found_unroll);
+        let allocation = allocate(var mem_r, var func, Arch::Arm64);
+        var out = new_out(var mem_r, Format::MachO);
+        var syms = new_sym_table(var mem_r);
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let name = syms.intern(var mem_r, "_test_arm64_strided_8x");
+        begin_symbol(var mem_r, var out, func, name, empty_sym(), syms);
+        print_function(var mem_r, var out, var func, allocation, var syms);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+    }
+}
+
+test "eliminate_common_step_ivs removes lockstep secondary IV and recomputes only live exits" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let entry = func.add_block(var mem_r);
+        let body = func.add_block(var mem_r);
+        let store_b = func.add_block(var mem_r);
+        let exit_early = func.add_block(var mem_r);
+        let exit_done = func.add_block(var mem_r);
+        let src = func.new_vreg();
+        let dst = func.new_vreg();
+        let p0 = func.new_vreg();
+        let p1 = func.new_vreg();
+        let lim = func.new_vreg();
+        let iv1 = func.new_vreg();
+        let iv2 = func.new_vreg();
+        let ch = func.new_vreg();
+        let iv1_next = func.new_vreg();
+        let iv2_next = func.new_vreg();
+        func.emit(var mem_r, entry, mov_reg_inst(src, 0));
+        func.emit(var mem_r, entry, mov_reg_inst(dst, 1));
+        func.emit(var mem_r, entry, mov_reg_inst(p0, 2));
+        func.emit(var mem_r, entry, mov_reg_inst(p1, 3));
+        func.emit(var mem_r, entry, mov_reg_inst(lim, 4));
+        emit_parcopy2(var mem_r, var func, entry, iv1, p0, iv2, p1);
+        func.emit(var mem_r, entry, cmp_inst(iv1, lim));
+        func.end(entry, Term::Flags, Cond::Lt, reg_none(), body, exit_done);
+        func.emit(var mem_r, body, load_idx_inst(ch, src, iv1, 0, 1));
+        func.emit(var mem_r, body, cmp_imm_inst(ch, 34));
+        func.end(body, Term::Flags, Cond::Eq, reg_none(), exit_early, store_b);
+        func.emit(var mem_r, store_b, store_idx_inst(ch, dst, iv2, 0, 1));
+        func.emit(var mem_r, store_b, add_imm_inst(iv1_next, iv1, 1));
+        func.emit(var mem_r, store_b, add_imm_inst(iv2_next, iv2, 1));
+        emit_parcopy2(var mem_r, var func, store_b, iv1, iv1_next, iv2, iv2_next);
+        func.emit(var mem_r, store_b, cmp_inst(iv1, lim));
+        func.end(store_b, Term::Flags, Cond::Lt, reg_none(), body, exit_done);
+        func.emit(var mem_r, exit_early, mov_reg_inst(0, iv2));
+        func.end(exit_early, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        func.emit(var mem_r, exit_done, mov_reg_inst(0, iv1));
+        func.end(exit_done, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(eliminate_common_step_ivs(var mem_r, var func));
+        if func.blocks.at(store_b) |blk| {
+            let st = blk.insts.get_or_panic(0);
+            testing::expect(st.op == MOp::StoreIdx);
+            testing::expect_equal<i64>(iv1, st.rm);
+            testing::expect_equal<i64>(exit_done, blk.succ1);
+        } else {
+            testing::expect(false);
+        }
+        if func.blocks.at(body) |blk| {
+            testing::expect(blk.succ0 != exit_early);
+            if func.blocks.at(blk.succ0) |bridge| {
+                testing::expect_equal<i64>(exit_early, bridge.succ0);
+                var recomputed = false;
+                var ii = 0;
+                while bridge.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    if inst.op == MOp::Add and inst.rd == iv2 and inst.rn == iv1 {
+                        recomputed = true;
+                    }
+                }
+                testing::expect(recomputed);
+            } else {
+                testing::expect(false);
+            }
+        } else {
+            testing::expect(false);
+        }
+
+        var neg = new_function(var mem_r);
+        let ne = neg.add_block(var mem_r);
+        let nb = neg.add_block(var mem_r);
+        let nx = neg.add_block(var mem_r);
+        let nsrc = neg.new_vreg();
+        let ndst = neg.new_vreg();
+        let nlim = neg.new_vreg();
+        let niv1 = neg.new_vreg();
+        let niv2 = neg.new_vreg();
+        let nch = neg.new_vreg();
+        let niv1n = neg.new_vreg();
+        let niv2n = neg.new_vreg();
+        neg.emit(var mem_r, ne, mov_reg_inst(nsrc, 0));
+        neg.emit(var mem_r, ne, mov_reg_inst(ndst, 1));
+        neg.emit(var mem_r, ne, mov_reg_inst(nlim, 2));
+        emit_parcopy2(var mem_r, var neg, ne, niv1, nsrc, niv2, ndst);
+        neg.end(ne, Term::Jump, Cond::Eq, reg_none(), nb, 0 - 1);
+        neg.emit(var mem_r, nb, load_idx_inst(nch, nsrc, niv1, 0, 1));
+        neg.emit(var mem_r, nb, store_idx_inst(nch, ndst, niv2, 0, 1));
+        neg.emit(var mem_r, nb, add_imm_inst(niv1n, niv1, 1));
+        neg.emit(var mem_r, nb, add_imm_inst(niv2n, niv2, 2));
+        emit_parcopy2(var mem_r, var neg, nb, niv1, niv1n, niv2, niv2n);
+        neg.emit(var mem_r, nb, cmp_inst(niv1, nlim));
+        neg.end(nb, Term::Flags, Cond::Lt, reg_none(), nb, nx);
+        neg.end(nx, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        testing::expect(!eliminate_common_step_ivs(var mem_r, var neg));
+    }
+}
