@@ -130,7 +130,7 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         if heads.len() > 0 and heads.get_or_panic(block_id) {
             if !amd64_falls_through(func, predecessor, block_id) {
                 out.obj.x86_loop_head(var mem_r, block_id);
-            } else if block_has_packed_op(func, block_id) {
+            } else if block_has_packed_op(func, block_id) or tables.tables.len() > 0 {
                 out.obj.x86_loop_head_capped(var mem_r, block_id, 20);
             }
         }
@@ -518,12 +518,17 @@ fn amd64_falls_through(func: MFunction, predecessor: i64, block: i64) -> bool {
 fn (self: Amd) jump_table(var mem_r: mem::Region, var out: Out, var syms: SymTable, table: JumpTable, targets: array::Array<i64>) -> void {
     let index = scratch0();
     let base = scratch1();
-    self.mr(var mem_r, var out, "leaq", based(table.reg, -table.low), index);
-    self.ir(var mem_r, var out, "cmpq", table.count - 1, index, 8);
+    var idx_reg = index;
+    if table.low == 0 {
+        idx_reg = table.reg;
+    } else {
+        self.mr(var mem_r, var out, "leaq", based(table.reg, -table.low), index);
+    }
+    self.ir(var mem_r, var out, "cmpq", table.count - 1, idx_reg, 8);
     self.jcc(var mem_r, var out, Cond::Hi, table.miss);
     let symbol = out.obj.begin_jump_table(var mem_r, var syms, table.count);
     self.sym_address(var mem_r, var out, syms, symbol, base);
-    self.mr(var mem_r, var out, "movslq", indexed(base, index, 2), index);
+    self.mr(var mem_r, var out, "movslq", indexed(base, idx_reg, 2), index);
     let anchor = out.obj.x86_anchor(var mem_r, self.number(base));
     self.rr(var mem_r, var out, "addq", base, index, 8);
     out.obj.x86_jump_reg(var mem_r, self.number(index));
@@ -604,7 +609,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
         if folded_compare and inst_index == compare_index {
             break;
         }
-        if (dispatch or block.term == Term::TailCall) and inst_index + 1 == block.insts.len() {
+        if ((dispatch and block.term == Term::Flags) or block.term == Term::TailCall) and inst_index + 1 == block.insts.len() {
             break;
         }
         if out.obj.debug_active {
@@ -703,7 +708,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             inst_index = inst_index + 3;
             continue;
         }
-        if out.optimized and !out.obj.debug_active and !wrapped and inst.op == MOp::Load and
+        if out.optimized and !out.obj.debug_active and !wrapped and (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and
             inst_index + 1 < block.insts.len() and restore.get_or_panic(inst_index) < 0 and !wrap.get_or_panic(inst_index) and
             restore.get_or_panic(inst_index + 1) < 0 and !wrap.get_or_panic(inst_index + 1) and
             self.fold_memory_update(var mem_r, var out, func, block, index, inst, after) {
@@ -736,10 +741,42 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                     inst_index = inst_index + 1;
                     continue;
                 }
-                if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and !out.obj.debug_active and
-                    fold_memory_pair(var mem_r, var self, var out, func, block, index, inst, next, restore, after.get_or_panic(inst_index)) {
-                    inst_index = inst_index + 1;
-                    continue;
+                if (inst.op == MOp::Load or inst.op == MOp::LoadIdx) and !out.obj.debug_active {
+                    if out.optimized {
+                        let folded_mem = fold_memory_pair_store(var mem_r, var self, var out, func, block, index, inst, next, restore, wrap, after, syms);
+                        if folded_mem > 0 {
+                            inst_index = inst_index + folded_mem;
+                            continue;
+                        }
+                    }
+                    if fold_memory_pair(var mem_r, var self, var out, func, block, index, inst, next, restore, after.get_or_panic(inst_index)) {
+                        inst_index = inst_index + 1;
+                        continue;
+                    }
+                }
+                if out.optimized and !out.obj.debug_active and is_two_address_commutative(inst.op) and inst.rm != reg_imm() and
+                    inst.rd != inst.rn and inst.rd != inst.rm and
+                    next.op == MOp::Store and next.rd == inst.rd and next.rn != inst.rd and
+                    (after.get_or_panic(inst_index) & reg_bit(inst.rd)) == 0 {
+                    var reuse = 0 - 1;
+                    if inst.rm >= 0 and inst.rm < 29 and !is_zr(inst.rm) and !is_float_reg(inst.rm) and
+                        inst.rm != reg_sp() and inst.rm != next.rn and (self.live & reg_bit(inst.rm)) == 0 {
+                        reuse = inst.rm;
+                    } else if inst.rn >= 0 and inst.rn < 29 and !is_zr(inst.rn) and !is_float_reg(inst.rn) and
+                        inst.rn != reg_sp() and inst.rn != next.rn and (self.live & reg_bit(inst.rn)) == 0 {
+                        reuse = inst.rn;
+                    }
+                    if reuse >= 0 {
+                        var op_inst = block.insts.get_or_panic(index);
+                        op_inst.rd = reuse;
+                        var st_inst = next;
+                        st_inst.rd = reuse;
+                        self.live = after.get_or_panic(inst_index);
+                        self.inst(var mem_r, var out, func, op_inst, syms);
+                        self.inst(var mem_r, var out, func, st_inst, syms);
+                        inst_index = inst_index + 1;
+                        continue;
+                    }
                 }
                 if !out.obj.debug_active and inst.op == MOp::Call and next.op == MOp::Mov and
                     next.rn == 0 and next.rd != 0 and !is_float_reg(next.rd) and
@@ -2694,30 +2731,113 @@ fn (var self: Amd) fold_memory_update(var mem_r: mem::Region, var out: Out, func
     }
     let update = block.insts.get_or_panic(index + 1);
     let store = block.insts.get_or_panic(index + 2);
-    if store.op != MOp::Store or store.rd != update.rd or update.rd == load.rn or store.rn != load.rn or
-        store.imm != load.imm or store.slot != load.slot or store.width != 8 or
-        (after.get_or_panic(index + 2) & (reg_bit(load.rd) | reg_bit(update.rd))) != 0 {
+    var at = self.mem(func, load.rn, load.imm, load.slot);
+    if load.op == MOp::LoadIdx {
+        if load.rd == load.rm or load.imm < 0 or load.imm > 3 or !fits_i32(load.disp) or
+            store.op != MOp::StoreIdx or store.rd != update.rd or update.rd == load.rn or update.rd == load.rm or
+            store.rn != load.rn or store.rm != load.rm or store.imm != load.imm or store.disp != load.disp or
+            store.width != 8 {
+            return false;
+        }
+        at = indexed(load.rn, load.rm, load.imm);
+        at.disp = load.disp;
+    } else {
+        if store.op != MOp::Store or store.rd != update.rd or update.rd == load.rn or store.rn != load.rn or
+            store.imm != load.imm or store.slot != load.slot or store.width != 8 {
+            return false;
+        }
+    }
+    if (after.get_or_panic(index + 2) & (reg_bit(load.rd) | reg_bit(update.rd))) != 0 or !fits_i32(at.disp) or
+        flags_used_after(block, index + 3) {
         return false;
     }
-    let at = self.mem(func, load.rn, load.imm, load.slot);
-    if !fits_i32(at.disp) {
-        return false;
-    }
-    if update.op == MOp::AddImm and update.rn == load.rd and fits_i32(update.imm) and
-        !flags_used_after(block, index + 3) {
+    if update.op == MOp::AddImm and update.rn == load.rd and fits_i32(update.imm) {
         self.im(var mem_r, var out, "addq", update.imm, at);
-    } else if update.op == MOp::Add and (update.rn == load.rd) != (update.rm == load.rd) and
-        !flags_used_after(block, index + 3) {
+    } else if update.op == MOp::SubImm and update.rn == load.rd and fits_i32(update.imm) {
+        self.im(var mem_r, var out, "subq", update.imm, at);
+    } else if (update.op == MOp::Add or update.op == MOp::Eor or update.op == MOp::Orr or update.op == MOp::And) and
+        update.rm != reg_imm() and (update.rn == load.rd) != (update.rm == load.rd) {
         let other = if update.rn == load.rd { update.rm } else { update.rn };
         if is_zr(other) or is_float_reg(other) {
             return false;
         }
-        self.rm(var mem_r, var out, "addq", other, at);
+        let mnemonic = match update.op {
+            Add => "addq",
+            Eor => "xorq",
+            Orr => "orq",
+            And => "andq",
+            _ => "addq",
+        };
+        self.rm(var mem_r, var out, mnemonic, other, at);
     } else {
         return false;
     }
     self.zf = -1;
     return true;
+}
+
+fn fold_memory_pair_store(
+    var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock,
+    index: i64, load: MInst, user: MInst, restore: array::Array<i64>, wrap: array::Array<bool>,
+    after: array::Array<i64>, syms: SymTable
+) -> i64 {
+    if index + 2 >= block.insts.len() or load.width != 8 or is_float_reg(load.rd) or
+        restore.get_or_panic(index + 2) >= 0 or wrap.get_or_panic(index + 2) {
+        return 0;
+    }
+    let store = block.insts.get_or_panic(index + 2);
+    if store.op != MOp::Store or store.rd != user.rd or store.rn == user.rd {
+        return 0;
+    }
+    let live_after_user = after.get_or_panic(index + 1);
+    let live_after_store = after.get_or_panic(index + 2);
+    if (live_after_user & reg_bit(load.rd)) != 0 and !(writes_rd(user.op) and user.rd == load.rd) {
+        return 0;
+    }
+    if (live_after_store & reg_bit(user.rd)) != 0 {
+        return 0;
+    }
+    let mnemonic = match user.op {
+        Add => "addq",
+        Sub => "subq",
+        And => "andq",
+        Orr => "orq",
+        Eor => "xorq",
+        Mul => "imulq",
+        _ => "",
+    };
+    if mem::len(mnemonic) == 0 or user.rm == reg_imm() or (user.rm != load.rd and (user.op == MOp::Sub or user.rn != load.rd)) {
+        return 0;
+    }
+    if load.rd == user.rn and load.rd == user.rm {
+        return 0;
+    }
+    let other = if user.rm == load.rd { user.rn } else { user.rm };
+    if user.rd == other or other < 0 or other >= 29 or is_zr(other) or is_float_reg(other) or
+        other == reg_sp() or other == store.rn or (live_after_user & reg_bit(other)) != 0 {
+        return 0;
+    }
+    var at = amd.mem(func, load.rn, load.imm, load.slot);
+    if load.op == MOp::LoadIdx {
+        if load.imm < 0 or load.imm > 3 or !fits_i32(load.disp) {
+            return 0;
+        }
+        at = indexed(load.rn, load.rm, load.imm);
+        at.disp = load.disp;
+    }
+    if !fits_i32(at.disp) or other == at.base or other == at.index {
+        return 0;
+    }
+    if user.op == MOp::Add and flags_used_after(block, index + 3) {
+        return 0;
+    }
+    amd.mr(var mem_r, var out, mnemonic, at, other);
+    amd.zf = if user.op == MOp::Mul { -1 } else { other };
+    var st = store;
+    st.rd = other;
+    amd.live = live_after_store;
+    amd.inst(var mem_r, var out, func, st, syms);
+    return 2;
 }
 
 fn fold_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MFunction, block: MBlock, index: i64, load: MInst, user: MInst, restore: array::Array<i64>, live_after: i64) -> bool {
@@ -2790,6 +2910,20 @@ fn fold_memory_pair(var mem_r: mem::Region, var amd: Amd, var out: Out, func: MF
         if user.op != MOp::Mul {
             amd.finish_multiply_add(var mem_r, var out, user, product, user.op == MOp::MSub);
         }
+        return true;
+    }
+    if amd.avx2 and user.op == MOp::RorImm and user.rn == load.rd and !is_float_reg(user.rd) {
+        out.obj.x86_rorx_mem(var mem_r, user.width != 4, amd.number(user.rd), amd.number_or_none(at.base),
+            amd.number_or_none(at.index), at.shift, at.disp, user.imm);
+        if amd.zf == user.rd {
+            amd.zf = -1;
+        }
+        return true;
+    }
+    if amd.avx2 and user.op == MOp::AndNot and user.rm == load.rd and user.rn != load.rd and !is_zr(user.rn) and !is_float_reg(user.rd) {
+        out.obj.x86_andn_mem(var mem_r, user.width != 4, amd.number(user.rn), amd.number(user.rd),
+            amd.number_or_none(at.base), amd.number_or_none(at.index), at.shift, at.disp);
+        amd.zf = user.rd;
         return true;
     }
     let mnemonic = match user.op {
