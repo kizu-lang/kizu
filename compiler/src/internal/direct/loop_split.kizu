@@ -280,14 +280,67 @@ fn split_exit_needs_restore(var mem_r: mem::Region, func: MFunction, dest: i64, 
     return true;
 }
 
+fn split_stub_target(var mem_r: mem::Region, func: MFunction, split: LoopSplit, non_member_pred: array::Array<bool>, dest: i64, var operands: array::Array<i64>) -> i64 {
+    let nb = split.members.len();
+    if dest < 0 or dest >= nb or split.members.get_or_panic(dest) or non_member_pred.get_or_panic(dest) {
+        return -1;
+    }
+    if func.blocks.at(dest) |block| {
+        if block.term != Term::Jump or block.succ0 < 0 or block.succ0 >= nb or
+            block.succ0 == dest or split.members.get_or_panic(block.succ0) {
+            return -1;
+        }
+        var index = 0;
+        while block.insts.get(index) |inst| {
+            index = index + 1;
+            if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Trap {
+                return -1;
+            }
+            reads(inst, var operands, var mem_r, func.copies);
+            var operand = 0;
+            while operands.get(operand) |value| {
+                operand = operand + 1;
+                if value == split.reg {
+                    return -1;
+                }
+            }
+            defs(inst, var operands, var mem_r, func.copies);
+            operand = 0;
+            while operands.get(operand) |value| {
+                operand = operand + 1;
+                if value == split.reg {
+                    return -1;
+                }
+            }
+        }
+        return block.succ0;
+    }
+    return -1;
+}
+
 fn insert_split_edges(var mem_r: mem::Region, var func: MFunction, var order: array::Array<i64>, split: LoopSplit, recipe: MInst) -> void {
     let nb = split.members.len();
     var restore_blocks = array::new<i64>(var mem_r);
+    var non_member_pred = array::new<bool>(var mem_r);
+    var stub_deferred = array::new<bool>(var mem_r);
     var loaded = array::new<MInst>(var mem_r);
     append_spill_load(var mem_r, var loaded, split.reg, split.restore);
     let reload = loaded.get_or_panic(0);
-    for 0..nb |_b| {
+    for 0..nb |b| {
         restore_blocks.push(var mem_r, -1);
+        non_member_pred.push(var mem_r, b == 0);
+        stub_deferred.push(var mem_r, false);
+    }
+    for 0..nb |b| {
+        if split.members.get_or_panic(b) {
+            continue;
+        }
+        for 0..2 |edge| {
+            let dest = func.successor(b, edge);
+            if dest >= 0 and dest < nb {
+                non_member_pred[dest] = true;
+            }
+        }
     }
     var entry_block = -1;
     var operands = array::new<i64>(var mem_r);
@@ -295,11 +348,68 @@ fn insert_split_edges(var mem_r: mem::Region, var func: MFunction, var order: ar
         let member = split.members.get_or_panic(b);
         for 0..2 |edge| {
             let dest = func.successor(b, edge);
-            if dest < 0 or member == split.members.get_or_panic(dest) {
+            if dest < 0 or dest >= nb or member == split.members.get_or_panic(dest) {
                 continue;
             }
             if member and split.reg >= callee_saved_first() and !split_exit_needs_restore(var mem_r, func, dest, split.reg, var operands) {
                 continue;
+            }
+            if member {
+                var target = dest;
+                var hops = 0;
+                while hops < 8 {
+                    hops = hops + 1;
+                    if func.blocks.at(target) |tblk| {
+                        if tblk.insts.len() == 0 and tblk.term == Term::Jump and
+                            tblk.succ0 >= 0 and tblk.succ0 < nb and tblk.succ0 != target and
+                            !split.members.get_or_panic(tblk.succ0) {
+                            target = tblk.succ0;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if target != dest {
+                    if split.reg >= callee_saved_first() and !split_exit_needs_restore(var mem_r, func, target, split.reg, var operands) {
+                        continue;
+                    }
+                    var tbridge = restore_blocks.get_or_panic(target);
+                    if tbridge < 0 {
+                        tbridge = func.add_block(var mem_r);
+                        order.push(var mem_r, tbridge);
+                        restore_blocks[target] = tbridge;
+                        func.emit(var mem_r, tbridge, reload);
+                        func.end(tbridge, Term::Jump, Cond::Eq, reg_none(), target, -1);
+                    }
+                    if func.blocks.at_mut(b) |block| {
+                        if edge == 0 {
+                            block.succ0 = tbridge;
+                        } else {
+                            block.succ1 = tbridge;
+                        }
+                    }
+                    continue;
+                }
+                let merge = split_stub_target(var mem_r, func, split, non_member_pred, dest, var operands);
+                if merge >= 0 {
+                    if !stub_deferred.get_or_panic(dest) {
+                        stub_deferred[dest] = true;
+                        if !(split.reg >= callee_saved_first() and !split_exit_needs_restore(var mem_r, func, merge, split.reg, var operands)) {
+                            var mbridge = restore_blocks.get_or_panic(merge);
+                            if mbridge < 0 {
+                                mbridge = func.add_block(var mem_r);
+                                order.push(var mem_r, mbridge);
+                                restore_blocks[merge] = mbridge;
+                                func.emit(var mem_r, mbridge, reload);
+                                func.end(mbridge, Term::Jump, Cond::Eq, reg_none(), merge, -1);
+                            }
+                            if func.blocks.at_mut(dest) |dblk| {
+                                dblk.succ0 = mbridge;
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             if !member and dest != split.header {
                 continue;

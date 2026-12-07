@@ -20,12 +20,27 @@ fn mem_fwd_trackable_addr(base: i64, slot: i64, slot_count: i64) -> bool {
     return is_vreg(base) and slot < 0;
 }
 
-fn mem_fwd_may_alias(a_base: i64, a_slot: i64, a_off: i64, a_w: i64, b_base: i64, b_slot: i64, b_off: i64, b_w: i64) -> bool {
+fn mem_fwd_is_param_ptr(param_vreg: array::Array<bool>, reg: i64) -> bool {
+    if param_vreg.len() == 0 or !is_vreg(reg) {
+        return false;
+    }
+    let id = reg - first_vreg();
+    if id < 0 or id >= param_vreg.len() {
+        return false;
+    }
+    return param_vreg.get_or_panic(id);
+}
+
+fn mem_fwd_may_alias(a_base: i64, a_slot: i64, a_off: i64, a_w: i64, b_base: i64, b_slot: i64, b_off: i64, b_w: i64, param_vreg: array::Array<bool>) -> bool {
     if a_base == reg_frame() and b_base == reg_frame() {
         if a_slot != b_slot {
             return false;
         }
         return a_off < b_off + b_w and b_off < a_off + a_w;
+    }
+    if (a_base == reg_frame() and mem_fwd_is_param_ptr(param_vreg, b_base)) or
+        (b_base == reg_frame() and mem_fwd_is_param_ptr(param_vreg, a_base)) {
+        return false;
     }
     if a_base == b_base and a_slot == b_slot {
         return a_off < b_off + b_w and b_off < a_off + a_w;
@@ -87,10 +102,12 @@ fn mem_fwd_is_float_op(op: MOp) -> bool {
     };
 }
 
-fn scan_mem_fwd_candidate(func: MFunction) -> MemFwdScan {
+fn scan_mem_fwd_candidate(func: MFunction, cross_block: bool) -> MemFwdScan {
     let slot_count = func.slots.len();
     var has_cand = false;
     var has_float = false;
+    var total_loads = 0;
+    var total_stores = 0;
     var block_id = 0;
     while func.blocks.at(block_id) |block| {
         block_id = block_id + 1;
@@ -107,19 +124,30 @@ fn scan_mem_fwd_candidate(func: MFunction) -> MemFwdScan {
                     has_float = true;
                 }
             }
-            if !has_cand and block.insts.len() >= 2 {
-                if inst.op == MOp::Store and mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) {
-                    stores = stores + 1;
-                    if stores >= 2 or loads >= 1 {
-                        has_cand = true;
+            if !has_cand {
+                if cross_block {
+                    if inst.op == MOp::Store and mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) {
+                        total_stores = total_stores + 1;
+                        if total_stores >= 2 or total_loads >= 1 {
+                            has_cand = true;
+                        }
+                    } else if inst.op == MOp::Load and mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) {
+                        total_loads = total_loads + 1;
+                        if total_stores >= 1 or total_loads >= 2 {
+                            has_cand = true;
+                        }
                     }
-                } else if inst.op == MOp::Load and mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) {
-                    loads = loads + 1;
-                    if stores >= 1 {
-                        has_cand = true;
-                    }
-                    if loads >= 2 {
-                        has_cand = true;
+                } else if block.insts.len() >= 2 {
+                    if inst.op == MOp::Store and mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) {
+                        stores = stores + 1;
+                        if stores >= 2 or loads >= 1 {
+                            has_cand = true;
+                        }
+                    } else if inst.op == MOp::Load and mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) {
+                        loads = loads + 1;
+                        if stores >= 1 or loads >= 2 {
+                            has_cand = true;
+                        }
                     }
                 }
             }
@@ -181,12 +209,97 @@ fn mem_fwd_is_float(reg: i64, nv: i64, is_float: array::Array<bool>) -> bool {
     return is_float.get_or_panic(id);
 }
 
+fn collect_param_vregs(var mem_r: mem::Region, func: MFunction, arch: Arch, nv: i64) -> array::Array<bool> {
+    var param_vreg = array::new<bool>(var mem_r);
+    if func.slots.len() == 0 or nv <= 0 {
+        return move param_vreg;
+    }
+    var seen = array::new<i64>(var mem_r);
+    for 0..nv |_i| {
+        param_vreg.push(var mem_r, false);
+        seen.push(var mem_r, 0);
+    }
+    var any = false;
+    if func.blocks.at(0) |entry| {
+        var ii = 0;
+        while entry.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                break;
+            }
+            if inst.op == MOp::Mov and is_vreg(inst.rd) and inst.rn >= 0 and inst.rn < arg_regs(arch) {
+                let id = inst.rd - first_vreg();
+                if id >= 0 and id < nv {
+                    param_vreg[id] = true;
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        param_vreg.clear(mem::page_allocator());
+        return move param_vreg;
+    }
+    var bi = 0;
+    while func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            ii = ii + 1;
+            if writes_rd(inst.op) and is_vreg(inst.rd) {
+                let id = inst.rd - first_vreg();
+                if id >= 0 and id < nv {
+                    seen[id] = seen.get_or_panic(id) + 1;
+                }
+            }
+            if inst.op == MOp::ParCopy {
+                for 0..inst.imm |ci| {
+                    let dst = func.copies.get_or_panic(inst.slot + ci).dst;
+                    if is_vreg(dst) {
+                        let id = dst - first_vreg();
+                        if id >= 0 and id < nv {
+                            seen[id] = seen.get_or_panic(id) + 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for 0..nv |id| {
+        if param_vreg.get_or_panic(id) and seen.get_or_panic(id) != 1 {
+            param_vreg[id] = false;
+        }
+    }
+    return move param_vreg;
+}
+
+fn keep_only_frame_entries(var entries: array::Array<MemFwdEntry>) -> void {
+    var write = 0;
+    var read = 0;
+    while entries.get(read) |e| {
+        read = read + 1;
+        if e.base != reg_frame() {
+            continue;
+        }
+        var kept = e;
+        kept.store_idx = 0 - 1;
+        entries[write] = kept;
+        write = write + 1;
+    }
+    if entries.truncate(mem::page_allocator(), write) {} else |_| {}
+    return;
+}
+
 fn forward_local_mem(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> bool {
+    return forward_local_mem_mode(var mem_r, var func, arch, false);
+}
+
+fn forward_local_mem_single(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> bool {
     let nv = func.vregs;
     if nv <= 0 {
         return false;
     }
-    let scan = scan_mem_fwd_candidate(func);
+    let scan = scan_mem_fwd_candidate(func, false);
     if !scan.has_cand {
         return false;
     }
@@ -195,6 +308,7 @@ fn forward_local_mem(var mem_r: mem::Region, var func: MFunction, arch: Arch) ->
         float_registers(var mem_r, func, arch, var is_float);
     }
     let slot_count = func.slots.len();
+    let no_params = array::new<bool>(var mem_r);
     var entries = array::new<MemFwdEntry>(var mem_r);
     var dead_store = array::new<bool>(var mem_r);
     var changed = false;
@@ -258,7 +372,7 @@ fn forward_local_mem(var mem_r: mem::Region, var func: MFunction, arch: Arch) ->
                             changed = true;
                         }
                         if val_ok {
-                            let updated = MemFwdEntry {
+                            entries[write] = MemFwdEntry {
                                 base: inst.rn,
                                 slot: inst.slot,
                                 off: inst.imm,
@@ -269,13 +383,12 @@ fn forward_local_mem(var mem_r: mem::Region, var func: MFunction, arch: Arch) ->
                                 from_store: true,
                                 is_float: val_flt,
                             };
-                            entries[write] = updated;
                             write = write + 1;
                             matched = true;
                         }
                         continue;
                     }
-                    if mem_fwd_may_alias(e.base, e.slot, e.off, e.width, inst.rn, inst.slot, inst.imm, inst.width) {
+                    if mem_fwd_may_alias(e.base, e.slot, e.off, e.width, inst.rn, inst.slot, inst.imm, inst.width, no_params) {
                         continue;
                     }
                     entries[write] = e;
@@ -342,7 +455,7 @@ fn forward_local_mem(var mem_r: mem::Region, var func: MFunction, arch: Arch) ->
                     ei = 0;
                     while entries.at_mut(ei) |e| {
                         ei = ei + 1;
-                        if mem_fwd_may_alias(e.base, e.slot, e.off, e.width, inst.rn, inst.slot, inst.imm, inst.width) {
+                        if mem_fwd_may_alias(e.base, e.slot, e.off, e.width, inst.rn, inst.slot, inst.imm, inst.width, no_params) {
                             e.store_idx = 0 - 1;
                         }
                     }
@@ -399,6 +512,321 @@ fn forward_local_mem(var mem_r: mem::Region, var func: MFunction, arch: Arch) ->
                 read = read + 1;
             }
             if block.insts.truncate(mem::page_allocator(), write) {} else |_| {}
+        }
+    }
+    return changed;
+}
+
+fn forward_local_mem_mode(var mem_r: mem::Region, var func: MFunction, arch: Arch, cross_block: bool) -> bool {
+    if !cross_block {
+        return forward_local_mem_single(var mem_r, var func, arch);
+    }
+    let nv = func.vregs;
+    let nb = func.blocks.len();
+    if nv <= 0 or nb <= 0 {
+        return false;
+    }
+    let scan = scan_mem_fwd_candidate(func, true);
+    if !scan.has_cand {
+        return false;
+    }
+    var is_float = array::new<bool>(var mem_r);
+    if scan.has_float {
+        float_registers(var mem_r, func, arch, var is_float);
+    }
+    let slot_count = func.slots.len();
+    let param_vreg = collect_param_vregs(var mem_r, func, arch, nv);
+    var order = array::new<i64>(var mem_r);
+    reverse_postorder(var mem_r, func, var order);
+    var pred_count = array::new<i64>(var mem_r);
+    var single_pred = array::new<i64>(var mem_r);
+    var has_single_child = array::new<bool>(var mem_r);
+    var visited = array::new<bool>(var mem_r);
+    var out_start = array::new<i64>(var mem_r);
+    var out_len = array::new<i64>(var mem_r);
+    var out_pos = array::new<i64>(var mem_r);
+    for 0..nb |b| {
+        pred_count.push(var mem_r, if b == 0 { 2 } else { 0 });
+        single_pred.push(var mem_r, 0 - 1);
+        has_single_child.push(var mem_r, false);
+        visited.push(var mem_r, false);
+        out_start.push(var mem_r, 0);
+        out_len.push(var mem_r, 0);
+        out_pos.push(var mem_r, 0);
+    }
+    var pi = 0;
+    while order.get(pi) |b| {
+        pi = pi + 1;
+        for 0..2 |edge| {
+            let s = func.successor(b, edge);
+            if s >= 0 and s < nb {
+                pred_count[s] = pred_count.get_or_panic(s) + 1;
+                single_pred[s] = b;
+            }
+        }
+    }
+    for 0..nb |b| {
+        if pred_count.get_or_panic(b) == 1 {
+            let p = single_pred.get_or_panic(b);
+            if p >= 0 and p != b {
+                has_single_child[p] = true;
+            }
+        }
+    }
+    var out_pool = array::new<MemFwdEntry>(var mem_r);
+    var entries = array::new<MemFwdEntry>(var mem_r);
+    var dead_store = array::new<bool>(var mem_r);
+    var changed = false;
+    var oi = 0;
+    while order.get(oi) |block_id| {
+        oi = oi + 1;
+        var inherited = false;
+        var start_pos = 0;
+        entries.clear(mem::page_allocator());
+        if cross_block and pred_count.get_or_panic(block_id) == 1 {
+            let p = single_pred.get_or_panic(block_id);
+            if p >= 0 and p != block_id and visited.get_or_panic(p) and out_len.get_or_panic(p) > 0 {
+                let st = out_start.get_or_panic(p);
+                let ln = out_len.get_or_panic(p);
+                for 0..ln |k| {
+                    var e = out_pool.get_or_panic(st + k);
+                    e.store_idx = 0 - 1;
+                    entries.push(var mem_r, e);
+                }
+                start_pos = out_pos.get_or_panic(p);
+                inherited = true;
+            }
+        }
+        let keep_out = cross_block and has_single_child.get_or_panic(block_id);
+        var end_pos = start_pos;
+        if func.blocks.at_mut(block_id) |block| {
+            let n = block.insts.len();
+            if block.cold {
+                continue;
+            }
+            if !inherited and !keep_out and (n < 2 or !block_has_mem_fwd_cand(block, slot_count)) {
+                if cross_block {
+                    visited[block_id] = true;
+                }
+                continue;
+            }
+            dead_store.clear(mem::page_allocator());
+            for 0..n |_i| {
+                dead_store.push(var mem_r, false);
+            }
+            var block_dead = false;
+            var idx = 0;
+            var real_pos = start_pos;
+            while idx < n {
+                let inst = block.insts.get_or_panic(idx);
+                if inst.op != MOp::Mov {
+                    real_pos = real_pos + 1;
+                }
+                if inst.op == MOp::StoreIdx {
+                    if mem_fwd_is_param_ptr(param_vreg, inst.rn) {
+                        keep_only_frame_entries(var entries);
+                    } else {
+                        entries.clear(mem::page_allocator());
+                    }
+                    idx = idx + 1;
+                    continue;
+                }
+                if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Trap or
+                    inst.op == MOp::ParCopy or inst.op == MOp::CopyToFrame or inst.op == MOp::FArg or
+                    inst.op == MOp::FRet or is_vector(inst.op) {
+                    entries.clear(mem::page_allocator());
+                    idx = idx + 1;
+                    continue;
+                }
+                if inst.op == MOp::LoadIdx or inst.op == MOp::SDiv or inst.op == MOp::UDiv or
+                    inst.op == MOp::FBinMem or inst.op == MOp::FBinMemIdx {
+                    var ei = 0;
+                    while entries.at_mut(ei) |e| {
+                        ei = ei + 1;
+                        e.store_idx = 0 - 1;
+                    }
+                    if writes_rd(inst.op) {
+                        kill_entries_for_written_reg(var entries, inst.rd);
+                    }
+                    idx = idx + 1;
+                    continue;
+                }
+                if inst.op == MOp::Store {
+                    if !mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) or inst.width <= 0 {
+                        entries.clear(mem::page_allocator());
+                        idx = idx + 1;
+                        continue;
+                    }
+                    let val_ok = is_vreg(inst.rd) or inst.rd == reg_zr();
+                    let val_flt = mem_fwd_is_float(inst.rd, nv, is_float);
+                    var matched = false;
+                    var write = 0;
+                    var read = 0;
+                    while entries.get(read) |e| {
+                        read = read + 1;
+                        if e.base == inst.rn and e.slot == inst.slot and e.off == inst.imm and e.width == inst.width {
+                            if e.store_idx >= 0 and block.insts.get_or_panic(e.store_idx).loc_id == inst.loc_id {
+                                dead_store[e.store_idx] = true;
+                                block_dead = true;
+                                changed = true;
+                            }
+                            if val_ok {
+                                let updated = MemFwdEntry {
+                                    base: inst.rn,
+                                    slot: inst.slot,
+                                    off: inst.imm,
+                                    width: inst.width,
+                                    val: inst.rd,
+                                    store_idx: idx,
+                                    last_pos: real_pos,
+                                    from_store: true,
+                                    is_float: val_flt,
+                                };
+                                entries[write] = updated;
+                                write = write + 1;
+                                matched = true;
+                            }
+                            continue;
+                        }
+                        if mem_fwd_may_alias(e.base, e.slot, e.off, e.width, inst.rn, inst.slot, inst.imm, inst.width, param_vreg) {
+                            continue;
+                        }
+                        entries[write] = e;
+                        write = write + 1;
+                    }
+                    if entries.truncate(mem::page_allocator(), write) {} else |_| {}
+                    if !matched and val_ok {
+                        entries.push(var mem_r, MemFwdEntry {
+                            base: inst.rn,
+                            slot: inst.slot,
+                            off: inst.imm,
+                            width: inst.width,
+                            val: inst.rd,
+                            store_idx: idx,
+                            last_pos: real_pos,
+                            from_store: true,
+                            is_float: val_flt,
+                        });
+                    }
+                    idx = idx + 1;
+                    continue;
+                }
+                if inst.op == MOp::Load {
+                    if !mem_fwd_trackable_addr(inst.rn, inst.slot, slot_count) or inst.width <= 0 {
+                        var ei = 0;
+                        while entries.at_mut(ei) |e| {
+                            ei = ei + 1;
+                            e.store_idx = 0 - 1;
+                        }
+                        kill_entries_for_written_reg(var entries, inst.rd);
+                        idx = idx + 1;
+                        continue;
+                    }
+                    let dst_flt = mem_fwd_is_float(inst.rd, nv, is_float);
+                    var found_idx = 0 - 1;
+                    var ei = 0;
+                    while entries.get(ei) |e| {
+                        if e.base == inst.rn and e.slot == inst.slot and e.off == inst.imm and e.width == inst.width {
+                            found_idx = ei;
+                            break;
+                        }
+                        ei = ei + 1;
+                    }
+                    var forwarded = false;
+                    if found_idx >= 0 and is_vreg(inst.rd) {
+                        let e = entries.get_or_panic(found_idx);
+                        let win = mem_fwd_window(arch, dst_flt, e.from_store);
+                        let val_usable = is_vreg(e.val) or (!dst_flt and e.val == reg_zr());
+                        if win > 0 and real_pos - e.last_pos <= win and val_usable and e.is_float == dst_flt and
+                            mem_fwd_value_width_ok(inst.width, inst.signed, dst_flt) {
+                            var mv = blank(MOp::Mov);
+                            mv.loc_id = inst.loc_id;
+                            mv.rd = inst.rd;
+                            mv.rn = e.val;
+                            block.insts[idx] = mv;
+                            var updated = e;
+                            updated.last_pos = real_pos;
+                            entries[found_idx] = updated;
+                            forwarded = true;
+                            changed = true;
+                        }
+                    }
+                    if !forwarded {
+                        ei = 0;
+                        while entries.at_mut(ei) |e| {
+                            ei = ei + 1;
+                            if mem_fwd_may_alias(e.base, e.slot, e.off, e.width, inst.rn, inst.slot, inst.imm, inst.width, param_vreg) {
+                                e.store_idx = 0 - 1;
+                            }
+                        }
+                    }
+                    kill_entries_for_written_reg(var entries, inst.rd);
+                    if !forwarded and is_vreg(inst.rd) and mem_fwd_value_width_ok(inst.width, inst.signed, dst_flt) {
+                        let record_win = mem_fwd_window(arch, dst_flt, false);
+                        if record_win > 0 {
+                            var replaced = false;
+                            ei = 0;
+                            while entries.at_mut(ei) |e| {
+                                if e.base == inst.rn and e.slot == inst.slot and e.off == inst.imm and e.width == inst.width {
+                                    e.val = inst.rd;
+                                    e.store_idx = 0 - 1;
+                                    e.last_pos = real_pos;
+                                    e.from_store = false;
+                                    e.is_float = dst_flt;
+                                    replaced = true;
+                                    break;
+                                }
+                                ei = ei + 1;
+                            }
+                            if !replaced {
+                                entries.push(var mem_r, MemFwdEntry {
+                                    base: inst.rn,
+                                    slot: inst.slot,
+                                    off: inst.imm,
+                                    width: inst.width,
+                                    val: inst.rd,
+                                    store_idx: 0 - 1,
+                                    last_pos: real_pos,
+                                    from_store: false,
+                                    is_float: dst_flt,
+                                });
+                            }
+                        }
+                    }
+                    idx = idx + 1;
+                    continue;
+                }
+                if writes_rd(inst.op) {
+                    kill_entries_for_written_reg(var entries, inst.rd);
+                }
+                idx = idx + 1;
+            }
+            if block_dead {
+                var write = 0;
+                var read = 0;
+                while read < n {
+                    if !dead_store.get_or_panic(read) {
+                        block.insts[write] = block.insts.get_or_panic(read);
+                        write = write + 1;
+                    }
+                    read = read + 1;
+                }
+                if block.insts.truncate(mem::page_allocator(), write) {} else |_| {}
+            }
+            end_pos = real_pos;
+        }
+        if cross_block {
+            visited[block_id] = true;
+        }
+        if keep_out and entries.len() > 0 {
+            out_start[block_id] = out_pool.len();
+            out_len[block_id] = entries.len();
+            out_pos[block_id] = end_pos;
+            var ei = 0;
+            while entries.get(ei) |e| {
+                ei = ei + 1;
+                out_pool.push(var mem_r, e);
+            }
         }
     }
     return changed;

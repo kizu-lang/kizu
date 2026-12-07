@@ -2780,3 +2780,121 @@ test "an indirect call only preserves its target when it remains live afterward"
         }
     }
 }
+
+test "defer_call_frame shrinks amd64 recursive fast path and rejects implicit clobbers" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |trial| {
+            var func = new_function(var mem_r);
+            func.calls = true;
+            let entry = func.add_block(var mem_r);
+            let fast = func.add_block(var mem_r);
+            let slow = func.add_block(var mem_r);
+            let saved_arg = callee_saved_first();
+            var allocation = Allocation {
+                order: array::new<i64>(var mem_r),
+                saved: array::new<i64>(var mem_r),
+                deferred: no_deferred_frame(var mem_r),
+                split_entry: -1
+            };
+            allocation.order.push(var mem_r, entry);
+            allocation.order.push(var mem_r, fast);
+            allocation.order.push(var mem_r, slow);
+            allocation.saved.push(var mem_r, saved_arg);
+            func.emit(var mem_r, entry, mov_reg_inst(saved_arg, 0));
+            if trial == 1 {
+                var dv = blank(MOp::SDiv);
+                dv.rd = 1;
+                dv.rn = saved_arg;
+                dv.rm = 2;
+                func.emit(var mem_r, entry, dv);
+            }
+            func.emit(var mem_r, entry, bool_cmp_imm_inst(saved_arg, 2));
+            func.end(entry, Term::Flags, Cond::Lt, reg_none(), fast, slow);
+            func.emit(var mem_r, fast, mov_reg_inst(0, saved_arg));
+            func.end(fast, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            func.emit(var mem_r, slow, blank(MOp::Call));
+            func.emit(var mem_r, slow, mov_reg_inst(0, saved_arg));
+            func.end(slow, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            if defer_call_frame(var mem_r, var func, var allocation, Arch::Amd64) |plan| {
+                testing::expect_equal<i64>(0, trial);
+                testing::expect_equal<i64>(slow, plan.entry);
+                testing::expect(!plan.members.get_or_panic(fast));
+                if func.blocks.at(entry) |blk| {
+                    let mv = blk.insts.get_or_panic(0);
+                    testing::expect(mv.rd != 8);
+                }
+            } else {
+                testing::expect_equal<i64>(1, trial);
+            }
+        }
+    }
+}
+
+test "hoist_constants only hoists constants inside loops" {
+    region mem_r(mem::page_backing()) {
+        var acyclic = new_function(var mem_r);
+        let a0 = acyclic.add_block(var mem_r);
+        let a1 = acyclic.add_block(var mem_r);
+        let a2 = acyclic.add_block(var mem_r);
+        let av = acyclic.new_vreg();
+        acyclic.end(a0, Term::NonZero, Cond::Ne, 0, a1, a2);
+        acyclic.emit(var mem_r, a1, mov_imm_inst(av, 1000000));
+        acyclic.emit(var mem_r, a1, mov_reg_inst(0, av));
+        acyclic.end(a1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        acyclic.end(a2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        hoist_constants(var mem_r, var acyclic, Arch::Arm64);
+        if acyclic.blocks.at(a0) |b0| {
+            testing::expect_equal<i64>(0, b0.insts.len());
+        } else {
+            testing::expect(false);
+        }
+
+        var cyclic = new_function(var mem_r);
+        let c0 = cyclic.add_block(var mem_r);
+        let c1 = cyclic.add_block(var mem_r);
+        let c2 = cyclic.add_block(var mem_r);
+        let cv = cyclic.new_vreg();
+        let sum = cyclic.new_vreg();
+        cyclic.end(c0, Term::Jump, Cond::Eq, reg_none(), c1, -1);
+        cyclic.emit(var mem_r, c1, mov_imm_inst(cv, 1000000));
+        cyclic.emit(var mem_r, c1, add_inst(sum, 0, cv));
+        cyclic.emit(var mem_r, c1, mov_reg_inst(0, sum));
+        cyclic.end(c1, Term::NonZero, Cond::Ne, 0, c1, c2);
+        cyclic.end(c2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        hoist_constants(var mem_r, var cyclic, Arch::Arm64);
+        if cyclic.blocks.at(c0) |b0| {
+            testing::expect_equal<i64>(1, b0.insts.len());
+            testing::expect(b0.insts.get_or_panic(0).op == MOp::MovImm);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "fold_imm_phys_moves folds single-def immediates into physical destinations" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let single = func.new_vreg();
+        let multi = func.new_vreg();
+        func.emit(var mem_r, b0, mov_imm_inst(single, 42));
+        func.emit(var mem_r, b0, mov_reg_inst(0, single));
+        func.emit(var mem_r, b0, mov_imm_inst(multi, 7));
+        func.emit(var mem_r, b0, mov_imm_inst(multi, 9));
+        func.emit(var mem_r, b0, mov_reg_inst(1, multi));
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(fold_imm_phys_moves(var mem_r, var func));
+        if func.blocks.at(b0) |blk| {
+            let folded = blk.insts.get_or_panic(1);
+            testing::expect(folded.op == MOp::MovImm);
+            testing::expect_equal<i64>(0, folded.rd);
+            testing::expect_equal<i64>(42, folded.imm);
+            let kept = blk.insts.get_or_panic(4);
+            testing::expect(kept.op == MOp::Mov);
+            testing::expect_equal<i64>(1, kept.rd);
+            testing::expect_equal<i64>(multi, kept.rn);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
