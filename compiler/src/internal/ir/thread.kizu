@@ -59,22 +59,40 @@ fn thread_phi_branches_in(
         if !can_thread_phi(module, blocks, phi, name, term) {
             continue;
         }
+        var to_true = array::new<Name>(var scratch);
+        var to_false = array::new<Name>(var scratch);
         var edge_index = 0;
         while phi_incoming_at(module, phi, edge_index) |edge| {
             edge_index = edge_index + 1;
             let pred = blocks.block_at(blocks.position_of(edge.block) orelse continue);
             var next = branch_terminator(edge.value, term.target, term.else_target);
+            var reaches_true = true;
+            var reaches_false = true;
             if last_block_instr(module, pred) |def| {
                 let node = module.instrs.at(def.node);
                 if node.op == Op::Const {
                     var target = term.else_target;
+                    reaches_true = false;
+                    reaches_false = true;
                     if module.names.is(node.immediate, "true") {
                         target = term.target;
+                        reaches_true = true;
+                        reaches_false = false;
                     }
                     next = jump_terminator(target);
                 }
             }
+            if reaches_true {
+                to_true.push(var scratch, edge.block);
+            }
+            if reaches_false {
+                to_false.push(var scratch, edge.block);
+            }
             module.set_terminator(pred, next);
+        }
+        rewrite_threaded_phis(var r, var scratch, var module, blocks, term.target, name, to_true);
+        if !same_name(term.else_target, term.target) {
+            rewrite_threaded_phis(var r, var scratch, var module, blocks, term.else_target, name, to_false);
         }
         changed = true;
     }
@@ -84,6 +102,24 @@ fn thread_phi_branches_in(
     return changed;
 }
 
+fn empty_jump_target(module: Module, blocks: BlockIndex, name: Name) -> ?Name {
+    let block = blocks.block_at(blocks.position_of(name) orelse return null);
+    let node = module.blocks.at(block.node);
+    if node.instrs.len() == 0 and node.terminator.op == TermOp::Jump {
+        return node.terminator.target;
+    }
+    return null;
+}
+
+fn is_empty_select_diamond(module: Module, blocks: BlockIndex, a: Name, b: Name) -> bool {
+    if empty_jump_target(module, blocks, a) |ta| {
+        if empty_jump_target(module, blocks, b) |tb| {
+            return same_name(ta, tb);
+        }
+    }
+    return false;
+}
+
 fn can_thread_phi(
     module: Module,
     blocks: BlockIndex,
@@ -91,8 +127,11 @@ fn can_thread_phi(
     name: Name,
     term: Terminator
 ) -> bool {
-    if !threadable_target(module, blocks, term.target, name) or
-        !threadable_target(module, blocks, term.else_target, name) {
+    if is_empty_select_diamond(module, blocks, term.target, term.else_target) {
+        return false;
+    }
+    if !threadable_phi_target(module, blocks, phi, term.target, name) or
+        !threadable_phi_target(module, blocks, phi, term.else_target, name) {
         return false;
     }
     var constants = 0;
@@ -111,7 +150,7 @@ fn can_thread_phi(
         }
         if node.op == Op::Const {
             constants = constants + 1;
-        } else if (node.op != Op::Binary and node.op != Op::Unary) or !block_only_computes(module, pred) {
+        } else if node.op != Op::Binary and node.op != Op::Unary {
             return false;
         }
     }
@@ -127,6 +166,74 @@ fn threadable_target(module: Module, blocks: BlockIndex, target: Name, source: N
         return module.instr_op(instr) != Op::Phi;
     }
     return true;
+}
+
+fn threadable_phi_target(module: Module, blocks: BlockIndex, phi: Instr, target: Name, source: Name) -> bool {
+    if same_name(target, source) {
+        return false;
+    }
+    let block = blocks.block_at(blocks.position_of(target) orelse return false);
+    var ii = 0;
+    while block_instr_at(module, block, ii) |instr| {
+        ii = ii + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op != Op::Phi {
+            break;
+        }
+        var pi = 0;
+        while node.incoming.get(pi) |inc| {
+            pi = pi + 1;
+            var ei = 0;
+            while phi_incoming_at(module, phi, ei) |edge| {
+                ei = ei + 1;
+                if same_name(inc.block, edge.block) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn rewrite_threaded_phis(
+    var r: mem::Region, var scratch: mem::Region, var module: Module,
+    blocks: BlockIndex, target: Name, source: Name, new_preds: array::Array<Name>
+) -> void {
+    let block = blocks.block_at(blocks.position_of(target) orelse return);
+    var ii = 0;
+    while block_instr_at(module, block, ii) |instr| {
+        ii = ii + 1;
+        if module.instr_op(instr) != Op::Phi {
+            break;
+        }
+        var rebuilt = array::new<Incoming>(var scratch);
+        var changed = false;
+        var pi = 0;
+        while phi_incoming_at(module, instr, pi) |inc| {
+            pi = pi + 1;
+            if same_name(inc.block, source) {
+                changed = true;
+                var ni = 0;
+                while new_preds.get(ni) |pred_name| {
+                    ni = ni + 1;
+                    rebuilt.push(var scratch, Incoming { block: pred_name, value: inc.value });
+                }
+            } else {
+                rebuilt.push(var scratch, inc);
+            }
+        }
+        if changed {
+            if module.instrs.at_mut(instr.node) |node| {
+                while node.incoming.pop() |_| {}
+                var ri = 0;
+                while rebuilt.get(ri) |inc| {
+                    ri = ri + 1;
+                    node.incoming.push(var r, inc);
+                }
+            }
+        }
+    }
+    return;
 }
 
 fn last_block_instr(module: Module, block: Block) -> ?Instr {

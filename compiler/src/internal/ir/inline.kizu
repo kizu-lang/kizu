@@ -29,6 +29,8 @@ struct CalleeShape {
     external_calls: i64,
     builtin_calls: i64,
     other_calls: bool,
+    error_try: bool,
+    has_buffer_or_io: bool,
     scalar_ref_write: bool,
     wraps_scalar_ref_write: bool,
     eligible: bool,
@@ -203,6 +205,7 @@ fn inline_into(
     field_helpers: bool
 ) -> void {
     var site = 0;
+    var caller_size = 0 - 1;
     var results = map::new<i64, Value>(var r);
     var constants = InlineConstants { ready: false, values: map::new<i64, bool>(var r) };
     var constant_sites = constant_leaf_sites();
@@ -230,8 +233,12 @@ fn inline_into(
                 instr_index = instr_index + 1;
                 continue;
             }
-            if inline_callee(var r, module, function, call, functions, shapes, callers, call_sites, var constants, results, constant_sites, unlimited, in_loop) |callee| {
-                if known_shape(module, shapes, callee).size > leaf_inline_limit() {
+            if inline_callee(var r, module, function, block, instr_index, call, functions, shapes, callers, call_sites, var constants, results, constant_sites, unlimited, in_loop, var caller_size) |callee| {
+                let inlined_size = known_shape(module, shapes, callee).size;
+                if caller_size >= 0 {
+                    caller_size = caller_size + inlined_size;
+                }
+                if inlined_size > leaf_inline_limit() {
                     constant_sites = constant_sites - 1;
                 }
                 site = site + 1;
@@ -636,9 +643,46 @@ fn retarget_phis(var module: Module, function: Function, from: Name, to: Name, t
     return;
 }
 
+fn function_instr_count(module: Module, function: Function) -> i64 {
+    var total = 0;
+    var bi = 0;
+    while inline_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        let block_node = module.blocks.at(block.node);
+        total = total + block_node.instrs.len();
+    }
+    return total;
+}
+
+fn call_immediately_tried(module: Module, function: Function, block: Block, instr_index: i64, call: Instr) -> bool {
+    let next = inline_instr_at(module, block, instr_index + 1) orelse return false;
+    let next_node = module.instrs.at(next.node);
+    if next_node.op != Op::ErrorTry or next_node.cleanups.len() != 0 or next_node.args.len() != 1 {
+        return false;
+    }
+    let call_result = module.instrs.at(call.node).result;
+    if !same_name(next_node.args.get_or_panic(0).name, call_result.name) {
+        return false;
+    }
+    return same_name(call_result.type_name, module.function_return(function));
+}
+
+fn has_ref_param(module: Module, params: array::Array<Param>) -> bool {
+    var index = 0;
+    while params.get(index) |param| {
+        index = index + 1;
+        if module.names.starts_with(param.type_name, "&") {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn inline_callee(
     var r: mem::Region, module: Module,
     function: Function,
+    block: Block,
+    instr_index: i64,
     call: Instr,
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
@@ -648,7 +692,8 @@ fn inline_callee(
     results: map::Map<i64, Value>,
     constant_sites: i64,
     unlimited: bool,
-    in_loop: bool
+    in_loop: bool,
+    var caller_size: i64
 ) -> ?Function {
     let node = module.instrs.at(call.node);
     if !is_empty(node.extern_abi) {
@@ -674,6 +719,9 @@ fn inline_callee(
         }
     }
     let shape = known_shape(module, shapes, callee);
+    if shape.error_try and !call_immediately_tried(module, function, block, instr_index, call) {
+        return null;
+    }
     let sites = call_sites.get(name_id(node.operand)) orelse 0;
     var limit = inline_limit();
     if !shape.calls {
@@ -694,6 +742,20 @@ fn inline_callee(
         same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
         has_small_inline_arguments(module, callee_node.params) {
         limit = 128;
+    }
+    if shape.size > limit and shape.size <= 140 and callee_node.blocks.len() <= 40 and
+        shape.other_calls and shape.external_calls == 0 and !shape.has_buffer_or_io and
+        is_empty(callee_node.export_abi) and
+        sites >= 1 and sites <= 2 and
+        (in_loop or shape.error_try or has_ref_param(module, callee_node.params)) and
+        same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
+        has_small_inline_arguments(module, callee_node.params) {
+        if caller_size < 0 {
+            caller_size = function_instr_count(module, function);
+        }
+        if caller_size + sites * shape.size <= 320 {
+            limit = 140;
+        }
     }
     if unlimited {
         limit = 1048576;
@@ -839,7 +901,7 @@ fn known_shape(module: Module, shapes: map::Map<i64, CalleeShape>, callee: Funct
 
 fn callee_shape(module: Module, callee: Function) -> CalleeShape {
     var shape = CalleeShape {
-        size: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
+        size: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, error_try: false, has_buffer_or_io: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
     };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
@@ -857,8 +919,14 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
             instr_index = instr_index + 1;
             shape.size = shape.size + 1;
             let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == Op::BufferNew or instr_node.op == Op::PrintLine {
+                shape.has_buffer_or_io = true;
+            }
             if instr_node.op == Op::ErrorTry {
-                return shape;
+                if instr_node.cleanups.len() != 0 {
+                    return shape;
+                }
+                shape.error_try = true;
             }
             if instr_node.op == Op::Call or instr_node.op == Op::CallIndirect {
                 if instr_node.op == Op::Call and module.names.is(instr_node.operand, "std::internal::builtin::mem_page_allocator") {
