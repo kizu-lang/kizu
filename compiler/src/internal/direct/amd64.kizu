@@ -7,6 +7,7 @@ struct Amd {
     windows: bool,
     avx2: bool,
     uses_ymm: bool,
+    ymm_dirty: bool,
     rdx: i64,
     rcx: i64,
     shadow: i64,
@@ -45,6 +46,7 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         windows: windows,
         avx2: avx2,
         uses_ymm: avx2 and func.wide_regs.len() > 0 and has_ymm_regs(func.wide_regs),
+        ymm_dirty: false,
         rdx: 2,
         rcx: 3,
         shadow: 0,
@@ -111,6 +113,10 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
     }
     var heads = array::new<bool>(var mem_r);
     loop_heads(var mem_r, func, allocation.order, var heads);
+    var ymm_plan = array::new<i64>(var mem_r);
+    if amd.uses_ymm {
+        plan_ymm_vzeroupper(var mem_r, func, allocation.order, tables, var ymm_plan);
+    }
     var predecessor = -1;
     var order_index = 0;
     while tables.next(allocation.order, var order_index) |block_id| {
@@ -150,11 +156,288 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
                     byte_pair = branch.paired;
                 }
             }
-            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, allocation.deferred.volatile_saves, var syms, var restore, var wrap, var reads_buf, after, live_out, tables.has(block_id), tables.tables.len() == 0, byte_test, byte_update, byte_pair);
+            var ymm_flags = 0;
+            if amd.uses_ymm {
+                ymm_flags = ymm_plan.get_or_panic(block_id);
+            }
+            amd.print_block(var mem_r, var out, func, block, following, allocation.saved, allocation.deferred.volatile_saves, var syms, var restore, var wrap, var reads_buf, after, live_out, tables.has(block_id), tables.tables.len() == 0, byte_test, byte_update, byte_pair, ymm_flags);
             if table |dispatch| {
                 amd.jump_table(var mem_r, var out, var syms, dispatch, tables.targets);
             }
         }
+    }
+    return;
+}
+
+fn inst_uses_ymm(inst: MInst) -> bool {
+    return match inst.op {
+        Mov => is_float_reg(inst.rd) and is_float_reg(inst.rn) and inst.width == 32,
+        Load => is_float_reg(inst.rd) and inst.width == 32,
+        LoadIdx => is_float_reg(inst.rd) and inst.width == 32,
+        Store => is_float_reg(inst.rd) and inst.width == 32,
+        StoreIdx => is_float_reg(inst.rd) and inst.width == 32,
+        PackedLoadF64 => inst.width == 32,
+        PackF64 => inst.width == 32,
+        ExtractF64 => inst.imm >= 2,
+        PackedFBin => inst.width == 32,
+        PackedFSqrt => inst.width == 32,
+        PackedLoad => inst.width == 32,
+        PackedStore => inst.width == 32,
+        PackedSplat => inst.vec == 32,
+        PackedIBin => inst.vec == 32,
+        PackedIShift => inst.vec == 32,
+        PackedMaskTest => inst.width == 32,
+        PackedSadZero => inst.width == 32,
+        PackedReduce => inst.vec == 32,
+        PackedWiden => inst.vec == 32,
+        _ => false,
+    };
+}
+
+fn ymm_reg_bit(reg: i64) -> i64 {
+    if !is_float_reg(reg) {
+        return 0;
+    }
+    let idx = float_reg_index(reg);
+    if idx < 0 or idx >= 16 {
+        return 0;
+    }
+    return 1 << idx;
+}
+
+fn inst_reads_ymm_mask(inst: MInst) -> i64 {
+    if !inst_uses_ymm(inst) {
+        return 0;
+    }
+    var mask = ymm_reg_bit(inst.rn) | ymm_reg_bit(inst.rm) | ymm_reg_bit(inst.ra);
+    if inst.op == MOp::Store or inst.op == MOp::StoreIdx or inst.op == MOp::PackedStore {
+        mask = mask | ymm_reg_bit(inst.rd);
+    }
+    return mask;
+}
+
+fn inst_writes_float_mask(inst: MInst) -> i64 {
+    if inst.op == MOp::Store or inst.op == MOp::StoreIdx or inst.op == MOp::PackedStore or
+        inst.op == MOp::FCmp or inst.op == MOp::Call or inst.op == MOp::CallReg {
+        return 0;
+    }
+    return ymm_reg_bit(inst.rd);
+}
+
+fn plan_ymm_vzeroupper(var mem_r: mem::Region, func: MFunction, layout: array::Array<i64>, tables: JumpTables, var plan: array::Array<i64>) -> void {
+    let nb = func.blocks.len();
+    var has_ymm = array::new<bool>(var mem_r);
+    var ymm_live_in = array::new<i64>(var mem_r);
+    var ymm_live_out = array::new<i64>(var mem_r);
+    var in_loop = array::new<bool>(var mem_r);
+    var following_of = array::new<i64>(var mem_r);
+    var dirty_in = array::new<bool>(var mem_r);
+    for 0..nb |b| {
+        var found = false;
+        if func.blocks.at(b) |blk| {
+            var ii = 0;
+            while blk.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst_uses_ymm(inst) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        has_ymm.push(var mem_r, found);
+        ymm_live_in.push(var mem_r, 0);
+        ymm_live_out.push(var mem_r, 0);
+        in_loop.push(var mem_r, false);
+        following_of.push(var mem_r, 0 - 1);
+        dirty_in.push(var mem_r, false);
+    }
+    var order_idx = 0;
+    while tables.next(layout, var order_idx) |bid| {
+        order_idx = order_idx + 1;
+        if tables.next(layout, var order_idx) |next| {
+            following_of[bid] = next;
+        }
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        var b = nb - 1;
+        while b >= 0 {
+            var live = 0;
+            for 0..2 |pos| {
+                let s = func.successor(b, pos);
+                if s >= 0 and s < nb {
+                    live = live | ymm_live_in.get_or_panic(s);
+                }
+            }
+            ymm_live_out[b] = live;
+            if func.blocks.at(b) |blk| {
+                var ii = blk.insts.len() - 1;
+                while ii >= 0 {
+                    let inst = blk.insts.get_or_panic(ii);
+                    if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                        live = 0;
+                    } else {
+                        live = (live & (~inst_writes_float_mask(inst))) | inst_reads_ymm_mask(inst);
+                    }
+                    ii = ii - 1;
+                }
+            }
+            if live != ymm_live_in.get_or_panic(b) {
+                ymm_live_in[b] = live;
+                changed = true;
+            }
+            b = b - 1;
+        }
+    }
+    var rpo = array::new<i64>(var mem_r);
+    reverse_postorder(var mem_r, func, var rpo);
+    if rpo.len() > 0 {
+        var place = array::new<i64>(var mem_r);
+        for 0..nb |_i| {
+            place.push(var mem_r, 0 - 1);
+        }
+        var ri = 0;
+        while rpo.get(ri) |bid| {
+            place[bid] = ri;
+            ri = ri + 1;
+        }
+        var pred_start = array::new<i64>(var mem_r);
+        var preds = array::new<i64>(var mem_r);
+        var idom = array::new<i64>(var mem_r);
+        compute_idom_and_preds(var mem_r, func, rpo, place, var pred_start, var preds, var idom);
+        let entry = rpo.get_or_panic(0);
+        var stack = array::new<i64>(var mem_r);
+        for 0..nb |u| {
+            if place.get_or_panic(u) < 0 {
+                continue;
+            }
+            for 0..2 |pos| {
+                let h = func.successor(u, pos);
+                if h >= 0 and h < nb and dominates(idom, entry, h, u) {
+                    in_loop[h] = true;
+                    if !in_loop.get_or_panic(u) {
+                        in_loop[u] = true;
+                        stack.push(var mem_r, u);
+                    }
+                    while stack.pop() |cur| {
+                        if cur == h {
+                            continue;
+                        }
+                        for pred_start.get_or_panic(cur)..pred_start.get_or_panic(cur + 1) |pi| {
+                            let p = preds.get_or_panic(pi);
+                            if place.get_or_panic(p) >= 0 and !in_loop.get_or_panic(p) {
+                                in_loop[p] = true;
+                                stack.push(var mem_r, p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var can_clear_entry = array::new<bool>(var mem_r);
+    var can_clear_end = array::new<bool>(var mem_r);
+    var can_clear_fallthrough = array::new<bool>(var mem_r);
+    for 0..nb |b| {
+        can_clear_entry.push(var mem_r, !in_loop.get_or_panic(b) and !has_ymm.get_or_panic(b) and ymm_live_in.get_or_panic(b) == 0);
+    }
+    for 0..nb |b| {
+        var end_ok = false;
+        var ft_ok = false;
+        if func.blocks.at(b) |blk| {
+            if !in_loop.get_or_panic(b) and ymm_live_out.get_or_panic(b) == 0 and
+                blk.term != Term::Return and blk.term != Term::TailCall and
+                blk.term != Term::Open and blk.term != Term::Stop and !tables.has(b) {
+                var needs_end = false;
+                var any_ymm = false;
+                for 0..2 |pos| {
+                    let s = func.successor(b, pos);
+                    if s >= 0 and s < nb {
+                        if has_ymm.get_or_panic(s) {
+                            any_ymm = true;
+                        } else if !can_clear_entry.get_or_panic(s) {
+                            needs_end = true;
+                        }
+                    }
+                }
+                end_ok = needs_end and !any_ymm;
+            }
+            if !end_ok and in_loop.get_or_panic(b) and !tables.has(b) and
+                (blk.term == Term::Flags or blk.term == Term::Zero or blk.term == Term::NonZero) and
+                blk.succ0 != blk.succ1 {
+                let ft = following_of.get_or_panic(b);
+                if ft >= 0 and ft < nb and (blk.succ0 == ft or blk.succ1 == ft) and
+                    !has_ymm.get_or_panic(ft) and ymm_live_in.get_or_panic(ft) == 0 and in_loop.get_or_panic(ft) {
+                    ft_ok = true;
+                }
+            }
+        }
+        can_clear_end.push(var mem_r, end_ok);
+        can_clear_fallthrough.push(var mem_r, ft_ok);
+    }
+    var dirty_end = array::new<bool>(var mem_r);
+    for 0..nb |_b| {
+        dirty_end.push(var mem_r, false);
+    }
+    changed = true;
+    while changed {
+        changed = false;
+        for 0..nb |b| {
+            var d = dirty_in.get_or_panic(b);
+            if d and can_clear_entry.get_or_panic(b) {
+                d = false;
+            }
+            if func.blocks.at(b) |blk| {
+                var ii = 0;
+                while blk.insts.at(ii) |inst| {
+                    ii = ii + 1;
+                    if inst_uses_ymm(inst) {
+                        d = true;
+                    } else if inst.op == MOp::Call or inst.op == MOp::CallReg {
+                        d = false;
+                    }
+                }
+                dirty_end[b] = d;
+                if d and (can_clear_end.get_or_panic(b) or blk.term == Term::Return or blk.term == Term::TailCall) {
+                    d = false;
+                }
+                if d {
+                    let ft = following_of.get_or_panic(b);
+                    let ft_clear = can_clear_fallthrough.get_or_panic(b);
+                    for 0..2 |pos| {
+                        let s = func.successor(b, pos);
+                        if s >= 0 and s < nb {
+                            if ft_clear and s == ft {
+                                continue;
+                            }
+                            if !dirty_in.get_or_panic(s) {
+                                dirty_in[s] = true;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for 0..nb |b| {
+        var flags = 0;
+        if dirty_in.get_or_panic(b) {
+            flags = flags | 1;
+            if can_clear_entry.get_or_panic(b) {
+                flags = flags | 2;
+            }
+        }
+        if dirty_end.get_or_panic(b) {
+            if can_clear_end.get_or_panic(b) {
+                flags = flags | 4;
+            }
+            if can_clear_fallthrough.get_or_panic(b) {
+                flags = flags | 8;
+            }
+        }
+        plan.push(var mem_r, flags);
     }
     return;
 }
@@ -273,11 +556,17 @@ fn loop_heads(var mem_r: mem::Region, func: MFunction, layout: array::Array<i64>
     return;
 }
 
-fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, var syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool) -> void {
+fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunction, block: MBlock, following: i64, saved: array::Array<i64>, volatile_saves: i64, var syms: SymTable, var restore: array::Array<i64>, var wrap: array::Array<bool>, var reads_buf: array::Array<i64>, after: array::Array<i64>, live_out: i64, dispatch: bool, literal_operands: bool, byte_test: bool, byte_update: MInst, byte_pair: bool, ymm_flags: i64) -> void {
     let unsafe_window = plan_flags(var mem_r, block, func.copies, var restore, var wrap, var reads_buf);
     if unsafe_window {
         self.fail(var mem_r, var out, "amd64: flags live across a call");
     }
+    self.ymm_dirty = (ymm_flags & 1) != 0;
+    if (ymm_flags & 2) != 0 {
+        self.vzeroupper_if_needed(var mem_r, var out);
+    }
+    let clear_ymm_end = (ymm_flags & 4) != 0;
+    let clear_ymm_ft = (ymm_flags & 8) != 0;
     self.zf = 0 - 1;
     self.fcmp = 0;
     var inst_index = 0;
@@ -509,7 +798,7 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             }
         }
         if inst.op == MOp::CSet and index + 3 == compare_index and out.optimized and !out.obj.debug_active and !dispatch and
-            !wrapped and self.branch_on_comparisons(var mem_r, var out, func, block, index, inst, following, live_out, syms) {
+            !wrapped and !clear_ymm_end and !clear_ymm_ft and self.branch_on_comparisons(var mem_r, var out, func, block, index, inst, following, live_out, syms) {
             return;
         }
         if wrapped {
@@ -538,6 +827,9 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
     if out.obj.debug_active {
         out.obj.debug_row(var mem_r, block.loc_id);
     }
+    if clear_ymm_end {
+        self.vzeroupper_if_needed(var mem_r, var out);
+    }
     match block.term {
         Open => self.bare(var mem_r, var out, "ud2"),
         Jump => {
@@ -552,10 +844,15 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
             }
             if block.succ0 == following {
                 self.jcc(var mem_r, var out, invert(block.cond), block.succ1);
+                if clear_ymm_ft {
+                    self.vzeroupper_if_needed(var mem_r, var out);
+                }
             } else {
                 self.jcc(var mem_r, var out, block.cond, block.succ0);
                 if block.succ1 != following {
                     self.jump(var mem_r, var out, block.succ1);
+                } else if clear_ymm_ft {
+                    self.vzeroupper_if_needed(var mem_r, var out);
                 }
             }
         },
@@ -565,6 +862,9 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 self.rr(var mem_r, var out, "testq", block.treg, block.treg, 8);
             }
             self.test_branch(var mem_r, var out, Cond::Eq, block.succ0, block.succ1, following);
+            if clear_ymm_ft and (block.succ0 == following or block.succ1 == following) {
+                self.vzeroupper_if_needed(var mem_r, var out);
+            }
         },
         NonZero => {
             self.fcmp = 0;
@@ -572,6 +872,9 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 self.rr(var mem_r, var out, "testq", block.treg, block.treg, 8);
             }
             self.test_branch(var mem_r, var out, Cond::Ne, block.succ0, block.succ1, following);
+            if clear_ymm_ft and (block.succ0 == following or block.succ1 == following) {
+                self.vzeroupper_if_needed(var mem_r, var out);
+            }
         },
         Return => {
             if func.c_return {
@@ -1344,9 +1647,10 @@ fn (self: Amd) bare(var mem_r: mem::Region, var out: Out, mnemonic: []u8) -> voi
     return out.obj.x86_bare(var mem_r, mnemonic);
 }
 
-fn (self: Amd) vzeroupper_if_needed(var mem_r: mem::Region, var out: Out) -> void {
-    if self.uses_ymm {
+fn (var self: Amd) vzeroupper_if_needed(var mem_r: mem::Region, var out: Out) -> void {
+    if self.ymm_dirty {
         out.obj.x86_vzeroupper(var mem_r);
+        self.ymm_dirty = false;
     }
     return;
 }
@@ -1501,6 +1805,9 @@ fn store_mnemonic(width: i64) -> []u8 {
 }
 
 fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst, syms: SymTable) -> void {
+    if self.uses_ymm and inst_uses_ymm(inst) {
+        self.ymm_dirty = true;
+    }
     self.zf = 0 - 1;
     if sets_flags(inst.op) {
         self.fcmp = 0;
@@ -1581,6 +1888,10 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         LslImm => return self.shift_imm(var mem_r, var out, inst, "shlq"),
         LsrImm => return self.shift_imm(var mem_r, var out, inst, "shrq"),
         AsrImm => return self.shift_imm(var mem_r, var out, inst, "sarq"),
+        RorImm => return self.rotate_imm(var mem_r, var out, inst),
+        Ror => return self.rotate_cl(var mem_r, var out, inst, if inst.width == 4 { "rorl" } else { "rorq" }),
+        Rol => return self.rotate_cl(var mem_r, var out, inst, if inst.width == 4 { "roll" } else { "rolq" }),
+        AndNot => return self.and_not(var mem_r, var out, inst),
         MSub => return self.multiply_add(var mem_r, var out, inst, true),
         MAdd => return self.multiply_add(var mem_r, var out, inst, false),
         AddShift => {
@@ -2716,6 +3027,81 @@ fn (var self: Amd) shift_imm(var mem_r: mem::Region, var out: Out, inst: MInst, 
     }
     self.zf = inst.rd;
     return self.ir(var mem_r, var out, mnemonic, inst.imm, inst.rd, 8);
+}
+
+fn (var self: Amd) rotate_imm(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    if is_zr(inst.rn) {
+        return self.mov_imm(var mem_r, var out, 0, inst.rd);
+    }
+    let wide = inst.width != 4;
+    if self.avx2 {
+        return out.obj.x86_rorx(var mem_r, wide, self.number(inst.rn), self.number(inst.rd), inst.imm);
+    }
+    self.mov(var mem_r, var out, inst.rn, inst.rd);
+    let mnemonic = if wide { "rorq" } else { "rorl" };
+    return self.ir(var mem_r, var out, mnemonic, inst.imm, inst.rd, if wide { 8 } else { 4 });
+}
+
+fn (var self: Amd) rotate_cl(var mem_r: mem::Region, var out: Out, inst: MInst, mnemonic: []u8) -> void {
+    if is_zr(inst.rn) {
+        return self.mov_imm(var mem_r, var out, 0, inst.rd);
+    }
+    if is_zr(inst.rm) {
+        return self.mov(var mem_r, var out, inst.rn, inst.rd);
+    }
+    let rcx = self.rcx;
+    self.mov(var mem_r, var out, inst.rn, 8);
+    if inst.rm == rcx {
+        self.shift_cl(var mem_r, var out, mnemonic, 8);
+        return self.mov(var mem_r, var out, 8, inst.rd);
+    }
+    let save = inst.rd != rcx and self.is_live(rcx);
+    var save_reg = -1;
+    if save {
+        for scratch0()..scratch1() + 1 |cand| {
+            if cand != rcx and cand != inst.rm and cand != inst.rd and !self.is_live(cand) {
+                save_reg = cand;
+                break;
+            }
+        }
+        if save_reg >= 0 {
+            self.rr(var mem_r, var out, "movq", rcx, save_reg, 8);
+        } else {
+            self.r1(var mem_r, var out, "pushq", rcx, 8);
+            self.pushed = self.pushed + 8;
+        }
+    }
+    self.rr(var mem_r, var out, "movq", inst.rm, rcx, 8);
+    self.shift_cl(var mem_r, var out, mnemonic, 8);
+    if save {
+        if save_reg >= 0 {
+            self.rr(var mem_r, var out, "movq", save_reg, rcx, 8);
+        } else {
+            self.pushed = self.pushed - 8;
+            self.r1(var mem_r, var out, "popq", rcx, 8);
+        }
+    }
+    return self.mov(var mem_r, var out, 8, inst.rd);
+}
+
+fn (var self: Amd) and_not(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    if is_zr(inst.rm) {
+        return self.mov_imm(var mem_r, var out, 0, inst.rd);
+    }
+    if is_zr(inst.rn) {
+        return self.mov(var mem_r, var out, inst.rm, inst.rd);
+    }
+    if self.avx2 {
+        self.zf = inst.rd;
+        return out.obj.x86_andn(var mem_r, inst.width != 4, self.number(inst.rn), self.number(inst.rm), self.number(inst.rd));
+    }
+    self.mov(var mem_r, var out, inst.rn, 8);
+    self.r1(var mem_r, var out, "notq", 8, 8);
+    if inst.rd != inst.rm {
+        self.mov(var mem_r, var out, inst.rm, inst.rd);
+    }
+    self.zf = inst.rd;
+    return self.rr(var mem_r, var out, "andq", 8, inst.rd, 8);
 }
 
 fn (self: Amd) extend(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {

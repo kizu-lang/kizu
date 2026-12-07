@@ -32,7 +32,17 @@ fn (var self: Selector) select_instr(var mem_r: mem::Region, module: ir::Module,
         Binary => return self.select_binary(var mem_r, module, node, next, next_op),
         Unary => return self.select_unary(var mem_r, module, node, next, next_op),
         Cast => return self.select_cast(var mem_r, module, node),
-        Call => return self.select_call(var mem_r, module, node),
+        Call => {
+            if module.optimized and
+                next_op == ir::Op::ArrayAppend and
+                module.names.is(node.operand, "std::internal::builtin::mem_allocator_from") and
+                self.uses(node.result.name) == 1 and
+                ir::same_name(next.name, node.result.name) {
+                self.deferred_alloc_name = node.result.name;
+                return null;
+            }
+            return self.select_call(var mem_r, module, node);
+        },
         FuncAddr => return self.select_func_addr(var mem_r, module, node),
         CallIndirect => return self.select_indirect_call(var mem_r, module, node),
         CondFail => return self.select_cond_fail(var mem_r, module, node),
@@ -538,6 +548,17 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
         self.set_val(var mem_r, node.result.name, held);
         return null;
     } else if module.names.is(op, "&") or module.names.is(op, "|") or module.names.is(op, "^") {
+        if module.optimized and module.names.is(op, "&") and (!is_x86(self.arch) or self.cpu == Cpu::X86_64V3) {
+            if self.try_select_and_not(var mem_r, module, node, left, right, rd) {
+                return null;
+            }
+        }
+        if module.optimized and (module.names.is(op, "|") or module.names.is(op, "^")) and
+            !shape.signed and (shape.size == 4 or shape.size == 8) {
+            if self.try_select_rotate(var mem_r, module, node, left, right, rd, shape, module.names.is(op, "|")) {
+                return null;
+            }
+        }
         let lhs = self.reg_nz(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
         let rhs = self.reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
         var logic = MOp::And;
@@ -560,6 +581,191 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
     }
     self.set_val(var mem_r, node.result.name, reg_val(out));
     return null;
+}
+
+fn (var self: Selector) try_select_and_not(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, left: ir::Value, right: ir::Value, rd: i64) -> bool {
+    if self.def_of(left.name) |ldef| {
+        let lnode = module.instrs.at(ldef.node);
+        if lnode.op == ir::Op::Unary and module.names.is(lnode.operand, "~") and
+            ir::same_name(lnode.result.type_name, node.result.type_name) {
+            if lnode.args.get(0) |inv_src| {
+                if self.reg(var mem_r, module, inv_src) |rn| {
+                    if self.reg(var mem_r, module, right) |rm| {
+                        var inst = blank(MOp::AndNot);
+                        inst.rd = rd;
+                        inst.rn = rn;
+                        inst.rm = rm;
+                        inst.width = 8;
+                        self.inst(var mem_r, inst);
+                        self.set_val(var mem_r, node.result.name, reg_val(rd));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if self.def_of(right.name) |rdef| {
+        let rnode = module.instrs.at(rdef.node);
+        if rnode.op == ir::Op::Unary and module.names.is(rnode.operand, "~") and
+            ir::same_name(rnode.result.type_name, node.result.type_name) {
+            if rnode.args.get(0) |inv_src| {
+                if self.reg(var mem_r, module, inv_src) |rn| {
+                    if self.reg(var mem_r, module, left) |rm| {
+                        var inst = blank(MOp::AndNot);
+                        inst.rd = rd;
+                        inst.rn = rn;
+                        inst.rm = rm;
+                        inst.width = 8;
+                        self.inst(var mem_r, inst);
+                        self.set_val(var mem_r, node.result.name, reg_val(rd));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) unwrap_shift_mask(module: ir::Module, value: ir::Value, mask: i64) -> ir::Value {
+    let def = self.def_of(value.name) orelse return ir::empty_value();
+    let dnode = module.instrs.at(def.node);
+    if dnode.op != ir::Op::Binary or !module.names.is(dnode.operand, "&") {
+        return ir::empty_value();
+    }
+    let a = dnode.args.get(0) orelse return ir::empty_value();
+    let b = dnode.args.get(1) orelse return ir::empty_value();
+    let av = self.val(a.name);
+    let bv = self.val(b.name);
+    if bv.kind == ValKind::Const and bv.imm == mask {
+        return a;
+    }
+    if av.kind == ValKind::Const and av.imm == mask {
+        return b;
+    }
+    return ir::empty_value();
+}
+
+fn (self: Selector) is_sub_complement(module: ir::Module, expr: ir::Value, target: ir::Value, bits: i64, allow_zero: bool) -> bool {
+    let def = self.def_of(expr.name) orelse return false;
+    let dnode = module.instrs.at(def.node);
+    if dnode.op == ir::Op::Unary and module.names.is(dnode.operand, "-") and allow_zero {
+        let a = dnode.args.get(0) orelse return false;
+        return ir::same_name(a.name, target.name);
+    }
+    if dnode.op != ir::Op::Binary or !module.names.is(dnode.operand, "-") {
+        return false;
+    }
+    let a = dnode.args.get(0) orelse return false;
+    let b = dnode.args.get(1) orelse return false;
+    if !ir::same_name(b.name, target.name) {
+        return false;
+    }
+    let av = self.val(a.name);
+    if av.kind != ValKind::Const {
+        return false;
+    }
+    return av.imm == bits or (allow_zero and av.imm == 0);
+}
+
+fn (self: Selector) match_var_rotate_count(module: ir::Module, primary: ir::Value, primary_res: ir::Name, other: ir::Value, bits: i64) -> ?ir::Value {
+    let mask = bits - 1;
+    let pm = self.unwrap_shift_mask(module, primary, mask);
+    let om = self.unwrap_shift_mask(module, other, mask);
+    if !ir::is_empty(pm.name) {
+        if self.is_sub_complement(module, other, primary, bits, false) {
+            return primary;
+        }
+        if !ir::is_empty(om.name) {
+            if self.is_sub_complement(module, om, pm, bits, true) or
+                self.is_sub_complement(module, om, primary, bits, true) {
+                return pm;
+            }
+        }
+    }
+    if self.ranges.shift_in_bounds(primary_res, bits) and self.is_sub_complement(module, other, primary, bits, false) {
+        return primary;
+    }
+    return null;
+}
+
+fn (var self: Selector) try_select_rotate(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, left: ir::Value, right: ir::Value, rd: i64, shape: Shape, is_or: bool) -> bool {
+    let ldef = self.def_of(left.name) orelse return false;
+    let rdef = self.def_of(right.name) orelse return false;
+    let lnode = module.instrs.at(ldef.node);
+    let rnode = module.instrs.at(rdef.node);
+    if lnode.op != ir::Op::Binary or rnode.op != ir::Op::Binary {
+        return false;
+    }
+    var shl_instr = ldef;
+    var shr_instr = rdef;
+    if module.names.is(lnode.operand, "<<") and module.names.is(rnode.operand, ">>") {
+        shl_instr = ldef;
+        shr_instr = rdef;
+    } else if module.names.is(lnode.operand, ">>") and module.names.is(rnode.operand, "<<") {
+        shl_instr = rdef;
+        shr_instr = ldef;
+    } else {
+        return false;
+    }
+    let shl_node = module.instrs.at(shl_instr.node);
+    let shr_node = module.instrs.at(shr_instr.node);
+    if !ir::same_name(shl_node.result.type_name, node.result.type_name) or
+        !ir::same_name(shr_node.result.type_name, node.result.type_name) {
+        return false;
+    }
+    let x_l = shl_node.args.get(0) orelse return false;
+    let lc = shl_node.args.get(1) orelse return false;
+    let x_r = shr_node.args.get(0) orelse return false;
+    let rc = shr_node.args.get(1) orelse return false;
+    if !ir::same_name(x_l.name, x_r.name) or !ir::same_name(x_l.type_name, node.result.type_name) {
+        return false;
+    }
+    let bits = shape.size * 8;
+    let lv = self.val(lc.name);
+    let rv = self.val(rc.name);
+    if lv.kind == ValKind::Const and rv.kind == ValKind::Const {
+        if lv.imm > 0 and lv.imm < bits and rv.imm > 0 and rv.imm < bits and lv.imm + rv.imm == bits {
+            let x_reg = self.reg(var mem_r, module, x_l) orelse return false;
+            var inst = blank(MOp::RorImm);
+            inst.rd = rd;
+            inst.rn = x_reg;
+            inst.imm = rv.imm;
+            inst.width = shape.size;
+            self.inst(var mem_r, inst);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
+            return true;
+        }
+        return false;
+    }
+    if !is_or {
+        return false;
+    }
+    if self.match_var_rotate_count(module, lc, shl_node.result.name, rc, bits) |amt| {
+        let x_reg = self.reg(var mem_r, module, x_l) orelse return false;
+        let s_reg = self.reg(var mem_r, module, amt) orelse return false;
+        var inst = blank(MOp::Rol);
+        inst.rd = rd;
+        inst.rn = x_reg;
+        inst.rm = s_reg;
+        inst.width = shape.size;
+        self.inst(var mem_r, inst);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return true;
+    }
+    if self.match_var_rotate_count(module, rc, shr_node.result.name, lc, bits) |amt| {
+        let x_reg = self.reg(var mem_r, module, x_l) orelse return false;
+        let s_reg = self.reg(var mem_r, module, amt) orelse return false;
+        var inst = blank(MOp::Ror);
+        inst.rd = rd;
+        inst.rn = x_reg;
+        inst.rm = s_reg;
+        inst.width = shape.size;
+        self.inst(var mem_r, inst);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return true;
+    }
+    return false;
 }
 
 fn power_of_two(value: i64) -> i64 {
@@ -690,6 +896,17 @@ fn (var self: Selector) select_unary(var mem_r: mem::Region, module: ir::Module,
     }
     if shape.class != Class::Scalar {
         return self.fail_op(var mem_r, module, node);
+    }
+    let held = self.val(source.name);
+    if held.kind == ValKind::Const {
+        if module.names.is(node.operand, "-") {
+            self.set_val(var mem_r, node.result.name, const_val(normalize_imm(cast<i64>(0 - cast<u64>(held.imm)), shape)));
+            return null;
+        }
+        if module.names.is(node.operand, "~") {
+            self.set_val(var mem_r, node.result.name, const_val(normalize_imm(~held.imm, shape)));
+            return null;
+        }
     }
     let value = self.reg(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let rd = self.func.new_vreg();
@@ -2193,6 +2410,9 @@ fn (var self: Selector) select_terminator(var mem_r: mem::Region, module: ir::Mo
             if self.if_convert(var mem_r, module, block_name, term) {
                 return null;
             }
+            if self.join_select(var mem_r, module, block_name, term) {
+                return null;
+            }
             if self.return_select(var mem_r, module, block_name, term) {
                 return null;
             }
@@ -2803,6 +3023,9 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
     if join < 0 or join == taken and side_taken >= 0 or join == other and side_other >= 0 {
         return false;
     }
+    if module.optimized and self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
+        return false;
+    }
     let join_block = self.ir_blocks.get(join) orelse return false;
     let join_node = module.blocks.at(join_block.node);
     var index = 0;
@@ -3001,11 +3224,375 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
     return true;
 }
 
-fn (var self: Selector) return_select(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
-    if is_x86(self.arch) or self.is_main or is_slice(module, self.ret_type) {
+fn is_ir_mem_load(op: ir::Op) -> bool {
+    return match op {
+        SliceIndex => true,
+        ArrayGetOrPanic => true,
+        ArrayGet => true,
+        RefLoad => true,
+        VolatileLoad => true,
+        TableGet => true,
+        UnionLoad => true,
+        _ => false,
+    };
+}
+
+fn names_contain(list: array::Array<ir::Name>, target: ir::Name) -> bool {
+    var i = 0;
+    while list.get(i) |item| {
+        i = i + 1;
+        if ir::same_name(item, target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) value_reaches_any(var mem_r: mem::Region, module: ir::Module, start: ir::Name, targets: array::Array<ir::Name>) -> bool {
+    var queue = array::new<ir::Name>(var mem_r);
+    queue.push(var mem_r, start);
+    var head = 0;
+    while head < 32 {
+        let cur = queue.get(head) orelse return false;
+        head = head + 1;
+        if names_contain(targets, cur) {
+            return true;
+        }
+        let def = self.def_of(cur) orelse continue;
+        let dnode = module.instrs.at(def.node);
+        if dnode.op == ir::Op::Phi {
+            continue;
+        }
+        var ai = 0;
+        while dnode.args.get(ai) |arg| {
+            ai = ai + 1;
+            if !ir::is_empty(arg.name) and !names_contain(queue, arg.name) {
+                queue.push(var mem_r, arg.name);
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) is_load_address_recurrence(var mem_r: mem::Region, module: ir::Module, join: i64, cond_value: ir::Value) -> bool {
+    let join_block = self.ir_blocks.get(join) orelse return false;
+    let join_node = module.blocks.at(join_block.node);
+    var join_phis = array::new<ir::Name>(var mem_r);
+    var ii = 0;
+    while join_node.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let phi = module.instrs.at(instr.node);
+        if phi.op != ir::Op::Phi {
+            break;
+        }
+        join_phis.push(var mem_r, phi.result.name);
+    }
+    if join_phis.len() == 0 {
         return false;
     }
-    if self.ret.class != Class::Scalar and self.ret.class != Class::Float {
+    var cur = join;
+    var hops = 0;
+    var header = 0 - 1;
+    while hops < 3 {
+        let blk = self.ir_blocks.get(cur) orelse break;
+        let bnode = module.blocks.at(blk.node);
+        if bnode.terminator.op != ir::TermOp::Jump {
+            break;
+        }
+        let next = self.block(bnode.terminator.target);
+        if next < 0 or next == join {
+            break;
+        }
+        let nblk = self.ir_blocks.get(next) orelse break;
+        let nnode = module.blocks.at(nblk.node);
+        if nnode.instrs.get(0) |first| {
+            if module.instrs.at(first.node).op == ir::Op::Phi {
+                header = next;
+                break;
+            }
+        }
+        cur = next;
+        hops = hops + 1;
+    }
+    if header < 0 {
+        return false;
+    }
+    let hblk = self.ir_blocks.get(header) orelse return false;
+    let hnode = module.blocks.at(hblk.node);
+    var loop_phis = array::new<ir::Name>(var mem_r);
+    ii = 0;
+    while hnode.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let phi = module.instrs.at(instr.node);
+        if phi.op != ir::Op::Phi {
+            break;
+        }
+        var inc_i = 0;
+        while phi.incoming.get(inc_i) |inc| {
+            inc_i = inc_i + 1;
+            if names_contain(join_phis, inc.value.name) {
+                loop_phis.push(var mem_r, phi.result.name);
+                break;
+            }
+        }
+    }
+    if loop_phis.len() == 0 {
+        return false;
+    }
+    var queue = array::new<ir::Name>(var mem_r);
+    queue.push(var mem_r, cond_value.name);
+    var head = 0;
+    while head < 32 {
+        let name = queue.get(head) orelse return false;
+        head = head + 1;
+        let def = self.def_of(name) orelse continue;
+        let dnode = module.instrs.at(def.node);
+        if dnode.op == ir::Op::Phi {
+            continue;
+        }
+        if is_ir_mem_load(dnode.op) {
+            var ai = 0;
+            while dnode.args.get(ai) |arg| {
+                ai = ai + 1;
+                if !ir::is_empty(arg.name) and self.value_reaches_any(var mem_r, module, arg.name, loop_phis) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        var ai = 0;
+        while dnode.args.get(ai) |arg| {
+            ai = ai + 1;
+            if !ir::is_empty(arg.name) and !names_contain(queue, arg.name) {
+                queue.push(var mem_r, arg.name);
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) block_has_phi(module: ir::Module, mir: i64) -> bool {
+    let ir_block = self.ir_blocks.get(mir) orelse return false;
+    let node = module.blocks.at(ir_block.node);
+    let first = node.instrs.get(0) orelse return false;
+    return module.instrs.at(first.node).op == ir::Op::Phi;
+}
+
+fn (self: Selector) find_dag_join(module: ir::Module, root: i64, start: i64) -> i64 {
+    var cur = start;
+    var hops = 0;
+    while cur >= 0 and hops < 8 {
+        if cur == root {
+            return 0 - 1;
+        }
+        if self.block_has_phi(module, cur) {
+            return cur;
+        }
+        let ir_block = self.ir_blocks.get(cur) orelse return 0 - 1;
+        let term = module.blocks.at(ir_block.node).terminator;
+        match term.op {
+            Jump => {
+                cur = self.block(term.target);
+            },
+            Branch => {
+                cur = self.block(term.target);
+            },
+            _ => return 0 - 1,
+        }
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
+fn index_of_i64(list: array::Array<i64>, value: i64) -> i64 {
+    var i = 0;
+    while list.get(i) |item| {
+        if item == value {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn (self: Selector) dag_check(var mem_r: mem::Region, module: ir::Module, root: i64, join: i64, cur: i64, pred_name: ir::Name, phi: ir::InstrNode, depth: i64, var visited: array::Array<i64>, var in_edges: array::Array<i64>, var cost: i64) -> bool {
+    if cur == join {
+        if find_incoming(phi, pred_name) |_| {
+            return true;
+        }
+        return false;
+    }
+    if cur < 0 or cur == root {
+        return false;
+    }
+    let existing = index_of_i64(visited, cur);
+    if existing >= 0 {
+        in_edges[existing] = in_edges.get_or_panic(existing) + 1;
+        return true;
+    }
+    if visited.len() >= 10 or self.block_has_phi(module, cur) {
+        return false;
+    }
+    let ir_block = self.ir_blocks.get(cur) orelse return false;
+    let node = module.blocks.at(ir_block.node);
+    let own = self.instrs_cost(module, node);
+    if own < 0 or cost + own > 12 {
+        return false;
+    }
+    cost = cost + own;
+    visited.push(var mem_r, cur);
+    in_edges.push(var mem_r, 1);
+    let term = node.terminator;
+    match term.op {
+        Jump => {
+            return self.dag_check(var mem_r, module, root, join, self.block(term.target), node.name, phi, depth, var visited, var in_edges, var cost);
+        },
+        Branch => {
+            if depth >= 3 or cost + 1 > 12 {
+                return false;
+            }
+            cost = cost + 1;
+            let t = self.block(term.target);
+            let e = self.block(term.else_target);
+            if t == e {
+                return false;
+            }
+            if !self.dag_check(var mem_r, module, root, join, t, node.name, phi, depth + 1, var visited, var in_edges, var cost) {
+                return false;
+            }
+            return self.dag_check(var mem_r, module, root, join, e, node.name, phi, depth + 1, var visited, var in_edges, var cost);
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Selector) dag_eval(var mem_r: mem::Region, module: ir::Module, join: i64, cur: i64, pred_name: ir::Name, phi: ir::InstrNode, visited: array::Array<i64>, var emitted: array::Array<bool>) -> ?i64 {
+    if cur == join {
+        let incoming = find_incoming(phi, pred_name) orelse return null;
+        return self.reg(var mem_r, module, incoming);
+    }
+    let idx = index_of_i64(visited, cur);
+    if idx < 0 {
+        return null;
+    }
+    if !emitted.get_or_panic(idx) {
+        emitted[idx] = true;
+        if !self.select_side(var mem_r, module, cur) {
+            return null;
+        }
+    }
+    let ir_block = self.ir_blocks.get(cur) orelse return null;
+    let node = module.blocks.at(ir_block.node);
+    let term = node.terminator;
+    match term.op {
+        Jump => {
+            return self.dag_eval(var mem_r, module, join, self.block(term.target), node.name, phi, visited, var emitted);
+        },
+        Branch => {
+            let a = self.dag_eval(var mem_r, module, join, self.block(term.target), node.name, phi, visited, var emitted) orelse return null;
+            let b = self.dag_eval(var mem_r, module, join, self.block(term.else_target), node.name, phi, visited, var emitted) orelse return null;
+            if a == b {
+                return a;
+            }
+            return self.pick_on(var mem_r, module, term.cond, a, b);
+        },
+        _ => return null,
+    }
+}
+
+fn (var self: Selector) join_select(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
+    if !module.optimized {
+        return false;
+    }
+    let root = self.block(block_name);
+    let taken = self.block(term.target);
+    let other = self.block(term.else_target);
+    if root < 0 or taken < 0 or other < 0 or taken == other {
+        return false;
+    }
+    let join = self.find_dag_join(module, root, taken);
+    if join < 0 or join == root {
+        return false;
+    }
+    let join_block = self.ir_blocks.get(join) orelse return false;
+    let join_node = module.blocks.at(join_block.node);
+    let first = join_node.instrs.get(0) orelse return false;
+    let phi = module.instrs.at(first.node);
+    if phi.op != ir::Op::Phi {
+        return false;
+    }
+    if join_node.instrs.get(1) |second| {
+        if module.instrs.at(second.node).op == ir::Op::Phi {
+            return false;
+        }
+    }
+    let phi_val = self.val(phi.result.name);
+    if phi_val.kind != ValKind::Reg {
+        return false;
+    }
+    if self.shapes.of(module, phi.result.type_name).class != Class::Scalar {
+        return false;
+    }
+    let cond_held = self.val(term.cond.name);
+    if cond_held.kind != ValKind::Flags and cond_held.kind != ValKind::Reg {
+        return false;
+    }
+    if self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
+        return false;
+    }
+    var visited = array::new<i64>(var mem_r);
+    var in_edges = array::new<i64>(var mem_r);
+    var cost = 1;
+    if !self.dag_check(var mem_r, module, root, join, taken, block_name, phi, 0, var visited, var in_edges, var cost) {
+        return false;
+    }
+    if !self.dag_check(var mem_r, module, root, join, other, block_name, phi, 0, var visited, var in_edges, var cost) {
+        return false;
+    }
+    if visited.len() == 0 {
+        return false;
+    }
+    var vi = 0;
+    while visited.get(vi) |bid| {
+        if in_edges.get_or_panic(vi) != self.preds.get_or_panic(bid) {
+            return false;
+        }
+        vi = vi + 1;
+    }
+    var emitted = array::new<bool>(var mem_r);
+    for 0..visited.len() |_i| {
+        emitted.push(var mem_r, false);
+    }
+    let a = self.dag_eval(var mem_r, module, join, taken, block_name, phi, visited, var emitted) orelse return false;
+    let b = self.dag_eval(var mem_r, module, join, other, block_name, phi, visited, var emitted) orelse return false;
+    var picked = a;
+    if a != b {
+        picked = self.pick_on(var mem_r, module, term.cond, a, b) orelse return false;
+    }
+    let start = self.func.copies.len();
+    self.func.copies.push(var mem_r, Copy { dst: phi_val.reg, src: picked, imm: 0, src_imm: false });
+    var copy = blank(MOp::ParCopy);
+    copy.slot = start;
+    copy.imm = 1;
+    self.inst(var mem_r, copy);
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), join, 0 - 1);
+    vi = 0;
+    while visited.get(vi) |bid| {
+        vi = vi + 1;
+        self.absorbed[bid] = true;
+    }
+    return true;
+}
+
+fn (var self: Selector) return_select(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
+    if self.is_main or is_slice(module, self.ret_type) {
+        return false;
+    }
+    if is_x86(self.arch) {
+        if !module.optimized or self.ret.class != Class::Scalar {
+            return false;
+        }
+    } else if self.ret.class != Class::Scalar and self.ret.class != Class::Float {
         return false;
     }
     let root = self.block(block_name);

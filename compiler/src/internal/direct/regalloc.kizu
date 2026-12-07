@@ -1183,6 +1183,10 @@ fn cse_op_bit(op: MOp) -> i64 {
         Mvn => 1 << 23,
         Extend => 1 << 24,
         FrameAddr => 1 << 25,
+        RorImm => 1 << 26,
+        Ror => 1 << 27,
+        Rol => 1 << 28,
+        AndNot => 1 << 29,
         _ => 0,
     };
 }
@@ -1547,6 +1551,27 @@ fn spill_place(var mem_r: mem::Region, var func: MFunction, remat: array::Array<
     return func.add_slot(var mem_r, size, align);
 }
 
+fn is_wide_loop_imm(arch: Arch, imm: i64) -> bool {
+    if is_x86(arch) {
+        return imm < -2147483648 or imm > 2147483647;
+    }
+    let u = cast<u64>(imm);
+    var nz = 0;
+    var nf = 0;
+    var shift: u64 = 0;
+    while shift < 64 {
+        let chunk = (u >> shift) & 0xffff;
+        if chunk != 0 {
+            nz = nz + 1;
+        }
+        if chunk != 0xffff {
+            nf = nf + 1;
+        }
+        shift = shift + 16;
+    }
+    return nz > 1 and nf > 1;
+}
+
 fn hoist_constants(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
     let nb = func.blocks.len();
     if nb < 2 or func.vregs <= 0 {
@@ -1631,6 +1656,7 @@ fn hoist_constants(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> v
     var values = array::new<i64>(var mem_r);
     var holders = array::new<i64>(var mem_r);
     var hoisted = array::new<MInst>(var mem_r);
+    var next_vreg = func.vregs;
     var moved_any = false;
     block_id = 0;
     while func.blocks.at_mut(block_id) |block| {
@@ -1663,11 +1689,46 @@ fn hoist_constants(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> v
                 }
                 continue;
             }
+            if inst.op == MOp::ParCopy {
+                var ci = 0;
+                while ci < inst.imm {
+                    if func.copies.at_mut(inst.slot + ci) |copy| {
+                        if copy.src_imm and is_wide_loop_imm(arch, copy.imm) {
+                            moved_any = true;
+                            var known = 0 - 1;
+                            var at = 0;
+                            while values.get(at) |value| {
+                                if value == copy.imm {
+                                    known = holders.get_or_panic(at);
+                                }
+                                at = at + 1;
+                            }
+                            if known < 0 {
+                                known = first_vreg() + next_vreg;
+                                next_vreg = next_vreg + 1;
+                                rename.push(var mem_r, known);
+                                values.push(var mem_r, copy.imm);
+                                holders.push(var mem_r, known);
+                                var mov = blank(MOp::MovImm);
+                                mov.rd = known;
+                                mov.imm = copy.imm;
+                                mov.width = 8;
+                                hoisted.push(var mem_r, mov);
+                            }
+                            copy.src = known;
+                            copy.src_imm = false;
+                            copy.imm = 0;
+                        }
+                    }
+                    ci = ci + 1;
+                }
+            }
             block.insts[write] = inst;
             write = write + 1;
         }
         if block.insts.truncate(mem::page_allocator(), write) {} else |_| {}
     }
+    func.vregs = next_vreg;
     if !moved_any {
         return;
     }
