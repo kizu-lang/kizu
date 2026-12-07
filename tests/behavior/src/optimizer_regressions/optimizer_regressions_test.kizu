@@ -538,3 +538,223 @@ test "cross-block local memory forwarding preserves param store safety and call 
     testing::expect_equal<u8>(65, view[0]);
     testing::expect_equal<i64>(27, mem_fwd_param_and_call_invalidation(var view, true));
 }
+
+error Wave2Error {
+    BadInput,
+    Exhausted,
+}
+
+struct TreeNode {
+    left: ?mem::Box<TreeNode>,
+    right: ?mem::Box<TreeNode>,
+}
+
+fn (move self: TreeNode) deinit(allocator: Allocator) -> void {
+    if self.left |left| {
+        left.deinit(allocator);
+    }
+    if self.right |right| {
+        right.deinit(allocator);
+    }
+    return;
+}
+
+fn build_tree(allocator: Allocator, depth: i64) -> mem::Error!TreeNode {
+    if depth == 0 {
+        return TreeNode { left: null, right: null };
+    }
+    let left_node = try build_tree(allocator, depth - 1);
+    let left = try mem::box<TreeNode>(allocator, move left_node);
+    errdefer left.deinit(allocator);
+    let right_node = try build_tree(allocator, depth - 1);
+    let right = try mem::box<TreeNode>(allocator, move right_node);
+    return TreeNode { left: move left, right: move right };
+}
+
+fn bump_counter(var count: i64) -> void {
+    count = count + 1;
+    return;
+}
+
+fn count_tree(node: TreeNode) -> i64 {
+    var total = 1;
+    if node.left |left| {
+        let left_ref = left.borrow();
+        total = total + count_tree(left_ref);
+    }
+    if node.right |right| {
+        let right_ref = right.borrow();
+        total = total + count_tree(right_ref);
+    }
+    return total;
+}
+
+fn slice_or_err(src: []u8, fail: bool) -> Wave2Error![]u8 {
+    if fail {
+        return Wave2Error::BadInput;
+    }
+    return src;
+}
+
+fn try_slice_with_errdefer(src: []u8, fail: bool, var cleanups: i64) -> Wave2Error![]u8 {
+    errdefer bump_counter(var cleanups);
+    let view = try slice_or_err(src, fail);
+    return view;
+}
+
+fn opt_slice(src: []u8, present: bool) -> ?[]u8 {
+    if !present {
+        return null;
+    }
+    return src;
+}
+
+fn opt_span(start: i64, size: i64, present: bool) -> ?Span {
+    if !present {
+        return null;
+    }
+    return Span { start: start, size: size };
+}
+
+fn err_float(x: f64, fail: bool) -> Wave2Error!f64 {
+    if fail {
+        return Wave2Error::Exhausted;
+    }
+    return x * 2.5;
+}
+
+fn try_err_float(x: f64, fail: bool, var cleanups: i64) -> Wave2Error!f64 {
+    errdefer bump_counter(var cleanups);
+    let v = try err_float(x, fail);
+    return v + 1.0;
+}
+
+fn opt_float(x: f64, present: bool) -> ?f64 {
+    if !present {
+        return null;
+    }
+    return x + 0.5;
+}
+
+struct NumberTriple {
+    tag: i64,
+    integer: i64,
+    real: f64,
+}
+
+fn make_number_triple(tag: i64, n: i64, r: f64) -> NumberTriple {
+    return NumberTriple { tag: tag, integer: n + 3, real: r * 2.0 };
+}
+
+fn wrap_node_box(allocator: Allocator, move node: TreeNode) -> mem::Error!mem::Box<TreeNode> {
+    return mem::box<TreeNode>(allocator, move node);
+}
+
+test "3-word register returns preserve Error!T, ?T, errdefer, OOM cleanup, and float fields" {
+    let page = mem::page_allocator();
+    if build_tree(page, 4) |tree| {
+        testing::expect_equal<i64>(31, count_tree(tree));
+        tree.deinit(page);
+    } else |_| {
+        testing::expect(false);
+    }
+
+    var tiny = [48]u8{};
+    let tiny_view = tiny.as_mut_bytes();
+    let bounded = mem::fixed_buffer(var tiny_view);
+    var saw_oom = false;
+    if build_tree(bounded, 4) |tree| {
+        tree.deinit(bounded);
+        testing::expect(false);
+    } else |err| {
+        saw_oom = match err {
+            OutOfMemory => true,
+        };
+    }
+    testing::expect(saw_oom);
+
+    var cleanups = 0;
+    if try_slice_with_errdefer("hello", false, var cleanups) |s| {
+        testing::expect(mem::equal_bytes(s, "hello"));
+    } else |_| {
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(0, cleanups);
+
+    var saw_bad = false;
+    if try_slice_with_errdefer("hello", true, var cleanups) |_| {
+        testing::expect(false);
+    } else |err| {
+        saw_bad = match err {
+            BadInput => true,
+            Exhausted => false,
+        };
+    }
+    testing::expect(saw_bad);
+    testing::expect_equal<i64>(1, cleanups);
+
+    if opt_slice("world", true) |s| {
+        testing::expect(mem::equal_bytes(s, "world"));
+    } else {
+        testing::expect(false);
+    }
+    if opt_slice("world", false) |_| {
+        testing::expect(false);
+    }
+
+    if opt_span(11, 22, true) |sp| {
+        testing::expect_equal<i64>(11, sp.start);
+        testing::expect_equal<i64>(22, sp.size);
+    } else {
+        testing::expect(false);
+    }
+    if opt_span(11, 22, false) |_| {
+        testing::expect(false);
+    }
+
+    var float_cleanups = 0;
+    if try_err_float(4.0, false, var float_cleanups) |fv| {
+        testing::expect(fv == 11.0);
+    } else |_| {
+        testing::expect(false);
+    }
+    testing::expect_equal<i64>(0, float_cleanups);
+    var saw_exhausted = false;
+    if try_err_float(4.0, true, var float_cleanups) |_| {
+        testing::expect(false);
+    } else |err| {
+        saw_exhausted = match err {
+            BadInput => false,
+            Exhausted => true,
+        };
+    }
+    testing::expect(saw_exhausted);
+    testing::expect_equal<i64>(1, float_cleanups);
+
+    if opt_float(3.0, true) |fv| {
+        testing::expect(fv == 3.5);
+    } else {
+        testing::expect(false);
+    }
+    if opt_float(3.0, false) |_| {
+        testing::expect(false);
+    }
+
+    let triple = make_number_triple(7, 10, 4.5);
+    testing::expect_equal<i64>(7, triple.tag);
+    testing::expect_equal<i64>(13, triple.integer);
+    testing::expect(triple.real == 9.0);
+
+    let leaf = TreeNode { left: null, right: null };
+    if wrap_node_box(page, move leaf) |boxed| {
+        var boxed_count = 0;
+        {
+            let boxed_ref = boxed.borrow();
+            boxed_count = count_tree(boxed_ref);
+        }
+        testing::expect_equal<i64>(1, boxed_count);
+        boxed.deinit(page);
+    } else |_| {
+        testing::expect(false);
+    }
+}
