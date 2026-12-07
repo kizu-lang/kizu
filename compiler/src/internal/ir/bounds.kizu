@@ -44,6 +44,7 @@ struct BoundsFacts {
     length_floor: map::Map<i64, i64>,
     headroom: map::Map<i64, i64>,
     less_const: map::Map<i64, i64>,
+    lower_const: map::Map<i64, i64>,
     nonneg: map::Map<i64, bool>,
     length: map::Map<i64, LengthFact>,
     view_length: map::Map<i64, Value>,
@@ -58,6 +59,7 @@ fn new_bounds_facts(var r: mem::Region) -> BoundsFacts {
         length_floor: map::new<i64, i64>(var r),
         headroom: map::new<i64, i64>(var r),
         less_const: map::new<i64, i64>(var r),
+        lower_const: map::new<i64, i64>(var r),
         nonneg: map::new<i64, bool>(var r),
         length: map::new<i64, LengthFact>(var r),
         view_length: map::new<i64, Value>(var r),
@@ -99,6 +101,13 @@ fn (self: BoundsFacts) copy_facts(var r: mem::Region) -> BoundsFacts {
         index = index + 1;
         if self.less_const.get(key) |bound| {
             let _ = out.less_const.put(var r, key, bound);
+        }
+    }
+    index = 0;
+    while self.lower_const.key_at(index) |key| {
+        index = index + 1;
+        if self.lower_const.get(key) |bound| {
+            let _ = out.lower_const.put(var r, key, bound);
         }
     }
     index = 0;
@@ -709,12 +718,15 @@ fn (self: BoundsWalker) learn_less(
     }
     if !same_name(low, high) {
         if constant_value(module, low_arg, self.defs) |floor| {
+            var least = floor;
+            if strict and least < 9223372036854775807 {
+                least = least + 1;
+            }
+            if least > 0 and least > (facts.lower_const.get(name_id(high)) orelse 0) {
+                let _ = facts.lower_const.put(var r, name_id(high), least);
+            }
             if self.defs.get(name_id(high_arg.name)) |high_instr| {
                 if module.instr_op(high_instr) == Op::SliceLen {
-                    var least = floor;
-                    if strict and least < 9223372036854775807 {
-                        least = least + 1;
-                    }
                     if least > (facts.length_floor.get(name_id(high)) orelse 0) {
                         let _ = facts.length_floor.put(var r, name_id(high), least);
                     }
@@ -1106,6 +1118,14 @@ fn (self: BoundsWalker) visit_unsigned_check(
             return;
         }
     }
+    if negative_constant_offset(module, self.defs, index) |diff| {
+        let base = self.fact_name(plan, diff.base.name);
+        let dist = 0 - diff.offset;
+        if facts.proves_less(base, length_name) and self.proven_at_least(module, counters, plan, facts, diff.base, dist) {
+            let _ = plan.drops.put(var plan_r, key, true);
+            return;
+        }
+    }
     if self.masked_index_fits(module, counters, plan, facts, index, length_name) {
         let _ = plan.drops.put(var plan_r, key, true);
         return;
@@ -1156,6 +1176,49 @@ fn positive_constant_offset(module: Module, defs: map::Map<i64, Instr>, value: V
         return null;
     }
     return sum;
+}
+
+fn negative_constant_offset(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?OffsetValue {
+    let instr = defs.get(name_id(value.name)) orelse return null;
+    let diff = constant_offset(module, defs, instr) orelse return null;
+    if diff.offset >= 0 {
+        return null;
+    }
+    return diff;
+}
+
+fn (self: BoundsWalker) proven_at_least(
+    module: Module,
+    counters: LoopCounters,
+    plan: BoundsPlan,
+    facts: BoundsFacts,
+    value: Value,
+    floor: i64
+) -> bool {
+    if floor <= 0 {
+        return self.non_negative(module, counters, plan, facts, value);
+    }
+    if constant_value(module, value, self.defs) |number| {
+        return number >= floor;
+    }
+    let name = self.fact_name(plan, value.name);
+    if (facts.lower_const.get(name_id(name)) orelse 0) >= floor {
+        return true;
+    }
+    let instr = self.defs.get(name_id(name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") and
+        module.names.is(node.result.type_name, "i64") and facts.nonneg.contains(name_id(name)) {
+        let left = node.args.get_or_panic(0);
+        let right = node.args.get_or_panic(1);
+        if self.non_negative(module, counters, plan, facts, left) and self.proven_at_least(module, counters, plan, facts, right, floor) {
+            return true;
+        }
+        if self.non_negative(module, counters, plan, facts, right) and self.proven_at_least(module, counters, plan, facts, left, floor) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fn (self: BoundsWalker) direct_non_negative(
