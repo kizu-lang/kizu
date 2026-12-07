@@ -22,7 +22,7 @@ pub fn optimize_for_native_registers(
         inline_calls_in_region(var r, var module, stdtarget::evaluate(target, stdtarget::Predicate::IsGpu), optimize_native, var recursive);
     }
     eliminate_tail_recursion_in_region(var r, var module);
-    propagate_constants(var r, var module);
+    propagate_constants(var r, var module, target);
     if !module.debug_info and stdtarget::is_native(target) {
         unroll_short_loops(var r, var module);
     }
@@ -129,6 +129,7 @@ pub fn optimize_for_native_registers(
     if optimize_native {
         scalarize_aggregate_phis_in_region(var r, var module);
         unswitch_invariant_loops_in_region(var r, var module);
+        constant_fold(var r, var module, target);
     }
     region pass_r(r) {
         dead_code_eliminate(var pass_r, var module);
@@ -171,7 +172,7 @@ pub fn reshape_for_engine_in_region(var r: mem::Region, var module: Module) -> v
     }
     simplify_branches_in_region(var r, var module);
     rotate_loops_in_region(var r, var module);
-    constant_fold(var r, var module);
+    constant_fold_with_ptr_bits(var r, var module, 32);
     simplify_branches_in_region(var r, var module);
     region pass_r(r) {
         dead_code_eliminate(var pass_r, var module);
@@ -179,32 +180,136 @@ pub fn reshape_for_engine_in_region(var r: mem::Region, var module: Module) -> v
     return;
 }
 
+struct IntKind {
+    bits: i64,
+    signed: bool,
+}
+
 struct ConstantTypes {
-    integer: Name,
+    i8_t: Name,
+    i16_t: Name,
+    i32_t: Name,
+    i64_t: Name,
+    isize_t: Name,
+    u8_t: Name,
+    u16_t: Name,
+    u32_t: Name,
+    u64_t: Name,
+    usize_t: Name,
     float: Name,
     boolean: Name,
+    ptr_bits: i64,
 }
 
 fn constant_types(module: Module) -> ConstantTypes {
+    return constant_types_with_ptr_bits(module, 64);
+}
+
+fn constant_types_with_ptr_bits(module: Module, ptr_bits: i64) -> ConstantTypes {
     return ConstantTypes {
-        integer: module.names.lookup("i64") orelse empty_name(),
+        i8_t: module.names.lookup("i8") orelse empty_name(),
+        i16_t: module.names.lookup("i16") orelse empty_name(),
+        i32_t: module.names.lookup("i32") orelse empty_name(),
+        i64_t: module.names.lookup("i64") orelse empty_name(),
+        isize_t: module.names.lookup("isize") orelse empty_name(),
+        u8_t: module.names.lookup("u8") orelse empty_name(),
+        u16_t: module.names.lookup("u16") orelse empty_name(),
+        u32_t: module.names.lookup("u32") orelse empty_name(),
+        u64_t: module.names.lookup("u64") orelse empty_name(),
+        usize_t: module.names.lookup("usize") orelse empty_name(),
         float: module.names.lookup("f64") orelse empty_name(),
-        boolean: module.names.lookup("bool") orelse empty_name()
+        boolean: module.names.lookup("bool") orelse empty_name(),
+        ptr_bits: ptr_bits
     };
 }
 
-fn constant_fold(var r: mem::Region, var module: Module) -> void {
-    let types = constant_types(module);
+fn int_kind_of(types: ConstantTypes, name: Name) -> ?IntKind {
+    if same_name(name, types.i64_t) {
+        return IntKind { bits: 64, signed: true };
+    }
+    if same_name(name, types.u64_t) {
+        return IntKind { bits: 64, signed: false };
+    }
+    if same_name(name, types.i32_t) {
+        return IntKind { bits: 32, signed: true };
+    }
+    if same_name(name, types.u32_t) {
+        return IntKind { bits: 32, signed: false };
+    }
+    if same_name(name, types.u8_t) {
+        return IntKind { bits: 8, signed: false };
+    }
+    if same_name(name, types.i8_t) {
+        return IntKind { bits: 8, signed: true };
+    }
+    if same_name(name, types.u16_t) {
+        return IntKind { bits: 16, signed: false };
+    }
+    if same_name(name, types.i16_t) {
+        return IntKind { bits: 16, signed: true };
+    }
+    if same_name(name, types.usize_t) {
+        return IntKind { bits: types.ptr_bits, signed: false };
+    }
+    if same_name(name, types.isize_t) {
+        return IntKind { bits: types.ptr_bits, signed: true };
+    }
+    return null;
+}
+
+fn norm_int(value: i64, kind: IntKind) -> i64 {
+    if kind.bits >= 64 {
+        return value;
+    }
+    let mask = (cast<u64>(1) << cast<u64>(kind.bits)) - 1;
+    let low = cast<u64>(value) & mask;
+    if kind.signed {
+        let sign = cast<u64>(1) << cast<u64>(kind.bits - 1);
+        if (low & sign) != 0 {
+            return cast<i64>(low | (~mask));
+        }
+    }
+    return cast<i64>(low);
+}
+
+fn intern_int_constant(var r: mem::Region, var names: NameTable, value: i64, kind: IntKind) -> Name {
+    if kind.signed or value >= 0 {
+        return names.intern_i64(var r, value);
+    }
+    var buf = [18]u8{};
+    buf[0] = '0';
+    buf[1] = 'x';
+    let bits = cast<u64>(value);
+    var pos = 0;
+    while pos < 16 {
+        let shift = cast<u64>((15 - pos) * 4);
+        let nibble = cast<u8>((bits >> shift) & 15);
+        buf[2 + pos] = if nibble < 10 { '0' + nibble } else { 'a' + (nibble - 10) };
+        pos = pos + 1;
+    }
+    let view = buf.as_bytes();
+    return names.intern(var r, view);
+}
+
+fn constant_fold(var r: mem::Region, var module: Module, target: stdtarget::Target) -> void {
+    let ptr_bits = if stdtarget::is_native(target) { 64 } else { 32 };
+    constant_fold_with_ptr_bits(var r, var module, ptr_bits);
+    return;
+}
+
+fn constant_fold_with_ptr_bits(var r: mem::Region, var module: Module, ptr_bits: i64) -> void {
+    let types = constant_types_with_ptr_bits(module, ptr_bits);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        let _ = fold_constants_in(var r, var module, function, types);
+        let _ = fold_constants_in_mode(var r, var module, function, types, true);
     }
     return;
 }
 
-fn propagate_constants(var r: mem::Region, var module: Module) -> void {
-    let types = constant_types(module);
+fn propagate_constants(var r: mem::Region, var module: Module, target: stdtarget::Target) -> void {
+    let ptr_bits = if stdtarget::is_native(target) { 64 } else { 32 };
+    let types = constant_types_with_ptr_bits(module, ptr_bits);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
@@ -217,7 +322,7 @@ fn propagate_constants_in(var r: mem::Region, var module: Module, function: Func
     var round = 0;
     while round < propagation_rounds() {
         round = round + 1;
-        let _ = fold_constants_in(var r, var module, function, types);
+        let _ = fold_constants_in_mode(var r, var module, function, types, false);
         if !(simplify_branches_in(var r, var module, function)) {
             break;
         }
@@ -229,7 +334,7 @@ fn propagation_rounds() -> i64 {
     return 8;
 }
 
-fn fold_constants_in(var r: mem::Region, var module: Module, function: Function, types: ConstantTypes) -> bool {
+fn fold_constants_in_mode(var r: mem::Region, var module: Module, function: Function, types: ConstantTypes, fold_casts: bool) -> bool {
     var consts = map::new<i64, i64>(var r);
     var floats = map::new<i64, f64>(var r);
     var block_index = 0;
@@ -243,8 +348,8 @@ fn fold_constants_in(var r: mem::Region, var module: Module, function: Function,
             if node.op != Op::Const {
                 continue;
             }
-            if same_name(node.result.type_name, types.integer) {
-                record_i64_literal(var r, module.names, node.result.name, node.immediate, var consts);
+            if int_kind_of(types, node.result.type_name) |kind| {
+                record_int_literal(var r, module.names, node.result.name, node.immediate, kind, var consts);
             } else if same_name(node.result.type_name, types.float) {
                 record_float_constant(var r, module.names, node.result.name, node.immediate, var floats);
             }
@@ -263,11 +368,15 @@ fn fold_constants_in(var r: mem::Region, var module: Module, function: Function,
                 instr_index = instr_index + 1;
                 let op = module.instrs.at(instr.node).op;
                 if op == Op::Phi {
-                    if fold_phi(var r, var module, instr, var consts, var floats) {
+                    if fold_phi(var r, var module, instr, types, var consts, var floats) {
                         changed = true;
                         phis_folded = true;
                     }
-                } else if op == Op::Binary and fold_instr(var r, var module, instr, types.integer, types.boolean, var consts) {
+                } else if op == Op::Binary and fold_instr(var r, var module, instr, types, var consts) {
+                    changed = true;
+                } else if op == Op::Unary and fold_unary_int(var r, var module, instr, types, var consts) {
+                    changed = true;
+                } else if fold_casts and op == Op::Cast and fold_cast_int(var r, var module, instr, types, var consts) {
                     changed = true;
                 } else if is_float_fold_candidate(op) {
                     if floats.len() > 0 or (op == Op::Cast and same_name(module.instr_result(instr).type_name, types.float)) {
@@ -468,6 +577,18 @@ fn record_constant(var r: mem::Region, module: Module, instr: Instr, var consts:
     return;
 }
 
+fn record_int_literal(
+    var r: mem::Region, names: NameTable, name: Name, immediate: Name, kind: IntKind,
+    var consts: map::Map<i64, i64>
+) -> void {
+    let immediate_text = name_text(names, immediate);
+    let immediate_bytes = immediate_text.as_bytes();
+    if parse_int_literal(immediate_bytes, kind) |value| {
+        let _ = consts.put(var r, name_id(name), value);
+    }
+    return;
+}
+
 fn record_i64_literal(var r: mem::Region, names: NameTable, name: Name, immediate: Name, var consts: map::Map<i64, i64>) -> void {
     let immediate_text = name_text(names, immediate);
     let immediate_bytes = immediate_text.as_bytes();
@@ -627,6 +748,7 @@ fn fold_phi(
     var r: mem::Region,
     var module: Module,
     instr: Instr,
+    types: ConstantTypes,
     var consts: map::Map<i64, i64>,
     var floats: map::Map<i64, f64>
 ) -> bool {
@@ -636,8 +758,10 @@ fn fold_phi(
         }
     }
     if consts.len() > 0 {
-        if phi_integer(module, instr, consts) |known| {
-            return set_integer_constant(var r, var module, instr, known, var consts);
+        if int_kind_of(types, module.instr_result(instr).type_name) |kind| {
+            if phi_integer(module, instr, consts) |known| {
+                return set_typed_int_constant(var r, var module, instr, known, kind, var consts);
+            }
         }
     }
     return false;
@@ -663,7 +787,7 @@ fn phi_float(module: Module, instr: Instr, floats: map::Map<i64, f64>) -> ?f64 {
 
 fn phi_integer(module: Module, instr: Instr, consts: map::Map<i64, i64>) -> ?i64 {
     let node = module.instrs.at(instr.node);
-    if node.incoming.len() == 0 or !module.names.is(node.result.type_name, "i64") {
+    if node.incoming.len() == 0 {
         return null;
     }
     var known = 0;
@@ -677,6 +801,18 @@ fn phi_integer(module: Module, instr: Instr, consts: map::Map<i64, i64>) -> ?i64
         index = index + 1;
     }
     return known;
+}
+
+fn set_typed_int_constant(
+    var r: mem::Region, var module: Module, instr: Instr, value: i64, kind: IntKind,
+    var consts: map::Map<i64, i64>
+) -> bool {
+    let normalized = norm_int(value, kind);
+    let immediate = intern_int_constant(var r, var module.names, normalized, kind);
+    let result = module.instr_result(instr);
+    let _ = consts.put(var r, name_id(result.name), normalized);
+    become_constant(var module, instr, immediate);
+    return true;
 }
 
 fn set_float_constant(var r: mem::Region, var module: Module, instr: Instr, value: f64, var floats: map::Map<i64, f64>) -> bool {
@@ -773,8 +909,123 @@ fn integer_operand(module: Module, name: Name, consts: map::Map<i64, i64>) -> ?i
     return parse_i64(bytes);
 }
 
+fn parse_int_literal(text: []u8, kind: IntKind) -> ?i64 {
+    let length = mem::len(text);
+    if length == 0 {
+        return null;
+    }
+    var index = 0;
+    var negative = false;
+    if text[0] == '-' or text[0] == '+' {
+        negative = text[0] == '-';
+        index = 1;
+    }
+    var base = cast<u64>(10);
+    if index + 1 < length and text[index] == '0' {
+        let marker = text[index + 1];
+        if marker == 'x' or marker == 'X' {
+            base = 16;
+            index = index + 2;
+        } else if marker == 'o' or marker == 'O' {
+            base = 8;
+            index = index + 2;
+        } else if marker == 'b' or marker == 'B' {
+            base = 2;
+            index = index + 2;
+        }
+    }
+    if index >= length {
+        return null;
+    }
+    var acc = cast<u64>(0);
+    var digits = 0;
+    while index < length {
+        let byte = text[index];
+        index = index + 1;
+        if byte == '_' {
+            continue;
+        }
+        var d = 0 - 1;
+        if byte >= '0' and byte <= '9' {
+            d = cast<i64>(byte - '0');
+        } else if byte >= 'a' and byte <= 'f' {
+            d = cast<i64>(byte - 'a') + 10;
+        } else if byte >= 'A' and byte <= 'F' {
+            d = cast<i64>(byte - 'A') + 10;
+        }
+        if d < 0 or cast<u64>(d) >= base {
+            return null;
+        }
+        acc = acc * base + cast<u64>(d);
+        digits = digits + 1;
+    }
+    if digits == 0 {
+        return null;
+    }
+    var raw = cast<i64>(acc);
+    if negative {
+        raw = cast<i64>(0 - acc);
+    }
+    return norm_int(raw, kind);
+}
+
+fn typed_int_operand(module: Module, name: Name, kind: IntKind, consts: map::Map<i64, i64>) -> ?i64 {
+    if consts.get(name_id(name)) |known| {
+        return known;
+    }
+    let text = name_text(module.names, name);
+    let bytes = text.as_bytes();
+    return parse_int_literal(bytes, kind);
+}
+
+fn fold_unary_int(
+    var r: mem::Region, var module: Module, instr: Instr, types: ConstantTypes,
+    var consts: map::Map<i64, i64>
+) -> bool {
+    var arg = empty_value();
+    var result = empty_value();
+    var operand = empty_name();
+    with module.instrs |instrs| {
+        let node = instrs.at(instr.node);
+        arg = node.args.get(0) orelse return false;
+        result = node.result;
+        operand = node.operand;
+    }
+    let kind = int_kind_of(types, result.type_name) orelse return false;
+    if !same_name(arg.type_name, result.type_name) {
+        return false;
+    }
+    let val = typed_int_operand(module, arg.name, kind, consts) orelse return false;
+    var out = 0;
+    if module.names.is(operand, "-") {
+        out = norm_int(cast<i64>(0 - cast<u64>(val)), kind);
+    } else if module.names.is(operand, "~") {
+        out = norm_int(~val, kind);
+    } else {
+        return false;
+    }
+    return set_typed_int_constant(var r, var module, instr, out, kind, var consts);
+}
+
+fn fold_cast_int(
+    var r: mem::Region, var module: Module, instr: Instr, types: ConstantTypes,
+    var consts: map::Map<i64, i64>
+) -> bool {
+    var arg = empty_value();
+    var result = empty_value();
+    with module.instrs |instrs| {
+        let node = instrs.at(instr.node);
+        arg = node.args.get(0) orelse return false;
+        result = node.result;
+    }
+    let from_kind = int_kind_of(types, arg.type_name) orelse return false;
+    let to_kind = int_kind_of(types, result.type_name) orelse return false;
+    let val = typed_int_operand(module, arg.name, from_kind, consts) orelse return false;
+    return set_typed_int_constant(var r, var module, instr, norm_int(val, to_kind), to_kind, var consts);
+}
+
 fn fold_instr(
-    var r: mem::Region, var module: Module, instr: Instr, i64_type: Name, bool_type: Name,
+    var r: mem::Region, var module: Module, instr: Instr, types: ConstantTypes,
     var consts: map::Map<i64, i64>
 ) -> bool {
     var left_arg = empty_value();
@@ -788,22 +1039,25 @@ fn fold_instr(
         result = node.result;
         operand = node.operand;
     }
-    if !same_name(left_arg.type_name, i64_type) or !same_name(right_arg.type_name, i64_type) {
+    let left_kind = int_kind_of(types, left_arg.type_name) orelse return false;
+    let right_kind = int_kind_of(types, right_arg.type_name) orelse return false;
+    let is_shift = module.names.is(operand, "<<") or module.names.is(operand, ">>");
+    if !is_shift and !same_name(left_arg.type_name, right_arg.type_name) {
         return false;
     }
-    let integer_result = same_name(result.type_name, i64_type);
-    if !integer_result and !same_name(result.type_name, bool_type) {
+    let integer_result = same_name(result.type_name, left_arg.type_name);
+    if !integer_result and !same_name(result.type_name, types.boolean) {
         return false;
     }
-    let left = integer_operand(module, left_arg.name, consts) orelse return false;
-    let right = integer_operand(module, right_arg.name, consts) orelse return false;
+    let left = typed_int_operand(module, left_arg.name, left_kind, consts) orelse return false;
+    let right = typed_int_operand(module, right_arg.name, right_kind, consts) orelse return false;
     var immediate = empty_name();
     if integer_result {
-        let value = fold_binary(module, operand, left, right) orelse return false;
-        immediate = module.names.intern_i64(var r, value);
+        let value = fold_binary_typed(module, operand, left, right, left_kind, right_kind) orelse return false;
+        immediate = intern_int_constant(var r, var module.names, value, left_kind);
         let _ = consts.put(var r, name_id(result.name), value);
     } else {
-        let holds = fold_comparison(module, operand, left, right) orelse return false;
+        let holds = fold_comparison_typed(module, operand, left, right, left_kind.signed) orelse return false;
         if holds {
             immediate = module.names.intern(var r, "true");
         } else {
@@ -820,45 +1074,97 @@ fn fold_instr(
 }
 
 fn fold_binary(module: Module, operand: Name, left: i64, right: i64) -> ?i64 {
+    let i64_kind = IntKind { bits: 64, signed: true };
+    return fold_binary_typed(module, operand, left, right, i64_kind, i64_kind);
+}
+
+fn fold_binary_typed(module: Module, operand: Name, left: i64, right: i64, left_kind: IntKind, right_kind: IntKind) -> ?i64 {
     if module.names.is(operand, "+") {
-        return left + right;
+        return norm_int(cast<i64>(cast<u64>(left) + cast<u64>(right)), left_kind);
     }
     if module.names.is(operand, "-") {
-        return left - right;
+        return norm_int(cast<i64>(cast<u64>(left) - cast<u64>(right)), left_kind);
     }
     if module.names.is(operand, "*") {
-        return left * right;
+        return norm_int(cast<i64>(cast<u64>(left) * cast<u64>(right)), left_kind);
     }
     if module.names.is(operand, "&") {
-        return left & right;
+        return norm_int(left & right, left_kind);
     }
     if module.names.is(operand, "|") {
-        return left | right;
+        return norm_int(left | right, left_kind);
     }
     if module.names.is(operand, "^") {
-        return left ^ right;
+        return norm_int(left ^ right, left_kind);
+    }
+    if module.names.is(operand, "<<") {
+        if right_kind.signed and right < 0 {
+            return null;
+        }
+        let shift = cast<u64>(right);
+        if shift >= cast<u64>(left_kind.bits) {
+            return 0;
+        }
+        return norm_int(cast<i64>(cast<u64>(left) << shift), left_kind);
+    }
+    if module.names.is(operand, ">>") {
+        if right_kind.signed and right < 0 {
+            return null;
+        }
+        let shift = cast<u64>(right);
+        if shift >= cast<u64>(left_kind.bits) {
+            if left_kind.signed and left < 0 {
+                return 0 - 1;
+            }
+            return 0;
+        }
+        if left_kind.signed {
+            return norm_int(left >> cast<i64>(shift), left_kind);
+        }
+        return norm_int(cast<i64>(cast<u64>(left) >> shift), left_kind);
     }
     return null;
 }
 
 fn fold_comparison(module: Module, operand: Name, left: i64, right: i64) -> ?bool {
-    if module.names.is(operand, "<") {
-        return left < right;
-    }
-    if module.names.is(operand, "<=") {
-        return left <= right;
-    }
-    if module.names.is(operand, ">") {
-        return left > right;
-    }
-    if module.names.is(operand, ">=") {
-        return left >= right;
-    }
+    return fold_comparison_typed(module, operand, left, right, true);
+}
+
+fn fold_comparison_typed(module: Module, operand: Name, left: i64, right: i64, signed: bool) -> ?bool {
     if module.names.is(operand, "==") {
         return left == right;
     }
     if module.names.is(operand, "!=") {
         return left != right;
+    }
+    if signed {
+        if module.names.is(operand, "<") {
+            return left < right;
+        }
+        if module.names.is(operand, "<=") {
+            return left <= right;
+        }
+        if module.names.is(operand, ">") {
+            return left > right;
+        }
+        if module.names.is(operand, ">=") {
+            return left >= right;
+        }
+        return null;
+    }
+    let ul = cast<u64>(left);
+    let ur = cast<u64>(right);
+    if module.names.is(operand, "<") {
+        return ul < ur;
+    }
+    if module.names.is(operand, "<=") {
+        return ul <= ur;
+    }
+    if module.names.is(operand, ">") {
+        return ul > ur;
+    }
+    if module.names.is(operand, ">=") {
+        return ul >= ur;
     }
     return null;
 }

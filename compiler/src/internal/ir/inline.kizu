@@ -7,6 +7,10 @@ fn inline_limit() -> i64 {
     return 8;
 }
 
+fn builtin_leaf_inline_limit() -> i64 {
+    return 24;
+}
+
 fn leaf_inline_limit() -> i64 {
     return 32;
 }
@@ -23,6 +27,7 @@ struct CalleeShape {
     size: i64,
     calls: bool,
     external_calls: i64,
+    builtin_calls: i64,
     other_calls: bool,
     scalar_ref_write: bool,
     wraps_scalar_ref_write: bool,
@@ -40,13 +45,14 @@ fn inline_calls_in_region(
         return_tried_unions(var module, function);
     }
     var callers = map::new<i64, Name>(var r);
-    let order = callee_first_order(var r, module, functions, !unlimited, var callers, var recursive);
+    var call_sites = map::new<i64, i64>(var r);
+    let order = callee_first_order(var r, module, functions, !unlimited, var callers, var call_sites, var recursive);
     var shapes = map::new<i64, CalleeShape>(var r);
     index = 0;
     var field_helpers = false;
     while order.get(index) |function| {
         index = index + 1;
-        inline_into(var r, var module, function, functions, shapes, callers, unlimited, field_helpers);
+        inline_into(var r, var module, function, functions, shapes, callers, call_sites, unlimited, field_helpers);
         var shape = callee_shape(module, function);
         if promote_fields and scalar_helper_budget(shape) and has_mutable_struct_parameter(module, function) {
             shape.scalar_ref_write = has_scalar_ref_write(module, function);
@@ -71,7 +77,7 @@ fn callee_first_order(
     var r: mem::Region,
     module: Module,
     functions: map::Map<i64, Function>, collect_recursive: bool,
-    var callers: map::Map<i64, Name>, var recursive: array::Array<Function>
+    var callers: map::Map<i64, Name>, var call_sites: map::Map<i64, i64>, var recursive: array::Array<Function>
 ) -> array::Array<Function> {
     var order = array::new<Function>(var r);
     region scratch(r) {
@@ -85,7 +91,7 @@ fn callee_first_order(
                 continue;
             }
             let _ = seen.put(var scratch, name_id(module.function_name(root)), true);
-            push_order_frame(var scratch, var r, module, root, var pending, var stack, collect_recursive, var callers, var recursive);
+            push_order_frame(var scratch, var r, module, root, var pending, var stack, collect_recursive, var callers, var call_sites, var recursive);
             while stack.pop() |top| {
                 if pending.get(top.next) |callee_name| {
                     var advanced = top;
@@ -94,7 +100,7 @@ fn callee_first_order(
                     if functions.get(name_id(callee_name)) |callee| {
                         if !seen.contains(name_id(callee_name)) {
                             let _ = seen.put(var scratch, name_id(callee_name), true);
-                            push_order_frame(var scratch, var r, module, callee, var pending, var stack, collect_recursive, var callers, var recursive);
+                            push_order_frame(var scratch, var r, module, callee, var pending, var stack, collect_recursive, var callers, var call_sites, var recursive);
                         }
                     }
                     continue;
@@ -116,7 +122,7 @@ fn push_order_frame(
     function: Function,
     var pending: array::Array<Name>,
     var stack: array::Array<OrderFrame>, collect_recursive: bool,
-    var callers: map::Map<i64, Name>, var recursive: array::Array<Function>
+    var callers: map::Map<i64, Name>, var call_sites: map::Map<i64, i64>, var recursive: array::Array<Function>
 ) -> void {
     let start = pending.len();
     let self_recursive = append_direct_callees(var r, module, function, var pending);
@@ -128,8 +134,15 @@ fn push_order_frame(
     while pending.get(index) |callee| {
         index = index + 1;
         let id = name_id(callee);
+        if call_sites.at_mut(id) |var count| {
+            count = count + 1;
+        } else {
+            let _ = call_sites.put(var callers_r, id, 1);
+        }
         if callers.at_mut(id) |var known| {
-            known = empty_name();
+            if !same_name(known, caller) {
+                known = empty_name();
+            }
         } else {
             let _ = callers.put(var callers_r, id, caller);
         }
@@ -185,6 +198,7 @@ fn inline_into(
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
     callers: map::Map<i64, Name>,
+    call_sites: map::Map<i64, i64>,
     unlimited: bool,
     field_helpers: bool
 ) -> void {
@@ -216,7 +230,7 @@ fn inline_into(
                 instr_index = instr_index + 1;
                 continue;
             }
-            if inline_callee(var r, module, function, call, functions, shapes, callers, var constants, results, constant_sites, unlimited, in_loop) |callee| {
+            if inline_callee(var r, module, function, call, functions, shapes, callers, call_sites, var constants, results, constant_sites, unlimited, in_loop) |callee| {
                 if known_shape(module, shapes, callee).size > leaf_inline_limit() {
                     constant_sites = constant_sites - 1;
                 }
@@ -629,6 +643,7 @@ fn inline_callee(
     functions: map::Map<i64, Function>,
     shapes: map::Map<i64, CalleeShape>,
     callers: map::Map<i64, Name>,
+    call_sites: map::Map<i64, i64>,
     var constants: InlineConstants,
     results: map::Map<i64, Value>,
     constant_sites: i64,
@@ -659,6 +674,7 @@ fn inline_callee(
         }
     }
     let shape = known_shape(module, shapes, callee);
+    let sites = call_sites.get(name_id(node.operand)) orelse 0;
     var limit = inline_limit();
     if !shape.calls {
         limit = leaf_inline_limit();
@@ -666,11 +682,15 @@ fn inline_callee(
             constant_sites > 0 and constants.has_argument(var r, module, function, node.args, results) {
             limit = constant_leaf_inline_limit();
         }
+    } else if !shape.other_calls and shape.external_calls == 0 and shape.builtin_calls <= 1 and (sites <= 24 or in_loop) {
+        limit = builtin_leaf_inline_limit();
     } else if in_loop and shape.scalar_ref_write {
         limit = leaf_inline_limit();
     }
-    if shape.size > limit and shape.size <= 128 and callee_node.blocks.len() <= 14 and
+    let max_single_blocks = if !shape.calls { 20 } else { 14 };
+    if shape.size > limit and shape.size <= 128 and callee_node.blocks.len() <= max_single_blocks and
         !shape.other_calls and shape.external_calls <= 1 and is_empty(callee_node.export_abi) and
+        sites <= 2 and
         same_name(callers.get(name_id(node.operand)) orelse empty_name(), caller_name) and
         has_small_inline_arguments(module, callee_node.params) {
         limit = 128;
@@ -819,7 +839,7 @@ fn known_shape(module: Module, shapes: map::Map<i64, CalleeShape>, callee: Funct
 
 fn callee_shape(module: Module, callee: Function) -> CalleeShape {
     var shape = CalleeShape {
-        size: 0, calls: false, external_calls: 0, other_calls: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
+        size: 0, calls: false, external_calls: 0, builtin_calls: 0, other_calls: false, scalar_ref_write: false, wraps_scalar_ref_write: false, eligible: false
     };
     let callee_node = module.function_nodes.at(callee.node);
     let entry = callee_node.blocks.get(0) orelse return shape;
@@ -841,9 +861,14 @@ fn callee_shape(module: Module, callee: Function) -> CalleeShape {
                 return shape;
             }
             if instr_node.op == Op::Call or instr_node.op == Op::CallIndirect {
+                if instr_node.op == Op::Call and module.names.is(instr_node.operand, "std::internal::builtin::mem_page_allocator") {
+                    continue;
+                }
                 shape.calls = true;
                 if instr_node.op == Op::Call and !is_empty(instr_node.extern_abi) {
                     shape.external_calls = shape.external_calls + 1;
+                } else if instr_node.op == Op::Call and module.names.starts_with(instr_node.operand, "std::internal::builtin::") {
+                    shape.builtin_calls = shape.builtin_calls + 1;
                 } else {
                     shape.other_calls = true;
                 }

@@ -161,6 +161,8 @@ pub struct Selector {
     values: array::Array<Val>,
     use_gen: array::Array<i64>,
     use_count: array::Array<i64>,
+    def_gen: array::Array<i64>,
+    def_node: array::Array<ir::Instr>,
     cleanup_count: array::Array<i64>,
     builds: array::Array<Build>,
     block_gen: array::Array<i64>,
@@ -192,6 +194,7 @@ pub struct Selector {
     exports_c: bool,
     pub stacks_variadics: bool,
     fn_name: ir::Name,
+    deferred_alloc_name: ir::Name,
     callees: array::Array<i64>,
     address_taken: array::Array<bool>,
     internal_calls: array::Array<bool>,
@@ -218,6 +221,8 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         values: array::new<Val>(var mem_r),
         use_gen: array::new<i64>(var mem_r),
         use_count: array::new<i64>(var mem_r),
+        def_gen: array::new<i64>(var mem_r),
+        def_node: array::new<ir::Instr>(var mem_r),
         cleanup_count: array::new<i64>(var mem_r),
         builds: array::new<Build>(var mem_r),
         block_gen: array::new<i64>(var mem_r),
@@ -249,6 +254,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         exports_c: false,
         stacks_variadics: true,
         fn_name: ir::empty_name(),
+        deferred_alloc_name: ir::empty_name(),
         callees: array::new<i64>(var mem_r),
         address_taken: array::new<bool>(var mem_r),
         internal_calls: array::new<bool>(var mem_r),
@@ -398,6 +404,29 @@ fn (self: Selector) uses(name: ir::Name) -> i64 {
         return 0;
     }
     return self.use_count.get(id) orelse 0;
+}
+
+fn (var self: Selector) set_def(var mem_r: mem::Region, name: ir::Name, instr: ir::Instr) -> void {
+    if ir::is_empty(name) {
+        return;
+    }
+    let id = ir::name_id(name);
+    grow_to(var mem_r, var self.def_gen, id);
+    while self.def_node.len() <= id {
+        self.def_node.push(var mem_r, instr);
+    }
+    self.def_gen[id] = self.gen;
+    self.def_node[id] = instr;
+    return;
+}
+
+fn (self: Selector) def_of(name: ir::Name) -> ?ir::Instr {
+    let id = ir::name_id(name);
+    let stamp = self.def_gen.get(id) orelse return null;
+    if stamp != self.gen {
+        return null;
+    }
+    return self.def_node.get(id);
 }
 
 fn (var self: Selector) count_use(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> void {
@@ -926,6 +955,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
     self.entry_imm.clear(mem::page_allocator());
     self.entry_reg.clear(mem::page_allocator());
     self.sret = reg_none();
+    self.deferred_alloc_name = ir::empty_name();
     self.ranges.gen = self.ranges.gen + 1;
     self.divides = false;
     self.vector_candidate = false;
@@ -989,6 +1019,9 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         while block_node.instrs.get(instr_index) |instr| {
             instr_index = instr_index + 1;
             let instr_node = module.instrs.at(instr.node);
+            if module.optimized {
+                self.set_def(var mem_r, instr_node.result.name, instr);
+            }
             if try_vector and (instr_node.op == ir::Op::SliceIndex or instr_node.op == ir::Op::SliceStore or
                 instr_node.op == ir::Op::ArrayGetOrPanic or instr_node.op == ir::Op::BufferAddr) {
                 self.vector_candidate = true;
@@ -1076,6 +1109,9 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         while block_node.instrs.get(instr_index) |instr| {
             instr_index = instr_index + 1;
             let instr_node = module.instrs.at(instr.node);
+            if module.optimized {
+                self.set_def(var mem_r, instr_node.result.name, instr);
+            }
             if module.optimized and !module.debug_info and instr_node.op == ir::Op::SliceIndex {
                 if self.slice_update(module, block_node.instrs, instr_index, instr_node) |update| {
                     let source = instr_node.args.get_or_panic(0);
@@ -1107,6 +1143,8 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
                 }
                 if following_node.op == ir::Op::CondFail {
                     next = following_node.args.get(0) orelse ir::empty_value();
+                } else if following_node.op == ir::Op::ArrayAppend {
+                    next = following_node.args.get(1) orelse ir::empty_value();
                 }
             } else {
                 if self.returned_call(module, instr_node, block_node.terminator) |callee| {
@@ -2076,6 +2114,10 @@ fn (var self: Selector) select_call(var mem_r: mem::Region, module: ir::Module, 
             return self.fail(var mem_r, module, "size of", node.immediate);
         }
         self.set_val(var mem_r, node.result.name, const_val(shape.size));
+        return null;
+    }
+    if module.names.is(node.operand, "std::internal::builtin::mem_page_allocator") {
+        self.set_val(var mem_r, node.result.name, const_val(0));
         return null;
     }
     if hostabi::is_builtin(module, node.operand) {

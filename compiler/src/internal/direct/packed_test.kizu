@@ -477,3 +477,162 @@ test "avx2 non-ymm function emits no vzeroupper" {
         }
     }
 }
+
+test "scoped vzeroupper emits once at ymm loop exit and skips scalar call loop" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b_entry = func.add_block(var mem_r);
+        let b_ymm = func.add_block(var mem_r);
+        let b_post = func.add_block(var mem_r);
+        let b_call_loop = func.add_block(var mem_r);
+        let b_ret = func.add_block(var mem_r);
+
+        let base = func.new_vreg();
+        let n = func.new_vreg();
+        var mv_base = blank(MOp::Mov);
+        mv_base.rd = base;
+        mv_base.rn = 0;
+        func.emit(var mem_r, b_entry, mv_base);
+        var mv_n = blank(MOp::Mov);
+        mv_n.rd = n;
+        mv_n.rn = 1;
+        func.emit(var mem_r, b_entry, mv_n);
+        let fill_scalar = func.new_vreg();
+        func.emit(var mem_r, b_entry, packed_test_imm(fill_scalar, 7));
+        let fill_vec = func.new_ymm(var mem_r);
+        var splat = blank(MOp::PackedSplat);
+        splat.rd = fill_vec;
+        splat.rn = fill_scalar;
+        splat.width = 4;
+        splat.vec = 32;
+        func.emit(var mem_r, b_entry, splat);
+        let i_ymm = func.new_vreg();
+        func.emit(var mem_r, b_entry, packed_test_imm(i_ymm, 0));
+        func.end(b_entry, Term::Jump, Cond::Eq, reg_none(), b_ymm, -1);
+
+        var pst = blank(MOp::PackedStore);
+        pst.rd = fill_vec;
+        pst.rn = base;
+        pst.imm = 0;
+        pst.width = 32;
+        func.emit(var mem_r, b_ymm, pst);
+        var inc = blank(MOp::AddImm);
+        inc.rd = i_ymm;
+        inc.rn = i_ymm;
+        inc.imm = 1;
+        func.emit(var mem_r, b_ymm, inc);
+        var cmp_ymm = blank(MOp::Cmp);
+        cmp_ymm.rn = i_ymm;
+        cmp_ymm.rm = n;
+        func.emit(var mem_r, b_ymm, cmp_ymm);
+        func.end(b_ymm, Term::Flags, Cond::Lt, reg_none(), b_ymm, b_post);
+
+        let j_call = func.new_vreg();
+        func.emit(var mem_r, b_post, packed_test_imm(j_call, 0));
+        func.end(b_post, Term::Jump, Cond::Eq, reg_none(), b_call_loop, -1);
+
+        var syms = new_sym_table(var mem_r);
+        let pop_sym = syms.intern(var mem_r, "_kz_pop");
+        let push_sym = syms.intern(var mem_r, "_kz_push");
+        var c1 = blank(MOp::Call);
+        c1.sym = pop_sym;
+        func.emit(var mem_r, b_call_loop, c1);
+        var c2 = blank(MOp::Call);
+        c2.sym = push_sym;
+        func.emit(var mem_r, b_call_loop, c2);
+        func.calls = true;
+        var inc_j = blank(MOp::AddImm);
+        inc_j.rd = j_call;
+        inc_j.rn = j_call;
+        inc_j.imm = 1;
+        func.emit(var mem_r, b_call_loop, inc_j);
+        var cmp_j = blank(MOp::Cmp);
+        cmp_j.rn = j_call;
+        cmp_j.rm = n;
+        func.emit(var mem_r, b_call_loop, cmp_j);
+        func.end(b_call_loop, Term::Flags, Cond::Lt, reg_none(), b_call_loop, b_ret);
+
+        func.emit(var mem_r, b_ret, packed_test_imm(0, 0));
+        func.ret_words = 1;
+        func.end(b_ret, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        let allocation = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), true, false, true, true);
+        var out = new_out(var mem_r, Format::Elf);
+        out.cpu = Cpu::X86_64V3;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let fn_sym = syms.intern(var mem_r, "_kz_scoped_vzu");
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            with section.bytes.as_bytes() |code| {
+                testing::expect_equal<i64>(1, count_vzeroupper(code));
+            }
+        }
+    }
+}
+
+test "scoped vzeroupper skips clean scalar branch in diamond function" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b_entry = func.add_block(var mem_r);
+        let b_ymm = func.add_block(var mem_r);
+        let b_scalar = func.add_block(var mem_r);
+
+        let flag = func.new_vreg();
+        let ptr_reg = func.new_vreg();
+        var mv_f = blank(MOp::Mov);
+        mv_f.rd = flag;
+        mv_f.rn = 0;
+        func.emit(var mem_r, b_entry, mv_f);
+        var mv_p = blank(MOp::Mov);
+        mv_p.rd = ptr_reg;
+        mv_p.rn = 1;
+        func.emit(var mem_r, b_entry, mv_p);
+        func.end(b_entry, Term::NonZero, Cond::Ne, flag, b_ymm, b_scalar);
+
+        let v = func.new_ymm(var mem_r);
+        var splat = blank(MOp::PackedSplat);
+        splat.rd = v;
+        splat.rn = flag;
+        splat.width = 4;
+        splat.vec = 32;
+        func.emit(var mem_r, b_ymm, splat);
+        var pst = blank(MOp::PackedStore);
+        pst.rd = v;
+        pst.rn = ptr_reg;
+        pst.imm = 0;
+        pst.width = 32;
+        func.emit(var mem_r, b_ymm, pst);
+        func.emit(var mem_r, b_ymm, packed_test_imm(0, 1));
+        func.end(b_ymm, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var syms = new_sym_table(var mem_r);
+        let helper = syms.intern(var mem_r, "_kz_helper");
+        var call = blank(MOp::Call);
+        call.sym = helper;
+        func.emit(var mem_r, b_scalar, call);
+        func.calls = true;
+        func.emit(var mem_r, b_scalar, packed_test_imm(0, 2));
+        func.end(b_scalar, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        func.ret_words = 1;
+
+        let allocation = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), true, false, true, true);
+        var out = new_out(var mem_r, Format::Elf);
+        out.cpu = Cpu::X86_64V3;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let fn_sym = syms.intern(var mem_r, "_kz_scoped_vzu_diamond");
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            with section.bytes.as_bytes() |code| {
+                testing::expect_equal<i64>(1, count_vzeroupper(code));
+            }
+        }
+    }
+}
