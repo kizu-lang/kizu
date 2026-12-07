@@ -688,6 +688,43 @@ fn (var self: VersionedLoop) add_check(var r: mem::Region, check: BoundedCheck, 
     return;
 }
 
+fn bounded_nonneg_span(module: Module, defs: map::Map<i64, Instr>, index: Value) -> ?i64 {
+    let instr = defs.get(name_id(index.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Cast and node.args.len() == 1 {
+        let src = node.args.get_or_panic(0);
+        if module.names.is(src.type_name, "u8") {
+            return 256;
+        }
+        if module.names.is(src.type_name, "u16") {
+            return 65536;
+        }
+    }
+    if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "&") {
+        if constant_value(module, node.args.get_or_panic(1), defs) |mask| {
+            if mask >= 0 and mask <= 65535 {
+                return mask + 1;
+            }
+        }
+        if constant_value(module, node.args.get_or_panic(0), defs) |mask| {
+            if mask >= 0 and mask <= 65535 {
+                return mask + 1;
+            }
+        }
+    }
+    return null;
+}
+
+fn zero_affine() -> AffineParts {
+    return AffineParts {
+        bases: empty_bases(),
+        base_count: 0,
+        const_scale: 0,
+        dyn_scale: empty_value(),
+        has_counter: false
+    };
+}
+
 fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blocks: BlockIndex) -> void {
     var position = 0;
     while position < blocks.len() {
@@ -711,6 +748,9 @@ fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blo
                 if self.parse_affine(module, index) |affine| {
                     let check = check_from_affine(container, 0, false, affine, 1, false);
                     self.add_check(var r, check, key);
+                } else if bounded_nonneg_span(module, self.defs, index) |span| {
+                    let check = check_from_affine(container, 0, false, zero_affine(), span, false);
+                    self.add_check(var r, check, key);
                 }
                 continue;
             }
@@ -719,11 +759,9 @@ fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blo
             }
         }
     }
-    if self.checks.len() != 0 {
-        let start = constant_value(module, self.start, self.defs) orelse return;
-        if start > 0 {
-            self.find_covered_offset_checks(var r, module, blocks, start);
-        }
+    let start = constant_value(module, self.start, self.defs) orelse return;
+    if start > 0 {
+        self.find_covered_offset_checks(var r, module, blocks, start);
     }
     return;
 }
@@ -731,13 +769,6 @@ fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blo
 fn (var self: VersionedLoop) find_covered_offset_checks(
     var r: mem::Region, module: Module, blocks: BlockIndex, start: i64
 ) -> void {
-    let counter = AffineParts {
-        bases: empty_bases(),
-        base_count: 0,
-        const_scale: 1,
-        dyn_scale: empty_value(),
-        has_counter: true
-    };
     var position = 0;
     while position < blocks.len() {
         let at = position;
@@ -763,23 +794,23 @@ fn (var self: VersionedLoop) find_covered_offset_checks(
             let length = unsigned_of(module, self.defs, test.args.get_or_panic(1)) orelse continue;
             let index_def = self.defs.get(name_id(offset_index.name)) orelse continue;
             let expression = module.instrs.at(index_def.node);
-            if expression.op != Op::Binary or expression.args.len() != 2 or !module.names.is(expression.operand, "-") or
-                !same_name(expression.args.get_or_panic(0).name, self.counter) {
+            if expression.op != Op::Binary or expression.args.len() != 2 or !module.names.is(expression.operand, "-") {
                 continue;
             }
             let distance = constant_value(module, expression.args.get_or_panic(1), self.defs) orelse continue;
-            if distance <= 0 or distance > start {
+            if distance <= 0 {
                 continue;
             }
-            let needed = self.length_check(module, counter, length, 1) orelse continue;
-            var check_index = 0;
-            while self.checks.get(check_index) |check| {
-                check_index = check_index + 1;
-                if same_check_key(check, needed) {
-                    let _ = self.answered.put(var r, key, true);
-                    break;
-                }
+            let affine = self.parse_affine(module, expression.args.get_or_panic(0)) orelse continue;
+            if affine.const_scale < 1 or !is_empty(affine.dyn_scale.name) {
+                continue;
             }
+            let need_start = (distance - 1) / affine.const_scale + 1;
+            if need_start > start {
+                continue;
+            }
+            let needed = self.length_check(module, affine, length, 1) orelse continue;
+            self.add_check(var r, needed, key);
         }
     }
     return;
@@ -891,8 +922,11 @@ fn (var self: VersionedLoop) find_view_check(var r: mem::Region, module: Module,
     if module.names.is(cond_node.operand, ">=") {
         if unsigned_of(module, self.defs, left) |index| {
             if unsigned_of(module, self.defs, right) |length| {
-                let affine = self.parse_affine(module, index) orelse return;
-                self.add_length_check(var r, module, affine, length, 1, key);
+                if self.parse_affine(module, index) |affine| {
+                    self.add_length_check(var r, module, affine, length, 1, key);
+                } else if bounded_nonneg_span(module, self.defs, index) |span| {
+                    self.add_length_check(var r, module, zero_affine(), length, span, key);
+                }
                 return;
             }
         }
@@ -1632,6 +1666,16 @@ fn (var self: VersionWriter) write_checks(
                 add_new_instr(var r, var module, current, next_rem, Op::Binary, minus, empty_name(), 2, u_rem, u_base);
                 u_rem = next_rem;
                 base_index = base_index + 1;
+            }
+            if check.const_scale == 0 and is_empty(check.dyn_scale.name) {
+                if check.base_count == 0 and check.has_const_len and check.span <= check.const_len {
+                    continue;
+                }
+                let u_span = self.emit_const_u64(var r, var module, current, "uspan", check.span);
+                let span_ok = self.fresh(var r, var module, "sfit", "bool");
+                add_new_instr(var r, var module, current, span_ok, Op::Binary, at_least, empty_name(), 2, u_rem, u_span);
+                self.and_ok(var r, var module, current, var ok, span_ok);
+                continue;
             }
             if check.const_scale == 1 and check.span == 1 {
                 if is_empty(u_limit.name) {
