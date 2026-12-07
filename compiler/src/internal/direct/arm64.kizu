@@ -1311,6 +1311,54 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
         PackedFSqrt => {
             return out.word(var mem_r, 0x6EE1F800 | (float_reg_index(inst.rn) << 5) | float_reg_index(inst.rd), "fsqrt v.2d");
         },
+        PackedLoad => {
+            let at = resolve_base(func, inst);
+            return print_mem(var mem_r, var out, true, inst.rd, at.base, at.offset, 16, false);
+        },
+        PackedStore => {
+            let at = resolve_base(func, inst);
+            return print_mem(var mem_r, var out, false, inst.rd, at.base, at.offset, 16, false);
+        },
+        PackedZero => {
+            return out.word(var mem_r, 0x6F00E400 | float_reg_index(inst.rd), "movi");
+        },
+        PackedSplat => {
+            return out.word(var mem_r, 0x4E000C00 | (lane_imm5(inst.width, 0) << 16) | (field(inst.rn) << 5) | float_reg_index(inst.rd), "dup");
+        },
+        PackedIBin => {
+            return print_packed_int_bin(var mem_r, var out, inst.imm, inst.width, float_reg_index(inst.rd), float_reg_index(inst.rn), float_reg_index(inst.rm));
+        },
+        PackedIShift => {
+            var base = 0x4F005400;
+            var left = true;
+            if inst.disp == 1 {
+                base = 0x6F000400;
+                left = false;
+            } else if inst.disp == 2 {
+                base = 0x4F000400;
+                left = false;
+            }
+            return out.word(var mem_r, enc_vshift(base, left, inst.width, float_reg_index(inst.rd), float_reg_index(inst.rn), inst.imm), "vshift");
+        },
+        PackedMaskTest => {
+            let src = float_reg_index(inst.rn);
+            let op = if inst.imm == 1 { 0x6E31A800 } else { 0x6E30A800 };
+            out.word(var mem_r, op | (src << 5) | 16, "uacross");
+            return out.word(var mem_r, 0x0E003C00 | (lane_imm5(1, 0) << 16) | (16 << 5) | field(inst.rd), "umov");
+        },
+        PackedSadZero => {
+            let dst = float_reg_index(inst.rd);
+            let src = float_reg_index(inst.rn);
+            out.word(var mem_r, 0x6E202800 | (src << 5) | dst, "uaddlp.8h");
+            out.word(var mem_r, 0x6E602800 | (dst << 5) | dst, "uaddlp.4s");
+            return out.word(var mem_r, 0x6EA02800 | (dst << 5) | dst, "uaddlp.2d");
+        },
+        PackedReduce => {
+            return print_packed_reduce(var mem_r, var out, inst);
+        },
+        PackedWiden => {
+            return out.word(var mem_r, enc_vxtl(inst.signed, inst.imm != 0, 4, float_reg_index(inst.rd), float_reg_index(inst.rn)), "xtl");
+        },
         MovImm => {
             if is_float_reg(inst.rd) {
                 return float_constant(var mem_r, var out, inst.rd, inst.imm);
@@ -1402,6 +1450,47 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
 
 fn vvv(var mem_r: mem::Region, var out: Out, op: []u8, inst: MInst, base: i64, sized: bool) -> void {
     return out.word(var mem_r, enc_vvv(base, sized, inst.width, inst.vec % 256, (inst.vec / 256) % 256, inst.vec / 65536), op);
+}
+
+fn print_packed_int_bin(var mem_r: mem::Region, var out: Out, kind: i64, width: i64, vd: i64, vn: i64, vm: i64) -> void {
+    if kind == packed_add() { return out.word(var mem_r, enc_vvv(0x4E208400, true, width, vd, vn, vm), "add"); }
+    if kind == packed_sub() { return out.word(var mem_r, enc_vvv(0x6E208400, true, width, vd, vn, vm), "sub"); }
+    if kind == packed_and() { return out.word(var mem_r, enc_vvv(0x4E201C00, false, 1, vd, vn, vm), "and"); }
+    if kind == packed_or() { return out.word(var mem_r, enc_vvv(0x4EA01C00, false, 1, vd, vn, vm), "orr"); }
+    if kind == packed_xor() { return out.word(var mem_r, enc_vvv(0x6E201C00, false, 1, vd, vn, vm), "eor"); }
+    if kind == packed_andnot() { return out.word(var mem_r, enc_vvv(0x4E601C00, false, 1, vd, vn, vm), "bic"); }
+    if kind == packed_cmpeq() { return out.word(var mem_r, enc_vvv(0x6E208C00, true, width, vd, vn, vm), "cmeq"); }
+    if kind == packed_umin() { return out.word(var mem_r, enc_vvv(0x6E206C00, true, width, vd, vn, vm), "umin"); }
+    if kind == packed_umax() { return out.word(var mem_r, enc_vvv(0x6E206400, true, width, vd, vn, vm), "umax"); }
+    return;
+}
+
+fn print_packed_reduce(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    var kind = packed_add();
+    if inst.imm == 1 {
+        kind = packed_xor();
+    } else if inst.imm == 2 {
+        kind = packed_and();
+    } else if inst.imm == 3 {
+        kind = packed_or();
+    }
+    let src = float_reg_index(inst.rn);
+    out.word(var mem_r, 0x6E000000 | (src << 16) | (8 << 11) | (src << 5) | 16, "ext");
+    print_packed_int_bin(var mem_r, var out, kind, inst.width, 16, src, 16);
+    var half = 4;
+    while half >= inst.width {
+        out.word(var mem_r, 0x6E000000 | (16 << 16) | ((half & 15) << 11) | (16 << 5) | 17, "ext");
+        print_packed_int_bin(var mem_r, var out, kind, inst.width, 16, 16, 17);
+        half = half / 2;
+    }
+    if inst.width == 8 {
+        return out.word(var mem_r, 0x9E660000 | (16 << 5) | field(inst.rd), "fmov");
+    }
+    var word = 0x0E003C00;
+    if inst.signed {
+        word = 0x4E002C00;
+    }
+    return out.word(var mem_r, word | (lane_imm5(inst.width, 0) << 16) | (16 << 5) | field(inst.rd), "mov");
 }
 
 fn vshift(var mem_r: mem::Region, var out: Out, op: []u8, inst: MInst, base: i64, left: bool) -> void {
