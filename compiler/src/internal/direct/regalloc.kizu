@@ -3369,6 +3369,285 @@ fn fold_imm_phys_moves(var mem_r: mem::Region, var func: MFunction) -> bool {
     return changed;
 }
 
+fn propagate_local_copies(var mem_r: mem::Region, var func: MFunction) -> bool {
+    let nv = func.vregs;
+    if nv <= 1 {
+        return false;
+    }
+    var const_ver = array::with_capacity<i64>(var mem_r, nv);
+    var const_val = array::with_capacity<i64>(var mem_r, nv);
+    for 0..nv |_index| {
+        const_ver.push(var mem_r, 0);
+        const_val.push(var mem_r, 0);
+    }
+    var writes = array::new<i64>(var mem_r);
+    var changed = false;
+    var bi = 0;
+    while func.blocks.at_mut(bi) |block| {
+        let ver = bi + 1;
+        var ii = 0;
+        while ii < block.insts.len() {
+            let inst = block.insts.get_or_panic(ii);
+            if inst.op == MOp::Mov and is_vreg(inst.rd) and is_vreg(inst.rn) {
+                let sid = inst.rn - first_vreg();
+                let did = inst.rd - first_vreg();
+                if const_ver.get_or_panic(sid) == ver and
+                    !is_wide(func.wide_regs, inst.rd) and !is_wide(func.wide_regs, inst.rn) {
+                    let imm = const_val.get_or_panic(sid);
+                    var repl_inst = blank(MOp::MovImm);
+                    repl_inst.rd = inst.rd;
+                    repl_inst.imm = imm;
+                    repl_inst.loc_id = inst.loc_id;
+                    block.insts[ii] = repl_inst;
+                    const_ver[did] = ver;
+                    const_val[did] = imm;
+                    changed = true;
+                    ii = ii + 1;
+                    continue;
+                }
+            }
+            defs(inst, var writes, var mem_r, func.copies);
+            for 0..writes.len() |wi| {
+                let reg = writes.get_or_panic(wi);
+                if is_vreg(reg) {
+                    let did = reg - first_vreg();
+                    if inst.op == MOp::MovImm and !is_wide(func.wide_regs, reg) {
+                        const_ver[did] = ver;
+                        const_val[did] = inst.imm;
+                    } else {
+                        const_ver[did] = 0;
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    var def_count = array::with_capacity<i64>(var mem_r, nv);
+    var def_block = array::with_capacity<i64>(var mem_r, nv);
+    var def_pos = array::with_capacity<i64>(var mem_r, nv);
+    var copy_src = array::with_capacity<i64>(var mem_r, nv);
+    for 0..nv |_index| {
+        def_count.push(var mem_r, 0);
+        def_block.push(var mem_r, 0 - 1);
+        def_pos.push(var mem_r, 0 - 1);
+        copy_src.push(var mem_r, 0 - 1);
+    }
+    var cand_copies = 0;
+    bi = 0;
+    while func.blocks.at(bi) |block| {
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            defs(inst, var writes, var mem_r, func.copies);
+            for 0..writes.len() |wi| {
+                let reg = writes.get_or_panic(wi);
+                if is_vreg(reg) {
+                    let id = reg - first_vreg();
+                    let next_count = def_count.get_or_panic(id) + 1;
+                    def_count[id] = next_count;
+                    if next_count == 1 {
+                        def_block[id] = bi;
+                        def_pos[id] = ii;
+                        if inst.op == MOp::Mov and is_vreg(inst.rn) and inst.rn != reg {
+                            copy_src[id] = inst.rn;
+                            cand_copies = cand_copies + 1;
+                        }
+                    } else {
+                        copy_src[id] = 0 - 1;
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        bi = bi + 1;
+    }
+    if cand_copies == 0 {
+        return changed;
+    }
+    var local_only = array::with_capacity<bool>(var mem_r, nv);
+    var use_count = array::with_capacity<i64>(var mem_r, nv);
+    var last_use = array::with_capacity<i64>(var mem_r, nv);
+    for 0..nv |_index| {
+        local_only.push(var mem_r, true);
+        use_count.push(var mem_r, 0);
+        last_use.push(var mem_r, 0 - 1);
+    }
+    var used_regs = array::new<i64>(var mem_r);
+    bi = 0;
+    while func.blocks.at(bi) |block| {
+        var ii = 0;
+        while block.insts.at(ii) |inst| {
+            reads(inst, var used_regs, var mem_r, func.copies);
+            for 0..used_regs.len() |ri| {
+                let reg = used_regs.get_or_panic(ri);
+                if is_vreg(reg) {
+                    let id = reg - first_vreg();
+                    use_count[id] = use_count.get_or_panic(id) + 1;
+                    if def_block.get_or_panic(id) != bi or ii <= def_pos.get_or_panic(id) {
+                        local_only[id] = false;
+                    } else if ii > last_use.get_or_panic(id) {
+                        last_use[id] = ii;
+                    }
+                }
+            }
+            ii = ii + 1;
+        }
+        if is_vreg(block.treg) {
+            let id = block.treg - first_vreg();
+            use_count[id] = use_count.get_or_panic(id) + 1;
+            if def_block.get_or_panic(id) != bi {
+                local_only[id] = false;
+            } else {
+                last_use[id] = block.insts.len();
+            }
+        }
+        bi = bi + 1;
+    }
+    var repl = array::with_capacity<i64>(var mem_r, nv);
+    for 0..nv |_index| {
+        repl.push(var mem_r, 0 - 1);
+    }
+    var any = false;
+    for 0..nv |id| {
+        if def_count.get_or_panic(id) != 1 or copy_src.get_or_panic(id) < 0 or !local_only.get_or_panic(id) {
+            continue;
+        }
+        let wide = is_wide(func.wide_regs, id + first_vreg());
+        let id_block = def_block.get_or_panic(id);
+        let id_pos = def_pos.get_or_panic(id);
+        let id_end = last_use.get_or_panic(id);
+        var id_cold = false;
+        if func.blocks.at(id_block) |blk| {
+            id_cold = blk.cold;
+        }
+        var best = 0 - 1;
+        var cur = id;
+        var hops = 0;
+        while hops < 8 {
+            let src_reg = copy_src.get_or_panic(cur);
+            if src_reg < 0 {
+                break;
+            }
+            let sid = src_reg - first_vreg();
+            if sid == id or def_count.get_or_panic(sid) != 1 or is_wide(func.wide_regs, src_reg) != wide {
+                break;
+            }
+            let sb = def_block.get_or_panic(sid);
+            if sb == id_block {
+                if def_pos.get_or_panic(sid) >= def_pos.get_or_panic(cur) {
+                    break;
+                }
+                best = src_reg;
+                cur = sid;
+                hops = hops + 1;
+                continue;
+            }
+            if sb >= 0 and use_count.get_or_panic(id) == 1 and id_end > id_pos {
+                var sb_cold = false;
+                if func.blocks.at(sb) |sblk| {
+                    sb_cold = sblk.cold;
+                }
+                if sb_cold == id_cold {
+                    var crosses_local_call = false;
+                    if func.blocks.at(id_block) |blk| {
+                        var k = id_pos + 1;
+                        while k < id_end and k < blk.insts.len() {
+                            let op = blk.insts.get_or_panic(k).op;
+                            if op == MOp::Call or op == MOp::CallReg {
+                                crosses_local_call = true;
+                                break;
+                            }
+                            k = k + 1;
+                        }
+                    }
+                    if !crosses_local_call {
+                        best = src_reg;
+                    }
+                }
+            }
+            break;
+        }
+        if best >= 0 {
+            repl[id] = best;
+            any = true;
+        }
+    }
+    if !any {
+        return changed;
+    }
+    bi = 0;
+    while func.blocks.at_mut(bi) |block| {
+        var ii = 0;
+        while ii < block.insts.len() {
+            var inst = block.insts.get_or_panic(ii);
+            if inst.op == MOp::ParCopy {
+                var ci = 0;
+                while ci < inst.imm {
+                    var copy = func.copies.get_or_panic(inst.slot + ci);
+                    if !copy.src_imm and is_vreg(copy.src) {
+                        let mapped = repl.get_or_panic(copy.src - first_vreg());
+                        if mapped >= 0 {
+                            copy.src = mapped;
+                            func.copies[inst.slot + ci] = copy;
+                            changed = true;
+                        }
+                    }
+                    ci = ci + 1;
+                }
+                ii = ii + 1;
+                continue;
+            }
+            if inst.op == MOp::Mov and is_vreg(inst.rd) and repl.get_or_panic(inst.rd - first_vreg()) >= 0 {
+                ii = ii + 1;
+                continue;
+            }
+            var inst_changed = false;
+            if is_vreg(inst.rn) {
+                let mapped = repl.get_or_panic(inst.rn - first_vreg());
+                if mapped >= 0 {
+                    inst.rn = mapped;
+                    inst_changed = true;
+                }
+            }
+            if is_vreg(inst.rm) {
+                let mapped = repl.get_or_panic(inst.rm - first_vreg());
+                if mapped >= 0 {
+                    inst.rm = mapped;
+                    inst_changed = true;
+                }
+            }
+            if is_vreg(inst.ra) {
+                let mapped = repl.get_or_panic(inst.ra - first_vreg());
+                if mapped >= 0 {
+                    inst.ra = mapped;
+                    inst_changed = true;
+                }
+            }
+            if (inst.op == MOp::Store or inst.op == MOp::StoreIdx) and is_vreg(inst.rd) {
+                let mapped = repl.get_or_panic(inst.rd - first_vreg());
+                if mapped >= 0 {
+                    inst.rd = mapped;
+                    inst_changed = true;
+                }
+            }
+            if inst_changed {
+                block.insts[ii] = inst;
+                changed = true;
+            }
+            ii = ii + 1;
+        }
+        if is_vreg(block.treg) {
+            let mapped = repl.get_or_panic(block.treg - first_vreg());
+            if mapped >= 0 {
+                block.treg = mapped;
+                changed = true;
+            }
+        }
+        bi = bi + 1;
+    }
+    return changed;
+}
+
 fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, optimized: bool) -> bool {
     var split_float_calls = false;
     hoist_constants(var mem_r, var func, arch);
@@ -3414,6 +3693,9 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
         store_immediates(var mem_r, var func);
     }
     remove_dead(var mem_r, var func);
+    if optimized and propagate_local_copies(var mem_r, var func) {
+        remove_dead(var mem_r, var func);
+    }
     if eliminate_self_tail_calls(var mem_r, var func, symbol, arch) {
         clear_unreachable(var mem_r, var func);
         thread_empty_jumps(var func);
@@ -3446,8 +3728,11 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     if optimized and !is_x86(arch) and eliminate_common_step_ivs(var mem_r, var func) {
         remove_dead(var mem_r, var func);
     }
-    if forward_local_mem_mode(var mem_r, var func, arch, optimized and !is_x86(arch)) {
+    if forward_local_mem_mode(var mem_r, var func, arch, optimized) {
         remove_dead(var mem_r, var func);
+        if optimized and propagate_local_copies(var mem_r, var func) {
+            remove_dead(var mem_r, var func);
+        }
         if optimized and fold_constant_branches(var func) {
             clear_unreachable(var mem_r, var func);
             thread_empty_jumps(var func);
@@ -4774,17 +5059,22 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
     var weight = array::new<i64>(var mem_r);
     var def_count = array::new<i64>(var mem_r);
     var remat = array::new<MInst>(var mem_r);
+    var hot_use = array::new<bool>(var mem_r);
     for 0..nv |_index| {
         weight.push(var mem_r, 0);
         def_count.push(var mem_r, 0);
         remat.push(var mem_r, blank(MOp::Trap));
+        if optimized {
+            hot_use.push(var mem_r, false);
+        }
     }
     order_index = 0;
     while order.get(order_index) |b| {
         order_index = order_index + 1;
         let block_depth = depth.get_or_panic(b);
+        let is_cold = cold.get_or_panic(b);
         var unit = 1 << (3 * min(block_depth, 4));
-        if cold.get_or_panic(b) {
+        if is_cold {
             unit = 1;
         }
         if func.blocks.at(b) |block| {
@@ -4803,7 +5093,11 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
                 while reads_buf.get(read_index) |reg| {
                     read_index = read_index + 1;
                     if is_vreg(reg) {
-                        add_to(var weight, reg - first_vreg(), unit);
+                        let id = reg - first_vreg();
+                        add_to(var weight, id, unit);
+                        if optimized and !is_cold {
+                            hot_use[id] = true;
+                        }
                     }
                 }
                 defs(inst, var defs_buf, var mem_r, func.copies);
@@ -4827,7 +5121,11 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
                 }
             }
             if is_vreg(block.treg) {
-                add_to(var weight, block.treg - first_vreg(), unit);
+                let id = block.treg - first_vreg();
+                add_to(var weight, id, unit);
+                if optimized and !is_cold {
+                    hot_use[id] = true;
+                }
             }
         }
     }
@@ -5044,6 +5342,13 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
             spill[v] = spill_place(var mem_r, var func, remat, v);
             continue;
         }
+        if optimized and crosses and !hot_use.get_or_panic(v) {
+            let recipe_op = remat.get_or_panic(v).op;
+            if recipe_op != MOp::Trap and recipe_op != MOp::Load {
+                spill[v] = 0 - 2;
+                continue;
+            }
+        }
         let wants_float = float.get_or_panic(v) and !(crosses and float_callee_saved_end(arch) == first_float_reg());
         candidates.clear(mem::page_allocator());
         let mate = partner.get_or_panic(v);
@@ -5254,13 +5559,32 @@ fn coalesce_spills(var mem_r: mem::Region, var func: MFunction, ranges: Ranges, 
         next.push(var mem_r, 0 - 1);
     }
     for 0..spill.len() |v| {
-        let source = partner.get_or_panic(v);
-        if source < 0 or spill.get_or_panic(v) < 0 {
+        if spill.get_or_panic(v) < 0 {
             continue;
         }
-        let other = source - first_vreg();
-        if spill.get_or_panic(other) < 0 or
-            is_wide(func.wide_regs, v + first_vreg()) != is_wide(func.wide_regs, source) {
+        var other = 0 - 1;
+        let source = partner.get_or_panic(v);
+        if source >= 0 {
+            let candidate = source - first_vreg();
+            if spill.get_or_panic(candidate) >= 0 {
+                other = candidate;
+            }
+        }
+        if other < 0 {
+            var cur = copy_of.get_or_panic(v);
+            var hops = 0;
+            while cur >= 0 and hops < 4 {
+                let candidate = cur - first_vreg();
+                if spill.get_or_panic(candidate) >= 0 {
+                    other = candidate;
+                    break;
+                }
+                cur = copy_of.get_or_panic(candidate);
+                hops = hops + 1;
+            }
+        }
+        if other < 0 or
+            is_wide(func.wide_regs, v + first_vreg()) != is_wide(func.wide_regs, other + first_vreg()) {
             continue;
         }
         let from = head.get_or_panic(v);
@@ -5678,6 +6002,17 @@ fn spill_store(reg: i64, slot: i64) -> MInst {
     return inst;
 }
 
+fn append_spill_store(var mem_r: mem::Region, var out: array::Array<MInst>, reg: i64, slot: i64) -> void {
+    if out.get(out.len() - 1) |previous| {
+        if previous.op == MOp::Load and previous.rn == reg_frame() and
+            previous.slot == slot and previous.imm == 0 and previous.width == 8 and
+            previous.rd == reg {
+            return;
+        }
+    }
+    return out.push(var mem_r, spill_store(reg, slot));
+}
+
 struct AssignedLocations {
     phys: array::Array<i64>,
     spill: array::Array<i64>,
@@ -6027,7 +6362,7 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64
             return append_spill_load(var mem_r, var out, dst.reg, src.slot);
         }
         if dst.slot >= 0 and src.slot < 0 {
-            return out.push(var mem_r, spill_store(src.reg, dst.slot));
+            return append_spill_store(var mem_r, var out, src.reg, dst.slot);
         }
         if dst.slot >= 0 and src.slot >= 0 {
             if dst.slot == src.slot {
@@ -6160,7 +6495,7 @@ fn emit_move(var mem_r: mem::Region, item: Move, arch: Arch, var out: array::Arr
         return append_spill_load(var mem_r, var out, item.dst.reg, item.src.slot);
     }
     if item.dst.slot >= 0 {
-        return out.push(var mem_r, spill_store(item.src.reg, item.dst.slot));
+        return append_spill_store(var mem_r, var out, item.src.reg, item.dst.slot);
     }
     var inst = blank(MOp::Mov);
     inst.rd = item.dst.reg;
