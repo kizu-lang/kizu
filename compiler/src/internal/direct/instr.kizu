@@ -1035,6 +1035,32 @@ fn (var self: Selector) select_field(var mem_r: mem::Region, module: ir::Module,
             return null;
         },
         Value => {
+            let held = self.val(source.name);
+            if is_word(place.shape) and place.shape.size == 8 {
+                if held.kind == ValKind::Pair {
+                    if place.offset == 0 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg));
+                        return null;
+                    }
+                    if place.offset == 8 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg2));
+                        return null;
+                    }
+                } else if held.kind == ValKind::Triple {
+                    if place.offset == 0 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg));
+                        return null;
+                    }
+                    if place.offset == 8 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg2));
+                        return null;
+                    }
+                    if place.offset == 16 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg3));
+                        return null;
+                    }
+                }
+            }
             let base = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
             let loaded = self.load_value(var mem_r, module, place.type_name, base, place.offset, false) orelse return self.fail_op(var mem_r, module, node);
             self.set_val(var mem_r, node.result.name, loaded);
@@ -1744,7 +1770,7 @@ fn (var self: Selector) select_error_error(var mem_r: mem::Region, module: ir::M
 
 fn (var self: Selector) error_code_reg(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
     let held = self.val(value.name);
-    if held.kind == ValKind::Reg {
+    if held.kind == ValKind::Reg or held.kind == ValKind::Pair or held.kind == ValKind::Triple {
         return held.reg;
     }
     if held.kind == ValKind::Const {
@@ -1776,8 +1802,22 @@ fn (var self: Selector) select_error_code(var mem_r: mem::Region, module: ir::Mo
 
 fn (var self: Selector) select_error_value(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
-    let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let payload = self.shapes.success(module, source.type_name);
+    let held = self.val(source.name);
+    if held.kind == ValKind::Pair and (payload.class == Class::Scalar or (payload.class == Class::Float and payload.size == 8)) and error_payload_offset(payload) == 8 {
+        let normalized = self.normalize(var mem_r, held.reg2, payload);
+        self.set_val(var mem_r, node.result.name, reg_val(normalized));
+        return null;
+    }
+    if held.kind == ValKind::Triple and error_payload_offset(payload) == 8 {
+        let payload_text = ir::name_text(module.names, node.result.type_name);
+        let payload_bytes = payload_text.as_bytes();
+        if two_word_int_payload(module, payload_bytes) {
+            self.set_val(var mem_r, node.result.name, pair_val(held.reg2, held.reg3));
+            return null;
+        }
+    }
+    let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let loaded = self.load_value(var mem_r, module, node.result.type_name, address, error_payload_offset(payload), false) orelse return self.fail_op(var mem_r, module, node);
     self.set_val(var mem_r, node.result.name, loaded);
     return null;
@@ -1806,8 +1846,21 @@ fn (var self: Selector) select_error_try(var mem_r: mem::Region, module: ir::Mod
         return self.fail_op(var mem_r, module, node);
     }
     let coded = self.shapes.is_coded(module, source.type_name);
+    let source_held = self.val(source.name);
+    let payload = self.shapes.success(module, source.type_name);
+    var direct_pair = false;
+    var direct_triple = false;
+    if !coded and error_payload_offset(payload) == 8 {
+        if source_held.kind == ValKind::Pair and (payload.class == Class::Scalar or (payload.class == Class::Float and payload.size == 8)) {
+            direct_pair = true;
+        } else if source_held.kind == ValKind::Triple {
+            let payload_text = ir::name_text(module.names, node.result.type_name);
+            let payload_bytes = payload_text.as_bytes();
+            direct_triple = two_word_int_payload(module, payload_bytes);
+        }
+    }
     var address = reg_none();
-    if !coded {
+    if !coded and !direct_pair and !direct_triple {
         address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     }
     let code = self.error_code_reg(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
@@ -1816,17 +1869,30 @@ fn (var self: Selector) select_error_try(var mem_r: mem::Region, module: ir::Mod
     self.cold.push(var mem_r, self.cold.get(self.current) orelse false);
     self.func.end(self.current, Term::NonZero, Cond::Ne, code, fail_block, cont);
     self.start_block(fail_block);
-    if self.run_cleanups(var mem_r, module, node) |failed| {
-        return move failed;
+    var fail_code = code;
+    if node.cleanups.len() > 0 {
+        fail_code = self.func.new_vreg();
+        self.mov(var mem_r, fail_code, code);
+        if self.run_cleanups(var mem_r, module, node) |failed| {
+            return move failed;
+        }
     }
-    self.return_error_code(var mem_r, code);
+    self.return_error_code(var mem_r, fail_code);
     self.func.end(self.current, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
     self.start_block(cont);
     if coded {
         self.set_val(var mem_r, node.result.name, no_val());
         return null;
     }
-    let payload = self.shapes.success(module, source.type_name);
+    if direct_pair {
+        let normalized = self.normalize(var mem_r, source_held.reg2, payload);
+        self.set_val(var mem_r, node.result.name, reg_val(normalized));
+        return null;
+    }
+    if direct_triple {
+        self.set_val(var mem_r, node.result.name, pair_val(source_held.reg2, source_held.reg3));
+        return null;
+    }
     let loaded = self.load_value(var mem_r, module, node.result.type_name, address, error_payload_offset(payload), false) orelse return self.fail_op(var mem_r, module, node);
     self.set_val(var mem_r, node.result.name, loaded);
     return null;
@@ -2058,11 +2124,28 @@ fn (var self: Selector) run_cleanups(var mem_r: mem::Region, module: ir::Module,
                 words.push(var mem_r, held.reg);
                 continue;
             }
+            if takes_address and held.kind == ValKind::Pair {
+                let slot = self.func.add_slot(var mem_r, 16, 8);
+                let reg = self.frame_addr(var mem_r, slot, 0);
+                self.store(var mem_r, held.reg, reg, 0, 8);
+                self.store(var mem_r, held.reg2, reg, 8, 8);
+                words.push(var mem_r, reg);
+                continue;
+            }
+            if takes_address and held.kind == ValKind::Triple {
+                let slot = self.func.add_slot(var mem_r, 24, 8);
+                let reg = self.frame_addr(var mem_r, slot, 0);
+                self.store(var mem_r, held.reg, reg, 0, 8);
+                self.store(var mem_r, held.reg2, reg, 8, 8);
+                self.store(var mem_r, held.reg3, reg, 16, 8);
+                words.push(var mem_r, reg);
+                continue;
+            }
             if takes_address {
                 return self.fail(var mem_r, module, "cleanup argument", type_name);
             }
             if agg_words > 0 {
-                if !self.push_agg_param_words(var mem_r, held, agg_words, var words) {
+                if !self.push_agg_param_words(var mem_r, module, held, type_name, agg_words, var words) {
                     return self.fail(var mem_r, module, "cleanup argument", type_name);
                 }
                 continue;
@@ -2271,21 +2354,31 @@ fn (var self: Selector) select_return(var mem_r: mem::Region, module: ir::Module
         self.mov(var mem_r, 1, regs.reg2);
     } else if self.ret.class == Class::Aggregate {
         if ir::same_name(value.type_name, self.ret_type) {
-            let address = self.addr(var mem_r, module, value) orelse return self.fail(var mem_r, module, "return value", value.type_name);
-            if self.func.ret_words > 0 {
-                var regs = array::new<i64>(var mem_r);
-                for 0..self.func.ret_words |word| {
-                    let value_reg = self.func.new_vreg();
-                    self.load(var mem_r, value_reg, address, word * 8, 8, false);
-                    regs.push(var mem_r, value_reg);
+            let held = self.val(value.name);
+            if self.func.ret_words == 2 and held.kind == ValKind::Pair {
+                self.mov(var mem_r, 0, held.reg);
+                self.mov(var mem_r, 1, held.reg2);
+            } else if self.func.ret_words == 3 and held.kind == ValKind::Triple {
+                self.mov(var mem_r, 0, held.reg);
+                self.mov(var mem_r, 1, held.reg2);
+                self.mov(var mem_r, 2, held.reg3);
+            } else {
+                let address = self.addr(var mem_r, module, value) orelse return self.fail(var mem_r, module, "return value", value.type_name);
+                if self.func.ret_words > 0 {
+                    var regs = array::new<i64>(var mem_r);
+                    for 0..self.func.ret_words |word| {
+                        let value_reg = self.func.new_vreg();
+                        self.load(var mem_r, value_reg, address, word * 8, 8, false);
+                        regs.push(var mem_r, value_reg);
+                    }
+                    for 0..self.func.ret_words |word| {
+                        self.mov(var mem_r, word, regs.get_or_panic(word));
+                    }
+                } else if address != self.sret {
+                    let sret_arg_3 = self.sret;
+                    let ret_size_arg_4 = self.ret.size;
+                    self.copy_bytes(var mem_r, sret_arg_3, address, ret_size_arg_4);
                 }
-                for 0..self.func.ret_words |word| {
-                    self.mov(var mem_r, word, regs.get_or_panic(word));
-                }
-            } else if address != self.sret {
-                let sret_arg_3 = self.sret;
-                let ret_size_arg_4 = self.ret.size;
-                self.copy_bytes(var mem_r, sret_arg_3, address, ret_size_arg_4);
             }
         } else {
             let value_text = ir::name_text(module.names, value.type_name);

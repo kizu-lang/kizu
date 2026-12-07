@@ -2898,3 +2898,133 @@ test "fold_imm_phys_moves folds single-def immediates into physical destinations
         }
     }
 }
+
+test "propagate_local_copies folds intra-block const copies and respects cold and call boundaries" {
+    region mem_r(mem::page_backing()) {
+        var syms = new_sym_table(var mem_r);
+        let callee = syms.intern(var mem_r, "helper");
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let b1 = func.add_block(var mem_r);
+        let b_cold = func.add_block(var mem_r);
+        if func.blocks.at_mut(b_cold) |blk| {
+            blk.cold = true;
+        }
+        let multi = func.new_vreg();
+        let const_copy = func.new_vreg();
+        let src = func.new_vreg();
+        let mid_ok = func.new_vreg();
+        let dst_ok = func.new_vreg();
+        let mid_call = func.new_vreg();
+        let cold_copy = func.new_vreg();
+        func.emit(var mem_r, b0, mov_reg_inst(src, 0));
+        func.emit(var mem_r, b0, mov_imm_inst(multi, 1));
+        func.end(b0, Term::NonZero, Cond::Ne, src, b1, b_cold);
+        func.emit(var mem_r, b1, mov_imm_inst(multi, 73));
+        func.emit(var mem_r, b1, mov_reg_inst(const_copy, multi));
+        func.emit(var mem_r, b1, mov_reg_inst(mid_ok, src));
+        func.emit(var mem_r, b1, mov_reg_inst(dst_ok, mid_ok));
+        func.emit(var mem_r, b1, add_inst(0, const_copy, dst_ok));
+        func.emit(var mem_r, b1, mov_reg_inst(mid_call, src));
+        var call = blank(MOp::Call);
+        call.sym = callee;
+        func.emit(var mem_r, b1, call);
+        func.emit(var mem_r, b1, mov_reg_inst(1, mid_call));
+        func.end(b1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        func.emit(var mem_r, b_cold, mov_reg_inst(cold_copy, src));
+        func.emit(var mem_r, b_cold, mov_reg_inst(0, cold_copy));
+        func.end(b_cold, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(propagate_local_copies(var mem_r, var func));
+        remove_dead(var mem_r, var func);
+        if func.blocks.at(b1) |blk| {
+            var saw_const = false;
+            var saw_fwd_src = false;
+            var saw_kept_call_copy = false;
+            var ii = 0;
+            while blk.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst.op == MOp::MovImm and inst.rd == const_copy and inst.imm == 73 {
+                    saw_const = true;
+                }
+                if inst.op == MOp::Add and inst.rn == const_copy and inst.rm == src {
+                    saw_fwd_src = true;
+                }
+                if inst.op == MOp::Mov and inst.rd == 1 and inst.rn == mid_call {
+                    saw_kept_call_copy = true;
+                }
+            }
+            testing::expect(saw_const);
+            testing::expect(saw_fwd_src);
+            testing::expect(saw_kept_call_copy);
+        } else {
+            testing::expect(false);
+        }
+        if func.blocks.at(b_cold) |blk| {
+            let kept = blk.insts.get_or_panic(1);
+            testing::expect(kept.op == MOp::Mov);
+            testing::expect_equal<i64>(0, kept.rd);
+            testing::expect_equal<i64>(cold_copy, kept.rn);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "append_spill_store elides immediate store back to the same spill slot" {
+    region mem_r(mem::page_backing()) {
+        var out = array::new<MInst>(var mem_r);
+        out.push(var mem_r, spill_load(5, 2));
+        append_spill_store(var mem_r, var out, 5, 2);
+        testing::expect_equal<i64>(1, out.len());
+        append_spill_store(var mem_r, var out, 5, 3);
+        testing::expect_equal<i64>(2, out.len());
+        append_spill_store(var mem_r, var out, 4, 2);
+        testing::expect_equal<i64>(3, out.len());
+    }
+}
+
+test "cold-only rematerializable constant across call avoids callee-saved allocation" {
+    region mem_r(mem::page_backing()) {
+        var syms = new_sym_table(var mem_r);
+        let callee = syms.intern(var mem_r, "work");
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let b_cold = func.add_block(var mem_r);
+        let b_ok = func.add_block(var mem_r);
+        if func.blocks.at_mut(b_cold) |blk| {
+            blk.cold = true;
+        }
+        let cond = func.new_vreg();
+        let err_code = func.new_vreg();
+        func.emit(var mem_r, b0, mov_reg_inst(cond, 0));
+        func.emit(var mem_r, b0, mov_imm_inst(err_code, 73));
+        var call = blank(MOp::Call);
+        call.sym = callee;
+        func.emit(var mem_r, b0, call);
+        func.end(b0, Term::NonZero, Cond::Ne, cond, b_cold, b_ok);
+        func.emit(var mem_r, b_cold, mov_reg_inst(0, err_code));
+        func.end(b_cold, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        func.emit(var mem_r, b_ok, mov_imm_inst(0, 0));
+        func.end(b_ok, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var cold = array::new<bool>(var mem_r);
+        cold.push(var mem_r, false);
+        cold.push(var mem_r, true);
+        cold.push(var mem_r, false);
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b0);
+        order.push(var mem_r, b_ok);
+        order.push(var mem_r, b_cold);
+        var depth = array::new<i64>(var mem_r);
+        depth.push(var mem_r, 0);
+        depth.push(var mem_r, 0);
+        depth.push(var mem_r, 0);
+        var flt = array::new<bool>(var mem_r);
+        for 0..func.vregs |_i| {
+            flt.push(var mem_r, false);
+        }
+        let alloc = allocate_laid_out_opt(var mem_r, var func, cold, move order, depth, flt, Arch::Amd64, false, false, true);
+        testing::expect_equal<i64>(1, alloc.saved.len());
+    }
+}
