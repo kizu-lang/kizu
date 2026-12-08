@@ -325,6 +325,31 @@ fn lsr_lookup(lsr_old: array::Array<i64>, lsr_new: array::Array<i64>, reg: i64) 
     return reg;
 }
 
+struct AffineDelta {
+    imm: i64,
+    reg: i64,
+}
+
+fn affine_delta_reg(inst: MInst, old_nv: i64, stamp: i64, non_par_stamp: array::Array<i64>, par_stamp: array::Array<i64>, hoisted_stamp: array::Array<i64>, biv_stamp: array::Array<i64>, biv_step: array::Array<i64>) -> AffineDelta {
+    if inst.op == MOp::Mul and inst.rn != inst.rm {
+        if is_biv_reg(inst.rn, old_nv, stamp, biv_stamp) and is_vreg(inst.rm) and
+            is_loop_inv_reg(inst.rm, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+            let step = biv_step.get_or_panic(inst.rn - first_vreg());
+            if step == 1 or step == 0 - 1 {
+                return AffineDelta { imm: step, reg: inst.rm };
+            }
+        }
+        if is_biv_reg(inst.rm, old_nv, stamp, biv_stamp) and is_vreg(inst.rn) and
+            is_loop_inv_reg(inst.rn, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp) {
+            let step = biv_step.get_or_panic(inst.rm - first_vreg());
+            if step == 1 or step == 0 - 1 {
+                return AffineDelta { imm: step, reg: inst.rn };
+            }
+        }
+    }
+    return AffineDelta { imm: 0, reg: reg_none() };
+}
+
 fn affine_delta(inst: MInst, arch: Arch, old_nv: i64, stamp: i64, non_par_stamp: array::Array<i64>, par_stamp: array::Array<i64>, hoisted_stamp: array::Array<i64>, const_valid: array::Array<bool>, const_val: array::Array<i64>, biv_stamp: array::Array<i64>, biv_step: array::Array<i64>) -> i64 {
     if inst.op == MOp::MAdd or inst.op == MOp::MSub {
         let neg = inst.op == MOp::MSub;
@@ -650,6 +675,7 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
     var lsr_old = array::new<i64>(var mem_r);
     var lsr_new = array::new<i64>(var mem_r);
     var lsr_deltas = array::new<i64>(var mem_r);
+    var lsr_delta_regs = array::new<i64>(var mem_r);
     li = 0;
     while loop_blocks_list.get(li) |b| {
         li = li + 1;
@@ -797,8 +823,18 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
                     let id = inst.rd - first_vreg();
                     if id < old_nv and def_count.get_or_panic(id) == 1 and !early_read.get_or_panic(id) and
                         use_count.get_or_panic(id) > 0 and hoisted_stamp.get_or_panic(id) != stamp {
-                        let delta = affine_delta(inst, arch, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp, const_valid, const_val, biv_stamp, biv_step);
-                        if delta_fits_imm(arch, delta) {
+                        var delta = affine_delta(inst, arch, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp, const_valid, const_val, biv_stamp, biv_step);
+                        var delta_reg = reg_none();
+                        var ok_delta = delta_fits_imm(arch, delta);
+                        if !ok_delta and delta == 0 {
+                            let reg_d = affine_delta_reg(inst, old_nv, stamp, non_par_stamp, par_stamp, hoisted_stamp, biv_stamp, biv_step);
+                            if reg_d.reg != reg_none() {
+                                delta = reg_d.imm;
+                                delta_reg = reg_d.reg;
+                                ok_delta = true;
+                            }
+                        }
+                        if ok_delta {
                             let safe = uses_safe_for_lsr(var mem_r, func, inst.rd, b, inst_index, loop_blocks_list, latch_parcopy, idom, entry, use_count.get_or_panic(id), var reads_buf);
                             if safe {
                                 let x_iv = func.new_vreg();
@@ -808,6 +844,7 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
                                 lsr_old.push(var mem_r, inst.rd);
                                 lsr_new.push(var mem_r, x_iv);
                                 lsr_deltas.push(var mem_r, delta);
+                                lsr_delta_regs.push(var mem_r, delta_reg);
                                 added = added + 1;
                             }
                         }
@@ -930,12 +967,20 @@ fn optimize_loop(var mem_r: mem::Region, var func: MFunction, arch: Arch, header
             var j = 0;
             while lsr_new.get(j) |x_iv| {
                 let delta = lsr_deltas.get_or_panic(j);
+                let delta_reg = lsr_delta_regs.get_or_panic(j);
                 j = j + 1;
                 let x_next = func.new_vreg();
                 var step_inst = blank(MOp::AddImm);
                 step_inst.rd = x_next;
                 step_inst.rn = x_iv;
-                if delta > 0 {
+                if delta_reg != reg_none() {
+                    if delta > 0 {
+                        step_inst.op = MOp::Add;
+                    } else {
+                        step_inst.op = MOp::Sub;
+                    }
+                    step_inst.rm = delta_reg;
+                } else if delta > 0 {
                     step_inst.imm = delta;
                 } else {
                     step_inst.op = MOp::SubImm;

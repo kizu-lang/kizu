@@ -1143,13 +1143,35 @@ fn (var self: Lowerer) lower_field_access(
         }
     }
     var receiver = empty_value();
-    if self.has_any_storage {
-        if self.lower_receiver_address(var r, var tree, receiver_expr, var receiver) {
-            return true;
+    var handled_place = false;
+    if ownership::field_expr(tree, receiver_expr) |_| {
+        if self.can_lower_place_address(var r, tree, receiver_expr, false) {
+            if self.lower_place_address(var r, var tree, receiver_expr, false, var receiver) {
+                return true;
+            }
+            handled_place = true;
         }
-    } else {
-        if self.lower_expr(var r, var tree, receiver_expr, var receiver) {
-            return true;
+    } else if ownership::index_expr(tree, receiver_expr) |idx| {
+        if !idx.slice {
+            let container = self.assign_target_type(var r, tree, idx.target);
+            if !self.module.names.is_slice_type(container) and
+                self.can_lower_place_address(var r, tree, receiver_expr, false) {
+                if self.lower_place_address(var r, var tree, receiver_expr, false, var receiver) {
+                    return true;
+                }
+                handled_place = true;
+            }
+        }
+    }
+    if !handled_place {
+        if self.has_any_storage {
+            if self.lower_receiver_address(var r, var tree, receiver_expr, var receiver) {
+                return true;
+            }
+        } else {
+            if self.lower_expr(var r, var tree, receiver_expr, var receiver) {
+                return true;
+            }
         }
     }
     let field_name = self.text_name(var r, tree, field_text);
@@ -1363,18 +1385,18 @@ fn (var self: Lowerer) lower_array_element_assign(
     target: ast::Expression,
     value: Value
 ) -> bool {
-    let index = ownership::index_expr(tree, target) orelse
+    let _ = ownership::index_expr(tree, target) orelse
         return self.fail0(var r, "ir error: array element write expects an index");
-    let base = self.array_place_root(var r, var tree, target);
-    if self.place_storage(var r, var tree, base) |_| {
+    if self.can_lower_place_address(var r, tree, target, true) {
         var element = empty_value();
-        if self.lower_array_element_address(var r, var tree, index, var element) {
+        if self.lower_place_address(var r, var tree, target, true, var element) {
             return true;
         }
         let common_void_type_arg_28 = self.common.void_type;
         let _ = self.emit2(var r, Op::RefStore, common_void_type_arg_28, element, value);
         return false;
     }
+    let base = self.array_place_root(var r, var tree, target);
     var whole = empty_value();
     if self.lower_expr(var r, var tree, base, var whole) {
         return true;
@@ -1454,24 +1476,56 @@ fn (var self: Lowerer) lower_array_element_address(
     var out: Value
 ) -> bool {
     var storage = empty_value();
-    var nested = false;
-    if ownership::index_expr(tree, index.target) |inner| {
-        let inner_type = self.assign_target_type(var r, tree, inner.target);
-        if self.module.names.is_buffer_type(inner_type) {
-            nested = true;
-            if self.lower_array_element_address(var r, var tree, inner, var storage) {
+    if self.bound_read_storage(var r, tree, index.target) |bound| {
+        storage = bound;
+    } else if self.can_lower_place_address(var r, tree, index.target, false) {
+        if self.lower_place_address(var r, var tree, index.target, false, var storage) {
+            return true;
+        }
+    } else {
+        var nested = false;
+        if ownership::index_expr(tree, index.target) |inner| {
+            let inner_type = self.assign_target_type(var r, tree, inner.target);
+            if self.module.names.is_buffer_type(inner_type) {
+                nested = true;
+                if self.lower_array_element_address(var r, var tree, inner, var storage) {
+                    return true;
+                }
+            }
+        }
+        if !nested {
+            if self.lower_array_storage(var r, var tree, index.target, var storage) {
                 return true;
             }
         }
     }
-    if !nested {
-        if self.bound_read_storage(var r, tree, index.target) |bound| {
-            storage = bound;
-        } else if self.lower_array_storage(var r, var tree, index.target, var storage) {
-            return true;
-        }
+    return self.index_array_storage_ref(var r, var tree, index, storage, var out);
+}
+
+fn (var self: Lowerer) index_array_storage_ref(
+    var r: mem::Region, var tree: ast::Ast,
+    index: ast::IndexExpr,
+    storage: Value,
+    var out: Value
+) -> bool {
+    var position = empty_value();
+    let index_expr = index.index orelse return self.fail0(var r, "ir error: array index is missing");
+    if self.lower_expr(var r, var tree, index_expr, var position) {
+        return true;
     }
-    return self.index_array_storage(var r, var tree, index, storage, var out);
+    let array = self.deref_type(var r, storage.type_name);
+    let length_text = self.module.names.buffer_length_text(var r, array);
+    let common_i64_type_arg_30 = self.common.i64_type;
+    let length = self.emit_const(var r, common_i64_type_arg_30, length_text);
+    let common_bounds_name_arg_31 = self.common.bounds_name;
+    self.check_index_in_range(var r, index.span, position, length, common_bounds_name_arg_31);
+    let elem = self.module.names.buffer_elem(var r, array);
+    var address_type = self.module.names.prefixed(var r, "&var ", elem);
+    if !self.is_mutable_reference_type(storage.type_name) {
+        address_type = self.module.names.prefixed(var r, "&", elem);
+    }
+    out = self.emit2(var r, Op::BufferAddr, address_type, storage, position);
+    return false;
 }
 
 fn (var self: Lowerer) index_array_storage(
