@@ -92,36 +92,43 @@ def exit_status(result):
     return result.returncode
 
 
-def check_case(kizu, work, case, env, generated_cases=None):
+def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt=False):
     source, args, bindings, dirs, must_fail, wasm_opt = case
     if source in TARGET_SPECIFIC:
         return "SKIP", TARGET_SPECIFIC[source]
-    wat = work / "program.wat"
+    wasm = work / ("program.wasm" if binary else "program.wat")
     native = work / "program"
     work.mkdir()
     build_env = env | {"TMPDIR": str(work)}
     try:
-        result = run([kizu, "build", "--target", "wasm32-wasi", source], build_env)
+        command = [kizu, "build", "--target", "wasm32-wasi"]
+        if binary:
+            command.extend(["--emit", "wasm", "-o", wasm])
+        if opt:
+            command.append("--opt")
+        result = run([*command, source], build_env)
         if result.returncode:
             if generated_cases is None and (reason := unsupported_reason(source, result.stderr)):
                 return "SKIP", reason
             return "FAIL", f"WASI build failed\n{result.stderr.decode(errors='replace')}"
-        wat.write_bytes(result.stdout)
+        if not binary:
+            wasm.write_bytes(result.stdout)
 
         wasi_command = ["wasmtime", "run", "-C", "parallel-compilation=n"]
         for binding in bindings:
             wasi_command.extend(["--env", binding])
         for directory in dirs:
             wasi_command.extend(["--dir", directory])
-        wasi = run([*wasi_command, wat, *args], build_env)
+        wasi = run([*wasi_command, wasm, *args], build_env)
         if generated_cases is not None and len(wasi.stdout.splitlines()) != 2 * generated_cases:
             return "FAIL", f"WASI did not report {generated_cases} cases (exit {wasi.returncode})\n{wasi.stderr!r}"
-        if wasm_opt:
-            result = run([kizu, "build", "--target", "wasm32-wasi", "--opt", source], build_env)
+        if wasm_opt and not opt:
+            result = run([*command, "--opt", source], build_env)
             if result.returncode:
                 return "FAIL", f"WASI opt build failed\n{result.stderr.decode(errors='replace')}"
-            wat.write_bytes(result.stdout)
-            optimized = run([*wasi_command, wat, *args], build_env)
+            if not binary:
+                wasm.write_bytes(result.stdout)
+            optimized = run([*wasi_command, wasm, *args], build_env)
             if (optimized.returncode, optimized.stdout, optimized.stderr) != (
                 wasi.returncode, wasi.stdout, wasi.stderr
             ):
@@ -182,15 +189,14 @@ def first_generated_difference(source, expected, actual):
 
 def verify_wasi_stdio(kizu, work, env):
     source = ROOT / "compiler/tests/fixtures/stdio.kizu"
-    build = run([kizu, "build", "--target", "wasm32-wasi", source], env)
+    wasm = work / "stdio.wasm"
+    build = run([kizu, "build", "--target", "wasm32-wasi", "--emit", "wasm", "-o", wasm, source], env)
     if build.returncode:
         print(build.stderr.decode(errors="replace"), file=sys.stderr)
         return False
-    wat = work / "stdio.wat"
-    wat.write_bytes(build.stdout)
     check = run(
         [sys.executable, ROOT / "compiler/tests/check_stdio.py",
-         "wasmtime", "run", "-C", "parallel-compilation=n", wat],
+         "wasmtime", "run", "-C", "parallel-compilation=n", wasm],
         env,
     )
     if check.returncode:
@@ -243,6 +249,16 @@ def main():
 
         if not verify_wasi_stdio(kizu, work, env):
             return 1
+
+        binary_case = (Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"), [], [], [], False, False)
+        for variant, opt in (("default", False), ("opt", True)):
+            result, detail = check_case(
+                kizu, work / f"binary-{variant}", binary_case, env, binary=True, opt=opt
+            )
+            if result != "MATCH":
+                print(f"{result} WASI binary ({variant}): {detail}", file=sys.stderr)
+                return 1
+        print("WASI binary: numeric and loop regressions match (default and --opt)")
 
         cases = list(example_cases())
         if not cases:
