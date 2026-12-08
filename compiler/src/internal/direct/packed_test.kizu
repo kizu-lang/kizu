@@ -705,10 +705,10 @@ fn check_wave5b_packed_spills(var mem_r: mem::Region, arch: Arch, avx2: bool) ->
         fmem.rd = next_f;
         fmem.rn = f0;
         fmem.rm = base_ptr;
-        fmem.imm = float_add();
-        fmem.width = 8;
-        fmem.vec = vbytes;
-        fmem.slot = 64;
+        fmem.disp = float_add();
+        fmem.width = vbytes;
+        fmem.vec = 8;
+        fmem.imm = 64;
         func.emit(var mem_r, block, fmem);
         fcur = next_f;
     }
@@ -761,5 +761,155 @@ test "packed select mem-op widen and narrow ops spill cleanly across all ABIs" {
         check_wave5b_packed_spills(var mem_r, Arch::Amd64, true);
         check_wave5b_packed_spills(var mem_r, Arch::Amd64Windows, true);
         check_wave5b_packed_spills(var mem_r, Arch::Arm64, false);
+    }
+}
+
+fn check_f32_packed_spills(var mem_r: mem::Region, arch: Arch, avx2: bool) -> void {
+    var func = new_function(var mem_r);
+    let block = func.add_block(var mem_r);
+    let vbytes = if avx2 { 32 } else { 16 };
+    let lanes = vbytes / 4;
+    let base_ptr = func.new_vreg();
+    var mv = blank(MOp::Mov);
+    mv.rd = base_ptr;
+    mv.rn = 0;
+    func.emit(var mem_r, block, mv);
+    let scalar_f = func.new_vreg();
+    var sld = blank(MOp::Load);
+    sld.rd = scalar_f;
+    sld.rn = base_ptr;
+    sld.imm = 0;
+    sld.width = 4;
+    func.emit(var mem_r, block, sld);
+    let splat = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var pk = blank(MOp::PackF64);
+    pk.rd = splat;
+    pk.rn = scalar_f;
+    pk.rm = scalar_f;
+    pk.width = vbytes;
+    pk.vec = 4;
+    func.emit(var mem_r, block, pk);
+    var vecs = array::new<i64>(var mem_r);
+    for 0..18 |i| {
+        let v = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var ld = blank(MOp::PackedLoadF64);
+        ld.rd = v;
+        ld.rn = base_ptr;
+        ld.imm = i * vbytes;
+        ld.width = vbytes;
+        ld.vec = 4;
+        func.emit(var mem_r, block, ld);
+        vecs.push(var mem_r, v);
+    }
+    func.calls = true;
+    func.emit(var mem_r, block, blank(MOp::Call));
+    var cur = splat;
+    let kinds = [6]i64{ float_add(), float_sub(), float_mul(), float_div(), float_min(), float_max() };
+    for 0..6 |ki| {
+        let next = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var fb = blank(MOp::PackedFBin);
+        fb.rd = next;
+        fb.rn = cur;
+        fb.rm = vecs.get_or_panic(ki);
+        fb.imm = kinds[ki];
+        fb.width = vbytes;
+        fb.vec = 4;
+        func.emit(var mem_r, block, fb);
+        cur = next;
+    }
+    let sq = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var fsq = blank(MOp::PackedFSqrt);
+    fsq.rd = sq;
+    fsq.rn = cur;
+    fsq.width = vbytes;
+    fsq.vec = 4;
+    func.emit(var mem_r, block, fsq);
+    cur = sq;
+    if avx2 {
+        let fm = func.new_ymm(var mem_r);
+        var fmem = blank(MOp::PackedFBinMem);
+        fmem.rd = fm;
+        fmem.rn = cur;
+        fmem.rm = base_ptr;
+        fmem.disp = float_max();
+        fmem.width = vbytes;
+        fmem.vec = 4;
+        fmem.imm = 64;
+        func.emit(var mem_r, block, fmem);
+        cur = fm;
+    }
+    for 0..6 |pred| {
+        let msk = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var cmp = blank(MOp::PackedFCmp);
+        cmp.rd = msk;
+        cmp.rn = cur;
+        cmp.rm = vecs.get_or_panic(6 + pred);
+        cmp.imm = pred;
+        cmp.width = vbytes;
+        cmp.vec = 4;
+        func.emit(var mem_r, block, cmp);
+        let sel_rd = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var sel = blank(MOp::PackedSelect);
+        sel.rd = sel_rd;
+        sel.rn = msk;
+        sel.rm = cur;
+        sel.ra = vecs.get_or_panic(12 + pred);
+        sel.width = 4;
+        sel.vec = vbytes;
+        func.emit(var mem_r, block, sel);
+        cur = sel_rd;
+    }
+    for 0..lanes |lane| {
+        let ex_rd = func.new_vreg();
+        var ex = blank(MOp::ExtractF64);
+        ex.rd = ex_rd;
+        ex.rn = cur;
+        ex.imm = lane;
+        ex.width = vbytes;
+        ex.vec = 4;
+        func.emit(var mem_r, block, ex);
+        var sst = blank(MOp::Store);
+        sst.rd = ex_rd;
+        sst.rn = base_ptr;
+        sst.imm = 512 + lane * 4;
+        sst.width = 4;
+        func.emit(var mem_r, block, sst);
+    }
+    var st = blank(MOp::PackedStore);
+    st.rd = cur;
+    st.rn = base_ptr;
+    st.imm = 640;
+    st.width = vbytes;
+    st.vec = 4;
+    func.emit(var mem_r, block, st);
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate(var mem_r, var func, arch);
+    var syms = new_sym_table(var mem_r);
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    if avx2 {
+        out.cpu = Cpu::X86_64V3;
+    }
+    out.obj.x86 = is_x86(arch);
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let fn_sym = syms.intern(var mem_r, "_kz_w6c_f32_spills");
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    if is_x86(arch) {
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    } else {
+        print_function(var mem_r, var out, var func, allocation, var syms);
+    }
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+test "f32 packed float ops and cmp spill cleanly across all ABIs" {
+    region mem_r(mem::page_backing()) {
+        check_f32_packed_spills(var mem_r, Arch::Amd64, false);
+        check_f32_packed_spills(var mem_r, Arch::Amd64, true);
+        check_f32_packed_spills(var mem_r, Arch::Amd64Windows, false);
+        check_f32_packed_spills(var mem_r, Arch::Amd64Windows, true);
+        check_f32_packed_spills(var mem_r, Arch::Arm64, false);
     }
 }
