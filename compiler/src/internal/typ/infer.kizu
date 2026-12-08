@@ -1,0 +1,135 @@
+import std::arena;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct InferredType {
+    node: ?arena::Handle<Node>,
+}
+
+pub fn infer_type_args(var r: mem::Region, parameters: array::Array<string::String>, pattern: []u8, argument: []u8) -> ?string::String {
+    region scratch(r) {
+        var types = new(var scratch);
+        let wanted = types.parse(var scratch, pattern) catch return null;
+        let actual = types.parse(var scratch, argument) catch return null;
+        var bindings = map::new<[]u8, InferredType>(var scratch);
+        var index = 0;
+        while parameters.at(index) |parameter| {
+            let key = parameter.as_bytes();
+            let _ = bindings.put(var scratch, key, InferredType { node: null });
+            index = index + 1;
+        }
+        let left = types.trees.at(wanted.tree);
+        let right = types.trees.at(actual.tree);
+        if !infer_node(var scratch, left, wanted.root, right, actual.root, var bindings) {
+            return null;
+        }
+        var result = string::new(var r);
+        index = 0;
+        while parameters.at(index) |parameter| {
+            let key = parameter.as_bytes();
+            let binding = bindings.get(key) orelse return null;
+            let node = binding.node orelse return null;
+            if index != 0 {
+                result.append_bytes(var r, ", ");
+            }
+            let rendered = render(var scratch, types, child_type(actual, node));
+            result.append_string(var r, rendered);
+            index = index + 1;
+        }
+        return move result;
+    }
+}
+
+fn infer_node(var r: mem::Region, left: TypeTree, a: arena::Handle<Node>, right: TypeTree, b: arena::Handle<Node>, var bindings: map::Map<[]u8, InferredType>) -> bool {
+    match left.nodes.at(a) {
+        Name(pattern) => {
+            if pattern.args.len() == 0 and pattern.path.len() == 1 {
+                if pattern.path.at(0) |part| {
+                    let key = part.as_bytes();
+                    if bindings.at_mut(key) |var slot| {
+                        if slot.node |previous| {
+                            return equal_node(right, previous, right, b);
+                        }
+                        slot.node = b;
+                        return true;
+                    }
+                }
+            }
+            match right.nodes.at(b) {
+                Name(value) => return infer_name(var r, left, pattern, right, value, var bindings),
+                _ => return false,
+            }
+        },
+        Slice(pattern) => return match right.nodes.at(b) {
+            Slice(value) => infer_node(var r, left, pattern.elem, right, value.elem, var bindings),
+            _ => false,
+        },
+        Buffer(pattern) => return match right.nodes.at(b) {
+            Buffer(value) => equal_len(pattern.len, value.len) and infer_node(var r, left, pattern.elem, right, value.elem, var bindings),
+            _ => false,
+        },
+        Borrow(pattern) => return match right.nodes.at(b) {
+            Borrow(value) => pattern.mutable == value.mutable and infer_node(var r, left, pattern.elem, right, value.elem, var bindings),
+            _ => false,
+        },
+        Optional(pattern) => return match right.nodes.at(b) {
+            Optional(value) => infer_node(var r, left, pattern.elem, right, value.elem, var bindings),
+            _ => false,
+        },
+        Const(pattern) => return match right.nodes.at(b) {
+            Const(value) => infer_node(var r, left, pattern.elem, right, value.elem, var bindings),
+            _ => false,
+        },
+        ErrorUnion(pattern) => return match right.nodes.at(b) {
+            ErrorUnion(value) => infer_node(var r, left, pattern.err, right, value.err, var bindings) and
+                infer_node(var r, left, pattern.ok, right, value.ok, var bindings),
+            _ => false,
+        },
+        Func(pattern) => return match right.nodes.at(b) {
+            Func(value) => infer_func(var r, left, pattern, right, value, var bindings),
+            _ => false,
+        },
+    }
+}
+
+fn infer_name(var r: mem::Region, left: TypeTree, a: Name, right: TypeTree, b: Name, var bindings: map::Map<[]u8, InferredType>) -> bool {
+    if a.path.len() != b.path.len() or a.args.len() != b.args.len() {
+        return false;
+    }
+    var index = 0;
+    while a.path.at(index) |part| {
+        if b.path.at(index) |other| {
+            let name = part.as_bytes();
+            let candidate = other.as_bytes();
+            if !mem::equal_bytes(name, candidate) {
+                return false;
+            }
+        }
+        index = index + 1;
+    }
+    index = 0;
+    while a.args.get(index) |argument| {
+        if !infer_node(var r, left, argument, right, b.args.get_or_panic(index), var bindings) {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+}
+
+fn infer_func(var r: mem::Region, left: TypeTree, a: Func, right: TypeTree, b: Func, var bindings: map::Map<[]u8, InferredType>) -> bool {
+    if a.unsafe_call != b.unsafe_call or a.c_abi != b.c_abi or a.params.len() != b.params.len() {
+        return false;
+    }
+    var index = 0;
+    while a.params.get(index) |argument| {
+        if func_param_mode(a, index) != func_param_mode(b, index) or
+            !infer_node(var r, left, argument, right, b.params.get_or_panic(index), var bindings) {
+            return false;
+        }
+        index = index + 1;
+    }
+    return infer_node(var r, left, a.result, right, b.result, var bindings);
+}

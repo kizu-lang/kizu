@@ -304,6 +304,7 @@ pub struct Lowerer {
     struct_decls: map::Map<[]u8, ast::Declaration>,
     enum_decls: map::Map<[]u8, ast::Declaration>,
     union_decls: map::Map<[]u8, ast::Declaration>,
+    has_generic_unions: bool,
     meta_bindings: arena::Arena<MetaBinding>,
     meta_current: ?arena::Handle<MetaBinding>,
     static_bindings: arena::Arena<StaticBinding>,
@@ -500,6 +501,7 @@ pub fn new_lowerer_for_target(
         struct_decls: map::new<[]u8, ast::Declaration>(var r),
         enum_decls: map::new<[]u8, ast::Declaration>(var r),
         union_decls: map::new<[]u8, ast::Declaration>(var r),
+        has_generic_unions: false,
         meta_bindings: arena::new<MetaBinding>(var r),
         meta_current: null,
         static_bindings: arena::new<StaticBinding>(var r),
@@ -599,6 +601,7 @@ fn (var self: Lowerer) collect_facts(var r: mem::Region, tree: ast::Ast, program
                 let _ = self.enum_decls.put(var r, name_bytes, declaration);
             },
             Union(declared) => {
+                self.has_generic_unions = self.has_generic_unions or declared.type_params.len() > 0;
                 let retained = tree.texts.at(declared.name.node);
                 let name_bytes = retained.as_bytes();
                 let _ = self.union_decls.put(var r, name_bytes, declaration);
@@ -1176,12 +1179,18 @@ fn (self: Lowerer) qualification_end(name: Name) -> i64 {
 }
 
 fn (var self: Lowerer) lower_union(var r: mem::Region, tree: ast::Ast, declared: ast::UnionDecl) -> void {
+    let name = self.module.names.intern_text(var r, tree, declared.name);
+    self.lower_union_instance(var r, tree, declared, name);
+}
+
+fn (var self: Lowerer) lower_union_instance(var r: mem::Region, tree: ast::Ast, declared: ast::UnionDecl, name: Name) -> void {
     var variants = map::new<[]u8, UnionVariant>(var r);
     var index = 0;
     while declared.variants.at(index) |variant| {
         var payload = empty_name();
         if variant.payload |declared_payload| {
-            payload = self.resolve_element_forms(var r, tree, declared_payload);
+            let raw = self.resolve_element_forms(var r, tree, declared_payload);
+            payload = self.resolve_bound_type(var r, raw);
         }
         let variant_name = self.module.names.intern_text(var r, tree, variant.name);
         let retained = name_text(self.module.names, variant_name);
@@ -1191,7 +1200,6 @@ fn (var self: Lowerer) lower_union(var r: mem::Region, tree: ast::Ast, declared:
         });
         index = index + 1;
     }
-    let name = self.module.names.intern_text(var r, tree, declared.name);
     self.set_type_kind(var r, name, 8);
     let retained = name_text(self.module.names, name);
     let name_bytes = retained.as_bytes();
@@ -1422,12 +1430,16 @@ fn (var self: Lowerer) ensure_struct_instance(var r: mem::Region, tree: ast::Ast
     region tmp_r(r) {
         let cur_copy = self.module.names.copy_in(var tmp_r, cur);
         let cur_bytes = cur_copy.as_bytes();
-        if self.module.structs.contains(cur_bytes) {
+        if self.module.structs.contains(cur_bytes) or self.module.unions.contains(cur_bytes) {
             return;
         }
         let base_copy = self.module.names.copy_in(var tmp_r, parts.base);
         let base_copy_bytes = base_copy.as_bytes();
-        let decl = self.struct_decls.get(base_copy_bytes) orelse return;
+        let decl = if self.struct_decls.get(base_copy_bytes) |structure| {
+            structure
+        } else {
+            self.union_decls.get(base_copy_bytes) orelse return
+        };
         var arg_list = array::new<Name>(var tmp_r);
         self.split_static_args_in(var tmp_r, var r, parts.args, var arg_list);
         match tree.declarations.at(decl.node) {
@@ -1435,23 +1447,7 @@ fn (var self: Lowerer) ensure_struct_instance(var r: mem::Region, tree: ast::Ast
                 if declared.type_params.len() == 0 {
                     return;
                 }
-                var bound = blank_generic_args(var r);
-                if arg_list.len() > 0 {
-                    var p = 0;
-                    while declared.type_params.get(p) |param_text| {
-                        if arg_list.get(p) |a_name| {
-                            let p_name = self.module.names.intern_text(var r, tree, param_text);
-                            bound.order.push(var r, a_name);
-                            bound.bindings.push(var r, TypeBinding { name: p_name, bound: a_name });
-                            let p_copy = self.module.names.copy_in(var r, p_name);
-                            let a_copy = self.module.names.copy_in(var r, a_name);
-                            bound.binding_names.push(var r, move p_copy);
-                            bound.binding_types.push(var r, move a_copy);
-                        }
-                        p = p + 1;
-                    }
-                }
-                let handle = GenericArgsHandle { node: self.generic_args.add(var r, move bound) };
+                let handle = self.bind_aggregate_args(var r, tree, declared.type_params, arg_list);
                 let saved_args = self.current_args;
                 let saved_has = self.has_type_bindings;
                 self.set_current_args(handle);
@@ -1481,10 +1477,47 @@ fn (var self: Lowerer) ensure_struct_instance(var r: mem::Region, tree: ast::Ast
                 if self.struct_field_lens.set(id, fields.len()) {} else |_| {}
                 if self.module.structs.put(var r, cur_bytes, Struct { name: cur, fields: move fields }) |_| {}
             },
+            Union(declared) => {
+                if declared.type_params.len() == 0 {
+                    return;
+                }
+                let handle = self.bind_aggregate_args(var r, tree, declared.type_params, arg_list);
+                let saved_args = self.current_args;
+                let saved_has = self.has_type_bindings;
+                self.set_current_args(handle);
+                self.lower_union_instance(var r, tree, declared, cur);
+                self.current_args = saved_args;
+                self.has_type_bindings = saved_has;
+                var index = 0;
+                while declared.variants.at(index) |variant| {
+                    index = index + 1;
+                    let member = self.module.names.intern_text(var r, tree, variant.name);
+                    if self.module.union_variant(cur, member) |bound| {
+                        self.ensure_struct_instance(var r, tree, bound.payload);
+                    }
+                }
+            },
             _ => {},
         }
     }
     return;
+}
+
+fn (var self: Lowerer) bind_aggregate_args(var r: mem::Region, tree: ast::Ast, params: array::Array<ast::Text>, args: array::Array<Name>) -> GenericArgsHandle {
+    var bound = blank_generic_args(var r);
+    var index = 0;
+    while params.get(index) |param| {
+        let argument = args.get(index) orelse break;
+        let name = self.module.names.intern_text(var r, tree, param);
+        bound.order.push(var r, argument);
+        bound.bindings.push(var r, TypeBinding { name: name, bound: argument });
+        let name_copy = self.module.names.copy_in(var r, name);
+        let argument_copy = self.module.names.copy_in(var r, argument);
+        bound.binding_names.push(var r, move name_copy);
+        bound.binding_types.push(var r, move argument_copy);
+        index = index + 1;
+    }
+    return GenericArgsHandle { node: self.generic_args.add(var r, move bound) };
 }
 
 fn (var self: Lowerer) resolve_element_forms(var r: mem::Region, tree: ast::Ast, value: typ::Type) -> Name {
@@ -1504,6 +1537,10 @@ fn (var self: Lowerer) lower_signature(var r: mem::Region, tree: ast::Ast, decl:
     while index < count {
         let facts = self.decl_param(decl, index);
         index = index + 1;
+        if self.has_generic_unions {
+            let type_name = self.resolve_bound_type(var r, facts.type_name);
+            self.ensure_struct_instance(var r, tree, type_name);
+        }
         if self.module.has_atomic_cells and facts.borrow and !facts.mut_borrow {
             let resolved = self.resolve_bound_type(var r, facts.type_name);
             self.prepare_atomic_members(var r, tree, resolved);
@@ -1521,6 +1558,9 @@ fn (var self: Lowerer) lower_signature(var r: mem::Region, tree: ast::Ast, decl:
     }
     let declared_return = self.decl_facts.at(decl.node).return_type;
     let resolved = self.resolve_bound_type(var r, declared_return);
+    if self.has_generic_unions {
+        self.ensure_struct_instance(var r, tree, resolved);
+    }
     let returned = self.lower_return_type(var r, resolved);
     let requires_unsafe = self.decl_facts.at(decl.node).requires_unsafe;
     let export_abi = self.decl_facts.at(decl.node).export_abi;
