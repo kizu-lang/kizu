@@ -26,6 +26,7 @@ fn same_sym(left: Sym, right: Sym) -> bool {
 
 struct NamePool {
     texts: arena::Arena<string::String>,
+    fragments: array::Array<WasmFragment>,
     handles: array::Array<arena::Handle<string::String>>,
     by_text: map::Map<[]u8, i64>,
     empty: arena::Handle<string::String>,
@@ -39,6 +40,7 @@ fn new_name_pool(var r: mem::Region) -> NamePool {
     handles.push(var r, empty);
     return NamePool {
         texts: move texts,
+        fragments: array::new<WasmFragment>(var r),
         handles: move handles,
         by_text: map::new<[]u8, i64>(var r),
         empty: empty
@@ -81,18 +83,10 @@ fn (var self: NamePool) intern_owned(var r: mem::Region, move value: string::Str
 }
 
 fn (var self: NamePool) wrapped(var r: mem::Region, prefix: []u8, inner: Sym, suffix: []u8) -> Sym {
-    var out = string::new(var r);
-    if mem::len(prefix) > 0 {
-        out.append_bytes(var r, prefix);
-    }
-    with self |pool| {
-        let inner_text = pool.at(inner);
-        out.append_string(var r, inner_text);
-    }
-    if mem::len(suffix) > 0 {
-        out.append_bytes(var r, suffix);
-    }
-    return self.intern_owned(var r, move out);
+    var fragment = wasm_template(var r, prefix);
+    fragment.reference(var r, inner);
+    fragment.template(var r, suffix);
+    return self.intern_fragment(var r, move fragment);
 }
 
 fn (self: NamePool) at(sym: Sym) -> &string::String {
@@ -102,8 +96,7 @@ fn (self: NamePool) at(sym: Sym) -> &string::String {
 
 fn (self: NamePool) copy(var r: mem::Region, sym: Sym) -> string::String {
     var out = string::new(var r);
-    let stored = self.at(sym);
-    out.append_string(var r, stored);
+    self.append_to(var r, var out, sym);
     return move out;
 }
 
@@ -246,7 +239,7 @@ fn new_wasm_emitter(var r: mem::Region, target: WasmTarget, capacity: i64) -> Em
         total_frame_bytes: 0,
         frame_sizes: map::new<[]u8, i64>(var r),
         names: move names,
-        out: string::new(var r),
+        out: wasm_fragment(var r),
         strings: map::new<[]u8, DataRef>(var r),
         data_order: array::new<Sym>(var r),
         tables: array::new<i64>(var r),
@@ -265,7 +258,7 @@ fn new_wasm_emitter(var r: mem::Region, target: WasmTarget, capacity: i64) -> Em
         functions_by_name: map::new<i64, ir::Function>(var r),
         table: array::new<ir::Name>(var r),
         table_index: map::new<[]u8, i64>(var r),
-        signatures: array::new<string::String>(var r),
+        signatures: array::new<WasmFragment>(var r),
         signature_index: map::new<[]u8, i64>(var r),
         browser_imports: array::new<ir::Instr>(var r),
         browser_import_index: map::new<[]u8, i64>(var r),
@@ -295,11 +288,7 @@ fn (var emitter: Emitter) render(
     var out: string::String,
     var capacity: i64
 ) -> []u8 {
-    while emitter.out.len() > 0 and last_byte_is(emitter.out, 10) {
-        emitter.out.truncate(emitter.out.len() - 1) catch break;
-    }
-    let text = emitter.out.as_bytes();
-    let parsed = parse_wasm_module(var scratch, text);
+    let parsed = build_wasm_module(var scratch, emitter.names, emitter.out);
     match parsed {
         Error => return "wasm error: invalid generated WAT",
         Module(lowered) => {
@@ -316,7 +305,7 @@ fn (var emitter: Emitter) render(
             }
             let reserve = stack_guard();
             let sizing_limit = emitter.stack_capacity - reserve;
-            let peak = retain_wasm_declarations(var scratch, var retained, text, emitter.error_table.offset, error_strings,
+            let peak = retain_wasm_declarations(var scratch, var retained, emitter.error_table.offset, error_strings,
                 emitter.frame_sizes, emitter.total_frame_bytes > sizing_limit);
             let required = stack_capacity_for(peak + reserve);
             if required > emitter.stack_capacity {
@@ -324,21 +313,20 @@ fn (var emitter: Emitter) render(
                 return "";
             }
             if format == WasmFormat::Text {
-                render_wasm_wat(var r, retained, text, var out);
+                var encoded = string::new(var scratch);
+                if !render_wasm_binary(var scratch, retained, var encoded) {
+                    return "wasm error: invalid generated module";
+                }
+                render_wasm_wat(var r, retained, var out);
                 return "";
             }
-            if !render_wasm_binary(var r, retained, text, var out) {
+            if !render_wasm_binary(var r, retained, var out) {
                 return "wasm error: invalid generated module";
             }
             return "";
         },
     }
     return "";
-}
-
-fn last_byte_is(text: string::String, byte: i64) -> bool {
-    let bytes = text.as_bytes();
-    return bytes[mem::len(bytes) - 1] == cast<u8>(byte);
 }
 
 struct DataRef {
@@ -370,7 +358,7 @@ struct Emitter {
     total_frame_bytes: i64,
     frame_sizes: map::Map<[]u8, i64>,
     names: NamePool,
-    out: string::String,
+    out: WasmFragment,
     strings: map::Map<[]u8, DataRef>,
     data_order: array::Array<Sym>,
     tables: array::Array<i64>,
@@ -389,7 +377,7 @@ struct Emitter {
     functions_by_name: map::Map<i64, ir::Function>,
     table: array::Array<ir::Name>,
     table_index: map::Map<[]u8, i64>,
-    signatures: array::Array<string::String>,
+    signatures: array::Array<WasmFragment>,
     signature_index: map::Map<[]u8, i64>,
     browser_imports: array::Array<ir::Instr>,
     browser_import_index: map::Map<[]u8, i64>,
@@ -415,7 +403,10 @@ union Arg {
     Str(Sym),
     Lit([]u8),
     Owned(string::String),
+    Quoted(string::String),
+    Fragment(WasmFragment),
     Int(i64),
+    Offset(i64),
     None,
 }
 
@@ -442,6 +433,9 @@ fn append_arg(
             append_i64(var r, var out, value);
             return;
         },
+        Offset(_) => return,
+        Quoted(_) => return,
+        Fragment(_) => return,
         None => return,
     }
 }
@@ -510,32 +504,32 @@ fn append_format_rest(var r: mem::Region, var out: string::String, format: []u8,
 }
 
 fn (var self: Emitter) line(var r: mem::Region, text: []u8) -> void {
-    self.out.append_bytes(var r, text);
-    self.out.append_byte(var r, '\n');
+    self.out.template(var r, text);
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
 fn (var self: Emitter) line1(var r: mem::Region, format: []u8, move a: Arg) -> void {
-    format_args(var r, var self.out, self.names, format, move a, Arg::None, Arg::None, Arg::None);
-    self.out.append_byte(var r, '\n');
+    self.out.format(var r, format, move a, Arg::None, Arg::None, Arg::None);
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
 fn (var self: Emitter) line2(var r: mem::Region, format: []u8, move a: Arg, move b: Arg) -> void {
-    format_args(var r, var self.out, self.names, format, move a, move b, Arg::None, Arg::None);
-    self.out.append_byte(var r, '\n');
+    self.out.format(var r, format, move a, move b, Arg::None, Arg::None);
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
 fn (var self: Emitter) line3(var r: mem::Region, format: []u8, move a: Arg, move b: Arg, move c: Arg) -> void {
-    format_args(var r, var self.out, self.names, format, move a, move b, move c, Arg::None);
-    self.out.append_byte(var r, '\n');
+    self.out.format(var r, format, move a, move b, move c, Arg::None);
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
 fn (var self: Emitter) line4(var r: mem::Region, format: []u8, move a: Arg, move b: Arg, move c: Arg, move d: Arg) -> void {
-    format_args(var r, var self.out, self.names, format, move a, move b, move c, move d);
-    self.out.append_byte(var r, '\n');
+    self.out.format(var r, format, move a, move b, move c, move d);
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -583,10 +577,11 @@ fn (var self: Emitter) symbol_name_of(var r: mem::Region, name: []u8) -> Sym {
 }
 
 fn (var self: Emitter) local_expr(var r: mem::Region, name: []u8) -> Sym {
-    var out = string::from_bytes(var r, "(local.get ");
-    append_symbol_name(var r, var out, name);
-    out.append_bytes(var r, ")");
-    return self.names.intern_owned(var r, move out);
+    let symbol = self.symbol_name_of(var r, name);
+    var out = wasm_template(var r, "(local.get ");
+    out.reference(var r, symbol);
+    out.template(var r, ")");
+    return self.names.intern_fragment(var r, move out);
 }
 
 fn (var self: Emitter) emit_module(var r: mem::Region, module: ir::Module) -> ?diagnostic::Diagnostic {
@@ -725,15 +720,14 @@ fn (var self: Emitter) write_tables(var r: mem::Region, module: ir::Module) -> v
                 value_index = value_index + 1;
                 var shift: u64 = 0;
                 while shift < 64 {
-                    text.append_byte(var scratch, '\\');
-                    append_hex_byte(var scratch, var text, cast<u8>((value >> shift) & 255));
+                    text.append_byte(var scratch, cast<u8>((value >> shift) & 255));
                     shift = shift + 8;
                 }
             }
             let format =
                 \\  (data (i32.const %d) "%s")
             ;
-            self.line2(var r, format, Arg::Int(offset), Arg::Owned(move text));
+            self.line2(var r, format, Arg::Int(offset), Arg::Quoted(move text));
         }
     }
     return;
@@ -827,19 +821,19 @@ fn (var self: Emitter) intern_table_entry(var r: mem::Region, module: ir::Module
 fn (var self: Emitter) intern_signature(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> i64 {
     var result: i64 = 0;
     region scratch(r) {
-        var declaration = string::new(var scratch);
+        var declaration = wasm_fragment(var scratch);
         var key = string::new(var scratch);
         if self.is_memory_type(var scratch, module, node.result.type_name) {
-            declaration.append_bytes(var scratch, " (param i32)");
+            declaration.template(var scratch, " (param i32)");
             key.append_bytes(var scratch, "i32,");
         }
         var index = 1;
         while node.args.get(index) |arg| {
             index = index + 1;
             let wasm = wasm_type(module, arg.type_name);
-            declaration.append_bytes(var scratch, " (param ");
-            declaration.append_bytes(var scratch, wasm);
-            declaration.append_byte(var scratch, ')');
+            declaration.template(var scratch, " (param ");
+            declaration.template(var scratch, wasm);
+            declaration.punctuate(var scratch, ')');
             key.append_bytes(var scratch, wasm);
             key.append_byte(var scratch, ',');
         }
@@ -847,14 +841,13 @@ fn (var self: Emitter) intern_signature(var r: mem::Region, module: ir::Module, 
         if !module.names.is(node.result.type_name, "void") and
             !self.is_memory_type(var scratch, module, node.result.type_name) {
             let wasm = wasm_type(module, node.result.type_name);
-            declaration.append_bytes(var scratch, " (result ");
-            declaration.append_bytes(var scratch, wasm);
-            declaration.append_byte(var scratch, ')');
+            declaration.template(var scratch, " (result ");
+            declaration.template(var scratch, wasm);
+            declaration.punctuate(var scratch, ')');
             key.append_bytes(var scratch, wasm);
         }
         let key_bytes = key.as_bytes();
-        let declaration_bytes = declaration.as_bytes();
-        result = self.intern_wasm_signature(var r, declaration_bytes, key_bytes);
+        result = self.intern_wasm_signature_fragment(var r, declaration, key_bytes);
     }
     return result;
 }
@@ -864,12 +857,18 @@ fn (var self: Emitter) intern_wasm_signature(
     declaration: []u8,
     key: []u8
 ) -> i64 {
+    let fragment = wasm_template(var r, declaration);
+    return self.intern_wasm_signature_fragment(var r, fragment, key);
+}
+
+fn (var self: Emitter) intern_wasm_signature_fragment(var r: mem::Region, declaration: WasmFragment, key: []u8) -> i64 {
     if self.signature_index.get(key) |known| {
         return known;
     }
     let position = self.signatures.len();
     let _ = self.signature_index.put(var r, key, position);
-    let copied = string::from_bytes(var r, declaration);
+    var copied = wasm_fragment(var r);
+    copied.append(var r, declaration);
     self.signatures.push(var r, move copied);
     return position;
 }
@@ -878,26 +877,26 @@ fn (var self: Emitter) write_function_table(var r: mem::Region, module: ir::Modu
     let count = self.signatures.len();
     var index = 0;
     while index < count {
-        var copied = string::new(var r);
+        var copied = wasm_fragment(var r);
         if self.signatures.at(index) |declaration| {
-            copied.append_string(var r, declaration);
+            copied.append(var r, declaration);
         }
-        self.line2(var r, "  (type $sig%d (func%s))", Arg::Int(index), Arg::Owned(move copied));
+        self.line2(var r, "  (type $sig%d (func%s))", Arg::Int(index), Arg::Fragment(move copied));
         index = index + 1;
     }
     if self.table.len() == 0 {
         return;
     }
     self.line1(var r, "  (table %d funcref)", Arg::Int(self.table.len()));
-    var elem = string::from_bytes(var r, "  (elem (i32.const 0)");
+    var elem = wasm_template(var r, "  (elem (i32.const 0)");
     index = 0;
     while self.table.get(index) |name| {
         index = index + 1;
-        elem.append_bytes(var r, " $");
-        elem.append_string(var r, ir::name_text(module.names, name));
+        elem.template(var r, " $");
+        elem.append_word_string(var r, ir::name_text(module.names, name));
     }
-    elem.append_byte(var r, ')');
-    self.line1(var r, "%s", Arg::Owned(move elem));
+    elem.punctuate(var r, ')');
+    self.line1(var r, "%s", Arg::Fragment(move elem));
     return;
 }
 
@@ -956,11 +955,11 @@ fn (var self: Emitter) write_header(var r: mem::Region, module: ir::Module) -> v
         let format =
             \\  (data (i32.const %d) "%s")
         ;
-        self.line2(var r, format, Arg::Int(offset), Arg::Owned(move text));
+        self.line2(var r, format, Arg::Int(offset), Arg::Quoted(move text));
     }
     self.write_main_error_table(var r, module);
     self.write_tables(var r, module);
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -969,7 +968,7 @@ fn (self: Emitter) append_data_literal(var r: mem::Region, var out: string::Stri
     let bytes = retained.as_bytes();
     let found = self.data_ref(bytes);
     if mem::equal_bytes(bytes, "newline") {
-        out.append_bytes(var r, "\0a");
+        out.append_byte(var r, '\n');
         return found.offset;
     }
     if mem::equal_bytes(bytes, "true") or mem::equal_bytes(bytes, "false") {
@@ -977,24 +976,15 @@ fn (self: Emitter) append_data_literal(var r: mem::Region, var out: string::Stri
         return found.offset;
     }
     if panic_data_text(bytes) |text| {
-        append_string_bytes(var r, var out, text);
+        out.append_bytes(var r, text);
         return found.offset;
     }
     if mem::starts_with(bytes, error_name_data_prefix()) {
         let prefix = mem::len(error_name_data_prefix());
-        append_string_bytes(
-            var r,
-            var out,
-            bytes[prefix..mem::len(bytes)]
-        );
+        out.append_bytes(var r, bytes[prefix..mem::len(bytes)]);
         return found.offset;
     }
-    region scratch(r) {
-        var unquoted = string::new(var scratch);
-        append_unquoted(var scratch, var unquoted, bytes);
-        let unquoted_bytes = unquoted.as_bytes();
-        append_string_bytes(var r, var out, unquoted_bytes);
-    }
+    append_unquoted(var r, var out, bytes);
     return found.offset;
 }
 
@@ -1099,7 +1089,7 @@ fn (var self: Emitter) write_bswap_helpers(var r: mem::Region) -> void {
     self.line(var r, "        (i32.and (i32.shr_u (local.get $x) (i32.const 8)) (i32.const 65280))");
     self.line(var r, "        (i32.shr_u (local.get $x) (i32.const 24))))");
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     self.line(var r, "  (func $__kizu_bswap_u64 (param $v i64) (result i64)");
     self.line(var r, "    (local $x i64)");
     self.line(var r, "    (local.set $x");
@@ -1112,7 +1102,7 @@ fn (var self: Emitter) write_bswap_helpers(var r: mem::Region) -> void {
     self.line(var r, "        (i64.and (i64.shr_u (local.get $x) (i64.const 16)) (i64.const 281470681808895))))");
     self.line(var r, "    (i64.rotl (local.get $x) (i64.const 32))");
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1139,7 +1129,7 @@ fn (var self: Emitter) write_mul_wide_helper(var r: mem::Region) -> void {
     self.line(var r, "      (i64.shr_u (local.get $p10) (i64.const 32)))");
     self.line(var r, "      (i64.shr_u (local.get $mid) (i64.const 32))))");
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1154,7 +1144,7 @@ fn (var self: Emitter) write_add_carry_helper(var r: mem::Region) -> void {
     self.line(var r, "      (i64.lt_u (local.get $s1) (local.get $a))");
     self.line(var r, "      (i64.lt_u (local.get $s2) (local.get $s1)))))");
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1169,7 +1159,7 @@ fn (var self: Emitter) write_sub_borrow_helper(var r: mem::Region) -> void {
     self.line(var r, "      (i64.lt_u (local.get $a) (local.get $b))");
     self.line(var r, "      (i64.lt_u (local.get $d1) (local.get $c)))))");
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1185,7 +1175,7 @@ fn (var self: Emitter) write_stack_alloc_helper(var r: mem::Region) -> void {
     self.line(var r, "    (global.set $__stack_pointer (local.get $base))");
     self.line(var r, "    (local.get $base)");
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1195,7 +1185,7 @@ fn (var self: Emitter) write_bytes_helper(var r: mem::Region) -> void {
         self.line(var r, "    (drop (call $__kizu_write");
         self.line(var r, "      (local.get $fd) (local.get $ptr) (local.get $len)))");
         self.line(var r, "  )");
-        self.out.append_byte(var r, '\n');
+        self.out.marker(var r, WasmPartKind::Gap);
         return;
     }
     let scratch = scratch_offset();
@@ -1215,7 +1205,7 @@ fn (var self: Emitter) write_bytes_helper(var r: mem::Region) -> void {
     self.line(var r, "      (local.set $len (i32.sub (local.get $len) (local.get $written)))");
     self.line(var r, "      (br $write))");
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1229,7 +1219,7 @@ fn (var self: Emitter) write_line_helper(var r: mem::Region) -> void {
         Arg::Int(newline.offset)
     );
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1258,7 +1248,7 @@ fn (var self: Emitter) write_int_value_helper(var r: mem::Region) -> void {
         Arg::Int(int_buffer_end())
     );
     self.line(var r, "  )");
-    self.out.append_byte(var r, '\n');
+    self.out.marker(var r, WasmPartKind::Gap);
     return;
 }
 
@@ -1311,13 +1301,14 @@ fn (var self: Emitter) write_function(
         if self.register_frame_values(var r, module, node) |failed| {
             return self.wrap(var r, "wasm error: function `%s`", Arg::Str(symbol), move failed);
         }
-        var params = string::new(var fn_scratch);
+        var params = wasm_fragment(var fn_scratch);
         self.append_function_params(var r, module, node, var params);
-        var result = string::new(var fn_scratch);
+        var result = wasm_fragment(var fn_scratch);
         self.append_function_result(var r, module, node, var result);
         self.line3(var r, "  (func $%s %s%s",
-            Arg::Str(symbol), Arg::Owned(move params), Arg::Owned(move result));
-        let locals_insert_pos = self.out.len();
+            Arg::Str(symbol), Arg::Fragment(move params), Arg::Fragment(move result));
+        let locals_insert_pos = self.out.parts.len();
+        let locals_text_pos = self.out.text.len();
         if self.frame_size > 0 {
             let frame_size_arg_2 = self.frame_size;
             let name = self.names.at(symbol);
@@ -1339,11 +1330,12 @@ fn (var self: Emitter) write_function(
             !self.is_memory_type(var r, module, node.return_type)) or self.current_multi_value {
             self.line(var r, "    (unreachable)");
         }
-        var saved_body = string::new(var fn_scratch);
-        with self.out.as_bytes() |out_bytes| {
-            saved_body.append_bytes(var fn_scratch, out_bytes[locals_insert_pos..mem::len(out_bytes)]);
+        var saved_body = wasm_fragment(var fn_scratch);
+        saved_body.append_range(var fn_scratch, self.out, locals_insert_pos, self.out.parts.len());
+        while self.out.parts.len() > locals_insert_pos {
+            let _ = self.out.parts.pop();
         }
-        self.out.truncate(locals_insert_pos) catch return self.fail0(var r, "wasm error: function buffer truncate failed");
+        self.out.text.truncate(locals_text_pos) catch return self.fail0(var r, "wasm error: invalid local declaration position");
         self.write_used_locals(var r);
         self.write_swap_locals(var r, module, node);
         self.write_option_payload_decls(var r, module, node);
@@ -1354,9 +1346,9 @@ fn (var self: Emitter) write_function(
         if self.frame_size > 0 {
             self.line(var r, "    (local $__kizu_frame i32)");
         }
-        self.out.append_string(var r, saved_body);
+        self.out.append(var r, saved_body);
         self.line(var r, "  )");
-        self.out.append_byte(var r, '\n');
+        self.out.marker(var r, WasmPartKind::Gap);
     }
     return null;
 }
@@ -1381,11 +1373,11 @@ fn (var self: Emitter) append_function_params(
     var r: mem::Region,
     module: ir::Module,
     node: ir::FunctionNode,
-    var out: string::String
+    var out: WasmFragment
 ) -> void {
     var wrote = false;
     if self.is_memory_type(var r, module, node.return_type) and !self.current_multi_value {
-        out.append_bytes(var r, "(param $__kizu_result i32)");
+        out.template(var r, "(param $__kizu_result i32)");
         let result_param = self.names.intern(var r, "$__kizu_result");
         self.register_param_local(var r, result_param);
         wrote = true;
@@ -1394,18 +1386,18 @@ fn (var self: Emitter) append_function_params(
     while node.params.get(index) |param| {
         index = index + 1;
         if wrote {
-            out.append_bytes(var r, " ");
+            out.template(var r, " ");
         }
         wrote = true;
         let name_retained = ir::name_text(module.names, param.name);
         let name_bytes = name_retained.as_bytes();
         let param_sym = self.symbol_name_of(var r, name_bytes);
         self.register_param_local(var r, param_sym);
-        out.append_bytes(var r, "(param ");
-        append_symbol_name(var r, var out, name_bytes);
-        out.append_bytes(var r, " ");
-        out.append_bytes(var r, wasm_type(module, param.type_name));
-        out.append_bytes(var r, ")");
+        out.template(var r, "(param ");
+        out.reference(var r, param_sym);
+        out.template(var r, " ");
+        out.template(var r, wasm_type(module, param.type_name));
+        out.template(var r, ")");
         let expr = self.local_expr(var r, name_bytes);
         self.set_value(var r, module, param.value(), expr);
     }
@@ -1416,25 +1408,25 @@ fn (var self: Emitter) append_function_result(
     var r: mem::Region,
     module: ir::Module,
     node: ir::FunctionNode,
-    var out: string::String
+    var out: WasmFragment
 ) -> void {
     if self.uses_multi_value_return(var r, module, node) |shape| {
-        out.append_bytes(var r, " (result ");
-        self.names.append_to(var r, var out, shape.type0);
+        out.template(var r, " (result ");
+        out.reference(var r, shape.type0);
         if shape.count == 2 {
-            out.append_byte(var r, ' ');
-            self.names.append_to(var r, var out, shape.type1);
+            out.punctuate(var r, ' ');
+            out.reference(var r, shape.type1);
         }
-        out.append_byte(var r, ')');
+        out.punctuate(var r, ')');
         return;
     }
     let typ = node.return_type;
     if module.names.is(typ, "void") or self.is_memory_type(var r, module, typ) {
         return;
     }
-    out.append_bytes(var r, " (result ");
-    out.append_bytes(var r, wasm_type(module, typ));
-    out.append_bytes(var r, ")");
+    out.template(var r, " (result ");
+    out.template(var r, wasm_type(module, typ));
+    out.template(var r, ")");
     return;
 }
 
@@ -1457,12 +1449,12 @@ fn (var self: Emitter) set_value(
 }
 
 fn (var self: Emitter) build_tee_expr(var r: mem::Region, local: Sym, expr: Sym) -> Sym {
-    var out = string::from_bytes(var r, "(local.tee ");
-    self.names.append_to(var r, var out, local);
-    out.append_byte(var r, ' ');
-    self.names.append_to(var r, var out, expr);
-    out.append_byte(var r, ')');
-    return self.names.intern_owned(var r, move out);
+    var out = wasm_template(var r, "(local.tee ");
+    out.reference(var r, local);
+    out.punctuate(var r, ' ');
+    out.reference(var r, expr);
+    out.punctuate(var r, ')');
+    return self.names.intern_fragment(var r, move out);
 }
 
 fn (var self: Emitter) peek_value_of(var r: mem::Region, module: ir::Module, value: ir::Value) -> ValueInfo {
