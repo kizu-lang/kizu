@@ -58,7 +58,9 @@ def example_cases():
             metadata = metadata[:metadata.index("output:")]
         bindings = [line.removeprefix("env: ") for line in metadata if line.startswith("env: ")]
         dirs = [line.removeprefix("dir: ") for line in metadata if line.startswith("dir: ")]
-        yield package or source, args[1:], bindings, dirs, directive == "run-fails"
+        features = [line for line in metadata if line.startswith("features:")]
+        wasm_opt = any("wasm-opt" in line.split()[1:] for line in features)
+        yield package or source, args[1:], bindings, dirs, directive == "run-fails", wasm_opt
 
 
 def run(command, env, timeout=60):
@@ -91,7 +93,7 @@ def exit_status(result):
 
 
 def check_case(kizu, work, case, env, generated_cases=None):
-    source, args, bindings, dirs, must_fail = case
+    source, args, bindings, dirs, must_fail, wasm_opt = case
     if source in TARGET_SPECIFIC:
         return "SKIP", TARGET_SPECIFIC[source]
     wat = work / "program.wat"
@@ -114,6 +116,18 @@ def check_case(kizu, work, case, env, generated_cases=None):
         wasi = run([*wasi_command, wat, *args], build_env)
         if generated_cases is not None and len(wasi.stdout.splitlines()) != 2 * generated_cases:
             return "FAIL", f"WASI did not report {generated_cases} cases (exit {wasi.returncode})\n{wasi.stderr!r}"
+        if wasm_opt:
+            result = run([kizu, "build", "--target", "wasm32-wasi", "--opt", source], build_env)
+            if result.returncode:
+                return "FAIL", f"WASI opt build failed\n{result.stderr.decode(errors='replace')}"
+            wat.write_bytes(result.stdout)
+            optimized = run([*wasi_command, wat, *args], build_env)
+            if (optimized.returncode, optimized.stdout, optimized.stderr) != (
+                wasi.returncode, wasi.stdout, wasi.stderr
+            ):
+                return "FAIL", (f"WASI opt result differs (default {wasi.returncode}, opt {optimized.returncode})"
+                                f"\ndefault stdout: {wasi.stdout!r}\nopt stdout: {optimized.stdout!r}"
+                                f"\ndefault stderr: {wasi.stderr!r}\nopt stderr: {optimized.stderr!r}")
         native_env = build_env | dict(binding.split("=", 1) for binding in bindings)
         for variant, flags in (
             ("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])
@@ -218,7 +232,7 @@ def main():
                 env=env, check=True, timeout=60,
             )
             result, detail = check_case(
-                kizu, work / "run", (program, [], [], [], False), env, args.cases
+                kizu, work / "run", (program, [], [], [], False, False), env, args.cases
             )
             label = f"generated seed {args.seed}, {args.cases} cases"
             if result != "MATCH":
