@@ -1,13 +1,35 @@
 import std::array;
 import std::mem;
 
-struct LoopSplit {
-    header: i64,
+struct LoopSplitItem {
     value: i64,
     reg: i64,
+    slot: i64,
+    recipe: MInst,
+    written: bool,
+    load_entry: bool,
+    store_exit: bool,
     restore: i64,
-    calls: array::Array<i64>,
+    needs_restore: bool,
+}
+
+struct LoopSplitGroup {
+    header: i64,
+    depth: i64,
+    score: i64,
     members: array::Array<bool>,
+    calls: array::Array<i64>,
+    items: array::Array<LoopSplitItem>,
+}
+
+struct LoopSplitCand {
+    value: i64,
+    slot: i64,
+    score: i64,
+    written: bool,
+    live_in: bool,
+    live_out: bool,
+    on_backedge: bool,
 }
 
 fn split_register(phys: array::Array<i64>, reg: i64) -> i64 {
@@ -17,21 +39,32 @@ fn split_register(phys: array::Array<i64>, reg: i64) -> i64 {
     return reg;
 }
 
-fn split_register_bit(phys: array::Array<i64>, reg: i64, arch: Arch) -> i64 {
+fn split_register_bit(phys: array::Array<i64>, reg: i64, arch: Arch, last_saved: i64) -> i64 {
     let assigned = split_register(phys, reg);
-    if split_caller_register(assigned, arch) or (assigned >= callee_saved_first() and assigned <= callee_saved_last(arch)) {
+    if assigned >= 0 and assigned < arg_regs(arch) {
+        return 1 << assigned;
+    }
+    if !is_x86(arch) and assigned >= caller_saved_first() and assigned <= caller_saved_last(arch) {
+        return 1 << assigned;
+    }
+    if assigned >= callee_saved_first() and assigned <= last_saved {
         return 1 << assigned;
     }
     return 0;
 }
 
 fn split_caller_register(reg: i64, arch: Arch) -> bool {
-    return arch == Arch::Amd64 and (reg == 4 or reg == 5);
+    if reg >= 0 and reg < arg_regs(arch) {
+        return true;
+    }
+    return !is_x86(arch) and reg >= caller_saved_first() and reg <= caller_saved_last(arch);
 }
 
-fn split_candidate(slot: i64, recipe: MInst) -> bool {
-    return slot >= 0 or (slot == -2 and recipe.op == MOp::MovImm and
-        (recipe.imm < -2147483648 or recipe.imm > 2147483647));
+fn split_candidate(slot: i64, recipe: MInst, arch: Arch) -> bool {
+    if slot >= 0 {
+        return true;
+    }
+    return slot == -2 and recipe.op == MOp::MovImm and is_wide_loop_imm(arch, recipe.imm);
 }
 
 fn split_recipe_cost(recipe: MInst, arch: Arch) -> i64 {
@@ -44,28 +77,129 @@ fn split_recipe_cost(recipe: MInst, arch: Arch) -> i64 {
     return 1;
 }
 
-fn plan_loop_split(var mem_r: mem::Region, func: MFunction, arch: Arch, depth: array::Array<i64>, phys: array::Array<i64>, spill: array::Array<i64>, remat: array::Array<MInst>, used: array::Array<bool>, block_first: array::Array<i64>, dead: array::Array<bool>) -> ?LoopSplit {
+fn split_vreg_live_in(global_of: array::Array<i64>, live_in: array::Array<i64>, words: i64, v: i64, b: i64) -> bool {
+    let g = global_of.get_or_panic(v);
+    if g < 0 or words <= 0 {
+        return false;
+    }
+    return (live_in.get_or_panic(b * words + (g / 64)) & (1 << (g & 63))) != 0;
+}
+
+fn split_live_phys_mask(
+    vreg_of: array::Array<i64>,
+    live_in: array::Array<i64>,
+    words: i64,
+    phys: array::Array<i64>,
+    arch: Arch,
+    last_saved: i64,
+    b: i64
+) -> i64 {
+    var mask = 0;
+    if words <= 0 {
+        return 0;
+    }
+    let base = b * words;
+    for 0..words |w| {
+        let bits = live_in.get_or_panic(base + w);
+        if bits == 0 {
+            continue;
+        }
+        for 0..64 |bit| {
+            if (bits & (1 << bit)) != 0 {
+                let g = 64 * w + bit;
+                if g < vreg_of.len() {
+                    let v = vreg_of.get_or_panic(g);
+                    let r = phys.get_or_panic(v);
+                    if r >= 0 {
+                        mask = mask | split_register_bit(phys, r, arch, last_saved);
+                    }
+                }
+            }
+        }
+    }
+    return mask;
+}
+
+fn split_pick_free_reg(free: i64, live_phys: i64, arch: Arch, last_saved: i64) -> i64 {
+    for 0..2 |pass| {
+        let want_dead = pass == 0;
+        for 0..arg_regs(arch) |r| {
+            let bit = 1 << r;
+            if (free & bit) != 0 and (((live_phys & bit) == 0) == want_dead) {
+                return r;
+            }
+        }
+        if !is_x86(arch) {
+            for caller_saved_first()..caller_saved_last(arch) + 1 |r| {
+                let bit = 1 << r;
+                if (free & bit) != 0 and (((live_phys & bit) == 0) == want_dead) {
+                    return r;
+                }
+            }
+        }
+        for callee_saved_first()..last_saved + 1 |r| {
+            let bit = 1 << r;
+            if (free & bit) != 0 and (((live_phys & bit) == 0) == want_dead) {
+                return r;
+            }
+        }
+    }
+    return -1;
+}
+
+fn plan_loop_splits(
+    var mem_r: mem::Region,
+    func: MFunction,
+    arch: Arch,
+    last_saved: i64,
+    depth: array::Array<i64>,
+    phys: array::Array<i64>,
+    spill: array::Array<i64>,
+    remat: array::Array<MInst>,
+    float: array::Array<bool>,
+    used: array::Array<bool>,
+    block_first: array::Array<i64>,
+    dead: array::Array<bool>,
+    ranges: Ranges,
+    global_of: array::Array<i64>,
+    vreg_of: array::Array<i64>,
+    live_in: array::Array<i64>,
+    words: i64,
+    enabled: bool
+) -> array::Array<LoopSplitGroup> {
+    var groups = array::new<LoopSplitGroup>(var mem_r);
+    if !enabled {
+        return move groups;
+    }
     let has_wide = func.wide_regs.len() > 0;
-    var candidate = false;
+    var has_candidate = false;
     for 0..spill.len() |v| {
-        if (!has_wide or !is_wide(func.wide_regs, v + first_vreg())) and
-            split_candidate(spill.get_or_panic(v), remat.get_or_panic(v)) {
-            candidate = true;
+        if !float.get_or_panic(v) and (!has_wide or !is_wide(func.wide_regs, v + first_vreg())) and
+            split_candidate(spill.get_or_panic(v), remat.get_or_panic(v), arch) {
+            has_candidate = true;
             break;
         }
     }
-    if !candidate {
-        return null;
+    if !has_candidate {
+        return move groups;
     }
-    var available = 0;
-    for callee_saved_first()..callee_saved_last(arch) + 1 |reg| {
+    var saved_avail = 0;
+    for callee_saved_first()..last_saved + 1 |reg| {
         if used.get_or_panic(reg) {
-            available = available | (1 << reg);
+            saved_avail = saved_avail | (1 << reg);
         }
     }
-    let callers = if arch == Arch::Amd64 { (1 << 4) | (1 << 5) } else { 0 };
-    if (available | callers) == 0 {
-        return null;
+    var all_callers = 0;
+    for 0..arg_regs(arch) |r| {
+        all_callers = all_callers | (1 << r);
+    }
+    if !is_x86(arch) {
+        for caller_saved_first()..caller_saved_last(arch) + 1 |r| {
+            all_callers = all_callers | (1 << r);
+        }
+    }
+    if (saved_avail | all_callers) == 0 {
+        return move groups;
     }
     let nb = func.blocks.len();
     var has_loop = false;
@@ -76,42 +210,30 @@ fn plan_loop_split(var mem_r: mem::Region, func: MFunction, arch: Arch, depth: a
         }
     }
     if !has_loop {
-        return null;
+        return move groups;
     }
     var order = array::new<i64>(var mem_r);
     reverse_postorder(var mem_r, func, var order);
     var place = array::new<i64>(var mem_r);
     var in_loop = array::new<bool>(var mem_r);
+    var block_borrowed = array::new<i64>(var mem_r);
     for 0..nb |_b| {
         place.push(var mem_r, -1);
         in_loop.push(var mem_r, false);
+        block_borrowed.push(var mem_r, 0);
     }
     for 0..order.len() |i| {
         place[order.get_or_panic(i)] = i;
     }
     if !has_rpo_backedge(func, order, place) {
-        return null;
+        return move groups;
     }
     var pred_start = array::new<i64>(var mem_r);
     var preds = array::new<i64>(var mem_r);
     var idom = array::new<i64>(var mem_r);
     compute_idom_and_preds(var mem_r, func, order, place, var pred_start, var preds, var idom);
     let entry = order.get_or_panic(0);
-    var latches = array::new<i64>(var mem_r);
-    var stack = array::new<i64>(var mem_r);
-    var reads_buf = array::new<i64>(var mem_r);
-    var defs_buf = array::new<i64>(var mem_r);
-    var calls = array::new<i64>(var mem_r);
-    var written = array::new<i64>(var mem_r);
-    var costs = array::new<i64>(var mem_r);
-    for 0..spill.len() |_v| { written.push(var mem_r, -1); costs.push(var mem_r, 0); }
-    var touched = array::new<i64>(var mem_r);
-    var best = LoopSplit { header: -1, value: -1, reg: -1, restore: -1, calls: array::new<i64>(var mem_r), members: array::new<bool>(var mem_r) };
-    for 0..nb |_b| {
-        best.members.push(var mem_r, false);
-    }
-    var best_score = 0;
-    var best_spilled = false;
+    var headers = array::new<i64>(var mem_r);
     for 1..order.len() |pos| {
         let header = order.get_or_panic(pos);
         if depth.get_or_panic(header) == 0 {
@@ -125,19 +247,83 @@ fn plan_loop_split(var mem_r: mem::Region, func: MFunction, arch: Arch, depth: a
                 break;
             }
         }
-        if !backedge {
-            continue;
+        if backedge {
+            headers.push(var mem_r, header);
         }
+    }
+    if headers.len() == 0 {
+        return move groups;
+    }
+    for 1..headers.len() |i| {
+        let h = headers.get_or_panic(i);
+        let d = depth.get_or_panic(h);
+        var j = i - 1;
+        while j >= 0 and depth.get_or_panic(headers.get_or_panic(j)) < d {
+            headers[j + 1] = headers.get_or_panic(j);
+            j = j - 1;
+        }
+        headers[j + 1] = h;
+    }
+    let nv = spill.len();
+    let ns = func.slots.len();
+    var latches = array::new<i64>(var mem_r);
+    var stack = array::new<i64>(var mem_r);
+    var reads_buf = array::new<i64>(var mem_r);
+    var defs_buf = array::new<i64>(var mem_r);
+    var calls = array::new<i64>(var mem_r);
+    var read_counts = array::new<i64>(var mem_r);
+    var write_counts = array::new<i64>(var mem_r);
+    var costs = array::new<i64>(var mem_r);
+    var backedge_touch = array::new<bool>(var mem_r);
+    for 0..nv |_v| {
+        read_counts.push(var mem_r, 0);
+        write_counts.push(var mem_r, 0);
+        costs.push(var mem_r, 0);
+        backedge_touch.push(var mem_r, false);
+    }
+    var slot_owner = array::new<i64>(var mem_r);
+    for 0..ns |_s| {
+        slot_owner.push(var mem_r, -1);
+    }
+    var val_claimed = array::new<bool>(var mem_r);
+    for 0..nv |_v| {
+        val_claimed.push(var mem_r, false);
+    }
+    var touched = array::new<i64>(var mem_r);
+    var touched_slots = array::new<i64>(var mem_r);
+    var cands = array::new<LoopSplitCand>(var mem_r);
+    for 0..headers.len() |hi| {
+        let header = headers.get_or_panic(hi);
         collect_loop(var mem_r, header, nb, entry, place, idom, pred_start, preds, var in_loop, var latches, var stack);
         if in_loop.get_or_panic(entry) {
             continue;
         }
-        var free = available | callers;
-        calls.clear(mem::page_allocator());
-        for 0..touched.len() |i| { costs[touched.get_or_panic(i)] = 0; }
+        var inner_borrowed = 0;
+        for 0..nb |b| {
+            if in_loop.get_or_panic(b) {
+                inner_borrowed = inner_borrowed | block_borrowed.get_or_panic(b);
+            }
+        }
+        for 0..touched.len() |i| {
+            let v = touched.get_or_panic(i);
+            read_counts[v] = 0;
+            write_counts[v] = 0;
+            costs[v] = 0;
+            backedge_touch[v] = false;
+        }
         touched.clear(mem::page_allocator());
+        for 0..touched_slots.len() |i| {
+            slot_owner[touched_slots.get_or_panic(i)] = -1;
+        }
+        touched_slots.clear(mem::page_allocator());
+        calls.clear(mem::page_allocator());
+        var used_in_loop = 0;
         var valid = true;
         var has_calls = false;
+        var has_hot_call = false;
+        var max_cold_args = 0;
+        var has_div = false;
+        var has_var_shift = false;
         for 0..nb |b| {
             if !in_loop.get_or_panic(b) {
                 continue;
@@ -152,7 +338,32 @@ fn plan_loop_split(var mem_r: mem::Region, func: MFunction, arch: Arch, depth: a
                     break;
                 }
                 let on_backedge = block_dominates_latches(idom, entry, header, b, latches);
-                free = free & ~split_register_bit(phys, block.treg, arch);
+                used_in_loop = used_in_loop | split_register_bit(phys, block.treg, arch, last_saved);
+                if is_vreg(block.treg) {
+                    let v = block.treg - first_vreg();
+                    let sl = spill.get_or_panic(v);
+                    if sl >= 0 and sl < ns {
+                        let prev_owner = slot_owner.get_or_panic(sl);
+                        if prev_owner == -1 {
+                            slot_owner[sl] = v;
+                            touched_slots.push(var mem_r, sl);
+                        } else if prev_owner != v {
+                            slot_owner[sl] = -2;
+                        }
+                    }
+                    if !float.get_or_panic(v) and (!has_wide or !is_wide(func.wide_regs, block.treg)) and
+                        split_candidate(sl, remat.get_or_panic(v), arch) {
+                        if read_counts.get_or_panic(v) == 0 and write_counts.get_or_panic(v) == 0 {
+                            touched.push(var mem_r, v);
+                        }
+                        read_counts[v] = read_counts.get_or_panic(v) + 1;
+                        let w = if on_backedge { 2 } else { 1 };
+                        add_to(var costs, v, w * (if sl >= 0 { 1 } else { split_recipe_cost(remat.get_or_panic(v), arch) }));
+                        if on_backedge {
+                            backedge_touch[v] = true;
+                        }
+                    }
+                }
                 var index = 0;
                 while block.insts.get(index) |inst| {
                     let ignored = dead.get_or_panic(block_first.get_or_panic(b) + index);
@@ -160,100 +371,299 @@ fn plan_loop_split(var mem_r: mem::Region, func: MFunction, arch: Arch, depth: a
                     if ignored {
                         continue;
                     }
+                    if inst.op == MOp::Trap {
+                        valid = false;
+                        break;
+                    }
                     if (inst.op == MOp::Call or inst.op == MOp::CallReg) and !block.ends_with_call_trap(index - 1) {
                         has_calls = true;
                         if on_backedge or depth.get_or_panic(b) > depth.get_or_panic(header) {
-                            free = free & ~callers;
+                            has_hot_call = true;
                         } else {
                             calls.push(var mem_r, block_first.get_or_panic(b) + index - 1);
+                            if inst.imm > max_cold_args {
+                                max_cold_args = inst.imm;
+                            }
                         }
                     }
-                    if inst.op == MOp::Trap or is_vector(inst.op) or is_packed_int(inst.op) or
-                        inst.op == MOp::PackedFBin or inst.op == MOp::PackedFSqrt or
-                        inst.op == MOp::PackedLoadF64 or inst.op == MOp::PackF64 or inst.op == MOp::ExtractF64 {
-                        valid = false;
-                        break;
+                    if inst.op == MOp::SDiv or inst.op == MOp::UDiv {
+                        has_div = true;
+                    }
+                    if inst.op == MOp::Lsl or inst.op == MOp::Lsr or inst.op == MOp::Asr {
+                        has_var_shift = true;
                     }
                     reads(inst, var reads_buf, var mem_r, func.copies);
                     defs(inst, var defs_buf, var mem_r, func.copies);
                     var operand = 0;
                     while reads_buf.get(operand) |reg| {
                         operand = operand + 1;
-                        free = free & ~split_register_bit(phys, reg, arch);
-                        if on_backedge and is_vreg(reg) {
-                            let value = reg - first_vreg();
-                            let slot = spill.get_or_panic(value);
-                            let recipe = remat.get_or_panic(value);
-                            if (!has_wide or !is_wide(func.wide_regs, reg)) and split_candidate(slot, recipe) {
-                                if costs.get_or_panic(value) == 0 {
-                                    touched.push(var mem_r, value);
+                        used_in_loop = used_in_loop | split_register_bit(phys, reg, arch, last_saved);
+                        if is_vreg(reg) {
+                            let v = reg - first_vreg();
+                            let sl = spill.get_or_panic(v);
+                            if sl >= 0 and sl < ns {
+                                let prev_owner = slot_owner.get_or_panic(sl);
+                                if prev_owner == -1 {
+                                    slot_owner[sl] = v;
+                                    touched_slots.push(var mem_r, sl);
+                                } else if prev_owner != v {
+                                    slot_owner[sl] = -2;
                                 }
-                                add_to(var costs, value, if slot >= 0 { 1 } else { split_recipe_cost(recipe, arch) });
+                            }
+                            let recipe = remat.get_or_panic(v);
+                            if !float.get_or_panic(v) and (!has_wide or !is_wide(func.wide_regs, reg)) and
+                                split_candidate(sl, recipe, arch) {
+                                if read_counts.get_or_panic(v) == 0 and write_counts.get_or_panic(v) == 0 {
+                                    touched.push(var mem_r, v);
+                                }
+                                read_counts[v] = read_counts.get_or_panic(v) + 1;
+                                let w = if on_backedge { 2 } else { 1 };
+                                add_to(var costs, v, w * (if sl >= 0 { 1 } else { split_recipe_cost(recipe, arch) }));
+                                if on_backedge {
+                                    backedge_touch[v] = true;
+                                }
                             }
                         }
                     }
                     operand = 0;
                     while defs_buf.get(operand) |reg| {
                         operand = operand + 1;
-                        free = free & ~split_register_bit(phys, reg, arch);
+                        used_in_loop = used_in_loop | split_register_bit(phys, reg, arch, last_saved);
                         if is_vreg(reg) {
-                            written[reg - first_vreg()] = header;
+                            let v = reg - first_vreg();
+                            let sl = spill.get_or_panic(v);
+                            if sl >= 0 and sl < ns {
+                                let prev_owner = slot_owner.get_or_panic(sl);
+                                if prev_owner == -1 {
+                                    slot_owner[sl] = v;
+                                    touched_slots.push(var mem_r, sl);
+                                } else if prev_owner != v {
+                                    slot_owner[sl] = -2;
+                                }
+                            }
+                            if !float.get_or_panic(v) and (!has_wide or !is_wide(func.wide_regs, reg)) and sl >= 0 {
+                                if read_counts.get_or_panic(v) == 0 and write_counts.get_or_panic(v) == 0 {
+                                    touched.push(var mem_r, v);
+                                }
+                                write_counts[v] = write_counts.get_or_panic(v) + 1;
+                                let w = if on_backedge { 2 } else { 1 };
+                                add_to(var costs, v, w);
+                                if on_backedge {
+                                    backedge_touch[v] = true;
+                                }
+                            }
                         }
                     }
                 }
             }
-            if free == 0 or !valid {
+            if !valid {
                 break;
             }
         }
-        if !valid or free == 0 {
+        if !valid or touched.len() == 0 {
             continue;
         }
-        var reg = -1;
-        for callee_saved_first()..callee_saved_last(arch) + 1 |r| {
-            if (free & (1 << r)) != 0 {
-                reg = r;
-                break;
+        var free = saved_avail;
+        if !has_calls {
+            free = free | all_callers;
+        } else if !has_hot_call and arch == Arch::Amd64 and max_cold_args <= 4 {
+            free = free | (1 << 4) | (1 << 5);
+        }
+        if arch == Arch::Amd64 {
+            if has_div {
+                free = free & ~(1 << 2);
+            }
+            if has_var_shift {
+                free = free & ~(1 << 3);
+            }
+        } else if arch == Arch::Amd64Windows {
+            if has_div {
+                free = free & ~(1 << 1);
+            }
+            if has_var_shift {
+                free = free & ~(1 << 0);
             }
         }
-        if reg < 0 {
-            reg = if (free & (1 << 4)) != 0 { 4 } else { 5 };
+        free = free & ~(used_in_loop | inner_borrowed);
+        if free == 0 {
+            continue;
         }
-        for 0..touched.len() |i| {
-            let value = touched.get_or_panic(i);
-            let slot = spill.get_or_panic(value);
-            let spilled = slot >= 0;
-            if spilled and (calls.len() == 0 or written.get_or_panic(value) == header) {
+        let live_phys = split_live_phys_mask(vreg_of, live_in, words, phys, arch, last_saved, header);
+        cands.clear(mem::page_allocator());
+        for 0..touched.len() |ti| {
+            let v = touched.get_or_panic(ti);
+            if val_claimed.get_or_panic(v) {
                 continue;
             }
-            if !spilled and has_calls {
-                continue;
-            }
-            let score = costs.get_or_panic(value) * (1 << min(depth.get_or_panic(header), 4));
-            if score < 4 or (spilled == best_spilled and score <= best_score) or
-                (spilled and best_score > 0 and !best_spilled) {
-                continue;
-            }
-            best_score = score;
-            best_spilled = spilled;
-            best.header = header;
-            best.value = value;
-            best.reg = reg;
-            best.calls.clear(mem::page_allocator());
-            if split_caller_register(reg, arch) {
-                for 0..calls.len() |c| {
-                    best.calls.push(var mem_r, calls.get_or_panic(c));
+            let sl = spill.get_or_panic(v);
+            let written = write_counts.get_or_panic(v) > 0;
+            if sl >= 0 {
+                if sl >= ns or slot_owner.get_or_panic(sl) != v {
+                    continue;
+                }
+            } else {
+                if written or has_calls {
+                    continue;
                 }
             }
-            for 0..nb |b| {
-                best.members[b] = in_loop.get_or_panic(b);
+            let v_live_in = split_vreg_live_in(global_of, live_in, words, v, header);
+            var v_live_out = false;
+            if sl >= 0 and written {
+                for 0..nb |b| {
+                    if !in_loop.get_or_panic(b) {
+                        continue;
+                    }
+                    for 0..2 |edge| {
+                        let dest = func.successor(b, edge);
+                        if dest >= 0 and dest < nb and !in_loop.get_or_panic(dest) {
+                            if split_vreg_live_in(global_of, live_in, words, v, dest) {
+                                v_live_out = true;
+                                break;
+                            }
+                        }
+                    }
+                    if v_live_out {
+                        break;
+                    }
+                }
+            }
+            let touches = read_counts.get_or_panic(v) + write_counts.get_or_panic(v);
+            if sl < 0 and !backedge_touch.get_or_panic(v) {
+                continue;
+            }
+            if touches < 2 and !backedge_touch.get_or_panic(v) {
+                if written or sl < 0 or (free & ~live_phys) == 0 {
+                    continue;
+                }
+            }
+            let score = costs.get_or_panic(v) * (1 << min(depth.get_or_panic(header), 4));
+            if score < 2 {
+                continue;
+            }
+            cands.push(var mem_r, LoopSplitCand {
+                value: v,
+                slot: sl,
+                score: score,
+                written: written,
+                live_in: v_live_in,
+                live_out: v_live_out,
+                on_backedge: backedge_touch.get_or_panic(v)
+            });
+        }
+        if cands.len() == 0 {
+            continue;
+        }
+        for 1..cands.len() |i| {
+            let cur = cands.get_or_panic(i);
+            var j = i - 1;
+            while j >= 0 and cands.get_or_panic(j).score < cur.score {
+                cands[j + 1] = cands.get_or_panic(j);
+                j = j - 1;
+            }
+            cands[j + 1] = cur;
+        }
+        var items = array::new<LoopSplitItem>(var mem_r);
+        var group_score = 0;
+        var borrowed_regs = 0;
+        var ci = 0;
+        while cands.get(ci) |cand| {
+            ci = ci + 1;
+            var reg = -1;
+            var reuse_existing = false;
+            if cand.slot >= 0 and !cand.live_in and !cand.live_out {
+                var ii = 0;
+                while items.get(ii) |existing| {
+                    ii = ii + 1;
+                    if existing.load_entry or existing.store_exit {
+                        continue;
+                    }
+                    let try_reg = existing.reg;
+                    var conflict = false;
+                    var kk = 0;
+                    while items.get(kk) |other| {
+                        kk = kk + 1;
+                        if other.reg == try_reg and (other.load_entry or other.store_exit or ranges.intersect(cand.value, other.value)) {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                    if !conflict {
+                        reg = try_reg;
+                        reuse_existing = true;
+                        break;
+                    }
+                }
+            }
+            if reg < 0 {
+                if borrowed_regs >= 6 {
+                    continue;
+                }
+                let avail_for_cand = if cand.slot < 0 and has_calls { free & saved_avail } else { free };
+                let dead_only = !cand.on_backedge and (read_counts.get_or_panic(cand.value) + write_counts.get_or_panic(cand.value)) < 2;
+                let filtered = if dead_only { avail_for_cand & ~live_phys } else { avail_for_cand };
+                reg = split_pick_free_reg(filtered, live_phys, arch, last_saved);
+                if reg < 0 {
+                    continue;
+                }
+                if cand.slot < 0 and split_caller_register(reg, arch) and has_calls {
+                    continue;
+                }
+                free = free & ~(1 << reg);
+                borrowed_regs = borrowed_regs + 1;
+            }
+            let reg_live = (live_phys & (1 << reg)) != 0;
+            var recipe = remat.get_or_panic(cand.value);
+            if cand.slot >= 0 {
+                recipe = spill_load(reg, cand.slot);
+            }
+            let load_entry = cand.slot < 0 or cand.live_in;
+            let store_exit = cand.slot >= 0 and cand.written and cand.live_out;
+            items.push(var mem_r, LoopSplitItem {
+                value: cand.value,
+                reg: reg,
+                slot: cand.slot,
+                recipe: recipe,
+                written: cand.written,
+                load_entry: load_entry,
+                store_exit: store_exit,
+                restore: -1,
+                needs_restore: !reuse_existing and reg_live
+            });
+            group_score = group_score + cand.score;
+        }
+        if items.len() == 0 {
+            continue;
+        }
+        var used_here = 0;
+        for 0..items.len() |ii| {
+            let it = items.get_or_panic(ii);
+            used_here = used_here | (1 << it.reg);
+            val_claimed[it.value] = true;
+        }
+        var members = array::new<bool>(var mem_r);
+        for 0..nb |b| {
+            let m = in_loop.get_or_panic(b);
+            members.push(var mem_r, m);
+            if m {
+                block_borrowed[b] = block_borrowed.get_or_panic(b) | used_here;
             }
         }
+        var group_calls = array::new<i64>(var mem_r);
+        if has_calls {
+            for 0..calls.len() |k| {
+                group_calls.push(var mem_r, calls.get_or_panic(k));
+            }
+        }
+        groups.push(var mem_r, LoopSplitGroup {
+            header: header,
+            depth: depth.get_or_panic(header),
+            score: group_score,
+            members: move members,
+            calls: move group_calls,
+            items: move items
+        });
     }
-    if best_score == 0 {
-        return null;
-    }
-    return move best;
+    return move groups;
 }
 
 fn split_exit_needs_restore(var mem_r: mem::Region, func: MFunction, dest: i64, reg: i64, var operands: array::Array<i64>) -> bool {
@@ -281,170 +691,156 @@ fn split_exit_needs_restore(var mem_r: mem::Region, func: MFunction, dest: i64, 
     return true;
 }
 
-fn split_stub_target(var mem_r: mem::Region, func: MFunction, split: LoopSplit, non_member_pred: array::Array<bool>, dest: i64, var operands: array::Array<i64>) -> i64 {
-    let nb = split.members.len();
-    if dest < 0 or dest >= nb or split.members.get_or_panic(dest) or non_member_pred.get_or_panic(dest) {
-        return -1;
-    }
-    if func.blocks.at(dest) |block| {
-        if block.term != Term::Jump or block.succ0 < 0 or block.succ0 >= nb or
-            block.succ0 == dest or split.members.get_or_panic(block.succ0) {
-            return -1;
-        }
-        var index = 0;
-        while block.insts.get(index) |inst| {
-            index = index + 1;
-            if inst.op == MOp::Call or inst.op == MOp::CallReg or inst.op == MOp::Trap {
-                return -1;
-            }
-            reads(inst, var operands, var mem_r, func.copies);
-            var operand = 0;
-            while operands.get(operand) |value| {
-                operand = operand + 1;
-                if value == split.reg {
-                    return -1;
-                }
-            }
-            defs(inst, var operands, var mem_r, func.copies);
-            operand = 0;
-            while operands.get(operand) |value| {
-                operand = operand + 1;
-                if value == split.reg {
-                    return -1;
-                }
-            }
-        }
-        return block.succ0;
-    }
-    return -1;
+fn split_group_is_member(group: LoopSplitGroup, b: i64) -> bool {
+    return b >= 0 and b < group.members.len() and group.members.get_or_panic(b);
 }
 
-fn insert_split_edges(var mem_r: mem::Region, var func: MFunction, var order: array::Array<i64>, split: LoopSplit, recipe: MInst) -> void {
-    let nb = split.members.len();
-    var restore_blocks = array::new<i64>(var mem_r);
-    var non_member_pred = array::new<bool>(var mem_r);
-    var stub_deferred = array::new<bool>(var mem_r);
-    var loaded = array::new<MInst>(var mem_r);
-    append_spill_load(var mem_r, var loaded, split.reg, split.restore);
-    let reload = loaded.get_or_panic(0);
-    for 0..nb |b| {
-        restore_blocks.push(var mem_r, -1);
-        non_member_pred.push(var mem_r, b == 0);
-        stub_deferred.push(var mem_r, false);
-    }
-    for 0..nb |b| {
-        if split.members.get_or_panic(b) {
-            continue;
+fn emit_split_entry_ops(var mem_r: mem::Region, var func: MFunction, target_block: i64, group: LoopSplitGroup) -> void {
+    var ii = 0;
+    while group.items.get(ii) |item| {
+        ii = ii + 1;
+        if item.needs_restore and item.restore >= 0 {
+            func.emit(var mem_r, target_block, spill_store(item.reg, item.restore));
         }
-        for 0..2 |edge| {
-            let dest = func.successor(b, edge);
-            if dest >= 0 and dest < nb {
-                non_member_pred[dest] = true;
+    }
+    ii = 0;
+    while group.items.get(ii) |item| {
+        ii = ii + 1;
+        if item.load_entry {
+            var init = item.recipe;
+            init.rd = item.reg;
+            func.emit(var mem_r, target_block, init);
+        }
+    }
+    return;
+}
+
+fn emit_split_exit_ops(
+    var mem_r: mem::Region,
+    var func: MFunction,
+    bridge: i64,
+    dest: i64,
+    orig_dest: i64,
+    group: LoopSplitGroup,
+    global_of: array::Array<i64>,
+    live_in: array::Array<i64>,
+    words: i64,
+    var operands: array::Array<i64>
+) -> bool {
+    var emitted = false;
+    var ii = 0;
+    while group.items.get(ii) |item| {
+        ii = ii + 1;
+        if item.store_exit {
+            let need_wb = orig_dest < 0 or split_vreg_live_in(global_of, live_in, words, item.value, orig_dest);
+            if need_wb {
+                func.emit(var mem_r, bridge, spill_store(item.reg, item.slot));
+                emitted = true;
             }
         }
+    }
+    ii = 0;
+    while group.items.get(ii) |item| {
+        ii = ii + 1;
+        if item.needs_restore and item.restore >= 0 {
+            if split_exit_needs_restore(var mem_r, func, dest, item.reg, var operands) {
+                func.emit(var mem_r, bridge, spill_load(item.reg, item.restore));
+                emitted = true;
+            }
+        }
+    }
+    return emitted;
+}
+
+fn insert_split_group_edges(
+    var mem_r: mem::Region,
+    var func: MFunction,
+    var order: array::Array<i64>,
+    group: LoopSplitGroup,
+    claimed: array::Array<bool>,
+    var orig_of: array::Array<i64>,
+    global_of: array::Array<i64>,
+    live_in: array::Array<i64>,
+    words: i64
+) -> void {
+    let nb = func.blocks.len();
+    var restore_blocks = array::new<i64>(var mem_r);
+    for 0..nb |_b| {
+        restore_blocks.push(var mem_r, -1);
     }
     var entry_block = -1;
     var operands = array::new<i64>(var mem_r);
+    var need_entry_ops = false;
+    for 0..group.items.len() |ii| {
+        let item = group.items.get_or_panic(ii);
+        if item.needs_restore or item.load_entry {
+            need_entry_ops = true;
+            break;
+        }
+    }
     for 0..nb |b| {
-        let member = split.members.get_or_panic(b);
+        let member = split_group_is_member(group, b);
         for 0..2 |edge| {
             let dest = func.successor(b, edge);
-            if dest < 0 or dest >= nb or member == split.members.get_or_panic(dest) {
-                continue;
-            }
-            if member and split.reg >= callee_saved_first() and !split_exit_needs_restore(var mem_r, func, dest, split.reg, var operands) {
-                continue;
-            }
-            if member {
-                var target = dest;
-                var hops = 0;
-                while hops < 8 {
-                    hops = hops + 1;
-                    if func.blocks.at(target) |tblk| {
-                        if tblk.insts.len() == 0 and tblk.term == Term::Jump and
-                            tblk.succ0 >= 0 and tblk.succ0 < nb and tblk.succ0 != target and
-                            !split.members.get_or_panic(tblk.succ0) {
-                            target = tblk.succ0;
-                            continue;
-                        }
-                    }
-                    break;
-                }
-                if target != dest {
-                    if split.reg >= callee_saved_first() and !split_exit_needs_restore(var mem_r, func, target, split.reg, var operands) {
-                        continue;
-                    }
-                    var tbridge = restore_blocks.get_or_panic(target);
-                    if tbridge < 0 {
-                        tbridge = func.add_block(var mem_r);
-                        order.push(var mem_r, tbridge);
-                        restore_blocks[target] = tbridge;
-                        func.emit(var mem_r, tbridge, reload);
-                        func.end(tbridge, Term::Jump, Cond::Eq, reg_none(), target, -1);
-                    }
-                    if func.blocks.at_mut(b) |block| {
-                        if edge == 0 {
-                            block.succ0 = tbridge;
-                        } else {
-                            block.succ1 = tbridge;
-                        }
-                    }
-                    continue;
-                }
-                let merge = split_stub_target(var mem_r, func, split, non_member_pred, dest, var operands);
-                if merge >= 0 {
-                    if !stub_deferred.get_or_panic(dest) {
-                        stub_deferred[dest] = true;
-                        if !(split.reg >= callee_saved_first() and !split_exit_needs_restore(var mem_r, func, merge, split.reg, var operands)) {
-                            var mbridge = restore_blocks.get_or_panic(merge);
-                            if mbridge < 0 {
-                                mbridge = func.add_block(var mem_r);
-                                order.push(var mem_r, mbridge);
-                                restore_blocks[merge] = mbridge;
-                                func.emit(var mem_r, mbridge, reload);
-                                func.end(mbridge, Term::Jump, Cond::Eq, reg_none(), merge, -1);
-                            }
-                            if func.blocks.at_mut(dest) |dblk| {
-                                dblk.succ0 = mbridge;
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-            if !member and dest != split.header {
+            if dest < 0 or dest >= nb or member == split_group_is_member(group, dest) {
                 continue;
             }
             if !member {
-                var direct = false;
-                if func.blocks.at(b) |block| {
-                    direct = block.term == Term::Jump;
-                }
-                if direct {
-                    func.emit(var mem_r, b, spill_store(split.reg, split.restore));
-                    var init = recipe;
-                    init.rd = split.reg;
-                    func.emit(var mem_r, b, init);
+                if dest != group.header or !need_entry_ops {
                     continue;
                 }
+                var direct = false;
+                let b_claimed = b < claimed.len() and claimed.get_or_panic(b);
+                if !b_claimed {
+                    if func.blocks.at(b) |block| {
+                        direct = block.term == Term::Jump;
+                    }
+                }
+                if direct {
+                    emit_split_entry_ops(var mem_r, var func, b, group);
+                    continue;
+                }
+                if entry_block < 0 {
+                    entry_block = func.add_block(var mem_r);
+                    order.push(var mem_r, entry_block);
+                    orig_of.push(var mem_r, group.header);
+                    emit_split_entry_ops(var mem_r, var func, entry_block, group);
+                    func.end(entry_block, Term::Jump, Cond::Eq, reg_none(), dest, -1);
+                }
+                if func.blocks.at_mut(b) |block| {
+                    if edge == 0 {
+                        block.succ0 = entry_block;
+                    } else {
+                        block.succ1 = entry_block;
+                    }
+                }
+                continue;
             }
-            var bridge = entry_block;
-            if member {
-                bridge = restore_blocks.get_or_panic(dest);
-            }
+            let orig_dest = if dest < orig_of.len() { orig_of.get_or_panic(dest) } else { -1 };
+            var bridge = restore_blocks.get_or_panic(dest);
             if bridge < 0 {
+                var needs_any = false;
+                var ii = 0;
+                while group.items.get(ii) |item| {
+                    ii = ii + 1;
+                    if item.store_exit and (orig_dest < 0 or split_vreg_live_in(global_of, live_in, words, item.value, orig_dest)) {
+                        needs_any = true;
+                        break;
+                    }
+                    if item.needs_restore and item.restore >= 0 and
+                        split_exit_needs_restore(var mem_r, func, dest, item.reg, var operands) {
+                        needs_any = true;
+                        break;
+                    }
+                }
+                if !needs_any {
+                    continue;
+                }
                 bridge = func.add_block(var mem_r);
                 order.push(var mem_r, bridge);
-                if member {
-                    restore_blocks[dest] = bridge;
-                    func.emit(var mem_r, bridge, reload);
-                } else {
-                    entry_block = bridge;
-                    func.emit(var mem_r, bridge, spill_store(split.reg, split.restore));
-                    var init = recipe;
-                    init.rd = split.reg;
-                    func.emit(var mem_r, bridge, init);
-                }
+                orig_of.push(var mem_r, orig_dest);
+                restore_blocks[dest] = bridge;
+                let _ = emit_split_exit_ops(var mem_r, var func, bridge, dest, orig_dest, group, global_of, live_in, words, var operands);
                 func.end(bridge, Term::Jump, Cond::Eq, reg_none(), dest, -1);
             }
             if func.blocks.at_mut(b) |block| {
@@ -456,4 +852,5 @@ fn insert_split_edges(var mem_r: mem::Region, var func: MFunction, var order: ar
             }
         }
     }
+    return;
 }

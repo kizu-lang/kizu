@@ -25,6 +25,7 @@ struct Amd {
     fcmp: i64,
     orient: i64,
     float_zero: i64,
+    xmm15_zero: bool,
 }
 
 struct ByteBranch {
@@ -63,7 +64,8 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         zf: 0 - 1,
         fcmp: 0,
         orient: 0,
-        float_zero: -1
+        float_zero: -1,
+        xmm15_zero: false
     };
     if windows {
         amd.rdx = 1;
@@ -136,6 +138,7 @@ pub fn amd64_print_function(var mem_r: mem::Region, var out: Out, var func: MFun
         }
         predecessor = block_id;
         amd.place_block(var out, block_id);
+        amd.xmm15_zero = false;
         if allocation.deferred.entry >= 0 {
             amd.needed = allocation.deferred.members.get_or_panic(block_id);
             amd.float_zero = if amd.needed or allocation.deferred.float_zero < 0 { -1 } else { amd.xmm_of(allocation.deferred.float_zero) };
@@ -699,6 +702,9 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
         let index = inst_index;
         inst_index = inst_index + 1;
         self.live = after.get_or_panic(index);
+        if inst.op != MOp::PackedLoadWiden {
+            self.xmm15_zero = false;
+        }
         if out.optimized and !out.obj.debug_active and !wrapped and
             inst.op == MOp::Load and inst.rn == reg_frame() and inst.slot >= 0 and
             inst.rd >= 0 and inst.rd < 30 and inst.rd != reg_sp() and inst.rd != 29 and
@@ -1934,6 +1940,9 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         self.ymm_dirty = true;
     }
     self.zf = 0 - 1;
+    if inst.op != MOp::PackedLoadWiden {
+        self.xmm15_zero = false;
+    }
     if sets_flags(inst.op) {
         self.fcmp = 0;
     }
@@ -4295,7 +4304,7 @@ fn (var self: Amd) sse2_packed_mul_i32(var mem_r: mem::Region, var out: Out, dst
         t0 = self.sse2_spare_xmm(dst, lhs, rhs, t1);
         save0 = t0;
     }
-    if t1 == dst or t1 == lhs or t1 == rhs or t1 == t0 {
+    if lhs != rhs and (t1 == dst or t1 == lhs or t1 == rhs or t1 == t0) {
         t1 = self.sse2_spare_xmm(dst, lhs, rhs, t0);
         save1 = t1;
     }
@@ -4313,14 +4322,26 @@ fn (var self: Amd) sse2_packed_mul_i32(var mem_r: mem::Region, var out: Out, dst
             out.obj.x86_packed_store(var mem_r, save1, self.number(reg_sp()), 0 - 1, 0, off);
         }
     }
-    out.obj.x86_shuffle_dwords(var mem_r, lhs, t0, 0xF5);
-    out.obj.x86_shuffle_dwords(var mem_r, rhs, t1, 0xF5);
-    out.obj.x86_packed_rr(var mem_r, 0x0FF4, t1, t0, "pmuludq");
-    out.obj.x86_shuffle_dwords(var mem_r, t0, t0, 0x08);
-    out.obj.x86_packed_rr(var mem_r, 0x0F6F, lhs, t1, "movdqa");
-    out.obj.x86_packed_rr(var mem_r, 0x0FF4, rhs, t1, "pmuludq");
-    out.obj.x86_shuffle_dwords(var mem_r, t1, dst, 0x08);
-    out.obj.x86_packed_rr(var mem_r, 0x0F62, t0, dst, "punpckldq");
+    if lhs == rhs {
+        out.obj.x86_shuffle_dwords(var mem_r, lhs, t0, 0xF5);
+        out.obj.x86_packed_rr(var mem_r, 0x0FF4, t0, t0, "pmuludq");
+        out.obj.x86_shuffle_dwords(var mem_r, t0, t0, 0x08);
+        if dst != lhs {
+            out.obj.x86_packed_rr(var mem_r, 0x0F6F, lhs, dst, "movdqa");
+        }
+        out.obj.x86_packed_rr(var mem_r, 0x0FF4, dst, dst, "pmuludq");
+        out.obj.x86_shuffle_dwords(var mem_r, dst, dst, 0x08);
+        out.obj.x86_packed_rr(var mem_r, 0x0F62, t0, dst, "punpckldq");
+    } else {
+        out.obj.x86_shuffle_dwords(var mem_r, lhs, t0, 0xF5);
+        out.obj.x86_shuffle_dwords(var mem_r, rhs, t1, 0xF5);
+        out.obj.x86_packed_rr(var mem_r, 0x0FF4, t1, t0, "pmuludq");
+        out.obj.x86_shuffle_dwords(var mem_r, t0, t0, 0x08);
+        out.obj.x86_packed_rr(var mem_r, 0x0F6F, lhs, t1, "movdqa");
+        out.obj.x86_packed_rr(var mem_r, 0x0FF4, rhs, t1, "pmuludq");
+        out.obj.x86_shuffle_dwords(var mem_r, t1, dst, 0x08);
+        out.obj.x86_packed_rr(var mem_r, 0x0F62, t0, dst, "punpckldq");
+    }
     if bytes > 0 {
         var off = 0;
         if save0 >= 0 {
@@ -4530,7 +4551,10 @@ fn (var self: Amd) packed_load_widen(var mem_r: mem::Region, var out: Out, func:
     if inst.width == 1 and !inst.signed {
         let z = self.xmm_number(15);
         out.obj.x86_movd_load(var mem_r, self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, dst);
-        out.obj.x86_packed_rr(var mem_r, 0x0FEF, z, z, "pxor");
+        if dst == z or !self.xmm15_zero {
+            out.obj.x86_packed_rr(var mem_r, 0x0FEF, z, z, "pxor");
+            self.xmm15_zero = dst != z;
+        }
         out.obj.x86_packed_rr(var mem_r, 0x0F60, z, dst, "punpcklbw");
         return out.obj.x86_packed_rr(var mem_r, 0x0F61, z, dst, "punpcklwd");
     }
