@@ -90,6 +90,7 @@ struct AffineParts {
     base_count: i64,
     const_scale: i64,
     dyn_scale: Value,
+    const_offset: i64,
     has_counter: bool,
 }
 
@@ -109,6 +110,9 @@ struct VersionedLoop {
     defined: map::Map<i64, bool>,
     defs: map::Map<i64, Instr>,
     counter: Name,
+    alt_counter: Name,
+    non_affine_counter: bool,
+    inclusive_limit: bool,
     start: Value,
     limit: Value,
     limit_constant: ?i64,
@@ -150,6 +154,9 @@ fn versionable_loop(
         defined: map::new<i64, bool>(var r),
         defs: map::new<i64, Instr>(var r),
         counter: empty_name(),
+        alt_counter: empty_name(),
+        non_affine_counter: false,
+        inclusive_limit: false,
         start: empty_value(),
         limit: empty_value(),
         limit_constant: null,
@@ -183,7 +190,8 @@ fn (var self: VersionedLoop) qualifies(
     self.exit = arms.else_target;
     let body = self.split_entries(module, blocks, preds, tree, arms) orelse return false;
     if !self.collect_blocks(var r, module, blocks, tree, body) or !self.check_edges(module, blocks, tree) or
-        !self.read_definitions(var r, module, blocks) or !self.find_counter(module, blocks) {
+        !self.read_definitions(var r, module, blocks) or
+        (!self.find_counter(module, blocks) and !self.find_narrowing_counter(module, blocks) and !self.find_halving_counter(module, blocks)) {
         return false;
     }
     self.find_checks(var r, module, blocks);
@@ -503,6 +511,221 @@ fn (var self: VersionedLoop) find_counter(module: Module, blocks: BlockIndex) ->
     return !is_empty(self.start.name) and !self.defines(self.start.name);
 }
 
+struct StepPair {
+    pre: Value,
+    latch: Value,
+}
+
+fn (self: VersionedLoop) phi_edge_values(module: Module, phi: Instr, pre: Name, latch: Name) -> ?StepPair {
+    let node = module.instrs.at(phi.node);
+    if node.op != Op::Phi or node.incoming.len() != 2 {
+        return null;
+    }
+    var pre_val = empty_value();
+    var latch_val = empty_value();
+    var i = 0;
+    while node.incoming.get(i) |inc| {
+        i = i + 1;
+        if same_name(inc.block, pre) {
+            pre_val = inc.value;
+        } else if same_name(inc.block, latch) {
+            latch_val = inc.value;
+        } else {
+            return null;
+        }
+    }
+    if is_empty(pre_val.name) or is_empty(latch_val.name) or self.defines(pre_val.name) {
+        return null;
+    }
+    return StepPair { pre: pre_val, latch: latch_val };
+}
+
+fn (self: VersionedLoop) value_in_narrowing_set(module: Module, val: Value, self_name: Name, mid_name: Name, allow_mid_plus1: bool, depth: i64) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    if same_name(val.name, self_name) or same_name(val.name, mid_name) {
+        return true;
+    }
+    let instr = self.defs.get(name_id(val.name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return self.value_in_narrowing_set(module, node.args.get_or_panic(0), self_name, mid_name, allow_mid_plus1, depth + 1);
+    }
+    if allow_mid_plus1 and node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") {
+        let a = node.args.get_or_panic(0);
+        let b = node.args.get_or_panic(1);
+        if same_name(a.name, mid_name) {
+            if constant_value(module, b, self.defs) |c| {
+                return c == 1;
+            }
+        }
+        if same_name(b.name, mid_name) {
+            if constant_value(module, a, self.defs) |c| {
+                return c == 1;
+            }
+        }
+    }
+    if node.op == Op::Phi and node.incoming.len() >= 1 {
+        var i = 0;
+        while node.incoming.get(i) |inc| {
+            i = i + 1;
+            if !self.value_in_narrowing_set(module, inc.value, self_name, mid_name, allow_mid_plus1, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn (var self: VersionedLoop) find_narrowing_counter(module: Module, blocks: BlockIndex) -> bool {
+    let header_term = module.block_terminator(blocks.block_at(self.header));
+    let cond = self.defs.get(name_id(header_term.cond.name)) orelse return false;
+    let cond_node = module.instrs.at(cond.node);
+    if cond_node.op != Op::Binary or !module.names.is(cond_node.operand, "<") or cond_node.args.len() != 2 {
+        return false;
+    }
+    let lo_val = cond_node.args.get_or_panic(0);
+    let hi_val = cond_node.args.get_or_panic(1);
+    if !module.names.is(lo_val.type_name, "i64") or !module.names.is(hi_val.type_name, "i64") {
+        return false;
+    }
+    let lo_instr = self.defs.get(name_id(lo_val.name)) orelse return false;
+    let hi_instr = self.defs.get(name_id(hi_val.name)) orelse return false;
+    let pre = blocks.name_at(self.pre);
+    let latch = blocks.name_at(self.latch);
+    let lo_pair = self.phi_edge_values(module, lo_instr, pre, latch) orelse return false;
+    let hi_pair = self.phi_edge_values(module, hi_instr, pre, latch) orelse return false;
+    var mid_name = empty_name();
+    var pos = 0;
+    while pos < blocks.len() {
+        let at = pos;
+        pos = pos + 1;
+        if !self.is_inside(blocks.name_at(at)) {
+            continue;
+        }
+        var ii = 0;
+        while block_instr_at(module, blocks.block_at(at), ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op != Op::Binary or !module.names.is(node.operand, "+") or node.args.len() != 2 or !module.names.is(node.result.type_name, "i64") {
+                continue;
+            }
+            for 0..2 |side| {
+                let base_v = if side == 0 { node.args.get_or_panic(0) } else { node.args.get_or_panic(1) };
+                let off_v = if side == 0 { node.args.get_or_panic(1) } else { node.args.get_or_panic(0) };
+                if !same_name(base_v.name, lo_val.name) {
+                    continue;
+                }
+                let off_instr = self.defs.get(name_id(off_v.name)) orelse continue;
+                let off_node = module.instrs.at(off_instr.node);
+                if off_node.op != Op::Binary or !module.names.is(off_node.operand, ">>") or off_node.args.len() != 2 {
+                    continue;
+                }
+                let shift = constant_value(module, off_node.args.get_or_panic(1), self.defs) orelse continue;
+                if shift < 1 or shift >= 63 {
+                    continue;
+                }
+                let diff_instr = self.defs.get(name_id(off_node.args.get_or_panic(0).name)) orelse continue;
+                let diff_node = module.instrs.at(diff_instr.node);
+                if diff_node.op == Op::Binary and module.names.is(diff_node.operand, "-") and diff_node.args.len() == 2 and
+                    same_name(diff_node.args.get_or_panic(0).name, hi_val.name) and
+                    same_name(diff_node.args.get_or_panic(1).name, lo_val.name) {
+                    mid_name = node.result.name;
+                    break;
+                }
+            }
+            if !is_empty(mid_name) {
+                break;
+            }
+        }
+        if !is_empty(mid_name) {
+            break;
+        }
+    }
+    if is_empty(mid_name) {
+        return false;
+    }
+    if !self.value_in_narrowing_set(module, lo_pair.latch, lo_val.name, mid_name, true, 0) or
+        !self.value_in_narrowing_set(module, hi_pair.latch, hi_val.name, mid_name, false, 0) {
+        return false;
+    }
+    self.counter = mid_name;
+    self.alt_counter = empty_name();
+    self.non_affine_counter = true;
+    self.inclusive_limit = false;
+    self.start = lo_pair.pre;
+    self.limit = hi_pair.pre;
+    self.step = 1;
+    self.equality_stop = false;
+    return true;
+}
+
+fn (var self: VersionedLoop) find_halving_counter(module: Module, blocks: BlockIndex) -> bool {
+    let header_term = module.block_terminator(blocks.block_at(self.header));
+    let cond = self.defs.get(name_id(header_term.cond.name)) orelse return false;
+    let cond_node = module.instrs.at(cond.node);
+    if cond_node.op != Op::Binary or cond_node.args.len() != 2 {
+        return false;
+    }
+    var idx_val = empty_value();
+    if module.names.is(cond_node.operand, ">") {
+        if constant_value(module, cond_node.args.get_or_panic(1), self.defs) |z| {
+            if z == 0 {
+                idx_val = cond_node.args.get_or_panic(0);
+            }
+        }
+    } else if module.names.is(cond_node.operand, "<") {
+        if constant_value(module, cond_node.args.get_or_panic(0), self.defs) |z| {
+            if z == 0 {
+                idx_val = cond_node.args.get_or_panic(1);
+            }
+        }
+    }
+    if is_empty(idx_val.name) or !module.names.is(idx_val.type_name, "i64") {
+        return false;
+    }
+    let idx_instr = self.defs.get(name_id(idx_val.name)) orelse return false;
+    let pre = blocks.name_at(self.pre);
+    let latch = blocks.name_at(self.latch);
+    let pair = self.phi_edge_values(module, idx_instr, pre, latch) orelse return false;
+    let p_instr = self.defs.get(name_id(pair.latch.name)) orelse return false;
+    let p_node = module.instrs.at(p_instr.node);
+    if p_node.op != Op::Binary or !module.names.is(p_node.operand, ">>") or p_node.args.len() != 2 {
+        return false;
+    }
+    let shift = constant_value(module, p_node.args.get_or_panic(1), self.defs) orelse return false;
+    if shift < 1 or shift >= 63 {
+        return false;
+    }
+    let shifted_arg = p_node.args.get_or_panic(0);
+    var ok = same_name(shifted_arg.name, idx_val.name);
+    if !ok {
+        if self.defs.get(name_id(shifted_arg.name)) |sub_instr| {
+            let sub_node = module.instrs.at(sub_instr.node);
+            if sub_node.op == Op::Binary and module.names.is(sub_node.operand, "-") and sub_node.args.len() == 2 and
+                same_name(sub_node.args.get_or_panic(0).name, idx_val.name) {
+                if constant_value(module, sub_node.args.get_or_panic(1), self.defs) |c| {
+                    ok = c == 1;
+                }
+            }
+        }
+    }
+    if !ok {
+        return false;
+    }
+    self.counter = idx_val.name;
+    self.alt_counter = pair.latch.name;
+    self.non_affine_counter = true;
+    self.inclusive_limit = true;
+    self.start = pair.pre;
+    self.limit = pair.pre;
+    self.step = 1;
+    self.equality_stop = false;
+    return true;
+}
+
 fn (self: VersionedLoop) invariant(module: Module, value: Value) -> bool {
     if !self.defines(value.name) {
         return true;
@@ -555,7 +778,7 @@ fn (self: VersionedLoop) collect_affine(module: Module, value: Value, depth: i64
     if depth > 8 or !module.names.is(value.type_name, "i64") {
         return false;
     }
-    if same_name(value.name, self.counter) {
+    if same_name(value.name, self.counter) or (!is_empty(self.alt_counter) and same_name(value.name, self.alt_counter)) {
         if out.has_counter {
             return false;
         }
@@ -564,9 +787,16 @@ fn (self: VersionedLoop) collect_affine(module: Module, value: Value, depth: i64
         out.dyn_scale = empty_value();
         return true;
     }
+    if self.non_affine_counter {
+        return false;
+    }
     if self.invariant(module, value) {
-        if constant_value(module, value, self.defs) |zero| {
-            if zero == 0 {
+        if constant_value(module, value, self.defs) |offset| {
+            if offset == 0 {
+                return true;
+            }
+            if offset > 0 and offset <= 1048576 and out.const_offset <= 1048576 - offset {
+                out.const_offset = out.const_offset + offset;
                 return true;
             }
         }
@@ -626,6 +856,7 @@ fn (self: VersionedLoop) parse_affine(module: Module, index: Value) -> ?AffinePa
         base_count: 0,
         const_scale: 0,
         dyn_scale: empty_value(),
+        const_offset: 0,
         has_counter: false
     };
     if !self.collect_affine(module, index, 0, var parts) or !parts.has_counter {
@@ -642,6 +873,10 @@ fn check_from_affine(
     span: i64,
     view: bool
 ) -> BoundedCheck {
+    var total_span = span;
+    if affine.const_offset > 0 and total_span <= 9223372036854775807 - affine.const_offset {
+        total_span = total_span + affine.const_offset;
+    }
     return BoundedCheck {
         container: container,
         const_len: const_len,
@@ -650,7 +885,7 @@ fn check_from_affine(
         base_count: affine.base_count,
         const_scale: affine.const_scale,
         dyn_scale: affine.dyn_scale,
-        span: span,
+        span: total_span,
         view: view
     };
 }
@@ -721,6 +956,7 @@ fn zero_affine() -> AffineParts {
         base_count: 0,
         const_scale: 0,
         dyn_scale: empty_value(),
+        const_offset: 0,
         has_counter: false
     };
 }
@@ -1127,7 +1363,7 @@ struct SliceFillPlan {
 }
 
 fn (self: VersionedLoop) constant_slice_fill(module: Module, blocks: BlockIndex) -> ?SliceFillPlan {
-    if self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
+    if self.non_affine_counter or self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
         return null;
     }
     let check = self.checks.get_or_panic(0);
@@ -1315,6 +1551,9 @@ fn (var self: VersionWriter) emit_slice_fill(
 }
 
 fn (self: VersionedLoop) fixed_version_extent(module: Module, blocks: BlockIndex) -> ?i64 {
+    if self.non_affine_counter {
+        return null;
+    }
     let limit = self.limit_constant orelse return null;
     if !self.side_exits or self.equality_stop or self.step != 1 or limit < 1 or limit > 8 {
         return null;
@@ -1615,21 +1854,24 @@ fn (var self: VersionWriter) write_checks(
                 }
             }
             if check.base_count == 0 and check.const_scale == 1 and is_empty(check.dyn_scale.name) and check.span == 1 {
-                if loop.limit_constant |bound| {
-                    if check.has_const_len and bound <= check.const_len {
-                        continue;
-                    }
-                    if check.view {
-                        let count = fixed_view_length(module, loop.function, loop.defs, check.container, 0);
-                        if count |known| {
-                            if bound <= known {
-                                continue;
+                if !loop.inclusive_limit {
+                    if loop.limit_constant |bound| {
+                        if check.has_const_len and bound <= check.const_len {
+                            continue;
+                        }
+                        if check.view {
+                            let count = fixed_view_length(module, loop.function, loop.defs, check.container, 0);
+                            if count |known| {
+                                if bound <= known {
+                                    continue;
+                                }
                             }
                         }
                     }
                 }
+                let cmp_op = if loop.inclusive_limit { module.names.intern(var r, "<") } else { at_most };
                 let fits = self.fresh(var r, var module, "fits", "bool");
-                add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, limit, length);
+                add_new_instr(var r, var module, current, fits, Op::Binary, cmp_op, empty_name(), 2, limit, length);
                 self.and_ok(var r, var module, current, var ok, fits);
                 continue;
             }
