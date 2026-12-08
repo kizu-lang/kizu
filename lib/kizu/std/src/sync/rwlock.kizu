@@ -1,0 +1,170 @@
+const writer_active = cast<u32>(1);
+const writer_waiting = cast<u32>(2);
+const writer_mask = cast<u32>(3);
+const reader_unit = cast<u32>(4);
+const writer_registry_locked = cast<u32>(0x80000000);
+
+/// Writer-preferring non-reentrant lock protecting an inline payload.
+pub resource struct RwLock<T> {
+    state: AtomicU32,
+    writer_wake: AtomicU32,
+    writers_waiting: AtomicU32,
+    pad: u32,
+    payload: T,
+}
+
+/// Thread-affine shared-read token that must be consumed by unlock.
+pub resource struct ReadGuard<T> {
+    rwlock_addr: usize,
+}
+
+/// Thread-affine exclusive-write token that must be consumed by unlock.
+pub resource struct WriteGuard<T> {
+    rwlock_addr: usize,
+}
+
+/// Creates an unlocked reader-writer lock owning a transferable value with independent storage.
+pub fn rwlock<T>(move value: T) -> RwLock<T> {
+    return RwLock<T> {
+        state: atomic_u32(0), writer_wake: atomic_u32(0), writers_waiting: atomic_u32(0),
+        pad: 0, payload: move value
+    };
+}
+
+/// Acquires shared read access, parking behind active and waiting writers.
+pub fn (self: RwLock<T>) read_lock() -> ReadGuard<T> {
+    while true {
+        let state = self.state.load(Ordering::Relaxed);
+        if (state & writer_mask) != 0 {
+            let _ = futex_wait(self.state, state, 0 - 1);
+        } else if read_acquire(self.state, state) {
+            break;
+        }
+    }
+    return ReadGuard<T> { rwlock_addr: std::internal::builtin::sync_address<RwLock<T>>(self) };
+}
+
+/// Attempts to acquire shared read access without parking.
+pub fn (self: RwLock<T>) try_read_lock() -> ?ReadGuard<T> {
+    while true {
+        let state = self.state.load(Ordering::Relaxed);
+        if (state & writer_mask) != 0 {
+            return null;
+        }
+        if read_acquire(self.state, state) {
+            return ReadGuard<T> { rwlock_addr: std::internal::builtin::sync_address<RwLock<T>>(self) };
+        }
+    }
+    return null;
+}
+
+/// Acquires exclusive write access after active readers and writers release.
+pub fn (self: RwLock<T>) write_lock() -> WriteGuard<T> {
+    if !self.state.compare_exchange(0, writer_active, Ordering::Acquire, Ordering::Relaxed).exchanged {
+        let count = lock_writer_registry(self.writers_waiting);
+        if count == writer_registry_locked - 1 {
+            std::internal::builtin::panic("rwlock: writer count overflow");
+        }
+        let _ = self.state.fetch_or(writer_waiting, Ordering::Relaxed);
+        self.writers_waiting.store(count + 1, Ordering::Release);
+        while true {
+            let observed = self.writer_wake.load(Ordering::Acquire);
+            if self.state.compare_exchange(writer_waiting, writer_mask, Ordering::Acquire, Ordering::Relaxed).exchanged {
+                break;
+            }
+            let _ = futex_wait(self.writer_wake, observed, 0 - 1);
+        }
+        let registered = lock_writer_registry(self.writers_waiting);
+        if registered == 1 {
+            let _ = self.state.fetch_and(~writer_waiting, Ordering::Relaxed);
+        }
+        self.writers_waiting.store(registered - 1, Ordering::Release);
+    }
+    return WriteGuard<T> { rwlock_addr: std::internal::builtin::sync_address<RwLock<T>>(self) };
+}
+
+/// Attempts to acquire exclusive write access without parking.
+pub fn (self: RwLock<T>) try_write_lock() -> ?WriteGuard<T> {
+    if !self.state.compare_exchange(0, writer_active, Ordering::Acquire, Ordering::Relaxed).exchanged {
+        return null;
+    }
+    return WriteGuard<T> { rwlock_addr: std::internal::builtin::sync_address<RwLock<T>>(self) };
+}
+
+/// Borrows the payload mutably with exclusive access to the lock.
+pub fn (var self: RwLock<T>) get_mut() -> &var T {
+    return std::internal::builtin::sync_borrow_mut<T>(self.payload);
+}
+
+/// Consumes the lock and returns its payload.
+pub fn (move self: RwLock<T>) into_inner() -> T {
+    return move self.payload;
+}
+
+/// Consumes a lock with a payload that does not require explicit cleanup.
+pub fn (move self: RwLock<T>) deinit() -> void {
+    return;
+}
+
+/// Borrows the protected payload read-only for the lexical scope.
+pub fn (self: ReadGuard<T>) borrow() -> &T {
+    let lock = unsafe ptr_from_int<ptr<const RwLock<T>>>(self.rwlock_addr);
+    return std::internal::builtin::sync_borrow<T>(unsafe lock.*.payload);
+}
+
+/// Releases shared read access and consumes the guard.
+pub fn (move self: ReadGuard<T>) unlock() -> void {
+    let lock = unsafe ptr_from_int<ptr<const RwLock<T>>>(self.rwlock_addr);
+    let previous = (unsafe lock.*.state).fetch_sub(reader_unit, Ordering::Release);
+    if previous == (reader_unit | writer_waiting) {
+        wake_writer(unsafe lock.*.writer_wake);
+    }
+}
+
+/// Borrows the protected payload read-only for the lexical scope.
+pub fn (self: WriteGuard<T>) borrow() -> &T {
+    let lock = unsafe ptr_from_int<ptr<const RwLock<T>>>(self.rwlock_addr);
+    return std::internal::builtin::sync_borrow<T>(unsafe lock.*.payload);
+}
+
+/// Borrows the protected payload mutably for the lexical scope.
+pub fn (var self: WriteGuard<T>) borrow_mut() -> &var T {
+    let lock = unsafe ptr_from_int<ptr<RwLock<T>>>(self.rwlock_addr);
+    return std::internal::builtin::sync_borrow_mut<T>(unsafe lock.*.payload);
+}
+
+/// Releases exclusive write access and consumes the guard.
+pub fn (move self: WriteGuard<T>) unlock() -> void {
+    let lock = unsafe ptr_from_int<ptr<const RwLock<T>>>(self.rwlock_addr);
+    let previous = (unsafe lock.*.state).fetch_and(~writer_active, Ordering::Release);
+    if (previous & writer_waiting) != 0 {
+        wake_writer(unsafe lock.*.writer_wake);
+    } else {
+        futex_wake_all(unsafe lock.*.state);
+    }
+}
+
+fn read_acquire(state: AtomicU32, observed: u32) -> bool {
+    if observed > cast<u32>(0xffffffff) - reader_unit {
+        std::internal::builtin::panic("rwlock: reader count overflow");
+    }
+    return state.compare_exchange_weak(observed, observed + reader_unit, Ordering::Acquire, Ordering::Relaxed).exchanged;
+}
+
+fn lock_writer_registry(registry: AtomicU32) -> u32 {
+    var count = registry.load(Ordering::Relaxed);
+    while true {
+        if (count & writer_registry_locked) == 0 and
+            registry.compare_exchange_weak(count, count | writer_registry_locked, Ordering::Acquire, Ordering::Relaxed).exchanged {
+            break;
+        }
+        spin_loop_hint();
+        count = registry.load(Ordering::Relaxed);
+    }
+    return count;
+}
+
+fn wake_writer(sequence: AtomicU32) -> void {
+    let _ = sequence.fetch_add(1, Ordering::Release);
+    futex_wake_one(sequence);
+}

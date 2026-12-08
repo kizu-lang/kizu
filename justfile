@@ -181,6 +181,10 @@ spec-table: stage1 && spec-verify
 spec-verify:
     scripts/spec-verify.sh
 
+# Check the synchronization TLA+ models and their mutants with TLC.
+spec-sync:
+    spec/sync/verify.sh
+
 # Check every reachable state of the Kizu v1.0 Core TLA+ spec and its 6 mutants with TLC (spec/README.md).
 spec-core:
     spec/core/verify.sh

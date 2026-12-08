@@ -1,0 +1,84 @@
+import std::time;
+
+extern "c" fn kizu_rt_futex_wait(addr: usize, expected: u32, deadline_millis: i64) -> bool
+extern "c" fn kizu_rt_futex_wake_one(addr: usize) -> void
+extern "c" fn kizu_rt_futex_wake_all(addr: usize) -> void
+
+/// Condition variable for waiting on a mutex-protected predicate.
+pub resource struct Condvar {
+    seq: AtomicU32,
+    waiters: AtomicU32,
+}
+
+/// Creates a condition variable with no waiting threads.
+pub fn condvar() -> Condvar {
+    return Condvar { seq: atomic_u32(0), waiters: atomic_u32(0) };
+}
+
+/// Releases the mutex while waiting and reacquires it before returning.
+/// Call inside a predicate loop because the wait may return spuriously.
+pub fn (self: Condvar) wait<T>(var guard: MutexGuard<T>) -> void {
+    let _ = self.wait_millis<T>(var guard, 0 - 1);
+}
+
+/// Waits until notified or the monotonic deadline expires, returning false on timeout.
+/// Reacquires the mutex on every return. A true result may be spurious.
+pub fn (self: Condvar) wait_until<T>(var guard: MutexGuard<T>, deadline: time::Instant) -> bool {
+    let millis = deadline.as_millis();
+    return self.wait_millis<T>(var guard, if millis < 0 { 0 } else { millis });
+}
+
+fn (self: Condvar) wait_millis<T>(var guard: MutexGuard<T>, deadline: i64) -> bool {
+    let lock = unsafe ptr_from_int<ptr<const Mutex<T>>>(guard.mutex_addr);
+    let observed = self.seq.load(Ordering::Relaxed);
+    let _ = self.waiters.fetch_add(1, Ordering::Relaxed);
+    mutex_release(unsafe lock.*.state);
+    let notified = futex_wait(self.seq, observed, deadline);
+    let _ = self.waiters.fetch_sub(1, Ordering::Relaxed);
+    mutex_acquire(unsafe lock.*.state, true);
+    return notified;
+}
+
+/// Wakes one parked waiter, if any.
+pub fn (self: Condvar) notify_one() -> void {
+    let _ = self.seq.fetch_add(1, Ordering::SeqCst);
+    if self.waiters.load(Ordering::SeqCst) != 0 {
+        futex_wake_one(self.seq);
+    }
+}
+
+/// Wakes all parked waiters.
+pub fn (self: Condvar) notify_all() -> void {
+    let _ = self.seq.fetch_add(1, Ordering::SeqCst);
+    if self.waiters.load(Ordering::SeqCst) != 0 {
+        futex_wake_all(self.seq);
+    }
+}
+
+/// Consumes the condition variable after its waiters have returned.
+pub fn (move self: Condvar) deinit() -> void {
+    if self.waiters.load(Ordering::Relaxed) != 0 {
+        std::internal::builtin::panic("condvar: waiters still registered");
+    }
+}
+
+fn futex_wait(word: AtomicU32, expected: u32, deadline: i64) -> bool {
+    comptime if std::target::is_native() {
+        return unsafe kizu_rt_futex_wait(std::internal::builtin::sync_address<AtomicU32>(word), expected, deadline);
+    } else {
+        std::internal::builtin::panic("thread park would deadlock on single-threaded wasm target");
+        return false;
+    }
+}
+
+fn futex_wake_one(word: AtomicU32) -> void {
+    comptime if std::target::is_native() {
+        unsafe kizu_rt_futex_wake_one(std::internal::builtin::sync_address<AtomicU32>(word));
+    }
+}
+
+fn futex_wake_all(word: AtomicU32) -> void {
+    comptime if std::target::is_native() {
+        unsafe kizu_rt_futex_wake_all(std::internal::builtin::sync_address<AtomicU32>(word));
+    }
+}

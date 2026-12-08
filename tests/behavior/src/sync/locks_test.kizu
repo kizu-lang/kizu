@@ -1,0 +1,237 @@
+import std::array;
+import std::io;
+import std::map;
+import std::mem;
+import std::meta;
+import std::net;
+import std::process;
+import std::sync;
+import std::testing;
+import std::thread;
+import std::time;
+
+struct Counter {
+    total: i64,
+    values: array::Array<i64>,
+    counts: map::Map<i64, i64>,
+}
+
+fn count(context: sync::Mutex<Counter>, move id: i64) -> void {
+    let allocator = mem::page_allocator();
+    for 0..500 |index| {
+        var guard = context.lock();
+        defer guard.unlock();
+        let payload = guard.borrow_mut();
+        payload.total = payload.total + 1;
+        if payload.values.append_alloc(allocator, index) {} else |_| {
+            testing::fail("array append failed");
+        }
+        if payload.counts.insert_alloc(allocator, id, index) {} else |_| {
+            testing::fail("map insert failed");
+        }
+    }
+}
+
+error Stop {
+    Requested,
+}
+
+fn stop() -> Stop!void {
+    return Stop::Requested;
+}
+
+fn count_then_stop(context: sync::Mutex<Counter>) -> Stop!void {
+    var guard = context.lock();
+    defer guard.unlock();
+    let payload = guard.borrow_mut();
+    payload.total = payload.total + 1;
+    try stop();
+    return;
+}
+
+test "mutex serializes scalar and heap collection updates and unlocks on error" {
+    let allocator = mem::page_allocator();
+    let state = Counter { total: 0, values: array::new_alloc<i64>(allocator), counts: map::new_alloc<i64, i64>(allocator) };
+    var mutex = sync::mutex<Counter>(move state);
+    {
+        let payload = mutex.get_mut();
+        payload.total = 1;
+    }
+    {
+        var scope = try thread::scope<sync::Mutex<Counter>>(io::blocking(), allocator, mutex);
+        defer scope.deinit(allocator);
+        for 0..4 |id| {
+            match scope.spawn<i64>(count, id) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("mutex worker failed to start");
+                },
+            }
+        }
+    }
+    if count_then_stop(mutex) {
+        testing::fail("expected error");
+    } else |_| {}
+    if mutex.try_lock() |guard| {
+        defer guard.unlock();
+        let payload = guard.borrow();
+        testing::expect_equal<i64>(2002, payload.total);
+        testing::expect_equal<i64>(2000, payload.values.len());
+    } else {
+        testing::fail("cleanup failed to unlock mutex");
+    }
+    let payload = mutex.into_inner();
+    testing::expect_equal<i64>(4, payload.counts.len());
+    payload.values.deinit(allocator);
+    payload.counts.deinit(allocator);
+}
+
+fn write(lock: sync::RwLock<i64>, move _id: i64) -> void {
+    for 0..1000 |_| {
+        var guard = lock.write_lock();
+        defer guard.unlock();
+        let value = guard.borrow_mut();
+        value = value + 1;
+    }
+}
+
+fn read(lock: sync::RwLock<i64>, move _id: i64) -> void {
+    var previous = 0;
+    for 0..1000 |_| {
+        let guard = lock.read_lock();
+        defer guard.unlock();
+        let value = guard.borrow();
+        testing::expect(value >= previous);
+        previous = value + 0;
+    }
+}
+
+test "rwlock excludes writers from each other and from readers" {
+    let allocator = mem::page_allocator();
+    var lock = sync::rwlock<i64>(0);
+    {
+        let value = lock.get_mut();
+        value = 1;
+    }
+    {
+        var scope = try thread::scope<sync::RwLock<i64>>(io::blocking(), allocator, lock);
+        defer scope.deinit(allocator);
+        for 0..4 |id| {
+            let worker = if id < 2 { write } else { read };
+            match scope.spawn<i64>(worker, id) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("rwlock worker failed to start");
+                },
+            }
+        }
+    }
+    if lock.try_read_lock() |guard| {
+        defer guard.unlock();
+        let value = guard.borrow();
+        testing::expect_equal<i64>(2001, value);
+    } else {
+        testing::fail("uncontended read failed");
+    }
+    if lock.try_write_lock() |guard| {
+        guard.unlock();
+    } else {
+        testing::fail("uncontended write failed");
+    }
+    testing::expect_equal<i64>(2001, lock.into_inner());
+}
+
+resource struct Queue {
+    remaining: sync::Mutex<i64>,
+    ready: sync::Condvar,
+    started: sync::AtomicU32,
+}
+
+fn produce(queue: Queue, move amount: i64) -> void {
+    while queue.started.load(sync::Ordering::Acquire) != 2 {
+        sync::spin_loop_hint();
+    }
+    var guard = queue.remaining.lock();
+    defer guard.unlock();
+    let remaining = guard.borrow_mut();
+    remaining = amount;
+    queue.ready.notify_one();
+    queue.ready.notify_all();
+}
+
+fn consume(queue: Queue, move id: i64) -> void {
+    var guard = queue.remaining.lock();
+    defer guard.unlock();
+    let deadline = time::instant(process::monotonic_millis() + 5000);
+    let _ = queue.started.fetch_add(1, sync::Ordering::Release);
+    while true {
+        {
+            let remaining = guard.borrow_mut();
+            if remaining > 0 {
+                remaining = remaining - 1;
+                return;
+            }
+        }
+        with queue.ready |cv| {
+            if id == 0 {
+                cv.wait<i64>(var guard);
+            } else if !cv.wait_until<i64>(var guard, deadline) {
+                testing::fail("producer did not notify before deadline");
+                return;
+            }
+        }
+    }
+}
+
+test "condition variable registers before unlock and reacquires on wake and timeout" {
+    let allocator = mem::page_allocator();
+    let queue = Queue { remaining: sync::mutex<i64>(0), ready: sync::condvar(), started: sync::atomic_u32(0) };
+    {
+        var scope = try thread::scope<Queue>(io::blocking(), allocator, queue);
+        defer scope.deinit(allocator);
+        for 0..3 |id| {
+            let worker = if id == 2 { produce } else { consume };
+            match scope.spawn<i64>(worker, id) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("condition variable worker failed to start");
+                },
+            }
+        }
+    }
+    {
+        var guard = queue.remaining.lock();
+        defer guard.unlock();
+        let deadline = time::instant(process::monotonic_millis() + 5);
+        with queue.ready |cv| {
+            testing::expect(!cv.wait_until<i64>(var guard, deadline));
+        }
+        let remaining = guard.borrow();
+        testing::expect_equal<i64>(0, remaining);
+    }
+    queue.remaining.deinit();
+    queue.ready.deinit();
+}
+
+fn classify<T>(transferable: bool, shareable: bool) -> void {
+    testing::expect(meta::is_transferable<T>() == transferable);
+    testing::expect(meta::is_shareable<T>() == shareable);
+}
+
+test "lock reflection classifies payloads and thread-affine guards" {
+    classify<sync::Mutex<i64>>(true, true);
+    classify<sync::Mutex<net::TcpStream>>(true, true);
+    classify<sync::Mutex<[]i64>>(false, false);
+    classify<sync::RwLock<i64>>(true, true);
+    classify<sync::RwLock<net::TcpStream>>(true, false);
+    classify<sync::RwLock<[]i64>>(false, false);
+    classify<sync::Condvar>(true, true);
+    classify<sync::MutexGuard<i64>>(false, false);
+    classify<sync::ReadGuard<i64>>(false, false);
+    classify<sync::WriteGuard<i64>>(false, false);
+}
+
+// features: std-sync std-thread ownership
