@@ -10,6 +10,12 @@ struct ScalarFlow {
     phi: ?Instr,
 }
 
+struct SroaCandidate {
+    root: i64,
+    has_whole_loads: bool,
+    from_struct_new: bool,
+}
+
 fn promote_struct_slots(
     var r: mem::Region,
     var module: Module,
@@ -18,12 +24,13 @@ fn promote_struct_slots(
     var dead: map::Map<i64, bool>
 ) -> void {
     region scratch(r) {
-        var candidates = array::new<i64>(var scratch);
+        var candidates = array::new<SroaCandidate>(var scratch);
+        var budget = 24;
         var root = 0;
         while scan.slots.get(root) |slot| {
             root = root + 1;
-            if promotable_struct_slot(module, scan, root - 1, slot) {
-                candidates.push(var scratch, root - 1);
+            if check_promotable_struct_slot(module, scan, root - 1, slot, var budget) |cand| {
+                candidates.push(var scratch, cand);
             }
         }
         if candidates.len() == 0 {
@@ -35,20 +42,44 @@ fn promote_struct_slots(
             return;
         }
         let preds = block_predecessors(var scratch, module, function, blocks);
+        let empty_loads = map::new<i64, bool>(var scratch);
         var index = 0;
         while candidates.get(index) |candidate| {
             index = index + 1;
-            let slot = scan.slots.get_or_panic(candidate);
-            let init = scan.builds.get(name_id(slot.init.name)) orelse continue;
-            var field_index = 0;
-            while true {
-                let field = struct_init_field(module, init, field_index) orelse break;
-                field_index = field_index + 1;
-                region field_r(scratch) {
-                    promote_struct_field(var r, var field_r, var module, blocks, order, preds, slot.name, field);
+            let slot = scan.slots.get_or_panic(candidate.root);
+            var fields = array::new<FieldArg>(var scratch);
+            if candidate.from_struct_new {
+                let init = scan.builds.get(name_id(slot.init.name)) orelse continue;
+                var field_index = 0;
+                while struct_init_field(module, init, field_index) |field| {
+                    field_index = field_index + 1;
+                    fields.push(var scratch, field);
+                }
+            } else {
+                collect_struct_init_fields(var r, var scratch, var module, blocks, slot, candidate.root, scan.reads, candidate.has_whole_loads, var fields);
+            }
+            if candidate.has_whole_loads {
+                var whole_loads = map::new<i64, bool>(var scratch);
+                collect_whole_slot_loads(var scratch, module, scan.reads, candidate.root, slot.name, var whole_loads);
+                var field_index = 0;
+                while fields.get(field_index) |field| {
+                    let first_field = field_index == 0;
+                    field_index = field_index + 1;
+                    region field_r(scratch) {
+                        promote_struct_field(var r, var field_r, var module, blocks, order, preds, slot.name, field, whole_loads, true, first_field);
+                    }
+                }
+            } else {
+                var field_index = 0;
+                while fields.get(field_index) |field| {
+                    let first_field = field_index == 0;
+                    field_index = field_index + 1;
+                    region field_r(scratch) {
+                        promote_struct_field(var r, var field_r, var module, blocks, order, preds, slot.name, field, empty_loads, false, first_field);
+                    }
                 }
             }
-            let _ = dead.put(var r, -candidate - 1, true);
+            let _ = dead.put(var r, -candidate.root - 1, true);
         }
     }
     return;
@@ -59,63 +90,276 @@ fn struct_init_field(module: Module, init: Instr, index: i64) -> ?FieldArg {
     return node.fields.get(index);
 }
 
-fn promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot) -> bool {
-    if slot.escaped {
-        return false;
+fn struct_declared_field_count(module: Module, type_name: Name) -> i64 {
+    let spelled = name_text(module.names, type_name);
+    let bytes = spelled.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        return declared.fields.len();
     }
-    let init = scan.builds.get(name_id(slot.init.name)) orelse return false;
-    let node = module.instrs.at(init.node);
-    if node.op != Op::StructNew or node.fields.len() == 0 or node.fields.len() > 4 {
-        return false;
-    }
-    var field_index = 0;
-    while node.fields.get(field_index) |field| {
-        field_index = field_index + 1;
-        if !is_forward_scalar(module, field.value.type_name) {
-            return false;
-        }
-    }
-    let reads = direct_field_access_count(module, scan.reads, root, slot.name, Op::FieldRef, init);
-    let writes = direct_field_access_count(module, scan.writes, root, slot.name, Op::FieldRefSet, init);
-    let uses = scan.uses.get(name_id(slot.name)) orelse 0;
-    return reads > 0 and writes > 0 and reads + writes == uses;
+    return 0;
 }
 
-fn direct_field_access_count(
+fn struct_all_forward_scalars(module: Module, type_name: Name) -> bool {
+    let spelled = name_text(module.names, type_name);
+    let bytes = spelled.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        if declared.fields.len() == 0 or declared.fields.len() > 16 {
+            return false;
+        }
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            if !is_forward_scalar(module, field.type_name) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn check_promotable_struct_slot(module: Module, scan: SlotScan, root: i64, slot: SlotRoot, var budget: i64) -> ?SroaCandidate {
+    if slot.escaped {
+        return null;
+    }
+    var from_struct_new = false;
+    var field_count = 0;
+    if scan.builds.get(name_id(slot.init.name)) |init| {
+        let node = module.instrs.at(init.node);
+        if node.op == Op::StructNew {
+            field_count = node.fields.len();
+            if field_count == 0 or field_count > 16 {
+                return null;
+            }
+            var fi = 0;
+            while node.fields.get(fi) |field| {
+                fi = fi + 1;
+                if !is_forward_scalar(module, field.value.type_name) {
+                    return null;
+                }
+            }
+            from_struct_new = true;
+        }
+    }
+    if !from_struct_new {
+        if !struct_all_forward_scalars(module, slot.init.type_name) {
+            return null;
+        }
+        field_count = struct_declared_field_count(module, slot.init.type_name);
+        if field_count == 0 or field_count > 16 {
+            return null;
+        }
+    }
+    let reads = direct_slot_field_count(module, scan.reads, root, slot.name, Op::FieldRef, slot.init.type_name);
+    let writes = direct_slot_field_count(module, scan.writes, root, slot.name, Op::FieldRefSet, slot.init.type_name);
+    let whole_loads = direct_whole_load_count(module, scan.reads, root, slot.name, slot.init.type_name);
+    let uses = scan.uses.get(name_id(slot.name)) orelse 0;
+    if writes == 0 or (reads == 0 and whole_loads == 0) or reads + writes + whole_loads != uses {
+        return null;
+    }
+    if whole_loads > 0 and from_struct_new {
+        if field_count != struct_declared_field_count(module, slot.init.type_name) {
+            return null;
+        }
+    }
+    if field_count > 4 {
+        if field_count > budget {
+            return null;
+        }
+        budget = budget - field_count;
+    }
+    return SroaCandidate { root: root, has_whole_loads: whole_loads > 0, from_struct_new: from_struct_new };
+}
+
+fn direct_whole_load_count(
+    module: Module,
+    accesses: array::Array<SlotAccess>,
+    root: i64,
+    slot: Name,
+    type_name: Name
+) -> i64 {
+    var index = 0;
+    var count = 0;
+    while accesses.get(index) |access| {
+        index = index + 1;
+        if access.root != root or access.len != 0 {
+            continue;
+        }
+        let instr = access.instr orelse continue;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::RefLoad and node.args.len() == 1 and
+            same_name(node.args.get_or_panic(0).name, slot) and same_name(node.result.type_name, type_name) {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+fn collect_whole_slot_loads(
+    var r: mem::Region,
+    module: Module,
+    accesses: array::Array<SlotAccess>,
+    root: i64,
+    slot: Name,
+    var out: map::Map<i64, bool>
+) -> void {
+    var index = 0;
+    while accesses.get(index) |access| {
+        index = index + 1;
+        if access.root != root or access.len != 0 {
+            continue;
+        }
+        let instr = access.instr orelse continue;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::RefLoad and node.args.len() == 1 and same_name(node.args.get_or_panic(0).name, slot) {
+            let _ = out.put(var r, name_id(node.result.name), true);
+        }
+    }
+    return;
+}
+
+fn direct_slot_field_count(
     module: Module,
     accesses: array::Array<SlotAccess>,
     root: i64,
     slot: Name,
     op: Op,
-    init: Instr
+    struct_type: Name
 ) -> i64 {
-    var index = 0;
+    let spelled = name_text(module.names, struct_type);
+    let bytes = spelled.as_bytes();
     var count = 0;
-    let literal = module.instrs.at(init.node);
-    while accesses.get(index) |access| {
+    if module.structs.at(bytes) |declared| {
+        var index = 0;
+        while accesses.get(index) |access| {
+            index = index + 1;
+            if access.root != root {
+                continue;
+            }
+            let instr = access.instr orelse continue;
+            let node = module.instrs.at(instr.node);
+            if node.op != op or !same_name(node.args.get_or_panic(0).name, slot) {
+                continue;
+            }
+            var type_name = node.result.type_name;
+            if op == Op::FieldRefSet {
+                type_name = node.args.get_or_panic(1).type_name;
+            }
+            var field_index = 0;
+            while declared.fields.get(field_index) |field| {
+                field_index = field_index + 1;
+                if same_name(field.name, node.operand) and same_name(field.type_name, type_name) {
+                    count = count + 1;
+                    break;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+fn field_is_read(module: Module, reads: array::Array<SlotAccess>, root: i64, slot: Name, field_name: Name) -> bool {
+    var index = 0;
+    while reads.get(index) |access| {
         index = index + 1;
         if access.root != root {
             continue;
         }
         let instr = access.instr orelse continue;
         let node = module.instrs.at(instr.node);
-        if node.op != op or !same_name(node.args.get_or_panic(0).name, slot) {
-            continue;
+        if node.op == Op::FieldRef and same_name(node.operand, field_name) and
+            same_name(node.args.get_or_panic(0).name, slot) {
+            return true;
         }
-        var type_name = node.result.type_name;
-        if op == Op::FieldRefSet {
-            type_name = node.args.get_or_panic(1).type_name;
-        }
-        var field_index = 0;
-        while literal.fields.get(field_index) |field| {
-            field_index = field_index + 1;
-            if same_name(field.name, node.operand) and same_name(field.value.type_name, type_name) {
-                count = count + 1;
-                break;
+    }
+    return false;
+}
+
+fn collect_struct_init_fields(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module,
+    blocks: BlockIndex,
+    slot: SlotRoot,
+    root: i64,
+    reads: array::Array<SlotAccess>,
+    has_whole_loads: bool,
+    var out: array::Array<FieldArg>
+) -> void {
+    var declared_fields = array::new<Field>(var scratch);
+    {
+        let spelled = name_text(module.names, slot.init.type_name);
+        let bytes = spelled.as_bytes();
+        if module.structs.at(bytes) |declared| {
+            var fi = 0;
+            while declared.fields.get(fi) |field| {
+                fi = fi + 1;
+                declared_fields.push(var scratch, field);
             }
         }
     }
-    return count;
+    var inserted = array::new<Instr>(var scratch);
+    var fi = 0;
+    while declared_fields.get(fi) |field| {
+        fi = fi + 1;
+        if !has_whole_loads and !field_is_read(module, reads, root, slot.name, field.name) {
+            continue;
+        }
+        let init_val = sroa_init_value(var r, var module, slot.name, field);
+        var read = blank_instr_in(var r, init_val, Op::Field, field.name, empty_name());
+        read.args.push(var r, slot.init);
+        let handle = Instr { node: module.instrs.add(var r, move read) };
+        inserted.push(var scratch, handle);
+        out.push(var scratch, FieldArg { name: field.name, value: init_val });
+    }
+    if inserted.len() == 0 {
+        return;
+    }
+    var pos = 0;
+    while pos < blocks.len() {
+        let block = blocks.block_at(pos);
+        pos = pos + 1;
+        var found = false;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::LocalSlot and same_name(node.result.name, slot.name) {
+                found = true;
+                break;
+            }
+            ii = ii + 1;
+        }
+        if found {
+            var rebuilt = array::new<Instr>(var scratch);
+            var k = 0;
+            while block_instr_at(module, block, k) |instr| {
+                if k == ii {
+                    var ins = 0;
+                    while inserted.get(ins) |init_instr| {
+                        ins = ins + 1;
+                        rebuilt.push(var scratch, init_instr);
+                    }
+                }
+                rebuilt.push(var scratch, instr);
+                k = k + 1;
+            }
+            set_block_instrs(var r, var module, block, rebuilt);
+            return;
+        }
+    }
+    return;
+}
+
+fn sroa_init_value(var r: mem::Region, var module: Module, slot: Name, field: Field) -> Value {
+    region scratch(r) {
+        var text = string::from_bytes(var scratch, "%sroa.init.");
+        module.names.append_to_in(var scratch, var text, field.name);
+        text.append_byte(var scratch, '.');
+        append_local_name(var scratch, var text, module.names, slot);
+        let bytes = text.as_bytes();
+        let name = module.names.intern(var r, bytes);
+        return Value { name: name, type_name: field.type_name };
+    }
 }
 
 fn promote_struct_field(
@@ -126,7 +370,10 @@ fn promote_struct_field(
     order: array::Array<i64>,
     preds: array::Array<array::Array<i64>>,
     slot: Name,
-    field: FieldArg
+    field: FieldArg,
+    whole_loads: map::Map<i64, bool>,
+    has_whole_loads: bool,
+    first_field: bool
 ) -> void {
     var flow = array::with_capacity<ScalarFlow>(var scratch, blocks.len());
     var live = array::new<i64>(var scratch);
@@ -142,6 +389,10 @@ fn promote_struct_field(
             let node = module.instrs.at(instr.node);
             if node.op == Op::LocalSlot and same_name(node.result.name, slot) {
                 last = field.value;
+            } else if has_whole_loads and whole_loads.contains(name_id(node.result.name)) {
+                if same_name(last.name, empty_name()) {
+                    live_in = true;
+                }
             } else if accesses_scalar_field(node, slot, field.name) {
                 if node.op == Op::FieldRefSet {
                     last = node.args.get_or_panic(1);
@@ -160,7 +411,7 @@ fn promote_struct_field(
     if !updated {
         position = 0;
         while position < blocks.len() {
-            rewrite_scalar_reads(var r, var module, blocks.block_at(position), slot, field, field.value);
+            rewrite_scalar_reads(var r, var module, blocks.block_at(position), slot, field, field.value, whole_loads, has_whole_loads, first_field);
             position = position + 1;
         }
         return;
@@ -196,7 +447,7 @@ fn promote_struct_field(
             }
             prepend_scalar_phi(var r, var scratch, var module, block, phi);
         }
-        rewrite_scalar_reads(var r, var module, block, slot, field, state.entry);
+        rewrite_scalar_reads(var r, var module, block, slot, field, state.entry, whole_loads, has_whole_loads, first_field);
         position = position + 1;
     }
     return;
@@ -292,11 +543,25 @@ fn prepend_scalar_phi(var r: mem::Region, var scratch: mem::Region, var module: 
     return set_block_instrs(var r, var module, block, instrs);
 }
 
-fn rewrite_scalar_reads(var r: mem::Region, var module: Module, block: Block, slot: Name, field: FieldArg, entry: Value) -> void {
+fn rewrite_scalar_reads(
+    var r: mem::Region, var module: Module, block: Block, slot: Name, field: FieldArg, entry: Value,
+    whole_loads: map::Map<i64, bool>, has_whole_loads: bool, first_field: bool
+) -> void {
     var value = entry;
     var index = 0;
     while block_instr_at(module, block, index) |instr| {
         index = index + 1;
+        if has_whole_loads and whole_loads.contains(name_id(module.instr_result(instr).name)) {
+            if module.instrs.at_mut(instr.node) |node| {
+                if first_field {
+                    node.op = Op::StructNew;
+                    node.operand = empty_name();
+                    while node.args.pop() |_| {}
+                }
+                node.fields.push(var r, FieldArg { name: field.name, value: value });
+            }
+            continue;
+        }
         let shape = field_shape(module, instr);
         if shape.op == Op::LocalSlot and same_name(shape.result.name, slot) {
             value = field.value;

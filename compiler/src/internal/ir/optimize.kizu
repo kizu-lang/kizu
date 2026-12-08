@@ -37,6 +37,7 @@ pub fn optimize_for_native_registers(
             borrowed: array::new<Function>(var pass_r),
             indexes: array::new<Function>(var pass_r),
             stores: array::new<Function>(var pass_r),
+            address_cse: array::new<Function>(var pass_r),
             forward: array::new<Function>(var pass_r),
             bounds: array::new<Function>(var pass_r)
         };
@@ -90,8 +91,26 @@ pub fn optimize_for_native_registers(
         var live = empty_live_values(var pass_r);
         while work.stores.get(index) |function| {
             index = index + 1;
+            var rewrote = false;
             region function_r(pass_r) {
-                scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
+                rewrote = scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
+            }
+            if rewrote {
+                region function_r(pass_r) {
+                    eliminate_common_subexpressions_in(var function_r, var module, function, true);
+                }
+                region function_r(pass_r) {
+                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
+                }
+            }
+        }
+        if optimize_native {
+            index = 0;
+            while work.address_cse.get(index) |function| {
+                index = index + 1;
+                region function_r(pass_r) {
+                    eliminate_address_cse_in(var function_r, var module, function);
+                }
             }
         }
         if !module.debug_info {
@@ -468,6 +487,7 @@ struct OptimizerWork {
     borrowed: array::Array<Function>,
     indexes: array::Array<Function>,
     stores: array::Array<Function>,
+    address_cse: array::Array<Function>,
     forward: array::Array<Function>,
     bounds: array::Array<Function>,
 }
@@ -484,10 +504,12 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
             var fields = 0;
             var borrowed = false;
             var buffer = false;
+            var field_ref = false;
             var byte_interval = false;
             var indexes = false;
             var stores = false;
             var updates = false;
+            var ptr_offset = false;
             var forward = false;
             var bounds = false;
             var block_index = 0;
@@ -511,7 +533,9 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
                     } else if collect_fields {
                         if op == Op::Field and fields < 2 {
                             fields = fields + 1;
-                        } else if op == Op::FieldSet {
+                        } else if op == Op::FieldRef {
+                            field_ref = true;
+                        } else if op == Op::FieldSet or op == Op::StructNew {
                             updates = true;
                         } else if (op == Op::SliceIndex and !indexes) or (op == Op::RefLoad and !borrowed) {
                             let spelled = name_text(module.names, module.instr_result(instr).type_name);
@@ -528,6 +552,8 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
                                 let left = node.args.get_or_panic(0);
                                 byte_interval = same_name(left.type_name, byte_type);
                             }
+                        } else if op == Op::PtrOffset {
+                            ptr_offset = true;
                         } else if op == Op::SliceStore and !stores {
                             stores = store_scalar_layout(module, index_snapshot_arg(module, instr, 2).type_name);
                         }
@@ -543,13 +569,16 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
             if fields > 0 and indexes {
                 work.indexes.push(var r, function);
             }
+            if ptr_offset or (stores and updates) or (fields > 0 and indexes) {
+                work.address_cse.push(var r, function);
+            }
             if fields > 0 and borrowed and has_mutable_struct_parameter(module, function) {
                 work.borrowed.push(var r, function);
             }
+            if buffer and ((fields == 2 and borrowed) or field_ref) {
+                work.buffers.push(var r, function);
+            }
             if fields == 2 {
-                if buffer and borrowed {
-                    work.buffers.push(var r, function);
-                }
                 work.fields.push(var r, function);
             }
             if forward {
