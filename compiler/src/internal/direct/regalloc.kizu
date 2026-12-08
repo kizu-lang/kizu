@@ -2586,7 +2586,7 @@ fn has_wide_frame_slot(func: MFunction) -> bool {
 }
 
 fn promote_slots(var mem_r: mem::Region, var func: MFunction) -> bool {
-    return promote_slots_with_limit(var mem_r, var func, max_wide_copy_size(), false);
+    return promote_slots_with_limit(var mem_r, var func, max_wide_copy_size(), false, Arch::Arm64);
 }
 
 fn frequent_slot_words(var mem_r: mem::Region, func: MFunction, slot: i64, words: i64) -> i64 {
@@ -2629,76 +2629,12 @@ fn frequent_slot_words(var mem_r: mem::Region, func: MFunction, slot: i64, words
     return selected;
 }
 
-fn mark_float_slot_vregs(var mem_r: mem::Region, func: MFunction) -> array::Array<bool> {
-    let nv = func.vregs;
-    var is_fp = array::with_capacity<bool>(var mem_r, nv);
-    for 0..nv |_i| {
-        is_fp.push(var mem_r, false);
+fn is_fp_vreg(is_fp: array::Array<bool>, reg: i64) -> bool {
+    if !is_vreg(reg) {
+        return false;
     }
-    var found = false;
-    var bi = 0;
-    while func.blocks.at(bi) |block| {
-        bi = bi + 1;
-        var ii = 0;
-        while block.insts.at(ii) |inst| {
-            ii = ii + 1;
-            let op = inst.op;
-            if is_vector(op) or op == MOp::FBin or op == MOp::FBinMem or op == MOp::FBinMemIdx or
-                op == MOp::FUn or op == MOp::FMAdd or op == MOp::FCmp or op == MOp::FCvt or
-                op == MOp::FSelect or op == MOp::FArg or op == MOp::FRet or
-                op == MOp::PackedFBin or op == MOp::PackedFSqrt or op == MOp::PackF64 or op == MOp::ExtractF64 or
-                uses_fp_literal(inst) {
-                if is_vreg(inst.rd) { is_fp[inst.rd - first_vreg()] = true; found = true; }
-                if is_vreg(inst.rn) { is_fp[inst.rn - first_vreg()] = true; found = true; }
-                if is_vreg(inst.rm) { is_fp[inst.rm - first_vreg()] = true; found = true; }
-                if is_vreg(inst.ra) { is_fp[inst.ra - first_vreg()] = true; found = true; }
-            } else if op == MOp::IntToF {
-                if is_vreg(inst.rd) { is_fp[inst.rd - first_vreg()] = true; found = true; }
-            } else if op == MOp::FToInt {
-                if is_vreg(inst.rn) { is_fp[inst.rn - first_vreg()] = true; found = true; }
-            }
-        }
-    }
-    if !found {
-        return move is_fp;
-    }
-    var changed = true;
-    var rounds = 0;
-    while changed and rounds < 6 {
-        changed = false;
-        rounds = rounds + 1;
-        bi = 0;
-        while func.blocks.at(bi) |block| {
-            bi = bi + 1;
-            var ii = 0;
-            while block.insts.at(ii) |inst| {
-                ii = ii + 1;
-                if inst.op == MOp::Mov and is_vreg(inst.rd) and is_vreg(inst.rn) {
-                    let d = inst.rd - first_vreg();
-                    let s = inst.rn - first_vreg();
-                    if is_fp.get_or_panic(d) != is_fp.get_or_panic(s) {
-                        is_fp[d] = true;
-                        is_fp[s] = true;
-                        changed = true;
-                    }
-                } else if inst.op == MOp::ParCopy {
-                    for 0..inst.imm |ci| {
-                        let copy = func.copies.get_or_panic(inst.slot + ci);
-                        if !copy.src_imm and is_vreg(copy.dst) and is_vreg(copy.src) {
-                            let d = copy.dst - first_vreg();
-                            let s = copy.src - first_vreg();
-                            if is_fp.get_or_panic(d) != is_fp.get_or_panic(s) {
-                                is_fp[d] = true;
-                                is_fp[s] = true;
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return move is_fp;
+    let id = reg - first_vreg();
+    return id >= 0 and id < is_fp.len() and is_fp.get_or_panic(id);
 }
 
 fn has_subword_frame_access(func: MFunction, slots: i64) -> bool {
@@ -2717,7 +2653,7 @@ fn has_subword_frame_access(func: MFunction, slots: i64) -> bool {
     return false;
 }
 
-fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: i64, allow_subword: bool) -> bool {
+fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: i64, allow_subword: bool, arch: Arch) -> bool {
     let slots = func.slots.len();
     if slots == 0 {
         return false;
@@ -2831,8 +2767,9 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
             }
         }
     }
+    var is_fp = array::new<bool>(var mem_r);
     if any_subword {
-        let is_fp = mark_float_slot_vregs(var mem_r, func);
+        float_registers(var mem_r, func, arch, var is_fp);
         block_id = 0;
         while func.blocks.at(block_id) |block| {
             block_id = block_id + 1;
@@ -2841,7 +2778,7 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                 inst_index = inst_index + 1;
                 if (inst.op == MOp::Load or inst.op == MOp::Store) and inst.rn == reg_frame() and
                     inst.slot >= 0 and inst.slot < slots and has_subword.get_or_panic(inst.slot) {
-                    if is_vreg(inst.rd) and is_fp.get_or_panic(inst.rd - first_vreg()) {
+                    if is_fp_vreg(is_fp, inst.rd) and inst.width != 4 and inst.width != 8 {
                         promotable[inst.slot] = false;
                     }
                 }
@@ -2961,7 +2898,13 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                 inst.slot >= 0 and inst.slot < slots and promotable.get_or_panic(inst.slot) and
                 has_subword.get_or_panic(inst.slot) {
                 let wk = inst.slot * 8 + inst.imm / 8;
-                if word_hi_reg.get_or_panic(wk) >= 0 and inst.width == 8 {
+                let hi = word_hi_reg.get_or_panic(wk);
+                if hi >= 0 and inst.width == 8 {
+                    needs_expand = true;
+                    break;
+                }
+                if inst.op == MOp::Store and inst.width < 8 and hi < 0 and
+                    (word_flags.get_or_panic(wk) & 64) != 0 and is_fp_vreg(is_fp, inst.rd) {
                     needs_expand = true;
                     break;
                 }
@@ -2985,7 +2928,7 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                 let hi = if has_subword.get_or_panic(inst.slot) { word_hi_reg.get_or_panic(wk) } else { 0 - 1 };
                 let vreg = if off == 4 and hi >= 0 { hi } else { base.get_or_panic(inst.slot) + w };
                 if inst.op == MOp::Load {
-                    if inst.width < 8 {
+                    if inst.width < 8 and !is_fp_vreg(is_fp, inst.rd) {
                         var ext = blank(MOp::Extend);
                         ext.rd = inst.rd;
                         ext.rn = vreg;
@@ -3040,6 +2983,7 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
             let fl = if has_subword.get_or_panic(inst.slot) { word_flags.get_or_panic(wk) } else { 0 };
             let hi = if has_subword.get_or_panic(inst.slot) { word_hi_reg.get_or_panic(wk) } else { 0 - 1 };
             let lo = base.get_or_panic(inst.slot) + w;
+            let fp_rd = is_fp_vreg(is_fp, inst.rd);
             if hi >= 0 and inst.width == 8 {
                 if inst.op == MOp::Load {
                     let t_lo = first_vreg() + next_vreg;
@@ -3060,12 +3004,28 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                     shl.imm = 32;
                     shl.loc_id = inst.loc_id;
                     out.push(var mem_r, shl);
-                    var orr = blank(MOp::Orr);
-                    orr.rd = inst.rd;
-                    orr.rn = t_lo;
-                    orr.rm = t_hi;
-                    orr.loc_id = inst.loc_id;
-                    out.push(var mem_r, orr);
+                    if fp_rd {
+                        let t_all = first_vreg() + next_vreg;
+                        next_vreg = next_vreg + 1;
+                        var orr = blank(MOp::Orr);
+                        orr.rd = t_all;
+                        orr.rn = t_lo;
+                        orr.rm = t_hi;
+                        orr.loc_id = inst.loc_id;
+                        out.push(var mem_r, orr);
+                        var mv = blank(MOp::Mov);
+                        mv.rd = inst.rd;
+                        mv.rn = t_all;
+                        mv.loc_id = inst.loc_id;
+                        out.push(var mem_r, mv);
+                    } else {
+                        var orr = blank(MOp::Orr);
+                        orr.rd = inst.rd;
+                        orr.rn = t_lo;
+                        orr.rm = t_hi;
+                        orr.loc_id = inst.loc_id;
+                        out.push(var mem_r, orr);
+                    }
                 } else if inst.rd == reg_zr() {
                     var z0 = blank(MOp::MovImm);
                     z0.rd = lo;
@@ -3078,14 +3038,27 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                     z1.loc_id = inst.loc_id;
                     out.push(var mem_r, z1);
                 } else {
-                    var m0 = blank(MOp::Mov);
+                    var src_reg = inst.rd;
+                    if fp_rd {
+                        let t_src = first_vreg() + next_vreg;
+                        next_vreg = next_vreg + 1;
+                        var mv = blank(MOp::Mov);
+                        mv.rd = t_src;
+                        mv.rn = inst.rd;
+                        mv.loc_id = inst.loc_id;
+                        out.push(var mem_r, mv);
+                        src_reg = t_src;
+                    }
+                    var m0 = blank(MOp::Extend);
                     m0.rd = lo;
-                    m0.rn = inst.rd;
+                    m0.rn = src_reg;
+                    m0.width = 4;
+                    m0.signed = false;
                     m0.loc_id = inst.loc_id;
                     out.push(var mem_r, m0);
                     var shr = blank(MOp::LsrImm);
                     shr.rd = hi;
-                    shr.rn = inst.rd;
+                    shr.rn = src_reg;
                     shr.imm = 32;
                     shr.loc_id = inst.loc_id;
                     out.push(var mem_r, shr);
@@ -3094,7 +3067,7 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
             }
             let vreg = if off == 4 and hi >= 0 { hi } else { lo };
             if inst.op == MOp::Load {
-                if inst.width < 8 {
+                if inst.width < 8 and !fp_rd {
                     var ext = blank(MOp::Extend);
                     ext.rd = inst.rd;
                     ext.rn = vreg;
@@ -3116,9 +3089,20 @@ fn promote_slots_with_limit(var mem_r: mem::Region, var func: MFunction, limit: 
                 zero.loc_id = inst.loc_id;
                 out.push(var mem_r, zero);
             } else if inst.width < 8 and hi < 0 and (fl & 64) != 0 {
+                var src_reg = inst.rd;
+                if fp_rd {
+                    let t_src = first_vreg() + next_vreg;
+                    next_vreg = next_vreg + 1;
+                    var mv = blank(MOp::Mov);
+                    mv.rd = t_src;
+                    mv.rn = inst.rd;
+                    mv.loc_id = inst.loc_id;
+                    out.push(var mem_r, mv);
+                    src_reg = t_src;
+                }
                 var ext = blank(MOp::Extend);
                 ext.rd = vreg;
-                ext.rn = inst.rd;
+                ext.rn = src_reg;
                 ext.width = inst.width;
                 ext.signed = false;
                 ext.loc_id = inst.loc_id;
@@ -3944,6 +3928,7 @@ fn propagate_local_copies(var mem_r: mem::Region, var func: MFunction) -> bool {
     var copy_src = array::with_capacity<i64>(var mem_r, nv);
     var g_const = array::with_capacity<bool>(var mem_r, nv);
     var g_val = array::with_capacity<i64>(var mem_r, nv);
+    var def_fp = array::with_capacity<bool>(var mem_r, nv);
     for 0..nv |_index| {
         def_count.push(var mem_r, 0);
         def_block.push(var mem_r, 0 - 1);
@@ -3951,6 +3936,7 @@ fn propagate_local_copies(var mem_r: mem::Region, var func: MFunction) -> bool {
         copy_src.push(var mem_r, 0 - 1);
         g_const.push(var mem_r, false);
         g_val.push(var mem_r, 0);
+        def_fp.push(var mem_r, false);
     }
     var cand_copies = 0;
     var saw_imm = false;
@@ -3998,6 +3984,11 @@ fn propagate_local_copies(var mem_r: mem::Region, var func: MFunction) -> bool {
                     if op == MOp::MovImm and !is_wide(func.wide_regs, inst.rd) {
                         g_const[id] = true;
                         g_val[id] = inst.imm;
+                    }
+                    if computes_float(op) or op == MOp::FSelect or op == MOp::FCvt or op == MOp::IntToF or op == MOp::FRet or
+                        op == MOp::PackF64 or op == MOp::ExtractF64 or op == MOp::PackedFBin or op == MOp::PackedFSqrt or
+                        uses_fp_literal(inst) {
+                        def_fp[id] = true;
                     }
                 } else {
                     copy_src[id] = 0 - 1;
@@ -4179,22 +4170,29 @@ fn propagate_local_copies(var mem_r: mem::Region, var func: MFunction) -> bool {
     var local_only = array::with_capacity<bool>(var mem_r, nv);
     var use_count = array::with_capacity<i64>(var mem_r, nv);
     var last_use = array::with_capacity<i64>(var mem_r, nv);
+    var used_int = array::with_capacity<bool>(var mem_r, nv);
     for 0..nv |_index| {
         local_only.push(var mem_r, true);
         use_count.push(var mem_r, 0);
         last_use.push(var mem_r, 0 - 1);
+        used_int.push(var mem_r, false);
     }
     var used_regs = array::new<i64>(var mem_r);
     bi = 0;
     while func.blocks.at(bi) |block| {
         var ii = 0;
         while block.insts.at(ii) |inst| {
+            let int_op = inst.op == MOp::Extend or inst.op == MOp::LslImm or inst.op == MOp::LsrImm or inst.op == MOp::Orr or
+                inst.op == MOp::Add or inst.op == MOp::Sub or inst.op == MOp::Mul or inst.op == MOp::And;
             reads(inst, var used_regs, var mem_r, func.copies);
             for 0..used_regs.len() |ri| {
                 let reg = used_regs.get_or_panic(ri);
                 if is_vreg(reg) {
                     let id = reg - first_vreg();
                     use_count[id] = use_count.get_or_panic(id) + 1;
+                    if int_op {
+                        used_int[id] = true;
+                    }
                     if def_block.get_or_panic(id) != bi or ii <= def_pos.get_or_panic(id) {
                         local_only[id] = false;
                     } else if ii > last_use.get_or_panic(id) {
@@ -4242,6 +4240,9 @@ fn propagate_local_copies(var mem_r: mem::Region, var func: MFunction) -> bool {
             }
             let sid = src_reg - first_vreg();
             if sid == id or def_count.get_or_panic(sid) != 1 or wide_bytes(func.wide_regs, src_reg) != wide {
+                break;
+            }
+            if def_fp.get_or_panic(sid) and used_int.get_or_panic(id) {
                 break;
             }
             let sb = def_block.get_or_panic(sid);
@@ -5077,7 +5078,7 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     if func.slots.len() > 0 {
         remove_dead(var mem_r, var func);
     }
-    if promote_slots_with_limit(var mem_r, var func, inline_frame_bytes(arch), optimized) {
+    if promote_slots_with_limit(var mem_r, var func, inline_frame_bytes(arch), optimized, arch) {
         var pass = 0;
         while pass < 2 and fold_constant_branches(var func) {
             clear_unreachable(var mem_r, var func);
@@ -5109,7 +5110,7 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
         if !is_x86(arch) and has_wide_frame_slot(func) {
             fold_frame_addresses(var mem_r, var func);
             remove_dead(var mem_r, var func);
-            if promote_slots_with_limit(var mem_r, var func, inline_frame_bytes(arch), optimized) {
+            if promote_slots_with_limit(var mem_r, var func, inline_frame_bytes(arch), optimized, arch) {
                 split_float_calls = true;
                 remove_dead(var mem_r, var func);
             }
