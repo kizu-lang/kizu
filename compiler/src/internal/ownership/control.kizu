@@ -1058,7 +1058,7 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, var tree: ast::Ast, e
     let void_type_3 = self.common.void_name;
     self.settle_owner_temps(var r, pending, places, void_type_3, null);
     value_type = self.names.borrowed_value(var r, value_type);
-    let tags = self.match_tags(value_type) orelse
+    let tags = self.match_tags(var r, value_type) orelse
         return self.fail1(var r, tree, ast::zero_span(), "move error: match expects enum or union, got %s", Arg::Str(value_type));
     var arm_variants = array::new<MetaField>(var r);
     var has_arm_variants = false;
@@ -1071,8 +1071,13 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, var tree: ast::Ast, e
     }
     let owned_match = self.match_scrutinee_owned(var r, var tree, env, head.value);
     let arms = match_stmt_arms_in(var r, tree, statement);
+    if owner_deinit_dispatch and self.is_resource_type(value_type) {
+        if self.check_consuming_union_arms(var r, tree, arms, tags) {
+            return true;
+        }
+    }
     if !owner_deinit_dispatch {
-        if self.consume_moved_from_scrutinee(var r, tree, env, head.value, arms, tags) {
+        if self.consume_moved_from_scrutinee(var r, var tree, env, head.value, arms, tags) {
             return true;
         }
     }
@@ -1334,9 +1339,19 @@ fn (var self: Engine) match_scrutinee_owned(var r: mem::Region, var tree: ast::A
     return true;
 }
 
-fn (var self: Engine) consume_moved_from_scrutinee(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: ast::Expression, arms: array::Array<ast::MatchArm>, tags: MatchTags) -> bool {
-    let owner = self.match_scrutinee_owner(tree, env, value) orelse return false;
-    if !self.match_moves_payload(var r, tree, arms, tags) {
+fn (var self: Engine) consume_moved_from_scrutinee(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, value: ast::Expression, arms: array::Array<ast::MatchArm>, tags: MatchTags) -> bool {
+    let resource_union = tags.kind == MatchTagKind::Union and self.is_resource_type(tags.type_name);
+    let binding = self.match_scrutinee_owner(tree, env, value);
+    let moves_payload = self.match_moves_payload(var r, tree, arms, tags);
+    var consumes = moves_payload;
+    if resource_union {
+        consumes = self.match_scrutinee_owned(var r, var tree, env, value);
+        if consumes and self.check_consuming_union_arms(var r, tree, arms, tags) {
+            return true;
+        }
+    }
+    let owner = binding orelse return false;
+    if !consumes {
         return false;
     }
     if self.store.has_any_borrow(owner) {
@@ -1348,6 +1363,24 @@ fn (var self: Engine) consume_moved_from_scrutinee(var r: mem::Region, tree: ast
     }
     self.store.set_moved(var r, owner, true);
     self.store.set_moved_at(var r, owner, value);
+    return false;
+}
+
+fn (var self: Engine) check_consuming_union_arms(var r: mem::Region, tree: ast::Ast, arms: array::Array<ast::MatchArm>, tags: MatchTags) -> bool {
+    var index = 0;
+    while arms.get(index) |arm| {
+        index = index + 1;
+        if !text_empty(tree, arm.binding) {
+            continue;
+        }
+        if arm.is_wildcard(tree) {
+            return self.fail1(var r, tree, ast::zero_span(), "move error: consuming resource union `%s` requires explicit variants", Arg::Str(tags.type_name));
+        }
+        let payload = self.union_payload_for_tag(tree, tags, arm.tag);
+        if self.value_type_needs_consume(var r, payload) {
+            return self.fail2(var r, tree, ast::zero_span(), "move error: consuming resource union variant `%s::%s` requires binding its payload", Arg::Str(tags.type_name), Arg::Text(arm.tag));
+        }
+    }
     return false;
 }
 
@@ -1479,7 +1512,7 @@ pub struct MatchTags {
     pub type_name: Name,
 }
 
-fn (self: Engine) match_tags(type_name: Name) -> ?MatchTags {
+fn (var self: Engine) match_tags(var r: mem::Region, type_name: Name) -> ?MatchTags {
     if self.names.is_integer_type(type_name) {
         return MatchTags { kind: MatchTagKind::Integer, type_name: type_name };
     }
@@ -1489,6 +1522,7 @@ fn (self: Engine) match_tags(type_name: Name) -> ?MatchTags {
     if self.is_error_set(type_name) {
         return MatchTags { kind: MatchTagKind::ErrorSet, type_name: type_name };
     }
+    self.ensure_union_instance(var r, type_name);
     if self.is_union(type_name) {
         return MatchTags { kind: MatchTagKind::Union, type_name: type_name };
     }

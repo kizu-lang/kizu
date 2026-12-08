@@ -1,0 +1,165 @@
+import compiler::internal::ast;
+import compiler::internal::typ;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+fn (var self: Engine) ensure_union_instance(var r: mem::Region, name: Name) -> void {
+    if !self.has_generic_unions {
+        return;
+    }
+    let id = name_id(name);
+    if self.union_index(name) >= 0 {
+        return;
+    }
+    let parts = self.names.split_generic(var r, name) orelse return;
+    let base = self.union_index(parts.base);
+    if base < 0 {
+        return;
+    }
+    var params = array::new<string::String>(var r);
+    var entries = array::new<NamedTypeEntry>(var r);
+    if self.union_list.at(base) |template| {
+        if template.type_params.len() == 0 {
+            return;
+        }
+        for 0..template.type_params.len() |index| {
+            let item = self.names.copy(var r, template.type_params.get_or_panic(index));
+            params.push(var r, move item);
+        }
+        for 0..template.entries.len() |index| {
+            entries.push(var r, template.entries.get_or_panic(index));
+        }
+    }
+    let args = self.names.split_generic_arg_strings(var r, parts.args) orelse return;
+    if params.len() != args.len() {
+        return;
+    }
+    var info = UnionInfo {
+        type_params: array::new<Name>(var r),
+        variants: map::new<[]u8, Name>(var r),
+        order: array::new<Name>(var r),
+        entries: array::new<NamedTypeEntry>(var r)
+    };
+    for 0..entries.len() |index| {
+        let variant = entries.get_or_panic(index);
+        let payload = if is_empty(variant.typ) { variant.typ } else {
+            self.names.substitute_text(var r, variant.typ, params, args)
+        };
+        info.entries.push(var r, NamedTypeEntry { name: variant.name, typ: payload });
+        info.order.push(var r, variant.name);
+    }
+    let offset = self.union_list.len();
+    self.union_list.push(var r, move info);
+    while self.union_by_name_id.len() <= id {
+        self.union_by_name_id.push(var r, -1);
+    }
+    if self.union_by_name_id.set(id, offset) {} else |_| {}
+    self.set_type_prop_bit(var r, name, tp_is_union());
+}
+
+fn (var self: Engine) check_typed_union_constructor(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, callee: ast::Expression, type_args: Name, args: ast::ExpressionList, var handled: bool, var out: Name) -> bool {
+    let field = field_expr(tree, callee) orelse return false;
+    if !field.namespace {
+        return false;
+    }
+    let owner = self.qualified_name(var r, tree, field.receiver) orelse return false;
+    if !self.is_union(owner) {
+        return false;
+    }
+    handled = true;
+    let instance = self.names.format(var r, "%s<%s>", owner, type_args, empty_name());
+    self.ensure_union_instance(var r, instance);
+    if arg_at(tree, args, 0) |arg| {
+        var ignored = empty_name();
+        if self.move_expr(var r, var tree, env, arg, var ignored) {
+            return true;
+        }
+    }
+    out = instance;
+    return false;
+}
+
+fn (var self: Engine) generic_union_arguments(var r: mem::Region, owner: Name, pattern: Name, argument: Name) -> ?Name {
+    let base = self.union_index(owner);
+    let parameters = self.copy_union_params(var r, base);
+    let expected = self.names.copy(var r, pattern);
+    let wanted = expected.as_bytes();
+    let actual = self.names.copy(var r, argument);
+    let provided = actual.as_bytes();
+    let inferred = typ::infer_type_args(var r, parameters, wanted, provided) orelse return null;
+    return self.names.intern_owned(var r, move inferred);
+}
+
+fn (self: Engine) copy_union_params(var r: mem::Region, base: i64) -> array::Array<string::String> {
+    var params = array::new<string::String>(var r);
+    if self.union_list.at(base) |template| {
+        for 0..template.type_params.len() |index| {
+            let item = self.names.copy(var r, template.type_params.get_or_panic(index));
+            params.push(var r, move item);
+        }
+    }
+    return move params;
+}
+
+fn (self: Engine) generic_union(name: Name) -> bool {
+    let index = self.union_index(name);
+    if self.union_list.at(index) |info| {
+        return info.type_params.len() > 0;
+    }
+    return false;
+}
+
+fn (var self: Engine) check_contextual_union(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, want: Name, var handled: bool, var out: Name) -> bool {
+    handled = false;
+    if !self.has_generic_unions or is_empty(want) {
+        return false;
+    }
+    let parts = self.names.split_generic(var r, want) orelse return false;
+    if !self.generic_union(parts.base) {
+        return false;
+    }
+    if call_expr(tree, expression) |call| {
+        let field = field_expr(tree, call.callee) orelse return false;
+        if !field.namespace {
+            return false;
+        }
+        let owner = self.qualified_name(var r, tree, field.receiver) orelse return false;
+        if !same_name(owner, parts.base) {
+            return false;
+        }
+        handled = true;
+        self.ensure_union_instance(var r, want);
+        if arg_at(tree, call.args, 0) |arg| {
+            var ignored = empty_name();
+            if self.move_expr(var r, var tree, env, arg, var ignored) {
+                return true;
+            }
+        }
+        out = want;
+        return false;
+    }
+    let field = field_expr(tree, expression) orelse return false;
+    if !field.namespace {
+        return false;
+    }
+    let owner = self.qualified_name(var r, tree, field.receiver) orelse return false;
+    if same_name(owner, parts.base) {
+        handled = true;
+        self.ensure_union_instance(var r, want);
+        out = want;
+    }
+    return false;
+}
+
+fn (var self: Engine) move_contextual_union_expr(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, want: Name, var out: Name) -> bool {
+    var handled = false;
+    if self.check_contextual_union(var r, var tree, env, expression, want, var handled, var out) {
+        return true;
+    }
+    if handled {
+        return false;
+    }
+    return self.move_expr(var r, var tree, env, expression, var out);
+}

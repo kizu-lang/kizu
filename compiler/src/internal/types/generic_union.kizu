@@ -1,0 +1,255 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::typ;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+fn (var self: Checker) union_instance(var r: mem::Region, template: UnionHandle, instance: Type) -> UnionHandle {
+    let spelling = self.types.copy_text(var r, instance);
+    let name = spelling.as_bytes();
+    if self.metadata.unions_by_name.get(name) |cached| {
+        return cached;
+    }
+    let parsed = self.types.lookup(instance) orelse return template;
+    var parameters = map::new<[]u8, Type>(var r);
+    match typ::root_node(self.types.parsed, parsed) {
+        Name(node) => {
+            var index = 0;
+            while node.args.get(index) |arg| {
+                let value = self.types.retain_parsed(var r, typ::child_type(parsed, arg));
+                if self.metadata.unions.at(template.index) |info| {
+                    if info.type_params.at(index) |param| {
+                        let key = param.as_bytes();
+                        let _ = parameters.put(var r, key, value);
+                    }
+                }
+                index = index + 1;
+            }
+        },
+        _ => return template,
+    }
+    var variants = map::new<[]u8, Type>(var r);
+    var order = array::new<string::String>(var r);
+    var public = false;
+    var resource = false;
+    if self.metadata.unions.at(template.index) |info| {
+        public = info.public;
+        resource = info.is_resource;
+        var index = 0;
+        while info.order.at(index) |variant| {
+            let key = variant.as_bytes();
+            let copied = string::from_bytes(var r, key);
+            order.push(var r, move copied);
+            let _ = variants.put(var r, key, info.variants.get(key) orelse empty_type());
+            index = index + 1;
+        }
+    }
+    var index = 0;
+    while order.at(index) |variant| {
+        let key = variant.as_bytes();
+        index = index + 1;
+        if variants.at_mut(key) |var payload| {
+            if !same_type(payload, empty_type()) {
+                payload = self.types.substitute_type_params(var r, payload, parameters);
+            }
+        }
+    }
+    let handle = UnionHandle { index: self.metadata.unions.len() };
+    let instance_name = string::from_bytes(var r, name);
+    let type_params = array::new<string::String>(var r);
+    self.metadata.unions.push(var r, UnionType {
+        name: move instance_name,
+        type_params: move type_params,
+        variants: move variants,
+        order: move order,
+        public: public,
+        is_resource: resource
+    });
+    let _ = self.metadata.unions_by_name.put(var r, name, handle);
+    return handle;
+}
+
+fn (var self: Checker) check_typed_union_constructor(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, callee: ast::Expression, type_args: []u8, args: ast::ExpressionList, var handled: bool, var out: Type) -> ?diagnostic::Diagnostic {
+    handled = false;
+    match tree.expressions.at(callee.node) {
+        Field(field) => {
+            if !field.namespace {
+                return null;
+            }
+            let handle = self.union_receiver(tree, field.receiver) orelse return null;
+            handled = true;
+            let copied = field;
+            var name = string::new(var r);
+            if self.metadata.unions.at(handle.index) |info| {
+                name.append_string(var r, info.name);
+            }
+            name.append_byte(var r, '<');
+            name.append_bytes(var r, type_args);
+            name.append_byte(var r, '>');
+            let bytes = name.as_bytes();
+            match self.resolve_type(var r, tree, bytes) {
+                Value(instance) => {
+                    let bound = self.union_instance(var r, handle, instance);
+                    return self.check_union_variant_call(var r, var tree, scope, copied, bound, args, var out);
+                },
+                Issue(issue) => return self.type_resolution_diagnostic(var r, issue),
+            }
+        },
+        _ => return null,
+    }
+}
+
+fn (self: Checker) generic_union(handle: UnionHandle) -> bool {
+    if self.metadata.unions.at(handle.index) |info| {
+        return info.type_params.len() != 0;
+    }
+    return false;
+}
+
+fn (var self: Checker) check_inferred_union_constructor(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, field: ast::FieldExpr, template: UnionHandle, args: ast::ExpressionList, var out: Type) -> ?diagnostic::Diagnostic {
+    let member = copy_tree_text_in(var r, tree, field.name);
+    let member_bytes = member.as_bytes();
+    var parameters = array::new<string::String>(var r);
+    var payload = empty_type();
+    var owner = string::new(var r);
+    if self.metadata.unions.at(template.index) |info| {
+        owner.append_string(var r, info.name);
+        payload = info.variants.get(member_bytes) orelse empty_type();
+        var index = 0;
+        while info.type_params.at(index) |parameter| {
+            let bytes = parameter.as_bytes();
+            let copy = string::from_bytes(var r, bytes);
+            parameters.push(var r, move copy);
+            index = index + 1;
+        }
+    }
+    if same_type(payload, empty_type()) or args.len(tree) != 1 {
+        return self.checker_error_at(var r, "type error", ast::zero_span(), "generic union constructor needs static arguments or a matching expected type");
+    }
+    let argument = args.get_or_panic(tree, 0);
+    var actual = empty_type();
+    if self.check_expr(var r, var tree, scope, argument, var actual) |problem| {
+        return move problem;
+    }
+    let expected = self.types.copy_text(var r, payload);
+    let expected_bytes = expected.as_bytes();
+    let provided = self.types.copy_text(var r, actual);
+    let provided_bytes = provided.as_bytes();
+    let inferred = typ::infer_type_args(var r, parameters, expected_bytes, provided_bytes) orelse
+        return self.checker_error_at(var r, "type error", ast::zero_span(), "cannot infer every generic union argument from its payload");
+    owner.append_byte(var r, '<');
+    owner.append_string(var r, inferred);
+    owner.append_byte(var r, '>');
+    let bytes = owner.as_bytes();
+    match self.resolve_type(var r, tree, bytes) {
+        Value(instance) => {
+            out = instance;
+            return null;
+        },
+        Issue(issue) => return self.type_resolution_diagnostic(var r, issue),
+    }
+}
+
+fn (var self: Checker) check_contextual_union_constructor(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::Expression, want: Type, var handled: bool, var out: Type) -> ?diagnostic::Diagnostic {
+    handled = false;
+    if !self.metadata.has_generic_unions {
+        return null;
+    }
+    let name = self.types.copy_text(var r, want);
+    let name_bytes = name.as_bytes();
+    let open = generic_base_end(name_bytes);
+    if open <= 0 {
+        return null;
+    }
+    let template = self.metadata.unions_by_name.get(name_bytes[0..open]) orelse return null;
+    match tree.expressions.at(expression.node) {
+        Call(call) => {
+            let args = call.args;
+            match tree.expressions.at(call.callee.node) {
+                Field(field) => {
+                    if field.namespace and (self.union_receiver(tree, field.receiver) orelse UnionHandle { index: -1 }).index == template.index {
+                        handled = true;
+                        let copied = field;
+                        let target = self.union_instance(var r, template, want);
+                        return self.check_union_variant_call(var r, var tree, scope, copied, target, args, var out);
+                    }
+                },
+                _ => {},
+            }
+        },
+        Field(field) => {
+            if field.namespace and (self.union_receiver(tree, field.receiver) orelse UnionHandle { index: -1 }).index == template.index {
+                let field_name = field.name;
+                let target = self.union_instance(var r, template, want);
+                let retained = tree.texts.at(field_name.node);
+                let member = retained.as_bytes();
+                if self.union_variant_payload(target, member) |payload| {
+                    if same_type(payload, empty_type()) {
+                        handled = true;
+                        out = want;
+                    }
+                }
+            }
+        },
+        _ => {},
+    }
+    return null;
+}
+
+fn (self: Checker) is_generic_union_type(var r: mem::Region, value: Type) -> bool {
+    if !self.metadata.has_generic_unions {
+        return false;
+    }
+    let name = self.types.copy_text(var r, value);
+    let bytes = name.as_bytes();
+    let open = generic_base_end(bytes);
+    return open > 0 and self.metadata.unions_by_name.contains(bytes[0..open]);
+}
+
+fn (var self: Checker) union_for_type(var r: mem::Region, value: Type) -> ?UnionHandle {
+    let owned = self.types.copy_text(var r, value);
+    let bytes = owned.as_bytes();
+    if self.metadata.unions_by_name.get(bytes) |handle| {
+        return handle;
+    }
+    let open = generic_base_end(bytes);
+    if open <= 0 {
+        return null;
+    }
+    let template = self.metadata.unions_by_name.get(bytes[0..open]) orelse return null;
+    return self.union_instance(var r, template, value);
+}
+
+fn (var self: Checker) invalid_union_instance(var r: mem::Region, handle: UnionHandle, instance: Type) -> ?TypeResolutionIssue {
+    var count = 0;
+    var resource = false;
+    if self.metadata.unions.at(handle.index) |info| {
+        count = info.variants.len();
+        resource = info.is_resource;
+    }
+    for 0..count |index| {
+        var payload = empty_type();
+        if self.metadata.unions.at(handle.index) |info| {
+            if info.order.at(index) |variant| {
+                let key = variant.as_bytes();
+                payload = info.variants.get(key) orelse empty_type();
+            }
+        }
+        if same_type(payload, empty_type()) {
+            continue;
+        }
+        var invalid = self.types.contains_type_value(payload);
+        if self.types.optional_elem(var r, payload) |_| {
+            invalid = true;
+        }
+        if self.types.explicit_borrow_type(var r, payload) |_| {
+            invalid = true;
+        }
+        if invalid or (!resource and self.type_is_owner_from_current_map(payload)) {
+            return TypeResolutionIssue::InvalidUnionPayload(ResourceInRegionIssue { container: instance, resource: payload });
+        }
+    }
+    return null;
+}
