@@ -7,7 +7,9 @@ import std::simd;
 import std::string;
 import std::thread;
 
-error Failure = thread::Error or mem::Error or io::Error or process::Error;
+error InvalidWorkload { InvalidThreadCount, InvalidChunkSize }
+
+error Failure = thread::Error or mem::Error or io::Error or process::Error or InvalidWorkload;
 
 struct Q8MatmulCtx {
     w: []u8,
@@ -432,16 +434,18 @@ fn bench_q8(
     }
 
     let chunk_patches = 4;
+    let patch_chunk = thread::PositiveCount::try_from(chunk_patches * out_dim) orelse
+        return InvalidWorkload::InvalidChunkSize;
     let ctx = Q8MatmulCtx {
         w: w_s, scales: sc_s, x: x_s, in_dim: in_dim, out_dim: out_dim, chunk_patches: chunk_patches
     };
     var mt_us: i64 = 0;
     {
         let mt_m = out_mt.as_mut_slice();
-        try thread::each_shared<f32, Q8MatmulCtx, Failure>(var pool, var mt_m, chunk_patches * out_dim, ctx, q8_simd_worker);
+        try thread::each_shared<f32, Q8MatmulCtx, Failure>(var pool, var mt_m, patch_chunk, ctx, q8_simd_worker);
         let t2 = process::monotonic_millis();
         for 0..mt_reps |_| {
-            try thread::each_shared<f32, Q8MatmulCtx, Failure>(var pool, var mt_m, chunk_patches * out_dim, ctx, q8_simd_worker);
+            try thread::each_shared<f32, Q8MatmulCtx, Failure>(var pool, var mt_m, patch_chunk, ctx, q8_simd_worker);
         }
         mt_us = ((process::monotonic_millis() - t2) * 1000) / mt_reps;
     }
@@ -463,7 +467,8 @@ fn bench_q8(
 fn main() -> Failure!void {
     let io = io::blocking();
     let allocator = mem::page_allocator();
-    let threads = thread::cpu_count(io);
+    let threads = thread::ThreadCount::try_from(thread::cpu_count(io)) orelse
+        return InvalidWorkload::InvalidThreadCount;
     var pool = try thread::init(io, allocator, threads);
     defer pool.deinit(allocator);
 
@@ -512,6 +517,8 @@ fn main() -> Failure!void {
         try lut_mt.append_byte_alloc(allocator, 0);
     }
     let chunk_gates = 128;
+    let gate_chunk = thread::PositiveCount::try_from(chunk_gates * patches) orelse
+        return InvalidWorkload::InvalidChunkSize;
     let tables_s = tables.as_bytes();
     let idx0_s = idx0.as_slice();
     let idx1_s = idx1.as_slice();
@@ -541,10 +548,10 @@ fn main() -> Failure!void {
     }
     let lut_simd_us = ((process::monotonic_millis() - lt1) * 1000) / lut_simd_reps;
     let lm_m = lut_mt.as_mut_bytes();
-    try thread::each_shared<u8, LutCtx, Failure>(var pool, var lm_m, chunk_gates * patches, lut_ctx, lut_simd_worker);
+    try thread::each_shared<u8, LutCtx, Failure>(var pool, var lm_m, gate_chunk, lut_ctx, lut_simd_worker);
     let lt2 = process::monotonic_millis();
     for 0..lut_mt_reps |_| {
-        try thread::each_shared<u8, LutCtx, Failure>(var pool, var lm_m, chunk_gates * patches, lut_ctx, lut_simd_worker);
+        try thread::each_shared<u8, LutCtx, Failure>(var pool, var lm_m, gate_chunk, lut_ctx, lut_simd_worker);
     }
     let lut_mt_us = ((process::monotonic_millis() - lt2) * 1000) / lut_mt_reps;
     var lut_mismatches = 0;
@@ -554,7 +561,7 @@ fn main() -> Failure!void {
         }
     }
     try print_bench_line(
-        io, allocator, "N=4 LUT tbl16 12288x196", lut_scalar_us, lut_simd_us, lut_mt_us, threads, lut_mismatches);
+        io, allocator, "N=4 LUT tbl16 12288x196", lut_scalar_us, lut_simd_us, lut_mt_us, threads.get(), lut_mismatches);
 
     let fwht_blocks = 196 * 32;
     let fwht_scalar_reps = 100;
@@ -603,10 +610,12 @@ fn main() -> Failure!void {
     }
     let fwht_simd_us = ((process::monotonic_millis() - ft1) * 1000) / fwht_simd_reps;
     let chunk_blocks = 64;
+    let block_chunk = thread::PositiveCount::try_from(chunk_blocks * 256) orelse
+        return InvalidWorkload::InvalidChunkSize;
     let fwht_ctx = FwhtCtx { src: src_s, reps: fwht_mt_reps, chunk_blocks: chunk_blocks };
     let fm_m = fwht_mt.as_mut_slice();
     let ft2 = process::monotonic_millis();
-    try thread::each_shared<f32, FwhtCtx, Failure>(var pool, var fm_m, chunk_blocks * 256, fwht_ctx, fwht_simd_worker);
+    try thread::each_shared<f32, FwhtCtx, Failure>(var pool, var fm_m, block_chunk, fwht_ctx, fwht_simd_worker);
     let fwht_mt_us = ((process::monotonic_millis() - ft2) * 1000) / fwht_mt_reps;
     var fwht_diff: f32 = 0.0;
     for 0..(fwht_blocks * 256) |i| {
@@ -624,7 +633,7 @@ fn main() -> Failure!void {
         fwht_scalar_us,
         fwht_simd_us,
         fwht_mt_us,
-        threads,
+        threads.get(),
         cast<i64>(fwht_diff * 1000000.0)
     );
 
@@ -670,14 +679,16 @@ fn main() -> Failure!void {
     }
     let i8_simd_us = ((process::monotonic_millis() - it1) * 1000) / i8_simd_reps;
     let i8_chunk = 4;
+    let dot_chunk = thread::PositiveCount::try_from(i8_chunk * i8_out) orelse
+        return InvalidWorkload::InvalidChunkSize;
     let i8_ctx = I8DotCtx {
         w: wi8_s, x: xi8_s, in_dim: i8_in, out_dim: i8_out, chunk_patches: i8_chunk
     };
     let im_m = i8_mt.as_mut_slice();
-    try thread::each_shared<i32, I8DotCtx, Failure>(var pool, var im_m, i8_chunk * i8_out, i8_ctx, i8_dot_simd_worker);
+    try thread::each_shared<i32, I8DotCtx, Failure>(var pool, var im_m, dot_chunk, i8_ctx, i8_dot_simd_worker);
     let it2 = process::monotonic_millis();
     for 0..i8_mt_reps |_| {
-        try thread::each_shared<i32, I8DotCtx, Failure>(var pool, var im_m, i8_chunk * i8_out, i8_ctx, i8_dot_simd_worker);
+        try thread::each_shared<i32, I8DotCtx, Failure>(var pool, var im_m, dot_chunk, i8_ctx, i8_dot_simd_worker);
     }
     let i8_mt_us = ((process::monotonic_millis() - it2) * 1000) / i8_mt_reps;
     var i8_mismatches = 0;
@@ -687,6 +698,6 @@ fn main() -> Failure!void {
         }
     }
     try print_bench_line(
-        io, allocator, "i8x16 sdot 196x768->768", i8_scalar_us, i8_simd_us, i8_mt_us, threads, i8_mismatches);
+        io, allocator, "i8x16 sdot 196x768->768", i8_scalar_us, i8_simd_us, i8_mt_us, threads.get(), i8_mismatches);
     return;
 }
