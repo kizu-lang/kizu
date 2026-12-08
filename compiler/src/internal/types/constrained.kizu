@@ -2,6 +2,7 @@ import compiler::internal::ast;
 import compiler::internal::constrained;
 import compiler::internal::diagnostic;
 import compiler::internal::stdfmt;
+import compiler::internal::stdmath;
 import compiler::internal::stdtarget;
 import compiler::internal::typ;
 import std::array;
@@ -17,6 +18,9 @@ struct ConstrainedTypeInfo {
     intervals: constrained::IntervalSet,
     has_where: bool,
     admits_nan: bool,
+    predicate: ?ast::Text,
+    has_predicate: bool,
+    has_interval: bool,
 }
 
 struct ConstraintCollection {
@@ -129,7 +133,22 @@ fn (var self: Checker) resolve_constraint_decl(
     if self.resolve_constraint_dependency(var r, tree, base_name, var collection) |problem| {
         return move problem;
     }
-    let has_where = decl.constraints.len() > 0;
+    let written_interval = decl.constraints.len() > 0;
+
+    var predicate: ?ast::Text = null;
+    if decl.predicate |written| {
+        match tree.expressions.at(written.node) {
+            Ident(value) => { predicate = value.name; },
+            _ => return self.constraint_error(var r, decl.span, "expected a named predicate function"),
+        }
+    }
+    var has_predicate = false;
+    if predicate |_| {
+        has_predicate = true;
+        self.metadata.has_predicates = true;
+    }
+    let has_where = written_interval or has_predicate;
+    var has_interval = written_interval;
     var scalar_base = base;
     var intervals = constrained::empty_set();
     var domain = constrained::Domain { kind: constrained::NumericKind::Signed, width: 64, pointer_sized: false };
@@ -138,7 +157,9 @@ fn (var self: Checker) resolve_constraint_decl(
     if parent |info| {
         domain = info.domain;
         scalar_base = info.scalar_base;
-        if !has_where {
+        has_predicate = has_predicate or info.has_predicate;
+        has_interval = has_interval or info.has_interval;
+        if !written_interval {
             intervals = info.intervals;
             admits_nan = info.admits_nan;
         }
@@ -146,12 +167,12 @@ fn (var self: Checker) resolve_constraint_decl(
         let pointer_width = if self.target == stdtarget::Target::WasmWasi or self.target == stdtarget::Target::WasmBrowser { 32 } else { 64 };
         domain = constrained::primitive_domain(base_name, pointer_width) orelse
             return self.constraint_error(var r, decl.span, "constrained type base must be a numeric scalar");
-        if !has_where {
+        if !written_interval {
             let _ = intervals.insert(domain.full_interval());
             admits_nan = domain.kind == constrained::NumericKind::Float;
         }
     }
-    if has_where {
+    if written_interval {
         if self.normalize_constraints(var r, tree, decl, domain, var collection, var intervals) |problem| {
             return move problem;
         }
@@ -173,7 +194,10 @@ fn (var self: Checker) resolve_constraint_decl(
         domain: domain,
         intervals: intervals,
         has_where: has_where,
-        admits_nan: admits_nan
+        admits_nan: admits_nan and !has_predicate,
+        predicate: predicate,
+        has_predicate: has_predicate,
+        has_interval: has_interval
     };
     let index = self.metadata.constraints.len();
     self.metadata.constraints.push(var r, info);
@@ -325,7 +349,7 @@ fn (var self: Checker) resolve_bound_dependencies(
 
 fn (self: Checker) constraint_limit(tree: ast::Ast, owner: Type, member: ast::Text) -> ?ComptimeValue {
     let info = self.constraint_of(owner) orelse return null;
-    if info.intervals.count != 1 or info.admits_nan {
+    if info.has_predicate or info.intervals.count != 1 or info.admits_nan {
         return null;
     }
     if info.domain.kind == constrained::NumericKind::Float {
@@ -343,7 +367,11 @@ fn (self: Checker) constraint_limit(tree: ast::Ast, owner: Type, member: ast::Te
     } else if !mem::equal_bytes(name, "MIN") {
         return null;
     }
-    return match info.domain.kind {
+    return constraint_key_value(info.domain, key);
+}
+
+fn constraint_key_value(domain: constrained::Domain, key: u64) -> ComptimeValue {
+    return match domain.kind {
         Signed => ComptimeValue::Integer(constrained::signed_value(key)),
         Unsigned => {
             if key <= 9223372036854775807 {
@@ -352,7 +380,7 @@ fn (self: Checker) constraint_limit(tree: ast::Ast, owner: Type, member: ast::Te
                 ComptimeValue::Unsigned(key)
             }
         },
-        Float => ComptimeValue::Float(info.domain.float_value(key)),
+        Float => ComptimeValue::Float(domain.float_value(key)),
     };
 }
 
@@ -426,7 +454,11 @@ fn (var self: Checker) coerce_constrained_literal(
             }
         },
         _ => {
-            if info.domain.kind == constrained::NumericKind::Float {
+            if tree.is_const_expression(expression) {
+                if self.eval_declared_constraint_const(var r, tree, expression, var value) |problem| {
+                    return move problem;
+                }
+            } else if info.domain.kind == constrained::NumericKind::Float {
                 let wide = self.float_literal_value(var r, tree, expression) orelse return null;
                 var literal = wide;
                 if info.domain.width == 32 {
@@ -447,15 +479,12 @@ fn (var self: Checker) coerce_constrained_literal(
             }
         },
     }
-    if constraint_value_key(info.domain, value) |key| {
-        if info.intervals.contains(key) {
-            result = want;
-            return null;
-        }
+    let span = expression_span(tree, expression);
+    if self.check_constraint_value(var r, tree, want, info, value, span, "constant violates the constraint of ") |problem| {
+        return move problem;
     }
-    var message = string::from_bytes(var r, "constant violates the constraint of ");
-    self.append_checker_type(var r, var message, want);
-    return self.checker_message_at(var r, "type error", expression_span(tree, expression), move message);
+    result = want;
+    return null;
 }
 
 fn (var self: Checker) constrained_receiver(
@@ -581,7 +610,9 @@ fn (var self: Checker) export_checked_constraint(var r: mem::Region, var tree: a
             domain: info.domain,
             intervals: info.intervals,
             has_where: info.has_where,
-            admits_nan: info.admits_nan
+            admits_nan: info.admits_nan,
+            predicate: info.predicate,
+            has_interval: info.has_interval
         });
     } else |_| {}
 }
@@ -623,6 +654,72 @@ fn missing_constraint_value(var r: mem::Region, info: ConstrainedTypeInfo, seen:
             key = key + 1;
         }
         index = index + 1;
+    }
+    return null;
+}
+
+fn (var self: Checker) check_constraint_value(
+    var r: mem::Region, tree: ast::Ast, nominal: Type, info: ConstrainedTypeInfo,
+    value: ComptimeValue, span: ast::Span, prefix: []u8
+) -> ?diagnostic::Diagnostic {
+    if constraint_value_key(info.domain, value) |key| {
+        if info.intervals.contains(key) {
+            if !info.has_predicate {
+                return null;
+            }
+            let normalized = constraint_key_value(info.domain, key);
+            var rejected: ?ast::Text = null;
+            if self.constraint_predicate_failure(var r, tree, info, value, var rejected) |problem| {
+                return move problem;
+            }
+            if rejected |predicate| {
+                var message = string::from_bytes(var r, "value `");
+                match normalized {
+                    Integer(number) => stdfmt::append_i64(var r, var message, number),
+                    Unsigned(number) => stdfmt::append_u64_in(var r, var message, number),
+                    Float(number) => {
+                        let text = stdmath::literal(var r, number);
+                        message.append_string(var r, text);
+                    },
+                    _ => {},
+                }
+                message.append_bytes(var r, "` violates `");
+                self.append_checker_type(var r, var message, nominal);
+                message.append_bytes(var r, "` predicate `");
+                message.append_bytes(var r, semantic_text(tree, predicate));
+                message.append_byte(var r, '`');
+                return self.checker_message_at(var r, "type error", span, move message);
+            }
+            return null;
+        }
+    }
+    var message = string::from_bytes(var r, prefix);
+    self.append_checker_type(var r, var message, nominal);
+    return self.checker_message_at(var r, "type error", span, move message);
+}
+
+fn (var self: Checker) constraint_predicate_failure(
+    var r: mem::Region, tree: ast::Ast, info: ConstrainedTypeInfo, value: ComptimeValue, var rejected: ?ast::Text
+) -> ?diagnostic::Diagnostic {
+    if !info.has_predicate {
+        return null;
+    }
+    if self.constraint_of(info.direct_base) |parent| {
+        if self.constraint_predicate_failure(var r, tree, parent, value, var rejected) |problem| {
+            return move problem;
+        }
+        if rejected |_| {
+            return null;
+        }
+    }
+    if info.predicate |predicate| {
+        var valid = false;
+        if self.eval_constraint_predicate(var r, tree, predicate, value, var valid) |problem| {
+            return move problem;
+        }
+        if !valid {
+            rejected = predicate;
+        }
     }
     return null;
 }

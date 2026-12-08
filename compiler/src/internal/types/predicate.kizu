@@ -1,0 +1,361 @@
+import compiler::internal::ast;
+import compiler::internal::constrained;
+import compiler::internal::diagnostic;
+import compiler::internal::stdmath;
+import compiler::internal::stdtarget;
+import compiler::internal::typ;
+import std::arena;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+fn (var self: Checker) collect_predicates(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
+    if !self.metadata.has_predicates {
+        return null;
+    }
+    var index = 0;
+    while program.declarations.get(index) |decl| {
+        index = index + 1;
+        match tree.declarations.at(decl.node) {
+            Function(function) => {
+                let name = semantic_text(tree, function.signature.name);
+                if self.metadata.predicate_functions.put(var r, name, decl) |_| {}
+            },
+            _ => {},
+        }
+    }
+    index = 0;
+    while program.declarations.get(index) |decl| {
+        index = index + 1;
+        match tree.declarations.at(decl.node) {
+            Type(value) => {
+                let name = semantic_text(tree, value.name);
+                let nominal = self.types.by_spelling.get(name) orelse continue;
+                let info = self.constraint_of(nominal) orelse continue;
+                if info.predicate |predicate| {
+                    if self.validate_predicate(var r, tree, value.span, predicate, info.direct_base) |problem| {
+                        return move problem;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return null;
+}
+
+fn (self: Checker) predicate_pointer_width() -> i64 {
+    return if self.target == stdtarget::Target::WasmWasi or self.target == stdtarget::Target::WasmBrowser { 32 } else { 64 };
+}
+
+fn (self: Checker) predicate_domain(var r: mem::Region, tree: ast::Ast, ty: typ::Type) -> ?constrained::Domain {
+    let text = render_type_in(var r, tree.types, ty);
+    let bytes = text.as_bytes();
+    if self.types.by_spelling.get(bytes) |known| {
+        if self.constraint_of(known) |info| {
+            return info.domain;
+        }
+    }
+    return constrained::primitive_domain(bytes, self.predicate_pointer_width());
+}
+
+fn predicate_primitive(var r: mem::Region, tree: ast::Ast, ty: typ::Type) -> bool {
+    let text = render_type_in(var r, tree.types, ty);
+    let bytes = text.as_bytes();
+    if mem::equal_bytes(bytes, "bool") {
+        return true;
+    }
+    if constrained::primitive_domain(bytes, 64) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Checker) validate_predicate(var r: mem::Region, tree: ast::Ast, span: ast::Span, predicate: ast::Text, base: Type) -> ?diagnostic::Diagnostic {
+    let name = semantic_text(tree, predicate);
+    let declaration = self.metadata.predicate_functions.get(name) orelse
+        return self.constraint_error(var r, span, "constraint predicate must name a top-level function");
+    match tree.declarations.at(declaration.node) {
+        Function(function) => return self.validate_predicate_function(var r, tree, span, name, base, function),
+        _ => return self.constraint_error(var r, span, "constraint predicate must name a top-level function"),
+    }
+}
+
+fn (var self: Checker) validate_predicate_function(var r: mem::Region, tree: ast::Ast, span: ast::Span, name: []u8, base: Type, function: ast::FunctionDecl) -> ?diagnostic::Diagnostic {
+    let param = function.signature.params.get(0) orelse
+        return self.constraint_error(var r, span, "constraint predicate must take one parameter of the direct base type and return bool");
+    let result = function.signature.return_type orelse
+        return self.constraint_error(var r, span, "constraint predicate must return bool");
+    let argument = self.types.remember(var r, tree.types, param.type_name);
+    let returned = self.types.remember(var r, tree.types, result);
+    if function.signature.params.len() != 1 or !same_type(argument, base) or !self.types.is_text(returned, "bool") {
+        return self.constraint_error(var r, span, "constraint predicate must take one parameter of the direct base type and return bool");
+    }
+    region scratch(r) {
+        var proof = PredicateProof {
+            active: map::new<[]u8, bool>(var scratch),
+            locals: array::new<ast::Text>(var scratch),
+            frame: 0,
+            direct_base: base
+        };
+        if self.predicate_pure_function(var scratch, tree, function, true, var proof) {
+            return null;
+        }
+    }
+    var message = string::from_bytes(var r, "constraint predicate `");
+    message.append_bytes(var r, name);
+    message.append_bytes(var r, "` must be a pure scalar function");
+    return self.checker_message_at(var r, "type error", span, move message);
+}
+
+struct PredicateProof {
+    active: map::Map<[]u8, bool>,
+    locals: array::Array<ast::Text>,
+    frame: i64,
+    direct_base: Type,
+}
+
+fn (self: Checker) predicate_pure_function(var r: mem::Region, tree: ast::Ast, function: ast::FunctionDecl, root: bool, var proof: PredicateProof) -> bool {
+    let body = function.body orelse return false;
+    if classify_ident_call(tree, function.signature.name) != IdentCallKind::Normal or
+        function.signature.receiver or function.signature.requires_unsafe or function.signature.variadic or function.signature.static_params.len() > 0 or
+        mem::len(semantic_text(tree, function.signature.extern_abi)) > 0 or mem::len(semantic_text(tree, function.signature.export_abi)) > 0 {
+        return false;
+    }
+    if function.signature.return_type |result| {
+        if !predicate_primitive(var r, tree, result) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    let name = semantic_text(tree, function.signature.name);
+    if proof.active.get(name) orelse false {
+        return true;
+    }
+    var index = 0;
+    let base = proof.locals.len();
+    while function.signature.params.get(index) |param| {
+        index = index + 1;
+        if param.mut_borrow or param.mode == ast::ParamMode::Var or param.mode == ast::ParamMode::Move or
+            (!root and !predicate_primitive(var r, tree, param.type_name)) {
+            return false;
+        }
+        proof.locals.push(var r, param.name);
+    }
+    if proof.active.put(var r, name, true) |_| {}
+    let previous = proof.frame;
+    proof.frame = base;
+    let accepted = self.predicate_pure_statement(var r, tree, body.node, var proof);
+    proof.frame = previous;
+    let _ = proof.locals.truncate(mem::page_allocator(), base);
+    return accepted;
+}
+
+fn (self: Checker) predicate_pure_statement(var r: mem::Region, tree: ast::Ast, node: arena::Handle<ast::StatementNode>, var proof: PredicateProof) -> bool {
+    match tree.statements.at(node) {
+        Block(block) => {
+            let base = proof.locals.len();
+            var index = 0;
+            while block.statements.get(index) |statement| {
+                index = index + 1;
+                if !self.predicate_pure_statement(var r, tree, statement.node, var proof) {
+                    return false;
+                }
+            }
+            let _ = proof.locals.truncate(mem::page_allocator(), base);
+            return true;
+        },
+        Let(binding) => {
+            if binding.type_name |ty| {
+                if !predicate_primitive(var r, tree, ty) {
+                    return false;
+                }
+            }
+            if !self.predicate_pure_expression(var r, tree, binding.value, var proof) {
+                return false;
+            }
+            proof.locals.push(var r, binding.name);
+            return true;
+        },
+        Assign(statement) => {
+            match tree.expressions.at(statement.target.node) {
+                Ident(_) => return self.predicate_pure_expression(var r, tree, statement.target, var proof) and
+                    self.predicate_pure_expression(var r, tree, statement.value, var proof),
+                _ => return false,
+            }
+        },
+        Return(statement) => {
+            let value = statement.value orelse return false;
+            return self.predicate_pure_expression(var r, tree, value, var proof);
+        },
+        Expr(statement) => return statement.semicolon and self.predicate_pure_expression(var r, tree, statement.expr, var proof),
+        If(statement) => return self.predicate_pure_if(var r, tree, statement, var proof),
+        While(statement) => return mem::len(semantic_text(tree, statement.capture)) == 0 and
+            self.predicate_pure_expression(var r, tree, statement.condition, var proof) and
+            self.predicate_pure_statement(var r, tree, statement.body.node, var proof),
+        _ => return false,
+    }
+}
+
+fn (self: Checker) predicate_pure_if(var r: mem::Region, tree: ast::Ast, statement: ast::IfStmt, var proof: PredicateProof) -> bool {
+    if mem::len(semantic_text(tree, statement.capture)) > 0 or mem::len(semantic_text(tree, statement.err_capture)) > 0 or
+        !self.predicate_pure_expression(var r, tree, statement.condition, var proof) or
+        !self.predicate_pure_statement(var r, tree, statement.consequence.node, var proof) {
+        return false;
+    }
+    if statement.alternative |alternative| {
+        return self.predicate_pure_statement(var r, tree, alternative.node, var proof);
+    }
+    return true;
+}
+
+fn (self: Checker) predicate_pure_expression(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var proof: PredicateProof) -> bool {
+    match tree.expressions.at(expression.node) {
+        Int(_) => return true,
+        Float(_) => return true,
+        Bool(_) => return true,
+        Ident(value) => {
+            let name = semantic_text(tree, value.name);
+            var index = proof.locals.len() - 1;
+            while index >= proof.frame {
+                let local = proof.locals.get_or_panic(index);
+                if mem::equal_bytes(name, semantic_text(tree, local)) {
+                    return true;
+                }
+                index = index - 1;
+            }
+            return false;
+        },
+        Prefix(value) => {
+            let operator = semantic_text(tree, value.operator);
+            return (mem::equal_bytes(operator, "-") or mem::equal_bytes(operator, "~") or mem::equal_bytes(operator, "!")) and
+                self.predicate_pure_expression(var r, tree, value.right, var proof);
+        },
+        Binary(value) => return self.predicate_pure_expression(var r, tree, value.left, var proof) and
+            self.predicate_pure_expression(var r, tree, value.right, var proof),
+        Cast(value) => return predicate_primitive(var r, tree, value.target_type) and
+            self.predicate_pure_expression(var r, tree, value.value, var proof),
+        Call(value) => return self.predicate_pure_call(var r, tree, value, var proof),
+        _ => return false,
+    }
+}
+
+fn (self: Checker) predicate_pure_call(var r: mem::Region, tree: ast::Ast, call: ast::CallExpr, var proof: PredicateProof) -> bool {
+    var index = 0;
+    while index < call.args.len(tree) {
+        let argument = call.args.get_or_panic(tree, index);
+        if !self.predicate_pure_expression(var r, tree, argument, var proof) {
+            return false;
+        }
+        index = index + 1;
+    }
+    match tree.expressions.at(call.callee.node) {
+        Field(field) => {
+            if predicate_get(tree, field, call.args) {
+                let nominal = self.predicate_nominal_expression(tree, field.receiver, proof) orelse return false;
+                if self.constraint_of(nominal) |_| {
+                    return true;
+                }
+                return false;
+            }
+        },
+        TypeApply(applied) => {
+            if self.predicate_intrinsic(var r, tree, applied) |_| {
+                return true;
+            }
+            return false;
+        },
+        _ => {},
+    }
+    let name = qualified_name(var r, tree, call.callee) orelse return false;
+    let bytes = name.as_bytes();
+    let decl = self.metadata.predicate_functions.get(bytes) orelse return false;
+    match tree.declarations.at(decl.node) {
+        Function(function) => return self.predicate_pure_function(var r, tree, function, false, var proof),
+        _ => return false,
+    }
+}
+
+fn predicate_get(tree: ast::Ast, field: ast::FieldExpr, args: ast::ExpressionList) -> bool {
+    return !field.namespace and args.len(tree) == 0 and mem::equal_bytes(semantic_text(tree, field.name), "get");
+}
+
+fn (self: Checker) predicate_nominal_expression(tree: ast::Ast, expression: ast::Expression, proof: PredicateProof) -> ?Type {
+    match tree.expressions.at(expression.node) {
+        Ident(value) => {
+            if proof.frame != 0 {
+                return null;
+            }
+            let name = semantic_text(tree, value.name);
+            var index = proof.locals.len() - 1;
+            while proof.locals.get(index) |local| {
+                if mem::equal_bytes(name, semantic_text(tree, local)) {
+                    if index == 0 {
+                        return proof.direct_base;
+                    }
+                    return null;
+                }
+                index = index - 1;
+            }
+        },
+        Call(call) => {
+            match tree.expressions.at(call.callee.node) {
+                Field(field) => {
+                    if predicate_get(tree, field, call.args) {
+                        let receiver = self.predicate_nominal_expression(tree, field.receiver, proof) orelse return null;
+                        let info = self.constraint_of(receiver) orelse return null;
+                        return info.direct_base;
+                    }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return null;
+}
+
+enum PredicateIntrinsic {
+    CountOnes,
+    TrailingZeros,
+    LeadingZeros,
+    ByteSwap,
+    FloatMath,
+}
+
+fn (self: Checker) predicate_intrinsic(var r: mem::Region, tree: ast::Ast, applied: ast::TypeApplyExpr) -> ?PredicateIntrinsic {
+    let name = qualified_name(var r, tree, applied.callee) orelse return null;
+    let bytes = name.as_bytes();
+    let decl = self.metadata.predicate_functions.get(bytes) orelse return null;
+    match tree.declarations.at(decl.node) {
+        Function(function) => {
+            if !function.signature.std {
+                return null;
+            }
+        },
+        _ => return null,
+    }
+    let argument = semantic_text(tree, applied.type_arg);
+    if mem::equal_bytes(argument, "f64") and stdmath::names(bytes) {
+        return PredicateIntrinsic::FloatMath;
+    }
+    let domain = constrained::primitive_domain(argument, self.predicate_pointer_width()) orelse return null;
+    if domain.kind != constrained::NumericKind::Unsigned or domain.pointer_sized {
+        return null;
+    }
+    if mem::equal_bytes(bytes, "std::math::count_ones") {
+        return PredicateIntrinsic::CountOnes;
+    }
+    if mem::equal_bytes(bytes, "std::math::trailing_zeros") {
+        return PredicateIntrinsic::TrailingZeros;
+    }
+    if mem::equal_bytes(bytes, "std::math::leading_zeros") {
+        return PredicateIntrinsic::LeadingZeros;
+    }
+    if mem::equal_bytes(bytes, "std::math::byte_swap") {
+        return PredicateIntrinsic::ByteSwap;
+    }
+    return null;
+}

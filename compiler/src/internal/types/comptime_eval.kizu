@@ -1,10 +1,13 @@
 import compiler::internal::ast;
+import compiler::internal::constrained;
 import compiler::internal::diagnostic;
 import compiler::internal::stdmath;
 import compiler::internal::stdmeta;
 import compiler::internal::stdtarget;
 import compiler::internal::typ;
+import std::arena;
 import std::array;
+import std::math;
 import std::mem;
 import std::string;
 
@@ -924,4 +927,589 @@ fn (self: Checker) comptime_form_error(var r: mem::Region, form: stdmeta::Form, 
     message.append_bytes(var r, stdmeta::spelling(form));
     message.append_bytes(var r, suffix);
     return self.comptime_message(var r, move message);
+}
+
+struct PredicateValue {
+    value: ComptimeValue,
+    domain: ?constrained::Domain,
+}
+
+struct PredicateLocal {
+    name: ast::Text,
+    value: PredicateValue,
+}
+
+struct PredicateExecution {
+    steps: i64,
+    depth: i64,
+    frame: i64,
+    locals: array::Array<PredicateLocal>,
+}
+
+fn predicate_value(value: ComptimeValue) -> PredicateValue {
+    return PredicateValue { value: value, domain: null };
+}
+
+fn (var self: PredicateExecution) step() -> bool {
+    self.steps = self.steps + 1;
+    return self.steps <= 4096;
+}
+
+fn (self: PredicateExecution) local(tree: ast::Ast, name: ast::Text) -> ?i64 {
+    let bytes = semantic_text(tree, name);
+    var index = self.locals.len() - 1;
+    while index >= self.frame {
+        let local = self.locals.get_or_panic(index);
+        if mem::equal_bytes(semantic_text(tree, local.name), bytes) {
+            return index;
+        }
+        index = index - 1;
+    }
+    return null;
+}
+
+fn (var self: Checker) eval_declared_constraint_const(
+    var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: ComptimeValue
+) -> ?diagnostic::Diagnostic {
+    region scratch(r) {
+        var state = new_predicate_execution(var scratch);
+        var result = predicate_value(ComptimeValue::Integer(0));
+        if self.eval_predicate_expression(var scratch, tree, expression, var state, var result) |problem| {
+            return problem.clone(var r);
+        }
+        out = result.value;
+    }
+    return null;
+}
+
+fn new_predicate_execution(var r: mem::Region) -> PredicateExecution {
+    return PredicateExecution {
+        steps: 0,
+        depth: 0,
+        frame: 0,
+        locals: array::new<PredicateLocal>(var r)
+    };
+}
+
+fn (var self: Checker) eval_constraint_predicate(var r: mem::Region, tree: ast::Ast, name: ast::Text, value: ComptimeValue, var accepted: bool) -> ?diagnostic::Diagnostic {
+    let declaration = self.metadata.predicate_functions.get(semantic_text(tree, name)) orelse
+        return self.comptime_error(var r, "unknown constraint predicate");
+    region scratch(r) {
+        var state = new_predicate_execution(var scratch);
+        var args = array::new<PredicateValue>(var scratch);
+        args.push(var scratch, predicate_value(value));
+        var result = predicate_value(ComptimeValue::Boolean(false));
+        if self.eval_predicate_function(var scratch, tree, declaration, args, var state, var result) |problem| {
+            return problem.clone(var r);
+        }
+        match result.value {
+            Boolean(valid) => { accepted = valid; },
+            _ => return self.comptime_error(var r, "constraint predicate must return bool"),
+        }
+    }
+    return null;
+}
+
+fn (var self: Checker) eval_predicate_function(
+    var r: mem::Region, tree: ast::Ast, decl: ast::Declaration, args: array::Array<PredicateValue>,
+    var state: PredicateExecution, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    match tree.declarations.at(decl.node) {
+        Function(function) => return self.eval_predicate_body(var r, tree, function, args, var state, var out),
+        _ => return self.comptime_error(var r, "invalid constraint predicate function"),
+    }
+}
+
+fn (var self: Checker) eval_predicate_body(
+    var r: mem::Region, tree: ast::Ast, function: ast::FunctionDecl, args: array::Array<PredicateValue>,
+    var state: PredicateExecution, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    if state.depth >= 16 {
+        return self.comptime_error(var r, "comptime predicate evaluation exceeded call depth limit");
+    }
+    let body = function.body orelse return self.comptime_error(var r, "missing constraint predicate body");
+    let base = state.locals.len();
+    let previous = state.frame;
+    state.frame = base;
+    state.depth = state.depth + 1;
+    var index = 0;
+    while function.signature.params.get(index) |param| {
+        let arg = args.get(index) orelse return self.comptime_error(var r, "missing constraint predicate argument");
+        let domain = self.predicate_domain(var r, tree, param.type_name);
+        let value = predicate_convert(arg, domain) orelse return self.comptime_error(var r, "invalid constraint predicate argument");
+        state.locals.push(var r, PredicateLocal { name: param.name, value: value });
+        index = index + 1;
+    }
+    var returned = false;
+    if self.eval_predicate_statement(var r, tree, body.node, var state, var returned, var out) |problem| {
+        return move problem;
+    }
+    let _ = state.locals.truncate(mem::page_allocator(), base);
+    state.frame = previous;
+    state.depth = state.depth - 1;
+    if !returned {
+        return self.comptime_error(var r, "constraint predicate did not return a value");
+    }
+    if function.signature.return_type |ty| {
+        let domain = self.predicate_domain(var r, tree, ty);
+        out = predicate_convert(out, domain) orelse return self.comptime_error(var r, "invalid constraint predicate return value");
+    }
+    return null;
+}
+
+fn (var self: Checker) eval_predicate_statement(
+    var r: mem::Region, tree: ast::Ast, node: arena::Handle<ast::StatementNode>, var state: PredicateExecution,
+    var returned: bool, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    if !state.step() {
+        return self.comptime_error(var r, "comptime predicate evaluation exceeded step limit");
+    }
+    match tree.statements.at(node) {
+        Block(block) => {
+            let base = state.locals.len();
+            var index = 0;
+            while block.statements.get(index) |statement| {
+                index = index + 1;
+                if self.eval_predicate_statement(var r, tree, statement.node, var state, var returned, var out) |problem| {
+                    return move problem;
+                }
+                if returned {
+                    break;
+                }
+            }
+            let _ = state.locals.truncate(mem::page_allocator(), base);
+        },
+        Let(binding) => {
+            var value = predicate_value(ComptimeValue::Integer(0));
+            if self.eval_predicate_expression(var r, tree, binding.value, var state, var value) |problem| {
+                return move problem;
+            }
+            if binding.type_name |ty| {
+                let domain = self.predicate_domain(var r, tree, ty);
+                value = predicate_convert(value, domain) orelse return self.comptime_error(var r, "invalid predicate local value");
+            } else {
+                value.domain = predicate_value_domain(value);
+            }
+            state.locals.push(var r, PredicateLocal { name: binding.name, value: value });
+        },
+        Assign(statement) => {
+            match tree.expressions.at(statement.target.node) {
+                Ident(target) => {
+                    let index = state.local(tree, target.name) orelse return self.comptime_error(var r, "invalid predicate assignment target");
+                    var value = predicate_value(ComptimeValue::Integer(0));
+                    if self.eval_predicate_expression(var r, tree, statement.value, var state, var value) |problem| {
+                        return move problem;
+                    }
+                    let local = state.locals.get_or_panic(index);
+                    let converted = predicate_convert(value, local.value.domain) orelse
+                        return self.comptime_error(var r, "invalid predicate assignment");
+                    let _ = state.locals.set(index, PredicateLocal { name: local.name, value: converted });
+                },
+                _ => return self.comptime_error(var r, "invalid predicate assignment target"),
+            }
+        },
+        Return(statement) => {
+            let value = statement.value orelse return self.comptime_error(var r, "missing predicate return value");
+            returned = true;
+            return self.eval_predicate_expression(var r, tree, value, var state, var out);
+        },
+        Expr(statement) => {
+            return self.eval_predicate_expression(var r, tree, statement.expr, var state, var out);
+        },
+        If(statement) => {
+            var condition = predicate_value(ComptimeValue::Boolean(false));
+            if self.eval_predicate_expression(var r, tree, statement.condition, var state, var condition) |problem| {
+                return move problem;
+            }
+            let selected = predicate_boolean(condition) orelse return self.comptime_error(var r, "predicate condition must be bool");
+            if selected {
+                return self.eval_predicate_statement(var r, tree, statement.consequence.node, var state, var returned, var out);
+            }
+            if statement.alternative |alternative| {
+                return self.eval_predicate_statement(var r, tree, alternative.node, var state, var returned, var out);
+            }
+        },
+        While(statement) => {
+            while true {
+                var condition = predicate_value(ComptimeValue::Boolean(false));
+                if self.eval_predicate_expression(var r, tree, statement.condition, var state, var condition) |problem| {
+                    return move problem;
+                }
+                let selected = predicate_boolean(condition) orelse return self.comptime_error(var r, "predicate condition must be bool");
+                if !selected {
+                    break;
+                }
+                if self.eval_predicate_statement(var r, tree, statement.body.node, var state, var returned, var out) |problem| {
+                    return move problem;
+                }
+                if returned {
+                    break;
+                }
+            }
+        },
+        _ => return self.comptime_error(var r, "statement cannot be evaluated in a constraint predicate"),
+    }
+    return null;
+}
+
+fn predicate_boolean(value: PredicateValue) -> ?bool {
+    match value.value {
+        Boolean(boolean) => return boolean,
+        _ => return null,
+    }
+}
+
+fn (var self: Checker) eval_predicate_expression(
+    var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var state: PredicateExecution, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    if !state.step() {
+        return self.comptime_error(var r, "comptime predicate evaluation exceeded step limit");
+    }
+    match tree.expressions.at(expression.node) {
+        Ident(value) => {
+            let index = state.local(tree, value.name) orelse return self.comptime_error(var r, "unknown predicate local");
+            out = state.locals.get_or_panic(index).value;
+        },
+        Binary(value) => return self.eval_predicate_binary(var r, tree, value, var state, var out),
+        Prefix(operation) => {
+            var value = predicate_value(ComptimeValue::Integer(0));
+            if self.eval_predicate_expression(var r, tree, operation.right, var state, var value) |problem| {
+                return move problem;
+            }
+            let operator = semantic_text(tree, operation.operator);
+            let applied = predicate_unary(operator, value) orelse return self.comptime_error(var r, "invalid predicate unary operator");
+            out = applied;
+        },
+        Cast(value) => {
+            var input = predicate_value(ComptimeValue::Integer(0));
+            if self.eval_predicate_expression(var r, tree, value.value, var state, var input) |problem| {
+                return move problem;
+            }
+            let domain = self.predicate_domain(var r, tree, value.target_type);
+            out = predicate_convert(input, domain) orelse return self.comptime_error(var r, "invalid predicate cast");
+        },
+        Call(value) => return self.eval_predicate_call(var r, tree, value, var state, var out),
+        _ => {
+            var value = ComptimeValue::Integer(0);
+            if self.eval_comptime(var r, tree, expression, var value) |problem| {
+                return move problem;
+            }
+            out = predicate_value(value);
+        },
+    }
+    return null;
+}
+
+fn (var self: Checker) eval_predicate_call(
+    var r: mem::Region, tree: ast::Ast, call: ast::CallExpr, var state: PredicateExecution, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    var args = array::new<PredicateValue>(var r);
+    var index = 0;
+    while index < call.args.len(tree) {
+        let argument = call.args.get_or_panic(tree, index);
+        index = index + 1;
+        var arg = predicate_value(ComptimeValue::Integer(0));
+        if self.eval_predicate_expression(var r, tree, argument, var state, var arg) |problem| {
+            return move problem;
+        }
+        args.push(var r, arg);
+    }
+    match tree.expressions.at(call.callee.node) {
+        Field(field) => {
+            if predicate_get(tree, field, call.args) {
+                return self.eval_predicate_expression(var r, tree, field.receiver, var state, var out);
+            }
+        },
+        TypeApply(applied) => return self.eval_predicate_intrinsic(var r, tree, applied, args, var out),
+        _ => {},
+    }
+    let name = qualified_name(var r, tree, call.callee) orelse return self.comptime_error(var r, "invalid predicate call");
+    let bytes = name.as_bytes();
+    let declaration = self.metadata.predicate_functions.get(bytes) orelse return self.comptime_error(var r, "unknown predicate helper");
+    return self.eval_predicate_function(var r, tree, declaration, args, var state, var out);
+}
+
+fn (self: Checker) eval_predicate_intrinsic(
+    var r: mem::Region, tree: ast::Ast, applied: ast::TypeApplyExpr, args: array::Array<PredicateValue>, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    let intrinsic = self.predicate_intrinsic(var r, tree, applied) orelse
+        return self.comptime_error(var r, "invalid predicate scalar intrinsic");
+    let argument = semantic_text(tree, applied.type_arg);
+    let domain = constrained::primitive_domain(argument, self.predicate_pointer_width()) orelse
+        return self.comptime_error(var r, "invalid predicate intrinsic type");
+    if intrinsic == PredicateIntrinsic::FloatMath {
+        let name = qualified_name(var r, tree, applied.callee) orelse
+            return self.comptime_error(var r, "invalid predicate scalar intrinsic");
+        let bytes = name.as_bytes();
+        var number = 0.0;
+        if args.get(0) |arg| {
+            match arg.value {
+                Float(value) => { number = value; },
+                _ => return self.comptime_error(var r, "predicate intrinsic expects f64"),
+            }
+        }
+        let result = stdmath::call(bytes, args.len(), number) orelse
+            return self.comptime_error(var r, "wrong number of arguments for predicate scalar intrinsic");
+        out = PredicateValue { value: ComptimeValue::Float(result), domain: domain };
+        return null;
+    }
+    let arg = args.get(0) orelse return self.comptime_error(var r, "missing predicate intrinsic argument");
+    let bits = predicate_bits(arg.value) orelse return self.comptime_error(var r, "predicate intrinsic expects an unsigned integer");
+    let value = match intrinsic {
+        CountOnes => math::count_ones<u64>(bits),
+        LeadingZeros => math::leading_zeros<u64>(bits) - cast<u64>(64 - domain.width),
+        TrailingZeros => if bits == 0 { cast<u64>(domain.width) } else { math::trailing_zeros<u64>(bits) },
+        ByteSwap => math::byte_swap<u64>(bits) >> cast<u64>(64 - domain.width),
+        FloatMath => cast<u64>(0),
+    };
+    out = predicate_integer(domain, value);
+    return null;
+}
+
+fn predicate_bits(value: ComptimeValue) -> ?u64 {
+    match value {
+        Integer(number) => return cast<u64>(number),
+        Unsigned(number) => return number,
+        Byte(number) => return cast<u64>(number),
+        _ => return null,
+    }
+}
+
+fn predicate_value_domain(value: PredicateValue) -> ?constrained::Domain {
+    if value.domain |domain| {
+        return domain;
+    }
+    match value.value {
+        Integer(_) => return constrained::primitive_domain("i64", 64),
+        Unsigned(_) => return constrained::primitive_domain("u64", 64),
+        Byte(_) => return constrained::primitive_domain("u8", 64),
+        Float(_) => return constrained::primitive_domain("f64", 64),
+        _ => return null,
+    }
+}
+
+fn predicate_integer(domain: constrained::Domain, bits: u64) -> PredicateValue {
+    let shift = 64 - domain.width;
+    let shifted = bits << cast<u64>(shift);
+    let value = if domain.kind == constrained::NumericKind::Unsigned {
+        ComptimeValue::Unsigned(shifted >> cast<u64>(shift))
+    } else {
+        ComptimeValue::Integer(cast<i64>(shifted) >> shift)
+    };
+    return PredicateValue { value: value, domain: domain };
+}
+
+fn predicate_convert(input: PredicateValue, domain: ?constrained::Domain) -> ?PredicateValue {
+    let target = domain orelse return input;
+    if target.kind == constrained::NumericKind::Float {
+        var number = 0.0;
+        match input.value {
+            Float(value) => { number = value; },
+            Integer(value) => { number = cast<f64>(value); },
+            Unsigned(value) => { number = cast<f64>(value); },
+            Byte(value) => { number = cast<f64>(value); },
+            _ => return null,
+        }
+        let rounded = if target.width == 32 { cast<f64>(cast<f32>(number)) } else { number };
+        return PredicateValue { value: ComptimeValue::Float(rounded), domain: target };
+    }
+    match input.value {
+        Float(number) => {
+            let range = target.full_interval();
+            if number != number {
+                return predicate_integer(target, 0);
+            }
+            if target.kind == constrained::NumericKind::Signed {
+                let lower = constrained::signed_value(range.lower);
+                let upper = constrained::signed_value(range.upper);
+                if number <= cast<f64>(lower) {
+                    return predicate_integer(target, cast<u64>(lower));
+                }
+                if number >= cast<f64>(upper) {
+                    return predicate_integer(target, cast<u64>(upper));
+                }
+                return predicate_integer(target, cast<u64>(cast<i64>(number)));
+            }
+            if number <= 0.0 {
+                return predicate_integer(target, 0);
+            }
+            if number >= cast<f64>(range.upper) {
+                return predicate_integer(target, range.upper);
+            }
+            let bits = cast<u64>(number);
+            return predicate_integer(target, bits);
+        },
+        _ => {
+            let bits = predicate_bits(input.value) orelse return null;
+            return predicate_integer(target, bits);
+        },
+    }
+}
+
+fn predicate_unary(operator: []u8, input: PredicateValue) -> ?PredicateValue {
+    if mem::equal_bytes(operator, "!") {
+        let value = predicate_boolean(input) orelse return null;
+        return predicate_value(ComptimeValue::Boolean(!value));
+    }
+    match input.value {
+        Float(value) => {
+            if mem::equal_bytes(operator, "-") {
+                return PredicateValue { value: ComptimeValue::Float(-value), domain: input.domain };
+            }
+            return null;
+        },
+        _ => {},
+    }
+    let domain = predicate_value_domain(input) orelse return null;
+    let bits = predicate_bits(input.value) orelse return null;
+    if mem::equal_bytes(operator, "-") {
+        var result = predicate_integer(domain, cast<u64>(0) - bits);
+        result.domain = input.domain;
+        return result;
+    }
+    if mem::equal_bytes(operator, "~") {
+        var result = predicate_integer(domain, ~bits);
+        result.domain = input.domain;
+        return result;
+    }
+    return null;
+}
+
+fn (var self: Checker) eval_predicate_binary(
+    var r: mem::Region, tree: ast::Ast, expr: ast::BinaryExpr, var state: PredicateExecution, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    var left = predicate_value(ComptimeValue::Integer(0));
+    if self.eval_predicate_expression(var r, tree, expr.left, var state, var left) |problem| {
+        return move problem;
+    }
+    let operator = semantic_text(tree, expr.operator);
+    let and_op = mem::equal_bytes(operator, "and");
+    if and_op or mem::equal_bytes(operator, "or") {
+        let value = predicate_boolean(left) orelse return self.comptime_error(var r, "predicate logical operand must be bool");
+        if value != and_op {
+            out = left;
+            return null;
+        }
+        return self.eval_predicate_expression(var r, tree, expr.right, var state, var out);
+    }
+    var right = predicate_value(ComptimeValue::Integer(0));
+    if self.eval_predicate_expression(var r, tree, expr.right, var state, var right) |problem| {
+        return move problem;
+    }
+    var domain = left.domain;
+    if domain |_| {} else {
+        domain = right.domain;
+    }
+    if domain |_| {} else {
+        domain = predicate_value_domain(left);
+    }
+    if domain |numeric| {
+        return self.eval_predicate_numeric(var r, operator, numeric, left, right, var out);
+    }
+    if comptime_equality(tree, expr.operator, left.value, right.value) |equal| {
+        out = predicate_value(ComptimeValue::Boolean(equal));
+        return null;
+    }
+    return self.comptime_error(var r, "invalid predicate binary operator");
+}
+
+fn (var self: Checker) eval_predicate_numeric(
+    var r: mem::Region, operator: []u8, domain: constrained::Domain,
+    left: PredicateValue, right: PredicateValue, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    let lhs = predicate_convert(left, domain) orelse return self.comptime_error(var r, "invalid predicate operand");
+    let rhs = predicate_convert(right, domain) orelse return self.comptime_error(var r, "invalid predicate operand");
+    var result = ComptimeValue::Integer(0);
+    if domain.kind == constrained::NumericKind::Float {
+        if self.eval_predicate_float(var r, operator, lhs.value, rhs.value, var result) |problem| {
+            return move problem;
+        }
+    } else {
+        let a = predicate_bits(lhs.value) orelse return self.comptime_error(var r, "invalid predicate integer");
+        let b = predicate_bits(rhs.value) orelse return self.comptime_error(var r, "invalid predicate integer");
+        let overflow = cast<i64>(a) == (-9223372036854775807 - 1) and cast<i64>(b) == -1;
+        if mem::equal_bytes(operator, "==") {
+            result = ComptimeValue::Boolean(a == b);
+        } else if mem::equal_bytes(operator, "!=") {
+            result = ComptimeValue::Boolean(a != b);
+        } else if mem::equal_bytes(operator, "<<") or mem::equal_bytes(operator, ">>") {
+            let shift = predicate_bits(right.value) orelse return self.comptime_error(var r, "invalid predicate shift");
+            if domain.kind == constrained::NumericKind::Signed and cast<i64>(shift) < 0 {
+                return self.comptime_error(var r, "predicate shift amount is negative");
+            }
+            if shift >= cast<u64>(domain.width) {
+                let sign_fill = mem::equal_bytes(operator, ">>") and domain.kind == constrained::NumericKind::Signed and cast<i64>(a) < 0;
+                result = ComptimeValue::Integer(if sign_fill { -1 } else { 0 });
+            } else if mem::equal_bytes(operator, "<<") {
+                result = ComptimeValue::Unsigned(a << shift);
+            } else if domain.kind == constrained::NumericKind::Unsigned {
+                result = ComptimeValue::Unsigned(a >> shift);
+            } else {
+                result = ComptimeValue::Integer(cast<i64>(a) >> cast<i64>(shift));
+            }
+        } else if domain.kind == constrained::NumericKind::Unsigned {
+            if self.eval_predicate_unsigned(var r, operator, a, b, var result) |problem| {
+                return move problem;
+            }
+        } else if overflow and (mem::equal_bytes(operator, "/") or mem::equal_bytes(operator, "%")) {
+            result = ComptimeValue::Integer(if mem::equal_bytes(operator, "/") { cast<i64>(a) } else { 0 });
+        } else if self.eval_comptime_int_binary(var r, operator, cast<i64>(a), cast<i64>(b), var result) |problem| {
+            return move problem;
+        }
+    }
+    let value = predicate_value(result);
+    match result {
+        Boolean(_) => { out = value; },
+        _ => {
+            out = predicate_convert(value, domain) orelse return self.comptime_error(var r, "invalid predicate result");
+        },
+    }
+    return null;
+}
+
+fn (self: Checker) eval_predicate_float(
+    var r: mem::Region, operator: []u8, left: ComptimeValue, right: ComptimeValue, var out: ComptimeValue
+) -> ?diagnostic::Diagnostic {
+    match left {
+        Float(a) => match right {
+            Float(b) => {
+                if stdmath::compare(operator, a, b) |comparison| {
+                    out = ComptimeValue::Boolean(comparison);
+                    return null;
+                }
+                if stdmath::binary(operator, a, b) |number| {
+                    out = ComptimeValue::Float(number);
+                    return null;
+                }
+            },
+            _ => {},
+        },
+        _ => {},
+    }
+    return self.comptime_error(var r, "invalid predicate floating-point operator");
+}
+
+fn (self: Checker) eval_predicate_unsigned(var r: mem::Region, operator: []u8, left: u64, right: u64, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
+    if mem::equal_bytes(operator, "<") {
+        out = ComptimeValue::Boolean(left < right);
+    } else if mem::equal_bytes(operator, "<=") {
+        out = ComptimeValue::Boolean(left <= right);
+    } else if mem::equal_bytes(operator, ">") {
+        out = ComptimeValue::Boolean(left > right);
+    } else if mem::equal_bytes(operator, ">=") {
+        out = ComptimeValue::Boolean(left >= right);
+    } else if mem::equal_bytes(operator, "/") {
+        if right == 0 {
+            return self.comptime_error(var r, "division by zero");
+        }
+        out = ComptimeValue::Unsigned(left / right);
+    } else if mem::equal_bytes(operator, "%") {
+        if right == 0 {
+            return self.comptime_error(var r, "modulo by zero");
+        }
+        out = ComptimeValue::Unsigned(left % right);
+    } else {
+        return self.eval_comptime_int_binary(var r, operator, cast<i64>(left), cast<i64>(right), var out);
+    }
+    return null;
 }
