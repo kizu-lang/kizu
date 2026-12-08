@@ -290,6 +290,7 @@ def main():
         binary_sources = (
             Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"),
             Path("compiler/tests/fixtures/wasm_codegen_w2b.kizu"),
+            Path("compiler/tests/fixtures/wasm_simd128_w3a.kizu"),
             Path("examples/nullable_pointer_memory.kizu"),
             Path("examples/std_crypto_sha3.kizu"),
             Path("examples/std_simd_lanes.kizu"),
@@ -303,6 +304,15 @@ def main():
                 if result != "MATCH":
                     print(f"{result} WASI binary {source} ({variant}): {detail}", file=sys.stderr)
                     return 1
+        oob_source = Path("compiler/tests/fixtures/wasm_simd128_oob_w3a.kizu")
+        oob_case = (oob_source, [], [], [], True, False)
+        for variant, opt in (("default", False), ("opt", True)):
+            result, detail = check_case(
+                kizu, work / f"binary-{oob_source.stem}-{variant}", oob_case, env, binary=True, opt=opt
+            )
+            if result != "MATCH":
+                print(f"{result} WASI binary {oob_source} ({variant}): {detail}", file=sys.stderr)
+                return 1
         print("WASI binary: numeric, loop, nullable pointer, crypto, and SIMD regressions match (default and --opt)")
 
         cases = list(example_cases())
