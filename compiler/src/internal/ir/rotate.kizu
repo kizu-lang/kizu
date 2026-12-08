@@ -751,3 +751,349 @@ fn (self: Rotator) fold_guard_phis(var r: mem::Region, var module: Module, block
     }
     return;
 }
+
+fn is_pure_scalar_type(module: Module, type_name: Name) -> bool {
+    return module.names.is(type_name, "bool") or
+        module.names.is(type_name, "i8") or
+        module.names.is(type_name, "i16") or
+        module.names.is(type_name, "i32") or
+        module.names.is(type_name, "i64") or
+        module.names.is(type_name, "isize") or
+        module.names.is(type_name, "u8") or
+        module.names.is(type_name, "u16") or
+        module.names.is(type_name, "u32") or
+        module.names.is(type_name, "u64") or
+        module.names.is(type_name, "usize") or
+        module.names.is(type_name, "f32") or
+        module.names.is(type_name, "f64");
+}
+
+fn is_readnone_scalar_op(module: Module, node: InstrNode) -> bool {
+    return match node.op {
+        Const => true,
+        Id => true,
+        Phi => true,
+        Cast => true,
+        Unary => true,
+        IntPopcount => true,
+        IntCtz => true,
+        IntClz => true,
+        IntBswap => true,
+        IntMulWide => true,
+        IntAddCarry => true,
+        IntSubBorrow => true,
+        FloatBits => true,
+        FloatFromBits => true,
+        FloatSqrt => true,
+        FloatAbs => true,
+        FloatFloor => true,
+        FloatCeil => true,
+        FloatTrunc => true,
+        FloatFma => true,
+        StructNew => true,
+        Field => true,
+        FieldSet => true,
+        Binary => !module.names.is(node.operand, "/") and !module.names.is(node.operand, "%"),
+        _ => false,
+    };
+}
+
+fn function_is_pure_candidate(module: Module, function: Function) -> bool {
+    let fnode = module.function_nodes.at(function.node);
+    if fnode.blocks.len() == 0 or !is_pure_scalar_type(module, fnode.return_type) {
+        return false;
+    }
+    var pi = 0;
+    while fnode.params.get(pi) |param| {
+        pi = pi + 1;
+        if !is_pure_scalar_type(module, param.type_name) {
+            return false;
+        }
+    }
+    var bi = 0;
+    while fnode.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        let top = bnode.terminator.op;
+        if top != TermOp::Jump and top != TermOp::Branch and top != TermOp::Return {
+            return false;
+        }
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let inode = module.instrs.at(instr.node);
+            if inode.cleanups.len() > 0 {
+                return false;
+            }
+            if inode.op == Op::Call {
+                if is_empty(inode.operand) or !is_empty(inode.extern_name) {
+                    return false;
+                }
+                continue;
+            }
+            if !is_readnone_scalar_op(module, inode) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn collect_pure_functions(var r: mem::Region, module: Module) -> map::Map<i64, bool> {
+    var pure = map::new<i64, bool>(var r);
+    var fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        if function_is_pure_candidate(module, function) {
+            let fnode = module.function_nodes.at(function.node);
+            let _ = pure.put(var r, name_id(fnode.name), true);
+        }
+    }
+    if pure.len() == 0 {
+        return move pure;
+    }
+    var changed = true;
+    while changed {
+        changed = false;
+        fi = 0;
+        while module.functions.get(fi) |function| {
+            fi = fi + 1;
+            let fnode = module.function_nodes.at(function.node);
+            let fid = name_id(fnode.name);
+            let active = pure.get(fid) orelse false;
+            if !active {
+                continue;
+            }
+            var ok = true;
+            var bi = 0;
+            while fnode.blocks.get(bi) |block| {
+                if !ok {
+                    break;
+                }
+                bi = bi + 1;
+                let bnode = module.blocks.at(block.node);
+                var ii = 0;
+                while bnode.instrs.get(ii) |instr| {
+                    ii = ii + 1;
+                    let inode = module.instrs.at(instr.node);
+                    if inode.op == Op::Call {
+                        let callee_pure = pure.get(name_id(inode.operand)) orelse false;
+                        if !callee_pure {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !ok {
+                let _ = pure.put(var r, fid, false);
+                changed = true;
+            }
+        }
+    }
+    return move pure;
+}
+
+fn function_calls_pure(module: Module, function: Function, pure: map::Map<i64, bool>) -> bool {
+    let fnode = module.function_nodes.at(function.node);
+    var bi = 0;
+    while fnode.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let inode = module.instrs.at(instr.node);
+            if inode.op == Op::Call and inode.cleanups.len() == 0 {
+                if pure.get(name_id(inode.operand)) |is_pure| {
+                    if is_pure {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+pub fn hoist_pure_calls_in_region(var r: mem::Region, var module: Module) -> void {
+    region scratch(r) {
+        let pure = collect_pure_functions(var scratch, module);
+        if pure.len() == 0 {
+            return;
+        }
+        var fi = 0;
+        while module.functions.get(fi) |function| {
+            fi = fi + 1;
+            if function_block_count(module, function) == 0 or !function_calls_pure(module, function, pure) {
+                continue;
+            }
+            hoist_pure_calls_in(var r, var module, function, pure);
+        }
+    }
+    return;
+}
+
+fn hoist_pure_calls_in(var r: mem::Region, var module: Module, function: Function, pure: map::Map<i64, bool>) -> void {
+    var site = 0;
+    var const_id = 0;
+    var rounds = 0;
+    while rounds < 16 {
+        rounds = rounds + 1;
+        var hoisted_any = false;
+        region pass_r(r) {
+            let blocks = block_index(var pass_r, module, function);
+            let preds = block_predecessors(var pass_r, module, function, blocks);
+            let tree = build_dominator_tree(var pass_r, module, function, blocks, preds);
+            var def_block = map::new<i64, i64>(var pass_r);
+            with module.function_nodes |fnodes| {
+                let fnode = fnodes.at(function.node);
+                var pi = 0;
+                while fnode.params.get(pi) |param| {
+                    pi = pi + 1;
+                    let _ = def_block.put(var pass_r, name_id(param.name), 0 - 1);
+                }
+            }
+            var bi = 0;
+            while bi < blocks.len() {
+                let blk = blocks.block_at(bi);
+                var ii = 0;
+                while block_instr_at(module, blk, ii) |instr| {
+                    ii = ii + 1;
+                    let res = module.instr_result(instr);
+                    if !is_empty(res.name) {
+                        let _ = def_block.put(var pass_r, name_id(res.name), bi);
+                    }
+                }
+                bi = bi + 1;
+            }
+            var position = 0;
+            while position < blocks.len() {
+                let at = position;
+                position = position + 1;
+                if rotatable_loop(var pass_r, module, blocks, preds, tree, at) |loop| {
+                    let body = blocks.block_at(loop.body);
+                    var body_consts = map::new<i64, Instr>(var pass_r);
+                    var hoist_calls = array::new<Instr>(var pass_r);
+                    var ii = 0;
+                    while block_instr_at(module, body, ii) |instr| {
+                        ii = ii + 1;
+                        let inode = module.instrs.at(instr.node);
+                        if inode.op == Op::Const and inode.cleanups.len() == 0 {
+                            let _ = body_consts.put(var pass_r, name_id(inode.result.name), instr);
+                            continue;
+                        }
+                        if inode.op != Op::Call or inode.cleanups.len() > 0 or is_empty(inode.result.name) {
+                            continue;
+                        }
+                        let is_pure = pure.get(name_id(inode.operand)) orelse false;
+                        if !is_pure {
+                            continue;
+                        }
+                        var args_ok = true;
+                        var ai = 0;
+                        while inode.args.get(ai) |arg| {
+                            ai = ai + 1;
+                            let aid = name_id(arg.name);
+                            if body_consts.contains(aid) {
+                                continue;
+                            }
+                            if def_block.get(aid) |dpos| {
+                                if dpos < 0 or (dpos != loop.header and tree.dominates(dpos, loop.header)) {
+                                    continue;
+                                }
+                            }
+                            args_ok = false;
+                            break;
+                        }
+                        if args_ok {
+                            hoist_calls.push(var pass_r, instr);
+                        }
+                    }
+                    if hoist_calls.len() == 0 {
+                        continue;
+                    }
+                    site = site + 1;
+                    var spelled = string::from_bytes(var pass_r, "prot");
+                    append_i64(var pass_r, var spelled, site);
+                    spelled.append_byte(var pass_r, '.');
+                    let spelled_bytes = spelled.as_bytes();
+                    let prefix = module.names.intern(var r, spelled_bytes);
+                    let header_pos = loop.header;
+                    let body_pos = loop.body;
+                    let header_blk = blocks.block_at(header_pos);
+                    let header_name = blocks.name_at(header_pos);
+                    let body_name = blocks.name_at(body_pos);
+                    rotate_loop(var r, var module, function, blocks, tree, move loop, prefix);
+                    var pre_str = string::from_bytes(var pass_r, "pure.pre.");
+                    append_i64(var pass_r, var pre_str, site);
+                    let pre_bytes = pre_str.as_bytes();
+                    let pre_name = module.names.intern(var r, pre_bytes);
+                    let pre_blk = module.add_block(var r, function, pre_name);
+                    var hoisted_ids = map::new<i64, bool>(var pass_r);
+                    var ci = 0;
+                    while hoist_calls.get(ci) |call_instr| {
+                        ci = ci + 1;
+                        let cres = module.instr_result(call_instr);
+                        let _ = hoisted_ids.put(var pass_r, name_id(cres.name), true);
+                        var ai = 0;
+                        while instr_read_at(module, call_instr, ai) |arg| {
+                            if body_consts.get(name_id(arg.name)) |c_instr| {
+                                const_id = const_id + 1;
+                                var cname_str = string::from_bytes(var pass_r, "%pure.c.");
+                                append_i64(var pass_r, var cname_str, const_id);
+                                let cname_bytes = cname_str.as_bytes();
+                                let cname = module.names.intern(var r, cname_bytes);
+                                let new_val = Value { name: cname, type_name: arg.type_name };
+                                let cloned = copy_instr_reads(var r, var module, c_instr, new_val);
+                                append_block_instr(var r, var module, pre_blk, cloned);
+                                set_instr_read(var module, call_instr, ai, new_val);
+                            }
+                            ai = ai + 1;
+                        }
+                        append_block_instr(var r, var module, pre_blk, call_instr);
+                    }
+                    module.set_terminator(pre_blk, jump_terminator(body_name));
+                    var kept = array::new<Instr>(var pass_r);
+                    var bi2 = 0;
+                    while block_instr_at(module, body, bi2) |instr| {
+                        bi2 = bi2 + 1;
+                        let res = module.instr_result(instr);
+                        if !is_empty(res.name) and hoisted_ids.contains(name_id(res.name)) {
+                            continue;
+                        }
+                        if module.instr_op(instr) == Op::Phi {
+                            if module.instrs.at_mut(instr.node) |pnode| {
+                                var inc_i = 0;
+                                while inc_i < pnode.incoming.len() {
+                                    if pnode.incoming.at_mut(inc_i) |inc| {
+                                        if same_name(inc.block, header_name) {
+                                            inc.block = pre_name;
+                                        }
+                                    }
+                                    inc_i = inc_i + 1;
+                                }
+                            }
+                        }
+                        kept.push(var pass_r, instr);
+                    }
+                    set_block_instrs(var r, var module, body, kept);
+                    var hterm = module.block_terminator(header_blk);
+                    if same_name(hterm.target, body_name) {
+                        hterm.target = pre_name;
+                    }
+                    if same_name(hterm.else_target, body_name) {
+                        hterm.else_target = pre_name;
+                    }
+                    module.set_terminator(header_blk, hterm);
+                    hoisted_any = true;
+                    break;
+                }
+            }
+        }
+        if !hoisted_any {
+            break;
+        }
+    }
+    return;
+}

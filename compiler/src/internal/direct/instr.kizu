@@ -184,6 +184,12 @@ fn (var self: Selector) select_instr(var mem_r: mem::Region, module: ir::Module,
         VectorAll => return self.select_vector_mask_reduce(var mem_r, module, node, true),
         VectorConvert => return self.select_vector_convert(var mem_r, module, node),
         IntPopcount => return self.select_int_popcount(var mem_r, module, node),
+        IntCtz => return self.select_int_bitop(var mem_r, module, node, MOp::Ctz),
+        IntClz => return self.select_int_bitop(var mem_r, module, node, MOp::Clz),
+        IntBswap => return self.select_int_bitop(var mem_r, module, node, MOp::Bswap),
+        IntMulWide => return self.select_int_mul_wide(var mem_r, module, node),
+        IntAddCarry => return self.select_int_carry(var mem_r, module, node, false),
+        IntSubBorrow => return self.select_int_carry(var mem_r, module, node, true),
         _ => return self.fail_op(var mem_r, module, node),
     }
 }
@@ -553,6 +559,10 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
             if self.try_select_and_not(var mem_r, module, node, left, right, rd) {
                 return null;
             }
+            if is_x86(self.arch) and (shape.size == 8 or (shape.size == 4 and !shape.signed)) and
+                self.try_select_bmi1_bit(var mem_r, module, node, left, right, rd, shape.size) {
+                return null;
+            }
         }
         if module.optimized and (module.names.is(op, "|") or module.names.is(op, "^")) and
             !shape.signed and (shape.size == 4 or shape.size == 8) {
@@ -624,6 +634,93 @@ fn (var self: Selector) try_select_and_not(var mem_r: mem::Region, module: ir::M
                 }
             }
         }
+    }
+    return false;
+}
+
+fn (self: Selector) match_bmi1_unary(module: ir::Module, type_name: ir::Name, src: ir::Value, other: ir::Value, width: i64) -> MOp {
+    let def = self.def_of(other.name) orelse return MOp::Trap;
+    let dnode = module.instrs.at(def.node);
+    if !ir::same_name(dnode.result.type_name, type_name) {
+        return MOp::Trap;
+    }
+    if dnode.op == ir::Op::Unary and module.names.is(dnode.operand, "-") {
+        if dnode.args.get(0) |a0| {
+            if ir::same_name(a0.name, src.name) {
+                return MOp::Blsi;
+            }
+        }
+        return MOp::Trap;
+    }
+    if dnode.op != ir::Op::Binary {
+        return MOp::Trap;
+    }
+    let a0 = dnode.args.get(0) orelse return MOp::Trap;
+    let a1 = dnode.args.get(1) orelse return MOp::Trap;
+    let v0 = self.val(a0.name);
+    let v1 = self.val(a1.name);
+    if module.names.is(dnode.operand, "-") {
+        if ir::same_name(a0.name, src.name) and v1.kind == ValKind::Const and v1.imm == 1 {
+            return MOp::Blsr;
+        }
+        if v0.kind == ValKind::Const and v0.imm == 0 and ir::same_name(a1.name, src.name) {
+            return MOp::Blsi;
+        }
+        return MOp::Trap;
+    }
+    if module.names.is(dnode.operand, "+") {
+        let neg1_a = (v1.kind == ValKind::Const and (v1.imm == -1 or (width == 4 and v1.imm == 4294967295)));
+        if ir::same_name(a0.name, src.name) and neg1_a {
+            return MOp::Blsr;
+        }
+        let neg1_b = (v0.kind == ValKind::Const and (v0.imm == -1 or (width == 4 and v0.imm == 4294967295)));
+        if ir::same_name(a1.name, src.name) and neg1_b {
+            return MOp::Blsr;
+        }
+        var inv_candidate = ir::empty_value();
+        var has_inv = false;
+        if v1.kind == ValKind::Const and v1.imm == 1 {
+            inv_candidate = a0;
+            has_inv = true;
+        } else if v0.kind == ValKind::Const and v0.imm == 1 {
+            inv_candidate = a1;
+            has_inv = true;
+        }
+        if has_inv {
+            if self.def_of(inv_candidate.name) |idef| {
+                let inode = module.instrs.at(idef.node);
+                if inode.op == ir::Op::Unary and module.names.is(inode.operand, "~") and
+                    ir::same_name(inode.result.type_name, type_name) {
+                    if inode.args.get(0) |inv_src| {
+                        if ir::same_name(inv_src.name, src.name) {
+                            return MOp::Blsi;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return MOp::Trap;
+}
+
+fn (var self: Selector) try_select_bmi1_bit(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, left: ir::Value, right: ir::Value, rd: i64, width: i64) -> bool {
+    var op = self.match_bmi1_unary(module, node.result.type_name, left, right, width);
+    var src = left;
+    if op == MOp::Trap {
+        op = self.match_bmi1_unary(module, node.result.type_name, right, left, width);
+        src = right;
+    }
+    if op == MOp::Trap {
+        return false;
+    }
+    if self.reg(var mem_r, module, src) |rn| {
+        var inst = blank(op);
+        inst.rd = rd;
+        inst.rn = rn;
+        inst.width = width;
+        self.inst(var mem_r, inst);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return true;
     }
     return false;
 }
@@ -1566,6 +1663,12 @@ fn is_sret_safe_op(op: ir::Op) -> bool {
         FloatFma => true,
         TableGet => true,
         IntPopcount => true,
+        IntCtz => true,
+        IntClz => true,
+        IntBswap => true,
+        IntMulWide => true,
+        IntAddCarry => true,
+        IntSubBorrow => true,
         _ => false,
     };
 }
@@ -2771,6 +2874,23 @@ fn (self: Selector) instrs_cost(module: ir::Module, node: ir::BlockNode) -> i64 
                 cost = cost + 1;
             },
             Unary => {
+                cost = cost + 1;
+            },
+            IntPopcount => {
+                if module.names.is(instr_node.result.type_name, "u32") or
+                    module.names.is(instr_node.result.type_name, "u64") {
+                    cost = cost + 1;
+                } else {
+                    return 0 - 1;
+                }
+            },
+            IntCtz => {
+                cost = cost + 1;
+            },
+            IntClz => {
+                cost = cost + 1;
+            },
+            IntBswap => {
                 cost = cost + 1;
             },
             Binary => {
