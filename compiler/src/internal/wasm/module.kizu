@@ -1,5 +1,6 @@
 import std::arena;
 import std::array;
+import std::map;
 import std::mem;
 import std::string;
 
@@ -8,10 +9,15 @@ struct WasmSpan {
     end: i64,
 }
 
+struct WasmList {
+    span: WasmSpan,
+    children: array::Array<arena::Handle<WasmNode>>,
+}
+
 union WasmNode {
     Atom(WasmSpan),
     Text(WasmSpan),
-    List(array::Array<arena::Handle<WasmNode>>),
+    List(WasmList),
 }
 
 struct WasmModule {
@@ -68,8 +74,8 @@ fn wasm_module_root_is_valid(module: WasmModule, input: []u8) -> bool {
     match module.nodes.at(module.root) {
         Atom(_) => return false,
         Text(_) => return false,
-        List(children) => {
-            let head = children.get(0) orelse return false;
+        List(list) => {
+            let head = list.children.get(0) orelse return false;
             match module.nodes.at(head) {
                 Atom(span) => return mem::equal_bytes(input[span.start..span.end], "module"),
                 Text(_) => return false,
@@ -85,9 +91,283 @@ fn render_wasm_wat(
     input: []u8,
     var out: string::String
 ) -> void {
-    let _ = module.nodes.at(module.root);
-    out.append_bytes(var r, input);
+    out.append_bytes(var r, "(module");
+    var index = 1;
+    while wasm_list_get(module, module.root, index) |declaration| {
+        index = index + 1;
+        match module.nodes.at(declaration) {
+            List(list) => {
+                out.append_byte(var r, '\n');
+                out.append_bytes(var r, "  ");
+                out.append_bytes(var r, input[list.span.start..list.span.end]);
+            },
+            _ => {},
+        }
+    }
+    out.append_byte(var r, '\n');
+    return out.append_byte(var r, ')');
+}
+
+struct WasmReachability {
+    functions: map::Map<[]u8, i64>,
+    globals: map::Map<[]u8, i64>,
+    types: map::Map<[]u8, i64>,
+    data: map::Map<[]u8, i64>,
+    kept: array::Array<bool>,
+    pending: array::Array<i64>,
+    depths: array::Array<i64>,
+}
+
+fn retain_wasm_declarations(
+    var r: mem::Region,
+    var module: WasmModule,
+    input: []u8,
+    error_table_offset: i64,
+    error_strings: array::Array<i64>,
+    frame_sizes: map::Map<[]u8, i64>,
+    size_stack: bool
+) -> i64 {
+    region scratch(r) {
+        var reach = WasmReachability {
+            functions: map::new<[]u8, i64>(var scratch),
+            globals: map::new<[]u8, i64>(var scratch),
+            types: map::new<[]u8, i64>(var scratch),
+            data: map::new<[]u8, i64>(var scratch),
+            kept: array::new<bool>(var scratch),
+            pending: array::new<i64>(var scratch),
+            depths: array::new<i64>(var scratch)
+        };
+        reach.kept.push(var scratch, true);
+        var index = 1;
+        while wasm_list_get(module, module.root, index) |declaration| {
+            reach.kept.push(var scratch, false);
+            reach.register(var scratch, module, input, declaration, index);
+            index = index + 1;
+        }
+        while reach.pending.pop() |position| {
+            let declaration = wasm_list_get(module, module.root, position) orelse continue;
+            reach.visit(var scratch, module, input, declaration);
+        }
+        if error_table_offset != 0 {
+            var offset_text = string::new(var scratch);
+            append_i64(var scratch, var offset_text, error_table_offset);
+            let offset_bytes = offset_text.as_bytes();
+            if reach.data.get(offset_bytes) |position| {
+                if reach.kept.get_or_panic(position) {
+                    var row = 0;
+                    while error_strings.get(row) |offset| {
+                        row = row + 1;
+                        var text = string::new(var scratch);
+                        append_i64(var scratch, var text, offset);
+                        let bytes = text.as_bytes();
+                        if reach.data.get(bytes) |entry| {
+                            reach.kept[entry] = true;
+                        }
+                    }
+                }
+            }
+        }
+        var children = array::new<arena::Handle<WasmNode>>(var r);
+        index = 0;
+        while wasm_list_get(module, module.root, index) |declaration| {
+            if reach.kept.get_or_panic(index) {
+                children.push(var r, declaration);
+            }
+            index = index + 1;
+        }
+        var peak = 0;
+        if size_stack {
+            peak = reach.stack_peak(var scratch, module, input, frame_sizes);
+        }
+        module.root = module.nodes.add(var r, WasmNode::List(WasmList { span: WasmSpan { start: 0, end: mem::len(input) }, children: move children }));
+        return peak;
+    }
+    return 0;
+}
+
+fn (var self: WasmReachability) stack_peak(
+    var r: mem::Region,
+    module: WasmModule,
+    input: []u8,
+    frame_sizes: map::Map<[]u8, i64>
+) -> i64 {
+    self.depths.push(var r, 0);
+    var index = 1;
+    while wasm_list_get(module, module.root, index) |node| {
+        index = index + 1;
+        self.depths.push(var r, -1);
+        if wasm_list_head_is(module, input, node, "elem") {
+            var item = 2;
+            while wasm_list_get(module, node, item) |_| {
+                let name = wasm_atom_at(module, input, node, item);
+                if self.functions.get(name) |entry| {
+                    self.pending.push(var r, entry);
+                }
+                item = item + 1;
+            }
+        }
+    }
+    var peak = 0;
+    index = 1;
+    while wasm_list_get(module, module.root, index) |node| {
+        if self.kept.get_or_panic(index) and wasm_list_head_is(module, input, node, "func") {
+            let depth = self.function_depth(module, input, frame_sizes, index);
+            peak = wasm_max(peak, depth);
+        }
+        index = index + 1;
+    }
+    return peak;
+}
+
+fn (var self: WasmReachability) function_depth(module: WasmModule, input: []u8, frame_sizes: map::Map<[]u8, i64>, index: i64) -> i64 {
+    let cached = self.depths.get_or_panic(index);
+    if cached >= 0 {
+        return cached;
+    }
+    self.depths[index] = 0;
+    let node = wasm_list_get(module, module.root, index) orelse return 0;
+    let name = wasm_atom_at(module, input, node, 1);
+    let size = if wasm_symbol(name) { frame_sizes.get(name[1..mem::len(name)]) orelse 0 } else { 0 };
+    let peak = size + self.callee_depth(module, input, frame_sizes, node);
+    self.depths[index] = peak;
+    return peak;
+}
+
+fn (var self: WasmReachability) callee_depth(module: WasmModule, input: []u8, frame_sizes: map::Map<[]u8, i64>, node: arena::Handle<WasmNode>) -> i64 {
+    let count = wasm_list_len(module, node) orelse return 0;
+    let op = wasm_atom_at(module, input, node, 0);
+    var peak = 0;
+    if mem::equal_bytes(op, "call") {
+        let name = wasm_atom_at(module, input, node, 1);
+        if self.functions.get(name) |function| {
+            peak = self.function_depth(module, input, frame_sizes, function);
+        }
+    }
+    if mem::equal_bytes(op, "call_indirect") {
+        var index = 0;
+        while self.pending.get(index) |function| {
+            index = index + 1;
+            let depth = self.function_depth(module, input, frame_sizes, function);
+            peak = wasm_max(peak, depth);
+        }
+    }
+    for 1..count |index| {
+        let child = wasm_list_get(module, node, index) orelse continue;
+        let depth = self.callee_depth(module, input, frame_sizes, child);
+        peak = wasm_max(peak, depth);
+    }
+    return peak;
+}
+
+fn wasm_atom_at(module: WasmModule, input: []u8, node: arena::Handle<WasmNode>, index: i64) -> []u8 {
+    let child = wasm_list_get(module, node, index) orelse return "";
+    match module.nodes.at(child) {
+        Atom(span) => return input[span.start..span.end],
+        _ => return "",
+    }
+}
+
+fn (var self: WasmReachability) register(
+    var r: mem::Region,
+    module: WasmModule,
+    input: []u8,
+    declaration: arena::Handle<WasmNode>,
+    index: i64
+) -> void {
+    let kind = wasm_atom_at(module, input, declaration, 0);
+    if mem::equal_bytes(kind, "data") {
+        let address = wasm_list_get(module, declaration, 1) orelse return;
+        let offset = wasm_atom_at(module, input, address, 1);
+        let _ = self.data.put(var r, offset, index);
+        return;
+    }
+    if mem::equal_bytes(kind, "import") {
+        let func = wasm_list_get(module, declaration, 3) orelse return;
+        let name = wasm_atom_at(module, input, func, 1);
+        let _ = self.functions.put(var r, name, index);
+        return;
+    }
+    if mem::equal_bytes(kind, "func") {
+        let name = wasm_atom_at(module, input, declaration, 1);
+        let _ = self.functions.put(var r, name, index);
+        if wasm_list_get(module, declaration, 2) |child| {
+            if wasm_list_head_is(module, input, child, "export") {
+                self.keep(var r, index);
+            }
+        }
+        return;
+    }
+    if mem::equal_bytes(kind, "global") {
+        let name = wasm_atom_at(module, input, declaration, 1);
+        let _ = self.globals.put(var r, name, index);
+        return;
+    }
+    if mem::equal_bytes(kind, "type") {
+        let name = wasm_atom_at(module, input, declaration, 1);
+        let _ = self.types.put(var r, name, index);
+        return;
+    }
+    return self.keep(var r, index);
+}
+
+fn (var self: WasmReachability) keep(var r: mem::Region, index: i64) -> void {
+    if !self.kept.get_or_panic(index) {
+        self.kept[index] = true;
+        self.pending.push(var r, index);
+    }
     return;
+}
+
+fn (var self: WasmReachability) visit(
+    var r: mem::Region,
+    module: WasmModule,
+    input: []u8,
+    node: arena::Handle<WasmNode>
+) -> void {
+    let count = wasm_list_len(module, node) orelse return;
+    let kind = wasm_atom_at(module, input, node, 0);
+    if mem::equal_bytes(kind, "data") or mem::equal_bytes(kind, "global") {
+        return;
+    }
+    if mem::equal_bytes(kind, "elem") {
+        var index = 2;
+        while index < count {
+            let name = wasm_atom_at(module, input, node, index);
+            index = index + 1;
+            if self.functions.get(name) |position| {
+                self.keep(var r, position);
+            }
+        }
+        return;
+    }
+    let operand = wasm_atom_at(module, input, node, 1);
+    if mem::len(operand) > 0 {
+        if wasm_reference_index(self, kind, operand) |position| {
+            self.keep(var r, position);
+        }
+    }
+    var index = 1;
+    while wasm_list_get(module, node, index) |child| {
+        index = index + 1;
+        self.visit(var r, module, input, child);
+    }
+    return;
+}
+
+fn wasm_reference_index(reach: WasmReachability, kind: []u8, operand: []u8) -> ?i64 {
+    if mem::equal_bytes(kind, "call") or mem::equal_bytes(kind, "ref.func") or mem::equal_bytes(kind, "start") {
+        return reach.functions.get(operand);
+    }
+    if mem::equal_bytes(kind, "global.get") or mem::equal_bytes(kind, "global.set") {
+        return reach.globals.get(operand);
+    }
+    if mem::equal_bytes(kind, "type") {
+        return reach.types.get(operand);
+    }
+    if mem::equal_bytes(kind, "i32.const") {
+        return reach.data.get(operand);
+    }
+    return null;
 }
 
 fn wasm_node_text(
@@ -107,7 +387,7 @@ fn wasm_list_len(
     node: arena::Handle<WasmNode>
 ) -> ?i64 {
     match module.nodes.at(node) {
-        List(children) => return children.len(),
+        List(list) => return list.children.len(),
         _ => return null,
     }
 }
@@ -118,7 +398,7 @@ fn wasm_list_get(
     index: i64
 ) -> ?arena::Handle<WasmNode> {
     match module.nodes.at(node) {
-        List(children) => return children.get(index),
+        List(list) => return list.children.get(index),
         _ => return null,
     }
 }
@@ -249,6 +529,7 @@ fn (var self: WasmModuleParser) parse_node(var r: mem::Region) -> WasmNodeResult
 }
 
 fn (var self: WasmModuleParser) parse_list(var r: mem::Region) -> WasmNodeResult {
+    let start = self.position;
     self.position = self.position + 1;
     var children = array::new<arena::Handle<WasmNode>>(var r);
     while true {
@@ -258,7 +539,7 @@ fn (var self: WasmModuleParser) parse_list(var r: mem::Region) -> WasmNodeResult
         }
         if self.input[self.position] == ')' {
             self.position = self.position + 1;
-            let node = WasmNode::List(move children);
+            let node = WasmNode::List(WasmList { span: WasmSpan { start: start, end: self.position }, children: move children });
             let handle = self.nodes.add(var r, move node);
             return WasmNodeResult::Node(handle);
         }

@@ -201,6 +201,45 @@ def verify_wasi_stdio(kizu, work, env):
     return True
 
 
+def verify_wasm_runtime(kizu, work, env):
+    fixtures = ROOT / "compiler/tests/fixtures"
+    compute = work / "compute.kizu"
+    compute.write_text("fn main() -> void {}\n")
+    sources = (compute, ROOT / "examples/hello.kizu",
+               fixtures / "wasm_alloc_churn.kizu", fixtures / "wasm_preopens.kizu")
+    binaries = []
+    for source in sources:
+        wasm = work / (source.stem + ".wasm")
+        built = run([kizu, "build", "--target", "wasm32-wasi", "--emit", "wasm", "-o", wasm, source], env)
+        if built.returncode:
+            print(built.stderr.decode(errors="replace"), file=sys.stderr)
+            return False
+        binaries.append(wasm)
+
+    root, outer, inner = (work / name for name in ("root", "outer", "inner"))
+    (root / "assets2").mkdir(parents=True)
+    (root / "assets/nested").mkdir(parents=True)
+    outer.mkdir()
+    inner.mkdir()
+    (root / "assets2/file").write_text("root")
+    (root / "assets/nested/file").write_text("shadowed")
+    (outer / "file").write_text("outer")
+    (outer / "rename-me").write_text("rename")
+    (inner / "file").write_text("inner")
+    preopens = run(["wasmtime", "run", "--dir", f"{root}::/",
+                    "--dir", f"{outer}::/assets", "--dir", f"{inner}::/assets/nested",
+                    "--dir", f"{inner}::relative", binaries[-1]], env)
+    if preopens.returncode:
+        print(preopens.stderr.decode(errors="replace"), file=sys.stderr)
+        return False
+    runtime = run(["node", ROOT / "compiler/tests/check_wasm_runtime.mjs", *binaries[:-1]], env)
+    if runtime.returncode:
+        print(runtime.stderr.decode(errors="replace"), file=sys.stderr)
+        return False
+    print("WASI runtime: memory and imports, short writes, allocation reuse, and preopens")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kizu", type=Path)
@@ -213,6 +252,9 @@ def main():
         parser.error("--jobs and --cases must be positive")
     if not shutil.which("wasmtime"):
         parser.error("wasmtime is required; run inside nix develop")
+
+    if not args.generated and not shutil.which("node"):
+        parser.error("node is required for the mocked WASI runtime test")
 
     if not args.generated and sys.platform == "linux" and not shutil.which("stdbuf"):
         parser.error("stdbuf is required for comparing Linux panic output")
@@ -242,7 +284,7 @@ def main():
             print(f"WASI difftest: {label} match (native default, --opt, and -g)")
             return 0
 
-        if not verify_wasi_stdio(kizu, work, env):
+        if not verify_wasi_stdio(kizu, work, env) or not verify_wasm_runtime(kizu, work, env):
             return 1
 
         binary_sources = (
