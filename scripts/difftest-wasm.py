@@ -25,11 +25,6 @@ WASI_UNSUPPORTED = {
     b"std::process::spawn_wait8",
     b"std::thread",
 }
-WASI_LOWERING_GAPS = {
-    Path("examples/std_simd.kizu"): b"vector.sdot has no wasm lowering yet",
-    Path("examples/union_pointer_payload.kizu"):
-        b"type `?ptr<const u8>` cannot be loaded from linear memory",
-}
 TARGET_SPECIFIC = {
     Path("examples/else_if.kizu"): "prints the compile-time target",
     Path("examples/target_os.kizu"): "prints the compile-time target OS",
@@ -69,11 +64,11 @@ def run(command, env, timeout=60):
     )
 
 
-def unsupported_reason(source, stderr):
+def unsupported_reason(stderr):
     prefix = b"error: wasm error: "
     diagnostic = stderr.strip().removeprefix(prefix)
     capability = diagnostic.removeprefix(b"target wasm32-wasi does not support ")
-    if capability in WASI_UNSUPPORTED or diagnostic == WASI_LOWERING_GAPS.get(source):
+    if capability in WASI_UNSUPPORTED:
         return diagnostic.decode()
     return None
 
@@ -108,7 +103,7 @@ def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt
             command.append("--opt")
         result = run([*command, source], build_env)
         if result.returncode:
-            if generated_cases is None and (reason := unsupported_reason(source, result.stderr)):
+            if generated_cases is None and (reason := unsupported_reason(result.stderr)):
                 return "SKIP", reason
             return "FAIL", f"WASI build failed\n{result.stderr.decode(errors='replace')}"
         if not binary:
@@ -250,15 +245,22 @@ def main():
         if not verify_wasi_stdio(kizu, work, env):
             return 1
 
-        binary_case = (Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"), [], [], [], False, False)
-        for variant, opt in (("default", False), ("opt", True)):
-            result, detail = check_case(
-                kizu, work / f"binary-{variant}", binary_case, env, binary=True, opt=opt
-            )
-            if result != "MATCH":
-                print(f"{result} WASI binary ({variant}): {detail}", file=sys.stderr)
-                return 1
-        print("WASI binary: numeric and loop regressions match (default and --opt)")
+        binary_sources = (
+            Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"),
+            Path("examples/nullable_pointer_memory.kizu"),
+            Path("examples/std_crypto_sha3.kizu"),
+            Path("examples/std_simd_lanes.kizu"),
+        )
+        for source in binary_sources:
+            case = (source, [], [], [], False, False)
+            for variant, opt in (("default", False), ("opt", True)):
+                result, detail = check_case(
+                    kizu, work / f"binary-{source.stem}-{variant}", case, env, binary=True, opt=opt
+                )
+                if result != "MATCH":
+                    print(f"{result} WASI binary {source} ({variant}): {detail}", file=sys.stderr)
+                    return 1
+        print("WASI binary: numeric, loop, nullable pointer, crypto, and SIMD regressions match (default and --opt)")
 
         cases = list(example_cases())
         if not cases:
