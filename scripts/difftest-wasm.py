@@ -245,15 +245,22 @@ def main():
         if not verify_wasi_stdio(kizu, work, env):
             return 1
 
-        binary_case = (Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"), [], [], [], False, False)
-        for variant, opt in (("default", False), ("opt", True)):
-            result, detail = check_case(
-                kizu, work / f"binary-{variant}", binary_case, env, binary=True, opt=opt
-            )
-            if result != "MATCH":
-                print(f"{result} WASI binary ({variant}): {detail}", file=sys.stderr)
-                return 1
-        print("WASI binary: numeric and loop regressions match (default and --opt)")
+        binary_sources = (
+            Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"),
+            Path("examples/nullable_pointer_memory.kizu"),
+            Path("examples/std_crypto_sha3.kizu"),
+            Path("examples/std_simd_lanes.kizu"),
+        )
+        for source in binary_sources:
+            case = (source, [], [], [], False, False)
+            for variant, opt in (("default", False), ("opt", True)):
+                result, detail = check_case(
+                    kizu, work / f"binary-{source.stem}-{variant}", case, env, binary=True, opt=opt
+                )
+                if result != "MATCH":
+                    print(f"{result} WASI binary {source} ({variant}): {detail}", file=sys.stderr)
+                    return 1
+        print("WASI binary: numeric, loop, nullable pointer, crypto, and SIMD regressions match (default and --opt)")
 
         cases = list(example_cases())
         if not cases:
