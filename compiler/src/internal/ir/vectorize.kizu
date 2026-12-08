@@ -1,0 +1,2232 @@
+import std::array;
+import std::map;
+import std::mem;
+
+enum VecRedKind {
+    None,
+    Add,
+    Xor,
+    Or,
+    And,
+    CountIf,
+    CountIfNot,
+}
+
+struct VecReduction {
+    kind: VecRedKind,
+    phi_instr: Instr,
+    phi_val: Value,
+    init_val: Value,
+    term_val: Value,
+    cond_val: Value,
+    term_instr_name: Name,
+    merge_phi_name: Name,
+}
+
+struct VecAddr {
+    obj: Value,
+    is_buffer: bool,
+    elem_type: Name,
+    elem_bytes: i64,
+    base: Value,
+    off: i64,
+}
+
+struct AddrGroup {
+    obj: Value,
+    is_buffer: bool,
+    elem_type: Name,
+    elem_bytes: i64,
+    base: Value,
+    min_off: i64,
+    max_off: i64,
+    has_read: bool,
+    has_write: bool,
+    write_off: i64,
+    write_count: i64,
+    saw_write_before_read: bool,
+}
+
+enum VecOpKind {
+    Load,
+    Store,
+    Binary,
+    Unary,
+    FloatUnary,
+    Cast,
+    Compare,
+    Select,
+    Id,
+    Const,
+}
+
+enum VecSelectHint {
+    None,
+    Pmax,
+    Pmin,
+    Min,
+    Max,
+}
+
+struct VecOp {
+    kind: VecOpKind,
+    op: Op,
+    operand: Name,
+    immediate: Name,
+    result: Value,
+    a: Value,
+    b: Value,
+    c: Value,
+    group: i64,
+    rel_off: i64,
+    select_hint: VecSelectHint,
+}
+
+struct VecLoop {
+    header: i64,
+    preheader: i64,
+    latch: i64,
+    body_entry: i64,
+    exit: i64,
+    inside: map::Map<i64, bool>,
+    body_order: array::Array<i64>,
+    defined_inside: map::Map<i64, bool>,
+    iv_phi: Instr,
+    iv_val: Value,
+    iv_start: Value,
+    iv_end: Value,
+    iv_step_name: Name,
+    reductions: array::Array<VecReduction>,
+}
+
+struct VecPlan {
+    vf: i64,
+    unroll: i64,
+    uses_f64_split: bool,
+    groups: array::Array<AddrGroup>,
+    ops: array::Array<VecOp>,
+}
+
+struct VecAffine {
+    has_iv: bool,
+    base: Value,
+    off: i64,
+}
+
+struct VecPairVal {
+    lo: Value,
+    hi: Value,
+    is_pair: bool,
+}
+
+struct VecEmitter {
+    val_prefix: Name,
+    blk_prefix: Name,
+    next: i64,
+}
+
+fn (var self: VecEmitter) fresh(var r: mem::Region, var module: Module, type_name: Name) -> Value {
+    let serial = module.names.intern_i64(var r, self.next);
+    self.next = self.next + 1;
+    let name = module.names.joined(var r, self.val_prefix, ".", serial);
+    return Value { name: name, type_name: type_name };
+}
+
+fn (var self: VecEmitter) fresh_block(var r: mem::Region, var module: Module, function: Function, tag: []u8) -> Block {
+    let serial = module.names.intern_i64(var r, self.next);
+    self.next = self.next + 1;
+    let name = module.names.joined(var r, self.blk_prefix, tag, serial);
+    return module.add_block(var r, function, name);
+}
+
+fn vectorize_loops_in_region(var r: mem::Region, var module: Module) -> void {
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        region scratch(r) {
+            vectorize_loops_in(var r, var scratch, var module, function);
+        }
+    }
+    return;
+}
+
+fn vectorize_loops_in(var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function) -> void {
+    var vectorized = map::new<i64, bool>(var scratch);
+    var round = 0;
+    while round < 32 {
+        round = round + 1;
+        var changed = false;
+        region pass_r(scratch) {
+            let blocks = block_index(var pass_r, module, function);
+            if blocks.len() < 3 {
+                return;
+            }
+            let preds = block_predecessors(var pass_r, module, function, blocks);
+            let tree = build_dominator_tree(var pass_r, module, function, blocks, preds);
+            let defs = instr_definitions(var pass_r, module, function);
+            var header = 1;
+            while header < blocks.len() {
+                let header_name = blocks.name_at(header);
+                if !vectorized.contains(name_id(header_name)) {
+                    region attempt(pass_r) {
+                        if analyze_vec_loop(var attempt, module, blocks, preds, tree, defs, header) |found| {
+                            if build_vec_plan(var attempt, module, blocks, defs, found) |plan| {
+                                let _ = vectorized.put(var scratch, name_id(header_name), true);
+                                let vec_header = emit_vectorized_loop(var r, var attempt, var module, function, blocks, defs, found, plan);
+                                let _ = vectorized.put(var scratch, name_id(vec_header), true);
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed {
+                        break;
+                    }
+                }
+                header = header + 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    return;
+}
+
+fn vec_elem_bytes(module: Module, type_name: Name) -> i64 {
+    if module.names.is(type_name, "f32") or module.names.is(type_name, "i32") or module.names.is(type_name, "u32") {
+        return 4;
+    }
+    if module.names.is(type_name, "f64") {
+        return 8;
+    }
+    if module.names.is(type_name, "i16") or module.names.is(type_name, "u16") {
+        return 2;
+    }
+    if module.names.is(type_name, "i8") or module.names.is(type_name, "u8") or module.names.is(type_name, "bool") {
+        return 1;
+    }
+    return 0;
+}
+
+fn vec_const_i64(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?i64 {
+    let instr = defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Const {
+        return null;
+    }
+    let text = name_text(module.names, node.immediate);
+    let bytes = text.as_bytes();
+    return parse_i64(bytes);
+}
+
+fn vec_is_const_one(module: Module, defs: map::Map<i64, Instr>, value: Value) -> bool {
+    if vec_const_i64(module, defs, value) |k| {
+        return k == 1;
+    }
+    return false;
+}
+
+fn vec_step_matches_iv(module: Module, defs: map::Map<i64, Instr>, step: Value, iv_name: Name) -> bool {
+    let instr = defs.get(name_id(step.name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Binary or !module.names.is(node.operand, "+") or node.args.len() != 2 {
+        return false;
+    }
+    let a = node.args.get_or_panic(0);
+    let b = node.args.get_or_panic(1);
+    if same_name(a.name, iv_name) and vec_is_const_one(module, defs, b) {
+        return true;
+    }
+    return same_name(b.name, iv_name) and vec_is_const_one(module, defs, a);
+}
+
+fn vec_topo_sort_body(
+    var r: mem::Region, module: Module, blocks: BlockIndex, preds: array::Array<array::Array<i64>>,
+    header: i64, body_entry: i64, latch: i64, inside: map::Map<i64, bool>, body_count: i64
+) -> ?array::Array<i64> {
+    var order = array::new<i64>(var r);
+    var visited = map::new<i64, bool>(var r);
+    var in_deg = map::new<i64, i64>(var r);
+    var pos = 0;
+    while pos < blocks.len() {
+        if pos != header and inside.contains(pos) {
+            var deg = 0;
+            if preds.at(pos) |list| {
+                var i = 0;
+                while list.get(i) |p| {
+                    i = i + 1;
+                    if p != header {
+                        deg = deg + 1;
+                    }
+                }
+            }
+            let _ = in_deg.put(var r, pos, deg);
+        }
+        pos = pos + 1;
+    }
+    var ready = array::new<i64>(var r);
+    if (in_deg.get(body_entry) orelse -1) != 0 {
+        return null;
+    }
+    ready.push(var r, body_entry);
+    while ready.pop() |cur| {
+        if visited.contains(cur) {
+            continue;
+        }
+        let _ = visited.put(var r, cur, true);
+        order.push(var r, cur);
+        if cur == latch {
+            continue;
+        }
+        let term = module.block_terminator(blocks.block_at(cur));
+        var si = 0;
+        while term.successor(si) |succ_name| {
+            si = si + 1;
+            let succ = blocks.position_of(succ_name) orelse return null;
+            if succ == header or !inside.contains(succ) {
+                return null;
+            }
+            let next_deg = (in_deg.get(succ) orelse 0) - 1;
+            let _ = in_deg.put(var r, succ, next_deg);
+            if next_deg == 0 {
+                ready.push(var r, succ);
+            }
+        }
+    }
+    if order.len() != body_count {
+        return null;
+    }
+    if order.get_or_panic(order.len() - 1) != latch {
+        return null;
+    }
+    return move order;
+}
+
+fn vec_value_used_outside(
+    module: Module, blocks: BlockIndex, inside: map::Map<i64, bool>, defined_inside: map::Map<i64, bool>, header_phis: map::Map<i64, bool>
+) -> bool {
+    var pos = 0;
+    while pos < blocks.len() {
+        if inside.contains(pos) {
+            pos = pos + 1;
+            continue;
+        }
+        let block = blocks.block_at(pos);
+        let term = module.block_terminator(block);
+        if !is_empty(term.cond.name) and defined_inside.contains(name_id(term.cond.name)) and !header_phis.contains(name_id(term.cond.name)) {
+            return true;
+        }
+        if !is_empty(term.value.name) and defined_inside.contains(name_id(term.value.name)) and !header_phis.contains(name_id(term.value.name)) {
+            return true;
+        }
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            var ai = 0;
+            while node.args.get(ai) |arg| {
+                ai = ai + 1;
+                if defined_inside.contains(name_id(arg.name)) and !header_phis.contains(name_id(arg.name)) {
+                    return true;
+                }
+            }
+            var ii = 0;
+            while node.incoming.get(ii) |inc| {
+                ii = ii + 1;
+                if defined_inside.contains(name_id(inc.value.name)) and !header_phis.contains(name_id(inc.value.name)) {
+                    return true;
+                }
+            }
+            var fi = 0;
+            while node.fields.get(fi) |f| {
+                fi = fi + 1;
+                if defined_inside.contains(name_id(f.value.name)) and !header_phis.contains(name_id(f.value.name)) {
+                    return true;
+                }
+            }
+            var ci = 0;
+            while node.cleanups.get(ci) |cl| {
+                ci = ci + 1;
+                var cai = 0;
+                while module.cleanup_arg(cl, cai) |ca| {
+                    cai = cai + 1;
+                    if defined_inside.contains(name_id(ca.name)) and !header_phis.contains(name_id(ca.name)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    return false;
+}
+
+fn vec_red_op_kind(module: Module, op: Name) -> VecRedKind {
+    if module.names.is(op, "+") { return VecRedKind::Add; }
+    if module.names.is(op, "^") { return VecRedKind::Xor; }
+    if module.names.is(op, "|") { return VecRedKind::Or; }
+    if module.names.is(op, "&") { return VecRedKind::And; }
+    return VecRedKind::None;
+}
+
+fn vec_match_count_reduction(
+    module: Module, blocks: BlockIndex, defs: map::Map<i64, Instr>,
+    phi_val: Value, latch_val: Value, inside: map::Map<i64, bool>,
+    var out_kind: VecRedKind, var out_cond: Value, var out_step_name: Name, var out_merge_name: Name
+) -> bool {
+    let merge_instr = defs.get(name_id(latch_val.name)) orelse return false;
+    let merge_node = module.instrs.at(merge_instr.node);
+    if merge_node.op != Op::Phi or merge_node.incoming.len() != 2 {
+        return false;
+    }
+    let inc0 = merge_node.incoming.get_or_panic(0);
+    let inc1 = merge_node.incoming.get_or_panic(1);
+    var inc_block_pos = -1;
+    var step_val = empty_value();
+    if same_name(inc1.value.name, phi_val.name) and vec_step_matches_iv(module, defs, inc0.value, phi_val.name) {
+        inc_block_pos = blocks.position_of(inc0.block) orelse return false;
+        step_val = inc0.value;
+    } else if same_name(inc0.value.name, phi_val.name) and vec_step_matches_iv(module, defs, inc1.value, phi_val.name) {
+        inc_block_pos = blocks.position_of(inc1.block) orelse return false;
+        step_val = inc1.value;
+    } else {
+        return false;
+    }
+    var pos = 0;
+    while pos < blocks.len() {
+        if inside.contains(pos) {
+            let term = module.block_terminator(blocks.block_at(pos));
+            if term.op == TermOp::Branch {
+                let tpos = blocks.position_of(term.target) orelse -1;
+                let epos = blocks.position_of(term.else_target) orelse -1;
+                if tpos == inc_block_pos and epos != inc_block_pos {
+                    out_kind = VecRedKind::CountIf;
+                    out_cond = term.cond;
+                    out_step_name = step_val.name;
+                    out_merge_name = latch_val.name;
+                    return true;
+                }
+                if epos == inc_block_pos and tpos != inc_block_pos {
+                    out_kind = VecRedKind::CountIfNot;
+                    out_cond = term.cond;
+                    out_step_name = step_val.name;
+                    out_merge_name = latch_val.name;
+                    return true;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    return false;
+}
+
+fn vec_count_uses_in_loop(
+    module: Module, blocks: BlockIndex, inside: map::Map<i64, bool>, target: Name
+) -> i64 {
+    var uses = 0;
+    var pos = 0;
+    while pos < blocks.len() {
+        if !inside.contains(pos) {
+            pos = pos + 1;
+            continue;
+        }
+        let block = blocks.block_at(pos);
+        let term = module.block_terminator(block);
+        if same_name(term.cond.name, target) {
+            uses = uses + 1;
+        }
+        if same_name(term.value.name, target) {
+            uses = uses + 1;
+        }
+        var idx = 0;
+        while block_instr_at(module, block, idx) |instr| {
+            idx = idx + 1;
+            let node = module.instrs.at(instr.node);
+            var ai = 0;
+            while node.args.get(ai) |arg| {
+                ai = ai + 1;
+                if same_name(arg.name, target) {
+                    uses = uses + 1;
+                }
+            }
+            var ii = 0;
+            while node.incoming.get(ii) |inc| {
+                ii = ii + 1;
+                if same_name(inc.value.name, target) {
+                    uses = uses + 1;
+                }
+            }
+        }
+        pos = pos + 1;
+    }
+    return uses;
+}
+
+fn analyze_vec_loop(
+    var r: mem::Region, module: Module, blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>, tree: DominatorTree, defs: map::Map<i64, Instr>, header: i64
+) -> ?VecLoop {
+    let header_block = blocks.block_at(header);
+    let header_term = module.block_terminator(header_block);
+    if header_term.op != TermOp::Branch {
+        return null;
+    }
+    let body_entry = blocks.position_of(header_term.target) orelse return null;
+    let exit = blocks.position_of(header_term.else_target) orelse return null;
+    if body_entry == header or body_entry == exit {
+        return null;
+    }
+    var preheader = -1;
+    var latch = -1;
+    if preds.at(header) |incoming| {
+        if incoming.len() != 2 {
+            return null;
+        }
+        let p0 = incoming.get_or_panic(0);
+        let p1 = incoming.get_or_panic(1);
+        if tree.dominates(header, p0) and !tree.dominates(header, p1) {
+            latch = p0;
+            preheader = p1;
+        } else if tree.dominates(header, p1) and !tree.dominates(header, p0) {
+            latch = p1;
+            preheader = p0;
+        } else {
+            return null;
+        }
+    } else {
+        return null;
+    }
+    let pre_term = module.block_terminator(blocks.block_at(preheader));
+    if pre_term.op == TermOp::Branch {
+        if same_name(pre_term.target, pre_term.else_target) {
+            return null;
+        }
+    } else if pre_term.op != TermOp::Jump {
+        return null;
+    }
+    let latch_term = module.block_terminator(blocks.block_at(latch));
+    if latch_term.op != TermOp::Jump or !same_name(latch_term.target, blocks.name_at(header)) {
+        return null;
+    }
+    var inside = map::new<i64, bool>(var r);
+    let _ = inside.put(var r, header, true);
+    var work = array::new<i64>(var r);
+    work.push(var r, latch);
+    var body_count = 0;
+    while work.pop() |pos| {
+        if inside.contains(pos) {
+            continue;
+        }
+        if !tree.dominates(header, pos) {
+            return null;
+        }
+        let _ = inside.put(var r, pos, true);
+        body_count = body_count + 1;
+        if body_count > 16 {
+            return null;
+        }
+        if preds.at(pos) |parents| {
+            var pi = 0;
+            while parents.get(pi) |p| {
+                pi = pi + 1;
+                work.push(var r, p);
+            }
+        }
+    }
+    if !inside.contains(body_entry) or inside.contains(exit) {
+        return null;
+    }
+    let body_order = vec_topo_sort_body(var r, module, blocks, preds, header, body_entry, latch, inside, body_count) orelse return null;
+    var defined_inside = map::new<i64, bool>(var r);
+    var header_phis = map::new<i64, bool>(var r);
+    var instr_count = 0;
+    var bi = 0;
+    while bi < blocks.len() {
+        if inside.contains(bi) {
+            var ii = 0;
+            while block_instr_at(module, blocks.block_at(bi), ii) |instr| {
+                ii = ii + 1;
+                instr_count = instr_count + 1;
+                if instr_count > 128 {
+                    return null;
+                }
+                let node = module.instrs.at(instr.node);
+                if node.cleanups.len() > 0 {
+                    return null;
+                }
+                if !is_empty(node.result.name) {
+                    let _ = defined_inside.put(var r, name_id(node.result.name), true);
+                    if bi == header and node.op == Op::Phi {
+                        let _ = header_phis.put(var r, name_id(node.result.name), true);
+                    }
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    if vec_value_used_outside(module, blocks, inside, defined_inside, header_phis) {
+        return null;
+    }
+    let cond_instr = defs.get(name_id(header_term.cond.name)) orelse return null;
+    let cond_node = module.instrs.at(cond_instr.node);
+    if cond_node.op != Op::Binary or !module.names.is(cond_node.operand, "<") or cond_node.args.len() != 2 {
+        return null;
+    }
+    let cond_left = cond_node.args.get_or_panic(0);
+    let cond_right = cond_node.args.get_or_panic(1);
+    if !module.names.is(cond_left.type_name, "i64") or !module.names.is(cond_right.type_name, "i64") {
+        return null;
+    }
+    if defined_inside.contains(name_id(cond_right.name)) {
+        return null;
+    }
+    let pre_name = blocks.name_at(preheader);
+    let latch_name = blocks.name_at(latch);
+    var found_iv = false;
+    var iv_phi = cond_instr;
+    var iv_val = empty_value();
+    var iv_start = empty_value();
+    var iv_step_name = empty_name();
+    var reductions = array::new<VecReduction>(var r);
+    var hi = 0;
+    while block_instr_at(module, header_block, hi) |instr| {
+        hi = hi + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::Phi {
+            let init_val = loop_phi_input(module, instr, pre_name) orelse return null;
+            let next_val = loop_phi_input(module, instr, latch_name) orelse return null;
+            if same_name(node.result.name, cond_left.name) {
+                if !vec_step_matches_iv(module, defs, next_val, node.result.name) {
+                    return null;
+                }
+                found_iv = true;
+                iv_phi = instr;
+                iv_val = node.result;
+                iv_start = init_val;
+                iv_step_name = next_val.name;
+            } else {
+                let is_i32 = module.names.is(node.result.type_name, "i32") or module.names.is(node.result.type_name, "u32");
+                let is_i64 = module.names.is(node.result.type_name, "i64") or module.names.is(node.result.type_name, "u64");
+                if !is_i32 and !is_i64 {
+                    return null;
+                }
+                var red_kind = VecRedKind::None;
+                var red_cond = empty_value();
+                var red_step = empty_name();
+                var red_merge = empty_name();
+                if vec_match_count_reduction(module, blocks, defs, node.result, next_val, inside,
+                    var red_kind, var red_cond, var red_step, var red_merge) {
+                    if vec_count_uses_in_loop(module, blocks, inside, node.result.name) != 2 {
+                        return null;
+                    }
+                    reductions.push(var r, VecReduction {
+                        kind: red_kind, phi_instr: instr, phi_val: node.result, init_val: init_val,
+                        term_val: empty_value(), cond_val: red_cond,
+                        term_instr_name: red_step, merge_phi_name: red_merge
+                    });
+                } else if is_i32 {
+                    let next_instr = defs.get(name_id(next_val.name)) orelse return null;
+                    let next_node = module.instrs.at(next_instr.node);
+                    if next_node.op != Op::Binary or next_node.args.len() != 2 {
+                        return null;
+                    }
+                    let rk = vec_red_op_kind(module, next_node.operand);
+                    if rk == VecRedKind::None {
+                        return null;
+                    }
+                    if vec_count_uses_in_loop(module, blocks, inside, node.result.name) != 1 {
+                        return null;
+                    }
+                    let a = next_node.args.get_or_panic(0);
+                    let b = next_node.args.get_or_panic(1);
+                    var term_v = empty_value();
+                    if same_name(a.name, node.result.name) {
+                        term_v = b;
+                    } else if same_name(b.name, node.result.name) {
+                        term_v = a;
+                    } else {
+                        return null;
+                    }
+                    reductions.push(var r, VecReduction {
+                        kind: rk, phi_instr: instr, phi_val: node.result, init_val: init_val,
+                        term_val: term_v, cond_val: empty_value(),
+                        term_instr_name: next_val.name, merge_phi_name: empty_name()
+                    });
+                } else {
+                    return null;
+                }
+            }
+        } else if node.op != Op::Const and !same_name(node.result.name, header_term.cond.name) {
+            return null;
+        }
+    }
+    if !found_iv {
+        return null;
+    }
+    if vec_const_i64(module, defs, iv_start) |sv| {
+        if vec_const_i64(module, defs, cond_right) |ev| {
+            if ev - sv < 2 {
+                return null;
+            }
+        }
+    }
+    return VecLoop {
+        header: header, preheader: preheader, latch: latch, body_entry: body_entry, exit: exit,
+        inside: move inside, body_order: move body_order, defined_inside: move defined_inside,
+        iv_phi: iv_phi, iv_val: iv_val, iv_start: iv_start, iv_end: cond_right,
+        iv_step_name: iv_step_name, reductions: move reductions
+    };
+}
+
+fn vec_parse_affine(
+    module: Module, defs: map::Map<i64, Instr>, defined_inside: map::Map<i64, bool>,
+    iv_name: Name, value: Value, depth: i64
+) -> ?VecAffine {
+    if depth > 8 {
+        return null;
+    }
+    if same_name(value.name, iv_name) {
+        return VecAffine { has_iv: true, base: empty_value(), off: 0 };
+    }
+    if vec_const_i64(module, defs, value) |k| {
+        return VecAffine { has_iv: false, base: empty_value(), off: k };
+    }
+    if !defined_inside.contains(name_id(value.name)) {
+        return VecAffine { has_iv: false, base: value, off: 0 };
+    }
+    let instr = defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return vec_parse_affine(module, defs, defined_inside, iv_name, node.args.get_or_panic(0), depth + 1);
+    }
+    if node.op != Op::Binary or node.args.len() != 2 {
+        return null;
+    }
+    let is_add = module.names.is(node.operand, "+");
+    let is_sub = module.names.is(node.operand, "-");
+    if !is_add and !is_sub {
+        return null;
+    }
+    let left = vec_parse_affine(module, defs, defined_inside, iv_name, node.args.get_or_panic(0), depth + 1) orelse return null;
+    let right = vec_parse_affine(module, defs, defined_inside, iv_name, node.args.get_or_panic(1), depth + 1) orelse return null;
+    if is_sub {
+        if right.has_iv or !is_empty(right.base.name) {
+            return null;
+        }
+        return VecAffine { has_iv: left.has_iv, base: left.base, off: left.off - right.off };
+    }
+    if left.has_iv and right.has_iv {
+        return null;
+    }
+    if !is_empty(left.base.name) and !is_empty(right.base.name) {
+        return null;
+    }
+    let base = if !is_empty(left.base.name) { left.base } else { right.base };
+    return VecAffine { has_iv: left.has_iv or right.has_iv, base: base, off: left.off + right.off };
+}
+
+fn vec_buffer_elem_type(module: Module, storage_type: Name) -> ?Name {
+    let retained = name_text(module.names, storage_type);
+    let bytes = retained.as_bytes();
+    var start = 0;
+    if mem::starts_with(bytes, "&var ") {
+        start = 5;
+    } else if mem::starts_with(bytes, "&") {
+        start = 1;
+    }
+    if start >= mem::len(bytes) or bytes[start] != '[' {
+        return null;
+    }
+    var close = start + 1;
+    while close < mem::len(bytes) and bytes[close] != ']' {
+        close = close + 1;
+    }
+    if close + 1 >= mem::len(bytes) {
+        return null;
+    }
+    let elem = bytes[close + 1..mem::len(bytes)];
+    return module.names.lookup(elem);
+}
+
+fn vec_slice_elem_type(module: Module, slice_type: Name) -> ?Name {
+    let retained = name_text(module.names, slice_type);
+    let bytes = retained.as_bytes();
+    if !mem::starts_with(bytes, "[]") or mem::len(bytes) <= 2 {
+        return null;
+    }
+    return module.names.lookup(bytes[2..mem::len(bytes)]);
+}
+
+fn vec_parse_access(
+    module: Module, defs: map::Map<i64, Instr>,
+    loop: VecLoop, node: InstrNode
+) -> ?VecAddr {
+    if node.op == Op::SliceIndex or node.op == Op::SliceStore {
+        let slice = node.args.get_or_panic(0);
+        if loop.defined_inside.contains(name_id(slice.name)) {
+            return null;
+        }
+        let elem = vec_slice_elem_type(module, slice.type_name) orelse return null;
+        let bytes = vec_elem_bytes(module, elem);
+        if bytes <= 0 {
+            return null;
+        }
+        let aff = vec_parse_affine(module, defs, loop.defined_inside, loop.iv_val.name, node.args.get_or_panic(1), 0) orelse return null;
+        if !aff.has_iv {
+            return null;
+        }
+        return VecAddr { obj: slice, is_buffer: false, elem_type: elem, elem_bytes: bytes, base: aff.base, off: aff.off };
+    }
+    if node.op == Op::RefLoad or node.op == Op::RefStore {
+        let addr_val = node.args.get_or_panic(0);
+        let addr_instr = defs.get(name_id(addr_val.name)) orelse return null;
+        let addr_node = module.instrs.at(addr_instr.node);
+        if addr_node.op != Op::BufferAddr or addr_node.args.len() != 2 {
+            return null;
+        }
+        let buf = addr_node.args.get_or_panic(0);
+        if loop.defined_inside.contains(name_id(buf.name)) {
+            return null;
+        }
+        let elem = vec_buffer_elem_type(module, buf.type_name) orelse return null;
+        let bytes = vec_elem_bytes(module, elem);
+        if bytes <= 0 {
+            return null;
+        }
+        let aff = vec_parse_affine(module, defs, loop.defined_inside, loop.iv_val.name, addr_node.args.get_or_panic(1), 0) orelse return null;
+        if !aff.has_iv {
+            return null;
+        }
+        return VecAddr { obj: buf, is_buffer: true, elem_type: elem, elem_bytes: bytes, base: aff.base, off: aff.off };
+    }
+    return null;
+}
+
+fn vec_find_or_add_group(var r: mem::Region, var groups: array::Array<AddrGroup>, addr: VecAddr, is_write: bool) -> i64 {
+    var i = 0;
+    while groups.get(i) |g| {
+        if same_name(g.obj.name, addr.obj.name) and same_name(g.base.name, addr.base.name) and
+            g.is_buffer == addr.is_buffer and same_name(g.elem_type, addr.elem_type) {
+            if groups.at_mut(i) |mg| {
+                if addr.off < mg.min_off {
+                    mg.min_off = addr.off;
+                }
+                if addr.off > mg.max_off {
+                    mg.max_off = addr.off;
+                }
+                if is_write {
+                    if mg.write_count == 0 {
+                        mg.write_off = addr.off;
+                    }
+                    if mg.write_off != addr.off {
+                        mg.write_count = mg.write_count + 2;
+                    } else {
+                        mg.write_count = mg.write_count + 1;
+                    }
+                    mg.has_write = true;
+                } else {
+                    if mg.has_write {
+                        mg.saw_write_before_read = true;
+                    }
+                    mg.has_read = true;
+                }
+            }
+            return i;
+        }
+        i = i + 1;
+    }
+    let idx = groups.len();
+    groups.push(var r, AddrGroup {
+        obj: addr.obj, is_buffer: addr.is_buffer, elem_type: addr.elem_type, elem_bytes: addr.elem_bytes,
+        base: addr.base, min_off: addr.off, max_off: addr.off,
+        has_read: !is_write, has_write: is_write,
+        write_off: if is_write { addr.off } else { 0 },
+        write_count: if is_write { 1 } else { 0 },
+        saw_write_before_read: false
+    });
+    return idx;
+}
+
+fn vec_is_red_aux(loop: VecLoop, name: Name) -> bool {
+    var i = 0;
+    while loop.reductions.get(i) |red| {
+        i = i + 1;
+        if same_name(name, red.term_instr_name) or same_name(name, red.merge_phi_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn vec_is_index_only_instr(module: Module, loop: VecLoop, node: InstrNode) -> bool {
+    if same_name(node.result.name, loop.iv_step_name) {
+        return true;
+    }
+    if node.op == Op::BufferAddr {
+        return true;
+    }
+    if node.op == Op::Binary and module.names.is(node.result.type_name, "i64") and
+        (module.names.is(node.operand, "+") or module.names.is(node.operand, "-")) {
+        return true;
+    }
+    if node.op == Op::Const and module.names.is(node.result.type_name, "i64") {
+        return true;
+    }
+    return false;
+}
+
+fn vec_same_value_or_const(module: Module, defs: map::Map<i64, Instr>, a: Value, b: Value) -> bool {
+    if same_name(a.name, b.name) {
+        return true;
+    }
+    if !same_name(a.type_name, b.type_name) {
+        return false;
+    }
+    let ia = defs.get(name_id(a.name)) orelse return false;
+    let ib = defs.get(name_id(b.name)) orelse return false;
+    let na = module.instrs.at(ia.node);
+    let nb = module.instrs.at(ib.node);
+    return na.op == Op::Const and nb.op == Op::Const and same_name(na.immediate, nb.immediate);
+}
+
+fn vec_select_hint_for(
+    module: Module, defs: map::Map<i64, Instr>, ops: array::Array<VecOp>, cond: Value, vt: Value, vf: Value
+) -> VecSelectHint {
+    var i = ops.len();
+    while i > 0 {
+        i = i - 1;
+        let op = ops.get_or_panic(i);
+        if op.kind == VecOpKind::Compare and same_name(op.result.name, cond.name) {
+            let is_float = module.names.is(op.a.type_name, "f32") or module.names.is(op.a.type_name, "f64");
+            let is_int = module.names.is(op.a.type_name, "i32") or module.names.is(op.a.type_name, "u32") or
+                module.names.is(op.a.type_name, "i16") or module.names.is(op.a.type_name, "u16") or
+                module.names.is(op.a.type_name, "i8") or module.names.is(op.a.type_name, "u8");
+            if is_float {
+                if module.names.is(op.operand, "<") and
+                    vec_same_value_or_const(module, defs, vf, op.a) and
+                    vec_same_value_or_const(module, defs, vt, op.b) {
+                    return VecSelectHint::Pmax;
+                }
+                if module.names.is(op.operand, ">") and
+                    vec_same_value_or_const(module, defs, vf, op.a) and
+                    vec_same_value_or_const(module, defs, vt, op.b) {
+                    return VecSelectHint::Pmin;
+                }
+            } else if is_int {
+                let lt_le = module.names.is(op.operand, "<") or module.names.is(op.operand, "<=");
+                let gt_ge = module.names.is(op.operand, ">") or module.names.is(op.operand, ">=");
+                if lt_le {
+                    if vec_same_value_or_const(module, defs, vf, op.a) and
+                        vec_same_value_or_const(module, defs, vt, op.b) {
+                        return VecSelectHint::Max;
+                    }
+                    if vec_same_value_or_const(module, defs, vt, op.a) and
+                        vec_same_value_or_const(module, defs, vf, op.b) {
+                        return VecSelectHint::Min;
+                    }
+                }
+                if gt_ge {
+                    if vec_same_value_or_const(module, defs, vf, op.a) and
+                        vec_same_value_or_const(module, defs, vt, op.b) {
+                        return VecSelectHint::Min;
+                    }
+                    if vec_same_value_or_const(module, defs, vt, op.a) and
+                        vec_same_value_or_const(module, defs, vf, op.b) {
+                        return VecSelectHint::Max;
+                    }
+                }
+            }
+            return VecSelectHint::None;
+        }
+    }
+    return VecSelectHint::None;
+}
+
+fn vec_find_prior_load(ops: array::Array<VecOp>, group: i64, rel_off: i64) -> ?Value {
+    var i = ops.len();
+    while i > 0 {
+        i = i - 1;
+        let op = ops.get_or_panic(i);
+        if op.kind == VecOpKind::Store and op.group == group {
+            return null;
+        }
+        if op.kind == VecOpKind::Load and op.group == group and op.rel_off == rel_off {
+            return op.result;
+        }
+    }
+    return null;
+}
+
+fn vec_push_scalar_instr(
+    var r: mem::Region, module: Module, defs: map::Map<i64, Instr>, loop: VecLoop,
+    node: InstrNode, allow_mem: bool,
+    var groups: array::Array<AddrGroup>, var ops: array::Array<VecOp>,
+    var branch_store_group: i64, var branch_store_off: i64, var branch_store_val: Value, var branch_store_count: i64
+) -> bool {
+    if vec_is_red_aux(loop, node.result.name) {
+        return true;
+    }
+    if node.op == Op::Phi {
+        return false;
+    }
+    if node.op == Op::SliceIndex or node.op == Op::RefLoad {
+        if !allow_mem {
+            return false;
+        }
+        let addr = vec_parse_access(module, defs, loop, node) orelse return false;
+        let g = vec_find_or_add_group(var r, var groups, addr, false);
+        ops.push(var r, VecOp {
+            kind: VecOpKind::Load, op: node.op, operand: empty_name(), immediate: empty_name(),
+            result: node.result, a: empty_value(), b: empty_value(), c: empty_value(),
+            group: g, rel_off: addr.off, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    if node.op == Op::SliceStore or node.op == Op::RefStore {
+        let addr = vec_parse_access(module, defs, loop, node) orelse return false;
+        let val = if node.op == Op::SliceStore { node.args.get_or_panic(2) } else { node.args.get_or_panic(1) };
+        let g = vec_find_or_add_group(var r, var groups, addr, true);
+        if !allow_mem {
+            branch_store_count = branch_store_count + 1;
+            if branch_store_count > 1 {
+                return false;
+            }
+            branch_store_group = g;
+            branch_store_off = addr.off;
+            branch_store_val = val;
+            return true;
+        }
+        ops.push(var r, VecOp {
+            kind: VecOpKind::Store, op: node.op, operand: empty_name(), immediate: empty_name(),
+            result: empty_value(), a: val, b: empty_value(), c: empty_value(),
+            group: g, rel_off: addr.off, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    if vec_is_index_only_instr(module, loop, node) {
+        return true;
+    }
+    if node.op == Op::Const {
+        ops.push(var r, VecOp {
+            kind: VecOpKind::Const, op: Op::Const, operand: empty_name(), immediate: node.immediate,
+            result: node.result, a: empty_value(), b: empty_value(), c: empty_value(),
+            group: -1, rel_off: 0, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    if node.op == Op::Id and node.args.len() == 1 {
+        ops.push(var r, VecOp {
+            kind: VecOpKind::Id, op: Op::Id, operand: empty_name(), immediate: empty_name(),
+            result: node.result, a: node.args.get_or_panic(0), b: empty_value(), c: empty_value(),
+            group: -1, rel_off: 0, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    if node.op == Op::Binary and node.args.len() == 2 {
+        let a = node.args.get_or_panic(0);
+        let b = node.args.get_or_panic(1);
+        let is_cmp = module.names.is(node.result.type_name, "bool") and !module.names.is(a.type_name, "bool");
+        let kind = if is_cmp { VecOpKind::Compare } else { VecOpKind::Binary };
+        ops.push(var r, VecOp {
+            kind: kind, op: Op::Binary, operand: node.operand, immediate: empty_name(),
+            result: node.result, a: a, b: b, c: empty_value(),
+            group: -1, rel_off: 0, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    if node.op == Op::Unary and node.args.len() == 1 {
+        ops.push(var r, VecOp {
+            kind: VecOpKind::Unary, op: Op::Unary, operand: node.operand, immediate: empty_name(),
+            result: node.result, a: node.args.get_or_panic(0), b: empty_value(), c: empty_value(),
+            group: -1, rel_off: 0, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    if (node.op == Op::FloatSqrt or node.op == Op::FloatAbs or node.op == Op::FloatFloor or
+        node.op == Op::FloatCeil or node.op == Op::FloatTrunc) and node.args.len() == 1 {
+        ops.push(var r, VecOp {
+            kind: VecOpKind::FloatUnary, op: node.op, operand: empty_name(), immediate: empty_name(),
+            result: node.result, a: node.args.get_or_panic(0), b: empty_value(), c: empty_value(),
+            group: -1, rel_off: 0, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    if node.op == Op::Cast and node.args.len() == 1 {
+        ops.push(var r, VecOp {
+            kind: VecOpKind::Cast, op: Op::Cast, operand: empty_name(), immediate: empty_name(),
+            result: node.result, a: node.args.get_or_panic(0), b: empty_value(), c: empty_value(),
+            group: -1, rel_off: 0, select_hint: VecSelectHint::None
+        });
+        return true;
+    }
+    return false;
+}
+
+fn vec_linearize_body(
+    var r: mem::Region, module: Module, blocks: BlockIndex, defs: map::Map<i64, Instr>,
+    loop: VecLoop, var groups: array::Array<AddrGroup>, var ops: array::Array<VecOp>
+) -> bool {
+    var cur = loop.body_entry;
+    var visited_steps = 0;
+    while true {
+        visited_steps = visited_steps + 1;
+        if visited_steps > 32 {
+            return false;
+        }
+        let block = blocks.block_at(cur);
+        var ii = 0;
+        var dummy_g = -1;
+        var dummy_off = 0;
+        var dummy_val = empty_value();
+        var dummy_cnt = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if !vec_push_scalar_instr(var r, module, defs, loop, node, true, var groups, var ops,
+                var dummy_g, var dummy_off, var dummy_val, var dummy_cnt) {
+                return false;
+            }
+        }
+        if cur == loop.latch {
+            break;
+        }
+        let term = module.block_terminator(block);
+        if term.op == TermOp::Jump {
+            cur = blocks.position_of(term.target) orelse return false;
+            continue;
+        }
+        if term.op != TermOp::Branch {
+            return false;
+        }
+        let then_pos = blocks.position_of(term.target) orelse return false;
+        let else_pos = blocks.position_of(term.else_target) orelse return false;
+        let then_term = module.block_terminator(blocks.block_at(then_pos));
+        let else_term = module.block_terminator(blocks.block_at(else_pos));
+        if then_term.op != TermOp::Jump or else_term.op != TermOp::Jump {
+            return false;
+        }
+        if !same_name(then_term.target, else_term.target) {
+            return false;
+        }
+        let merge_pos = blocks.position_of(then_term.target) orelse return false;
+        var t_group = -1;
+        var t_off = 0;
+        var t_val = empty_value();
+        var t_cnt = 0;
+        var ti = 0;
+        while block_instr_at(module, blocks.block_at(then_pos), ti) |instr| {
+            ti = ti + 1;
+            let node = module.instrs.at(instr.node);
+            if !vec_push_scalar_instr(var r, module, defs, loop, node, false, var groups, var ops,
+                var t_group, var t_off, var t_val, var t_cnt) {
+                return false;
+            }
+        }
+        var e_group = -1;
+        var e_off = 0;
+        var e_val = empty_value();
+        var e_cnt = 0;
+        var ei = 0;
+        while block_instr_at(module, blocks.block_at(else_pos), ei) |instr| {
+            ei = ei + 1;
+            let node = module.instrs.at(instr.node);
+            if !vec_push_scalar_instr(var r, module, defs, loop, node, false, var groups, var ops,
+                var e_group, var e_off, var e_val, var e_cnt) {
+                return false;
+            }
+        }
+        if t_cnt == 1 and e_cnt == 1 {
+            if t_group != e_group or t_off != e_off {
+                return false;
+            }
+            if groups.at_mut(t_group) |mg| {
+                if mg.write_count > 1 {
+                    mg.write_count = mg.write_count - 1;
+                }
+            }
+            let sel_res = Value { name: empty_name(), type_name: t_val.type_name };
+            let hint = vec_select_hint_for(module, defs, ops, term.cond, t_val, e_val);
+            ops.push(var r, VecOp {
+                kind: VecOpKind::Select, op: Op::VectorSelect, operand: empty_name(), immediate: empty_name(),
+                result: sel_res, a: term.cond, b: t_val, c: e_val,
+                group: t_group, rel_off: t_off, select_hint: hint
+            });
+            ops.push(var r, VecOp {
+                kind: VecOpKind::Store, op: Op::SliceStore, operand: empty_name(), immediate: empty_name(),
+                result: empty_value(), a: sel_res, b: empty_value(), c: empty_value(),
+                group: t_group, rel_off: t_off, select_hint: VecSelectHint::None
+            });
+        } else if t_cnt == 1 and e_cnt == 0 {
+            let old_val = vec_find_prior_load(ops, t_group, t_off) orelse return false;
+            let sel_res = Value { name: empty_name(), type_name: t_val.type_name };
+            let hint = vec_select_hint_for(module, defs, ops, term.cond, t_val, old_val);
+            ops.push(var r, VecOp {
+                kind: VecOpKind::Select, op: Op::VectorSelect, operand: empty_name(), immediate: empty_name(),
+                result: sel_res, a: term.cond, b: t_val, c: old_val,
+                group: t_group, rel_off: t_off, select_hint: hint
+            });
+            ops.push(var r, VecOp {
+                kind: VecOpKind::Store, op: Op::SliceStore, operand: empty_name(), immediate: empty_name(),
+                result: empty_value(), a: sel_res, b: empty_value(), c: empty_value(),
+                group: t_group, rel_off: t_off, select_hint: VecSelectHint::None
+            });
+        } else if t_cnt == 0 and e_cnt == 1 {
+            let old_val = vec_find_prior_load(ops, e_group, e_off) orelse return false;
+            let sel_res = Value { name: empty_name(), type_name: e_val.type_name };
+            let hint = vec_select_hint_for(module, defs, ops, term.cond, old_val, e_val);
+            ops.push(var r, VecOp {
+                kind: VecOpKind::Select, op: Op::VectorSelect, operand: empty_name(), immediate: empty_name(),
+                result: sel_res, a: term.cond, b: old_val, c: e_val,
+                group: e_group, rel_off: e_off, select_hint: hint
+            });
+            ops.push(var r, VecOp {
+                kind: VecOpKind::Store, op: Op::SliceStore, operand: empty_name(), immediate: empty_name(),
+                result: empty_value(), a: sel_res, b: empty_value(), c: empty_value(),
+                group: e_group, rel_off: e_off, select_hint: VecSelectHint::None
+            });
+        } else if t_cnt != 0 or e_cnt != 0 {
+            return false;
+        }
+        let merge_block = blocks.block_at(merge_pos);
+        var mi = 0;
+        let then_name = blocks.name_at(then_pos);
+        let else_name = blocks.name_at(else_pos);
+        while block_instr_at(module, merge_block, mi) |instr| {
+            let node = module.instrs.at(instr.node);
+            if node.op != Op::Phi {
+                break;
+            }
+            mi = mi + 1;
+            if vec_is_red_aux(loop, node.result.name) {
+                continue;
+            }
+            let vt = loop_phi_input(module, instr, then_name) orelse return false;
+            let vf = loop_phi_input(module, instr, else_name) orelse return false;
+            let hint = vec_select_hint_for(module, defs, ops, term.cond, vt, vf);
+            ops.push(var r, VecOp {
+                kind: VecOpKind::Select, op: Op::VectorSelect, operand: empty_name(), immediate: empty_name(),
+                result: node.result, a: term.cond, b: vt, c: vf,
+                group: -1, rel_off: 0, select_hint: hint
+            });
+        }
+        while block_instr_at(module, merge_block, mi) |instr| {
+            mi = mi + 1;
+            let node = module.instrs.at(instr.node);
+            if !vec_push_scalar_instr(var r, module, defs, loop, node, true, var groups, var ops,
+                var dummy_g, var dummy_off, var dummy_val, var dummy_cnt) {
+                return false;
+            }
+        }
+        if merge_pos == loop.latch {
+            break;
+        }
+        let merge_term = module.block_terminator(merge_block);
+        if merge_term.op != TermOp::Jump {
+            return false;
+        }
+        cur = blocks.position_of(merge_term.target) orelse return false;
+    }
+    return true;
+}
+
+enum VecShape {
+    None,
+    F32x4,
+    F64x2,
+    I32x4,
+    U32x4,
+    I64x2,
+    I8x16,
+    U8x16,
+}
+
+fn vec_shape_for(module: Module, scalar: Name, vf: i64) -> VecShape {
+    if vf == 4 {
+        if module.names.is(scalar, "f32") { return VecShape::F32x4; }
+        if module.names.is(scalar, "i32") { return VecShape::I32x4; }
+        if module.names.is(scalar, "u32") { return VecShape::U32x4; }
+        if module.names.is(scalar, "bool") { return VecShape::I32x4; }
+        return VecShape::None;
+    }
+    if vf == 2 {
+        if module.names.is(scalar, "f64") { return VecShape::F64x2; }
+        if module.names.is(scalar, "bool") { return VecShape::I64x2; }
+        return VecShape::None;
+    }
+    if vf == 16 {
+        if module.names.is(scalar, "u8") or module.names.is(scalar, "bool") { return VecShape::U8x16; }
+        if module.names.is(scalar, "i8") { return VecShape::I8x16; }
+        return VecShape::None;
+    }
+    return VecShape::None;
+}
+
+fn vec_shape_bytes(shape: VecShape) -> []u8 {
+    return match shape {
+        F32x4 => "f32x4",
+        F64x2 => "f64x2",
+        I32x4 => "i32x4",
+        U32x4 => "u32x4",
+        I64x2 => "i64x2",
+        I8x16 => "i8x16",
+        U8x16 => "u8x16",
+        None => "i32x4",
+    };
+}
+
+fn vec_has_type(module: Module, scalar: Name, vf: i64) -> bool {
+    return vec_shape_for(module, scalar, vf) != VecShape::None;
+}
+
+fn vec_op_supported(
+    module: Module, defs: map::Map<i64, Instr>, groups: array::Array<AddrGroup>,
+    op: VecOp, vf: i64, var uses_f64_split: bool
+) -> bool {
+    match op.kind {
+        Load => {
+            let g = groups.get_or_panic(op.group);
+            if vf == 4 {
+                return g.elem_bytes == 4 or g.elem_bytes == 1 or g.elem_bytes == 2;
+            }
+            if vf == 2 {
+                return module.names.is(g.elem_type, "f64");
+            }
+            if vf == 16 {
+                return g.elem_bytes == 1;
+            }
+            return false;
+        },
+        Store => {
+            let g = groups.get_or_panic(op.group);
+            if vf == 4 {
+                return g.elem_bytes == 4 or g.elem_bytes == 1 or g.elem_bytes == 2;
+            }
+            if vf == 2 {
+                return module.names.is(g.elem_type, "f64");
+            }
+            if vf == 16 {
+                return g.elem_bytes == 1;
+            }
+            return false;
+        },
+        Const => {
+            if vf == 4 and module.names.is(op.result.type_name, "f64") {
+                uses_f64_split = true;
+                return true;
+            }
+            return vec_has_type(module, op.result.type_name, vf);
+        },
+        Id => {
+            if vf == 4 and module.names.is(op.result.type_name, "f64") {
+                uses_f64_split = true;
+                return true;
+            }
+            return vec_has_type(module, op.result.type_name, vf);
+        },
+        Binary => {
+            let t = op.result.type_name;
+            if vf == 4 and module.names.is(t, "f64") {
+                uses_f64_split = true;
+                return module.names.is(op.operand, "+") or module.names.is(op.operand, "-") or
+                    module.names.is(op.operand, "*") or module.names.is(op.operand, "/");
+            }
+            if !vec_has_type(module, t, vf) {
+                return false;
+            }
+            if module.names.is(t, "f32") or module.names.is(t, "f64") {
+                return module.names.is(op.operand, "+") or module.names.is(op.operand, "-") or
+                    module.names.is(op.operand, "*") or module.names.is(op.operand, "/");
+            }
+            if module.names.is(t, "bool") {
+                return module.names.is(op.operand, "&") or module.names.is(op.operand, "|") or
+                    module.names.is(op.operand, "^");
+            }
+            if module.names.is(op.operand, "<<") or module.names.is(op.operand, ">>") {
+                let shift = vec_const_i64(module, defs, op.b) orelse return false;
+                let width = if module.names.is(t, "i32") or module.names.is(t, "u32") { 32 } else { 8 };
+                return shift >= 0 and shift < width;
+            }
+            return module.names.is(op.operand, "+") or module.names.is(op.operand, "-") or
+                module.names.is(op.operand, "*") or module.names.is(op.operand, "&") or
+                module.names.is(op.operand, "|") or module.names.is(op.operand, "^");
+        },
+        Unary => {
+            let t = op.result.type_name;
+            if vf == 4 and module.names.is(t, "f64") {
+                uses_f64_split = true;
+                return module.names.is(op.operand, "-");
+            }
+            if !vec_has_type(module, t, vf) {
+                return false;
+            }
+            if module.names.is(t, "bool") {
+                return module.names.is(op.operand, "!");
+            }
+            if module.names.is(t, "f32") or module.names.is(t, "f64") {
+                return module.names.is(op.operand, "-");
+            }
+            return module.names.is(op.operand, "-") or module.names.is(op.operand, "~");
+        },
+        FloatUnary => {
+            let t = op.result.type_name;
+            if vf == 4 and module.names.is(t, "f64") {
+                uses_f64_split = true;
+                return true;
+            }
+            return (vf == 4 and module.names.is(t, "f32")) or (vf == 2 and module.names.is(t, "f64"));
+        },
+        Compare => {
+            if !vec_has_type(module, op.a.type_name, vf) {
+                return false;
+            }
+            return module.names.is(op.operand, "==") or module.names.is(op.operand, "!=") or
+                module.names.is(op.operand, "<") or module.names.is(op.operand, "<=") or
+                module.names.is(op.operand, ">") or module.names.is(op.operand, ">=");
+        },
+        Select => {
+            return vec_has_type(module, op.result.type_name, vf);
+        },
+        Cast => {
+            let src = op.a.type_name;
+            let dst = op.result.type_name;
+            if same_name(src, dst) {
+                return true;
+            }
+            if vf == 4 {
+                if (module.names.is(src, "u8") or module.names.is(src, "i8") or
+                    module.names.is(src, "u16") or module.names.is(src, "i16")) and
+                    (module.names.is(dst, "i32") or module.names.is(dst, "u32")) {
+                    return true;
+                }
+                if (module.names.is(src, "i32") or module.names.is(src, "u32")) and
+                    (module.names.is(dst, "u8") or module.names.is(dst, "i8") or
+                    module.names.is(dst, "u16") or module.names.is(dst, "i16")) {
+                    return true;
+                }
+                if (module.names.is(src, "i32") or module.names.is(src, "u32")) and
+                    (module.names.is(dst, "i32") or module.names.is(dst, "u32") or module.names.is(dst, "f32")) {
+                    return true;
+                }
+                if module.names.is(src, "f32") and
+                    (module.names.is(dst, "i32") or module.names.is(dst, "u32")) {
+                    return true;
+                }
+                if (module.names.is(src, "i32") or module.names.is(src, "u32") or module.names.is(src, "f32")) and
+                    module.names.is(dst, "f64") {
+                    uses_f64_split = true;
+                    return true;
+                }
+                if module.names.is(src, "f64") and
+                    (module.names.is(dst, "i32") or module.names.is(dst, "u32") or module.names.is(dst, "f32")) {
+                    uses_f64_split = true;
+                    return true;
+                }
+                return false;
+            }
+            if vf == 16 {
+                return (module.names.is(src, "u8") or module.names.is(src, "i8") or module.names.is(src, "bool")) and
+                    (module.names.is(dst, "u8") or module.names.is(dst, "i8") or module.names.is(dst, "bool"));
+            }
+            return false;
+        },
+    }
+}
+
+fn build_vec_plan(
+    var r: mem::Region, module: Module, blocks: BlockIndex, defs: map::Map<i64, Instr>, loop: VecLoop
+) -> ?VecPlan {
+    var groups = array::new<AddrGroup>(var r);
+    var ops = array::new<VecOp>(var r);
+    if !vec_linearize_body(var r, module, blocks, defs, loop, var groups, var ops) {
+        return null;
+    }
+    if groups.len() == 0 or ops.len() == 0 {
+        return null;
+    }
+    var gi = 0;
+    while groups.get(gi) |g| {
+        gi = gi + 1;
+        if g.has_write {
+            if g.write_count > 1 or g.saw_write_before_read {
+                return null;
+            }
+            if g.has_read and g.min_off < g.write_off {
+                return null;
+            }
+        }
+    }
+    var has_f32 = false;
+    var has_f64 = false;
+    var has_i32 = false;
+    var has_byte = false;
+    var oi = 0;
+    while ops.get(oi) |op| {
+        oi = oi + 1;
+        let t = if op.kind == VecOpKind::Store {
+            groups.get_or_panic(op.group).elem_type
+        } else if op.kind == VecOpKind::Compare {
+            op.a.type_name
+        } else {
+            op.result.type_name
+        };
+        if module.names.is(t, "f32") { has_f32 = true; }
+        else if module.names.is(t, "f64") { has_f64 = true; }
+        else if module.names.is(t, "i32") or module.names.is(t, "u32") { has_i32 = true; }
+        else if module.names.is(t, "u8") or module.names.is(t, "i8") or module.names.is(t, "bool") { has_byte = true; }
+    }
+    var vf = 0;
+    if has_f32 or has_i32 {
+        vf = 4;
+    } else if has_f64 and !has_byte {
+        vf = 2;
+    } else if has_byte {
+        vf = 16;
+    } else {
+        return null;
+    }
+    var uses_f64_split = false;
+    oi = 0;
+    while ops.get(oi) |op| {
+        oi = oi + 1;
+        if !vec_op_supported(module, defs, groups, op, vf, var uses_f64_split) {
+            return null;
+        }
+        if op.kind == VecOpKind::Load {
+            let g = groups.get_or_panic(op.group);
+            if vf == 4 and (g.elem_bytes == 1 or g.elem_bytes == 2) {
+                if !vec_narrow_load_only_widens(module, ops, op.result.name) {
+                    return null;
+                }
+            }
+        }
+        if op.kind == VecOpKind::Store {
+            let g = groups.get_or_panic(op.group);
+            if vf == 4 and (g.elem_bytes == 1 or g.elem_bytes == 2) {
+                if !vec_narrow_store_from_i32(module, ops, op.a.name) {
+                    return null;
+                }
+            }
+        }
+    }
+    var ri = 0;
+    while loop.reductions.get(ri) |red| {
+        ri = ri + 1;
+        if red.kind == VecRedKind::CountIf or red.kind == VecRedKind::CountIfNot {
+            if vf != 16 and vf != 4 {
+                return null;
+            }
+        } else {
+            if vf != 4 {
+                return null;
+            }
+            if !module.names.is(red.phi_val.type_name, "i32") and !module.names.is(red.phi_val.type_name, "u32") {
+                return null;
+            }
+        }
+    }
+    var unroll = 1;
+    if ops.len() <= 16 and !uses_f64_split and groups.len() <= 4 {
+        unroll = 2;
+    }
+    let step = vf * unroll;
+    if vec_const_i64(module, defs, loop.iv_start) |sv| {
+        if vec_const_i64(module, defs, loop.iv_end) |ev| {
+            if ev - sv < step {
+                if ev - sv >= vf {
+                    unroll = 1;
+                } else {
+                    return null;
+                }
+            }
+        }
+    }
+    var norm_ops = array::new<VecOp>(var r);
+    oi = 0;
+    while ops.get(oi) |op| {
+        oi = oi + 1;
+        var copy = op;
+        if copy.group >= 0 {
+            copy.rel_off = copy.rel_off - groups.get_or_panic(copy.group).min_off;
+        }
+        norm_ops.push(var r, copy);
+    }
+    return VecPlan {
+        vf: vf, unroll: unroll, uses_f64_split: uses_f64_split,
+        groups: move groups, ops: move norm_ops
+    };
+}
+
+fn vec_narrow_load_only_widens(module: Module, ops: array::Array<VecOp>, name: Name) -> bool {
+    var seen = false;
+    var i = 0;
+    while ops.get(i) |op| {
+        i = i + 1;
+        if same_name(op.a.name, name) or same_name(op.b.name, name) or same_name(op.c.name, name) {
+            if op.kind != VecOpKind::Cast {
+                return false;
+            }
+            if !module.names.is(op.result.type_name, "i32") and !module.names.is(op.result.type_name, "u32") {
+                return false;
+            }
+            seen = true;
+        }
+    }
+    return seen;
+}
+
+fn vec_narrow_store_from_i32(module: Module, ops: array::Array<VecOp>, name: Name) -> bool {
+    var i = 0;
+    while ops.get(i) |op| {
+        i = i + 1;
+        if same_name(op.result.name, name) and op.kind == VecOpKind::Cast {
+            return module.names.is(op.a.type_name, "i32") or module.names.is(op.a.type_name, "u32");
+        }
+    }
+    return false;
+}
+
+fn vec_ptr_type(var r: mem::Region, var module: Module, elem: Name) -> Name {
+    return module.names.wrapped(var r, "ptr<", elem, ">");
+}
+
+fn vec_emit_const_i64(var r: mem::Region, var module: Module, block: Block, var emitter: VecEmitter, value: i64) -> Value {
+    let i64_t = module.names.intern(var r, "i64");
+    let res = emitter.fresh(var r, var module, i64_t);
+    let lit = module.names.intern_i64(var r, value);
+    let _ = module.emit_instr0(var r, block, res, Op::Const, empty_name(), lit);
+    return res;
+}
+
+fn vec_emit_const_u64(var r: mem::Region, var module: Module, block: Block, var emitter: VecEmitter, value: i64) -> Value {
+    let u64_t = module.names.intern(var r, "u64");
+    let res = emitter.fresh(var r, var module, u64_t);
+    let lit = module.names.intern_i64(var r, value);
+    let _ = module.emit_instr0(var r, block, res, Op::Const, empty_name(), lit);
+    return res;
+}
+
+fn vec_emit_splat(var r: mem::Region, var module: Module, block: Block, var emitter: VecEmitter, scalar: Value, vec_type_bytes: []u8) -> Value {
+    let vec_t = module.names.intern(var r, vec_type_bytes);
+    let res = emitter.fresh(var r, var module, vec_t);
+    let _ = module.emit_instr1(var r, block, res, Op::VectorNew, empty_name(), empty_name(), scalar);
+    return res;
+}
+
+fn vec_emit_scalar_splat_cached(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, preheader: Block,
+    var emitter: VecEmitter, scalar: Value, vec_type_bytes: []u8,
+    var cache: map::Map<i64, Value>
+) -> Value {
+    var actual = scalar;
+    if module.names.is(scalar.type_name, "bool") and mem::equal_bytes(vec_type_bytes, "u8x16") {
+        let u8_t = module.names.intern(var r, "u8");
+        let casted = emitter.fresh(var r, var module, u8_t);
+        let _ = module.emit_instr1(var r, preheader, casted, Op::Cast, empty_name(), empty_name(), scalar);
+        actual = casted;
+    }
+    let key = name_id(scalar.name);
+    if cache.get(key) |known| {
+        return known;
+    }
+    let splatted = vec_emit_splat(var r, var module, preheader, var emitter, actual, vec_type_bytes);
+    let _ = cache.put(var scratch, key, splatted);
+    return splatted;
+}
+
+fn vec_resolve_val(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, preheader: Block,
+    var emitter: VecEmitter, val: Value, vf: i64,
+    vmap: map::Map<i64, VecPairVal>, var splat_cache: map::Map<i64, Value>
+) -> VecPairVal {
+    if vmap.get(name_id(val.name)) |mapped| {
+        return mapped;
+    }
+    if vf == 4 and module.names.is(val.type_name, "f64") {
+        let splat = vec_emit_scalar_splat_cached(var r, var scratch, var module, preheader, var emitter, val, "f64x2", var splat_cache);
+        return VecPairVal { lo: splat, hi: splat, is_pair: true };
+    }
+    let shape = vec_shape_for(module, val.type_name, vf);
+    let vt = vec_shape_bytes(shape);
+    let splat = vec_emit_scalar_splat_cached(var r, var scratch, var module, preheader, var emitter, val, vt, var splat_cache);
+    return VecPairVal { lo: splat, hi: empty_value(), is_pair: false };
+}
+
+fn vec_emit_group_start_ptr(
+    var r: mem::Region, var module: Module, block: Block, var emitter: VecEmitter,
+    g: AddrGroup, iv_start: Value
+) -> Value {
+    let i64_t = module.names.intern(var r, "i64");
+    let add_op = module.names.intern(var r, "+");
+    var idx = iv_start;
+    if !is_empty(g.base.name) {
+        let sum = emitter.fresh(var r, var module, i64_t);
+        let _ = module.emit_instr2(var r, block, sum, Op::Binary, add_op, empty_name(), g.base, idx);
+        idx = sum;
+    }
+    if g.min_off != 0 {
+        let off_c = vec_emit_const_i64(var r, var module, block, var emitter, g.min_off);
+        let sum = emitter.fresh(var r, var module, i64_t);
+        let _ = module.emit_instr2(var r, block, sum, Op::Binary, add_op, empty_name(), idx, off_c);
+        idx = sum;
+    }
+    let ptr_t = vec_ptr_type(var r, var module, g.elem_type);
+    if g.is_buffer {
+        let ref_t = module.names.prefixed(var r, "&", g.elem_type);
+        let addr_ref = emitter.fresh(var r, var module, ref_t);
+        let _ = module.emit_instr2(var r, block, addr_ref, Op::BufferAddr, empty_name(), empty_name(), g.obj, idx);
+        let casted = emitter.fresh(var r, var module, ptr_t);
+        let _ = module.emit_instr1(var r, block, casted, Op::Cast, empty_name(), empty_name(), addr_ref);
+        return casted;
+    }
+    let base_ptr = emitter.fresh(var r, var module, ptr_t);
+    let _ = module.emit_instr1(var r, block, base_ptr, Op::SlicePtr, empty_name(), empty_name(), g.obj);
+    let start_ptr = emitter.fresh(var r, var module, ptr_t);
+    let _ = module.emit_instr2(var r, block, start_ptr, Op::PtrOffset, empty_name(), empty_name(), base_ptr, idx);
+    return start_ptr;
+}
+
+fn vec_add_phi_incoming(var r: mem::Region, var module: Module, instr: Instr, from_block: Name, value: Value) -> void {
+    if module.instrs.at_mut(instr.node) |node| {
+        node.incoming.push(var r, Incoming { block: from_block, value: value });
+    }
+    return;
+}
+
+fn vec_rewrite_edge(
+    var module: Module, function: Function, from_block: Block, old_target: Name, new_target: Name
+) -> void {
+    let from_name = module.block_name(from_block);
+    var term = module.block_terminator(from_block);
+    if term.op == TermOp::Jump {
+        term.target = new_target;
+    } else if term.op == TermOp::Branch {
+        if same_name(term.target, old_target) {
+            term.target = new_target;
+        } else if same_name(term.else_target, old_target) {
+            term.else_target = new_target;
+        }
+    }
+    module.set_terminator(from_block, term);
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        if !same_name(module.block_name(block), old_target) {
+            continue;
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            if module.instrs.at_mut(instr.node) |node| {
+                if node.op != Op::Phi {
+                    break;
+                }
+                var ei = 0;
+                while node.incoming.at_mut(ei) |inc| {
+                    ei = ei + 1;
+                    if same_name(inc.block, from_name) {
+                        inc.block = new_target;
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn emit_vectorized_loop(
+    var r: mem::Region, var scratch: mem::Region, var module: Module, function: Function,
+    blocks: BlockIndex, defs: map::Map<i64, Instr>, loop: VecLoop, plan: VecPlan
+) -> Name {
+    let header_name = blocks.name_at(loop.header);
+    let preheader_block = blocks.block_at(loop.preheader);
+    let val_prefix = module.names.prefixed(var r, "%vec.", header_name);
+    let blk_prefix = module.names.prefixed(var r, "vec.", header_name);
+    var emitter = VecEmitter { val_prefix: val_prefix, blk_prefix: blk_prefix, next: 0 };
+    let step = plan.vf * plan.unroll;
+
+    let trip_guard = emitter.fresh_block(var r, var module, function, ".guard.");
+    let alias_guard = emitter.fresh_block(var r, var module, function, ".alias.");
+    let vec_pre = emitter.fresh_block(var r, var module, function, ".pre.");
+    let vec_hdr = emitter.fresh_block(var r, var module, function, ".hdr.");
+    let vec_body = emitter.fresh_block(var r, var module, function, ".body.");
+    let vec_exit = emitter.fresh_block(var r, var module, function, ".exit.");
+
+    let trip_guard_name = module.block_name(trip_guard);
+    let alias_guard_name = module.block_name(alias_guard);
+    let vec_pre_name = module.block_name(vec_pre);
+    let vec_hdr_name = module.block_name(vec_hdr);
+    let vec_body_name = module.block_name(vec_body);
+    let vec_exit_name = module.block_name(vec_exit);
+
+    vec_rewrite_edge(var module, function, preheader_block, header_name, trip_guard_name);
+
+    let i64_t = module.names.intern(var r, "i64");
+    let u64_t = module.names.intern(var r, "u64");
+    let u32_t = module.names.intern(var r, "u32");
+    let bool_t = module.names.intern(var r, "bool");
+    let lt_op = module.names.intern(var r, "<");
+    let le_op = module.names.intern(var r, "<=");
+    let ge_op = module.names.intern(var r, ">=");
+    let add_op = module.names.intern(var r, "+");
+    let sub_op = module.names.intern(var r, "-");
+    let mul_op = module.names.intern(var r, "*");
+    let and_op = module.names.intern(var r, "&");
+    let or_op = module.names.intern(var r, "|");
+
+    let has_trips = emitter.fresh(var r, var module, bool_t);
+    let _ = module.emit_instr2(var r, trip_guard, has_trips, Op::Binary, lt_op, empty_name(), loop.iv_start, loop.iv_end);
+    let count = emitter.fresh(var r, var module, i64_t);
+    let _ = module.emit_instr2(var r, trip_guard, count, Op::Binary, sub_op, empty_name(), loop.iv_end, loop.iv_start);
+    let step_c = vec_emit_const_i64(var r, var module, trip_guard, var emitter, step);
+    let enough = emitter.fresh(var r, var module, bool_t);
+    let _ = module.emit_instr2(var r, trip_guard, enough, Op::Binary, ge_op, empty_name(), count, step_c);
+    let trip_ok = emitter.fresh(var r, var module, bool_t);
+    let _ = module.emit_instr2(var r, trip_guard, trip_ok, Op::Binary, and_op, empty_name(), has_trips, enough);
+    module.set_terminator(trip_guard, branch_terminator(trip_ok, alias_guard_name, header_name));
+
+    var start_ptrs = array::new<Value>(var scratch);
+    var lo_addrs = array::new<Value>(var scratch);
+    var hi_addrs = array::new<Value>(var scratch);
+    var need_alias = false;
+    var gi = 0;
+    while plan.groups.get(gi) |g| {
+        gi = gi + 1;
+        let sp = vec_emit_group_start_ptr(var r, var module, alias_guard, var emitter, g, loop.iv_start);
+        start_ptrs.push(var scratch, sp);
+        if g.has_write and plan.groups.len() > 1 {
+            need_alias = true;
+        }
+    }
+    if need_alias {
+        gi = 0;
+        while plan.groups.get(gi) |g| {
+            let sp = start_ptrs.get_or_panic(gi);
+            gi = gi + 1;
+            let lo = emitter.fresh(var r, var module, u64_t);
+            let _ = module.emit_instr1(var r, alias_guard, lo, Op::Cast, empty_name(), empty_name(), sp);
+            var elems = count;
+            let span = g.max_off - g.min_off;
+            if span > 0 {
+                let span_c = vec_emit_const_i64(var r, var module, alias_guard, var emitter, span);
+                let sum = emitter.fresh(var r, var module, i64_t);
+                let _ = module.emit_instr2(var r, alias_guard, sum, Op::Binary, add_op, empty_name(), count, span_c);
+                elems = sum;
+            }
+            let elems_u = emitter.fresh(var r, var module, u64_t);
+            let _ = module.emit_instr1(var r, alias_guard, elems_u, Op::Cast, empty_name(), empty_name(), elems);
+            var byte_span = elems_u;
+            if g.elem_bytes > 1 {
+                let eb_c = vec_emit_const_u64(var r, var module, alias_guard, var emitter, g.elem_bytes);
+                let prod = emitter.fresh(var r, var module, u64_t);
+                let _ = module.emit_instr2(var r, alias_guard, prod, Op::Binary, mul_op, empty_name(), elems_u, eb_c);
+                byte_span = prod;
+            }
+            let hi = emitter.fresh(var r, var module, u64_t);
+            let _ = module.emit_instr2(var r, alias_guard, hi, Op::Binary, add_op, empty_name(), lo, byte_span);
+            lo_addrs.push(var scratch, lo);
+            hi_addrs.push(var scratch, hi);
+        }
+        var alias_ok = empty_value();
+        var wi = 0;
+        while plan.groups.get(wi) |gw| {
+            let w_idx = wi;
+            wi = wi + 1;
+            if !gw.has_write {
+                continue;
+            }
+            var oi = 0;
+            while oi < plan.groups.len() {
+                if oi != w_idx and (!plan.groups.get_or_panic(oi).has_write or w_idx < oi) {
+                    let c1 = emitter.fresh(var r, var module, bool_t);
+                    let _ = module.emit_instr2(var r, alias_guard, c1, Op::Binary, le_op, empty_name(),
+                        hi_addrs.get_or_panic(w_idx), lo_addrs.get_or_panic(oi));
+                    let c2 = emitter.fresh(var r, var module, bool_t);
+                    let _ = module.emit_instr2(var r, alias_guard, c2, Op::Binary, le_op, empty_name(),
+                        hi_addrs.get_or_panic(oi), lo_addrs.get_or_panic(w_idx));
+                    let disj = emitter.fresh(var r, var module, bool_t);
+                    let _ = module.emit_instr2(var r, alias_guard, disj, Op::Binary, or_op, empty_name(), c1, c2);
+                    if is_empty(alias_ok.name) {
+                        alias_ok = disj;
+                    } else {
+                        let both = emitter.fresh(var r, var module, bool_t);
+                        let _ = module.emit_instr2(var r, alias_guard, both, Op::Binary, and_op, empty_name(), alias_ok, disj);
+                        alias_ok = both;
+                    }
+                }
+                oi = oi + 1;
+            }
+        }
+        module.set_terminator(alias_guard, branch_terminator(alias_ok, vec_pre_name, header_name));
+        vec_add_phi_incoming(var r, var module, loop.iv_phi, alias_guard_name, loop.iv_start);
+        var ri = 0;
+        while loop.reductions.get(ri) |red| {
+            ri = ri + 1;
+            vec_add_phi_incoming(var r, var module, red.phi_instr, alias_guard_name, red.init_val);
+        }
+    } else {
+        module.set_terminator(alias_guard, jump_terminator(vec_pre_name));
+    }
+
+    let mask_c = vec_emit_const_i64(var r, var module, vec_pre, var emitter, 0 - step);
+    let vec_count = emitter.fresh(var r, var module, i64_t);
+    let _ = module.emit_instr2(var r, vec_pre, vec_count, Op::Binary, and_op, empty_name(), count, mask_c);
+    let vec_end = emitter.fresh(var r, var module, i64_t);
+    let _ = module.emit_instr2(var r, vec_pre, vec_end, Op::Binary, add_op, empty_name(), loop.iv_start, vec_count);
+
+    var red_inits = array::new<Value>(var scratch);
+    var ri = 0;
+    while loop.reductions.get(ri) |red| {
+        ri = ri + 1;
+        if red.kind == VecRedKind::CountIf or red.kind == VecRedKind::CountIfNot {
+            red_inits.push(var scratch, red.init_val);
+        } else {
+            let ident_val = if red.kind == VecRedKind::And { -1 } else { 0 };
+            let c_scalar = emitter.fresh(var r, var module, red.phi_val.type_name);
+            let lit = module.names.intern_i64(var r, ident_val);
+            let _ = module.emit_instr0(var r, vec_pre, c_scalar, Op::Const, empty_name(), lit);
+            let shape = vec_shape_for(module, red.phi_val.type_name, plan.vf);
+            let vt = vec_shape_bytes(shape);
+            let v_init = vec_emit_splat(var r, var module, vec_pre, var emitter, c_scalar, vt);
+            red_inits.push(var scratch, v_init);
+        }
+    }
+
+    let v_iv = emitter.fresh(var r, var module, i64_t);
+    let v_iv_next = emitter.fresh(var r, var module, i64_t);
+    let _ = module.emit_phi2(var r, vec_hdr, v_iv, vec_pre_name, loop.iv_start, vec_body_name, v_iv_next);
+
+    var ptr_phis = array::new<Value>(var scratch);
+    var ptr_nexts = array::new<Value>(var scratch);
+    gi = 0;
+    while start_ptrs.get(gi) |sp| {
+        gi = gi + 1;
+        let p_phi = emitter.fresh(var r, var module, sp.type_name);
+        let p_next = emitter.fresh(var r, var module, sp.type_name);
+        let _ = module.emit_phi2(var r, vec_hdr, p_phi, vec_pre_name, sp, vec_body_name, p_next);
+        ptr_phis.push(var scratch, p_phi);
+        ptr_nexts.push(var scratch, p_next);
+    }
+
+    var red_phis = array::new<Value>(var scratch);
+    var red_nexts = array::new<Value>(var scratch);
+    ri = 0;
+    while red_inits.get(ri) |rinit| {
+        ri = ri + 1;
+        let r_phi = emitter.fresh(var r, var module, rinit.type_name);
+        let r_next = emitter.fresh(var r, var module, rinit.type_name);
+        let _ = module.emit_phi2(var r, vec_hdr, r_phi, vec_pre_name, rinit, vec_body_name, r_next);
+        red_phis.push(var scratch, r_phi);
+        red_nexts.push(var scratch, r_next);
+    }
+
+    let v_cond = emitter.fresh(var r, var module, bool_t);
+    let _ = module.emit_instr2(var r, vec_hdr, v_cond, Op::Binary, lt_op, empty_name(), v_iv, vec_end);
+    module.set_terminator(vec_hdr, branch_terminator(v_cond, vec_body_name, vec_exit_name));
+
+    var splat_cache = map::new<i64, Value>(var scratch);
+    var zero_u8_vec = empty_value();
+    var cur_reds = array::new<Value>(var scratch);
+    ri = 0;
+    while red_phis.get(ri) |rp| {
+        ri = ri + 1;
+        cur_reds.push(var scratch, rp);
+    }
+
+    var u = 0;
+    while u < plan.unroll {
+        var vmap = map::new<i64, VecPairVal>(var scratch);
+        var last_sel = empty_value();
+        var oi = 0;
+        while plan.ops.get(oi) |op| {
+            oi = oi + 1;
+            match op.kind {
+                Load => {
+                    let g = plan.groups.get_or_panic(op.group);
+                    let load_shape = if plan.vf == 4 and (g.elem_bytes == 1 or g.elem_bytes == 2) {
+                        VecShape::I32x4
+                    } else {
+                        vec_shape_for(module, g.elem_type, plan.vf)
+                    };
+                    let vt = module.names.intern(var r, vec_shape_bytes(load_shape));
+                    let off_c = vec_emit_const_i64(var r, var module, vec_body, var emitter, op.rel_off + u * plan.vf);
+                    let res = emitter.fresh(var r, var module, vt);
+                    let _ = module.emit_instr2(var r, vec_body, res, Op::VectorLoad, empty_name(), empty_name(),
+                        ptr_phis.get_or_panic(op.group), off_c);
+                    let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                },
+                Store => {
+                    var val = empty_value();
+                    if is_empty(op.a.name) {
+                        val = last_sel;
+                    } else {
+                        val = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache).lo;
+                    }
+                    let off_c = vec_emit_const_i64(var r, var module, vec_body, var emitter, op.rel_off + u * plan.vf);
+                    let void_t = module.names.intern(var r, "void");
+                    let _ = module.emit_instr3(var r, vec_body, Value { name: empty_name(), type_name: void_t },
+                        Op::VectorStore, empty_name(), empty_name(), ptr_phis.get_or_panic(op.group), off_c, val);
+                },
+                Const => {
+                    let key = name_id(op.result.name);
+                    if splat_cache.get(key) |known| {
+                        let is_p = plan.vf == 4 and module.names.is(op.result.type_name, "f64");
+                        let _ = vmap.put(var scratch, key, VecPairVal {
+                            lo: known, hi: if is_p { known } else { empty_value() }, is_pair: is_p
+                        });
+                    } else {
+                        let c_scalar = emitter.fresh(var r, var module, op.result.type_name);
+                        let _ = module.emit_instr0(var r, vec_pre, c_scalar, Op::Const, empty_name(), op.immediate);
+                        let mapped = if plan.vf == 4 and module.names.is(op.result.type_name, "f64") {
+                            let s = vec_emit_splat(var r, var module, vec_pre, var emitter, c_scalar, "f64x2");
+                            let _ = splat_cache.put(var scratch, key, s);
+                            VecPairVal { lo: s, hi: s, is_pair: true }
+                        } else {
+                            var sc = c_scalar;
+                            let c_shape = vec_shape_for(module, op.result.type_name, plan.vf);
+                            let vt = vec_shape_bytes(c_shape);
+                            if module.names.is(op.result.type_name, "bool") and mem::equal_bytes(vt, "u8x16") {
+                                let u8_t = module.names.intern(var r, "u8");
+                                let casted = emitter.fresh(var r, var module, u8_t);
+                                let _ = module.emit_instr1(var r, vec_pre, casted, Op::Cast, empty_name(), empty_name(), c_scalar);
+                                sc = casted;
+                            }
+                            let s = vec_emit_splat(var r, var module, vec_pre, var emitter, sc, vt);
+                            let _ = splat_cache.put(var scratch, key, s);
+                            VecPairVal { lo: s, hi: empty_value(), is_pair: false }
+                        };
+                        let _ = vmap.put(var scratch, key, mapped);
+                    }
+                },
+                Id => {
+                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    let _ = vmap.put(var scratch, name_id(op.result.name), src);
+                },
+                Binary => {
+                    if module.names.is(op.operand, "<<") or module.names.is(op.operand, ">>") {
+                        let lhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                        let shift_k = vec_const_i64(module, defs, op.b) orelse 0;
+                        let shift_c = vec_emit_const_i64(var r, var module, vec_body, var emitter, shift_k);
+                        let res = emitter.fresh(var r, var module, lhs.lo.type_name);
+                        let _ = module.emit_instr2(var r, vec_body, res, Op::Binary, op.operand, empty_name(), lhs.lo, shift_c);
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                    } else {
+                        let lhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                        let rhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache);
+                        if lhs.is_pair {
+                            let r_lo = emitter.fresh(var r, var module, lhs.lo.type_name);
+                            let _ = module.emit_instr2(var r, vec_body, r_lo, Op::Binary, op.operand, empty_name(), lhs.lo, rhs.lo);
+                            let r_hi = emitter.fresh(var r, var module, lhs.hi.type_name);
+                            let _ = module.emit_instr2(var r, vec_body, r_hi, Op::Binary, op.operand, empty_name(), lhs.hi, rhs.hi);
+                            let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: r_lo, hi: r_hi, is_pair: true });
+                        } else {
+                            let res = emitter.fresh(var r, var module, lhs.lo.type_name);
+                            let _ = module.emit_instr2(var r, vec_body, res, Op::Binary, op.operand, empty_name(), lhs.lo, rhs.lo);
+                            let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                        }
+                    }
+                },
+                Unary => {
+                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    let u_op = if module.names.is(op.operand, "!") { module.names.intern(var r, "~") } else { op.operand };
+                    if src.is_pair {
+                        let r_lo = emitter.fresh(var r, var module, src.lo.type_name);
+                        let _ = module.emit_instr1(var r, vec_body, r_lo, Op::Unary, u_op, empty_name(), src.lo);
+                        let r_hi = emitter.fresh(var r, var module, src.hi.type_name);
+                        let _ = module.emit_instr1(var r, vec_body, r_hi, Op::Unary, u_op, empty_name(), src.hi);
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: r_lo, hi: r_hi, is_pair: true });
+                    } else {
+                        let res = emitter.fresh(var r, var module, src.lo.type_name);
+                        let _ = module.emit_instr1(var r, vec_body, res, Op::Unary, u_op, empty_name(), src.lo);
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                    }
+                },
+                FloatUnary => {
+                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    if src.is_pair {
+                        let r_lo = emitter.fresh(var r, var module, src.lo.type_name);
+                        let _ = module.emit_instr1(var r, vec_body, r_lo, op.op, empty_name(), empty_name(), src.lo);
+                        let r_hi = emitter.fresh(var r, var module, src.hi.type_name);
+                        let _ = module.emit_instr1(var r, vec_body, r_hi, op.op, empty_name(), empty_name(), src.hi);
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: r_lo, hi: r_hi, is_pair: true });
+                    } else {
+                        let res = emitter.fresh(var r, var module, src.lo.type_name);
+                        let _ = module.emit_instr1(var r, vec_body, res, op.op, empty_name(), empty_name(), src.lo);
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                    }
+                },
+                Compare => {
+                    let lhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    let rhs = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache);
+                    let mask_shape = vec_shape_for(module, bool_t, plan.vf);
+                    let mask_t = module.names.intern(var r, vec_shape_bytes(mask_shape));
+                    let res = emitter.fresh(var r, var module, mask_t);
+                    let _ = module.emit_instr2(var r, vec_body, res, Op::VectorCompare, op.operand, empty_name(), lhs.lo, rhs.lo);
+                    let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                },
+                Select => {
+                    let vt_val = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.b, plan.vf, vmap, var splat_cache);
+                    let vf_val = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.c, plan.vf, vmap, var splat_cache);
+                    let res = emitter.fresh(var r, var module, vt_val.lo.type_name);
+                    if op.select_hint != VecSelectHint::None {
+                        let hint_name = match op.select_hint {
+                            Pmax => module.names.intern(var r, "pmax"),
+                            Pmin => module.names.intern(var r, "pmin"),
+                            Min => module.names.intern(var r, "min"),
+                            Max => module.names.intern(var r, "max"),
+                            None => empty_name(),
+                        };
+                        let _ = module.emit_instr2(var r, vec_body, res, Op::VectorSelect, hint_name, empty_name(),
+                            vt_val.lo, vf_val.lo);
+                    } else {
+                        let mask = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                        let mask_imm = module.names.intern(var r, "mask");
+                        let _ = module.emit_instr3(var r, vec_body, res, Op::VectorSelect, empty_name(), mask_imm,
+                            mask.lo, vt_val.lo, vf_val.lo);
+                    }
+                    if is_empty(op.result.name) {
+                        last_sel = res;
+                    } else {
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                    }
+                },
+                Cast => {
+                    let src_t = op.a.type_name;
+                    let dst_t = op.result.type_name;
+                    let src = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, op.a, plan.vf, vmap, var splat_cache);
+                    if plan.vf == 4 and
+                        (module.names.is(src_t, "u8") or module.names.is(src_t, "i8") or
+                        module.names.is(src_t, "u16") or module.names.is(src_t, "i16")) and
+                        (module.names.is(dst_t, "i32") or module.names.is(dst_t, "u32")) {
+                        let _ = vmap.put(var scratch, name_id(op.result.name), src);
+                    } else if plan.vf == 4 and
+                        (module.names.is(src_t, "i32") or module.names.is(src_t, "u32")) and
+                        (module.names.is(dst_t, "u8") or module.names.is(dst_t, "i8") or
+                        module.names.is(dst_t, "u16") or module.names.is(dst_t, "i16")) {
+                        let _ = vmap.put(var scratch, name_id(op.result.name), src);
+                    } else if plan.vf == 4 and module.names.is(dst_t, "f64") {
+                        let f64x2_t = module.names.intern(var r, "f64x2");
+                        let z_imm = module.names.intern(var r, "0");
+                        let o_imm = module.names.intern(var r, "1");
+                        let r_lo = emitter.fresh(var r, var module, f64x2_t);
+                        let _ = module.emit_instr1(var r, vec_body, r_lo, Op::VectorConvert, empty_name(), z_imm, src.lo);
+                        let r_hi = emitter.fresh(var r, var module, f64x2_t);
+                        let _ = module.emit_instr1(var r, vec_body, r_hi, Op::VectorConvert, empty_name(), o_imm, src.lo);
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: r_lo, hi: r_hi, is_pair: true });
+                    } else if plan.vf == 4 and module.names.is(src_t, "f64") {
+                        let dst_shape = vec_shape_for(module, dst_t, plan.vf);
+                        let dst_vt = module.names.intern(var r, vec_shape_bytes(dst_shape));
+                        let res = emitter.fresh(var r, var module, dst_vt);
+                        let _ = module.emit_instr2(var r, vec_body, res, Op::VectorConvert, empty_name(), empty_name(), src.lo, src.hi);
+                        let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                    } else {
+                        let dst_shape = vec_shape_for(module, dst_t, plan.vf);
+                        let dst_vt = module.names.intern(var r, vec_shape_bytes(dst_shape));
+                        if same_name(src.lo.type_name, dst_vt) {
+                            let _ = vmap.put(var scratch, name_id(op.result.name), src);
+                        } else {
+                            let res = emitter.fresh(var r, var module, dst_vt);
+                            let _ = module.emit_instr1(var r, vec_body, res, Op::VectorConvert, empty_name(), empty_name(), src.lo);
+                            let _ = vmap.put(var scratch, name_id(op.result.name), VecPairVal { lo: res, hi: empty_value(), is_pair: false });
+                        }
+                    }
+                },
+            }
+        }
+        ri = 0;
+        while loop.reductions.get(ri) |red| {
+            let r_idx = ri;
+            ri = ri + 1;
+            let cur_acc = cur_reds.get_or_panic(r_idx);
+            let is_last_u = u + 1 == plan.unroll;
+            if red.kind == VecRedKind::CountIf or red.kind == VecRedKind::CountIfNot {
+                let cond_v = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, red.cond_val, plan.vf, vmap, var splat_cache).lo;
+                var mask_v = cond_v;
+                if plan.vf == 16 and module.names.is(red.cond_val.type_name, "bool") {
+                    if is_empty(zero_u8_vec.name) {
+                        let u8_t = module.names.intern(var r, "u8");
+                        let zero_lit = module.names.intern(var r, "0");
+                        let zero_b = emitter.fresh(var r, var module, u8_t);
+                        let _ = module.emit_instr0(var r, vec_pre, zero_b, Op::Const, empty_name(), zero_lit);
+                        zero_u8_vec = vec_emit_splat(var r, var module, vec_pre, var emitter, zero_b, "u8x16");
+                    }
+                    let cmp_op = if red.kind == VecRedKind::CountIf {
+                        module.names.intern(var r, "!=")
+                    } else {
+                        module.names.intern(var r, "==")
+                    };
+                    let cmp_v = emitter.fresh(var r, var module, cond_v.type_name);
+                    let _ = module.emit_instr2(var r, vec_body, cmp_v, Op::VectorCompare, cmp_op, empty_name(), cond_v, zero_u8_vec);
+                    mask_v = cmp_v;
+                } else if red.kind == VecRedKind::CountIfNot {
+                    let not_op = module.names.intern(var r, "~");
+                    let inv = emitter.fresh(var r, var module, cond_v.type_name);
+                    let _ = module.emit_instr1(var r, vec_body, inv, Op::Unary, not_op, empty_name(), cond_v);
+                    mask_v = inv;
+                }
+                let bits = emitter.fresh(var r, var module, u32_t);
+                let _ = module.emit_instr1(var r, vec_body, bits, Op::VectorBitmask, empty_name(), empty_name(), mask_v);
+                let cnt = emitter.fresh(var r, var module, u32_t);
+                let _ = module.emit_instr1(var r, vec_body, cnt, Op::IntPopcount, empty_name(), empty_name(), bits);
+                let cnt_w = emitter.fresh(var r, var module, cur_acc.type_name);
+                let _ = module.emit_instr1(var r, vec_body, cnt_w, Op::Cast, empty_name(), empty_name(), cnt);
+                let dst = if is_last_u { red_nexts.get_or_panic(r_idx) } else { emitter.fresh(var r, var module, cur_acc.type_name) };
+                let _ = module.emit_instr2(var r, vec_body, dst, Op::Binary, add_op, empty_name(), cur_acc, cnt_w);
+                cur_reds[r_idx] = dst;
+            } else {
+                let term_v = vec_resolve_val(var r, var scratch, var module, vec_pre, var emitter, red.term_val, plan.vf, vmap, var splat_cache).lo;
+                let op_name = match red.kind {
+                    Add => add_op,
+                    Xor => module.names.intern(var r, "^"),
+                    Or => or_op,
+                    _ => and_op,
+                };
+                let dst = if is_last_u { red_nexts.get_or_panic(r_idx) } else { emitter.fresh(var r, var module, cur_acc.type_name) };
+                let _ = module.emit_instr2(var r, vec_body, dst, Op::Binary, op_name, empty_name(), cur_acc, term_v);
+                cur_reds[r_idx] = dst;
+            }
+        }
+        u = u + 1;
+    }
+
+    let step_body = vec_emit_const_i64(var r, var module, vec_body, var emitter, step);
+    gi = 0;
+    while ptr_phis.get(gi) |p_phi| {
+        let p_next = ptr_nexts.get_or_panic(gi);
+        gi = gi + 1;
+        let _ = module.emit_instr2(var r, vec_body, p_next, Op::PtrOffset, empty_name(), empty_name(), p_phi, step_body);
+    }
+    let _ = module.emit_instr2(var r, vec_body, v_iv_next, Op::Binary, add_op, empty_name(), v_iv, step_body);
+    module.set_terminator(vec_pre, jump_terminator(vec_hdr_name));
+    module.set_terminator(vec_body, jump_terminator(vec_hdr_name));
+
+    vec_add_phi_incoming(var r, var module, loop.iv_phi, vec_exit_name, v_iv);
+    ri = 0;
+    while loop.reductions.get(ri) |red| {
+        let r_phi = red_phis.get_or_panic(ri);
+        ri = ri + 1;
+        if red.kind == VecRedKind::CountIf or red.kind == VecRedKind::CountIfNot {
+            vec_add_phi_incoming(var r, var module, red.phi_instr, vec_exit_name, r_phi);
+        } else {
+            let op_name = match red.kind {
+                Add => add_op,
+                Xor => module.names.intern(var r, "^"),
+                Or => or_op,
+                _ => and_op,
+            };
+            var acc = red.init_val;
+            var lane = 0;
+            while lane < plan.vf {
+                let extracted = emitter.fresh(var r, var module, red.phi_val.type_name);
+                let lit = module.names.intern_i64(var r, lane);
+                let _ = module.emit_instr1(var r, vec_exit, extracted, Op::VectorLane, empty_name(), lit, r_phi);
+                let next = emitter.fresh(var r, var module, red.phi_val.type_name);
+                let _ = module.emit_instr2(var r, vec_exit, next, Op::Binary, op_name, empty_name(), acc, extracted);
+                acc = next;
+                lane = lane + 1;
+            }
+            vec_add_phi_incoming(var r, var module, red.phi_instr, vec_exit_name, acc);
+        }
+    }
+    module.set_terminator(vec_exit, jump_terminator(header_name));
+    return vec_hdr_name;
+}
