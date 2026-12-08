@@ -2,47 +2,144 @@ import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import compiler::internal::typ;
 import std::mem;
-import std::string;
 
 struct MemArg {
     base: Sym,
     offset: i64,
 }
 
-fn wasm_const_i32_bytes(bytes: []u8) -> ?i64 {
-    let length = mem::len(bytes);
-    if length < 13 or !mem::starts_with(bytes, "(i32.const ") or bytes[length - 1] != ')' {
+fn (fragment: WasmFragment) next_part(index: i64) -> i64 {
+    var next = index;
+    while fragment.parts.at(next) |part| {
+        if part.kind != WasmPartKind::Gap {
+            break;
+        }
+        next = next + 1;
+    }
+    return next;
+}
+
+fn (fragment: WasmFragment) constant_at(index: i64, opcode: []u8, var end: i64) -> ?i64 {
+    let start = fragment.next_part(index);
+    if !fragment.part_is(start, WasmPartKind::Open) {
         return null;
     }
-    return wasm_parse_i64(bytes[11..length - 1]);
-}
-
-fn wasm_const_i64_bytes(bytes: []u8) -> ?i64 {
-    let length = mem::len(bytes);
-    if length < 13 or !mem::starts_with(bytes, "(i64.const ") or bytes[length - 1] != ')' {
+    let word = fragment.next_part(start + 1);
+    if !fragment.word_is(word, opcode) {
         return null;
     }
-    return wasm_parse_i64(bytes[11..length - 1]);
+    let operand = fragment.next_part(word + 1);
+    let close = fragment.next_part(operand + 1);
+    if !fragment.part_is(close, WasmPartKind::Close) {
+        return null;
+    }
+    end = close + 1;
+    if fragment.parts.at(operand) |part| {
+        if part.kind == WasmPartKind::Integer {
+            return part.value;
+        }
+        if part.kind == WasmPartKind::Word {
+            let spelling = fragment.text_for(part);
+            return wasm_parse_i64(spelling);
+        }
+    }
+    return null;
 }
 
-fn (self: Emitter) const_i32_sym(var r: mem::Region, expr: Sym) -> ?i64 {
-    var result: ?i64 = null;
-    region scratch(r) {
-        let copied = self.names.copy(var scratch, expr);
-        let bytes = copied.as_bytes();
-        result = wasm_const_i32_bytes(bytes);
+fn (fragment: WasmFragment) part_is(index: i64, kind: WasmPartKind) -> bool {
+    if fragment.parts.at(index) |part| {
+        return part.kind == kind;
     }
-    return result;
+    return false;
 }
 
-fn (self: Emitter) const_i64_sym(var r: mem::Region, expr: Sym) -> ?i64 {
-    var result: ?i64 = null;
-    region scratch(r) {
-        let copied = self.names.copy(var scratch, expr);
-        let bytes = copied.as_bytes();
-        result = wasm_const_i64_bytes(bytes);
+fn (fragment: WasmFragment) word_is(index: i64, word: []u8) -> bool {
+    if fragment.parts.at(index) |part| {
+        if part.kind == WasmPartKind::Word {
+            let bytes = fragment.text_for(part);
+            return mem::equal_bytes(bytes, word);
+        }
     }
-    return result;
+    return false;
+}
+
+fn (names: NamePool) const_sym(expr: Sym, opcode: []u8) -> ?i64 {
+    if expr.id < 0 {
+        if names.fragments.at(0 - expr.id - 1) |fragment| {
+            var end = 0;
+            let value = fragment.constant_at(0, opcode, var end) orelse return null;
+            if fragment.next_part(end) == fragment.parts.len() {
+                return value;
+            }
+        }
+    }
+    return null;
+}
+
+fn (self: Emitter) const_i32_sym(var _r: mem::Region, expr: Sym) -> ?i64 {
+    return self.names.const_sym(expr, "i32.const");
+}
+
+fn (self: Emitter) const_i64_sym(var _r: mem::Region, expr: Sym) -> ?i64 {
+    return self.names.const_sym(expr, "i64.const");
+}
+
+struct WasmAddressSplit {
+    base: WasmFragment,
+    offset: i64,
+}
+
+fn (fragment: WasmFragment) operand_end(index: i64) -> i64 {
+    if !fragment.part_is(index, WasmPartKind::Open) {
+        return index + 1;
+    }
+    var depth = 1;
+    var end = index + 1;
+    while end < fragment.parts.len() and depth != 0 {
+        if fragment.part_is(end, WasmPartKind::Open) {
+            depth = depth + 1;
+        }
+        if fragment.part_is(end, WasmPartKind::Close) {
+            depth = depth - 1;
+        }
+        end = end + 1;
+    }
+    return end;
+}
+
+fn (names: NamePool) split_address(var r: mem::Region, expr: Sym) -> ?WasmAddressSplit {
+    if expr.id >= 0 {
+        return null;
+    }
+    if names.fragments.at(0 - expr.id - 1) |fragment| {
+        let start = fragment.next_part(0);
+        let op = fragment.next_part(start + 1);
+        if !fragment.part_is(start, WasmPartKind::Open) or !fragment.word_is(op, "i32.add") {
+            return null;
+        }
+        let base = fragment.next_part(op + 1);
+        let base_end = fragment.operand_end(base);
+        let delta = fragment.next_part(base_end);
+        var delta_end = delta + 1;
+        var offset: i64 = 0;
+        if fragment.parts.at(delta) |part| {
+            if part.kind == WasmPartKind::Reference {
+                offset = names.const_sym(Sym { id: part.value }, "i32.const") orelse return null;
+            } else {
+                offset = fragment.constant_at(delta, "i32.const", var delta_end) orelse return null;
+            }
+        } else {
+            return null;
+        }
+        let close = fragment.next_part(delta_end);
+        if !fragment.part_is(close, WasmPartKind::Close) or fragment.next_part(close + 1) != fragment.parts.len() {
+            return null;
+        }
+        var copied = wasm_fragment(var r);
+        copied.append_range(var r, fragment, base, base_end);
+        return WasmAddressSplit { base: move copied, offset: offset };
+    }
+    return null;
 }
 
 fn (var self: Emitter) split_const_offset(var r: mem::Region, expr: Sym, extra: i64) -> MemArg {
@@ -51,47 +148,12 @@ fn (var self: Emitter) split_const_offset(var r: mem::Region, expr: Sym, extra: 
     }
     var cur = expr;
     var total = extra;
-    while true {
-        var peeled = false;
-        var next_base = cur;
-        region scratch(r) {
-            let copied = self.names.copy(var scratch, cur);
-            let bytes = copied.as_bytes();
-            let length = mem::len(bytes);
-            if length > 22 and mem::starts_with(bytes, "(i32.add ") and bytes[length - 1] == ')' {
-                var pos = 9;
-                if bytes[pos] == '(' {
-                    var depth = 1;
-                    pos = pos + 1;
-                    while pos < length - 1 and depth > 0 {
-                        if bytes[pos] == '(' {
-                            depth = depth + 1;
-                        } else if bytes[pos] == ')' {
-                            depth = depth - 1;
-                        }
-                        pos = pos + 1;
-                    }
-                } else {
-                    while pos < length - 1 and bytes[pos] != ' ' {
-                        pos = pos + 1;
-                    }
-                }
-                if pos > 9 and pos + 1 < length - 1 and bytes[pos] == ' ' {
-                    let second = bytes[pos + 1..length - 1];
-                    if wasm_const_i32_bytes(second) |k| {
-                        if k >= 0 and total <= 2147483647 - k {
-                            total = total + k;
-                            next_base = self.names.intern(var r, bytes[9..pos]);
-                            peeled = true;
-                        }
-                    }
-                }
-            }
-        }
-        if !peeled {
+    while self.names.split_address(var r, cur) |found| {
+        if found.offset < 0 or total > 2147483647 - found.offset {
             break;
         }
-        cur = next_base;
+        total = total + found.offset;
+        cur = self.names.intern_fragment(var r, move found.base);
     }
     return MemArg { base: cur, offset: total };
 }
@@ -100,12 +162,12 @@ fn (var self: Emitter) address_at_raw(var r: mem::Region, base: Sym, offset: i64
     if offset == 0 {
         return base;
     }
-    var out = string::from_bytes(var r, "(i32.add ");
-    self.names.append_to(var r, var out, base);
-    out.append_bytes(var r, " (i32.const ");
-    append_i64(var r, var out, offset);
-    out.append_bytes(var r, "))");
-    return self.names.intern_owned(var r, move out);
+    var out = wasm_template(var r, "(i32.add ");
+    out.reference(var r, base);
+    out.template(var r, " (i32.const ");
+    out.integer(var r, offset);
+    out.template(var r, "))");
+    return self.names.intern_fragment(var r, move out);
 }
 
 fn (var self: Emitter) address_at(var r: mem::Region, base: Sym, offset: i64) -> Sym {
@@ -116,34 +178,25 @@ fn (var self: Emitter) address_at(var r: mem::Region, base: Sym, offset: i64) ->
         return self.address_at_raw(var r, base, offset);
     }
     let folded = self.split_const_offset(var r, base, offset);
-    var combined_const: ?i64 = null;
-    region scratch(r) {
-        let copied = self.names.copy(var scratch, folded.base);
-        let bytes = copied.as_bytes();
-        if wasm_const_i32_bytes(bytes) |base_const| {
-            if base_const >= 0 and base_const <= 2147483647 - folded.offset {
-                combined_const = base_const + folded.offset;
-            }
+    if self.names.const_sym(folded.base, "i32.const") |base_const| {
+        if base_const >= 0 and base_const <= 2147483647 - folded.offset {
+            return self.offset_expr(var r, base_const + folded.offset);
         }
-    }
-    if combined_const |total| {
-        return self.offset_expr(var r, total);
     }
     return self.address_at_raw(var r, folded.base, folded.offset);
 }
 
 fn (var self: Emitter) mem_load_expr(var r: mem::Region, op: []u8, base: Sym, offset: i64) -> Sym {
     let arg = self.split_const_offset(var r, base, offset);
-    var loaded = string::from_bytes(var r, "(");
-    loaded.append_bytes(var r, op);
+    var loaded = wasm_template(var r, "(");
+    loaded.template(var r, op);
     if arg.offset > 0 {
-        loaded.append_bytes(var r, " offset=");
-        append_i64(var r, var loaded, arg.offset);
+        loaded.part(var r, WasmPartKind::Offset, arg.offset, "");
     }
-    loaded.append_byte(var r, ' ');
-    self.names.append_to(var r, var loaded, arg.base);
-    loaded.append_byte(var r, ')');
-    return self.names.intern_owned(var r, move loaded);
+    loaded.punctuate(var r, ' ');
+    loaded.reference(var r, arg.base);
+    loaded.punctuate(var r, ')');
+    return self.names.intern_fragment(var r, move loaded);
 }
 
 fn (var self: Emitter) write_mem_store(
@@ -155,20 +208,18 @@ fn (var self: Emitter) write_mem_store(
     value: Sym
 ) -> void {
     let arg = self.split_const_offset(var r, base, offset);
-    var line = string::from_bytes(var r, indent);
-    line.append_byte(var r, '(');
-    line.append_bytes(var r, op);
+    var line = wasm_template(var r, indent);
+    line.punctuate(var r, '(');
+    line.template(var r, op);
     if arg.offset > 0 {
-        line.append_bytes(var r, " offset=");
-        append_i64(var r, var line, arg.offset);
+        line.part(var r, WasmPartKind::Offset, arg.offset, "");
     }
-    line.append_byte(var r, ' ');
-    self.names.append_to(var r, var line, arg.base);
-    line.append_byte(var r, ' ');
-    self.names.append_to(var r, var line, value);
-    line.append_byte(var r, ')');
-    let line_bytes = line.as_bytes();
-    self.line(var r, line_bytes);
+    line.punctuate(var r, ' ');
+    line.reference(var r, arg.base);
+    line.punctuate(var r, ' ');
+    line.reference(var r, value);
+    line.punctuate(var r, ')');
+    self.out.append(var r, line);
     return;
 }
 
@@ -182,7 +233,7 @@ fn (var self: Emitter) write_store_value(
 ) -> ?diagnostic::Diagnostic {
     if self.is_memory_type(var r, module, typ) {
         let address = self.address_at(var r, base, offset);
-        if same_sym(address, value.expr) {
+        if self.names.same_expression(address, value.expr) {
             return null;
         }
         let outcome = self.type_layout(var r, module, typ);
@@ -237,7 +288,7 @@ fn inline_copy_limit() -> i64 {
 }
 
 fn (var self: Emitter) write_memory_copy(var r: mem::Region, dst: Sym, src: Sym, size: i64) -> void {
-    if size == 0 or same_sym(dst, src) {
+    if size == 0 or self.names.same_expression(dst, src) {
         return;
     }
     if size > inline_copy_limit() or !self.is_plain_address(var r, dst) or !self.is_plain_address(var r, src) {
@@ -269,7 +320,7 @@ fn (var self: Emitter) write_memory_zero(var r: mem::Region, dst: Sym, size: i64
         if chunk.width < 8 {
             zero_bytes = "(i32.const 0)";
         }
-        let zero = self.names.intern(var r, zero_bytes);
+        let zero = self.names.intern_template(var r, zero_bytes);
         self.write_mem_store(var r, "            ", chunk.store, dst, offset, zero);
         offset = offset + chunk.width;
     }
@@ -292,16 +343,10 @@ fn copy_chunk(left: i64) -> CopyChunk {
     return CopyChunk { width: 1, load: "i32.load8_u", store: "i32.store8" };
 }
 
-fn (self: Emitter) is_plain_address(var r: mem::Region, expr: Sym) -> bool {
-    var plain = false;
-    region scratch(r) {
-        let retained = self.names.copy(var scratch, expr);
-        let bytes = retained.as_bytes();
-        plain = !wasm_bytes_contain(bytes, "load") and !wasm_bytes_contain(bytes, "call") and
-            !wasm_bytes_contain(bytes, "global") and !wasm_bytes_contain(bytes, "local.tee") and
-            !wasm_bytes_contain(bytes, "div") and !wasm_bytes_contain(bytes, "rem");
-    }
-    return plain;
+fn (self: Emitter) is_plain_address(var _r: mem::Region, expr: Sym) -> bool {
+    return !self.names.expression_has_word(expr, "load") and !self.names.expression_has_word(expr, "call") and
+        !self.names.expression_has_word(expr, "global") and !self.names.expression_has_word(expr, "local.tee") and
+        !self.names.expression_has_word(expr, "div") and !self.names.expression_has_word(expr, "rem");
 }
 
 fn wasm_bytes_contain(haystack: []u8, needle: []u8) -> bool {
