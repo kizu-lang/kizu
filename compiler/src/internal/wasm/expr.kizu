@@ -1,0 +1,1117 @@
+import compiler::internal::ir;
+import compiler::internal::typ;
+import std::array;
+import std::mem;
+import std::string;
+
+struct PendingTee {
+    generation: i64,
+    local: Sym,
+    expr: Sym,
+}
+
+struct TempLocal {
+    generation: i64,
+    name: Sym,
+}
+
+struct LocalDecl {
+    name: Sym,
+    kind: i64,
+}
+
+struct TempSlot {
+    block: i64,
+    last: i64,
+}
+
+fn expr_mode_none() -> i64 {
+    return 0;
+}
+
+fn expr_mode_inline() -> i64 {
+    return 1;
+}
+
+fn expr_mode_tee() -> i64 {
+    return 2;
+}
+
+fn expr_eff_pure() -> i64 {
+    return 0;
+}
+
+fn expr_eff_read() -> i64 {
+    return 1;
+}
+
+fn expr_eff_trap() -> i64 {
+    return 2;
+}
+
+fn expr_eff_barrier() -> i64 {
+    return 3;
+}
+
+fn expr_max_depth() -> i64 {
+    return 16;
+}
+
+fn wasm_type_bucket(wt: []u8) -> i64 {
+    if mem::equal_bytes(wt, "i32") {
+        return 0;
+    }
+    if mem::equal_bytes(wt, "i64") {
+        return 1;
+    }
+    if mem::equal_bytes(wt, "f32") {
+        return 2;
+    }
+    if mem::equal_bytes(wt, "f64") {
+        return 3;
+    }
+    return 4;
+}
+
+fn wasm_bucket_type_name(kind: i64) -> []u8 {
+    if kind == 0 {
+        return "i32";
+    }
+    if kind == 1 {
+        return "i64";
+    }
+    if kind == 2 {
+        return "f32";
+    }
+    if kind == 3 {
+        return "f64";
+    }
+    return "v128";
+}
+
+fn (self: Emitter) expr_plan_of(name: ir::Name) -> i64 {
+    if self.expr_plans.get(ir::name_id(name)) |encoded| {
+        if (encoded >> 3) == self.generation {
+            return encoded & 7;
+        }
+    }
+    return expr_mode_none();
+}
+
+fn (var self: Emitter) set_expr_plan(var r: mem::Region, name: ir::Name, mode: i64) -> void {
+    let encoded = (self.generation << 3) | mode;
+    let _ = self.expr_plans.put(var r, ir::name_id(name), encoded);
+    return;
+}
+
+fn (var self: Emitter) use_local(var r: mem::Region, sym: Sym, wt: []u8) -> void {
+    if is_empty_sym(sym) {
+        return;
+    }
+    if self.fn_param_syms.get(sym.id) |gen| {
+        if gen == self.generation {
+            return;
+        }
+    }
+    if self.fn_local_seen.get(sym.id) |gen| {
+        if gen == self.generation {
+            return;
+        }
+    }
+    let _ = self.fn_local_seen.put(var r, sym.id, self.generation);
+    self.fn_locals.push(var r, LocalDecl { name: sym, kind: wasm_type_bucket(wt) });
+    return;
+}
+
+fn (var self: Emitter) register_param_local(var r: mem::Region, sym: Sym) -> void {
+    if !is_empty_sym(sym) {
+        let _ = self.fn_param_syms.put(var r, sym.id, self.generation);
+    }
+    return;
+}
+
+fn (var self: Emitter) scalar_local_symbol(var r: mem::Region, module: ir::Module, result: ir::Value) -> Sym {
+    let wt = wasm_type(module, result.type_name);
+    if self.temp_locals.get(ir::name_id(result.name)) |temp| {
+        if temp.generation == self.generation {
+            self.use_local(var r, temp.name, wt);
+            return temp.name;
+        }
+    }
+    let retained = ir::name_text(module.names, result.name);
+    let bytes = retained.as_bytes();
+    let sym = self.symbol_name_of(var r, bytes);
+    self.use_local(var r, sym, wt);
+    return sym;
+}
+
+fn (var self: Emitter) write_used_locals(var r: mem::Region) -> void {
+    for 0..5 |kind| {
+        let wt = wasm_bucket_type_name(kind);
+        var index = 0;
+        while self.fn_locals.get(index) |decl| {
+            index = index + 1;
+            if decl.kind == kind {
+                self.line2(var r, "    (local %s %s)", Arg::Str(decl.name), Arg::Lit(wt));
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: Emitter) temp_pool_name(var r: mem::Region, kind: i64, slot: i64) -> Sym {
+    var out = string::from_bytes(var r, "$__t_");
+    out.append_bytes(var r, wasm_bucket_type_name(kind));
+    out.append_byte(var r, '_');
+    append_i64(var r, var out, slot);
+    return self.names.intern_owned(var r, move out);
+}
+
+fn expr_is_const_operand(module: ir::Module, uses: PlaceUses, value: ir::Value) -> bool {
+    if uses.defs.get(ir::name_id(value.name)) |def| {
+        return module.instrs.at(def.instr.node).op == ir::Op::Const;
+    }
+    let text = ir::name_text(module.names, value.name);
+    let bytes = text.as_bytes();
+    return is_decimal(bytes);
+}
+
+fn (var self: Emitter) expr_producer_eligible(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::InstrNode
+) -> bool {
+    if ir::is_empty(node.result.name) or ir::is_empty(node.result.type_name) or
+        module.names.is(node.result.type_name, "void") {
+        return false;
+    }
+    if self.is_memory_type(var r, module, node.result.type_name) {
+        return false;
+    }
+    if self.is_flag_result(node.result.name) or self.is_option_local(node.result.name) or
+        self.is_mv_local(node.result.name) or self.has_place(node.result.name) or
+        self.has_destination(node.result.name) {
+        return false;
+    }
+    if self.cleanup_loads.get(ir::name_id(node.result.name)) |filed| {
+        if filed == self.generation {
+            return false;
+        }
+    }
+    match node.op {
+        Binary => {
+            if node.args.len() != 2 {
+                return false;
+            }
+            if module.names.is(node.operand, "/") {
+                let rt = node.result.type_name;
+                if module.names.is(rt, "i64") or module.names.is(rt, "i32") or module.names.is(rt, "isize") {
+                    return false;
+                }
+            }
+            return true;
+        },
+        Unary => return true,
+        Cast => {
+            if node.args.len() != 1 {
+                return false;
+            }
+            let src = node.args.get_or_panic(0).type_name;
+            let dst = node.result.type_name;
+            if is_float_type(module.names, src) and !is_float_type(module.names, dst) {
+                if integer_bit_width(module.names, dst) |width| {
+                    if width < 32 {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        },
+        PtrOffset => return true,
+        PtrHas => return true,
+        FloatBits => return true,
+        FloatFromBits => return true,
+        FloatSqrt => return true,
+        FloatAbs => return true,
+        FloatFloor => return true,
+        FloatCeil => return true,
+        FloatTrunc => return true,
+        IntPopcount => return true,
+        IntCtz => return true,
+        IntClz => return true,
+        IntBswap => return true,
+        SliceLen => return true,
+        SlicePtr => return true,
+        SliceIndex => return true,
+        SliceCompare => return true,
+        BufferAddr => return true,
+        FieldAddr => return true,
+        UnionPayloadRef => return true,
+        RefLoad => return true,
+        VolatileLoad => return true,
+        AtomicLoad => return true,
+        Field => return true,
+        FieldRef => return true,
+        UnionTag => return true,
+        UnionPayload => return true,
+        OptHas => return true,
+        ErrorHas => return true,
+        OptValue => return true,
+        ErrorValue => return true,
+        ErrorCode => return true,
+        VectorNew => return true,
+        VectorPair => return true,
+        VectorLane => return true,
+        VectorCompare => return true,
+        VectorSelect => return true,
+        VectorAny => return true,
+        VectorAll => return true,
+        VectorBitmask => return true,
+        VectorTbl16 => return true,
+        VectorConvert => return true,
+        VectorSdot => return true,
+        VectorLoad => return true,
+        ArrayLen => return true,
+        ArrayCapacity => return true,
+        MapLen => return true,
+        TableGet => return true,
+        FloatFma => return true,
+        Call => {
+            if !ir::is_empty(node.extern_abi) {
+                return false;
+            }
+            if module.names.is(node.operand, "std::internal::builtin::mem_size_of") or
+                module.names.is(node.operand, "std::internal::builtin::mem_allocator_from") {
+                return false;
+            }
+            if self.callee_multi_value_return(var r, module, node) |_| {
+                return false;
+            }
+            if self.functions_by_name.get(ir::name_id(node.operand)) |callee| {
+                var i = 0;
+                while node.args.get(i) |arg| {
+                    if module.function_param(callee, i) |param| {
+                        if self.call_needs_copy_slot(var r, module, param, arg) {
+                            return false;
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            return true;
+        },
+        CallIndirect => {
+            var arg_i = 1;
+            var param_i = 0;
+            while node.args.get(arg_i) |arg| {
+                if node.call_params.get(param_i) |param| {
+                    if self.call_needs_copy_slot(var r, module, param, arg) {
+                        return false;
+                    }
+                }
+                arg_i = arg_i + 1;
+                param_i = param_i + 1;
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Emitter) expr_instr_effect(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> i64 {
+    if !ir::is_empty(node.result.name) and !self.is_place_alias(node.result.name) {
+        if self.is_memory_type(var r, module, node.result.type_name) or
+            self.has_place(node.result.name) or self.has_destination(node.result.name) {
+            if node.op != ir::Op::Phi {
+                return expr_eff_barrier();
+            }
+        }
+    }
+    match node.op {
+        Const => return expr_eff_pure(),
+        Id => return expr_eff_pure(),
+        Unary => return expr_eff_pure(),
+        Cast => return expr_eff_pure(),
+        PtrOffset => return expr_eff_pure(),
+        PtrHas => return expr_eff_pure(),
+        PtrValue => return expr_eff_pure(),
+        FloatBits => return expr_eff_pure(),
+        FloatFromBits => return expr_eff_pure(),
+        FloatSqrt => return expr_eff_pure(),
+        FloatAbs => return expr_eff_pure(),
+        FloatFloor => return expr_eff_pure(),
+        FloatCeil => return expr_eff_pure(),
+        FloatTrunc => return expr_eff_pure(),
+        FloatFma => return expr_eff_pure(),
+        IntPopcount => return expr_eff_pure(),
+        IntCtz => return expr_eff_pure(),
+        IntClz => return expr_eff_pure(),
+        IntBswap => return expr_eff_pure(),
+        FieldAddr => return expr_eff_pure(),
+        BufferAddr => return expr_eff_pure(),
+        UnionPayloadRef => return expr_eff_pure(),
+        VectorNew => return expr_eff_pure(),
+        VectorPair => return expr_eff_pure(),
+        VectorLane => return expr_eff_pure(),
+        VectorCompare => return expr_eff_pure(),
+        VectorSelect => return expr_eff_pure(),
+        VectorAny => return expr_eff_pure(),
+        VectorAll => return expr_eff_pure(),
+        VectorBitmask => return expr_eff_pure(),
+        VectorTbl16 => return expr_eff_pure(),
+        VectorConvert => return expr_eff_pure(),
+        VectorSdot => return expr_eff_pure(),
+        TableGet => return expr_eff_pure(),
+        Binary => {
+            if node.args.len() == 2 and module.names.is(node.args.get_or_panic(0).type_name, "[]u8") {
+                return expr_eff_read();
+            }
+            if (module.names.is(node.operand, "/") or module.names.is(node.operand, "%")) and
+                !is_float_type(module.names, node.result.type_name) {
+                return expr_eff_trap();
+            }
+            return expr_eff_pure();
+        },
+        RefLoad => return expr_eff_read(),
+        Field => return expr_eff_read(),
+        FieldRef => return expr_eff_read(),
+        SliceIndex => return expr_eff_read(),
+        SliceLen => return expr_eff_read(),
+        SlicePtr => return expr_eff_read(),
+        UnionTag => return expr_eff_read(),
+        UnionPayload => return expr_eff_read(),
+        OptHas => return expr_eff_read(),
+        ErrorHas => return expr_eff_read(),
+        OptValue => return expr_eff_read(),
+        ErrorValue => return expr_eff_read(),
+        ErrorCode => return expr_eff_read(),
+        VectorLoad => return expr_eff_read(),
+        ArrayLen => return expr_eff_read(),
+        ArrayCapacity => return expr_eff_read(),
+        MapLen => return expr_eff_read(),
+        SliceCompare => return expr_eff_read(),
+        _ => return expr_eff_barrier(),
+    }
+}
+
+fn (var self: Emitter) expr_consumer_allows(
+    var r: mem::Region,
+    module: ir::Module,
+    uses: PlaceUses,
+    consumer: ir::InstrNode,
+    arg: i64
+) -> bool {
+    if arg < 0 {
+        return false;
+    }
+    match consumer.op {
+        Binary => {
+            if consumer.args.len() != 2 {
+                return false;
+            }
+            if module.names.is(consumer.args.get_or_panic(0).type_name, "[]u8") {
+                return false;
+            }
+            if module.names.is(consumer.operand, "/") {
+                let rt = consumer.result.type_name;
+                if module.names.is(rt, "i64") or module.names.is(rt, "i32") or module.names.is(rt, "isize") {
+                    return false;
+                }
+            }
+            if module.names.is(consumer.operand, "<<") or module.names.is(consumer.operand, ">>") {
+                if !expr_is_const_operand(module, uses, consumer.args.get_or_panic(1)) {
+                    return false;
+                }
+            }
+            if module.names.is(consumer.operand, "*") {
+                let rt = ir::name_text(module.names, consumer.result.type_name);
+                let rb = rt.as_bytes();
+                let vk = typ::vector_kind(rb);
+                if vk == 8 or vk == 9 {
+                    return false;
+                }
+            }
+            return arg == 0 or arg == 1;
+        },
+        Unary => return arg == 0,
+        Cast => return arg == 0,
+        PtrOffset => {
+            if consumer.args.len() != 2 {
+                return false;
+            }
+            if arg == 1 {
+                let pointer = consumer.args.get_or_panic(0);
+                let pt = ir::name_text(module.names, pointer.type_name);
+                let pb = pt.as_bytes();
+                if !mem::starts_with(pb, "ptr<") or mem::len(pb) <= 5 {
+                    return false;
+                }
+                var elem_start = 4;
+                if mem::starts_with(pb[4..mem::len(pb)], "const ") {
+                    elem_start = 10;
+                }
+                let elem = pb[elem_start..mem::len(pb) - 1];
+                match self.view_cell(var r, module, elem) {
+                    Error(_) => return false,
+                    Cell(cell) => return cell > 0,
+                }
+            }
+            return arg == 0;
+        },
+        PtrHas => return arg == 0,
+        FloatBits => return arg == 0,
+        FloatFromBits => return arg == 0,
+        FloatSqrt => return arg == 0,
+        FloatAbs => return arg == 0,
+        FloatFloor => return arg == 0,
+        FloatCeil => return arg == 0,
+        FloatTrunc => return arg == 0,
+        IntPopcount => return arg == 0,
+        IntCtz => return arg == 0,
+        IntClz => return arg == 0,
+        IntBswap => return arg == 0,
+        IntMulWide => return arg == 0 or arg == 1,
+        IntAddCarry => return arg >= 0 and arg <= 2,
+        IntSubBorrow => return arg >= 0 and arg <= 2,
+        RefLoad => return arg == 0 and !self.is_memory_type(var r, module, consumer.result.type_name),
+        VolatileLoad => return arg == 0 and !self.is_memory_type(var r, module, consumer.result.type_name),
+        AtomicLoad => return arg == 0 and !self.is_memory_type(var r, module, consumer.result.type_name),
+        RefStore => {
+            if consumer.args.len() != 2 {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(1);
+            return (arg == 0 or arg == 1) and !self.is_memory_type(var r, module, val.type_name);
+        },
+        VolatileStore => {
+            if consumer.args.len() != 2 {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(1);
+            return (arg == 0 or arg == 1) and !self.is_memory_type(var r, module, val.type_name);
+        },
+        AtomicStore => {
+            if consumer.args.len() != 2 {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(1);
+            return (arg == 0 or arg == 1) and !self.is_memory_type(var r, module, val.type_name);
+        },
+        Field => return arg == 0 and !self.is_memory_type(var r, module, consumer.result.type_name) and
+            !self.is_place_alias(consumer.result.name),
+        FieldRef => return arg == 0 and !self.is_memory_type(var r, module, consumer.result.type_name) and
+            !self.is_place_alias(consumer.result.name),
+        FieldRefSet => {
+            if consumer.args.len() != 2 {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(1);
+            return (arg == 0 or arg == 1) and !self.is_memory_type(var r, module, val.type_name);
+        },
+        FieldSet => {
+            if consumer.args.len() != 2 or !self.is_place_update(consumer.result.name) {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(1);
+            return (arg == 0 or arg == 1) and !self.is_memory_type(var r, module, val.type_name);
+        },
+        SliceIndex => {
+            if consumer.args.len() != 2 or arg != 1 {
+                return false;
+            }
+            if self.is_memory_type(var r, module, consumer.result.type_name) {
+                return false;
+            }
+            let slice = consumer.args.get_or_panic(0);
+            let vt = ir::name_text(module.names, slice.type_name);
+            let vb = vt.as_bytes();
+            if !mem::starts_with(vb, "[]") {
+                return false;
+            }
+            match self.view_cell(var r, module, vb[2..mem::len(vb)]) {
+                Error(_) => return false,
+                Cell(cell) => return cell > 0,
+            }
+        },
+        SliceStore => {
+            if consumer.args.len() != 3 or (arg != 1 and arg != 2) {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(2);
+            if self.is_memory_type(var r, module, val.type_name) {
+                return false;
+            }
+            let slice = consumer.args.get_or_panic(0);
+            let vt = ir::name_text(module.names, slice.type_name);
+            let vb = vt.as_bytes();
+            if !mem::starts_with(vb, "[]") {
+                return false;
+            }
+            match self.view_cell(var r, module, vb[2..mem::len(vb)]) {
+                Error(_) => return false,
+                Cell(cell) => return cell > 0,
+            }
+        },
+        BufferAddr => {
+            if consumer.args.len() != 2 or arg != 1 {
+                return false;
+            }
+            let storage = consumer.args.get_or_panic(0);
+            let st = ir::name_text(module.names, storage.type_name);
+            let sb = st.as_bytes();
+            let arr = deref_wasm_type(sb);
+            let elem = self.buffer_elem(var r, arr) orelse return false;
+            let eb = elem.as_bytes();
+            match self.type_layout_bytes(var r, module, eb) {
+                Error(_) => return false,
+                Layout(layout) => return layout.size > 0,
+            }
+        },
+        CondFail => return arg == 0,
+        OptSome => {
+            if consumer.args.len() != 1 or arg != 0 {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(0);
+            return !self.is_memory_type(var r, module, val.type_name);
+        },
+        ErrorOk => {
+            if consumer.args.len() != 1 or arg != 0 {
+                return false;
+            }
+            let val = consumer.args.get_or_panic(0);
+            return !self.is_memory_type(var r, module, val.type_name);
+        },
+        ErrorError => return arg == 0,
+        VectorNew => return true,
+        VectorPair => return arg == 0 or arg == 1,
+        VectorLane => return arg == 0,
+        VectorCompare => return arg == 0 or arg == 1,
+        VectorAny => return arg == 0,
+        VectorAll => return arg == 0,
+        VectorBitmask => return arg == 0,
+        VectorTbl16 => return arg == 0 or arg == 1,
+        VectorConvert => {
+            if module.names.is(consumer.result.type_name, "f64x2") and
+                module.names.is(consumer.immediate, "1") {
+                return false;
+            }
+            return arg == 0;
+        },
+        VectorLoad => return arg == 1,
+        VectorStore => return arg == 1 or arg == 2,
+        Call => {
+            if !ir::is_empty(consumer.extern_abi) {
+                return false;
+            }
+            if module.names.is(consumer.operand, "std::internal::builtin::mem_page_allocator") or
+                module.names.is(consumer.operand, "std::internal::builtin::mem_fixed_buffer") or
+                module.names.is(consumer.operand, "std::internal::builtin::mem_size_of") or
+                module.names.is(consumer.operand, "std::internal::builtin::mem_allocator_from") or
+                module.names.is(consumer.operand, "std::internal::builtin::io_blocking") or
+                module.names.is(consumer.operand, "std::internal::builtin::io_failing") {
+                return false;
+            }
+            if self.functions_by_name.get(ir::name_id(consumer.operand)) |callee| {
+                var i = 0;
+                while consumer.args.get(i) |a| {
+                    if module.function_param(callee, i) |param| {
+                        if self.call_needs_copy_slot(var r, module, param, a) {
+                            return false;
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            return arg < consumer.args.len();
+        },
+        _ => return false,
+    }
+}
+
+fn expr_consumer_reads_slice_first(op: ir::Op) -> bool {
+    return op == ir::Op::SliceIndex or op == ir::Op::SliceStore or
+        op == ir::Op::VectorLoad or op == ir::Op::VectorStore;
+}
+
+fn (var self: Emitter) plan_expressions(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    uses: PlaceUses,
+    s: Structure
+) -> void {
+    var pools = array::new<array::Array<TempSlot>>(var r);
+    for 0..5 |_| {
+        var pool = array::new<TempSlot>(var r);
+        pools.push(var r, move pool);
+    }
+    var b = 0;
+    while node.blocks.get(b) |block| {
+        self.plan_block_expressions(var r, module, node, uses, s, b, block, var pools);
+        b = b + 1;
+    }
+    return;
+}
+
+fn (var self: Emitter) plan_block_expressions(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    uses: PlaceUses,
+    s: Structure,
+    b: i64,
+    block: ir::Block,
+    var pools: array::Array<array::Array<TempSlot>>
+) -> void {
+    let body = module.blocks.at(block.node);
+    let n = body.instrs.len();
+    if n == 0 {
+        return;
+    }
+    var skip_cmp = ir::empty_name();
+    if self.match_switch_chain(var r, module, node, s, b) |chain| {
+        skip_cmp = chain.head_cmp;
+    }
+    var jump_single_phi_block = -1;
+    var jump_single_phi_pos = -1;
+    if body.terminator.op == ir::TermOp::Jump {
+        let target_idx = s.index_of(module, body.terminator.target);
+        if target_idx >= 0 {
+            let target_body = module.blocks.at(node.blocks.get_or_panic(target_idx).node);
+            var phi_count = 0;
+            var phi_pos = -1;
+            var ti = 0;
+            while target_body.instrs.get(ti) |tinstr| {
+                let tnode = module.instrs.at(tinstr.node);
+                if tnode.op == ir::Op::Phi {
+                    phi_count = phi_count + 1;
+                    phi_pos = ti;
+                }
+                ti = ti + 1;
+            }
+            if phi_count == 1 {
+                jump_single_phi_block = target_idx;
+                jump_single_phi_pos = phi_pos;
+            }
+        }
+    }
+    var eligible = array::new<bool>(var r);
+    var plan_mode = array::new<i64>(var r);
+    var parent = array::new<i64>(var r);
+    var parent_arg = array::new<i64>(var r);
+    var root = array::new<i64>(var r);
+    var instr_eff = array::new<i64>(var r);
+    var tree_eff = array::new<i64>(var r);
+    var tree_depth = array::new<i64>(var r);
+    var has_tee = array::new<bool>(var r);
+
+    var p = 0;
+    while p < n {
+        let instr_node = module.instrs.at(body.instrs.get_or_panic(p).node);
+        let ok = self.expr_producer_eligible(var r, module, instr_node) and
+            (ir::is_empty(skip_cmp) or !ir::same_name(instr_node.result.name, skip_cmp));
+        let eff = self.expr_instr_effect(var r, module, instr_node);
+        eligible.push(var r, ok);
+        plan_mode.push(var r, expr_mode_none());
+        parent.push(var r, -1);
+        parent_arg.push(var r, -1);
+        root.push(var r, p);
+        instr_eff.push(var r, eff);
+        tree_eff.push(var r, eff);
+        tree_depth.push(var r, 0);
+        has_tee.push(var r, false);
+        p = p + 1;
+    }
+    has_tee.push(var r, false);
+
+    p = 0;
+    while p < n {
+        if !eligible.get_or_panic(p) {
+            p = p + 1;
+            continue;
+        }
+        let instr_node = module.instrs.at(body.instrs.get_or_panic(p).node);
+        let eff = tree_eff.get_or_panic(p);
+        let depth = tree_depth.get_or_panic(p);
+        if depth + 1 > expr_max_depth() {
+            p = p + 1;
+            continue;
+        }
+        let first_idx = uses.first(instr_node.result.name);
+        if first_idx < 0 {
+            p = p + 1;
+            continue;
+        }
+        let u = uses.list.get_or_panic(first_idx);
+        if u.next >= 0 {
+            p = p + 1;
+            continue;
+        }
+        var q = u.position;
+        var can_inline = false;
+        var q_arg = u.arg;
+        if u.block == b and u.position > p {
+            if q == n {
+                if body.terminator.op == ir::TermOp::Branch and
+                    ir::same_name(body.terminator.cond.name, instr_node.result.name) {
+                    can_inline = true;
+                    q_arg = 0;
+                } else if body.terminator.op == ir::TermOp::Return and
+                    ir::same_name(body.terminator.value.name, instr_node.result.name) and
+                    !self.current_multi_value and
+                    (self.frame_size == 0 or eff == expr_eff_pure()) {
+                    can_inline = true;
+                    q_arg = 0;
+                }
+            } else if u.direct {
+                let consumer = module.instrs.at(body.instrs.get_or_panic(q).node);
+                if (ir::is_empty(skip_cmp) or !ir::same_name(consumer.result.name, skip_cmp)) and
+                    self.expr_consumer_allows(var r, module, uses, consumer, u.arg) {
+                    can_inline = true;
+                }
+            }
+        } else if !u.direct and jump_single_phi_block >= 0 and
+            u.block == jump_single_phi_block and u.position == jump_single_phi_pos {
+            let target_body = module.blocks.at(node.blocks.get_or_panic(jump_single_phi_block).node);
+            let phi_node = module.instrs.at(target_body.instrs.get_or_panic(jump_single_phi_pos).node);
+            var from_b = false;
+            var inc_i = 0;
+            while phi_node.incoming.get(inc_i) |inc| {
+                inc_i = inc_i + 1;
+                if ir::same_name(inc.block, body.name) and ir::same_name(inc.value.name, instr_node.result.name) {
+                    from_b = true;
+                }
+            }
+            if from_b {
+                q = n;
+                q_arg = 0;
+                can_inline = true;
+            }
+        }
+        if !can_inline {
+            p = p + 1;
+            continue;
+        }
+        if !expr_barrier_clear(module, body, instr_eff, p, q, eff, q_arg) {
+            p = p + 1;
+            continue;
+        }
+        if q < n {
+            if !expr_order_clear(p, q, q_arg, eff, parent, parent_arg, tree_eff) {
+                p = p + 1;
+                continue;
+            }
+        }
+        plan_mode[p] = expr_mode_inline();
+        parent[p] = q;
+        parent_arg[p] = q_arg;
+        if q < n {
+            let cur_eff = tree_eff.get_or_panic(q);
+            if eff > cur_eff {
+                tree_eff[q] = eff;
+            }
+            let cur_depth = tree_depth.get_or_panic(q);
+            if depth + 1 > cur_depth {
+                tree_depth[q] = depth + 1;
+            }
+        }
+        p = p + 1;
+    }
+
+    p = n - 1;
+    while p >= 0 {
+        let par = parent.get_or_panic(p);
+        if par >= 0 {
+            if par == n {
+                root[p] = n;
+            } else {
+                root[p] = root.get_or_panic(par);
+            }
+        }
+        p = p - 1;
+    }
+
+    p = n - 1;
+    while p >= 0 {
+        if !eligible.get_or_panic(p) or plan_mode.get_or_panic(p) != expr_mode_none() {
+            p = p - 1;
+            continue;
+        }
+        let instr_node = module.instrs.at(body.instrs.get_or_panic(p).node);
+        let eff = tree_eff.get_or_panic(p);
+        let depth = tree_depth.get_or_panic(p);
+        var u_count = 0;
+        var earliest_pos = n + 1;
+        var earliest_root = n + 1;
+        var r_first = n + 1;
+        var has_phi_use = false;
+        var has_bad_use_in_block = false;
+        var idx = uses.first(instr_node.result.name);
+        while idx >= 0 {
+            let u = uses.list.get_or_panic(idx);
+            idx = u.next;
+            u_count = u_count + 1;
+            if !u.direct {
+                let target_body = module.blocks.at(node.blocks.get_or_panic(u.block).node);
+                if u.position < target_body.instrs.len() {
+                    if module.instrs.at(target_body.instrs.get_or_panic(u.position).node).op == ir::Op::Phi {
+                        has_phi_use = true;
+                    }
+                }
+            }
+            if u.block == b {
+                if u.position <= p {
+                    has_bad_use_in_block = true;
+                } else {
+                    var u_root = u.position;
+                    if u.position < n {
+                        if u.direct {
+                            u_root = root.get_or_panic(u.position);
+                        } else {
+                            u_root = u.position;
+                        }
+                    }
+                    if u_root < r_first {
+                        r_first = u_root;
+                    }
+                    if u.position < earliest_pos {
+                        earliest_pos = u.position;
+                        earliest_root = u_root;
+                    }
+                }
+            }
+        }
+        if u_count < 2 or has_bad_use_in_block or r_first > n or earliest_root != r_first or
+            has_tee.get_or_panic(r_first) {
+            p = p - 1;
+            continue;
+        }
+        if r_first == n and has_phi_use {
+            p = p - 1;
+            continue;
+        }
+        var tee_ok = true;
+        var first_arg = 999999;
+        var count_in_first = 0;
+        var nested_in_first = false;
+        idx = uses.first(instr_node.result.name);
+        while idx >= 0 {
+            let u = uses.list.get_or_panic(idx);
+            idx = u.next;
+            if u.block != b {
+                continue;
+            }
+            var u_root = u.position;
+            if u.position < n and u.direct {
+                u_root = root.get_or_panic(u.position);
+            }
+            if u_root != r_first {
+                continue;
+            }
+            count_in_first = count_in_first + 1;
+            if u.position != r_first {
+                nested_in_first = true;
+            }
+            if u.position == n {
+                if body.terminator.op == ir::TermOp::Branch and
+                    ir::same_name(body.terminator.cond.name, instr_node.result.name) {
+                    first_arg = 0;
+                } else if body.terminator.op == ir::TermOp::Return and
+                    ir::same_name(body.terminator.value.name, instr_node.result.name) and
+                    !self.current_multi_value and
+                    (self.frame_size == 0 or eff == expr_eff_pure()) {
+                    first_arg = 0;
+                } else {
+                    tee_ok = false;
+                }
+            } else if u.direct {
+                let consumer = module.instrs.at(body.instrs.get_or_panic(u.position).node);
+                if (!ir::is_empty(skip_cmp) and ir::same_name(consumer.result.name, skip_cmp)) or
+                    !self.expr_consumer_allows(var r, module, uses, consumer, u.arg) {
+                    tee_ok = false;
+                }
+                var cur = u.position;
+                var top_arg = u.arg;
+                while cur != r_first and cur >= 0 {
+                    top_arg = parent_arg.get_or_panic(cur);
+                    cur = parent.get_or_panic(cur);
+                }
+                if top_arg < first_arg {
+                    first_arg = top_arg;
+                }
+            } else {
+                tee_ok = false;
+            }
+        }
+        if !tee_ok or count_in_first == 0 or (count_in_first > 1 and nested_in_first) {
+            p = p - 1;
+            continue;
+        }
+        if r_first < n {
+            if depth + tree_depth.get_or_panic(r_first) + 1 > expr_max_depth() {
+                p = p - 1;
+                continue;
+            }
+        } else if depth + 1 > expr_max_depth() {
+            p = p - 1;
+            continue;
+        }
+        if !expr_barrier_clear(module, body, instr_eff, p, r_first, eff, first_arg) {
+            p = p - 1;
+            continue;
+        }
+        if r_first < n {
+            if !expr_order_clear(p, r_first, first_arg, eff, parent, parent_arg, tree_eff) {
+                p = p - 1;
+                continue;
+            }
+        }
+        if eff >= expr_eff_trap() and r_first < n {
+            if first_arg != 0 {
+                p = p - 1;
+                continue;
+            }
+        }
+        plan_mode[p] = expr_mode_tee();
+        root[p] = r_first;
+        var child = 0;
+        while child < p {
+            if root.get_or_panic(child) == p {
+                root[child] = r_first;
+            }
+            child = child + 1;
+        }
+        has_tee[r_first] = true;
+        p = p - 1;
+    }
+
+    p = 0;
+    while p < n {
+        let mode = plan_mode.get_or_panic(p);
+        let instr_node = module.instrs.at(body.instrs.get_or_panic(p).node);
+        if mode != expr_mode_none() {
+            self.set_expr_plan(var r, instr_node.result.name, mode);
+        }
+        if eligible.get_or_panic(p) and mode != expr_mode_inline() {
+            var intra_only = true;
+            var last = p;
+            var idx = uses.first(instr_node.result.name);
+            while idx >= 0 {
+                let u = uses.list.get_or_panic(idx);
+                idx = u.next;
+                if u.block != b or u.position <= p {
+                    intra_only = false;
+                    break;
+                }
+                if !u.direct and u.position < n {
+                    intra_only = false;
+                    break;
+                }
+                var u_end = u.position;
+                if u.position < n {
+                    u_end = root.get_or_panic(u.position);
+                }
+                if u_end > last {
+                    last = u_end;
+                }
+            }
+            if intra_only {
+                let kind = wasm_type_bucket(wasm_type(module, instr_node.result.type_name));
+                var slot_idx = -1;
+                if pools.at_mut(kind) |var pool| {
+                    var si = 0;
+                    while pool.get(si) |slot| {
+                        if slot.block < b or slot.last < p {
+                            slot_idx = si;
+                            let _ = pool.set(si, TempSlot { block: b, last: last });
+                            break;
+                        }
+                        si = si + 1;
+                    }
+                    if slot_idx < 0 {
+                        slot_idx = pool.len();
+                        pool.push(var r, TempSlot { block: b, last: last });
+                    }
+                }
+                if slot_idx >= 0 {
+                    let temp_sym = self.temp_pool_name(var r, kind, slot_idx);
+                    let _ = self.temp_locals.put(var r, ir::name_id(instr_node.result.name), TempLocal {
+                        generation: self.generation,
+                        name: temp_sym
+                    });
+                }
+            }
+        }
+        p = p + 1;
+    }
+    return;
+}
+
+fn expr_barrier_clear(
+    module: ir::Module,
+    body: ir::BlockNode,
+    instr_eff: array::Array<i64>,
+    p: i64,
+    q: i64,
+    eff: i64,
+    q_arg: i64
+) -> bool {
+    if eff == expr_eff_pure() {
+        return true;
+    }
+    if eff == expr_eff_barrier() {
+        if q != p + 1 or q_arg != 0 {
+            return false;
+        }
+        if q < body.instrs.len() {
+            let consumer = module.instrs.at(body.instrs.get_or_panic(q).node);
+            if expr_consumer_reads_slice_first(consumer.op) {
+                return false;
+            }
+        }
+        return true;
+    }
+    var k = p + 1;
+    while k < q {
+        let mid = module.instrs.at(body.instrs.get_or_panic(k).node);
+        let mid_eff = instr_eff.get_or_panic(k);
+        if eff == expr_eff_read() {
+            if mid.op != ir::Op::CondFail and mid_eff == expr_eff_barrier() {
+                return false;
+            }
+        } else if mid_eff >= expr_eff_trap() {
+            return false;
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn expr_order_clear(
+    p: i64,
+    q: i64,
+    q_arg: i64,
+    eff: i64,
+    parent: array::Array<i64>,
+    parent_arg: array::Array<i64>,
+    tree_eff: array::Array<i64>
+) -> bool {
+    var other = 0;
+    while other < q {
+        if other != p and parent.get_or_panic(other) == q {
+            let other_arg = parent_arg.get_or_panic(other);
+            let other_eff = tree_eff.get_or_panic(other);
+            let swapped = (other < p and other_arg > q_arg) or (other > p and other_arg < q_arg);
+            if swapped {
+                let safe_swap = (eff == expr_eff_pure() and other_eff <= expr_eff_read()) or
+                    (other_eff == expr_eff_pure() and eff <= expr_eff_read());
+                if !safe_swap {
+                    return false;
+                }
+            }
+        }
+        other = other + 1;
+    }
+    return true;
+}

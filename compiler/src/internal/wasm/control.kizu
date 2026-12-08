@@ -163,7 +163,7 @@ fn (var self: Emitter) write_fill_loop(
                     has_back = true;
                     iv_next = incoming.value;
                 } else {
-                    let info = self.value_of(var r, module, incoming.value);
+                    let info = self.peek_value_of(var r, module, incoming.value);
                     let parsed = self.const_i64_sym(var r, info.expr);
                     if parsed |val| {
                         if !iv_start_seen {
@@ -368,17 +368,13 @@ fn (var self: Emitter) write_fill_loop(
         if module.names.is(store_val.type_name, "bool") {
             byte_expr = self.names.intern(var r, wasm_bool(module.names, val_def.immediate));
         } else {
-            let raw = self.integer_const_expr(var r, module.names, store_val.type_name, val_def.immediate);
-            let k = self.const_i64_sym(var r, raw) orelse return null;
+            let raw = self.integer_const_expr(var r, module, store_val.type_name, val_def.immediate);
+            let k = self.const_i32_sym(var r, raw) orelse return null;
             byte_expr = self.offset_expr(var r, k & 255);
         }
     } else {
         let val_info = self.value_of(var r, module, store_val);
-        if module.names.is(store_val.type_name, "bool") {
-            byte_expr = val_info.expr;
-        } else {
-            byte_expr = self.names.wrapped(var r, "(i32.wrap_i64 ", val_info.expr, ")");
-        }
+        byte_expr = val_info.expr;
     }
     let base_ptr = if store_is_slice {
         self.view_pointer(var r, module, store_target)
@@ -545,6 +541,7 @@ fn switch_const_i64(
                     return null;
                 }
                 if !is_integer_type(module.names, node.result.type_name) and
+                    !is_enum_type(module, node.result.type_name) and
                     !is_named_i64_type(module, node.result.type_name) {
                     return null;
                 }
@@ -677,7 +674,9 @@ fn switch_extract_test(
     }
     let left = cmp_node.args.get_or_panic(0);
     let right = cmp_node.args.get_or_panic(1);
-    if !mem::equal_bytes(wasm_type(module, left.type_name), "i64") {
+    if !is_integer_type(module.names, left.type_name) and
+        !is_enum_type(module, left.type_name) and
+        !is_named_i64_type(module, left.type_name) {
         return null;
     }
     var scrutinee = ir::empty_value();
@@ -711,16 +710,6 @@ fn switch_has_tag(arms: array::Array<SwitchArm>, tag: i64) -> bool {
         }
     }
     return false;
-}
-
-fn switch_is_u32_type(module: ir::Module, typ: ir::Name) -> bool {
-    if module.names.is(typ, "u8") or module.names.is(typ, "u16") or
-        module.names.is(typ, "u32") or module.names.is(typ, "usize") {
-        return true;
-    }
-    let retained = ir::name_text(module.names, typ);
-    let bytes = retained.as_bytes();
-    return module.enums.contains(bytes);
 }
 
 fn (var self: Emitter) match_switch_chain(
@@ -868,17 +857,16 @@ fn (var self: Emitter) write_switch_dispatch(
         k = k - 1;
     }
     let scrutinee = self.value_of(var r, module, chain.scrutinee).expr;
-    let fast_u32 = switch_is_u32_type(module, chain.scrutinee.type_name) and
-        chain.min_tag >= 0 and chain.max_tag <= 4294967295;
+    let is_i32_scrutinee = mem::equal_bytes(wasm_type(module, chain.scrutinee.type_name), "i32");
     var idx_expr = empty_sym();
-    if fast_u32 {
+    if is_i32_scrutinee {
         if chain.min_tag == 0 {
-            idx_expr = self.names.wrapped(var r, "(i32.wrap_i64 ", scrutinee, ")");
+            idx_expr = scrutinee;
         } else {
-            var sub = string::from_bytes(var r, "(i32.sub (i32.wrap_i64 ");
+            var sub = string::from_bytes(var r, "(i32.sub ");
             self.names.append_to(var r, var sub, scrutinee);
-            sub.append_bytes(var r, ") (i32.const ");
-            append_i64(var r, var sub, chain.min_tag);
+            sub.append_bytes(var r, " (i32.const ");
+            append_i64(var r, var sub, cast<i64>(cast<i32>(chain.min_tag)));
             sub.append_bytes(var r, "))");
             idx_expr = self.names.intern_owned(var r, move sub);
         }
@@ -1059,9 +1047,9 @@ fn (var self: Emitter) write_instr_node(
             self.names.append_to(var r, var expression, val);
             expression.append_byte(var r, ')');
         } else if module.names.is(node.result.type_name, "u32") {
-            expression.append_bytes(var r, "(i64.extend_i32_u (i32.popcnt (i32.wrap_i64 ");
+            expression.append_bytes(var r, "(i32.popcnt ");
             self.names.append_to(var r, var expression, val);
-            expression.append_bytes(var r, ")))");
+            expression.append_byte(var r, ')');
         } else {
             expression.append_bytes(var r, "(i64.popcnt ");
             self.names.append_to(var r, var expression, val);
@@ -1076,12 +1064,12 @@ fn (var self: Emitter) write_instr_node(
         var expression = string::new(var r);
         if module.names.is(node.result.type_name, "u32") {
             if is_ctz {
-                expression.append_bytes(var r, "(i64.extend_i32_u (i32.ctz (i32.wrap_i64 ");
+                expression.append_bytes(var r, "(i32.ctz ");
             } else {
-                expression.append_bytes(var r, "(i64.extend_i32_u (i32.clz (i32.wrap_i64 ");
+                expression.append_bytes(var r, "(i32.clz ");
             }
             self.names.append_to(var r, var expression, val);
-            expression.append_bytes(var r, ")))");
+            expression.append_byte(var r, ')');
         } else {
             if is_ctz {
                 expression.append_bytes(var r, "(i64.ctz ");
@@ -1236,25 +1224,31 @@ fn (var self: Emitter) write_cast(
     let source = wasm_type(module, source_value.type_name);
     let target = wasm_type(module, node.result.type_name);
     let value = self.arg_expr(var r, module, node, 0);
+    if ir::same_name(source_value.type_name, node.result.type_name) {
+        return self.write_scalar_result(var r, module, node.result, value);
+    }
     var expression = string::new(var r);
     if mem::equal_bytes(source, "i64") and mem::equal_bytes(target, "i32") {
+        expression.append_bytes(var r, narrow_prefix(module.names, node.result.type_name));
         expression.append_bytes(var r, "(i32.wrap_i64 ");
+        self.names.append_to(var r, var expression, value);
+        expression.append_byte(var r, ')');
+        expression.append_bytes(var r, narrow_suffix(module.names, node.result.type_name));
+    } else if mem::equal_bytes(source, "i32") and mem::equal_bytes(target, "i64") {
+        if is_signed_integer_type(module.names, source_value.type_name) {
+            expression.append_bytes(var r, "(i64.extend_i32_s ");
+        } else {
+            expression.append_bytes(var r, "(i64.extend_i32_u ");
+        }
         self.names.append_to(var r, var expression, value);
         expression.append_byte(var r, ')');
     } else {
         expression.append_bytes(var r, narrow_prefix(module.names, node.result.type_name));
-        if mem::equal_bytes(source, "i32") and mem::equal_bytes(target, "i64") {
-            expression.append_bytes(var r, "(i64.extend_i32_u ");
-            self.names.append_to(var r, var expression, value);
-            expression.append_byte(var r, ')');
-        } else {
-            self.names.append_to(var r, var expression, value);
-        }
+        self.names.append_to(var r, var expression, value);
         expression.append_bytes(var r, narrow_suffix(module.names, node.result.type_name));
     }
     let expr = self.names.intern_owned(var r, move expression);
-    self.set_value(var r, module, node.result, expr);
-    return null;
+    return self.write_scalar_result(var r, module, node.result, expr);
 }
 
 fn (var self: Emitter) write_const(
@@ -1263,8 +1257,9 @@ fn (var self: Emitter) write_const(
     node: ir::InstrNode
 ) -> ?diagnostic::Diagnostic {
     if is_integer_type(module.names, node.result.type_name) or
+        is_enum_type(module, node.result.type_name) or
         is_named_i64_type(module, node.result.type_name) {
-        let expr = self.integer_const_expr(var r, module.names, node.result.type_name, node.immediate);
+        let expr = self.integer_const_expr(var r, module, node.result.type_name, node.immediate);
         self.set_value(var r, module, node.result, expr);
         return null;
     }
@@ -1298,23 +1293,23 @@ fn (var self: Emitter) write_const(
 
 fn (var self: Emitter) integer_const_expr(
     var r: mem::Region,
-    names: ir::NameTable,
+    module: ir::Module,
     type_name: ir::Name,
     immediate: ir::Name
 ) -> Sym {
-    let raw = ir::name_text(names, immediate);
-    let unsigned_ptr = names.is(type_name, "usize");
-    let signed_ptr = names.is(type_name, "isize");
-    var out = string::from_bytes(var r, "(i64.const ");
-    if unsigned_ptr or signed_ptr {
+    let raw = ir::name_text(module.names, immediate);
+    if mem::equal_bytes(wasm_type(module, type_name), "i32") {
+        var out = string::from_bytes(var r, "(i32.const ");
         let bytes = raw.as_bytes();
         if wasm_parse_i64(bytes) |value| {
-            let narrowed = if unsigned_ptr { cast<i64>(cast<u32>(value)) } else { cast<i64>(cast<i32>(value)) };
-            append_i64(var r, var out, narrowed);
-            out.append_bytes(var r, ")");
-            return self.names.intern_owned(var r, move out);
+            append_i64(var r, var out, cast<i64>(cast<i32>(value)));
+        } else {
+            out.append_string(var r, raw);
         }
+        out.append_bytes(var r, ")");
+        return self.names.intern_owned(var r, move out);
     }
+    var out = string::from_bytes(var r, "(i64.const ");
     out.append_string(var r, raw);
     out.append_bytes(var r, ")");
     return self.names.intern_owned(var r, move out);
@@ -1360,6 +1355,8 @@ fn (var self: Emitter) write_binary(
     let narrow = wraps_result(module.names, node.operand) and
         !module.names.is(result_type, "bool") and !is_float_type(module.names, result_type);
     let wrapping_i64_div = module.names.is(node.operand, "/") and module.names.is(result_type, "i64");
+    let wrapping_i32_div = module.names.is(node.operand, "/") and
+        (module.names.is(result_type, "i32") or module.names.is(result_type, "isize"));
     var expression = string::new(var r);
     if narrow {
         expression.append_bytes(var r, narrow_prefix(module.names, result_type));
@@ -1370,6 +1367,12 @@ fn (var self: Emitter) write_binary(
         expression.append_bytes(var r, " (i64.const -1)) (then (i64.sub (i64.const 0) ");
         self.names.append_to(var r, var expression, left);
         expression.append_bytes(var r, ")) (else ");
+    } else if wrapping_i32_div {
+        expression.append_bytes(var r, "(if (result i32) (i32.eq ");
+        self.names.append_to(var r, var expression, right);
+        expression.append_bytes(var r, " (i32.const -1)) (then (i32.sub (i32.const 0) ");
+        self.names.append_to(var r, var expression, left);
+        expression.append_bytes(var r, ")) (else ");
     }
     expression.append_byte(var r, '(');
     expression.append_bytes(var r, binary_operation(module, node));
@@ -1378,7 +1381,7 @@ fn (var self: Emitter) write_binary(
     expression.append_byte(var r, ' ');
     self.names.append_to(var r, var expression, right);
     expression.append_byte(var r, ')');
-    if wrapping_i64_div {
+    if wrapping_i64_div or wrapping_i32_div {
         expression.append_bytes(var r, "))");
     }
     if narrow {
@@ -1417,7 +1420,7 @@ fn binary_operation(module: ir::Module, node: ir::InstrNode) -> []u8 {
             }
             return "i32.eq";
         }
-        return wasm_compare_op(module.names, node.operand, left_type);
+        return wasm_compare_op(module, node.operand, left_type);
     }
     if is_float_type(module.names, node.result.type_name) {
         return wasm_float_binary_op(module.names, node.operand, node.result.type_name);
@@ -1440,19 +1443,25 @@ fn (var self: Emitter) write_shift(
 ) -> ?diagnostic::Diagnostic {
     let bits = integer_bit_width(module.names, node.result.type_name) orelse
         return self.fail0(var r, "wasm error: shift expects an integer");
+    let wide = is_i64_integer_type(module.names, node.result.type_name);
     var expression = string::new(var r);
     let shift_left = module.names.is(node.operand, "<<");
     let signed_right = module.names.is(node.operand, ">>") and
         !is_unsigned_integer_type(module.names, node.result.type_name);
-    if self.const_i64_sym(var r, right) |amount| {
+    let const_amount = if wide {
+        self.const_i64_sym(var r, right)
+    } else {
+        self.const_i32_sym(var r, right)
+    };
+    if const_amount |amount| {
         if amount >= 0 and amount < bits {
             if shift_left {
                 expression.append_bytes(var r, narrow_prefix(module.names, node.result.type_name));
-                expression.append_bytes(var r, "(i64.shl ");
+                expression.append_bytes(var r, if wide { "(i64.shl " } else { "(i32.shl " });
             } else if signed_right {
-                expression.append_bytes(var r, "(i64.shr_s ");
+                expression.append_bytes(var r, if wide { "(i64.shr_s " } else { "(i32.shr_s " });
             } else {
-                expression.append_bytes(var r, "(i64.shr_u ");
+                expression.append_bytes(var r, if wide { "(i64.shr_u " } else { "(i32.shr_u " });
             }
             self.names.append_to(var r, var expression, left);
             expression.append_byte(var r, ' ');
@@ -1465,11 +1474,11 @@ fn (var self: Emitter) write_shift(
             return self.write_scalar_result(var r, module, node.result, expr);
         }
         if signed_right {
-            expression.append_bytes(var r, "(i64.shr_s ");
+            expression.append_bytes(var r, if wide { "(i64.shr_s " } else { "(i32.shr_s " });
             self.names.append_to(var r, var expression, left);
-            expression.append_bytes(var r, " (i64.const 63))");
+            expression.append_bytes(var r, if wide { " (i64.const 63))" } else { " (i32.const 31))" });
         } else {
-            expression.append_bytes(var r, "(i64.const 0)");
+            expression.append_bytes(var r, if wide { "(i64.const 0)" } else { "(i32.const 0)" });
         }
         let expr = self.names.intern_owned(var r, move expression);
         return self.write_scalar_result(var r, module, node.result, expr);
@@ -1479,12 +1488,12 @@ fn (var self: Emitter) write_shift(
     }
     expression.append_bytes(var r, "(select (");
     if shift_left {
-        expression.append_bytes(var r, "i64.shl ");
+        expression.append_bytes(var r, if wide { "i64.shl " } else { "i32.shl " });
     } else {
         if signed_right {
-            expression.append_bytes(var r, "i64.shr_s ");
+            expression.append_bytes(var r, if wide { "i64.shr_s " } else { "i32.shr_s " });
         } else {
-            expression.append_bytes(var r, "i64.shr_u ");
+            expression.append_bytes(var r, if wide { "i64.shr_u " } else { "i32.shr_u " });
         }
     }
     self.names.append_to(var r, var expression, left);
@@ -1492,15 +1501,15 @@ fn (var self: Emitter) write_shift(
     self.names.append_to(var r, var expression, right);
     expression.append_bytes(var r, ") ");
     if signed_right {
-        expression.append_bytes(var r, "(i64.shr_s ");
+        expression.append_bytes(var r, if wide { "(i64.shr_s " } else { "(i32.shr_s " });
         self.names.append_to(var r, var expression, left);
-        expression.append_bytes(var r, " (i64.const 63))");
+        expression.append_bytes(var r, if wide { " (i64.const 63))" } else { " (i32.const 31))" });
     } else {
-        expression.append_bytes(var r, "(i64.const 0)");
+        expression.append_bytes(var r, if wide { "(i64.const 0)" } else { "(i32.const 0)" });
     }
-    expression.append_bytes(var r, " (i64.lt_u ");
+    expression.append_bytes(var r, if wide { " (i64.lt_u " } else { " (i32.lt_u " });
     self.names.append_to(var r, var expression, right);
-    expression.append_bytes(var r, " (i64.const ");
+    expression.append_bytes(var r, if wide { " (i64.const " } else { " (i32.const " });
     append_i64(var r, var expression, bits);
     expression.append_bytes(var r, ")))");
     if shift_left {
@@ -1539,10 +1548,11 @@ fn (var self: Emitter) write_unary(
                 if !is_integer_type(module.names, node.result.type_name) {
                     return self.fail0(var r, "wasm error: unary ~ expects integer");
                 }
+                let wide = is_i64_integer_type(module.names, node.result.type_name);
                 expression.append_bytes(var r, narrow_prefix(module.names, node.result.type_name));
-                expression.append_bytes(var r, "(i64.xor ");
+                expression.append_bytes(var r, if wide { "(i64.xor " } else { "(i32.xor " });
                 self.names.append_to(var r, var expression, value);
-                expression.append_bytes(var r, " (i64.const -1))");
+                expression.append_bytes(var r, if wide { " (i64.const -1))" } else { " (i32.const -1))" });
                 expression.append_bytes(var r, narrow_suffix(module.names, node.result.type_name));
             }
         } else {
@@ -1562,8 +1572,9 @@ fn (var self: Emitter) write_unary(
                 if !is_integer_type(module.names, node.result.type_name) {
                     return self.fail0(var r, "wasm error: unary - expects integer");
                 }
+                let wide = is_i64_integer_type(module.names, node.result.type_name);
                 expression.append_bytes(var r, narrow_prefix(module.names, node.result.type_name));
-                expression.append_bytes(var r, "(i64.sub (i64.const 0) ");
+                expression.append_bytes(var r, if wide { "(i64.sub (i64.const 0) " } else { "(i32.sub (i32.const 0) " });
                 self.names.append_to(var r, var expression, value);
                 expression.append_byte(var r, ')');
                 expression.append_bytes(var r, narrow_suffix(module.names, node.result.type_name));
@@ -1675,13 +1686,8 @@ fn (var self: Emitter) write_indirect_call(
         }
         return null;
     }
-    let result_retained = ir::name_text(module.names, node.result.name);
-    let result_bytes = result_retained.as_bytes();
-    let symbol = self.symbol_name_of(var r, result_bytes);
-    self.line2(var r, "            (local.set %s %s)", Arg::Str(symbol), Arg::Owned(move call));
-    let expr = self.local_expr(var r, result_bytes);
-    self.set_value(var r, module, node.result, expr);
-    return null;
+    let call_expr = self.names.intern_owned(var r, move call);
+    return self.write_scalar_result(var r, module, node.result, call_expr);
 }
 
 fn (var self: Emitter) write_call(
@@ -1802,13 +1808,8 @@ fn (var self: Emitter) write_call(
         }
         return null;
     }
-    let result_retained = ir::name_text(module.names, node.result.name);
-    let result_bytes = result_retained.as_bytes();
-    let symbol = self.symbol_name_of(var r, result_bytes);
-    self.line2(var r, "            (local.set %s %s)", Arg::Str(symbol), Arg::Owned(move call));
-    let expr = self.local_expr(var r, result_bytes);
-    self.set_value(var r, module, node.result, expr);
-    return null;
+    let call_expr = self.names.intern_owned(var r, move call);
+    return self.write_scalar_result(var r, module, node.result, call_expr);
 }
 
 fn (var self: Emitter) write_print_line(
@@ -1943,16 +1944,16 @@ fn (var self: Emitter) write_branch(
     s: Structure,
     block: ir::Block
 ) -> ?diagnostic::Diagnostic {
+    let term = module.block_terminator(block);
+    let source = module.block_name(block);
+    let info = self.value_of(var r, module, term.cond);
     var written = false;
-    if self.write_loop_branch(var r, module, node, s, block, var written) |failed| {
+    if self.write_loop_branch(var r, module, node, s, block, info.expr, var written) |failed| {
         return move failed;
     }
     if written {
         return null;
     }
-    let term = module.block_terminator(block);
-    let source = module.block_name(block);
-    let info = self.value_of(var r, module, term.cond);
     self.line1(var r, "            (if %s", Arg::Str(info.expr));
     self.line(var r, "              (then");
     if self.write_branch_to(var r, module, node, s, source, term.target) |failed| {
@@ -1974,6 +1975,7 @@ fn (var self: Emitter) write_loop_branch(
     node: ir::FunctionNode,
     s: Structure,
     block: ir::Block,
+    cond_expr: Sym,
     var written: bool
 ) -> ?diagnostic::Diagnostic {
     let term = module.block_terminator(block);
@@ -1996,15 +1998,14 @@ fn (var self: Emitter) write_loop_branch(
         self.reads_phis_below(var r, module, node, s, other_index, back_index) {
         return null;
     }
-    let info = self.value_of(var r, module, term.cond);
-    if self.edge_reads_phis(var r, module, node, s, source, other_index, back_index, info.expr) {
+    if self.edge_reads_phis(var r, module, node, s, source, other_index, back_index, cond_expr) {
         return null;
     }
     self.write_phi_copies(var r, module, node, s, source, back);
-    var cond = info.expr;
+    var cond = cond_expr;
     if negate {
         var negated = string::from_bytes(var r, "(i32.eqz ");
-        self.names.append_to(var r, var negated, info.expr);
+        self.names.append_to(var r, var negated, cond_expr);
         negated.append_bytes(var r, ")");
         cond = self.names.intern_owned(var r, move negated);
     }
@@ -2039,19 +2040,28 @@ fn (var self: Emitter) edge_reads_phis(
         while instr_node.incoming.get(incoming_index) |incoming| {
             incoming_index = incoming_index + 1;
             if ir::same_name(incoming.block, source) {
-                let info = self.value_of(var r, module, incoming.value);
+                let info = self.peek_value_of(var r, module, incoming.value);
                 reads.push(var r, info.expr);
             }
         }
     }
     let header_block = function.blocks.get_or_panic(header);
     let header_node = module.blocks.at(header_block.node);
+    var cond_reads_mem = false;
+    region scratch(r) {
+        let copied = self.names.copy(var scratch, cond);
+        let cond_bytes = copied.as_bytes();
+        cond_reads_mem = wasm_bytes_contain(cond_bytes, "load") or wasm_bytes_contain(cond_bytes, "call");
+    }
     instr_index = 0;
     while header_node.instrs.get(instr_index) |instr| {
         instr_index = instr_index + 1;
         let instr_node = module.instrs.at(instr.node);
         if instr_node.op != ir::Op::Phi {
             continue;
+        }
+        if cond_reads_mem and self.has_phi_cell(var r, module, instr_node.result) {
+            return true;
         }
         let name_text = ir::name_text(module.names, instr_node.result.name);
         let name_bytes = name_text.as_bytes();
@@ -2307,6 +2317,7 @@ fn (var self: Emitter) write_phi_copies(
         let dst_text = ir::name_text(module.names, next.dst.name);
         let dst_bytes = dst_text.as_bytes();
         let symbol = self.symbol_name_of(var r, dst_bytes);
+        self.use_local(var r, symbol, wasm_type(module, next.dst.type_name));
         var src = next.src;
         if self.phi_cell(var r, module, next.dst, "phi:") |cell| {
             self.write_memory_copy(var r, cell.expr, next.src, cell.size);
@@ -2414,8 +2425,7 @@ fn function_needs_switch_temp(module: ir::Module, function: ir::FunctionNode) ->
             if node.op == ir::Op::Binary and node.args.len() == 2 and
                 (module.names.is(node.operand, "==") or module.names.is(node.operand, "!=")) {
                 let left = node.args.get_or_panic(0);
-                if mem::equal_bytes(wasm_type(module, left.type_name), "i64") and
-                    !switch_is_u32_type(module, left.type_name) {
+                if mem::equal_bytes(wasm_type(module, left.type_name), "i64") {
                     return true;
                 }
             }
@@ -2478,8 +2488,7 @@ fn (var self: Emitter) write_float_cast(
     let target = node.result.type_name;
     let value = self.arg_expr(var r, module, node, 0);
     if ir::same_name(source, target) {
-        self.set_value(var r, module, node.result, value);
-        return null;
+        return self.write_scalar_result(var r, module, node.result, value);
     }
     if !is_float_type(module.names, target) {
         return self.write_float_to_integer(var r, module, node.result, source, value);
@@ -2494,7 +2503,8 @@ fn (var self: Emitter) write_float_cast(
     } else {
         expression.append_byte(var r, '(');
         expression.append_bytes(var r, wasm_type(module, target));
-        expression.append_bytes(var r, ".convert_i64");
+        expression.append_bytes(var r, ".convert_");
+        expression.append_bytes(var r, wasm_type(module, source));
         if is_unsigned_integer_type(module.names, source) {
             expression.append_bytes(var r, "_u ");
         } else {
@@ -2504,8 +2514,7 @@ fn (var self: Emitter) write_float_cast(
     self.names.append_to(var r, var expression, value);
     expression.append_byte(var r, ')');
     let expr = self.names.intern_owned(var r, move expression);
-    self.set_value(var r, module, node.result, expr);
-    return null;
+    return self.write_scalar_result(var r, module, node.result, expr);
 }
 
 fn (var self: Emitter) write_float_to_integer(
@@ -2518,41 +2527,42 @@ fn (var self: Emitter) write_float_to_integer(
     let width = integer_bit_width(module.names, result.type_name) orelse
         return self.fail0(var r, "wasm error: float cast expects an integer target");
     let unsigned = is_unsigned_integer_type(module.names, result.type_name);
-    var truncated = string::from_bytes(var r, "(i64.trunc_sat_");
+    var truncated = string::from_bytes(var r, if width == 64 { "(i64.trunc_sat_" } else { "(i32.trunc_sat_" });
     truncated.append_bytes(var r, wasm_type(module, source));
     truncated.append_bytes(var r, if unsigned { "_u " } else { "_s " });
     self.names.append_to(var r, var truncated, value);
     truncated.append_byte(var r, ')');
     let expr = self.names.intern_owned(var r, move truncated);
-    if self.write_scalar_result(var r, module, result, expr) |err| {
-        return move err;
+    if width == 64 or width == 32 {
+        return self.write_scalar_result(var r, module, result, expr);
     }
-    if width == 64 {
-        return null;
-    }
-
-    let local = self.value_of(var r, module, result).expr;
+    let retained = ir::name_text(module.names, result.name);
+    let bytes = retained.as_bytes();
+    let symbol = self.symbol_name_of(var r, bytes);
+    self.use_local(var r, symbol, "i32");
+    self.line2(var r, "            (local.set %s %s)", Arg::Str(symbol), Arg::Str(expr));
+    let local = self.local_expr(var r, bytes);
     let high = (1 << (if unsigned { width } else { width - 1 })) - 1;
-    var clamped = string::from_bytes(var r, "(select (i64.const ");
+    var clamped = string::from_bytes(var r, "(select (i32.const ");
     append_i64(var r, var clamped, high);
     clamped.append_bytes(var r, ") ");
     if unsigned {
         self.names.append_to(var r, var clamped, local);
     } else {
         let low = 0 - (high + 1);
-        clamped.append_bytes(var r, "(select (i64.const ");
+        clamped.append_bytes(var r, "(select (i32.const ");
         append_i64(var r, var clamped, low);
         clamped.append_bytes(var r, ") ");
         self.names.append_to(var r, var clamped, local);
-        clamped.append_bytes(var r, " (i64.lt_s ");
+        clamped.append_bytes(var r, " (i32.lt_s ");
         self.names.append_to(var r, var clamped, local);
-        clamped.append_bytes(var r, " (i64.const ");
+        clamped.append_bytes(var r, " (i32.const ");
         append_i64(var r, var clamped, low);
         clamped.append_bytes(var r, ")))");
     }
-    clamped.append_bytes(var r, if unsigned { " (i64.gt_u " } else { " (i64.gt_s " });
+    clamped.append_bytes(var r, if unsigned { " (i32.gt_u " } else { " (i32.gt_s " });
     self.names.append_to(var r, var clamped, local);
-    clamped.append_bytes(var r, " (i64.const ");
+    clamped.append_bytes(var r, " (i32.const ");
     append_i64(var r, var clamped, high);
     clamped.append_bytes(var r, ")))");
     let bounded = self.names.intern_owned(var r, move clamped);
@@ -2652,23 +2662,16 @@ fn (var self: Emitter) write_float_bits(
     var expression = string::new(var r);
     let narrow = module.names.is(node.result.type_name, "u32") or module.names.is(node.result.type_name, "f32");
     if node.op == ir::Op::FloatBits and narrow {
-        expression.append_bytes(var r, "(i64.extend_i32_u (i32.reinterpret_f32 ");
+        expression.append_bytes(var r, "(i32.reinterpret_f32 ");
+    } else if node.op == ir::Op::FloatBits {
+        expression.append_bytes(var r, "(i64.reinterpret_f64 ");
+    } else if narrow {
+        expression.append_bytes(var r, "(f32.reinterpret_i32 ");
     } else {
-        if node.op == ir::Op::FloatBits {
-            expression.append_bytes(var r, "(i64.reinterpret_f64 ");
-        } else {
-            if narrow {
-                expression.append_bytes(var r, "(f32.reinterpret_i32 (i32.wrap_i64 ");
-            } else {
-                expression.append_bytes(var r, "(f64.reinterpret_i64 ");
-            }
-        }
+        expression.append_bytes(var r, "(f64.reinterpret_i64 ");
     }
     self.names.append_to(var r, var expression, value);
     expression.append_byte(var r, ')');
-    if narrow {
-        expression.append_byte(var r, ')');
-    }
     let expr = self.names.intern_owned(var r, move expression);
     return self.write_scalar_result(var r, module, node.result, expr);
 }
@@ -2678,12 +2681,13 @@ fn (var self: Emitter) write_size_of(var r: mem::Region, module: ir::Module, nod
     match outcome {
         Error(failed) => return move failed,
         Layout(layout) => {
-            let retained = ir::name_text(module.names, node.result.name);
-            let bytes = retained.as_bytes();
-            let symbol = self.symbol_name_of(var r, bytes);
-            self.line2(var r, "            (local.set %s (i64.const %d))", Arg::Str(symbol), Arg::Int(layout.size));
-            let local = self.local_expr(var r, bytes);
-            self.set_value(var r, module, node.result, local);
+            if mem::equal_bytes(wasm_type(module, node.result.type_name), "i32") {
+                let expr = self.offset_expr(var r, layout.size);
+                self.set_value(var r, module, node.result, expr);
+                return null;
+            }
+            let expr = self.error_code_expr(var r, layout.size);
+            self.set_value(var r, module, node.result, expr);
             return null;
         },
     }
