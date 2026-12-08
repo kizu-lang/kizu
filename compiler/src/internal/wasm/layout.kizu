@@ -92,6 +92,9 @@ fn (var self: Emitter) type_layout_visiting(
         match outcome {
             Error(failed) => return WasmLayoutResult::Error(move failed),
             Layout(payload) => {
+                if wasm_has_zero_niche(module, elem) {
+                    return WasmLayoutResult::Layout(payload);
+                }
                 return WasmLayoutResult::Layout(wasm_tagged_value_layout(payload));
             },
         }
@@ -258,13 +261,71 @@ fn (var self: Emitter) is_memory_type_bytes(var r: mem::Region, module: ir::Modu
     if is_wasm_nullable_pointer_type(bytes) {
         return false;
     }
-    if typ::optional_elem(bytes) |_| {
-        return true;
+    if typ::optional_elem(bytes) |elem| {
+        return !module.has_zero_niche(elem);
     }
     if self.error_union_parts(var r, bytes) |_| {
         return true;
     }
     return module.structs.contains(bytes) or module.unions.contains(bytes);
+}
+
+fn wasm_has_zero_niche(module: ir::Module, bytes: []u8) -> bool {
+    return module.has_constrained_types and wasm_has_zero_niche_at(module, bytes, 0);
+}
+
+fn wasm_has_zero_niche_at(module: ir::Module, bytes: []u8, depth: i64) -> bool {
+    if module.zero_niche_base(bytes) |_| {
+        return true;
+    }
+    if depth < 32 {
+        if module.structs.at(bytes) |declared| {
+            var index = 0;
+            while declared.fields.get(index) |field| {
+                index = index + 1;
+                let text = ir::name_text(module.names, field.type_name);
+                let field_bytes = text.as_bytes();
+                if wasm_has_zero_niche_at(module, field_bytes, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn (var self: Emitter) wasm_niche_field(
+    var r: mem::Region,
+    module: ir::Module,
+    bytes: []u8,
+    base_offset: i64
+) -> WasmFieldLayoutResult {
+    if module.structs.at(bytes) |declared| {
+        var offset = 0;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let outcome = self.type_layout(var r, module, field.type_name);
+            match outcome {
+                Error(failed) => return WasmFieldLayoutResult::Error(move failed),
+                Layout(layout) => {
+                    offset = wasm_align_up(offset, layout.align);
+                    let text = ir::name_text(module.names, field.type_name);
+                    let field_bytes = text.as_bytes();
+                    if module.zero_niche_base(field_bytes) |_| {
+                        return WasmFieldLayoutResult::Field(WasmFieldLayout {
+                            field: field, offset: base_offset + offset
+                        });
+                    }
+                    if wasm_has_zero_niche(module, field_bytes) {
+                        return self.wasm_niche_field(var r, module, field_bytes, base_offset + offset);
+                    }
+                    offset = offset + layout.size;
+                },
+            }
+        }
+    }
+    return WasmFieldLayoutResult::Error(self.fail0(var r, "wasm error: missing struct niche"));
 }
 
 fn wasm_enum_size(tag_count: i64) -> i64 {
