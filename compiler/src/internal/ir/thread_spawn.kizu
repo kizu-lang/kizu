@@ -1,0 +1,121 @@
+import compiler::internal::ast;
+import compiler::internal::ownership;
+import compiler::internal::stdmeta;
+import compiler::internal::stdprim;
+import std::array;
+import std::mem;
+import std::string;
+
+fn (var self: Lowerer) lower_thread_builtin(var r: mem::Region, var tree: ast::Ast, form: stdprim::ThreadBuiltin, symbol: Name, types: Name, args: ast::ExpressionList, var out: Value) -> bool {
+    region scratch(r) {
+        var parts = array::new<Name>(var scratch);
+        self.split_static_args_in(var scratch, var r, types, var parts);
+        let first = parts.get_or_panic(0);
+        let second = parts.get(1) orelse empty_name();
+        let spawn = form == stdprim::ThreadBuiltin::Spawn or form == stdprim::ThreadBuiltin::ScopeSpawn;
+        if spawn {
+            self.ensure_struct_instance(var r, tree, first);
+            self.ensure_struct_instance(var r, tree, second);
+        }
+        var values = array::new<Value>(var scratch);
+        var index = 0;
+        while ownership::arg_at(tree, args, index) |arg| {
+            index = index + 1;
+            var value = empty_value();
+            if form == stdprim::ThreadBuiltin::ScopeNew and index == 2 {
+                if self.lower_receiver_address(var r, var tree, arg, var value) {
+                    return true;
+                }
+            } else if self.lower_expr(var r, var tree, arg, var value) {
+                return true;
+            }
+            values.push(var scratch, value);
+        }
+        let result = if form == stdprim::ThreadBuiltin::Join { first } else { self.name(var r, "std::thread::Error!i64") };
+        self.ensure_struct_instance(var r, tree, result);
+        let immediate = if form == stdprim::ThreadBuiltin::ScopeSpawn {
+            self.borrow_ir_type(var r, second, false)
+        } else {
+            second
+        };
+        out = self.emit_with(var r, Op::Call, symbol, result, immediate, values);
+        return false;
+    }
+}
+
+fn (var self: Lowerer) thread_type_query(var r: mem::Region, tree: ast::Ast, subject: Name, share: bool) -> bool {
+    var active = array::new<Name>(var r);
+    return self.thread_type_walk(var r, tree, subject, share, var active);
+}
+
+fn (var self: Lowerer) thread_type_walk(var r: mem::Region, tree: ast::Ast, subject: Name, share: bool, var active: array::Array<Name>) -> bool {
+    var index = 0;
+    while active.get(index) |item| {
+        if same_name(item, subject) {
+            return true;
+        }
+        index = index + 1;
+    }
+    if active.len() >= 128 {
+        return false;
+    }
+    active.push(var r, subject);
+    let allowed = self.thread_type_children(var r, tree, subject, share, var active);
+    let _ = active.pop();
+    return allowed;
+}
+
+fn (var self: Lowerer) thread_type_children(var r: mem::Region, tree: ast::Ast, subject: Name, share: bool, var active: array::Array<Name>) -> bool {
+    let text = self.module.names.copy_in(var r, subject);
+    let name = text.as_bytes();
+    var components = array::new<string::String>(var r);
+    match stdmeta::thread_type_step(var r, name, share, var components) {
+        Allow => return true,
+        Reject => return false,
+        Components => {
+            var index = 0;
+            while components.at(index) |component| {
+                let bytes = component.as_bytes();
+                let child = self.name(var r, bytes);
+                if !self.thread_type_walk(var r, tree, child, share, var active) {
+                    return false;
+                }
+                index = index + 1;
+            }
+            return true;
+        },
+        Members => {},
+    }
+    if self.has_enum_or_error_set(subject) {
+        return true;
+    }
+    self.ensure_struct_instance(var r, tree, subject);
+    var members = array::new<Name>(var r);
+    if self.module.structs.at(name) |declared| {
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            members.push(var r, field.type_name);
+            index = index + 1;
+        }
+    } else if self.module.unions.at(name) |declared| {
+        var index = 0;
+        while declared.variants.key_at(index) |key| {
+            if declared.variants.get(key) |variant| {
+                if !is_empty(variant.payload) {
+                    members.push(var r, variant.payload);
+                }
+            }
+            index = index + 1;
+        }
+    } else {
+        return false;
+    }
+    var index = 0;
+    while members.get(index) |member| {
+        if !self.thread_type_walk(var r, tree, member, share, var active) {
+            return false;
+        }
+        index = index + 1;
+    }
+    return true;
+}

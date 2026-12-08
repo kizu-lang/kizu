@@ -1,0 +1,158 @@
+const thread_control_tag = 0x4b495a5554485244;
+const thread_context_offset = cast<usize>(144);
+const thread_scope_bytes = 32;
+
+struct ThreadControl {
+    id: usize,
+    stack: RuntimeStack,
+    allocator: usize,
+    allocation_bytes: i64,
+    entry: usize,
+    invoke: usize,
+    context: usize,
+    state: usize,
+    result: usize,
+    result_bytes: i64,
+    next: usize,
+    tag: i64,
+}
+
+struct ThreadScope {
+    allocator: usize,
+    context: usize,
+    head: usize,
+    count: i64,
+}
+
+fn thread_control(address: usize) -> ptr<ThreadControl> {
+    return unsafe ptr_from_int<ptr<ThreadControl>>(address);
+}
+
+fn thread_scope(id: i64) -> ptr<ThreadScope> {
+    return unsafe ptr_from_int<ptr<ThreadScope>>(cast<usize>(id));
+}
+
+fn thread_align(bytes: i64) -> i64 {
+    return (bytes + 15) & (0 - 16);
+}
+
+fn thread_run(address: usize) -> void {
+    let control = thread_control(address);
+    let invoke = unsafe cast<extern "c" fn(usize, usize, usize, usize) -> void>(
+        unsafe ptr_from_int<ptr<u8>>(unsafe control.*.invoke)
+    );
+    unsafe invoke(unsafe control.*.entry, unsafe control.*.context, unsafe control.*.state, unsafe control.*.result);
+}
+
+fn thread_release(address: usize, allocator: usize) -> void {
+    let control = thread_control(address);
+    free_stack(unsafe control.*.stack, allocator);
+    kizu_rt_free(allocator, address, unsafe control.*.allocation_bytes);
+}
+
+fn thread_start(out: ptr<NetResult>, allocator: usize, stack_bytes: i64, entry: usize, invoke: usize, state: usize, state_bytes: i64, context: usize, result_bytes: i64) -> void {
+    let oom = KIZU_ERR_STD_THREAD_ERROR_OUT_OF_MEMORY;
+    if state_bytes < 0 or result_bytes < 0 or state_bytes > max_size / 2 - 1024 or result_bytes > max_size / 2 - 1024 {
+        unsafe out.* = net_error(oom);
+        return;
+    }
+    let header = cast<i64>(thread_context_offset) + if context_is_windows != 0 { cast<i64>(2 * context_bytes) } else { 0 };
+    let result_offset = header + thread_align(state_bytes);
+    let total = result_offset + thread_align(result_bytes);
+    let address = zero_alloc(allocator, total);
+    if address == 0 {
+        unsafe out.* = net_error(oom);
+        return;
+    }
+    let control = thread_control(address);
+    unsafe control.*.allocator = allocator;
+    unsafe control.*.tag = thread_control_tag;
+    unsafe control.*.allocation_bytes = total;
+    unsafe control.*.entry = entry;
+    unsafe control.*.invoke = invoke;
+    unsafe control.*.context = context;
+    unsafe control.*.state = address + cast<usize>(header);
+    unsafe control.*.result = address + cast<usize>(result_offset);
+    unsafe control.*.result_bytes = result_bytes;
+    let stack = unsafe ptr_from_int<ptr<RuntimeStack>>(address + 8);
+    let page = native_page_size();
+    let rounded = if page > 0 and page <= stack_max { ((stack_bytes + page - 1) / page) * page } else { stack_bytes };
+    let failure = make_stack(stack, allocator, rounded, oom, KIZU_ERR_STD_THREAD_ERROR_STACK_PROTECTION_FAILED);
+    if failure != 0 {
+        thread_release(address, allocator);
+        unsafe out.* = net_error(failure);
+        return;
+    }
+    copy_bytes(unsafe control.*.state, state, state_bytes);
+    if !start_spawn_thread(address, unsafe stack.*) {
+        thread_release(address, allocator);
+        unsafe out.* = net_error(KIZU_ERR_STD_THREAD_ERROR_SPAWN_FAILED);
+        return;
+    }
+    unsafe out.* = net_ok(cast<i64>(address));
+}
+
+export "c" fn std__internal__builtin__thread_spawn_start(out: ptr<NetResult>, allocator: usize, stack_bytes: i64, entry: usize, invoke: usize, state: usize, state_bytes: i64, result_bytes: i64) -> void {
+    thread_start(out, allocator, stack_bytes, entry, invoke, state, state_bytes, 0, result_bytes);
+}
+
+export "c" fn std__internal__builtin__thread_scope_start(out: ptr<NetResult>, id: i64, stack_bytes: i64, entry: usize, invoke: usize, state: usize, state_bytes: i64) -> void {
+    let scope = thread_scope(id);
+    thread_start(out, unsafe scope.*.allocator, stack_bytes, entry, invoke, state, state_bytes, unsafe scope.*.context, 0);
+    if unsafe out.*.error == 0 {
+        let address = cast<usize>(unsafe out.*.value);
+        unsafe thread_control(address).*.next = unsafe scope.*.head;
+        unsafe scope.*.head = address;
+        unsafe scope.*.count = unsafe scope.*.count + 1;
+    }
+}
+
+fn thread_join(address: usize, allocator: usize, result: usize) -> void {
+    let control = thread_control(address);
+    if unsafe control.*.tag != thread_control_tag or unsafe control.*.allocator != allocator {
+        unsafe abort();
+    }
+    join_helper_thread(unsafe control.*.id);
+    if result != 0 {
+        copy_bytes(result, unsafe control.*.result, unsafe control.*.result_bytes);
+    }
+    thread_release(address, allocator);
+}
+
+export "c" fn std__internal__builtin__thread_join_value(out: usize, id: i64, allocator: usize) -> void {
+    thread_join(cast<usize>(id), allocator, out);
+}
+
+export "c" fn std__internal__builtin__thread_discard(id: i64, allocator: usize) -> void {
+    thread_join(cast<usize>(id), allocator, 0);
+}
+
+export "c" fn std__internal__builtin__thread_scope_new(out: ptr<NetResult>, allocator: usize, context: usize) -> void {
+    let address = zero_alloc(allocator, thread_scope_bytes);
+    if address == 0 {
+        unsafe out.* = net_error(KIZU_ERR_STD_THREAD_ERROR_OUT_OF_MEMORY);
+        return;
+    }
+    let scope = thread_scope(cast<i64>(address));
+    unsafe scope.*.allocator = allocator;
+    unsafe scope.*.context = context;
+    unsafe out.* = net_ok(cast<i64>(address));
+}
+
+export "c" fn std__internal__builtin__thread_scope_count(id: i64) -> i64 {
+    return unsafe thread_scope(id).*.count;
+}
+
+export "c" fn std__internal__builtin__thread_scope_close(id: i64, allocator: usize) -> void {
+    let scope = thread_scope(id);
+    if unsafe scope.*.allocator != allocator {
+        unsafe abort();
+    }
+    var child = unsafe scope.*.head;
+    while child != 0 {
+        let next = unsafe thread_control(child).*.next;
+        thread_join(child, allocator, 0);
+        child = next;
+    }
+    kizu_rt_free(allocator, cast<usize>(id), thread_scope_bytes);
+}

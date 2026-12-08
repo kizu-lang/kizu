@@ -1,0 +1,283 @@
+import std::array;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+
+struct Large {
+    a: i64,
+    b: i64,
+    c: i64,
+    d: i64,
+}
+
+struct Small {
+    a: i64,
+    b: i64,
+    c: i64,
+}
+
+resource struct Ticket {
+    first: i64,
+    second: i64,
+}
+
+fn (move self: Ticket) finish() -> i64 {
+    return self.first + self.second;
+}
+
+fn add_one(move input: i64) -> i64 {
+    return input + 1;
+}
+
+fn reduce(move input: Large) -> Small {
+    return Small { a: input.a + input.d, b: input.b, c: input.c };
+}
+
+fn round_trip(move input: Ticket) -> Ticket {
+    return move input;
+}
+
+fn make_string(move input: u8) -> string::String {
+    let allocator = mem::page_allocator();
+    var text = string::new_alloc(allocator);
+    if text.append_byte_alloc(allocator, input) {} else |_| { testing::fail("allocation failed"); }
+    return move text;
+}
+
+fn make_array(move input: i64) -> array::Array<i64> {
+    let allocator = mem::page_allocator();
+    var values = array::new_alloc<i64>(allocator);
+    if values.append_alloc(allocator, input) {} else |_| { testing::fail("allocation failed"); }
+    return move values;
+}
+
+fn discard(move input: i64) -> void {
+    testing::expect(input == 42);
+}
+
+error Expected {
+    Stop,
+}
+
+fn unwind_handle(move handle: thread::JoinHandle<void>, allocator: Allocator) -> Expected!void {
+    errdefer handle.deinit(allocator);
+    return Expected::Stop;
+}
+
+fn unwind() -> Expected!void {
+    let allocator = mem::page_allocator();
+    let outcome = thread::spawn<i64, void>(io::blocking(), allocator, discard, 42);
+    match outcome {
+        Started(handle) => return unwind_handle(move handle, allocator),
+        Failed(failure) => {
+            let _ = failure.take_state();
+            testing::fail("thread failed to start");
+            return;
+        },
+    }
+}
+
+test "spawn joins scalar, register aggregate, and linear results" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let scalar = thread::spawn<i64, i64>(io, allocator, add_one, 41);
+    match scalar {
+        Started(handle) => testing::expect_equal<i64>(42, handle.join(allocator)),
+        Failed(failure) => {
+            let _ = failure.take_state();
+            testing::fail("scalar spawn failed");
+        },
+    }
+
+    let large = Large { a: 1, b: 2, c: 3, d: 4 };
+    let structured = thread::spawn_with_stack<Large, Small>(io, allocator, 1024 * 1024, reduce, move large);
+    match structured {
+        Started(handle) => {
+            let result = handle.join(allocator);
+            testing::expect_equal<i64>(5, result.a);
+            testing::expect_equal<i64>(2, result.b);
+            testing::expect_equal<i64>(3, result.c);
+        },
+        Failed(failure) => {
+            let _ = failure.take_state();
+            testing::fail("struct spawn failed");
+        },
+    }
+
+    let ticket = Ticket { first: 17, second: 25 };
+    let linear = thread::spawn<Ticket, Ticket>(io, allocator, round_trip, move ticket);
+    match linear {
+        Started(handle) => {
+            let returned = handle.join(allocator);
+            testing::expect_equal<i64>(42, returned.finish());
+        },
+        Failed(failure) => {
+            let returned = failure.take_state();
+            let _ = returned.finish();
+            testing::fail("resource spawn failed");
+        },
+    }
+}
+
+test "spawn returns heap owners and joins workers on errdefer" {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let words = thread::spawn<u8, string::String>(io, allocator, make_string, 'K');
+    match words {
+        Started(handle) => {
+            let text = handle.join(allocator);
+            defer text.deinit(allocator);
+            let bytes = text.as_bytes();
+            testing::expect_equal<[]u8>("K", bytes);
+        },
+        Failed(failure) => {
+            let _ = failure.take_state();
+            testing::fail("string spawn failed");
+        },
+    }
+
+    let arrays = thread::spawn<i64, array::Array<i64>>(io, allocator, make_array, 42);
+    match arrays {
+        Started(handle) => {
+            let values = handle.join(allocator);
+            defer values.deinit(allocator);
+            testing::expect_equal<i64>(42, values.get_or_panic(0));
+        },
+        Failed(failure) => {
+            let _ = failure.take_state();
+            testing::fail("array spawn failed");
+        },
+    }
+
+    if unwind() {
+        testing::fail("expected Stop");
+    } else |err| {
+        testing::expect(err == Expected::Stop);
+    }
+}
+
+struct Shared {
+    values: array::Array<i64>,
+    text: string::String,
+    numbers: []i64,
+    cells: []sync::AtomicU64,
+}
+
+fn observe(context: Shared, move index: i64) -> void {
+    let text = context.text.as_bytes();
+    testing::expect(text[0] == 'K');
+    testing::expect(context.values.get_or_panic(index) == context.numbers[index]);
+    bump(context.cells[index]);
+}
+
+fn bump(cell: sync::AtomicU64) -> void {
+    let _ = cell.fetch_add(1, sync::Ordering::SeqCst);
+}
+
+fn loaded(cell: sync::AtomicU64) -> u64 {
+    return cell.load(sync::Ordering::SeqCst);
+}
+
+fn scoped() -> thread::Error!void {
+    let allocator = mem::page_allocator();
+    let io = io::blocking();
+    let cells = [2]sync::AtomicU64 { sync::atomic_u64(0), sync::atomic_u64(0) };
+    let cell_slice = cells.as_slice();
+    region scratch(mem::page_backing()) {
+        var values = array::new<i64>(var scratch);
+        values.push(var scratch, 17);
+        values.push(var scratch, 25);
+        let text = string::from_bytes(var scratch, "Kizu");
+        let number_buffer = [2]i64{ 17, 25 };
+        let numbers = number_buffer.as_slice();
+        let context = Shared {
+            values: move values,
+            text: move text,
+            numbers: numbers,
+            cells: cell_slice
+        };
+        {
+            var group = try thread::scope<Shared>(io, allocator, context);
+            defer group.deinit(allocator);
+            let first = group.spawn<i64>(observe, 0);
+            match first {
+                Started => {},
+                Failed(failure) => {
+                    let err = failure.err;
+                    let _ = failure.take_state();
+                    return err;
+                },
+            }
+            let second = group.spawn_with_stack<i64>(1024 * 1024, observe, 1);
+            match second {
+                Started => {},
+                Failed(failure) => {
+                    let err = failure.err;
+                    let _ = failure.take_state();
+                    return err;
+                },
+            }
+            testing::expect_equal<i64>(2, group.count());
+        }
+        testing::expect_equal<u64>(1, loaded(cells[0]));
+        testing::expect_equal<u64>(1, loaded(cells[1]));
+    }
+    return;
+}
+
+test "scoped workers join before a region-backed context can expire" {
+    if scoped() {} else |_| {
+        testing::fail("scope failed");
+    }
+}
+
+fn fail_scoped() -> thread::Error!void {
+    var storage = [256]u8{};
+    let bytes = storage.as_mut_bytes();
+    let allocator = mem::fixed_buffer(var bytes);
+    let io = io::blocking();
+    let context = 42;
+    var group = try thread::scope<i64>(io, allocator, context);
+    defer group.deinit(allocator);
+    let ticket = Ticket { first: 30, second: 12 };
+    let result = group.spawn<Ticket>(finish_ticket, move ticket);
+    match result {
+        Started => testing::fail("tiny allocator unexpectedly provided a stack"),
+        Failed(failure) => {
+            testing::expect(failure.err == thread::Error::OutOfMemory);
+            let returned = failure.take_state();
+            testing::expect_equal<i64>(42, returned.finish());
+        },
+    }
+    testing::expect_equal<i64>(0, group.count());
+    return;
+}
+
+test "scoped launch failure returns its linear state" {
+    if fail_scoped() {} else |_| {
+        testing::fail("tiny allocator could not create a scope");
+    }
+}
+
+fn finish_ticket(context: i64, move ticket: Ticket) -> void {
+    testing::expect(ticket.finish() == context);
+}
+
+struct Empty {}
+
+fn nothing(move _input: Empty) -> void {}
+
+test "spawn carries zero-byte state and joins a void result" {
+    let allocator = mem::page_allocator();
+    let result = thread::spawn<Empty, void>(io::blocking(), allocator, nothing, Empty {});
+    match result {
+        Started(handle) => handle.join(allocator),
+        Failed(failure) => {
+            let _ = failure.take_state();
+            testing::fail("empty-state spawn failed");
+        },
+    }
+}

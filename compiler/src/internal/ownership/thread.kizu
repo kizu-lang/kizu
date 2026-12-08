@@ -1,0 +1,453 @@
+import compiler::internal::ast;
+import compiler::internal::stdmeta;
+import compiler::internal::stdprim;
+import std::map;
+import std::mem;
+
+fn tp_thread_known() -> i64 {
+    return 16384;
+}
+
+fn tp_transferable() -> i64 {
+    return 32768;
+}
+
+fn tp_shareable() -> i64 {
+    return 65536;
+}
+
+fn (var self: Engine) is_transferable(var r: mem::Region, subject: Name) -> bool {
+    return (self.thread_type_props(var r, subject) & tp_transferable()) != 0;
+}
+
+fn (var self: Engine) is_shareable(var r: mem::Region, subject: Name) -> bool {
+    return (self.thread_type_props(var r, subject) & tp_shareable()) != 0;
+}
+
+fn (var self: Engine) thread_type_props(var r: mem::Region, subject: Name) -> i64 {
+    let cached = self.type_prop_bits(subject);
+    if (cached & tp_thread_known()) != 0 {
+        return cached;
+    }
+    var active = map::new<i64, bool>(var r);
+    var cycles = 0;
+    let result = self.walk_thread_type(var r, subject, var active, var cycles, 0);
+    self.set_type_prop_bit(var r, subject, tp_thread_known() | (result & (tp_transferable() | tp_shareable())));
+    return result;
+}
+
+fn (var self: Engine) walk_thread_type(var r: mem::Region, subject: Name, var active: map::Map<i64, bool>, var cycles: i64, depth: i64) -> i64 {
+    let cached = self.type_prop_bits(subject);
+    if (cached & tp_thread_known()) != 0 {
+        return cached;
+    }
+    let id = name_id(subject);
+    if depth >= 128 {
+        cycles = cycles + 1;
+        return 0;
+    }
+    if active.get(id) orelse false {
+        cycles = cycles + 1;
+        return tp_transferable() | tp_shareable();
+    }
+    let before = cycles;
+    mark_seen_id(var r, var active, subject, true);
+    let result = self.classify_thread_type(var r, subject, var active, var cycles, depth);
+    mark_seen_id(var r, var active, subject, false);
+    if before == cycles {
+        self.set_type_prop_bit(var r, subject, tp_thread_known() | (result & (tp_transferable() | tp_shareable())));
+    }
+    return result;
+}
+
+fn (var self: Engine) classify_thread_type(var r: mem::Region, subject: Name, var active: map::Map<i64, bool>, var cycles: i64, depth: i64) -> i64 {
+    let retained = self.names.copy(var r, subject);
+    let name = retained.as_bytes();
+    let kind = stdmeta::thread_type(name);
+    let both = tp_transferable() | tp_shareable();
+    match kind {
+        Neither => return 0,
+        Both => return both,
+        Transfer => return tp_transferable(),
+        Slice => {
+            let elem = self.names.intern_slice(var r, subject, 2, self.names.len(subject));
+            return self.walk_thread_type(var r, elem, var active, var cycles, depth + 1) & tp_shareable();
+        },
+        Container => return self.thread_container_props(var r, subject, both, var active, var cycles, depth),
+        TransferContainer => return self.thread_container_props(var r, subject, tp_transferable(), var active, var cycles, depth),
+        Aggregate => {},
+    }
+    if self.names.optional_elem(var r, subject) |elem| {
+        return self.walk_thread_type(var r, elem, var active, var cycles, depth + 1);
+    }
+    if self.names.error_union_parts(var r, subject) |parts| {
+        return self.walk_thread_type(var r, parts.success, var active, var cycles, depth + 1);
+    }
+    if self.names.is_buffer_type(subject) {
+        let elem = self.names.buffer_elem(var r, subject);
+        return self.walk_thread_type(var r, elem, var active, var cycles, depth + 1);
+    }
+    if self.is_enum(subject) or self.is_error_set(subject) {
+        return both;
+    }
+    return self.thread_member_props(var r, subject, var active, var cycles, depth);
+}
+
+fn (var self: Engine) thread_container_props(var r: mem::Region, subject: Name, mask: i64, var active: map::Map<i64, bool>, var cycles: i64, depth: i64) -> i64 {
+    let parts = self.names.split_generic(var r, subject) orelse return 0;
+    let args = self.names.split_generic_args(var r, parts.args) orelse return 0;
+    var result = mask;
+    var index = 0;
+    while args.get(index) |arg| {
+        index = index + 1;
+        result = result & self.walk_thread_type(var r, arg, var active, var cycles, depth + 1);
+    }
+    return result;
+}
+
+fn (var self: Engine) thread_member_props(var r: mem::Region, subject: Name, var active: map::Map<i64, bool>, var cycles: i64, depth: i64) -> i64 {
+    var result = tp_transferable() | tp_shareable();
+    let structure = self.struct_index(subject);
+    if structure >= 0 {
+        var count = 0;
+        if self.struct_list.at(structure) |info| {
+            count = info.entries.len();
+        }
+        for 0..count |index| {
+            var member = empty_name();
+            if self.struct_list.at(structure) |entry| {
+                member = entry.entries.get_or_panic(index).typ;
+            }
+            let field = self.substitute_struct_field(var r, subject, member);
+            result = result & self.walk_thread_type(var r, field, var active, var cycles, depth + 1);
+        }
+        return result;
+    }
+    self.ensure_union_instance(var r, subject);
+    let variant_set = self.union_index(subject);
+    if variant_set >= 0 {
+        var count = 0;
+        if self.union_list.at(variant_set) |info| {
+            count = info.entries.len();
+        }
+        for 0..count |index| {
+            var member = empty_name();
+            if self.union_list.at(variant_set) |entry| {
+                member = entry.entries.get_or_panic(index).typ;
+            }
+            if !is_empty(member) {
+                result = result & self.walk_thread_type(var r, member, var active, var cycles, depth + 1);
+            }
+        }
+        return result;
+    }
+    return 0;
+}
+
+fn (var self: Engine) check_thread_builtin(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, form: stdprim::ThreadBuiltin, type_arg: Name, args: ast::ExpressionList, var out: Name) -> bool {
+    var index = 0;
+    while arg_at(tree, args, index) |arg| {
+        index = index + 1;
+        var ignored = empty_name();
+        if self.read_expr(var r, var tree, env, arg, var ignored) {
+            return true;
+        }
+    }
+    out = if form == stdprim::ThreadBuiltin::Join { type_arg } else {
+        self.names.intern(var r, "std::thread::Error!i64")
+    };
+    return false;
+}
+
+fn (var self: Engine) check_thread_method_boundary(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, receiver: Name, method: Name, function: FunctionHandle, args: ast::ExpressionList) -> bool {
+    if !self.names.generic_base_is(receiver, "std::thread::Scope") {
+        return false;
+    }
+    var index = 1;
+    if self.names.is(method, "spawn_with_stack") {
+        index = 2;
+    } else if !self.names.is(method, "spawn") {
+        return false;
+    }
+    let parameter = self.param_at(function, index + 1) orelse return false;
+    let argument = arg_at(tree, args, index) orelse return false;
+    return self.check_thread_transfer(var r, tree, env, argument, parameter.type_name);
+}
+
+fn (var self: Engine) check_thread_function_boundary(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, name: Name, function: FunctionHandle, type_args: Name, args: ast::ExpressionList, sanctioned: bool) -> bool {
+    if self.names.is(name, "std::thread::scope") {
+        let context = type_args;
+        if !self.is_shareable(var r, context) {
+            return self.fail1(var r, tree, ast::zero_span(), "borrow error: thread scope context `%s` is not Shareable", Arg::Str(context));
+        }
+        if !sanctioned {
+            return self.fail0(var r, ast::zero_span(), "borrow error: bind thread scope with `let` or `var`");
+        }
+        return false;
+    }
+    var state_index = 3;
+    if self.names.is(name, "std::thread::spawn_with_stack") {
+        state_index = 4;
+    } else if !self.names.is(name, "std::thread::spawn") {
+        return false;
+    }
+    let types = self.names.split_generic_args(var r, type_args) orelse return false;
+    let result = types.get_or_panic(1);
+    if !self.is_transferable(var r, result) {
+        return self.fail1(var r, tree, ast::zero_span(), "move error: thread result `%s` is not Transferable", Arg::Str(result));
+    }
+    let allocator = arg_at(tree, args, 1) orelse return false;
+    if self.check_thread_allocator(var r, tree, env, allocator) {
+        return true;
+    }
+    let parameter = self.param_at(function, state_index) orelse return false;
+    let state = arg_at(tree, args, state_index) orelse return false;
+    return self.check_thread_transfer(var r, tree, env, state, parameter.type_name);
+}
+
+fn (var self: Engine) check_thread_transfer(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, argument: ast::Expression, subject: Name) -> bool {
+    let span = expression_span(tree, argument);
+    if !self.is_transferable(var r, subject) {
+        return self.fail1(var r, tree, span, "move error: thread state `%s` is not Transferable", Arg::Str(subject));
+    }
+    let provenance = self.compute_expr_region(var r, tree, env, argument, subject);
+    if provenance.depth != 0 {
+        return self.fail1(var r, tree, span, "region escape: value at region depth %d cannot cross into a thread; allocate with Heap or page_allocator", Arg::Int(provenance.depth));
+    }
+    var expression = unwrap_expression_markers(tree, argument);
+    if move_expr(tree, expression) |marked| {
+        expression = marked.value;
+    }
+    if self.direct_field_root(var r, tree, env, expression) |place| {
+        if self.alloc_tied(place.root) {
+            return self.fail0(var r, span, "borrow error: thread state is allocated from a tied allocator");
+        }
+    }
+    if self.thread_storage_needs_origin(var r, subject) and self.thread_storage_unknown(var r, tree, env, expression) {
+        return self.fail0(var r, span, "region escape: thread state requires storage proven independent of caller allocators and regions");
+    }
+    return false;
+}
+
+fn (var self: Engine) check_thread_allocator(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
+    let span = expression_span(tree, expression);
+    if self.thread_storage_unknown(var r, tree, env, expression) {
+        return self.fail0(var r, span, "borrow error: thread allocator must be an unscoped allocator with independent storage");
+    }
+    if self.direct_field_root(var r, tree, env, expression) |place| {
+        if self.has_borrow_targets(place.root) or self.param_rooted_binding(place.root) {
+            return self.fail0(var r, span, "borrow error: thread allocator must be an unscoped allocator with independent storage");
+        }
+    } else if call_expr(tree, expression) |call| {
+        if self.called_user_function(var r, tree, env, call.callee) |called| {
+            if self.call_ties_allocator(tree, called.function, call.args, env) {
+                return self.fail0(var r, span, "borrow error: thread allocator must be an unscoped allocator with independent storage");
+            }
+        }
+        if field_expr(tree, call.callee) |field| {
+            if !field.namespace {
+                if self.direct_field_root(var r, tree, env, field.receiver) |place| {
+                    if self.has_borrow_targets(place.root) or self.param_rooted_binding(place.root) {
+                        return self.fail0(var r, span, "borrow error: thread allocator must be an unscoped allocator with independent storage");
+                    }
+                }
+            }
+        }
+    }
+    let provenance = self.compute_expr_region(var r, tree, env, expression, empty_name());
+    if provenance.depth != 0 {
+        return self.fail0(var r, span, "region escape: thread allocator must have region depth zero");
+    }
+    return false;
+}
+
+fn (var self: Engine) check_thread_handle_deinit(var r: mem::Region, tree: ast::Ast, receiver: Name) -> bool {
+    if !self.names.generic_base_is(receiver, "std::thread::JoinHandle") {
+        return false;
+    }
+    let parts = self.names.split_generic(var r, receiver) orelse return false;
+    if self.value_type_needs_consume(var r, parts.args) {
+        return self.fail1(var r, tree, ast::zero_span(), "move error: JoinHandle result `%s` needs cleanup; use join", Arg::Str(parts.args));
+    }
+    return false;
+}
+
+fn (self: Engine) scope_return(name: Name) -> bool {
+    let text = name_text(self.names, name);
+    let bytes = text.as_bytes();
+    return mem::starts_with(bytes, "std::thread::Scope<") or
+        mem::starts_with(bytes, "std::thread::Error!std::thread::Scope<");
+}
+
+fn (var self: Engine) thread_storage_needs_origin(var r: mem::Region, type_name: Name) -> bool {
+    if self.names.generic_base_is(type_name, "std::thread::JoinHandle") {
+        return false;
+    }
+    let owned = self.names.copy(var r, type_name);
+    let bytes = owned.as_bytes();
+    if stdmeta::thread_type(bytes) == stdmeta::ThreadType::Transfer and
+        !self.names.is(type_name, "std::thread::Pool") {
+        return false;
+    }
+    return self.capability_return(type_name) or self.names.is(type_name, "std::mem::Heap") or
+        self.names.is(type_name, "std::mem::Backing") or self.value_type_needs_consume(var r, type_name);
+}
+
+fn (var self: Engine) note_thread_storage(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, binding: BindingHandle, expression: ast::Expression) -> void {
+    if self.checks_thread_storage and self.thread_storage_needs_origin(var r, self.store.binding_type(binding)) and
+        self.thread_storage_unknown(var r, tree, env, expression) {
+        let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(binding), true);
+    }
+}
+
+fn (var self: Engine) note_thread_call_storage(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr) -> void {
+    if !self.checks_thread_storage {
+        return;
+    }
+    var unknown = false;
+    var index = 0;
+    while arg_at(tree, call.args, index) |arg| {
+        if self.thread_storage_unknown(var r, tree, env, arg) {
+            unknown = true;
+            break;
+        }
+        index = index + 1;
+    }
+    if !unknown {
+        return;
+    }
+    var callee = call.callee;
+    if type_apply_expr(tree, callee) |apply| {
+        callee = apply.callee;
+    }
+    if field_expr(tree, callee) |field| {
+        if !field.namespace {
+            if self.direct_field_root(var r, tree, env, field.receiver) |place| {
+                if self.mutable_place(place.root) and self.thread_storage_needs_origin(var r, self.store.binding_type(place.root)) {
+                    let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(place.root), true);
+                }
+            }
+        }
+    }
+    index = 0;
+    while arg_at(tree, call.args, index) |arg| {
+        index = index + 1;
+        if borrow_prefix(tree, arg) |prefix| {
+            if self.direct_field_root(var r, tree, env, prefix.right) |place| {
+                if self.thread_storage_needs_origin(var r, self.store.binding_type(place.root)) {
+                    let _ = self.unknown_thread_storage.put(var r, self.store.binding_id(place.root), true);
+                }
+            }
+        }
+    }
+}
+
+fn (var self: Engine) thread_storage_unknown(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
+    match tree.expressions.at(expression.node) {
+        Ident(_) => {
+            let value = self.lookup_ident(tree, env, expression) orelse return false;
+            return (self.unknown_thread_storage.get(self.store.binding_id(value)) orelse false) or
+                self.alloc_tied(value) or (self.capability_return(self.store.binding_type(value)) and self.has_borrow_targets(value));
+        },
+        Move(marked) => return self.thread_storage_unknown(var r, tree, env, marked.value),
+        Unsafe(marked) => return self.thread_storage_unknown(var r, tree, env, marked.value),
+        Try(marked) => return self.thread_storage_unknown(var r, tree, env, marked.value),
+        Prefix(prefix) => return self.thread_storage_unknown(var r, tree, env, prefix.right),
+        Field(field) => return !field.namespace and self.thread_storage_unknown(var r, tree, env, field.receiver),
+        Index(index) => return self.thread_storage_unknown(var r, tree, env, index.target),
+        Call(call) => {
+            var callee = call.callee;
+            if type_apply_expr(tree, callee) |apply| {
+                callee = apply.callee;
+            }
+            if field_expr(tree, callee) |field| {
+                if !field.namespace and self.thread_storage_unknown(var r, tree, env, field.receiver) {
+                    return true;
+                }
+            }
+            var index = 0;
+            while arg_at(tree, call.args, index) |arg| {
+                if self.thread_storage_unknown(var r, tree, env, arg) {
+                    return true;
+                }
+                index = index + 1;
+            }
+            return false;
+        },
+        StructLiteral(literal) => {
+            var index = 0;
+            while literal.fields.at(index) |field| {
+                if self.thread_storage_unknown(var r, tree, env, field.value) {
+                    return true;
+                }
+                index = index + 1;
+            }
+            return false;
+        },
+        BufferLiteral(buffer) => {
+            var index = 0;
+            while buffer.elements.get(index) |element| {
+                if self.thread_storage_unknown(var r, tree, env, element) {
+                    return true;
+                }
+                index = index + 1;
+            }
+            return false;
+        },
+        Match(matched) => {
+            if self.thread_storage_unknown(var r, tree, env, matched.value) {
+                return true;
+            }
+            var index = 0;
+            while matched.arms.get(index) |arm| {
+                if self.thread_storage_statement(var r, tree, env, arm.body) {
+                    return true;
+                }
+                index = index + 1;
+            }
+            return false;
+        },
+        If(branch) => {
+            if self.thread_storage_block(var r, tree, env, branch.consequence) {
+                return true;
+            }
+            if branch.alternative |alternative| {
+                return self.thread_storage_block(var r, tree, env, alternative);
+            }
+            return false;
+        },
+        OrelseGuard(guard) => return self.thread_storage_unknown(var r, tree, env, guard.condition),
+        CatchGuard(guard) => return self.thread_storage_unknown(var r, tree, env, guard.condition),
+        _ => return false,
+    }
+}
+
+fn (var self: Engine) thread_storage_block(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, block: ast::Block) -> bool {
+    var index = 0;
+    while block_statement_at(tree, block, index) |statement| {
+        if self.thread_storage_statement(var r, tree, env, statement) {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn (var self: Engine) thread_storage_statement(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement) -> bool {
+    match tree.statements.at(statement.node) {
+        Expr(value) => return self.thread_storage_unknown(var r, tree, env, value.expr),
+        Let(value) => return self.thread_storage_unknown(var r, tree, env, value.value),
+        Assign(value) => return self.thread_storage_unknown(var r, tree, env, value.value),
+        Block(_) => return self.thread_storage_block(var r, tree, env, ast::Block { node: statement.node, location: null }),
+        If(value) => {
+            if self.thread_storage_block(var r, tree, env, value.consequence) {
+                return true;
+            }
+            if value.alternative |alternative| {
+                return self.thread_storage_block(var r, tree, env, alternative);
+            }
+            return false;
+        },
+        _ => return false,
+    }
+}
