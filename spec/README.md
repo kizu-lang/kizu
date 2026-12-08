@@ -60,6 +60,7 @@ trace は checked in なので、example を走らせるのに Lean は要りま
 ```sh
 just spec-table     # std::tls を読んで spec/Tls.lean の block と TLA+ の機械を作り直し、spec-verify を流す
 just spec-verify    # 到達できる全部の状態で TLA+ の性質を TLC で確かめる(tlc か nix が要る)
+just spec-sync      # spec/sync の futex、RwLock、Condvar のモデルと 4 mutant を TLC で確かめる
 just spec-core      # spec/core/kizu_core_v1.tla の全到達状態と 6 mutant を TLC で確かめる(tlc か nix が要る)
 just spec-trace     # lean --run spec/<Name>.lean > examples/fixtures/<name>_trace.json
 just spec-ir        # internal/ir モデルの quint test と性質の探索、compiler/tests/mbt の fixture の再生成

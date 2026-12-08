@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::stdmethod;
 import std::mem;
 
 pub struct ArenaAtSource {
@@ -50,12 +51,12 @@ fn (var self: Engine) check_let_stmt_form(var r: mem::Region, var tree: ast::Ast
     var handled = false;
     match tree.expressions.at(statement.value.node) {
         Call(_) => {
-            var box = self.new_box_borrow();
-            if self.box_borrow_initializer(var r, var tree, env, statement.value, var box, var handled) {
+            var payload = self.new_payload_borrow();
+            if self.payload_borrow_initializer(var r, var tree, env, statement.value, var payload, var handled) {
                 return true;
             }
             if handled {
-                return self.check_box_borrow_let_stmt(var r, var tree, env, statement, box);
+                return self.check_payload_borrow_let_stmt(var r, var tree, env, statement, payload);
             }
             var view = self.new_string_view();
             if self.string_view_initializer(var r, tree, env, statement.value, var view) {
@@ -496,6 +497,7 @@ fn (var self: Engine) returned_borrow_initializer(var r: mem::Region, var tree: 
 fn (var self: Engine) unwrapped_borrow_initializer(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, unwrapped: bool, var returned: ReturnedBorrow, var recognized: bool) -> bool {
     let call = call_expr(tree, expression) orelse return false;
     var receiver: ?ast::Expression = null;
+    var receiver_type = empty_name();
     let called = if self.called_user_function(var r, tree, env, call.callee) |function| {
         function
     } else {
@@ -506,13 +508,17 @@ fn (var self: Engine) unwrapped_borrow_initializer(var r: mem::Region, var tree:
         let place = self.capture_receiver_place(var r, tree, env, field.receiver) orelse return false;
         let method = self.names.intern_text(var r, tree, field.name);
         let function = self.impl_method(place.type_name, method) orelse return false;
-        if !self.has_borrowed_view_method_argument(function) {
+        if !self.names.is_sync_guard(self.return_type_name(function)) and !self.has_borrowed_view_method_argument(function) {
             return false;
         }
         receiver = field.receiver;
+        receiver_type = place.type_name;
         CalledFunction { name: method, function: function }
     };
-    let ret_name = self.return_type_name(called.function);
+    var ret_name = self.return_type_name(called.function);
+    if !is_empty(receiver_type) {
+        ret_name = self.substitute_struct_field(var r, receiver_type, ret_name);
+    }
     var payload = ret_name;
     if unwrapped {
         payload = self.names.after_bang(var r, ret_name);
@@ -531,9 +537,9 @@ fn (var self: Engine) unwrapped_borrow_initializer(var r: mem::Region, var tree:
         elem = ret_name;
     } else if self.tied_struct_return(ret_name) {
         tied_struct = true;
-        let shared = self.scope_return(ret_name);
-        mutable = !self.task_set_return(ret_name) and !shared;
-        allocator_return = self.task_set_return(ret_name) or shared;
+        let scope = self.scope_return(ret_name);
+        mutable = !self.task_set_return(ret_name) and !scope and !self.names.is_sync_guard(ret_name);
+        allocator_return = self.task_set_return(ret_name) or scope;
         elem = self.view_carrier_payload(var r, ret_name);
     } else if self.names.is_view_type(payload) or self.view_capture_struct_type(var r, payload) {
         view_return = true;
@@ -553,7 +559,11 @@ fn (var self: Engine) unwrapped_borrow_initializer(var r: mem::Region, var tree:
     }
     var ignored = empty_name();
     if receiver |_| {
-        if self.read_expr(var r, var tree, env, expression, var ignored) {
+        let saved = self.view_capture_call;
+        self.view_capture_call = expression;
+        let failed = self.read_expr(var r, var tree, env, expression, var ignored);
+        self.view_capture_call = saved;
+        if failed {
             return true;
         }
     } else {
@@ -907,72 +917,71 @@ fn is_view_method_name(tree: ast::Ast, name: ast::Text) -> bool {
         text_equals(tree, name, "as_slice") or text_equals(tree, name, "as_mut_slice");
 }
 
-pub struct BoxBorrow {
+pub struct PayloadBorrow {
     pub target: BindingHandle,
     pub field: Name,
     pub elem: Name,
     pub mutable: bool,
 }
 
-fn (self: Engine) new_box_borrow() -> BoxBorrow {
-    return BoxBorrow { target: self.scratch_binding, field: empty_name(), elem: empty_name(), mutable: false };
+fn (self: Engine) new_payload_borrow() -> PayloadBorrow {
+    return PayloadBorrow { target: self.scratch_binding, field: empty_name(), elem: empty_name(), mutable: false };
 }
 
-fn (var self: Engine) check_box_borrow_let_stmt(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, statement: ast::LetStmt, box: BoxBorrow) -> bool {
-    if box.mutable and !self.store.binding_mutable(box.target) {
-        return self.fail0(var r, ast::zero_span(), "box error: `Box.borrow_mut` requires mutable Box receiver");
+fn (var self: Engine) check_payload_borrow_let_stmt(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, statement: ast::LetStmt, payload: PayloadBorrow) -> bool {
+    if payload.mutable and !self.mutable_place(payload.target) {
+        return self.fail0(var r, ast::zero_span(), "borrow error: mutable payload view requires a mutable receiver");
     }
     if call_expr(tree, statement.value) |call| {
         if field_expr(tree, call.callee) |field| {
             let count = arg_count(tree, call.args);
             if count != 0 {
-                return self.fail2(var r, tree, ast::zero_span(), "box error: `Box.%s` expects 0 args, got %d", Arg::Text(field.name), Arg::Int(count));
+                return self.fail2(var r, tree, ast::zero_span(), "borrow error: `%s` expects 0 args, got %d", Arg::Text(field.name), Arg::Int(count));
             }
         }
     }
-    if self.check_borrow_conflict_for_field(var r, tree, env, box.target, box.field, box.mutable) {
+    if self.check_borrow_conflict_for_field(var r, tree, env, payload.target, payload.field, payload.mutable) {
         return true;
     }
-    self.activate_borrow(var r, box.target, box.field, box.mutable);
+    self.activate_borrow(var r, payload.target, payload.field, payload.mutable);
     let name = self.names.intern_text(var r, tree, statement.name);
-    var value = self.store.new_binding(name, box.elem);
+    var value = self.store.new_binding(name, payload.elem);
     value.borrowed_param = true;
     value.local_borrow = true;
-    value.mut_borrow = box.mutable;
+    value.mut_borrow = payload.mutable;
+    value.mutable = payload.mutable;
     let handle = self.store.retain(var r, value);
-    self.append_borrow_target(var r, handle, BorrowSource { target: box.target, field: box.field });
+    self.append_borrow_target(var r, handle, BorrowSource { target: payload.target, field: payload.field });
     return self.define_retained(var r, env, handle);
 }
 
-fn (var self: Engine) box_borrow_initializer(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, var out: BoxBorrow, var handled: bool) -> bool {
+fn (var self: Engine) payload_borrow_initializer(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, var out: PayloadBorrow, var handled: bool) -> bool {
     handled = false;
     let call = call_expr(tree, expression) orelse return false;
     let field = field_expr(tree, call.callee) orelse return false;
-    if !text_equals(tree, field.name, "borrow") and !text_equals(tree, field.name, "borrow_mut") {
+    if !text_equals(tree, field.name, "borrow") and !text_equals(tree, field.name, "borrow_mut") and !text_equals(tree, field.name, "get_mut") {
         return false;
     }
+    let place = self.capture_receiver_place(var r, tree, env, field.receiver) orelse return false;
+    let generic = self.names.split_generic(var r, place.type_name) orelse return false;
+    let base_text = self.names.copy(var r, generic.base);
+    let base = base_text.as_bytes();
+    let method_name = self.names.intern_text(var r, tree, field.name);
+    let method_text = self.names.copy(var r, method_name);
+    let method = method_text.as_bytes();
+    let view = stdmethod::payload_view(base, method) orelse return false;
     var target = self.new_borrow_target();
     if self.borrow_target(var r, tree, env, field.receiver, var target) {
         return true;
     }
-    var type_name = empty_name();
-    if self.read_expr(var r, var tree, env, field.receiver, var type_name) {
+    var ignored = empty_name();
+    if self.read_expr(var r, var tree, env, field.receiver, var ignored) {
         return true;
-    }
-    let parts = self.names.split_generic(var r, type_name);
-    var elem = empty_name();
-    var is_box = false;
-    if parts |generic| {
-        is_box = same_name(generic.base, self.common.box_base_name);
-        elem = generic.args;
-    }
-    if !is_box {
-        return self.fail1(var r, tree, ast::zero_span(), "box error: `Box.%s` expects Box receiver", Arg::Text(field.name));
     }
     out.target = target.value;
     out.field = target.field;
-    out.elem = elem;
-    out.mutable = text_equals(tree, field.name, "borrow_mut");
+    out.elem = generic.args;
+    out.mutable = view.mutable;
     handled = true;
     return false;
 }
