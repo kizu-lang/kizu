@@ -1,0 +1,149 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::stdmeta;
+import compiler::internal::stdprim;
+import compiler::internal::typ;
+import std::array;
+import std::mem;
+import std::string;
+
+fn (var self: Checker) check_thread_builtin(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, form: stdprim::ThreadBuiltin, type_arg: []u8, args: ast::ExpressionList, var out: Type) -> ?diagnostic::Diagnostic {
+    let spawn = form == stdprim::ThreadBuiltin::Spawn or form == stdprim::ThreadBuiltin::ScopeSpawn;
+    let count = if spawn { 4 } else { 2 };
+    if args.len(tree) != count {
+        return self.checker_error_at(var r, "type error", ast::zero_span(), "invalid thread builtin argument count");
+    }
+    let types = split_args_optional_in(var r, type_arg) orelse
+        return self.checker_error_at(var r, "type error", ast::zero_span(), "invalid thread builtin types");
+    let static_count = if spawn { 2 } else { 1 };
+    if types.len() != static_count {
+        return self.checker_error_at(var r, "type error", ast::zero_span(), "invalid thread builtin type count");
+    }
+    var first_type = empty_type();
+    if types.at(0) |first| {
+        let bytes = first.as_bytes();
+        first_type = self.types.intern(var r, bytes);
+    }
+    var second_type = empty_type();
+    if types.at(1) |second| {
+        let bytes = second.as_bytes();
+        second_type = self.types.intern(var r, bytes);
+    }
+    let allocator = self.types.intern(var r, "Allocator");
+    let integer = self.types.intern(var r, "i64");
+    var entry = empty_type();
+    if spawn {
+        var signature = string::from_bytes(var r, "fn(");
+        if form == stdprim::ThreadBuiltin::ScopeSpawn {
+            self.append_checker_type(var r, var signature, second_type);
+            signature.append_bytes(var r, ", ");
+        }
+        signature.append_bytes(var r, "move ");
+        self.append_checker_type(var r, var signature, first_type);
+        signature.append_bytes(var r, ") -> ");
+        if form == stdprim::ThreadBuiltin::Spawn {
+            self.append_checker_type(var r, var signature, second_type);
+        } else {
+            signature.append_bytes(var r, "void");
+        }
+        let bytes = signature.as_bytes();
+        entry = self.types.intern(var r, bytes);
+    }
+    for 0..count |index| {
+        let arg = args.get_or_panic(tree, index);
+        let want = match form {
+            Spawn => if index == 0 { allocator } else if index == 1 { integer } else if index == 2 { entry } else { first_type },
+            ScopeSpawn => if index < 2 { integer } else if index == 2 { entry } else { first_type },
+            ScopeNew => if index == 0 { allocator } else { first_type },
+            Join => if index == 0 { integer } else { allocator },
+        };
+        var actual = empty_type();
+        if self.check_contextual_expr(var r, var tree, scope, arg, want, var actual) |problem| {
+            return move problem;
+        }
+        if !same_type(actual, want) and !self.return_value_matches_borrow_param(var r, tree, scope, arg, want, actual) {
+            return self.checker_error_at(var r, "type error", ast::zero_span(), "invalid thread builtin argument type");
+        }
+    }
+    out = if form == stdprim::ThreadBuiltin::Join { first_type } else { self.types.intern(var r, "std::thread::Error!i64") };
+    return null;
+}
+
+fn (var self: Checker) thread_type_query(var r: mem::Region, tree: ast::Ast, subject: Type, share: bool) -> bool {
+    var active = array::new<Type>(var r);
+    return self.thread_type_walk(var r, tree, subject, share, var active);
+}
+
+fn (var self: Checker) thread_type_walk(var r: mem::Region, tree: ast::Ast, subject: Type, share: bool, var active: array::Array<Type>) -> bool {
+    var index = 0;
+    while active.get(index) |item| {
+        if same_type(item, subject) {
+            return true;
+        }
+        index = index + 1;
+    }
+    if active.len() >= 128 {
+        return false;
+    }
+    active.push(var r, subject);
+    let allowed = self.thread_type_children(var r, tree, subject, share, var active);
+    let _ = active.pop();
+    return allowed;
+}
+
+fn (var self: Checker) thread_type_children(var r: mem::Region, tree: ast::Ast, subject: Type, share: bool, var active: array::Array<Type>) -> bool {
+    let text = self.types.copy_text(var r, subject);
+    let name = text.as_bytes();
+    var components = array::new<string::String>(var r);
+    match stdmeta::thread_type_step(var r, name, share, var components) {
+        Allow => return true,
+        Reject => return false,
+        Components => {
+            var index = 0;
+            while components.at(index) |component| {
+                let bytes = component.as_bytes();
+                let child = self.types.intern(var r, bytes);
+                if !self.thread_type_walk(var r, tree, child, share, var active) {
+                    return false;
+                }
+                index = index + 1;
+            }
+            return true;
+        },
+        Members => {},
+    }
+    if self.metadata.enums_by_name.contains(name) or self.metadata.error_sets_by_name.contains(name) {
+        return true;
+    }
+    if self.union_for_type(var r, subject) |handle| {
+        let count = self.union_variant_count(handle);
+        for 0..count |index| {
+            if self.copy_union_variant(var r, handle, index) |variant| {
+                if !same_type(variant.payload, empty_type()) and !self.thread_type_walk(var r, tree, variant.payload, share, var active) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+    let base = if typ::split_apply(name) |applied| { applied.base } else { name };
+    let handle = self.metadata.structs.get(base) orelse return false;
+    match tree.declarations.at(handle.node) {
+        Struct(declaration) => {
+            var index = 0;
+            while declaration.fields.at(index) |field| {
+                index = index + 1;
+                match self.resolve_applied_field(var r, tree, name, declaration.type_params, field) {
+                    Value(child) => {
+                        if !self.thread_type_walk(var r, tree, child, share, var active) {
+                            return false;
+                        }
+                    },
+                    Issue(_) => return false,
+                }
+            }
+            return true;
+        },
+        _ => return false,
+    }
+}

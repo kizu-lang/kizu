@@ -59,6 +59,7 @@ kizu-lint target="compiler": stage1
             compiler/runtime/spawn.kizu compiler/runtime/net.kizu compiler/runtime/net_poller.kizu \
             compiler/runtime/net_child.kizu compiler/runtime/concurrency.kizu \
             compiler/runtime/tasks.kizu compiler/runtime/thread_pool.kizu \
+            compiler/runtime/thread_spawn.kizu \
             "compiler/runtime/$platform.kizu" "compiler/runtime/net_$platform.kizu" > "$runtime/$platform.kizu"
         case "$platform" in
             darwin)
