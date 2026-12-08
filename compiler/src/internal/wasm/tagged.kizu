@@ -148,11 +148,22 @@ fn (var self: Emitter) write_optional_null(
 ) -> ?diagnostic::Diagnostic {
     let result_text = ir::name_text(module.names, node.result.type_name);
     let result_type = result_text.as_bytes();
-    if typ::optional_elem(result_type) |_| {
+    if typ::optional_elem(result_type) |elem| {
         if node.args.len() == 0 {
             if self.is_option_local(node.result.name) {
                 let absent = self.names.intern(var r, "(i32.const 0)");
                 self.write_option_locals(var r, module, node.result, absent, empty_sym());
+                return null;
+            }
+            if self.is_mv_local(node.result.name) {
+                let retained = ir::name_text(module.names, node.result.name);
+                let bytes = retained.as_bytes();
+                let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+                let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+                let zero = self.mv_zero_expr(var r, wasm_type_bytes(module, elem));
+                self.line1(var r, "            (local.set %s (i32.const 0))", Arg::Str(mv0));
+                self.line2(var r, "            (local.set %s %s)", Arg::Str(mv1), Arg::Str(zero));
+                self.set_mv_value(var r, module, node.result, mv0, mv1);
                 return null;
             }
             return self.write_tagged_result(var r, module, node.result, 0);
@@ -192,8 +203,22 @@ fn (var self: Emitter) write_optional_some(
                     self.write_option_locals(var r, module, node.result, present, payload.expr);
                     return null;
                 }
+                if self.is_mv_local(node.result.name) {
+                    let retained = ir::name_text(module.names, node.result.name);
+                    let bytes = retained.as_bytes();
+                    let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+                    let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+                    let payload = self.value_of(var r, module, value);
+                    self.line1(var r, "            (local.set %s (i32.const 1))", Arg::Str(mv0));
+                    self.line2(var r, "            (local.set %s %s)", Arg::Str(mv1), Arg::Str(payload.expr));
+                    self.set_mv_value(var r, module, node.result, mv0, mv1);
+                    return null;
+                }
                 if self.write_tagged_result(var r, module, node.result, 1) |failed| {
                     return move failed;
+                }
+                if self.has_destination(value.name) {
+                    return null;
                 }
                 let slot = self.result_slot(var r, module, node.result) orelse
                     return self.fail0(var r, "wasm error: no frame slot for tagged result");
@@ -234,6 +259,11 @@ fn (var self: Emitter) write_optional_value(
                 if !is_empty_sym(info.payload) {
                     let payload = self.local_get_expr(var r, info.payload);
                     return self.write_scalar_result(var r, module, node.result, payload);
+                }
+                if self.is_place_alias(node.result.name) {
+                    let address = self.address_at(var r, info.expr, offset);
+                    self.set_value(var r, module, node.result, address);
+                    return null;
                 }
                 return self.write_load_value(var r, module, node.result, info.expr, offset);
             },
@@ -278,6 +308,16 @@ fn (var self: Emitter) write_error_ok(
         if node.args.len() != 0 {
             return self.fail0(var r, "wasm error: error.ok !void expects 0 args");
         }
+        if self.is_mv_local(node.result.name) {
+            let retained = ir::name_text(module.names, node.result.name);
+            let bytes = retained.as_bytes();
+            let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+            let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+            self.line1(var r, "            (local.set %s (i32.const 1))", Arg::Str(mv0));
+            self.line1(var r, "            (local.set %s (i64.const 0))", Arg::Str(mv1));
+            self.set_mv_value(var r, module, node.result, mv0, mv1);
+            return null;
+        }
         return self.write_tagged_result(var r, module, node.result, 1);
     }
     if node.args.len() != 1 {
@@ -298,8 +338,23 @@ fn (var self: Emitter) write_error_ok(
     match offset_outcome {
         Error(failed) => return move failed,
         Offset(offset) => {
+            if self.is_mv_local(node.result.name) {
+                let retained = ir::name_text(module.names, node.result.name);
+                let bytes = retained.as_bytes();
+                let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+                let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+                let info = self.value_of(var r, module, value);
+                let packed = self.pack_scalar_to_i64(var r, info.expr, wasm_type(module, value.type_name));
+                self.line1(var r, "            (local.set %s (i32.const 1))", Arg::Str(mv0));
+                self.line2(var r, "            (local.set %s %s)", Arg::Str(mv1), Arg::Str(packed));
+                self.set_mv_value(var r, module, node.result, mv0, mv1);
+                return null;
+            }
             if self.write_tagged_result(var r, module, node.result, 1) |failed| {
                 return move failed;
+            }
+            if self.has_destination(value.name) {
+                return null;
             }
             let slot = self.result_slot(var r, module, node.result) orelse
                 return self.fail0(var r, "wasm error: no frame slot for tagged result");
@@ -347,18 +402,24 @@ fn (var self: Emitter) write_error_error(
     match offset_outcome {
         Error(failed) => return move failed,
         Offset(offset) => {
+            if self.is_mv_local(node.result.name) {
+                let retained = ir::name_text(module.names, node.result.name);
+                let bytes = retained.as_bytes();
+                let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+                let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+                let info = self.value_of(var r, module, value);
+                self.line1(var r, "            (local.set %s (i32.const 0))", Arg::Str(mv0));
+                self.line2(var r, "            (local.set %s %s)", Arg::Str(mv1), Arg::Str(info.expr));
+                self.set_mv_value(var r, module, node.result, mv0, mv1);
+                return null;
+            }
             if self.write_tagged_result(var r, module, node.result, 0) |failed| {
                 return move failed;
             }
             let slot = self.result_slot(var r, module, node.result) orelse
                 return self.fail0(var r, "wasm error: no frame slot for tagged result");
-            let address = self.address_at(var r, slot, offset);
             let info = self.value_of(var r, module, value);
-            self.line2(var r,
-                "            (i64.store %s %s)",
-                Arg::Str(address),
-                Arg::Str(info.expr)
-            );
+            self.write_mem_store(var r, "            ", "i64.store", slot, offset, info.expr);
             return null;
         },
     }
@@ -400,6 +461,16 @@ fn (var self: Emitter) write_error_value(
         Error(failed) => return move failed,
         Offset(offset) => {
             let info = self.value_of(var r, module, source);
+            if !is_empty_sym(info.flag) and info.code < 0 {
+                let raw = self.local_get_expr(var r, info.payload);
+                let unpacked = self.unpack_scalar_from_i64(var r, raw, wasm_type(module, node.result.type_name));
+                return self.write_scalar_result(var r, module, node.result, unpacked);
+            }
+            if self.is_place_alias(node.result.name) {
+                let address = self.address_at(var r, info.expr, offset);
+                self.set_value(var r, module, node.result, address);
+                return null;
+            }
             return self.write_load_value(var r, module, node.result, info.expr, offset);
         },
     }
@@ -431,6 +502,10 @@ fn (var self: Emitter) write_error_code(
     }
     let flagged = self.value_of(var r, module, source);
     if !is_empty_sym(flagged.flag) {
+        if flagged.code < 0 {
+            let code_expr = self.local_get_expr(var r, flagged.payload);
+            return self.write_scalar_result(var r, module, node.result, code_expr);
+        }
         let code = self.error_code_expr(var r, flagged.code);
         self.set_value(var r, module, node.result, code);
         return null;
@@ -441,6 +516,16 @@ fn (var self: Emitter) write_error_code(
         Error(failed) => return move failed,
         Offset(offset) => {
             let info = self.value_of(var r, module, source);
+            if !is_empty_sym(info.flag) and info.code < 0 {
+                let raw = self.local_get_expr(var r, info.payload);
+                let unpacked = self.unpack_scalar_from_i64(var r, raw, wasm_type(module, node.result.type_name));
+                return self.write_scalar_result(var r, module, node.result, unpacked);
+            }
+            if self.is_place_alias(node.result.name) {
+                let address = self.address_at(var r, info.expr, offset);
+                self.set_value(var r, module, node.result, address);
+                return null;
+            }
             return self.write_load_value(var r, module, node.result, info.expr, offset);
         },
     }
@@ -490,10 +575,11 @@ fn (var self: Emitter) write_tagged_has(
         self.set_value(var r, module, node.result, flag_local);
         return null;
     }
+    let tag_load = self.mem_load_expr(var r, "i64.load", info.expr, 0);
     self.line2(var r,
-        "            (local.set %s (i64.ne (i64.load %s) (i64.const 0)))",
+        "            (local.set %s (i64.ne %s (i64.const 0)))",
         Arg::Str(symbol),
-        Arg::Str(info.expr)
+        Arg::Str(tag_load)
     );
     let local = self.local_expr(var r, bytes);
     self.set_value(var r, module, node.result, local);
@@ -683,11 +769,8 @@ fn (var self: Emitter) write_tagged_result(
 ) -> ?diagnostic::Diagnostic {
     let slot = self.result_slot(var r, module, result) orelse
         return self.fail0(var r, "wasm error: no frame slot for tagged result");
-    self.line2(var r,
-        "            (i64.store %s (i64.const %d))",
-        Arg::Str(slot),
-        Arg::Int(tag)
-    );
+    let tag_expr = self.error_code_expr(var r, tag);
+    self.write_mem_store(var r, "            ", "i64.store", slot, 0, tag_expr);
     self.set_value(var r, module, result, slot);
     return null;
 }
@@ -742,13 +825,11 @@ fn (var self: Emitter) write_error_try(
                 Error(failed) => return move failed,
                 Offset(target_offset) => {
                     let info = self.value_of(var r, module, source);
-                    let result_expr = self.names.intern(var r, "(local.get $__kizu_result)");
-                    let target_address = self.address_at(var r, result_expr, target_offset);
-                    let source_address = self.address_at(var r, info.expr, source_offset);
                     if is_empty_sym(info.flag) {
+                        let tag_load = self.mem_load_expr(var r, "i64.load", info.expr, 0);
                         self.line1(var r,
-                            "            (if (i64.eq (i64.load %s) (i64.const 0))",
-                            Arg::Str(info.expr)
+                            "            (if (i64.eq %s (i64.const 0))",
+                            Arg::Str(tag_load)
                         );
                     } else {
                         self.line1(var r, "            (if (i32.eqz (local.get %s))", Arg::Str(info.flag));
@@ -764,25 +845,36 @@ fn (var self: Emitter) write_error_try(
                             return move failed;
                         }
                     }
-                    self.line(var r,
-                        "                (i64.store (local.get $__kizu_result) (i64.const 0))"
-                    );
+                    var err_expr = empty_sym();
                     if is_empty_sym(info.flag) {
-                        self.line2(var r,
-                            "                (i64.store %s (i64.load %s))",
-                            Arg::Str(target_address),
-                            Arg::Str(source_address)
-                        );
+                        err_expr = self.mem_load_expr(var r, "i64.load", info.expr, source_offset);
+                    } else if info.code < 0 {
+                        err_expr = self.local_get_expr(var r, info.payload);
                     } else {
-                        self.line2(var r,
-                            "                (i64.store %s (i64.const %d))",
-                            Arg::Str(target_address),
-                            Arg::Int(info.code)
-                        );
+                        err_expr = self.error_code_expr(var r, info.code);
                     }
-                    self.restore_frame(var r);
-                    self.line(var r, "                (br $exit)))");
+                    if self.current_multi_value {
+                        self.restore_frame(var r);
+                        self.line1(var r, "                (return (i32.const 0) %s)))", Arg::Str(err_expr));
+                    } else {
+                        let result_expr = self.names.intern(var r, "(local.get $__kizu_result)");
+                        let zero = self.names.intern(var r, "(i64.const 0)");
+                        self.write_mem_store(var r, "                ", "i64.store", result_expr, 0, zero);
+                        self.write_mem_store(var r, "                ", "i64.store", result_expr, target_offset, err_expr);
+                        self.restore_frame(var r);
+                        self.line(var r, "                (br $exit)))");
+                    }
                     if mem::equal_bytes(success, "void") {
+                        return null;
+                    }
+                    if !is_empty_sym(info.flag) and info.code < 0 {
+                        let raw = self.local_get_expr(var r, info.payload);
+                        let unpacked = self.unpack_scalar_from_i64(var r, raw, wasm_type(module, node.result.type_name));
+                        return self.write_scalar_result(var r, module, node.result, unpacked);
+                    }
+                    if self.is_place_alias(node.result.name) {
+                        let address = self.address_at(var r, info.expr, source_offset);
+                        self.set_value(var r, module, node.result, address);
                         return null;
                     }
                     return self.write_load_value(var r,

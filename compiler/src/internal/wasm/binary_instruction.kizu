@@ -194,6 +194,9 @@ fn (self: BinaryModule) encode_named_instruction(
     if mem::equal_bytes(op, "br_if") {
         return self.encode_branch(var r, syntax, input, var state, var out, node, true);
     }
+    if mem::equal_bytes(op, "br_table") {
+        return self.encode_br_table(var r, syntax, input, var state, var out, node);
+    }
     if mem::equal_bytes(op, "call") {
         return self.encode_call(var r, syntax, input, var state, var out, node);
     }
@@ -299,9 +302,12 @@ fn (self: BinaryModule) encode_block(
             }
         }
     }
-    let block_type = self.block_type(syntax, input, node, var position) orelse return false;
+    var block_type_bytes = string::new(var r);
+    if !self.append_block_type(var r, syntax, input, node, var position, var block_type_bytes) {
+        return false;
+    }
     out.append_byte(var r, cast<u8>(opcode));
-    out.append_byte(var r, block_type);
+    out.append_string(var r, block_type_bytes);
     state.labels.push(var r, BinaryLabel { name: label });
     let encoded = self.encode_sequence(var r, syntax, input, var state, var out, node, position);
     let _ = state.labels.pop_or_panic();
@@ -322,7 +328,10 @@ fn (self: BinaryModule) encode_if(
 ) -> bool {
     let count = wasm_list_len(syntax, node) orelse return false;
     var position = 1;
-    let block_type = self.block_type(syntax, input, node, var position) orelse return false;
+    var block_type_bytes = string::new(var r);
+    if !self.append_block_type(var r, syntax, input, node, var position, var block_type_bytes) {
+        return false;
+    }
     if position + 1 >= count {
         return false;
     }
@@ -335,7 +344,7 @@ fn (self: BinaryModule) encode_if(
         return false;
     }
     out.append_byte(var r, 4);
-    out.append_byte(var r, block_type);
+    out.append_string(var r, block_type_bytes);
     state.labels.push(var r, BinaryLabel { name: null });
     var encoded = self.encode_instruction(var r, syntax, input, var state, var out, then_node);
     if encoded and count == position + 3 {
@@ -359,27 +368,78 @@ fn (self: BinaryModule) encode_if(
     return true;
 }
 
-fn (self: BinaryModule) block_type(
+fn (self: BinaryModule) append_block_type(
+    var r: mem::Region,
     syntax: WasmModule,
     input: []u8,
     parent: arena::Handle<WasmNode>,
-    var position: i64
-) -> ?u8 {
-    let count = wasm_list_len(syntax, parent) orelse return null;
+    var position: i64,
+    var out: string::String
+) -> bool {
+    let count = wasm_list_len(syntax, parent) orelse return false;
     if position >= count {
-        return 64;
+        out.append_byte(var r, 64);
+        return true;
     }
-    let candidate = wasm_list_get(syntax, parent, position) orelse return null;
+    let candidate = wasm_list_get(syntax, parent, position) orelse return false;
+    if wasm_list_head_is(syntax, input, candidate, "type") {
+        if !wasm_list_has_len(syntax, candidate, 2) {
+            return false;
+        }
+        let type_node = wasm_list_get(syntax, candidate, 1) orelse return false;
+        let index = self.type_index(syntax, input, type_node) orelse return false;
+        wasm_append_i64(var r, var out, index);
+        position = position + 1;
+        return true;
+    }
     if !wasm_list_head_is(syntax, input, candidate, "result") {
-        return 64;
+        out.append_byte(var r, 64);
+        return true;
     }
     if !wasm_list_has_len(syntax, candidate, 2) {
-        return null;
+        return false;
     }
-    let type_node = wasm_list_get(syntax, candidate, 1) orelse return null;
-    let type_code = self.value_type(syntax, input, type_node) orelse return null;
+    let type_node = wasm_list_get(syntax, candidate, 1) orelse return false;
+    let type_code = self.value_type(syntax, input, type_node) orelse return false;
+    out.append_byte(var r, type_code);
     position = position + 1;
-    return type_code;
+    return true;
+}
+
+fn (self: BinaryModule) encode_br_table(
+    var r: mem::Region,
+    syntax: WasmModule,
+    input: []u8,
+    var state: BinaryInstructionState,
+    var out: string::String,
+    node: arena::Handle<WasmNode>
+) -> bool {
+    let count = wasm_list_len(syntax, node) orelse return false;
+    if count < 2 {
+        return false;
+    }
+    let last = wasm_list_get(syntax, node, count - 1) orelse return false;
+    var label_end = count;
+    if wasm_node_text(syntax, input, last) |_| {} else {
+        if !self.encode_instruction(var r, syntax, input, var state, var out, last) {
+            return false;
+        }
+        label_end = count - 1;
+    }
+    if label_end < 2 {
+        return false;
+    }
+    let table_len = label_end - 2;
+    out.append_byte(var r, 14);
+    wasm_append_u32(var r, var out, table_len);
+    var index = 1;
+    while index < label_end {
+        let label = wasm_list_get(syntax, node, index) orelse return false;
+        let depth = self.label_depth(syntax, input, state, label) orelse return false;
+        wasm_append_u32(var r, var out, depth);
+        index = index + 1;
+    }
+    return true;
 }
 
 fn (self: BinaryModule) encode_branch(
@@ -475,18 +535,18 @@ fn (self: BinaryModule) encode_local(
     op: []u8
 ) -> bool {
     let get = mem::equal_bytes(op, "local.get");
-    var want = 3;
+    let count = wasm_list_len(syntax, node) orelse return false;
     if get {
-        want = 2;
-    }
-    if !wasm_list_has_len(syntax, node, want) {
-        return false;
-    }
-    if !get {
+        if count != 2 {
+            return false;
+        }
+    } else if count == 3 {
         let value = wasm_list_get(syntax, node, 2) orelse return false;
         if !self.encode_instruction(var r, syntax, input, var state, var out, value) {
             return false;
         }
+    } else if count != 2 {
+        return false;
     }
     let local_node = wasm_list_get(syntax, node, 1) orelse return false;
     let local_index = self.local_index(syntax, input, state, local_node) orelse return false;
@@ -613,14 +673,14 @@ fn wasm_float_bits(var r: mem::Region, text: []u8, narrow: bool) -> ?u64 {
     return float::bits(value);
 }
 
-fn (self: BinaryModule) encode_memory(
-    var r: mem::Region,
+fn (self: BinaryModule) parse_memarg(
     syntax: WasmModule,
     input: []u8,
-    var state: BinaryInstructionState,
-    var out: string::String,
     node: arena::Handle<WasmNode>,
-    memory: BinaryMemoryInstruction
+    natural_alignment: i64,
+    var alignment_out: i64,
+    var offset_out: i64,
+    var operand_out: i64
 ) -> bool {
     var offset = -1;
     var alignment = -1;
@@ -631,7 +691,7 @@ fn (self: BinaryModule) encode_memory(
                 offset = wasm_parse_u32(text[7..mem::len(text)]) orelse return false;
             } else if mem::starts_with(text, "align=") and alignment < 0 {
                 let bytes = wasm_parse_u32(text[6..mem::len(text)]) orelse return false;
-                if bytes == 0 or (bytes & (bytes - 1)) != 0 or bytes > (1 << memory.alignment) {
+                if bytes == 0 or (bytes & (bytes - 1)) != 0 or bytes > (1 << natural_alignment) {
                     return false;
                 }
                 var log = 0;
@@ -647,12 +707,33 @@ fn (self: BinaryModule) encode_memory(
         }
         break;
     }
+    alignment_out = if alignment < 0 { natural_alignment } else { alignment };
+    offset_out = if offset < 0 { 0 } else { offset };
+    operand_out = operand;
+    return true;
+}
+
+fn (self: BinaryModule) encode_memory(
+    var r: mem::Region,
+    syntax: WasmModule,
+    input: []u8,
+    var state: BinaryInstructionState,
+    var out: string::String,
+    node: arena::Handle<WasmNode>,
+    memory: BinaryMemoryInstruction
+) -> bool {
+    var alignment = 0;
+    var offset = 0;
+    var operand = 1;
+    if !self.parse_memarg(syntax, input, node, memory.alignment, var alignment, var offset, var operand) {
+        return false;
+    }
     if !self.encode_sequence(var r, syntax, input, var state, var out, node, operand) {
         return false;
     }
     out.append_byte(var r, cast<u8>(memory.opcode));
-    wasm_append_u32(var r, var out, if alignment < 0 { memory.alignment } else { alignment });
-    wasm_append_u32(var r, var out, if offset < 0 { 0 } else { offset });
+    wasm_append_u32(var r, var out, alignment);
+    wasm_append_u32(var r, var out, offset);
     return true;
 }
 
@@ -665,7 +746,13 @@ fn (self: BinaryModule) encode_vector_memory(
     node: arena::Handle<WasmNode>,
     op: []u8
 ) -> bool {
-    if !self.encode_sequence(var r, syntax, input, var state, var out, node, 1) {
+    var alignment = 0;
+    var offset = 0;
+    var operand = 1;
+    if !self.parse_memarg(syntax, input, node, 4, var alignment, var offset, var operand) {
+        return false;
+    }
+    if !self.encode_sequence(var r, syntax, input, var state, var out, node, operand) {
         return false;
     }
     out.append_byte(var r, 253);
@@ -674,8 +761,8 @@ fn (self: BinaryModule) encode_vector_memory(
     } else {
         wasm_append_u32(var r, var out, 0);
     }
-    wasm_append_u32(var r, var out, 4);
-    wasm_append_u32(var r, var out, 0);
+    wasm_append_u32(var r, var out, alignment);
+    wasm_append_u32(var r, var out, offset);
     return true;
 }
 

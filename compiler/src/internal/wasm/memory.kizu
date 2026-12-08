@@ -4,7 +4,89 @@ import compiler::internal::typ;
 import std::mem;
 import std::string;
 
-fn (var self: Emitter) address_at(var r: mem::Region, base: Sym, offset: i64) -> Sym {
+struct MemArg {
+    base: Sym,
+    offset: i64,
+}
+
+fn wasm_const_i32_bytes(bytes: []u8) -> ?i64 {
+    let length = mem::len(bytes);
+    if length < 13 or !mem::starts_with(bytes, "(i32.const ") or bytes[length - 1] != ')' {
+        return null;
+    }
+    return wasm_parse_i64(bytes[11..length - 1]);
+}
+
+fn wasm_const_i64_bytes(bytes: []u8) -> ?i64 {
+    let length = mem::len(bytes);
+    if length < 13 or !mem::starts_with(bytes, "(i64.const ") or bytes[length - 1] != ')' {
+        return null;
+    }
+    return wasm_parse_i64(bytes[11..length - 1]);
+}
+
+fn (self: Emitter) const_i64_sym(var r: mem::Region, expr: Sym) -> ?i64 {
+    var result: ?i64 = null;
+    region scratch(r) {
+        let copied = self.names.copy(var scratch, expr);
+        let bytes = copied.as_bytes();
+        result = wasm_const_i64_bytes(bytes);
+    }
+    return result;
+}
+
+fn (var self: Emitter) split_const_offset(var r: mem::Region, expr: Sym, extra: i64) -> MemArg {
+    if extra < 0 {
+        return MemArg { base: self.address_at_raw(var r, expr, extra), offset: 0 };
+    }
+    var cur = expr;
+    var total = extra;
+    while true {
+        var peeled = false;
+        var next_base = cur;
+        region scratch(r) {
+            let copied = self.names.copy(var scratch, cur);
+            let bytes = copied.as_bytes();
+            let length = mem::len(bytes);
+            if length > 22 and mem::starts_with(bytes, "(i32.add ") and bytes[length - 1] == ')' {
+                var pos = 9;
+                if bytes[pos] == '(' {
+                    var depth = 1;
+                    pos = pos + 1;
+                    while pos < length - 1 and depth > 0 {
+                        if bytes[pos] == '(' {
+                            depth = depth + 1;
+                        } else if bytes[pos] == ')' {
+                            depth = depth - 1;
+                        }
+                        pos = pos + 1;
+                    }
+                } else {
+                    while pos < length - 1 and bytes[pos] != ' ' {
+                        pos = pos + 1;
+                    }
+                }
+                if pos > 9 and pos + 1 < length - 1 and bytes[pos] == ' ' {
+                    let second = bytes[pos + 1..length - 1];
+                    if wasm_const_i32_bytes(second) |k| {
+                        if k >= 0 and total <= 2147483647 - k {
+                            total = total + k;
+                            next_base = self.names.intern(var r, bytes[9..pos]);
+                            peeled = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !peeled {
+            break;
+        }
+        cur = next_base;
+    }
+    return MemArg { base: cur, offset: total };
+}
+
+fn (var self: Emitter) address_at_raw(var r: mem::Region, base: Sym, offset: i64) -> Sym {
     if offset == 0 {
         return base;
     }
@@ -16,6 +98,70 @@ fn (var self: Emitter) address_at(var r: mem::Region, base: Sym, offset: i64) ->
     return self.names.intern_owned(var r, move out);
 }
 
+fn (var self: Emitter) address_at(var r: mem::Region, base: Sym, offset: i64) -> Sym {
+    if offset == 0 {
+        return base;
+    }
+    if offset < 0 {
+        return self.address_at_raw(var r, base, offset);
+    }
+    let folded = self.split_const_offset(var r, base, offset);
+    var combined_const: ?i64 = null;
+    region scratch(r) {
+        let copied = self.names.copy(var scratch, folded.base);
+        let bytes = copied.as_bytes();
+        if wasm_const_i32_bytes(bytes) |base_const| {
+            if base_const >= 0 and base_const <= 2147483647 - folded.offset {
+                combined_const = base_const + folded.offset;
+            }
+        }
+    }
+    if combined_const |total| {
+        return self.offset_expr(var r, total);
+    }
+    return self.address_at_raw(var r, folded.base, folded.offset);
+}
+
+fn (var self: Emitter) mem_load_expr(var r: mem::Region, op: []u8, base: Sym, offset: i64) -> Sym {
+    let arg = self.split_const_offset(var r, base, offset);
+    var loaded = string::from_bytes(var r, "(");
+    loaded.append_bytes(var r, op);
+    if arg.offset > 0 {
+        loaded.append_bytes(var r, " offset=");
+        append_i64(var r, var loaded, arg.offset);
+    }
+    loaded.append_byte(var r, ' ');
+    self.names.append_to(var r, var loaded, arg.base);
+    loaded.append_byte(var r, ')');
+    return self.names.intern_owned(var r, move loaded);
+}
+
+fn (var self: Emitter) write_mem_store(
+    var r: mem::Region,
+    indent: []u8,
+    op: []u8,
+    base: Sym,
+    offset: i64,
+    value: Sym
+) -> void {
+    let arg = self.split_const_offset(var r, base, offset);
+    var line = string::from_bytes(var r, indent);
+    line.append_byte(var r, '(');
+    line.append_bytes(var r, op);
+    if arg.offset > 0 {
+        line.append_bytes(var r, " offset=");
+        append_i64(var r, var line, arg.offset);
+    }
+    line.append_byte(var r, ' ');
+    self.names.append_to(var r, var line, arg.base);
+    line.append_byte(var r, ' ');
+    self.names.append_to(var r, var line, value);
+    line.append_byte(var r, ')');
+    let line_bytes = line.as_bytes();
+    self.line(var r, line_bytes);
+    return;
+}
+
 fn (var self: Emitter) write_store_value(
     var r: mem::Region,
     module: ir::Module,
@@ -24,8 +170,8 @@ fn (var self: Emitter) write_store_value(
     typ: ir::Name,
     value: ValueInfo
 ) -> ?diagnostic::Diagnostic {
-    let address = self.address_at(var r, base, offset);
     if self.is_memory_type(var r, module, typ) {
+        let address = self.address_at(var r, base, offset);
         if same_sym(address, value.expr) {
             return null;
         }
@@ -39,9 +185,7 @@ fn (var self: Emitter) write_store_value(
         }
     }
     if wasm_store_op(module, typ) |op| {
-        let owned_op = self.names.intern(var r, op);
-        self.line3(var r, "            (%s %s %s)",
-            Arg::Str(owned_op), Arg::Str(address), Arg::Str(value.expr));
+        self.write_mem_store(var r, "            ", op, base, offset, value.expr);
         return null;
     }
     let type_name = self.own(var r, module, typ);
@@ -71,13 +215,7 @@ fn (var self: Emitter) write_load_value(
         return self.fail0(var r, "wasm error: no frame slot for aggregate load");
     }
     if wasm_load_op(module, result.type_name) |op| {
-        let address = self.address_at(var r, base, offset);
-        var loaded = string::from_bytes(var r, "(");
-        loaded.append_bytes(var r, op);
-        loaded.append_byte(var r, ' ');
-        self.names.append_to(var r, var loaded, address);
-        loaded.append_byte(var r, ')');
-        let expr = self.names.intern_owned(var r, move loaded);
+        let expr = self.mem_load_expr(var r, op, base, offset);
         let retained = ir::name_text(module.names, result.name);
         let bytes = retained.as_bytes();
         let symbol = self.symbol_name_of(var r, bytes);
@@ -105,10 +243,8 @@ fn (var self: Emitter) write_memory_copy(var r: mem::Region, dst: Sym, src: Sym,
     var offset = 0;
     while offset < size {
         let chunk = copy_chunk(size - offset);
-        let target = self.address_at(var r, dst, offset);
-        let source = self.address_at(var r, src, offset);
-        self.line4(var r, "            (%s %s (%s %s))",
-            Arg::Lit(chunk.store), Arg::Str(target), Arg::Lit(chunk.load), Arg::Str(source));
+        let loaded = self.mem_load_expr(var r, chunk.load, src, offset);
+        self.write_mem_store(var r, "            ", chunk.store, dst, offset, loaded);
         offset = offset + chunk.width;
     }
     return;
@@ -125,12 +261,12 @@ fn (var self: Emitter) write_memory_zero(var r: mem::Region, dst: Sym, size: i64
     var offset = 0;
     while offset < size {
         let chunk = copy_chunk(size - offset);
-        let target = self.address_at(var r, dst, offset);
-        var zero: []u8 = "(i64.const 0)";
+        var zero_bytes: []u8 = "(i64.const 0)";
         if chunk.width < 8 {
-            zero = "(i32.const 0)";
+            zero_bytes = "(i32.const 0)";
         }
-        self.line3(var r, "            (%s %s %s)", Arg::Lit(chunk.store), Arg::Str(target), Arg::Lit(zero));
+        let zero = self.names.intern(var r, zero_bytes);
+        self.write_mem_store(var r, "            ", chunk.store, dst, offset, zero);
         offset = offset + chunk.width;
     }
     return;
@@ -338,6 +474,55 @@ fn wasm_load_op_bytes(module: ir::Module, typ: []u8) -> ?[]u8 {
     if is_wasm_reference_type(typ) or is_wasm_raw_pointer_type(typ) or
         is_wasm_nullable_pointer_type(typ) or is_wasm_function_pointer_type(typ) or is_box_wasm_type(typ) {
         return "i32.load";
+    }
+    return null;
+}
+
+fn wasm_store_op_bytes(module: ir::Module, typ: []u8) -> ?[]u8 {
+    if module.enums.at(typ) |declared| {
+        let size = wasm_enum_size(declared.tags.len());
+        if size == 1 {
+            return "i64.store8";
+        }
+        if size == 2 {
+            return "i64.store16";
+        }
+        return "i64.store32";
+    }
+    if is_named_i64_bytes(module, typ) {
+        return "i64.store";
+    }
+    if mem::equal_bytes(typ, "bool") {
+        return "i32.store8";
+    }
+    if mem::equal_bytes(typ, "i8") or mem::equal_bytes(typ, "u8") {
+        return "i64.store8";
+    }
+    if mem::equal_bytes(typ, "i16") or mem::equal_bytes(typ, "u16") {
+        return "i64.store16";
+    }
+    if typ::is_vector(typ) {
+        return "v128.store";
+    }
+    if mem::equal_bytes(typ, "i32") or mem::equal_bytes(typ, "u32") or
+        mem::equal_bytes(typ, "usize") or mem::equal_bytes(typ, "isize") {
+        return "i64.store32";
+    }
+    if mem::equal_bytes(typ, "i64") or mem::equal_bytes(typ, "u64") {
+        return "i64.store";
+    }
+    if mem::equal_bytes(typ, "f32") {
+        return "f32.store";
+    }
+    if mem::equal_bytes(typ, "f64") {
+        return "f64.store";
+    }
+    if mem::equal_bytes(typ, "Allocator") or mem::equal_bytes(typ, "Io") {
+        return "i32.store";
+    }
+    if is_wasm_reference_type(typ) or is_wasm_raw_pointer_type(typ) or
+        is_wasm_nullable_pointer_type(typ) or is_wasm_function_pointer_type(typ) or is_box_wasm_type(typ) {
+        return "i32.store";
     }
     return null;
 }

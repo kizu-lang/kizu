@@ -25,6 +25,36 @@ fn (var self: Emitter) write_struct_new(
             }
             let _ = values.put(var r, bytes, field.value);
         }
+        if self.is_mv_local(node.result.name) {
+            let result_text = ir::name_text(module.names, node.result.name);
+            let result_bytes = result_text.as_bytes();
+            let mv0 = self.mv_local_name(var r, result_bytes, ".mv0");
+            var mv1 = empty_sym();
+            field_index = 0;
+            while declared.fields.get(field_index) |field| {
+                let retained = ir::name_text(module.names, field.name);
+                let bytes = retained.as_bytes();
+                if values.get(bytes) |value| {
+                    if !ir::same_name(value.type_name, field.type_name) {
+                        let name = self.own(var r, module, field.name);
+                        return self.fail(var r, "wasm error: struct field `%s` has mismatched type", Arg::Str(name));
+                    }
+                    let info = self.value_of(var r, module, value);
+                    if field_index == 0 {
+                        self.line2(var r, "            (local.set %s %s)", Arg::Str(mv0), Arg::Str(info.expr));
+                    } else {
+                        mv1 = self.mv_local_name(var r, result_bytes, ".mv1");
+                        self.line2(var r, "            (local.set %s %s)", Arg::Str(mv1), Arg::Str(info.expr));
+                    }
+                } else {
+                    let name = self.own(var r, module, field.name);
+                    return self.fail(var r, "wasm error: missing struct field `%s`", Arg::Str(name));
+                }
+                field_index = field_index + 1;
+            }
+            self.set_mv_value(var r, module, node.result, mv0, mv1);
+            return null;
+        }
         let slot = self.result_slot(var r, module, node.result) orelse
             return self.fail0(var r, "wasm error: no frame slot for struct result");
         field_index = 0;
@@ -111,6 +141,21 @@ fn (var self: Emitter) write_field_read(
                 return self.fail0(var r, "wasm error: field read has mismatched result type");
             }
             let info = self.value_of(var r, module, receiver);
+            if !borrowed and !is_empty_sym(info.flag) and info.code < 0 {
+                if module.structs.at(struct_name) |declared| {
+                    var fi = 0;
+                    while declared.fields.get(fi) |field| {
+                        let retained = ir::name_text(module.names, field.name);
+                        let bytes = retained.as_bytes();
+                        if mem::equal_bytes(bytes, field_name) {
+                            let local = if fi == 0 { info.flag } else { info.payload };
+                            let expr = self.local_get_expr(var r, local);
+                            return self.write_scalar_result(var r, module, node.result, expr);
+                        }
+                        fi = fi + 1;
+                    }
+                }
+            }
             if self.is_place_alias(node.result.name) {
                 let address = self.address_at(var r, info.expr, layout.offset);
                 self.set_value(var r, module, node.result, address);
@@ -516,27 +561,29 @@ fn (var self: Emitter) write_union_new(
         append_i64(var r, var tag, variant.index);
         tag.append_byte(var r, ')');
         let tag_expr = self.names.intern_owned(var r, move tag);
-        self.line2(var r, "            (i64.store %s %s)", Arg::Str(slot), Arg::Str(tag_expr));
+        self.write_mem_store(var r, "            ", "i64.store", slot, 0, tag_expr);
         if has_payload {
             let payload = node.args.get(0) orelse ir::empty_value();
             if !ir::same_name(payload.type_name, variant.payload) {
                 return self.fail0(var r, "wasm error: union payload has mismatched type");
             }
-            let outcome = self.union_payload_offset(var r, module, type_bytes);
-            match outcome {
-                Error(failed) => return move failed,
-                Offset(offset) => {
-                    let info = self.value_of(var r, module, payload);
-                    if self.write_store_value(var r,
-                        module,
-                        slot,
-                        offset,
-                        variant.payload,
-                        info
-                    ) |failed| {
-                        return move failed;
-                    }
-                },
+            if !self.has_destination(payload.name) {
+                let outcome = self.union_payload_offset(var r, module, type_bytes);
+                match outcome {
+                    Error(failed) => return move failed,
+                    Offset(offset) => {
+                        let info = self.value_of(var r, module, payload);
+                        if self.write_store_value(var r,
+                            module,
+                            slot,
+                            offset,
+                            variant.payload,
+                            info
+                        ) |failed| {
+                            return move failed;
+                        }
+                    },
+                }
             }
         }
         self.set_value(var r, module, node.result, slot);
@@ -656,6 +703,11 @@ fn (var self: Emitter) write_union_payload(
             Error(failed) => return move failed,
             Offset(offset) => {
                 let info = self.value_of(var r, module, arg);
+                if self.is_place_alias(node.result.name) {
+                    let address = self.address_at(var r, info.expr, offset);
+                    self.set_value(var r, module, node.result, address);
+                    return null;
+                }
                 return self.write_load_value(var r, module, node.result, info.expr, offset);
             },
         }
