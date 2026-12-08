@@ -31,10 +31,13 @@ run() {
     exit 1
 }
 
-for entry in mutex_futex:NotReachedContended rwlock_condvar:NotReachedHandoffs; do
+for module in mutex_futex rwlock_condvar channel_mpmc; do
+    run "$module" "$module.cfg"
+done
+
+for entry in mutex_futex:NotReachedContended rwlock_condvar:NotReachedHandoffs channel_mpmc:NotReachedFull channel_mpmc:NotReachedTwoParked channel_mpmc:NotReachedFreed channel_mpmc:NotReachedFullClose; do
     module=${entry%%:*}
     witness=${entry##*:}
-    run "$module" "$module.cfg"
     sed -e '/^INVARIANTS$/,$d' "$module.cfg" > "$work/$witness.cfg"
     printf 'INVARIANT %s\n' "$witness" >> "$work/$witness.cfg"
     run "$module" "$work/$witness.cfg" "$witness"
@@ -44,3 +47,5 @@ run mutex_futex mutant_wake_acquire_state1.cfg NoLostWakeup
 run mutex_futex mutant_non_atomic_wait_check.cfg NoLostWakeup
 run rwlock_condvar mutant_condvar_seq_after_unlock.cfg NoCondvarLostSignal
 run rwlock_condvar mutant_rwlock_ignore_waiting_writer.cfg WriterPreference
+run channel_mpmc mutant_wake_one_on_last_close.cfg NoParkedAfterClose
+run channel_mpmc mutant_early_ring_free.cfg NoUseAfterFree
