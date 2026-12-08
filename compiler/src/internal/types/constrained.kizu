@@ -1,0 +1,584 @@
+import compiler::internal::ast;
+import compiler::internal::constrained;
+import compiler::internal::diagnostic;
+import compiler::internal::stdfmt;
+import compiler::internal::stdtarget;
+import compiler::internal::typ;
+import std::array;
+import std::io;
+import std::map;
+import std::mem;
+import std::string;
+
+struct ConstrainedTypeInfo {
+    direct_base: Type,
+    scalar_base: Type,
+    domain: constrained::Domain,
+    intervals: constrained::IntervalSet,
+    has_where: bool,
+    admits_nan: bool,
+}
+
+struct ConstraintCollection {
+    declarations: map::Map<[]u8, ast::Declaration>,
+    pending: map::Map<[]u8, bool>,
+}
+
+fn (self: Checker) constraint_of(value: Type) -> ?ConstrainedTypeInfo {
+    if self.metadata.constraints.len() == 0 {
+        return null;
+    }
+    if value.node |handle| {
+        let id = self.types.entries.at(handle).id;
+        let index = self.metadata.constraint_by_id.get(id) orelse return null;
+        return self.metadata.constraints.get(index);
+    }
+    return null;
+}
+
+fn (var self: Checker) collect_constrained_types(
+    var r: mem::Region,
+    tree: ast::Ast,
+    program: ast::Program,
+    move declarations: map::Map<[]u8, ast::Declaration>
+) -> ?diagnostic::Diagnostic {
+    if declarations.len() == 0 {
+        return null;
+    }
+    var collection = ConstraintCollection {
+        declarations: move declarations,
+        pending: map::new<[]u8, bool>(var r)
+    };
+    var index = 0;
+    while program.declarations.get(index) |declaration| {
+        index = index + 1;
+        match tree.declarations.at(declaration.node) {
+            Type(value) => {
+                if self.resolve_constraint_decl(var r, tree, value, var collection) |problem| {
+                    return move problem;
+                }
+            },
+            _ => {},
+        }
+    }
+    return null;
+}
+
+fn (var self: Checker) resolve_constraint_decl(
+    var r: mem::Region,
+    tree: ast::Ast,
+    decl: ast::TypeDecl,
+    var collection: ConstraintCollection
+) -> ?diagnostic::Diagnostic {
+    let name = semantic_text(tree, decl.name);
+    let nominal = self.types.intern(var r, name);
+    if self.constraint_of(nominal) |_| {
+        return null;
+    }
+    if collection.pending.get(name) orelse false {
+        return self.constraint_error(var r, decl.span, "cyclic constrained type definition");
+    }
+    if collection.pending.put(var r, name, true) |_| {}
+    let base = self.types.remember(var r, tree.types, decl.base);
+    let base_text = self.types.copy_text(var r, base);
+    let base_name = base_text.as_bytes();
+    if self.resolve_constraint_dependency(var r, tree, base_name, var collection) |problem| {
+        return move problem;
+    }
+    let has_where = decl.constraints.len() > 0;
+    var scalar_base = base;
+    var intervals = constrained::empty_set();
+    var domain = constrained::Domain { kind: constrained::NumericKind::Signed, width: 64, pointer_sized: false };
+    var admits_nan = false;
+    let parent = self.constraint_of(base);
+    if parent |info| {
+        domain = info.domain;
+        scalar_base = info.scalar_base;
+        if !has_where {
+            intervals = info.intervals;
+            admits_nan = info.admits_nan;
+        }
+    } else {
+        let pointer_width = if self.target == stdtarget::Target::WasmWasi or self.target == stdtarget::Target::WasmBrowser { 32 } else { 64 };
+        domain = constrained::primitive_domain(base_name, pointer_width) orelse
+            return self.constraint_error(var r, decl.span, "constrained type base must be a numeric scalar");
+        if !has_where {
+            let _ = intervals.insert(domain.full_interval());
+            admits_nan = domain.kind == constrained::NumericKind::Float;
+        }
+    }
+    if has_where {
+        if self.normalize_constraints(var r, tree, decl, domain, var collection, var intervals) |problem| {
+            return move problem;
+        }
+        if parent |info| {
+            if !intervals.is_subset_of(info.intervals) {
+                return self.constraint_error(var r, decl.span, "constraint must be a subset of the direct base's constraint");
+            }
+        }
+    }
+    let handle = nominal.node orelse
+        return self.constraint_error(var r, decl.span, "cannot intern constrained type");
+    let id = self.types.entries.at(handle).id;
+    while self.metadata.constraint_by_id.len() <= id {
+        self.metadata.constraint_by_id.push(var r, -1);
+    }
+    let info = ConstrainedTypeInfo {
+        direct_base: base,
+        scalar_base: scalar_base,
+        domain: domain,
+        intervals: intervals,
+        has_where: has_where,
+        admits_nan: admits_nan
+    };
+    let index = self.metadata.constraints.len();
+    self.metadata.constraints.push(var r, info);
+    self.metadata.constraint_by_id[id] = index;
+    if collection.pending.put(var r, name, false) |_| {}
+    return null;
+}
+
+fn (var self: Checker) resolve_constraint_dependency(
+    var r: mem::Region,
+    tree: ast::Ast,
+    name: []u8,
+    var collection: ConstraintCollection
+) -> ?diagnostic::Diagnostic {
+    if collection.declarations.get(name) |declaration| {
+        match tree.declarations.at(declaration.node) {
+            Type(value) => return self.resolve_constraint_decl(var r, tree, value, var collection),
+            _ => {},
+        }
+    }
+    return null;
+}
+
+fn (var self: Checker) normalize_constraints(
+    var r: mem::Region,
+    tree: ast::Ast,
+    decl: ast::TypeDecl,
+    domain: constrained::Domain,
+    var collection: ConstraintCollection,
+    var intervals: constrained::IntervalSet
+) -> ?diagnostic::Diagnostic {
+    let full = domain.full_interval();
+    var index = 0;
+    while decl.constraints.at(index) |atom| {
+        index = index + 1;
+        match atom {
+            Except(expr) => {
+                var key: u64 = 0;
+                if self.resolve_constraint_bound(var r, tree, decl.span, expr, domain, var collection, var key) |problem| {
+                    return move problem;
+                }
+                if key > full.lower {
+                    if intervals.insert(constrained::Interval { lower: full.lower, upper: key - 1 }) |issue| {
+                        return self.constraint_interval_error(var r, decl.span, issue);
+                    }
+                }
+                if key < full.upper {
+                    if intervals.insert(constrained::Interval { lower: key + 1, upper: full.upper }) |issue| {
+                        return self.constraint_interval_error(var r, decl.span, issue);
+                    }
+                }
+            },
+            Interval(value) => {
+                var lower = full.lower;
+                var upper = full.upper;
+                if value.lower |expr| {
+                    if self.resolve_constraint_bound(var r, tree, decl.span, expr, domain, var collection, var lower) |problem| {
+                        return move problem;
+                    }
+                }
+                if value.upper |expr| {
+                    if self.resolve_constraint_bound(var r, tree, decl.span, expr, domain, var collection, var upper) |problem| {
+                        return move problem;
+                    }
+                    if !value.inclusive {
+                        if upper <= lower {
+                            return self.constraint_interval_error(var r, decl.span, constrained::InsertIssue::Empty);
+                        }
+                        upper = upper - 1;
+                    }
+                }
+                if intervals.insert(constrained::Interval { lower: lower, upper: upper }) |issue| {
+                    return self.constraint_interval_error(var r, decl.span, issue);
+                }
+            },
+        }
+    }
+    return null;
+}
+
+fn (var self: Checker) resolve_constraint_bound(
+    var r: mem::Region,
+    tree: ast::Ast,
+    span: ast::Span,
+    expression: ast::Expression,
+    domain: constrained::Domain,
+    var collection: ConstraintCollection,
+    var key: u64
+) -> ?diagnostic::Diagnostic {
+    if self.resolve_bound_dependencies(var r, tree, expression, var collection) |problem| {
+        return move problem;
+    }
+    var value = ComptimeValue::Integer(0);
+    if domain.kind == constrained::NumericKind::Float and domain.width == 32 and
+        self.is_float_literal_expression(var r, tree, expression) {
+        let literal = self.f32_literal_value(var r, tree, expression) orelse
+            return self.constraint_error(var r, span, "floating bound does not fit f32");
+        value = ComptimeValue::Float(literal);
+    } else {
+        if self.eval_comptime(var r, tree, expression, var value) |problem| {
+            return move problem;
+        }
+    }
+    let candidate = constraint_value_key(domain, value) orelse
+        return self.constraint_error(var r, span, "numeric bound does not fit its base type");
+    let allowed = domain.literal_interval();
+    if candidate < allowed.lower or candidate > allowed.upper {
+        return self.constraint_error(var r, span, "numeric bound does not fit the portable range of its base type");
+    }
+    key = candidate;
+    return null;
+}
+
+fn (self: Checker) is_float_literal_expression(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> bool {
+    if self.float_literal_value(var r, tree, expression) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Checker) resolve_bound_dependencies(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    var collection: ConstraintCollection
+) -> ?diagnostic::Diagnostic {
+    match tree.expressions.at(expression.node) {
+        Field(field) => {
+            if field.namespace {
+                if qualified_name(var r, tree, field.receiver) |name| {
+                    let bytes = name.as_bytes();
+                    return self.resolve_constraint_dependency(var r, tree, bytes, var collection);
+                }
+            }
+        },
+        Prefix(prefix) => return self.resolve_bound_dependencies(var r, tree, prefix.right, var collection),
+        Binary(binary) => {
+            if self.resolve_bound_dependencies(var r, tree, binary.left, var collection) |problem| {
+                return move problem;
+            }
+            return self.resolve_bound_dependencies(var r, tree, binary.right, var collection);
+        },
+        Cast(cast) => return self.resolve_bound_dependencies(var r, tree, cast.value, var collection),
+        Comptime(comptime_value) => return self.resolve_bound_dependencies(var r, tree, comptime_value.expr, var collection),
+        _ => {},
+    }
+    return null;
+}
+
+fn (self: Checker) constraint_limit(tree: ast::Ast, owner: Type, member: ast::Text) -> ?ComptimeValue {
+    let info = self.constraint_of(owner) orelse return null;
+    if info.intervals.count != 1 or info.admits_nan {
+        return null;
+    }
+    if info.domain.kind == constrained::NumericKind::Float {
+        let full = info.domain.full_interval();
+        let interval = info.intervals.intervals[0];
+        if interval.lower == full.lower or interval.upper == full.upper {
+            return null;
+        }
+    }
+    let name = semantic_text(tree, member);
+    let interval = info.intervals.intervals[0];
+    var key = interval.lower;
+    if mem::equal_bytes(name, "MAX") {
+        key = interval.upper;
+    } else if !mem::equal_bytes(name, "MIN") {
+        return null;
+    }
+    return match info.domain.kind {
+        Signed => ComptimeValue::Integer(constrained::signed_value(key)),
+        Unsigned => {
+            if key <= 9223372036854775807 {
+                ComptimeValue::Integer(cast<i64>(key))
+            } else {
+                ComptimeValue::Unsigned(key)
+            }
+        },
+        Float => ComptimeValue::Float(info.domain.float_value(key)),
+    };
+}
+
+fn constraint_value_key(domain: constrained::Domain, value: ComptimeValue) -> ?u64 {
+    match value {
+        Integer(number) => {
+            if domain.kind == constrained::NumericKind::Signed {
+                return constrained::signed_key(number);
+            }
+            if domain.kind == constrained::NumericKind::Unsigned {
+                if number >= 0 {
+                    return cast<u64>(number);
+                }
+                return null;
+            }
+            return domain.float_key(cast<f64>(number));
+        },
+        Unsigned(number) => {
+            if domain.kind == constrained::NumericKind::Unsigned {
+                return number;
+            }
+            if domain.kind == constrained::NumericKind::Signed {
+                if number <= 9223372036854775807 {
+                    return constrained::signed_key(cast<i64>(number));
+                }
+                return null;
+            }
+            return domain.float_key(cast<f64>(number));
+        },
+        Byte(number) => return constraint_value_key(domain, ComptimeValue::Integer(cast<i64>(number))),
+        Float(number) => {
+            if domain.kind == constrained::NumericKind::Float {
+                return domain.float_key(number);
+            }
+            return null;
+        },
+        _ => return null,
+    }
+}
+
+fn (self: Checker) constraint_interval_error(
+    var r: mem::Region,
+    span: ast::Span,
+    issue: constrained::InsertIssue
+) -> diagnostic::Diagnostic {
+    let message = match issue {
+        Empty => "constraint interval is empty",
+        Overlap => "constraint intervals must be disjoint and non-adjacent",
+        TooMany => "constraint contains more than eight intervals",
+    };
+    return self.constraint_error(var r, span, message);
+}
+
+fn (self: Checker) constraint_error(var r: mem::Region, span: ast::Span, message: []u8) -> diagnostic::Diagnostic {
+    return self.checker_error_at(var r, "type error", span, message);
+}
+
+fn (var self: Checker) coerce_constrained_literal(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression,
+    want: Type,
+    info: ConstrainedTypeInfo,
+    var result: Type
+) -> ?diagnostic::Diagnostic {
+    var value = ComptimeValue::Integer(0);
+    match tree.expressions.at(expression.node) {
+        Comptime(_) => {
+            if self.eval_comptime(var r, tree, expression, var value) |problem| {
+                return move problem;
+            }
+        },
+        _ => {
+            if info.domain.kind == constrained::NumericKind::Float {
+                let wide = self.float_literal_value(var r, tree, expression) orelse return null;
+                var literal = wide;
+                if info.domain.width == 32 {
+                    literal = self.f32_literal_value(var r, tree, expression) orelse
+                        return self.constraint_error(var r, expression_span(tree, expression), "float literal does not fit f32");
+                }
+                value = ComptimeValue::Float(literal);
+            } else if integer_literal_value(tree, expression) |literal| {
+                value = ComptimeValue::Integer(literal);
+            } else {
+                match tree.expressions.at(expression.node) {
+                    Int(literal) => {
+                        let text = semantic_text(tree, literal.value);
+                        value = constraint_integer_text(text) orelse return null;
+                    },
+                    _ => return null,
+                }
+            }
+        },
+    }
+    if constraint_value_key(info.domain, value) |key| {
+        if info.intervals.contains(key) {
+            result = want;
+            return null;
+        }
+    }
+    var message = string::from_bytes(var r, "constant violates the constraint of ");
+    self.append_checker_type(var r, var message, want);
+    return self.checker_message_at(var r, "type error", expression_span(tree, expression), move message);
+}
+
+fn (var self: Checker) constrained_receiver(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression
+) -> ?Type {
+    if self.metadata.constraints.len() == 0 {
+        return null;
+    }
+    let name = qualified_name(var r, tree, expression) orelse return null;
+    let bytes = name.as_bytes();
+    if self.type_args.get(bytes) |bound| {
+        if self.constraint_of(bound) |_| {
+            return bound;
+        }
+    }
+    if self.types.by_spelling.get(bytes) |nominal| {
+        if self.constraint_of(nominal) |_| {
+            return nominal;
+        }
+    }
+    return null;
+}
+
+fn (var self: Checker) check_constrained_constructor(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    scope: ScopeHandle,
+    field: ast::FieldExpr,
+    args: ast::ExpressionList,
+    var handled: bool,
+    var out: Type
+) -> ?diagnostic::Diagnostic {
+    if !field.namespace {
+        return null;
+    }
+    let nominal = self.constrained_receiver(var r, tree, field.receiver) orelse return null;
+    let info = self.constraint_of(nominal) orelse return null;
+    let method = copy_tree_text_in(var r, tree, field.name);
+    let member = method.as_bytes();
+    let from = mem::equal_bytes(member, "from");
+    let checked = mem::equal_bytes(member, "try_from");
+    let unchecked = mem::equal_bytes(member, "from_unchecked");
+    if !from and !checked and !unchecked {
+        return null;
+    }
+    handled = true;
+    if from and info.has_where {
+        return self.constraint_error(var r, field.span, "constrained types must use try_from");
+    }
+    if !from and !info.has_where {
+        return self.constraint_error(var r, field.span, "this nominal type accepts its entire base domain through from");
+    }
+    if args.len(tree) != 1 {
+        return self.constraint_error(var r, field.span, "scalar constructor expects one argument");
+    }
+    if unchecked {
+        if self.require_unsafe_capability_at(var r, UnsafeCapability::UnsafeCall, "from_unchecked", field.span) |problem| {
+            return move problem;
+        }
+    }
+    let arg = args.get_or_panic(tree, 0);
+    var got = empty_type();
+    if self.check_contextual_expr(var r, var tree, scope, arg, info.direct_base, var got) |problem| {
+        return move problem;
+    }
+    if !same_type(got, info.direct_base) {
+        var message = string::from_bytes(var r, "scalar constructor expects ");
+        self.append_checker_type(var r, var message, info.direct_base);
+        message.append_bytes(var r, ", got ");
+        self.append_checker_type(var r, var message, got);
+        return self.checker_message_at(var r, "type error", field.span, move message);
+    }
+    out = nominal;
+    if checked {
+        var optional = string::from_bytes(var r, "?");
+        self.append_checker_type(var r, var optional, nominal);
+        let text = optional.as_bytes();
+        out = self.types.intern(var r, text);
+    }
+    return null;
+}
+
+fn (self: Checker) is_constrained_type(value: Type) -> bool {
+    if self.constraint_of(value) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Checker) export_checked_constraints(var r: mem::Region, var tree: ast::Ast, program: ast::Program) -> void {
+    if self.metadata.constraints.len() == 0 {
+        return;
+    }
+    tree.checked_constraints = array::new<ast::CheckedConstraint>(var r);
+    var index = 0;
+    while program.declarations.get(index) |declaration| {
+        index = index + 1;
+        match tree.declarations.at(declaration.node) {
+            Type(value) => {
+                let name = value.name;
+                let base = value.base;
+                self.export_checked_constraint(var r, var tree, name, base);
+            },
+            _ => {},
+        }
+    }
+}
+
+fn (var self: Checker) export_checked_constraint(var r: mem::Region, var tree: ast::Ast, name: ast::Text, direct_base: typ::Type) -> void {
+    let retained = copy_tree_text_in(var r, tree, name);
+    let bytes = retained.as_bytes();
+    let nominal = self.types.by_spelling.get(bytes) orelse return;
+    let info = self.constraint_of(nominal) orelse return;
+    let scalar_text = self.types.copy_text(var r, info.scalar_base);
+    let text = scalar_text.as_bytes();
+    if tree.types.parse(var r, text) |scalar_base| {
+        tree.checked_constraints.push(var r, ast::CheckedConstraint {
+            name: name,
+            direct_base: direct_base,
+            scalar_base: scalar_base,
+            domain: info.domain,
+            intervals: info.intervals,
+            has_where: info.has_where,
+            admits_nan: info.admits_nan
+        });
+    } else |_| {}
+}
+
+fn constraint_integer_text(text: []u8) -> ?ComptimeValue {
+    if signed_decimal_i64(text) |value| {
+        return ComptimeValue::Integer(value);
+    }
+    if mem::equal_bytes(text, "-9223372036854775808") {
+        return ComptimeValue::Integer(-9223372036854775807 - 1);
+    }
+    if io::parse_u64(text) |value| {
+        return ComptimeValue::Unsigned(value);
+    }
+    return null;
+}
+
+fn missing_constraint_value(var r: mem::Region, info: ConstrainedTypeInfo, seen: map::Map<[]u8, bool>) -> ?string::String {
+    var index = 0;
+    while index < info.intervals.count {
+        let interval = info.intervals.intervals[index];
+        var key = interval.lower;
+        while true {
+            region scratch(r) {
+                var candidate = string::new(var scratch);
+                if info.domain.kind == constrained::NumericKind::Signed {
+                    stdfmt::append_i64(var scratch, var candidate, constrained::signed_value(key));
+                } else {
+                    stdfmt::append_u64_in(var scratch, var candidate, key);
+                }
+                let value = candidate.as_bytes();
+                if !seen.contains(value) {
+                    return string::from_bytes(var r, value);
+                }
+            }
+            if key == interval.upper {
+                break;
+            }
+            key = key + 1;
+        }
+        index = index + 1;
+    }
+    return null;
+}

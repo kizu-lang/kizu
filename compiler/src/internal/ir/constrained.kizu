@@ -1,0 +1,328 @@
+import compiler::internal::ast;
+import compiler::internal::constrained;
+import compiler::internal::ownership;
+import compiler::internal::stdmath;
+import std::map;
+import std::mem;
+import std::string;
+
+fn (var self: Lowerer) constrained_receiver(var r: mem::Region, tree: ast::Ast, receiver: ast::Expression) -> ?ConstrainedType {
+    if !self.module.has_constrained_types {
+        return null;
+    }
+    let written = self.expression_name(var r, tree, receiver);
+    let resolved = self.resolve_bound_type(var r, written);
+    return self.module.constraint_of(resolved);
+}
+
+fn (var self: Lowerer) lower_scalar_constructor(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    info: ConstrainedType,
+    method: ast::Text,
+    args: ast::ExpressionList,
+    var out: Value
+) -> bool {
+    let checked = text_is(tree, method, "try_from");
+    let plain = text_is(tree, method, "from");
+    let unchecked = text_is(tree, method, "from_unchecked");
+    if args.len(tree) != 1 or (plain == info.has_where) or (!checked and !plain and !unchecked) {
+        return self.fail0(var r, "ir error: invalid nominal scalar constructor");
+    }
+    let arg = args.get_or_panic(tree, 0);
+    var source = empty_value();
+    if self.lower_contextual_expr(var r, var tree, arg, info.direct_base, var source) {
+        return true;
+    }
+    if !checked {
+        out = self.emit_imm1(var r, Op::Cast, info.name, info.name, source);
+        return false;
+    }
+    let optional = self.module.names.prefixed(var r, "?", info.name);
+    let test = self.scalar_membership(var r, info, source);
+    let some_block = self.new_block_kind(var r, 0, "scalar.some");
+    let null_block = self.new_block_kind(var r, 1, "scalar.null");
+    let end_block = self.new_block_kind(var r, 2, "scalar.end");
+    let end = self.module.block_name(end_block);
+    self.terminate_branch(test, some_block, null_block);
+    self.block = some_block;
+    let converted = self.emit_imm1(var r, Op::Cast, info.name, info.name, source);
+    let some = self.emit1(var r, Op::OptSome, optional, converted);
+    let some_label = self.block_label();
+    self.terminate(jump_terminator(end));
+    self.block = null_block;
+    let none = self.emit0(var r, Op::OptNull, optional);
+    let null_label = self.block_label();
+    self.terminate(jump_terminator(end));
+    self.block = end_block;
+    out = self.add_phi2(var r, end_block, optional, some_label, some, null_label, none);
+    return false;
+}
+
+fn (var self: Lowerer) scalar_membership(var r: mem::Region, info: ConstrainedType, source: Value) -> Value {
+    let bool_type = self.common.bool_type;
+    var value = source;
+    if info.domain.kind != constrained::NumericKind::Float {
+        let unsigned = if info.domain.width <= 32 { self.name(var r, "u32") } else { self.name(var r, "u64") };
+        value = self.emit_imm1(var r, Op::Cast, unsigned, unsigned, source);
+    }
+    var result = empty_value();
+    var index = 0;
+    while index < info.intervals.count {
+        let interval = info.intervals.intervals[index];
+        let member = self.interval_membership(var r, info.domain, value, interval);
+        if index == 0 {
+            result = member;
+        } else {
+            result = self.scalar_binary(var r, "|", bool_type, result, member);
+        }
+        index = index + 1;
+    }
+    return result;
+}
+
+fn (var self: Lowerer) interval_membership(var r: mem::Region, domain: constrained::Domain, value: Value, interval: constrained::Interval) -> Value {
+    let bool_type = self.common.bool_type;
+    if domain.kind == constrained::NumericKind::Float {
+        let full = domain.full_interval();
+        if interval.lower == full.lower and interval.upper == full.upper {
+            return self.scalar_binary(var r, "==", bool_type, value, value);
+        }
+        var lower = empty_value();
+        if interval.lower != full.lower {
+            let minimum = self.emit_constraint_const(var r, domain, value.type_name, interval.lower);
+            lower = self.scalar_binary(var r, ">=", bool_type, value, minimum);
+        }
+        if interval.upper == full.upper {
+            return lower;
+        }
+        let maximum = self.emit_constraint_const(var r, domain, value.type_name, interval.upper);
+        let upper = self.scalar_binary(var r, "<=", bool_type, value, maximum);
+        if interval.lower == full.lower {
+            return upper;
+        }
+        return self.scalar_binary(var r, "&", bool_type, lower, upper);
+    }
+    let lo = if domain.kind == constrained::NumericKind::Signed { cast<u64>(constrained::signed_value(interval.lower)) } else { interval.lower };
+    let minimum = self.emit_unsigned_scalar_const(var r, value.type_name, lo);
+    let span = self.emit_unsigned_scalar_const(var r, value.type_name, interval.upper - interval.lower);
+    let delta = self.scalar_binary(var r, "-", value.type_name, value, minimum);
+    return self.scalar_binary(var r, "<=", bool_type, delta, span);
+}
+
+fn (var self: Lowerer) scalar_binary(var r: mem::Region, op: []u8, result: Name, left: Value, right: Value) -> Value {
+    let operator = self.name(var r, op);
+    return self.emit_op2(var r, Op::Binary, operator, result, left, right);
+}
+
+fn (var self: Lowerer) emit_unsigned_scalar_const(var r: mem::Region, ty: Name, value: u64) -> Value {
+    var bits = value;
+    if self.name_is(ty, "u32") {
+        bits = cast<u64>(cast<u32>(value));
+    }
+    region scratch(r) {
+        var text = string::new(var scratch);
+        append_u64_in(var scratch, var text, bits);
+        let bytes = text.as_bytes();
+        return self.emit_const_text(var r, ty, bytes);
+    }
+}
+
+fn (var self: Lowerer) emit_constraint_const(var r: mem::Region, domain: constrained::Domain, ty: Name, key: u64) -> Value {
+    region scratch(r) {
+        var text = string::new(var scratch);
+        match domain.kind {
+            Signed => append_i64(var scratch, var text, constrained::signed_value(key)),
+            Unsigned => append_u64_in(var scratch, var text, key),
+            Float => {
+                text = stdmath::literal(var scratch, domain.float_value(key));
+            },
+        }
+        let bytes = text.as_bytes();
+        return self.emit_const_text(var r, ty, bytes);
+    }
+}
+
+fn (var self: Lowerer) lower_constraint_context(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    expression: ast::Expression,
+    want: Name,
+    info: ConstrainedType,
+    var handled: bool,
+    var out: Value
+) -> bool {
+    handled = false;
+    if ownership::int_expr(tree, expression) |literal| {
+        let immediate = self.text_name(var r, tree, literal.value);
+        out = self.emit_const(var r, want, immediate);
+        handled = true;
+        return false;
+    }
+    if ownership::float_expr(tree, expression) |literal| {
+        let immediate = self.text_name(var r, tree, literal.value);
+        out = self.emit_const(var r, want, immediate);
+        handled = true;
+        return false;
+    }
+    if ownership::comptime_expr(tree, expression) |_| {
+        if info.domain.kind == constrained::NumericKind::Float {
+            if self.const_float(var r, tree, expression) |value| {
+                if info.domain.float_key(value) |key| {
+                    out = self.emit_constraint_const(var r, info.domain, want, key);
+                    handled = true;
+                }
+            }
+        } else {
+            var constant = 0;
+            if self.const_int(var r, tree, expression, var constant) {
+                let key = if info.domain.kind == constrained::NumericKind::Signed { constrained::signed_key(constant) } else { cast<u64>(constant) };
+                out = self.emit_constraint_const(var r, info.domain, want, key);
+                handled = true;
+            }
+        }
+        return false;
+    }
+    if ownership::prefix_expr(tree, expression) |prefix| {
+        if text_is(tree, prefix.operator, "-") and is_scalar_literal(tree, prefix.right) {
+            if self.lower_contextual_expr(var r, var tree, expression, info.scalar_base, var out) {
+                return true;
+            }
+            out = self.emit_imm1(var r, Op::Cast, want, want, out);
+            handled = true;
+        }
+    }
+    return false;
+}
+
+pub struct IntegerHull {
+    pub lower: i64,
+    pub upper: i64,
+}
+
+pub fn (self: Module) constraint_hull(name: Name) -> ?IntegerHull {
+    let info = self.constraint_of(name) orelse return null;
+    if info.domain.kind == constrained::NumericKind::Float or info.intervals.count == 0 {
+        return null;
+    }
+    let lower = info.intervals.intervals[0].lower;
+    let upper = info.intervals.intervals[info.intervals.count - 1].upper;
+    if info.domain.kind == constrained::NumericKind::Signed {
+        return IntegerHull { lower: constrained::signed_value(lower), upper: constrained::signed_value(upper) };
+    }
+    if upper > 9223372036854775807 {
+        return null;
+    }
+    return IntegerHull { lower: cast<i64>(lower), upper: cast<i64>(upper) };
+}
+
+fn scalar_hull_at(module: Module, defs: map::Map<i64, Instr>, value: Value, depth: i64) -> ?IntegerHull {
+    if module.constraint_hull(value.type_name) |hull| {
+        return hull;
+    }
+    if depth >= 8 {
+        return null;
+    }
+    let instr = defs.get(name_id(value.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Cast and node.op != Op::Id {
+        return null;
+    }
+    let source = node.args.get(0) orelse return null;
+    let hull = scalar_hull_at(module, defs, source, depth + 1) orelse return null;
+    if node.op == Op::Id {
+        return hull;
+    }
+    let text = name_text(module.names, module.scalar_type(value.type_name));
+    let bytes = text.as_bytes();
+    let domain = constrained::primitive_domain(bytes, 32) orelse return null;
+    let full = domain.full_interval();
+    match domain.kind {
+        Signed => {
+            if constrained::signed_key(hull.lower) >= full.lower and constrained::signed_key(hull.upper) <= full.upper {
+                return hull;
+            }
+        },
+        Unsigned => {
+            if hull.lower >= 0 and cast<u64>(hull.upper) <= full.upper {
+                return hull;
+            }
+        },
+        Float => {},
+    }
+    return null;
+}
+
+fn fold_scalar_comparison(var r: mem::Region, var module: Module, defs: map::Map<i64, Instr>, instr: Instr) -> bool {
+    let folded = scalar_comparison_result(module, defs, instr) orelse return false;
+    return set_bool_constant(var r, var module, instr, folded);
+}
+
+fn scalar_comparison_result(module: Module, defs: map::Map<i64, Instr>, instr: Instr) -> ?bool {
+    let node = module.instrs.at(instr.node);
+    if !module.names.is_bool_binop(node.operand) {
+        return null;
+    }
+    let left = node.args.get(0) orelse return null;
+    let right = node.args.get(1) orelse return null;
+    if !same_name(left.type_name, right.type_name) {
+        return null;
+    }
+    if scalar_hull_at(module, defs, left, 0) |_| {} else if scalar_hull_at(module, defs, right, 0) |_| {} else {
+        return null;
+    }
+    let lhs = comparison_hull(module, defs, left) orelse return null;
+    let rhs = comparison_hull(module, defs, right) orelse return null;
+    return compare_hulls(module.names, node.operand, lhs, rhs);
+}
+
+fn comparison_hull(module: Module, defs: map::Map<i64, Instr>, value: Value) -> ?IntegerHull {
+    if integer_immediate(module, value, defs) |constant| {
+        if module.names.is_signed_integer_type(value.type_name) or constant >= 0 {
+            return IntegerHull { lower: constant, upper: constant };
+        }
+    }
+    return scalar_hull_at(module, defs, value, 0);
+}
+
+fn compare_hulls(names: NameTable, operator: Name, left: IntegerHull, right: IntegerHull) -> ?bool {
+    if names.is(operator, "<") {
+        if left.upper < right.lower {
+            return true;
+        }
+        if left.lower >= right.upper {
+            return false;
+        }
+    } else if names.is(operator, "<=") {
+        if left.upper <= right.lower {
+            return true;
+        }
+        if left.lower > right.upper {
+            return false;
+        }
+    } else if names.is(operator, ">") {
+        return compare_hulls_swapped(names, operator, right, left);
+    } else if names.is(operator, ">=") {
+        return compare_hulls_swapped(names, operator, right, left);
+    } else if names.is(operator, "==") or names.is(operator, "!=") {
+        let equality = names.is(operator, "==");
+        if left.upper < right.lower or right.upper < left.lower {
+            return !equality;
+        }
+        if left.lower == left.upper and right.lower == right.upper {
+            return equality == (left.lower == right.lower);
+        }
+    }
+    return null;
+}
+
+fn compare_hulls_swapped(names: NameTable, op: Name, left: IntegerHull, right: IntegerHull) -> ?bool {
+    let inclusive = names.is(op, ">=");
+    if left.upper < right.lower or (inclusive and left.upper == right.lower) {
+        return true;
+    }
+    if left.lower > right.upper or (!inclusive and left.lower == right.upper) {
+        return false;
+    }
+    return null;
+}
