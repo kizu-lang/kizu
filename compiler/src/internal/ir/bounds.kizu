@@ -270,10 +270,15 @@ fn (self: BoundsPlan) resolved_name(name: Name) -> Name {
 
 struct LoopCounters {
     counter: map::Map<i64, bool>,
+    floor: map::Map<i64, i64>,
 }
 
 fn (self: LoopCounters) is_counter(name: Name) -> bool {
     return self.counter.get(name_id(name)) orelse false;
+}
+
+fn (self: LoopCounters) floor_of(name: Name) -> i64 {
+    return self.floor.get(name_id(name)) orelse 0;
 }
 
 struct BoundsWalker {
@@ -445,7 +450,8 @@ fn loop_counters(
     excluded: map::Map<i64, bool>
 ) -> LoopCounters {
     var counters = LoopCounters {
-        counter: map::new<i64, bool>(var r)
+        counter: map::new<i64, bool>(var r),
+        floor: map::new<i64, i64>(var r)
     };
     var block_at = 0;
     while function_block_at(module, function, block_at) |block| {
@@ -458,10 +464,46 @@ fn loop_counters(
                 !excluded.contains(name_id(node.result.name)) and
                 phi_candidate(module, instr, defs) {
                 let _ = counters.counter.put(var r, name_id(node.result.name), true);
+                let floor = phi_floor_candidate(module, instr, defs);
+                if floor > 0 {
+                    let _ = counters.floor.put(var r, name_id(node.result.name), floor);
+                }
             }
         }
     }
     return move counters;
+}
+
+fn phi_floor_candidate(module: Module, phi: Instr, defs: map::Map<i64, Instr>) -> i64 {
+    let node = module.instrs.at(phi.node);
+    if node.incoming.len() < 2 {
+        return 0;
+    }
+    var min_const = 0;
+    var has_const = false;
+    var index = 0;
+    while node.incoming.get(index) |incoming| {
+        index = index + 1;
+        if constant_value(module, incoming.value, defs) |number| {
+            if number <= 0 {
+                return 0;
+            }
+            if !has_const or number < min_const {
+                min_const = number;
+                has_const = true;
+            }
+            continue;
+        }
+        let step_instr = defs.get(name_id(incoming.value.name)) orelse return 0;
+        let offset = constant_offset(module, defs, step_instr) orelse return 0;
+        if !same_name(offset.base.name, node.result.name) or offset.offset < 0 or offset.offset > 1024 {
+            return 0;
+        }
+    }
+    if !has_const {
+        return 0;
+    }
+    return min_const;
 }
 
 fn phi_candidate(module: Module, phi: Instr, defs: map::Map<i64, Instr>) -> bool {
@@ -884,16 +926,23 @@ fn (self: BoundsWalker) learn_less(
             if self.non_negative(module, counters, plan, facts, base) {
                 if constant_value(module, sub, self.defs) |offset| {
                     if offset >= 0 {
+                        let base_name = self.fact_name(plan, base.name);
                         if strict {
-                            facts.add_less(var r, low, self.fact_name(plan, base.name));
+                            facts.add_less(var r, low, base_name);
+                            var margin = offset;
                             if offset < 9223372036854775807 {
-                                facts.add_headroom(var r, low, offset + 1);
-                            } else {
-                                facts.add_headroom(var r, low, offset);
+                                margin = offset + 1;
+                            }
+                            facts.add_headroom(var r, low, margin);
+                            if !same_name(low, base_name) {
+                                let _ = facts.upper.put(var r, name_id(low), UpperRelation { upper: base_name, margin: margin });
                             }
                         } else if offset >= 1 {
-                            facts.add_less(var r, low, self.fact_name(plan, base.name));
+                            facts.add_less(var r, low, base_name);
                             facts.add_headroom(var r, low, offset);
+                            if !same_name(low, base_name) {
+                                let _ = facts.upper.put(var r, name_id(low), UpperRelation { upper: base_name, margin: offset });
+                            }
                         }
                     }
                 }
@@ -1238,11 +1287,17 @@ fn (self: BoundsWalker) visit_unsigned_check(
             let _ = plan.drops.put(var plan_r, key, true);
             return;
         }
+        if self.sum_bound_fits_offset(module, counters, plan, facts, sum.base, length_name, sum.offset) {
+            let _ = plan.drops.put(var plan_r, key, true);
+            return;
+        }
     }
     if negative_constant_offset(module, self.defs, index) |diff| {
         let base = self.fact_name(plan, diff.base.name);
         let dist = 0 - diff.offset;
-        if facts.proves_less(base, length_name) and self.proven_at_least(module, counters, plan, facts, diff.base, dist) {
+        let sum_fits = self.sum_bound_fits_offset(module, counters, plan, facts, diff.base, length_name, 0);
+        if (facts.proves_less(base, length_name) or sum_fits) and
+            self.proven_at_least(module, counters, plan, facts, diff.base, dist, sum_fits) {
             let _ = plan.drops.put(var plan_r, key, true);
             return;
         }
@@ -1251,7 +1306,7 @@ fn (self: BoundsWalker) visit_unsigned_check(
         let _ = plan.drops.put(var plan_r, key, true);
         return;
     }
-    if self.sum_bound_fits(module, counters, plan, facts, index, length_name) {
+    if self.sum_bound_fits_offset(module, counters, plan, facts, index, length_name, 0) {
         let _ = plan.drops.put(var plan_r, key, true);
         return;
     }
@@ -1340,9 +1395,12 @@ fn (self: BoundsWalker) diff_limit_base(
     return null;
 }
 
-fn (self: BoundsWalker) sum_bound_fits(
-    module: Module, counters: LoopCounters, plan: BoundsPlan, facts: BoundsFacts, index: Value, length_name: Name
+fn (self: BoundsWalker) sum_bound_fits_offset(
+    module: Module, counters: LoopCounters, plan: BoundsPlan, facts: BoundsFacts, index: Value, length_name: Name, extra_offset: i64
 ) -> bool {
+    if extra_offset < 0 {
+        return false;
+    }
     let instr = self.defs.get(name_id(index.name)) orelse return false;
     let node = module.instrs.at(instr.node);
     if node.op != Op::Binary or node.args.len() != 2 or !module.names.is(node.operand, "+") {
@@ -1360,12 +1418,15 @@ fn (self: BoundsWalker) sum_bound_fits(
         let base_name = self.fact_name(plan, base_val.name);
         let off_name = self.fact_name(plan, off_val.name);
         if facts.upper.get(name_id(off_name)) |rel| {
-            if rel.margin >= 1 {
+            if rel.margin >= 0 {
                 if self.diff_limit_base(module, plan, rel.upper, length_name, 0) |limit_base| {
-                    if same_name(base_name, limit_base) or facts.proves_less(base_name, limit_base) {
-                        if facts.proves_less(limit_base, length_name) {
-                            return true;
-                        }
+                    if rel.margin > extra_offset and
+                        (same_name(base_name, limit_base) or facts.proves_less(base_name, limit_base)) and
+                        facts.proves_less(limit_base, length_name) {
+                        return true;
+                    }
+                    if facts.proves_offset_less(base_name, limit_base, extra_offset) {
+                        return true;
                     }
                 }
             }
@@ -1427,7 +1488,8 @@ fn (self: BoundsWalker) proven_at_least(
     plan: BoundsPlan,
     facts: BoundsFacts,
     value: Value,
-    floor: i64
+    floor: i64,
+    no_overflow: bool
 ) -> bool {
     if floor <= 0 {
         return self.non_negative(module, counters, plan, facts, value);
@@ -1436,19 +1498,19 @@ fn (self: BoundsWalker) proven_at_least(
         return number >= floor;
     }
     let name = self.fact_name(plan, value.name);
-    if (facts.lower_const.get(name_id(name)) orelse 0) >= floor {
+    if (facts.lower_const.get(name_id(name)) orelse 0) >= floor or counters.floor_of(name) >= floor {
         return true;
     }
     let instr = self.defs.get(name_id(name)) orelse return false;
     let node = module.instrs.at(instr.node);
     if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") and
-        module.names.is(node.result.type_name, "i64") and facts.nonneg.contains(name_id(name)) {
+        module.names.is(node.result.type_name, "i64") and (facts.nonneg.contains(name_id(name)) or no_overflow) {
         let left = node.args.get_or_panic(0);
         let right = node.args.get_or_panic(1);
-        if self.non_negative(module, counters, plan, facts, left) and self.proven_at_least(module, counters, plan, facts, right, floor) {
+        if self.non_negative(module, counters, plan, facts, left) and self.proven_at_least(module, counters, plan, facts, right, floor, false) {
             return true;
         }
-        if self.non_negative(module, counters, plan, facts, right) and self.proven_at_least(module, counters, plan, facts, left, floor) {
+        if self.non_negative(module, counters, plan, facts, right) and self.proven_at_least(module, counters, plan, facts, left, floor, false) {
             return true;
         }
     }
