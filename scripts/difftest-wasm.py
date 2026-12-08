@@ -289,6 +289,7 @@ def main():
 
         binary_sources = (
             Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"),
+            Path("compiler/tests/fixtures/wasm_codegen_w2b.kizu"),
             Path("examples/nullable_pointer_memory.kizu"),
             Path("examples/std_crypto_sha3.kizu"),
             Path("examples/std_simd_lanes.kizu"),

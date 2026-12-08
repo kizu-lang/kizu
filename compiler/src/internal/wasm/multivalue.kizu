@@ -1,0 +1,705 @@
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import compiler::internal::typ;
+import std::mem;
+import std::string;
+
+enum MultiValueKind {
+    Struct1,
+    Struct2,
+    Slice,
+    OptScalar,
+    ErrorVoid,
+    ErrorScalar,
+}
+
+struct MultiValueShape {
+    kind: MultiValueKind,
+    count: i64,
+    type0: Sym,
+    type1: Sym,
+    offset0: i64,
+    offset1: i64,
+    load0: Sym,
+    store0: Sym,
+    load1: Sym,
+    store1: Sym,
+    payload_wasm_type: Sym,
+}
+
+fn (var self: Emitter) intern_load_op(var r: mem::Region, module: ir::Module, typ_name: ir::Name) -> ?Sym {
+    if wasm_load_op(module, typ_name) |op| {
+        return self.names.intern(var r, op);
+    }
+    return null;
+}
+
+fn (var self: Emitter) intern_store_op(var r: mem::Region, module: ir::Module, typ_name: ir::Name) -> ?Sym {
+    if wasm_store_op(module, typ_name) |op| {
+        return self.names.intern(var r, op);
+    }
+    return null;
+}
+
+fn (var self: Emitter) intern_load_op_bytes(var r: mem::Region, module: ir::Module, typ_bytes: []u8) -> ?Sym {
+    if wasm_load_op_bytes(module, typ_bytes) |op| {
+        return self.names.intern(var r, op);
+    }
+    return null;
+}
+
+fn (var self: Emitter) intern_store_op_bytes(var r: mem::Region, module: ir::Module, typ_bytes: []u8) -> ?Sym {
+    if wasm_store_op_bytes(module, typ_bytes) |op| {
+        return self.names.intern(var r, op);
+    }
+    return null;
+}
+
+fn (var self: Emitter) multi_value_shape(
+    var r: mem::Region,
+    module: ir::Module,
+    typ_name: ir::Name
+) -> ?MultiValueShape {
+    let retained = ir::name_text(module.names, typ_name);
+    let bytes = retained.as_bytes();
+    return self.multi_value_shape_bytes(var r, module, bytes);
+}
+
+fn (var self: Emitter) multi_value_shape_bytes(
+    var r: mem::Region,
+    module: ir::Module,
+    bytes: []u8
+) -> ?MultiValueShape {
+    if !self.is_memory_type_bytes(var r, module, bytes) {
+        return null;
+    }
+    let sym_i32 = self.names.intern(var r, "i32");
+    let sym_i64 = self.names.intern(var r, "i64");
+    let sym_i32_load = self.names.intern(var r, "i32.load");
+    let sym_i32_store = self.names.intern(var r, "i32.store");
+    let sym_i64_load = self.names.intern(var r, "i64.load");
+    let sym_i64_store = self.names.intern(var r, "i64.store");
+    if mem::starts_with(bytes, "[]") {
+        return MultiValueShape {
+            kind: MultiValueKind::Slice,
+            count: 2,
+            type0: sym_i32,
+            type1: sym_i32,
+            offset0: 0,
+            offset1: 4,
+            load0: sym_i32_load,
+            store0: sym_i32_store,
+            load1: sym_i32_load,
+            store1: sym_i32_store,
+            payload_wasm_type: empty_sym()
+        };
+    }
+    if typ::optional_elem(bytes) |elem| {
+        if self.is_memory_type_bytes(var r, module, elem) {
+            return null;
+        }
+        let wt = wasm_type_bytes(module, elem);
+        if mem::equal_bytes(wt, "v128") {
+            return null;
+        }
+        let wt_sym = self.names.intern(var r, wt);
+        let load1 = self.intern_load_op_bytes(var r, module, elem) orelse return null;
+        let store1 = self.intern_store_op_bytes(var r, module, elem) orelse return null;
+        return MultiValueShape {
+            kind: MultiValueKind::OptScalar,
+            count: 2,
+            type0: sym_i32,
+            type1: wt_sym,
+            offset0: 0,
+            offset1: 8,
+            load0: sym_i64_load,
+            store0: sym_i64_store,
+            load1: load1,
+            store1: store1,
+            payload_wasm_type: wt_sym
+        };
+    }
+    if self.error_union_parts(var r, bytes) |parts| {
+        let success = parts.success.as_bytes();
+        if mem::equal_bytes(success, "void") {
+            return MultiValueShape {
+                kind: MultiValueKind::ErrorVoid,
+                count: 2,
+                type0: sym_i32,
+                type1: sym_i64,
+                offset0: 0,
+                offset1: 8,
+                load0: sym_i64_load,
+                store0: sym_i64_store,
+                load1: sym_i64_load,
+                store1: sym_i64_store,
+                payload_wasm_type: empty_sym()
+            };
+        }
+        if self.is_memory_type_bytes(var r, module, success) {
+            return null;
+        }
+        let wt = wasm_type_bytes(module, success);
+        if mem::equal_bytes(wt, "v128") {
+            return null;
+        }
+        let wt_sym = self.names.intern(var r, wt);
+        let load1 = self.intern_load_op_bytes(var r, module, success) orelse return null;
+        let store1 = self.intern_store_op_bytes(var r, module, success) orelse return null;
+        return MultiValueShape {
+            kind: MultiValueKind::ErrorScalar,
+            count: 2,
+            type0: sym_i32,
+            type1: sym_i64,
+            offset0: 0,
+            offset1: 8,
+            load0: sym_i64_load,
+            store0: sym_i64_store,
+            load1: load1,
+            store1: store1,
+            payload_wasm_type: wt_sym
+        };
+    }
+    if module.structs.at(bytes) |declared| {
+        let field_count = declared.fields.len();
+        if field_count != 1 and field_count != 2 {
+            return null;
+        }
+        let f0 = declared.fields.get_or_panic(0);
+        if self.is_memory_type(var r, module, f0.type_name) {
+            return null;
+        }
+        let t0 = wasm_type(module, f0.type_name);
+        if mem::equal_bytes(t0, "v128") {
+            return null;
+        }
+        let t0_sym = self.names.intern(var r, t0);
+        let load0 = self.intern_load_op(var r, module, f0.type_name) orelse return null;
+        let store0 = self.intern_store_op(var r, module, f0.type_name) orelse return null;
+        if field_count == 1 {
+            return MultiValueShape {
+                kind: MultiValueKind::Struct1,
+                count: 1,
+                type0: t0_sym,
+                type1: empty_sym(),
+                offset0: 0,
+                offset1: 0,
+                load0: load0,
+                store0: store0,
+                load1: empty_sym(),
+                store1: empty_sym(),
+                payload_wasm_type: empty_sym()
+            };
+        }
+        let f1 = declared.fields.get_or_panic(1);
+        if self.is_memory_type(var r, module, f1.type_name) {
+            return null;
+        }
+        let t1 = wasm_type(module, f1.type_name);
+        if mem::equal_bytes(t1, "v128") {
+            return null;
+        }
+        let t1_sym = self.names.intern(var r, t1);
+        let load1 = self.intern_load_op(var r, module, f1.type_name) orelse return null;
+        let store1 = self.intern_store_op(var r, module, f1.type_name) orelse return null;
+        var off1 = 0;
+        match self.type_layout(var r, module, f0.type_name) {
+            Error(_) => return null,
+            Layout(l0) => {
+                match self.type_layout(var r, module, f1.type_name) {
+                    Error(_) => return null,
+                    Layout(l1) => {
+                        off1 = wasm_align_up(l0.size, l1.align);
+                    },
+                }
+            },
+        }
+        return MultiValueShape {
+            kind: MultiValueKind::Struct2,
+            count: 2,
+            type0: t0_sym,
+            type1: t1_sym,
+            offset0: 0,
+            offset1: off1,
+            load0: load0,
+            store0: store0,
+            load1: load1,
+            store1: store1,
+            payload_wasm_type: empty_sym()
+        };
+    }
+    return null;
+}
+
+fn (var self: Emitter) uses_multi_value_return(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode
+) -> ?MultiValueShape {
+    if !ir::is_empty(node.export_abi) or module.names.is(node.name, "main") {
+        return null;
+    }
+    let name_text = ir::name_text(module.names, node.name);
+    let name_bytes = name_text.as_bytes();
+    if self.table_index.contains(name_bytes) {
+        return null;
+    }
+    return self.multi_value_shape(var r, module, node.return_type);
+}
+
+fn (var self: Emitter) callee_multi_value_return(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::InstrNode
+) -> ?MultiValueShape {
+    if node.op != ir::Op::Call or !ir::is_empty(node.extern_abi) {
+        return null;
+    }
+    let callee = self.functions_by_name.get(ir::name_id(node.operand)) orelse return null;
+    let callee_node = module.function_nodes.at(callee.node);
+    if !ir::same_name(callee_node.return_type, node.result.type_name) {
+        return null;
+    }
+    return self.uses_multi_value_return(var r, module, callee_node);
+}
+
+fn (self: Emitter) is_mv_local(name: ir::Name) -> bool {
+    if self.mv_locals.get(ir::name_id(name)) |filed| {
+        return filed == self.generation;
+    }
+    return false;
+}
+
+fn (var self: Emitter) drop_mv_local(var r: mem::Region, name: ir::Name) -> void {
+    if self.is_mv_local(name) {
+        let _ = self.mv_locals.put(var r, ir::name_id(name), -1);
+    }
+    return;
+}
+
+fn (var self: Emitter) mv_local_name(var r: mem::Region, name: []u8, suffix: []u8) -> Sym {
+    var out = string::new(var r);
+    append_symbol_name(var r, var out, name);
+    out.append_bytes(var r, suffix);
+    return self.names.intern_owned(var r, move out);
+}
+
+fn (var self: Emitter) mv_zero_expr(var r: mem::Region, wt: []u8) -> Sym {
+    if mem::equal_bytes(wt, "i64") {
+        return self.names.intern(var r, "(i64.const 0)");
+    }
+    if mem::equal_bytes(wt, "f32") {
+        return self.names.intern(var r, "(f32.const 0.0)");
+    }
+    if mem::equal_bytes(wt, "f64") {
+        return self.names.intern(var r, "(f64.const 0.0)");
+    }
+    return self.names.intern(var r, "(i32.const 0)");
+}
+
+fn (var self: Emitter) pack_scalar_to_i64(var r: mem::Region, expr: Sym, wt: []u8) -> Sym {
+    if mem::equal_bytes(wt, "i64") {
+        return expr;
+    }
+    if mem::equal_bytes(wt, "i32") {
+        return self.names.wrapped(var r, "(i64.extend_i32_u ", expr, ")");
+    }
+    if mem::equal_bytes(wt, "f32") {
+        return self.names.wrapped(var r, "(i64.extend_i32_u (i32.reinterpret_f32 ", expr, "))");
+    }
+    if mem::equal_bytes(wt, "f64") {
+        return self.names.wrapped(var r, "(i64.reinterpret_f64 ", expr, ")");
+    }
+    return expr;
+}
+
+fn (var self: Emitter) pack_scalar_sym_to_i64(var r: mem::Region, expr: Sym, wt: Sym) -> Sym {
+    let copied = self.names.copy(var r, wt);
+    let bytes = copied.as_bytes();
+    return self.pack_scalar_to_i64(var r, expr, bytes);
+}
+
+fn (var self: Emitter) unpack_scalar_from_i64(var r: mem::Region, expr: Sym, wt: []u8) -> Sym {
+    if mem::equal_bytes(wt, "i64") {
+        return expr;
+    }
+    if mem::equal_bytes(wt, "i32") {
+        return self.names.wrapped(var r, "(i32.wrap_i64 ", expr, ")");
+    }
+    if mem::equal_bytes(wt, "f32") {
+        return self.names.wrapped(var r, "(f32.reinterpret_i32 (i32.wrap_i64 ", expr, "))");
+    }
+    if mem::equal_bytes(wt, "f64") {
+        return self.names.wrapped(var r, "(f64.reinterpret_i64 ", expr, ")");
+    }
+    return expr;
+}
+
+fn (var self: Emitter) unpack_scalar_sym_from_i64(var r: mem::Region, expr: Sym, wt: Sym) -> Sym {
+    let copied = self.names.copy(var r, wt);
+    let bytes = copied.as_bytes();
+    return self.unpack_scalar_from_i64(var r, expr, bytes);
+}
+
+fn (var self: Emitter) mem_load_sym_expr(var r: mem::Region, op: Sym, base: Sym, offset: i64) -> Sym {
+    let copied = self.names.copy(var r, op);
+    let bytes = copied.as_bytes();
+    return self.mem_load_expr(var r, bytes, base, offset);
+}
+
+fn (var self: Emitter) write_mem_store_sym(
+    var r: mem::Region,
+    indent: []u8,
+    op: Sym,
+    base: Sym,
+    offset: i64,
+    value: Sym
+) -> void {
+    let copied = self.names.copy(var r, op);
+    let bytes = copied.as_bytes();
+    return self.write_mem_store(var r, indent, bytes, base, offset, value);
+}
+
+fn (var self: Emitter) sym_is(var r: mem::Region, sym: Sym, text: []u8) -> bool {
+    return same_sym(sym, self.names.intern(var r, text));
+}
+
+fn (var self: Emitter) set_mv_value(
+    var r: mem::Region,
+    module: ir::Module,
+    result: ir::Value,
+    mv0: Sym,
+    mv1: Sym
+) -> void {
+    let retained = ir::name_text(module.names, result.name);
+    let bytes = retained.as_bytes();
+    let _ = self.values.put(var r, bytes, ValueInfo {
+        expr: empty_sym(),
+        generation: self.generation,
+        flag: mv0,
+        code: -1,
+        payload: mv1
+    });
+    return;
+}
+
+fn (var self: Emitter) mv_locals_of(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode
+) -> void {
+    var found = false;
+    var block_index = 0;
+    while node.blocks.get(block_index) |block| {
+        block_index = block_index + 1;
+        let block_node = module.blocks.at(block.node);
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            let instr_node = module.instrs.at(instr.node);
+            if ir::is_empty(instr_node.result.name) or
+                self.is_flag_result(instr_node.result.name) or
+                self.is_option_local(instr_node.result.name) {
+                continue;
+            }
+            if !self.is_mv_producer(var r, module, instr_node) {
+                continue;
+            }
+            if self.multi_value_shape(var r, module, instr_node.result.type_name) |_| {
+                let _ = self.mv_locals.put(var r, ir::name_id(instr_node.result.name), self.generation);
+                found = true;
+            }
+        }
+    }
+    if !found {
+        return;
+    }
+    block_index = 0;
+    while node.blocks.get(block_index) |block| {
+        block_index = block_index + 1;
+        let block_node = module.blocks.at(block.node);
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            let instr_node = module.instrs.at(instr.node);
+            var index = 0;
+            while instr_node.args.get(index) |arg| {
+                let allowed = self.is_mv_allowed_use(var r, module, instr_node.op, index, arg.type_name);
+                index = index + 1;
+                if !allowed {
+                    self.drop_mv_local(var r, arg.name);
+                }
+            }
+            index = 0;
+            while instr_node.incoming.get(index) |incoming| {
+                index = index + 1;
+                self.drop_mv_local(var r, incoming.value.name);
+            }
+            index = 0;
+            while instr_node.fields.get(index) |field| {
+                index = index + 1;
+                self.drop_mv_local(var r, field.value.name);
+            }
+            index = 0;
+            while instr_node.cleanups.get(index) |cleanup| {
+                index = index + 1;
+                var ai = 0;
+                while module.cleanup_arg(cleanup, ai) |arg| {
+                    ai = ai + 1;
+                    self.drop_mv_local(var r, arg.name);
+                }
+            }
+        }
+        let term = block_node.terminator;
+        if term.op != ir::TermOp::Return or !self.current_multi_value {
+            self.drop_mv_local(var r, term.value.name);
+        }
+        self.drop_mv_local(var r, term.cond.name);
+    }
+    return;
+}
+
+fn (var self: Emitter) is_mv_producer(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::InstrNode
+) -> bool {
+    if node.op == ir::Op::Call {
+        if self.callee_multi_value_return(var r, module, node) |_| {
+            return true;
+        }
+        return false;
+    }
+    return match node.op {
+        StructNew => true,
+        OptSome => true,
+        OptNull => true,
+        ErrorOk => true,
+        ErrorError => true,
+        BoxNew => true,
+        SliceFromPtr => true,
+        SliceSlice => true,
+        _ => false,
+    };
+}
+
+fn (var self: Emitter) is_mv_allowed_use(
+    var r: mem::Region,
+    module: ir::Module,
+    op: ir::Op,
+    arg_index: i64,
+    arg_type: ir::Name
+) -> bool {
+    if arg_index != 0 {
+        return false;
+    }
+    let shape = self.multi_value_shape(var r, module, arg_type) orelse return false;
+    return match shape.kind {
+        Struct1 => op == ir::Op::Field,
+        Struct2 => op == ir::Op::Field,
+        OptScalar => op == ir::Op::OptHas or op == ir::Op::OptValue,
+        ErrorVoid => op == ir::Op::ErrorHas or op == ir::Op::ErrorCode or op == ir::Op::ErrorTry,
+        ErrorScalar => op == ir::Op::ErrorHas or op == ir::Op::ErrorCode or
+            op == ir::Op::ErrorValue or op == ir::Op::ErrorTry,
+        Slice => op == ir::Op::SliceLen or op == ir::Op::SlicePtr or
+            op == ir::Op::SliceIndex or op == ir::Op::SliceStore or
+            op == ir::Op::SliceFill or op == ir::Op::SliceSlice,
+    };
+}
+
+fn (var self: Emitter) write_mv_locals(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode
+) -> void {
+    var block_index = 0;
+    while node.blocks.get(block_index) |block| {
+        block_index = block_index + 1;
+        let block_node = module.blocks.at(block.node);
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            let instr_node = module.instrs.at(instr.node);
+            if ir::is_empty(instr_node.result.name) {
+                continue;
+            }
+            var shape: ?MultiValueShape = null;
+            if self.is_mv_local(instr_node.result.name) {
+                shape = self.multi_value_shape(var r, module, instr_node.result.type_name);
+            } else if instr_node.op == ir::Op::Call {
+                shape = self.callee_multi_value_return(var r, module, instr_node);
+            }
+            if shape |found| {
+                let retained = ir::name_text(module.names, instr_node.result.name);
+                let bytes = retained.as_bytes();
+                let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+                self.line2(var r, "    (local %s %s)", Arg::Str(mv0), Arg::Str(found.type0));
+                if found.count == 2 {
+                    let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+                    self.line2(var r, "    (local %s %s)", Arg::Str(mv1), Arg::Str(found.type1));
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: Emitter) write_multi_value_call(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::InstrNode,
+    shape: MultiValueShape
+) -> ?diagnostic::Diagnostic {
+    var call = string::from_bytes(var r, "(call $");
+    call.append_string(var r, ir::name_text(module.names, node.operand));
+    let callee = self.functions_by_name.get(ir::name_id(node.operand));
+    var index = 0;
+    while node.args.get(index) |arg| {
+        call.append_byte(var r, ' ');
+        var expr = empty_sym();
+        var adapted = false;
+        if callee |function| {
+            if module.function_param(function, index) |param| {
+                if self.write_call_arg(var r, module, node, arg, param, index, var expr) |failed| {
+                    return move failed;
+                }
+                adapted = true;
+            }
+        }
+        if !adapted {
+            let info = self.value_of(var r, module, arg);
+            expr = info.expr;
+        }
+        index = index + 1;
+        self.names.append_to(var r, var call, expr);
+    }
+    call.append_byte(var r, ')');
+    if ir::is_empty(node.result.name) {
+        self.line1(var r, "            %s", Arg::Owned(move call));
+        self.line(var r, "            (drop)");
+        if shape.count == 2 {
+            self.line(var r, "            (drop)");
+        }
+        return null;
+    }
+    let retained = ir::name_text(module.names, node.result.name);
+    let bytes = retained.as_bytes();
+    let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+    var mv1 = empty_sym();
+    if shape.count == 2 {
+        mv1 = self.mv_local_name(var r, bytes, ".mv1");
+    }
+    self.line1(var r, "            %s", Arg::Owned(move call));
+    if shape.count == 2 {
+        self.line1(var r, "            (local.set %s)", Arg::Str(mv1));
+    }
+    self.line1(var r, "            (local.set %s)", Arg::Str(mv0));
+    if self.is_mv_local(node.result.name) {
+        self.set_mv_value(var r, module, node.result, mv0, mv1);
+        return null;
+    }
+    let slot = self.result_slot(var r, module, node.result) orelse
+        return self.fail0(var r, "wasm error: no frame slot for call result");
+    self.write_materialize_mv(var r, shape, slot, mv0, mv1);
+    self.set_value(var r, module, node.result, slot);
+    return null;
+}
+
+fn (var self: Emitter) write_materialize_mv(
+    var r: mem::Region,
+    shape: MultiValueShape,
+    slot: Sym,
+    mv0: Sym,
+    mv1: Sym
+) -> void {
+    let g0 = self.local_get_expr(var r, mv0);
+    if shape.kind == MultiValueKind::Struct1 {
+        self.write_mem_store_sym(var r, "            ", shape.store0, slot, shape.offset0, g0);
+        return;
+    }
+    let g1 = self.local_get_expr(var r, mv1);
+    if shape.kind == MultiValueKind::Struct2 or shape.kind == MultiValueKind::Slice {
+        self.write_mem_store_sym(var r, "            ", shape.store0, slot, shape.offset0, g0);
+        self.write_mem_store_sym(var r, "            ", shape.store1, slot, shape.offset1, g1);
+        return;
+    }
+    let tag64 = self.names.wrapped(var r, "(i64.extend_i32_u ", g0, ")");
+    self.write_mem_store(var r, "            ", "i64.store", slot, 0, tag64);
+    if shape.kind == MultiValueKind::OptScalar {
+        self.write_mem_store_sym(var r, "            ", shape.store1, slot, shape.offset1, g1);
+        return;
+    }
+    if shape.kind == MultiValueKind::ErrorVoid or self.sym_is(var r, shape.store1, "i64.store") {
+        self.write_mem_store(var r, "            ", "i64.store", slot, shape.offset1, g1);
+        return;
+    }
+    let unpacked = self.unpack_scalar_sym_from_i64(var r, g1, shape.payload_wasm_type);
+    self.line1(var r, "            (if %s", Arg::Str(g0));
+    self.line(var r, "              (then");
+    self.write_mem_store_sym(var r, "                ", shape.store1, slot, shape.offset1, unpacked);
+    self.line(var r, "              )");
+    self.line(var r, "              (else");
+    self.write_mem_store(var r, "                ", "i64.store", slot, shape.offset1, g1);
+    self.line(var r, "              ))");
+    return;
+}
+
+fn (var self: Emitter) write_multi_value_return(
+    var r: mem::Region,
+    module: ir::Module,
+    value: ir::Value
+) -> ?diagnostic::Diagnostic {
+    let shape = self.multi_value_shape(var r, module, value.type_name) orelse
+        return self.fail0(var r, "wasm error: expected multi-value return type");
+    let info = self.value_of(var r, module, value);
+    var e0 = empty_sym();
+    var e1 = empty_sym();
+    if !is_empty_sym(info.flag) {
+        e0 = self.local_get_expr(var r, info.flag);
+        if info.code < 0 {
+            if shape.count == 2 {
+                e1 = self.local_get_expr(var r, info.payload);
+            }
+        } else if info.code > 0 {
+            e1 = self.error_code_expr(var r, info.code);
+        } else {
+            e1 = self.local_get_expr(var r, info.payload);
+        }
+    } else {
+        if shape.kind == MultiValueKind::Struct1 {
+            e0 = self.mem_load_sym_expr(var r, shape.load0, info.expr, shape.offset0);
+        } else if shape.kind == MultiValueKind::Struct2 or shape.kind == MultiValueKind::Slice {
+            e0 = self.mem_load_sym_expr(var r, shape.load0, info.expr, shape.offset0);
+            e1 = self.mem_load_sym_expr(var r, shape.load1, info.expr, shape.offset1);
+        } else if shape.kind == MultiValueKind::OptScalar {
+            let tag_load = self.mem_load_expr(var r, "i64.load", info.expr, 0);
+            e0 = self.names.wrapped(var r, "(i64.ne ", tag_load, " (i64.const 0))");
+            e1 = self.mem_load_sym_expr(var r, shape.load1, info.expr, shape.offset1);
+        } else if shape.kind == MultiValueKind::ErrorVoid or self.sym_is(var r, shape.load1, "i64.load") {
+            let tag_load = self.mem_load_expr(var r, "i64.load", info.expr, 0);
+            e0 = self.names.wrapped(var r, "(i64.ne ", tag_load, " (i64.const 0))");
+            e1 = self.mem_load_expr(var r, "i64.load", info.expr, shape.offset1);
+        } else {
+            let tag_load = self.mem_load_expr(var r, "i64.load", info.expr, 0);
+            e0 = self.names.wrapped(var r, "(i64.ne ", tag_load, " (i64.const 0))");
+            let ok_load = self.mem_load_sym_expr(var r, shape.load1, info.expr, shape.offset1);
+            let packed_ok = self.pack_scalar_sym_to_i64(var r, ok_load, shape.payload_wasm_type);
+            let err_load = self.mem_load_expr(var r, "i64.load", info.expr, shape.offset1);
+            var cond_val = string::from_bytes(var r, "(if (result i64) ");
+            self.names.append_to(var r, var cond_val, e0);
+            cond_val.append_bytes(var r, " (then ");
+            self.names.append_to(var r, var cond_val, packed_ok);
+            cond_val.append_bytes(var r, ") (else ");
+            self.names.append_to(var r, var cond_val, err_load);
+            cond_val.append_bytes(var r, "))");
+            e1 = self.names.intern_owned(var r, move cond_val);
+        }
+    }
+    self.restore_frame(var r);
+    if shape.count == 1 {
+        self.line1(var r, "            (return %s)", Arg::Str(e0));
+    } else {
+        self.line2(var r, "            (return %s %s)", Arg::Str(e0), Arg::Str(e1));
+    }
+    return null;
+}

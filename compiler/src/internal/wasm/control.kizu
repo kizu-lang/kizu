@@ -35,6 +35,15 @@ fn (var self: Emitter) write_tree_node(
     s: Structure,
     index: i64
 ) -> ?diagnostic::Diagnostic {
+    if s.is_loop_header(index) {
+        var filled = false;
+        if self.write_fill_loop(var r, module, node, s, index, var filled) |failed| {
+            return move failed;
+        }
+        if filled {
+            return null;
+        }
+    }
     let name = self.own(var r, module, module.block_name(node.blocks.get_or_panic(index)));
     if s.is_loop_header(index) {
         self.line1(var r, "        (loop $loop.%s", Arg::Str(name));
@@ -46,6 +55,392 @@ fn (var self: Emitter) write_tree_node(
         self.line(var r, "        )");
     }
     return null;
+}
+
+fn (var self: Emitter) write_fill_loop(
+    var r: mem::Region,
+    module: ir::Module,
+    function: ir::FunctionNode,
+    s: Structure,
+    index: i64,
+    var written: bool
+) -> ?diagnostic::Diagnostic {
+    if s.merge_children.at(index) |children| {
+        if children.len() > 0 {
+            return null;
+        }
+    }
+    let block = function.blocks.get_or_panic(index);
+    let block_node = module.blocks.at(block.node);
+    var latch_index = index;
+    if block_node.terminator.op == ir::TermOp::Jump {
+        let next_index = s.index_of(module, block_node.terminator.target);
+        if next_index < 0 or next_index == index or s.is_merge(next_index) or s.is_loop_header(next_index) {
+            return null;
+        }
+        if s.merge_children.at(next_index) |children| {
+            if children.len() > 0 {
+                return null;
+            }
+        }
+        let next_node = module.blocks.at(function.blocks.get_or_panic(next_index).node);
+        var check_i = 0;
+        while next_node.instrs.get(check_i) |instr| {
+            check_i = check_i + 1;
+            if module.instrs.at(instr.node).op == ir::Op::Phi {
+                return null;
+            }
+        }
+        latch_index = next_index;
+    }
+    let latch_block = function.blocks.get_or_panic(latch_index);
+    let latch_node = module.blocks.at(latch_block.node);
+    let term = latch_node.terminator;
+    if term.op != ir::TermOp::Branch {
+        return null;
+    }
+    let target_index = s.index_of(module, term.target);
+    let else_index = s.index_of(module, term.else_target);
+    var back_on_true = false;
+    var exit_name = term.else_target;
+    if target_index == index and else_index != index {
+        back_on_true = true;
+        exit_name = term.else_target;
+    } else if else_index == index and target_index != index {
+        back_on_true = false;
+        exit_name = term.target;
+    } else {
+        return null;
+    }
+    let latch_name = module.block_name(latch_block);
+    var loop_instrs = array::new<ir::Instr>(var r);
+    var instr_index = 0;
+    while block_node.instrs.get(instr_index) |instr| {
+        instr_index = instr_index + 1;
+        loop_instrs.push(var r, instr);
+    }
+    if latch_index != index {
+        instr_index = 0;
+        while latch_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            loop_instrs.push(var r, instr);
+        }
+    }
+    var defined = map::new<i64, ir::Instr>(var r);
+    var iv_found = false;
+    var iv = ir::empty_value();
+    var iv_next = ir::empty_value();
+    var iv_start_const: ?i64 = null;
+    var iv_start_all_same = true;
+    var iv_start_seen = false;
+    var store_found = false;
+    var store_is_slice = false;
+    var store_target = ir::empty_value();
+    var store_val = ir::empty_value();
+    var addr_name = ir::empty_name();
+    var addr_found = false;
+    instr_index = 0;
+    while loop_instrs.get(instr_index) |instr| {
+        instr_index = instr_index + 1;
+        let node = module.instrs.at(instr.node);
+        if !ir::is_empty(node.result.name) {
+            let _ = defined.put(var r, ir::name_id(node.result.name), instr);
+        }
+        if node.op == ir::Op::Phi {
+            if iv_found or !module.names.is(node.result.type_name, "i64") {
+                return null;
+            }
+            iv_found = true;
+            iv = node.result;
+            var has_back = false;
+            var inc_index = 0;
+            while node.incoming.get(inc_index) |incoming| {
+                inc_index = inc_index + 1;
+                if ir::same_name(incoming.block, latch_name) {
+                    if has_back {
+                        return null;
+                    }
+                    has_back = true;
+                    iv_next = incoming.value;
+                } else {
+                    let info = self.value_of(var r, module, incoming.value);
+                    let parsed = self.const_i64_sym(var r, info.expr);
+                    if parsed |val| {
+                        if !iv_start_seen {
+                            iv_start_const = val;
+                            iv_start_seen = true;
+                        } else if (iv_start_const orelse -1) != val {
+                            iv_start_all_same = false;
+                        }
+                    } else {
+                        iv_start_all_same = false;
+                    }
+                }
+            }
+            if !has_back {
+                return null;
+            }
+        }
+    }
+    if !iv_found or !iv_start_seen or !iv_start_all_same {
+        return null;
+    }
+    let start_const = iv_start_const orelse return null;
+    if start_const < 0 {
+        return null;
+    }
+    let next_handle = defined.get(ir::name_id(iv_next.name)) orelse return null;
+    let next_node = module.instrs.at(next_handle.node);
+    if next_node.op != ir::Op::Binary or !module.names.is(next_node.operand, "+") or next_node.args.len() != 2 {
+        return null;
+    }
+    let next_a = next_node.args.get_or_panic(0);
+    let next_b = next_node.args.get_or_panic(1);
+    var step_val = ir::empty_value();
+    if ir::same_name(next_a.name, iv.name) {
+        step_val = next_b;
+    } else if ir::same_name(next_b.name, iv.name) {
+        step_val = next_a;
+    } else {
+        return null;
+    }
+    let step_const = self.fill_loop_const_i64(var r, module, defined, step_val) orelse return null;
+    if step_const != 1 {
+        return null;
+    }
+    let cond_handle = defined.get(ir::name_id(term.cond.name)) orelse return null;
+    let cond_node = module.instrs.at(cond_handle.node);
+    if cond_node.op != ir::Op::Binary or cond_node.args.len() != 2 {
+        return null;
+    }
+    let want_op = if back_on_true { "<" } else { ">=" };
+    if !module.names.is(cond_node.operand, want_op) {
+        return null;
+    }
+    if !ir::same_name(cond_node.args.get_or_panic(0).name, iv_next.name) {
+        return null;
+    }
+    let limit_val = cond_node.args.get_or_panic(1);
+    if !module.names.is(limit_val.type_name, "i64") {
+        return null;
+    }
+    let limit_const = self.fill_loop_const_i64(var r, module, defined, limit_val);
+    var limit_is_slice_len = false;
+    if limit_const |_| {} else {
+        if defined.contains(ir::name_id(limit_val.name)) or start_const != 0 {
+            return null;
+        }
+        if !fill_loop_is_slice_len_def(module, function, limit_val.name) {
+            return null;
+        }
+        limit_is_slice_len = true;
+    }
+    if limit_const |limit_num| {
+        if limit_num <= start_const or limit_num - start_const > 2147483647 {
+            return null;
+        }
+    }
+    instr_index = 0;
+    while loop_instrs.get(instr_index) |instr| {
+        instr_index = instr_index + 1;
+        let node = module.instrs.at(instr.node);
+        if node.op == ir::Op::Phi or node.op == ir::Op::Const or node.op == ir::Op::Cast {
+            continue;
+        }
+        if ir::same_name(node.result.name, iv_next.name) or ir::same_name(node.result.name, term.cond.name) {
+            continue;
+        }
+        if node.op == ir::Op::BufferAddr {
+            if addr_found or node.args.len() != 2 {
+                return null;
+            }
+            let buf = node.args.get_or_panic(0);
+            let idx = node.args.get_or_panic(1);
+            if defined.contains(ir::name_id(buf.name)) or !ir::same_name(idx.name, iv.name) {
+                return null;
+            }
+            let buf_text = ir::name_text(module.names, buf.type_name);
+            let buf_bytes = buf_text.as_bytes();
+            let buf_elem = self.buffer_elem(var r, deref_wasm_type(buf_bytes)) orelse return null;
+            let elem_bytes = buf_elem.as_bytes();
+            if !mem::equal_bytes(elem_bytes, "bool") and !mem::equal_bytes(elem_bytes, "u8") and
+                !mem::equal_bytes(elem_bytes, "i8") {
+                return null;
+            }
+            addr_found = true;
+            addr_name = node.result.name;
+            store_target = buf;
+            store_is_slice = false;
+            continue;
+        }
+        if node.op == ir::Op::RefStore {
+            if store_found or !addr_found or node.args.len() != 2 {
+                return null;
+            }
+            let target = node.args.get_or_panic(0);
+            let val = node.args.get_or_panic(1);
+            if !ir::same_name(target.name, addr_name) {
+                return null;
+            }
+            if !module.names.is(val.type_name, "bool") and !module.names.is(val.type_name, "u8") and
+                !module.names.is(val.type_name, "i8") {
+                return null;
+            }
+            if defined.get(ir::name_id(val.name)) |val_handle| {
+                let val_def = module.instrs.at(val_handle.node);
+                if val_def.op != ir::Op::Const {
+                    return null;
+                }
+            }
+            store_found = true;
+            store_val = val;
+            continue;
+        }
+        if node.op == ir::Op::SliceStore {
+            if store_found or addr_found or node.args.len() != 3 {
+                return null;
+            }
+            let slice = node.args.get_or_panic(0);
+            let idx = node.args.get_or_panic(1);
+            let val = node.args.get_or_panic(2);
+            if defined.contains(ir::name_id(slice.name)) or !ir::same_name(idx.name, iv.name) {
+                return null;
+            }
+            if !module.names.is(val.type_name, "bool") and !module.names.is(val.type_name, "u8") and
+                !module.names.is(val.type_name, "i8") {
+                return null;
+            }
+            if defined.get(ir::name_id(val.name)) |val_handle| {
+                let val_def = module.instrs.at(val_handle.node);
+                if val_def.op != ir::Op::Const {
+                    return null;
+                }
+            }
+            store_found = true;
+            store_is_slice = true;
+            store_target = slice;
+            store_val = val;
+            continue;
+        }
+        return null;
+    }
+    if !store_found {
+        return null;
+    }
+    var defined_names = map::new<i64, bool>(var r);
+    var other_blocks = array::new<bool>(var r);
+    for 0..function.blocks.len() |bi| {
+        other_blocks.push(var r, bi != index and bi != latch_index);
+    }
+    instr_index = 0;
+    while loop_instrs.get(instr_index) |instr| {
+        instr_index = instr_index + 1;
+        let node = module.instrs.at(instr.node);
+        if !ir::is_empty(node.result.name) {
+            let _ = defined_names.put(var r, ir::name_id(node.result.name), true);
+        }
+    }
+    if reads_names_below(module, function, s, other_blocks, defined_names) {
+        return null;
+    }
+    let exit_index = s.index_of(module, exit_name);
+    if exit_index >= 0 {
+        let exit_node = module.blocks.at(function.blocks.get_or_panic(exit_index).node);
+        var exit_instr_index = 0;
+        while exit_node.instrs.get(exit_instr_index) |instr| {
+            exit_instr_index = exit_instr_index + 1;
+            let exit_instr = module.instrs.at(instr.node);
+            if exit_instr.op != ir::Op::Phi {
+                continue;
+            }
+            var inc_index = 0;
+            while exit_instr.incoming.get(inc_index) |incoming| {
+                inc_index = inc_index + 1;
+                if ir::same_name(incoming.block, latch_name) and defined_names.contains(ir::name_id(incoming.value.name)) {
+                    return null;
+                }
+            }
+        }
+    }
+    var byte_expr = empty_sym();
+    if defined.get(ir::name_id(store_val.name)) |val_handle| {
+        let val_def = module.instrs.at(val_handle.node);
+        if module.names.is(store_val.type_name, "bool") {
+            byte_expr = self.names.intern(var r, wasm_bool(module.names, val_def.immediate));
+        } else {
+            let raw = self.integer_const_expr(var r, module.names, store_val.type_name, val_def.immediate);
+            let k = self.const_i64_sym(var r, raw) orelse return null;
+            byte_expr = self.offset_expr(var r, k & 255);
+        }
+    } else {
+        let val_info = self.value_of(var r, module, store_val);
+        if module.names.is(store_val.type_name, "bool") {
+            byte_expr = val_info.expr;
+        } else {
+            byte_expr = self.names.wrapped(var r, "(i32.wrap_i64 ", val_info.expr, ")");
+        }
+    }
+    let base_ptr = if store_is_slice {
+        self.view_pointer(var r, module, store_target)
+    } else {
+        self.value_of(var r, module, store_target).expr
+    };
+    let fill_ptr = self.address_at(var r, base_ptr, start_const);
+    var fill_len = empty_sym();
+    if limit_const |limit_num| {
+        fill_len = self.offset_expr(var r, limit_num - start_const);
+    } else if limit_is_slice_len {
+        let limit_info = self.value_of(var r, module, limit_val);
+        fill_len = self.names.wrapped(var r, "(i32.wrap_i64 ", limit_info.expr, ")");
+    } else {
+        return null;
+    }
+    self.line3(var r, "            (memory.fill %s %s %s)",
+        Arg::Str(fill_ptr), Arg::Str(byte_expr), Arg::Str(fill_len));
+    written = true;
+    return self.write_branch_to(var r, module, function, s, latch_name, exit_name);
+}
+
+fn (self: Emitter) fill_loop_const_i64(
+    var r: mem::Region,
+    module: ir::Module,
+    defined: map::Map<i64, ir::Instr>,
+    value: ir::Value
+) -> ?i64 {
+    if defined.get(ir::name_id(value.name)) |def_handle| {
+        let def_node = module.instrs.at(def_handle.node);
+        if def_node.op != ir::Op::Const {
+            return null;
+        }
+        let raw = ir::name_text(module.names, def_node.immediate);
+        let raw_bytes = raw.as_bytes();
+        return wasm_parse_i64(raw_bytes);
+    }
+    let retained = ir::name_text(module.names, value.name);
+    let bytes = retained.as_bytes();
+    if self.values.get(bytes) |found| {
+        if found.generation == self.generation {
+            return self.const_i64_sym(var r, found.expr);
+        }
+    }
+    return wasm_parse_i64(bytes);
+}
+
+fn fill_loop_is_slice_len_def(module: ir::Module, function: ir::FunctionNode, name: ir::Name) -> bool {
+    var bi = 0;
+    while function.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if ir::same_name(node.result.name, name) {
+                return node.op == ir::Op::SliceLen;
+            }
+        }
+    }
+    return false;
 }
 
 fn (var self: Emitter) write_node_within(
@@ -71,6 +466,23 @@ fn (var self: Emitter) write_node_within(
     }
     let block = node.blocks.get_or_panic(index);
     let block_node = module.blocks.at(block.node);
+    if self.match_switch_chain(var r, module, node, s, index) |chain| {
+        var instr_index = 0;
+        while block_node.instrs.get(instr_index) |instr| {
+            instr_index = instr_index + 1;
+            let instr_node = module.instrs.at(instr.node);
+            if instr_node.op == ir::Op::Phi {
+                continue;
+            }
+            if !ir::is_empty(chain.head_cmp) and ir::same_name(instr_node.result.name, chain.head_cmp) {
+                continue;
+            }
+            if self.write_instr(var r, module, instr) |failed| {
+                return move failed;
+            }
+        }
+        return self.write_switch_within(var r, module, node, s, chain, 0);
+    }
     var instr_index = 0;
     while block_node.instrs.get(instr_index) |instr| {
         instr_index = instr_index + 1;
@@ -82,6 +494,446 @@ fn (var self: Emitter) write_node_within(
         }
     }
     return self.write_terminator(var r, module, node, s, block);
+}
+
+struct SwitchArm {
+    tag: i64,
+    source: ir::Name,
+    target: ir::Name,
+}
+
+struct SwitchChain {
+    head_index: i64,
+    head_cmp: ir::Name,
+    scrutinee: ir::Value,
+    arms: array::Array<SwitchArm>,
+    default_source: ir::Name,
+    default_target: ir::Name,
+    min_tag: i64,
+    max_tag: i64,
+    merges: array::Array<i64>,
+}
+
+struct SwitchTest {
+    cmp: ir::Name,
+    scrutinee: ir::Value,
+    tag: i64,
+    arm_target: ir::Name,
+    next_target: ir::Name,
+}
+
+fn switch_const_i64(
+    module: ir::Module,
+    function: ir::FunctionNode,
+    value: ir::Value
+) -> ?i64 {
+    let retained = ir::name_text(module.names, value.name);
+    let bytes = retained.as_bytes();
+    if wasm_parse_i64(bytes) |literal| {
+        return literal;
+    }
+    var bi = 0;
+    while function.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if ir::same_name(node.result.name, value.name) {
+                if node.op != ir::Op::Const {
+                    return null;
+                }
+                if !is_integer_type(module.names, node.result.type_name) and
+                    !is_named_i64_type(module, node.result.type_name) {
+                    return null;
+                }
+                let raw = ir::name_text(module.names, node.immediate);
+                let raw_bytes = raw.as_bytes();
+                if wasm_parse_i64(raw_bytes) |parsed| {
+                    if module.names.is(node.result.type_name, "usize") {
+                        return cast<i64>(cast<u32>(parsed));
+                    }
+                    if module.names.is(node.result.type_name, "isize") {
+                        return cast<i64>(cast<i32>(parsed));
+                    }
+                    return parsed;
+                }
+                return null;
+            }
+        }
+    }
+    return null;
+}
+
+fn switch_name_used_outside(
+    module: ir::Module,
+    function: ir::FunctionNode,
+    owner_block: i64,
+    target_name: ir::Name,
+    allow_owner_terminator_only: bool
+) -> bool {
+    var bi = 0;
+    while function.blocks.get(bi) |block| {
+        let is_owner = bi == owner_block;
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if is_owner and !allow_owner_terminator_only {
+                continue;
+            }
+            var idx = 0;
+            while node.args.get(idx) |arg| {
+                idx = idx + 1;
+                if ir::same_name(arg.name, target_name) {
+                    return true;
+                }
+            }
+            idx = 0;
+            while node.fields.get(idx) |field| {
+                idx = idx + 1;
+                if ir::same_name(field.value.name, target_name) {
+                    return true;
+                }
+            }
+            idx = 0;
+            while node.incoming.get(idx) |incoming| {
+                idx = idx + 1;
+                if ir::same_name(incoming.value.name, target_name) {
+                    return true;
+                }
+            }
+            idx = 0;
+            while node.cleanups.get(idx) |cleanup| {
+                idx = idx + 1;
+                var ai = 0;
+                while module.cleanup_arg(cleanup, ai) |arg| {
+                    ai = ai + 1;
+                    if ir::same_name(arg.name, target_name) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if !is_owner {
+            if ir::same_name(body.terminator.value.name, target_name) or
+                ir::same_name(body.terminator.cond.name, target_name) {
+                return true;
+            }
+        } else if allow_owner_terminator_only and ir::same_name(body.terminator.value.name, target_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn switch_extract_test(
+    module: ir::Module,
+    function: ir::FunctionNode,
+    block_index: i64,
+    pure_check_block: bool
+) -> ?SwitchTest {
+    let block = function.blocks.get_or_panic(block_index);
+    let body = module.blocks.at(block.node);
+    let term = body.terminator;
+    if term.op != ir::TermOp::Branch {
+        return null;
+    }
+    var cmp_handle: ?ir::Instr = null;
+    var ii = 0;
+    while body.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let node = module.instrs.at(instr.node);
+        if ir::same_name(node.result.name, term.cond.name) {
+            cmp_handle = instr;
+            continue;
+        }
+        if pure_check_block {
+            if node.op != ir::Op::Const {
+                return null;
+            }
+            if !ir::is_empty(node.result.name) and
+                switch_name_used_outside(module, function, block_index, node.result.name, false) {
+                return null;
+            }
+        }
+    }
+    let found_cmp = cmp_handle orelse return null;
+    let cmp_node = module.instrs.at(found_cmp.node);
+    if cmp_node.op != ir::Op::Binary or cmp_node.args.len() != 2 {
+        return null;
+    }
+    let is_eq = module.names.is(cmp_node.operand, "==");
+    let is_ne = module.names.is(cmp_node.operand, "!=");
+    if !is_eq and !is_ne {
+        return null;
+    }
+    if pure_check_block and
+        switch_name_used_outside(module, function, block_index, cmp_node.result.name, true) {
+        return null;
+    }
+    let left = cmp_node.args.get_or_panic(0);
+    let right = cmp_node.args.get_or_panic(1);
+    if !mem::equal_bytes(wasm_type(module, left.type_name), "i64") {
+        return null;
+    }
+    var scrutinee = ir::empty_value();
+    var tag: i64 = 0;
+    if switch_const_i64(module, function, right) |k| {
+        scrutinee = left;
+        tag = k;
+    } else if switch_const_i64(module, function, left) |k| {
+        scrutinee = right;
+        tag = k;
+    } else {
+        return null;
+    }
+    let arm_target = if is_eq { term.target } else { term.else_target };
+    let next_target = if is_eq { term.else_target } else { term.target };
+    return SwitchTest {
+        cmp: cmp_node.result.name,
+        scrutinee: scrutinee,
+        tag: tag,
+        arm_target: arm_target,
+        next_target: next_target
+    };
+}
+
+fn switch_has_tag(arms: array::Array<SwitchArm>, tag: i64) -> bool {
+    var i = 0;
+    while arms.get(i) |arm| {
+        i = i + 1;
+        if arm.tag == tag {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn switch_is_u32_type(module: ir::Module, typ: ir::Name) -> bool {
+    if module.names.is(typ, "u8") or module.names.is(typ, "u16") or
+        module.names.is(typ, "u32") or module.names.is(typ, "usize") {
+        return true;
+    }
+    let retained = ir::name_text(module.names, typ);
+    let bytes = retained.as_bytes();
+    return module.enums.contains(bytes);
+}
+
+fn (var self: Emitter) match_switch_chain(
+    var r: mem::Region,
+    module: ir::Module,
+    function: ir::FunctionNode,
+    s: Structure,
+    head_index: i64
+) -> ?SwitchChain {
+    let first = switch_extract_test(module, function, head_index, false) orelse return null;
+    let head_name = module.block_name(function.blocks.get_or_panic(head_index));
+    var head_cmp = ir::empty_name();
+    if !switch_name_used_outside(module, function, head_index, first.cmp, true) {
+        head_cmp = first.cmp;
+    }
+    var arms = array::new<SwitchArm>(var r);
+    arms.push(var r, SwitchArm { tag: first.tag, source: head_name, target: first.arm_target });
+    var merges = array::new<i64>(var r);
+    var seen = map::new<i64, bool>(var r);
+    let _ = seen.put(var r, head_index, true);
+    var prev_index = head_index;
+    var default_source = head_name;
+    var default_target = first.next_target;
+    var cur_name = first.next_target;
+    while true {
+        let cur_index = s.index_of(module, cur_name);
+        if cur_index < 0 or seen.contains(cur_index) or s.is_loop_header(cur_index) or s.is_merge(cur_index) {
+            break;
+        }
+        var pred_ok = false;
+        if s.preds.at(cur_index) |preds| {
+            if preds.len() == 1 and (preds.get(0) orelse -1) == prev_index {
+                pred_ok = true;
+            }
+        }
+        if !pred_ok {
+            break;
+        }
+        let next_test = switch_extract_test(module, function, cur_index, true) orelse break;
+        if !ir::same_name(next_test.scrutinee.name, first.scrutinee.name) {
+            break;
+        }
+        let _ = seen.put(var r, cur_index, true);
+        if s.merge_children.at(cur_index) |list| {
+            var mi = 0;
+            while list.get(mi) |m| {
+                mi = mi + 1;
+                var place = 0;
+                while merges.get(place) |other| {
+                    if s.rpo_of(other) < s.rpo_of(m) {
+                        break;
+                    }
+                    place = place + 1;
+                }
+                merges.push(var r, m);
+                var shift = merges.len() - 1;
+                while shift > place {
+                    merges.swap(shift - 1, shift);
+                    shift = shift - 1;
+                }
+            }
+        }
+        if !switch_has_tag(arms, next_test.tag) {
+            arms.push(var r, SwitchArm {
+                tag: next_test.tag,
+                source: cur_name,
+                target: next_test.arm_target
+            });
+        }
+        prev_index = cur_index;
+        default_source = cur_name;
+        default_target = next_test.next_target;
+        cur_name = next_test.next_target;
+    }
+    if arms.len() < 3 {
+        return null;
+    }
+    var min_tag = arms.get_or_panic(0).tag;
+    var max_tag = min_tag;
+    var i = 1;
+    while arms.get(i) |arm| {
+        i = i + 1;
+        if arm.tag < min_tag {
+            min_tag = arm.tag;
+        }
+        if arm.tag > max_tag {
+            max_tag = arm.tag;
+        }
+    }
+    let diff = cast<u64>(max_tag) - cast<u64>(min_tag);
+    if diff > 511 {
+        return null;
+    }
+    let span = cast<i64>(diff) + 1;
+    if span > arms.len() * 2 + 4 and span > 16 {
+        return null;
+    }
+    return SwitchChain {
+        head_index: head_index,
+        head_cmp: head_cmp,
+        scrutinee: first.scrutinee,
+        arms: move arms,
+        default_source: default_source,
+        default_target: default_target,
+        min_tag: min_tag,
+        max_tag: max_tag,
+        merges: move merges
+    };
+}
+
+fn (var self: Emitter) write_switch_within(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    s: Structure,
+    chain: SwitchChain,
+    from: i64
+) -> ?diagnostic::Diagnostic {
+    if chain.merges.get(from) |merge_index| {
+        let merge_name = self.own(var r, module, module.block_name(node.blocks.get_or_panic(merge_index)));
+        self.line1(var r, "        (block $block.%s", Arg::Str(merge_name));
+        if self.write_switch_within(var r, module, node, s, chain, from + 1) |failed| {
+            return move failed;
+        }
+        self.line(var r, "        )");
+        return self.write_tree(var r, module, node, s, merge_index);
+    }
+    return self.write_switch_dispatch(var r, module, node, s, chain);
+}
+
+fn (var self: Emitter) write_switch_dispatch(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    s: Structure,
+    chain: SwitchChain
+) -> ?diagnostic::Diagnostic {
+    let prefix = self.own(var r, module, module.block_name(node.blocks.get_or_panic(chain.head_index)));
+    let arm_count = chain.arms.len();
+    let span = cast<i64>(cast<u64>(chain.max_tag) - cast<u64>(chain.min_tag)) + 1;
+    self.line1(var r, "            (block $sw.%s.def", Arg::Str(prefix));
+    var k = arm_count - 1;
+    while k >= 0 {
+        self.line2(var r, "            (block $sw.%s.c%d", Arg::Str(prefix), Arg::Int(k));
+        k = k - 1;
+    }
+    let scrutinee = self.value_of(var r, module, chain.scrutinee).expr;
+    let fast_u32 = switch_is_u32_type(module, chain.scrutinee.type_name) and
+        chain.min_tag >= 0 and chain.max_tag <= 4294967295;
+    var idx_expr = empty_sym();
+    if fast_u32 {
+        if chain.min_tag == 0 {
+            idx_expr = self.names.wrapped(var r, "(i32.wrap_i64 ", scrutinee, ")");
+        } else {
+            var sub = string::from_bytes(var r, "(i32.sub (i32.wrap_i64 ");
+            self.names.append_to(var r, var sub, scrutinee);
+            sub.append_bytes(var r, ") (i32.const ");
+            append_i64(var r, var sub, chain.min_tag);
+            sub.append_bytes(var r, "))");
+            idx_expr = self.names.intern_owned(var r, move sub);
+        }
+    } else if chain.min_tag == 0 {
+        self.line3(var r, "            (br_if $sw.%s.def (i64.ge_u %s (i64.const %d)))",
+            Arg::Str(prefix), Arg::Str(scrutinee), Arg::Int(span));
+        idx_expr = self.names.wrapped(var r, "(i32.wrap_i64 ", scrutinee, ")");
+    } else {
+        self.line2(var r, "            (local.set $__kizu_sw (i64.sub %s (i64.const %d)))",
+            Arg::Str(scrutinee), Arg::Int(chain.min_tag));
+        self.line2(var r, "            (br_if $sw.%s.def (i64.ge_u (local.get $__kizu_sw) (i64.const %d)))",
+            Arg::Str(prefix), Arg::Int(span));
+        idx_expr = self.names.intern(var r, "(i32.wrap_i64 (local.get $__kizu_sw))");
+    }
+    var table = string::from_bytes(var r, "            (br_table");
+    var slot = 0;
+    while slot < span {
+        let tag = cast<i64>(cast<u64>(chain.min_tag) + cast<u64>(slot));
+        var matched = -1;
+        var ai = 0;
+        while chain.arms.get(ai) |arm| {
+            if arm.tag == tag {
+                matched = ai;
+                break;
+            }
+            ai = ai + 1;
+        }
+        table.append_bytes(var r, " $sw.");
+        self.names.append_to(var r, var table, prefix);
+        if matched >= 0 {
+            table.append_bytes(var r, ".c");
+            append_i64(var r, var table, matched);
+        } else {
+            table.append_bytes(var r, ".def");
+        }
+        slot = slot + 1;
+    }
+    table.append_bytes(var r, " $sw.");
+    self.names.append_to(var r, var table, prefix);
+    table.append_bytes(var r, ".def ");
+    self.names.append_to(var r, var table, idx_expr);
+    table.append_byte(var r, ')');
+    let table_bytes = table.as_bytes();
+    self.line(var r, table_bytes);
+    k = 0;
+    while chain.arms.get(k) |arm| {
+        k = k + 1;
+        self.line(var r, "            )");
+        if self.write_branch_to(var r, module, node, s, arm.source, arm.target) |failed| {
+            return move failed;
+        }
+        self.line(var r, "            (unreachable)");
+    }
+    self.line(var r, "            )");
+    return self.write_branch_to(var r, module, node, s, chain.default_source, chain.default_target);
 }
 
 fn (var self: Emitter) write_instr(
@@ -431,11 +1283,9 @@ fn (var self: Emitter) write_const(
         let slot = self.result_slot(var r, module, node.result) orelse
             return self.fail0(var r, "wasm error: no frame slot for string constant");
         let pointer = self.offset_expr(var r, found.offset);
-        self.line2(var r, "            (i32.store %s %s)", Arg::Str(slot), Arg::Str(pointer));
-        let length_address = self.address_at(var r, slot, 4);
+        self.write_mem_store(var r, "            ", "i32.store", slot, 0, pointer);
         let length = self.offset_expr(var r, found.length);
-        self.line2(var r, "            (i32.store %s %s)",
-            Arg::Str(length_address), Arg::Str(length));
+        self.write_mem_store(var r, "            ", "i32.store", slot, 4, length);
         self.set_value(var r, module, node.result, slot);
         return null;
     }
@@ -584,12 +1434,42 @@ fn (var self: Emitter) write_shift(
         return self.fail0(var r, "wasm error: shift expects an integer");
     var expression = string::new(var r);
     let shift_left = module.names.is(node.operand, "<<");
+    let signed_right = module.names.is(node.operand, ">>") and
+        !is_unsigned_integer_type(module.names, node.result.type_name);
+    if self.const_i64_sym(var r, right) |amount| {
+        if amount >= 0 and amount < bits {
+            if shift_left {
+                expression.append_bytes(var r, narrow_prefix(module.names, node.result.type_name));
+                expression.append_bytes(var r, "(i64.shl ");
+            } else if signed_right {
+                expression.append_bytes(var r, "(i64.shr_s ");
+            } else {
+                expression.append_bytes(var r, "(i64.shr_u ");
+            }
+            self.names.append_to(var r, var expression, left);
+            expression.append_byte(var r, ' ');
+            self.names.append_to(var r, var expression, right);
+            expression.append_byte(var r, ')');
+            if shift_left {
+                expression.append_bytes(var r, narrow_suffix(module.names, node.result.type_name));
+            }
+            let expr = self.names.intern_owned(var r, move expression);
+            return self.write_scalar_result(var r, module, node.result, expr);
+        }
+        if signed_right {
+            expression.append_bytes(var r, "(i64.shr_s ");
+            self.names.append_to(var r, var expression, left);
+            expression.append_bytes(var r, " (i64.const 63))");
+        } else {
+            expression.append_bytes(var r, "(i64.const 0)");
+        }
+        let expr = self.names.intern_owned(var r, move expression);
+        return self.write_scalar_result(var r, module, node.result, expr);
+    }
     if shift_left {
         expression.append_bytes(var r, narrow_prefix(module.names, node.result.type_name));
     }
     expression.append_bytes(var r, "(select (");
-    let signed_right = module.names.is(node.operand, ">>") and
-        !is_unsigned_integer_type(module.names, node.result.type_name);
     if shift_left {
         expression.append_bytes(var r, "i64.shl ");
     } else {
@@ -858,6 +1738,9 @@ fn (var self: Emitter) write_call(
         let expr = self.names.intern(var r, "(i32.const 2)");
         return self.write_scalar_result(var r, module, node.result, expr);
     }
+    if self.callee_multi_value_return(var r, module, node) |shape| {
+        return self.write_multi_value_call(var r, module, node, shape);
+    }
     var result_slot = empty_sym();
     if self.is_memory_type(var r, module, node.result.type_name) {
         result_slot = self.result_slot(var r, module, node.result) orelse
@@ -930,15 +1813,8 @@ fn (var self: Emitter) write_print_line(
     }
     let arg = node.args.get_or_panic(0);
     let info = self.value_of(var r, module, arg);
-    let length_address = self.address_at(var r, info.expr, 4);
-    var pointer = string::from_bytes(var r, "(i32.load ");
-    self.names.append_to(var r, var pointer, info.expr);
-    pointer.append_byte(var r, ')');
-    let pointer_expr = self.names.intern_owned(var r, move pointer);
-    var length = string::from_bytes(var r, "(i32.load ");
-    self.names.append_to(var r, var length, length_address);
-    length.append_byte(var r, ')');
-    let length_expr = self.names.intern_owned(var r, move length);
+    let pointer_expr = self.mem_load_expr(var r, "i32.load", info.expr, 0);
+    let length_expr = self.mem_load_expr(var r, "i32.load", info.expr, 4);
     self.line2(var r, "            (call $__write_line %s %s)",
         Arg::Str(pointer_expr), Arg::Str(length_expr));
     return null;
@@ -999,6 +1875,9 @@ fn (var self: Emitter) write_return(
         self.restore_frame(var r);
         self.line(var r, "            (br $exit)");
         return null;
+    }
+    if self.current_multi_value {
+        return self.write_multi_value_return(var r, module, value);
     }
     let info = self.value_of(var r, module, value);
     if self.is_memory_type(var r, module, value.type_name) {
@@ -1506,7 +2385,35 @@ fn (var self: Emitter) write_phi_temp_locals(var r: mem::Region, module: ir::Mod
             }
         }
     }
+    if function_needs_switch_temp(module, function) {
+        self.line(var r, "    (local $__kizu_sw i64)");
+    }
     return;
+}
+
+fn function_needs_switch_temp(module: ir::Module, function: ir::FunctionNode) -> bool {
+    var bi = 0;
+    while function.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let body = module.blocks.at(block.node);
+        if body.terminator.op != ir::TermOp::Branch {
+            continue;
+        }
+        var ii = 0;
+        while body.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == ir::Op::Binary and node.args.len() == 2 and
+                (module.names.is(node.operand, "==") or module.names.is(node.operand, "!=")) {
+                let left = node.args.get_or_panic(0);
+                if mem::equal_bytes(wasm_type(module, left.type_name), "i64") and
+                    !switch_is_u32_type(module, left.type_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 fn wasm_bool(names: ir::NameTable, value: ir::Name) -> []u8 {

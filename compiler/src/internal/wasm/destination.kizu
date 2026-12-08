@@ -1,4 +1,5 @@
 import compiler::internal::ir;
+import compiler::internal::typ;
 import std::mem;
 
 enum DestinationKind {
@@ -54,6 +55,7 @@ fn (var self: Emitter) plan_destinations(var r: mem::Region, module: ir::Module,
             let instr = body.instrs.get_or_panic(p);
             let node = module.instrs.at(instr.node);
             if destination_producer(node) and !self.is_option_local(node.result.name) and
+                !self.is_mv_local(node.result.name) and !self.has_place(node.result.name) and
                 self.is_memory_type(var r, module, node.result.type_name) {
                 self.plan_destination(var r, module, body, uses, node, b, p);
             }
@@ -69,6 +71,17 @@ fn destination_producer(node: ir::InstrNode) -> bool {
         StructNew => true,
         BufferNew => true,
         RefLoad => true,
+        ErrorOk => true,
+        ErrorError => true,
+        OptSome => true,
+        OptNull => true,
+        UnionNew => true,
+        SliceFromPtr => true,
+        SliceSlice => true,
+        IntMulWide => true,
+        IntAddCarry => true,
+        IntSubBorrow => true,
+        Const => true,
         Call => ir::is_empty(node.extern_abi),
         CallIndirect => true,
         _ => false,
@@ -86,7 +99,8 @@ fn (var self: Emitter) plan_destination(
     }
     var dest = Destination { kind: DestinationKind::Return, target: ir::empty_value(), offset: 0, generation: self.generation, commit: -1 };
     if use.position == body.instrs.len() {
-        if body.terminator.op != ir::TermOp::Return or !ir::same_name(body.terminator.value.name, node.result.name) {
+        if self.current_multi_value or body.terminator.op != ir::TermOp::Return or
+            !ir::same_name(body.terminator.value.name, node.result.name) {
             return;
         }
     } else {
@@ -117,6 +131,42 @@ fn (var self: Emitter) consumer_destination(
 ) -> ?Destination {
     if user.op == ir::Op::LocalSlot and arg == 0 {
         return self.direct_destination(DestinationKind::Local, user.result, 0);
+    }
+    if self.is_option_local(user.result.name) or self.is_flag_result(user.result.name) or
+        self.is_mv_local(user.result.name) {
+        return null;
+    }
+    if user.op == ir::Op::ErrorOk and arg == 0 {
+        let type_text = ir::name_text(module.names, user.result.type_name);
+        let type_bytes = type_text.as_bytes();
+        let parts = self.error_union_parts(var r, type_bytes) orelse return null;
+        let success = parts.success.as_bytes();
+        if mem::equal_bytes(success, "void") {
+            return null;
+        }
+        match self.tagged_payload_offset(var r, module, success, true) {
+            Error(_) => return null,
+            Offset(offset) => return self.direct_destination(DestinationKind::Result, user.result, offset),
+        }
+    }
+    if user.op == ir::Op::OptSome and arg == 0 {
+        let type_text = ir::name_text(module.names, user.result.type_name);
+        let type_bytes = type_text.as_bytes();
+        if typ::optional_elem(type_bytes) |elem| {
+            match self.tagged_payload_offset(var r, module, elem, false) {
+                Error(_) => return null,
+                Offset(offset) => return self.direct_destination(DestinationKind::Result, user.result, offset),
+            }
+        }
+        return null;
+    }
+    if user.op == ir::Op::UnionNew and arg == 0 {
+        let type_text = ir::name_text(module.names, user.result.type_name);
+        let type_bytes = type_text.as_bytes();
+        match self.union_payload_offset(var r, module, type_bytes) {
+            Error(_) => return null,
+            Offset(offset) => return self.direct_destination(DestinationKind::Result, user.result, offset),
+        }
     }
     if user.op == ir::Op::StructNew and arg < 0 {
         let field = user.fields.get_or_panic(-arg - 1);

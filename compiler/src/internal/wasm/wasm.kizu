@@ -258,6 +258,7 @@ fn new_wasm_emitter(var r: mem::Region, target: WasmTarget, capacity: i64) -> Em
         data_end: 0,
         generation: 0,
         current_return: ir::empty_name(),
+        current_multi_value: false,
         frame_size: 0,
         result_slots: map::new<[]u8, FrameSlot>(var r),
         local_slots: map::new<[]u8, FrameSlot>(var r),
@@ -273,6 +274,7 @@ fn new_wasm_emitter(var r: mem::Region, target: WasmTarget, capacity: i64) -> Em
         pending_loads: map::new<i64, PendingLoad>(var r),
         flag_results: map::new<i64, i64>(var r),
         option_locals: map::new<i64, i64>(var r),
+        mv_locals: map::new<i64, i64>(var r),
         place_aliases: map::new<i64, i64>(var r),
         place_updates: map::new<i64, i64>(var r),
         loop_hoists: array::new<LoopHoist>(var r),
@@ -374,6 +376,7 @@ struct Emitter {
     data_end: i64,
     generation: i64,
     current_return: ir::Name,
+    current_multi_value: bool,
     frame_size: i64,
     result_slots: map::Map<[]u8, FrameSlot>,
     local_slots: map::Map<[]u8, FrameSlot>,
@@ -389,6 +392,7 @@ struct Emitter {
     pending_loads: map::Map<i64, PendingLoad>,
     flag_results: map::Map<i64, i64>,
     option_locals: map::Map<i64, i64>,
+    mv_locals: map::Map<i64, i64>,
     place_aliases: map::Map<i64, i64>,
     place_updates: map::Map<i64, i64>,
     loop_hoists: array::Array<LoopHoist>,
@@ -1269,9 +1273,14 @@ fn (var self: Emitter) write_function(
     self.generation = self.generation + 1;
     let node = module.function_nodes.at(function.node);
     self.current_return = node.return_type;
+    self.current_multi_value = false;
+    if self.uses_multi_value_return(var r, module, node) |_| {
+        self.current_multi_value = true;
+    }
     self.cleanup_only_loads(var r, module, node);
     self.flag_results_of(var r, module, node);
     self.option_locals_of(var r, module, node);
+    self.mv_locals_of(var r, module, node);
     var uses = place_uses_new(var r);
     place_collect(var r, module, node, var uses);
     self.plan_places(var r, module, node, uses);
@@ -1292,12 +1301,13 @@ fn (var self: Emitter) write_function(
         var params = string::new(var fn_scratch);
         self.append_function_params(var r, module, node, var params);
         var result = string::new(var fn_scratch);
-        self.append_function_result(var r, module, var result, node.return_type);
+        self.append_function_result(var r, module, node, var result);
         self.line3(var r, "  (func $%s %s%s",
             Arg::Str(symbol), Arg::Owned(move params), Arg::Owned(move result));
         self.write_locals(var r, module, node);
         self.write_swap_locals(var r, module, node);
         self.write_option_payload_decls(var r, module, node);
+        self.write_mv_locals(var r, module, node);
         self.write_phi_temp_locals(var r, module, node);
         self.write_loop_hoist_locals(var r);
         self.write_map_word_locals(var r, module, node);
@@ -1321,8 +1331,8 @@ fn (var self: Emitter) write_function(
         if self.frame_size > 0 {
             self.line(var r, "    (global.set $__stack_pointer (local.get $__kizu_frame))");
         }
-        if !module.names.is(node.return_type, "void") and
-            !self.is_memory_type(var r, module, node.return_type) {
+        if (!module.names.is(node.return_type, "void") and
+            !self.is_memory_type(var r, module, node.return_type)) or self.current_multi_value {
             self.line(var r, "    (unreachable)");
         }
         self.line(var r, "  )");
@@ -1354,7 +1364,7 @@ fn (var self: Emitter) append_function_params(
     var out: string::String
 ) -> void {
     var wrote = false;
-    if self.is_memory_type(var r, module, node.return_type) {
+    if self.is_memory_type(var r, module, node.return_type) and !self.current_multi_value {
         out.append_bytes(var r, "(param $__kizu_result i32)");
         wrote = true;
     }
@@ -1381,9 +1391,20 @@ fn (var self: Emitter) append_function_params(
 fn (var self: Emitter) append_function_result(
     var r: mem::Region,
     module: ir::Module,
-    var out: string::String,
-    typ: ir::Name
+    node: ir::FunctionNode,
+    var out: string::String
 ) -> void {
+    if self.uses_multi_value_return(var r, module, node) |shape| {
+        out.append_bytes(var r, " (result ");
+        self.names.append_to(var r, var out, shape.type0);
+        if shape.count == 2 {
+            out.append_byte(var r, ' ');
+            self.names.append_to(var r, var out, shape.type1);
+        }
+        out.append_byte(var r, ')');
+        return;
+    }
+    let typ = node.return_type;
     if module.names.is(typ, "void") or self.is_memory_type(var r, module, typ) {
         return;
     }
