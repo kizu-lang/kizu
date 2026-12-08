@@ -1,0 +1,411 @@
+import std::array;
+import std::mem;
+
+/// The receive side of a channel has disconnected or closed.
+pub error SendError {
+    /// The value was not enqueued because the receive side is closed.
+    Closed,
+}
+
+/// A nonblocking send could not enqueue its value.
+pub error TrySendError {
+    /// The buffer is full.
+    Full,
+    /// The receive side is closed.
+    Closed,
+}
+
+/// A blocking receive reached the end of the channel.
+pub error RecvError {
+    /// All senders have closed and the buffer is empty.
+    Closed,
+}
+
+/// A nonblocking receive could not dequeue a value.
+pub error TryRecvError {
+    /// The buffer is empty and a sender remains.
+    Empty,
+    /// All senders have closed and the buffer is empty.
+    Closed,
+}
+
+/// The result of a blocking send that takes ownership of its payload.
+pub resource union SendOutcome<T> {
+    /// The channel took ownership of the value.
+    Sent,
+    /// The receiver side closed. This variant returns the value.
+    Closed(T),
+}
+
+/// The result of a nonblocking send that takes ownership of its payload.
+pub resource union TrySendOutcome<T> {
+    /// The channel took ownership of the value.
+    Sent,
+    /// The buffer is full. This variant returns the value.
+    Full(T),
+    /// The receiver side closed. This variant returns the value.
+    Closed(T),
+}
+
+/// A producer endpoint of a bounded FIFO channel.
+pub resource struct Sender<T> {
+    handle: usize,
+}
+
+/// A consumer endpoint of a bounded FIFO channel.
+pub resource struct Receiver<T> {
+    handle: usize,
+}
+
+/// The initial endpoints of a bounded FIFO channel.
+pub resource struct Channel<T> {
+    /// The initial producer endpoint.
+    pub tx: Sender<T>,
+    /// The initial consumer endpoint.
+    pub rx: Receiver<T>,
+}
+
+struct ChannelAllocator {
+    value: Allocator,
+    pin: AtomicU32,
+}
+
+struct ChannelSignal {
+    sequence: AtomicU32,
+    waiters: AtomicU32,
+}
+
+struct ChannelControl {
+    lock: AtomicU32,
+    not_empty: ChannelSignal,
+    not_full: ChannelSignal,
+    senders: AtomicUsize,
+    receivers: AtomicUsize,
+    live: AtomicUsize,
+    flags: u32,
+    count: i64,
+    head: i64,
+    tail: i64,
+    capacity: i64,
+    ring: usize,
+    allocator: Allocator,
+    storage: array::Array<u64>,
+}
+
+const tx_closed = cast<u32>(1);
+const rx_closed = cast<u32>(2);
+const ready_bit = cast<u32>(2147483648);
+const sequence_mask = cast<u32>(2147483647);
+
+fn channel_signal(ready: bool) -> ChannelSignal {
+    return ChannelSignal {
+        sequence: atomic_u32(if ready { ready_bit } else { 0 }),
+        waiters: atomic_u32(0)
+    };
+}
+
+fn channel_stride<T>() -> i64 {
+    let size = cast<i64>(mem::size_of<T>());
+    return if size == 0 { 1 } else { size };
+}
+
+/// Allocates a bounded channel with the given independent allocator.
+/// Capacity must be at least one. The payload type must be transferable.
+pub fn channel<T>(allocator: Allocator, capacity: i64) -> mem::Error!Channel<T> {
+    if capacity < 1 {
+        std::internal::builtin::panic("channel: capacity must be at least one");
+    }
+    let stride = channel_stride<T>();
+    let header_bytes = (cast<i64>(mem::size_of<ChannelControl>()) + 63) & (0 - 64);
+    let overhead = header_bytes + 63;
+    let max_bytes = if mem::size_of<usize>() == 4 { 1073741823 } else { 4611686018427387903 };
+    if capacity > (max_bytes - overhead - 7) / stride {
+        return mem::Error::OutOfMemory;
+    }
+    var storage = array::new_alloc<u64>(allocator);
+    errdefer storage.deinit(allocator);
+    try storage.reserve_alloc(allocator, (overhead + capacity * stride + 7) / 8);
+    let base = channel_storage_address(storage);
+    let handle = (base + 63) & ~cast<usize>(63);
+    let control = channel_control(handle);
+    unsafe ptr_write(control, ChannelControl {
+        lock: atomic_u32(0),
+        not_empty: channel_signal(false),
+        not_full: channel_signal(true),
+        senders: atomic_usize(1),
+        receivers: atomic_usize(1),
+        live: atomic_usize(2),
+        flags: 0,
+        count: 0,
+        head: 0,
+        tail: 0,
+        capacity: capacity,
+        ring: handle + cast<usize>(header_bytes),
+        allocator: allocator,
+        storage: move storage
+    });
+    return Channel<T> { tx: Sender<T> { handle: handle }, rx: Receiver<T> { handle: handle } };
+}
+
+fn channel_storage_address(storage: array::Array<u64>) -> usize {
+    let bytes = storage.as_slice();
+    return unsafe int_from_ptr<usize>(ptr_of(bytes));
+}
+
+fn channel_control(handle: usize) -> ptr<ChannelControl> {
+    return unsafe ptr_from_int<ptr<ChannelControl>>(handle);
+}
+
+fn channel_wait(control: ptr<ChannelControl>, signal: ChannelSignal) -> void {
+    let observed = signal.sequence.load(Ordering::Relaxed);
+    let _ = signal.waiters.fetch_add(1, Ordering::Relaxed);
+    mutex_release(unsafe control.*.lock);
+    let _ = futex_wait(signal.sequence, observed, 0 - 1);
+    let _ = signal.waiters.fetch_sub(1, Ordering::Relaxed);
+}
+
+fn channel_signal_blocked(signal: ChannelSignal) -> void {
+    let sequence = signal.sequence.load(Ordering::Relaxed);
+    signal.sequence.store(sequence & sequence_mask, Ordering::Relaxed);
+}
+
+fn channel_signal_ready(signal: ChannelSignal, all: bool) -> void {
+    let sequence = signal.sequence.load(Ordering::Relaxed);
+    signal.sequence.store((((sequence & sequence_mask) + 1) & sequence_mask) | ready_bit, Ordering::Relaxed);
+    if signal.waiters.load(Ordering::Relaxed) != 0 {
+        if all {
+            futex_wake_all(signal.sequence);
+        } else {
+            futex_wake_one(signal.sequence);
+        }
+    }
+}
+
+fn channel_reserve_send(control: ptr<ChannelControl>, blocking: bool) -> TrySendError!void {
+    while true {
+        mutex_acquire(unsafe control.*.lock, false);
+        if (unsafe control.*.flags & rx_closed) != 0 {
+            mutex_release(unsafe control.*.lock);
+            return TrySendError::Closed;
+        }
+        if unsafe control.*.count < unsafe control.*.capacity {
+            return;
+        }
+        if !blocking {
+            mutex_release(unsafe control.*.lock);
+            return TrySendError::Full;
+        }
+        channel_wait(control, unsafe control.*.not_full);
+    }
+    return TrySendError::Closed;
+}
+
+fn channel_enqueue<T>(control: ptr<ChannelControl>, move value: T) -> void {
+    let index = unsafe control.*.tail;
+    let ring = unsafe control.*.ring;
+    let slot = unsafe ptr_from_int<ptr<T>>(ring + cast<usize>(index * channel_stride<T>()));
+    unsafe ptr_write(slot, move value);
+    let capacity = unsafe control.*.capacity;
+    let count = unsafe control.*.count + 1;
+    unsafe control.*.tail = if index + 1 == capacity { 0 } else { index + 1 };
+    unsafe control.*.count = count;
+    if count == capacity {
+        channel_signal_blocked(unsafe control.*.not_full);
+    }
+    channel_signal_ready(unsafe control.*.not_empty, false);
+    mutex_release(unsafe control.*.lock);
+}
+
+fn channel_receive<T>(control: ptr<ChannelControl>, blocking: bool) -> TryRecvError!T {
+    while true {
+        mutex_acquire(unsafe control.*.lock, false);
+        let count = unsafe control.*.count;
+        let flags = unsafe control.*.flags;
+        if count > 0 {
+            let index = unsafe control.*.head;
+            let capacity = unsafe control.*.capacity;
+            let ring = unsafe control.*.ring;
+            let slot = unsafe ptr_from_int<ptr<T>>(ring + cast<usize>(index * channel_stride<T>()));
+            let value = unsafe ptr_read(slot);
+            unsafe control.*.head = if index + 1 == capacity { 0 } else { index + 1 };
+            unsafe control.*.count = count - 1;
+            if count == 1 and (flags & tx_closed) == 0 {
+                channel_signal_blocked(unsafe control.*.not_empty);
+            }
+            channel_signal_ready(unsafe control.*.not_full, false);
+            mutex_release(unsafe control.*.lock);
+            return move value;
+        }
+        if (flags & tx_closed) != 0 {
+            mutex_release(unsafe control.*.lock);
+            return TryRecvError::Closed;
+        }
+        if !blocking {
+            mutex_release(unsafe control.*.lock);
+            return TryRecvError::Empty;
+        }
+        channel_wait(control, unsafe control.*.not_empty);
+    }
+    return TryRecvError::Closed;
+}
+
+fn channel_clone(control: ptr<ChannelControl>, count: AtomicUsize) -> void {
+    mutex_acquire(unsafe control.*.lock, false);
+    if (unsafe control.*.live).load(Ordering::Relaxed) == ~cast<usize>(0) {
+        std::internal::builtin::panic("channel: too many endpoints");
+    }
+    let _ = (unsafe control.*.live).fetch_add(1, Ordering::Relaxed);
+    let _ = count.fetch_add(1, Ordering::Relaxed);
+    mutex_release(unsafe control.*.lock);
+}
+
+fn channel_close_receive(control: ptr<ChannelControl>) -> void {
+    let flags = unsafe control.*.flags;
+    if (flags & rx_closed) == 0 {
+        unsafe control.*.flags = flags | rx_closed;
+        channel_signal_ready(unsafe control.*.not_full, true);
+    }
+}
+
+fn channel_allocator_address(allocator: Allocator) -> usize {
+    let wrapped = ChannelAllocator { value: allocator, pin: atomic_u32(0) };
+    let address = std::internal::builtin::sync_address<ChannelAllocator>(wrapped);
+    return unsafe ptr_read(unsafe ptr_from_int<ptr<usize>>(address));
+}
+
+fn channel_release(control: ptr<ChannelControl>, allocator: Allocator) -> void {
+    let origin = unsafe control.*.allocator;
+    if channel_allocator_address(origin) != channel_allocator_address(allocator) {
+        std::internal::builtin::panic("channel: deinit requires the construction allocator");
+    }
+    if (unsafe control.*.live).fetch_sub(1, Ordering::AcqRel) == 1 {
+        let state = unsafe ptr_read(control);
+        let buffer = move state.storage;
+        buffer.deinit(origin);
+    }
+}
+
+/// Creates another producer endpoint for this channel.
+pub fn (self: Sender<T>) clone() -> Sender<T> {
+    let control = channel_control(self.handle);
+    channel_clone(control, unsafe control.*.senders);
+    return Sender<T> { handle: self.handle };
+}
+
+/// Waits for space and sends the value, or returns it when the receive side closes.
+pub fn (self: Sender<T>) send_owned(move value: T) -> SendOutcome<T> {
+    let control = channel_control(self.handle);
+    if channel_reserve_send(control, true) {
+        channel_enqueue<T>(control, move value);
+        return SendOutcome::Sent;
+    } else |_| {
+        return SendOutcome::Closed(move value);
+    }
+}
+
+/// Sends the value if space is available, or returns it with the reason.
+pub fn (self: Sender<T>) try_send_owned(move value: T) -> TrySendOutcome<T> {
+    let control = channel_control(self.handle);
+    if channel_reserve_send(control, false) {
+        channel_enqueue<T>(control, move value);
+        return TrySendOutcome::Sent;
+    } else |err| {
+        if err == TrySendError::Full {
+            return TrySendOutcome::Full(move value);
+        }
+        return TrySendOutcome::Closed(move value);
+    }
+}
+
+/// Waits for space and sends a Copy value, or returns Closed.
+pub fn (self: Sender<T>) send(value: T) -> SendError!void {
+    let control = channel_control(self.handle);
+    if channel_reserve_send(control, true) {} else |_| {
+        return SendError::Closed;
+    }
+    channel_enqueue<T>(control, move value);
+    return;
+}
+
+/// Sends a Copy value if space is available, or returns Full or Closed.
+pub fn (self: Sender<T>) try_send(value: T) -> TrySendError!void {
+    let control = channel_control(self.handle);
+    try channel_reserve_send(control, false);
+    channel_enqueue<T>(control, move value);
+    return;
+}
+
+/// Consumes this producer endpoint. The last producer wakes all receivers.
+/// The final endpoint releases channel storage to the construction allocator.
+pub fn (move self: Sender<T>) deinit(allocator: Allocator) -> void {
+    let control = channel_control(self.handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    if (unsafe control.*.senders).fetch_sub(1, Ordering::AcqRel) == 1 {
+        unsafe control.*.flags = unsafe control.*.flags | tx_closed;
+        channel_signal_ready(unsafe control.*.not_empty, true);
+    }
+    mutex_release(unsafe control.*.lock);
+    channel_release(control, allocator);
+}
+
+/// Creates another consumer endpoint for this channel.
+pub fn (self: Receiver<T>) clone() -> Receiver<T> {
+    let control = channel_control(self.handle);
+    channel_clone(control, unsafe control.*.receivers);
+    return Receiver<T> { handle: self.handle };
+}
+
+/// Receives the oldest buffered value, waiting while a sender can still send.
+pub fn (self: Receiver<T>) recv() -> RecvError!T {
+    if channel_receive<T>(channel_control(self.handle), true) |value| {
+        return move value;
+    } else |_| {
+        return RecvError::Closed;
+    }
+}
+
+/// Receives the oldest buffered value, or returns Empty or Closed.
+pub fn (self: Receiver<T>) try_recv() -> TryRecvError!T {
+    return channel_receive<T>(channel_control(self.handle), false);
+}
+
+/// Prevents further sends and wakes all senders. Buffered values remain available.
+pub fn (self: Receiver<T>) disconnect() -> void {
+    let control = channel_control(self.handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    channel_close_receive(control);
+    mutex_release(unsafe control.*.lock);
+}
+
+/// Returns a snapshot of the current number of buffered values.
+pub fn (self: Receiver<T>) len() -> i64 {
+    let control = channel_control(self.handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    let count = unsafe control.*.count;
+    mutex_release(unsafe control.*.lock);
+    return count;
+}
+
+/// Returns the fixed capacity of the channel.
+pub fn (self: Receiver<T>) capacity() -> i64 {
+    let control = channel_control(self.handle);
+    return unsafe control.*.capacity;
+}
+
+/// Consumes this consumer endpoint. The last receiver wakes all senders.
+/// Disconnect and drain owning or resource payloads before closing the last receiver.
+/// The final endpoint releases channel storage to the construction allocator.
+pub fn (move self: Receiver<T>) deinit(allocator: Allocator) -> void {
+    let control = channel_control(self.handle);
+    mutex_acquire(unsafe control.*.lock, false);
+    if (unsafe control.*.receivers).fetch_sub(1, Ordering::AcqRel) == 1 {
+        comptime if std::meta::is_owner<T>() {
+            if unsafe control.*.count != 0 {
+                std::internal::builtin::panic("channel: disconnect and drain owning or resource payloads before closing the last receiver");
+            }
+        }
+        channel_close_receive(control);
+    }
+    mutex_release(unsafe control.*.lock);
+    channel_release(control, allocator);
+}

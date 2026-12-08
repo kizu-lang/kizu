@@ -1,0 +1,338 @@
+import std::array;
+import std::io;
+import std::mem;
+import std::meta;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+
+const channel_messages = 64;
+
+resource struct ChannelProducer {
+    tx: sync::Sender<i64>,
+    index: i64,
+}
+
+resource struct ChannelConsumer {
+    rx: sync::Receiver<i64>,
+    seen: array::Array<sync::AtomicU32>,
+    sum: sync::AtomicI64,
+    fifo: bool,
+}
+
+fn (move self: ChannelConsumer) deinit(allocator: Allocator) -> void {
+    self.rx.deinit(allocator);
+    self.seen.deinit(allocator);
+}
+
+fn channel_produce(_context: ChannelConsumer, move job: ChannelProducer) -> void {
+    let tx = move job.tx;
+    defer tx.deinit(mem::page_allocator());
+    for 0..channel_messages |index| {
+        tx.send(job.index * channel_messages + index) catch testing::fail("receiver closed early");
+    }
+}
+
+fn channel_consume(context: ChannelConsumer, move _id: i64) -> void {
+    var next = [4]i64{};
+    while true {
+        let value = context.rx.recv() catch return;
+        testing::expect(value >= 0 and value < 256);
+        if context.fifo {
+            let producer = value / channel_messages;
+            testing::expect(value % channel_messages == next[producer]);
+            next[producer] = next[producer] + 1;
+        }
+        let _ = context.sum.fetch_add(value, sync::Ordering::Relaxed);
+        if context.seen.at(value) |seen| {
+            testing::expect(seen.fetch_add(1, sync::Ordering::Relaxed) == 0);
+        } else {
+            testing::fail("value out of range");
+        }
+    }
+}
+
+fn exercise_channel(capacity: i64, producers: i64, consumers: i64) -> thread::Error!void {
+    let allocator = mem::page_allocator();
+    var seen = array::new_alloc<sync::AtomicU32>(allocator);
+    errdefer seen.deinit(allocator);
+    for 0..256 |_| {
+        seen.append_alloc(allocator, sync::atomic_u32(0)) catch return thread::Error::OutOfMemory;
+    }
+    let channel = sync::channel<i64>(allocator, capacity) catch return thread::Error::OutOfMemory;
+    let tx = move channel.tx;
+    let context = ChannelConsumer {
+        rx: move channel.rx,
+        seen: move seen,
+        sum: sync::atomic_i64(0),
+        fifo: consumers == 1
+    };
+    errdefer tx.deinit(allocator);
+    errdefer context.deinit(allocator);
+    {
+        var scope = try thread::scope<ChannelConsumer>(io::blocking(), allocator, context);
+        defer scope.deinit(allocator);
+        for 0..consumers |index| {
+            match scope.spawn<i64>(channel_consume, index) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("consumer failed to start");
+                },
+            }
+        }
+        for 0..producers |index| {
+            let sender = tx.clone();
+            let job = ChannelProducer { tx: move sender, index: index };
+            match scope.spawn<ChannelProducer>(channel_produce, move job) {
+                Started => {},
+                Failed(failure) => {
+                    let unsent = failure.take_state();
+                    unsent.tx.deinit(allocator);
+                    testing::fail("producer failed to start");
+                },
+            }
+        }
+        tx.deinit(allocator);
+    }
+    testing::expect(context.rx.capacity() == capacity);
+    testing::expect(context.rx.len() == 0);
+    let total = producers * channel_messages;
+    testing::expect(context.sum.load(sync::Ordering::Relaxed) == total * (total - 1) / 2);
+    for 0..total |index| {
+        if context.seen.at(index) |seen| {
+            testing::expect(seen.load(sync::Ordering::Relaxed) == 1);
+        } else {
+            testing::fail("missing counter");
+        }
+    }
+    context.deinit(allocator);
+    return;
+}
+
+test "SPSC, MPSC and MPMC deliver every value at each capacity" {
+    let capacities = [3]i64{ 1, 8, 64 };
+    for 0..3 |i| {
+        try exercise_channel(capacities[i], 1, 1);
+        try exercise_channel(capacities[i], 4, 1);
+        try exercise_channel(capacities[i], 4, 4);
+    }
+}
+
+resource struct ClosingChannel {
+    tx: sync::Sender<i64>,
+    started: sync::AtomicU32,
+    closed: sync::AtomicU32,
+}
+
+fn (move self: ClosingChannel) deinit(allocator: Allocator) -> void {
+    self.tx.deinit(allocator);
+}
+
+fn send_until_closed(context: ClosingChannel, move value: i64) -> void {
+    let _ = context.started.fetch_add(1, sync::Ordering::Release);
+    if context.tx.send(value) {
+        testing::fail("send succeeded while channel was full");
+    } else |err| {
+        testing::expect(err == sync::SendError::Closed);
+        let _ = context.closed.fetch_add(1, sync::Ordering::Relaxed);
+    }
+}
+
+test "closing the last receiver releases blocked producers with a full Copy buffer" {
+    let allocator = mem::page_allocator();
+    let channel = try sync::channel<i64>(allocator, 1);
+    let rx = move channel.rx;
+    let context = ClosingChannel {
+        tx: move channel.tx,
+        started: sync::atomic_u32(0),
+        closed: sync::atomic_u32(0)
+    };
+    defer context.deinit(allocator);
+    errdefer rx.deinit(allocator);
+
+    context.tx.send(1) catch testing::fail("initial send failed");
+    let other = rx.clone();
+    other.deinit(allocator);
+
+    {
+        var scope = try thread::scope<ClosingChannel>(io::blocking(), allocator, context);
+        defer scope.deinit(allocator);
+        for 0..4 |value| {
+            match scope.spawn<i64>(send_until_closed, value + 2) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("sender failed to start");
+                },
+            }
+        }
+        while context.started.load(sync::Ordering::Acquire) != 4 {
+            sync::spin_loop_hint();
+        }
+        rx.deinit(allocator);
+    }
+    testing::expect(context.closed.load(sync::Ordering::Relaxed) == 4);
+}
+
+resource struct ChannelToken {
+    value: i64,
+}
+
+fn (move self: ChannelToken) consume(expected: i64) -> void {
+    testing::expect(self.value == expected);
+}
+
+fn publish_text(move tx: sync::Sender<string::String>) -> void {
+    let allocator = mem::page_allocator();
+    defer tx.deinit(allocator);
+    if string::from_bytes_alloc(allocator, "from worker") |text| {
+        let outcome = tx.send_owned(move text);
+        match outcome {
+            Sent => {},
+            Closed(returned) => {
+                returned.deinit(allocator);
+                testing::fail("receiver closed early");
+            },
+        }
+    } else |_| {
+        testing::fail("could not allocate text");
+    }
+}
+
+fn expect_channel_text(move text: string::String, expected: []u8) -> void {
+    defer text.deinit(mem::page_allocator());
+    let bytes = text.as_bytes();
+    testing::expect(mem::equal_bytes(bytes, expected));
+}
+
+test "spawn transfers a string and backpressure or disconnect returns ownership" {
+    let allocator = mem::page_allocator();
+    let channel = try sync::channel<string::String>(allocator, 1);
+    let tx = move channel.tx;
+    defer tx.deinit(allocator);
+    let rx = move channel.rx;
+    defer rx.deinit(allocator);
+    let worker = tx.clone();
+    match thread::spawn<sync::Sender<string::String>, void>(io::blocking(), allocator, publish_text, move worker) {
+        Started(handle) => handle.join(allocator),
+        Failed(failure) => {
+            let unsent = failure.take_state();
+            unsent.deinit(allocator);
+            testing::fail("string worker failed to start");
+        },
+    }
+
+    let extra = try string::from_bytes_alloc(allocator, "full");
+    let full = tx.try_send_owned(move extra);
+    match full {
+        Sent => testing::fail("full channel accepted a second string"),
+        Closed(returned) => {
+            returned.deinit(allocator);
+            testing::fail("receiver closed early");
+        },
+        Full(returned) => expect_channel_text(move returned, "full"),
+    }
+
+    rx.disconnect();
+    let late = try string::from_bytes_alloc(allocator, "closed");
+    let closed = tx.send_owned(move late);
+    match closed {
+        Sent => testing::fail("disconnected channel accepted another string"),
+        Closed(returned) => expect_channel_text(move returned, "closed"),
+    }
+
+    if rx.try_recv() |text| {
+        expect_channel_text(move text, "from worker");
+    } else |_| {
+        testing::fail("missing text");
+    }
+}
+
+fn publish_token(tx: sync::Sender<ChannelToken>, move _id: i64) -> void {
+    let first = ChannelToken { value: 1 };
+    let first_outcome = tx.send_owned(move first);
+    match first_outcome {
+        Sent => {},
+        Closed(returned) => {
+            returned.consume(1);
+            testing::fail("initial send failed");
+        },
+    }
+    let token = ChannelToken { value: 2 };
+    let outcome = tx.try_send_owned(move token);
+    match outcome {
+        Sent => testing::fail("filled channel accepted a second token"),
+        Full(returned) => returned.consume(2),
+        Closed(returned) => {
+            returned.consume(2);
+            testing::fail("receiver closed early");
+        },
+    }
+}
+
+test "scoped resource sends preserve linear ownership on full and closed channels" {
+    let allocator = mem::page_allocator();
+    let channel = try sync::channel<ChannelToken>(allocator, 1);
+    let tx = move channel.tx;
+    defer tx.deinit(allocator);
+    let rx = move channel.rx;
+    defer rx.deinit(allocator);
+
+    {
+        var scope = try thread::scope<sync::Sender<ChannelToken>>(io::blocking(), allocator, tx);
+        defer scope.deinit(allocator);
+        match scope.spawn<i64>(publish_token, 0) {
+            Started => {},
+            Failed(failure) => {
+                let unsent = failure.take_state();
+                let _ = unsent;
+                testing::fail("token worker failed to start");
+            },
+        }
+    }
+
+    rx.disconnect();
+    let third = ChannelToken { value: 3 };
+    let third_outcome = tx.send_owned(move third);
+    match third_outcome {
+        Sent => testing::fail("blocking send ignored disconnect"),
+        Closed(returned) => returned.consume(3),
+    }
+
+    let fourth = ChannelToken { value: 4 };
+    let fourth_outcome = tx.try_send_owned(move fourth);
+    match fourth_outcome {
+        Sent => testing::fail("nonblocking send ignored disconnect"),
+        Closed(returned) => returned.consume(4),
+        Full(returned) => {
+            returned.consume(4);
+            testing::fail("disconnected channel reported Full");
+        },
+    }
+
+    if rx.try_recv() |token| {
+        token.consume(1);
+    } else |_| {
+        testing::fail("buffered token could not be drained after disconnect");
+    }
+}
+
+test "channel endpoints require transferable payloads and can be shared" {
+    testing::expect(meta::is_transferable<sync::Sender<string::String>>());
+    testing::expect(meta::is_shareable<sync::Sender<ChannelToken>>());
+    testing::expect(meta::is_transferable<sync::Receiver<string::String>>());
+    testing::expect(meta::is_shareable<sync::Receiver<ChannelToken>>());
+    testing::expect(meta::is_transferable<sync::Channel<ChannelToken>>());
+    testing::expect(meta::is_shareable<sync::Channel<ChannelToken>>());
+    testing::expect(!meta::is_transferable<sync::Sender<ptr<i64>>>());
+    testing::expect(!meta::is_shareable<sync::Sender<ptr<i64>>>());
+    testing::expect(!meta::is_transferable<sync::Receiver<ptr<i64>>>());
+    testing::expect(!meta::is_shareable<sync::Receiver<ptr<i64>>>());
+    testing::expect(!meta::is_transferable<sync::Channel<ptr<i64>>>());
+    testing::expect(!meta::is_shareable<sync::Channel<ptr<i64>>>());
+}
+
+// test
+// features: std-sync std-thread channel ownership
