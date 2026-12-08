@@ -776,6 +776,19 @@ fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, all
                         }
                     }
                 }
+                if inst.op == MOp::AddCarryOut or inst.op == MOp::SubBorrowOut {
+                    if block.insts.get(inst_index) |next| {
+                        let sub = inst.op == MOp::SubBorrowOut;
+                        let want_val = if sub { MOp::SubBorrowVal } else { MOp::AddCarryVal };
+                        if next.op == want_val and inst.rd != next.rd and
+                            inst.rd != next.rn and inst.rd != next.rm and inst.rd != next.ra and
+                            inst.rn == next.rn and inst.rm == next.rm and inst.ra == next.ra {
+                            print_arm64_carry(var mem_r, var out, sub, next.rd, inst.rd, inst.rn, inst.rm, inst.ra);
+                            inst_index = inst_index + 1;
+                            continue;
+                        }
+                    }
+                }
                 if paired_memory_candidate(inst) {
                     if inst_index != paired_memory {
                         if block.insts.at(inst_index) |second| {
@@ -1478,6 +1491,14 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
             return rrr(var mem_r, var out, if inst.width == 4 { "rorvw" } else { "rorv" }, inst.rd, inst.rn, scratch0());
         },
         AndNot => return rrr(var mem_r, var out, "bic", inst.rd, inst.rm, inst.rn),
+        Blsi => {
+            rr(var mem_r, var out, "neg", scratch0(), inst.rn);
+            return rrr(var mem_r, var out, "and", inst.rd, inst.rn, scratch0());
+        },
+        Blsr => {
+            add_imm(var mem_r, var out, scratch0(), inst.rn, -1);
+            return rrr(var mem_r, var out, "and", inst.rd, inst.rn, scratch0());
+        },
         MSub => return rrrr(var mem_r, var out, "msub", inst),
         MAdd => return rrrr(var mem_r, var out, "madd", inst),
         AddShift => return rrr_shifted(var mem_r, var out, "add", inst, ", lsl "),
@@ -1485,6 +1506,24 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
         AddLsr => return rrr_shifted(var mem_r, var out, "add", inst, ", lsr "),
         SMulH => return rrr(var mem_r, var out, "smulh", inst.rd, inst.rn, inst.rm),
         UMulH => return rrr(var mem_r, var out, "umulh", inst.rd, inst.rn, inst.rm),
+        Popcnt => {
+            let vtmp = 16;
+            let fmov_in = if inst.width == 4 { 0x1E270000 } else { 0x9E670000 };
+            out.word(var mem_r, fmov_in | (field(inst.rn) << 5) | vtmp, "fmov");
+            out.word(var mem_r, 0x0E205800 | (vtmp << 5) | vtmp, "cnt.8b");
+            out.word(var mem_r, 0x0E31B800 | (vtmp << 5) | vtmp, "addv.8b");
+            return out.word(var mem_r, 0x1E260000 | (vtmp << 5) | field(inst.rd), "fmov");
+        },
+        Ctz => {
+            out.word(var mem_r, enc_rbit(inst.width, inst.rd, inst.rn), "rbit");
+            return out.word(var mem_r, enc_clz(inst.width, inst.rd, inst.rd), "clz");
+        },
+        Clz => return out.word(var mem_r, enc_clz(inst.width, inst.rd, inst.rn), "clz"),
+        Bswap => return out.word(var mem_r, enc_rev(inst.width, inst.rd, inst.rn), "rev"),
+        AddCarryVal => return print_arm64_carry(var mem_r, var out, false, inst.rd, reg_none(), inst.rn, inst.rm, inst.ra),
+        AddCarryOut => return print_arm64_carry(var mem_r, var out, false, reg_none(), inst.rd, inst.rn, inst.rm, inst.ra),
+        SubBorrowVal => return print_arm64_carry(var mem_r, var out, true, inst.rd, reg_none(), inst.rn, inst.rm, inst.ra),
+        SubBorrowOut => return print_arm64_carry(var mem_r, var out, true, reg_none(), inst.rd, inst.rn, inst.rm, inst.ra),
         AndImm => return rri(var mem_r, var out, "and", inst.rd, inst.rn, inst.imm),
         TstImm => return flags_imm(var mem_r, var out, "tst", inst.rn, inst.imm),
         Neg => return rr(var mem_r, var out, "neg", inst.rd, inst.rn),
@@ -1543,6 +1582,33 @@ fn print_inst(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst
         ParCopy => return,
         _ => return print_vector(var mem_r, var out, inst),
     }
+}
+
+fn print_arm64_carry(var mem_r: mem::Region, var out: Out, sub: bool, val_rd: i64, carry_rd: i64, a: i64, b: i64, cin: i64) -> void {
+    let dst = if val_rd >= 0 { val_rd } else { reg_zr() };
+    let has_cin = cin != reg_zr() and cin >= 0;
+    if !sub {
+        if has_cin {
+            flags_imm(var mem_r, var out, "cmp", cin, 1);
+            rrr(var mem_r, var out, "adcs", dst, a, b);
+        } else {
+            rrr(var mem_r, var out, "adds", dst, a, b);
+        }
+        if carry_rd >= 0 {
+            out.word(var mem_r, 0x9A9F07E0 | (cond_field(invert(Cond::Hs)) << 12) | field(carry_rd), "cset");
+        }
+        return;
+    }
+    if has_cin {
+        out.word(var mem_r, 0xEB00001F | (field(cin) << 16) | (field(reg_zr()) << 5), "cmp");
+        rrr(var mem_r, var out, "sbcs", dst, a, b);
+    } else {
+        rrr(var mem_r, var out, "subs", dst, a, b);
+    }
+    if carry_rd >= 0 {
+        out.word(var mem_r, 0x9A9F07E0 | (cond_field(invert(Cond::Lo)) << 12) | field(carry_rd), "cset");
+    }
+    return;
 }
 
 fn vvv(var mem_r: mem::Region, var out: Out, op: []u8, inst: MInst, base: i64, sized: bool) -> void {

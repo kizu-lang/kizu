@@ -861,6 +861,30 @@ fn (var self: Amd) print_block(var mem_r: mem::Region, var out: Out, func: MFunc
                 }
             }
         }
+        if !wrapped and (inst.op == MOp::UMulH or (inst.op == MOp::Mul and inst.rm != reg_imm())) and
+            restore.get_or_panic(inst_index) < 0 and !wrap.get_or_panic(inst_index) {
+            if block.insts.at(inst_index) |next| {
+                let paired = (inst.op == MOp::UMulH and next.op == MOp::Mul and next.rm != reg_imm()) or
+                    (inst.op == MOp::Mul and next.op == MOp::UMulH);
+                if paired and inst.rd != next.rd and !is_zr(inst.rn) and !is_zr(inst.rm) and
+                    inst.rd != next.rn and inst.rd != next.rm and
+                    ((inst.rn == next.rn and inst.rm == next.rm) or (inst.rn == next.rm and inst.rm == next.rn)) {
+                    self.live = after.get_or_panic(inst_index);
+                    let lo_rd = if inst.op == MOp::Mul { inst.rd } else { next.rd };
+                    let hi_rd = if inst.op == MOp::UMulH { inst.rd } else { next.rd };
+                    self.mul_wide(var mem_r, var out, lo_rd, hi_rd, inst.rn, inst.rm);
+                    inst_index = inst_index + 1;
+                    continue;
+                }
+            }
+        }
+        if !wrapped and (inst.op == MOp::AddCarryOut or inst.op == MOp::SubBorrowOut) {
+            let next_i = self.emit_carry_chain(var mem_r, var out, block, index, restore, wrap, after);
+            if next_i >= 0 {
+                inst_index = next_i;
+                continue;
+            }
+        }
         if inst.op == MOp::CSet and index + 3 == compare_index and out.optimized and !out.obj.debug_active and !dispatch and
             !wrapped and !clear_ymm_end and !clear_ymm_ft and self.branch_on_comparisons(var mem_r, var out, func, block, index, inst, following, live_out, syms) {
             return;
@@ -1374,6 +1398,7 @@ fn clobbers_flags(inst: MInst) -> bool {
         AddShift => inst.imm > 3 or !fits_i32(inst.disp),
         SubShift => true,
         Mvn => false,
+        Bswap => false,
         Extend => false,
         CSet => false,
         CSel => false,
@@ -1980,6 +2005,14 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         UDiv => return self.wide(var mem_r, var out, inst, "divq", false, false),
         SMulH => return self.wide(var mem_r, var out, inst, "imulq", true, true),
         UMulH => return self.wide(var mem_r, var out, inst, "mulq", false, true),
+        Popcnt => return self.bit_popcnt(var mem_r, var out, inst),
+        Ctz => return self.bit_ctz(var mem_r, var out, inst),
+        Clz => return self.bit_clz(var mem_r, var out, inst),
+        Bswap => return self.bit_bswap(var mem_r, var out, inst),
+        AddCarryVal => return self.carry_arith(var mem_r, var out, false, inst.rd, reg_none(), inst.rn, inst.rm, inst.ra, false, reg_none(), reg_none()),
+        AddCarryOut => return self.carry_arith(var mem_r, var out, false, reg_none(), inst.rd, inst.rn, inst.rm, inst.ra, false, reg_none(), reg_none()),
+        SubBorrowVal => return self.carry_arith(var mem_r, var out, true, inst.rd, reg_none(), inst.rn, inst.rm, inst.ra, false, reg_none(), reg_none()),
+        SubBorrowOut => return self.carry_arith(var mem_r, var out, true, reg_none(), inst.rd, inst.rn, inst.rm, inst.ra, false, reg_none(), reg_none()),
         Lsl => return self.shift(var mem_r, var out, inst, "shlq"),
         Lsr => return self.shift(var mem_r, var out, inst, "shrq"),
         Asr => return self.shift(var mem_r, var out, inst, "sarq"),
@@ -1992,6 +2025,8 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         Ror => return self.rotate_cl(var mem_r, var out, inst, if inst.width == 4 { "rorl" } else { "rorq" }),
         Rol => return self.rotate_cl(var mem_r, var out, inst, if inst.width == 4 { "roll" } else { "rolq" }),
         AndNot => return self.and_not(var mem_r, var out, inst),
+        Blsi => return self.bmi1_unary(var mem_r, var out, inst, false),
+        Blsr => return self.bmi1_unary(var mem_r, var out, inst, true),
         MSub => return self.multiply_add(var mem_r, var out, inst, true),
         MAdd => return self.multiply_add(var mem_r, var out, inst, false),
         AddShift => {
@@ -3143,6 +3178,27 @@ fn (var self: Amd) wide(var mem_r: mem::Region, var out: Out, inst: MInst, mnemo
         return self.mov_imm(var mem_r, var out, 0, inst.rd);
     }
     let rdx = self.rdx;
+    if self.avx2 and high and !signed {
+        var a = inst.rn;
+        var b = inst.rm;
+        if b == rdx {
+            b = inst.rn;
+            a = inst.rm;
+        }
+        if a == rdx {
+            return out.obj.x86_mulx(var mem_r, self.number(b), self.number(inst.rd), self.number(inst.rd));
+        }
+        let save = inst.rd != rdx and self.is_live(rdx);
+        if save {
+            self.mov(var mem_r, var out, rdx, 8);
+        }
+        self.mov(var mem_r, var out, a, rdx);
+        out.obj.x86_mulx(var mem_r, self.number(b), self.number(inst.rd), self.number(inst.rd));
+        if save {
+            self.mov(var mem_r, var out, 8, rdx);
+        }
+        return;
+    }
     let save = inst.rm == rdx or (inst.rd != rdx and self.is_live(rdx));
     if save {
         self.r1(var mem_r, var out, "pushq", rdx, 8);
@@ -3160,6 +3216,415 @@ fn (var self: Amd) wide(var mem_r: mem::Region, var out: Out, inst: MInst, mnemo
     }
     self.mov(var mem_r, var out, result, inst.rd);
     return self.end_wide(var mem_r, var out, save, inst.rd == rdx);
+}
+
+fn (var self: Amd) mul_wide(var mem_r: mem::Region, var out: Out, lo_rd: i64, hi_rd: i64, rn: i64, rm: i64) -> void {
+    self.zf = 0 - 1;
+    let rdx = self.rdx;
+    var a = rn;
+    var b = rm;
+    if b == rdx {
+        b = rn;
+        a = rm;
+    }
+    if self.avx2 {
+        if a == rdx {
+            return out.obj.x86_mulx(var mem_r, self.number(b), self.number(lo_rd), self.number(hi_rd));
+        }
+        let save = lo_rd != rdx and hi_rd != rdx and self.is_live(rdx);
+        if save {
+            self.mov(var mem_r, var out, rdx, 8);
+        }
+        self.mov(var mem_r, var out, a, rdx);
+        out.obj.x86_mulx(var mem_r, self.number(b), self.number(lo_rd), self.number(hi_rd));
+        if save {
+            self.mov(var mem_r, var out, 8, rdx);
+        }
+        return;
+    }
+    let save = lo_rd != rdx and hi_rd != rdx and self.is_live(rdx);
+    if save {
+        self.r1(var mem_r, var out, "pushq", rdx, 8);
+        self.pushed = self.pushed + 8;
+    }
+    self.mov(var mem_r, var out, a, 8);
+    if b == rdx {
+        self.r1(var mem_r, var out, "mulq", 8, 8);
+    } else {
+        self.r1(var mem_r, var out, "mulq", b, 8);
+    }
+    if lo_rd == rdx {
+        self.mov(var mem_r, var out, rdx, hi_rd);
+        self.mov(var mem_r, var out, 8, lo_rd);
+    } else {
+        self.mov(var mem_r, var out, 8, lo_rd);
+        self.mov(var mem_r, var out, rdx, hi_rd);
+    }
+    return self.end_wide(var mem_r, var out, save, false);
+}
+
+fn (var self: Amd) bit_popcnt(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    self.zf = 0 - 1;
+    if is_zr(inst.rn) {
+        return self.mov_imm(var mem_r, var out, 0, inst.rd);
+    }
+    let wide = inst.width != 4;
+    if inst.rd != inst.rn {
+        self.rr(var mem_r, var out, "xorl", inst.rd, inst.rd, 4);
+    }
+    return out.obj.x86_popcnt(var mem_r, wide, self.number(inst.rn), self.number(inst.rd));
+}
+
+fn (var self: Amd) bit_ctz(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    self.zf = 0 - 1;
+    let wide = inst.width != 4;
+    let bits = if wide { 64 } else { 32 };
+    if is_zr(inst.rn) {
+        return self.mov_imm(var mem_r, var out, bits, inst.rd);
+    }
+    if self.avx2 {
+        if inst.rd != inst.rn {
+            self.rr(var mem_r, var out, "xorl", inst.rd, inst.rd, 4);
+        }
+        return out.obj.x86_tzcnt_w(var mem_r, wide, self.number(inst.rn), self.number(inst.rd));
+    }
+    self.ir(var mem_r, var out, "movl", bits, 8, 4);
+    out.obj.x86_bsf(var mem_r, wide, self.number(inst.rn), self.number(inst.rd));
+    return out.obj.x86_cmov(var mem_r, x86_cc_code("e"), self.number(8), self.number(inst.rd));
+}
+
+fn (var self: Amd) bit_clz(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    self.zf = 0 - 1;
+    let wide = inst.width != 4;
+    let bits = if wide { 64 } else { 32 };
+    if is_zr(inst.rn) {
+        return self.mov_imm(var mem_r, var out, bits, inst.rd);
+    }
+    if self.avx2 {
+        if inst.rd != inst.rn {
+            self.rr(var mem_r, var out, "xorl", inst.rd, inst.rd, 4);
+        }
+        return out.obj.x86_lzcnt(var mem_r, wide, self.number(inst.rn), self.number(inst.rd));
+    }
+    out.obj.x86_bsr(var mem_r, wide, self.number(inst.rn), self.number(8));
+    self.ir(var mem_r, var out, "movl", if wide { 127 } else { 63 }, inst.rd, 4);
+    out.obj.x86_cmov(var mem_r, x86_cc_code("ne"), self.number(8), self.number(inst.rd));
+    return self.ir(var mem_r, var out, "xorq", if wide { 63 } else { 31 }, inst.rd, 8);
+}
+
+fn (var self: Amd) bit_bswap(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    if is_zr(inst.rn) {
+        return self.mov_imm(var mem_r, var out, 0, inst.rd);
+    }
+    let wide = inst.width != 4;
+    if inst.rd != inst.rn {
+        if wide {
+            self.rr(var mem_r, var out, "movq", inst.rn, inst.rd, 8);
+        } else {
+            self.rr(var mem_r, var out, "movl", inst.rn, inst.rd, 4);
+        }
+    }
+    return out.obj.x86_bswap(var mem_r, wide, self.number(inst.rd));
+}
+
+fn (var self: Amd) carry_step(
+    var mem_r: mem::Region,
+    var out: Out,
+    sub: bool,
+    val_rd: i64,
+    a: i64,
+    b: i64,
+    use_cf: bool
+) -> bool {
+    let dst = if val_rd >= 0 { val_rd } else { 8 };
+    if !sub {
+        if !use_cf {
+            if is_zr(a) and is_zr(b) {
+                if val_rd >= 0 {
+                    self.mov_imm(var mem_r, var out, 0, dst);
+                }
+                return true;
+            } else if is_zr(a) {
+                if val_rd >= 0 {
+                    self.mov(var mem_r, var out, b, dst);
+                }
+                return true;
+            } else if is_zr(b) {
+                if val_rd >= 0 {
+                    self.mov(var mem_r, var out, a, dst);
+                }
+                return true;
+            } else if dst == b {
+                self.rr(var mem_r, var out, "addq", a, dst, 8);
+            } else {
+                self.mov(var mem_r, var out, a, dst);
+                self.rr(var mem_r, var out, "addq", b, dst, 8);
+            }
+        } else {
+            if is_zr(a) and is_zr(b) {
+                self.ir(var mem_r, var out, "movl", 0, dst, 4);
+                self.ir(var mem_r, var out, "adcq", 0, dst, 8);
+            } else if is_zr(a) {
+                if dst != b {
+                    self.rr(var mem_r, var out, "movq", b, dst, 8);
+                }
+                self.ir(var mem_r, var out, "adcq", 0, dst, 8);
+            } else if is_zr(b) {
+                if dst != a {
+                    self.rr(var mem_r, var out, "movq", a, dst, 8);
+                }
+                self.ir(var mem_r, var out, "adcq", 0, dst, 8);
+            } else if dst == b {
+                self.rr(var mem_r, var out, "adcq", a, dst, 8);
+            } else {
+                if dst != a {
+                    self.rr(var mem_r, var out, "movq", a, dst, 8);
+                }
+                self.rr(var mem_r, var out, "adcq", b, dst, 8);
+            }
+        }
+    } else {
+        if !use_cf {
+            if is_zr(a) and is_zr(b) {
+                if val_rd >= 0 {
+                    self.mov_imm(var mem_r, var out, 0, dst);
+                }
+                return true;
+            } else if is_zr(b) {
+                if val_rd >= 0 {
+                    self.mov(var mem_r, var out, a, dst);
+                }
+                return true;
+            } else if is_zr(a) {
+                self.mov(var mem_r, var out, b, dst);
+                self.r1(var mem_r, var out, "negq", dst, 8);
+            } else if dst == b and dst != a {
+                self.rr(var mem_r, var out, "movq", b, 8, 8);
+                self.rr(var mem_r, var out, "movq", a, dst, 8);
+                self.rr(var mem_r, var out, "subq", 8, dst, 8);
+            } else {
+                if dst != a {
+                    self.rr(var mem_r, var out, "movq", a, dst, 8);
+                }
+                self.rr(var mem_r, var out, "subq", b, dst, 8);
+            }
+        } else {
+            if is_zr(a) and is_zr(b) {
+                self.ir(var mem_r, var out, "movl", 0, dst, 4);
+                self.ir(var mem_r, var out, "sbbq", 0, dst, 8);
+            } else if is_zr(b) {
+                if dst != a {
+                    self.rr(var mem_r, var out, "movq", a, dst, 8);
+                }
+                self.ir(var mem_r, var out, "sbbq", 0, dst, 8);
+            } else if is_zr(a) {
+                if dst == b {
+                    self.rr(var mem_r, var out, "movq", b, 8, 8);
+                    self.ir(var mem_r, var out, "movl", 0, dst, 4);
+                    self.rr(var mem_r, var out, "sbbq", 8, dst, 8);
+                } else {
+                    self.ir(var mem_r, var out, "movl", 0, dst, 4);
+                    self.rr(var mem_r, var out, "sbbq", b, dst, 8);
+                }
+            } else if dst == b and dst != a {
+                self.rr(var mem_r, var out, "movq", b, 8, 8);
+                self.rr(var mem_r, var out, "movq", a, dst, 8);
+                self.rr(var mem_r, var out, "sbbq", 8, dst, 8);
+            } else {
+                if dst != a {
+                    self.rr(var mem_r, var out, "movq", a, dst, 8);
+                }
+                self.rr(var mem_r, var out, "sbbq", b, dst, 8);
+            }
+        }
+    }
+    return false;
+}
+
+fn (var self: Amd) emit_carry_chain(
+    var mem_r: mem::Region,
+    var out: Out,
+    block: MBlock,
+    start: i64,
+    restore: array::Array<i64>,
+    wrap: array::Array<bool>,
+    after: array::Array<i64>
+) -> i64 {
+    let inst = block.insts.get_or_panic(start);
+    let sub = inst.op == MOp::SubBorrowOut;
+    let want_out = if sub { MOp::SubBorrowOut } else { MOp::AddCarryOut };
+    let want_val = if sub { MOp::SubBorrowVal } else { MOp::AddCarryVal };
+    var val0 = reg_none();
+    var end0 = start;
+    if start + 1 < block.insts.len() and restore.get_or_panic(start + 1) < 0 and !wrap.get_or_panic(start + 1) {
+        let next = block.insts.get_or_panic(start + 1);
+        if next.op == want_val and inst.rd != next.rd and
+            inst.rd != next.rn and inst.rd != next.rm and inst.rd != next.ra and
+            inst.rn == next.rn and inst.rm == next.rm and inst.ra == next.ra {
+            val0 = next.rd;
+            end0 = start + 1;
+        }
+    }
+    var can_chain = false;
+    let look = end0 + 1;
+    if look < block.insts.len() and restore.get_or_panic(look) < 0 and !wrap.get_or_panic(look) {
+        let follow = block.insts.get_or_panic(look);
+        if follow.op == want_val and follow.ra == inst.rd and follow.rn != inst.rd and follow.rm != inst.rd and
+            ((after.get_or_panic(look) & reg_bit(inst.rd)) == 0 or follow.rd == inst.rd) {
+            can_chain = true;
+        } else if follow.op == want_out and follow.ra == inst.rd and follow.rn != inst.rd and follow.rm != inst.rd {
+            var fend = look;
+            var fval = reg_none();
+            if look + 1 < block.insts.len() and restore.get_or_panic(look + 1) < 0 and !wrap.get_or_panic(look + 1) {
+                let pval = block.insts.get_or_panic(look + 1);
+                if pval.op == want_val and follow.rd != pval.rd and
+                    follow.rd != pval.rn and follow.rd != pval.rm and
+                    (follow.rd != pval.ra or follow.rd == inst.rd) and
+                    follow.rn == pval.rn and follow.rm == pval.rm and follow.ra == pval.ra {
+                    fval = pval.rd;
+                    fend = look + 1;
+                }
+            }
+            if (after.get_or_panic(fend) & reg_bit(inst.rd)) == 0 or follow.rd == inst.rd or fval == inst.rd {
+                can_chain = true;
+            }
+        } else if out.optimized and !out.obj.debug_active {
+            let cdead = (after.get_or_panic(look) & reg_bit(inst.rd)) == 0 or follow.rd == inst.rd;
+            if cdead and ((!sub and follow.op == MOp::Add and
+                ((follow.rn == inst.rd and follow.rm != inst.rd) or (follow.rm == inst.rd and follow.rn != inst.rd))) or
+                (sub and follow.op == MOp::Sub and follow.rm == inst.rd and follow.rn != inst.rd)) {
+                can_chain = true;
+            }
+        }
+    }
+    if val0 < 0 and !can_chain {
+        return 0 - 1;
+    }
+    self.zf = 0 - 1;
+    let use_cf0 = !is_zr(inst.ra);
+    if use_cf0 {
+        self.mov(var mem_r, var out, inst.ra, 8);
+        self.r1(var mem_r, var out, "negq", 8, 8);
+    }
+    var zero_cf = self.carry_step(var mem_r, var out, sub, val0, inst.rn, inst.rm, use_cf0);
+    var cur_carry = inst.rd;
+    var next_idx = end0 + 1;
+    self.live = after.get_or_panic(end0);
+    while next_idx < block.insts.len() and restore.get_or_panic(next_idx) < 0 and !wrap.get_or_panic(next_idx) {
+        let s_inst = block.insts.get_or_panic(next_idx);
+        if s_inst.op == want_val and s_inst.ra == cur_carry and s_inst.rn != cur_carry and s_inst.rm != cur_carry and
+            ((after.get_or_panic(next_idx) & reg_bit(cur_carry)) == 0 or s_inst.rd == cur_carry) {
+            let _ = self.carry_step(var mem_r, var out, sub, s_inst.rd, s_inst.rn, s_inst.rm, !zero_cf);
+            self.live = after.get_or_panic(next_idx);
+            return next_idx + 1;
+        }
+        if s_inst.op == want_out and s_inst.ra == cur_carry and s_inst.rn != cur_carry and s_inst.rm != cur_carry {
+            var s_val = reg_none();
+            var s_end = next_idx;
+            if next_idx + 1 < block.insts.len() and restore.get_or_panic(next_idx + 1) < 0 and !wrap.get_or_panic(next_idx + 1) {
+                let p_val = block.insts.get_or_panic(next_idx + 1);
+                if p_val.op == want_val and s_inst.rd != p_val.rd and
+                    s_inst.rd != p_val.rn and s_inst.rd != p_val.rm and
+                    (s_inst.rd != p_val.ra or s_inst.rd == cur_carry) and
+                    s_inst.rn == p_val.rn and s_inst.rm == p_val.rm and s_inst.ra == p_val.ra {
+                    s_val = p_val.rd;
+                    s_end = next_idx + 1;
+                }
+            }
+            if (after.get_or_panic(s_end) & reg_bit(cur_carry)) == 0 or s_inst.rd == cur_carry or s_val == cur_carry {
+                zero_cf = self.carry_step(var mem_r, var out, sub, s_val, s_inst.rn, s_inst.rm, !zero_cf);
+                cur_carry = s_inst.rd;
+                self.live = after.get_or_panic(s_end);
+                next_idx = s_end + 1;
+                continue;
+            }
+            break;
+        }
+        if out.optimized and !out.obj.debug_active {
+            let cdead = (after.get_or_panic(next_idx) & reg_bit(cur_carry)) == 0 or s_inst.rd == cur_carry;
+            if cdead and !sub and s_inst.op == MOp::Add and
+                ((s_inst.rn == cur_carry and s_inst.rm != cur_carry) or (s_inst.rm == cur_carry and s_inst.rn != cur_carry)) {
+                let add_src = if s_inst.rn == cur_carry { s_inst.rm } else { s_inst.rn };
+                if zero_cf {
+                    self.mov(var mem_r, var out, add_src, s_inst.rd);
+                } else {
+                    if is_zr(add_src) {
+                        self.ir(var mem_r, var out, "movl", 0, s_inst.rd, 4);
+                    } else if s_inst.rd != add_src {
+                        self.rr(var mem_r, var out, "movq", add_src, s_inst.rd, 8);
+                    }
+                    self.ir(var mem_r, var out, "adcq", 0, s_inst.rd, 8);
+                }
+                self.live = after.get_or_panic(next_idx);
+                return next_idx + 1;
+            }
+            if cdead and sub and s_inst.op == MOp::Sub and s_inst.rm == cur_carry and s_inst.rn != cur_carry {
+                if zero_cf {
+                    self.mov(var mem_r, var out, s_inst.rn, s_inst.rd);
+                } else {
+                    if is_zr(s_inst.rn) {
+                        self.ir(var mem_r, var out, "movl", 0, s_inst.rd, 4);
+                    } else if s_inst.rd != s_inst.rn {
+                        self.rr(var mem_r, var out, "movq", s_inst.rn, s_inst.rd, 8);
+                    }
+                    self.ir(var mem_r, var out, "sbbq", 0, s_inst.rd, 8);
+                }
+                self.live = after.get_or_panic(next_idx);
+                return next_idx + 1;
+            }
+        }
+        break;
+    }
+    if zero_cf {
+        self.mov_imm(var mem_r, var out, 0, cur_carry);
+    } else {
+        self.ir(var mem_r, var out, "movl", 0, cur_carry, 4);
+        self.ir(var mem_r, var out, "adcq", 0, cur_carry, 8);
+    }
+    return next_idx;
+}
+
+fn (var self: Amd) carry_arith(
+    var mem_r: mem::Region,
+    var out: Out,
+    sub: bool,
+    val_rd: i64,
+    carry_rd: i64,
+    a: i64,
+    b: i64,
+    cin: i64,
+    fold_add: bool,
+    add_dst: i64,
+    add_src: i64
+) -> void {
+    self.zf = 0 - 1;
+    let use_cf = !is_zr(cin);
+    if use_cf {
+        self.mov(var mem_r, var out, cin, 8);
+        self.r1(var mem_r, var out, "negq", 8, 8);
+    }
+    let static_zero_cf = self.carry_step(var mem_r, var out, sub, val_rd, a, b, use_cf);
+    if static_zero_cf {
+        if fold_add {
+            self.mov(var mem_r, var out, add_src, add_dst);
+        } else if carry_rd >= 0 {
+            self.mov_imm(var mem_r, var out, 0, carry_rd);
+        }
+        return;
+    }
+    if fold_add {
+        if is_zr(add_src) {
+            self.ir(var mem_r, var out, "movl", 0, add_dst, 4);
+        } else if add_dst != add_src {
+            self.rr(var mem_r, var out, "movq", add_src, add_dst, 8);
+        }
+        return self.ir(var mem_r, var out, if sub { "sbbq" } else { "adcq" }, 0, add_dst, 8);
+    }
+    if carry_rd >= 0 {
+        self.ir(var mem_r, var out, "movl", 0, carry_rd, 4);
+        self.ir(var mem_r, var out, "adcq", 0, carry_rd, 8);
+    }
+    return;
 }
 
 fn (var self: Amd) divide(var mem_r: mem::Region, var out: Out, rn: i64, rm: i64, signed: bool) -> void {
@@ -3361,6 +3826,31 @@ fn (var self: Amd) and_not(var mem_r: mem::Region, var out: Out, inst: MInst) ->
     self.r1(var mem_r, var out, "notq", 8, 8);
     if inst.rd != inst.rm {
         self.mov(var mem_r, var out, inst.rm, inst.rd);
+    }
+    self.zf = inst.rd;
+    return self.rr(var mem_r, var out, "andq", 8, inst.rd, 8);
+}
+
+fn (var self: Amd) bmi1_unary(var mem_r: mem::Region, var out: Out, inst: MInst, reset: bool) -> void {
+    if is_zr(inst.rn) {
+        return self.mov_imm(var mem_r, var out, 0, inst.rd);
+    }
+    let wide = inst.width != 4;
+    if self.avx2 {
+        self.zf = inst.rd;
+        if reset {
+            return out.obj.x86_blsr(var mem_r, wide, self.number(inst.rn), self.number(inst.rd));
+        }
+        return out.obj.x86_blsi(var mem_r, wide, self.number(inst.rn), self.number(inst.rd));
+    }
+    self.mov(var mem_r, var out, inst.rn, 8);
+    if reset {
+        self.ir(var mem_r, var out, "subq", 1, 8, 8);
+    } else {
+        self.r1(var mem_r, var out, "negq", 8, 8);
+    }
+    if inst.rd != inst.rn {
+        self.mov(var mem_r, var out, inst.rn, inst.rd);
     }
     self.zf = inst.rd;
     return self.rr(var mem_r, var out, "andq", 8, inst.rd, 8);
