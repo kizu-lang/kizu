@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import std::array;
+import std::map;
 import std::mem;
 import std::string;
 
@@ -208,7 +209,11 @@ fn (var self: Checker) check_struct_literal_parts_ok(var r: mem::Region, var tre
     }
     let current_module = self.current_module_id();
     let in_std = self.checking_std_body();
-    var has_subst = false;
+    let receiver = semantic_text(tree, type_name_handle);
+    var has_subst = generic_base_end(receiver) >= 0;
+    if resolved_literal_type.node |_| {
+        has_subst = true;
+    }
     if self.type_args.current |_| {
         has_subst = true;
     }
@@ -261,7 +266,7 @@ fn (var self: Checker) check_struct_literal_parts_ok(var r: mem::Region, var tre
             match tree.declarations.at(decl_handle.node) {
                 Struct(declaration) => {
                     if declaration.fields.at(field_index) |field| {
-                        match self.resolve_instance_field_type(var r, tree, field) {
+                        match self.resolve_literal_instance_field(var r, tree, receiver, resolved_literal_type, declaration.type_params, field) {
                             Value(value) => {
                                 want = value;
                             },
@@ -489,6 +494,43 @@ fn (self: Checker) namespace_receiver_dot_error(var r: mem::Region, tree: ast::A
     }
 }
 
+fn (var self: Checker) resolve_literal_instance_field(
+    var r: mem::Region, tree: ast::Ast, spelling: []u8, instance: Type,
+    params: array::Array<ast::Text>, field: ast::Field
+) -> TypeResolution {
+    if instance.node |_| {
+        let owned = self.types.copy_text(var r, instance);
+        let bytes = owned.as_bytes();
+        return self.resolve_applied_field(var r, tree, bytes, params, field);
+    }
+    return self.resolve_applied_field(var r, tree, spelling, params, field);
+}
+
+fn (var self: Checker) resolve_applied_field(
+    var r: mem::Region, tree: ast::Ast, receiver: []u8, params: array::Array<ast::Text>, field: ast::Field
+) -> TypeResolution {
+    let open = generic_base_end(receiver);
+    if open < 0 or mem::len(receiver) < open + 2 {
+        return self.resolve_instance_field_type(var r, tree, field);
+    }
+    let arguments = receiver[(open + 1)..(mem::len(receiver) - 1)];
+    let args = split_generic_args(var r, arguments) orelse return self.resolve_instance_field_type(var r, tree, field);
+    var substitutions = map::new<[]u8, Type>(var r);
+    var index = 0;
+    while params.get(index) |param| {
+        if args.at(index) |arg| {
+            let bytes = arg.as_bytes();
+            let replacement = self.types.intern(var r, bytes);
+            let _ = substitutions.put(var r, semantic_text(tree, param), replacement);
+        }
+        index = index + 1;
+    }
+    let declared = self.types.remember(var r, tree.types, field.type_name);
+    let wrapped = self.types.borrow_wrapped_type(var r, field.borrow, field.mut_borrow, declared);
+    let concrete = self.types.substitute_type_params(var r, wrapped, substitutions);
+    return self.resolve_retained_type(var r, tree, concrete);
+}
+
 fn (var self: Checker) resolve_field_expr_ok(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::FieldExpr, write: bool, var out: Type) -> bool {
     if expression.namespace {
         if self.check_namespace_expr(var r, tree, expression, var out) |problem| {
@@ -563,7 +605,9 @@ fn (var self: Checker) resolve_field_expr_ok(var r: mem::Region, var tree: ast::
         return self.fail(var r, move problem);
     }
     var field_type = cached_type;
-    var need_resolve = false;
+    let applied = self.types.copy_text(var r, receiver);
+    let receiver_bytes = applied.as_bytes();
+    var need_resolve = generic_base_end(receiver_bytes) >= 0;
     if self.type_args.current |_| {
         need_resolve = true;
     }
@@ -577,7 +621,7 @@ fn (var self: Checker) resolve_field_expr_ok(var r: mem::Region, var tree: ast::
         match tree.declarations.at(decl_handle.node) {
             Struct(value) => {
                 if value.fields.at(field_index) |field| {
-                    match self.resolve_instance_field_type(var r, tree, field) {
+                    match self.resolve_applied_field(var r, tree, receiver_bytes, value.type_params, field) {
                         Value(resolved) => {
                             field_type = resolved;
                         },

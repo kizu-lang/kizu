@@ -1,0 +1,140 @@
+import std::array;
+import std::mem;
+import std::sync;
+import std::testing;
+
+struct Counters {
+    padding: u32,
+    shared: sync::AtomicU64,
+}
+
+fn add(counters: Counters, order: sync::Ordering) -> u64 {
+    return counters.shared.fetch_add(1, order);
+}
+
+test "embedded cells retain their address across shared calls" {
+    let counters = Counters { padding: 7, shared: sync::atomic_u64(0) };
+    testing::expect(add(counters, sync::Ordering::Relaxed) == 0);
+    testing::expect(add(counters, sync::Ordering::Acquire) == 1);
+    testing::expect(add(counters, sync::Ordering::Release) == 2);
+    testing::expect(add(counters, sync::Ordering::AcqRel) == 3);
+    testing::expect(add(counters, sync::Ordering::SeqCst) == 4);
+    testing::expect(counters.shared.load(sync::Ordering::SeqCst) == 5);
+}
+
+test "boolean stores and read-modify-write operations" {
+    let cell = sync::atomic_bool(false);
+    cell.store(true, sync::Ordering::SeqCst);
+    testing::expect(cell.load(sync::Ordering::Relaxed));
+    testing::expect(cell.fetch_and(false, sync::Ordering::Acquire));
+    testing::expect(!cell.fetch_or(true, sync::Ordering::Release));
+    testing::expect(cell.fetch_xor(true, sync::Ordering::AcqRel));
+    testing::expect(!cell.swap(true, sync::Ordering::Relaxed));
+    let failed = cell.compare_exchange(false, false, sync::Ordering::Relaxed, sync::Ordering::Acquire);
+    testing::expect(failed.actual and !failed.exchanged);
+    let success = cell.compare_exchange(true, false, sync::Ordering::AcqRel, sync::Ordering::SeqCst);
+    testing::expect(success.actual and success.exchanged);
+    testing::expect(!cell.into_inner());
+}
+
+test "signed and unsigned atomic arithmetic wraps at the cell width" {
+    let signed_word = sync::atomic_i32(2147483647);
+    testing::expect(signed_word.fetch_add(1, sync::Ordering::Relaxed) == 2147483647);
+    testing::expect(signed_word.fetch_sub(1, sync::Ordering::Relaxed) == -2147483648);
+    let signed_long = sync::atomic_i64(9223372036854775807);
+    testing::expect(signed_long.fetch_add(1, sync::Ordering::Relaxed) == 9223372036854775807);
+    testing::expect(signed_long.fetch_sub(1, sync::Ordering::Relaxed) == (-9223372036854775807 - 1));
+    let word = sync::atomic_u32(0);
+    testing::expect(word.fetch_sub(1, sync::Ordering::Relaxed) == 0);
+    testing::expect(word.fetch_add(1, sync::Ordering::Relaxed) == 4294967295);
+    let long = sync::atomic_u64(0);
+    testing::expect(long.fetch_sub(1, sync::Ordering::Relaxed) == 0);
+    testing::expect(long.fetch_add(1, sync::Ordering::Relaxed) == ~cast<u64>(0));
+    let size = sync::atomic_usize(10);
+    testing::expect(size.fetch_sub(1, sync::Ordering::Relaxed) == 10);
+    testing::expect(size.fetch_add(2, sync::Ordering::Relaxed) == 9);
+    testing::expect(size.into_inner() == 11);
+}
+
+test "exclusive access and weak compare-exchange" {
+    var cell = sync::atomic_u32(0);
+    cell.store_mut(7);
+    testing::expect(cell.load_mut() == 7);
+    let mismatch = cell.compare_exchange_weak(8, 9, sync::Ordering::Release, sync::Ordering::Relaxed);
+    testing::expect(!mismatch.exchanged and mismatch.actual == 7);
+    while true {
+        let result = cell.compare_exchange_weak(7, 9, sync::Ordering::AcqRel, sync::Ordering::Acquire);
+        testing::expect(result.actual == 7);
+        if result.exchanged {
+            break;
+        }
+        sync::spin_loop_hint();
+    }
+    sync::compiler_fence(sync::Ordering::SeqCst);
+    sync::fence(sync::Ordering::Acquire);
+    sync::fence(sync::Ordering::Release);
+    sync::fence(sync::Ordering::AcqRel);
+    sync::fence(sync::Ordering::SeqCst);
+    testing::expect(cell.into_inner() == 9);
+}
+
+fn increment(cell: sync::AtomicU64) -> u64 {
+    return cell.fetch_add(1, sync::Ordering::Relaxed);
+}
+
+test "indexed shared borrows use the inline cell" {
+    let cells = [2]sync::AtomicU64 { sync::atomic_u64(0), sync::atomic_u64(7) };
+    testing::expect(increment(cells[0]) == 0);
+    testing::expect(increment(cells[0]) == 1);
+    testing::expect(increment(cells[1]) == 7);
+}
+
+test "array elements move into storage and can be shared by address" {
+    let allocator = mem::page_allocator();
+    var cells = array::new_alloc<sync::AtomicU64>(allocator);
+    defer cells.deinit(allocator);
+    try cells.append_alloc(allocator, sync::atomic_u64(3));
+    testing::expect(increment(cells[0]) == 3);
+    let view = cells.as_slice();
+    testing::expect(increment(view[0]) == 4);
+}
+
+struct Wrapped<T> {
+    cell: T,
+}
+
+fn add_wrapped(value: Wrapped<sync::AtomicU64>) -> u64 {
+    return value.cell.fetch_add(1, sync::Ordering::Relaxed);
+}
+
+test "instantiated generic structs pin embedded cells" {
+    let wrapped = Wrapped<sync::AtomicU64> { cell: sync::atomic_u64(0) };
+    testing::expect(add_wrapped(wrapped) == 0);
+    testing::expect(add_wrapped(wrapped) == 1);
+    let comparison = sync::AtomicCompareResult<u64> { actual: 2, exchanged: false };
+    testing::expect(comparison.actual == 2 and !comparison.exchanged);
+}
+
+union AtomicPayload {
+    Empty,
+    Scalar(u64),
+    Cell(sync::AtomicU64),
+}
+
+fn add_payload(value: AtomicPayload) -> u64 {
+    return match value {
+        Empty => 0,
+        Scalar(amount) => amount,
+        Cell(cell) => cell.fetch_add(1, sync::Ordering::Relaxed),
+    };
+}
+
+test "matching a borrowed union preserves the payload address" {
+    let cell = AtomicPayload::Cell(sync::atomic_u64(3));
+    testing::expect(add_payload(cell) == 3);
+    testing::expect(add_payload(cell) == 4);
+    testing::expect(add_payload(AtomicPayload::Scalar(5)) == 5);
+}
+
+// test
+// features: std-sync ownership

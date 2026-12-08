@@ -1,0 +1,286 @@
+import compiler::internal::ast;
+import compiler::internal::ownership;
+import compiler::internal::stdprim;
+import std::mem;
+import std::string;
+
+fn (var self: Module) contains_atomic_cell(var r: mem::Region, name: Name) -> bool {
+    if !self.has_atomic_cells or self.names.is_reference_type(name) or
+        self.names.is_slice_type(name) or self.names.is_pointer_value(name) {
+        return false;
+    }
+    if self.names.is_buffer_type(name) {
+        let elem = self.names.buffer_elem(var r, name);
+        return self.contains_atomic_cell(var r, elem);
+    }
+    if self.names.optional_elem(var r, name) |elem| {
+        return self.contains_atomic_cell(var r, elem);
+    }
+    if self.is_atomic_cell(name) {
+        return true;
+    }
+    var index = 0;
+    while self.atomic_member_type(name, index) |member| {
+        if !is_empty(member) and self.contains_atomic_cell(var r, member) {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn (var self: Lowerer) prepare_atomic_members(var r: mem::Region, tree: ast::Ast, name: Name) -> void {
+    if self.module.names.is_reference_type(name) or self.module.names.is_slice_type(name) or self.module.names.is_pointer_value(name) {
+        return;
+    }
+    if self.module.names.is_buffer_type(name) {
+        let element = self.module.names.buffer_elem(var r, name);
+        return self.prepare_atomic_members(var r, tree, element);
+    }
+    if self.module.names.optional_elem(var r, name) |element| {
+        return self.prepare_atomic_members(var r, tree, element);
+    }
+    self.ensure_struct_instance(var r, tree, name);
+    var index = 0;
+    while self.module.atomic_member_type(name, index) |member| {
+        self.prepare_atomic_members(var r, tree, member);
+        index = index + 1;
+    }
+}
+
+fn (self: Module) is_atomic_cell(name: Name) -> bool {
+    if !self.names.is_std_prefix(name) {
+        return false;
+    }
+    let text = name_text(self.names, name);
+    let bytes = text.as_bytes();
+    return stdprim::is_atomic_cell(bytes);
+}
+
+fn (self: Module) atomic_member_type(name: Name, index: i64) -> ?Name {
+    let text = name_text(self.names, name);
+    let bytes = text.as_bytes();
+    if self.structs.at(bytes) |declared| {
+        let field = declared.fields.get(index) orelse return null;
+        return field.type_name;
+    }
+    if self.unions.at(bytes) |declared| {
+        let key = declared.variants.key_at(index) orelse return null;
+        let variant = declared.variants.get(key) orelse return null;
+        return variant.payload;
+    }
+    return null;
+}
+
+fn (self: Lowerer) atomic_intrinsic(name: Name) -> ?stdprim::AtomicOp {
+    if !self.module.names.is_std_prefix(name) {
+        return null;
+    }
+    let text = name_text(self.module.names, name);
+    let bytes = text.as_bytes();
+    return stdprim::atomic_op(bytes);
+}
+
+fn atomic_ir_op(intrinsic: stdprim::AtomicOp) -> Op {
+    return match intrinsic {
+        Load => Op::AtomicLoad,
+        Store => Op::AtomicStore,
+        Strong => Op::AtomicCas,
+        Weak => Op::AtomicCas,
+        Fence => Op::AtomicFence,
+        CompilerFence => Op::AtomicFence,
+        Spin => Op::AtomicFence,
+        _ => Op::AtomicRmw,
+    };
+}
+
+fn atomic_operand(intrinsic: stdprim::AtomicOp) -> []u8 {
+    return match intrinsic {
+        Load => "",
+        Store => "",
+        Swap => "xchg",
+        Add => "add",
+        Sub => "sub",
+        And => "and",
+        Or => "or",
+        Xor => "xor",
+        Strong => "strong",
+        Weak => "weak",
+        Fence => "thread",
+        CompilerFence => "compiler",
+        Spin => "spin",
+    };
+}
+
+fn (self: Lowerer) atomic_constant(order: Value) -> ?i64 {
+    let block = self.module.blocks.at(self.block.node);
+    var index = block.instrs.len();
+    while index > 0 {
+        index = index - 1;
+        let instr = block.instrs.get_or_panic(index);
+        let node = self.module.instrs.at(instr.node);
+        if same_name(node.result.name, order.name) {
+            if node.op != Op::Const {
+                return null;
+            }
+            let text = name_text(self.module.names, node.immediate);
+            let bytes = text.as_bytes();
+            return parse_i64(bytes);
+        }
+    }
+    return null;
+}
+
+fn (var self: Lowerer) lower_atomic_order(var r: mem::Region, intrinsic: stdprim::AtomicOp, order: Value, known: ?i64, failure: bool, var tag: i64) -> bool {
+    if known |literal| {
+        if intrinsic.wrong_order(literal, failure) {
+            return self.fail0(var r, "atomic error: invalid memory ordering");
+        }
+        tag = literal;
+        return false;
+    }
+    let order_type = order.type_name;
+    let zero = self.emit_const_text(var r, order_type, "0");
+    let max = self.emit_const_text(var r, order_type, "4");
+    let below = self.emit_compare(var r, "<", order, zero);
+    let above = self.emit_compare(var r, ">", order, max);
+    let bool_type = below.type_name;
+    let or_op = self.name(var r, "|");
+    var invalid = self.emit_op2(var r, Op::Binary, or_op, bool_type, below, above);
+    for 0..5 |candidate| {
+        if intrinsic.wrong_order(candidate, failure) {
+            let number = self.module.names.intern_i64(var r, candidate);
+            let forbidden = self.emit_const(var r, order_type, number);
+            let equal = self.emit_compare(var r, "==", order, forbidden);
+            invalid = self.emit_op2(var r, Op::Binary, or_op, bool_type, invalid, equal);
+        }
+    }
+    let fail = self.new_block_kind(var r, -1, "atomic.invalid");
+    let next = self.new_block_kind(var r, -1, "atomic.valid");
+    let fail_name = self.module.block_name(fail);
+    let next_name = self.module.block_name(next);
+    self.terminate(branch_terminator(invalid, fail_name, next_name));
+    self.block = fail;
+    let bytes = self.name(var r, "[]u8");
+    let text = self.quoted_bytes(var r, "invalid atomic memory ordering");
+    let message = self.emit_const(var r, bytes, text);
+    let void_type = self.common.void_type;
+    let _ = self.emit1(var r, Op::PanicFail, void_type, message);
+    self.terminate(unreachable_terminator());
+    self.block = next;
+    tag = 4;
+    return false;
+}
+
+fn (var self: Lowerer) lower_atomic(
+    var r: mem::Region, var tree: ast::Ast,
+    intrinsic: stdprim::AtomicOp, result_type: Name, base: i64, end: i64,
+    var out: Value
+) -> bool {
+    let op = atomic_ir_op(intrinsic);
+    let operand = self.name(var r, atomic_operand(intrinsic));
+    let count = intrinsic.value_args();
+    var immediate = empty_name();
+    if intrinsic != stdprim::AtomicOp::Spin {
+        let order = self.call_args_buf.get_or_panic(base + count);
+        let literal = self.atomic_constant(order);
+        let failure = self.call_args_buf.get_or_panic(end - 1);
+        var failure_literal: ?i64 = null;
+        if op == Op::AtomicCas {
+            failure_literal = self.atomic_constant(failure);
+        }
+        var tag = 0;
+        if self.lower_atomic_order(var r, intrinsic, order, literal, false, var tag) {
+            return true;
+        }
+        if op == Op::AtomicCas {
+            var fail_tag = 0;
+            if self.lower_atomic_order(var r, intrinsic, failure, failure_literal, true, var fail_tag) {
+                return true;
+            }
+            var orders = string::from_bytes(var r, stdprim::atomic_order_name(tag));
+            orders.append_byte(var r, ',');
+            orders.append_bytes(var r, stdprim::atomic_order_name(fail_tag));
+            immediate = self.module.names.intern_owned(var r, move orders);
+        } else {
+            immediate = self.name(var r, stdprim::atomic_order_name(tag));
+        }
+    }
+    if count > 0 {
+        var receiver = self.call_args_buf.get_or_panic(base);
+        if !self.is_reference_type(receiver.type_name) {
+            let storage = self.module.names.prefixed(var r, "&var ", receiver.type_name);
+            receiver = self.emit1(var r, Op::LocalSlot, storage, receiver);
+        }
+        let cell = self.deref_type(var r, receiver.type_name);
+        let value_field = self.name(var r, "value");
+        let scalar = self.field_type(cell, value_field);
+        let pointer = self.module.names.prefixed(var r, "&", scalar);
+        let address = self.emit_op1(var r, Op::FieldAddr, value_field, pointer, receiver);
+        let _ = self.call_args_buf.set(base, address);
+    }
+    self.ensure_struct_instance(var r, tree, result_type);
+    out = self.emit_with_buf(var r, op, operand, result_type, immediate, base, base + count);
+    return false;
+}
+
+pub fn is_atomic_op(op: Op) -> bool {
+    return op == Op::AtomicLoad or op == Op::AtomicStore or op == Op::AtomicRmw or
+        op == Op::AtomicCas or op == Op::AtomicFence;
+}
+
+fn (var self: Lowerer) atomic_index_storage(var r: mem::Region, var tree: ast::Ast, expression: ast::Expression) -> ?Value {
+    let index = ownership::index_expr(tree, expression) orelse return null;
+    let element = self.assign_target_type(var r, tree, expression);
+    if !self.module.contains_atomic_cell(var r, element) {
+        return null;
+    }
+    let container = self.assign_target_type(var r, tree, index.target);
+    var address = empty_value();
+    if self.module.names.is_buffer_type(container) {
+        if self.lower_array_element_address(var r, var tree, index, var address) {
+            return null;
+        }
+        return address;
+    }
+    if self.lower_atomic_element_address(var r, var tree, index, container, element, var address) {
+        return null;
+    }
+    return address;
+}
+
+fn (var self: Lowerer) lower_atomic_element_address(
+    var r: mem::Region, var tree: ast::Ast, index: ast::IndexExpr, container: Name, element: Name, var out: Value
+) -> bool {
+    var source = empty_value();
+    let slice = self.module.names.is_slice_type(container);
+    if slice {
+        if self.lower_expr(var r, var tree, index.target, var source) {
+            return true;
+        }
+    } else if self.lower_array_storage(var r, var tree, index.target, var source) {
+        return true;
+    }
+    var offset = empty_value();
+    let subscript = index.index orelse return self.fail0(var r, "ir error: atomic cell index is missing");
+    if self.lower_expr(var r, var tree, subscript, var offset) {
+        return true;
+    }
+    let len_op = if slice { Op::SliceLen } else { Op::ArrayLen };
+    let i64_type = self.common.i64_type;
+    let length = self.emit1(var r, len_op, i64_type, source);
+    let bounds = self.common.bounds_name;
+    self.check_index_in_range(var r, index.span, offset, length, bounds);
+    let reference = self.module.names.prefixed(var r, "&", element);
+    if slice {
+        let pointer_type = self.module.names.wrapped(var r, "ptr<const ", element, ">");
+        let pointer = self.emit1(var r, Op::SlicePtr, pointer_type, source);
+        let address = self.emit2(var r, Op::PtrOffset, pointer_type, pointer, offset);
+        out = self.emit_imm1(var r, Op::Cast, reference, reference, address);
+        return false;
+    }
+    let optional = self.module.names.prefixed(var r, "?", reference);
+    let address = self.emit2(var r, Op::ArrayAt, optional, source, offset);
+    out = self.emit1(var r, Op::OptValue, reference, address);
+    return false;
+}
