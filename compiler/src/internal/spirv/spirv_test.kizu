@@ -1,6 +1,10 @@
+import compiler::internal::fsutil;
 import compiler::internal::ir;
 import std::array;
+import std::fs;
+import std::io;
 import std::mem;
+import std::process;
 import std::string;
 import std::testing;
 
@@ -315,6 +319,7 @@ test "spirv emit supports cooperative matrix 8x8 and 16x16" {
         testing::expect(has_spirv_opcode(bytes, 4458));
         testing::expect(has_spirv_opcode(bytes, 4459));
         testing::expect(count_function_variables(bytes) == 0);
+        validate_spirv_vulkan13(var r, bytes);
     }
 }
 
@@ -691,5 +696,480 @@ test "spirv emit lowers min, max, abs, floor, bf16, and simd_shuffle" {
         testing::expect(has_glsl_ext_inst(bytes, 8));
         testing::expect(has_glsl_ext_inst(bytes, 37));
         testing::expect(has_glsl_ext_inst(bytes, 40));
+    }
+}
+
+fn find_spirv_val(io: Io, var r: mem::Region, var out: string::String) -> bool {
+    if process::env("SPIRV_VAL") |given| {
+        if mem::len(given) > 0 {
+            out.append_bytes(var r, given);
+            return true;
+        }
+    }
+    let path_env = process::env("PATH") orelse return false;
+    let total = mem::len(path_env);
+    var start: i64 = 0;
+    while start <= total {
+        var end = start;
+        while end < total and path_env[end] != ':' {
+            end = end + 1;
+        }
+        if end > start {
+            out.clear();
+            out.append_bytes(var r, path_env[start..end]);
+            out.append_bytes(var r, "/spirv-val");
+            let candidate = out.as_bytes();
+            if fs::exists(io, candidate) |ok| {
+                if ok {
+                    return true;
+                }
+            } else |_| {}
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+fn validate_spirv_vulkan13(var r: mem::Region, bytes: []u8) -> void {
+    let io = io::blocking();
+    region scratch(r) {
+        var tool = string::new(var scratch);
+        if !find_spirv_val(io, var scratch, var tool) {
+            return;
+        }
+        let tool_bytes = tool.as_bytes();
+        if fsutil::create_temp_dir(var scratch, "kizu-spirv-val") |dir| {
+            var spv_path = dir.clone(var scratch);
+            spv_path.append_bytes(var scratch, "/module.spv");
+            let path_bytes = spv_path.as_bytes();
+            let dir_bytes = dir.as_bytes();
+            var wrote = false;
+            if fs::write_file(io, path_bytes, bytes) {
+                wrote = true;
+            } else |_| {}
+            if !wrote {
+                let _ = fs::remove_dir(io, dir_bytes);
+                testing::fail("failed to write spirv module for spirv-val");
+                return;
+            }
+            var status: i64 = -1;
+            if process::spawn_wait8(4, tool_bytes, "--target-env", "vulkan1.3", path_bytes, "", "", "", "") |code| {
+                status = code;
+            } else |_| {
+                status = -1;
+            }
+            let _ = fs::remove_file(io, path_bytes);
+            let _ = fs::remove_dir(io, dir_bytes);
+            if status != 0 {
+                testing::fail("spirv-val --target-env vulkan1.3 rejected generated SPIR-V");
+            }
+        } else |_| {
+            testing::fail("failed to create temp dir for spirv-val");
+        }
+    }
+    return;
+}
+
+fn has_spirv_capability(words: []u8, cap: i64) -> bool {
+    let n = mem::len(words);
+    var pos: i64 = 20;
+    while pos + 4 <= n {
+        let w = cast<i64>(words[pos]) |
+            (cast<i64>(words[pos + 1]) << 8) |
+            (cast<i64>(words[pos + 2]) << 16) |
+            (cast<i64>(words[pos + 3]) << 24);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if op == 17 and wc == 2 and pos + 8 <= n {
+            let v = cast<i64>(words[pos + 4]) |
+                (cast<i64>(words[pos + 5]) << 8) |
+                (cast<i64>(words[pos + 6]) << 16) |
+                (cast<i64>(words[pos + 7]) << 24);
+            if v == cap {
+                return true;
+            }
+        }
+        if wc <= 0 {
+            return false;
+        }
+        pos = pos + wc * 4;
+    }
+    return false;
+}
+
+fn has_spirv_extension(words: []u8, expected: []u8) -> bool {
+    let n = mem::len(words);
+    let elen = mem::len(expected);
+    var pos: i64 = 20;
+    while pos + 4 <= n {
+        let w = cast<i64>(words[pos]) |
+            (cast<i64>(words[pos + 1]) << 8) |
+            (cast<i64>(words[pos + 2]) << 16) |
+            (cast<i64>(words[pos + 3]) << 24);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if op == 10 and wc >= 2 and pos + wc * 4 <= n {
+            let payload_len = (wc - 1) * 4;
+            if elen < payload_len {
+                var matched = true;
+                var idx: i64 = 0;
+                while idx < elen {
+                    if words[pos + 4 + idx] != expected[idx] {
+                        matched = false;
+                        break;
+                    }
+                    idx = idx + 1;
+                }
+                if matched and words[pos + 4 + elen] == 0 {
+                    return true;
+                }
+            }
+        }
+        if wc <= 0 {
+            return false;
+        }
+        pos = pos + wc * 4;
+    }
+    return false;
+}
+
+test "spirv emit lowers dp4a_i8, dp4a_u8, dp4a_su8 with SPV_KHR_integer_dot_product" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let pa = module.names.intern(var r, "%a");
+        let pb = module.names.intern(var r, "%b");
+        let pacc = module.names.intern(var r, "%acc");
+        let puacc = module.names.intern(var r, "%uacc");
+        let pout = module.names.intern(var r, "%out");
+        let tu32 = module.names.intern(var r, "u32");
+        let ti32 = module.names.intern(var r, "i32");
+        let si32 = module.names.intern(var r, "[]i32");
+        params.push(var r, ir::Param { name: pa, type_name: tu32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pb, type_name: tu32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pacc, type_name: ti32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: puacc, type_name: tu32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pout, type_name: si32, passing: ir::Passing::Value });
+        let kernel = make_spirv_kernel(var r, var module, "dp4a_k", params);
+        let entry = add_spirv_block(var r, var module, kernel, "entry");
+        let c0 = add_spirv_const(var r, var module, entry, "%c0", "i64", "0");
+        let va = ir::Value { name: pa, type_name: tu32 };
+        let vb = ir::Value { name: pb, type_name: tu32 };
+        let vacc = ir::Value { name: pacc, type_name: ti32 };
+        let vuacc = ir::Value { name: puacc, type_name: tu32 };
+
+        let r1 = ir::Value { name: module.names.intern(var r, "%d1"), type_name: ti32 };
+        let op_d1 = module.names.intern(var r, "dp4a_i8");
+        var n1 = ir::blank_instr_in(var r, r1, ir::Op::GpuMath, ir::empty_name(), op_d1);
+        n1.args.push(var r, va);
+        n1.args.push(var r, vb);
+        n1.args.push(var r, vacc);
+        let _ = module.add_instr(var r, entry, move n1);
+
+        let r2 = ir::Value { name: module.names.intern(var r, "%d2"), type_name: tu32 };
+        let op_d2 = module.names.intern(var r, "dp4a_u8");
+        var n2 = ir::blank_instr_in(var r, r2, ir::Op::GpuMath, ir::empty_name(), op_d2);
+        n2.args.push(var r, va);
+        n2.args.push(var r, vb);
+        n2.args.push(var r, vuacc);
+        let _ = module.add_instr(var r, entry, move n2);
+
+        let r3 = ir::Value { name: module.names.intern(var r, "%d3"), type_name: ti32 };
+        let op_d3 = module.names.intern(var r, "dp4a_su8");
+        var n3 = ir::blank_instr_in(var r, r3, ir::Op::GpuMath, ir::empty_name(), op_d3);
+        n3.args.push(var r, va);
+        n3.args.push(var r, r2);
+        n3.args.push(var r, r1);
+        let _ = module.add_instr(var r, entry, move n3);
+
+        let v_void = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var st = ir::blank_instr_in(var r, v_void, ir::Op::SliceStore, ir::empty_name(), ir::empty_name());
+        st.args.push(var r, ir::Value { name: pout, type_name: si32 });
+        st.args.push(var r, c0);
+        st.args.push(var r, r3);
+        let _ = module.add_instr(var r, entry, move st);
+        set_spirv_return_void(var r, var module, entry);
+
+        var words = string::new(var r);
+        if emit_in_region(var r, module, var words) |_| {
+            testing::fail("expected spirv::emit to succeed for dp4a intrinsics");
+        }
+        let bytes = words.as_bytes();
+        testing::expect(has_spirv_capability(bytes, 6019));
+        testing::expect(has_spirv_capability(bytes, 6018));
+        testing::expect(has_spirv_extension(bytes, "SPV_KHR_integer_dot_product"));
+        testing::expect(has_spirv_opcode(bytes, 4450));
+        testing::expect(has_spirv_opcode(bytes, 4451));
+        testing::expect(has_spirv_opcode(bytes, 4452));
+        testing::expect(has_spirv_opcode(bytes, 128));
+        testing::expect(count_function_variables(bytes) == 0);
+        validate_spirv_vulkan13(var r, bytes);
+    }
+}
+
+test "spirv emit lowers f16x2 fma_half2, dot_half2, add_half2, mul_half2" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let pa = module.names.intern(var r, "%a");
+        let pb = module.names.intern(var r, "%b");
+        let pc = module.names.intern(var r, "%c");
+        let pout = module.names.intern(var r, "%out");
+        let tu32 = module.names.intern(var r, "u32");
+        let tf32 = module.names.intern(var r, "f32");
+        let sf32 = module.names.intern(var r, "[]f32");
+        params.push(var r, ir::Param { name: pa, type_name: tu32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pb, type_name: tu32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pc, type_name: tu32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pout, type_name: sf32, passing: ir::Passing::Value });
+        let kernel = make_spirv_kernel(var r, var module, "half2_k", params);
+        let entry = add_spirv_block(var r, var module, kernel, "entry");
+        let c0 = add_spirv_const(var r, var module, entry, "%c0", "i64", "0");
+        let va = ir::Value { name: pa, type_name: tu32 };
+        let vb = ir::Value { name: pb, type_name: tu32 };
+        let vc = ir::Value { name: pc, type_name: tu32 };
+
+        let r1 = ir::Value { name: module.names.intern(var r, "%h1"), type_name: tu32 };
+        let op_h1 = module.names.intern(var r, "fma_half2");
+        var n1 = ir::blank_instr_in(var r, r1, ir::Op::GpuMath, ir::empty_name(), op_h1);
+        n1.args.push(var r, va);
+        n1.args.push(var r, vb);
+        n1.args.push(var r, vc);
+        let _ = module.add_instr(var r, entry, move n1);
+
+        let r2 = ir::Value { name: module.names.intern(var r, "%h2"), type_name: tu32 };
+        let op_h2 = module.names.intern(var r, "add_half2");
+        var n2 = ir::blank_instr_in(var r, r2, ir::Op::GpuMath, ir::empty_name(), op_h2);
+        n2.args.push(var r, r1);
+        n2.args.push(var r, vb);
+        let _ = module.add_instr(var r, entry, move n2);
+
+        let r3 = ir::Value { name: module.names.intern(var r, "%h3"), type_name: tu32 };
+        let op_h3 = module.names.intern(var r, "mul_half2");
+        var n3 = ir::blank_instr_in(var r, r3, ir::Op::GpuMath, ir::empty_name(), op_h3);
+        n3.args.push(var r, r2);
+        n3.args.push(var r, vc);
+        let _ = module.add_instr(var r, entry, move n3);
+
+        let r4 = ir::Value { name: module.names.intern(var r, "%hd"), type_name: tf32 };
+        let op_hd = module.names.intern(var r, "dot_half2");
+        var n4 = ir::blank_instr_in(var r, r4, ir::Op::GpuMath, ir::empty_name(), op_hd);
+        n4.args.push(var r, r3);
+        n4.args.push(var r, va);
+        let _ = module.add_instr(var r, entry, move n4);
+
+        let v_void = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        var st = ir::blank_instr_in(var r, v_void, ir::Op::SliceStore, ir::empty_name(), ir::empty_name());
+        st.args.push(var r, ir::Value { name: pout, type_name: sf32 });
+        st.args.push(var r, c0);
+        st.args.push(var r, r4);
+        let _ = module.add_instr(var r, entry, move st);
+        set_spirv_return_void(var r, var module, entry);
+
+        var words = string::new(var r);
+        if emit_in_region(var r, module, var words) |_| {
+            testing::fail("expected spirv::emit to succeed for f16x2 ops");
+        }
+        let bytes = words.as_bytes();
+        testing::expect(has_spirv_capability(bytes, 9));
+        testing::expect(has_glsl_ext_inst(bytes, 50));
+        testing::expect(has_spirv_opcode(bytes, 129));
+        testing::expect(has_spirv_opcode(bytes, 133));
+        testing::expect(has_spirv_opcode(bytes, 148));
+        testing::expect(has_spirv_opcode(bytes, 115));
+        testing::expect(count_function_variables(bytes) == 0);
+        validate_spirv_vulkan13(var r, bytes);
+    }
+}
+
+test "spirv emit supports cooperative matrix f16x16x16 and i8x16x32 on workgroup memory" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let ptr_b = module.names.intern(var r, "%tr");
+        let tbool = module.names.intern(var r, "bool");
+        let ti32 = module.names.intern(var r, "i32");
+        let tu32 = module.names.intern(var r, "u32");
+        params.push(var r, ir::Param { name: ptr_b, type_name: tu32, passing: ir::Passing::Value });
+        let kernel = make_spirv_kernel(var r, var module, "wg_coop_k", params);
+        let entry = add_spirv_block(var r, var module, kernel, "entry");
+
+        let c0 = add_spirv_const(var r, var module, entry, "%c0", "i64", "0");
+        let c4 = add_spirv_const(var r, var module, entry, "%c4", "i64", "4");
+        let c8 = add_spirv_const(var r, var module, entry, "%c8", "i64", "8");
+        let c16 = add_spirv_const(var r, var module, entry, "%c16", "i64", "16");
+        let c32 = add_spirv_const(var r, var module, entry, "%c32", "i64", "32");
+        let cf = add_spirv_const(var r, var module, entry, "%cf", "bool", "false");
+        let tr_bool = ir::Value { name: module.names.intern(var r, "%trb"), type_name: tbool };
+        var n_tr = ir::blank_instr_in(var r, tr_bool, ir::Op::Cast, ir::empty_name(), ir::empty_name());
+        n_tr.args.push(var r, ir::Value { name: ptr_b, type_name: tu32 });
+        let _ = module.add_instr(var r, entry, move n_tr);
+
+        let wg_u16 = ir::Value { name: module.names.intern(var r, "%wg16"), type_name: module.names.intern(var r, "[256]u16") };
+        let ng1 = ir::blank_instr_in(var r, wg_u16, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move ng1);
+        let wg_u16_slot = ir::Value { name: module.names.intern(var r, "%wg16s"), type_name: module.names.intern(var r, "&var [256]u16") };
+        var ns1 = ir::blank_instr_in(var r, wg_u16_slot, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name());
+        ns1.args.push(var r, wg_u16);
+        let _ = module.add_instr(var r, entry, move ns1);
+        let wg_u16_view = ir::Value { name: module.names.intern(var r, "%wg16v"), type_name: module.names.intern(var r, "[]u16") };
+        var nv1 = ir::blank_instr_in(var r, wg_u16_view, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        nv1.args.push(var r, wg_u16_slot);
+        let _ = module.add_instr(var r, entry, move nv1);
+
+        let wg_f32 = ir::Value { name: module.names.intern(var r, "%wgf"), type_name: module.names.intern(var r, "[256]f32") };
+        let ng2 = ir::blank_instr_in(var r, wg_f32, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move ng2);
+        let wg_f32_slot = ir::Value { name: module.names.intern(var r, "%wgfs"), type_name: module.names.intern(var r, "&var [256]f32") };
+        var ns2 = ir::blank_instr_in(var r, wg_f32_slot, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name());
+        ns2.args.push(var r, wg_f32);
+        let _ = module.add_instr(var r, entry, move ns2);
+        let wg_f32_view = ir::Value { name: module.names.intern(var r, "%wgfv"), type_name: module.names.intern(var r, "[]f32") };
+        var nv2 = ir::blank_instr_in(var r, wg_f32_view, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        nv2.args.push(var r, wg_f32_slot);
+        let _ = module.add_instr(var r, entry, move nv2);
+
+        let wg_u8 = ir::Value { name: module.names.intern(var r, "%wg8"), type_name: module.names.intern(var r, "[512]u8") };
+        let ng3 = ir::blank_instr_in(var r, wg_u8, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move ng3);
+        let wg_u8_slot = ir::Value { name: module.names.intern(var r, "%wg8s"), type_name: module.names.intern(var r, "&var [512]u8") };
+        var ns3 = ir::blank_instr_in(var r, wg_u8_slot, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name());
+        ns3.args.push(var r, wg_u8);
+        let _ = module.add_instr(var r, entry, move ns3);
+        let wg_u8_view = ir::Value { name: module.names.intern(var r, "%wg8v"), type_name: module.names.intern(var r, "[]u8") };
+        var nv3 = ir::blank_instr_in(var r, wg_u8_view, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        nv3.args.push(var r, wg_u8_slot);
+        let _ = module.add_instr(var r, entry, move nv3);
+
+        let wg_i32 = ir::Value { name: module.names.intern(var r, "%wgi"), type_name: module.names.intern(var r, "[256]i32") };
+        let ng4 = ir::blank_instr_in(var r, wg_i32, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move ng4);
+        let wg_i32_slot = ir::Value { name: module.names.intern(var r, "%wgis"), type_name: module.names.intern(var r, "&var [256]i32") };
+        var ns4 = ir::blank_instr_in(var r, wg_i32_slot, ir::Op::LocalSlot, ir::empty_name(), ir::empty_name());
+        ns4.args.push(var r, wg_i32);
+        let _ = module.add_instr(var r, entry, move ns4);
+        let wg_i32_view = ir::Value { name: module.names.intern(var r, "%wgiv"), type_name: module.names.intern(var r, "[]i32") };
+        var nv4 = ir::blank_instr_in(var r, wg_i32_view, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        nv4.args.push(var r, wg_i32_slot);
+        let _ = module.add_instr(var r, entry, move nv4);
+
+        let void_res = ir::Value { name: ir::empty_name(), type_name: module.names.intern(var r, "void") };
+        let f_acc0 = ir::Value { name: module.names.intern(var r, "%fa0"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F32") };
+        let nf0 = ir::blank_instr_in(var r, f_acc0, ir::Op::GpuSimdMatrixZeroF32, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move nf0);
+        let f_a = ir::Value { name: module.names.intern(var r, "%fa"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F16") };
+        var n_fa = ir::blank_instr_in(var r, f_a, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n_fa.args.push(var r, wg_u16_view);
+        n_fa.args.push(var r, c0);
+        n_fa.args.push(var r, c16);
+        n_fa.args.push(var r, cf);
+        let _ = module.add_instr(var r, entry, move n_fa);
+        let f_b = ir::Value { name: module.names.intern(var r, "%fb"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F16") };
+        var n_fb = ir::blank_instr_in(var r, f_b, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n_fb.args.push(var r, wg_i32_view);
+        n_fb.args.push(var r, c0);
+        n_fb.args.push(var r, c8);
+        n_fb.args.push(var r, tr_bool);
+        let _ = module.add_instr(var r, entry, move n_fb);
+        let f_acc1 = ir::Value { name: module.names.intern(var r, "%fa1"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F32") };
+        var n_fm = ir::blank_instr_in(var r, f_acc1, ir::Op::GpuSimdMatrixMmaF16, ir::empty_name(), ir::empty_name());
+        n_fm.args.push(var r, f_acc0);
+        n_fm.args.push(var r, f_a);
+        n_fm.args.push(var r, f_b);
+        let _ = module.add_instr(var r, entry, move n_fm);
+        var n_fs = ir::blank_instr_in(var r, void_res, ir::Op::GpuSimdMatrixStoreF32, ir::empty_name(), ir::empty_name());
+        n_fs.args.push(var r, f_acc1);
+        n_fs.args.push(var r, wg_f32_view);
+        n_fs.args.push(var r, c0);
+        n_fs.args.push(var r, c16);
+        let _ = module.add_instr(var r, entry, move n_fs);
+
+        let h_acc0 = ir::Value { name: module.names.intern(var r, "%ha0"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F16Acc") };
+        let nh0 = ir::blank_instr_in(var r, h_acc0, ir::Op::GpuSimdMatrixZeroF32, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move nh0);
+        let h_acc1 = ir::Value { name: module.names.intern(var r, "%ha1"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16F16Acc") };
+        var n_hm = ir::blank_instr_in(var r, h_acc1, ir::Op::GpuSimdMatrixMmaF16, ir::empty_name(), ir::empty_name());
+        n_hm.args.push(var r, h_acc0);
+        n_hm.args.push(var r, f_a);
+        n_hm.args.push(var r, f_b);
+        let _ = module.add_instr(var r, entry, move n_hm);
+        var n_hs = ir::blank_instr_in(var r, void_res, ir::Op::GpuSimdMatrixStoreF32, ir::empty_name(), ir::empty_name());
+        n_hs.args.push(var r, h_acc1);
+        n_hs.args.push(var r, wg_u16_view);
+        n_hs.args.push(var r, c0);
+        n_hs.args.push(var r, c16);
+        let _ = module.add_instr(var r, entry, move n_hs);
+
+        let i_acc0 = ir::Value { name: module.names.intern(var r, "%ia0"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16I32") };
+        let ni0 = ir::blank_instr_in(var r, i_acc0, ir::Op::GpuSimdMatrixZeroF32, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, entry, move ni0);
+        let i_a = ir::Value { name: module.names.intern(var r, "%ia"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16I8") };
+        var n_ia = ir::blank_instr_in(var r, i_a, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n_ia.args.push(var r, wg_u8_view);
+        n_ia.args.push(var r, c0);
+        n_ia.args.push(var r, c32);
+        n_ia.args.push(var r, cf);
+        let _ = module.add_instr(var r, entry, move n_ia);
+        let i_b = ir::Value { name: module.names.intern(var r, "%ib"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16I8") };
+        var n_ib = ir::blank_instr_in(var r, i_b, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n_ib.args.push(var r, wg_u8_view);
+        n_ib.args.push(var r, c0);
+        n_ib.args.push(var r, c16);
+        n_ib.args.push(var r, cf);
+        let _ = module.add_instr(var r, entry, move n_ib);
+        let i_acc1 = ir::Value { name: module.names.intern(var r, "%ia1"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16I32") };
+        var n_im = ir::blank_instr_in(var r, i_acc1, ir::Op::GpuSimdMatrixMmaF16, ir::empty_name(), ir::empty_name());
+        n_im.args.push(var r, i_acc0);
+        n_im.args.push(var r, i_a);
+        n_im.args.push(var r, i_b);
+        let _ = module.add_instr(var r, entry, move n_im);
+
+        let i_b2 = ir::Value { name: module.names.intern(var r, "%ib2"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16I8") };
+        var n_ib2 = ir::blank_instr_in(var r, i_b2, ir::Op::GpuSimdMatrixLoadF16, ir::empty_name(), ir::empty_name());
+        n_ib2.args.push(var r, wg_i32_view);
+        n_ib2.args.push(var r, c0);
+        n_ib2.args.push(var r, c4);
+        n_ib2.args.push(var r, tr_bool);
+        let _ = module.add_instr(var r, entry, move n_ib2);
+        let i_acc2 = ir::Value { name: module.names.intern(var r, "%ia2"), type_name: module.names.intern(var r, "std::gpu::SimdMatrix16x16I32") };
+        var n_im2 = ir::blank_instr_in(var r, i_acc2, ir::Op::GpuSimdMatrixMmaF16, ir::empty_name(), ir::empty_name());
+        n_im2.args.push(var r, i_acc1);
+        n_im2.args.push(var r, i_a);
+        n_im2.args.push(var r, i_b2);
+        let _ = module.add_instr(var r, entry, move n_im2);
+        var n_is = ir::blank_instr_in(var r, void_res, ir::Op::GpuSimdMatrixStoreF32, ir::empty_name(), ir::empty_name());
+        n_is.args.push(var r, i_acc2);
+        n_is.args.push(var r, wg_i32_view);
+        n_is.args.push(var r, c0);
+        n_is.args.push(var r, c16);
+        let _ = module.add_instr(var r, entry, move n_is);
+
+        let dp = ir::Value { name: module.names.intern(var r, "%dp"), type_name: ti32 };
+        let c0i = add_spirv_const(var r, var module, entry, "%c0i", "i32", "0");
+        let op_dp = module.names.intern(var r, "dp4a_i8");
+        var n_dp = ir::blank_instr_in(var r, dp, ir::Op::GpuMath, ir::empty_name(), op_dp);
+        n_dp.args.push(var r, ir::Value { name: ptr_b, type_name: tu32 });
+        n_dp.args.push(var r, ir::Value { name: ptr_b, type_name: tu32 });
+        n_dp.args.push(var r, c0i);
+        let _ = module.add_instr(var r, entry, move n_dp);
+
+        set_spirv_return_void(var r, var module, entry);
+        var words = string::new(var r);
+        if emit_in_region(var r, module, var words) |_| {
+            testing::fail("expected spirv::emit to succeed for workgroup cooperative matrix and dp4a");
+        }
+        let bytes = words.as_bytes();
+        testing::expect(has_spirv_capability(bytes, 6022));
+        testing::expect(has_spirv_capability(bytes, 6019));
+        testing::expect(has_spirv_capability(bytes, 6018));
+        testing::expect(has_spirv_extension(bytes, "SPV_KHR_cooperative_matrix"));
+        testing::expect(has_spirv_extension(bytes, "SPV_KHR_integer_dot_product"));
+        testing::expect(has_spirv_opcode(bytes, 4456));
+        testing::expect(has_spirv_opcode(bytes, 4457));
+        testing::expect(has_spirv_opcode(bytes, 4458));
+        testing::expect(has_spirv_opcode(bytes, 4459));
+        testing::expect(has_spirv_opcode(bytes, 4450));
+        testing::expect(count_function_variables(bytes) == 0);
+        validate_spirv_vulkan13(var r, bytes);
     }
 }

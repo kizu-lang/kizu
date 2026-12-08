@@ -138,6 +138,7 @@ struct Emitter {
     shuffle: bool,
     float16: bool,
     coop_matrix: bool,
+    dot_product: bool,
     return_matrix_role: i64,
     unchecked: bool,
 }
@@ -244,6 +245,7 @@ pub fn emit_in_region_opt(
         shuffle: false,
         float16: false,
         coop_matrix: false,
+        dot_product: false,
         return_matrix_role: 0,
         unchecked: unchecked
     };
@@ -661,6 +663,11 @@ fn (var self: Emitter) vector4_float_type(var r: mem::Region) -> i64 {
 fn (var self: Emitter) vector4_uint_type(var r: mem::Region) -> i64 {
     let element = self.int_type(var r, 32);
     return self.simple_type(var r, 1303, 23, element, 4, 2);
+}
+
+fn (var self: Emitter) vector2_half_type(var r: mem::Region) -> i64 {
+    let element = self.float16_type(var r);
+    return self.simple_type(var r, 1304, 23, element, 2, 2);
 }
 
 fn (var self: Emitter) pointer_type(var r: mem::Region, class: i64, pointee: i64) -> i64 {
@@ -3166,14 +3173,48 @@ fn (var self: Emitter) emit_coop_load_raw(
     return id;
 }
 
+fn coop_load_bounds_dims(mshape: MatrixShape, src_is_i32: bool, use_kind: i64, transpose: bool) -> Pair {
+    var rows = mshape.dim;
+    var cols = mshape.dim;
+    if mshape.elem == 2 {
+        if use_kind == 1 {
+            rows = mshape.dim * 2;
+        } else {
+            cols = mshape.dim * 2;
+        }
+    }
+    var major = rows;
+    var minor = cols;
+    if transpose {
+        major = cols;
+        minor = rows;
+    }
+    if src_is_i32 {
+        if mshape.elem == 2 {
+            minor = minor / 4;
+        } else {
+            minor = minor / 2;
+        }
+    }
+    return Pair { from: major, to: minor };
+}
+
 fn (var self: Emitter) emit_coop_load_one(
     var r: mem::Region,
+    mshape: MatrixShape,
+    src_is_i32: bool,
+    use_kind: i64,
     mat_type: i64,
+    src_name: ir::Name,
+    offset: i64,
+    stride: i64,
     access: Access,
     stride32: i64,
     transpose_name: ir::Name
 ) -> i64 {
     if self.bool_literals.get(self.key(transpose_name)) |tr| {
+        let dims = coop_load_bounds_dims(mshape, src_is_i32, use_kind, tr);
+        self.emit_matrix_bounds_check_rect(var r, src_name, offset, stride, dims.from, dims.to);
         var layout: i64 = 0;
         if tr {
             layout = 1;
@@ -3186,10 +3227,16 @@ fn (var self: Emitter) emit_coop_load_one(
     let merge_label = self.fresh();
     self.selection(var r, cond, col_label, row_label, merge_label);
     self.label(var r, col_label);
+    let col_dims = coop_load_bounds_dims(mshape, src_is_i32, use_kind, true);
+    self.emit_matrix_bounds_check_rect(var r, src_name, offset, stride, col_dims.from, col_dims.to);
     let col_val = self.emit_coop_load_raw(var r, mat_type, access, stride32, 1);
+    let col_pred = self.current_label;
     self.branch(var r, merge_label);
     self.label(var r, row_label);
+    let row_dims = coop_load_bounds_dims(mshape, src_is_i32, use_kind, false);
+    self.emit_matrix_bounds_check_rect(var r, src_name, offset, stride, row_dims.from, row_dims.to);
     let row_val = self.emit_coop_load_raw(var r, mat_type, access, stride32, 0);
+    let row_pred = self.current_label;
     self.branch(var r, merge_label);
     self.label(var r, merge_label);
     let merged = self.fresh();
@@ -3197,9 +3244,9 @@ fn (var self: Emitter) emit_coop_load_one(
     self.put(var r, mat_type);
     self.put(var r, merged);
     self.put(var r, col_val);
-    self.put(var r, col_label);
+    self.put(var r, col_pred);
     self.put(var r, row_val);
-    self.put(var r, row_label);
+    self.put(var r, row_pred);
     self.end(245);
     return merged;
 }
@@ -3218,13 +3265,6 @@ fn (var self: Emitter) emit_coop_matrix_load(var r: mem::Region, module: ir::Mod
         }
     }
     let src_is_i32 = module.names.is(src.type_name, "[]i32");
-    if src_is_i32 {
-        self.emit_matrix_bounds_check_rect(var r, src.name, offset, stride, mshape.dim, 8);
-    } else if mshape.elem == 2 {
-        self.emit_matrix_bounds_check_rect(var r, src.name, offset, stride, mshape.dim, mshape.dim * 2);
-    } else {
-        self.emit_matrix_bounds_check(var r, src.name, offset, stride, mshape.dim);
-    }
     var elem_scalar = msl::Scalar::U16;
     if src_is_i32 {
         elem_scalar = msl::Scalar::I32;
@@ -3236,12 +3276,16 @@ fn (var self: Emitter) emit_coop_matrix_load(var r: mem::Region, module: ir::Mod
     let stride32 = self.op1(var r, 113, word_type, stride);
     let vtype = self.value_type_of(node.result.name);
     if vtype.second_type > 0 {
-        let a_val = self.emit_coop_load_one(var r, vtype.first_type, access, stride32, transpose.name);
-        let b_val = self.emit_coop_load_one(var r, vtype.second_type, access, stride32, transpose.name);
+        let a_val = self.emit_coop_load_one(var r, mshape, src_is_i32, 0, vtype.first_type, src.name, offset, stride, access, stride32, transpose.name);
+        let b_val = self.emit_coop_load_one(var r, mshape, src_is_i32, 1, vtype.second_type, src.name, offset, stride, access, stride32, transpose.name);
         self.write_pair(var r, node.result.name, a_val, b_val);
         return null;
     }
-    let val = self.emit_coop_load_one(var r, vtype.first_type, access, stride32, transpose.name);
+    var use_kind: i64 = 0;
+    if self.matrix_role(node.result.name) == 2 {
+        use_kind = 1;
+    }
+    let val = self.emit_coop_load_one(var r, mshape, src_is_i32, use_kind, vtype.first_type, src.name, offset, stride, access, stride32, transpose.name);
     self.write(var r, node.result.name, val);
     return null;
 }
@@ -3971,6 +4015,79 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
                 self.produced = self.op2(var r, 81, float_id, pair, lane);
                 return null;
             }
+            if module.names.is(node.immediate, "dp4a_i8") or
+                module.names.is(node.immediate, "dp4a_u8") or
+                module.names.is(node.immediate, "dp4a_su8") {
+                self.dot_product = true;
+                let a = self.read(var r, node.args.get_or_panic(0).name);
+                let b = self.read(var r, node.args.get_or_panic(1).name);
+                let acc = self.read(var r, node.args.get_or_panic(2).name);
+                var dot_op: i64 = 4450;
+                if module.names.is(node.immediate, "dp4a_u8") {
+                    dot_op = 4451;
+                }
+                if module.names.is(node.immediate, "dp4a_su8") {
+                    dot_op = 4452;
+                }
+                let dot_id = self.fresh();
+                self.start(var r);
+                self.put(var r, word_type);
+                self.put(var r, dot_id);
+                self.put(var r, a);
+                self.put(var r, b);
+                self.put(var r, 0);
+                self.end(dot_op);
+                self.produced = self.op2(var r, 128, word_type, dot_id, acc);
+                return null;
+            }
+            if module.names.is(node.immediate, "fma_half2") {
+                let half2 = self.vector2_half_type(var r);
+                let a_raw = self.read(var r, node.args.get_or_panic(0).name);
+                let b_raw = self.read(var r, node.args.get_or_panic(1).name);
+                let c_raw = self.read(var r, node.args.get_or_panic(2).name);
+                let a = self.op1(var r, 124, half2, a_raw);
+                let b = self.op1(var r, 124, half2, b_raw);
+                let c = self.op1(var r, 124, half2, c_raw);
+                let glsl = self.glsl;
+                let id = self.fresh();
+                self.start(var r);
+                self.put(var r, half2);
+                self.put(var r, id);
+                self.put(var r, glsl);
+                self.put(var r, 50);
+                self.put(var r, a);
+                self.put(var r, b);
+                self.put(var r, c);
+                self.end(12);
+                self.produced = self.op1(var r, 124, word_type, id);
+                return null;
+            }
+            if module.names.is(node.immediate, "dot_half2") {
+                let half = self.float16_type(var r);
+                let half2 = self.vector2_half_type(var r);
+                let float_id = self.float_type(var r);
+                let a_raw = self.read(var r, node.args.get_or_panic(0).name);
+                let b_raw = self.read(var r, node.args.get_or_panic(1).name);
+                let a = self.op1(var r, 124, half2, a_raw);
+                let b = self.op1(var r, 124, half2, b_raw);
+                let dot16 = self.op2(var r, 148, half, a, b);
+                self.produced = self.op1(var r, 115, float_id, dot16);
+                return null;
+            }
+            if module.names.is(node.immediate, "add_half2") or module.names.is(node.immediate, "mul_half2") {
+                let half2 = self.vector2_half_type(var r);
+                let a_raw = self.read(var r, node.args.get_or_panic(0).name);
+                let b_raw = self.read(var r, node.args.get_or_panic(1).name);
+                let a = self.op1(var r, 124, half2, a_raw);
+                let b = self.op1(var r, 124, half2, b_raw);
+                var fop: i64 = 129;
+                if module.names.is(node.immediate, "mul_half2") {
+                    fop = 133;
+                }
+                let res = self.op2(var r, fop, half2, a, b);
+                self.produced = self.op1(var r, 124, word_type, res);
+                return null;
+            }
             if module.names.is(node.immediate, "f32_from_bf16") {
                 let float_id = self.float_type(var r);
                 let word = self.int_type(var r, 32);
@@ -4498,8 +4615,19 @@ fn (self: Emitter) assemble(var r: mem::Region, var out: array::Array<u32>) -> v
     if self.coop_matrix {
         capability(var r, var out, 5345);
         capability(var r, var out, 6022);
+    }
+    if self.dot_product {
+        capability(var r, var out, 6019);
+        capability(var r, var out, 6018);
+    }
+    if self.coop_matrix {
         let ext_at = begin(var r, var out);
         text_words(var r, var out, "SPV_KHR_cooperative_matrix");
+        finish(var out, ext_at, 10);
+    }
+    if self.dot_product {
+        let ext_at = begin(var r, var out);
+        text_words(var r, var out, "SPV_KHR_integer_dot_product");
         finish(var out, ext_at, 10);
     }
     let import_at = begin(var r, var out);
