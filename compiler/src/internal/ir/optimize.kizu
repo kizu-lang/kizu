@@ -41,7 +41,7 @@ pub fn optimize_for_native_registers(
             forward: array::new<Function>(var pass_r),
             bounds: array::new<Function>(var pass_r)
         };
-        copy_propagate(var pass_r, var module, optimize_native, var work);
+        copy_propagate(var r, var pass_r, var module, optimize_native, var work);
         if optimize_native {
             var index = 0;
             while work.borrowed.get(index) |function| {
@@ -493,7 +493,7 @@ struct OptimizerWork {
     bounds: array::Array<Function>,
 }
 
-fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, var work: OptimizerWork) -> void {
+fn copy_propagate(var mod_r: mem::Region, var r: mem::Region, var module: Module, collect_fields: bool, var work: OptimizerWork) -> void {
     let at_least = module.names.lookup(">=") orelse empty_name();
     let byte_type = module.names.lookup("u8") orelse empty_name();
     var index = 0;
@@ -502,6 +502,7 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
         region scratch(r) {
             var copies = map::new<i64, Value>(var scratch);
             var has_copies = false;
+            var folded_phi = false;
             var fields = 0;
             var borrowed = false;
             var buffer = false;
@@ -531,6 +532,18 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
                     }
                     if op == Op::Id {
                         has_copies = record_copy(var scratch, module, instr, var copies) or has_copies;
+                    } else if op == Op::Phi {
+                        if trivial_phi_source(module, instr, copies) |source| {
+                            if module.instrs.at_mut(instr.node) |folded| {
+                                folded.op = Op::Id;
+                                folded.operand = empty_name();
+                                while folded.incoming.pop() |_| {}
+                                while folded.args.pop() |_| {}
+                                folded.args.push(var mod_r, source);
+                            }
+                            folded_phi = true;
+                            has_copies = record_copy(var scratch, module, instr, var copies) or has_copies;
+                        }
                     } else if collect_fields {
                         if op == Op::Field and fields < 2 {
                             fields = fields + 1;
@@ -564,6 +577,43 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
                     replace_terminator_args(var module, block, copies);
                 }
             }
+            if has_copies and folded_phi {
+                var sweep = 0;
+                while sweep < 4 {
+                    sweep = sweep + 1;
+                    var collapsed = false;
+                    var bi2 = 0;
+                    while function_block_at(module, function, bi2) |block| {
+                        bi2 = bi2 + 1;
+                        var ii2 = 0;
+                        while block_instr_at(module, block, ii2) |instr| {
+                            ii2 = ii2 + 1;
+                            let op2 = module.instr_op(instr);
+                            if op2 != Op::Const {
+                                replace_args(var module, instr, copies);
+                            }
+                            if op2 == Op::Phi {
+                                if trivial_phi_source(module, instr, copies) |source| {
+                                    if module.instrs.at_mut(instr.node) |folded| {
+                                        folded.op = Op::Id;
+                                        folded.operand = empty_name();
+                                        while folded.incoming.pop() |_| {}
+                                        while folded.args.pop() |_| {}
+                                        folded.args.push(var mod_r, source);
+                                    }
+                                    if record_copy(var scratch, module, instr, var copies) {
+                                        collapsed = true;
+                                    }
+                                }
+                            }
+                        }
+                        replace_terminator_args(var module, block, copies);
+                    }
+                    if !collapsed {
+                        break;
+                    }
+                }
+            }
             if stores and updates {
                 work.stores.push(var r, function);
             }
@@ -594,6 +644,42 @@ fn copy_propagate(var r: mem::Region, var module: Module, collect_fields: bool, 
         }
     }
     return;
+}
+
+fn trivial_phi_source(module: Module, instr: Instr, copies: map::Map<i64, Value>) -> ?Value {
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Phi or node.incoming.len() == 0 {
+        return null;
+    }
+    var unique = empty_value();
+    var have = false;
+    var index = 0;
+    while node.incoming.get(index) |inc| {
+        index = index + 1;
+        var v = inc.value;
+        var hops = 0;
+        while hops < 8 {
+            if copies.get(name_id(v.name)) |next| {
+                v = next;
+            } else {
+                break;
+            }
+            hops = hops + 1;
+        }
+        if same_name(v.name, node.result.name) {
+            continue;
+        }
+        if !have {
+            unique = v;
+            have = true;
+        } else if !same_name(unique.name, v.name) {
+            return null;
+        }
+    }
+    if !have {
+        return null;
+    }
+    return unique;
 }
 
 fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map::Map<i64, Value>) -> bool {

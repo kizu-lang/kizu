@@ -1,0 +1,281 @@
+import std::mem;
+import std::testing;
+
+// End-to-end semantic verification for scalar borrow promotion, narrowing/halving
+// and relational bounds checks, switch load sinking with tiny latch duplication,
+// narrow 32-bit wraparound arithmetic, and byte-widening self-square stencils.
+
+fn add_conditional(var acc: i64, x: i64, take: bool) -> void {
+    if take {
+        acc = acc + x * 3;
+    } else {
+        acc = acc - x;
+    }
+}
+
+fn lower_bound(a: []i64, target: i64) -> i64 {
+    var lo: i64 = 0;
+    var hi: i64 = mem::count<i64>(a);
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        if a[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn heap_push(var heap: []i64, size: i64, val: i64) -> i64 {
+    var i = size;
+    heap[i] = val;
+    while i > 0 {
+        let p = (i - 1) >> 1;
+        if heap[p] <= heap[i] {
+            break;
+        }
+        let tmp = heap[p];
+        heap[p] = heap[i];
+        heap[i] = tmp;
+        i = p;
+    }
+    return size + 1;
+}
+
+fn heap_pop(var heap: []i64, size: i64) -> i64 {
+    let top = heap[0];
+    let last = size - 1;
+    heap[0] = heap[last];
+    var i: i64 = 0;
+    while true {
+        let l = (i << 1) + 1;
+        let r = l + 1;
+        var sm = i;
+        if l < last and heap[l] < heap[sm] {
+            sm = l;
+        }
+        if r < last and heap[r] < heap[sm] {
+            sm = r;
+        }
+        if sm == i {
+            break;
+        }
+        let tmp = heap[i];
+        heap[i] = heap[sm];
+        heap[sm] = tmp;
+        i = sm;
+    }
+    return top;
+}
+
+fn run_mini_vm(ops: []i64, rhs: []i64, var regs: [4]i64) -> i64 {
+    let n = mem::count<i64>(ops);
+    var pc: i64 = 0;
+    var acc: i64 = 7;
+    while pc < n {
+        let op = ops[pc];
+        let v = rhs[pc];
+        let slot = pc & 3;
+        match op {
+            0 => {
+                acc = acc + regs[slot] + v;
+                regs[slot] = acc;
+            },
+            1 => {
+                acc = acc - regs[slot] - v;
+                regs[slot] = acc;
+            },
+            2 => {
+                acc = (acc * (regs[slot] | 1)) ^ v;
+                regs[slot] = acc;
+            },
+            3 => {
+                if v > 0 {
+                    acc = acc + (regs[slot] >> 1);
+                } else {
+                    acc = acc - (regs[slot] & 15);
+                }
+                regs[slot] = acc;
+            },
+            4 => {
+                if acc > 10000 {
+                    break;
+                }
+                acc = acc + v * 2;
+            },
+            _ => {
+                acc = acc ^ regs[slot];
+            },
+        }
+        pc = pc + 1;
+    }
+    return acc + regs[0] + regs[1] + regs[2] + regs[3];
+}
+
+fn narrow_u32_wrap(a: u32, b: u32, var out: [4]u32) -> i64 {
+    let s: u32 = a + b;
+    let d: u32 = a - b;
+    let p: u32 = s * 3;
+    let x: u32 = (p ^ d) & 0x7fffffff;
+    out[0] = s;
+    out[1] = d;
+    out[2] = p;
+    out[3] = x;
+    var score: i64 = 0;
+    if s < a {
+        score = score + 100;
+    }
+    if d > a {
+        score = score + 10;
+    }
+    let q: u32 = p / 5;
+    let f: f64 = cast<f64>(q);
+    return score + cast<i64>(x) + cast<i64>(f);
+}
+
+fn stencil_self_square(img: []u8, width: i64, height: i64) -> i64 {
+    var total: i64 = 0;
+    var y: i64 = 1;
+    while y < height - 1 {
+        let row = y * width;
+        var x: i64 = 1;
+        while x < width - 1 {
+            let idx = row + x;
+            let gx = cast<i32>(img[idx + 1]) - cast<i32>(img[idx - 1]);
+            let gy = cast<i32>(img[idx + width]) - cast<i32>(img[idx - width]);
+            total = total + cast<i64>(gx * gx + gy * gy);
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return total;
+}
+
+test "scalar borrow promotion preserves conditional updates in loops" {
+    var total: i64 = 10;
+    var i: i64 = 1;
+    while i <= 6 {
+        add_conditional(var total, i, (i & 1) == 1);
+        i = i + 1;
+    }
+    testing::expect_equal<i64>(10 + 3 - 2 + 9 - 4 + 15 - 6, total);
+}
+
+test "narrowing binary search and binary heap preserve boundary semantics" {
+    let sorted = [5]i64{ 2, 5, 5, 9, 14 };
+    let sv = sorted.as_slice();
+    testing::expect_equal<i64>(0, lower_bound(sv[0..0], 5));
+    testing::expect_equal<i64>(0, lower_bound(sv[0..1], 1));
+    testing::expect_equal<i64>(1, lower_bound(sv[0..1], 3));
+    testing::expect_equal<i64>(1, lower_bound(sv[0..5], 5));
+    testing::expect_equal<i64>(3, lower_bound(sv[0..5], 6));
+    testing::expect_equal<i64>(5, lower_bound(sv[0..5], 99));
+
+    var heap = [8]i64{ 0, 0, 0, 0, 0, 0, 0, 0 };
+    var hv = heap.as_mut_slice();
+    var sz: i64 = 0;
+    sz = heap_push(var hv, sz, 42);
+    sz = heap_push(var hv, sz, 7);
+    sz = heap_push(var hv, sz, 19);
+    sz = heap_push(var hv, sz, 3);
+    sz = heap_push(var hv, sz, 25);
+    sz = heap_push(var hv, sz, 7);
+
+    testing::expect_equal<i64>(3, heap_pop(var hv, sz));
+    sz = sz - 1;
+    testing::expect_equal<i64>(7, heap_pop(var hv, sz));
+    sz = sz - 1;
+    testing::expect_equal<i64>(7, heap_pop(var hv, sz));
+    sz = sz - 1;
+    testing::expect_equal<i64>(19, heap_pop(var hv, sz));
+    sz = sz - 1;
+    testing::expect_equal<i64>(25, heap_pop(var hv, sz));
+    sz = sz - 1;
+    testing::expect_equal<i64>(42, heap_pop(var hv, sz));
+}
+
+test "switch dispatch with multi-block arms and latch duplication produces exact state" {
+    let ops = [8]i64{ 0, 1, 2, 3, 3, 4, 5, 0 };
+    let rhs = [8]i64{ 5, 2, 9, 1, -1, 11, 3, 4 };
+    var regs = [4]i64{ 1, 2, 3, 4 };
+    let ops_v = ops.as_slice();
+    let rhs_v = rhs.as_slice();
+    let got = run_mini_vm(ops_v, rhs_v, var regs);
+    var ref_regs = [4]i64{ 1, 2, 3, 4 };
+    var acc: i64 = 7;
+    acc = acc + ref_regs[0] + 5;
+    ref_regs[0] = acc;
+    acc = acc - ref_regs[1] - 2;
+    ref_regs[1] = acc;
+    acc = (acc * (ref_regs[2] | 1)) ^ 9;
+    ref_regs[2] = acc;
+    acc = acc + (ref_regs[3] >> 1);
+    ref_regs[3] = acc;
+    acc = acc - (ref_regs[0] & 15);
+    ref_regs[0] = acc;
+    acc = acc + 22;
+    acc = acc ^ ref_regs[2];
+    acc = acc + ref_regs[3] + 4;
+    ref_regs[3] = acc;
+    let want = acc + ref_regs[0] + ref_regs[1] + ref_regs[2] + ref_regs[3];
+    testing::expect_equal<i64>(want, got);
+}
+
+test "u32 wraparound before cmp div float cast and store keeps exact 32-bit semantics" {
+    var out = [4]u32{ 0, 0, 0, 0 };
+    let res = narrow_u32_wrap(4294967290, 20, var out);
+    testing::expect_equal<u32>(14, out[0]);
+    testing::expect_equal<u32>(4294967270, out[1]);
+    testing::expect_equal<u32>(42, out[2]);
+    let want_x: u32 = cast<u32>((42 ^ 4294967270) & 0x7fffffff);
+    testing::expect_equal<u32>(want_x, out[3]);
+    testing::expect_equal<i64>(100 + cast<i64>(want_x) + 8, res);
+
+    var zero_acc: i64 = 0;
+    var k: i64 = 0;
+    while k < 0 {
+        zero_acc = zero_acc + k;
+        k = k + 1;
+    }
+    let z = cast<u32>(zero_acc);
+    let a = cast<u32>(4294967296) + z;
+    let b = cast<u32>(5857410582557605453) + z;
+    let c = cast<u32>(-1) + z;
+    let lhs: u32 = (cast<u32>(32767) | cast<u32>(32768)) << ((b << 31) & 31);
+    let rhs: u32 = (a * c) + (c << (a & 31));
+    let r: u32 = cast<u32>(cast<u64>(lhs - rhs));
+    let wide: u64 = cast<u64>(r) ^ cast<u64>(a) * 3 ^ cast<u64>(b) * 5 ^ cast<u64>(c) * 7;
+    testing::expect_equal<u64>(28306458744, wide);
+}
+
+test "byte widening self-square stencil computes exact sum of squared gradients" {
+    var img = [36]u8{
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0,
+    };
+    var i: i64 = 0;
+    while i < 36 {
+        img[i] = cast<u8>((i * 17 + 5) & 255);
+        i = i + 1;
+    }
+    var expected: i64 = 0;
+    var y: i64 = 1;
+    while y < 5 {
+        var x: i64 = 1;
+        while x < 5 {
+            let idx = y * 6 + x;
+            let gx = cast<i64>(img[idx + 1]) - cast<i64>(img[idx - 1]);
+            let gy = cast<i64>(img[idx + 6]) - cast<i64>(img[idx - 6]);
+            expected = expected + gx * gx + gy * gy;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    let img_v = img.as_bytes();
+    testing::expect_equal<i64>(expected, stencil_self_square(img_v, 6, 6));
+}
