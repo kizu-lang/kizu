@@ -1,0 +1,308 @@
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import std::mem;
+
+enum AtomicKind {
+    Load,
+    Store,
+    Swap,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Strong,
+    Weak,
+    Fence,
+    CompilerFence,
+    Spin,
+}
+
+fn atomic_kind_code(kind: AtomicKind) -> i64 {
+    return match kind {
+        Load => 0,
+        Store => 1,
+        Swap => 2,
+        Add => 3,
+        Sub => 4,
+        And => 5,
+        Or => 6,
+        Xor => 7,
+        Strong => 8,
+        Weak => 9,
+        Fence => 10,
+        CompilerFence => 11,
+        Spin => 12,
+    };
+}
+
+fn atomic_kind_from_code(code: i64) -> AtomicKind {
+    if code == 0 { return AtomicKind::Load; }
+    if code == 1 { return AtomicKind::Store; }
+    if code == 2 { return AtomicKind::Swap; }
+    if code == 3 { return AtomicKind::Add; }
+    if code == 4 { return AtomicKind::Sub; }
+    if code == 5 { return AtomicKind::And; }
+    if code == 6 { return AtomicKind::Or; }
+    if code == 7 { return AtomicKind::Xor; }
+    if code == 8 { return AtomicKind::Strong; }
+    if code == 9 { return AtomicKind::Weak; }
+    if code == 10 { return AtomicKind::Fence; }
+    if code == 11 { return AtomicKind::CompilerFence; }
+    return AtomicKind::Spin;
+}
+
+fn is_atomic_cas(kind: AtomicKind) -> bool {
+    return kind == AtomicKind::Strong or kind == AtomicKind::Weak;
+}
+
+fn atomic_kind(module: ir::Module, node: ir::InstrNode) -> AtomicKind {
+    let op = node.operand;
+    if node.op == ir::Op::AtomicLoad { return AtomicKind::Load; }
+    if node.op == ir::Op::AtomicStore { return AtomicKind::Store; }
+    if node.op == ir::Op::AtomicCas {
+        return if module.names.is(op, "weak") { AtomicKind::Weak } else { AtomicKind::Strong };
+    }
+    if node.op == ir::Op::AtomicFence {
+        if module.names.is(op, "compiler") { return AtomicKind::CompilerFence; }
+        if module.names.is(op, "spin") { return AtomicKind::Spin; }
+        return AtomicKind::Fence;
+    }
+    if module.names.is(op, "add") { return AtomicKind::Add; }
+    if module.names.is(op, "sub") { return AtomicKind::Sub; }
+    if module.names.is(op, "and") { return AtomicKind::And; }
+    if module.names.is(op, "or") { return AtomicKind::Or; }
+    if module.names.is(op, "xor") { return AtomicKind::Xor; }
+    return AtomicKind::Swap;
+}
+
+fn atomic_order_bits(order: []u8) -> i64 {
+    if mem::equal_bytes(order, "acquire") { return 1; }
+    if mem::equal_bytes(order, "release") { return 2; }
+    if mem::equal_bytes(order, "acqrel") { return 3; }
+    if mem::equal_bytes(order, "seqcst") { return 7; }
+    return 0;
+}
+
+fn (var self: Selector) select_atomic(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let kind = atomic_kind(module, node);
+    var inst = blank(MOp::Atomic);
+    inst.imm = atomic_kind_code(kind);
+    let order_text = ir::name_text(module.names, node.immediate);
+    let order = order_text.as_bytes();
+    let len = mem::len(order);
+    var sep = 0;
+    while sep < len and order[sep] != ',' {
+        sep = sep + 1;
+    }
+    inst.disp = atomic_order_bits(order[0..sep]);
+    if sep < len {
+        inst.disp = inst.disp | (atomic_order_bits(order[(sep + 1)..len]) & 1);
+    }
+    if node.args.len() == 0 {
+        self.inst(var r, inst);
+        return null;
+    }
+    let pointer = node.args.get_or_panic(0);
+    let base = self.reg_nz(var r, module, pointer) orelse return self.fail_op(var r, module, node);
+    let scalar = self.shapes.of(module, if kind == AtomicKind::Load {
+        node.result.type_name
+    } else {
+        node.args.get_or_panic(1).type_name
+    });
+    inst.width = scalar.size;
+    inst.signed = scalar.signed;
+    let x86 = is_x86(self.arch);
+    inst.rn = 0;
+    inst.rd = if x86 { 8 } else { 0 };
+    var input = reg_none();
+    var desired = reg_none();
+    if node.args.get(1) |value| {
+        input = self.reg_nz(var r, module, value) orelse return self.fail_op(var r, module, node);
+        inst.rm = 1;
+    }
+    if node.args.get(2) |value| {
+        desired = self.reg_nz(var r, module, value) orelse return self.fail_op(var r, module, node);
+        inst.ra = 2;
+    }
+    self.mov(var r, 0, base);
+    if input != reg_none() {
+        self.mov(var r, 1, input);
+    }
+    if desired != reg_none() {
+        self.mov(var r, 2, desired);
+    }
+    if is_atomic_cas(kind) {
+        let shape = self.shapes.of(module, node.result.type_name);
+        let slot = self.func.add_slot(var r, shape.size, shape.align);
+        let result = self.frame_addr(var r, slot, 0);
+        self.mov(var r, 3, result);
+        self.inst(var r, inst);
+        self.set_val(var r, node.result.name, fresh_val(result));
+        return null;
+    }
+    self.inst(var r, inst);
+    if kind == AtomicKind::Store {
+        self.set_val(var r, node.result.name, no_val());
+        return null;
+    }
+    let result = self.func.new_vreg();
+    if scalar.size == 8 {
+        self.mov(var r, result, inst.rd);
+    } else {
+        self.extend(var r, result, inst.rd, scalar.size, scalar.signed);
+    }
+    self.set_val(var r, node.result.name, reg_val(result));
+    return null;
+}
+
+fn atomic_x86_form(code: i64, length: i64, width: i64, reg: i64, base: i64, locked: bool) -> X86 {
+    var op = x86_mem_form(code, length, width == 8, reg, base, reg_none(), 0, 0);
+    if locked { op.prefix = 0xF0; }
+    op.reg_byte = width == 1;
+    return op;
+}
+
+fn (self: Amd) print_atomic(var r: mem::Region, var out: Out, inst: MInst) -> void {
+    let kind = atomic_kind_from_code(inst.imm);
+    if kind == AtomicKind::Fence {
+        if inst.disp == 7 {
+            out.obj.byte(var r, 0x0F);
+            out.obj.byte(var r, 0xAE);
+            out.obj.byte(var r, 0xF0);
+        }
+        return;
+    }
+    if kind == AtomicKind::Spin {
+        out.obj.byte(var r, 0xF3);
+        out.obj.byte(var r, 0x90);
+        return;
+    }
+    if kind == AtomicKind::CompilerFence { return; }
+    let base = self.number(inst.rn);
+    let width = inst.width;
+    let load = load_mnemonic(width, false);
+    let store = store_mnemonic(width);
+    let address = based(inst.rn, 0);
+    if kind == AtomicKind::Load {
+        return self.mr(var r, var out, load, address, 8);
+    }
+    if kind == AtomicKind::Store and inst.disp != 7 {
+        return self.rm(var r, var out, store, inst.rm, address);
+    }
+    let input = self.number(inst.rm);
+    if kind == AtomicKind::Swap or kind == AtomicKind::Store {
+        self.rr(var r, var out, "movq", inst.rm, 8, 8);
+        let form = atomic_x86_form(if width == 1 { 0x86 } else { 0x87 }, 1, width, 0, base, false);
+        return out.obj.x86(var r, form, "xchg");
+    }
+    if kind == AtomicKind::Add or kind == AtomicKind::Sub {
+        self.rr(var r, var out, "movq", inst.rm, 8, 8);
+        if kind == AtomicKind::Sub {
+            out.obj.x86_r1(var r, "negq", 0, 8);
+        }
+        let form = atomic_x86_form(if width == 1 { 0x0FC0 } else { 0x0FC1 }, 2, width, 0, base, true);
+        return out.obj.x86(var r, form, "lock xadd");
+    }
+    let cmpxchg = if width == 1 { 0x0FB0 } else { 0x0FB1 };
+    if is_atomic_cas(kind) {
+        self.rr(var r, var out, "movq", inst.rm, 8, 8);
+        let form = atomic_x86_form(cmpxchg, 2, width, self.number(inst.ra), base, true);
+        out.obj.x86(var r, form, "lock cmpxchg");
+        out.obj.x86_setcc(var r, x86_cc_code("e"), self.number(scratch0()));
+        self.rm(var r, var out, store, 8, based(3, 0));
+        return self.rm(var r, var out, "movb", scratch0(), based(3, width));
+    }
+    self.mr(var r, var out, load, address, 8);
+    let retry = out.obj.here();
+    let tmp = scratch0();
+    self.rr(var r, var out, "movq", 8, tmp, 8);
+    let mnemonic = if kind == AtomicKind::And { "andq" } else if kind == AtomicKind::Or { "orq" } else { "xorq" };
+    out.obj.x86_rr(var r, mnemonic, input, 8, self.number(tmp), 8);
+    let form = atomic_x86_form(cmpxchg, 2, width, self.number(tmp), base, true);
+    out.obj.x86(var r, form, "lock cmpxchg");
+    let distance = retry - out.obj.here() - 2;
+    out.obj.byte(var r, 0x75);
+    return out.obj.byte(var r, distance & 255);
+}
+
+fn arm_atomic_width(width: i64) -> i64 {
+    return if width == 8 { 3 << 30 } else if width == 4 { 2 << 30 } else { 0 };
+}
+
+fn enc_arm_atomic_access(width: i64, load: bool, exclusive: bool, ordered: bool, data: i64, base: i64, status: i64) -> i64 {
+    let size = arm_atomic_width(width);
+    var opcode = if exclusive { 0x08007C00 } else { 0x089FFC00 };
+    if load { opcode = opcode | 0x00400000; }
+    if exclusive {
+        if ordered { opcode = opcode | 0x8000; }
+        opcode = opcode | ((if load { 31 } else { status }) << 16);
+    }
+    return size | opcode | (base << 5) | data;
+}
+
+fn arm_atomic_cbnz(status: i64, instructions: i64) -> i64 {
+    return 0x35000000 | ((instructions & 0x7FFFF) << 5) | status;
+}
+
+fn print_arm_atomic(var r: mem::Region, var out: Out, inst: MInst) -> void {
+    let kind = atomic_kind_from_code(inst.imm);
+    if kind == AtomicKind::Fence {
+        return out.word(var r, if inst.disp == 1 { 0xD50339BF } else { 0xD5033BBF }, "dmb");
+    }
+    if kind == AtomicKind::Spin {
+        return out.word(var r, 0xD503203F, "yield");
+    }
+    if kind == AtomicKind::CompilerFence { return; }
+    let width = inst.width;
+    let base = inst.rn;
+    let acquire = (inst.disp & 1) != 0;
+    let release = (inst.disp & 2) != 0;
+    if kind == AtomicKind::Load {
+        if acquire {
+            return out.word(var r, enc_arm_atomic_access(width, true, false, true, inst.rd, base, 0), "ldar");
+        }
+        return out.word(var r, enc_mem(true, width, false, false, inst.rd, base, 0), "ldr");
+    }
+    if kind == AtomicKind::Store {
+        if release {
+            return out.word(var r, enc_arm_atomic_access(width, false, false, true, inst.rm, base, 0), "stlr");
+        }
+        return out.word(var r, enc_mem(false, width, false, false, inst.rm, base, 0), "str");
+    }
+    let old = scratch0();
+    let status = scratch1();
+    out.word(var r, enc_arm_atomic_access(width, true, true, acquire, old, base, 0), "load exclusive");
+    if is_atomic_cas(kind) {
+        let cmp = if width == 8 { 0xEB00001F } else { 0x6B00001F };
+        out.word(var r, cmp | (inst.rm << 16) | (old << 5), "cmp");
+        let strong = kind == AtomicKind::Strong;
+        out.word(var r, if strong { 0x540000A1 } else { 0x54000081 }, "b.ne");
+        out.word(var r, enc_arm_atomic_access(width, false, true, release, inst.ra, base, status), "store exclusive");
+        if strong {
+            out.word(var r, arm_atomic_cbnz(status, -4), "cbnz");
+        }
+        out.word(var r, 0x7100001F | (status << 5), "cmp");
+        out.word(var r, 0x14000002, "b");
+        out.word(var r, 0xD5033F5F, "clrex");
+        out.word(var r, 0x1A9F17E0 | status, "cset eq");
+        out.word(var r, enc_mem(false, width, false, false, old, 3, 0), "str actual");
+        return out.word(var r, enc_mem(false, 1, false, false, status, 3, width), "str exchanged");
+    }
+    var data = inst.rm;
+    if kind != AtomicKind::Swap {
+        data = scratch_addr();
+        let op = match kind {
+            Add => "add",
+            Sub => "sub",
+            And => "and",
+            Or => "orr",
+            _ => "eor",
+        };
+        out.word(var r, enc_rrr(op, data, old, inst.rm), op);
+    }
+    out.word(var r, enc_arm_atomic_access(width, false, true, release, data, base, status), "store exclusive");
+    let back = if kind == AtomicKind::Swap { -2 } else { -3 };
+    out.word(var r, arm_atomic_cbnz(status, back), "cbnz");
+    return out.word(var r, enc_rr("mov", inst.rd, old), "mov");
+}

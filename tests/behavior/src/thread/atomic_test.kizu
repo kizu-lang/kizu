@@ -1,0 +1,102 @@
+import std::array;
+import std::io;
+import std::mem;
+import std::sync;
+import std::testing;
+import std::thread;
+
+struct AtomicContext {
+    adds: sync::AtomicU64,
+    exchanges: sync::AtomicU64,
+}
+
+fn contend(context: AtomicContext, var part: []i64, _index: i64) -> thread::Error!void {
+    for 0..500 |_| {
+        let _ = context.adds.fetch_add(1, sync::Ordering::Relaxed);
+        var previous = context.exchanges.load(sync::Ordering::Relaxed);
+        while true {
+            let result = context.exchanges.compare_exchange_weak(
+                previous, previous + 1, sync::Ordering::AcqRel, sync::Ordering::Relaxed
+            );
+            if result.exchanged {
+                break;
+            }
+            previous = result.actual;
+        }
+    }
+    part[0] = 1;
+    return;
+}
+
+test "eight pool workers share read-modify-write cells" {
+    let allocator = mem::page_allocator();
+    var pool = try thread::init(io::blocking(), allocator, 8);
+    defer pool.deinit(allocator);
+    let context = AtomicContext { adds: sync::atomic_u64(0), exchanges: sync::atomic_u64(0) };
+    var jobs = [128]i64{};
+    {
+        let parts = jobs.as_mut_slice();
+        try thread::each_shared<i64, AtomicContext, thread::Error>(var pool, var parts, 1, context, contend);
+    }
+    testing::expect(context.adds.load(sync::Ordering::Acquire) == 64000);
+    testing::expect(context.exchanges.load(sync::Ordering::Acquire) == 64000);
+    testing::expect(jobs[127] == 1);
+}
+
+fn store_buffering(context: AtomicContext, var part: []i64, index: i64) -> thread::Error!void {
+    if index == 0 {
+        context.adds.store(1, sync::Ordering::SeqCst);
+        part[0] = cast<i64>(context.exchanges.load(sync::Ordering::SeqCst));
+    } else {
+        context.exchanges.store(1, sync::Ordering::SeqCst);
+        part[0] = cast<i64>(context.adds.load(sync::Ordering::SeqCst));
+    }
+    return;
+}
+
+test "SeqCst forbids both workers observing zero after their stores" {
+    let allocator = mem::page_allocator();
+    var pool = try thread::init(io::blocking(), allocator, 2);
+    defer pool.deinit(allocator);
+    let context = AtomicContext { adds: sync::atomic_u64(0), exchanges: sync::atomic_u64(0) };
+    var results = [2]i64{};
+    for 0..100 |_| {
+        context.adds.store(0, sync::Ordering::Relaxed);
+        context.exchanges.store(0, sync::Ordering::Relaxed);
+        {
+            let parts = results.as_mut_slice();
+            try thread::each_shared<i64, AtomicContext, thread::Error>(var pool, var parts, 1, context, store_buffering);
+        }
+        testing::expect(results[0] != 0 or results[1] != 0);
+    }
+}
+
+fn count_with_state(cell: sync::AtomicU64, var state: i64, var part: []i64, _index: i64) -> thread::Error!void {
+    let _ = cell.fetch_add(1, sync::Ordering::Relaxed);
+    state = state + 1;
+    part[0] = state;
+    return;
+}
+
+test "pool rounds can share a cell alongside per-thread mutable state" {
+    let allocator = mem::page_allocator();
+    var pool = try thread::init(io::blocking(), allocator, 2);
+    defer pool.deinit(allocator);
+    var states = array::new_alloc<i64>(allocator);
+    defer states.deinit(allocator);
+    try states.append_alloc(allocator, 0);
+    try states.append_alloc(allocator, 0);
+    let cell = sync::atomic_u64(0);
+    var jobs = [16]i64{};
+    {
+        let parts = jobs.as_mut_slice();
+        try thread::each_with_shared<i64, sync::AtomicU64, i64, thread::Error>(
+            var pool, var parts, 1, cell, var states, count_with_state
+        );
+    }
+    testing::expect(cell.load(sync::Ordering::Acquire) == 16);
+    testing::expect(states.get_or_panic(0) + states.get_or_panic(1) == 16);
+}
+
+// test
+// features: std-sync thread

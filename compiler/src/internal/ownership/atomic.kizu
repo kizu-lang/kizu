@@ -1,0 +1,101 @@
+import compiler::internal::ast;
+import compiler::internal::stdprim;
+import std::mem;
+
+fn (var self: Engine) contains_atomic_cell(var r: mem::Region, name: Name) -> bool {
+    if self.names.is_trivial_copy(name) or self.names.is_explicit_borrow(name) {
+        return false;
+    }
+    if self.names.is_buffer_type(name) {
+        let elem = self.names.buffer_elem(var r, name);
+        return self.contains_atomic_cell(var r, elem);
+    }
+    if self.names.optional_elem(var r, name) |elem| {
+        return self.contains_atomic_cell(var r, elem);
+    }
+    let bits = self.type_prop_bits(name);
+    if (bits & tp_atomic_known()) != 0 {
+        return (bits & tp_atomic_yes()) != 0;
+    }
+    let atomic = self.walk_atomic_members(var r, name);
+    if self.plain_data_ready {
+        self.set_type_prop_bit(var r, name, tp_atomic_known() | if atomic { tp_atomic_yes() } else { 0 });
+    }
+    return atomic;
+}
+
+fn tp_atomic_known() -> i64 {
+    return 1 << 15;
+}
+
+fn tp_atomic_yes() -> i64 {
+    return 1 << 16;
+}
+
+fn (var self: Engine) walk_atomic_members(var r: mem::Region, name: Name) -> bool {
+    with self.names |names| {
+        let text = name_text(names, name);
+        let bytes = text.as_bytes();
+        if stdprim::is_atomic_cell(bytes) {
+            return true;
+        }
+    }
+    let struct_idx = self.struct_index(name);
+    if struct_idx >= 0 {
+        var index = 0;
+        while true {
+            var field = empty_name();
+            if self.struct_list.at(struct_idx) |info| {
+                let entry = info.entries.get(index) orelse break;
+                field = entry.typ;
+            }
+            field = self.substitute_struct_field(var r, name, field);
+            if self.contains_atomic_cell(var r, field) {
+                return true;
+            }
+            index = index + 1;
+        }
+    }
+    let union_idx = self.union_index(name);
+    if union_idx >= 0 {
+        var index = 0;
+        while true {
+            var payload = empty_name();
+            if self.union_list.at(union_idx) |info| {
+                let entry = info.entries.get(index) orelse break;
+                payload = entry.typ;
+            }
+            if !is_empty(payload) and self.contains_atomic_cell(var r, payload) {
+                return true;
+            }
+            index = index + 1;
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) check_atomic_order(var r: mem::Region, tree: ast::Ast, function: FunctionHandle, index: i64, arg: ast::Expression) -> bool {
+    let param = self.param_at(function, index) orelse return false;
+    if !self.names.is(param.type_name, "std::sync::Ordering") {
+        return false;
+    }
+    var op: ?stdprim::AtomicOp = null;
+    with self.functions |functions| {
+        let info = functions.at(function.index);
+        let text = name_text(self.names, info.name);
+        let bytes = text.as_bytes();
+        op = stdprim::atomic_op(bytes);
+    }
+    let atomic = op orelse return false;
+    let field = field_expr(tree, arg) orelse return false;
+    if !field.namespace {
+        return false;
+    }
+    let text = tree.texts.at(field.name.node);
+    let bytes = text.as_bytes();
+    let tag = stdprim::atomic_order_tag(bytes) orelse return false;
+    if atomic.wrong_order(tag, index > atomic.value_args()) {
+        return self.fail0(var r, expression_span(tree, arg), "atomic error: invalid memory ordering");
+    }
+    return false;
+}

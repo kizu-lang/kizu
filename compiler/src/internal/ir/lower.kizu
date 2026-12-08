@@ -774,7 +774,7 @@ fn (var self: Lowerer) lower_module(
             var name = empty_name();
             with self.decl_facts |decl_facts| {
                 let facts = decl_facts.at(handle.node);
-                skip = !is_empty(facts.extern_abi) or facts.static_params.len() > 0;
+                skip = (!is_empty(facts.extern_abi) and !self.module.names.is(facts.extern_abi, "atomic")) or facts.static_params.len() > 0;
                 name = facts.name;
             }
             if skip {
@@ -984,9 +984,9 @@ fn (var self: Lowerer) collect_decls(
             link_library = facts.link_library;
             link_framework = facts.link_framework;
         }
-        let signature = self.lower_signature(var r, handle);
+        let signature = self.lower_signature(var r, tree, handle);
         self.record_signature(var r, name, signature);
-        if !is_empty(extern_abi) {
+        if !is_empty(extern_abi) and !self.name_is(extern_abi, "atomic") {
             let symbol = self.external_symbol(var r, name);
             self.record_extern_decl(var r, name, ExternDecl {
                 abi: extern_abi, name: symbol
@@ -1387,6 +1387,9 @@ fn (var self: Lowerer) lower_struct(var r: mem::Region, tree: ast::Ast, declared
         self.struct_fields_flat.push(var r, lowered);
     }
     let name = self.module.names.intern_text(var r, tree, declared.name);
+    if self.module.is_atomic_cell(name) {
+        self.module.has_atomic_cells = true;
+    }
     self.set_type_kind(var r, name, 1);
     let id = name_id(name);
     while self.struct_field_starts.len() <= id {
@@ -1492,7 +1495,7 @@ fn (var self: Lowerer) resolve_element_forms(var r: mem::Region, tree: ast::Ast,
     }
 }
 
-fn (var self: Lowerer) lower_signature(var r: mem::Region, decl: FactsHandle) -> SignatureHandle {
+fn (var self: Lowerer) lower_signature(var r: mem::Region, tree: ast::Ast, decl: FactsHandle) -> SignatureHandle {
     var params = array::new<Param>(var r);
     let count = self.decl_param_count(decl);
     let extern_abi = self.decl_facts.at(decl.node).extern_abi;
@@ -1501,8 +1504,12 @@ fn (var self: Lowerer) lower_signature(var r: mem::Region, decl: FactsHandle) ->
     while index < count {
         let facts = self.decl_param(decl, index);
         index = index + 1;
+        if self.module.has_atomic_cells and facts.borrow and !facts.mut_borrow {
+            let resolved = self.resolve_bound_type(var r, facts.type_name);
+            self.prepare_atomic_members(var r, tree, resolved);
+        }
         var lowered = self.lower_param(var r, facts);
-        if !is_empty(extern_abi) and facts.borrow and !facts.mut_borrow {
+        if !is_empty(extern_abi) and !self.name_is(extern_abi, "atomic") and facts.borrow and !facts.mut_borrow {
             let elem = self.resolve_bound_type(var r, facts.type_name);
             lowered.type_name = self.module.names.prefixed(var r, "&", elem);
             lowered.passing = Passing::CopyAddress;
@@ -1879,7 +1886,7 @@ fn (var self: Lowerer) lower_function_named(
         }
     }
     if !reused {
-        signature = self.lower_signature(var r, decl);
+        signature = self.lower_signature(var r, tree, decl);
     }
     var params = array::new<Param>(var r);
     let count = self.signature_param_count(signature);
@@ -1993,6 +2000,20 @@ fn (var self: Lowerer) lower_function_named(
     if !is_empty(self.test_name) {
         self.emit_test_begin(var r);
     }
+    if self.name_is(self.decl_facts.at(decl.node).extern_abi, "atomic") {
+        let intrinsic = self.atomic_intrinsic(name) orelse return self.fail0(var r, "ir error: unknown atomic intrinsic");
+        for 0..count |index| {
+            let param = self.signature_param(signature, index) orelse break;
+            self.call_args_buf.push(var r, param.value());
+        }
+        var result = empty_value();
+        if self.lower_atomic(var r, var tree, intrinsic, fn_return_type, 0, count, var result) {
+            return true;
+        }
+        let returned = if self.module.names.is_void_type(fn_return_type) { self.common.void_value } else { result };
+        self.terminate(return_terminator(returned));
+        return false;
+    }
     if self.decl_body(decl) |body| {
         if self.lower_block(var r, var tree, body) {
             return true;
@@ -2019,7 +2040,7 @@ fn (var self: Lowerer) lower_param(var r: mem::Region, facts: ParamFacts) -> Par
 }
 
 fn (var self: Lowerer) borrow_ir_param(var r: mem::Region, param: Param, elem: Name, mutable: bool) -> Param {
-    let passing = self.borrow_passing(elem, mutable);
+    let passing = self.borrow_passing(var r, elem, mutable);
     return Param {
         name: param.name,
         type_name: self.borrow_ir_type(var r, elem, mutable),
@@ -2040,13 +2061,13 @@ fn (var self: Lowerer) borrow_ir_type(var r: mem::Region, elem: Name, mutable: b
     if self.is_owner_type(elem) {
         return self.module.names.prefixed(var r, "&", elem);
     }
-    if self.module.holds_fixed_array(elem) {
+    if self.module.holds_fixed_array(elem) or self.module.contains_atomic_cell(var r, elem) {
         return self.module.names.prefixed(var r, "&", elem);
     }
     return elem;
 }
 
-fn (self: Lowerer) borrow_passing(elem: Name, mutable: bool) -> Passing {
+fn (var self: Lowerer) borrow_passing(var r: mem::Region, elem: Name, mutable: bool) -> Passing {
     if mutable {
         if self.module.names.is_slice_type(elem) {
             return Passing::Value;
@@ -2059,7 +2080,7 @@ fn (self: Lowerer) borrow_passing(elem: Name, mutable: bool) -> Passing {
     if self.is_owner_type(elem) {
         return Passing::CopyAddress;
     }
-    if self.module.holds_fixed_array(elem) {
+    if self.module.holds_fixed_array(elem) or self.module.contains_atomic_cell(var r, elem) {
         return Passing::CopyAddress;
     }
     return Passing::Value;
