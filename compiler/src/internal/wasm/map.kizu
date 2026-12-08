@@ -849,7 +849,7 @@ fn (var self: Emitter) map_element_layouts(
         "wasm error: `%s` was handed no Map<K, V>"
     );
     let key_bytes = args_text[parts.key_start..parts.key_end];
-    if !typ::is_map_key(key_bytes) {
+    if !module.names.is_map_key_bytes(key_bytes) {
         return self.fail_op(var r,
             module,
             node,
@@ -1052,11 +1052,14 @@ fn (self: Emitter) is_map_word_lookup(module: ir::Module, node: ir::InstrNode) -
     let args_slice = direct[14..mem::len(direct) - 1];
     let parts = split_map_type_args(args_slice) orelse return false;
     let key_bytes = args_slice[parts.key_start..parts.key_end];
-    if mem::equal_bytes(key_bytes, "[]u8") or !typ::is_map_key(key_bytes) or
+    if mem::equal_bytes(key_bytes, "[]u8") or !module.names.is_map_key_bytes(key_bytes) or
         !module.names.is(node.args.get_or_panic(1).type_name, key_bytes) {
         return false;
     }
-    let layout = wasm_primitive_layout(key_bytes) orelse return false;
+    let key_type = module.scalar_type(node.args.get_or_panic(1).type_name);
+    let retained_base = ir::name_text(module.names, key_type);
+    let base = retained_base.as_bytes();
+    let layout = wasm_primitive_layout(base) orelse return false;
     return layout.size == 8;
 }
 
@@ -1421,11 +1424,18 @@ fn (var self: Emitter) write_map_replace(
     self.line1(var r, "            (if (local.get %s)", Arg::Str(symbol));
     self.line(var r, "              (then");
     self.line1(var r, "                (i64.store %s (i64.const 1))", Arg::Str(slot));
-    self.line2(var r,
-        "                (i64.store %s (i64.extend_i32_u (i32.eq (local.get %s) (i32.const 2))))",
-        Arg::Str(opt_slot),
-        Arg::Str(symbol)
-    );
+    if wasm_has_zero_niche(module, value_bytes) {
+        self.line1(var r, "                (if (i32.ne (local.get %s) (i32.const 2))", Arg::Str(symbol));
+        self.line(var r, "                  (then");
+        self.write_memory_zero(var r, opt_slot, value_layout.size);
+        self.line(var r, "                  ))");
+    } else {
+        self.line2(var r,
+            "                (i64.store %s (i64.extend_i32_u (i32.eq (local.get %s) (i32.const 2))))",
+            Arg::Str(opt_slot),
+            Arg::Str(symbol)
+        );
+    }
     self.line(var r, "              )");
     self.line(var r, "              (else");
     self.line1(var r, "                (i64.store %s (i64.const 0))", Arg::Str(slot));
@@ -1482,7 +1492,9 @@ fn (var self: Emitter) write_map_get(
     }
     let retained = ir::name_text(module.names, node.result.name);
     let result_bytes = retained.as_bytes();
-    let symbol = self.symbol_name_of(var r, result_bytes);
+    let scalar_niche = module.has_zero_niche(value_bytes);
+    let symbol = if scalar_niche { self.option_payload_local(var r, result_bytes) }
+    else { self.symbol_name_of(var r, result_bytes) };
     self.use_local(var r, symbol, "i32");
     if self.is_option_local(node.result.name) {
         let payload = self.option_payload_local(var r, result_bytes);
@@ -1526,22 +1538,13 @@ fn (var self: Emitter) write_map_get(
     ) |failed| {
         return move failed;
     }
-    let local = self.local_expr(var r, result_bytes);
+    let local = self.local_get_expr(var r, symbol);
     self.line1(var r, "            (if (local.get %s)", Arg::Str(symbol));
     self.line(var r, "              (then");
     if self.write_tagged_result(var r, module, node.result, 1) |failed| {
         return move failed;
     }
-    let slot = self.result_slot(var r, module, node.result) orelse
-        return self.fail0(var r, "wasm error: no frame slot for map.get result");
-    let destination = self.address_at(var r, slot, payload_offset);
-    if self.write_array_copy_value(var r,
-        module,
-        destination,
-        local,
-        node.result.type_name,
-        value_bytes
-    ) |failed| {
+    if self.write_optional_payload_from_memory(var r, module, node.result, local, value_bytes, payload_offset) |failed| {
         return move failed;
     }
     self.line(var r, "              )");
@@ -1609,9 +1612,13 @@ fn (var self: Emitter) write_map_remove(
     ) |failed| {
         return move failed;
     }
-    let slot = self.result_slot(var r, module, node.result) orelse
-        return self.fail0(var r, "wasm error: no frame slot for map.remove result");
-    let destination = self.address_at(var r, slot, payload_offset);
+    let scalar_niche = module.has_zero_niche(value_bytes);
+    let destination = if scalar_niche { self.address_at(var r, temp, map_temp_value_offset()) }
+    else {
+        let slot = self.result_slot(var r, module, node.result) orelse
+            return self.fail0(var r, "wasm error: no frame slot for map.remove result");
+        self.address_at(var r, slot, payload_offset)
+    };
     let allocator = self.arg_expr(var r, module, node, 1);
     let map_value = self.arg_expr(var r, module, node, 0);
     var call = wasm_template(var r, "(call $__map_remove ");
@@ -1628,19 +1635,15 @@ fn (var self: Emitter) write_map_remove(
     call.integer(var r, value_layout.size);
     call.template(var r, "))");
     let found = self.names.intern_fragment(var r, move call);
-    let retained = ir::name_text(module.names, node.result.name);
-    let result_bytes = retained.as_bytes();
-    let symbol = self.symbol_name_of(var r, result_bytes);
-    self.use_local(var r, symbol, "i32");
-    self.line2(var r,
-        "            (local.set %s %s)",
-        Arg::Str(symbol),
-        Arg::Str(found)
-    );
-    self.line1(var r, "            (if (local.get %s)", Arg::Str(symbol));
+    self.line1(var r, "            (if %s", Arg::Str(found));
     self.line(var r, "              (then");
     if self.write_tagged_result(var r, module, node.result, 1) |failed| {
         return move failed;
+    }
+    if scalar_niche {
+        if self.write_optional_payload_from_memory(var r, module, node.result, destination, value_bytes, 0) |failed| {
+            return move failed;
+        }
     }
     self.line(var r, "              )");
     self.line(var r, "              (else");
@@ -1868,12 +1871,12 @@ fn (var self: Emitter) write_map_key_at(
     if self.write_tagged_result(var r, module, node.result, 1) |failed| {
         return move failed;
     }
-    let slot = self.result_slot(var r, module, node.result) orelse
-        return self.fail0(var r, "wasm error: no frame slot for map.key_at result");
     let entry = self.map_entry_address(var r, map_value, index, value_layout.size);
-    let destination = self.address_at(var r, slot, payload_offset);
     let key_field = self.address_at(var r, entry, map_entry_key_offset());
     if mem::equal_bytes(key_bytes, "[]u8") {
+        let slot = self.result_slot(var r, module, node.result) orelse
+            return self.fail0(var r, "wasm error: no frame slot for map.key_at result");
+        let destination = self.address_at(var r, slot, payload_offset);
         let key_length_field = self.address_at(var r, entry, map_entry_key_len_offset());
         let key_length = self.map_expr1(var r, "(i64.load %s)", Arg::Str(key_length_field));
         self.line4(var r,
@@ -1890,13 +1893,7 @@ fn (var self: Emitter) write_map_key_at(
             Arg::Str(key_length)
         );
     } else {
-        if self.write_array_copy_value(var r,
-            module,
-            destination,
-            key_field,
-            node.result.type_name,
-            key_bytes
-        ) |failed| {
+        if self.write_optional_payload_from_memory(var r, module, node.result, key_field, key_bytes, payload_offset) |failed| {
             return move failed;
         }
     }
