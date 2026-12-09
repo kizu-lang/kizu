@@ -317,11 +317,102 @@ fn (self: Parser) current_doc_text(var r: mem::Region, var tree: ast::Ast) -> as
     return tree.add_empty_text(var r);
 }
 
-fn (self: Parser) retain_current_literal(var r: mem::Region, var tree: ast::Ast) -> ast::Text {
-    if self.tokens.at(self.position) |cur| {
+fn (var self: Parser) retain_current_literal(var r: mem::Region, var tree: ast::Ast) -> ast::Text {
+    let cur = self.current_token();
+    if cur.kind == token::Kind::CString or
+        (cur.kind == token::Kind::String and
+        !(cur.start == cur.end and cur.extra >= 0 and self.quoted_literal_is_raw(cur))) {
+        return self.retain_quoted_literal(var r, var tree, cur);
+    }
+    return self.retain_literal_ref(var r, var tree, cur);
+}
+
+fn (self: Parser) quoted_literal_is_raw(cur: lexer::StreamLexeme) -> bool {
+    let start = cast<i64>(cur.start);
+    if start >= self.scanner.input_len() {
+        return false;
+    }
+    let bytes = self.scanner.slice(start, start + 1);
+    return bytes[0] == '\\';
+}
+
+fn (var self: Parser) retain_quoted_literal(
+    var r: mem::Region, var tree: ast::Ast, cur: lexer::StreamLexeme
+) -> ast::Text {
+    let end = cast<i64>(cur.end);
+    let is_cstring = cur.kind == token::Kind::CString;
+    if end >= self.scanner.input_len() or self.scanner.slice(end, end + 1)[0] != '"' {
+        if is_cstring and end < self.scanner.input_len() {
+            self.error_text(var r, "C string literal cannot contain a NUL byte");
+        } else {
+            self.error_text(var r, "unterminated string literal");
+        }
+        return tree.add_empty_text(var r);
+    }
+    let raw = self.token_bytes(cur);
+    let length = mem::len(raw);
+    var index = 0;
+    while index < length and raw[index] != '\\' {
+        index = index + 1;
+    }
+    if index == length {
         return self.retain_literal_ref(var r, var tree, cur);
     }
-    return self.retain_literal(var r, var tree, self.current_token());
+    var decoded = string::from_bytes(var r, raw[0..index]);
+    while index < length {
+        let byte = raw[index];
+        index = index + 1;
+        if byte != '\\' {
+            decoded.append_byte(var r, byte);
+            continue;
+        }
+        if index == length {
+            self.error_text(var r, "incomplete string escape");
+            return tree.add_empty_text(var r);
+        }
+        let escape = raw[index];
+        index = index + 1;
+        var value: u8 = 0;
+        if escape == 'x' {
+            if index + 1 >= length {
+                self.error_text(var r, "string hex escape requires two hexadecimal digits");
+                return tree.add_empty_text(var r);
+            }
+            let hi = digit_value(raw[index]) orelse
+                return self.invalid_quoted_literal(var r, var tree, "string hex escape requires two hexadecimal digits");
+            let lo = digit_value(raw[index + 1]) orelse
+                return self.invalid_quoted_literal(var r, var tree, "string hex escape requires two hexadecimal digits");
+            value = cast<u8>(hi * 16 + lo);
+            index = index + 2;
+        } else {
+            value = standard_escape(escape) orelse
+                return self.invalid_quoted_literal(var r, var tree, "unknown escape sequence in string literal");
+        }
+        if is_cstring and value == 0 {
+            self.error_text(var r, "C string literal cannot contain a NUL byte");
+            return tree.add_empty_text(var r);
+        }
+        decoded.append_byte(var r, value);
+    }
+    return tree.add_text(var r, move decoded);
+}
+
+fn (var self: Parser) invalid_quoted_literal(var r: mem::Region, var tree: ast::Ast, message: []u8) -> ast::Text {
+    self.error_text(var r, message);
+    return tree.add_empty_text(var r);
+}
+
+fn standard_escape(escape: u8) -> ?u8 {
+    match escape {
+        'n' => return '\n',
+        'r' => return '\r',
+        't' => return '\t',
+        '\\' => return '\\',
+        '"' => return '"',
+        '\'' => return '\'',
+        '0' => return 0,
+        _ => return null,
+    }
 }
 
 fn (self: Parser) starts_type_decl() -> bool {
@@ -443,6 +534,10 @@ fn (var self: Parser) parse_top_level_decl_with_doc(
     move docs: string::String
 ) -> ast::Declaration {
     let kind = self.current_kind();
+    if kind == token::Kind::Ident and self.token_literal_equal(self.current_token(), "const") {
+        let doc = tree.add_text(var r, move docs);
+        return self.parse_const_decl(var r, var tree, true, doc);
+    }
     if kind == token::Kind::Function {
         return self.parse_function_decl_with_doc(var r, var tree, move docs, true);
     }
@@ -566,7 +661,8 @@ fn (var self: Parser) parse_ident_led_decl(
     }
     if self.token_literal_equal(self.current_token(), "const") and
         self.peek_kind() == token::Kind::Ident {
-        return self.parse_const_decl(var r, var tree);
+        let doc = tree.add_empty_text(var r);
+        return self.parse_const_decl(var r, var tree, false, doc);
     }
     self.error_expected_declaration(var r);
     return null;
@@ -708,11 +804,23 @@ fn (var self: Parser) parse_constraint_bound(var r: mem::Region, var tree: ast::
 
 fn (var self: Parser) parse_const_decl(
     var r: mem::Region,
-    var tree: ast::Ast
+    var tree: ast::Ast,
+    public: bool,
+    doc: ast::Text
 ) -> ast::Declaration {
-    self.next_token(var r);
+    if !self.expect_peek(var r, token::Kind::Ident) {
+        return tree.add_recovered_declaration(var r, token_span_at(self));
+    }
     let span = token_span_at(self);
     let name = self.retain_current_literal(var r, var tree);
+    var declared: ?typ::Type = null;
+    if self.peek_kind() == token::Kind::Colon {
+        self.next_token(var r);
+        self.next_token(var r);
+        let parsed = self.parse_type_name(var r, var tree) orelse
+            return tree.add_recovered_declaration(var r, token_span_at(self));
+        declared = parsed;
+    }
     if !self.expect_peek(var r, token::Kind::Assign) {
         return tree.add_recovered_declaration(var r, token_span_at(self));
     }
@@ -722,7 +830,11 @@ fn (var self: Parser) parse_const_decl(
     return tree.add_declaration(var r, ast::DeclarationNode::Const(ast::ConstDecl {
         name: name,
         value: value,
-        span: span
+        span: span,
+        declared: declared,
+        public: public,
+        doc: doc,
+        internal: false
     }));
 }
 
@@ -2684,7 +2796,7 @@ fn (self: Parser) retain_operator(var r: mem::Region, var tree: ast::Ast, kind: 
     if slot >= 0 {
         return tree.operator_text(var r, slot);
     }
-    return self.retain_current_literal(var r, var tree);
+    return self.retain_literal_ref(var r, var tree, self.current_token());
 }
 
 fn (self: Parser) parse_keyword_literal_expression(
@@ -2903,7 +3015,7 @@ fn (var self: Parser) parse_expression(
             left.location = tree.add_span(var r, span_through(first, token_span_at(self)));
         }
     }
-    if self.peek_kind_val == token::Kind::LBrace {
+    if self.peek_kind_val == token::Kind::LBrace and self.brace_starts_struct_literal(var r) {
         var retained_type_opt: ?ast::Text = null;
         region scratch(r) {
             if self.struct_literal_type_name_in(var scratch, tree, left) |type_name| {
@@ -3087,7 +3199,7 @@ fn (var self: Parser) parse_builtin_expr(
     return expression;
 }
 
-fn (self: Parser) retain_literal_expression(
+fn (var self: Parser) retain_literal_expression(
     var r: mem::Region,
     var tree: ast::Ast,
     quoted: bool
@@ -3139,7 +3251,9 @@ fn byte_decode_error_text(err: ByteDecodeError) -> []u8 {
     return match err {
         Unterminated => "unterminated byte literal",
         Empty => "empty byte literal",
-        InvalidHex => "invalid hex escape in byte literal; expected \xHH",
+        InvalidHex =>
+            \\invalid hex escape in byte literal; expected \xHH
+        ,
         InvalidEscape => "invalid escape sequence in byte literal",
         NonAscii => "byte literal must be a single ASCII byte",
         MultiByte => "byte literal must contain a single ASCII byte",
@@ -3175,22 +3289,11 @@ fn decode_byte_literal(raw: []u8) -> ByteDecode {
             }
             return ByteDecode::Value(cast<u8>(hi * 16 + lo));
         }
-        var decoded: u8 = 0;
-        if esc == 'n' {
-            decoded = '\n';
-        } else if esc == 'r' {
-            decoded = '\r';
-        } else if esc == 't' {
-            decoded = '\t';
-        } else if esc == '\\' {
-            decoded = '\\';
-        } else if esc == '\'' {
-            decoded = '\'';
-        } else if esc == '0' {
-            decoded = 0;
-        } else {
+        if esc == '"' {
             return ByteDecode::Error(ByteDecodeError::InvalidEscape);
         }
+        let decoded = standard_escape(esc) orelse
+            return ByteDecode::Error(ByteDecodeError::InvalidEscape);
         if inner_len > 2 {
             return ByteDecode::Error(ByteDecodeError::MultiByte);
         }
@@ -3231,6 +3334,7 @@ fn (var self: Parser) parse_byte_literal_expression(
     if tree.parse_simple_type(var r, "u8") |target_type| {
         return tree.add_non_ident_expression(var r, ast::ExpressionNode::Cast(
             ast::CastExpr {
+            contextual: false,
             target_type: target_type,
             value: inner,
             keyword_span: span
@@ -3417,6 +3521,9 @@ fn integer_magnitude(text: []u8, maximum: u64) -> ?u64 {
         if mem::starts_with(text, "0b") {
             base = 2;
             index = 2;
+        } else if mem::starts_with(text, "0o") or mem::starts_with(text, "0O") {
+            base = 8;
+            index = 2;
         }
     }
     let length = mem::len(text);
@@ -3571,7 +3678,9 @@ fn (var self: Parser) parse_ident_prefix_expression(
             }
         }
         if struct_type |retained_type| {
-            return self.parse_struct_literal_expr(var r, var tree, retained_type);
+            if self.brace_starts_struct_literal(var r) {
+                return self.parse_struct_literal_expr(var r, var tree, retained_type);
+            }
         }
         if is_vec {
             return self.parse_vector_literal_expr(var r, var tree);
@@ -3608,6 +3717,7 @@ fn (var self: Parser) parse_cast_expr(
     let value = self.parse_expression(var r, var tree, lowest_precedence());
     let _ = self.expect_peek(var r, token::Kind::RParen);
     return tree.add_expression(var r, ast::ExpressionNode::Cast(ast::CastExpr {
+        contextual: false,
         target_type: target_type,
         value: value,
         keyword_span: keyword_span
@@ -3957,6 +4067,19 @@ fn (var self: Parser) parse_field_expr(
         }));
     }
     return tree.add_recovered_expression(var r, operator);
+}
+
+fn (var self: Parser) brace_starts_struct_literal(var r: mem::Region) -> bool {
+    let first = self.kind_at(var r, 2);
+    if first == token::Kind::RBrace or first == token::Kind::Eof {
+        return true;
+    }
+    let second = self.kind_at(var r, 3);
+    if second == token::Kind::FatArrow or second == token::Kind::DoubleColon {
+        return false;
+    }
+    return first != token::Kind::Minus or second != token::Kind::Int or
+        self.kind_at(var r, 4) != token::Kind::FatArrow;
 }
 
 fn (self: Parser) struct_literal_type_name_in(
@@ -4817,7 +4940,7 @@ fn (var self: Parser) parse_buffer_type(
         size = self.parse_length_expr(var r, var len);
     } else {
         let current = self.current_token();
-        if self.positive_decimal(current) |parsed| {
+        if self.positive_integer(current) |parsed| {
             size = parsed;
         } else {
             self.error_literal(var r, "buffer size must be a positive integer, got ", current);
@@ -4888,18 +5011,12 @@ fn type_path_is_ptr(path: array::Array<string::String>) -> bool {
     return false;
 }
 
-fn (self: Parser) positive_decimal(current: lexer::StreamLexeme) -> ?i64 {
-    let bytes = self.token_bytes(current);
-    var value = 0;
-    var index = 0;
-    while index < mem::len(bytes) {
-        let digit = cast<i64>(bytes[index] - '0');
-        if value > (9223372036854775807 - digit) / 10 {
-            return null;
-        }
-        value = value * 10 + digit;
-        index = index + 1;
+fn (self: Parser) positive_integer(current: lexer::StreamLexeme) -> ?i64 {
+    if current.kind != token::Kind::Int {
+        return null;
     }
+    let bytes = self.token_bytes(current);
+    let value = integer_literal_value(bytes) orelse return null;
     if value <= 0 {
         return null;
     }
