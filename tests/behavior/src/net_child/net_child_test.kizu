@@ -10,8 +10,7 @@ import std::time;
 // the signal, a program that cannot start exits 127, an argument the host's
 // argv cannot carry is InvalidLength, a stream that was not piped is Closed,
 // try_wait does not wait, and `env` / `set_dir` change only what the child
-// starts with. The children are `sh`, so these run where the
-// pipes do; Windows spawns nothing (OperationFailed) and is skipped.
+// starts with. POSIX tests use `sh`; Windows tests use `cmd.exe`.
 
 error Failure = net::Error or mem::Error or process::Error;
 
@@ -378,3 +377,114 @@ fn trim(bytes: []u8) -> []u8 {
     }
     return bytes[start..end];
 }
+
+fn windows_shell(allocator: Allocator, script: []u8) -> Failure!process::Command {
+    var command = try process::command(allocator, "cmd.exe");
+    errdefer command.deinit(allocator);
+    try command.arg(allocator, "/d");
+    try command.arg(allocator, "/c");
+    try command.arg(allocator, script);
+    return move command;
+}
+
+test "Windows child captures stdout and stderr and retains its exit code" {
+    comptime if !std::target::is_windows() {
+        return;
+    }
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var command = try windows_shell(allocator, "echo stdout&&1>&2 echo stderr&&exit /b 42");
+    defer command.deinit(allocator);
+    command.set_stdout(process::Stdio::Pipe);
+    command.set_stderr(process::Stdio::Pipe);
+    var child = try command.spawn(handle);
+    defer child.deinit();
+    testing::expect(child.id() > 0);
+    testing::expect_equal<i64>(42, try child.wait(handle));
+    testing::expect_equal<i64>(42, (try child.try_wait(handle)) orelse -1);
+
+    var output = string::new_alloc(allocator);
+    defer output.deinit(allocator);
+    while try child.read_stdout_into(handle, allocator, var output, 64) > 0 {}
+    {
+        let stdout = output.as_bytes();
+        testing::expect_equal<[]u8>("stdout\r\n", stdout);
+    }
+    child.close_stdout();
+    output.clear();
+    while try child.read_stderr_into(handle, allocator, var output, 64) > 0 {}
+    let stderr = output.as_bytes();
+    testing::expect_equal<[]u8>("stderr\r\n", stderr);
+    child.close_stderr();
+}
+
+test "Windows child reads piped stdin and returns it on stdout" {
+    comptime if !std::target::is_windows() {
+        return;
+    }
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var command = try process::command(allocator, "findstr.exe");
+    defer command.deinit(allocator);
+    try command.arg(allocator, "roundtrip");
+    command.set_stdin(process::Stdio::Pipe);
+    command.set_stdout(process::Stdio::Pipe);
+    var child = try command.spawn(handle);
+    defer child.deinit();
+    var output = string::new_alloc(allocator);
+    defer output.deinit(allocator);
+    testing::expect_equal<i64>(-1, (try child.read_stdout_ready(handle, allocator, var output, 64)) orelse -1);
+    testing::expect_equal<i64>(5, try child.write_stdin_some(handle, "round"));
+    try child.write_stdin_all(handle, "trip\r\n");
+    child.close_stdin();
+    while try child.read_stdout_into(handle, allocator, var output, 64) > 0 {}
+    let stdout = output.as_bytes();
+    testing::expect_equal<[]u8>("roundtrip\r\n", stdout);
+    testing::expect_equal<i64>(0, try child.wait(handle));
+}
+
+test "Windows child can be killed while waiting for pipe input" {
+    comptime if !std::target::is_windows() {
+        return;
+    }
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var command = try process::command(allocator, "findstr.exe");
+    defer command.deinit(allocator);
+    try command.arg(allocator, "input");
+    command.set_stdin(process::Stdio::Pipe);
+    command.set_stdout(process::Stdio::Null);
+    var child = try command.spawn(handle);
+    defer child.deinit();
+    testing::expect_equal<i64>(-1, (try child.try_wait(handle)) orelse -1);
+    try child.kill(handle);
+    testing::expect_equal<i64>(137, try child.wait(handle));
+}
+
+test "Windows child redirects to NUL and takes working directory and environment overrides" {
+    comptime if !std::target::is_windows() {
+        return;
+    }
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var command = try windows_shell(
+        allocator, "echo ignored&&1>&2 echo %KIZU_CHILD_TEST%&&if exist README.md exit /b 9");
+    defer command.deinit(allocator);
+    try command.env(allocator, "KIZU_CHILD_TEST", "first");
+    try command.env(allocator, "kizu_child_test", "last");
+    try command.set_dir(allocator, "examples");
+    command.set_stdin(process::Stdio::Null);
+    command.set_stdout(process::Stdio::Null);
+    command.set_stderr(process::Stdio::Pipe);
+    var child = try command.spawn(handle);
+    defer child.deinit();
+    var output = string::new_alloc(allocator);
+    defer output.deinit(allocator);
+    while try child.read_stderr_into(handle, allocator, var output, 64) > 0 {}
+    let stderr = output.as_bytes();
+    testing::expect_equal<[]u8>("last\r\n", stderr);
+    testing::expect_equal<i64>(9, try child.wait(handle));
+}
+
+// test
+// features: std-process child-spawn child-pipes

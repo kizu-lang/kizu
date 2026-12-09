@@ -1,25 +1,23 @@
 # Kizu
 
 <p align="center">
-  <img src="docs/assets/kizu-logo.svg" alt="Kizu logo" width="180">
+  <img src="docs/assets/kizu-logo.svg" alt="Kizu ロゴ" width="180">
 </p>
 
-Kizu は、明示性を重視するメモリ安全なシステムプログラミング言語です。
-
-名前は、傷や擦り傷を意味する日本語の「傷」に由来します。
+Kizu は、動作の明示性とメモリ安全性を重視したシステムプログラミング言語です。「傷」にちなんで名付けました。
 
 > 傷を作らない。傷を隠さない。
 
-[English README](README.md)
+[Language Tour](docs/tour.md) · [設計原則](docs/principles.md) · [English README](README.md)
 
-- **セルフホストするコンパイラ。** [`compiler/`](compiler/) のコンパイラは LLVM バックエンドや C コンパイラを使わず、x86-64・ARM64 の機械語を直接生成します。WebAssembly と、Metal・SPIR-V 向けの GPU カーネルも出力できます。ネイティブビルドではプラットフォームのリンカーを直接呼び出します。約 7〜9 MB の単一バイナリにコンパイラ、`fmt`、`lint`、`lsp`、`test` が入っています。リリースの圧縮アーカイブは約 3 MB です。
-- **明示的な安全性。** MVS の引数は、読み取り専用の借用 (`x: T`)、可変借用 (`var x: T`)、所有権の移譲 (`move x: T`) を宣言で区別します。字句スコープでの凍結、`with` による射影、スコープ付きの `region` メモリ、線形な `resource` 型、型付きエラー共用体 (`E!T`)、オプショナル (`?T`) も備えます。[コアの TLA+ モデル](spec/core/kizu_core_v1.tla)の健全性は TLC で検査します。
-- **高速なネイティブバイナリと容量上限のあるキャッシュ。** 直接コードを生成するバックエンドでは、型付き SSA の最適化を有効にできます。ローカルビルドキャッシュには容量上限があり、内容に基づいて成果物を識別します。[決定的なベンチマークの最新結果](https://kizu-lang.github.io/bench/)を公開しています。
-- **Kizu だけで書いた標準ライブラリ。** `std::tls` は外部の暗号ライブラリに依存せず、TLS 1.3 を実装します。既定では [RFC 10024](https://www.rfc-editor.org/info/rfc10024/) のハイブリッドグループ `X25519MLKEM768` を優先し、同じハンドシェイクで `X25519` も提示して 1 RTT でフォールバックできます。`std::crypto` は SHA-3/SHAKE、ML-KEM、ML-DSA、SHAKE ベースの SLH-DSA を備えます。`std::io` はゼロコピーの `Scanner` とバッファ付きの `StdinReader`、`StdoutWriter` を提供します。
+- **セルフホストコンパイラ。** Direct バックエンドが x86-64 と ARM64 の機械語を直接生成します。LLVM バックエンドや C コンパイラは不要です。Wasm32 をターゲットにでき、Metal と SPIR-V の GPU カーネルも生成できます。ネイティブビルドはプラットフォームのリンカを直接呼び出します。約 7〜9 MB のバイナリにコンパイラ、`fmt`、`lint`、pure-Kizu の `lsp`、`test` が入っています。圧縮した配布アーカイブは約 3 MB です。
+- **明示的な安全性。** MVS の引数は読み取り専用の借用（`x: T`）、変更可能な借用（`var x: T`）、所有権移動（`move x: T`）を明示します。制約付きの独自型、レキシカル freeze、`with` による射影、スコープ付きの `region`、線形な `resource` 型、型付きエラー共用体（`E!T`）、オプショナル（`?T`）を備えます。[コアの TLA+ モデル](spec/core/kizu_core_v1.tla)の健全性は TLC で検査します。
+- **高速なネイティブバイナリと上限付きキャッシュ。** 型付き SSA の最適化はオプトインです。ローカルのビルドキャッシュは内容でアドレス付けされ、容量に上限があります。[決定的ベンチマークの公開計測結果](https://kizu-lang.github.io/bench/)を参照してください。
+- **Kizu 製の標準ライブラリ。** `std::tls` は外部の暗号ライブラリに依存せず TLS 1.3 を実装します。既定で耐量子ハイブリッドグループ `X25519MLKEM768`（[RFC 10024](https://www.rfc-editor.org/info/rfc10024/)）を使い、同じハンドシェイクで `X25519` も提示するため、そちらが選ばれても 1 往復で確立できます。`std::crypto` は SHA-3/SHAKE、ML-KEM、ML-DSA、SHAKE ベースの SLH-DSA を備えます。`std::io` はゼロコピーの `Scanner` と、バッファ付きの `StdinReader`、`StdoutWriter` を提供します。`std::sync` は同期プリミティブを、`std::thread::scope` はスコープ付きのスレッドを提供します。
 
-**開発状況。** Kizu は実験段階 (0.x) にあり、構文や内部実装は変わり得ます。`just selfhost` は [`scripts/seed.txt`](scripts/seed.txt) で固定したリリースからブートストラップし、stage2 コンパイラが自分自身をバイト単位で同一に再ビルドできることを検査します。
+**開発状況。** Kizu は実験段階（0.x）で、構文や実装は今後も変わる可能性があります。`just selfhost` は [固定されたリリース](scripts/seed.txt)からビルドを始め、生成した stage2 コンパイラが自身とバイト単位で一致するバイナリを再生成できることを検査します。
 
-## クイックサンプル
+## 短い例
 
 `examples/hello.kizu`
 
@@ -29,7 +27,7 @@ fn main() {
 }
 ```
 
-`examples/std_testing.kizu` を短くした、`std::testing` を使うテストブロックです。
+`examples/std_testing.kizu` をもとにした、`std::testing` を使うテストブロックです。
 
 ```kizu
 import std::testing;
@@ -44,62 +42,79 @@ kizu run examples/hello.kizu
 kizu test examples/std_testing.kizu
 ```
 
-[`examples/`](examples/README.md) に実行できる例、[`examples/negative/`](examples/negative/) にコンパイラが拒否する例があります。
+[実行できる例](examples/README.md)と、[コンパイラが拒否する例](examples/negative/)を参照してください。[競技プログラミングの例](examples/competitive/README.md)には、標準入力から読み、標準出力に書く単独で動作するプログラムが 9 本あります。
 
-[競技プログラミング例題集](examples/competitive/README.md) に標準入出力で動く単一ファイルの例が 9 本あります。
+## ターゲットサポート
 
-## ターゲットと標準ライブラリ
+| ティア | ターゲット | 検証と出力 |
+| --- | --- | --- |
+| Tier 1 · 主要 | `darwin-arm64`、`linux-amd64`、`linux-arm64`、`wasm32-wasi` | ネイティブリリースは各プラットフォームでブートストラップとスモークテストを行います。PR の CI は Linux amd64 で完全なセルフホスト検査を行い、ネイティブと Wasmtime 上の WASI で例の出力を比較します。 |
+| Tier 2 · サポート対象 | `windows-amd64`、`wasm32-browser` | CI は Windows コンパイラをクロスビルドし、Windows 上でテストします。ブラウザ向けには `--target wasm32-browser --emit esm` で Wasm モジュールと JavaScript ローダーを出力できます。 |
+| Experimental · オプトイン、変更の可能性あり | `msl`（Metal 出力）、`spirv`（Vulkan） | `--target metal` で Metal Shading Language を、`--target spirv` で Vulkan 用の SPIR-V モジュールを出力します。 |
 
-| ターゲット | 出力 |
+ネイティブビルドはプラットフォームのリンカを使います。`--target native --emit unit-obj` はリンカを呼ばずにオブジェクトを出力します。
+
+## 標準ライブラリの概要と安定度
+
+以下は 0.x 時点での[標準ライブラリ](lib/kizu/std/)の成熟度です。API は変わる可能性があり、利用可否はターゲットの機能に依存します。
+
+| 安定度 | モジュール |
 | --- | --- |
-| ネイティブ | リリース対象は `linux-amd64`、`linux-arm64`、`darwin-arm64`、`windows-amd64`。macOS は `ld`、Linux は `ld.lld` または `ld`、Windows の COFF には llvm-mingw を使います。`--emit unit-obj` はリンカーを呼ばずにオブジェクトを出力します。 |
-| WebAssembly | WASI 向けは `wasm32-wasi`。`wasm32-browser --emit esm` はブラウザー向けモジュールと JavaScript ローダーを出力します。 |
-| GPU | `--target metal` は Metal Shading Language、`--target spirv` は Vulkan 向けの SPIR-V モジュールを出力します。 |
-
-[標準ライブラリ](lib/kizu/std/)には `std::http`、`std::tls`、`std::crypto`、`std::json`、`std::compress`、`std::io` のほか、`std::array` や `std::map` などのコレクションがあります。
+| Core · 安定度の高い層 | `mem`、`array`、`map`、`string`、`arena`、`fmt`、`float`、`io`、`fs`、`path`、`process`、`net`、`time`、`date`、`math`、`rand`、`sort`、`unicode`、`json`、`compress`、`crypto`、`tls`、`http`、`sync`、`thread`、`testing`、`meta`、`target` |
+| Experimental · 実験的 | `gpu`、`coro`、`simd`、`machine` |
 
 ## バイナリの入手と開発
 
-ビルド済みアーカイブは [GitHub Releases](https://github.com/kizu-lang/kizu/releases) から入手できます。Windows でリンクするには、[llvm-mingw](https://github.com/mstorsjo/llvm-mingw) の `bin` ディレクトリを `PATH` に追加してください。
+[GitHub Releases](https://github.com/kizu-lang/kizu/releases) からビルド済みアーカイブを入手できます。Windows では、リンク用に [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) の `bin` ディレクトリを `PATH` に追加してください。
 
 ```sh
 nix develop
 pre-commit install
 just run examples/hello.kizu  # stage1 をビルドして例を実行
-just check                   # コミット時の検査を実行
-just selfhost                # ブートストラップの全検査を実行
-just spec-core               # コアモデルを TLC で検査
-just --list                  # レシピを一覧表示
+just check                   # コミット用の検査を実行
+just selfhost                # 完全なブートストラップ検査を実行
+just spec-core               # TLC でコアモデルを検査
+just --list                  # 利用できるレシピを表示
 ```
 
 ## CLI
 
 | コマンド | 用途 |
 | --- | --- |
-| `kizu run` | ネイティブ実行ファイルをビルドして実行。 |
-| `kizu test` | トップレベルのテストブロックをビルドして実行。 |
-| `kizu check` | 型、所有権、借用を検査。 |
-| `kizu build` | ネイティブ、WebAssembly、GPU 向けの成果物を生成。 |
-| `kizu fmt` | ソースを整形、または整形済みか検査。 |
-| `kizu lint` | ソースのコメント規則を検査。 |
-| `kizu lsp` | 言語サーバーを起動。 |
-| `kizu init` | パッケージのひな形を生成。 |
-| `kizu cache status` / `kizu cache prune` | ローカルビルドキャッシュの状態表示・削除。 |
-| `kizu version` | コンパイラのバージョンを表示。 |
+| `kizu run` | ネイティブ実行ファイルをビルドして実行します。 |
+| `kizu test` | トップレベルのテストブロックをビルドして実行します。 |
+| `kizu check` | 型、所有権、借用を検査します。`--target` でターゲットを指定できます。 |
+| `kizu parse` | ソースファイルを構文解析します。 |
+| `kizu build` | ネイティブ、WebAssembly、GPU 向けの成果物を出力します。 |
+| `kizu ir` | コンパイラの中間表現を表示します。 |
+| `kizu fmt` | ソースを整形するか、整形済みかどうかを検査します。 |
+| `kizu lint` | ソースのコメント規約を検査します。 |
+| `kizu lsp` | 言語サーバーを起動します。 |
+| `kizu init` | パッケージのひな形を作ります。 |
+| `kizu fetch` | リモートパッケージの依存関係を取得して固定します。 |
+| `kizu cache status` / `kizu cache prune` | ローカルビルドキャッシュを確認、消去します。 |
+| `kizu version` | コンパイラのバージョンを表示します。 |
+
+```sh
+kizu test --opt --filter "std testing assertions" examples/std_testing.kizu
+kizu check --target wasm32-wasi examples/hello.kizu
+kizu build --target native -g --opt -o hello examples/hello.kizu
+```
 
 コマンドの使い方とフラグは `kizu --help` で確認できます。
 
-## 設計上の非目標と関連文書
+インポートするパッケージは `kizu.toml` で宣言するか、`--package` で明示します。ルートのマニフェストで `[dependencies.name]` を指定すると、依存グラフ全体でその依存先が選ばれます。推移的な依存関係が競合する場合も、ルートに指定して解決できます。`kizu fetch` は既存の SHA-256 ピンを検証し、ピンがなければ取得したパッケージを検証してから追加します。
 
-Kizu の設計では次の仕組みを採用しません。
+## 設計の境界とプロジェクト文書
 
-- `async fn` / `await` による関数の色分け
-- Rust のような `Send` / `Sync` トレイト
-- 暗黙のメモリ確保やソースに現れないランタイム処理
+Kizu の設計には、次の 3 つの仕組みを含めていません。
 
-- [設計原則](docs/principles.md)
-- [実行できるサンプル](examples/README.md)
+- `async fn` / `await` で関数を分類する仕組み
+- Rust の `Send` / `Sync` のようなトレイト
+- ソースに現れない暗黙のメモリ確保や実行時処理
+
+- [実行可能な例](examples/README.md)
 - [形式モデルと検証](spec/README.md)
-- [コントリビューション方針](CONTRIBUTING.md)。PR と Issue を作成できるのはメンテナーです。[GitHub Discussions](https://github.com/kizu-lang/kizu/discussions) は誰でも投稿できます。
-- [コントリビューターとエージェント向けの作業ルール](AGENTS.md)
+- [コントリビューション](CONTRIBUTING.md)。PR と Issue はメンテナーが作成します。[GitHub Discussions](https://github.com/kizu-lang/kizu/discussions) は誰でも投稿できます。
+- [コントリビューターとエージェント向けの案内](AGENTS.md)
 - [MIT ライセンス](LICENSE)

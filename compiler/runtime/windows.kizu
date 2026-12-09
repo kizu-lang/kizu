@@ -17,6 +17,14 @@ fn random_bytes(data: usize, count: i64) -> bool {
 extern "c" struct LargeInteger { value: i64, }
 
 fn monotonic_millis() -> i64 {
+    return performance_clock(1000);
+}
+
+fn monotonic_nanos() -> i64 {
+    return performance_clock(1000000000);
+}
+
+fn performance_clock(units_per_second: i64) -> i64 {
     var ticks = LargeInteger { value: 0 };
     var rate = LargeInteger { value: 0 };
     if unsafe QueryPerformanceFrequency(var rate) == 0 or rate.value <= 0 or
@@ -25,7 +33,39 @@ fn monotonic_millis() -> i64 {
     }
     let count = ticks.value;
     let frequency = rate.value;
-    return (count / frequency) * 1000 + (count % frequency) * 1000 / frequency;
+    if count < 0 {
+        return 0;
+    }
+    let seconds = count / frequency;
+    let ticks_left = count % frequency;
+    let fraction = scale_clock_fraction(ticks_left, frequency, units_per_second);
+    if seconds > (max_size - fraction) / units_per_second {
+        return max_size;
+    }
+    return seconds * units_per_second + fraction;
+}
+
+fn scale_clock_fraction(ticks: i64, frequency: i64, units: i64) -> i64 {
+    if ticks <= max_size / units {
+        return ticks * units / frequency;
+    }
+    let divisor = cast<u64>(frequency);
+    let part = cast<u64>(ticks);
+    var remainder: u64 = 0;
+    var quotient: u64 = 0;
+    var bit: u64 = 0x20000000;
+    while bit != 0 {
+        remainder = remainder * 2;
+        quotient = quotient * 2 + remainder / divisor;
+        remainder = remainder % divisor;
+        if (cast<u64>(units) & bit) != 0 {
+            remainder = remainder + part;
+            quotient = quotient + remainder / divisor;
+            remainder = remainder % divisor;
+        }
+        bit = bit >> 1;
+    }
+    return cast<i64>(quotient);
 }
 
 extern "c" fn __acrt_iob_func(index: u32) -> usize
@@ -307,6 +347,7 @@ extern "c" struct StartupInfo {
     stdin_handle: usize,
     stdout_handle: usize,
     stderr_handle: usize,
+    attributes: usize,
 }
 
 extern "c" struct ProcessInformation {
@@ -411,52 +452,32 @@ fn run_child(argv: usize, argc: i64, var output: ChildOutput) -> i64 {
     if line == 0 {
         return 127;
     }
-    var startup = child_startup_info();
-    var read_end = HandlePair { value: 0 };
-    var write_end = HandlePair { value: 0 };
-    var attributes = SecurityAttributes { len: 24, descriptor: 0, inherit: 1 };
-    if unsafe CreatePipe(var read_end, var write_end, var attributes, 0) == 0 {
-        free_address(line);
+    defer free_address(line);
+    var ends = empty_child_ends();
+    let failure = child_open_ends(var ends, 2 << 2);
+    if failure != 0 {
+        child_close_ends(ends);
         return 127;
     }
-    let _ = unsafe SetHandleInformation(read_end.value, 1, 0);
-    startup.flags = 256;
-    startup.stdin_handle = unsafe GetStdHandle(0xfffffff6);
-    startup.stdout_handle = write_end.value;
-    startup.stderr_handle = unsafe GetStdHandle(0xfffffff4);
-    let process = start_child_process(line, var startup);
-    free_address(line);
-    let _ = unsafe CloseHandle(write_end.value);
-    if process != 0 {
-        drain_child(read_end.value, var output);
-    }
-    let _ = unsafe CloseHandle(read_end.value);
-    if process == 0 {
+    let child = start_child_process(0, line, 0, 0, ends);
+    child_close_process_ends(ends);
+    defer child_close_handle(ends[1].parent_end);
+    if child.process == 0 {
         return 127;
     }
-    defer close_child_process(process);
-    let status = child_process_status(process, 0xffffffff) orelse 127;
+    defer close_child_process(child.process);
+    drain_child(ends[1].parent_end, var output);
+    let status = child_process_status(child.process, 0xffffffff) orelse 127;
     return cast<i64>(cast<i32>(status));
 }
 
 fn child_startup_info() -> StartupInfo {
     return StartupInfo {
-        size: 104, reserved: 0, desktop: 0, title: 0,
+        size: 112, reserved: 0, desktop: 0, title: 0,
         position_x: 0, position_y: 0, width: 0, height: 0, chars_x: 0, chars_y: 0, fill: 0,
-        flags: 0, show_window: 0, reserved_size: 0, reserved_data: 0,
-        stdin_handle: 0, stdout_handle: 0, stderr_handle: 0
+        flags: 256, show_window: 0, reserved_size: 0, reserved_data: 0,
+        stdin_handle: 0, stdout_handle: 0, stderr_handle: 0, attributes: 0
     };
-}
-
-fn start_child_process(line: usize, var startup: StartupInfo) -> usize {
-    var child = ProcessInformation { process: 0, thread: 0, process_id: 0, thread_id: 0 };
-    let _ = unsafe fflush(standard_output());
-    let _ = unsafe fflush(standard_error());
-    if unsafe CreateProcessW(0, line, 0, 0, 1, 0, 0, 0, var startup, var child) == 0 {
-        return 0;
-    }
-    let _ = unsafe CloseHandle(child.thread);
-    return child.process;
 }
 
 fn child_process_status(process: usize, timeout: u32) -> ?i64 {

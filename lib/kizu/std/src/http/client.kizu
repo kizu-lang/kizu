@@ -163,18 +163,30 @@ pub fn (var self: Connection) receive(
     method: []u8,
     limits: std::http::Limits
 ) -> std::http::Failure!std::http::ClientResponse {
+    var response = empty_client_response(allocator);
+    errdefer response.deinit(allocator);
+    try self.receive_into(io, allocator, method, limits, var response);
+    return move response;
+}
+
+fn (var self: Connection) receive_into(
+    io: Io,
+    allocator: Allocator,
+    method: []u8,
+    limits: std::http::Limits,
+    var response: std::http::ClientResponse
+) -> std::http::Failure!void {
     if !self.finished() {
         return std::http::Error::ExchangeUnfinished;
     }
     try self.reader.reopen(allocator);
     self.reader.arm_read(io, limits.read_head_millis);
     let head_length = try self.take_head(io, allocator, limits);
-    var response = try self.parse_head(allocator, head_length, limits);
-    errdefer response.deinit(allocator);
+    try self.parse_head_into(allocator, head_length, limits, var response);
     self.reader.took(head_length);
     try self.bind_body(response, method);
     self.reader.arm_read(io, limits.read_body_millis);
-    return move response;
+    return;
 }
 
 /// finished answers whether the last answer was read to its end. A connection
@@ -213,16 +225,17 @@ fn (var self: Connection) take_head(
     return std::http::Error::Incomplete;
 }
 
-fn (var self: Connection) parse_head(
+fn (var self: Connection) parse_head_into(
     allocator: Allocator,
     head_length: i64,
-    limits: std::http::Limits
-) -> std::http::Failure!std::http::ClientResponse {
+    limits: std::http::Limits,
+    var response: std::http::ClientResponse
+) -> std::http::Failure!void {
     var head = std::string::new_alloc(allocator);
     defer head.deinit(allocator);
     try self.reader.copy_head(allocator, head_length, var head);
     let bytes = head.as_bytes();
-    return parse_response_head(allocator, bytes, limits);
+    return parse_response_head_into(allocator, bytes, limits, var response);
 }
 
 fn (var self: Connection) bind_body(
@@ -424,6 +437,24 @@ pub fn fetch_with(
     limits: std::http::Limits,
     max: i64
 ) -> std::http::Failure!std::http::ClientResponse {
+    var response = empty_client_response(allocator);
+    errdefer response.deinit(allocator);
+    try fetch_with_into(io, allocator, method, url, headers, body, roots, limits, max, var response);
+    return move response;
+}
+
+fn fetch_with_into(
+    io: Io,
+    allocator: Allocator,
+    method: []u8,
+    url: []u8,
+    headers: std::http::Headers,
+    body: []u8,
+    roots: std::array::Array<std::string::String>,
+    limits: std::http::Limits,
+    max: i64,
+    var response: std::http::ClientResponse
+) -> std::http::Failure!void {
     if !std::http::valid_field_name(method) {
         return std::http::Error::MalformedRequest;
     }
@@ -439,10 +470,8 @@ pub fn fetch_with(
     var open = try open_connection(io, allocator, parsed, address_bytes, roots, limits);
     defer open.deinit(allocator);
     try open.send_with(io, allocator, method, parsed, headers, body, limits.write_millis);
-    var response = try open.receive(io, allocator, method, limits);
-    errdefer response.deinit(allocator);
-    try open.read_body(io, allocator, var response, max);
-    return move response;
+    try open.receive_into(io, allocator, method, limits, var response);
+    return open.read_body(io, allocator, var response, max);
 }
 
 fn open_connection(
@@ -523,7 +552,14 @@ pub fn parse_response_head(
     head: []u8,
     limits: std::http::Limits
 ) -> std::http::Failure!std::http::ClientResponse {
-    var response = ClientResponse {
+    var response = empty_client_response(allocator);
+    errdefer response.deinit(allocator);
+    try parse_response_head_into(allocator, head, limits, var response);
+    return move response;
+}
+
+fn empty_client_response(allocator: Allocator) -> std::http::ClientResponse {
+    return ClientResponse {
         status: 0,
         version: std::http::Version::Http11,
         reason: std::string::new_alloc(allocator),
@@ -531,11 +567,18 @@ pub fn parse_response_head(
         body: std::string::new_alloc(allocator),
         trailers: std::http::headers_new(allocator),
     };
-    errdefer response.deinit(allocator);
+}
+
+fn parse_response_head_into(
+    allocator: Allocator,
+    head: []u8,
+    limits: std::http::Limits,
+    var response: std::http::ClientResponse
+) -> std::http::Failure!void {
     let after_line = try parse_status_line(allocator, var response, head);
     try std::http::parse_header_fields(
         allocator, var response.headers, head, after_line, limits);
-    return move response;
+    return;
 }
 
 fn parse_status_line(
@@ -594,4 +637,73 @@ fn content_length(
         return value;
     }
     return null;
+}
+
+/// Makes a one-shot GET with response storage in the caller's region.
+pub fn get_in(
+    io: Io,
+    var r: std::mem::Region,
+    url: []u8,
+    max: i64
+) -> std::http::Failure!std::http::ClientResponse {
+    let result = try fetch_in(io, var r, "GET", url, "", "", max);
+    return move result;
+}
+
+/// Makes a one-shot POST with response storage in the caller's region.
+pub fn post_in(
+    io: Io,
+    var r: std::mem::Region,
+    url: []u8,
+    content_type: []u8,
+    body: []u8,
+    max: i64
+) -> std::http::Failure!std::http::ClientResponse {
+    let result = try fetch_in(io, var r, "POST", url, content_type, body, max);
+    return move result;
+}
+
+/// Makes a one-shot HTTP request with response storage in the caller's region.
+pub fn fetch_in(
+    io: Io,
+    var r: std::mem::Region,
+    method: []u8,
+    url: []u8,
+    content_type: []u8,
+    body: []u8,
+    max: i64
+) -> std::http::Failure!std::http::ClientResponse {
+    var headers = std::http::headers_new_in(io, var r);
+    if std::mem::len(content_type) != 0 {
+        let allocator = std::mem::region_allocator(var r);
+        try headers.add(allocator, "Content-Type", content_type);
+    }
+    let roots = std::array::new<std::string::String>(var r);
+    let result = try fetch_with_in(io, var r, method, url, headers, body, roots, std::http::default_limits(), max);
+    return move result;
+}
+
+/// Makes a one-shot request with explicit limits, roots, and region storage.
+pub fn fetch_with_in(
+    io: Io,
+    var r: std::mem::Region,
+    method: []u8,
+    url: []u8,
+    headers: std::http::Headers,
+    body: []u8,
+    roots: std::array::Array<std::string::String>,
+    limits: std::http::Limits,
+    max: i64
+) -> std::http::Failure!std::http::ClientResponse {
+    var response = ClientResponse {
+        status: 0,
+        version: std::http::Version::Http11,
+        reason: std::string::new(var r),
+        headers: std::http::headers_new_in(io, var r),
+        body: std::string::new(var r),
+        trailers: std::http::headers_new_in(io, var r),
+    };
+    let allocator = std::mem::region_allocator(var r);
+    try fetch_with_into(io, allocator, method, url, headers, body, roots, limits, max, var response);
+    return move response;
 }

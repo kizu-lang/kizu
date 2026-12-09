@@ -1,0 +1,460 @@
+extern "c" fn TerminateProcess(process: usize, status: u32) -> i32
+extern "c" fn GetCurrentProcess() -> usize
+extern "c" fn DuplicateHandle(source_process: usize, source: usize, target_process: usize, var target: HandlePair, access: u32, inherit: i32, options: u32) -> i32
+extern "c" fn InitializeProcThreadAttributeList(list: usize, count: u32, flags: u32, var size: HandlePair) -> i32
+extern "c" fn UpdateProcThreadAttribute(list: usize, flags: u32, attribute: usize, value: usize, size: usize, previous: usize, returned: usize) -> i32
+extern "c" fn DeleteProcThreadAttributeList(list: usize) -> void
+extern "c" fn CompareStringOrdinal(left: usize, left_len: i32, right: usize, right_len: i32, ignore_case: i32) -> i32
+extern "c" fn PeekNamedPipe(fd: usize, buffer: usize, size: u32, count: usize, var available: WindowsInt, message_left: usize) -> i32
+extern "c" fn SetNamedPipeHandleState(fd: usize, mode: ptr<const u32>, collection: usize, timeout: usize) -> i32
+extern "c" fn WriteFile(fd: usize, buffer: usize, size: u32, var count: WindowsInt, overlapped: usize) -> i32
+struct NetChild {
+    process: usize,
+    pid: u32,
+    fds: [3]usize,
+    status: i64,
+}
+
+struct ChildEnds {
+    process_end: usize,
+    parent_end: usize,
+}
+
+fn empty_child_ends() -> [3]ChildEnds {
+    let closed = ChildEnds { process_end: 0, parent_end: 0 };
+    return [3]ChildEnds{ closed, closed, closed };
+}
+
+fn child_pointer(handle: i64) -> ptr<NetChild> {
+    return unsafe ptr_from_int<ptr<NetChild>>(cast<usize>(handle));
+}
+
+fn child_close_handle(handle: usize) -> void {
+    if handle != 0 {
+        let _ = unsafe CloseHandle(handle);
+    }
+}
+
+fn child_close_process_ends(ends: [3]ChildEnds) -> void {
+    for 0..3 |index| {
+        child_close_handle(ends[index].process_end);
+    }
+}
+
+fn child_close_ends(ends: [3]ChildEnds) -> void {
+    for 0..3 |index| {
+        child_close_handle(ends[index].process_end);
+        child_close_handle(ends[index].parent_end);
+    }
+}
+
+fn child_open_ends(var ends: [3]ChildEnds, modes: i64) -> i64 {
+    var attrs = SecurityAttributes { len: 24, descriptor: 0, inherit: 1 };
+    for 0..3 |index| {
+        let mode = (modes >> (2 * index)) & 3;
+        if mode == 2 {
+            var reader = HandlePair { value: 0 };
+            var writer = HandlePair { value: 0 };
+            if unsafe CreatePipe(var reader, var writer, var attrs, 0) == 0 {
+                return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+            }
+            ends[index] = if index == 0 {
+                ChildEnds { process_end: reader.value, parent_end: writer.value }
+            } else {
+                ChildEnds { process_end: writer.value, parent_end: reader.value }
+            };
+            if unsafe SetHandleInformation(ends[index].parent_end, 1, 0) == 0 {
+                return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+            }
+            if index == 0 {
+                var nonblocking = [1]u32{ 1 };
+                let mode_view = nonblocking.as_slice();
+                if unsafe SetNamedPipeHandleState(writer.value, ptr_of(mode_view), 0, 0) == 0 {
+                    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+                }
+            }
+        } else {
+            let inherited = if mode == 0 { unsafe GetStdHandle(cast<u32>(0xfffffff6 - index)) } else { cast<usize>(0) };
+            if inherited == 0 or inherited == cast<usize>(0) - 1 {
+                var nul = [4]u16{ 78, 85, 76, 0 };
+                let nul_view = nul.as_slice();
+                let access: u32 = if index == 0 { 0x80000000 } else { 0x40000000 };
+                let handle = unsafe CreateFileW(
+                    unsafe int_from_ptr<usize>(ptr_of(nul_view)), access, 3, 0, 3, 0, 0);
+                if handle == cast<usize>(0) - 1 {
+                    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+                }
+                ends[index].process_end = handle;
+                if unsafe SetHandleInformation(handle, 1, 1) == 0 {
+                    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+                }
+            } else {
+                let process = unsafe GetCurrentProcess();
+                var duplicate = HandlePair { value: 0 };
+                if unsafe DuplicateHandle(process, inherited, process, var duplicate, 0, 1, 2) == 0 {
+                    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+                }
+                ends[index].process_end = duplicate.value;
+            }
+        }
+    }
+    return 0;
+}
+
+fn start_child_process(application: usize, line: usize, environment: usize, directory: usize, ends: [3]ChildEnds) -> ProcessInformation {
+    var child = ProcessInformation { process: 0, thread: 0, process_id: 0, thread_id: 0 };
+    var size = HandlePair { value: 0 };
+    let _ = unsafe InitializeProcThreadAttributeList(0, 1, 0, var size);
+    if size.value == 0 {
+        return child;
+    }
+    let attributes = unsafe calloc(1, size.value);
+    if attributes == 0 {
+        return child;
+    }
+    defer free_address(attributes);
+    if unsafe InitializeProcThreadAttributeList(attributes, 1, 0, var size) == 0 {
+        return child;
+    }
+    defer unsafe DeleteProcThreadAttributeList(attributes);
+    var handles = [3]usize{ ends[0].process_end, ends[1].process_end, ends[2].process_end };
+    let handles_view = handles.as_slice();
+    let list = unsafe int_from_ptr<usize>(ptr_of(handles_view));
+    if unsafe UpdateProcThreadAttribute(attributes, 0, 0x20002, list, 24, 0, 0) == 0 {
+        return child;
+    }
+    var startup = child_startup_info();
+    startup.stdin_handle = handles[0];
+    startup.stdout_handle = handles[1];
+    startup.stderr_handle = handles[2];
+    startup.attributes = attributes;
+    let _ = unsafe fflush(standard_output());
+    let _ = unsafe fflush(standard_error());
+    if unsafe CreateProcessW(application, line, 0, 0, 1, 0x80400, environment, directory, var startup, var child) != 0 {
+        child_close_handle(child.thread);
+    }
+    return child;
+}
+
+fn child_env_name_length(entry: usize) -> i32 {
+    var length = if wide_at(entry) == 61 { 1 } else { 0 };
+    while true {
+        let unit = wide_at(entry + cast<usize>(length) * 2);
+        if unit == 0 or unit == 61 {
+            break;
+        }
+        length = length + 1;
+    }
+    return cast<i32>(length);
+}
+
+fn child_free_inherited_environment(environment: usize) -> void {
+    let _ = unsafe FreeEnvironmentStringsW(environment);
+}
+
+fn child_build_environment(env: RuntimeSlice) -> usize {
+    if env.len > 2147483647 {
+        return 0;
+    }
+    let inherited = unsafe GetEnvironmentStringsW();
+    if inherited == 0 {
+        return 0;
+    }
+    defer child_free_inherited_environment(inherited);
+    let count = unsafe MultiByteToWideChar(65001, 8, env.data, cast<i32>(env.len), 0, 0);
+    if count <= 0 {
+        return 0;
+    }
+    let overrides = unsafe calloc(cast<usize>(count) + 1, 2);
+    if overrides == 0 {
+        return 0;
+    }
+    defer free_address(overrides);
+    if unsafe MultiByteToWideChar(65001, 8, env.data, cast<i32>(env.len), overrides, count) != count {
+        return 0;
+    }
+    var end = inherited;
+    var entries = 0;
+    while wide_at(end) != 0 {
+        end = end + (unsafe wcslen(end) + 1) * 2;
+        entries = entries + 1;
+    }
+    let table = unsafe calloc(cast<usize>(entries + child_count_strings(env)), 8);
+    if table == 0 {
+        return 0;
+    }
+    defer free_address(table);
+    var cursor = inherited;
+    for 0..entries |index| {
+        unsafe child_table_slot(table, index).* = cursor;
+        cursor = cursor + (unsafe wcslen(cursor) + 1) * 2;
+    }
+    cursor = overrides;
+    while wide_at(cursor) != 0 {
+        let name_length = child_env_name_length(cursor);
+        var index = 0;
+        var order: i32 = 1;
+        while index < entries {
+            let entry = unsafe child_table_slot(table, index).*;
+            order = unsafe CompareStringOrdinal(entry, child_env_name_length(entry), cursor, name_length, 1);
+            if order != 1 {
+                break;
+            }
+            index = index + 1;
+        }
+        if order != 2 {
+            var slot = entries;
+            while slot > index {
+                unsafe child_table_slot(table, slot).* = unsafe child_table_slot(table, slot - 1).*;
+                slot = slot - 1;
+            }
+            entries = entries + 1;
+        }
+        unsafe child_table_slot(table, index).* = cursor;
+        cursor = cursor + (unsafe wcslen(cursor) + 1) * 2;
+    }
+    let block = unsafe calloc((end - inherited) / 2 + cast<usize>(count) + 1, 2);
+    if block == 0 {
+        return 0;
+    }
+    cursor = block;
+    for 0..entries |index| {
+        let entry = unsafe child_table_slot(table, index).*;
+        let bytes = (unsafe wcslen(entry) + 1) * 2;
+        copy_bytes(cursor, entry, cast<i64>(bytes));
+        cursor = cursor + bytes;
+    }
+    return block;
+}
+
+fn child_relative_program(program: RuntimeSlice) -> bool {
+    let first = child_byte(program, 0);
+    if first == '/' or first == '\\' or child_byte(program, 1) == ':' {
+        return false;
+    }
+    var index = 0;
+    while child_byte(program, index) != 0 {
+        let unit = child_byte(program, index);
+        if unit == '/' or unit == '\\' {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn child_application(directory: usize, program: usize) -> usize {
+    let wide = wide_from_utf8(program);
+    if wide == 0 {
+        return 0;
+    }
+    defer free_address(wide);
+    let directory_bytes = unsafe wcslen(directory) * 2;
+    let program_bytes = unsafe wcslen(wide) * 2;
+    var has_extension = false;
+    for 0..cast<i64>(program_bytes / 2) |index| {
+        let unit = wide_at(wide + cast<usize>(index) * 2);
+        if unit == 46 {
+            has_extension = true;
+        } else if unit == 47 or unit == 92 {
+            has_extension = false;
+        }
+    }
+    let path = unsafe calloc(directory_bytes + program_bytes + 12, 1);
+    if path == 0 {
+        return 0;
+    }
+    copy_bytes(path, directory, cast<i64>(directory_bytes));
+    let name = write_wide(path + directory_bytes, 92);
+    copy_bytes(name, wide, cast<i64>(program_bytes));
+    if !has_extension {
+        let suffix = name + program_bytes;
+        let _ = write_wide(write_wide(write_wide(write_wide(suffix, 46), 101), 120), 101);
+    }
+    return path;
+}
+
+fn child_spawn(argv: RuntimeSlice, modes: i64, env: RuntimeSlice, dir: RuntimeSlice) -> NetResult {
+    if argv.len < 2 or child_byte(argv, 0) == 0 or child_byte(argv, argv.len - 1) != 0 or
+        (env.len > 0 and child_byte(env, env.len - 1) != 0) {
+        return net_error(KIZU_ERR_STD_NET_ERROR_INVALID_LENGTH);
+    }
+    let count = child_count_strings(argv);
+    let table = child_build_argv(argv.data, count);
+    if table == 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    defer free_address(table);
+    let line = child_command_line(table, count);
+    if line == 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    defer free_address(line);
+    let directory_text = if dir.len > 0 { c_string(dir) } else { cast<usize>(0) };
+    defer free_address(directory_text);
+    let directory = if directory_text != 0 { wide_from_utf8(directory_text) } else { cast<usize>(0) };
+    defer free_address(directory);
+    let environment = if env.len > 0 { child_build_environment(env) } else { cast<usize>(0) };
+    defer free_address(environment);
+    if (dir.len > 0 and directory == 0) or (env.len > 0 and environment == 0) {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    let resolve = directory != 0 and child_relative_program(argv);
+    let application = if resolve { child_application(directory, argv.data) } else { cast<usize>(0) };
+    defer free_address(application);
+    if resolve and application == 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    let handle = cast<i64>(unsafe calloc(1, 48));
+    if handle == 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    var ends = empty_child_ends();
+    let failure = child_open_ends(var ends, modes);
+    if failure != 0 {
+        child_close_ends(ends);
+        free_address(cast<usize>(handle));
+        return net_error(failure);
+    }
+    let child = start_child_process(application, line, environment, directory, ends);
+    child_close_process_ends(ends);
+    let state = child_pointer(handle);
+    unsafe state.*.process = child.process;
+    unsafe state.*.pid = child.process_id;
+    unsafe state.*.status = 127;
+    for 0..3 |index| {
+        unsafe state.*.fds[index] = ends[index].parent_end;
+    }
+    return net_ok(handle);
+}
+
+fn child_id(handle: i64) -> i64 {
+    return cast<i64>(unsafe child_pointer(handle).*.pid);
+}
+
+fn child_fd(handle: i64, stream: i64) -> i64 {
+    let fd = unsafe child_pointer(handle).*.fds[stream];
+    return if fd == 0 { -1 } else { cast<i64>(fd) };
+}
+
+fn child_close_fd(handle: i64, stream: i64) -> void {
+    let state = child_pointer(handle);
+    child_close_handle(unsafe state.*.fds[stream]);
+    unsafe state.*.fds[stream] = 0;
+}
+
+fn child_wait(handle: i64, block: bool) -> NetResult {
+    let state = child_pointer(handle);
+    let process = unsafe state.*.process;
+    if process == 0 {
+        return net_ok(unsafe state.*.status);
+    }
+    let timeout: u32 = if block { 0xffffffff } else { 0 };
+    let status = child_process_status(process, timeout) orelse
+        return net_error(KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED);
+    if status >= 0 {
+        unsafe state.*.status = status;
+        unsafe state.*.process = 0;
+        close_child_process(process);
+    }
+    return net_ok(status);
+}
+
+fn child_kill(handle: i64) -> i64 {
+    let process = unsafe child_pointer(handle).*.process;
+    if process == 0 or unsafe TerminateProcess(process, 137) != 0 {
+        return 0;
+    }
+    let result = child_wait(handle, false);
+    if result.error == 0 and result.value >= 0 {
+        return 0;
+    }
+    return KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED;
+}
+
+fn child_close(handle: i64) -> void {
+    for 0..3 |stream| {
+        child_close_fd(handle, stream);
+    }
+    if child_kill(handle) == 0 {
+        let _ = child_wait(handle, true);
+    }
+    child_close_handle(unsafe child_pointer(handle).*.process);
+    free_address(cast<usize>(handle));
+}
+
+fn child_pipe_end(error: u32) -> bool {
+    return error == 109 or error == 232 or error == 233;
+}
+
+fn child_pipe_read(io: usize, allocator: usize, fd: i64, dst: usize, max: i64, timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    if max <= 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_INVALID_LENGTH);
+    }
+    if fd < 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_CLOSED);
+    }
+    let handle = cast<usize>(fd);
+    var want = if max < net_chunk { max } else { net_chunk };
+    if timeout == 0 {
+        var available = WindowsInt { value: 0 };
+        if unsafe PeekNamedPipe(handle, 0, 0, 0, var available, 0) == 0 {
+            return if child_pipe_end(unsafe GetLastError()) { net_ok(0) } else {
+                net_error(KIZU_ERR_STD_NET_ERROR_READ_FAILED)
+            };
+        }
+        let ready = cast<i64>(cast<u32>(available.value));
+        if ready == 0 {
+            return net_error(KIZU_ERR_STD_NET_ERROR_TIMED_OUT);
+        }
+        if ready < want {
+            want = ready;
+        }
+    }
+    let array = unsafe ptr_from_int<ptr<ArrayHeader>>(dst);
+    let length = unsafe array.*.len;
+    if want > max_size - length or !kizu_array_reserve_storage(allocator, array, length + want, 1) {
+        return net_error(KIZU_ERR_STD_NET_ERROR_OUT_OF_MEMORY);
+    }
+    var count = WindowsInt { value: 0 };
+    let address = unsafe array.*.data + cast<usize>(length);
+    if unsafe ReadFile(handle, address, cast<u32>(want), var count, 0) == 0 {
+        return if child_pipe_end(unsafe GetLastError()) { net_ok(0) } else {
+            net_error(KIZU_ERR_STD_NET_ERROR_READ_FAILED)
+        };
+    }
+    let read = cast<i64>(count.value);
+    unsafe array.*.len = length + read;
+    return net_ok(read);
+}
+
+fn child_pipe_write(io: usize, fd: i64, bytes: RuntimeSlice, all: bool, _timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    if fd < 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_CLOSED);
+    }
+    var sent = 0;
+    while sent < bytes.len {
+        let left = bytes.len - sent;
+        let want = if left < net_chunk { left } else { net_chunk };
+        var count = WindowsInt { value: 0 };
+        if unsafe WriteFile(cast<usize>(fd), bytes.data + cast<usize>(sent), cast<u32>(want), var count, 0) == 0 {
+            return if child_pipe_end(unsafe GetLastError()) { net_error(KIZU_ERR_STD_NET_ERROR_CLOSED) } else {
+                net_error(KIZU_ERR_STD_NET_ERROR_WRITE_FAILED)
+            };
+        }
+        sent = sent + cast<i64>(count.value);
+        if !all {
+            break;
+        }
+        if count.value == 0 {
+            unsafe Sleep(1);
+        }
+    }
+    return net_ok(sent);
+}
