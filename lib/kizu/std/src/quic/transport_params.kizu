@@ -1,0 +1,188 @@
+pub error ParameterFailure = Error or std::mem::Error;
+
+pub struct TransportParameters {
+    pub max_idle_timeout: VarInt,
+    pub max_udp_payload_size: MaxUdpPayloadSize,
+    pub initial_max_data: VarInt,
+    pub initial_max_stream_data_bidi_local: VarInt,
+    pub initial_max_stream_data_bidi_remote: VarInt,
+    pub initial_max_stream_data_uni: VarInt,
+    pub initial_max_streams_bidi: VarInt,
+    pub initial_max_streams_uni: VarInt,
+    pub ack_delay_exponent: AckDelayExponent,
+    pub max_ack_delay: VarInt,
+    pub active_connection_id_limit: VarInt,
+    pub original_destination_connection_id: OptionalConnectionId,
+    pub initial_source_connection_id: OptionalConnectionId,
+    pub retry_source_connection_id: OptionalConnectionId,
+    pub stateless_reset_token: ?[16]u8,
+    pub disable_active_migration: bool,
+}
+
+pub fn default_transport_parameters() -> TransportParameters {
+    return TransportParameters {
+        max_idle_timeout: 0,
+        max_udp_payload_size: 65527,
+        initial_max_data: 0,
+        initial_max_stream_data_bidi_local: 0,
+        initial_max_stream_data_bidi_remote: 0,
+        initial_max_stream_data_uni: 0,
+        initial_max_streams_bidi: 0,
+        initial_max_streams_uni: 0,
+        ack_delay_exponent: 3,
+        max_ack_delay: 25,
+        active_connection_id_limit: 2,
+        original_destination_connection_id: OptionalConnectionId::Absent,
+        initial_source_connection_id: OptionalConnectionId::Absent,
+        retry_source_connection_id: OptionalConnectionId::Absent,
+        stateless_reset_token: null,
+        disable_active_migration: true,
+    };
+}
+
+pub fn decode_transport_parameters(allocator: Allocator, data: []u8, sender: std::tls::Role) -> ParameterFailure!TransportParameters {
+    var params = default_transport_parameters();
+    params.disable_active_migration = false;
+    let end = std::mem::len(data);
+    if end > 65535 { return Error::TransportParameter; }
+    var seen = std::map::new_alloc<u64, bool>(allocator);
+    defer seen.deinit(allocator);
+    var cursor: i64 = 0;
+    while cursor < end {
+        let id = try parameter_varint(data[cursor..end]);
+        cursor = cursor + id.length;
+        let length = try parameter_varint(data[cursor..end]);
+        cursor = cursor + length.length;
+        let size = cast<i64>(length.value);
+        if size > end - cursor { return Error::TransportParameter; }
+        let number = cast<u64>(id.value);
+        if seen.contains(number) { return Error::TransportParameter; }
+        let _ = try seen.put_alloc(allocator, number, true);
+        let value = data[cursor..cursor + size];
+        try apply_parameter(var params, number, value, sender);
+        cursor = cursor + size;
+    }
+    try validate_parameters(params, sender);
+    return params;
+}
+
+fn apply_parameter(var params: TransportParameters, number: u64, value: []u8, sender: std::tls::Role) -> Error!void {
+    if sender == std::tls::Role::Client and (number == 0 or number == 2 or number == 13 or number == 16) {
+        return Error::TransportParameter;
+    }
+    let size = std::mem::len(value);
+    match number {
+        0 => {
+            if size > 20 { return Error::TransportParameter; }
+            params.original_destination_connection_id = OptionalConnectionId::Present(try connection_id(value));
+        },
+        15 => {
+            if size > 20 { return Error::TransportParameter; }
+            params.initial_source_connection_id = OptionalConnectionId::Present(try connection_id(value));
+        },
+        16 => {
+            if size > 20 { return Error::TransportParameter; }
+            params.retry_source_connection_id = OptionalConnectionId::Present(try connection_id(value));
+        },
+        2 => {
+            if size != 16 { return Error::TransportParameter; }
+            var token = [16]u8{};
+            copy_bytes(value, var token.as_mut_bytes());
+            params.stateless_reset_token = token;
+        },
+        12 => {
+            if size != 0 { return Error::TransportParameter; }
+            params.disable_active_migration = true;
+        },
+        _ => {
+            if number > 14 or number == 13 { return; }
+            let encoded = try parameter_varint(value);
+            if encoded.length != size { return Error::TransportParameter; }
+            let raw = cast<u64>(encoded.value);
+            match number {
+                1 => { params.max_idle_timeout = encoded.value; },
+                3 => {
+                    if raw > 65527 { return Error::TransportParameter; }
+                    params.max_udp_payload_size = MaxUdpPayloadSize::try_from(cast<u16>(raw)) orelse return Error::TransportParameter;
+                },
+                4 => { params.initial_max_data = encoded.value; },
+                5 => { params.initial_max_stream_data_bidi_local = encoded.value; },
+                6 => { params.initial_max_stream_data_bidi_remote = encoded.value; },
+                7 => { params.initial_max_stream_data_uni = encoded.value; },
+                8 => { params.initial_max_streams_bidi = encoded.value; },
+                9 => { params.initial_max_streams_uni = encoded.value; },
+                10 => {
+                    if raw > 20 { return Error::TransportParameter; }
+                    params.ack_delay_exponent = AckDelayExponent::try_from(cast<u8>(raw)) orelse return Error::TransportParameter;
+                },
+                11 => { params.max_ack_delay = encoded.value; },
+                14 => { params.active_connection_id_limit = encoded.value; },
+                _ => {},
+            }
+        },
+    }
+    return;
+}
+
+fn validate_parameters(params: TransportParameters, sender: std::tls::Role) -> Error!void {
+    if cast<u64>(params.max_ack_delay) >= 16384 or cast<u64>(params.active_connection_id_limit) < 2 or cast<u64>(params.initial_max_streams_bidi) > 0x1000000000000000 or cast<u64>(params.initial_max_streams_uni) > 0x1000000000000000 {
+        return Error::TransportParameter;
+    }
+    if sender == std::tls::Role::Client and (params.original_destination_connection_id.value() != null or params.stateless_reset_token != null or params.retry_source_connection_id.value() != null) {
+        return Error::TransportParameter;
+    }
+    return;
+}
+
+pub fn encode_transport_parameters(params: TransportParameters, sender: std::tls::Role, var out: []u8) -> Error!i64 {
+    try validate_parameters(params, sender);
+    var cursor: i64 = 0;
+    let end = std::mem::len(out);
+    cursor = cursor + try write_integer_parameter(1, params.max_idle_timeout, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(3, VarInt::try_from(cast<u64>(params.max_udp_payload_size)) orelse return Error::TransportParameter, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(4, params.initial_max_data, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(5, params.initial_max_stream_data_bidi_local, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(6, params.initial_max_stream_data_bidi_remote, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(7, params.initial_max_stream_data_uni, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(8, params.initial_max_streams_bidi, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(9, params.initial_max_streams_uni, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(10, VarInt::try_from(cast<u64>(params.ack_delay_exponent)) orelse return Error::TransportParameter, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(11, params.max_ack_delay, var out[cursor..end]);
+    cursor = cursor + try write_integer_parameter(14, params.active_connection_id_limit, var out[cursor..end]);
+    if params.original_destination_connection_id.value() |cid| {
+        cursor = cursor + try write_parameter(0, cid.as_slice(), var out[cursor..end]);
+    }
+    if params.initial_source_connection_id.value() |cid| {
+        cursor = cursor + try write_parameter(15, cid.as_slice(), var out[cursor..end]);
+    }
+    if params.retry_source_connection_id.value() |cid| {
+        cursor = cursor + try write_parameter(16, cid.as_slice(), var out[cursor..end]);
+    }
+    if params.stateless_reset_token |token| {
+        cursor = cursor + try write_parameter(2, token.as_bytes(), var out[cursor..end]);
+    }
+    cursor = cursor + try write_parameter(12, "", var out[cursor..end]);
+    return cursor;
+}
+
+fn write_integer_parameter(id: VarInt, value: VarInt, var out: []u8) -> Error!i64 {
+    var wire = [8]u8{};
+    let length = try encode_varint(value, var wire.as_mut_bytes());
+    let bytes = wire.as_bytes();
+    return write_parameter(id, bytes[0..length], var out);
+}
+
+fn write_parameter(id: VarInt, value: []u8, var out: []u8) -> Error!i64 {
+    let size = std::mem::len(value);
+    let end = std::mem::len(out);
+    let start = try encode_varint(id, var out);
+    let length = VarInt::try_from(cast<u64>(size)) orelse return Error::TransportParameter;
+    let cursor = start + try encode_varint(length, var out[start..end]);
+    if size > end - cursor { return Error::BufferTooSmall; }
+    copy_bytes(value, var out[cursor..cursor + size]);
+    return cursor + size;
+}
+
+fn parameter_varint(bytes: []u8) -> Error!DecodedInt {
+    return decode_varint(bytes) catch return Error::TransportParameter;
+}
