@@ -21,9 +21,12 @@ WASI_UNSUPPORTED = {
     b"extern `c`",
     b"std::coro",
     b"std::net",
+    b"std::process::run",
     b"std::process::spawn_output8_alloc",
     b"std::process::spawn_wait8",
     b"std::thread",
+    b"std::time::monotonic_millis",
+    b"std::time::unix_millis",
 }
 TARGET_SPECIFIC = {
     Path("examples/else_if.kizu"): "prints the compile-time target",

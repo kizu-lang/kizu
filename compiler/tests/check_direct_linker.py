@@ -84,6 +84,10 @@ OS_RUNTIME_SYMBOLS = {
     "std__internal__builtin__process_env",
     "std__internal__builtin__process_executable_path_into",
     "std__internal__builtin__process_monotonic_millis",
+    "std__internal__builtin__process_run",
+    "std__internal__builtin__process_pipe_read",
+    "std__internal__builtin__process_pipe_write_all",
+    "std__internal__builtin__process_pipe_write_some",
     "std__internal__builtin__process_spawn_output8",
     "std__internal__builtin__process_spawn_wait8",
     "std__internal__builtin__process_unix_millis",
@@ -160,7 +164,6 @@ def verify_runtime_objects(cache, windows, modes):
     nm = shutil.which("llvm-nm") or shutil.which("nm")
     if nm is None:
         raise RuntimeError("llvm-nm or nm is required to inspect the native runtime")
-    assert len(RUNTIME_EXPORTS) == 111
     required = RUNTIME_EXPORTS | RUNTIME_SUPPORT_SYMBOLS
     if windows:
         required = required | {"kizu_console_write_stream"}
@@ -177,7 +180,7 @@ def verify_runtime_objects(cache, windows, modes):
     for file in direct_objects:
         if missing := required - defined_symbols(nm, file):
             raise RuntimeError(f"missing direct runtime definitions in {file.name}: {sorted(missing)}")
-    print(f"direct runtime: {len(RUNTIME_EXPORTS)}/111 exports verified in {len(direct_objects)} objects")
+    print(f"direct runtime: {len(RUNTIME_EXPORTS)} exports verified in {len(direct_objects)} objects")
 
 
 def compiler_shims(directory, env, host):

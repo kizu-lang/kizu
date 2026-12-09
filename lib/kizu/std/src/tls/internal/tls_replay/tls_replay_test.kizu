@@ -9,41 +9,15 @@ import std::mem;
 import std::net;
 import std::string;
 import std::testing;
-import std::tls;
-
-// std::tls against another implementation, without that implementation
-// running. Each fixture under examples/fixtures/tls/ is one connection between
-// a Kizu program and node's TLS, recorded once by
-// scripts/record-tls-fixtures/record.mjs (`nix develop -c just tls-fixtures`):
-// every record each side sent, in order, `>` for Kizu's and `<` for node's.
-// The fixture's `# peer:` says which node and OpenSSL wrote the other side.
-//
-// A replay runs the Kizu side again, with the fixture's seed, against a
-// replayer that writes node's records and reads Kizu's. What Kizu sends must
-// be what it sent then, byte for byte: those are bytes node accepted, so the
-// same bytes are bytes node accepts. What node sent is sealed under keys only
-// that handshake had, so Kizu taking it again is Kizu checking node's
-// records, signature and Finished included. The one exception is the https
-// client's request, whose Host field has the port the client dialled: those
-// records are opened with the client's traffic secret, which node logged,
-// and compared with the recorded port put back to this run's.
-//
-// Each fixture is replayed twice in a row. A connection whose bytes depend on
-// anything but the seed -- a draw from the host's source, the clock -- would
-// fail the second time if not the first.
+import std::time;
 
 error Broken {
     Malformed,
     Digest,
 }
 
-error Failure = Broken or http::Failure or tls::Failure or x509::Failure or fs::Error or io::Error or mem::Error;
+error Failure = Broken or http::Failure or std::tls::Failure or x509::Failure or fs::Error or io::Error or mem::Error;
 
-// --- the fixtures ---------------------------------------------------------
-
-// A Line is one record of a trace: who sent it, where its bytes are in
-// `Trace.records`, which line of the file it was, and where its note is in
-// `Trace.text`.
 struct Line {
     kizu: bool,
     start: i64,
@@ -53,8 +27,6 @@ struct Line {
     note_end: i64,
 }
 
-// A Trace is one fixture read and checked: its digest matches, every line
-// is a record whose header gives its own length.
 struct Trace {
     name: string::String,
     text: string::String,
@@ -62,10 +34,8 @@ struct Trace {
     lines: array::Array<Line>,
     seed: string::String,
     peer: string::String,
-    // CLIENT_TRAFFIC_SECRET_0 from node's keylog, read for `# port:` only.
     secret: string::String,
-    suite: tls::CipherSuite,
-    // The port the Kizu client dialled when it was recorded, or -1.
+    suite: std::tls::CipherSuite,
     port: i64,
 }
 
@@ -120,7 +90,6 @@ fn hex_value(byte: u8) -> i64 {
     return -1;
 }
 
-// append_unhex appends the bytes `hex` spells, two lowercase digits each.
 fn append_unhex(allocator: Allocator, hex: []u8, var out: string::String) -> Failure!void {
     let length = mem::len(hex);
     if length % 2 != 0 {
@@ -164,13 +133,12 @@ fn number_of(text: []u8) -> Failure!i64 {
     return value;
 }
 
-// A Header is what the lines starting with `#` said.
 struct Header {
     seed: string::String,
     peer: string::String,
     secret: string::String,
     digest: string::String,
-    suite: tls::CipherSuite,
+    suite: std::tls::CipherSuite,
     port: i64,
     named: bool,
 }
@@ -194,7 +162,7 @@ fn read_header_line(allocator: Allocator, name: []u8, line: []u8, var header: He
     } else if starts_with(line, "# suite: ") {
         let suite = line[9..length];
         if mem::equal_bytes(suite, "TLS_CHACHA20_POLY1305_SHA256") {
-            header.suite = tls::CipherSuite::Chacha20Poly1305Sha256;
+            header.suite = std::tls::CipherSuite::Chacha20Poly1305Sha256;
         } else if !mem::equal_bytes(suite, "TLS_AES_128_GCM_SHA256") {
             return Broken::Malformed;
         }
@@ -208,8 +176,6 @@ fn read_header_line(allocator: Allocator, name: []u8, line: []u8, var header: He
     return;
 }
 
-// read_record_line reads `> 16030300b2...  ; note` into `records` and
-// `lines`. The record's header must give the length the hex has.
 fn read_record_line(
     allocator: Allocator,
     text: []u8,
@@ -252,9 +218,6 @@ fn read_record_line(
     return;
 }
 
-// read_trace reads examples/fixtures/tls/<name>.trace and checks it: the
-// `# sha256:` line is the SHA-256 of the file without that line, and every
-// record line is whole.
 fn read_trace(allocator: Allocator, name: []u8) -> Failure!Trace {
     let text = try read_fixture(allocator, name, ".trace");
     defer text.deinit(allocator);
@@ -263,7 +226,7 @@ fn read_trace(allocator: Allocator, name: []u8) -> Failure!Trace {
         peer: string::new_alloc(allocator),
         secret: string::new_alloc(allocator),
         digest: string::new_alloc(allocator),
-        suite: tls::CipherSuite::Aes128GcmSha256,
+        suite: std::tls::CipherSuite::Aes128GcmSha256,
         port: -1,
         named: false,
     };
@@ -367,24 +330,16 @@ fn loopback(allocator: Allocator, port: i64) -> mem::Error!string::String {
     return move out;
 }
 
-// in_a_while is a deadline no replay comes near; reaching it is a hang
-// reported as a failure rather than a test that never ends.
-fn in_a_while() -> i64 {
-    return net::deadline_in_millis(20000);
+fn in_a_while() -> time::Instant {
+    return time::after(io::blocking(), time::millis(20000));
 }
 
-// --- the replayer -----------------------------------------------------------
-
-// A Replay is the replayer's side of one fixture: it writes node's records
-// and reads Kizu's, and says in `failure` where they parted, if they did.
 struct Replay {
     trace: Trace,
-    // This run's port, which the https client's request names.
     port: i64,
     progress: Progress,
 }
 
-// Progress is how far a replay got: the lines done, and what went wrong.
 struct Progress {
     lines_done: i64,
     failure: string::String,
@@ -409,8 +364,6 @@ fn replay_new(allocator: Allocator, move trace: Trace) -> Replay {
     };
 }
 
-// first_apart is the first offset where `a` and `b` differ, or the
-// shorter one's length when one begins the other.
 fn first_apart(a: []u8, b: []u8) -> i64 {
     var at = 0;
     while at < mem::len(a) and at < mem::len(b) and a[at] == b[at] {
@@ -426,8 +379,6 @@ fn at_most_32(length: i64) -> i64 {
     return 32;
 }
 
-// note_parting writes where Kizu and the fixture parted: the fixture, the
-// line, its direction and note, and the first 32 bytes of each side.
 fn note_parting(
     allocator: Allocator,
     trace: Trace,
@@ -469,8 +420,6 @@ fn note_parting(
     return;
 }
 
-// fill reads from `stream` until `pending` holds `want` bytes past `at`,
-// and answers false when Kizu closed first.
 fn fill(
     handle: Io,
     allocator: Allocator,
@@ -488,16 +437,15 @@ fn fill(
     return true;
 }
 
-// open_client_record opens what the client sealed under its traffic secret.
 fn open_client_record(
     allocator: Allocator,
     trace: Trace,
     sequence: i64,
     record: []u8,
     var out: string::String
-) -> tls::Failure!u8 {
+) -> std::tls::Failure!u8 {
     let secret = trace.secret.as_bytes();
-    if trace.suite == tls::CipherSuite::Aes128GcmSha256 {
+    if trace.suite == std::tls::CipherSuite::Aes128GcmSha256 {
         var key = [16]u8{};
         var key_view = key.as_mut_bytes();
         return open_under(allocator, trace.suite, secret, var key_view, sequence, record, var out);
@@ -507,31 +455,25 @@ fn open_client_record(
     return open_under(allocator, trace.suite, secret, var key_view, sequence, record, var out);
 }
 
-// open_under opens `record` under the key and IV `secret` gives, the key
-// as long as `key` is.
 fn open_under(
     allocator: Allocator,
-    suite: tls::CipherSuite,
+    suite: std::tls::CipherSuite,
     secret: []u8,
     var key: []u8,
     sequence: i64,
     record: []u8,
     var out: string::String
-) -> tls::Failure!u8 {
+) -> std::tls::Failure!u8 {
     var iv = [12]u8{};
     {
         var iv_view = iv.as_mut_bytes();
-        tls::traffic_key(secret, var key, var iv_view);
+        std::tls::internal::traffic_key(secret, var key, var iv_view);
     }
     let iv_bytes = iv.as_bytes();
     let key_bytes = key[0..mem::len(key)];
-    return tls::open_record(allocator, suite, key_bytes, iv_bytes, sequence, record, var out);
+    return std::tls::internal::open_record(allocator, suite, key_bytes, iv_bytes, sequence, record, var out);
 }
 
-// same_request says whether the client record `got` is the recorded `want`
-// once the recorded port in it is this run's: both opened under the client's
-// traffic secret at `sequence`, the first ":<port>" of the recorded plaintext
-// replaced.
 fn same_request(
     allocator: Allocator,
     trace: Trace,
@@ -580,11 +522,6 @@ fn same_request(
     return replaced and mem::equal_bytes(expected_bytes, sent_bytes);
 }
 
-// replay_over runs the trace over `stream`: node's records written, Kizu's
-// read one record at a time and compared. Then it closes its side and reads
-// until Kizu closes, which must come with no more bytes. With `fed`, node's
-// records are already on the stream (`feed`) and its side is already as
-// closed as it is going to be, so only Kizu's are read.
 fn replay_over(
     handle: Io,
     allocator: Allocator,
@@ -598,8 +535,7 @@ fn replay_over(
     var pending = string::new_alloc(allocator);
     defer pending.deinit(allocator);
     var at = 0;
-    // Kizu's sealed records so far. The first is its Finished; the client's
-    // application data after it counts from sequence 0.
+
     var sealed = 0;
     let records = trace.records.as_bytes();
     let count = trace.lines.len();
@@ -630,12 +566,12 @@ fn replay_over(
         }
         let bytes = pending.as_bytes();
         let got = bytes[at..at + 5 + length];
-        if want[0] == tls::content_application_data() {
+        if want[0] == std::tls::internal::content_application_data() {
             sealed = sealed + 1;
         }
         if !mem::equal_bytes(want, got) {
             var same = false;
-            if trace.port >= 0 and want[0] == tls::content_application_data() and sealed >= 2 {
+            if trace.port >= 0 and want[0] == std::tls::internal::content_application_data() and sealed >= 2 {
                 same = try same_request(allocator, trace, port, sealed - 2, want, got);
             }
             if !same {
@@ -649,9 +585,7 @@ fn replay_over(
     if !fed {
         stream.close_write();
     }
-    // Kizu's close is the end of what it sent. A Kizu end that gave up on the
-    // handshake closes with node's later records unread, and the kernel says
-    // so with a reset instead of an orderly end.
+
     while true {
         if stream.read_into(handle, allocator, var pending, 65536) |got| {
             if got == 0 {
@@ -673,10 +607,6 @@ fn replay_over(
     return;
 }
 
-// feed_runs writes node's records of `trace` from line `from` on, without
-// waiting for Kizu's, for a Kizu end run after them on this thread. It writes
-// `runs` runs -- a run is what node sent before it waited for Kizu again --
-// and answers the line it stopped at.
 fn feed_runs(handle: Io, var stream: net::TcpStream, trace: Trace, from: i64, runs: i64) -> Failure!i64 {
     let records = trace.records.as_bytes();
     var at = from;
@@ -715,7 +645,6 @@ fn feed_runs_at(
     return Broken::Malformed;
 }
 
-// note_failure records that the replayer's own connection failed.
 fn note_failure(allocator: Allocator, trace: Trace, var progress: Progress) -> void {
     if progress.failure.len() > 0 {
         return;
@@ -728,8 +657,6 @@ fn note_failure(allocator: Allocator, trace: Trace, var progress: Progress) -> v
     return;
 }
 
-// The replayer as the server, for a Kizu client: it takes the one
-// connection on its listener.
 resource struct ServingReplay {
     listener: net::TcpListener,
     replay: Replay,
@@ -757,7 +684,6 @@ fn serve_replay_once(handle: Io, allocator: Allocator, var job: ServingReplay) -
     return;
 }
 
-// The replayer as the client, for a Kizu server: it dials the server.
 struct DiallingReplay {
     address: string::String,
     replay: Replay,
@@ -786,9 +712,6 @@ fn dial_replay_once(handle: Io, allocator: Allocator, var job: DiallingReplay) -
     return;
 }
 
-// The replayer as the clients of one https server run: it dials the server
-// once a fixture, in the order the run took them, each connection replayed
-// to its end before the next is dialled. It stops at the first that parts.
 struct DiallingRun {
     address: string::String,
     replays: array::Array<Replay>,
@@ -822,10 +745,6 @@ fn dial_one(handle: Io, allocator: Allocator, address: []u8, var replay: Replay)
     return;
 }
 
-// --- the Kizu side ----------------------------------------------------------
-
-// failure_name is how the Kizu programs that recorded the fixtures print a
-// failure, so a replay is held to the same words.
 fn failure_name(failure: Failure) -> []u8 {
     return match failure {
         NameMismatch => "NameMismatch",
@@ -834,7 +753,7 @@ fn failure_name(failure: Failure) -> []u8 {
         NoTrustedRoots => "NoTrustedRoots",
         Alert => "Alert",
         BadRecord => "BadRecord",
-        tls::Error::Closed => "Closed",
+        std::tls::Error::Closed => "Closed",
         ConnectionReset => "ConnectionReset",
         _ => "other",
     };
@@ -848,15 +767,13 @@ fn print_line(allocator: Allocator, var out: string::String, line: []u8) -> mem:
     return;
 }
 
-fn suite_name(suite: tls::CipherSuite) -> []u8 {
-    if suite == tls::CipherSuite::Aes128GcmSha256 {
+fn suite_name(suite: std::tls::CipherSuite) -> []u8 {
+    if suite == std::tls::CipherSuite::Aes128GcmSha256 {
         return "AES-128-GCM";
     }
     return "ChaCha20-Poly1305";
 }
 
-// Where a Kizu end draws from: the fixture's seed, or the host's source
-// for the case with Kizu at both ends.
 struct Seed {
     system: bool,
     bytes: string::String,
@@ -871,16 +788,14 @@ fn seed_new(allocator: Allocator, system: bool, bytes: []u8) -> mem::Error!Seed 
     return Seed { system: system, bytes: try string::from_bytes_alloc(allocator, bytes) };
 }
 
-fn entropy_of(seed: Seed) -> tls::Entropy {
+fn entropy_of(seed: Seed) -> std::tls::Entropy {
     if seed.system {
-        return tls::system_entropy();
+        return std::tls::system_entropy();
     }
     let bytes = seed.bytes.as_bytes();
-    return tls::predictable_entropy(bytes);
+    return std::tls::predictable_entropy(bytes);
 }
 
-// The Kizu tls client of client.kizu: say "hello over tls", read until the
-// server closes, close.
 struct TlsClient {
     address: string::String,
     roots: string::String,
@@ -937,8 +852,8 @@ fn tls_client_once(handle: Io, allocator: Allocator, var job: TlsClient) -> Fail
     defer roots.deinit(allocator);
     let address = job.address.as_bytes();
     let host = job.host.as_bytes();
-    var client = try tls::connect_with_group(handle, allocator, address, host, roots, 1893456000,
-        entropy_of(job.seed), tls::NamedGroup::X25519);
+    var client = try std::tls::connect_with_group(handle, allocator, address, host, roots, 1893456000,
+        entropy_of(job.seed), std::tls::NamedGroup::X25519);
     defer client.deinit(allocator);
     client.set_read_deadline(in_a_while());
     var line = string::new_alloc(allocator);
@@ -963,8 +878,6 @@ fn tls_client_once(handle: Io, allocator: Allocator, var job: TlsClient) -> Fail
     return;
 }
 
-// The Kizu tls server of server.kizu: read once, send it back in upper
-// case, close.
 resource struct TlsServer {
     listener: net::TcpListener,
     chain: string::String,
@@ -980,8 +893,6 @@ fn (move self: TlsServer) deinit(allocator: Allocator) -> void {
     return;
 }
 
-// tls_server_new listens on a free port for the server to take its one
-// connection from.
 fn tls_server_new(handle: Io, allocator: Allocator, chain: []u8, system: bool, seed: []u8) -> Failure!TlsServer {
     var listener = try net::tcp_listen(handle, "127.0.0.1:0");
     errdefer listener.deinit();
@@ -1025,7 +936,7 @@ fn tls_server_once(handle: Io, allocator: Allocator, var job: TlsServer) -> Fail
     let key = try x509::parse_private_key(key_bytes);
     var stream = try job.listener.accept(handle);
     stream.set_read_deadline(in_a_while());
-    var connection = tls::accepting_with(allocator, move stream, entropy_of(job.seed));
+    var connection = std::tls::accepting_with(allocator, move stream, entropy_of(job.seed));
     defer connection.deinit(allocator);
     try connection.accept_wait(handle, allocator, chain, key);
     var line = string::new_alloc(allocator);
@@ -1053,8 +964,6 @@ fn tls_server_once(handle: Io, allocator: Allocator, var job: TlsServer) -> Fail
     return;
 }
 
-// The Kizu https client of https_client.kizu: GET /greeting through
-// http::connect_secure_with, then the status and the body.
 struct HttpsClient {
     port: i64,
     roots: string::String,
@@ -1130,9 +1039,6 @@ fn https_client_once(handle: Io, allocator: Allocator, var job: HttpsClient) -> 
     return;
 }
 
-// The Kizu https server of https_server.kizu through `accept`: answer
-// `count` requests with "hello over tls from " and the path, printing
-// "served " and the path for each.
 resource struct HttpsServer {
     server: http::Server,
     count: i64,
@@ -1157,8 +1063,6 @@ fn https_server(handle: Io, allocator: Allocator, var job: HttpsServer) -> void 
 fn https_server_once(handle: Io, allocator: Allocator, var job: HttpsServer) -> Failure!void {
     var served = 0;
     while served < job.count {
-        // A connection whose handshake failed is not a request; accept
-        // waits for the next one, as https_server.kizu does.
         if job.server.accept(handle, allocator, 1 << 16) |taken| {
             var exchange = move taken;
             defer exchange.deinit(allocator);
@@ -1190,8 +1094,6 @@ fn answer(handle: Io, allocator: Allocator, var exchange: http::Exchange, var pr
     return;
 }
 
-// --- one replay -------------------------------------------------------------
-
 fn expect_replayed(allocator: Allocator, replay: Replay, printed: string::String, want: []u8) -> mem::Error!void {
     let printed_bytes = printed.as_bytes();
     if replay.progress.failure.len() > 0 {
@@ -1210,7 +1112,6 @@ fn expect_replayed(allocator: Allocator, replay: Replay, printed: string::String
     return;
 }
 
-// replay_client replays a `client-*` fixture against the Kizu tls client.
 fn replay_client(allocator: Allocator, name: []u8, roots: []u8, host: []u8, want: []u8) -> Failure!void {
     var loop = try io::loop_new();
     defer loop.deinit();
@@ -1240,7 +1141,6 @@ fn replay_client(allocator: Allocator, name: []u8, roots: []u8, host: []u8, want
     return;
 }
 
-// replay_server replays a `server-*` fixture against the Kizu tls server.
 fn replay_server(allocator: Allocator, name: []u8, chain: []u8, want: []u8) -> Failure!void {
     var loop = try io::loop_new();
     defer loop.deinit();
@@ -1269,8 +1169,6 @@ fn replay_server(allocator: Allocator, name: []u8, chain: []u8, want: []u8) -> F
     return;
 }
 
-// replay_https_client replays an `https-client-*` fixture against the Kizu
-// https client, which names this run's port in its request.
 fn replay_https_client(allocator: Allocator, name: []u8, roots: []u8, host: []u8, want: []u8) -> Failure!void {
     var loop = try io::loop_new();
     defer loop.deinit();
@@ -1301,16 +1199,6 @@ fn replay_https_client(allocator: Allocator, name: []u8, roots: []u8, host: []u8
     return;
 }
 
-// run_fixture is the `index`th connection of an https server run, in the
-// order the run took them, or "" past the last. The order is the recorded
-// one: each connection the server accepts draws from the next split of the
-// run's seed, so the replay has to come in that order to meet the same bytes.
-//
-// `accept` takes one request off a connection and closes it after the
-// answer, so its run has a connection per request. Both runs put the client
-// that refuses the server between the others: `accept` and `first` / `next`
-// take a failed handshake silently and wait for the next connection, so with
-// the stranger last they would be waiting for a request that never comes.
 fn run_fixture(run: []u8, index: i64) -> []u8 {
     if mem::equal_bytes(run, "https-server-accept") {
         if index == 0 {
@@ -1339,8 +1227,6 @@ fn run_fixture(run: []u8, index: i64) -> []u8 {
     return "";
 }
 
-// run_replays reads the fixtures of an https server run, in its order, into
-// `seed` the run's seed, which every fixture of the run carries.
 fn run_replays(allocator: Allocator, run: []u8, var seed: string::String) -> Failure!array::Array<Replay> {
     var replays = array::new_alloc<Replay>(allocator);
     errdefer replays.deinit(allocator);
@@ -1363,8 +1249,6 @@ fn run_replays(allocator: Allocator, run: []u8, var seed: string::String) -> Fai
     return move replays;
 }
 
-// listen_run is the Kizu https server of a run, over localhost-p256 and
-// seeded with the run's seed.
 fn listen_run(handle: Io, allocator: Allocator, seed: []u8) -> Failure!http::Server {
     var chain = try chain_of(allocator, "localhost-p256");
     defer chain.deinit(allocator);
@@ -1372,12 +1256,10 @@ fn listen_run(handle: Io, allocator: Allocator, seed: []u8) -> Failure!http::Ser
     defer key_der.deinit(allocator);
     let key_bytes = key_der.as_bytes();
     let server = try http::listen_secure_with(handle, allocator, "127.0.0.1:0", chain, key_bytes,
-        http::default_limits(), tls::predictable_entropy(seed));
+        http::default_limits(), std::tls::predictable_entropy(seed));
     return move server;
 }
 
-// replay_https_accept replays the accept run against the Kizu https server's
-// `accept`, the replayer a task beside it on an evented loop.
 fn replay_https_accept(allocator: Allocator, want: []u8) -> Failure!void {
     var loop = try io::loop_new();
     defer loop.deinit();
@@ -1400,8 +1282,7 @@ fn replay_https_accept(allocator: Allocator, want: []u8) -> Failure!void {
     var replayed = try io::async<DiallingRun>(handle, allocator, dial_run, var replayer);
     replayed.await();
     replayed.deinit(allocator);
-    // A run that parted leaves the server waiting for a request that will not
-    // come, so the parting is reported before the server is waited for.
+
     try expect_run(allocator, replayer.replays);
     served_task.await();
     served_task.deinit(allocator);
@@ -1421,7 +1302,6 @@ fn expect_run(allocator: Allocator, replays: array::Array<Replay>) -> mem::Error
     return;
 }
 
-// The client ends of the loop run, one connection a fixture.
 resource struct LoopClients {
     keepalive: net::TcpStream,
     stranger: net::TcpStream,
@@ -1435,18 +1315,6 @@ fn (move self: LoopClients) deinit() -> void {
     return;
 }
 
-// replay_https_loop replays the loop run against `first` / `next`. Unlike
-// every other replay, it runs on the blocking Io in this one thread: `first`
-// and `next` wait in the kernel (kevent / epoll) for whatever arrives next,
-// which stops the whole thread, so a replayer task beside them on an evented
-// loop would never run. node's records do not depend on Kizu's -- they are
-// fixed in the fixture -- so they are written before the call that reads
-// them, and Kizu's are read and compared after the server is done.
-//
-// The three clients connect at the start and sit in the backlog: `first`
-// accepts them in that order, which is the order the server splits the run's
-// seed in. Each is fed only what node had sent by the time of the call: /two
-// after /one was answered, the stranger and the fresh client after /two was.
 fn replay_https_loop(allocator: Allocator, want: []u8) -> Failure!void {
     let handle = io::blocking();
     var seed = string::new_alloc(allocator);
@@ -1482,8 +1350,6 @@ fn replay_https_loop(allocator: Allocator, want: []u8) -> Failure!void {
     return;
 }
 
-// check_fed reads what Kizu sent on a fed connection and compares it with the
-// `index`th fixture of the run.
 fn check_fed(
     handle: Io,
     allocator: Allocator,
@@ -1499,9 +1365,6 @@ fn check_fed(
     return;
 }
 
-// serve_loop is the Kizu end of the loop run: /one and /two down the
-// kept-alive connection, then the stranger refused and /three on a fresh
-// one. The server is gone when it returns, so every connection is closed.
 fn serve_loop(
     handle: Io,
     allocator: Allocator,
@@ -1512,21 +1375,19 @@ fn serve_loop(
 ) -> Failure!void {
     var server = move taken;
     defer server.deinit(allocator);
-    // The ClientHello, then the Finished and /one.
+
     let kept = try feed_runs_at(handle, var clients.keepalive, replays, 0, 0, 2);
     let one = try server.first(handle, allocator, 1 << 16);
     var current = move one;
     errdefer current.deinit(allocator);
     try answer(handle, allocator, var current, var printed);
-    // /two once /one was answered, as node sent it. Written before, it would
-    // be a pipelined request, which this run did not have.
+
     let _ = try feed_runs_at(handle, var clients.keepalive, replays, 0, kept, 1);
     let two = try server.next(handle, allocator, move current, 1 << 16);
     var second = move two;
     errdefer second.deinit(allocator);
     try answer(handle, allocator, var second, var printed);
-    // node read the answer to /two and closed; the stranger came next and
-    // left after the server's flight, and then the fresh client.
+
     clients.keepalive.close_write();
     let _ = try feed_runs_at(handle, var clients.stranger, replays, 1, 0, 1);
     clients.stranger.close_write();
@@ -1561,8 +1422,6 @@ fn fetched() -> []u8 {
     ;
 }
 
-// --- the cases --------------------------------------------------------------
-
 test "the tls client replays its echo over P-256, P-384 and RSA, twice each" {
     let allocator = mem::page_allocator();
     for 0..2 |_| {
@@ -1589,9 +1448,6 @@ test "the tls server replays its echo over P-256, P-384 and RSA, twice each" {
     }
 }
 
-// node checks the certificate after its handshake and, finding it under no
-// root it trusts, closes without its Finished and without an alert: the
-// server's handshake ends on the close.
 test "the tls server sees a client that trusts another root leave" {
     let allocator = mem::page_allocator();
     for 0..2 |_| {
@@ -1645,8 +1501,6 @@ test "the https server answers through first and next, two down a kept-alive con
     }
 }
 
-// Kizu at both ends, each drawing from the host's source: the one case that
-// has no fixture, since its bytes are new every time.
 test "the tls server talks to the tls client over the host's source" {
     let allocator = mem::page_allocator();
     var loop = try io::loop_new();
@@ -1670,7 +1524,6 @@ test "the tls server talks to the tls client over the host's source" {
     testing::expect_equal<[]u8>(served(), server_printed);
 }
 
-// fixture_name is the `index`th fixture, or "" past the last.
 fn fixture_name(index: i64) -> []u8 {
     if index == 0 {
         return "client-echo-p256";
@@ -1742,7 +1595,7 @@ test "every fixture was recorded against the same peer, with the seed its name g
         testing::expect(mem::equal_bytes(digest_bytes, seed));
     }
     testing::expect(index == 12);
-    // An https server run's fixtures carry the seed of the run's name.
+
     try expect_run_seeds(allocator, "https-server-accept", first);
     try expect_run_seeds(allocator, "https-server-loop", first);
 }
