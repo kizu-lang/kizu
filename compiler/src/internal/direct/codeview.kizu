@@ -48,13 +48,23 @@ fn (var self: Obj) write_codeview(
     self.enter(var r, var syms, SectionKind::CodeViewTypes);
     self.align(var r, 2);
     self.little(var r, cv_signature_c13(), 4);
+    var types = CvTypes { indices: map::new<[]u8, i64>(var r), next: 0x1000 };
+    var procedures = array::new<i64>(var r);
     for 0..self.debug_functions.len() |index| {
         let debug = self.debug_functions.get_or_panic(index);
         if functions.get(ir::name_id(debug.name)) |func| {
-            self.cv_procedure_type(var r, module, func, cv_arglist_index(index));
+            let procedure = self.cv_procedure_type(var r, module, func, var types);
+            procedures.push(var r, procedure);
         } else {
             return self.fail_message(var r, "missing function for CodeView procedure");
         }
+    }
+    for 0..self.debug_variables.len() |index| {
+        let debug = self.debug_variables.get_or_panic(index);
+        let stored = ir::name_text(module.names, debug.binding.type_name);
+        let bytes = stored.as_bytes();
+        let name = ir::debug_binding_type(bytes, debug.binding.argument);
+        let _ = self.cv_type(var r, module, name, var types);
     }
 
     self.enter(var r, var syms, SectionKind::CodeViewSymbols);
@@ -66,7 +76,7 @@ fn (var self: Obj) write_codeview(
     self.cv_compile_unit(var r);
     for 0..self.debug_functions.len() |index| {
         let function = self.debug_functions.get_or_panic(index);
-        self.cv_function(var r, syms, module, function, cv_arglist_index(index) + 1);
+        self.cv_function(var r, syms, module, function, procedures.get_or_panic(index), types.indices);
     }
     self.cv_end_subsection(var r, symbols);
     for 0..self.debug_functions.len() |index| {
@@ -76,19 +86,23 @@ fn (var self: Obj) write_codeview(
     return;
 }
 
-fn cv_arglist_index(function: i64) -> i64 {
-    return 0x1000 + 2 * function;
+struct CvTypes {
+    indices: map::Map<[]u8, i64>,
+    next: i64,
 }
 
-fn cv_simple_type(module: ir::Module, id: ir::Name) -> i64 {
-    let original = ir::name_text(module.names, id);
-    let bytes = original.as_bytes();
-    let scalar = module.optional_zero_niche_base(bytes) orelse module.scalar_type(id);
+fn (var self: CvTypes) take_index() -> i64 {
+    let next = self.next;
+    self.next = next + 1;
+    return next;
+}
+
+fn cv_simple_type(module: ir::Module, spelling: []u8) -> i64 {
+    let id = module.names.lookup(spelling) orelse ir::empty_name();
+    let scalar = module.optional_zero_niche_base(spelling) orelse module.scalar_type(id);
     let text = ir::name_text(module.names, scalar);
-    let name = text.as_bytes();
-    if ir::debug_referent(name) |_| {
-        return 0x0603;
-    }
+    let resolved = text.as_bytes();
+    let name = if ir::same_name(id, scalar) { spelling } else { resolved };
     if mem::equal_bytes(name, "void") { return 0x03; }
     if mem::equal_bytes(name, "bool") { return 0x30; }
     if mem::equal_bytes(name, "f32") { return 0x40; }
@@ -104,22 +118,127 @@ fn cv_simple_type(module: ir::Module, id: ir::Name) -> i64 {
     return 0;
 }
 
-fn (var self: Obj) cv_procedure_type(var r: mem::Region, module: ir::Module, func: ir::Function, arglist: i64) -> void {
+fn (var self: Obj) cv_type(var r: mem::Region, module: ir::Module, name: []u8, var types: CvTypes) -> i64 {
+    if types.indices.get(name) |index| {
+        return index;
+    }
+    let simple = cv_simple_type(module, name);
+    var index = simple;
+    if simple == 0 {
+        if ir::debug_referent(name) |elem| {
+            let referent = self.cv_type(var r, module, elem, var types);
+            if types.indices.get(name) |known| {
+                return known;
+            }
+            index = types.take_index();
+            let pointer = self.cv_record(var r, 0x1002);
+            self.little(var r, referent, 4);
+            self.little(var r, 0x1000c, 4);
+            self.cv_end_record(var r, pointer);
+        } else {
+            index = self.cv_composite(var r, module, name, var types);
+        }
+    }
+    let _ = types.indices.put(var r, name, index);
+    return index;
+}
+
+fn (var self: Obj) cv_composite(var r: mem::Region, module: ir::Module, name: []u8, var types: CvTypes) -> i64 {
+    let fields = debug_fields(var r, module, name);
+    let count = fields.len();
+    if count == 0 and !module.structs.contains(name) {
+        return 0;
+    }
+    let forward = types.take_index();
+    self.cv_structure(var r, name, 0, 0x80, 0, 0);
+    let _ = types.indices.put(var r, name, forward);
+    var field_types = array::new<i64>(var r);
+    var at = 0;
+    while fields.at(at) |field| {
+        at = at + 1;
+        let spelling = field.type_name.as_bytes();
+        let index = self.cv_type(var r, module, spelling, var types);
+        field_types.push(var r, index);
+    }
+    let field_list = types.take_index();
+    let list = self.cv_record(var r, 0x1203);
+    at = 0;
+    while fields.at(at) |field| {
+        self.little(var r, 0x150d, 2);
+        self.little(var r, 3, 2);
+        self.little(var r, field_types.get_or_panic(at), 4);
+        self.cv_unsigned(var r, field.offset);
+        let field_name = field.name.as_bytes();
+        self.cv_name(var r, field_name);
+        self.cv_type_padding(var r);
+        at = at + 1;
+    }
+    self.cv_end_record(var r, list);
+    let complete = types.take_index();
+    let shape = shape_of_bytes(module, name, 0);
+    self.cv_structure(var r, name, count, 0, field_list, shape.size);
+    return complete;
+}
+
+fn (var self: Obj) cv_structure(var r: mem::Region, name: []u8, count: i64, flags: i64, field_list: i64, size: i64) -> void {
+    let structure = self.cv_record(var r, 0x1505);
+    self.little(var r, count, 2);
+    self.little(var r, flags, 2);
+    self.little(var r, field_list, 4);
+    self.little(var r, 0, 8);
+    self.cv_unsigned(var r, size);
+    self.cv_name(var r, name);
+    self.cv_type_padding(var r);
+    return self.cv_end_record(var r, structure);
+}
+
+fn (var self: Obj) cv_unsigned(var r: mem::Region, number: i64) -> void {
+    if number < 0x8000 {
+        return self.little(var r, number, 2);
+    }
+    self.little(var r, 0x800a, 2);
+    return self.little(var r, number, 8);
+}
+
+fn (var self: Obj) cv_type_padding(var r: mem::Region) -> void {
+    let padding = (4 - self.here() % 4) % 4;
+    var byte = padding;
+    while byte > 0 {
+        self.byte(var r, 0xf0 + byte);
+        byte = byte - 1;
+    }
+    return;
+}
+
+fn (var self: Obj) cv_procedure_type(var r: mem::Region, module: ir::Module, func: ir::Function, var types: CvTypes) -> i64 {
     let node = module.function_nodes.at(func.node);
     let count = node.params.len();
+    var argument_types = array::new<i64>(var r);
+    for 0..count |index| {
+        let param = node.params.get_or_panic(index);
+        let text = ir::name_text(module.names, param.type_name);
+        let name = text.as_bytes();
+        let argument = self.cv_type(var r, module, name, var types);
+        argument_types.push(var r, argument);
+    }
+    let text = ir::name_text(module.names, node.return_type);
+    let name = text.as_bytes();
+    let result = self.cv_type(var r, module, name, var types);
+    let arglist = types.take_index();
     let arguments = self.cv_record(var r, cv_lf_arglist());
     self.little(var r, count, 4);
     for 0..count |index| {
-        let param = node.params.get_or_panic(index);
-        self.little(var r, cv_simple_type(module, param.type_name), 4);
+        self.little(var r, argument_types.get_or_panic(index), 4);
     }
     self.cv_end_record(var r, arguments);
+    let index = types.take_index();
     let procedure = self.cv_record(var r, cv_lf_procedure());
-    self.little(var r, cv_simple_type(module, node.return_type), 4);
+    self.little(var r, result, 4);
     self.little(var r, 0, 2);
     self.little(var r, count, 2);
     self.little(var r, arglist, 4);
-    return self.cv_end_record(var r, procedure);
+    self.cv_end_record(var r, procedure);
+    return index;
 }
 
 fn (var self: Obj) cv_subsection(var r: mem::Region, kind: i64) -> i64 {
@@ -212,7 +331,7 @@ fn (var self: Obj) cv_address(var r: mem::Region, syms: SymTable, symbol: Sym, o
     return self.little(var r, 0, 2);
 }
 
-fn (var self: Obj) cv_function(var r: mem::Region, syms: SymTable, module: ir::Module, function: DebugFunction, type_index: i64) -> void {
+fn (var self: Obj) cv_function(var r: mem::Region, syms: SymTable, module: ir::Module, function: DebugFunction, type_index: i64, types: map::Map<[]u8, i64>) -> void {
     let symbol_index = self.symbol_of(var r, syms, function.symbol);
     let symbol = self.symbols.get_or_panic(symbol_index);
     let procedure = self.cv_record(var r, if symbol.global { cv_s_gproc32() } else { cv_s_lproc32() });
@@ -240,16 +359,19 @@ fn (var self: Obj) cv_function(var r: mem::Region, syms: SymTable, module: ir::M
 
     for function.first_variable..function.last_variable |index| {
         let variable = self.debug_variables.get_or_panic(index);
-        self.cv_variable(var r, syms, module, function, variable);
+        self.cv_variable(var r, syms, module, function, variable, types);
     }
     let end = self.cv_record(var r, cv_s_end());
     return self.cv_end_record(var r, end);
 }
 
-fn (var self: Obj) cv_variable(var r: mem::Region, syms: SymTable, module: ir::Module, function: DebugFunction, variable: DebugVariable) -> void {
+fn (var self: Obj) cv_variable(var r: mem::Region, syms: SymTable, module: ir::Module, function: DebugFunction, variable: DebugVariable, types: map::Map<[]u8, i64>) -> void {
     let binding = variable.binding;
     let local = self.cv_record(var r, cv_s_local());
-    self.little(var r, cv_simple_type(module, binding.type_name), 4);
+    let stored = ir::name_text(module.names, binding.type_name);
+    let bytes = stored.as_bytes();
+    let type_name = ir::debug_binding_type(bytes, binding.argument);
+    self.little(var r, types.get(type_name) orelse 0, 4);
     self.little(var r, if binding.argument != 0 { 1 } else { 0 }, 2);
     let text = ir::name_text(module.names, binding.name);
     let name = text.as_bytes();
