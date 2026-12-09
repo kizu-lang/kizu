@@ -1,0 +1,703 @@
+/// Selects the TLS handshake rules used by the transport.
+pub enum WireMode {
+    TlsRecord,
+    Quic,
+}
+
+/// The protection level for a stream of raw TLS handshake messages.
+pub enum EncryptionLevel {
+    Initial,
+    Handshake,
+    Application,
+}
+
+/// SHA-256 traffic secrets in the local endpoint's directions.
+pub struct TrafficSecrets {
+    pub suite: std::tls::CipherSuite,
+    pub read: [32]u8,
+    pub write: [32]u8,
+}
+
+/// Owns a TLS 1.3 handshake and its flight buffers. The caller transports
+/// complete messages, installs traffic secrets and sends any fatal alert.
+pub resource struct HandshakeEngine {
+    mode: std::tls::WireMode,
+    fatal: ?u8,
+    role: std::tls::Role,
+    state: std::tls::model::State,
+    server_state: std::tls::model::ServerState,
+    suite: std::tls::CipherSuite,
+    preferred_group: std::tls::NamedGroup,
+    group: std::tls::NamedGroup,
+    transcript: std::string::String,
+    read_secret: std::string::String,
+    write_secret: std::string::String,
+    handshake_secret: std::string::String,
+    peer_key: std::string::String,
+    peer_key_algorithm: std::crypto::x509::KeyAlgorithm,
+    certificate_requested: bool,
+    server_name: std::string::String,
+    entropy: std::tls::Entropy,
+    alpn_offer: std::string::String,
+    selected_protocol: std::array::Array<std::string::String>,
+    peer_transport: std::array::Array<std::string::String>,
+    initial_out: std::string::String,
+    handshake_out: std::string::String,
+    application_read: std::string::String,
+    application_write: std::string::String,
+    client_random: std::string::String,
+    client_private: std::string::String,
+}
+
+/// Initializes the client or server side without opening a socket.
+pub fn handshake_engine(
+    allocator: Allocator,
+    role: std::tls::Role,
+    mode: std::tls::WireMode,
+    group: std::tls::NamedGroup,
+    move entropy: std::tls::Entropy
+) -> std::tls::HandshakeEngine {
+    return HandshakeEngine {
+        mode: mode,
+        fatal: null,
+        role: role,
+        state: std::tls::model::State::WaitServerHello,
+        server_state: std::tls::model::ServerState::WaitClientHello,
+        suite: std::tls::CipherSuite::Aes128GcmSha256,
+        preferred_group: group,
+        group: std::tls::NamedGroup::X25519,
+        transcript: std::string::new_alloc(allocator),
+        read_secret: std::string::new_alloc(allocator),
+        write_secret: std::string::new_alloc(allocator),
+        handshake_secret: std::string::new_alloc(allocator),
+        peer_key: std::string::new_alloc(allocator),
+        peer_key_algorithm: std::crypto::x509::KeyAlgorithm::Unsupported,
+        certificate_requested: false,
+        server_name: std::string::new_alloc(allocator),
+        entropy: move entropy,
+        alpn_offer: std::string::new_alloc(allocator),
+        selected_protocol: std::array::new_alloc<std::string::String>(allocator),
+        peer_transport: std::array::new_alloc<std::string::String>(allocator),
+        initial_out: std::string::new_alloc(allocator),
+        handshake_out: std::string::new_alloc(allocator),
+        application_read: std::string::new_alloc(allocator),
+        application_write: std::string::new_alloc(allocator),
+        client_random: std::string::new_alloc(allocator),
+        client_private: std::string::new_alloc(allocator),
+    };
+}
+
+pub fn (move self: HandshakeEngine) deinit(allocator: Allocator) -> void {
+    self.transcript.deinit(allocator);
+    self.peer_key.deinit(allocator);
+    self.server_name.deinit(allocator);
+    self.alpn_offer.deinit(allocator);
+    self.selected_protocol.deinit(allocator);
+    self.peer_transport.deinit(allocator);
+    self.initial_out.deinit(allocator);
+    self.handshake_out.deinit(allocator);
+    self.application_read.deinit(allocator);
+    self.application_write.deinit(allocator);
+    self.client_random.deinit(allocator);
+    self.client_private.deinit(allocator);
+    self.read_secret.deinit(allocator);
+    self.write_secret.deinit(allocator);
+    self.handshake_secret.deinit(allocator);
+    self.entropy.close();
+    return;
+}
+
+fn wipe_string(var value: std::string::String) -> void {
+    {
+        let bytes = value.as_mut_bytes();
+        std::crypto::wipe(var bytes);
+    }
+    value.clear();
+    return;
+}
+
+pub fn (self: HandshakeEngine) connected() -> bool {
+    if self.role == Role::Client {
+        return self.state == std::tls::model::State::Connected;
+    }
+    return self.server_state == std::tls::model::ServerState::Connected;
+}
+
+pub fn (self: HandshakeEngine) closed() -> bool {
+    if self.role == Role::Client {
+        return self.state == std::tls::model::State::Closed;
+    }
+    return self.server_state == std::tls::model::ServerState::Closed;
+}
+
+fn (var self: HandshakeEngine) set_closed() -> void {
+    self.state = std::tls::model::State::Closed;
+    self.server_state = std::tls::model::ServerState::Closed;
+    return;
+}
+
+fn (self: HandshakeEngine) server_name() -> []u8 {
+    let name = self.server_name.as_bytes();
+    return name;
+}
+
+/// cipher_suite is the suite the handshake settled on.
+pub fn (self: HandshakeEngine) cipher_suite() -> std::tls::CipherSuite {
+    return self.suite;
+}
+
+/// Returns the negotiated key exchange group after the handshake completes.
+pub fn (self: HandshakeEngine) negotiated_group() -> ?std::tls::NamedGroup {
+    if !self.connected() {
+        return null;
+    }
+    return self.group;
+}
+
+fn (var self: HandshakeEngine) advance_with(event: std::tls::model::Event
+) -> std::tls::Failure!void {
+    let step = std::tls::model::advance(self.state, event);
+    self.state = step.state;
+    if step.outcome == std::tls::model::Outcome::Refused {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    if step.outcome == std::tls::model::Outcome::Unsupported {
+        self.fail(alert_handshake_failure());
+        return std::tls::Error::Unsupported;
+    }
+    return;
+}
+
+fn (var self: HandshakeEngine) advance_server_with(event: std::tls::model::ServerEvent
+) -> std::tls::Failure!void {
+    let step = std::tls::model::advance_server(self.server_state, event);
+    self.server_state = step.state;
+    if step.outcome != std::tls::model::Outcome::Applied {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    return;
+}
+
+fn (var self: HandshakeEngine) advance_shared(event: std::tls::model::Event
+) -> std::tls::Failure!void {
+    if self.role == Role::Client {
+        try self.advance_with(event);
+        return;
+    }
+    if server_event_of(event) |server_event| {
+        try self.advance_server_with(server_event);
+        return;
+    }
+    self.fail(alert_unexpected_message());
+    return std::tls::Error::UnexpectedMessage;
+}
+
+fn server_event_of(event: std::tls::model::Event) -> ?std::tls::model::ServerEvent {
+    match event {
+        Certificate => return std::tls::model::ServerEvent::Certificate,
+        CertificateVerify => return std::tls::model::ServerEvent::CertificateVerify,
+        Finished => return std::tls::model::ServerEvent::Finished,
+        KeyUpdate => return std::tls::model::ServerEvent::KeyUpdate,
+        ApplicationData => return std::tls::model::ServerEvent::ApplicationData,
+        CloseNotify => return std::tls::model::ServerEvent::CloseNotify,
+        FatalAlert => return std::tls::model::ServerEvent::FatalAlert,
+        _ => {},
+    }
+    return null;
+}
+
+fn (self: HandshakeEngine) hash_transcript(var out: []u8) -> void {
+    let transcript = self.transcript.as_bytes();
+    std::tls::internal::transcript_hash(transcript, var out);
+    return;
+}
+
+fn (var self: HandshakeEngine) agree_or_alert(private_key: []u8,
+    point: []u8,
+    var out: []u8
+) -> std::tls::Failure!void {
+    if std::crypto::x25519(private_key, point, var out) {
+        return;
+    } else |err| {
+        self.fail(alert_illegal_parameter());
+        return err;
+    }
+}
+
+fn (var self: HandshakeEngine) install_handshake_keys(allocator: Allocator, var shared: []u8) -> std::mem::Error!void {
+    var early_buffer = [32]u8{};
+    let early = early_buffer.as_mut_bytes();
+    std::tls::internal::early_secret(var early);
+    var handshake_buffer = [32]u8{};
+    let handshake = handshake_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var handshake);
+    std::tls::internal::handshake_secret(early, shared, var handshake);
+    std::crypto::wipe(var shared);
+    self.handshake_secret.clear();
+    try self.handshake_secret.append_bytes_alloc(allocator, handshake);
+    var hash_buffer = [32]u8{};
+    let hash = hash_buffer.as_mut_bytes();
+    self.hash_transcript(var hash);
+    if self.role == Role::Client {
+        try self.install_read_secret(allocator, handshake, "s hs traffic", hash);
+        try self.install_write_secret(allocator, handshake, "c hs traffic", hash);
+    } else {
+        try self.install_write_secret(allocator, handshake, "s hs traffic", hash);
+        try self.install_read_secret(allocator, handshake, "c hs traffic", hash);
+    }
+    return;
+}
+
+fn scheme_hash(scheme: i64) -> std::crypto::Hash {
+    if scheme == std::tls::internal::signature_rsa_pss_rsae_sha384()
+        or scheme == std::tls::internal::signature_ecdsa_secp384r1_sha384() {
+        return std::crypto::Hash::Sha384;
+    }
+    if scheme == std::tls::internal::signature_rsa_pss_rsae_sha512() {
+        return std::crypto::Hash::Sha512;
+    }
+    return std::crypto::Hash::Sha256;
+}
+
+fn (var self: HandshakeEngine) check_finished_shape(message: []u8
+) -> std::tls::Failure!void {
+    if std::tls::internal::read_finished(message) |_| {
+        return;
+    } else |err| {
+        self.fail(alert_illegal_parameter());
+        return err;
+    }
+}
+
+fn (self: HandshakeEngine) finished_matches(verify_data: []u8) -> bool {
+    var hash_buffer = [32]u8{};
+    {
+        let hash = hash_buffer.as_mut_bytes();
+        self.hash_transcript(var hash);
+    }
+    let hash_bytes = hash_buffer.as_bytes();
+    var expected_buffer = [32]u8{};
+    {
+        let expected = expected_buffer.as_mut_bytes();
+        let read_secret = self.read_secret.as_bytes();
+        std::tls::internal::finished_verify_data(read_secret, hash_bytes, var expected);
+    }
+    let expected_bytes = expected_buffer.as_bytes();
+    return std::crypto::equal_constant_time(expected_bytes, verify_data);
+}
+
+fn (self: HandshakeEngine) derive_application_secrets(var server: []u8, var client: []u8) -> void {
+    var master_buffer = [32]u8{};
+    {
+        let master = master_buffer.as_mut_bytes();
+        let handshake_secret = self.handshake_secret.as_bytes();
+        std::tls::internal::master_secret(handshake_secret, var master);
+    }
+    let master_bytes = master_buffer.as_bytes();
+    var hash_buffer = [32]u8{};
+    {
+        let hash = hash_buffer.as_mut_bytes();
+        self.hash_transcript(var hash);
+    }
+    let hash_bytes = hash_buffer.as_bytes();
+    std::tls::internal::derive_secret(master_bytes, "s ap traffic", hash_bytes, var server);
+    std::tls::internal::derive_secret(master_bytes, "c ap traffic", hash_bytes, var client);
+    return;
+}
+
+fn (self: HandshakeEngine) own_finished(var out: []u8) -> void {
+    var hash_buffer = [32]u8{};
+    {
+        let hash = hash_buffer.as_mut_bytes();
+        self.hash_transcript(var hash);
+    }
+    let hash_bytes = hash_buffer.as_bytes();
+    let write_secret = self.write_secret.as_bytes();
+    std::tls::internal::finished_verify_data(write_secret, hash_bytes, var out);
+    return;
+}
+
+fn (self: HandshakeEngine) certificate_verify_digest(
+    allocator: Allocator,
+    kind: std::crypto::Hash,
+    var digest: []u8
+) -> std::mem::Error!void {
+    var signed = std::string::new_alloc(allocator);
+    defer signed.deinit(allocator);
+    for 0..64 |_| {
+        try signed.append_byte_alloc(allocator, 32);
+    }
+    try signed.append_bytes_alloc(allocator, "TLS 1.3, server CertificateVerify");
+    try signed.append_byte_alloc(allocator, 0);
+    var hash_buffer = [32]u8{};
+    {
+        let hash = hash_buffer.as_mut_bytes();
+        self.hash_transcript(var hash);
+    }
+    let hash_bytes = hash_buffer.as_bytes();
+    try signed.append_bytes_alloc(allocator, hash_bytes);
+    let signed_bytes = signed.as_bytes();
+    std::crypto::digest_of(kind, signed_bytes, var digest);
+    return;
+}
+
+fn (var self: HandshakeEngine) install_read_secret(
+    allocator: Allocator,
+    base: []u8,
+    label: []u8,
+    hash: []u8
+) -> std::mem::Error!void {
+    var secret_buffer = [32]u8{};
+    {
+        let secret = secret_buffer.as_mut_bytes();
+        std::tls::internal::derive_secret(base, label, hash, var secret);
+    }
+    let secret_bytes = secret_buffer.as_bytes();
+    self.read_secret.clear();
+    try self.read_secret.append_bytes_alloc(allocator, secret_bytes);
+    return;
+}
+
+fn (var self: HandshakeEngine) install_write_secret(
+    allocator: Allocator,
+    base: []u8,
+    label: []u8,
+    hash: []u8
+) -> std::mem::Error!void {
+    var secret_buffer = [32]u8{};
+    {
+        let secret = secret_buffer.as_mut_bytes();
+        std::tls::internal::derive_secret(base, label, hash, var secret);
+    }
+    let secret_bytes = secret_buffer.as_bytes();
+    self.write_secret.clear();
+    try self.write_secret.append_bytes_alloc(allocator, secret_bytes);
+    return;
+}
+
+/// Returns the fatal TLS alert description, if the engine produced one.
+pub fn (self: HandshakeEngine) alert() -> ?u8 {
+    return self.fatal;
+}
+
+fn (var self: HandshakeEngine) fail(description: u8) -> void {
+    self.fatal = description;
+    self.set_closed();
+    return;
+}
+
+fn (var self: HandshakeEngine) abort_step() -> void {
+    if self.fatal == null {
+        self.fail(alert_internal_error());
+    }
+    return;
+}
+
+/// Borrows the selected application protocol once it is known.
+pub fn (self: HandshakeEngine) alpn() -> ?&std::string::String {
+    return self.selected_protocol.at(0);
+}
+
+/// Borrows the opaque QUIC transport parameters supplied by the peer.
+pub fn (self: HandshakeEngine) peer_quic_transport_params() -> ?&std::string::String {
+    return self.peer_transport.at(0);
+}
+
+/// Appends newly produced handshake bytes at this level to caller storage.
+/// Each flight is a concatenation of complete TLS handshake messages in wire order.
+pub fn (self: HandshakeEngine) append_outbound(allocator: Allocator, level: std::tls::EncryptionLevel, var out: std::string::String) -> std::mem::Error!void {
+    if level == EncryptionLevel::Initial {
+        let bytes = self.initial_out.as_bytes();
+        try out.append_bytes_alloc(allocator, bytes);
+    } else if level == EncryptionLevel::Handshake {
+        let bytes = self.handshake_out.as_bytes();
+        try out.append_bytes_alloc(allocator, bytes);
+    }
+    return;
+}
+
+/// Clears flight buffers after the caller has taken their bytes.
+pub fn (var self: HandshakeEngine) clear_outbound() -> void {
+    self.initial_out.clear();
+    self.handshake_out.clear();
+    return;
+}
+
+/// Returns the secrets for a derived epoch. On the server, application
+/// secrets become available after emitting Finished. Wait for connected()
+/// before accepting application data as authenticated by the handshake.
+pub fn (self: HandshakeEngine) traffic_secrets(level: std::tls::EncryptionLevel) -> ?std::tls::TrafficSecrets {
+    if self.closed() {
+        return null;
+    }
+    if level == EncryptionLevel::Handshake and self.read_secret.len() == 32 and self.write_secret.len() == 32 {
+        let read = self.read_secret.as_bytes();
+        let write = self.write_secret.as_bytes();
+        return TrafficSecrets { suite: self.suite, read: secret_value(read), write: secret_value(write) };
+    }
+    if level == EncryptionLevel::Application and self.application_read.len() == 32 and self.application_write.len() == 32 {
+        let read = self.application_read.as_bytes();
+        let write = self.application_write.as_bytes();
+        return TrafficSecrets { suite: self.suite, read: secret_value(read), write: secret_value(write) };
+    }
+    return null;
+}
+
+fn secret_value(bytes: []u8) -> [32]u8 {
+    var value = [32]u8{};
+    for 0..32 |i| {
+        value[i] = bytes[i];
+    }
+    return value;
+}
+
+fn (var self: HandshakeEngine) install_application_secrets(allocator: Allocator) -> std::mem::Error!void {
+    var server_buffer = [32]u8{};
+    var client_buffer = [32]u8{};
+    let server = server_buffer.as_mut_bytes();
+    let client = client_buffer.as_mut_bytes();
+    defer std::crypto::wipe(var server);
+    defer std::crypto::wipe(var client);
+    self.derive_application_secrets(var server, var client);
+    if self.role == Role::Server {
+        try self.application_read.append_bytes_alloc(allocator, client);
+        try self.application_write.append_bytes_alloc(allocator, server);
+    } else {
+        try self.application_read.append_bytes_alloc(allocator, server);
+        try self.application_write.append_bytes_alloc(allocator, client);
+    }
+    return;
+}
+
+fn (var self: HandshakeEngine) take_transport(allocator: Allocator, message: []u8, extensions: std::tls::internal::Negotiation) -> std::tls::Failure!void {
+    if self.mode == WireMode::Quic {
+        if extensions.transport_start == 0 {
+            self.fail(alert_missing_extension());
+            return std::tls::Error::Alert;
+        }
+        try store_extension(allocator, var self.peer_transport, message[extensions.transport_start..extensions.transport_end]);
+    } else if extensions.transport_start != 0 {
+        self.fail(alert_illegal_parameter());
+        return std::tls::Error::IllegalParameter;
+    }
+    return;
+}
+
+fn (var self: HandshakeEngine) select_protocol(
+    allocator: Allocator,
+    hello: []u8,
+    extensions: std::tls::internal::Negotiation,
+    protocols: std::array::Array<std::string::String>
+) -> std::tls::Failure!void {
+    try self.take_transport(allocator, hello, extensions);
+    let offered = hello[extensions.alpn_start..extensions.alpn_end];
+    let count = protocols.len();
+    var selected = false;
+    for 0..count |i| {
+        if protocols.at(i) |name| {
+            let protocol = name.as_bytes();
+            let length = std::mem::len(protocol);
+            if length == 0 or length > 255 {
+                self.fail(alert_illegal_parameter());
+                return std::tls::Error::IllegalParameter;
+            }
+            if !selected and std::tls::internal::has_protocol(offered, protocol) {
+                try store_extension(allocator, var self.selected_protocol, protocol);
+                selected = true;
+            }
+        }
+    }
+    if !selected and (self.mode == WireMode::Quic or (count != 0 and extensions.alpn_start != 0)) {
+        self.fail(alert_no_application_protocol());
+        return std::tls::Error::Alert;
+    }
+    return;
+}
+
+fn (var self: HandshakeEngine) take_encrypted_extensions(allocator: Allocator, message: []u8) -> std::tls::Failure!void {
+    let extensions = try self.parse_encrypted_extensions(message);
+    try self.take_transport(allocator, message, extensions);
+    if extensions.alpn_start == 0 {
+        if self.mode == WireMode::Quic {
+            self.fail(alert_no_application_protocol());
+            return std::tls::Error::Alert;
+        }
+        return;
+    }
+    let protocol = message[extensions.alpn_start + 1..extensions.alpn_end];
+    if !self.offered_protocol(protocol) {
+        self.fail(alert_illegal_parameter());
+        return std::tls::Error::IllegalParameter;
+    }
+    try store_extension(allocator, var self.selected_protocol, protocol);
+    return;
+}
+
+/// Starts a client handshake. QUIC callers supply their encoded local
+/// transport parameters, including an empty slice for an empty extension.
+pub fn (var self: HandshakeEngine) start_client(
+    io: Io,
+    allocator: Allocator,
+    host: []u8,
+    protocols: std::array::Array<std::string::String>,
+    transport: []u8
+) -> std::tls::Failure!void {
+    if self.closed() {
+        return std::tls::Error::Closed;
+    }
+    errdefer self.abort_step();
+    if self.role != Role::Client or self.state != std::tls::model::State::WaitServerHello or self.client_random.len() != 0 {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    if self.mode == WireMode::Quic and protocols.len() == 0 {
+        self.fail(alert_no_application_protocol());
+        return std::tls::Error::Alert;
+    }
+    if self.build_client_hello(io, allocator, host, protocols, transport) {
+        return;
+    } else |err| {
+        if err == std::tls::Error::IllegalParameter {
+            self.fail(alert_illegal_parameter());
+        }
+        return err;
+    }
+}
+
+fn (var self: HandshakeEngine) check_input(level: std::tls::EncryptionLevel, expected: std::tls::EncryptionLevel, message: []u8) -> std::tls::Error!void {
+    if level != expected {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    let length = std::tls::internal::message_length(message) orelse 0;
+    if length == 0 or length != std::mem::len(message) {
+        self.fail(alert_illegal_parameter());
+        return std::tls::Error::IllegalParameter;
+    }
+    if self.mode == WireMode::Quic and message[0] == std::tls::internal::handshake_key_update() {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    return;
+}
+
+/// Accepts one complete server handshake message. Supply the same identity,
+/// trust roots and verification time for the duration of the handshake.
+pub fn (var self: HandshakeEngine) receive_on_client(
+    allocator: Allocator,
+    level: std::tls::EncryptionLevel,
+    message: []u8,
+    host: []u8,
+    roots: std::array::Array<std::string::String>,
+    now: i64
+) -> std::tls::Failure!void {
+    if self.closed() {
+        return std::tls::Error::Closed;
+    }
+    errdefer self.abort_step();
+    if self.role != Role::Client {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    if self.state == std::tls::model::State::WaitServerHello {
+        try self.check_input(level, EncryptionLevel::Initial, message);
+        if self.client_random.len() == 0 {
+            self.fail(alert_unexpected_message());
+            return std::tls::Error::UnexpectedMessage;
+        }
+        defer wipe_string(var self.client_random);
+        defer wipe_string(var self.client_private);
+        try self.take_server_hello(allocator, message);
+        return;
+    }
+    let expected = if self.connected() { EncryptionLevel::Application } else { EncryptionLevel::Handshake };
+    try self.check_input(level, expected, message);
+    try self.take_message(allocator, message, host, roots, now);
+    return;
+}
+
+/// Accepts one complete client handshake message. The first message uses
+/// the chain, key, protocol preferences and local transport parameters.
+pub fn (var self: HandshakeEngine) receive_on_server(
+    io: Io,
+    allocator: Allocator,
+    level: std::tls::EncryptionLevel,
+    message: []u8,
+    chain: std::array::Array<std::string::String>,
+    key: std::crypto::x509::PrivateKey,
+    protocols: std::array::Array<std::string::String>,
+    transport: []u8
+) -> std::tls::Failure!void {
+    if self.closed() {
+        return std::tls::Error::Closed;
+    }
+    errdefer self.abort_step();
+    if self.role != Role::Server {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    if self.server_state == std::tls::model::ServerState::WaitClientHello {
+        try self.check_input(level, EncryptionLevel::Initial, message);
+        try self.take_client_hello(io, allocator, message, chain, key, protocols, transport);
+        return;
+    }
+    if self.connected() {
+        self.fail(alert_unexpected_message());
+        return std::tls::Error::UnexpectedMessage;
+    }
+    try self.check_input(level, EncryptionLevel::Handshake, message);
+    try self.take_client_finished(message);
+    return;
+}
+
+fn (var self: HandshakeEngine) parse_encrypted_extensions(message: []u8) -> std::tls::Error!std::tls::internal::Negotiation {
+    if std::tls::internal::read_encrypted_extensions(message) |extensions| {
+        return extensions;
+    } else |err| {
+        self.fail(alert_illegal_parameter());
+        return err;
+    }
+}
+
+fn (self: HandshakeEngine) decapsulate(peer: []u8, var shared: []u8) -> std::crypto::Error!void {
+    let private_key = self.client_private.as_bytes();
+    return std::crypto::x25519_mlkem768_decaps(private_key, peer, var shared);
+}
+
+fn (self: HandshakeEngine) agree_classical(peer: []u8, var shared: []u8) -> std::crypto::Error!void {
+    let random = self.client_random.as_bytes();
+    return std::crypto::x25519(random[32..64], peer, var shared);
+}
+
+fn (self: HandshakeEngine) decode_server_hello(message: []u8) -> std::tls::Error!std::tls::internal::ServerHello {
+    let random = self.client_random.as_bytes();
+    let session_id = if self.mode == WireMode::Quic { "" } else { random[0..32] };
+    return std::tls::internal::read_server_hello(message, session_id);
+}
+
+fn (self: HandshakeEngine) offered_protocol(protocol: []u8) -> bool {
+    let offered = self.alpn_offer.as_bytes();
+    return std::tls::internal::has_protocol(offered, protocol);
+}
+
+fn alert_internal_error() -> u8 {
+    return 80;
+}
+
+fn alert_missing_extension() -> u8 {
+    return 109;
+}
+
+fn alert_no_application_protocol() -> u8 {
+    return 120;
+}
+
+fn store_extension(allocator: Allocator, var slot: std::array::Array<std::string::String>, bytes: []u8) -> std::mem::Error!void {
+    var value = std::string::new_alloc(allocator);
+    errdefer value.deinit(allocator);
+    try value.append_bytes_alloc(allocator, bytes);
+    try slot.push_alloc(allocator, move value);
+    return;
+}

@@ -55,13 +55,7 @@ pub enum Role {
 /// completed the handshake. It owns the socket and the keys.
 pub resource struct Connection {
     stream: std::net::TcpStream,
-    role: std::tls::Role,
-    state: std::tls::model::State,
-    server_state: std::tls::model::ServerState,
-    suite: std::tls::CipherSuite,
-    preferred_group: std::tls::NamedGroup,
-    group: std::tls::NamedGroup,
-    transcript: std::string::String,
+    engine: std::tls::HandshakeEngine,
     inbound: std::string::String,
     inbound_at: i64,
     handshake: std::string::String,
@@ -76,29 +70,18 @@ pub resource struct Connection {
     write_key: std::string::String,
     write_iv: std::string::String,
     write_sequence: i64,
-    handshake_secret: std::string::String,
-    peer_key: std::string::String,
-    peer_key_algorithm: std::crypto::x509::KeyAlgorithm,
-    certificate_requested: bool,
-    server_name: std::string::String,
-    entropy: std::tls::Entropy,
 }
 
 fn new_connection(
     allocator: Allocator,
     move stream: std::net::TcpStream,
     role: std::tls::Role,
+    group: std::tls::NamedGroup,
     move entropy: std::tls::Entropy
 ) -> std::tls::Connection {
     return Connection {
         stream: move stream,
-        role: role,
-        state: std::tls::model::State::WaitServerHello,
-        server_state: std::tls::model::ServerState::WaitClientHello,
-        suite: std::tls::CipherSuite::Aes128GcmSha256,
-        preferred_group: std::tls::NamedGroup::X25519MLKEM768,
-        group: std::tls::NamedGroup::X25519,
-        transcript: std::string::new_alloc(allocator),
+        engine: handshake_engine(allocator, role, WireMode::TlsRecord, group, move entropy),
         inbound: std::string::new_alloc(allocator),
         inbound_at: 0,
         handshake: std::string::new_alloc(allocator),
@@ -113,45 +96,12 @@ fn new_connection(
         write_key: std::string::new_alloc(allocator),
         write_iv: std::string::new_alloc(allocator),
         write_sequence: 0,
-        handshake_secret: std::string::new_alloc(allocator),
-        peer_key: std::string::new_alloc(allocator),
-        peer_key_algorithm: std::crypto::x509::KeyAlgorithm::Unsupported,
-        certificate_requested: false,
-        server_name: std::string::new_alloc(allocator),
-        entropy: move entropy,
     };
-}
-
-pub fn (self: Connection) connected() -> bool {
-    if self.role == Role::Client {
-        return self.state == std::tls::model::State::Connected;
-    }
-    return self.server_state == std::tls::model::ServerState::Connected;
-}
-
-pub fn (self: Connection) closed() -> bool {
-    if self.role == Role::Client {
-        return self.state == std::tls::model::State::Closed;
-    }
-    return self.server_state == std::tls::model::ServerState::Closed;
-}
-
-fn (var self: Connection) set_closed() -> void {
-    self.state = std::tls::model::State::Closed;
-    self.server_state = std::tls::model::ServerState::Closed;
-    return;
-}
-
-/// server_name is the host the client asked for, on a server's
-/// connection; empty when it asked for none, and on a client's.
-pub fn (self: Connection) server_name() -> []u8 {
-    let name = self.server_name.as_bytes();
-    return name;
 }
 
 pub fn (move self: Connection) deinit(allocator: Allocator) -> void {
     self.stream.deinit();
-    self.transcript.deinit(allocator);
+    self.engine.deinit(allocator);
     self.inbound.deinit(allocator);
     self.handshake.deinit(allocator);
     self.plain.deinit(allocator);
@@ -161,167 +111,6 @@ pub fn (move self: Connection) deinit(allocator: Allocator) -> void {
     self.write_secret.deinit(allocator);
     self.write_key.deinit(allocator);
     self.write_iv.deinit(allocator);
-    self.handshake_secret.deinit(allocator);
-    self.peer_key.deinit(allocator);
-    self.server_name.deinit(allocator);
-    self.entropy.close();
-    return;
-}
-
-/// cipher_suite is the suite the handshake settled on.
-pub fn (self: Connection) cipher_suite() -> std::tls::CipherSuite {
-    return self.suite;
-}
-
-/// Returns the negotiated key exchange group after the handshake completes.
-pub fn (self: Connection) negotiated_group() -> ?std::tls::NamedGroup {
-    if !self.connected() {
-        return null;
-    }
-    return self.group;
-}
-
-fn (var self: Connection) advance_with(
-    io: Io,
-    allocator: Allocator,
-    event: std::tls::model::Event
-) -> std::tls::Failure!void {
-    let step = std::tls::model::advance(self.state, event);
-    self.state = step.state;
-    if step.outcome == std::tls::model::Outcome::Refused {
-        try self.fail(io, allocator, alert_unexpected_message());
-        return std::tls::Error::UnexpectedMessage;
-    }
-    if step.outcome == std::tls::model::Outcome::Unsupported {
-        try self.fail(io, allocator, alert_handshake_failure());
-        return std::tls::Error::Unsupported;
-    }
-    return;
-}
-
-fn (var self: Connection) advance_server_with(
-    io: Io,
-    allocator: Allocator,
-    event: std::tls::model::ServerEvent
-) -> std::tls::Failure!void {
-    let step = std::tls::model::advance_server(self.server_state, event);
-    self.server_state = step.state;
-    if step.outcome != std::tls::model::Outcome::Applied {
-        try self.fail(io, allocator, alert_unexpected_message());
-        return std::tls::Error::UnexpectedMessage;
-    }
-    return;
-}
-
-fn (var self: Connection) advance_shared(
-    io: Io,
-    allocator: Allocator,
-    event: std::tls::model::Event
-) -> std::tls::Failure!void {
-    if self.role == Role::Client {
-        try self.advance_with(io, allocator, event);
-        return;
-    }
-    if server_event_of(event) |server_event| {
-        try self.advance_server_with(io, allocator, server_event);
-        return;
-    }
-    try self.fail(io, allocator, alert_unexpected_message());
-    return std::tls::Error::UnexpectedMessage;
-}
-
-fn server_event_of(event: std::tls::model::Event) -> ?std::tls::model::ServerEvent {
-    match event {
-        Certificate => return std::tls::model::ServerEvent::Certificate,
-        CertificateVerify => return std::tls::model::ServerEvent::CertificateVerify,
-        Finished => return std::tls::model::ServerEvent::Finished,
-        KeyUpdate => return std::tls::model::ServerEvent::KeyUpdate,
-        ApplicationData => return std::tls::model::ServerEvent::ApplicationData,
-        CloseNotify => return std::tls::model::ServerEvent::CloseNotify,
-        FatalAlert => return std::tls::model::ServerEvent::FatalAlert,
-        _ => {},
-    }
-    return null;
-}
-
-fn (self: Connection) hash_transcript(var out: []u8) -> void {
-    let transcript = self.transcript.as_bytes();
-    std::tls::internal::transcript_hash(transcript, var out);
-    return;
-}
-
-fn (var self: Connection) agree_or_alert(
-    io: Io,
-    allocator: Allocator,
-    private_key: []u8,
-    point: []u8,
-    var out: []u8
-) -> std::tls::Failure!void {
-    if std::crypto::x25519(private_key, point, var out) {
-        return;
-    } else |err| {
-        try self.fail(io, allocator, alert_illegal_parameter());
-        return err;
-    }
-}
-
-fn (var self: Connection) install_handshake_keys(allocator: Allocator, var shared: []u8) -> std::mem::Error!void {
-    var early_buffer = [32]u8{};
-    let early = early_buffer.as_mut_bytes();
-    std::tls::internal::early_secret(var early);
-    var handshake_buffer = [32]u8{};
-    let handshake = handshake_buffer.as_mut_bytes();
-    defer std::crypto::wipe(var handshake);
-    std::tls::internal::handshake_secret(early, shared, var handshake);
-    std::crypto::wipe(var shared);
-    self.handshake_secret.clear();
-    try self.handshake_secret.append_bytes_alloc(allocator, handshake);
-    var hash_buffer = [32]u8{};
-    let hash = hash_buffer.as_mut_bytes();
-    self.hash_transcript(var hash);
-    if self.role == Role::Client {
-        try self.install_read_secret(allocator, handshake, "s hs traffic", hash);
-        try self.install_write_secret(allocator, handshake, "c hs traffic", hash);
-    } else {
-        try self.install_write_secret(allocator, handshake, "s hs traffic", hash);
-        try self.install_read_secret(allocator, handshake, "c hs traffic", hash);
-    }
-    return;
-}
-
-fn (var self: Connection) install_read_secret(
-    allocator: Allocator,
-    base: []u8,
-    label: []u8,
-    hash: []u8
-) -> std::mem::Error!void {
-    var secret_buffer = [32]u8{};
-    {
-        let secret = secret_buffer.as_mut_bytes();
-        std::tls::internal::derive_secret(base, label, hash, var secret);
-    }
-    let secret_bytes = secret_buffer.as_bytes();
-    self.read_secret.clear();
-    try self.read_secret.append_bytes_alloc(allocator, secret_bytes);
-    try self.rekey_read(allocator);
-    return;
-}
-
-fn (var self: Connection) install_write_secret(
-    allocator: Allocator,
-    base: []u8,
-    label: []u8,
-    hash: []u8
-) -> std::mem::Error!void {
-    var secret_buffer = [32]u8{};
-    {
-        let secret = secret_buffer.as_mut_bytes();
-        std::tls::internal::derive_secret(base, label, hash, var secret);
-    }
-    let secret_bytes = secret_buffer.as_bytes();
-    self.write_secret.clear();
-    try self.write_secret.append_bytes_alloc(allocator, secret_bytes);
-    try self.rekey_write(allocator);
     return;
 }
 
@@ -332,7 +121,7 @@ fn (var self: Connection) rekey_read(allocator: Allocator) -> std::mem::Error!vo
     let iv = iv_buffer.as_mut_bytes();
     self.derive_read_keys(var key, var iv);
     self.read_key.clear();
-    try self.read_key.append_bytes_alloc(allocator, key[0..std::tls::internal::key_length(self.suite)]);
+    try self.read_key.append_bytes_alloc(allocator, key[0..std::tls::internal::key_length(self.engine.suite)]);
     self.read_iv.clear();
     try self.read_iv.append_bytes_alloc(allocator, iv);
     self.read_sequence = 0;
@@ -346,7 +135,7 @@ fn (var self: Connection) rekey_write(allocator: Allocator) -> std::mem::Error!v
     let iv = iv_buffer.as_mut_bytes();
     self.derive_write_keys(var key, var iv);
     self.write_key.clear();
-    try self.write_key.append_bytes_alloc(allocator, key[0..std::tls::internal::key_length(self.suite)]);
+    try self.write_key.append_bytes_alloc(allocator, key[0..std::tls::internal::key_length(self.engine.suite)]);
     self.write_iv.clear();
     try self.write_iv.append_bytes_alloc(allocator, iv);
     self.write_sequence = 0;
@@ -355,13 +144,13 @@ fn (var self: Connection) rekey_write(allocator: Allocator) -> std::mem::Error!v
 
 fn (self: Connection) derive_read_keys(var key: []u8, var iv: []u8) -> void {
     let secret = self.read_secret.as_bytes();
-    derive_keys(self.suite, secret, var key, var iv);
+    derive_keys(self.engine.suite, secret, var key, var iv);
     return;
 }
 
 fn (self: Connection) derive_write_keys(var key: []u8, var iv: []u8) -> void {
     let secret = self.write_secret.as_bytes();
-    derive_keys(self.suite, secret, var key, var iv);
+    derive_keys(self.engine.suite, secret, var key, var iv);
     return;
 }
 
@@ -376,102 +165,6 @@ fn derive_keys(suite: std::tls::CipherSuite, secret: []u8, var key: []u8, var iv
         return;
     }
     std::tls::internal::traffic_key(secret, var key, var iv);
-    return;
-}
-
-fn scheme_hash(scheme: i64) -> std::crypto::Hash {
-    if scheme == std::tls::internal::signature_rsa_pss_rsae_sha384()
-        or scheme == std::tls::internal::signature_ecdsa_secp384r1_sha384() {
-        return std::crypto::Hash::Sha384;
-    }
-    if scheme == std::tls::internal::signature_rsa_pss_rsae_sha512() {
-        return std::crypto::Hash::Sha512;
-    }
-    return std::crypto::Hash::Sha256;
-}
-
-fn (var self: Connection) check_finished_shape(
-    io: Io,
-    allocator: Allocator,
-    message: []u8
-) -> std::tls::Failure!void {
-    if std::tls::internal::read_finished(message) |_| {
-        return;
-    } else |err| {
-        try self.fail(io, allocator, alert_illegal_parameter());
-        return err;
-    }
-}
-
-fn (self: Connection) finished_matches(verify_data: []u8) -> bool {
-    var hash_buffer = [32]u8{};
-    {
-        let hash = hash_buffer.as_mut_bytes();
-        self.hash_transcript(var hash);
-    }
-    let hash_bytes = hash_buffer.as_bytes();
-    var expected_buffer = [32]u8{};
-    {
-        let expected = expected_buffer.as_mut_bytes();
-        let read_secret = self.read_secret.as_bytes();
-        std::tls::internal::finished_verify_data(read_secret, hash_bytes, var expected);
-    }
-    let expected_bytes = expected_buffer.as_bytes();
-    return std::crypto::equal_constant_time(expected_bytes, verify_data);
-}
-
-fn (self: Connection) derive_application_secrets(var server: []u8, var client: []u8) -> void {
-    var master_buffer = [32]u8{};
-    {
-        let master = master_buffer.as_mut_bytes();
-        let handshake_secret = self.handshake_secret.as_bytes();
-        std::tls::internal::master_secret(handshake_secret, var master);
-    }
-    let master_bytes = master_buffer.as_bytes();
-    var hash_buffer = [32]u8{};
-    {
-        let hash = hash_buffer.as_mut_bytes();
-        self.hash_transcript(var hash);
-    }
-    let hash_bytes = hash_buffer.as_bytes();
-    std::tls::internal::derive_secret(master_bytes, "s ap traffic", hash_bytes, var server);
-    std::tls::internal::derive_secret(master_bytes, "c ap traffic", hash_bytes, var client);
-    return;
-}
-
-fn (self: Connection) own_finished(var out: []u8) -> void {
-    var hash_buffer = [32]u8{};
-    {
-        let hash = hash_buffer.as_mut_bytes();
-        self.hash_transcript(var hash);
-    }
-    let hash_bytes = hash_buffer.as_bytes();
-    let write_secret = self.write_secret.as_bytes();
-    std::tls::internal::finished_verify_data(write_secret, hash_bytes, var out);
-    return;
-}
-
-fn (self: Connection) certificate_verify_digest(
-    allocator: Allocator,
-    kind: std::crypto::Hash,
-    var digest: []u8
-) -> std::mem::Error!void {
-    var signed = std::string::new_alloc(allocator);
-    defer signed.deinit(allocator);
-    for 0..64 |_| {
-        try signed.append_byte_alloc(allocator, 32);
-    }
-    try signed.append_bytes_alloc(allocator, "TLS 1.3, server CertificateVerify");
-    try signed.append_byte_alloc(allocator, 0);
-    var hash_buffer = [32]u8{};
-    {
-        let hash = hash_buffer.as_mut_bytes();
-        self.hash_transcript(var hash);
-    }
-    let hash_bytes = hash_buffer.as_bytes();
-    try signed.append_bytes_alloc(allocator, hash_bytes);
-    let signed_bytes = signed.as_bytes();
-    std::crypto::digest_of(kind, signed_bytes, var digest);
     return;
 }
 
@@ -720,7 +413,7 @@ fn (self: Connection) open_held(
     let record = held[self.inbound_at..self.inbound_at + length];
     let key = self.read_key.as_bytes();
     let iv = self.read_iv.as_bytes();
-    let opened = try std::tls::internal::open_record(allocator, self.suite, key, iv, self.read_sequence, record, var out);
+    let opened = try std::tls::internal::open_record(allocator, self.engine.suite, key, iv, self.read_sequence, record, var out);
     return opened;
 }
 
@@ -737,7 +430,7 @@ fn (var self: Connection) fill(io: Io, allocator: Allocator, count: i64) -> std:
     while self.inbound.len() - self.inbound_at < count {
         let got = try self.stream.read_into(io, allocator, var self.inbound, 16384 + 256 + 5);
         if got == 0 {
-            self.set_closed();
+            self.engine.set_closed();
             return std::tls::Error::Closed;
         }
     }
@@ -748,7 +441,7 @@ fn (var self: Connection) fill_ready(io: Io, allocator: Allocator, count: i64) -
     while self.inbound.len() - self.inbound_at < count {
         let got = try self.stream.read_ready(io, allocator, var self.inbound, 16384 + 256 + 5) orelse return false;
         if got == 0 {
-            self.set_closed();
+            self.engine.set_closed();
             return std::tls::Error::Closed;
         }
     }
@@ -822,7 +515,7 @@ fn (self: Connection) seal(
 ) -> std::mem::Error!void {
     let key = self.write_key.as_bytes();
     let iv = self.write_iv.as_bytes();
-    try std::tls::internal::seal_record(allocator, self.suite, key, iv, self.write_sequence, content_type, content, var out);
+    try std::tls::internal::seal_record(allocator, self.engine.suite, key, iv, self.write_sequence, content_type, content, var out);
     return;
 }
 
@@ -830,14 +523,9 @@ fn (var self: Connection) fail(io: Io, allocator: Allocator, description: u8) ->
     if self.closed() {
         return;
     }
-    self.set_closed();
-    let alert = [2]u8{ 2, description };
-    let alert_bytes = alert.as_bytes();
-    if self.send(io, allocator, std::tls::internal::content_alert(), alert_bytes) {
-        return;
-    } else |_| {
-        return;
-    }
+    self.engine.set_closed();
+    self.send_fatal_alert(io, allocator, description);
+    return;
 }
 
 /// write sends application data, one record per 16384 bytes.
@@ -1034,7 +722,113 @@ pub fn (var self: Connection) close(io: Io, allocator: Allocator) -> std::tls::F
         let alert_bytes = alert.as_bytes();
         try self.send(io, allocator, std::tls::internal::content_alert(), alert_bytes);
     }
-    self.set_closed();
+    self.engine.set_closed();
     self.stream.close_write();
+    return;
+}
+
+pub fn (self: Connection) connected() -> bool {
+    return self.engine.connected();
+}
+
+pub fn (self: Connection) closed() -> bool {
+    return self.engine.closed();
+}
+
+/// Returns the host requested by the client, or an empty slice.
+pub fn (self: Connection) server_name() -> []u8 {
+    return self.engine.server_name();
+}
+
+/// Returns the negotiated cipher suite.
+pub fn (self: Connection) cipher_suite() -> std::tls::CipherSuite {
+    return self.engine.cipher_suite();
+}
+
+/// Returns the negotiated key exchange group after the handshake completes.
+pub fn (self: Connection) negotiated_group() -> ?std::tls::NamedGroup {
+    return self.engine.negotiated_group();
+}
+
+/// Returns the negotiated application protocol, if one was selected.
+pub fn (self: Connection) alpn() -> ?&std::string::String {
+    return self.engine.alpn();
+}
+
+fn (var self: Connection) advance_shared(io: Io, allocator: Allocator, event: std::tls::model::Event) -> std::tls::Failure!void {
+    if self.engine.advance_shared(event) {
+        return;
+    } else |err| {
+        self.send_engine_alert(io, allocator);
+        return err;
+    }
+}
+
+fn (var self: Connection) send_engine_alert(io: Io, allocator: Allocator) -> void {
+    if self.engine.alert() |description| {
+        self.send_fatal_alert(io, allocator, description);
+    }
+    return;
+}
+
+fn (var self: Connection) send_fatal_alert(io: Io, allocator: Allocator, description: u8) -> void {
+    let alert = [2]u8{ 2, description };
+    let alert_bytes = alert.as_bytes();
+    if self.send(io, allocator, std::tls::internal::content_alert(), alert_bytes) {
+        return;
+    } else |_| {
+        return;
+    }
+}
+
+fn (var self: Connection) sync_handshake(io: Io, allocator: Allocator) -> std::tls::Failure!void {
+    try self.send_flight(io, allocator, EncryptionLevel::Initial);
+    if self.engine.role == Role::Server and self.write_key.len() == 0 and self.engine.read_secret.len() != 0 {
+        let ccs = [1]u8{ 1 };
+        let ccs_bytes = ccs.as_bytes();
+        try self.send_plain(io, allocator, content_change_cipher_spec(), ccs_bytes);
+    }
+    if self.write_key.len() == 0 {
+        try self.install_record_secrets(allocator, EncryptionLevel::Handshake);
+    }
+    try self.send_flight(io, allocator, EncryptionLevel::Handshake);
+    self.engine.clear_outbound();
+    if self.connected() {
+        try self.install_record_secrets(allocator, EncryptionLevel::Application);
+    }
+    return;
+}
+
+fn (var self: Connection) install_record_secrets(allocator: Allocator, level: std::tls::EncryptionLevel) -> std::mem::Error!void {
+    if self.engine.traffic_secrets(level) |secrets| {
+        let read_buffer = secrets.read;
+        let write_buffer = secrets.write;
+        let read = read_buffer.as_bytes();
+        let write = write_buffer.as_bytes();
+        self.read_secret.clear();
+        try self.read_secret.append_bytes_alloc(allocator, read);
+        self.write_secret.clear();
+        try self.write_secret.append_bytes_alloc(allocator, write);
+        try self.rekey_read(allocator);
+        try self.rekey_write(allocator);
+    }
+    return;
+}
+
+fn (var self: Connection) send_flight(io: Io, allocator: Allocator, level: std::tls::EncryptionLevel) -> std::tls::Failure!void {
+    var flight = std::string::new_alloc(allocator);
+    defer flight.deinit(allocator);
+    try self.engine.append_outbound(allocator, level, var flight);
+    let bytes = flight.as_bytes();
+    var at = 0;
+    while at < std::mem::len(bytes) {
+        let length = std::tls::internal::message_length(bytes[at..std::mem::len(bytes)]) orelse return std::tls::Error::BadRecord;
+        let end = at + length;
+        while at < end {
+            let count = if end - at > 16384 { 16384 } else { end - at };
+            try self.send(io, allocator, std::tls::internal::content_handshake(), bytes[at..at + count]);
+            at = at + count;
+        }
+    }
     return;
 }

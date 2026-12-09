@@ -27,7 +27,7 @@ fn require_hybrid(connection: tls::Connection) -> tls::Error!void {
     return;
 }
 
-fn serve(io: Io, allocator: Allocator, chain: array::Array<string::String>, key_path: []u8) -> Failure!void {
+fn serve(io: Io, allocator: Allocator, chain: array::Array<string::String>, key_path: []u8, alpn: bool) -> Failure!void {
     let key_der = try read_pem(io, allocator, key_path, "PRIVATE KEY");
     defer key_der.deinit(allocator);
     let key_bytes = key_der.as_bytes();
@@ -39,9 +39,15 @@ fn serve(io: Io, allocator: Allocator, chain: array::Array<string::String>, key_
     try fmt::append_i64_alloc(allocator, var port, try listener.local_port());
     let port_bytes = port.as_bytes();
     try io::write_stdout_line(io, port_bytes);
+    var config = tls::default_server_config(allocator);
+    defer config.deinit(allocator);
+    if alpn {
+        try add_protocol(allocator, var config.alpn_protocols, "h2");
+        try add_protocol(allocator, var config.alpn_protocols, "http/1.1");
+    }
     var stream = try listener.accept(io);
     stream.set_read_deadline(time::after(io::blocking(), time::millis(5000)));
-    var connection = try tls::accept(io, allocator, move stream, chain, key);
+    var connection = try tls::accept_config(io, allocator, move stream, chain, key, tls::system_entropy(), config);
     defer connection.deinit(allocator);
     try require_hybrid(connection);
     var request = string::new_alloc(allocator);
@@ -58,12 +64,20 @@ fn serve(io: Io, allocator: Allocator, chain: array::Array<string::String>, key_
     }
     try connection.write(io, allocator, "pong");
     try connection.close(io, allocator);
-    print("X25519MLKEM768");
+    try report_protocol(io, connection);
     return;
 }
 
-fn connect(io: Io, allocator: Allocator, roots: array::Array<string::String>, address: []u8) -> Failure!void {
-    var connection = try tls::connect(io, allocator, address, "localhost", roots, 1893456000);
+fn connect(io: Io, allocator: Allocator, roots: array::Array<string::String>, address: []u8, protocol: []u8) -> Failure!void {
+    var config = tls::default_client_config(allocator);
+    defer config.deinit(allocator);
+    if mem::len(protocol) != 0 {
+        try add_protocol(allocator, var config.alpn_protocols, protocol);
+        if !mem::equal_bytes(protocol, "http/1.1") {
+            try add_protocol(allocator, var config.alpn_protocols, "http/1.1");
+        }
+    }
+    var connection = try tls::connect_config(io, allocator, address, "localhost", roots, 1893456000, tls::system_entropy(), config);
     defer connection.deinit(allocator);
     try require_hybrid(connection);
     connection.set_read_deadline(time::after(io::blocking(), time::millis(5000)));
@@ -89,7 +103,24 @@ fn connect(io: Io, allocator: Allocator, roots: array::Array<string::String>, ad
         return tls::Error::UnexpectedMessage;
     }
     try connection.close(io, allocator);
+    try report_protocol(io, connection);
+    return;
+}
+
+fn add_protocol(allocator: Allocator, var protocols: array::Array<string::String>, bytes: []u8) -> mem::Error!void {
+    var protocol = string::new_alloc(allocator);
+    errdefer protocol.deinit(allocator);
+    try protocol.append_bytes_alloc(allocator, bytes);
+    try protocols.push_alloc(allocator, move protocol);
+    return;
+}
+
+fn report_protocol(io: Io, connection: tls::Connection) -> io::Error!void {
     print("X25519MLKEM768");
+    if connection.alpn() |protocol| {
+        let bytes = protocol.as_bytes();
+        try io::write_stdout_line(io, bytes);
+    }
     return;
 }
 
@@ -103,8 +134,10 @@ fn main() -> Failure!void {
     defer chain.deinit(allocator);
     let cert = try read_pem(io, allocator, cert_path, "CERTIFICATE");
     try chain.push_alloc(allocator, move cert);
-    if mem::equal_bytes(mode, "server") {
-        return serve(io, allocator, chain, parameter);
+    let alpn_server = mem::equal_bytes(mode, "server-alpn");
+    if mem::equal_bytes(mode, "server") or alpn_server {
+        return serve(io, allocator, chain, parameter, alpn_server);
     }
-    return connect(io, allocator, chain, parameter);
+    let protocol = if mem::equal_bytes(mode, "client") { "" } else { mode };
+    return connect(io, allocator, chain, parameter, protocol);
 }
