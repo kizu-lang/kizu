@@ -51,11 +51,12 @@ CLI は `run` / `check` / `test` / `parse` が中核で、`build` / `ir` / `fmt`
 なぜそう書いたかの理由・背景は commit message に書きます。
 
 - 言語公式の `kizu lint` がコメント規約を機械強制します。通常の `//` コメント(`// SAFETY:` や行末コメントを含む)はすべて禁止し、許可するのは `internal` ではない module の外部公開インターフェース(`pub` 宣言、`export "<abi>" fn`、公開型の公開メンバー、公開型を receiver とする method)の直前に空行なしで付いた `///` doc comment ブロックだけです。
-- コンパイラは `unsafe` 文の `// SAFETY:` や `unsafe fn` / `unsafe struct` の `///` を必須にしません。ただし `scripts/seed.txt` に pin した種が旧リリースの間は、`compiler/src` 内の既存の `// SAFETY:` と `unsafe` 向け `///` を種更新後の次段階で削除します。
+- コンパイラは `unsafe` 文の `// SAFETY:` や `unsafe fn` / `unsafe struct` の `///` を必須にしません。
 - `examples/` や `tests/` の末尾ブロック、corpus の期待値のように機械が読む
   コメント形の行はコメントではなくテストデータなので、この規則の外です。
-- pre-commit hook `no-code-comments`(`scripts/comment-lint/check.py`、検査は
-  同じ場所の `test.py`)は、種の更新と `lib/kizu/std/src` の既存 `//` から `///` への移行が終わるまで暫定的に残しています。移行が完了したら `kizu lint` へ置き換えます。
+- `just kizu-lint`、pre-commit、CI は stage1 の `kizu lint` で `compiler/` と
+  `lib/kizu/std/` のパッケージを検査します。`compiler/runtime/` の断片は
+  `kizu lint --comments-only` で検査します。
 
 ## 禁止事項
 
