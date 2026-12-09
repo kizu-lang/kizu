@@ -64,6 +64,7 @@ pub struct ParamInfo {
 
 pub struct FunctionInfo {
     pub name: Name,
+    pub decl_span: ast::Span,
     pub receiver: bool,
     pub has_extern_abi: bool,
     pub c_abi: bool,
@@ -520,6 +521,8 @@ struct Engine {
     lazy_std: bool,
     reached_std_by_fn: array::Array<bool>,
     pending_std: array::Array<FunctionHandle>,
+    call_views: array::Array<CallView>,
+    call_view_producer: ?ast::Expression,
     temp_borrows_buf: array::Array<TemporaryBorrow>,
     borrow_sources_buf: array::Array<BorrowSource>,
     view_roots_buf: array::Array<BindingHandle>,
@@ -617,6 +620,8 @@ fn new_engine(
         lazy_std: false,
         reached_std_by_fn: array::new<bool>(var r),
         pending_std: array::new<FunctionHandle>(var r),
+        call_views: array::new<CallView>(var r),
+        call_view_producer: null,
         temp_borrows_buf: array::new<TemporaryBorrow>(var r),
         borrow_sources_buf: array::new<BorrowSource>(var r),
         view_roots_buf: array::new<BindingHandle>(var r),
@@ -1668,6 +1673,7 @@ fn (var self: Engine) compute_function_info(var r: mem::Region, name: Name, rece
     }
     return FunctionInfo {
         name: name,
+        decl_span: ast::zero_span(),
         receiver: receiver,
         has_extern_abi: has_extern_abi,
         c_abi: c_abi,
@@ -1726,6 +1732,7 @@ fn (var self: Engine) function_info_from_decl(var r: mem::Region, tree: ast::Ast
     let return_region = self.names.intern_text(var r, tree, function.signature.return_region);
     var info = self.compute_function_info(var r, name, function.signature.receiver, extern_abi.len() > 0, mem::equal_bytes(extern_bytes, "c") or mem::equal_bytes(export_bytes, "c"), function.signature.variadic, function.signature.requires_unsafe, function.signature.std, move static_params, move params, return_type, function.body);
     info.return_region = return_region;
+    info.decl_span = function.signature.span;
     return move info;
 }
 
@@ -1857,10 +1864,11 @@ fn (var self: Engine) check_function_body(var r: mem::Region, var tree: ast::Ast
     if self.check_block(var r, var tree, env, body) {
         return true;
     }
-    return self.check_deinit_completeness(var r, tree, handle, env);
+    let decl_span = self.functions.at(handle.index).decl_span;
+    return self.check_deinit_completeness(var r, tree, handle, env, decl_span);
 }
 
-fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::Ast, handle: FunctionHandle, env: ScopeHandle) -> bool {
+fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::Ast, handle: FunctionHandle, env: ScopeHandle, span: ast::Span) -> bool {
     var receiver = empty_name();
     var is_deinit_method = false;
     var is_recv = false;
@@ -1876,6 +1884,14 @@ fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::A
     }
     var check_resource_close = false;
     let first = first_opt orelse return false;
+    if is_recv and consumes_recv and self.is_union(first.type_name) {
+        let owner = self.lookup_name(env, first.name) orelse return false;
+        if self.binding_needs_consume(var r, owner) {
+            let _ = self.fail_leak_error(var r, tree, owner, plain_exit());
+            return self.locate_failure(var r, span);
+        }
+        return false;
+    }
     if !is_deinit_method {
         if !is_recv or !consumes_recv {
             return false;
@@ -1895,7 +1911,7 @@ fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::A
     while self.struct_field_at(receiver, index) |field| {
         index = index + 1;
         let field_type = self.struct_field_type(receiver, field) orelse continue;
-        if !self.field_type_needs_consume(var r, field_type) or self.field_deinit_name(self_binding, field) {
+        if !self.field_type_needs_consume(var r, field_type) or self.owner_field_consumed(var r, self_binding, field_type, field) {
             continue;
         }
         if check_resource_close {
@@ -1944,7 +1960,7 @@ fn (var self: Engine) define_params(var r: mem::Region, tree: ast::Ast, handle: 
         if receiver_param and !value.borrowed_param and !value.mut_borrow and !consumes_recv {
             value.borrowed_param = !self.is_plain_data_type(var r, type_name);
         }
-        value.consume_exempt = receiver_param or consume_primitive;
+        value.consume_exempt = (receiver_param and !self.is_union(type_name)) or consume_primitive;
         if self.checks_thread_storage and self.thread_storage_needs_origin(var r, type_name) {
             let _ = self.unknown_thread_storage.put(var r, value.id, true);
         }

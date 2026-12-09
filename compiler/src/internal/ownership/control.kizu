@@ -150,7 +150,10 @@ fn (var self: Engine) check_owner_field_overwrite(var r: mem::Region, tree: ast:
     if self.field_deinit_name(root, field) {
         return false;
     }
-    let field_type = self.field_path_type(self.store.binding_type(root), field) orelse return false;
+    if self.overlapping_field_deinit(root, field) |consumed| {
+        return self.fail3(var r, tree, expression_span(tree, statement.value), "move error: field `%s.%s` cannot be assigned while overlapping field `%s` is consumed", Arg::Str(self.store.binding_name(root)), Arg::Str(field), Arg::Str(consumed));
+    }
+    let field_type = self.instantiated_field_path_type(var r, self.store.binding_type(root), field) orelse return false;
     if self.store.binding_region_data(root) and !self.is_resource_type(field_type) {
         return false;
     }
@@ -1081,7 +1084,7 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, var tree: ast::Ast, e
     let pending = self.pending_owner_temps.len();
     let places = self.pending_moved_places.len();
     var value_type = empty_name();
-    if self.read_expr(var r, var tree, env, head.value, var value_type) {
+    if self.read_match_scrutinee(var r, var tree, env, head.value, var value_type) {
         return true;
     }
     let void_type_3 = self.common.void_name;
@@ -1094,21 +1097,11 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, var tree: ast::Ast, e
     if self.comptime_arm_variants(var r, tree, head, var arm_variants, var has_arm_variants) {
         return true;
     }
-    let owner_deinit_dispatch = self.matches_owner_union_deinit(tree, head.value, value_type);
-    if owner_deinit_dispatch {
-        self.consume_owner_union_receiver(var r, tree, env, head.value);
-    }
     let owned_match = self.match_scrutinee_owned(var r, var tree, env, head.value);
     let arms = match_stmt_arms_in(var r, tree, statement);
-    if owner_deinit_dispatch and self.is_resource_type(value_type) {
-        if self.check_consuming_union_arms(var r, tree, arms, tags) {
-            return true;
-        }
-    }
-    if !owner_deinit_dispatch {
-        if self.consume_moved_from_scrutinee(var r, var tree, env, head.value, arms, tags) {
-            return true;
-        }
+    var consuming_union = false;
+    if self.consume_moved_from_scrutinee(var r, var tree, env, head.value, arms, tags, owned_match, var consuming_union) {
+        return true;
     }
     let delta_base = self.delta_buf.len();
     let fields_base = self.delta_fields_buf.len();
@@ -1118,7 +1111,7 @@ fn (var self: Engine) check_match_stmt(var r: mem::Region, var tree: ast::Ast, e
         value_type: value_type,
         tags: tags,
         has_arm_variants: has_arm_variants,
-        owner_deinit_dispatch: owner_deinit_dispatch,
+        consuming_union: consuming_union,
         owned_match: owned_match,
         meta_capture: head.meta_capture
     };
@@ -1149,7 +1142,7 @@ struct MatchArmContext {
     value_type: Name,
     tags: MatchTags,
     has_arm_variants: bool,
-    owner_deinit_dispatch: bool,
+    consuming_union: bool,
     owned_match: bool,
     meta_capture: ast::Text,
 }
@@ -1173,7 +1166,7 @@ fn (var self: Engine) check_match_stmt_arms(var r: mem::Region, var tree: ast::A
         }
         let arm_cp = self.store.begin_checkpoint(var r);
         let child = self.store.child(var r, env);
-        if self.define_match_arm_payload(var r, tree, arm, context.tags, context.owner_deinit_dispatch, context.owned_match, context.value, child) {
+        if self.define_match_arm_payload(var r, tree, arm, context.tags, context.consuming_union, context.owned_match, context.value, child) {
             self.store.undo_checkpoint(var r, arm_cp);
             return true;
         }
@@ -1353,6 +1346,9 @@ fn (var self: Engine) match_scrutinee_owned(var r: mem::Region, var tree: ast::A
     if self.match_scrutinee_owner(tree, env, value) |_| {
         return true;
     }
+    if move_expr(tree, value) |_| {
+        return true;
+    }
     let call = call_expr(tree, value) orelse return false;
     if self.is_arena_at_expr(var r, var tree, env, value) {
         return false;
@@ -1368,21 +1364,24 @@ fn (var self: Engine) match_scrutinee_owned(var r: mem::Region, var tree: ast::A
     return true;
 }
 
-fn (var self: Engine) consume_moved_from_scrutinee(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, value: ast::Expression, arms: array::Array<ast::MatchArm>, tags: MatchTags) -> bool {
-    let resource_union = tags.kind == MatchTagKind::Union and self.is_resource_type(tags.type_name);
+fn (var self: Engine) consume_moved_from_scrutinee(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, value: ast::Expression, arms: array::Array<ast::MatchArm>, tags: MatchTags, owned_match: bool, var consuming_union: bool) -> bool {
+    let owner_union = tags.kind == MatchTagKind::Union and self.value_type_needs_consume(var r, tags.type_name);
     let binding = self.match_scrutinee_owner(tree, env, value);
     let moves_payload = self.match_moves_payload(var r, tree, arms, tags);
-    var consumes = moves_payload;
-    if resource_union {
-        consumes = self.match_scrutinee_owned(var r, var tree, env, value);
-        if consumes and self.check_consuming_union_arms(var r, tree, arms, tags) {
-            return true;
-        }
+    let resource = self.is_resource_type(tags.type_name);
+    consuming_union = owner_union and owned_match and (moves_payload or binding == null or
+        resource or self.matches_owner_union_deinit(tree, value, tags.type_name));
+    if consuming_union and !resource {
+        let provenance = self.compute_expr_region(var r, tree, env, value, tags.type_name);
+        consuming_union = !provenance.is_region_data;
     }
-    let owner = binding orelse return false;
-    if !consumes {
+    if consuming_union and self.check_consuming_union_arms(var r, tree, arms, tags) {
+        return true;
+    }
+    if !moves_payload and !consuming_union {
         return false;
     }
+    let owner = binding orelse return false;
     if self.store.has_any_borrow(owner) {
         let _ = self.fail1(var r, tree, expression_span(tree, value), "borrow error: value `%s` cannot be moved while borrowed", Arg::Str(self.store.binding_name(owner)));
         return self.attach_borrower(var r, env, owner);
@@ -1403,11 +1402,11 @@ fn (var self: Engine) check_consuming_union_arms(var r: mem::Region, tree: ast::
             continue;
         }
         if arm.is_wildcard(tree) {
-            return self.fail1(var r, tree, ast::zero_span(), "move error: consuming resource union `%s` requires explicit variants", Arg::Str(tags.type_name));
+            return self.fail1(var r, tree, ast::zero_span(), "move error: consuming owner union `%s` requires explicit variants", Arg::Str(tags.type_name));
         }
         let payload = self.union_payload_for_tag(tree, tags, arm.tag);
         if self.value_type_needs_consume(var r, payload) {
-            return self.fail2(var r, tree, ast::zero_span(), "move error: consuming resource union variant `%s::%s` requires binding its payload", Arg::Str(tags.type_name), Arg::Text(arm.tag));
+            return self.fail2(var r, tree, ast::zero_span(), "move error: consuming owner union variant `%s::%s` requires binding its payload", Arg::Str(tags.type_name), Arg::Text(arm.tag));
         }
     }
     return false;
@@ -1428,13 +1427,7 @@ fn (var self: Engine) match_moves_payload(var r: mem::Region, tree: ast::Ast, ar
     return false;
 }
 
-fn (var self: Engine) consume_owner_union_receiver(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, value: ast::Expression) -> void {
-    let owner = self.lookup_ident(tree, env, value) orelse return;
-    self.store.set_moved(var r, owner, true);
-    return self.store.set_moved_at(var r, owner, value);
-}
-
-fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::Ast, arm: ast::MatchArm, tags: MatchTags, owner_deinit_dispatch: bool, owned_match: bool, scrutinee: ast::Expression, child: ScopeHandle) -> bool {
+fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::Ast, arm: ast::MatchArm, tags: MatchTags, consuming_union: bool, owned_match: bool, scrutinee: ast::Expression, child: ScopeHandle) -> bool {
     let payload = self.union_payload_for_tag(tree, tags, arm.tag);
     if arm.is_wildcard(tree) or is_empty(payload) or text_empty(tree, arm.binding) {
         return false;
@@ -1448,7 +1441,7 @@ fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::As
         self.attach_region_provenance(var r, tree, child, handle, scrutinee);
     }
     var tied = false;
-    if !owner_deinit_dispatch {
+    if !consuming_union {
         if self.tie_match_payload_reference(var r, tree, handle, scrutinee, payload, child, var tied) {
             return true;
         }
@@ -1457,7 +1450,7 @@ fn (var self: Engine) define_match_arm_payload(var r: mem::Region, tree: ast::As
         let class = self.classify_match_payload(var r, payload);
         let owned = class == MatchPayloadClass::Copies or
             (class == MatchPayloadClass::Moves and owned_match) or
-            (owner_deinit_dispatch and !self.is_copy_type(var r, payload));
+            (consuming_union and !self.is_copy_type(var r, payload));
         if !owned {
             if self.store.bindings.at_mut(handle.index) |slot| {
                 slot.borrowed_param = true;
@@ -1606,4 +1599,11 @@ fn (self: Engine) union_payload_for_tag(tree: ast::Ast, tags: MatchTags, tag: as
     let retained = tree.texts.at(tag.node);
     let bytes = retained.as_bytes();
     return self.union_variant_payload(tags.type_name, bytes) orelse empty_name();
+}
+
+fn (var self: Engine) read_match_scrutinee(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, value: ast::Expression, var out: Name) -> bool {
+    if move_expr(tree, value) |_| {
+        return self.move_expr(var r, var tree, env, value, var out);
+    }
+    return self.read_expr(var r, var tree, env, value, var out);
 }

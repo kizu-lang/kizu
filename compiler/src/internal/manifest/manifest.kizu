@@ -262,17 +262,33 @@ fn collect_multiline_array(
 }
 
 fn strip_comment(line: []u8) -> []u8 {
-    var quoted = false;
-    var index = 0;
-    while index < mem::len(line) {
-        if line[index] == '"' {
-            quoted = !quoted;
-        } else if line[index] == '#' and !quoted {
-            return line[0..index];
+    return line[0..find_unquoted_byte(line, 0, '#')];
+}
+
+fn is_quote(byte: u8) -> bool {
+    return byte == '"' or byte == '\'';
+}
+
+fn find_unquoted_byte(bytes: []u8, start: i64, delimiter: u8) -> i64 {
+    var quote: u8 = 0;
+    var index = start;
+    while index < mem::len(bytes) {
+        let byte = bytes[index];
+        if quote == 0 {
+            if byte == delimiter {
+                return index;
+            }
+            if is_quote(byte) {
+                quote = byte;
+            }
+        } else if quote == '"' and byte == '\\' {
+            index = index + 1;
+        } else if byte == quote {
+            quote = 0;
         }
         index = index + 1;
     }
-    return line;
+    return mem::len(bytes);
 }
 
 fn parse_section(
@@ -381,7 +397,14 @@ fn assign_manifest_value(
     }
     if section == Section::Package and mem::equal_bytes(key, "version") {
         manifest.version.clear();
-        return parse_string_value(var r, value, line_no, var manifest.version);
+        if parse_string_value(var r, value, line_no, var manifest.version) |failure| {
+            return move failure;
+        }
+        let version = manifest.version.as_bytes();
+        if !valid_version(version) {
+            return line_error(var r, line_no, "invalid [package].version: expected SemVer");
+        }
+        return null;
     }
     if section == Section::Modules and mem::equal_bytes(key, "paths") {
         manifest.paths = array::new<string::String>(var r);
@@ -501,12 +524,118 @@ fn parse_string_value(
     var r: mem::Region, value: []u8, line_no: i64, var out: string::String
 ) -> ?string::String {
     let length = mem::len(value);
-    let quote = '"';
-    if length >= 2 and value[0] == quote and find_byte(value, 1, quote) == length - 1 {
-        out.append_bytes(var r, value[1..length - 1]);
-        return null;
+    if length < 2 or !is_quote(value[0]) {
+        return line_error(var r, line_no, "expected quoted string");
+    }
+    let quote = value[0];
+    var index = 1;
+    while index < length {
+        let byte = value[index];
+        if byte == quote {
+            if index == length - 1 {
+                return null;
+            }
+            break;
+        }
+        if quote == '"' and byte == '\\' {
+            index = index + 1;
+            if index == length {
+                break;
+            }
+            let decoded = basic_escape(value[index]) orelse
+                return line_error(var r, line_no, "invalid basic string escape");
+            out.append_byte(var r, decoded);
+        } else {
+            if (byte < 32 and byte != '\t') or byte == 127 {
+                return line_error(var r, line_no, "invalid control character in string");
+            }
+            out.append_byte(var r, byte);
+        }
+        index = index + 1;
     }
     return line_error(var r, line_no, "expected quoted string");
+}
+
+fn basic_escape(byte: u8) -> ?u8 {
+    if byte == '"' or byte == '\\' {
+        return byte;
+    }
+    match byte {
+        'b' => return 8,
+        'f' => return 12,
+        'n' => return '\n',
+        't' => return '\t',
+        'r' => return '\r',
+        _ => return null,
+    }
+}
+
+fn version_digit(byte: u8) -> bool {
+    return byte >= '0' and byte <= '9';
+}
+
+fn valid_version(value: []u8) -> bool {
+    let length = mem::len(value);
+    var index = 0;
+    var component = 0;
+    while component < 3 {
+        let start = index;
+        while index < length and version_digit(value[index]) {
+            index = index + 1;
+        }
+        if index == start or (index - start > 1 and value[start] == '0') {
+            return false;
+        }
+        component = component + 1;
+        if component < 3 {
+            if index == length or value[index] != '.' {
+                return false;
+            }
+            index = index + 1;
+        }
+    }
+    if index < length and value[index] == '-' {
+        index = index + 1;
+        if !version_identifiers(value, var index, true) {
+            return false;
+        }
+    }
+    if index < length and value[index] == '+' {
+        index = index + 1;
+        if !version_identifiers(value, var index, false) {
+            return false;
+        }
+    }
+    return index == length;
+}
+
+fn version_identifiers(value: []u8, var index: i64, prerelease: bool) -> bool {
+    let length = mem::len(value);
+    while true {
+        let start = index;
+        var numeric = true;
+        while index < length {
+            let byte = value[index];
+            if version_digit(byte) {
+                index = index + 1;
+                continue;
+            }
+            if (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or byte == '-' {
+                numeric = false;
+                index = index + 1;
+                continue;
+            }
+            break;
+        }
+        if index == start or (prerelease and numeric and index - start > 1 and value[start] == '0') {
+            return false;
+        }
+        if index == length or value[index] != '.' {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
 }
 
 fn parse_string_list(
@@ -521,7 +650,7 @@ fn parse_string_list(
     }
     var start = 0;
     while start <= mem::len(body) {
-        let end = find_byte(body, start, ',');
+        let end = find_unquoted_byte(body, start, ',');
         let part = mem::trim_ascii(body[start..end]);
         if mem::len(part) > 0 or end < mem::len(body) {
             var parsed = string::new(var r);
