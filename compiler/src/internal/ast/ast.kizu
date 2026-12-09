@@ -2729,6 +2729,14 @@ pub fn owner_type(
     owners: map::Map<[]u8, bool>,
     type_name: []u8
 ) -> bool {
+    if typ::optional_elem(type_name) |elem| {
+        return owner_type(owners, elem);
+    }
+    if typ::buffer_element(type_name) |elem| {
+        if typ::optional_elem(elem) |payload| {
+            return owner_type(owners, payload);
+        }
+    }
     let base = base_type_name(type_name);
     return owners.get(base) orelse false;
 }
@@ -3186,12 +3194,28 @@ fn derive_struct_deinit(
     var index = 0;
     while declaration.fields.at(index) |field| {
         var kind = DerivedMemberKind::Copy;
+        var optional_depth = 0;
+        var buffer_owner: ?Text = null;
         region scratch(r) {
             let rendered = stdmeta::resolve_element_type_forms(var scratch,
                 ast.types,
                 field.type_name
             );
             kind = derived_member_kind(owners, rendered);
+            let bytes = rendered.as_bytes();
+            optional_depth = optional_depth_of(bytes);
+            if kind == DerivedMemberKind::Owner or kind == DerivedMemberKind::OptionalOwner {
+                if contains_buffer_owner(bytes) {
+                    buffer_owner = ast.add_text_from_bytes(var r, bytes);
+                }
+            }
+        }
+        if buffer_owner |subject| {
+            let read = add_derived_field_read(var r, var ast, names.receiver, field.name);
+            let cleanup = add_derived_buffer_cleanup(var r, var ast, names, read, subject);
+            statements.push(var r, cleanup);
+            index = index + 1;
+            continue;
         }
         match kind {
             OptionalOwner => {
@@ -3201,23 +3225,8 @@ fn derive_struct_deinit(
                     names.receiver,
                     field.name
                 );
-                let held = add_derived_ident(var r, var ast, names.capture);
-                let cleanup = add_derived_cleanup(var r, var ast, names, held);
-                let consequence = add_derived_block(var r,
-                    var ast,
-                    cleanup
-                );
-                let stmt = ast.add_statement(var r, StatementNode::If(
-                    IfStmt {
-                    condition: read,
-                    consequence: consequence,
-                    alternative: null,
-                    capture: names.capture,
-                    capture_mutable: false,
-                    err_capture: names.empty
-                }
-                ));
-                statements.push(var r, stmt);
+                let cleanup = add_derived_optional_cleanup(var r, var ast, names, read, optional_depth, false);
+                statements.push(var r, cleanup);
             },
             ErrorUnionOwner => {
                 let read = add_derived_field_read(
@@ -3321,6 +3330,8 @@ fn derive_union_deinit(
     var index = 0;
     while declaration.variants.at(index) |variant| {
         var payload_owned = false;
+        var optional_depth = 0;
+        var buffer_owner: ?Text = null;
         if variant.payload |payload| {
             region scratch(r) {
                 let rendered = stdmeta::resolve_element_type_forms(var scratch,
@@ -3328,12 +3339,23 @@ fn derive_union_deinit(
                     payload
                 );
                 payload_owned = rendered_owner_type(owners, rendered);
+                let bytes = rendered.as_bytes();
+                optional_depth = optional_depth_of(bytes);
+                if payload_owned and contains_buffer_owner(bytes) {
+                    buffer_owner = ast.add_text_from_bytes(var r, bytes);
+                }
             }
         }
         if payload_owned {
             owned = true;
             let held = add_derived_ident(var r, var ast, names.capture);
-            let cleanup = add_derived_cleanup(var r, var ast, names, held);
+            let cleanup = if buffer_owner |subject| {
+                add_derived_buffer_cleanup(var r, var ast, names, held, subject)
+            } else if optional_depth > 0 {
+                add_derived_optional_cleanup(var r, var ast, names, held, optional_depth, true)
+            } else {
+                add_derived_cleanup(var r, var ast, names, held)
+            };
             arms.push(var r, MatchArm {
                 tag: variant.name,
                 binding: names.capture,
@@ -3541,6 +3563,59 @@ fn add_derived_field_read(
     }));
 }
 
+fn optional_depth_of(value: []u8) -> i64 {
+    if typ::optional_elem(value) |elem| {
+        return 1 + optional_depth_of(elem);
+    }
+    return 0;
+}
+
+fn contains_buffer_owner(value: []u8) -> bool {
+    if typ::optional_elem(value) |elem| {
+        return contains_buffer_owner(elem);
+    }
+    if typ::buffer_element(value) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn add_derived_buffer_cleanup(
+    var r: mem::Region, var ast: Ast, names: DerivedNames, value: Expression, subject: Text
+) -> Statement {
+    let allocator = names.allocator_args.get_or_panic(ast, 0);
+    let moved = ast.add_expression(var r, ExpressionNode::Move(MoveExpr {
+        value: value, span: zero_span()
+    }));
+    let call = add_release_owned_call(var r, var ast, subject, allocator, moved);
+    return ast.add_statement(var r, StatementNode::Expr(ExprStmt { expr: call, semicolon: true }));
+}
+
+fn add_derived_optional_cleanup(
+    var r: mem::Region, var ast: Ast, names: DerivedNames, value: Expression,
+    depth: i64, consuming: bool
+) -> Statement {
+    if depth == 0 {
+        return add_derived_cleanup(var r, var ast, names, value);
+    }
+    let condition = if consuming {
+        ast.add_expression(var r, ExpressionNode::Move(MoveExpr { value: value, span: zero_span() }))
+    } else {
+        value
+    };
+    let held = add_derived_ident(var r, var ast, names.capture);
+    let cleanup = add_derived_optional_cleanup(var r, var ast, names, held, depth - 1, true);
+    let consequence = add_derived_block(var r, var ast, cleanup);
+    return ast.add_statement(var r, StatementNode::If(IfStmt {
+        condition: condition,
+        consequence: consequence,
+        alternative: null,
+        capture: names.capture,
+        capture_mutable: false,
+        err_capture: names.empty
+    }));
+}
+
 fn add_derived_cleanup(
     var r: mem::Region,
     var ast: Ast,
@@ -3630,6 +3705,43 @@ fn add_construct_cleanup(
     }));
 }
 
+fn needs_structural_release(value: []u8) -> bool {
+    if typ::optional_elem(value) |_| {
+        return true;
+    }
+    if typ::buffer_element(value) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn add_construct_optional_cleanup(
+    var r: mem::Region, var ast: Ast, field_type: []u8,
+    value: Expression, release_args: ExpressionList
+) -> Statement {
+    let allocator = release_args.get_or_panic(ast, 0);
+    let type_arg = ast.add_text_from_bytes(var r, field_type);
+    let call = add_release_owned_call(var r, var ast, type_arg, allocator, value);
+    return ast.add_statement(var r, StatementNode::ErrDefer(ErrDeferStmt { expr: call }));
+}
+
+fn add_release_owned_call(
+    var r: mem::Region, var ast: Ast, type_arg: Text, allocator: Expression, value: Expression
+) -> Expression {
+    let release_name = ast.add_text_from_bytes(var r, "std::mem::release_owned");
+    let callee = add_derived_ident(var r, var ast, release_name);
+    let applied = ast.add_expression(var r, ExpressionNode::TypeApply(TypeApplyExpr {
+        callee: callee,
+        type_arg: type_arg,
+        resolved: true
+    }));
+    var values = array::new<Expression>(var r);
+    values.push(var r, allocator);
+    values.push(var r, value);
+    let args = ast.add_expression_list(var r, move values);
+    return ast.add_expression(var r, ExpressionNode::Call(CallExpr { callee: applied, args: args }));
+}
+
 fn add_construct_field(
     var r: mem::Region,
     var ast: Ast,
@@ -3671,17 +3783,15 @@ fn add_construct_field(
         span: zero_span()
     }));
     if owner_type(owners, field.type_name) {
-        let cleanup = add_construct_cleanup(
-            var r,
-            var ast,
-            binding,
-            cleanup_method,
-            release_args
-        );
         let moved = ast.add_expression(var r, ExpressionNode::Move(MoveExpr {
             value: field_value,
             span: zero_span()
         }));
+        let cleanup = if needs_structural_release(field.type_name) {
+            add_construct_optional_cleanup(var r, var ast, field.type_name, moved, release_args)
+        } else {
+            add_construct_cleanup(var r, var ast, binding, cleanup_method, release_args)
+        };
         return ConstructBuilt {
             statement: statement,
             cleanup: cleanup,

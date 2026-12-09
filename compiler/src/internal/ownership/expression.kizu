@@ -155,7 +155,7 @@ fn (self: Engine) type_arg_value_text(tree: ast::Ast, text: ast::Text) -> ?Name 
 fn (var self: Engine) read_orelse_guard_expr(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, guard: ast::OrelseGuardExpr, var out: Name) -> bool {
     let pending = self.pending_owner_temps.len();
     var cond_type = empty_name();
-    if self.read_expr(var r, var tree, env, guard.condition, var cond_type) {
+    if self.read_optional_operand(var r, var tree, env, guard.condition, var cond_type) {
         return true;
     }
     if self.refuse_container_view_orelse(var r, var tree, env, cond_type, guard.condition) {
@@ -192,17 +192,18 @@ fn (var self: Engine) read_catch_guard_expr(var r: mem::Region, var tree: ast::A
 }
 
 fn (var self: Engine) read_array_literal(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, literal: ast::BufferLiteralExpr, var out: Name) -> bool {
+    let text = literal.type_text(var r, tree);
+    let written = self.names.intern_owned(var r, move text);
+    let buffer = self.bind_comptime_lengths(var r, written);
     var ignored = empty_name();
     var index = 0;
     while literal.elements.get(index) |element| {
         index = index + 1;
-        if self.read_expr(var r, var tree, env, element, var ignored) {
+        if self.move_expr(var r, var tree, env, element, var ignored) {
             return true;
         }
     }
-    let text = literal.type_text(var r, tree);
-    let written = self.names.intern_owned(var r, move text);
-    out = self.bind_comptime_lengths(var r, written);
+    out = buffer;
     return false;
 }
 
@@ -398,12 +399,17 @@ fn (self: Engine) integer_literal_fits_type(value: i64, type_name: Name) -> bool
 }
 
 fn (var self: Engine) read_cast_expr(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, cast: ast::CastExpr, var out: Name) -> bool {
+    let written = self.names.intern_type(var r, tree, cast.target_type);
+    let target = self.substitute_ownership_type(var r, written);
     var ignored = empty_name();
-    if self.read_expr(var r, var tree, env, cast.value, var ignored) {
+    if self.names.is_optional(target) and self.result_type_needs_consume(var r, target) {
+        if self.move_expr(var r, var tree, env, cast.value, var ignored) {
+            return true;
+        }
+    } else if self.read_expr(var r, var tree, env, cast.value, var ignored) {
         return true;
     }
-    let written = self.names.intern_type(var r, tree, cast.target_type);
-    out = self.substitute_ownership_type(var r, written);
+    out = target;
     return false;
 }
 
@@ -497,7 +503,7 @@ fn (var self: Engine) move_place_expr(var r: mem::Region, var tree: ast::Ast, en
         Ident(ident) => {
             let copied = ident;
             if self.lookup_text(tree, env, copied.name) |value| {
-                return self.move_bound_ident(var r, var tree, env, expression, copied, value, self.returned_view(expression), var handed_off, var out);
+                return self.move_bound_ident(var r, var tree, env, expression, copied, value, self.returned_view(expression), false, var handed_off, var out);
             }
             if text_equals(tree, copied.name, "void") {
                 return self.fail0(var r, copied.span, "move error: void is not a value");
@@ -513,7 +519,7 @@ fn (var self: Engine) move_place_expr(var r: mem::Region, var tree: ast::Ast, en
     }
 }
 
-fn (var self: Engine) move_bound_ident(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, place: ast::Expression, ident: ast::IdentExpr, value: BindingHandle, returned: bool, var handed_off: bool, var out: Name) -> bool {
+fn (var self: Engine) move_bound_ident(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, place: ast::Expression, ident: ast::IdentExpr, value: BindingHandle, returned: bool, capture_local: bool, var handed_off: bool, var out: Name) -> bool {
     if self.check_deinitialized_use(var r, tree, env, ident.name, value, ident.span) {
         return true;
     }
@@ -544,7 +550,7 @@ fn (var self: Engine) move_bound_ident(var r: mem::Region, var tree: ast::Ast, e
     if self.is_copy_type(var r, type_name) {
         return false;
     }
-    if self.alloc_tied(value) {
+    if self.alloc_tied(value) and !capture_local {
         return self.fail1(var r, tree, ident.span, "borrow error: value `%s` is allocated from a tied allocator and cannot escape its frame", Arg::Text(ident.name));
     }
     if self.store.has_any_borrow(value) {
@@ -562,6 +568,15 @@ fn (var self: Engine) move_bound_ident(var r: mem::Region, var tree: ast::Ast, e
     }
     self.store.set_moved(var r, value, true);
     self.store.set_moved_at(var r, value, place);
+    if capture_local {
+        var index = 0;
+        while self.borrow_target_at(value, index) |source| {
+            index = index + 1;
+            if same_name(self.store.binding_type(source.target), self.common.allocator_name) {
+                self.pending_alloc_taints.push(var r, AllocTaint { alloc: source.target, span: ident.span });
+            }
+        }
+    }
     self.release_consumed_borrows(var r, value);
     handed_off = true;
     return false;
@@ -1021,15 +1036,18 @@ fn classify_binary_op(tree: ast::Ast, operator: ast::Text) -> i64 {
 
 fn (var self: Engine) read_binary_expr(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, binary: ast::BinaryExpr, var out: Name) -> bool {
     var left = empty_name();
-    if self.read_expr(var r, var tree, env, binary.left, var left) {
-        return true;
-    }
     let op_kind = classify_binary_op(tree, binary.operator);
     if op_kind == 1 {
+        if self.read_optional_operand(var r, var tree, env, binary.left, var left) {
+            return true;
+        }
         if self.refuse_container_view_orelse(var r, var tree, env, left, binary.left) {
             return true;
         }
         return self.read_orelse_default(var r, var tree, env, left, binary.right, var out);
+    }
+    if self.read_expr(var r, var tree, env, binary.left, var left) {
+        return true;
     }
     if op_kind == 2 {
         return self.read_catch_default(var r, var tree, env, left, binary.right, var out);
@@ -1039,6 +1057,16 @@ fn (var self: Engine) read_binary_expr(var r: mem::Region, var tree: ast::Ast, e
         return true;
     }
     if op_kind == 3 {
+        if same_name(left, self.common.null_name) and self.hands_over_optional_payload(var r, tree, binary.right) {
+            if self.check_discarded_owner(var r, tree, binary.right, right) {
+                return true;
+            }
+        }
+        if same_name(right, self.common.null_name) and self.hands_over_optional_payload(var r, tree, binary.left) {
+            if self.check_discarded_owner(var r, tree, binary.left, left) {
+                return true;
+            }
+        }
         out = self.common.bool_name;
         return false;
     }
@@ -1064,6 +1092,26 @@ fn is_bool_op_bytes(op: []u8, length: i64) -> bool {
     }
     if length == 3 {
         return mem::equal_bytes(op, "and");
+    }
+    return false;
+}
+
+fn (var self: Engine) read_optional_operand(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, operand: ast::Expression, var out: Name) -> bool {
+    if move_expr(tree, operand) |_| {
+        let temps = self.pending_owner_temps.len();
+        let places = self.pending_moved_places.len();
+        if self.move_expr(var r, var tree, env, operand, var out) {
+            return true;
+        }
+        self.truncate_owner_temps(temps);
+        self.truncate_moved_places(places);
+        return false;
+    }
+    if self.read_expr(var r, var tree, env, operand, var out) {
+        return true;
+    }
+    if self.result_type_needs_consume(var r, out) and !self.hands_over_optional_payload(var r, tree, operand) {
+        return self.fail0(var r, expression_span(tree, operand), "move error: opening a stored owner with `orelse` requires `move`");
     }
     return false;
 }
