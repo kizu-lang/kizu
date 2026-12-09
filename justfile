@@ -142,6 +142,10 @@ spec-table: stage1 && spec-verify
 spec-verify:
     scripts/spec-verify.sh
 
+# Check the HTTP/2 connection model, witnesses, and mutants with TLC.
+spec-http2:
+    spec/http2/verify.sh
+
 # Check the synchronization TLA+ models and their mutants with TLC.
 spec-sync:
     spec/sync/verify.sh

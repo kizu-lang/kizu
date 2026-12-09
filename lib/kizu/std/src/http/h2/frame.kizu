@@ -1,0 +1,168 @@
+const data_frame: u8 = 0;
+const headers_frame: u8 = 1;
+const reset_frame: u8 = 3;
+const settings_frame: u8 = 4;
+const ping_frame: u8 = 6;
+const goaway_frame: u8 = 7;
+const window_frame: u8 = 8;
+const continuation_frame: u8 = 9;
+const end_stream_flag: u8 = 1;
+const ack_flag: u8 = 1;
+const end_headers_flag: u8 = 4;
+const padded_flag: u8 = 8;
+const priority_flag: u8 = 32;
+const frame_header_size = 9;
+const max_window = 0x7fff_ffff;
+const initial_window = 65535;
+const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+
+struct Frame {
+    length: i64,
+    kind: u8,
+    flags: u8,
+    stream: u32,
+}
+
+fn read_u32(bytes: []u8, at: i64) -> u32 {
+    return (cast<u32>(bytes[at]) << 24) | (cast<u32>(bytes[at + 1]) << 16) |
+        (cast<u32>(bytes[at + 2]) << 8) | cast<u32>(bytes[at + 3]);
+}
+
+fn pack_u32(value: u32) -> [4]u8 {
+    return [4]u8{
+        cast<u8>(value >> 24), cast<u8>((value >> 16) & 255),
+        cast<u8>((value >> 8) & 255), cast<u8>(value & 255)
+    };
+}
+
+fn parse_frame(bytes: []u8) -> Frame {
+    return Frame {
+        length: (cast<i64>(bytes[0]) << 16) | (cast<i64>(bytes[1]) << 8) | cast<i64>(bytes[2]),
+        kind: bytes[3], flags: bytes[4], stream: read_u32(bytes, 5) & 0x7fff_ffff
+    };
+}
+
+fn append_frame(
+    allocator: Allocator, var out: std::string::String,
+    kind: u8, flags: u8, stream: u32, payload: []u8
+) -> std::mem::Error!void {
+    let size = std::mem::len(payload);
+    let previous = out.len();
+    errdefer truncate_buffer(var out, previous);
+    let id = pack_u32(stream);
+    let head = [9]u8{
+        cast<u8>(size >> 16), cast<u8>((size >> 8) & 255), cast<u8>(size & 255),
+        kind, flags, id[0], id[1], id[2], id[3]
+    };
+    try out.append_bytes_alloc(allocator, head.as_bytes());
+    try out.append_bytes_alloc(allocator, payload);
+    return;
+}
+
+fn append_setting(
+    allocator: Allocator, var out: std::string::String, id: u8, value: u32
+) -> std::mem::Error!void {
+    let bytes = pack_u32(value);
+    let record = [6]u8{ 0, id, bytes[0], bytes[1], bytes[2], bytes[3] };
+    try out.append_bytes_alloc(allocator, record.as_bytes());
+    return;
+}
+
+fn (self: Frame) validate(maximum: MaxFrameSize) -> Error!void {
+    if self.length > cast<i64>(maximum.get()) {
+        return Error::FrameSizeError;
+    }
+    match self.kind {
+        4 => {
+            if self.stream != 0 {
+                return Error::ProtocolError;
+            }
+            if self.length % 6 != 0 or (self.flags & ack_flag != 0 and self.length != 0) {
+                return Error::FrameSizeError;
+            }
+        },
+        6 => {
+            if self.stream != 0 {
+                return Error::ProtocolError;
+            }
+            if self.length != 8 {
+                return Error::FrameSizeError;
+            }
+        },
+        7 => {
+            if self.stream != 0 {
+                return Error::ProtocolError;
+            }
+            if self.length < 8 {
+                return Error::FrameSizeError;
+            }
+        },
+        8 => {
+            if self.length != 4 {
+                return Error::FrameSizeError;
+            }
+        },
+        2 => {
+            if self.stream == 0 {
+                return Error::ProtocolError;
+            }
+            if self.length != 5 {
+                return Error::FrameSizeError;
+            }
+        },
+        3 => {
+            if self.stream == 0 {
+                return Error::ProtocolError;
+            }
+            if self.length != 4 {
+                return Error::FrameSizeError;
+            }
+        },
+        0 => {
+            if self.stream == 0 {
+                return Error::ProtocolError;
+            }
+        },
+        1 => {
+            if self.stream == 0 {
+                return Error::ProtocolError;
+            }
+        },
+        9 => {
+            if self.stream == 0 {
+                return Error::ProtocolError;
+            }
+        },
+        5 => return Error::ProtocolError,
+        _ => {},
+    }
+    return;
+}
+
+struct PayloadRange {
+    first: i64,
+    end: i64,
+}
+
+fn (self: Frame) content(payload: []u8) -> Error!PayloadRange {
+    var first = 0;
+    var end = self.length;
+    if self.flags & padded_flag != 0 {
+        if end == 0 or cast<i64>(payload[0]) >= end {
+            return Error::ProtocolError;
+        }
+        first = 1;
+        end = end - cast<i64>(payload[0]);
+    }
+    if self.kind == headers_frame and self.flags & priority_flag != 0 {
+        if end - first < 5 {
+            return Error::FrameSizeError;
+        }
+        first = first + 5;
+    }
+    return PayloadRange { first: first, end: end };
+}
+
+fn truncate_buffer(var buffer: std::string::String, length: i64) -> void {
+    buffer.truncate(length) catch std::internal::builtin::panic("invalid buffer length");
+}

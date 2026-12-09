@@ -1,0 +1,493 @@
+struct HeaderField {
+    name: std::string::String,
+    value: std::string::String,
+    never_index: bool,
+}
+
+fn (var self: DynamicTable) insert_strings(
+    allocator: Allocator, name: std::string::String, value: std::string::String
+) -> std::mem::Error!void {
+    let name_bytes = name.as_bytes();
+    let value_bytes = value.as_bytes();
+    try self.insert(allocator, name_bytes, value_bytes);
+    return;
+}
+
+pub fn (move self: HeaderField) deinit(allocator: Allocator) -> void {
+    self.name.deinit(allocator);
+    self.value.deinit(allocator);
+}
+
+fn (self: HeaderField) size() -> i64 {
+    return self.name.len() + self.value.len() + 32;
+}
+
+struct DynamicTable {
+    entries: std::array::Array<HeaderField>,
+    oldest: i64,
+    count: i64,
+    bytes: i64,
+    capacity: i64,
+}
+
+fn dynamic_table(allocator: Allocator, capacity: i64) -> DynamicTable {
+    return DynamicTable {
+        entries: std::array::new_alloc<HeaderField>(allocator),
+        oldest: 0, count: 0, bytes: 0, capacity: capacity
+    };
+}
+
+fn (self: DynamicTable) field(index: i64) -> ?&HeaderField {
+    let offset = index - static_count - 1;
+    if offset < 0 or offset >= self.count {
+        return null;
+    }
+    let position = (self.oldest + self.count - 1 - offset) % self.entries.len();
+    return self.entries.at(position);
+}
+
+fn (var self: DynamicTable) evict(allocator: Allocator, room: i64) -> void {
+    while self.count > 0 and self.bytes > room {
+        let empty = HeaderField {
+            name: std::string::new_alloc(allocator),
+            value: std::string::new_alloc(allocator), never_index: false
+        };
+        let removed = self.entries.replace(self.oldest, move empty);
+        self.bytes = self.bytes - removed.size();
+        removed.deinit(allocator);
+        self.oldest = (self.oldest + 1) % self.entries.len();
+        self.count = self.count - 1;
+    }
+    return;
+}
+
+fn (var self: DynamicTable) resize(allocator: Allocator, capacity: i64) -> void {
+    self.capacity = capacity;
+    self.evict(allocator, capacity);
+    return;
+}
+
+fn (var self: DynamicTable) insert(
+    allocator: Allocator, name: []u8, value: []u8
+) -> std::mem::Error!void {
+    let size = std::mem::len(name) + std::mem::len(value) + 32;
+    if size > self.capacity {
+        self.evict(allocator, 0);
+        return;
+    }
+    let field = try copy_field(allocator, name, value, false);
+    errdefer field.deinit(allocator);
+    self.evict(allocator, self.capacity - size);
+    let slots = self.entries.len();
+    if self.count == slots {
+        try self.entries.reserve_alloc(allocator, 1);
+        let oldest = self.oldest;
+        normalize_ring<HeaderField>(var self.entries, oldest, slots);
+        self.oldest = 0;
+        try self.entries.push_alloc(allocator, move field);
+    } else {
+        let tail = (self.oldest + self.count) % slots;
+        let empty = self.entries.replace(tail, move field);
+        empty.deinit(allocator);
+    }
+    self.bytes = self.bytes + size;
+    self.count = self.count + 1;
+    return;
+}
+
+fn (move self: DynamicTable) deinit(allocator: Allocator) -> void {
+    self.entries.deinit(allocator);
+}
+
+fn copy_field(
+    allocator: Allocator, name: []u8, value: []u8, never_index: bool
+) -> std::mem::Error!HeaderField {
+    let own_name = try std::string::from_bytes_alloc(allocator, name);
+    errdefer own_name.deinit(allocator);
+    let own_value = try std::string::from_bytes_alloc(allocator, value);
+    return HeaderField { name: move own_name, value: move own_value, never_index: never_index };
+}
+
+fn read_integer(input: []u8, var position: i64, mask: u8) -> Error!i64 {
+    if position >= std::mem::len(input) {
+        return Error::CompressionError;
+    }
+    var value = cast<i64>(input[position] & mask);
+    position = position + 1;
+    if value < cast<i64>(mask) {
+        return value;
+    }
+    var shift = 0;
+    while position < std::mem::len(input) and shift <= 28 {
+        let byte = input[position];
+        position = position + 1;
+        value = value + (cast<i64>(byte & 127) << shift);
+        if value > 0xffff_ffff {
+            return Error::CompressionError;
+        }
+        if byte < 128 {
+            return value;
+        }
+        shift = shift + 7;
+    }
+    return Error::CompressionError;
+}
+
+fn write_integer(
+    allocator: Allocator, var out: std::string::String, value: i64, mask: u8, tag: u8
+) -> std::mem::Error!void {
+    if value < cast<i64>(mask) {
+        try out.append_byte_alloc(allocator, tag | cast<u8>(value));
+        return;
+    }
+    try out.append_byte_alloc(allocator, tag | mask);
+    var remainder = value - cast<i64>(mask);
+    while remainder >= 128 {
+        try out.append_byte_alloc(allocator, 128 | cast<u8>(remainder & 127));
+        remainder = remainder >> 7;
+    }
+    try out.append_byte_alloc(allocator, cast<u8>(remainder));
+    return;
+}
+
+struct Literal {
+    start: i64,
+    end: i64,
+    size: i64,
+    coded: bool,
+}
+
+fn measure_literal(input: []u8, var position: i64, budget: i64) -> Error!Literal {
+    if position >= std::mem::len(input) {
+        return Error::CompressionError;
+    }
+    let coded = input[position] & 128 != 0;
+    let length = try read_integer(input, var position, 127);
+    let start = position;
+    if length > std::mem::len(input) - start {
+        return Error::CompressionError;
+    }
+    let end = start + length;
+    var size = length;
+    if coded {
+        if std::http::internal::huffman::decoded_size(input[start..end], budget) |measured| {
+            size = measured;
+        } else |error| {
+            if error == std::http::internal::huffman::Error::OutputLimit {
+                return Error::HeaderLimit;
+            }
+            return Error::CompressionError;
+        }
+    }
+    if size > budget {
+        return Error::HeaderLimit;
+    }
+    position = end;
+    return Literal { start: start, end: end, size: size, coded: coded };
+}
+
+fn (self: Literal) copy(allocator: Allocator, input: []u8) -> Failure!std::string::String {
+    let bytes = input[self.start..self.end];
+    if !self.coded {
+        return try std::string::from_bytes_alloc(allocator, bytes);
+    }
+    var out = std::string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    if std::http::internal::huffman::decode_measured(allocator, bytes, self.size, var out) {} else |error| {
+        if error == std::mem::Error::OutOfMemory {
+            return std::mem::Error::OutOfMemory;
+        }
+        return Error::CompressionError;
+    }
+    return move out;
+}
+
+struct HpackDecoder {
+    table: DynamicTable,
+    max_dynamic_bytes: i64,
+}
+
+fn hpack_decoder(allocator: Allocator, limit: u32) -> HpackDecoder {
+    return HpackDecoder {
+        table: dynamic_table(allocator, 4096), max_dynamic_bytes: cast<i64>(limit)
+    };
+}
+
+fn (move self: HpackDecoder) deinit(allocator: Allocator) -> void {
+    self.table.deinit(allocator);
+}
+
+fn (self: DynamicTable) name_size(index: i64) -> Error!i64 {
+    if index > 0 and index <= static_count {
+        return std::mem::len(static_name(index - 1));
+    }
+    if self.field(index) |entry| {
+        return entry.name.len();
+    }
+    return Error::CompressionError;
+}
+
+fn (self: DynamicTable) value_size(index: i64) -> Error!i64 {
+    if index > 0 and index <= static_count {
+        return std::mem::len(static_value(index - 1));
+    }
+    if self.field(index) |entry| {
+        return entry.value.len();
+    }
+    return Error::CompressionError;
+}
+
+fn (self: DynamicTable) copy_index(
+    allocator: Allocator, index: i64, with_value: bool
+) -> Failure!HeaderField {
+    if index > 0 and index <= static_count {
+        var value: []u8 = "";
+        if with_value {
+            value = static_value(index - 1);
+        }
+        return try copy_field(allocator, static_name(index - 1), value, false);
+    }
+    if self.field(index) |entry| {
+        let name = entry.name.as_bytes();
+        if with_value {
+            let value = entry.value.as_bytes();
+            return try copy_field(allocator, name, value, false);
+        }
+        return try copy_field(allocator, name, "", false);
+    }
+    return Error::CompressionError;
+}
+
+fn (self: DynamicTable) copy_name(
+    allocator: Allocator, input: []u8, index: i64, literal: Literal
+) -> Failure!std::string::String {
+    if index == 0 {
+        return try literal.copy(allocator, input);
+    }
+    if index <= static_count {
+        return try std::string::from_bytes_alloc(allocator, static_name(index - 1));
+    }
+    if self.field(index) |entry| {
+        let name = entry.name.as_bytes();
+        return try std::string::from_bytes_alloc(allocator, name);
+    }
+    return Error::CompressionError;
+}
+
+fn (var self: HpackDecoder) decode(
+    allocator: Allocator, input: []u8, max_bytes: i64, max_fields: i64,
+    var out: std::array::Array<HeaderField>
+) -> Failure!void {
+    var position = 0;
+    var bytes = max_bytes;
+    var fields = 0;
+    var requires_update = self.table.capacity > self.max_dynamic_bytes;
+    while position < std::mem::len(input) {
+        let tag = input[position];
+        if tag & 224 == 32 {
+            let capacity = try read_integer(input, var position, 31);
+            if fields != 0 or capacity > self.max_dynamic_bytes {
+                return Error::CompressionError;
+            }
+            self.table.resize(allocator, capacity);
+            requires_update = false;
+            continue;
+        }
+        if requires_update {
+            return Error::CompressionError;
+        }
+        if fields >= max_fields or bytes < 32 {
+            return Error::HeaderLimit;
+        }
+        fields = fields + 1;
+        bytes = bytes - 32;
+        if tag & 128 != 0 {
+            let index = try read_integer(input, var position, 127);
+            let name_size = try self.table.name_size(index);
+            let value_size = try self.table.value_size(index);
+            bytes = bytes - name_size - value_size;
+            if bytes < 0 {
+                return Error::HeaderLimit;
+            }
+            let entry = try self.table.copy_index(allocator, index, true);
+            errdefer entry.deinit(allocator);
+            try out.push_alloc(allocator, move entry);
+            continue;
+        }
+        let incremental = tag & 64 != 0;
+        var mask: u8 = 15;
+        if incremental {
+            mask = 63;
+        }
+        let index = try read_integer(input, var position, mask);
+        var name_literal = Literal { start: 0, end: 0, size: 0, coded: false };
+        if index == 0 {
+            name_literal = try measure_literal(input, var position, bytes);
+            bytes = bytes - name_literal.size;
+        } else {
+            bytes = bytes - try self.table.name_size(index);
+        }
+        if bytes < 0 {
+            return Error::HeaderLimit;
+        }
+        let value_literal = try measure_literal(input, var position, bytes);
+        bytes = bytes - value_literal.size;
+        let name = try self.table.copy_name(allocator, input, index, name_literal);
+        errdefer name.deinit(allocator);
+        let value = try value_literal.copy(allocator, input);
+        errdefer value.deinit(allocator);
+        if incremental {
+            try self.table.insert_strings(allocator, name, value);
+        }
+        let entry = HeaderField {
+            name: move name, value: move value, never_index: !incremental and tag & 16 != 0
+        };
+        errdefer entry.deinit(allocator);
+        try out.push_alloc(allocator, move entry);
+    }
+    if requires_update {
+        return Error::CompressionError;
+    }
+    return;
+}
+
+struct HpackEncoder {
+    table: DynamicTable,
+    pending_min: ?i64,
+    pending_final: i64,
+}
+
+fn hpack_encoder(allocator: Allocator) -> HpackEncoder {
+    return HpackEncoder {
+        table: dynamic_table(allocator, 4096), pending_min: null, pending_final: 4096
+    };
+}
+
+fn (move self: HpackEncoder) deinit(allocator: Allocator) -> void {
+    self.table.deinit(allocator);
+}
+
+fn (var self: HpackEncoder) set_capacity(allocator: Allocator, capacity: u32) -> void {
+    let size = minimum(cast<i64>(capacity), 4096);
+    if size == self.pending_final {
+        return;
+    }
+    let previous = self.pending_min orelse size;
+    if size < previous {
+        self.pending_min = size;
+    } else {
+        self.pending_min = previous;
+    }
+    self.pending_final = size;
+    self.table.resize(allocator, size);
+}
+
+fn (var self: HpackEncoder) begin(
+    allocator: Allocator, var out: std::string::String
+) -> std::mem::Error!void {
+    if self.pending_min |smallest| {
+        if smallest < self.pending_final {
+            try write_integer(allocator, var out, smallest, 31, 32);
+        }
+        try write_integer(allocator, var out, self.pending_final, 31, 32);
+        self.pending_min = null;
+    }
+    return;
+}
+
+fn write_literal(
+    allocator: Allocator, var out: std::string::String, bytes: []u8, huffman: bool
+) -> std::mem::Error!void {
+    let size = std::mem::len(bytes);
+    if huffman {
+        let coded = std::http::internal::huffman::encoded_size(bytes);
+        if coded <= size and size > 0 {
+            try write_integer(allocator, var out, coded, 127, 128);
+            try std::http::internal::huffman::encode(allocator, bytes, var out);
+            return;
+        }
+    }
+    try write_integer(allocator, var out, size, 127, 0);
+    try out.append_bytes_alloc(allocator, bytes);
+    return;
+}
+
+fn sensitive(name: []u8) -> bool {
+    return std::mem::equal_bytes(name, "authorization") or
+        std::mem::equal_bytes(name, "proxy-authorization") or
+        std::mem::equal_bytes(name, "cookie") or
+        std::mem::equal_bytes(name, "set-cookie");
+}
+
+struct Match {
+    name: i64,
+    exact: i64,
+}
+
+fn (self: DynamicTable) lookup(name: []u8, value: []u8) -> Match {
+    var match_index = Match { name: 0, exact: 0 };
+    for 0..static_count |slot| {
+        if std::mem::equal_bytes(static_name(slot), name) {
+            if match_index.name == 0 {
+                match_index.name = slot + 1;
+            }
+            if std::mem::equal_bytes(static_value(slot), value) {
+                match_index.exact = slot + 1;
+                return match_index;
+            }
+        }
+    }
+    for 0..self.count |offset| {
+        let index = static_count + 1 + offset;
+        if self.field(index) |entry| {
+            let entry_name = entry.name.as_bytes();
+            if std::mem::equal_bytes(entry_name, name) {
+                if match_index.name == 0 {
+                    match_index.name = index;
+                }
+                let entry_value = entry.value.as_bytes();
+                if std::mem::equal_bytes(entry_value, value) {
+                    match_index.exact = index;
+                    return match_index;
+                }
+            }
+        }
+    }
+    return match_index;
+}
+
+enum IndexMode {
+    Incremental,
+    Literal,
+    Never,
+}
+
+fn (var self: HpackEncoder) encode_field(
+    allocator: Allocator, var out: std::string::String, name: []u8, value: []u8,
+    mode: IndexMode, huffman: bool
+) -> std::mem::Error!void {
+    let found = self.table.lookup(name, value);
+    let never = mode == IndexMode::Never or sensitive(name);
+    if !never and found.exact > 0 {
+        try write_integer(allocator, var out, found.exact, 127, 128);
+        return;
+    }
+    var mask: u8 = 15;
+    var tag: u8 = 0;
+    let incremental = !never and mode == IndexMode::Incremental;
+    if never {
+        tag = 16;
+    } else if incremental {
+        mask = 63;
+        tag = 64;
+    }
+    try write_integer(allocator, var out, found.name, mask, tag);
+    if found.name == 0 {
+        try write_literal(allocator, var out, name, huffman);
+    }
+    try write_literal(allocator, var out, value, huffman);
+    if incremental {
+        try self.table.insert(allocator, name, value);
+    }
+    return;
+}

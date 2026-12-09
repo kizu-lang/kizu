@@ -1,0 +1,758 @@
+fn name_byte(byte: u8, allow_uppercase: bool) -> bool {
+    if (byte >= 'a' and byte <= 'z') or (byte >= '0' and byte <= '9') {
+        return true;
+    }
+    if allow_uppercase and byte >= 'A' and byte <= 'Z' {
+        return true;
+    }
+    return match byte {
+        '!' => true, '#' => true, '$' => true, '%' => true, '&' => true, '\x27' => true,
+        '*' => true, '+' => true, '-' => true, '.' => true, '^' => true, '_' => true,
+        '`' => true, '|' => true, '~' => true,
+        _ => false,
+    };
+}
+
+fn equal_fold(a: []u8, b: []u8) -> bool {
+    if std::mem::len(a) != std::mem::len(b) {
+        return false;
+    }
+    for 0..std::mem::len(a) |index| {
+        if lower(a[index]) != lower(b[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn lower(byte: u8) -> u8 {
+    if byte >= 'A' and byte <= 'Z' {
+        return byte + 32;
+    }
+    return byte;
+}
+
+fn require_name(name: []u8, allow_uppercase: bool) -> Error!void {
+    if std::mem::len(name) == 0 {
+        return Error::MalformedHead;
+    }
+    for 0..std::mem::len(name) |index| {
+        if !name_byte(name[index], allow_uppercase) {
+            return Error::MalformedHead;
+        }
+    }
+    return;
+}
+
+fn require_value(value: []u8) -> Error!void {
+    let size = std::mem::len(value);
+    if size > 0 and (value[0] == ' ' or value[0] == '\t' or
+        value[size - 1] == ' ' or value[size - 1] == '\t') {
+        return Error::MalformedHead;
+    }
+    for 0..size |index| {
+        let byte = value[index];
+        if (byte < 32 and byte != 9) or byte == 127 {
+            return Error::MalformedHead;
+        }
+    }
+    return;
+}
+
+fn forbidden(name: []u8) -> bool {
+    return equal_fold(name, "connection") or equal_fold(name, "keep-alive") or
+        equal_fold(name, "proxy-connection") or equal_fold(name, "transfer-encoding") or
+        equal_fold(name, "upgrade");
+}
+
+fn require_field(name: []u8, value: []u8, trailers: bool, outbound: bool) -> Error!void {
+    try require_name(name, outbound);
+    try require_value(value);
+    if forbidden(name) or (equal_fold(name, "te") and !equal_fold(value, "trailers")) or
+        (trailers and (equal_fold(name, "content-length") or equal_fold(name, "host"))) {
+        return Error::MalformedHead;
+    }
+    return;
+}
+
+fn decimal(bytes: []u8) -> ?i64 {
+    let size = std::mem::len(bytes);
+    if size == 0 {
+        return null;
+    }
+    var total: i64 = 0;
+    for 0..size |index| {
+        let byte = bytes[index];
+        if byte < '0' or byte > '9' {
+            return null;
+        }
+        let digit = cast<i64>(byte - '0');
+        if total > (9223372036854775807 - digit) / 10 {
+            return null;
+        }
+        total = total * 10 + digit;
+    }
+    return total;
+}
+
+fn update_length(previous: ?i64, value: []u8) -> Error!i64 {
+    let count = decimal(value) orelse return Error::MalformedHead;
+    if previous |known| {
+        if known != count {
+            return Error::MalformedHead;
+        }
+    }
+    return count;
+}
+
+struct HeadFields {
+    method: i64,
+    authority: i64,
+    scheme: i64,
+    path: i64,
+    status: i64,
+    host: i64,
+    length: ?i64,
+}
+
+fn pseudo_slot(name: []u8) -> Error!i64 {
+    if std::mem::equal_bytes(name, ":method") {
+        return 0;
+    }
+    if std::mem::equal_bytes(name, ":authority") {
+        return 1;
+    }
+    if std::mem::equal_bytes(name, ":scheme") {
+        return 2;
+    }
+    if std::mem::equal_bytes(name, ":path") {
+        return 3;
+    }
+    if std::mem::equal_bytes(name, ":status") {
+        return 4;
+    }
+    return Error::MalformedHead;
+}
+
+fn inspect_fields(fields: std::array::Array<HeaderField>, trailers: bool) -> Failure!HeadFields {
+    var pseudo = [5]i64{ -1, -1, -1, -1, -1 };
+    var host = -1;
+    var length: ?i64 = null;
+    var ordinary = false;
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            let name = field.name.as_bytes();
+            let value = field.value.as_bytes();
+            if std::mem::len(name) != 0 and name[0] == ':' {
+                if trailers or ordinary or std::mem::len(value) == 0 {
+                    return Error::MalformedHead;
+                }
+                try require_value(value);
+                let slot = try pseudo_slot(name);
+                if pseudo[slot] >= 0 {
+                    return Error::MalformedHead;
+                }
+                pseudo[slot] = index;
+            } else {
+                ordinary = true;
+                try require_field(name, value, trailers, false);
+                if std::mem::equal_bytes(name, "content-length") {
+                    length = try update_length(length, value);
+                }
+                if std::mem::equal_bytes(name, "host") {
+                    if host >= 0 or std::mem::len(value) == 0 {
+                        return Error::MalformedHead;
+                    }
+                    host = index;
+                }
+            }
+        }
+    }
+    return HeadFields {
+        method: pseudo[0], authority: pseudo[1], scheme: pseudo[2], path: pseudo[3],
+        status: pseudo[4], host: host, length: length
+    };
+}
+
+fn copy_headers(
+    allocator: Allocator, fields: std::array::Array<HeaderField>, var out: std::http::Headers
+) -> Failure!void {
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            let name = field.name.as_bytes();
+            if name[0] != ':' {
+                let value = field.value.as_bytes();
+                try out.add(allocator, name, value);
+            }
+        }
+    }
+    return;
+}
+
+fn validate_target(method: []u8, path: []u8) -> Error!void {
+    let size = std::mem::len(path);
+    if std::mem::equal_bytes(path, "*") and std::mem::equal_bytes(method, "OPTIONS") {
+        return;
+    }
+    if size == 0 or path[0] != '/' {
+        return Error::MalformedHead;
+    }
+    for 0..size |index| {
+        if path[index] <= ' ' or path[index] == 127 or path[index] == '#' {
+            return Error::MalformedHead;
+        }
+    }
+    return;
+}
+
+fn parsed_request(
+    allocator: Allocator, fields: std::array::Array<HeaderField>, head: HeadFields
+) -> Failure!std::http::Request {
+    if head.status >= 0 {
+        return Error::MalformedHead;
+    }
+    if fields.at(head.method) |method| {
+        let method_bytes = method.value.as_bytes();
+        return try request_with_method(allocator, fields, head, method_bytes);
+    }
+    return Error::MalformedHead;
+}
+
+fn request_with_method(
+    allocator: Allocator, fields: std::array::Array<HeaderField>, head: HeadFields, method_bytes: []u8
+) -> Failure!std::http::Request {
+    try require_name(method_bytes, true);
+    let connect = std::mem::equal_bytes(method_bytes, "CONNECT");
+    if connect {
+        if head.scheme >= 0 or head.path >= 0 or head.authority < 0 {
+            return Error::MalformedHead;
+        }
+    } else {
+        if fields.at(head.scheme) |scheme| {
+            let protocol = scheme.value.as_bytes();
+            if !std::mem::equal_bytes(protocol, "http") and !std::mem::equal_bytes(protocol, "https") {
+                return Error::MalformedHead;
+            }
+        } else {
+            return Error::MalformedHead;
+        }
+    }
+    if head.authority < 0 and head.host < 0 {
+        return Error::MalformedHead;
+    }
+    var target_index = head.path;
+    if connect {
+        target_index = head.authority;
+    }
+    if fields.at(target_index) |target| {
+        let target_bytes = target.value.as_bytes();
+        return try assemble_request(allocator, fields, head, method_bytes, target_bytes, connect);
+    }
+    return Error::MalformedHead;
+}
+
+fn assemble_request(
+    allocator: Allocator, fields: std::array::Array<HeaderField>, head: HeadFields,
+    method_bytes: []u8, target_bytes: []u8, connect: bool
+) -> Failure!std::http::Request {
+    if !connect {
+        try validate_target(method_bytes, target_bytes);
+    }
+    var headers = std::http::headers_new(allocator);
+    errdefer headers.deinit(allocator);
+    try copy_headers(allocator, fields, var headers);
+    if fields.at(head.authority) |authority| {
+        let auth = authority.value.as_bytes();
+        for 0..std::mem::len(auth) |index| {
+            let byte = auth[index];
+            if byte <= ' ' or byte == '@' or byte == '/' or byte == '?' or byte == '#' {
+                return Error::MalformedHead;
+            }
+        }
+        if fields.at(head.host) |host| {
+            let host_bytes = host.value.as_bytes();
+            if !equal_fold(auth, host_bytes) {
+                return Error::MalformedHead;
+            }
+        } else {
+            try headers.add(allocator, "host", auth);
+        }
+    }
+    let own_method = try std::string::from_bytes_alloc(allocator, method_bytes);
+    errdefer own_method.deinit(allocator);
+    let own_target = try std::string::from_bytes_alloc(allocator, target_bytes);
+    return std::http::Request {
+        method: move own_method, target: move own_target, version: std::http::Version::Http2,
+        headers: move headers, trailers: std::http::headers_new(allocator)
+    };
+}
+
+fn parsed_status(
+    fields: std::array::Array<HeaderField>, head: HeadFields
+) -> Error!std::http::StatusCode {
+    if head.method >= 0 or head.path >= 0 or head.scheme >= 0 or head.authority >= 0 {
+        return Error::MalformedHead;
+    }
+    if fields.at(head.status) |status| {
+        let text = status.value.as_bytes();
+        return try status_value(text);
+    }
+    return Error::MalformedHead;
+}
+
+fn status_value(text: []u8) -> Error!std::http::StatusCode {
+    if std::mem::len(text) != 3 {
+        return Error::MalformedHead;
+    }
+    let value = decimal(text) orelse return Error::MalformedHead;
+    if value == 101 {
+        return Error::MalformedHead;
+    }
+    return std::http::StatusCode::try_from(value) orelse return Error::MalformedHead;
+}
+
+fn parsed_response(
+    allocator: Allocator, fields: std::array::Array<HeaderField>, status: std::http::StatusCode
+) -> Failure!std::http::ClientResponse {
+    var headers = std::http::headers_new(allocator);
+    errdefer headers.deinit(allocator);
+    try copy_headers(allocator, fields, var headers);
+    return std::http::ClientResponse {
+        status: status.get(), version: std::http::Version::Http2,
+        reason: std::string::new_alloc(allocator), headers: move headers,
+        body: std::string::new_alloc(allocator), trailers: std::http::headers_new(allocator)
+    };
+}
+
+fn (var self: Engine) start_head_timer(frame: Frame, now: i64) -> void {
+    if frame.kind == headers_frame and self.head_deadline == null {
+        self.head_deadline = deadline(now, self.dos.read_head_millis);
+    }
+}
+
+fn (var self: Engine) start_head(
+    allocator: Allocator, frame: Frame, bytes: []u8, now: i64
+) -> Failure!void {
+    if frame.stream & 1 == 0 or (self.role == Role::Client and self.is_idle(frame.stream)) {
+        return Error::ProtocolError;
+    }
+    let range = try frame.content(bytes);
+    self.head_ends_stream = frame.flags & end_stream_flag != 0;
+    self.continuation = frame.stream;
+    self.continuations = 0;
+    self.start_head_timer(frame, now);
+    try self.append_head(allocator, frame, bytes[range.first..range.end]);
+    return;
+}
+
+fn (var self: Engine) continue_head(
+    allocator: Allocator, frame: Frame, bytes: []u8
+) -> Failure!void {
+    self.continuations = self.continuations + 1;
+    if self.continuations > cast<i64>(self.dos.max_continuation_frames) {
+        return Error::EnhanceYourCalm;
+    }
+    try self.append_head(allocator, frame, bytes);
+    return;
+}
+
+fn (var self: Engine) append_head(
+    allocator: Allocator, frame: Frame, bytes: []u8
+) -> Failure!void {
+    if std::mem::len(bytes) > self.dos.max_head_bytes - self.block.len() {
+        return Error::EnhanceYourCalm;
+    }
+    try self.block.append_bytes_alloc(allocator, bytes);
+    if frame.flags & end_headers_flag == 0 {
+        return;
+    }
+    self.continuation = 0;
+    self.head_deadline = null;
+    var fields = std::array::new_alloc<HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    {
+        let block = self.block.as_bytes();
+        try self.decoder.decode(allocator, block, cast<i64>(self.local.max_header_list_size),
+            self.dos.max_headers, var fields);
+    }
+    self.block.clear();
+    let ended = self.head_ends_stream;
+    if self.accept_head(allocator, frame.stream, fields, ended) {} else |failure| {
+        if failure == Error::MalformedHead or failure == Error::LengthMismatch {
+            try self.stream_error(allocator, frame.stream, 1);
+        } else if failure == Error::StreamClosed {
+            try self.stream_error(allocator, frame.stream, 5);
+        } else {
+            return failure;
+        }
+    }
+    return;
+}
+
+fn (var self: Engine) accept_head(
+    allocator: Allocator, raw: u32, fields: std::array::Array<HeaderField>, ended: bool
+) -> Failure!void {
+    let id = StreamId::try_from(raw) orelse return Error::ProtocolError;
+    var trailers = false;
+    if self.streams.at(raw) |stream| {
+        if !stream.state.can_receive() {
+            return Error::StreamClosed;
+        }
+        trailers = stream.remote_head;
+    } else if self.role != Role::Server or raw <= self.last_peer {
+        return Error::StreamClosed;
+    } else if self.drain == Drain::Draining {
+        return;
+    } else {
+        self.last_peer = raw;
+        if self.streams.len() >= cast<i64>(self.local.max_concurrent_streams) {
+            try self.stream_error(allocator, raw, 7);
+            return;
+        }
+        let stream = new_stream(allocator, self.effective_recv_window, self.peer);
+        errdefer stream.deinit(allocator);
+        if (try self.streams.put_alloc(allocator, raw, move stream)) |previous| {
+            previous.deinit(allocator);
+        }
+    }
+    let head = try inspect_fields(fields, trailers);
+    if trailers {
+        if !ended {
+            return Error::MalformedHead;
+        }
+        var headers = std::http::headers_new(allocator);
+        errdefer headers.deinit(allocator);
+        try copy_headers(allocator, fields, var headers);
+        if self.streams.at_mut(raw) |var stream| {
+            if !length_valid(stream.recv_length, stream.received, true) {
+                return Error::LengthMismatch;
+            }
+            try stream.trailers.push_alloc(allocator, move headers);
+            stream.state = stream.state.end_remote();
+        } else {
+            return Error::StreamClosed;
+        }
+        try self.emit(allocator, Event::TrailersReceived(id));
+        return;
+    }
+    if self.role == Role::Server {
+        if !length_valid(head.length, 0, ended) {
+            return Error::LengthMismatch;
+        }
+        let request = try parsed_request(allocator, fields, head);
+        errdefer request.deinit(allocator);
+        if self.streams.at_mut(raw) |var stream| {
+            {
+                let method = request.method.as_bytes();
+                stream.head_method = std::mem::equal_bytes(method, "HEAD");
+            }
+            try stream.request.push_alloc(allocator, move request);
+            stream.recv_length = head.length;
+            stream.remote_head = true;
+            if ended {
+                stream.state = stream.state.end_remote();
+            }
+        } else {
+            return Error::StreamClosed;
+        }
+        self.last_accepted = raw;
+        try self.emit(allocator, Event::RequestReceived(StreamEnd { stream_id: id, end_stream: ended }));
+        return;
+    }
+    let status = try parsed_status(fields, head);
+    if status.get() < 200 {
+        if ended or head.length != null {
+            return Error::MalformedHead;
+        }
+        try self.emit(allocator, Event::InformationalResponse(Informational { stream_id: id, status: status }));
+        return;
+    }
+    if status.get() == 204 and head.length != null {
+        return Error::MalformedHead;
+    }
+    let response = try parsed_response(allocator, fields, status);
+    errdefer response.deinit(allocator);
+    if self.streams.at_mut(raw) |var stream| {
+        var length = head.length;
+        if stream.head_method or status.get() == 204 or status.get() == 304 {
+            length = 0;
+        }
+        if !length_valid(length, 0, ended) {
+            return Error::LengthMismatch;
+        }
+        try stream.response.push_alloc(allocator, move response);
+        stream.recv_length = length;
+        stream.remote_head = true;
+        if ended {
+            stream.state = stream.state.end_remote();
+        }
+    } else {
+        return Error::StreamClosed;
+    }
+    try self.emit(allocator, Event::ResponseReceived(StreamEnd { stream_id: id, end_stream: ended }));
+    return;
+}
+
+fn add_field(
+    allocator: Allocator, var fields: std::array::Array<HeaderField>, name: []u8, value: []u8
+) -> Failure!void {
+    let field = try copy_field(allocator, name, value, false);
+    errdefer field.deinit(allocator);
+    try fields.push_alloc(allocator, move field);
+    return;
+}
+
+fn add_outbound_headers(
+    allocator: Allocator, headers: std::http::Headers, trailers: bool,
+    var fields: std::array::Array<HeaderField>
+) -> Failure!void {
+    var folded = std::string::new_alloc(allocator);
+    defer folded.deinit(allocator);
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| {
+            let name = field.name.as_bytes();
+            let value = field.value.as_bytes();
+            try require_field(name, value, trailers, true);
+            folded.clear();
+            for 0..std::mem::len(name) |offset| {
+                try folded.append_byte_alloc(allocator, lower(name[offset]));
+            }
+            let normalized = folded.as_bytes();
+            try add_field(allocator, var fields, normalized, value);
+        }
+    }
+    return;
+}
+
+fn (var self: Engine) write_head(
+    allocator: Allocator, raw: u32, fields: std::array::Array<HeaderField>, ended: bool
+) -> Failure!void {
+    var size: i64 = 0;
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            size = size + field.size();
+            if size > cast<i64>(self.peer.max_header_list_size) {
+                return Error::HeaderLimit;
+            }
+        }
+    }
+    let frame_size = cast<i64>(self.peer.max_frame_size.get());
+    let wire_bound = size + 12;
+    let wire_size = wire_bound + ((wire_bound + frame_size - 1) / frame_size) * frame_header_size;
+    if self.room() < wire_size + control_reserve {
+        return Error::QueueFull;
+    }
+    if self.compress_head(allocator, raw, fields, ended, frame_size) {} else |failure| {
+        self.abort(allocator, error_code(failure));
+        return failure;
+    }
+    return;
+}
+
+fn (var self: Engine) compress_head(
+    allocator: Allocator, raw: u32, fields: std::array::Array<HeaderField>, ended: bool, frame_size: i64
+) -> Failure!void {
+    var block = std::string::new_alloc(allocator);
+    defer block.deinit(allocator);
+    try self.encoder.begin(allocator, var block);
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            let name = field.name.as_bytes();
+            let value = field.value.as_bytes();
+            var mode = IndexMode::Incremental;
+            if field.never_index {
+                mode = IndexMode::Never;
+            } else if field.size() > self.encoder.table.capacity {
+                mode = IndexMode::Literal;
+            }
+            try self.encoder.encode_field(allocator, var block, name, value, mode, true);
+        }
+    }
+    let bytes = block.as_bytes();
+    var first = true;
+    var cursor = 0;
+    while first or cursor < block.len() {
+        let end = minimum(block.len(), cursor + frame_size);
+        var flag: u8 = 0;
+        var kind: u8 = continuation_frame;
+        if first {
+            kind = headers_frame;
+            if ended {
+                flag = end_stream_flag;
+            }
+        }
+        if end == block.len() {
+            flag = flag | end_headers_flag;
+        }
+        try self.queue(allocator, kind, flag, raw, bytes[cursor..end]);
+        cursor = end;
+        first = false;
+    }
+    return;
+}
+
+pub fn (var self: Engine) open_request(
+    allocator: Allocator, method: []u8, url: std::http::Url, headers: std::http::Headers,
+    end_stream: bool, now: std::time::Instant
+) -> Failure!StreamId {
+    if self.role != Role::Client {
+        return Error::WrongRole;
+    }
+    if self.closed or self.peer_last != null or self.drain != Drain::Active {
+        return Error::StreamClosed;
+    }
+    if cast<i64>(self.last_local) >= max_window or self.streams.len() >= cast<i64>(self.peer.max_concurrent_streams) {
+        return Error::StreamLimit;
+    }
+    try self.on_timeout(allocator, now);
+    try require_name(method, true);
+    var fields = std::array::new_alloc<HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    try add_field(allocator, var fields, ":method", method);
+    var authority = std::string::new_alloc(allocator);
+    defer authority.deinit(allocator);
+    try url.authority(allocator, var authority);
+    let host = authority.as_bytes();
+    try add_field(allocator, var fields, ":authority", host);
+    if !std::mem::equal_bytes(method, "CONNECT") {
+        let scheme = url.scheme.as_bytes();
+        let target = url.target.as_bytes();
+        try validate_target(method, target);
+        try add_field(allocator, var fields, ":scheme", scheme);
+        try add_field(allocator, var fields, ":path", target);
+    }
+    try add_outbound_headers(allocator, headers, false, var fields);
+    let head = try inspect_fields(fields, false);
+    if fields.at(head.host) |supplied| {
+        let supplied_bytes = supplied.value.as_bytes();
+        if !equal_fold(host, supplied_bytes) {
+            return Error::MalformedHead;
+        }
+    }
+    if !length_valid(head.length, 0, end_stream) {
+        return Error::LengthMismatch;
+    }
+    var raw: u32 = 1;
+    if self.last_local > 0 {
+        raw = self.last_local + 2;
+    }
+    let id = StreamId::try_from(raw) orelse return Error::StreamLimit;
+    var stream = new_stream(allocator, self.effective_recv_window, self.peer);
+    errdefer stream.deinit(allocator);
+    stream.local_head = true;
+    stream.send_length = head.length;
+    stream.head_method = std::mem::equal_bytes(method, "HEAD");
+    if end_stream {
+        stream.state = stream.state.end_local();
+    }
+    if (try self.streams.put_alloc(allocator, raw, move stream)) |previous| {
+        previous.deinit(allocator);
+    }
+    errdefer self.drop_stream(allocator, raw);
+    try self.write_head(allocator, raw, fields, end_stream);
+    self.last_local = raw;
+    return id;
+}
+
+pub fn (var self: Engine) send_response_head(
+    allocator: Allocator, stream_id: StreamId, status: std::http::StatusCode,
+    headers: std::http::Headers, declared_length: ?i64, end_stream: bool
+) -> Failure!void {
+    if self.role != Role::Server {
+        return Error::WrongRole;
+    }
+    if self.closed {
+        return Error::StreamClosed;
+    }
+    let raw = stream_id.get();
+    let code = status.get();
+    if code == 101 or (code < 200 and (end_stream or declared_length != null)) {
+        return Error::MalformedHead;
+    }
+    var suppress_body = code == 204 or code == 304;
+    if self.streams.at(raw) |stream| {
+        if !stream.state.can_send() or stream.local_head {
+            return Error::StreamClosed;
+        }
+        suppress_body = suppress_body or stream.head_method;
+    } else {
+        return Error::StreamClosed;
+    }
+    var fields = std::array::new_alloc<HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    let digits = [3]u8{
+        cast<u8>(code / 100) + '0', cast<u8>(code / 10 % 10) + '0', cast<u8>(code % 10) + '0'
+    };
+    try add_field(allocator, var fields, ":status", digits.as_bytes());
+    try add_outbound_headers(allocator, headers, false, var fields);
+    let head = try inspect_fields(fields, false);
+    var length = head.length;
+    if declared_length |declared| {
+        if declared < 0 {
+            return Error::LengthMismatch;
+        }
+        if length |known| {
+            if known != declared {
+                return Error::LengthMismatch;
+            }
+        } else {
+            var text = std::string::new_alloc(allocator);
+            defer text.deinit(allocator);
+            try std::fmt::append_i64_alloc(allocator, var text, declared);
+            let value = text.as_bytes();
+            try add_field(allocator, var fields, "content-length", value);
+        }
+        length = declared;
+    }
+    if code < 200 or code == 204 {
+        if length != null {
+            return Error::MalformedHead;
+        }
+    }
+    if suppress_body {
+        length = 0;
+    }
+    if !length_valid(length, 0, end_stream) {
+        return Error::LengthMismatch;
+    }
+    try self.write_head(allocator, raw, fields, end_stream);
+    if code >= 200 {
+        if self.streams.at_mut(raw) |var stream| {
+            stream.local_head = true;
+            stream.send_length = length;
+            if end_stream {
+                stream.state = stream.state.end_local();
+            }
+        }
+    }
+    self.reap(allocator, raw);
+    return;
+}
+
+pub fn (var self: Engine) send_trailers(
+    allocator: Allocator, stream_id: StreamId, trailers: std::http::Headers
+) -> Failure!void {
+    let raw = stream_id.get();
+    if self.closed {
+        return Error::StreamClosed;
+    }
+    if self.streams.at(raw) |stream| {
+        if !stream.state.can_send() or !stream.local_head {
+            return Error::StreamClosed;
+        }
+        if !length_valid(stream.send_length, stream.sent, true) {
+            return Error::LengthMismatch;
+        }
+    } else {
+        return Error::StreamClosed;
+    }
+    var fields = std::array::new_alloc<HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    try add_outbound_headers(allocator, trailers, true, var fields);
+    try self.write_head(allocator, raw, fields, true);
+    if self.streams.at_mut(raw) |var stream| {
+        stream.state = stream.state.end_local();
+    }
+    self.reap(allocator, raw);
+    return;
+}

@@ -1,0 +1,1063 @@
+const graceful_ping = "h2 drain";
+const goaway_reserve = 17;
+const control_reserve = 51;
+
+/// One HTTP/2 endpoint. The caller supplies wire bytes, storage, and monotonic timestamps.
+pub resource struct Engine {
+    role: Role,
+    local: Settings,
+    peer: Settings,
+    dos: DoSLimits,
+    encoder: HpackEncoder,
+    decoder: HpackDecoder,
+    streams: std::map::Map<u32, Stream>,
+    events: std::array::Array<Event>,
+    event_at: i64,
+    event_count: i64,
+    resets: std::array::Array<i64>,
+    reset_at: i64,
+    reset_count: i64,
+    tokens: i64,
+    token_at: i64,
+    clock: i64,
+    input: std::string::String,
+    output: std::string::String,
+    output_at: i64,
+    block: std::string::String,
+    preface_at: i64,
+    awaiting_settings: bool,
+    settings_ack_pending: bool,
+    effective_recv_window: i64,
+    settings_deadline: ?i64,
+    head_deadline: ?i64,
+    ping_deadline: ?i64,
+    continuation: u32,
+    continuations: i64,
+    head_ends_stream: bool,
+    conn_send: i64,
+    conn_recv: i64,
+    discarded: i64,
+    last_peer: u32,
+    last_accepted: u32,
+    last_local: u32,
+    recent: [64]u32,
+    recent_at: i64,
+    drain: Drain,
+    drain_code: u32,
+    peer_last: ?u32,
+    closed: bool,
+    close_event: ?u32,
+}
+
+/// Creates a client and queues its connection preface, SETTINGS, and receive credit.
+pub fn client_engine_new(
+    allocator: Allocator, settings: Settings, dos: DoSLimits, now: std::time::Instant
+) -> Failure!Engine {
+    return try engine_new(allocator, Role::Client, settings, dos, now);
+}
+
+/// Creates a server and queues its initial SETTINGS and receive credit.
+pub fn server_engine_new(
+    allocator: Allocator, settings: Settings, dos: DoSLimits, now: std::time::Instant
+) -> Failure!Engine {
+    return try engine_new(allocator, Role::Server, settings, dos, now);
+}
+
+fn deadline(now: i64, duration: i64) -> ?i64 {
+    if duration <= 0 {
+        return null;
+    }
+    if now > 9223372036854775807 - duration {
+        return 9223372036854775807;
+    }
+    return now + duration;
+}
+
+fn engine_new(
+    allocator: Allocator, role: Role, settings: Settings, dos: DoSLimits, now: std::time::Instant
+) -> Failure!Engine {
+    if cast<i64>(dos.connection_recv_window.get()) < initial_window or dos.outbound_bytes < 105 or
+        dos.max_events < 1 or dos.max_head_bytes < 1 or dos.max_headers < 1 {
+        return Error::ProtocolError;
+    }
+    var peer = default_settings();
+    peer.max_concurrent_streams = 0xffff_ffff;
+    peer.max_header_list_size = 0xffff_ffff;
+    let clock = now.as_millis();
+    var self = Engine {
+        role: role, local: settings, peer: peer, dos: dos,
+        encoder: hpack_encoder(allocator),
+        decoder: hpack_decoder(allocator, initial_header_budget(settings.header_table_size)),
+        streams: std::map::new_alloc<u32, Stream>(allocator),
+        events: std::array::new_alloc<Event>(allocator), event_at: 0, event_count: 0,
+        resets: std::array::new_alloc<i64>(allocator), reset_at: 0, reset_count: 0,
+        tokens: cast<i64>(dos.max_control_frames_per_window), token_at: clock, clock: clock,
+        input: std::string::new_alloc(allocator), output: std::string::new_alloc(allocator),
+        output_at: 0, block: std::string::new_alloc(allocator), preface_at: 0,
+        awaiting_settings: true, settings_ack_pending: true,
+        effective_recv_window: initial_stream_window(settings.initial_window_size), settings_deadline: deadline(clock, dos.settings_ack_timeout_millis),
+        head_deadline: null, ping_deadline: null, continuation: 0, continuations: 0,
+        head_ends_stream: false, conn_send: initial_window,
+        conn_recv: cast<i64>(dos.connection_recv_window.get()), last_peer: 0, last_accepted: 0, last_local: 0,
+        discarded: 0, recent: [64]u32{}, recent_at: 0, drain: Drain::Active, drain_code: 0,
+        peer_last: null, closed: false, close_event: null
+    };
+    errdefer self.deinit(allocator);
+    var payload = std::string::new_alloc(allocator);
+    defer payload.deinit(allocator);
+    if role == Role::Client {
+        try self.output.append_bytes_alloc(allocator, preface);
+        self.preface_at = std::mem::len(preface);
+    }
+    try append_setting(allocator, var payload, 2, 0);
+    try append_setting(allocator, var payload, 1, settings.header_table_size);
+    try append_setting(allocator, var payload, 3, settings.max_concurrent_streams);
+    try append_setting(allocator, var payload, 4, settings.initial_window_size.get());
+    try append_setting(allocator, var payload, 5, settings.max_frame_size.get());
+    try append_setting(allocator, var payload, 6, settings.max_header_list_size);
+    try append_setting(allocator, var payload, 9, 1);
+    let bytes = payload.as_bytes();
+    try self.queue(allocator, settings_frame, 0, 0, bytes);
+    if self.conn_recv > initial_window {
+        try self.queue_u32(allocator, window_frame, 0, cast<u32>(self.conn_recv - initial_window));
+    }
+    return move self;
+}
+
+pub fn (move self: Engine) deinit(allocator: Allocator) -> void {
+    self.encoder.deinit(allocator);
+    self.decoder.deinit(allocator);
+    self.streams.deinit(allocator);
+    self.events.deinit(allocator);
+    self.resets.deinit(allocator);
+    self.input.deinit(allocator);
+    self.output.deinit(allocator);
+    self.block.deinit(allocator);
+}
+
+fn minimum(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a;
+    }
+    return b;
+}
+
+fn (self: Engine) room() -> i64 {
+    return self.dos.outbound_bytes - (self.output.len() - self.output_at);
+}
+
+fn (var self: Engine) compact_output() -> void {
+    if self.output_at == 0 {
+        return;
+    }
+    discard_prefix(var self.output, self.output_at);
+    self.output_at = 0;
+}
+
+fn discard_prefix(var buffer: std::string::String, first: i64) -> void {
+    let remaining = buffer.len() - first;
+    {
+        let bytes = buffer.as_mut_bytes();
+        for 0..remaining |index| {
+            bytes[index] = bytes[first + index];
+        }
+    }
+    buffer.truncate(remaining) catch std::internal::builtin::panic("invalid buffer prefix");
+}
+
+fn (var self: Engine) queue(
+    allocator: Allocator, kind: u8, flags: u8, stream: u32, payload: []u8
+) -> Failure!void {
+    let size = frame_header_size + std::mem::len(payload);
+    var room = self.room();
+    if kind != goaway_frame {
+        room = room - goaway_reserve;
+    }
+    if room < size {
+        return Error::QueueFull;
+    }
+    if self.output.len() + size > self.dos.outbound_bytes {
+        self.compact_output();
+    }
+    try append_frame(allocator, var self.output, kind, flags, stream, payload);
+    return;
+}
+
+fn (var self: Engine) queue_u32(
+    allocator: Allocator, kind: u8, stream: u32, value: u32
+) -> Failure!void {
+    let bytes = pack_u32(value);
+    try self.queue(allocator, kind, 0, stream, bytes.as_bytes());
+    return;
+}
+
+fn (var self: Engine) goaway(allocator: Allocator, last: u32, code: u32) -> Failure!void {
+    let id = pack_u32(last);
+    let error = pack_u32(code);
+    let bytes = [8]u8{ id[0], id[1], id[2], id[3], error[0], error[1], error[2], error[3] };
+    try self.queue(allocator, goaway_frame, 0, 0, bytes.as_bytes());
+    return;
+}
+
+fn (var self: Engine) abort(allocator: Allocator, code: u32) -> void {
+    if self.closed {
+        return;
+    }
+    self.closed = true;
+    self.close_event = code;
+    let last = self.last_accepted;
+    if self.goaway(allocator, last, code) {} else |_| {}
+}
+
+fn error_code(failure: Failure) -> u32 {
+    return match failure {
+        Error::FlowControlError => 3,
+        Error::SettingsTimeout => 4,
+        Error::FrameSizeError => 6,
+        Error::CompressionError => 9,
+        Error::HeaderLimit => 11,
+        Error::EnhanceYourCalm => 11,
+        Error::QueueFull => 11,
+        Error::PingTimeout => 0,
+        std::mem::Error::OutOfMemory => 2,
+        _ => 1,
+    };
+}
+
+fn (var self: Engine) emit(allocator: Allocator, event: Event) -> Failure!void {
+    let slots = self.events.len();
+    if self.event_count >= self.dos.max_events {
+        return Error::EnhanceYourCalm;
+    }
+    if self.event_count == slots {
+        let at = self.event_at;
+        normalize_ring<Event>(var self.events, at, slots);
+        self.event_at = 0;
+        try self.events.push_alloc(allocator, event);
+    } else {
+        let index = (self.event_at + self.event_count) % slots;
+        let _ = self.events.replace(index, event);
+    }
+    self.event_count = self.event_count + 1;
+    return;
+}
+
+/// Returns the next available event without allocating.
+pub fn (var self: Engine) poll_event() -> ?Event {
+    if self.close_event |code| {
+        self.close_event = null;
+        self.event_count = 0;
+        return Event::ConnectionClosed(code);
+    }
+    while self.event_count > 0 {
+        let event = self.events.get_or_panic(self.event_at);
+        self.event_at = (self.event_at + 1) % self.events.len();
+        self.event_count = self.event_count - 1;
+        match event {
+            RequestReceived(head) => {
+                if !self.streams.contains(head.stream_id.get()) {
+                    continue;
+                }
+            },
+            _ => {},
+        }
+        return event;
+    }
+    return null;
+}
+
+/// Appends at most max_bytes of queued wire output, including partial frames.
+pub fn (var self: Engine) poll_transmit(
+    allocator: Allocator, var out: std::string::String, max_bytes: i64
+) -> std::mem::Error!i64 {
+    let count = minimum(max_bytes, self.output.len() - self.output_at);
+    if count <= 0 {
+        return 0;
+    }
+    let end = self.output_at + count;
+    {
+        let wire = self.output.as_bytes();
+        try out.append_bytes_alloc(allocator, wire[self.output_at..end]);
+    }
+    self.output_at = end;
+    if end == self.output.len() {
+        self.output.clear();
+        self.output_at = 0;
+    }
+    return count;
+}
+
+fn earlier(a: ?i64, b: ?i64) -> ?i64 {
+    if a |left| {
+        if b |right| {
+            return minimum(left, right);
+        }
+        return left;
+    }
+    return b;
+}
+
+/// Returns the earliest outstanding timer, if any.
+pub fn (self: Engine) next_deadline() -> ?std::time::Instant {
+    if self.closed {
+        return null;
+    }
+    let next = earlier(earlier(self.settings_deadline, self.head_deadline), self.ping_deadline) orelse
+        return null;
+    return std::time::instant(next);
+}
+
+fn expired(limit: ?i64, now: i64) -> bool {
+    if limit |time| {
+        return now >= time;
+    }
+    return false;
+}
+
+/// Applies all timers due at the caller-supplied monotonic instant.
+pub fn (var self: Engine) on_timeout(allocator: Allocator, now: std::time::Instant) -> Failure!void {
+    if self.closed {
+        return;
+    }
+    let clock = now.as_millis();
+    if clock > self.clock {
+        self.clock = clock;
+    }
+    if expired(self.head_deadline, clock) {
+        self.abort(allocator, 11);
+        return Error::EnhanceYourCalm;
+    }
+    if expired(self.settings_deadline, clock) {
+        self.abort(allocator, 4);
+        return Error::SettingsTimeout;
+    }
+    if expired(self.ping_deadline, clock) {
+        try self.finish_goaway(allocator);
+    }
+    return;
+}
+
+/// Processes wire bytes in order, retaining an incomplete frame until the next call.
+pub fn (var self: Engine) feed_bytes(
+    allocator: Allocator, bytes: []u8, now: std::time::Instant
+) -> Failure!void {
+    if self.closed {
+        return Error::StreamClosed;
+    }
+    try self.on_timeout(allocator, now);
+    if self.receive(allocator, bytes, now.as_millis()) {} else |failure| {
+        self.abort(allocator, error_code(failure));
+        return failure;
+    }
+    return;
+}
+
+fn (var self: Engine) receive(allocator: Allocator, bytes: []u8, now: i64) -> Failure!void {
+    let size = std::mem::len(bytes);
+    var cursor = 0;
+    while self.preface_at < std::mem::len(preface) and cursor < size {
+        if bytes[cursor] != preface[self.preface_at] {
+            return Error::ProtocolError;
+        }
+        self.preface_at = self.preface_at + 1;
+        cursor = cursor + 1;
+    }
+    while cursor < size {
+        if self.input.len() == 0 and size - cursor >= frame_header_size {
+            let header = parse_frame(bytes[cursor..cursor + frame_header_size]);
+            try self.validate_header(header);
+            self.start_head_timer(header, now);
+            let end = cursor + frame_header_size + header.length;
+            if end <= size {
+                try self.dispatch(allocator, header, bytes[cursor + frame_header_size..end], now);
+                cursor = end;
+                continue;
+            }
+        }
+        if self.input.len() < frame_header_size {
+            let count = minimum(frame_header_size - self.input.len(), size - cursor);
+            try self.input.append_bytes_alloc(allocator, bytes[cursor..cursor + count]);
+            cursor = cursor + count;
+            if self.input.len() < frame_header_size {
+                return;
+            }
+        }
+        let header = parse_frame(self.input.as_bytes());
+        try self.validate_header(header);
+        self.start_head_timer(header, now);
+        let end = frame_header_size + header.length;
+        let count = minimum(end - self.input.len(), size - cursor);
+        try self.input.append_bytes_alloc(allocator, bytes[cursor..cursor + count]);
+        cursor = cursor + count;
+        if self.input.len() == end {
+            let payload = try copy_payload(allocator, self.input, end);
+            defer payload.deinit(allocator);
+            self.input.clear();
+            let view = payload.as_bytes();
+            try self.dispatch(allocator, header, view, now);
+        }
+    }
+    return;
+}
+
+fn (self: Engine) validate_header(header: Frame) -> Error!void {
+    if self.awaiting_settings and (header.kind != settings_frame or header.flags & ack_flag != 0) {
+        return Error::ProtocolError;
+    }
+    if self.continuation != 0 and
+        (header.kind != continuation_frame or header.stream != self.continuation) {
+        return Error::ProtocolError;
+    }
+    if self.continuation == 0 and header.kind == continuation_frame {
+        return Error::ProtocolError;
+    }
+    try header.validate(self.local.max_frame_size);
+    if header.kind == data_frame and header.length > self.conn_recv {
+        return Error::FlowControlError;
+    }
+    if header.kind == continuation_frame and header.length > self.dos.max_head_bytes - self.block.len() {
+        return Error::EnhanceYourCalm;
+    }
+    return;
+}
+
+fn (var self: Engine) spend_control(now: i64) -> Error!void {
+    let cap = cast<i64>(self.dos.max_control_frames_per_window);
+    let window = self.dos.reset_window_millis;
+    if cap > 0 and window > 0 and now > self.token_at {
+        if expired(deadline(self.token_at, window), now) {
+            self.tokens = cap;
+            self.token_at = now;
+        } else {
+            var interval = window / cap;
+            if interval < 1 {
+                interval = 1;
+            }
+            let refill = (now - self.token_at) / interval;
+            self.tokens = minimum(cap, self.tokens + refill);
+            self.token_at = self.token_at + refill * interval;
+        }
+    }
+    if self.tokens == 0 {
+        return Error::EnhanceYourCalm;
+    }
+    self.tokens = self.tokens - 1;
+    return;
+}
+
+fn (var self: Engine) spend_reset(allocator: Allocator, now: i64) -> Failure!void {
+    let slots = self.resets.len();
+    while self.reset_count > 0 {
+        let first = self.resets.get_or_panic(self.reset_at);
+        if !expired(deadline(first, self.dos.reset_window_millis), now) {
+            break;
+        }
+        self.reset_at = (self.reset_at + 1) % slots;
+        self.reset_count = self.reset_count - 1;
+    }
+    if self.reset_count >= cast<i64>(self.dos.max_resets_per_window) {
+        return Error::EnhanceYourCalm;
+    }
+    if slots < cast<i64>(self.dos.max_resets_per_window) and self.reset_count == slots {
+        let at = self.reset_at;
+        normalize_ring<i64>(var self.resets, at, slots);
+        self.reset_at = 0;
+        try self.resets.push_alloc(allocator, now);
+    } else {
+        let slot = (self.reset_at + self.reset_count) % slots;
+        let _ = self.resets.replace(slot, now);
+    }
+    self.reset_count = self.reset_count + 1;
+    return;
+}
+
+fn (var self: Engine) dispatch(
+    allocator: Allocator, header: Frame, bytes: []u8, now: i64
+) -> Failure!void {
+    match header.kind {
+        4 => try self.apply_settings(allocator, header, bytes, now),
+        6 => {
+            if header.flags & ack_flag == 0 {
+                try self.spend_control(now);
+                try self.queue(allocator, ping_frame, ack_flag, 0, bytes);
+            } else if self.drain == Drain::AwaitingPing and std::mem::equal_bytes(bytes, graceful_ping) {
+                try self.finish_goaway(allocator);
+            } else {
+                try self.spend_control(now);
+            }
+        },
+        1 => try self.start_head(allocator, header, bytes, now),
+        9 => try self.continue_head(allocator, header, bytes),
+        0 => try self.receive_data(allocator, header, bytes, now),
+        8 => try self.receive_window(allocator, header, bytes),
+        3 => {
+            if self.is_idle(header.stream) {
+                return Error::ProtocolError;
+            }
+            try self.spend_reset(allocator, now);
+            if self.streams.contains(header.stream) {
+                self.drop_stream(allocator, header.stream);
+                let id = StreamId::try_from(header.stream) orelse return Error::ProtocolError;
+                try self.emit(allocator, Event::StreamReset(Reset {
+                    stream_id: id, error_code: read_u32(bytes, 0)
+                }));
+            }
+        },
+        2 => {
+            if read_u32(bytes, 0) & 0x7fff_ffff == header.stream {
+                try self.stream_error(allocator, header.stream, 1);
+            }
+            try self.spend_control(now);
+        },
+        7 => try self.receive_goaway(allocator, bytes),
+        _ => try self.spend_control(now),
+    }
+    return;
+}
+
+fn (var self: Engine) apply_settings(
+    allocator: Allocator, header: Frame, bytes: []u8, now: i64
+) -> Failure!void {
+    if header.flags & ack_flag != 0 {
+        if self.settings_ack_pending {
+            self.acknowledge_settings();
+        } else {
+            try self.spend_control(now);
+        }
+        return;
+    }
+    if header.length == 0 and !self.awaiting_settings {
+        try self.spend_control(now);
+    }
+    self.awaiting_settings = false;
+    var position = 0;
+    while position < header.length {
+        let id = cast<i64>(bytes[position]) * 256 + cast<i64>(bytes[position + 1]);
+        let value = read_u32(bytes, position + 2);
+        position = position + 6;
+        match id {
+            1 => self.encoder.set_capacity(allocator, value),
+            2 => {
+                if value > 1 or (self.role == Role::Client and value != 0) {
+                    return Error::ProtocolError;
+                }
+            },
+            3 => { self.peer.max_concurrent_streams = value; },
+            4 => {
+                let next = InitialWindowSize::try_from(value) orelse return Error::FlowControlError;
+                try self.change_initial_window(allocator, next);
+            },
+            5 => {
+                self.peer.max_frame_size = MaxFrameSize::try_from(value) orelse
+                    return Error::ProtocolError;
+            },
+            6 => { self.peer.max_header_list_size = value; },
+            9 => {
+                if value > 1 {
+                    return Error::ProtocolError;
+                }
+            },
+            _ => {},
+        }
+    }
+    try self.queue(allocator, settings_frame, ack_flag, 0, "");
+    return;
+}
+
+fn (var self: Engine) change_initial_window(
+    allocator: Allocator, next: InitialWindowSize
+) -> Failure!void {
+    let delta = cast<i64>(next.get()) - cast<i64>(self.peer.initial_window_size.get());
+    var position = 0;
+    while self.streams.key_at(position) |id| {
+        if self.streams.at(id) |stream| {
+            if stream.state.can_send() and stream.send_window + delta > max_window {
+                return Error::FlowControlError;
+            }
+        }
+        position = position + 1;
+    }
+    self.peer.initial_window_size = next;
+    position = 0;
+    while self.streams.key_at(position) |id| {
+        var ready: i64 = 0;
+        if self.streams.at_mut(id) |var stream| {
+            if stream.state.can_send() {
+                let previous = stream.send_window;
+                stream.send_window = previous + delta;
+                if previous <= 0 {
+                    ready = minimum(stream.send_window, self.conn_send);
+                }
+            }
+        }
+        if ready > 0 {
+            try self.writable(allocator, id, ready);
+        }
+        position = position + 1;
+    }
+    return;
+}
+
+fn (var self: Engine) writable(allocator: Allocator, raw: u32, available: i64) -> Failure!void {
+    let id = StreamId::try_from(raw) orelse return Error::ProtocolError;
+    try self.emit(allocator, Event::StreamWritable(Writable {
+        stream_id: id, available_bytes: available
+    }));
+    return;
+}
+
+fn (self: Engine) is_idle(raw: u32) -> bool {
+    if raw & 1 == 0 {
+        return true;
+    }
+    if self.role == Role::Server {
+        return raw > self.last_peer;
+    }
+    return raw > self.last_local;
+}
+
+fn (self: Engine) recently_closed(raw: u32) -> bool {
+    for 0..64 |index| {
+        if self.recent[index] == raw {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) remember_closed(raw: u32) -> void {
+    self.recent[self.recent_at] = raw;
+    self.recent_at = (self.recent_at + 1) % 64;
+}
+
+fn (var self: Engine) drop_stream(allocator: Allocator, raw: u32) -> void {
+    if self.streams.remove_alloc(allocator, raw) |stream| {
+        self.discarded = self.discarded + stream.data.len() - stream.read_at + stream.padding_credit;
+        stream.deinit(allocator);
+    }
+    self.remember_closed(raw);
+}
+
+fn (var self: Engine) reap(allocator: Allocator, raw: u32) -> void {
+    var done = false;
+    if self.streams.at(raw) |stream| {
+        done = stream.state == StreamState::Closed and stream.read_at == stream.data.len() and
+            stream.padding_credit == 0 and stream.request.len() == 0 and
+            stream.response.len() == 0 and stream.trailers.len() == 0;
+    }
+    if done {
+        self.drop_stream(allocator, raw);
+    }
+}
+
+fn (var self: Engine) stream_error(
+    allocator: Allocator, raw: u32, code: u32
+) -> Failure!void {
+    try self.queue_u32(allocator, reset_frame, raw, code);
+    self.drop_stream(allocator, raw);
+    let id = StreamId::try_from(raw) orelse return Error::ProtocolError;
+    try self.emit(allocator, Event::StreamReset(Reset { stream_id: id, error_code: code }));
+    return;
+}
+
+fn (var self: Engine) receive_window(
+    allocator: Allocator, header: Frame, bytes: []u8
+) -> Failure!void {
+    let raw = header.stream;
+    let increment = WindowIncrement::try_from(read_u32(bytes, 0) & 0x7fff_ffff);
+    if raw == 0 {
+        let amount = increment orelse return Error::ProtocolError;
+        let next = self.conn_send + cast<i64>(amount.get());
+        if next > max_window {
+            return Error::FlowControlError;
+        }
+        let previous = self.conn_send;
+        self.conn_send = next;
+        if previous <= 0 {
+            var index = 0;
+            while self.streams.key_at(index) |id| {
+                var available: i64 = 0;
+                if self.streams.at(id) |stream| {
+                    if stream.state.can_send() {
+                        available = minimum(next, stream.send_window);
+                    }
+                }
+                if available > 0 {
+                    try self.writable(allocator, id, available);
+                }
+                index = index + 1;
+            }
+        }
+        return;
+    }
+    if self.is_idle(raw) {
+        return Error::ProtocolError;
+    }
+    let amount = increment orelse return try self.stream_error(allocator, raw, 1);
+    var available: i64 = 0;
+    var overflow = false;
+    if self.streams.at_mut(raw) |var stream| {
+        if stream.state.can_send() {
+            let previous = stream.send_window;
+            let next = previous + cast<i64>(amount.get());
+            overflow = next > max_window;
+            if !overflow {
+                stream.send_window = next;
+                if previous <= 0 {
+                    available = minimum(next, self.conn_send);
+                }
+            }
+        }
+    }
+    if overflow {
+        try self.stream_error(allocator, raw, 3);
+    } else if available > 0 {
+        try self.writable(allocator, raw, available);
+    }
+    return;
+}
+
+fn (var self: Engine) receive_data(
+    allocator: Allocator, header: Frame, bytes: []u8, now: i64
+) -> Failure!void {
+    let raw = header.stream;
+    let ignored = self.role == Role::Server and self.drain == Drain::Draining and
+        raw & 1 == 1 and raw > self.last_accepted;
+    if self.is_idle(raw) and !ignored {
+        return Error::ProtocolError;
+    }
+    let range = try header.content(bytes);
+    let count = range.end - range.first;
+    let ended = header.flags & end_stream_flag != 0;
+    if count == 0 and !ended {
+        try self.spend_control(now);
+    }
+    if header.length > self.conn_recv {
+        return Error::FlowControlError;
+    }
+    self.conn_recv = self.conn_recv - header.length;
+    var code: u32 = 5;
+    if self.streams.at_mut(raw) |var stream| {
+        if stream.state.can_receive() {
+            code = 0;
+            let total = stream.received + count;
+            if header.length > stream.recv_window {
+                code = 3;
+            } else if !stream.remote_head or !length_valid(stream.recv_length, total, ended) {
+                code = 1;
+            } else {
+                if stream.read_at > 0 and stream.data.len() + count > self.effective_recv_window {
+                    discard_prefix(var stream.data, stream.read_at);
+                    stream.read_at = 0;
+                }
+                try stream.data.append_bytes_alloc(allocator, bytes[range.first..range.end]);
+                stream.received = total;
+                stream.recv_window = stream.recv_window - header.length;
+                stream.padding_credit = stream.padding_credit + header.length - count;
+                if ended {
+                    stream.state = stream.state.end_remote();
+                }
+            }
+        }
+    }
+    if code != 0 {
+        self.discarded = self.discarded + header.length;
+        if code != 5 or (!self.recently_closed(raw) and !ignored) {
+            try self.stream_error(allocator, raw, code);
+        }
+        return;
+    }
+    if count > 0 or ended or header.length > 0 {
+        let id = StreamId::try_from(raw) orelse return Error::ProtocolError;
+        try self.emit(allocator, Event::DataAvailable(StreamEnd { stream_id: id, end_stream: ended }));
+    }
+    return;
+}
+
+fn length_valid(expected: ?i64, count: i64, ended: bool) -> bool {
+    if expected |bytes| {
+        return count <= bytes and (!ended or count == bytes);
+    }
+    return true;
+}
+
+fn (var self: Engine) receive_goaway(allocator: Allocator, bytes: []u8) -> Failure!void {
+    let last = read_u32(bytes, 0) & 0x7fff_ffff;
+    if self.peer_last |previous| {
+        if last > previous {
+            return Error::ProtocolError;
+        }
+    }
+    let code = read_u32(bytes, 4);
+    self.peer_last = last;
+    try self.emit(allocator, Event::PeerGoAway(GoAway { last_stream_id: last, error_code: code }));
+    if self.role == Role::Client {
+        var index = 0;
+        while self.streams.key_at(index) |id| {
+            if id > last {
+                self.drop_stream(allocator, id);
+            } else {
+                index = index + 1;
+            }
+        }
+    }
+    return;
+}
+
+/// Starts draining. Graceful shutdown queues a GOAWAY and waits for a PING acknowledgment.
+pub fn (var self: Engine) initiate_goaway(
+    allocator: Allocator, graceful: bool, error_code: u32
+) -> Failure!void {
+    if self.closed or self.drain != Drain::Active {
+        return Error::StreamClosed;
+    }
+    self.drain_code = error_code;
+    if graceful {
+        if self.room() < control_reserve {
+            return Error::QueueFull;
+        }
+        try self.goaway(allocator, cast<u32>(max_window), 0);
+        try self.queue(allocator, ping_frame, 0, 0, graceful_ping);
+        self.drain = Drain::AwaitingPing;
+        self.ping_deadline = deadline(self.clock, self.dos.ping_ack_timeout_millis);
+    } else {
+        try self.finish_goaway(allocator);
+    }
+    return;
+}
+
+fn (var self: Engine) finish_goaway(allocator: Allocator) -> Failure!void {
+    let last = self.last_accepted;
+    let code = self.drain_code;
+    try self.goaway(allocator, last, code);
+    self.drain = Drain::Draining;
+    self.ping_deadline = null;
+    return;
+}
+
+/// Cancels a stream and queues RST_STREAM.
+pub fn (var self: Engine) reset_stream(
+    allocator: Allocator, stream_id: StreamId, error_code: u32
+) -> Failure!void {
+    let raw = stream_id.get();
+    if self.closed or !self.streams.contains(raw) {
+        return Error::StreamClosed;
+    }
+    try self.queue_u32(allocator, reset_frame, raw, error_code);
+    self.drop_stream(allocator, raw);
+    return;
+}
+
+/// Takes the owned request head from a server stream.
+pub fn (var self: Engine) take_request(
+    allocator: Allocator, stream_id: StreamId
+) -> Failure!std::http::Request {
+    let raw = stream_id.get();
+    let taken = self.pop_request(raw);
+    self.reap(allocator, raw);
+    return (move taken) orelse return Error::StreamClosed;
+}
+
+/// Takes the owned final response head from a client stream.
+pub fn (var self: Engine) take_response(
+    allocator: Allocator, stream_id: StreamId
+) -> Failure!std::http::ClientResponse {
+    let raw = stream_id.get();
+    let taken = self.pop_response(raw);
+    self.reap(allocator, raw);
+    return (move taken) orelse return Error::StreamClosed;
+}
+
+/// Takes the owned trailing fields after TrailersReceived.
+pub fn (var self: Engine) take_trailers(allocator: Allocator, stream_id: StreamId) -> ?std::http::Headers {
+    let raw = stream_id.get();
+    let taken = self.pop_trailers(raw);
+    self.reap(allocator, raw);
+    return move taken;
+}
+
+fn (var self: Engine) pop_request(raw: u32) -> ?std::http::Request {
+    if self.streams.at_mut(raw) |var stream| {
+        return stream.request.pop();
+    }
+    return null;
+}
+
+fn (var self: Engine) pop_response(raw: u32) -> ?std::http::ClientResponse {
+    if self.streams.at_mut(raw) |var stream| {
+        return stream.response.pop();
+    }
+    return null;
+}
+
+fn (var self: Engine) pop_trailers(raw: u32) -> ?std::http::Headers {
+    if self.streams.at_mut(raw) |var stream| {
+        return stream.trailers.pop();
+    }
+    return null;
+}
+
+/// Copies available data and issues flow-control credit for reclaimed receive storage.
+pub fn (var self: Engine) read_data(
+    allocator: Allocator, stream_id: StreamId, var out: std::string::String, max: i64
+) -> Failure!StreamRead {
+    let raw = stream_id.get();
+    var count = 0;
+    var credit: i64 = 0;
+    var stream_credit = false;
+    var ended = false;
+    if self.streams.at(raw) |stream| {
+        if max > 0 {
+            count = minimum(max, stream.data.len() - stream.read_at);
+            credit = count + stream.padding_credit;
+        }
+        ended = !stream.state.can_receive() and stream.read_at + count == stream.data.len();
+        stream_credit = credit > 0 and stream.state.can_receive();
+    } else if self.recently_closed(raw) {
+        ended = true;
+    } else {
+        return Error::StreamClosed;
+    }
+    if max <= 0 {
+        return StreamRead { bytes: 0, end_stream: ended };
+    }
+    let conn_credit = credit + self.discarded;
+    if conn_credit > 0 and !self.closed and self.room() < 26 + goaway_reserve {
+        return Error::QueueFull;
+    }
+    let previous = out.len();
+    errdefer truncate_buffer(var out, previous);
+    if count > 0 {
+        if self.streams.at(raw) |stream| {
+            let bytes = stream.data.as_bytes();
+            try out.append_bytes_alloc(allocator, bytes[stream.read_at..stream.read_at + count]);
+        }
+    }
+    if conn_credit > 0 and !self.closed {
+        self.compact_output();
+        let before = self.output.len();
+        errdefer truncate_buffer(var self.output, before);
+        try self.queue_u32(allocator, window_frame, 0, cast<u32>(conn_credit));
+        if stream_credit {
+            try self.queue_u32(allocator, window_frame, raw, cast<u32>(credit));
+        }
+    }
+    self.discarded = 0;
+    self.conn_recv = self.conn_recv + conn_credit;
+    if self.streams.at_mut(raw) |var stream| {
+        stream.read_at = stream.read_at + count;
+        if stream.read_at == stream.data.len() {
+            stream.data.clear();
+            stream.read_at = 0;
+        }
+        stream.padding_credit = 0;
+        if stream_credit {
+            stream.recv_window = stream.recv_window + credit;
+        }
+    }
+    self.reap(allocator, raw);
+    return StreamRead { bytes: count, end_stream: ended };
+}
+
+/// Queues the accepted prefix of bytes. END_STREAM applies once the entire input is accepted.
+pub fn (var self: Engine) write_data(
+    allocator: Allocator, stream_id: StreamId, bytes: []u8, end_stream: bool
+) -> Failure!i64 {
+    let raw = stream_id.get();
+    if self.closed {
+        return Error::StreamClosed;
+    }
+    let available = self.room() - control_reserve;
+    let frame_size = cast<i64>(self.peer.max_frame_size.get());
+    let full_frame = frame_size + frame_header_size;
+    var budget: i64 = 0;
+    if available >= frame_header_size {
+        budget = (available / full_frame) * frame_size;
+        let tail = available % full_frame - frame_header_size;
+        if tail > 0 {
+            budget = budget + tail;
+        }
+    }
+    let requested = std::mem::len(bytes);
+    var count: i64 = 0;
+    if self.streams.at(raw) |stream| {
+        if !stream.local_head or !stream.state.can_send() {
+            return Error::StreamClosed;
+        }
+        count = minimum(requested, minimum(self.conn_send, stream.send_window));
+        count = minimum(count, budget);
+        if count < 0 {
+            count = 0;
+        }
+        if !length_valid(stream.send_length, stream.sent + count, end_stream and count == requested) {
+            return Error::LengthMismatch;
+        }
+    } else {
+        return Error::StreamClosed;
+    }
+    let ended = end_stream and count == requested;
+    if available < frame_header_size or (count == 0 and !ended) {
+        return 0;
+    }
+    self.compact_output();
+    let before = self.output.len();
+    errdefer truncate_buffer(var self.output, before);
+    var first = true;
+    var cursor = 0;
+    while first or cursor < count {
+        let end = minimum(count, cursor + frame_size);
+        var flags: u8 = 0;
+        if ended and end == count {
+            flags = end_stream_flag;
+        }
+        try self.queue(allocator, data_frame, flags, raw, bytes[cursor..end]);
+        first = false;
+        cursor = end;
+    }
+    self.conn_send = self.conn_send - count;
+    if self.streams.at_mut(raw) |var stream| {
+        stream.sent = stream.sent + count;
+        stream.send_window = stream.send_window - count;
+        if ended {
+            stream.state = stream.state.end_local();
+        }
+    }
+    self.reap(allocator, raw);
+    return count;
+}
+
+fn copy_payload(allocator: Allocator, input: std::string::String, end: i64) -> std::mem::Error!std::string::String {
+    let bytes = input.as_bytes();
+    return try std::string::from_bytes_alloc(allocator, bytes[frame_header_size..end]);
+}
+
+fn initial_stream_window(configured: InitialWindowSize) -> i64 {
+    let size = cast<i64>(configured.get());
+    if size < initial_window {
+        return initial_window;
+    }
+    return size;
+}
+
+fn initial_header_budget(configured: u32) -> u32 {
+    if configured < 4096 {
+        return 4096;
+    }
+    return configured;
+}
+
+fn (var self: Engine) acknowledge_settings() -> void {
+    self.settings_ack_pending = false;
+    self.settings_deadline = null;
+    let limit = cast<i64>(self.local.initial_window_size.get());
+    let delta = limit - self.effective_recv_window;
+    self.effective_recv_window = limit;
+    self.decoder.max_dynamic_bytes = cast<i64>(self.local.header_table_size);
+    var index = 0;
+    while self.streams.key_at(index) |raw| {
+        if self.streams.at_mut(raw) |var stream| {
+            stream.recv_window = stream.recv_window + delta;
+        }
+        index = index + 1;
+    }
+}
