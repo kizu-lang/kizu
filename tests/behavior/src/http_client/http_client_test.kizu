@@ -6,6 +6,8 @@ import std::mem;
 import std::net;
 import std::string;
 import std::testing;
+import std::thread;
+import std::time;
 
 // The client is tested through `Connection.send` and `Connection.receive`,
 // over a connected pair this process owns both ends of.
@@ -866,3 +868,84 @@ test "a port nothing listens on is a refusal from the socket layer" {
         testing::expect_equal<[]u8>("ConnectionRefused", failure_name(err));
     }
 }
+
+fn respond_to_region_requests(move listener: net::TcpListener) -> void {
+    var server = move listener;
+    defer server.deinit();
+    let handle = io::blocking();
+    server.set_accept_deadline(time::after(handle, time::seconds(5)));
+    for 0..2 |index| {
+        let method = if index == 0 { "GET " } else { "POST " };
+        let body = if index == 0 { "" } else { "payload" };
+        var connection = server.accept(handle) catch return;
+        defer connection.deinit();
+        connection.set_read_deadline(time::after(handle, time::seconds(5)));
+        let allocator = mem::page_allocator();
+        var request = string::new_alloc(allocator);
+        defer request.deinit(allocator);
+        while true {
+            {
+                let bytes = request.as_bytes();
+                if http::head_end(bytes, 0) |end| {
+                    if mem::len(bytes) >= end + mem::len(body) {
+                        if !mem::starts_with(bytes, method) or !mem::equal_bytes(bytes[end..mem::len(bytes)], body) {
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            let size = connection.read_into(handle, allocator, var request, 4096) catch return;
+            if size == 0 {
+                return;
+            }
+        }
+        connection.write_all(handle, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok") catch return;
+    }
+}
+
+test "one-shot HTTP requests and constructors use caller region storage" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let server = try net::tcp_listen(handle, "127.0.0.1:0");
+    errdefer server.deinit();
+    let port = try server.local_port();
+    let outcome = thread::spawn<net::TcpListener, void>(
+        handle, allocator, respond_to_region_requests, move server);
+    match outcome {
+        Started(worker) => {
+            defer worker.join(allocator);
+            region r(mem::page_backing()) {
+                let url = try http::parse_url_in(handle, var r, "http://localhost:65535/path");
+                testing::expect_equal<i64>(65535, url.port.get());
+                var headers = http::headers_new_in(handle, var r);
+                {
+                    let storage = mem::region_allocator(var r);
+                    try headers.add(storage, "X-Test", "present");
+                }
+                testing::expect(headers.has("X-Test"));
+                let response = http::response_new_in(handle, var r);
+                testing::expect_equal<i64>(0, response.body_len());
+
+                var address = string::new(var r);
+                address.append_bytes(var r, "http://127.0.0.1:");
+                fmt::append_i64(var r, var address, port);
+                let address_bytes = address.as_bytes();
+                let get = try http::get_in(handle, var r, address_bytes, 16);
+                let get_body = get.body.as_bytes();
+                testing::expect_equal<[]u8>("ok", get_body);
+                let post = try http::post_in(handle, var r, address_bytes, "text/plain", "payload", 16);
+                let post_body = post.body.as_bytes();
+                testing::expect_equal<[]u8>("ok", post_body);
+            }
+        },
+        Failed(failure) => {
+            let unstarted = failure.take_state();
+            unstarted.deinit();
+            testing::fail("could not start HTTP test server");
+        },
+    }
+}
+
+// test
+// features: std-http region
