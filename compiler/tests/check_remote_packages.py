@@ -45,7 +45,7 @@ def long_windows_path(path):
     return path
 
 
-def exercise(kizu, root, lib):
+def exercise(kizu, root, lib, windows_system_roots):
     ca, ca_key = root / "ca.pem", root / "ca-key.pem"
     cert, key, request = root / "leaf.pem", root / "leaf-key.pem", root / "leaf.csr"
     extensions = root / "leaf.conf"
@@ -222,16 +222,16 @@ def exercise(kizu, root, lib):
             invoke("build", "--target", "native", app, "-o", exe, error="is not fetched; run 'kizu fetch'")
             invoke("lint", app, error="is not fetched; run 'kizu fetch'")
             assert requests == before
-            if os.name == "nt":
-                store = ["certutil", "-user"]
-                subprocess.run([*store, "-addstore", "Root", str(ca)], check=True, capture_output=True)
+            if windows_system_roots:
+                store = ["certutil", "-f"]
+                subprocess.run([*store, "-addstore", "Root", str(ca)], check=True, timeout=20)
                 env.pop("KIZU_CA_CERT")
                 env.pop("SSL_CERT_FILE", None)
                 try:
                     invoke("fetch", app)
                 finally:
                     thumbprint = hashlib.sha1(ssl.PEM_cert_to_DER_cert(ca.read_text())).hexdigest()
-                    subprocess.run([*store, "-delstore", "Root", thumbprint], check=True, capture_output=True)
+                    subprocess.run([*store, "-delstore", "Root", thumbprint], check=True, timeout=20)
             else:
                 env["SSL_CERT_FILE"] = env.pop("KIZU_CA_CERT")
                 invoke("fetch", app)
@@ -263,6 +263,6 @@ if __name__ == "__main__":
     lib = Path(os.environ.get("KIZU_LIB_DIR", "lib/kizu")).resolve()
     temp = Path(tempfile.mkdtemp(prefix="kizu-remote-packages-"))
     try:
-        exercise(kizu, temp, lib)
+        exercise(kizu, temp, lib, "--windows-system-roots" in sys.argv[2:])
     finally:
         shutil.rmtree(long_windows_path(temp))
