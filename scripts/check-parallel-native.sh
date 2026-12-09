@@ -25,7 +25,7 @@ while [ "$round" -le "$rounds" ]; do
     job="$work/$round-$i"
     (
       status=0
-      "$kizu" build --target native --backend direct -o "$job/program" "$job/main.kizu" > "$job/build.log" 2>&1 || status=$?
+      "$kizu" build --target native -o "$job/program" "$job/main.kizu" > "$job/build.log" 2>&1 || status=$?
       printf '%s\n' "$status" > "$job/status"
     ) &
     i=$((i + 1))

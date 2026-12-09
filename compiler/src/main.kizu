@@ -107,12 +107,7 @@ fn main() -> CliError!process::ExitStatus {
             return exit_of(code);
         }
         if mem::equal_bytes(command, "check") {
-            if count - next != 2 {
-                try usage(io);
-                try io::write_stderr_line(io, "error: check takes one target");
-                return process::ExitStatus::Specific(1);
-            }
-            let code = try lower_target(io, var r, libraries, target, false, Output::Check, "");
+            let code = try check_command(io, var r, libraries, next + 1, args);
             return exit_of(code);
         }
         if mem::equal_bytes(command, "fmt") {
@@ -342,7 +337,10 @@ enum Output {
 }
 
 fn output_target(output: Output) -> stdtarget::Target {
-    if output == Output::Metal or output == Output::Spirv {
+    if output == Output::Spirv {
+        return stdtarget::Target::GpuSpirv;
+    }
+    if output == Output::Metal {
         return stdtarget::Target::GpuMetal;
     }
     if output == Output::WasmBrowser or output == Output::WasmBrowserBinary or
@@ -478,7 +476,51 @@ fn ir_command(
             }
         }
     }
-    return lower_target(io, var r, libraries, source, opt, Output::Ir, "");
+    return lower_target(io, var r, libraries, source, opt, Output::Ir, "", stdtarget::host());
+}
+
+fn check_command(
+    io: Io, var r: mem::Region, libraries: project::Libraries, start: i64, args: array::Array<[]u8>
+) -> CliError!i64 {
+    var index = start;
+    var file = "";
+    var explicit = false;
+    var target = stdtarget::host();
+    while index < args.len() {
+        let arg = args.get_or_panic(index);
+        index = index + 1;
+        if mem::equal_bytes(arg, "--target") and !explicit and index < args.len() {
+            let kind = args.get_or_panic(index);
+            index = index + 1;
+            explicit = true;
+            if mem::equal_bytes(kind, "native") {
+                continue;
+            }
+            if mem::equal_bytes(kind, "wasm32-wasi") {
+                target = stdtarget::Target::WasmWasi;
+            } else if mem::equal_bytes(kind, "wasm32-browser") {
+                target = stdtarget::Target::WasmBrowser;
+            } else if mem::equal_bytes(kind, "metal") {
+                target = stdtarget::Target::GpuMetal;
+            } else if mem::equal_bytes(kind, "spirv") {
+                target = stdtarget::Target::GpuSpirv;
+            } else {
+                try io::write_stderr_line(io, "error: invalid check target");
+                return 1;
+            }
+            continue;
+        }
+        if starts_with_dash(arg) or mem::len(file) != 0 {
+            try io::write_stderr_line(io, "error: invalid check arguments");
+            return 1;
+        }
+        file = arg;
+    }
+    if mem::len(file) == 0 {
+        try io::write_stderr_line(io, "error: missing source file");
+        return 1;
+    }
+    return lower_target(io, var r, libraries, file, false, Output::Check, "", target);
 }
 
 fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: i64, args: array::Array<[]u8>) -> CliError!i64 {
@@ -488,9 +530,6 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
         return 1;
     }
     let kind = args.get_or_panic(next + 1);
-    if mem::equal_bytes(kind, "--emit-llvm") or mem::equal_bytes(kind, "--thinlto") {
-        return removed_llvm_backend(io);
-    }
     if args.len() - next < 3 or !mem::equal_bytes(kind, "--target") {
         try usage(io);
         try io::write_stderr_line(io, "error: invalid build command");
@@ -523,6 +562,7 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
 
 fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, start: i64, args: array::Array<[]u8>, output: Output) -> CliError!i64 {
     var opt = false;
+    var emit_seen = false;
     var cpu = string::new(var r);
     var output_file = "";
     var source = "";
@@ -551,12 +591,23 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
             }
             continue;
         }
+        if mem::equal_bytes(argument, "--emit") and !emit_seen and index < args.len() {
+            let emit = args.get_or_panic(index);
+            let supported = if output == Output::Spirv { "spirv" } else { "msl" };
+            if !mem::equal_bytes(emit, supported) {
+                try io::write_stderr_line(io, "error: invalid GPU --emit value");
+                return 1;
+            }
+            emit_seen = true;
+            index = index + 1;
+            continue;
+        }
         if mem::equal_bytes(argument, "-o") and index < args.len() and mem::len(output_file) == 0 {
             output_file = args.get_or_panic(index);
             index = index + 1;
             continue;
         }
-        if mem::len(source) == 0 and index == args.len() {
+        if mem::len(source) == 0 and !starts_with_dash(argument) {
             source = argument;
             continue;
         }
@@ -584,7 +635,7 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
         try io::write_stderr_line(io, "error: --target spirv writes a binary module; name it with -o");
         return 1;
     }
-    return lower_target(io, var r, libraries, source, opt, output, output_file);
+    return lower_target(io, var r, libraries, source, opt, output, output_file, output_target(output));
 }
 
 struct WasmBuildOptions {
@@ -676,7 +727,8 @@ fn wasm_build_command(
         path,
         options.opt,
         output,
-        output_file
+        output_file,
+        output_target(output)
     );
 }
 
@@ -806,18 +858,19 @@ fn version_command(io: Io, next: i64, count: i64) -> CliError!i64 {
 }
 
 fn usage(io: Io) -> CliError!void {
-    try io::write_stderr_line(io, "usage: kizu <parse|run|check|test> <file> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu run [-g] [--backend direct] [--cpu baseline|x86-64-v3|native] <file|package> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct] [--cpu baseline|x86-64-v3|native] <file|package> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct] [--triple T] [--cpu baseline|x86-64-v3|native] -o file <file|package>");
+    try io::write_stderr_line(io, "usage: kizu parse <file>");
+    try io::write_stderr_line(io, "usage: kizu check [--target target] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu run [-g] [--opt] [--cpu baseline|x86-64-v3|native] <file|package> [-- args...]");
+    try io::write_stderr_line(io, "usage: kizu test [-g] [--opt] [--filter pattern] [--seed N] [--cpu baseline|x86-64-v3|native] <file|package> [-- args...]");
+    try io::write_stderr_line(io, "usage: kizu test [-g] [--opt] [--filter pattern] [--seed N] [--triple T] [--cpu baseline|x86-64-v3|native] -o file <file|package>");
     try io::write_stderr_line(io, "       --package <path> adds a local library package (repeatable)");
     try io::write_stderr_line(io, "usage: kizu init [path]");
     try io::write_stderr_line(io, "usage: kizu fetch [project-dir]");
     try io::write_stderr_line(io, "usage: kizu lsp");
-    try io::write_stderr_line(io, "usage: kizu fmt [--write|--check] <file>...");
+    try io::write_stderr_line(io, "usage: kizu fmt [--write|--check] <file|dir|package>...");
     try io::write_stderr_line(io, "usage: kizu lint [--fix] <file|dir|package>...");
     try io::write_stderr_line(io, "usage: kizu ir [--opt] [--cpu baseline|x86-64-v3|native] <file>");
-    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--backend direct] [--cpu baseline|x86-64-v3|native] [native-options] <file>");
+    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--cpu baseline|x86-64-v3|native] [native-options] <file>");
     try io::write_stderr_line(io, "       -g emits source lines and function names (DWARF on Linux and macOS, CodeView and PDB on Windows)");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi [--emit wat] [--opt] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi --emit wasm -o file [--opt] <file|package>");
@@ -982,7 +1035,7 @@ fn lint_command(
     var index = command_index + 1;
     while index < args.len() {
         let argument = args.get_or_panic(index);
-        if mem::equal_bytes(argument, "--fix") and !fix and targets.len() == 0 {
+        if mem::equal_bytes(argument, "--fix") and !fix {
             fix = true;
             index = index + 1;
             continue;
@@ -1055,6 +1108,7 @@ fn fmt_command(
 ) -> CliError!i64 {
     var write = false;
     var check = false;
+    var files = array::new<[]u8>(var r);
     var index = command_index + 1;
     while index < args.len() {
         let arg = args.get_or_panic(index);
@@ -1076,14 +1130,15 @@ fn fmt_command(
             );
             return 1;
         }
-        break;
+        files.push(var r, arg);
+        index = index + 1;
     }
     if write and check {
         try usage(io);
         try io::write_stderr_line(io, "error: fmt cannot combine --write and --check");
         return 1;
     }
-    let file_count = args.len() - index;
+    let file_count = files.len();
     if file_count < 1 {
         try usage(io);
         try io::write_stderr_line(
@@ -1111,9 +1166,23 @@ fn fmt_command(
         items: array::new<project::StdCache>(var r)
     };
     var status = 0;
-    while index < args.len() {
-        let file = args.get_or_panic(index);
-        index = index + 1;
+    var sources = array::new<string::String>(var r);
+    for 0..file_count |file_index| {
+        let target = files.get_or_panic(file_index);
+        if try lint::collect_target_files(io, var r, target, var sources) |failed| {
+            let message = failed.as_bytes();
+            try write_error_line(io, var r, message);
+            status = 1;
+        }
+    }
+    if sources.len() > 1 and mode == FmtMode::Stdout {
+        try io::write_stderr_line(io, "error: fmt takes one source file without --write or --check");
+        return 1;
+    }
+    var file_index = 0;
+    while sources.at(file_index) |source_path| {
+        file_index = file_index + 1;
+        let file = source_path.as_bytes();
         let read = read_source_file(io, var r, file);
         match read {
             Failed(message) => {
@@ -1828,9 +1897,9 @@ fn lower_target(
     target: []u8,
     opt: bool,
     output: Output,
-    output_file: []u8
+    output_file: []u8,
+    build_target: stdtarget::Target
 ) -> CliError!i64 {
-    let build_target = output_target(output);
     var tree = ast::new(var r);
     var loader = project::loader_with_libraries(io, var r, libraries);
     var package_name = string::new(var r);
@@ -2179,12 +2248,11 @@ fn default_native_options(var r: mem::Region) -> native::Options {
         triple: string::new(var r),
         cpu: string::new(var r),
         resolved_cpu: direct::Cpu::Baseline,
-        abi: string::new(var r),
-        libc: string::from_bytes(var r, "on"),
-        runtime: string::from_bytes(var r, "hosted"),
         emit: string::from_bytes(var r, "exe"),
         opt: false,
         debug_info: false,
+        test_filter: string::new(var r),
+        test_filter_set: false,
         libraries: array::new<string::String>(var r),
         frameworks: array::new<string::String>(var r),
         library_search: array::new<string::String>(var r),
@@ -2267,24 +2335,14 @@ fn run_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: 
     var path_index = next + 1;
     while path_index < args.len() {
         let flag = args.get_or_panic(path_index);
-        if mem::equal_bytes(flag, "-g") {
-            options.debug_info = true;
+        if mem::equal_bytes(flag, "--opt") {
+            options.opt = true;
             path_index = path_index + 1;
             continue;
         }
-        if mem::equal_bytes(flag, "--thinlto") {
-            return removed_llvm_backend(io);
-        }
-        if mem::equal_bytes(flag, "--backend") {
-            var backend = string::new(var r);
-            path_index = try take_flag_value(io, var r, path_index + 1, args, "--backend", var backend);
-            if path_index < 0 {
-                return 1;
-            }
-            let backend_bytes = backend.as_bytes();
-            if !try accept_backend(io, var r, backend_bytes) {
-                return 1;
-            }
+        if mem::equal_bytes(flag, "-g") {
+            options.debug_info = true;
+            path_index = path_index + 1;
             continue;
         }
         if cpu_equals_value(flag) |val| {
@@ -2313,6 +2371,11 @@ fn run_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: 
         return 1;
     }
     let path = args.get_or_panic(path_index);
+    if starts_with_dash(path) or
+        (path_index + 1 < args.len() and !mem::equal_bytes(args.get_or_panic(path_index + 1), "--")) {
+        try io::write_stderr_line(io, "error: invalid command arguments");
+        return 1;
+    }
     let child_start = path_index + 2 + process::arg_count() - args.len();
     var child_count = 0;
     if args.len() - path_index >= 2 {
@@ -2330,9 +2393,22 @@ fn test_command(io: Io, var r: mem::Region, libraries: project::Libraries, next:
     var path_index = next + 1;
     while path_index < args.len() {
         let flag = args.get_or_panic(path_index);
+        if mem::equal_bytes(flag, "--opt") {
+            options.opt = true;
+            path_index = path_index + 1;
+            continue;
+        }
         if mem::equal_bytes(flag, "-g") {
             options.debug_info = true;
             path_index = path_index + 1;
+            continue;
+        }
+        if mem::equal_bytes(flag, "--filter") {
+            path_index = try take_flag_value(io, var r, path_index + 1, args, "--filter", var options.test_filter);
+            if path_index < 0 {
+                return 1;
+            }
+            options.test_filter_set = true;
             continue;
         }
         if mem::equal_bytes(flag, "--seed") {
@@ -2353,21 +2429,6 @@ fn test_command(io: Io, var r: mem::Region, libraries: project::Libraries, next:
             let text = message.as_bytes();
             try io::write_stderr_line(io, text);
             return 1;
-        }
-        if mem::equal_bytes(flag, "--thinlto") {
-            return removed_llvm_backend(io);
-        }
-        if mem::equal_bytes(flag, "--backend") {
-            var backend = string::new(var r);
-            path_index = try take_flag_value(io, var r, path_index + 1, args, "--backend", var backend);
-            if path_index < 0 {
-                return 1;
-            }
-            let backend_bytes = backend.as_bytes();
-            if !try accept_backend(io, var r, backend_bytes) {
-                return 1;
-            }
-            continue;
         }
         if mem::equal_bytes(flag, "--triple") {
             path_index = try take_flag_value(io, var r, path_index + 1, args, "--triple", var options.triple);
@@ -2409,6 +2470,11 @@ fn test_command(io: Io, var r: mem::Region, libraries: project::Libraries, next:
         return 1;
     }
     let path = args.get_or_panic(path_index);
+    if starts_with_dash(path) or
+        (path_index + 1 < args.len() and !mem::equal_bytes(args.get_or_panic(path_index + 1), "--")) {
+        try io::write_stderr_line(io, "error: invalid command arguments");
+        return 1;
+    }
     let child_start = path_index + 2 + process::arg_count() - args.len();
     var child_count = 0;
     if args.len() - path_index >= 2 {
@@ -2589,7 +2655,7 @@ fn native_build_request(
     var out: string::String
 ) -> CliError!bool {
     with options.emit.as_bytes() |emit| {
-        if !mem::equal_bytes(emit, "exe") or !native::links_only_system(options) {
+        if options.test_filter_set or !mem::equal_bytes(emit, "exe") or !native::links_only_system(options) {
             return false;
         }
     }
@@ -2598,7 +2664,7 @@ fn native_build_request(
             return false;
         }
     }
-    if options.debug_info and options.target != stdtarget::Target::NativeLinux {
+    if options.debug_info and !stdtarget::evaluate(options.target, stdtarget::Predicate::IsLinux) {
         return false;
     }
     var host = string::new(var r);
@@ -2638,7 +2704,7 @@ fn native_exec_request(
     seed: ?i64,
     var out: string::String
 ) -> CliError!bool {
-    if !native::links_only_system(options) {
+    if options.test_filter_set or !native::links_only_system(options) {
         return false;
     }
     with options.triple.as_bytes() |triple| {
@@ -2693,21 +2759,6 @@ fn parse_native_build_args(
             options.debug_info = true;
             continue;
         }
-        if mem::equal_bytes(arg, "--thinlto") {
-            return removed_llvm_backend(io);
-        }
-        if mem::equal_bytes(arg, "--backend") {
-            var backend = string::new(var r);
-            index = try take_flag_value(io, var r, index, args, "--backend", var backend);
-            if index < 0 {
-                return 1;
-            }
-            let backend_bytes = backend.as_bytes();
-            if !try accept_backend(io, var r, backend_bytes) {
-                return 1;
-            }
-            continue;
-        }
         if mem::equal_bytes(arg, "-o") {
             index = try take_flag_value(io, var r, index, args, "-o", var options.output);
             if index < 0 {
@@ -2739,27 +2790,6 @@ fn parse_native_build_args(
             }
             continue;
         }
-        if mem::equal_bytes(arg, "--abi") {
-            index = try take_flag_value(io, var r, index, args, "--abi", var options.abi);
-            if index < 0 {
-                return 1;
-            }
-            continue;
-        }
-        if mem::equal_bytes(arg, "--libc") {
-            index = try take_flag_value(io, var r, index, args, "--libc", var options.libc);
-            if index < 0 {
-                return 1;
-            }
-            continue;
-        }
-        if mem::equal_bytes(arg, "--runtime") {
-            index = try take_flag_value(io, var r, index, args, "--runtime", var options.runtime);
-            if index < 0 {
-                return 1;
-            }
-            continue;
-        }
         if mem::equal_bytes(arg, "--emit") {
             index = try take_flag_value(io, var r, index, args, "--emit", var options.emit);
             if index < 0 {
@@ -2767,7 +2797,7 @@ fn parse_native_build_args(
             }
             continue;
         }
-        if path.len() > 0 {
+        if path.len() > 0 or starts_with_dash(arg) {
             try usage(io);
             try io::write_stderr_line(io, "error: invalid command arguments");
             return 1;
@@ -2779,38 +2809,26 @@ fn parse_native_build_args(
         try io::write_stderr_line(io, "error: missing source file");
         return 1;
     }
+    let emit = options.emit.as_bytes();
+    if !mem::equal_bytes(emit, "exe") and !mem::equal_bytes(emit, "obj") and !mem::equal_bytes(emit, "unit-obj") {
+        var message = string::from_bytes(var r, "error: invalid native --emit value: ");
+        message.append_bytes(var r, emit);
+        let bytes = message.as_bytes();
+        try io::write_stderr_line(io, bytes);
+        return 1;
+    }
+    with options.triple.as_bytes() |triple| {
+        if native::target_for(var r, triple, var options.target) |failed| {
+            let sources = source::new(var r);
+            try report(io, var r, sources, failed);
+            return 1;
+        }
+    }
     if options.output.len() == 0 {
         let path_bytes = path.as_bytes();
-        let emit_bytes = options.emit.as_bytes();
-        default_native_output(var r, path_bytes, emit_bytes, var options.output);
+        default_native_output(var r, path_bytes, emit, options.target, var options.output);
     }
     return 0;
-}
-
-fn removed_llvm_backend(io: Io) -> CliError!i64 {
-    try io::write_stderr_line(io, "error: the LLVM backend was removed; Kizu uses the native direct backend");
-    return 1;
-}
-
-fn accept_backend(io: Io, var r: mem::Region, name: []u8) -> CliError!bool {
-    if mem::equal_bytes(name, "direct") {
-        return true;
-    }
-    if mem::equal_bytes(name, "llvm") {
-        let _ = try removed_llvm_backend(io);
-        return false;
-    }
-    if mem::equal_bytes(name, "asm") {
-        try io::write_stderr_line(io, "error: --backend asm (assembly text) was removed; use --backend direct");
-        return false;
-    }
-    try usage(io);
-    var message = string::from_bytes(var r, "error: unknown backend `");
-    message.append_bytes(var r, name);
-    message.append_bytes(var r, "`");
-    let message_bytes = message.as_bytes();
-    try io::write_stderr_line(io, message_bytes);
-    return false;
 }
 
 fn cpu_equals_value(arg: []u8) -> ?[]u8 {
@@ -2842,17 +2860,31 @@ fn take_flag_value(
     return index + 1;
 }
 
-fn default_native_output(var r: mem::Region, path: []u8, emit: []u8, var out: string::String) -> void {
+fn default_native_output(var r: mem::Region, path: []u8, emit: []u8, target: stdtarget::Target, var out: string::String) -> void {
+    comptime if std::target::is_windows() {
+        let normalized = fsutil::windows_slashes(var r, path);
+        let bytes = normalized.as_bytes();
+        append_native_output(var r, bytes, emit, target, var out);
+    } else {
+        append_native_output(var r, path, emit, target, var out);
+    }
+    return;
+}
+
+fn append_native_output(
+    var r: mem::Region, path: []u8, emit: []u8, target: stdtarget::Target, var out: string::String
+) -> void {
     let base = path::basename(path);
     let ext = path::extension(base);
     let stem_end = mem::len(base) - mem::len(ext);
     let name = base[0..stem_end];
     out.append_bytes(var r, "target/native/");
     out.append_bytes(var r, name);
-    if mem::equal_bytes(emit, "obj") {
-        out.append_bytes(var r, ".o");
-    }
-    if mem::equal_bytes(emit, "unit-obj") {
+    if mem::equal_bytes(emit, "exe") {
+        if target == stdtarget::Target::NativeWindows {
+            out.append_bytes(var r, ".exe");
+        }
+    } else {
         out.append_bytes(var r, ".o");
     }
     return;
@@ -2877,7 +2909,7 @@ fn prepare_native_module(
         try report(io, var r, loader.sources, failed);
         return false;
     }
-    if command == NativeCommand::Build and options.opt {
+    if options.opt {
         if ir::optimize_for_native_registers(var r, var lowerer.module, build_target, arm64) |failed| {
             try report(io, var r, loader.sources, failed);
             return false;
@@ -2894,7 +2926,8 @@ fn prepare_native_module(
         }
     }
     if command == NativeCommand::Test {
-        if add_test_main(var r, var lowerer.module, seed) |failed| {
+        let pattern = options.test_filter.as_bytes();
+        if try add_test_main(io, var r, tree, program, var lowerer.module, seed, pattern, options.test_filter_set) |failed| {
             try report(io, var r, loader.sources, failed);
             return false;
         }
@@ -3016,8 +3049,8 @@ fn native_target_with(
             }
             let os = stdtarget::os_name(options.target);
             loader.append_package_search(var r, os, var options.library_search, var options.framework_search);
-            let darwin = build_target == stdtarget::Target::NativeDarwin;
-            let linux = build_target == stdtarget::Target::NativeLinux;
+            let darwin = stdtarget::evaluate(build_target, stdtarget::Predicate::IsDarwin);
+            let linux = stdtarget::evaluate(build_target, stdtarget::Predicate::IsLinux);
             let windows = build_target == stdtarget::Target::NativeWindows;
             var arch = direct::Arch::Arm64;
             if native::target_is_x86_64(options, host) and (windows or linux or darwin) {
@@ -3136,15 +3169,64 @@ fn emit_direct_object(
     return null;
 }
 
-fn add_test_main(var r: mem::Region, var module: ir::Module, seed: ?i64) -> ?diagnostic::Diagnostic {
+fn matches_test_filter(name: []u8, pattern: []u8) -> bool {
+    let length = mem::len(name);
+    if mem::len(pattern) > length {
+        return false;
+    }
+    for 0..length - mem::len(pattern) + 1 |index| {
+        if mem::starts_with(name[index..length], pattern) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn add_test_main(
+    io: Io, var r: mem::Region, tree: ast::Ast, program: ast::Program, var module: ir::Module,
+    seed: ?i64, pattern: []u8, filter_set: bool
+) -> CliError!?diagnostic::Diagnostic {
     var test_names = array::new<ir::Name>(var r);
-    ir::test_function_names(var r, module, var test_names);
+    var total = 0;
+    if filter_set {
+        var index = 0;
+        while program.declarations.get(index) |declaration| {
+            index = index + 1;
+            match tree.declarations.at(declaration.node) {
+                Test(test) => {
+                    let retained = tree.texts.at(test.name.node);
+                    let name = retained.as_bytes();
+                    if matches_test_filter(name, pattern) {
+                        let symbol = ir::test_function_name(var r, total, name);
+                        let bytes = symbol.as_bytes();
+                        if module.names.lookup(bytes) |selected| {
+                            test_names.push(var r, selected);
+                        }
+                    }
+                    total = total + 1;
+                },
+                _ => {},
+            }
+        }
+    } else {
+        ir::test_function_names(var r, module, var test_names);
+        total = test_names.len();
+    }
+    if filter_set {
+        var message = string::from_bytes(var r, "test: ");
+        stdfmt::append_i64(var r, var message, test_names.len());
+        message.append_bytes(var r, " matched, ");
+        stdfmt::append_i64(var r, var message, total - test_names.len());
+        message.append_bytes(var r, " filtered out");
+        let bytes = message.as_bytes();
+        try io::write_stdout_line(io, bytes);
+    }
     if test_names.len() == 0 {
         return diagnostic::from_text_in(
             var r,
             diagnostic::Severity::Error,
             ast::zero_span(),
-            "test error: no tests found"
+            if filter_set and total > 0 { "test error: no tests matched the filter" } else { "test error: no tests found" }
         );
     }
     var reversed = array::new<ir::Function>(var r);
