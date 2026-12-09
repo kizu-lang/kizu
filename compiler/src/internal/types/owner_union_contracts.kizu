@@ -5,22 +5,13 @@ import std::map;
 import std::mem;
 import std::string;
 
-struct OwnerUnionCleanupProblem {
-    variant: ast::Text, binding: ast::Text, method: FunctionHandle,
-}
-
-union OwnerUnionProblem {
+enum OwnerUnionProblem {
     Generic,
     ReturnVoid,
     OnlySelf,
     ByValue,
     ReceiverType,
     MissingSelf,
-    Dispatch(FunctionHandle),
-    Wildcard,
-    Missing(ast::Text),
-    Binding(ast::Text),
-    Cleanup(OwnerUnionCleanupProblem),
 }
 
 fn (var self: Checker) check_resource_contracts(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
@@ -143,7 +134,7 @@ fn (var self: Checker) check_owner_union_contracts(var r: mem::Region, tree: ast
     while program.declarations.get(index) |declaration| {
         match tree.declarations.at(declaration.node) {
             Union(value) => {
-                if self.validate_owner_union_cleanup(var r, tree, value) |problem| {
+                if self.validate_owner_union_cleanup(tree, value) |problem| {
                     let result = self.owner_union_diagnostic(var r, tree, value.name, problem);
                     return locate_decl(tree, move result, declaration);
                 }
@@ -155,7 +146,7 @@ fn (var self: Checker) check_owner_union_contracts(var r: mem::Region, tree: ast
     return null;
 }
 
-fn (self: Checker) validate_owner_union_cleanup(var r: mem::Region, tree: ast::Ast, declaration: ast::UnionDecl) -> ?OwnerUnionProblem {
+fn (self: Checker) validate_owner_union_cleanup(tree: ast::Ast, declaration: ast::UnionDecl) -> ?OwnerUnionProblem {
     if declaration.is_resource {
         return null;
     }
@@ -188,84 +179,8 @@ fn (self: Checker) validate_owner_union_cleanup(var r: mem::Region, tree: ast::A
                 if function.signature.params.len() == 0 {
                     return OwnerUnionProblem::MissingSelf;
                 }
-                if function.signature.params.at(0) |parameter| {
-                    let self_name = parameter.name.as_bytes();
-                    if function.body |body| {
-                        match tree.statements.at(body.node) {
-                            Block(block) => {
-                                if block.statements.get(0) |first| {
-                                    match tree.statements.at(first.node) {
-                                        Match(matched) => {
-                                            if owner_union_ident_is(tree, matched.value, self_name) {
-                                                return self.check_owner_union_arms(var r, tree, declaration, union_type, matched, method);
-                                            }
-                                        },
-                                        Expr(statement) => {
-                                            match tree.expressions.at(statement.expr.node) {
-                                                Match(matched) => {
-                                                    if owner_union_ident_is(tree, matched.value, self_name) {
-                                                        return self.check_owner_union_arms(var r, tree, declaration, union_type, matched, method);
-                                                    }
-                                                },
-                                                _ => {},
-                                            }
-                                        },
-                                        _ => {},
-                                    }
-                                }
-                            },
-                            _ => {},
-                        }
-                    }
-                }
             }
-            return OwnerUnionProblem::Dispatch(method);
         }
-    }
-    return null;
-}
-
-fn (self: Checker) check_owner_union_arms(var r: mem::Region, tree: ast::Ast, declaration: ast::UnionDecl, union_type: UnionType, matched: ast::MatchStmt, method: FunctionHandle) -> ?OwnerUnionProblem {
-    let owners_handle = self.deinit_owners orelse return null;
-    let owners = self.deinit_owner_maps.at(owners_handle);
-    var arms = map::new<[]u8, i64>(var r);
-    var index = 0;
-    while matched.arms.at(index) |arm| {
-        let retained = tree.texts.at(arm.tag.node);
-        let tag = retained.as_bytes();
-        if mem::equal_bytes(tag, "_") {
-            return OwnerUnionProblem::Wildcard;
-        }
-        if arms.put(var r, tag, index) |_| {}
-        index = index + 1;
-    }
-    index = 0;
-    while declaration.variants.at(index) |variant| {
-        let retained = tree.texts.at(variant.name.node);
-        let name = retained.as_bytes();
-        let payload = union_type.variants.get(name) orelse empty_type();
-        if !self.type_is_owner(owners, payload) {
-            index = index + 1;
-            continue;
-        }
-        if arms.get(name) |arm_index| {
-            let arm = matched.arms.get_or_panic(arm_index);
-            let retained_binding = tree.texts.at(arm.binding.node);
-            let binding = retained_binding.as_bytes();
-            if mem::len(binding) == 0 {
-                return OwnerUnionProblem::Binding(variant.name);
-            }
-            if !self.types.takes_null(payload) and !self.types.is_buffer_type(payload) and !match_arm_cleans_payload(tree, arm.body, binding) {
-                return OwnerUnionProblem::Cleanup(OwnerUnionCleanupProblem {
-                    variant: variant.name,
-                    binding: arm.binding,
-                    method: method
-                });
-            }
-        } else {
-            return OwnerUnionProblem::Missing(variant.name);
-        }
-        index = index + 1;
     }
     return null;
 }
@@ -292,48 +207,12 @@ fn (self: Checker) type_is_owner(owners: map::Map<[]u8, bool>, value: Type) -> b
     return ast::owner_type(owners, text);
 }
 
-fn match_arm_cleans_payload(tree: ast::Ast, body: ast::Statement, binding: []u8) -> bool {
-    match tree.statements.at(body.node) {
-        Expr(statement) => match tree.expressions.at(statement.expr.node) {
-            Call(call) => match tree.expressions.at(call.callee.node) {
-                Field(field) => {
-                    let retained = tree.texts.at(field.name.node);
-                    let name = retained.as_bytes();
-                    return !field.namespace and
-                        mem::equal_bytes(name, typ::cleanup_method()) and
-                        owner_union_ident_is(tree, field.receiver, binding);
-                },
-                _ => return false,
-            },
-            _ => return false,
-        },
-        _ => return false,
-    }
-}
-
-fn owner_union_ident_is(tree: ast::Ast, expression: ast::Expression, expected: []u8) -> bool {
-    match tree.expressions.at(expression.node) {
-        Ident(identifier) => {
-            let retained = tree.texts.at(identifier.name.node);
-            let name = retained.as_bytes();
-            return mem::equal_bytes(name, expected);
-        },
-        _ => return false,
-    }
-}
-
 fn (self: Checker) owner_union_diagnostic(var r: mem::Region, tree: ast::Ast, owner: ast::Text, problem: OwnerUnionProblem) -> diagnostic::Diagnostic {
     var message = string::new(var r);
     match problem {
         Generic => {
             message.append_bytes(var r, "generic ");
             append_owner_union_subject(var r, var message, tree, owner);
-        },
-        Binding(variant) => {
-            append_owner_union_variant(var r, var message, tree, owner, variant);
-        },
-        Cleanup(value) => {
-            append_owner_union_variant(var r, var message, tree, owner, value.variant);
         },
         _ => append_owner_union_subject(var r, var message, tree, owner),
     }
@@ -352,25 +231,6 @@ fn (self: Checker) owner_union_diagnostic(var r: mem::Region, tree: ast::Ast, ow
             message.append_byte(var r, '`');
         },
         MissingSelf => message.append_bytes(var r, " deinit must take `self`"),
-        Dispatch(method) => {
-            message.append_bytes(var r, " deinit must dispatch on `");
-            self.append_owner_union_self_name(var r, var message, method);
-            message.append_bytes(var r, "` with an exhaustive `match`");
-        },
-        Wildcard => message.append_bytes(var r, " deinit `match` cannot use `_`; clean each variant explicitly"),
-        Missing(variant) => {
-            message.append_bytes(var r, " deinit must handle variant `");
-            append_collection_text(var r, var message, tree, variant);
-            message.append_byte(var r, '`');
-        },
-        Binding(_) => message.append_bytes(var r, "` must bind its payload to clean it in deinit"),
-        Cleanup(value) => {
-            message.append_bytes(var r, "` must clean its payload via `");
-            append_collection_text(var r, var message, tree, value.binding);
-            message.append_bytes(var r, ".deinit(");
-            self.append_owner_union_allocator_name(var r, var message, value.method);
-            message.append_bytes(var r, ")`");
-        },
     }
     return new_checker_diagnostic(var r, "type error", move message);
 }
@@ -379,31 +239,4 @@ fn append_owner_union_subject(var r: mem::Region, var out: string::String, tree:
     out.append_bytes(var r, "owner-payload union `");
     append_collection_text(var r, var out, tree, name);
     return out.append_byte(var r, '`');
-}
-
-fn append_owner_union_variant(var r: mem::Region, var out: string::String, tree: ast::Ast, owner: ast::Text, variant: ast::Text) -> void {
-    out.append_bytes(var r, "owner-payload union variant `");
-    return append_collection_member(var r, var out, tree, CollectionMemberIssue { owner: owner, member: variant, span: ast::zero_span() }, "::");
-}
-
-fn (self: Checker) append_owner_union_allocator_name(var r: mem::Region, var out: string::String, method: FunctionHandle) -> void {
-    if self.metadata.functions.at(method.index) |function| {
-        if function.signature.params.at(1) |parameter| {
-            let name = parameter.name.as_bytes();
-            return out.append_bytes(var r, name);
-        }
-        return;
-    }
-    return;
-}
-
-fn (self: Checker) append_owner_union_self_name(var r: mem::Region, var out: string::String, method: FunctionHandle) -> void {
-    if self.metadata.functions.at(method.index) |function| {
-        if function.signature.params.at(0) |parameter| {
-            let name = parameter.name.as_bytes();
-            return out.append_bytes(var r, name);
-        }
-        return;
-    }
-    return;
 }

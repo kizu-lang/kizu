@@ -93,13 +93,11 @@ fn (var self: Engine) dispatch_method_call(var r: mem::Region, var tree: ast::As
             return false;
         }
     }
+    let source = unwrap_expression_markers(tree, field.receiver);
+    if call_expr(tree, source) |_| {
+        return self.check_temporary_receiver_method(var r, var tree, env, field, receiver_type, args, var out);
+    }
     if self.check_box_receiver_expr(var r, var tree, env, field, receiver_type, args, var handled, var out) {
-        return true;
-    }
-    if handled {
-        return false;
-    }
-    if self.check_copy_temporary_receiver_method(var r, var tree, env, field, receiver_type, args, var handled, var out) {
         return true;
     }
     if handled {
@@ -108,24 +106,30 @@ fn (var self: Engine) dispatch_method_call(var r: mem::Region, var tree: ast::As
     return self.check_local_receiver_method(var r, var tree, env, field, args, var out);
 }
 
-fn (var self: Engine) check_copy_temporary_receiver_method(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, receiver_type: Name, args: ast::ExpressionList, var handled: bool, var out: Name) -> bool {
-    handled = false;
-    if call_expr(tree, field.receiver) |_call| {
-        let copy = self.is_copy_type(var r, receiver_type);
-        if !copy {
-            return false;
+fn (var self: Engine) check_temporary_receiver_method(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, receiver_type: Name, args: ast::ExpressionList, var out: Name) -> bool {
+    let method = self.names.intern_text(var r, tree, field.name);
+    let base = self.names.generic_base_or_self(var r, receiver_type);
+    let function = self.impl_method(base, method) orelse
+        return self.fail2(var r, tree, field.span, "move error: `%s` has no method `%s`", Arg::Str(receiver_type), Arg::Str(method));
+    let first = self.param_at(function, 0) orelse return false;
+    let consumes = self.function_consumes_receiver(function);
+    if !consumes and self.value_type_needs_consume(var r, receiver_type) {
+        let region_info = self.compute_expr_region(var r, tree, env, field.receiver, receiver_type);
+        if !region_info.is_region_data or self.is_resource_type(receiver_type) {
+            return self.fail1(var r, tree, field.span, "move error: temporary receiver `%s` needs explicit cleanup; bind it before borrowing", Arg::Str(receiver_type));
         }
-        let method = self.names.intern_text(var r, tree, field.name);
-        let method_fn = self.impl_method(receiver_type, method) orelse return false;
-        let first = self.param_at(method_fn, 0) orelse return false;
-        if first.borrow or first.mut_borrow {
-            return false;
-        }
-        handled = true;
-        let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
-        let value = self.store.new_binding(receiver_name, receiver_type);
-        let receiver = self.store.retain(var r, value);
-        return self.check_non_arena_method(var r, var tree, env, receiver, method, args, var out);
+    }
+    if first.mut_borrow {
+        return self.fail0(var r, field.span, "borrow error: mutable method receiver must be a binding or field path");
+    }
+    let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
+    let value = self.store.new_binding(receiver_name, receiver_type);
+    let receiver = self.store.retain(var r, value);
+    if self.check_non_arena_method(var r, var tree, env, receiver, method, args, var out) {
+        return true;
+    }
+    if !consumes and self.view_carrying_type(var r, out) {
+        return self.fail0(var r, field.span, "borrow error: a method on a temporary receiver cannot return a borrowed view");
     }
     return false;
 }
@@ -234,10 +238,8 @@ fn (var self: Engine) check_field_method_cleanup(var r: mem::Region, tree: ast::
         return self.fail0(var r, ast::zero_span(), "box error: `Box.take` requires local Box receiver");
     }
     if cleanup {
-        if self.names.contains_byte(receiver.field, '.') {
-            return self.fail2(var r, tree, ast::zero_span(), "move error: field cleanup `%s.%s` is only allowed on one direct field", Arg::Str(receiver.path), Arg::Str(method));
-        }
-        if !self.allows_owner_field_cleanup(var r, receiver.owner) {
+        let has_enclosing_deinit = self.owner_path_deinit(var r, receiver.owner, receiver.field, true) != null;
+        if has_enclosing_deinit or !self.allows_owner_field_cleanup(var r, receiver.owner) {
             return self.fail2(var r, tree, ast::zero_span(), "move error: field cleanup `%s.%s` is only allowed inside owner deinit", Arg::Str(receiver.path), Arg::Str(method));
         }
     }
