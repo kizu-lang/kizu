@@ -222,7 +222,11 @@ fn (var self: Lowerer) lower_type_apply_call(
             let elem = self.resolve_bound_type(var r, type_arg);
             let place = args.get_or_panic(tree, 0);
             var address = empty_value();
-            if self.lower_place_address(var r, var tree, place, form == stdprim::SyncPlace::Write, var address) {
+            if form == stdprim::SyncPlace::Address and self.module.names.is_buffer_type(elem) {
+                if self.lower_array_storage(var r, var tree, place, var address) {
+                    return true;
+                }
+            } else if self.lower_place_address(var r, var tree, place, form == stdprim::SyncPlace::Write, var address) {
                 return true;
             }
             let result = if form == stdprim::SyncPlace::Address {
@@ -1518,17 +1522,8 @@ fn (var self: Lowerer) lower_typed_named_call_expr(
                 Arg::Str(second.type_name)
             );
         }
-        var reporting_type = type_arg;
-        if self.module.names.is_pointer_value(first.type_name) {
-            reporting_type = self.common.i64_type;
-            let left = self.emit_imm1(var r, Op::Cast, reporting_type, reporting_type, first);
-            let right = self.emit_imm1(var r, Op::Cast, reporting_type, reporting_type, second);
-            let _ = self.call_args_buf.replace(base, left);
-            let _ = self.call_args_buf.replace(base + 1, right);
-        }
-        let common_void_type_arg_16 = self.common.void_type;
-        out = self.emit_with_buf(var r, Op::TestExpectEqual, empty_name(), common_void_type_arg_16, reporting_type, base, end);
         self.truncate_call_args_buf(base);
+        out = self.lower_test_equality(var r, first, second);
         return false;
     }
     var instance = self.blank_instance();
@@ -2723,12 +2718,25 @@ fn (var self: Lowerer) release_owner_on_failure(
     var cleanup = empty_cleanup();
     region tmp_r(r) {
         var args = array::new<Value>(var tmp_r);
-        args.push(var tmp_r, owner);
-        if self.release_names_allocator(owner.type_name) {
+        if self.module.names.has_flag(owner.type_name, flag_optional()) or self.module.names.is_buffer_type(owner.type_name) {
+            let release = self.name(var r, "std::mem::release_owned");
+            var instance = self.blank_instance();
+            if self.request_generic_instance(var r, var tree, release, owner.type_name, false, var instance) {
+                return true;
+            }
             args.push(var tmp_r, allocator);
-        }
-        if self.cleanup_from_method(var r, var tree, owner, method, args, var cleanup) {
-            return true;
+            args.push(var tmp_r, owner);
+            if self.cleanup_from_function(var r, var tree, instance.symbol, instance.signature, args, var cleanup) {
+                return true;
+            }
+        } else {
+            args.push(var tmp_r, owner);
+            if self.release_names_allocator(owner.type_name) {
+                args.push(var tmp_r, allocator);
+            }
+            if self.cleanup_from_method(var r, var tree, owner, method, args, var cleanup) {
+                return true;
+            }
         }
     }
     cleanup.on_error = true;
@@ -2743,6 +2751,42 @@ fn (var self: Lowerer) release_owner_on_failure(
     }
     out = self.emit1(var r, Op::ErrorOk, result.type_name, value);
     return false;
+}
+
+fn (var self: Lowerer) lower_test_equality(var r: mem::Region, first: Value, second: Value) -> Value {
+    let void_type = self.common.void_type;
+    if self.optional_elem_type(var r, first.type_name) |elem| {
+        let bool_type = self.common.bool_type;
+        let left_has = self.emit1(var r, Op::OptHas, bool_type, first);
+        let right_has = self.emit1(var r, Op::OptHas, bool_type, second);
+        let presence = self.emit_imm2(var r, Op::TestExpectEqual, void_type, bool_type, left_has, right_has);
+        let compare = self.new_block_kind(var r, -1, "test.optional.payload");
+        let done = self.new_block_kind(var r, -1, "test.optional.done");
+        let done_name = self.module.block_name(done);
+        self.terminate_branch(left_has, compare, done);
+        self.block = compare;
+        let left = self.emit1(var r, Op::OptValue, elem, first);
+        let right = self.emit1(var r, Op::OptValue, elem, second);
+        let _ = self.lower_test_equality(var r, left, right);
+        self.terminate(jump_terminator(done_name));
+        self.block = done;
+        return presence;
+    }
+    if self.module.names.is_pointer_value(first.type_name) {
+        let word = self.common.i64_type;
+        let left = self.emit_imm1(var r, Op::Cast, word, word, first);
+        let right = self.emit_imm1(var r, Op::Cast, word, word, second);
+        return self.emit_imm2(var r, Op::TestExpectEqual, void_type, word, left, right);
+    }
+    if self.module.names.is_float_type(first.type_name) {
+        let bool_type = self.common.bool_type;
+        let equals_op = self.common.equals_op;
+        let true_text = self.common.true_text;
+        let equal = self.emit_op2(var r, Op::Binary, equals_op, bool_type, first, second);
+        let yes = self.emit_const(var r, bool_type, true_text);
+        return self.emit_imm2(var r, Op::TestExpectEqual, void_type, bool_type, yes, equal);
+    }
+    return self.emit_imm2(var r, Op::TestExpectEqual, void_type, first.type_name, first, second);
 }
 
 fn (var self: Lowerer) generic_union_name(var r: mem::Region, base: Name, args: Name) -> Name {
