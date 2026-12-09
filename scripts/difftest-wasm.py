@@ -252,6 +252,108 @@ def verify_wasm_runtime(kizu, work, env):
     return True
 
 
+def verify_integer_traps(kizu, work, env):
+    source = work / "integer-traps.kizu"
+    cases = [
+        (kind, op, divisor)
+        for kind in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
+        for op in ("/", "%")
+        for divisor in ("0", "zero")
+    ]
+    arms = [
+        f"{index} => {{ let _ = cast<{kind}>(17) {op} cast<{kind}>({divisor}); }},"
+        for index, (kind, op, divisor) in enumerate(cases)
+    ]
+    source.write_text(
+        "import std::process;\n"
+        "fn main() {\n"
+        "    let mode = process::arg_count();\n"
+        "    let zero = process::arg_count() - mode;\n"
+        "    match mode {\n        " + "\n        ".join(arms) + "\n        _ => {},\n    }\n}\n"
+    )
+    for variant, flags in (("default", []), ("opt", ["--opt"]), ("debug", ["-g"])):
+        native = work / f"integer-traps-{variant}"
+        built = run([kizu, "build", "--target", "native", *flags, "-o", native, source], env)
+        if built.returncode:
+            print(built.stderr.decode(errors="replace"), file=sys.stderr)
+            return False
+        for index, case in enumerate(cases):
+            result = run([native, *(["x"] * index)], env)
+            if result.returncode not in (-signal.SIGFPE, -signal.SIGTRAP, -signal.SIGILL):
+                print(f"Native {variant} {case} did not trap: {result.returncode} {result.stderr!r}", file=sys.stderr)
+                return False
+    for variant, flags in (("default", []), ("opt", ["--opt"])):
+        wasm = work / f"integer-traps-{variant}.wasm"
+        built = run([kizu, "build", "--target", "wasm32-wasi", "--emit", "wasm", *flags, "-o", wasm, source], env)
+        if built.returncode:
+            print(built.stderr.decode(errors="replace"), file=sys.stderr)
+            return False
+        for index, case in enumerate(cases):
+            result = run(["wasmtime", "run", "-C", "parallel-compilation=n", wasm, *(["x"] * index)], env)
+            if result.returncode == 0 or b"integer divide by zero" not in result.stderr:
+                print(f"WASI {variant} {case} did not trap: {result.returncode} {result.stderr!r}", file=sys.stderr)
+                return False
+    print("Integer zero-divisor traps: 32 cases each in native default, --opt, -g and WASI default, --opt")
+    return True
+
+
+def verify_pointer_ranges(kizu, work, env):
+    cases = {
+        "literal-usize": ("fn main() { let n: usize = 5000000000; print(n); }", b"does not fit usize"),
+        "literal-isize": ("fn main() { let n: isize = -2147483649; print(n); }", b"does not fit isize"),
+        "comptime-usize": ("fn main() { let n: usize = comptime (4294967295 + 1); print(n); }", b"does not fit usize"),
+        "comptime-isize": ("fn main() { let n: isize = comptime (2147483647 + 1); print(n); }", b"does not fit isize"),
+        "match-usize": ("fn f(x: usize) { match x { 4294967296 => {}, _ => {} } } fn main() {}", b"does not fit usize"),
+        "match-isize": ("fn f(x: isize) { match x { -2147483649 => {}, _ => {} } } fn main() {}", b"does not fit isize"),
+        "interval-usize": ("type Wide = usize where 1..=4294967296; fn main() {}", b"bound does not fit"),
+        "interval-isize": ("type Wide = isize where -2147483649..=1; fn main() {}", b"bound does not fit"),
+        "const-usize": (
+            "const N = comptime (4294967295 + 1); fn main() { let n: usize = N; print(n); }",
+            b"does not fit usize",
+        ),
+        "const-isize": (
+            "const N = comptime (-2147483648 - 1); fn main() { let n: isize = N; print(n); }",
+            b"does not fit isize",
+        ),
+    }
+    for name, (program, diagnostic) in cases.items():
+        source = work / f"pointer-{name}.kizu"
+        source.write_text(program + "\n")
+        native = run([kizu, "check", source], env)
+        if native.returncode:
+            print(f"Native check rejected {name}: {native.stderr!r}", file=sys.stderr)
+            return False
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            result = run([kizu, "build", "--target", target, source], env)
+            if result.returncode == 0 or diagnostic not in result.stderr:
+                print(f"{target} {name} did not report a range error: {result.stderr!r}", file=sys.stderr)
+                return False
+    boundaries = work / "pointer-boundaries.kizu"
+    boundaries.write_text(
+        "fn main() {\n"
+        "    let maximum: usize = 0xFFFFFFFF;\n"
+        "    let minimum: isize = comptime (-2147483648);\n"
+        "    let signed_maximum: isize = 2147483647;\n"
+        "    if maximum != 4294967295 or minimum != -2147483648 or signed_maximum != 2147483647 {\n"
+        "        let _ = 1 / 0;\n"
+        "    }\n"
+        "}\n"
+    )
+    for target in ("wasm32-wasi", "wasm32-browser"):
+        binary = work / f"pointer-boundaries-{target}.wasm"
+        result = run([kizu, "build", "--target", target, "--emit", "wasm", "-o", binary, boundaries], env)
+        if result.returncode:
+            print(f"{target} rejected valid pointer boundaries: {result.stderr!r}", file=sys.stderr)
+            return False
+        if target == "wasm32-wasi":
+            result = run(["wasmtime", "run", binary], env)
+            if result.returncode:
+                print(f"{target} pointer boundaries failed: {result.stderr!r}", file=sys.stderr)
+                return False
+    print("Pointer ranges: 10 sources accepted by native check and rejected by both Wasm targets")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kizu", type=Path)
@@ -296,8 +398,9 @@ def main():
             print(f"WASI difftest: {label} match (native default, --opt, and -g)")
             return 0
 
-        if not verify_wasi_stdio(kizu, work, env) or not verify_wasm_runtime(kizu, work, env):
-            return 1
+        for verify in (verify_wasi_stdio, verify_wasm_runtime, verify_integer_traps, verify_pointer_ranges):
+            if not verify(kizu, work, env):
+                return 1
 
         binary_sources = (
             Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"),

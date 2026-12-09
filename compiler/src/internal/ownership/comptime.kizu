@@ -3,20 +3,22 @@ import compiler::internal::staticexpr;
 import compiler::internal::stdmath;
 import compiler::internal::stdmeta;
 import compiler::internal::stdtarget;
-import compiler::internal::typ;
+import compiler::internal::types;
+import std::array;
 import std::mem;
+import std::string;
 
 fn (var self: Engine) check_comptime_if_stmt(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, statement: ast::ComptimeIfStmt) -> bool {
     var condition_type = empty_name();
     if self.read_comptime_only(var r, tree, statement.condition, var condition_type) {
         return true;
     }
-    if self.comptime_bool(var r, tree, statement.condition) |value| {
-        if !value {
-            let alternative = statement.alternative orelse return false;
-            let scope = self.store.child(var r, env);
-            return self.check_block(var r, var tree, scope, alternative);
-        }
+    let value = self.comptime_bool(var r, tree, statement.condition) orelse
+        return self.fail0(var r, ast::zero_span(), "borrow error: comptime if condition must be constant bool");
+    if !value {
+        let alternative = statement.alternative orelse return false;
+        let scope = self.store.child(var r, env);
+        return self.check_block(var r, var tree, scope, alternative);
     }
     let scope = self.store.child(var r, env);
     return self.check_block(var r, var tree, scope, statement.consequence);
@@ -76,28 +78,6 @@ pub fn eval_comptime_int(tree: ast::Ast, op: ast::Text, left: i64, right: i64) -
             return null;
         }
         return left % right;
-    }
-    return null;
-}
-
-pub fn compare_comptime_ints(tree: ast::Ast, op: ast::Text, left: i64, right: i64) -> ?bool {
-    if text_equals(tree, op, "==") {
-        return left == right;
-    }
-    if text_equals(tree, op, "!=") {
-        return left != right;
-    }
-    if text_equals(tree, op, "<") {
-        return left < right;
-    }
-    if text_equals(tree, op, "<=") {
-        return left <= right;
-    }
-    if text_equals(tree, op, ">") {
-        return left > right;
-    }
-    if text_equals(tree, op, ">=") {
-        return left >= right;
     }
     return null;
 }
@@ -200,61 +180,6 @@ fn (var self: Engine) comptime_math_call(var r: mem::Region, tree: ast::Ast, cal
     let retained = name_text(self.names, name);
     let bytes = retained.as_bytes();
     return stdmath::names(bytes);
-}
-
-fn (var self: Engine) float_literal(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> ?f64 {
-    if comptime_expr(tree, expression) |wrapped| {
-        return self.float_literal(var r, tree, wrapped.expr);
-    }
-    if float_expr(tree, expression) |literal| {
-        let retained = tree.texts.at(literal.value.node);
-        let bytes = retained.as_bytes();
-        return typ::parse_float_literal(var r, bytes);
-    }
-    if cast_expr(tree, expression) |converted| {
-        let target = self.names.intern_type(var r, tree, converted.target_type);
-        if !same_name(target, self.common.f64_name) {
-            return null;
-        }
-        if self.int_literal(tree, converted.value) |integer| {
-            return cast<f64>(integer);
-        }
-        return self.float_literal(var r, tree, converted.value);
-    }
-    if prefix_expr(tree, expression) |prefix| {
-        let value = self.float_literal(var r, tree, prefix.right) orelse return null;
-        if !text_equals(tree, prefix.operator, "-") {
-            return null;
-        }
-        return -value;
-    }
-    if binary_expr(tree, expression) |binary| {
-        let left = self.float_literal(var r, tree, binary.left) orelse return null;
-        let right = self.float_literal(var r, tree, binary.right) orelse return null;
-        let retained = tree.texts.at(binary.operator.node);
-        let operator = retained.as_bytes();
-        return stdmath::binary(operator, left, right);
-    }
-    if call_expr(tree, expression) |call| {
-        if !self.comptime_math_call(var r, tree, call) {
-            return null;
-        }
-        var count = 0;
-        var first = 0.0;
-        while arg_at(tree, call.args, count) |argument| {
-            let value = self.float_literal(var r, tree, argument) orelse return null;
-            if count == 0 {
-                first = value;
-            }
-            count = count + 1;
-        }
-        let apply = type_apply_expr(tree, call.callee) orelse return null;
-        let name = self.qualified_name(var r, tree, apply.callee) orelse return null;
-        let retained = name_text(self.names, name);
-        let bytes = retained.as_bytes();
-        return stdmath::call(bytes, count, first);
-    }
-    return null;
 }
 
 fn (var self: Engine) target_predicate_call(var r: mem::Region, tree: ast::Ast, call: ast::CallExpr) -> ?bool {
@@ -395,16 +320,21 @@ fn (var self: Engine) comptime_binary_bool(var r: mem::Region, tree: ast::Ast, b
             return compare_comptime_types(tree, binary.operator, left_type, right_type);
         }
     }
-    if self.int_literal(tree, binary.left) |left| {
-        if self.int_literal(tree, binary.right) |right| {
-            return compare_comptime_ints(tree, binary.operator, left, right);
+    region scratch(r) {
+        var bindings = array::new<types::ScalarBinding>(var scratch);
+        var current = self.comptime_values.current;
+        while current |handle| {
+            let binding = self.comptime_values.bindings.at(handle);
+            let name = binding.name.as_bytes();
+            let text = name_text(self.names, binding.value);
+            let value = text.as_bytes();
+            let owned_name = string::from_bytes(var scratch, name);
+            let owned_value = string::from_bytes(var scratch, value);
+            bindings.push(var scratch, types::ScalarBinding { name: move owned_name, value: move owned_value });
+            current = binding.parent;
         }
+        return types::evaluate_scalar_comparison(var scratch, tree, binary, self.target, bindings);
     }
-    let left_float = self.float_literal(var r, tree, binary.left) orelse return null;
-    let right_float = self.float_literal(var r, tree, binary.right) orelse return null;
-    let retained = tree.texts.at(binary.operator.node);
-    let operator = retained.as_bytes();
-    return stdmath::compare(operator, left_float, right_float);
 }
 
 fn (var self: Engine) comptime_type_value(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> ?Name {

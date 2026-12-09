@@ -529,6 +529,10 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
             }
         } else {
             let rhs = self.reg_nz(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+            let may_trap = !self.ranges.divisor_nonzero(node.result.name);
+            if self.arch == Arch::Arm64 and may_trap {
+                self.guard_divisor(var mem_r, rhs, right_val.kind == ValKind::Const);
+            }
             var div_op = MOp::UDiv;
             if shape.signed {
                 div_op = MOp::SDiv;
@@ -539,6 +543,7 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
             division.rm = rhs;
             if is_x86(self.arch) {
                 division.width = self.ranges.division_width(node.result.name);
+                division.division_may_trap = may_trap;
                 division.division_no_overflow = shape.signed and self.ranges.division_cannot_overflow(node.result.name);
             }
             let quotient = division.rd;
@@ -903,8 +908,13 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
     let right_val = self.val(right.name);
     if right_val.kind == ValKind::Const {
         let amount = right_val.imm;
+        if amount < 0 and self.shapes.of(module, right.type_name).signed {
+            self.mov_imm(var mem_r, rd, 0);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
+            return null;
+        }
         if shift_left {
-            if amount >= bits {
+            if amount < 0 or amount >= bits {
                 self.mov_imm(var mem_r, rd, 0);
             } else {
                 self.op_imm(var mem_r, MOp::LslImm, rd, lhs, amount);
@@ -915,14 +925,14 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
         }
         if left_shape.signed {
             var clamped = amount;
-            if clamped >= bits {
+            if clamped < 0 or clamped >= bits {
                 clamped = 63;
             }
             self.op_imm(var mem_r, MOp::AsrImm, rd, lhs, clamped);
             self.set_val(var mem_r, node.result.name, reg_val(rd));
             return null;
         }
-        if amount >= bits {
+        if amount < 0 or amount >= bits {
             self.mov_imm(var mem_r, rd, 0);
         } else {
             self.op_imm(var mem_r, MOp::LsrImm, rd, lhs, amount);
@@ -1130,6 +1140,20 @@ fn (var self: Selector) branch_on(var mem_r: mem::Region, module: ir::Module, co
     let reg = self.reg(var mem_r, module, cond_value) orelse return self.fail(var mem_r, module, "branch", cond_value.type_name);
     self.func.end(self.current, Term::NonZero, Cond::Ne, reg, taken, other);
     return null;
+}
+
+fn (var self: Selector) guard_divisor(var mem_r: mem::Region, divisor: i64, constant_zero: bool) -> void {
+    if constant_zero {
+        self.inst(var mem_r, blank(MOp::Trap));
+        return;
+    }
+    let fail_block = self.new_cold_block(var mem_r);
+    let cont = self.new_join(var mem_r);
+    self.func.end(self.current, Term::NonZero, Cond::Ne, divisor, cont, fail_block);
+    self.start_block(fail_block);
+    self.inst(var mem_r, blank(MOp::Trap));
+    self.func.end(self.current, Term::Stop, Cond::Eq, reg_none(), -1, -1);
+    self.start_block(cont);
 }
 
 fn (var self: Selector) new_cold_block(var mem_r: mem::Region) -> i64 {

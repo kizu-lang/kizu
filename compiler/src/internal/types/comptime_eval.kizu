@@ -21,9 +21,114 @@ union ComptimeValue {
     TypeValue(Type),
 }
 
+pub struct ScalarBinding {
+    pub name: string::String,
+    pub value: string::String,
+}
+
+pub fn evaluate_scalar_comparison(
+    var r: mem::Region, tree: ast::Ast, expression: ast::BinaryExpr, target: stdtarget::Target,
+    bindings: array::Array<ScalarBinding>
+) -> ?bool {
+    var checker = new_checker_for_target(var r, target);
+    var i = bindings.len() - 1;
+    while bindings.at(i) |binding| {
+        let name = binding.name.as_bytes();
+        let value = binding.value.as_bytes();
+        if constraint_integer_text(value) |integer| {
+            let _ = checker.comptime_values.bind(var r, name, integer);
+        } else if mem::equal_bytes(value, "true") or mem::equal_bytes(value, "false") {
+            let flag = ComptimeValue::Boolean(mem::equal_bytes(value, "true"));
+            let _ = checker.comptime_values.bind(var r, name, flag);
+        }
+        i = i - 1;
+    }
+    var evaluated = predicate_value(ComptimeValue::Boolean(false));
+    if checker.eval_comptime_binary(var r, tree, expression, var evaluated) |_| {
+        return null;
+    }
+    return predicate_boolean(evaluated);
+}
+
 fn (var self: Checker) eval_comptime(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
+    var evaluated = predicate_value(ComptimeValue::Integer(0));
+    if self.eval_comptime_typed(var r, tree, expression, var evaluated) |problem| {
+        return move problem;
+    }
+    out = evaluated.value;
+    return null;
+}
+
+fn (var self: Checker) eval_comptime_typed(
+    var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
     match tree.expressions.at(expression.node) {
-        Comptime(value) => return self.eval_comptime(var r, tree, value.expr, var out),
+        Comptime(value) => return self.eval_comptime_typed(var r, tree, value.expr, var out),
+        Binary(value) => return self.eval_comptime_binary(var r, tree, value, var out),
+        Cast(value) => {
+            var input = predicate_value(ComptimeValue::Integer(0));
+            if self.eval_comptime_typed(var r, tree, value.value, var input) |problem| {
+                return move problem;
+            }
+            let target = render_type_in(var r, tree.types, value.target_type);
+            let spelling = target.as_bytes();
+            let domain = constrained::primitive_domain(spelling, self.pointer_width()) orelse
+                return self.comptime_error(var r, "comptime cast expects a numeric scalar target");
+            out = predicate_convert(input, domain) orelse
+                return self.comptime_error(var r, "comptime cast expects a number");
+            return null;
+        },
+        Prefix(value) => {
+            var input = predicate_value(ComptimeValue::Integer(0));
+            if self.eval_comptime_typed(var r, tree, value.right, var input) |problem| {
+                return move problem;
+            }
+            let operator = semantic_text(tree, value.operator);
+            if mem::equal_bytes(operator, "-") and !predicate_has_domain(input) {
+                match input.value {
+                    Unsigned(bits) => {
+                        if bits == (cast<u64>(1) << 63) {
+                            out = predicate_value(ComptimeValue::Integer(cast<i64>(bits)));
+                            return null;
+                        }
+                        return self.comptime_error(var r, "negative integer does not fit i64");
+                    },
+                    _ => {},
+                }
+            }
+            let result = predicate_unary(operator, input) orelse
+                return self.comptime_unary_error(var r, operator);
+            out = result;
+            return null;
+        },
+        _ => {},
+    }
+    var value = ComptimeValue::Integer(0);
+    if self.eval_comptime_leaf(var r, tree, expression, var value) |problem| {
+        return move problem;
+    }
+    out = predicate_value(value);
+    return null;
+}
+
+fn (self: Checker) comptime_unary_error(var r: mem::Region, operator: []u8) -> diagnostic::Diagnostic {
+    if mem::equal_bytes(operator, "-") {
+        return self.comptime_error(var r, "unary - expects a number");
+    }
+    if mem::equal_bytes(operator, "~") {
+        return self.comptime_error(var r, "unary ~ expects integer");
+    }
+    if mem::equal_bytes(operator, "!") {
+        return self.comptime_error(var r, "unary ! expects bool");
+    }
+    var message = string::from_bytes(var r, "unsupported unary `");
+    message.append_bytes(var r, operator);
+    message.append_byte(var r, '`');
+    return self.comptime_message(var r, move message);
+}
+
+fn (var self: Checker) eval_comptime_leaf(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
+    match tree.expressions.at(expression.node) {
         Int(value) => {
             let retained = tree.texts.at(value.value.node);
             let bytes = retained.as_bytes();
@@ -50,7 +155,6 @@ fn (var self: Checker) eval_comptime(var r: mem::Region, tree: ast::Ast, express
             message.append_byte(var r, '`');
             return self.comptime_message(var r, move message);
         },
-        Cast(value) => return self.eval_comptime_cast(var r, tree, value, var out),
         Bool(value) => {
             out = ComptimeValue::Boolean(value.value);
             return null;
@@ -96,8 +200,6 @@ fn (var self: Checker) eval_comptime(var r: mem::Region, tree: ast::Ast, express
             }
             return self.comptime_error(var r, "runtime value cannot be used");
         },
-        Prefix(value) => return self.eval_comptime_prefix(var r, tree, value, var out),
-        Binary(value) => return self.eval_comptime_binary(var r, tree, value, var out),
         Call(value) => return self.eval_comptime_call(var r, tree, value, var out),
         _ => {
             return self.comptime_error(var r, "runtime value cannot be used");
@@ -195,81 +297,7 @@ fn (var self: Checker) eval_comptime_math_call(var r: mem::Region, tree: ast::As
     return self.comptime_message(var r, move message);
 }
 
-fn (var self: Checker) eval_comptime_cast(var r: mem::Region, tree: ast::Ast, expression: ast::CastExpr, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
-    var value = ComptimeValue::Integer(0);
-    if self.eval_comptime(var r, tree, expression.value, var value) |problem| {
-        return move problem;
-    }
-    let target = render_type_in(var r, tree.types, expression.target_type);
-    let target_bytes = target.as_bytes();
-    if mem::equal_bytes(target_bytes, "i64") {
-        match value {
-            Integer(_) => {
-                out = value;
-                return null;
-            },
-            Byte(byte) => {
-                out = ComptimeValue::Integer(cast<i64>(byte));
-                return null;
-            },
-            Unsigned(integer) => {
-                out = ComptimeValue::Integer(cast<i64>(integer));
-                return null;
-            },
-            _ => {},
-        }
-        return self.comptime_error(var r, "`cast<i64>` expects an integer");
-    }
-    if mem::equal_bytes(target_bytes, "u8") {
-        match value {
-            Integer(integer) => {
-                out = ComptimeValue::Byte(cast<u8>(integer & 255));
-                return null;
-            },
-            Byte(_) => {
-                out = value;
-                return null;
-            },
-            _ => {
-                let got = self.comptime_value_type(var r, value);
-                var message = string::new(var r);
-                message.append_bytes(var r, "`cast<u8>` expects an integer, got ");
-                self.append_checker_type(var r, var message, got);
-                return self.comptime_message(var r, move message);
-            },
-        }
-    }
-    if !mem::equal_bytes(target_bytes, "f64") {
-        var message = string::new(var r);
-        message.append_bytes(var r, "only `cast<f64>`, `cast<i64>` and `cast<u8>` are evaluated at compile time, got `cast<");
-        message.append_bytes(var r, target_bytes);
-        message.append_bytes(var r, ">`");
-        return self.comptime_message(var r, move message);
-    }
-    match value {
-        Integer(integer) => {
-            out = ComptimeValue::Float(cast<f64>(integer));
-            return null;
-        },
-        Byte(byte_value) => {
-            out = ComptimeValue::Float(cast<f64>(byte_value));
-            return null;
-        },
-        Float(_) => {
-            out = value;
-            return null;
-        },
-        _ => {
-            let got = self.comptime_value_type(var r, value);
-            var message = string::new(var r);
-            message.append_bytes(var r, "`cast<f64>` expects a number, got ");
-            self.append_checker_type(var r, var message, got);
-            return self.comptime_message(var r, move message);
-        },
-    }
-}
-
-fn (var self: Checker) eval_comptime_float_binary(var r: mem::Region, operator: []u8, left: ComptimeValue, right: ComptimeValue, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) eval_comptime_float_binary(var r: mem::Region, operator: []u8, left: ComptimeValue, right: ComptimeValue, width: i64, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
     var left_float = 0.0;
     var right_float = 0.0;
     var both = true;
@@ -300,6 +328,15 @@ fn (var self: Checker) eval_comptime_float_binary(var r: mem::Region, operator: 
         message.append_bytes(var r, " and ");
         self.append_checker_type(var r, var message, right_type);
         return self.comptime_message(var r, move message);
+    }
+    if width == 32 {
+        let a = cast<f32>(left_float);
+        let b = cast<f32>(right_float);
+        if stdmath::binary_typed<f32>(operator, a, b) |result| {
+            return self.finite_comptime_float(var r, cast<f64>(result), var out);
+        }
+        left_float = cast<f64>(a);
+        right_float = cast<f64>(b);
     }
     if stdmath::compare(operator, left_float, right_float) |result| {
         out = ComptimeValue::Boolean(result);
@@ -358,184 +395,72 @@ fn (var self: Checker) eval_comptime_named_meta_call(var r: mem::Region, tree: a
     return self.comptime_error(var r, "runtime value cannot be used");
 }
 
-fn (var self: Checker) eval_comptime_prefix(var r: mem::Region, tree: ast::Ast, expression: ast::PrefixExpr, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
-    var right = ComptimeValue::Integer(0);
-    if self.eval_comptime(var r, tree, expression.right, var right) |problem| {
+fn (var self: Checker) eval_comptime_binary(
+    var r: mem::Region, tree: ast::Ast, expression: ast::BinaryExpr, var out: PredicateValue
+) -> ?diagnostic::Diagnostic {
+    let operator = semantic_text(tree, expression.operator);
+    if mem::equal_bytes(operator, "and") or mem::equal_bytes(operator, "or") {
+        var result = ComptimeValue::Boolean(false);
+        if self.eval_comptime_logical(var r, tree, expression, var result) |problem| {
+            return move problem;
+        }
+        out = predicate_value(result);
+        return null;
+    }
+    var left = predicate_value(ComptimeValue::Integer(0));
+    if self.eval_comptime_typed(var r, tree, expression.left, var left) |problem| {
         return move problem;
     }
-    let retained = tree.texts.at(expression.operator.node);
-    let operator = retained.as_bytes();
-    if mem::equal_bytes(operator, "-") {
-        match right {
-            Integer(integer) => {
-                out = ComptimeValue::Integer(-integer);
-                return null;
-            },
-            Unsigned(integer) => {
-                if integer == (cast<u64>(1) << 63) {
-                    out = ComptimeValue::Integer(cast<i64>(integer));
-                    return null;
+    var right = predicate_value(ComptimeValue::Integer(0));
+    if self.eval_comptime_typed(var r, tree, expression.right, var right) |problem| {
+        return move problem;
+    }
+    if comptime_numeric_domain(left, right) |domain| {
+        if domain.kind == constrained::NumericKind::Float {
+            var result = ComptimeValue::Float(0.0);
+            if self.eval_comptime_float_binary(var r, operator, left.value, right.value, domain.width, var result) |problem| {
+                return move problem;
+            }
+            out = predicate_value(result);
+            if is_comptime_float(result) {
+                out = predicate_convert(out, domain) orelse
+                    return self.comptime_error(var r, "invalid comptime float result");
+            }
+            return null;
+        }
+        if domain.kind == constrained::NumericKind::Signed and
+            (mem::equal_bytes(operator, "<<") or mem::equal_bytes(operator, ">>")) {
+            if predicate_bits(right.value) |count| {
+                if cast<i64>(count) < 0 {
+                    return self.comptime_negative_shift(var r, cast<i64>(count));
                 }
-                return self.comptime_error(var r, "negative integer does not fit i64");
-            },
-            Float(float_value) => {
-                out = ComptimeValue::Float(-float_value);
-                return null;
-            },
-            _ => {
-                return self.comptime_error(var r, "unary - expects a number");
-            },
+            }
         }
+        return self.eval_predicate_numeric(var r, operator, domain, left, right, var out);
     }
-    if mem::equal_bytes(operator, "~") {
-        match right {
-            Integer(integer) => {
-                out = ComptimeValue::Integer(~integer);
-                return null;
-            },
-            Byte(byte_value) => {
-                out = ComptimeValue::Byte(~byte_value);
-                return null;
-            },
-            _ => {
-                return self.comptime_error(var r, "unary ~ expects integer");
-            },
-        }
-    }
-    if mem::equal_bytes(operator, "!") {
-        match right {
-            Boolean(boolean) => {
-                out = ComptimeValue::Boolean(!boolean);
-                return null;
-            },
-            _ => {
-                return self.comptime_error(var r, "unary ! expects bool");
-            },
-        }
-    }
-    var message = string::new(var r);
-    message.append_bytes(var r, "unsupported unary `");
-    message.append_bytes(var r, operator);
-    message.append_byte(var r, '`');
-    return self.comptime_message(var r, move message);
-}
-
-fn (var self: Checker) eval_comptime_binary(var r: mem::Region, tree: ast::Ast, expression: ast::BinaryExpr, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
-    let retained = tree.texts.at(expression.operator.node);
-    let operator = retained.as_bytes();
-    if mem::equal_bytes(operator, "and") or
-        mem::equal_bytes(operator, "or") {
-        return self.eval_comptime_logical(var r, tree, expression, var out);
-    }
-    var left = ComptimeValue::Integer(0);
-    if self.eval_comptime(var r, tree, expression.left, var left) |problem| {
-        return move problem;
-    }
-    var right = ComptimeValue::Integer(0);
-    if self.eval_comptime(var r, tree, expression.right, var right) |problem| {
-        return move problem;
-    }
-    if is_comptime_float(left) or is_comptime_float(right) {
-        return self.eval_comptime_float_binary(var r, operator, left, right, var out);
-    }
-    if mem::equal_bytes(operator, "==") or
-        mem::equal_bytes(operator, "!=") {
-        if comptime_equality(tree, expression.operator, left, right) |value| {
-            out = ComptimeValue::Boolean(value);
+    if mem::equal_bytes(operator, "==") or mem::equal_bytes(operator, "!=") {
+        if comptime_equality(tree, expression.operator, left.value, right.value) |equal| {
+            out = predicate_value(ComptimeValue::Boolean(equal));
             return null;
         }
         return self.comptime_error(var r, "equality operands must have same type");
     }
-    match left {
-        Integer(left_integer) => match right {
-            Integer(right_integer) => return self.eval_comptime_int_binary(var r, operator, left_integer, right_integer, var out),
-            Byte(right_byte) => {
-                if left_integer >= 0 and left_integer <= 255 {
-                    return self.eval_comptime_byte_binary(var r, operator, cast<u8>(left_integer), right_byte, var out);
-                }
-            },
-            _ => {},
-        },
-        Byte(left_byte) => match right {
-            Byte(right_byte) => return self.eval_comptime_byte_binary(var r, operator, left_byte, right_byte, var out),
-            Integer(right_integer) => {
-                if right_integer >= 0 and right_integer <= 255 {
-                    return self.eval_comptime_byte_binary(var r, operator, left_byte, cast<u8>(right_integer), var out);
-                }
-            },
-            _ => {},
-        },
-        _ => {},
-    }
     return self.comptime_operator_error(var r, operator, "integers");
 }
 
-fn (var self: Checker) eval_comptime_byte_binary(var r: mem::Region, operator: []u8, left: u8, right: u8, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
-    let l = cast<i64>(left);
-    let rhs = cast<i64>(right);
-    if mem::equal_bytes(operator, "+") {
-        out = ComptimeValue::Byte(cast<u8>((l + rhs) & 255));
-        return null;
+fn comptime_numeric_domain(left: PredicateValue, right: PredicateValue) -> ?constrained::Domain {
+    let lhs = predicate_value_domain(left) orelse return null;
+    let rhs = predicate_value_domain(right) orelse return null;
+    if left.domain |_| {
+        return lhs;
     }
-    if mem::equal_bytes(operator, "-") {
-        out = ComptimeValue::Byte(cast<u8>((l - rhs) & 255));
-        return null;
+    if right.domain |_| {
+        return rhs;
     }
-    if mem::equal_bytes(operator, "*") {
-        out = ComptimeValue::Byte(cast<u8>((l * rhs) & 255));
-        return null;
+    if rhs.kind == constrained::NumericKind::Unsigned or rhs.kind == constrained::NumericKind::Float {
+        return rhs;
     }
-    if mem::equal_bytes(operator, "/") {
-        if rhs == 0 {
-            return self.comptime_error(var r, "division by zero");
-        }
-        out = ComptimeValue::Byte(cast<u8>((l / rhs) & 255));
-        return null;
-    }
-    if mem::equal_bytes(operator, "%") {
-        if rhs == 0 {
-            return self.comptime_error(var r, "modulo by zero");
-        }
-        out = ComptimeValue::Byte(cast<u8>((l % rhs) & 255));
-        return null;
-    }
-    if mem::equal_bytes(operator, "&") {
-        out = ComptimeValue::Byte(left & right);
-        return null;
-    }
-    if mem::equal_bytes(operator, "|") {
-        out = ComptimeValue::Byte(left | right);
-        return null;
-    }
-    if mem::equal_bytes(operator, "^") {
-        out = ComptimeValue::Byte(left ^ right);
-        return null;
-    }
-    if mem::equal_bytes(operator, "<<") or mem::equal_bytes(operator, ">>") {
-        out = ComptimeValue::Byte(cast<u8>(typ::shift_i64(operator, l, rhs) & 255));
-        return null;
-    }
-    if mem::equal_bytes(operator, "<") {
-        out = ComptimeValue::Boolean(left < right);
-        return null;
-    }
-    if mem::equal_bytes(operator, "<=") {
-        out = ComptimeValue::Boolean(left <= right);
-        return null;
-    }
-    if mem::equal_bytes(operator, ">") {
-        out = ComptimeValue::Boolean(left > right);
-        return null;
-    }
-    if mem::equal_bytes(operator, ">=") {
-        out = ComptimeValue::Boolean(left >= right);
-        return null;
-    }
-    var message = string::new(var r);
-    message.append_bytes(var r, "unsupported operator `");
-    message.append_bytes(var r, operator);
-    message.append_byte(var r, '`');
-    return self.comptime_message(var r, move message);
+    return lhs;
 }
 
 fn (var self: Checker) eval_comptime_logical(var r: mem::Region, tree: ast::Ast, expression: ast::BinaryExpr, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
@@ -640,6 +565,13 @@ fn comptime_equality(tree: ast::Ast, operator: ast::Text, left: ComptimeValue, r
     return equal;
 }
 
+fn (self: Checker) comptime_negative_shift(var r: mem::Region, amount: i64) -> diagnostic::Diagnostic {
+    var message = string::from_bytes(var r, "shift amount `");
+    append_i64(var r, var message, amount);
+    message.append_bytes(var r, "` is negative");
+    return self.comptime_message(var r, move message);
+}
+
 fn (self: Checker) eval_comptime_int_binary(var r: mem::Region, operator: []u8, left: i64, right: i64, var out: ComptimeValue) -> ?diagnostic::Diagnostic {
     if mem::equal_bytes(operator, "+") {
         out = ComptimeValue::Integer(left + right);
@@ -681,11 +613,7 @@ fn (self: Checker) eval_comptime_int_binary(var r: mem::Region, operator: []u8, 
     }
     if mem::equal_bytes(operator, "<<") or mem::equal_bytes(operator, ">>") {
         if right < 0 {
-            var negative = string::new(var r);
-            negative.append_bytes(var r, "shift amount `");
-            append_i64(var r, var negative, right);
-            negative.append_bytes(var r, "` is negative");
-            return self.comptime_message(var r, move negative);
+            return self.comptime_negative_shift(var r, right);
         }
         out = ComptimeValue::Integer(typ::shift_i64(operator, left, right));
         return null;
@@ -1239,7 +1167,7 @@ fn (self: Checker) eval_predicate_intrinsic(
     let intrinsic = self.predicate_intrinsic(var r, tree, applied) orelse
         return self.comptime_error(var r, "invalid predicate scalar intrinsic");
     let argument = semantic_text(tree, applied.type_arg);
-    let domain = constrained::primitive_domain(argument, self.predicate_pointer_width()) orelse
+    let domain = constrained::primitive_domain(argument, self.pointer_width()) orelse
         return self.comptime_error(var r, "invalid predicate intrinsic type");
     if intrinsic == PredicateIntrinsic::FloatMath {
         let name = qualified_name(var r, tree, applied.callee) orelse
@@ -1279,6 +1207,13 @@ fn predicate_bits(value: ComptimeValue) -> ?u64 {
     }
 }
 
+fn predicate_has_domain(value: PredicateValue) -> bool {
+    if value.domain |_| {
+        return true;
+    }
+    return false;
+}
+
 fn predicate_value_domain(value: PredicateValue) -> ?constrained::Domain {
     if value.domain |domain| {
         return domain;
@@ -1296,7 +1231,11 @@ fn predicate_integer(domain: constrained::Domain, bits: u64) -> PredicateValue {
     let shift = 64 - domain.width;
     let shifted = bits << cast<u64>(shift);
     let value = if domain.kind == constrained::NumericKind::Unsigned {
-        ComptimeValue::Unsigned(shifted >> cast<u64>(shift))
+        if domain.width == 8 {
+            ComptimeValue::Byte(cast<u8>(bits))
+        } else {
+            ComptimeValue::Unsigned(shifted >> cast<u64>(shift))
+        }
     } else {
         ComptimeValue::Integer(cast<i64>(shifted) >> shift)
     };
@@ -1306,6 +1245,17 @@ fn predicate_integer(domain: constrained::Domain, bits: u64) -> PredicateValue {
 fn predicate_convert(input: PredicateValue, domain: ?constrained::Domain) -> ?PredicateValue {
     let target = domain orelse return input;
     if target.kind == constrained::NumericKind::Float {
+        if target.width == 32 {
+            var rounded: f32 = 0.0;
+            match input.value {
+                Float(value) => { rounded = cast<f32>(value); },
+                Integer(value) => { rounded = cast<f32>(value); },
+                Unsigned(value) => { rounded = cast<f32>(value); },
+                Byte(value) => { rounded = cast<f32>(value); },
+                _ => return null,
+            }
+            return PredicateValue { value: ComptimeValue::Float(cast<f64>(rounded)), domain: target };
+        }
         var number = 0.0;
         match input.value {
             Float(value) => { number = value; },
@@ -1314,8 +1264,7 @@ fn predicate_convert(input: PredicateValue, domain: ?constrained::Domain) -> ?Pr
             Byte(value) => { number = cast<f64>(value); },
             _ => return null,
         }
-        let rounded = if target.width == 32 { cast<f64>(cast<f32>(number)) } else { number };
-        return PredicateValue { value: ComptimeValue::Float(rounded), domain: target };
+        return PredicateValue { value: ComptimeValue::Float(number), domain: target };
     }
     match input.value {
         Float(number) => {
@@ -1513,7 +1462,12 @@ fn (self: Checker) eval_predicate_unsigned(var r: mem::Region, operator: []u8, l
         }
         out = ComptimeValue::Unsigned(left % right);
     } else {
-        return self.eval_comptime_int_binary(var r, operator, cast<i64>(left), cast<i64>(right), var out);
+        var result = ComptimeValue::Integer(0);
+        if self.eval_comptime_int_binary(var r, operator, cast<i64>(left), cast<i64>(right), var result) |problem| {
+            return move problem;
+        }
+        let bits = predicate_bits(result) orelse return self.comptime_error(var r, "invalid unsigned result");
+        out = ComptimeValue::Unsigned(bits);
     }
     return null;
 }

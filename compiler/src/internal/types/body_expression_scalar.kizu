@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::constrained;
 import compiler::internal::diagnostic;
 import compiler::internal::typ;
 import std::array;
@@ -306,21 +307,34 @@ fn (self: Checker) float_literal_value(var r: mem::Region, tree: ast::Ast, expre
     }
 }
 
-fn (self: Checker) coerce_contextual_integer_literal(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, want: Type, got: Type, var out: Type) -> ?diagnostic::Diagnostic {
-    if same_type(got, want) or
-        !self.types.is_text(got, "i64") or
-        !self.checker_integer_type(want) {
-        out = got;
+fn (var self: Checker) coerce_contextual_integer_literal(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, want: Type, got: Type, var out: Type) -> ?diagnostic::Diagnostic {
+    out = got;
+    if same_type(got, want) or !self.checker_integer_type(want) {
         return null;
     }
-    var value = 0;
-    if integer_literal_value(tree, expression) |literal| {
-        value = literal;
-    } else {
-        out = got;
+    let pointer_sized = self.types.is_text(want, "usize") or self.types.is_text(want, "isize");
+    if !self.types.is_text(got, "i64") and !(pointer_sized and self.types.is_text(got, "u64")) {
         return null;
     }
-    if integer_literal_fits_type(self.types, value, want) {
+    var value = ComptimeValue::Integer(0);
+    match tree.expressions.at(expression.node) {
+        Comptime(marked) => {
+            if !pointer_sized {
+                return null;
+            }
+            if self.eval_comptime(var r, tree, marked.expr, var value) |problem| {
+                return move problem;
+            }
+        },
+        Int(literal) => {
+            value = constraint_integer_text(semantic_text(tree, literal.value)) orelse return null;
+        },
+        _ => {
+            let integer = integer_literal_value(tree, expression) orelse return null;
+            value = ComptimeValue::Integer(integer);
+        },
+    }
+    if self.integer_literal_fits_type(value, want) {
         out = want;
         return null;
     }
@@ -355,34 +369,17 @@ fn integer_literal_value(tree: ast::Ast, expression: ast::Expression) -> ?i64 {
     }
 }
 
-fn integer_literal_fits_type(table: TypeTable, value: i64, type_name: Type) -> bool {
-    if table.is_text(type_name, "i8") {
-        return value >= -128 and value <= 127;
+fn (self: Checker) integer_literal_fits_type(value: ComptimeValue, type_name: Type) -> bool {
+    let handle = type_name.node orelse return false;
+    let entry = self.types.entries.at(handle);
+    let bytes = entry.spelling.as_bytes();
+    let domain = constrained::primitive_domain(bytes, self.pointer_width()) orelse return false;
+    if domain.kind == constrained::NumericKind::Float {
+        return false;
     }
-    if table.is_text(type_name, "i16") {
-        return value >= -32768 and value <= 32767;
-    }
-    if table.is_text(type_name, "i32") {
-        return value >= -2147483648 and value <= 2147483647;
-    }
-    if table.is_text(type_name, "i64") or
-        table.is_text(type_name, "isize") {
-        return true;
-    }
-    if table.is_text(type_name, "u8") {
-        return value >= 0 and value <= 255;
-    }
-    if table.is_text(type_name, "u16") {
-        return value >= 0 and value <= 65535;
-    }
-    if table.is_text(type_name, "u32") {
-        return value >= 0 and value <= 4294967295;
-    }
-    if table.is_text(type_name, "u64") or
-        table.is_text(type_name, "usize") {
-        return value >= 0;
-    }
-    return false;
+    let key = constraint_value_key(domain, value) orelse return false;
+    let limits = domain.full_interval();
+    return key >= limits.lower and key <= limits.upper;
 }
 
 fn (self: Checker) checker_integer_type(value: Type) -> bool {

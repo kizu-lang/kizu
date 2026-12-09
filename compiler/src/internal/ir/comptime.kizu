@@ -1,6 +1,6 @@
 import compiler::internal::ast;
+import compiler::internal::constrained;
 import compiler::internal::ownership;
-import compiler::internal::staticexpr;
 import compiler::internal::stdmath;
 import compiler::internal::stdtarget;
 import compiler::internal::typ;
@@ -72,64 +72,101 @@ fn (var self: Lowerer) const_binary_bool(
             return true;
         }
     }
-    var left = 0;
-    let left_ok = self.const_int(var r, tree, binary.left, var left);
-    var right = 0;
-    let right_ok = self.const_int(var r, tree, binary.right, var right);
-    if left_ok and right_ok {
-        let retained = tree.texts.at(binary.operator.node);
-        let operator = retained.as_bytes();
-        return compare_const_ints(operator, left, right, var out);
+    if self.const_typed_int(var r, tree, binary.left) |left| {
+        if self.const_typed_int(var r, tree, binary.right) |right| {
+            let operand = self.text_name(var r, tree, binary.operator);
+            let kind = const_integer_kind(left, right);
+            out = fold_comparison_typed(self.module, operand, norm_int(left.value, kind), norm_int(right.value, kind), kind.signed) orelse return false;
+            return true;
+        }
     }
-    let left_float = self.const_float(var r, tree, binary.left) orelse return false;
-    let right_float = self.const_float(var r, tree, binary.right) orelse return false;
+    let left_float = self.const_typed_float(var r, tree, binary.left) orelse return false;
+    let right_float = self.const_typed_float(var r, tree, binary.right) orelse return false;
+    let single = if left_float.typed { left_float.single } else { right_float.single };
+    let lhs = if single { cast<f64>(cast<f32>(left_float.value)) } else { left_float.value };
+    let rhs = if single { cast<f64>(cast<f32>(right_float.value)) } else { right_float.value };
     let retained = tree.texts.at(binary.operator.node);
     let operator = retained.as_bytes();
-    let compared = stdmath::compare(operator, left_float, right_float) orelse return false;
+    let compared = stdmath::compare(operator, lhs, rhs) orelse return false;
     out = compared;
     return true;
 }
 
+struct ConstFloat {
+    value: f64,
+    single: bool,
+    typed: bool,
+}
+
 fn (var self: Lowerer) const_float(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> ?f64 {
+    let result = self.const_typed_float(var r, tree, expression) orelse return null;
+    return result.value;
+}
+
+fn (var self: Lowerer) const_typed_float(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> ?ConstFloat {
     if ownership::comptime_expr(tree, expression) |inner| {
-        return self.const_float(var r, tree, inner.expr);
+        return self.const_typed_float(var r, tree, inner.expr);
     }
     if ownership::float_expr(tree, expression) |literal| {
         let retained = tree.texts.at(literal.value.node);
         let bytes = retained.as_bytes();
         region scratch(r) {
-            return typ::parse_float_literal(var scratch, bytes);
+            let number = typ::parse_float_literal(var scratch, bytes) orelse return null;
+            return ConstFloat { value: number, single: false, typed: false };
         }
     }
     if ownership::cast_expr(tree, expression) |converted| {
         let target = self.intern_type(var r, tree, converted.target_type);
-        if !self.name_is(target, "f64") {
+        let single = self.name_is(target, "f32");
+        if !single and !self.name_is(target, "f64") {
             return null;
         }
-        var integer = 0;
-        if self.const_int(var r, tree, converted.value, var integer) {
-            return cast<f64>(integer);
+        var number = 0.0;
+        if self.const_typed_int(var r, tree, converted.value) |integer| {
+            number = const_integer_to_float(integer, single);
+        } else {
+            number = self.const_float(var r, tree, converted.value) orelse return null;
+            if single {
+                number = cast<f64>(cast<f32>(number));
+            }
         }
-        return self.const_float(var r, tree, converted.value);
+        return ConstFloat { value: number, single: single, typed: true };
     }
     if ownership::prefix_expr(tree, expression) |prefix| {
-        let value = self.const_float(var r, tree, prefix.right) orelse return null;
+        var input = self.const_typed_float(var r, tree, prefix.right) orelse return null;
         if !text_is(tree, prefix.operator, "-") {
             return null;
         }
-        return -value;
+        input.value = -input.value;
+        return input;
     }
     if ownership::binary_expr(tree, expression) |binary| {
-        let left = self.const_float(var r, tree, binary.left) orelse return null;
-        let right = self.const_float(var r, tree, binary.right) orelse return null;
+        let left = self.const_typed_float(var r, tree, binary.left) orelse return null;
+        let right = self.const_typed_float(var r, tree, binary.right) orelse return null;
         let retained = tree.texts.at(binary.operator.node);
         let operator = retained.as_bytes();
-        return stdmath::binary(operator, left, right);
+        let single = if left.typed { left.single } else { right.single };
+        let typed = left.typed or right.typed;
+        if single {
+            let value = stdmath::binary_typed<f32>(operator, cast<f32>(left.value), cast<f32>(right.value)) orelse return null;
+            return ConstFloat { value: cast<f64>(value), single: true, typed: typed };
+        }
+        let value = stdmath::binary(operator, left.value, right.value) orelse return null;
+        return ConstFloat { value: value, single: false, typed: typed };
     }
     if ownership::call_expr(tree, expression) |call| {
-        return self.const_math_call(var r, tree, call);
+        let value = self.const_math_call(var r, tree, call) orelse return null;
+        return ConstFloat { value: value, single: false, typed: false };
     }
     return null;
+}
+
+fn const_integer_to_float(integer: ConstInteger, single: bool) -> f64 {
+    if single {
+        let rounded = if integer.kind.signed { cast<f32>(integer.value) } else { cast<f32>(cast<u64>(integer.value)) };
+        return cast<f64>(rounded);
+    }
+    return if integer.kind.signed { cast<f64>(integer.value) } else { cast<f64>(cast<u64>(integer.value)) };
 }
 
 fn (var self: Lowerer) const_math_call(var r: mem::Region, tree: ast::Ast, call: ast::CallExpr) -> ?f64 {
@@ -240,156 +277,119 @@ fn (var self: Lowerer) const_logical_bool(var r: mem::Region, var tree: ast::Ast
     return true;
 }
 
-fn (var self: Lowerer) const_int(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: i64) -> bool {
-    var byte = false;
-    return self.const_typed_int(var r, tree, expression, var out, var byte);
+struct ConstInteger {
+    value: i64,
+    kind: IntKind,
+    typed: bool,
 }
 
-fn (var self: Lowerer) const_typed_int(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: i64, var byte: bool) -> bool {
+fn const_integer_kind(left: ConstInteger, right: ConstInteger) -> IntKind {
+    if left.typed {
+        return left.kind;
+    }
+    if right.typed or !right.kind.signed {
+        return right.kind;
+    }
+    return left.kind;
+}
+
+fn (var self: Lowerer) const_int(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: i64) -> bool {
+    let integer = self.const_typed_int(var r, tree, expression) orelse return false;
+    out = integer.value;
+    return true;
+}
+
+fn (self: Lowerer) const_integer_domain(name: Name) -> ?constrained::Domain {
+    let text = name_text(self.module.names, name);
+    let bytes = text.as_bytes();
+    let width = if stdtarget::is_native(self.target) { 64 } else { 32 };
+    let domain = constrained::primitive_domain(bytes, width) orelse return null;
+    if domain.kind == constrained::NumericKind::Float {
+        return null;
+    }
+    return domain;
+}
+
+fn (var self: Lowerer) const_typed_int(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> ?ConstInteger {
     if ownership::comptime_expr(tree, expression) |inner| {
-        return self.const_typed_int(var r, tree, inner.expr, var out, var byte);
+        return self.const_typed_int(var r, tree, inner.expr);
     }
     if ownership::int_expr(tree, expression) |literal| {
         let retained = tree.texts.at(literal.value.node);
         let bytes = retained.as_bytes();
-        let value = parse_i64(bytes) orelse return false;
-        out = value;
-        return true;
+        let kind = IntKind { bits: 64, signed: !tree.wide_integer(literal.value) };
+        let value = parse_int_literal(bytes, kind) orelse return null;
+        return ConstInteger { value: value, kind: kind, typed: false };
     }
     if ownership::cast_expr(tree, expression) |cast| {
         let target = self.intern_type(var r, tree, cast.target_type);
-        if self.name_is(target, "i64") {
-            return self.const_int(var r, tree, cast.value, var out);
+        let domain = self.const_integer_domain(target) orelse return null;
+        let kind = IntKind { bits: domain.width, signed: domain.kind == constrained::NumericKind::Signed };
+        if self.const_typed_int(var r, tree, cast.value) |input| {
+            return ConstInteger { value: norm_int(input.value, kind), kind: kind, typed: true };
         }
-        if self.name_is(target, "u8") {
-            var value = 0;
-            if self.const_int(var r, tree, cast.value, var value) {
-                out = value & 255;
-                byte = true;
-                return true;
-            }
-        }
-        return false;
+        let number = self.const_float(var r, tree, cast.value) orelse return null;
+        return ConstInteger { value: const_float_to_int(number, domain), kind: kind, typed: true };
     }
     if ownership::ident_expr(tree, expression) |ident| {
         let name = self.text_name(var r, tree, ident.name);
-        let static = self.static_value(name) orelse return false;
-        if !self.name_is(static.typ, "i64") {
-            return false;
-        }
+        let static = self.static_value(name) orelse return null;
+        let domain = self.const_integer_domain(static.typ) orelse return null;
+        let kind = IntKind { bits: domain.width, signed: domain.kind == constrained::NumericKind::Signed };
         let retained = name_text(self.module.names, static.text);
         let bytes = retained.as_bytes();
-        let value = staticexpr::parse_i64(bytes) orelse return false;
-        out = value;
-        return true;
+        let value = parse_int_literal(bytes, kind) orelse return null;
+        return ConstInteger { value: value, kind: kind, typed: true };
     }
     if ownership::prefix_expr(tree, expression) |prefix| {
-        var value = 0;
-        let ok = self.const_typed_int(var r, tree, prefix.right, var value, var byte);
+        var input = self.const_typed_int(var r, tree, prefix.right) orelse return null;
         if text_is(tree, prefix.operator, "-") {
-            out = 0 - value;
-            return ok;
+            input.value = norm_int(0 - input.value, input.kind);
+            return input;
         }
         if text_is(tree, prefix.operator, "~") {
-            out = if byte { ~value & 255 } else { ~value };
-            return ok;
+            input.value = norm_int(~input.value, input.kind);
+            return input;
         }
-        return false;
+        return null;
     }
     if ownership::binary_expr(tree, expression) |binary| {
-        var left = 0;
-        var right = 0;
-        var left_byte = false;
-        var right_byte = false;
-        let left_ok = self.const_typed_int(var r, tree, binary.left, var left, var left_byte);
-        let right_ok = self.const_typed_int(var r, tree, binary.right, var right, var right_byte);
-        if left_ok and right_ok {
-            let retained = tree.texts.at(binary.operator.node);
-            let operator = retained.as_bytes();
-            let evaluated = eval_const_int(operator, left, right, var out);
-            byte = left_byte or right_byte;
-            if byte {
-                out = out & 255;
+        let left = self.const_typed_int(var r, tree, binary.left) orelse return null;
+        let right = self.const_typed_int(var r, tree, binary.right) orelse return null;
+        let kind = const_integer_kind(left, right);
+        let operand = self.text_name(var r, tree, binary.operator);
+        let lhs = norm_int(left.value, kind);
+        var value = 0;
+        if self.name_is(operand, "/") or self.name_is(operand, "%") {
+            let rhs = norm_int(right.value, kind);
+            if rhs == 0 {
+                return null;
             }
-            return evaluated;
+            let remainder = self.name_is(operand, "%");
+            if kind.signed {
+                value = if remainder { lhs % rhs } else { lhs / rhs };
+            } else {
+                let a = cast<u64>(lhs);
+                let b = cast<u64>(rhs);
+                value = cast<i64>(if remainder { a % b } else { a / b });
+            }
+            value = norm_int(value, kind);
+        } else {
+            value = fold_binary_typed(self.module, operand, lhs, right.value, kind, right.kind) orelse return null;
         }
+        return ConstInteger { value: value, kind: kind, typed: left.typed or right.typed };
     }
-    return false;
+    return null;
 }
 
-fn eval_const_int(op: []u8, left: i64, right: i64, var out: i64) -> bool {
-    if mem::equal_bytes(op, "+") {
-        out = left + right;
-        return true;
+fn const_float_to_int(number: f64, domain: constrained::Domain) -> i64 {
+    let range = domain.full_interval();
+    if domain.kind == constrained::NumericKind::Signed {
+        let value = cast<i64>(number);
+        let lo = constrained::signed_value(range.lower);
+        let hi = constrained::signed_value(range.upper);
+        return if value < lo { lo } else if value > hi { hi } else { value };
     }
-    if mem::equal_bytes(op, "-") {
-        out = left - right;
-        return true;
-    }
-    if mem::equal_bytes(op, "*") {
-        out = left * right;
-        return true;
-    }
-    if mem::equal_bytes(op, "/") {
-        if right == 0 {
-            return false;
-        }
-        out = left / right;
-        return true;
-    }
-    if mem::equal_bytes(op, "%") {
-        if right == 0 {
-            return false;
-        }
-        out = left % right;
-        return true;
-    }
-    if mem::equal_bytes(op, "&") {
-        out = left & right;
-        return true;
-    }
-    if mem::equal_bytes(op, "|") {
-        out = left | right;
-        return true;
-    }
-    if mem::equal_bytes(op, "^") {
-        out = left ^ right;
-        return true;
-    }
-    if mem::equal_bytes(op, "<<") or mem::equal_bytes(op, ">>") {
-        if right < 0 {
-            return false;
-        }
-        out = typ::shift_i64(op, left, right);
-        return true;
-    }
-    return false;
-}
-
-fn compare_const_ints(op: []u8, left: i64, right: i64, var out: bool) -> bool {
-    if mem::equal_bytes(op, "==") {
-        out = left == right;
-        return true;
-    }
-    if mem::equal_bytes(op, "!=") {
-        out = left != right;
-        return true;
-    }
-    if mem::equal_bytes(op, "<") {
-        out = left < right;
-        return true;
-    }
-    if mem::equal_bytes(op, "<=") {
-        out = left <= right;
-        return true;
-    }
-    if mem::equal_bytes(op, ">") {
-        out = left > right;
-        return true;
-    }
-    if mem::equal_bytes(op, ">=") {
-        out = left >= right;
-        return true;
-    }
-    return false;
+    let value = cast<u64>(number);
+    return cast<i64>(if value > range.upper { range.upper } else { value });
 }
