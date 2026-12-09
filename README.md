@@ -10,7 +10,7 @@ The name comes from the Japanese word *kizu*, meaning “wound” or “scratch�
 
 > Do not create wounds. Do not hide wounds.
 
-[日本語版 README](README.ja.md)
+[Language Tour](docs/tour.md) · [Design principles](docs/principles.md) · [日本語版 README](README.ja.md)
 
 - **Self-hosted compiler.** The compiler in [`compiler/`](compiler/) emits x86-64 and ARM64 machine code directly, without an LLVM backend or C compiler. It also targets WebAssembly and emits GPU kernels for Metal and SPIR-V. Native builds call the platform linker directly. One ~7–9 MB binary includes the compiler, `fmt`, `lint`, `lsp`, and `test`. Release archives are ~3 MB compressed.
 - **Explicit safety.** MVS parameters spell out read-only borrowing (`x: T`), mutable borrowing (`var x: T`), and ownership transfer (`move x: T`). Kizu also has lexical freeze, `with` projections, scoped `region` memory, linear `resource` types, typed error unions (`E!T`), and optionals (`?T`). TLC checks soundness in the [core TLA+ model](spec/core/kizu_core_v1.tla).
@@ -48,15 +48,26 @@ Browse [`examples/`](examples/README.md) for runnable programs and [`examples/ne
 
 [Competitive programming cookbook](examples/competitive/README.md) has nine standalone stdin-to-stdout programs.
 
-## Targets and standard library
+## Target support matrix
 
-| Target | Output |
+| Tier | Targets | Verification and output |
+| --- | --- | --- |
+| Tier 1 · Primary | `darwin-arm64`, `linux-amd64`, `linux-arm64`, `wasm32-wasi` | Native release builds bootstrap and smoke-test on their platforms. PR CI runs the full self-host check on Linux amd64 and compares native and WASI example output under Wasmtime. |
+| Tier 2 · Supported | `windows-amd64`, `wasm32-browser` | CI cross-builds and tests the Windows compiler. Browser builds can emit a Wasm module and JavaScript loader with `--target wasm32-browser --emit esm`. |
+| Experimental · Opt-in and subject to change | `msl` (Metal output), `spirv` (Vulkan) | Use `--target metal` for Metal Shading Language and `--target spirv` for a Vulkan SPIR-V module. |
+
+Native builds use the platform linker. `--target native --emit unit-obj` emits an object
+without invoking a linker.
+
+## Standard library overview and stability
+
+These tiers describe the maturity of the [standard library](lib/kizu/std/)
+during 0.x. APIs can change and availability depends on target capabilities.
+
+| Stability | Modules |
 | --- | --- |
-| Native | Release builds for `linux-amd64`, `linux-arm64`, `darwin-arm64`, and `windows-amd64`. Links with `ld` on macOS, `ld.lld` or `ld` on Linux, and llvm-mingw for Windows COFF. `--emit unit-obj` emits an object without invoking a linker. |
-| WebAssembly | `wasm32-wasi` for WASI. `wasm32-browser --emit esm` emits a browser module and its JavaScript loader. |
-| GPU | `--target metal` emits Metal Shading Language. `--target spirv` emits a Vulkan SPIR-V module. |
-
-The [standard library](lib/kizu/std/) includes `std::http`, `std::tls`, `std::crypto`, `std::json`, `std::compress`, `std::io`, and collections such as `std::array` and `std::map`.
+| Core · Stable tier | `mem`, `array`, `map`, `string`, `arena`, `fmt`, `float`, `io`, `fs`, `path`, `process`, `net`, `time`, `date`, `math`, `rand`, `sort`, `unicode`, `json`, `compress`, `crypto`, `tls`, `http`, `sync`, `thread`, `testing`, `meta`, `target` |
+| Experimental | `gpu`, `coro`, `simd`, `machine` |
 
 ## Getting a binary and developing
 
@@ -78,8 +89,10 @@ just --list                  # List available recipes
 | --- | --- |
 | `kizu run` | Build and run a native executable. |
 | `kizu test` | Build and run top-level test blocks. |
-| `kizu check` | Check types, ownership, and borrows. |
+| `kizu check` | Check types, ownership, and borrows. Use `--target` to select the target. |
+| `kizu parse` | Parse a source file. |
 | `kizu build` | Emit native, WebAssembly, or GPU artifacts. |
+| `kizu ir` | Print the compiler's intermediate representation. |
 | `kizu fmt` | Format or check source formatting. |
 | `kizu lint` | Check source comment rules. |
 | `kizu lsp` | Start the language server. |
@@ -87,6 +100,12 @@ just --list                  # List available recipes
 | `kizu fetch` | Fetch and pin remote package dependencies. |
 | `kizu cache status` / `kizu cache prune` | Inspect or clear the local build cache. |
 | `kizu version` | Print the compiler version. |
+
+```sh
+kizu test --opt --filter "std testing assertions" examples/std_testing.kizu
+kizu check --target wasm32-wasi examples/hello.kizu
+kizu build --target native -g --opt -o hello examples/hello.kizu
+```
 
 See `kizu --help` for command usage and flags.
 
@@ -104,7 +123,6 @@ Kizu leaves three mechanisms out of its design.
 - Rust-style `Send` / `Sync` traits
 - Implicit allocation and runtime work hidden from the source
 
-- [Design principles](docs/principles.md)
 - [Runnable examples](examples/README.md)
 - [Formal models and verification](spec/README.md)
 - [Contributing](CONTRIBUTING.md). Maintainers open PRs and issues. Everyone can post in [GitHub Discussions](https://github.com/kizu-lang/kizu/discussions).
