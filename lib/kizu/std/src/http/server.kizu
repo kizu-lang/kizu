@@ -208,7 +208,7 @@ pub fn (var self: Server) accept_connection(
 ) -> std::http::Failure!std::http::Exchange {
     var stream = try self.listener.accept(io);
     errdefer stream.deinit();
-    let held = try self.opening(allocator, move stream);
+    let held = try self.opening(io, allocator, move stream);
     return move held;
 }
 
@@ -249,13 +249,13 @@ fn (var self: Exchange) take_head(
     allocator: Allocator
 ) -> std::http::Failure!bool {
     let head_millis = self.limits.read_head_millis;
-    self.arm_read_phase(head_millis);
+    self.arm_read_phase(io, head_millis);
     if self.is_handshaking() {
         try self.handshake_wait(io, allocator);
         self.phase = std::http::Phase::ReadingHead;
     }
     while true {
-        let progress = try self.step(allocator);
+        let progress = try self.step(io, allocator);
         if !needs_more(progress) {
             return true;
         }
@@ -275,7 +275,7 @@ fn (var self: Exchange) step_or_refuse(
     io: Io,
     allocator: Allocator
 ) -> std::http::Failure!std::http::Progress {
-    if self.step(allocator) |progress| {
+    if self.step(io, allocator) |progress| {
         return progress;
     } else |failure| {
         self.refuse(io, allocator, failure);
@@ -294,7 +294,7 @@ pub fn (var self: Server) accept_ready(
     if try self.listener.accept_ready(io) |stream| {
         var opened = move stream;
         errdefer opened.deinit();
-        var held = try self.opening(allocator, move opened);
+        var held = try self.opening(io, allocator, move opened);
         return move held;
     }
     return null;
@@ -420,7 +420,7 @@ pub fn (var self: Server) rejoin(
 ) -> std::http::Failure!void {
     var held = move done;
     errdefer held.deinit(allocator);
-    try held.reopen(allocator);
+    try held.reopen(io, allocator);
     if held.token < 0 {
         try self.hold(io, allocator, move held);
         return;
@@ -738,7 +738,7 @@ fn (var self: Server) sweep(
     io: Io,
     allocator: Allocator
 ) -> std::http::Failure!void {
-    let now = std::process::monotonic_millis();
+    let now = std::time::now(io);
     var index = self.open.len() - 1;
     while index >= 0 {
         let out_of_time = self.expired_at(index, now);
@@ -764,7 +764,7 @@ fn (var self: Server) lingering_at(index: i64) -> bool {
     return false;
 }
 
-fn (var self: Server) expired_at(index: i64, now: i64) -> bool {
+fn (var self: Server) expired_at(index: i64, now: std::time::Instant) -> bool {
     if self.open.take_swap(index) |extracted| {
         let held: std::http::Exchange = move extracted;
         let result = held.expired(now);
@@ -791,16 +791,13 @@ fn (var self: Server) refuse_at(
     return;
 }
 
-// nearest_deadline is when the wait has to end to be in time for whichever
-// connection runs out first. Zero is nobody having one, which `wait` reads as
-// no deadline at all.
-fn (var self: Server) nearest_deadline() -> i64 {
-    var nearest = 0;
+fn (var self: Server) nearest_deadline() -> ?std::time::Instant {
+    var nearest: ?std::time::Instant = null;
     var index = 0;
     while index < self.open.len() {
-        let at = self.deadline_at(index);
-        if at > 0 {
-            if nearest == 0 or at < nearest {
+        if self.deadline_at(index) |at| {
+            let previous = nearest orelse at;
+            if !previous.before(at) {
                 nearest = at;
             }
         }
@@ -809,14 +806,14 @@ fn (var self: Server) nearest_deadline() -> i64 {
     return nearest;
 }
 
-fn (var self: Server) deadline_at(index: i64) -> i64 {
+fn (var self: Server) deadline_at(index: i64) -> ?std::time::Instant {
     if self.open.take_swap(index) |extracted| {
         let held: std::http::Exchange = move extracted;
         let at = held.deadline_at();
         self.open.restore_swap(index, move held);
         return at;
     } else |_| {}
-    return 0;
+    return null;
 }
 
 // take_out lifts one connection out of the table and hands it over. It stays
@@ -867,6 +864,7 @@ fn (var self: Server) drop_at(
 // On a TLS server the connection is still to shake hands, which the first
 // read does: `take_head` waiting, `advance` not.
 fn (var self: Server) opening(
+    io: Io,
     allocator: Allocator,
     move stream: std::net::TcpStream
 ) -> std::http::Failure!std::http::Exchange {
@@ -896,7 +894,7 @@ fn (var self: Server) opening(
         phase: if secure { std::http::Phase::Handshaking } else { std::http::Phase::ReadingHead },
         chain: move chain,
         key: move key,
-        deadline: phase_deadline(self.limits.read_head_millis),
+        deadline: phase_deadline(io, self.limits.read_head_millis),
         framing: std::http::Framing::Buffered,
         body_open: false,
         owed: 0,
@@ -912,28 +910,26 @@ fn (var self: Server) opening(
 // caller stops at, and the exchange gets the same moment for one that does not
 // wait. They are one moment written twice because two different things have to
 // be able to see it.
-fn (var self: Exchange) arm_read_phase(millis: i64) -> void {
-    self.reader.arm_read(millis);
-    self.deadline = phase_deadline(millis);
+fn (var self: Exchange) arm_read_phase(io: Io, millis: i64) -> void {
+    self.deadline = phase_deadline(io, millis);
+    self.reader.set_read_deadline(self.deadline);
     return;
 }
 
-fn phase_deadline(millis: i64) -> i64 {
+fn phase_deadline(io: Io, millis: i64) -> ?std::time::Instant {
     if millis <= 0 {
-        return 0;
+        return null;
     }
-    return std::net::deadline_in_millis(millis);
+    return std::time::after(io, std::time::millis(millis));
 }
 
 // expired answers whether this connection has run out of time for the phase it
 // is in. `now` is the caller's, read once for a whole sweep rather than once
 // per connection -- a loop over a thousand connections should not read the
 // clock a thousand times, and where it does read it is worth seeing.
-pub fn (self: Exchange) expired(now: i64) -> bool {
-    if self.deadline == 0 {
-        return false;
-    }
-    return now >= self.deadline;
+pub fn (self: Exchange) expired(now: std::time::Instant) -> bool {
+    let at = self.deadline orelse return false;
+    return !now.before(at);
 }
 
 // refuse_expired tells the peer its time ran out. It is what the blocking
@@ -1040,6 +1036,7 @@ fn (var self: Exchange) fill_waiting(
 // it -- waiting and not waiting -- share one understanding of what a message
 // is.
 fn (var self: Exchange) step(
+    io: Io,
     allocator: Allocator
 ) -> std::http::Failure!std::http::Progress {
     let reading_head = match self.phase {
@@ -1049,7 +1046,7 @@ fn (var self: Exchange) step(
         Lingering => false,
     };
     if reading_head {
-        return self.step_head(allocator);
+        return self.step_head(io, allocator);
     }
     if self.is_lingering() or self.is_handshaking() {
         return std::http::Progress::NeedMore;
@@ -1106,7 +1103,7 @@ fn (var self: Exchange) begin_lingering(io: Io, allocator: Allocator) -> std::ht
     try self.reader.close_write(io, allocator);
     self.phase = std::http::Phase::Lingering;
     let linger_millis = self.limits.linger_millis;
-    self.arm_read_phase(linger_millis);
+    self.arm_read_phase(io, linger_millis);
     return;
 }
 
@@ -1150,6 +1147,7 @@ fn (var self: Exchange) refuse_and_linger(
 }
 
 fn (var self: Exchange) step_head(
+    io: Io,
     allocator: Allocator
 ) -> std::http::Failure!std::http::Progress {
     let limits = self.limits;
@@ -1163,7 +1161,7 @@ fn (var self: Exchange) step_head(
         try self.reader.copy_head(allocator, head_length, var head);
         try parse_staged_head(allocator, head, limits, var self.request);
         self.reader.took(head_length);
-        try self.begin_body(allocator);
+        try self.begin_body(io, allocator);
         return std::http::Progress::Request;
     }
     if self.reader.held_len() >= limits.max_head_bytes {
@@ -1183,6 +1181,7 @@ fn (var self: Exchange) step_head(
 // zero rather than left open. `respond_head(Raw)` is what opens the connection
 // back up for a caller that took the protocol over.
 pub fn (var self: Exchange) begin_body(
+    io: Io,
     _allocator: Allocator
 ) -> std::http::Failure!void {
     if try std::http::chunked_framing(self.request.headers) {
@@ -1192,7 +1191,7 @@ pub fn (var self: Exchange) begin_body(
         self.reader.bind_length(declared orelse 0);
     }
     let body_millis = self.limits.read_body_millis;
-    self.arm_read_phase(body_millis);
+    self.arm_read_phase(io, body_millis);
     self.phase = std::http::Phase::Ready;
     return;
 }
@@ -1232,7 +1231,7 @@ pub resource struct Exchange {
     pub body: std::string::String,
     answered: bool,
     phase: std::http::Phase,
-    deadline: i64,
+    deadline: ?std::time::Instant,
     framing: std::http::Framing,
     body_open: bool,
     owed: i64,
@@ -1380,7 +1379,7 @@ fn (var self: Exchange) send_head(
     try self.response.encode(allocator, version, framing, persist, head_only, var out);
     let wire = out.as_bytes();
     let write_millis = self.limits.write_millis;
-    self.reader.arm_write(write_millis);
+    self.reader.arm_write(io, write_millis);
     try self.reader.write_all(io, allocator, wire);
     self.answered = true;
     self.persisted = persist;
@@ -1427,9 +1426,9 @@ fn (self: Exchange) carries_another() -> bool {
     return self.persisted;
 }
 
-// deadline_at is when this connection's phase runs out, or 0 for never. The
+// deadline_at is when this connection's phase runs out, or null for never. The
 // server reads it to know how long a wait may last.
-fn (self: Exchange) deadline_at() -> i64 {
+fn (self: Exchange) deadline_at() -> ?std::time::Instant {
     return self.deadline;
 }
 
@@ -1462,10 +1461,10 @@ pub fn (var self: Exchange) next_head(
         self.linger(io, allocator);
         return false;
     }
-    try self.reopen(allocator);
+    try self.reopen(io, allocator);
     if self.reader.held_len() == 0 {
         let idle_millis = self.limits.idle_millis;
-        self.arm_read_phase(idle_millis);
+        self.arm_read_phase(io, idle_millis);
         let got = try self.fill_waiting(io, allocator);
         if got == 0 {
             self.persisted = false;
@@ -1549,6 +1548,7 @@ fn (var self: Exchange) append_body(
 // request grew is kept: a connection carrying several requests reusing it is
 // most of what keep-alive is for.
 fn (var self: Exchange) reopen(
+    io: Io,
     allocator: Allocator
 ) -> std::http::Failure!void {
     self.served = self.served + 1;
@@ -1561,7 +1561,7 @@ fn (var self: Exchange) reopen(
     self.framing = std::http::Framing::Buffered;
     self.owed = 0;
     self.counting = false;
-    self.deadline = phase_deadline(self.limits.read_head_millis);
+    self.deadline = phase_deadline(io, self.limits.read_head_millis);
     return;
 }
 
@@ -1624,12 +1624,12 @@ pub fn (var self: Exchange) write_chunk(
 // The connection's deadlines, for a caller that has taken the body or the
 // protocol over. One phase's deadline is set when that phase starts; a caller
 // whose work is not one phase says so here.
-pub fn (var self: Exchange) set_read_deadline(at: i64) -> void {
+pub fn (var self: Exchange) set_read_deadline(at: ?std::time::Instant) -> void {
     self.reader.set_read_deadline(at);
     return;
 }
 
-pub fn (var self: Exchange) set_write_deadline(at: i64) -> void {
+pub fn (var self: Exchange) set_write_deadline(at: ?std::time::Instant) -> void {
     self.reader.set_write_deadline(at);
     return;
 }

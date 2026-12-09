@@ -113,6 +113,7 @@ stage1_test_lane() {
   export TMPDIR="$lanes/stage1-test.tmp"
   mkdir -p "$TMPDIR"
   "$stage1" test compiler
+  "$stage1" test lib/kizu/std
 }
 
 stage1_gates_lane() {
@@ -154,6 +155,7 @@ check_direct_bootstrap() {
   echo "direct $variant: stage3 build from stage2"
   "$harness" bootstrap "$direct_stage2" "$@"
   "$direct_stage2" test compiler
+  "$direct_stage2" test lib/kizu/std
   "$harness" behavior "$direct_stage2"
 }
 

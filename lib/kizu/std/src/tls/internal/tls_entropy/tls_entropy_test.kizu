@@ -8,22 +8,9 @@ import std::mem;
 import std::net;
 import std::string;
 import std::testing;
-import std::tls;
+import std::time;
 
-// A connection draws every random byte of its handshake from its
-// `tls::Entropy`, so two connections over the same predictable seed send
-// the same bytes. Both ends are Kizu here, each with its own seed, and a
-// relay between them keeps what each direction sent. If either end drew one
-// byte from the host's source instead -- the hello's random, a key share, the
-// RSA-PSS salt -- the second connection would differ from the first.
-//
-// The certificates are self-signed for localhost, one over a P-256 key and
-// one over a 2048-bit RSA key, valid from 2026-11-13 to 2049-11-12, written
-// by LibreSSL 3.3.6's `openssl req -x509`; the keys are PKCS #8. The RSA
-// one matters on its own: the CertificateVerify's salt is drawn for every
-// key but read only by RSA-PSS.
-
-error Failure = tls::Failure or http::Failure or io::Error or mem::Error;
+error Failure = std::tls::Failure or http::Failure or io::Error or mem::Error;
 
 enum KeyKind {
     P256,
@@ -37,7 +24,6 @@ fn certificate_pem(kind: KeyKind) -> []u8 {
     return rsa_certificate();
 }
 
-// The keys are their PKCS #8 DER in hex.
 fn key_hex(kind: KeyKind) -> []u8 {
     if kind == KeyKind::P256 {
         return p256_key();
@@ -136,8 +122,6 @@ fn rsa_key() -> []u8 {
     ;
 }
 
-// chain_of is the one certificate as DER: the server's chain, and the
-// client's roots.
 fn chain_of(allocator: Allocator, kind: KeyKind) -> Failure!array::Array<string::String> {
     var chain = array::new_alloc<string::String>(allocator);
     errdefer chain.deinit(allocator);
@@ -150,7 +134,6 @@ fn key_der(allocator: Allocator, kind: KeyKind) -> mem::Error!string::String {
     return bytes_of_hex_lines(allocator, key_hex(kind));
 }
 
-// bytes_of_hex_lines reads lowercase hex, skipping anything else.
 fn bytes_of_hex_lines(allocator: Allocator, hex: []u8) -> mem::Error!string::String {
     var out = string::new_alloc(allocator);
     errdefer out.deinit(allocator);
@@ -176,14 +159,10 @@ fn bytes_of_hex_lines(allocator: Allocator, hex: []u8) -> mem::Error!string::Str
     return move out;
 }
 
-// jan_2030 is 2030-01-01T00:00:00Z, within both certificates.
 fn jan_2030() -> i64 {
     return 1893456000;
 }
 
-// A Source says what one end draws from: the host's source through the
-// functions that take no entropy, or the predictable source of `seed`,
-// itself when `child` is negative and its `child`th split otherwise.
 struct Source {
     system: bool,
     seed: i64,
@@ -203,9 +182,9 @@ fn split_of(seed: i64, child: i64) -> Source {
     return Source { system: false, seed: seed, child: child, classical: false };
 }
 
-fn entropy_of(source: Source) -> tls::Entropy {
+fn entropy_of(source: Source) -> std::tls::Entropy {
     if source.system {
-        return tls::system_entropy();
+        return std::tls::system_entropy();
     }
     var seed = [8]u8{};
     {
@@ -216,9 +195,9 @@ fn entropy_of(source: Source) -> tls::Entropy {
     }
     let seed_bytes = seed.as_bytes();
     if source.child < 0 {
-        return tls::predictable_entropy(seed_bytes);
+        return std::tls::predictable_entropy(seed_bytes);
     }
-    var parent = tls::predictable_entropy(seed_bytes);
+    var parent = std::tls::predictable_entropy(seed_bytes);
     defer parent.close();
     for 0..source.child |_| {
         let passed = parent.split();
@@ -235,21 +214,17 @@ fn loopback(allocator: Allocator, port: i64) -> mem::Error!string::String {
     return move out;
 }
 
-// in_a_while is a deadline no exchange here comes near; reaching it is a
-// hang reported as a failure rather than a test that never ends.
-fn in_a_while() -> i64 {
-    return net::deadline_in_millis(20000);
+fn in_a_while() -> time::Instant {
+    return time::after(io::blocking(), time::millis(20000));
 }
 
-// The server end: one connection, the line it reads sent back in upper
-// case, then close.
 resource struct ServerJob {
     listener: net::TcpListener,
     kind: KeyKind,
     source: Source,
     heard: string::String,
     failed: bool,
-    group: tls::NamedGroup,
+    group: std::tls::NamedGroup,
     mutation: Mutation,
     rejected: bool,
 }
@@ -281,17 +256,17 @@ fn serve_one(handle: Io, allocator: Allocator, var job: ServerJob) -> Failure!vo
     var stream = try job.listener.accept(handle);
     stream.set_read_deadline(in_a_while());
     var connection = if job.source.classical {
-        tls::accepting_with_group(allocator, move stream, entropy_of(job.source), tls::NamedGroup::X25519)
+        std::tls::accepting_with_group(allocator, move stream, entropy_of(job.source), std::tls::NamedGroup::X25519)
     } else if job.source.system {
-        try tls::accept(handle, allocator, move stream, chain, key)
+        try std::tls::accept(handle, allocator, move stream, chain, key)
     } else {
-        tls::accepting_with(allocator, move stream, entropy_of(job.source))
+        std::tls::accepting_with(allocator, move stream, entropy_of(job.source))
     };
     defer connection.deinit(allocator);
     if job.source.classical or !job.source.system {
         try connection.accept_wait(handle, allocator, chain, key);
     }
-    job.group = connection.negotiated_group() orelse return tls::Error::UnexpectedMessage;
+    job.group = connection.negotiated_group() orelse return std::tls::Error::UnexpectedMessage;
     while job.heard.len() < 14 {
         let got = try connection.read_into(handle, allocator, var job.heard, 64);
         if got == 0 {
@@ -314,14 +289,13 @@ fn serve_one(handle: Io, allocator: Allocator, var job: ServerJob) -> Failure!vo
     return;
 }
 
-// The client end: connect, say a line, read until the server's close.
 struct ClientJob {
     address: string::String,
     kind: KeyKind,
     source: Source,
     reply: string::String,
     failed: bool,
-    group: tls::NamedGroup,
+    group: std::tls::NamedGroup,
     mutation: Mutation,
     rejected: bool,
 }
@@ -338,7 +312,7 @@ fn talk(handle: Io, allocator: Allocator, var job: ClientJob) -> void {
     } else |err| {
         job.failed = true;
         job.rejected = (job.mutation == Mutation::LowOrderServerPoint and err == crypto::Error::LowOrderPoint)
-            or (job.mutation == Mutation::ChangedCiphertext and err == tls::Error::BadRecord);
+            or (job.mutation == Mutation::ChangedCiphertext and err == std::tls::Error::BadRecord);
     }
     return;
 }
@@ -348,16 +322,16 @@ fn talk_once(handle: Io, allocator: Allocator, var job: ClientJob) -> Failure!vo
     defer roots.deinit(allocator);
     let address = job.address.as_bytes();
     var client = if job.source.classical {
-        try tls::connect_with_group(handle, allocator, address, "localhost", roots, jan_2030(),
-            entropy_of(job.source), tls::NamedGroup::X25519)
+        try std::tls::connect_with_group(handle, allocator, address, "localhost", roots, jan_2030(),
+            entropy_of(job.source), std::tls::NamedGroup::X25519)
     } else if job.source.system {
-        try tls::connect(handle, allocator, address, "localhost", roots, jan_2030())
+        try std::tls::connect(handle, allocator, address, "localhost", roots, jan_2030())
     } else {
-        try tls::connect_with(handle, allocator, address, "localhost", roots, jan_2030(),
+        try std::tls::connect_with(handle, allocator, address, "localhost", roots, jan_2030(),
             entropy_of(job.source))
     };
     defer client.deinit(allocator);
-    job.group = client.negotiated_group() orelse return tls::Error::UnexpectedMessage;
+    job.group = client.negotiated_group() orelse return std::tls::Error::UnexpectedMessage;
     client.set_read_deadline(in_a_while());
     try client.write(handle, allocator, "hello over tls");
     while true {
@@ -370,10 +344,6 @@ fn talk_once(handle: Io, allocator: Allocator, var job: ClientJob) -> Failure!vo
     return;
 }
 
-// The relay between them: what the client sends goes on to the server and
-// is kept in `outbound`, what the server sends comes back and is kept in
-// `inbound`. It listens to each side for a moment in turn, so the bytes it
-// keeps are each direction's whole stream however they were cut.
 enum Mutation {
     None,
     NonCanonicalEncapsulationKey,
@@ -428,7 +398,8 @@ fn relay_once(handle: Io, allocator: Allocator, var job: RelayJob) -> Failure!vo
     var down_open = true;
     var up_open = true;
     while down_open or up_open {
-        if net::deadline_in_millis(0) > give_up {
+        let now = time::now(io::blocking());
+        if now.after(give_up) {
             return net::Error::TimedOut;
         }
         if down_open {
@@ -458,7 +429,7 @@ fn relay_hello(
     try read_record_bytes(handle, allocator, var from, var kept, 5 + length);
     let bytes = kept.as_mut_bytes();
     if mutation == Mutation::NonCanonicalEncapsulationKey or mutation == Mutation::LowOrderClientPoint {
-        let hello = try tls::read_client_hello(bytes[5..5 + length]);
+        let hello = try std::tls::internal::read_client_hello(bytes[5..5 + length]);
         let start = 5 + hello.hybrid_share_start;
         if mutation == Mutation::NonCanonicalEncapsulationKey {
             bytes[start] = 255;
@@ -471,7 +442,7 @@ fn relay_hello(
     }
     if mutation == Mutation::LowOrderServerPoint or mutation == Mutation::ChangedCiphertext {
         let id_length = cast<i64>(bytes[5 + 38]);
-        let hello = try tls::read_server_hello(bytes[5..5 + length], bytes[5 + 39..5 + 39 + id_length]);
+        let hello = try std::tls::internal::read_server_hello(bytes[5..5 + length], bytes[5 + 39..5 + 39 + id_length]);
         let start = 5 + hello.key_share_start;
         if mutation == Mutation::ChangedCiphertext {
             bytes[start] = bytes[start] ^ 1;
@@ -495,15 +466,12 @@ fn read_record_bytes(
     while kept.len() < length {
         let remaining = length - kept.len();
         if try stream.read_into(handle, allocator, var kept, remaining) == 0 {
-            return tls::Error::Closed;
+            return std::tls::Error::Closed;
         }
     }
     return;
 }
 
-// pass moves what `from` sends within a few milliseconds on to `to`, keeps
-// it in `kept`, and answers whether `from` is still open. A closed `from`
-// closes the same direction of `to`.
 fn pass(
     handle: Io,
     allocator: Allocator,
@@ -512,7 +480,7 @@ fn pass(
     var kept: string::String
 ) -> Failure!bool {
     let start = kept.len();
-    from.set_read_deadline(net::deadline_in_millis(2));
+    from.set_read_deadline(time::after(io::blocking(), time::millis(2)));
     if from.read_into(handle, allocator, var kept, 65536) |got| {
         if got == 0 {
             to.close_write();
@@ -529,7 +497,6 @@ fn pass(
     }
 }
 
-// A Wire is what one exchange sent each way, and what each end got.
 struct Wire {
     outbound: string::String,
     inbound: string::String,
@@ -554,8 +521,6 @@ fn wire_new(allocator: Allocator) -> Wire {
     };
 }
 
-// exchange runs one connection, client through the relay to the server,
-// and adds to `wire` what went over it.
 fn exchange(
     allocator: Allocator,
     kind: KeyKind,
@@ -595,7 +560,7 @@ fn exchange_with_mutation(
         source: server,
         heard: string::new_alloc(allocator),
         failed: false,
-        group: tls::NamedGroup::X25519,
+        group: std::tls::NamedGroup::X25519,
         mutation: mutation,
         rejected: false,
     };
@@ -615,7 +580,7 @@ fn exchange_with_mutation(
         source: client,
         reply: string::new_alloc(allocator),
         failed: false,
-        group: tls::NamedGroup::X25519,
+        group: std::tls::NamedGroup::X25519,
         mutation: mutation,
         rejected: false,
     };
@@ -635,7 +600,7 @@ fn exchange_with_mutation(
 
     if mutation == Mutation::None {
         testing::expect(!relaying.failed);
-        let expected = if client.classical or server.classical { tls::NamedGroup::X25519 } else { tls::NamedGroup::X25519MLKEM768 };
+        let expected = if client.classical or server.classical { std::tls::NamedGroup::X25519 } else { std::tls::NamedGroup::X25519MLKEM768 };
         testing::expect(serving.group == expected);
         testing::expect(talking.group == expected);
         testing::expect(!serving.failed);
@@ -658,8 +623,6 @@ fn exchange_with_mutation(
     return;
 }
 
-// records counts the TLS records `bytes` is made of, or answers -1 when it
-// does not end on a record's end.
 fn records(bytes: []u8) -> i64 {
     var at = 0;
     var count = 0;
@@ -675,8 +638,6 @@ fn records(bytes: []u8) -> i64 {
     return count;
 }
 
-// same_first_record says whether `a` and `b` begin with the same record:
-// the ClientHello outbound, the ServerHello inbound.
 fn same_first_record(a: []u8, b: []u8) -> bool {
     if mem::len(a) < 5 or mem::len(b) < 5 {
         return false;
@@ -828,7 +789,6 @@ test "the children of one seed differ from each other and from it, and repeat" {
     testing::expect(same_first_record(zero_hello, again_hello));
 }
 
-// The https server end: one request, answered with its path.
 resource struct HttpServerJob {
     server: http::Server,
     failed: bool,
@@ -863,7 +823,6 @@ fn serve_http_once(handle: Io, allocator: Allocator, var job: HttpServerJob) -> 
     return;
 }
 
-// The https client end: one GET, the answer's body kept.
 struct HttpClientJob {
     address: string::String,
     source: Source,
@@ -893,8 +852,7 @@ fn fetch_once(handle: Io, allocator: Allocator, var job: HttpClientJob) -> Failu
     var client = try http::connect_secure_with(handle, allocator, address, "localhost", roots,
         http::default_limits(), entropy_of(job.source));
     defer client.deinit(allocator);
-    // No port in the URL: the Host header would carry the relay's, which is
-    // another one each run.
+
     var url = try http::parse_url(allocator, "https://localhost/greeting");
     defer url.deinit(allocator);
     try client.send(handle, allocator, "GET", url, "", "", 20000);
@@ -906,9 +864,6 @@ fn fetch_once(handle: Io, allocator: Allocator, var job: HttpClientJob) -> Failu
     return;
 }
 
-// http_exchange is `exchange` for https: http::connect_secure_with through
-// the relay to http::listen_secure_with, whose connection draws from the
-// first `split` of the server's source.
 fn http_exchange(allocator: Allocator, client: Source, server: Source, var wire: Wire) -> Failure!void {
     var loop = try io::loop_new();
     defer loop.deinit();
