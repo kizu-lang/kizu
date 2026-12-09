@@ -9,18 +9,22 @@ import std::compress;
 import std::crypto::x509;
 import std::fs;
 import std::http;
+import std::io;
 import std::mem;
 import std::process;
 import std::string;
 import std::tls;
 
 fn (var self: Loader) remote_directory(
-    var r: mem::Region, dependency: manifest::Dependency, var result: string::String
+    var r: mem::Region, dependency: manifest::Dependency, root: []u8, boundary: []u8, var result: string::String
 ) -> Error!?diagnostic::Diagnostic {
     let name = dependency.name.as_bytes();
     let pin = dependency.sha256.as_bytes();
     if mem::len(pin) == 0 and !self.fetch_remote {
         return dependency_error(var r, name, " requires a pinned sha256; run 'kizu fetch' to compute it");
+    }
+    if mem::len(pin) == 0 and mem::len(boundary) != 0 {
+        return dependency_error(var r, name, " requires a pinned sha256 in its published manifest or a pin in the root kizu.toml");
     }
     var cache = string::new(var r);
     buildcache::append_cache_dir_best_effort(self.io, var r, var cache);
@@ -42,11 +46,7 @@ fn (var self: Loader) remote_directory(
     if !self.fetch_remote {
         return dependency_error(var r, name, " is not fetched; run 'kizu fetch'");
     }
-    if fetch_dependency(self.io, var r, dependency, parent, dir, stamp) |failed| {
-        return move failed;
-    }
-    result.append_bytes(var r, dir);
-    return null;
+    return fetch_dependency(self.io, var r, dependency, root, parent, var result);
 }
 
 fn verified(io: Io, var r: mem::Region, stamp: []u8, pin: []u8) -> bool {
@@ -71,7 +71,8 @@ fn dependency_error(var r: mem::Region, name: []u8, reason: []u8) -> diagnostic:
 }
 
 fn fetch_dependency(
-    io: Io, var r: mem::Region, dependency: manifest::Dependency, parent: []u8, dir: []u8, stamp: []u8
+    io: Io, var r: mem::Region, dependency: manifest::Dependency, root: []u8, parent: []u8,
+    var result: string::String
 ) -> ?diagnostic::Diagnostic {
     let name = dependency.name.as_bytes();
     let pin = dependency.sha256.as_bytes();
@@ -85,27 +86,34 @@ fn fetch_dependency(
             return dependency_error(var r, name, reason);
         }
         let bytes = body.as_bytes();
-        if verify_archive_pin(var r, name, pin, bytes) |failed| {
+        var digest = string::new(var download);
+        if verify_archive_pin(var r, name, pin, bytes, var digest) |failed| {
             return move failed;
         }
-        return publish_archive(io, var r, parent, dir, stamp, bytes, name, pin);
+        let actual = digest.as_bytes();
+        let destination = fsutil::path_join(var download, parent, actual);
+        let dir = destination.as_bytes();
+        let marker = fsutil::path_join(var download, dir, ".kizu-verified");
+        let stamp = marker.as_bytes();
+        if publish_archive(io, var r, parent, dir, stamp, bytes, name, actual) |failed| {
+            return move failed;
+        }
+        if mem::len(pin) == 0 {
+            if write_dependency_pin(io, var download, root, dependency, actual) |reason| {
+                return dependency_error(var r, name, reason);
+            }
+        }
+        result.append_bytes(var r, dir);
     }
+    return null;
 }
 
-fn verify_archive_pin(var r: mem::Region, name: []u8, pin: []u8, bytes: []u8) -> ?diagnostic::Diagnostic {
-    var digest = string::new(var r);
+fn verify_archive_pin(
+    var r: mem::Region, name: []u8, pin: []u8, bytes: []u8, var digest: string::String
+) -> ?diagnostic::Diagnostic {
     sha256::append_hex_digest_in(var r, bytes, var digest);
     let actual = digest.as_bytes();
-    if mem::len(pin) == 0 {
-        var message = dependency_message(var r, name, " requires a pin. Add to [dependencies.");
-        message.append_bytes(var r, name);
-        message.append_bytes(var r, "]: sha256 = ");
-        message.append_byte(var r, '\x22');
-        message.append_bytes(var r, actual);
-        message.append_byte(var r, '\x22');
-        return module_error(var r, move message);
-    }
-    if !mem::equal_bytes(actual, pin) {
+    if mem::len(pin) != 0 and !mem::equal_bytes(actual, pin) {
         var message = dependency_message(var r, name, " sha256 mismatch: expected ");
         message.append_bytes(var r, pin);
         message.append_bytes(var r, ", actual ");
@@ -113,6 +121,64 @@ fn verify_archive_pin(var r: mem::Region, name: []u8, pin: []u8, bytes: []u8) ->
         return module_error(var r, move message);
     }
     return null;
+}
+
+fn write_dependency_pin(
+    handle: Io, var r: mem::Region, root: []u8, dependency: manifest::Dependency, digest: []u8
+) -> ?[]u8 {
+    let lock = fsutil::path_join(var r, root, ".kizu-fetch.lock");
+    let lock_dir = lock.as_bytes();
+    fs::create_dir(handle, lock_dir) catch return " cannot lock kizu.toml for pinning; check permissions or finish the other fetch";
+    let target = fsutil::path_join(var r, root, manifest_file_name());
+    let file = target.as_bytes();
+    let scratch = fsutil::path_join(var r, lock_dir, manifest_file_name());
+    let temporary = scratch.as_bytes();
+    let issue = update_manifest_pin(handle, var r, file, temporary, dependency, digest);
+    if fs::remove_file(handle, temporary) {} else |_| {}
+    fs::remove_dir(handle, lock_dir) catch return " cannot remove manifest lock directory";
+    match issue {
+        ReadFailed => return " cannot reread kizu.toml for pinning",
+        Changed => return " changed in kizu.toml during fetch",
+        WriteFailed => return " cannot write pinned kizu.toml",
+        ReplaceFailed => return " cannot replace kizu.toml with the pinned manifest",
+        Updated => {},
+    }
+    let name = dependency.name.as_bytes();
+    var message = string::from_bytes(var r, "Pinned ");
+    message.append_bytes(var r, name);
+    message.append_bytes(var r, " sha256 = ");
+    message.append_byte(var r, '\x22');
+    message.append_bytes(var r, digest);
+    message.append_byte(var r, '\x22');
+    let line = message.as_bytes();
+    io::write_stdout_line(handle, line) catch return " pinned sha256 but cannot report it";
+    return null;
+}
+
+enum PinUpdate {
+    ReadFailed,
+    Changed,
+    WriteFailed,
+    ReplaceFailed,
+    Updated,
+}
+
+fn update_manifest_pin(
+    io: Io, var r: mem::Region, file: []u8, temporary: []u8, dependency: manifest::Dependency, digest: []u8
+) -> PinUpdate {
+    let content = fsutil::read_file(io, var r, file, mem::Limit::Bytes(1048576)) catch
+        return PinUpdate::ReadFailed;
+    let original = content.as_bytes();
+    var updated = string::new(var r);
+    if !manifest::append_dependency_pin(var r, original, dependency, digest, var updated) {
+        return PinUpdate::Changed;
+    }
+    if updated.len() != 0 {
+        let bytes = updated.as_bytes();
+        fs::write_file(io, temporary, bytes) catch return PinUpdate::WriteFailed;
+        fs::rename(io, temporary, file) catch return PinUpdate::ReplaceFailed;
+    }
+    return PinUpdate::Updated;
 }
 
 fn publish_archive(
@@ -235,12 +301,21 @@ fn load_roots(io: Io, var r: mem::Region) -> TrustFailure!array::Array<string::S
         bundle = process::env("SSL_CERT_FILE") orelse "";
     }
     if mem::len(bundle) == 0 {
+        comptime if std::target::is_windows() {
+            return load_windows_roots(var r);
+        }
         bundle = "/etc/ssl/cert.pem";
         if !try fs::exists(io, bundle) {
             bundle = "/etc/ssl/certs/ca-certificates.crt";
         }
         if !try fs::exists(io, bundle) {
+            bundle = "/etc/ssl/certs/ca-bundle.crt";
+        }
+        if !try fs::exists(io, bundle) {
             bundle = "/etc/pki/tls/certs/ca-bundle.crt";
+        }
+        if !try fs::exists(io, bundle) {
+            bundle = "/etc/ssl/ca-bundle.pem";
         }
     }
     let pem = try fsutil::read_file(io, var r, bundle, mem::Limit::Bytes(4194304));
@@ -260,6 +335,46 @@ fn load_roots(io: Io, var r: mem::Region) -> TrustFailure!array::Array<string::S
             }
         }
     }
+    if roots.len() == 0 {
+        return TrustError::NoCertificates;
+    }
+    return move roots;
+}
+
+@link_library("crypt32")
+extern "c" fn CertOpenSystemStoreA(provider: usize, name: ptr<const u8>) -> usize
+@link_library("crypt32")
+extern "c" fn CertEnumCertificatesInStore(store: usize, previous: usize) -> usize
+@link_library("crypt32")
+extern "c" fn CertCloseStore(store: usize, flags: u32) -> i32
+struct WindowsCertificateContext {
+    encoding: u32,
+    encoded: usize,
+    length: u32,
+}
+fn load_windows_roots(var r: mem::Region) -> TrustFailure!array::Array<string::String> {
+    let name = [5]u8{ 'R', 'O', 'O', 'T', 0 };
+    let view = name.as_bytes();
+    let store = unsafe CertOpenSystemStoreA(0, ptr_of(view));
+    if store == 0 {
+        return TrustError::NoCertificates;
+    }
+    var roots = array::new<string::String>(var r);
+    var current: usize = 0;
+    while true {
+        current = unsafe CertEnumCertificatesInStore(store, current);
+        if current == 0 {
+            break;
+        }
+        let certificate = unsafe ptr_from_int<ptr<WindowsCertificateContext>>(current).*;
+        var der = string::new(var r);
+        for 0..cast<i64>(certificate.length) |offset| {
+            let byte = unsafe ptr_from_int<ptr<u8>>(certificate.encoded + cast<usize>(offset)).*;
+            der.append_byte(var r, byte);
+        }
+        roots.push(var r, move der);
+    }
+    let _ = unsafe CertCloseStore(store, 0);
     if roots.len() == 0 {
         return TrustError::NoCertificates;
     }

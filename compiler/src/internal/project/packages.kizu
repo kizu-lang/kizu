@@ -51,6 +51,7 @@ fn (var self: Loader) prepare_packages(var r: mem::Region, graph: Graph) -> Erro
     }
     self.root_package.append_bytes(var r, name);
     self.root_directory.append_string(var r, graph.root);
+    self.root_dependencies = manifest::copy_dependencies(var r, graph.dependencies);
     if graph.dependencies.len() == 0 and self.package_paths.len() == 0 {
         return null;
     }
@@ -60,14 +61,14 @@ fn (var self: Loader) prepare_packages(var r: mem::Region, graph: Graph) -> Erro
         chain.push(var r, move active);
     }
     let root = graph.root.as_bytes();
-    if try self.register_dependencies(var r, root, graph.dependencies, "", var chain) |failed| {
+    if try self.register_dependencies(var r, root, graph.dependencies, "", var chain, true) |failed| {
         return move failed;
     }
     if chain.pop() |_| {}
     var index = 0;
     while self.copy_package_path(var r, index) |directory| {
         index = index + 1;
-        if try self.register_package(var r, directory, "", "", false, var chain, false) |failed| {
+        if try self.register_package(var r, directory, "", "", false, var chain) |failed| {
             return move failed;
         }
     }
@@ -106,30 +107,74 @@ fn (var self: Loader) register_dependencies(
     root: []u8,
     dependencies: array::Array<manifest::Dependency>,
     boundary: []u8,
-    var chain: array::Array<string::String>
+    var chain: array::Array<string::String>,
+    is_root: bool
 ) -> Error!?diagnostic::Diagnostic {
     var index = 0;
     while dependencies.at(index) |dependency| {
         index = index + 1;
         let name = dependency.name.as_bytes();
-        let remote = dependency.path.len() == 0;
-        var directory = string::new(var r);
-        if remote {
-            if try self.remote_directory(var r, dependency, var directory) |failed| {
-                return move failed;
+        var override_index = 0;
+        if !is_root {
+            override_index = self.root_override_index(name);
+        }
+        if is_root or override_index > 0 {
+            if self.local_packages.at(name) |known| {
+                let previous = known.root.as_bytes();
+                if package_revisit(var r, name, previous, previous, chain) |failed| {
+                    return move failed;
+                }
+                continue;
+            }
+        }
+        if override_index > 0 {
+            let overrides = manifest::copy_dependencies(var r, self.root_dependencies);
+            let root_directory = copy_string(var r, self.root_directory);
+            let root_bytes = root_directory.as_bytes();
+            if overrides.at(override_index - 1) |override| {
+                if try self.register_dependency(var r, root_bytes, override, "", var chain) |failed| {
+                    return move failed;
+                }
             }
         } else {
-            let relative = dependency.path.as_bytes();
-            if mem::len(boundary) > 0 and !contained_relative(var r, root, relative, boundary) {
-                return dependency_error(var r, name, " path must remain inside the remote package root");
+            if try self.register_dependency(var r, root, dependency, boundary, var chain) |failed| {
+                return move failed;
             }
-            directory = dependency_path(var r, root, relative);
-        }
-        if try self.register_package(var r, directory, name, boundary, remote, var chain, false) |failed| {
-            return move failed;
         }
     }
     return null;
+}
+
+fn (self: Loader) root_override_index(name: []u8) -> i64 {
+    var index = 0;
+    while self.root_dependencies.at(index) |dependency| {
+        index = index + 1;
+        if text_is(dependency.name, name) {
+            return index;
+        }
+    }
+    return 0;
+}
+
+fn (var self: Loader) register_dependency(
+    var r: mem::Region, root: []u8, dependency: manifest::Dependency, boundary: []u8,
+    var chain: array::Array<string::String>
+) -> Error!?diagnostic::Diagnostic {
+    let name = dependency.name.as_bytes();
+    let remote = dependency.path.len() == 0;
+    var directory = string::new(var r);
+    if remote {
+        if try self.remote_directory(var r, dependency, root, boundary, var directory) |failed| {
+            return move failed;
+        }
+    } else {
+        let relative = dependency.path.as_bytes();
+        if mem::len(boundary) > 0 and !contained_relative(var r, root, relative, boundary) {
+            return dependency_error(var r, name, " path must remain inside the remote package root");
+        }
+        directory = dependency_path(var r, root, relative);
+    }
+    return self.register_package(var r, directory, name, boundary, remote, var chain);
 }
 
 fn relative_package_path(relative: []u8) -> bool {
@@ -210,17 +255,11 @@ fn (var self: Loader) register_package(
     expected: []u8,
     boundary: []u8,
     remote: bool,
-    var chain: array::Array<string::String>,
-    optional: bool
+    var chain: array::Array<string::String>
 ) -> Error!?diagnostic::Diagnostic {
     let dir = directory.as_bytes();
     let candidate = dependency_path(var r, dir, manifest_file_name());
     let file = candidate.as_bytes();
-    if optional and !try fs::exists(self.io, file) {
-        self.inputs.add_path(var r, file, "");
-        if self.missing_packages.put(var r, expected, true) |_| {}
-        return null;
-    }
     let root = fsutil::real_path(self.io, var r, dir) catch
         return package_path_error(var r, "cannot resolve package directory", dir);
     let canonical = root.as_bytes();
@@ -281,7 +320,7 @@ fn (var self: Loader) register_package(
             if self.local_packages.put(var r, name, LocalPackage {
                 root: move retained, manifest: move parsed, used: false
             }) |_| {}
-            if try self.register_dependencies(var r, canonical, dependencies, scope, var chain) |failed| {
+            if try self.register_dependencies(var r, canonical, dependencies, scope, var chain, false) |failed| {
                 return move failed;
             }
             if chain.pop() |_| {}
@@ -350,6 +389,11 @@ fn package_revisit(
         text.append_bytes(var r, "` and `");
         text.append_bytes(var r, directory);
         text.append_byte(var r, '`');
+        text.append_bytes(var r, "; pin ");
+        text.append_bytes(var r, name);
+        text.append_bytes(var r, " in the root kizu.toml under [dependencies.");
+        text.append_bytes(var r, name);
+        text.append_byte(var r, ']');
         return module_error(var r, move text);
     }
     var start = 0;
@@ -438,11 +482,6 @@ fn (self: Loader) local_import_paths(
     return move imports;
 }
 
-fn (self: Loader) local_package_directory(var r: mem::Region, name: []u8) -> string::String {
-    let lib_dir = self.lib_dir.as_bytes();
-    return fsutil::path_join(var r, lib_dir, name);
-}
-
 fn (var self: Loader) load_local_import(
     var r: mem::Region,
     var tree: ast::Ast,
@@ -450,16 +489,6 @@ fn (var self: Loader) load_local_import(
     name: []u8,
     imported: []u8
 ) -> Error!?diagnostic::Diagnostic {
-    if !self.local_packages.contains(name) {
-        let directory = self.local_package_directory(var r, name);
-        var chain = array::new<string::String>(var r);
-        if self.missing_packages.contains(name) {
-            return null;
-        }
-        if try self.register_package(var r, directory, name, "", false, var chain, true) |failed| {
-            return move failed;
-        }
-    }
     if !self.local_packages.contains(name) {
         return null;
     }

@@ -221,9 +221,9 @@ def compiler_shims(directory, env, host):
 
 
 def verify_removed_backend(kizu, source, env):
-    diagnostic = "the LLVM backend was removed; Kizu uses the native direct backend"
+    diagnostic = "invalid command arguments"
     for command in (["build", "--target", "native"], ["run"], ["test"]):
-        for flag in (["--backend", "llvm"], ["--thinlto"]):
+        for flag in (["--backend", "direct"], ["--thinlto"], ["--abi", "c"], ["--libc", "on"], ["--runtime", "hosted"]):
             result = subprocess.run(
                 [kizu, *command, *flag, source], env=env, capture_output=True, text=True,
             )
@@ -302,7 +302,7 @@ def verify(kizu, cross_windows):
         source = root / "hello direct.kizu"
         source.write_text('fn main() { print("hello direct"); }\n', encoding="utf-8")
         verify_removed_backend(kizu, source, env)
-        for name, mode in (("default", []), ("optimized", ["--backend", "direct", "--opt"]), ("debug", ["-g"])):
+        for name, mode in (("default", []), ("optimized", ["--opt"]), ("debug", ["-g"])):
             output = root / (name + " direct" + (".exe" if windows else ""))
             subprocess.run(
                 [kizu, "build", "--target", "native",
