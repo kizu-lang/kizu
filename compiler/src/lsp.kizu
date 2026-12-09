@@ -36,6 +36,11 @@ struct Session {
     shut_down: bool,
 }
 
+fn lsp_heap_allocator() -> Allocator {
+    let heap = mem::system_heap();
+    return heap.allocator();
+}
+
 fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
     region r(mem::page_backing()) {
         var session = Session {
@@ -52,7 +57,9 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
             initialized: false,
             shut_down: false
         };
+        defer clear_documents(var r, var session.documents, lsp_heap_allocator());
         defer session.release_snapshot_regions(var r);
+        defer session.clear_published();
         var reader = lsp::new_reader(var r);
         var body = string::new(var r);
         var queued = string::new(var r);
@@ -68,11 +75,11 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
                 return 1;
             }
             let body_bytes = body.as_bytes();
-            region msg_r(r) {
-                if json::decode<json::Value>(var msg_r, body_bytes) |var message| {
+            region req_r(mem::page_backing()) {
+                if json::decode<json::Value>(var req_r, body_bytes) |var message| {
                     let method = lsp::text_at(message, "method");
                     if !mem::equal_bytes(lsp::text_at(message, "jsonrpc"), "2.0") or mem::len(method) == 0 {
-                        try answer_rpc_error(io, var msg_r, message, -32600, "invalid request");
+                        try answer_rpc_error(io, var req_r, message, -32600, "invalid request");
                         continue;
                     }
                     if mem::equal_bytes(method, "exit") {
@@ -83,23 +90,23 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
                     }
                     if session.shut_down {
                         if lsp::has(message, "id") {
-                            try answer_rpc_error(io, var msg_r, message, -32600, "server has shut down");
+                            try answer_rpc_error(io, var req_r, message, -32600, "server has shut down");
                         }
                     } else if !session.initialized and !mem::equal_bytes(method, "initialize") {
                         if lsp::has(message, "id") {
-                            try answer_rpc_error(io, var msg_r, message, -32002, "server is not initialized");
+                            try answer_rpc_error(io, var req_r, message, -32002, "server is not initialized");
                         }
                     } else if mem::equal_bytes(method, "textDocument/didChange") {
                         let uri = lsp::text_at(message, "params.textDocument.uri");
-                        remember_change(var r, var session, uri, message);
-                        coalesce_changes(var r, var session, uri, var reader, var queued);
+                        try remember_change(var r, var session, uri, message);
+                        try coalesce_changes(var r, var session, uri, var reader, var queued);
                         try refresh_snapshot(io, var r, var session, uri);
-                        try publish(io, var r, var session);
+                        try publish(io, var r, var req_r, var session);
                     } else {
-                        try handle(io, var r, var session, method, message);
+                        try handle(io, var r, var req_r, var session, method, message);
                     }
                 } else |_| {
-                    try lsp::write_message(io, var msg_r,
+                    try lsp::write_message(io, var req_r,
                         \\{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}
                     );
                 }
@@ -109,16 +116,16 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
     return 1;
 }
 
-fn remember_change(var r: mem::Region, var session: Session, uri: []u8, message: json::Value) -> void {
+fn remember_change(var r: mem::Region, var session: Session, uri: []u8, message: json::Value) -> mem::Error!void {
     if lsp::full_change(message) |text| {
-        remember(var r, var session, uri, text);
+        try remember_document(var r, var session.documents, lsp_heap_allocator(), uri, text);
     }
     return;
 }
 
 fn coalesce_changes(
     var r: mem::Region, var session: Session, uri: []u8, var reader: lsp::Reader, var queued: string::String
-) -> void {
+) -> mem::Error!void {
     while reader.buffered(var r, var queued) == lsp::FrameStatus::Message {
         region msg_r(r) {
             let bytes = queued.as_bytes();
@@ -129,7 +136,7 @@ fn coalesce_changes(
                     !mem::equal_bytes(method, "textDocument/didChange") or !mem::equal_bytes(next_uri, uri) {
                     return;
                 }
-                remember_change(var r, var session, uri, message);
+                try remember_change(var r, var session, uri, message);
             } else |_| {
                 return;
             }
@@ -139,7 +146,7 @@ fn coalesce_changes(
     return;
 }
 
-fn handle(io: Io, var r: mem::Region, var session: Session, method: []u8, message: json::Value) -> CliError!void {
+fn handle(io: Io, var storage: mem::Region, var r: mem::Region, var session: Session, method: []u8, message: json::Value) -> CliError!void {
     if mem::equal_bytes(method, "initialize") {
         if !lsp::has(message, "id") {
             return;
@@ -148,8 +155,7 @@ fn handle(io: Io, var r: mem::Region, var session: Session, method: []u8, messag
             return answer_rpc_error(io, var r, message, -32600, "server is already initialized");
         }
         session.initialized = true;
-        let root_uri = lsp::text_at(message, "params.rootUri");
-        let _ = lsp::path_of_uri(var r, root_uri, var session.root);
+        lsp::workspace_root(var storage, message, var session.root);
         return answer_initialize(io, var r, message);
     }
     if mem::equal_bytes(method, "shutdown") {
@@ -157,6 +163,9 @@ fn handle(io: Io, var r: mem::Region, var session: Session, method: []u8, messag
             return;
         }
         session.shut_down = true;
+        clear_documents(var storage, var session.documents, lsp_heap_allocator());
+        session.clear_published();
+        session.release_snapshot_regions(var storage);
         region enc_r(r) {
             let enc_alloc = mem::region_allocator(var enc_r);
             var encoder = json::encoder(enc_alloc);
@@ -175,18 +184,18 @@ fn handle(io: Io, var r: mem::Region, var session: Session, method: []u8, messag
     let uri = lsp::text_at(message, "params.textDocument.uri");
     if mem::equal_bytes(method, "textDocument/didOpen") {
         let text = lsp::text_at(message, "params.textDocument.text");
-        remember(var r, var session, uri, text);
-        try refresh_snapshot(io, var r, var session, uri);
-        return publish(io, var r, var session);
+        try remember_document(var storage, var session.documents, lsp_heap_allocator(), uri, text);
+        try refresh_snapshot(io, var storage, var session, uri);
+        return publish(io, var storage, var r, var session);
     }
     if mem::equal_bytes(method, "textDocument/didSave") {
-        try refresh_snapshot(io, var r, var session, uri);
-        return publish(io, var r, var session);
+        try refresh_snapshot(io, var storage, var session, uri);
+        return publish(io, var storage, var r, var session);
     }
     if mem::equal_bytes(method, "textDocument/didClose") {
-        if session.documents.take(var r, uri) |_| {}
-        try close_snapshot(io, var r, var session, uri);
-        return publish(io, var r, var session);
+        forget_document(var storage, var session.documents, lsp_heap_allocator(), uri);
+        try close_snapshot(io, var storage, var r, var session, uri);
+        return publish(io, var storage, var r, var session);
     }
     if mem::equal_bytes(method, "textDocument/formatting") {
         return answer_formatting(io, var r, session, message, uri);
@@ -200,7 +209,7 @@ fn handle(io: Io, var r: mem::Region, var session: Session, method: []u8, messag
     if !lsp::has(message, "id") {
         return;
     }
-    if try answer_editor(io, var r, var session, message, method, uri) {
+    if try answer_editor(io, var storage, var r, var session, message, method, uri) {
         return;
     }
     return answer_rpc_error(io, var r, message, -32601, "method not found");
@@ -226,14 +235,32 @@ fn answer_rpc_error(io: Io, var r: mem::Region, message: json::Value, code: i64,
     }
 }
 
-fn remember(var r: mem::Region, var session: Session, uri: []u8, text: []u8) -> void {
-    if session.documents.at_mut(uri) |current| {
-        current.clear();
-        current.append_bytes(var r, text);
-        return;
+fn remember_document(var storage: mem::Region, var documents: map::Map<[]u8, string::String>, heap: Allocator, uri: []u8, text: []u8) -> mem::Error!void {
+    let entry = try string::from_bytes_alloc(heap, text);
+    if documents.put(var storage, uri, move entry) |old| {
+        old.deinit(heap);
     }
-    let entry_val = string::from_bytes(var r, text);
-    if session.documents.put(var r, uri, move entry_val) |_| {}
+    return;
+}
+
+fn forget_document(var storage: mem::Region, var documents: map::Map<[]u8, string::String>, heap: Allocator, uri: []u8) -> void {
+    if documents.take(var storage, uri) |old| {
+        old.deinit(heap);
+    }
+    return;
+}
+
+fn clear_documents(var storage: mem::Region, var documents: map::Map<[]u8, string::String>, heap: Allocator) -> void {
+    while documents.len() > 0 {
+        region scratch(mem::page_backing()) {
+            var copied = string::new(var scratch);
+            if documents.key_at(0) |uri| {
+                copied.append_bytes(var scratch, uri);
+            }
+            let bytes = copied.as_bytes();
+            forget_document(var storage, var documents, heap, bytes);
+        }
+    }
     return;
 }
 
@@ -561,7 +588,7 @@ fn has_open_tests(io: Io, var r: mem::Region, session: Session, root: []u8) -> b
     return false;
 }
 
-fn close_snapshot(io: Io, var r: mem::Region, var session: Session, uri: []u8) -> CliError!void {
+fn close_snapshot(io: Io, var storage: mem::Region, var r: mem::Region, var session: Session, uri: []u8) -> CliError!void {
     var file = string::new(var r);
     if !lsp::path_of_uri(var r, uri, var file) {
         return;
@@ -573,13 +600,13 @@ fn close_snapshot(io: Io, var r: mem::Region, var session: Session, uri: []u8) -
     let replacement = open_document_in(io, var r, session, key_bytes);
     if replacement.len() > 0 {
         let replacement_uri = replacement.as_bytes();
-        return refresh_snapshot(io, var r, var session, replacement_uri);
+        return refresh_snapshot(io, var storage, var session, replacement_uri);
     }
-    if session.snapshots.take(var r, key_bytes) |previous| {
-        session.release_snapshot_region(var r, previous.generation);
+    if session.snapshots.take(var storage, key_bytes) |previous| {
+        session.release_snapshot_region(var storage, previous.generation);
     }
-    if session.valid_snapshots.take(var r, key_bytes) |previous| {
-        session.release_snapshot_region(var r, previous.generation);
+    if session.valid_snapshots.take(var storage, key_bytes) |previous| {
+        session.release_snapshot_region(var storage, previous.generation);
     }
     return;
 }
@@ -602,12 +629,21 @@ fn open_document_in(io: Io, var r: mem::Region, session: Session, key: []u8) -> 
     return string::new(var r);
 }
 
-fn publish(io: Io, var r: mem::Region, var session: Session) -> CliError!void {
-    var active = map::new<[]u8, bool>(var r);
+fn (var self: Session) clear_published() -> void {
+    if self.published.pop() |published| {
+        published.deinit(lsp_heap_allocator());
+    }
+    return;
+}
+
+fn publish(io: Io, var storage: mem::Region, var r: mem::Region, var session: Session) -> CliError!void {
+    let heap = lsp_heap_allocator();
+    var active = map::new_alloc<[]u8, bool>(heap);
+    errdefer active.deinit(heap);
     var document_index = 0;
     while session.documents.key_at(document_index) |document| {
         document_index = document_index + 1;
-        if active.put(var r, document, true) |_| {}
+        try active.insert_alloc(heap, document, true);
     }
     var snapshot_index = 0;
     while session.snapshots.key_at(snapshot_index) |key| {
@@ -620,13 +656,13 @@ fn publish(io: Io, var r: mem::Region, var session: Session) -> CliError!void {
                 let file = problem.file.as_bytes();
                 lsp::uri_of_path(var r, file, var problem_uri);
                 let bytes = problem_uri.as_bytes();
-                if active.put(var r, bytes, true) |_| {}
+                try active.insert_alloc(heap, bytes, true);
             }
         }
     }
     try send_diagnostics(io, var r, session, active);
-    if session.published.pop() |_| {}
-    session.published.push(var r, move active);
+    session.clear_published();
+    session.published.push(var storage, move active);
     return;
 }
 

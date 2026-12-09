@@ -4,6 +4,7 @@ import compiler::internal::source;
 import std::array;
 import std::map;
 import std::mem;
+import std::string;
 
 struct DebugLocation {
     source_index: i64,
@@ -231,14 +232,36 @@ fn (var self: Obj) write_dwarf(var r: mem::Region, var syms: SymTable, locations
     let last_end = self.debug_functions.get_or_panic(self.debug_functions.len() - 1).end;
     self.dwarf_address(var r, syms, first_symbol);
     self.little(var r, last_end - first_start, 8);
+    var pending = map::new<[]u8, i64>(var r);
     var types = map::new<[]u8, i64>(var r);
+    var offsets = array::new<i64>(var r);
+    var refs = array::new<DwarfTypeRef>(var r);
     for 0..self.debug_variables.len() |variable_index| {
         let variable = self.debug_variables.get_or_panic(variable_index);
         let binding = variable.binding;
         let text = ir::name_text(module.names, binding.type_name);
         let stored_type = text.as_bytes();
         let name = ir::debug_binding_type(stored_type, binding.argument);
-        let _ = self.write_debug_type(var r, module, name, var types);
+        let _ = queue_dwarf_type(var r, name, var pending);
+    }
+    var type_index = 0;
+    while type_index < pending.len() {
+        var spelling = string::new(var r);
+        if pending.key_at(type_index) |name| {
+            spelling.append_bytes(var r, name);
+        }
+        let name = spelling.as_bytes();
+        let offset = self.here();
+        let _ = types.put(var r, name, offset);
+        offsets.push(var r, offset);
+        self.write_debug_type(var r, module, name, var pending, var refs);
+        type_index = type_index + 1;
+    }
+    let debug_info = self.current;
+    for 0..refs.len() |index| {
+        let ref = refs.get_or_panic(index);
+        let offset = offsets.get_or_panic(ref.type_index);
+        self.patch(debug_info, ref.at, offset, 4);
     }
     index = 0;
     while self.debug_functions.get(index) |function| {
@@ -291,6 +314,10 @@ fn (var self: Obj) write_abbrev(var r: mem::Region) -> void {
     let pointer_attributes = [6]u8{ 0x03, 0x08, 0x0b, 0x0f, 0x49, 0x13 };
     let pointer = pointer_attributes.as_bytes();
     self.abbreviation(var r, 9, 0x0f, false, pointer);
+    self.abbreviation(var r, 10, 0x13, true, sized);
+    let member_attributes = [6]u8{ 0x03, 0x08, 0x49, 0x13, 0x38, 0x0f };
+    let member = member_attributes.as_bytes();
+    self.abbreviation(var r, 11, 0x0d, false, member);
     return self.byte(var r, 0);
 }
 
@@ -398,10 +425,78 @@ fn (var self: Obj) line_row(var r: mem::Region, var state: LineState, address: i
     return;
 }
 
-fn (var self: Obj) write_debug_type(var r: mem::Region, module: ir::Module, name: []u8, var types: map::Map<[]u8, i64>) -> i64 {
-    if types.get(name) |known| {
-        return known;
+struct DebugField {
+    name: string::String,
+    type_name: string::String,
+    offset: i64,
+}
+
+fn debug_fields(var r: mem::Region, module: ir::Module, name: []u8) -> array::Array<DebugField> {
+    var fields = array::new<DebugField>(var r);
+    if module.structs.at(name) |declared| {
+        var offset = 0;
+        for 0..declared.fields.len() |index| {
+            let field = declared.fields.get_or_panic(index);
+            let text = ir::name_text(module.names, field.type_name);
+            let spelling = text.as_bytes();
+            let shape = shape_of_bytes(module, spelling, 1);
+            if shape.class == Class::Void {
+                continue;
+            }
+            offset = round_up(offset, shape.align);
+            let field_name = ir::name_text(module.names, field.name);
+            let bytes = field_name.as_bytes();
+            add_debug_field(var r, var fields, bytes, spelling, offset);
+            offset = offset + shape.size;
+        }
+    } else {
+        let is_array = has_prefix_generic(name, "std::array::Array<");
+        if is_array or mem::starts_with(name, "[]") {
+            let end = mem::len(name);
+            let elem = if is_array { name[18..end - 1] } else { name[2..end] };
+            var pointer = string::from_bytes(var r, "ptr<");
+            pointer.append_bytes(var r, elem);
+            pointer.append_byte(var r, '>');
+            let pointer_name = pointer.as_bytes();
+            add_debug_field(var r, var fields, "data", pointer_name, 0);
+            add_debug_field(var r, var fields, "len", "i64", 8);
+            if is_array {
+                add_debug_field(var r, var fields, "capacity", "i64", 16);
+            }
+        }
     }
+    return move fields;
+}
+
+fn add_debug_field(var r: mem::Region, var fields: array::Array<DebugField>, name: []u8, type_name: []u8, offset: i64) -> void {
+    let held_name = string::from_bytes(var r, name);
+    let held_type = string::from_bytes(var r, type_name);
+    fields.push(var r, DebugField { name: move held_name, type_name: move held_type, offset: offset });
+    return;
+}
+
+struct DwarfTypeRef {
+    at: i64,
+    type_index: i64,
+}
+
+fn queue_dwarf_type(var r: mem::Region, name: []u8, var pending: map::Map<[]u8, i64>) -> i64 {
+    if pending.get(name) |index| {
+        return index;
+    }
+    let index = pending.len();
+    let _ = pending.put(var r, name, index);
+    return index;
+}
+
+fn (var self: Obj) dwarf_type_ref(var r: mem::Region, name: []u8, var pending: map::Map<[]u8, i64>, var refs: array::Array<DwarfTypeRef>) -> void {
+    let index = queue_dwarf_type(var r, name, var pending);
+    let at = self.here();
+    refs.push(var r, DwarfTypeRef { at: at, type_index: index });
+    return self.little(var r, 0, 4);
+}
+
+fn (var self: Obj) write_debug_type(var r: mem::Region, module: ir::Module, name: []u8, var pending: map::Map<[]u8, i64>, var refs: array::Array<DwarfTypeRef>) -> void {
     let shape = shape_of_bytes(module, name, 0);
     var encoding = ir::debug_encoding(name);
     if module.has_constrained_types and encoding == 0 {
@@ -413,29 +508,37 @@ fn (var self: Obj) write_debug_type(var r: mem::Region, module: ir::Module, name
             encoding = ir::debug_encoding(spelling);
         }
     }
-    var base = 0;
-    var code = 8;
-    if encoding != 0 {
-        code = 6;
-    } else if ir::debug_referent(name) |elem| {
-        code = 7;
-        if !mem::equal_bytes(elem, "void") {
-            base = self.write_debug_type(var r, module, elem, var types);
-            code = 9;
+    if ir::debug_referent(name) |elem| {
+        let typed = !mem::equal_bytes(elem, "void");
+        self.uleb(var r, if typed { 9 } else { 7 });
+        self.dwarf_string(var r, name);
+        self.uleb(var r, shape.size);
+        if typed {
+            self.dwarf_type_ref(var r, elem, var pending, var refs);
         }
+        return;
     }
-    let offset = self.here();
-    let _ = types.put(var r, name, offset);
+    let fields = debug_fields(var r, module, name);
+    let code = if encoding != 0 { 6 } else if fields.len() > 0 { 10 } else { 8 };
     self.uleb(var r, code);
     self.dwarf_string(var r, name);
     self.uleb(var r, shape.size);
     if encoding != 0 {
         self.byte(var r, encoding);
+    } else if code == 10 {
+        var index = 0;
+        while fields.at(index) |field| {
+            index = index + 1;
+            self.uleb(var r, 11);
+            let field_name = field.name.as_bytes();
+            self.dwarf_string(var r, field_name);
+            let field_type = field.type_name.as_bytes();
+            self.dwarf_type_ref(var r, field_type, var pending, var refs);
+            self.uleb(var r, field.offset);
+        }
+        self.byte(var r, 0);
     }
-    if base != 0 {
-        self.little(var r, base, 4);
-    }
-    return offset;
+    return;
 }
 
 fn (var self: Obj) write_debug_binding(
