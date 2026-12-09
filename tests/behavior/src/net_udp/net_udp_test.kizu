@@ -1,0 +1,122 @@
+import std::io;
+import std::mem;
+import std::net;
+import std::testing;
+import std::time;
+
+test "numeric UDP endpoints parse and format with their port and scope" {
+    region r(mem::page_backing()) {
+        let address = net::parse_socket_addr("[2001:0DB8:0:0:0:0:192.0.2.1%4294967295]:443") orelse return testing::fail("expected a scoped IPv6 endpoint");
+        let text = address.to_string(var r);
+        testing::expect_equal<[]u8>("[2001:db8::c000:201%4294967295]:443", text.as_bytes());
+        let again = net::parse_socket_addr(text.as_bytes()) orelse return testing::fail("could not reparse IPv6");
+        testing::expect(address.equals(again));
+        let ipv4 = net::parse_socket_addr("127.0.0.1:65535") orelse return testing::fail("could not parse IPv4");
+        testing::expect(ipv4.equals(net::socket_addr_v4(127, 0, 0, 1, 65535)));
+        testing::expect(net::parse_socket_addr("[1::2::3]:0") == null);
+        testing::expect(net::parse_socket_addr("[1:2:3:4:5:6:7:8::]:0") == null);
+        testing::expect(net::parse_socket_addr("127.0.0.256:0") == null);
+        testing::expect(net::parse_socket_addr("127.0.0.1:65536") == null);
+    }
+}
+
+test "UDP IPv4 distinguishes an empty datagram from an empty receive queue" {
+    try udp_round_trip("127.0.0.1:0", false);
+}
+
+test "UDP IPv6 supports scoped addresses, dont-fragment and readiness" {
+    try udp_round_trip("[::1]:0", true);
+}
+
+fn udp_round_trip(text: []u8, ipv6: bool) -> net::Error!void {
+    let handle = io::blocking();
+    if net::udp_bind(handle, text) |bound| {
+        try udp_exchange(handle, text, move bound);
+    } else |failure| {
+        if !ipv6 or failure != net::Error::InvalidAddress {
+            return failure;
+        }
+    }
+    return;
+}
+
+fn udp_exchange(handle: Io, text: []u8, move bound: net::UdpSocket) -> net::Error!void {
+    var receiver = move bound;
+    defer receiver.deinit();
+    var sender = try net::udp_bind(handle, text);
+    defer sender.deinit();
+    let source = try sender.local_addr(handle);
+    let destination = try receiver.local_addr(handle);
+    testing::expect(source.port != 0 and destination.port != 0);
+    try sender.set_dont_fragment(handle, true);
+    let oversized = [65535]u8{};
+    if sender.send_to_ready(handle, oversized.as_bytes(), destination) |_| {
+        testing::fail("accepted a UDP payload too large for the wire");
+    } else |failure| {
+        testing::expect(failure == net::Error::DatagramTooLarge);
+    }
+    try sender.set_dont_fragment(handle, false);
+    var buffer = [32]u8{};
+    testing::expect((try receiver.recv_from_ready(handle, var buffer)) == null);
+    var poller = try net::poller_new(handle, 4);
+    defer poller.deinit();
+    try poller.watch_udp(handle, receiver, 23, net::Interest::Read);
+    try sender.send_to(handle, "", destination);
+    let until = time::after(handle, time::seconds(2));
+    let ready = try poller.wait(handle, until);
+    testing::expect_equal<i64>(1, ready);
+    let event = poller.ready(0) orelse return testing::fail("missing UDP readiness");
+    testing::expect(event.readable and event.token == 23);
+    let empty = (try receiver.recv_from_ready(handle, var buffer)) orelse return testing::fail("missing empty datagram");
+    testing::expect(empty.len == 0 and empty.peer.equals(source));
+    try poller.forget_udp(handle, receiver);
+    let sent = try sender.send_to_ready(handle, "payload", destination);
+    testing::expect(sent);
+    receiver.set_read_deadline(until);
+    let message = try receiver.recv_from(handle, var buffer);
+    testing::expect(message.len == 7 and message.peer.equals(source));
+    with buffer.as_bytes() |bytes| {
+        testing::expect_equal<[]u8>("payload", bytes[0..message.len]);
+    }
+    receiver.set_read_deadline(time::now(handle));
+    if receiver.recv_from(handle, var buffer) |_| {
+        testing::fail("expected an expired UDP read deadline");
+    } else |failure| {
+        testing::expect(failure == net::Error::TimedOut);
+    }
+    try sender.send_to(handle, "oversized", destination);
+    var short = [1]u8{};
+    receiver.set_read_deadline(time::after(handle, time::seconds(2)));
+    if receiver.recv_from(handle, var short) |_| {
+        testing::fail("accepted a truncated UDP datagram");
+    } else |failure| {
+        testing::expect(failure == net::Error::DatagramTooLarge);
+    }
+    return;
+}
+
+test "UDP can receive from another peer after sending to an unbound port" {
+    let handle = io::blocking();
+    var region = mem::region(mem::page_backing());
+    defer region.deinit();
+    let address = try net::resolve_udp(handle, var region, "127.0.0.1:0");
+    let unused = try net::udp_bind_addr(handle, address);
+    errdefer unused.deinit();
+    let unreachable = try unused.local_addr(handle);
+    var receiver = try net::udp_bind_addr(handle, address);
+    defer receiver.deinit();
+    var sender = try net::udp_bind_addr(handle, address);
+    defer sender.deinit();
+    try unused.close(handle);
+    try receiver.send_to(handle, "unreachable", unreachable);
+    var delay = try net::poller_new(handle, 1);
+    defer delay.deinit();
+    let _ = try delay.wait(handle, time::after(handle, time::millis(30)));
+    let local = try receiver.local_addr(handle);
+    try sender.send_to(handle, "alive", local);
+    receiver.set_read_deadline(time::after(handle, time::seconds(2)));
+    var buffer = [32]u8{};
+    let message = try receiver.recv_from(handle, var buffer);
+    let bytes = buffer.as_bytes();
+    testing::expect_equal<[]u8>("alive", bytes[0..message.len]);
+}

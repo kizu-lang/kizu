@@ -1,0 +1,225 @@
+const net_udp_address_size = 28;
+const net_udp_max_message = 65535;
+const net_udp_truncated = 0 - 2;
+
+fn net_udp_sockaddr(input: RuntimeSlice, var storage: []u8) -> u32 {
+    if input.len != net_udp_address_size {
+        return 0;
+    }
+    let family = unsafe ptr_from_int<ptr<const u8>>(input.data).*;
+    if family != 4 and family != 6 {
+        return 0;
+    }
+    let length = if family == 4 { 16 } else { 28 };
+    storage[cast<i64>(net_family_offset)] = if family == 4 { cast<u8>(2) } else { net_ipv6 };
+    if net_family_offset == 1 {
+        storage[0] = cast<u8>(length);
+    }
+    for 2..length |index| {
+        storage[index] = unsafe ptr_from_int<ptr<const u8>>(input.data + cast<usize>(index)).*;
+    }
+    return cast<u32>(length);
+}
+
+fn net_udp_store_address(address: usize, output: RuntimeSlice) -> i64 {
+    if output.len != net_udp_address_size {
+        return KIZU_ERR_STD_NET_ERROR_INVALID_LENGTH;
+    }
+    let family = unsafe ptr_from_int<ptr<const u8>>(address + net_family_offset).*;
+    if family != 2 and family != net_ipv6 {
+        return KIZU_ERR_STD_NET_ERROR_INVALID_ADDRESS;
+    }
+    unsafe ptr_from_int<ptr<u8>>(output.data).* = if family == 2 { cast<u8>(4) } else { cast<u8>(6) };
+    unsafe ptr_from_int<ptr<u8>>(output.data + 1).* = 0;
+    let length = if family == 2 { 8 } else { 28 };
+    for 2..length |index| {
+        let offset = cast<usize>(index);
+        unsafe ptr_from_int<ptr<u8>>(output.data + offset).* = unsafe ptr_from_int<ptr<const u8>>(address + offset).*;
+    }
+    for length..net_udp_address_size |index| {
+        unsafe ptr_from_int<ptr<u8>>(output.data + cast<usize>(index)).* = 0;
+    }
+    return 0;
+}
+
+fn net_udp_resolve(io: usize, host: RuntimeSlice, port: i64, passive: bool, output: RuntimeSlice) -> i64 {
+    if io == io_failing {
+        return KIZU_ERR_STD_NET_ERROR_IO_FAILING;
+    }
+    for 0..host.len |index| {
+        if unsafe ptr_from_int<ptr<const u8>>(host.data + cast<usize>(index)).* == 0 {
+            return KIZU_ERR_STD_NET_ERROR_INVALID_ADDRESS;
+        }
+    }
+    let resolved = net_resolve(host, port, passive, 2);
+    if resolved.error != 0 {
+        return resolved.error;
+    }
+    let list = cast<usize>(resolved.value);
+    defer unsafe freeaddrinfo(list);
+    var entry = list;
+    while entry != 0 {
+        let info = unsafe ptr_from_int<ptr<const NetAddrInfo>>(entry).*;
+        if (info.family == 2 and info.length >= 16) or (info.family == cast<i32>(net_ipv6) and info.length >= 28) {
+            return net_udp_store_address(info.address, output);
+        }
+        entry = info.next;
+    }
+    return KIZU_ERR_STD_NET_ERROR_ADDRESS_NOT_FOUND;
+}
+
+fn net_udp_open(io: usize, input: RuntimeSlice) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    var storage = [28]u8{};
+    let bytes = storage.as_mut_bytes();
+    let length = net_udp_sockaddr(input, var bytes);
+    if length == 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_INVALID_ADDRESS);
+    }
+    let fd = net_socket(cast<i32>(bytes[cast<i64>(net_family_offset)]), 2, 0);
+    if fd < 0 {
+        return net_error(net_failure());
+    }
+    var failure = net_udp_configure(fd);
+    if failure == 0 {
+        let address = unsafe int_from_ptr<usize>(ptr_of(bytes));
+        if net_bind(fd, address, length) != 0 {
+            failure = net_failure();
+        }
+    }
+    if failure != 0 {
+        net_close(fd);
+        return net_error(failure);
+    }
+    return net_ok(fd);
+}
+
+fn net_udp_local(io: usize, fd: i64, output: RuntimeSlice) -> i64 {
+    if io == io_failing {
+        return KIZU_ERR_STD_NET_ERROR_IO_FAILING;
+    }
+    var storage = [128]u8{};
+    let bytes = storage.as_mut_bytes();
+    let address = unsafe int_from_ptr<usize>(mut_ptr_of(bytes));
+    if net_local_address(fd, address) != 0 {
+        return net_failure();
+    }
+    return net_udp_store_address(address, output);
+}
+
+fn net_udp_dont_fragment(io: usize, fd: i64, ipv6: bool, enabled: bool) -> i64 {
+    if io == io_failing {
+        return KIZU_ERR_STD_NET_ERROR_IO_FAILING;
+    }
+    let level = if ipv6 { cast<i32>(41) } else { cast<i32>(0) };
+    let option = if ipv6 { net_ipv6_df_option } else { net_ipv4_df_option };
+    let value = if !enabled { cast<i32>(0) } else if ipv6 { cast<i32>(1) } else { net_ipv4_df_enabled };
+    if net_option_result(fd, level, option, value) != 0 {
+        return net_failure();
+    }
+    return 0;
+}
+
+fn net_udp_receive(io: usize, fd: i64, buffer: RuntimeSlice, peer: RuntimeSlice, timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    var storage = [128]u8{};
+    let bytes = storage.as_mut_bytes();
+    let address = unsafe int_from_ptr<usize>(mut_ptr_of(bytes));
+    let deadline = net_deadline(timeout);
+    while true {
+        let count = net_udp_recv(fd, buffer, address);
+        if count == net_udp_truncated {
+            return net_error(KIZU_ERR_STD_NET_ERROR_DATAGRAM_TOO_LARGE);
+        }
+        if count >= 0 {
+            let failure = net_udp_store_address(address, peer);
+            return if failure == 0 { net_ok(count) } else { net_error(failure) };
+        }
+        let code = errno_value();
+        if code == 4 {
+            continue;
+        }
+        if !net_would_block(code) {
+            return net_error(kizu_net_errno_failure(code));
+        }
+        if timeout == 0 {
+            return net_ok(0 - 1);
+        }
+        let waited = net_wait(io, fd, net_poll_read, deadline);
+        if waited != 0 {
+            return net_error(waited);
+        }
+    }
+    return net_error(KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED);
+}
+
+fn net_udp_transmit(io: usize, fd: i64, buffer: RuntimeSlice, peer: RuntimeSlice, timeout: i64) -> NetResult {
+    if io == io_failing {
+        return net_error(KIZU_ERR_STD_NET_ERROR_IO_FAILING);
+    }
+    if buffer.len > net_udp_max_message {
+        return net_error(KIZU_ERR_STD_NET_ERROR_DATAGRAM_TOO_LARGE);
+    }
+    var storage = [28]u8{};
+    let bytes = storage.as_mut_bytes();
+    let length = net_udp_sockaddr(peer, var bytes);
+    if length == 0 {
+        return net_error(KIZU_ERR_STD_NET_ERROR_INVALID_ADDRESS);
+    }
+    let address = unsafe int_from_ptr<usize>(ptr_of(bytes));
+    let deadline = net_deadline(timeout);
+    while true {
+        let count = net_udp_send(fd, buffer, address, length);
+        if count >= 0 {
+            return if count == buffer.len { net_ok(1) } else { net_error(KIZU_ERR_STD_NET_ERROR_WRITE_FAILED) };
+        }
+        let code = errno_value();
+        if code == 4 {
+            continue;
+        }
+        if !net_would_block(code) {
+            return net_error(kizu_net_errno_failure(code));
+        }
+        if timeout == 0 {
+            return net_ok(0);
+        }
+        let waited = net_wait(io, fd, net_poll_write, deadline);
+        if waited != 0 {
+            return net_error(waited);
+        }
+    }
+    return net_error(KIZU_ERR_STD_NET_ERROR_OPERATION_FAILED);
+}
+
+export "c" fn std__internal__builtin__net_udp_resolve(out: ptr<i64>, io: usize, host: ptr<const RuntimeSlice>, port: i64, passive: i64, address: ptr<const RuntimeSlice>) -> void {
+    unsafe out.* = net_udp_resolve(io, unsafe host.*, port, passive != 0, unsafe address.*);
+}
+
+export "c" fn std__internal__builtin__net_udp_bind(out: ptr<NetResult>, io: usize, address: ptr<const RuntimeSlice>) -> void {
+    unsafe out.* = net_udp_open(io, unsafe address.*);
+}
+
+export "c" fn std__internal__builtin__net_udp_local(out: ptr<i64>, io: usize, fd: i64, address: ptr<const RuntimeSlice>) -> void {
+    unsafe out.* = net_udp_local(io, fd, unsafe address.*);
+}
+
+export "c" fn std__internal__builtin__net_udp_dont_fragment(out: ptr<i64>, io: usize, fd: i64, ipv6: i64, enabled: i64) -> void {
+    unsafe out.* = net_udp_dont_fragment(io, fd, ipv6 != 0, enabled != 0);
+}
+
+export "c" fn std__internal__builtin__net_udp_recv(out: ptr<NetResult>, io: usize, fd: i64, bytes: ptr<const RuntimeSlice>, peer: ptr<const RuntimeSlice>, timeout: i64) -> void {
+    unsafe out.* = net_udp_receive(io, fd, unsafe bytes.*, unsafe peer.*, timeout);
+}
+
+export "c" fn std__internal__builtin__net_udp_send(out: ptr<NetResult>, io: usize, fd: i64, bytes: ptr<const RuntimeSlice>, peer: ptr<const RuntimeSlice>, timeout: i64) -> void {
+    unsafe out.* = net_udp_transmit(io, fd, unsafe bytes.*, unsafe peer.*, timeout);
+}
+
+export "c" fn std__internal__builtin__net_udp_close(out: ptr<i64>, io: usize, fd: i64) -> void {
+    let result = net_close_result(fd);
+    unsafe out.* = if io == io_failing { KIZU_ERR_STD_NET_ERROR_IO_FAILING } else if result != 0 { net_failure() } else { 0 };
+}

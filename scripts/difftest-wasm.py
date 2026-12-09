@@ -355,6 +355,28 @@ def verify_pointer_ranges(kizu, work, env):
     return True
 
 
+def verify_udp_capability(kizu, work, env):
+    source = work / "udp_bind.kizu"
+    source.write_text(
+        'import std::io;\n'
+        'import std::net;\n'
+        'fn main() -> net::Error!void {\n'
+        '    let handle = io::blocking();\n'
+        '    let socket = try net::udp_bind(handle, "127.0.0.1:0");\n'
+        '    try socket.close(handle);\n'
+        '    return;\n'
+        '}\n'
+    )
+    for target in ("wasm32-wasi", "wasm32-browser"):
+        result = run([kizu, "build", "--target", target, "-o", work / "udp.wasm", source], env)
+        diagnostic = f"target {target} does not support std::net".encode()
+        if result.returncode == 0 or diagnostic not in result.stderr:
+            print(f"{target} did not reject UDP sockets: {result.stderr!r}", file=sys.stderr)
+            return False
+    print("UDP sockets: both Wasm targets reject the std::net capability")
+    return True
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("kizu", type=Path)
@@ -399,7 +421,7 @@ def main():
             print(f"WASI difftest: {label} match (native default, --opt, and -g)")
             return 0
 
-        for verify in (verify_wasi_stdio, verify_wasm_runtime, verify_integer_traps, verify_pointer_ranges):
+        for verify in (verify_wasi_stdio, verify_wasm_runtime, verify_integer_traps, verify_pointer_ranges, verify_udp_capability):
             if not verify(kizu, work, env):
                 return 1
 
@@ -410,6 +432,7 @@ def main():
             Path("compiler/tests/fixtures/wasm_codegen_w3b.kizu"),
             Path("examples/nullable_pointer_memory.kizu"),
             Path("examples/std_crypto_sha3.kizu"),
+            Path("lib/kizu/std/src/crypto/quic_test.kizu"),
             Path("examples/std_simd_lanes.kizu"),
             Path("examples/std_sync_atomics.kizu"),
         )
