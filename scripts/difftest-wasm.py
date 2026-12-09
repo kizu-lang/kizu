@@ -22,8 +22,6 @@ WASI_UNSUPPORTED = {
     b"std::coro",
     b"std::net",
     b"std::process::run",
-    b"std::process::spawn_output8_alloc",
-    b"std::process::spawn_wait8",
     b"std::thread",
     b"std::time::monotonic_millis",
     b"std::time::unix_millis",

@@ -64,6 +64,24 @@ def exercise(kizu, root):
            expected="test: 1 matched, 1 filtered out\nselected\ntest: ok")
     invoke("test", "--filter", "missing", tests,
            expected="test: 0 matched, 2 filtered out", error="no tests matched the filter")
+    argv_program = root / "argv.kizu"
+    argv_body = (
+        '    for 0..process::arg_count() |index| {\n'
+        '        print(try process::arg(index));\n'
+        '    }\n'
+    )
+    argv_program.write_text(
+        'import std::process;\nfn main() -> process::Error!void {\n' + argv_body + '    return;\n}\n',
+        encoding="utf-8",
+    )
+    child_args = [*(f"a{index}" for index in range(1, 11)), "", "two words", 'a"b', "end"]
+    expected_args = "\n".join(child_args)
+    invoke("run", argv_program, "--", *child_args, expected=expected_args)
+    invoke("run", argv_program, "--", *child_args, expected=expected_args)
+
+    argv_tests = root / "argv_tests.kizu"
+    argv_tests.write_text('import std::process;\ntest "forward arguments" {\n' + argv_body + '    return;\n}\n', encoding="utf-8")
+    invoke("test", argv_tests, "--", *child_args, expected=expected_args + "\ntest: ok")
     print("CLI: ok")
 
 
