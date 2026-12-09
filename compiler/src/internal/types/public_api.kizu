@@ -1,11 +1,12 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::project;
 import compiler::internal::typ;
 import std::array;
 import std::mem;
 import std::string;
 
-struct PrivateTypeNames {
+pub struct PrivateTypeNames {
     values: array::Array<string::String>, found: ?i64,
     skip: array::Array<string::String>,
 }
@@ -29,14 +30,11 @@ union PublicAPIIssue {
 
 fn (self: Checker) check_public_api(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
     var private_names = collect_private_type_names(var r, tree, program);
+    var method_private_names = collect_method_private_type_names(var r, tree, private_names, program);
     var index = 0;
     while program.declarations.get(index) |declaration| {
         let issue = match tree.declarations.at(declaration.node) {
-            Function(value) => if value.signature.public {
-                check_public_signature(var r, tree, value.signature, var private_names)
-            } else {
-                no_public_api_issue()
-            },
+            Function(value) => check_public_function(var r, tree, value, var private_names, var method_private_names),
             Struct(value) => check_public_struct_fields(tree, value, var private_names),
             Union(value) => check_public_union_variants(tree, value, var private_names),
             Type(value) => if value.public {
@@ -47,8 +45,17 @@ fn (self: Checker) check_public_api(var r: mem::Region, tree: ast::Ast, program:
             _ => no_public_api_issue(),
         };
         if issue |failure| {
-            let value = self.public_api_diagnostic(var r, tree, private_names, failure);
-            return locate_decl(tree, move value, declaration);
+            match tree.declarations.at(declaration.node) {
+                Function(value) => {
+                    if value.signature.receiver {
+                        let problem = self.public_api_diagnostic(var r, tree, method_private_names, failure);
+                        return locate_decl(tree, move problem, declaration);
+                    }
+                },
+                _ => {},
+            }
+            let problem = self.public_api_diagnostic(var r, tree, private_names, failure);
+            return locate_decl(tree, move problem, declaration);
         }
         index = index + 1;
     }
@@ -59,9 +66,24 @@ fn no_public_api_issue() -> ?PublicAPIIssue {
     return null;
 }
 
+fn check_public_function(var r: mem::Region, tree: ast::Ast, declaration: ast::FunctionDecl, var private_names: PrivateTypeNames, var method_private_names: PrivateTypeNames) -> ?PublicAPIIssue {
+    if !declaration.signature.public {
+        return null;
+    }
+    if declaration.signature.receiver {
+        let module = tree.texts.at(declaration.module.node);
+        let path = module.as_bytes();
+        if project::internal_module(path).internal {
+            return null;
+        }
+        return check_public_signature(var r, tree, declaration.signature, var method_private_names);
+    }
+    return check_public_signature(var r, tree, declaration.signature, var private_names);
+}
+
 fn check_public_signature(var r: mem::Region, tree: ast::Ast, signature: ast::FunctionSignature, var private_names: PrivateTypeNames) -> ?PublicAPIIssue {
     private_names.set_type_params(var r, tree, signature);
-    var index = 0;
+    var index = if signature.receiver { 1 } else { 0 };
     while signature.params.at(index) |parameter| {
         if reject_private_type(tree.types, parameter.type_name, var private_names, PublicAPIContext::FunctionParameter(signature.name)) |issue| {
             return issue;
@@ -149,6 +171,36 @@ fn collect_private_type_names(var r: mem::Region, tree: ast::Ast, program: ast::
     return move names;
 }
 
+fn collect_method_private_type_names(var r: mem::Region, tree: ast::Ast, private_names: PrivateTypeNames, program: ast::Program) -> PrivateTypeNames {
+    var names = PrivateTypeNames {
+        values: array::new<string::String>(var r), found: null,
+        skip: array::new<string::String>(var r)
+    };
+    var index = 0;
+    while private_names.values.at(index) |name| {
+        let bytes = name.as_bytes();
+        let copied = string::from_bytes(var r, bytes);
+        names.values.push(var r, move copied);
+        index = index + 1;
+    }
+    index = 0;
+    while program.declarations.get(index) |declaration| {
+        index = index + 1;
+        if declared_type_name(tree.declarations.at(declaration.node)) |name| {
+            let text = tree.texts.at(name.node);
+            let qualified = text.as_bytes();
+            if user_module_end(qualified) |end| {
+                if project::internal_module(qualified[0..end]).internal {
+                    let copied = string::from_bytes(var r, qualified);
+                    names.values.push(var r, move copied);
+                }
+            }
+        }
+    }
+    sort_strings_in(var names.values);
+    return move names;
+}
+
 fn (var self: PrivateTypeNames) set_type_params(var r: mem::Region, tree: ast::Ast, signature: ast::FunctionSignature) -> void {
     self.skip = array::new<string::String>(var r);
     var index = 0;
@@ -183,7 +235,7 @@ fn (var self: PrivateTypeNames) find(table: typ::Table, value: typ::Type) -> ?i6
     return self.found;
 }
 
-fn (var self: PrivateTypeNames) visit(value: typ::Node) -> void {
+pub fn (var self: PrivateTypeNames) visit(value: typ::Node) -> void {
     if self.found |_| {
         return;
     }

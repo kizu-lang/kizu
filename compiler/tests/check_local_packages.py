@@ -128,6 +128,74 @@ test "root test" { testing::expect(dsu::value() == 42); }
     invoke("build", "--target", "native", "--package", alias, source, "-o", exe)
     executable(exe, "7")
 
+    write(acl / "src/methods/model.kizu", """import std::string;
+pub struct Value { pub count: i64 }
+fn (self: Value) hidden() -> i64 { return self.count; }
+pub enum Tag { A }
+fn (self: Tag) hidden() -> i64 { return 1; }
+pub union Choice { A(i64) }
+fn (self: Choice) hidden() -> i64 { return 1; }
+pub type Port = i64 where 1..;
+fn (self: Port) hidden() -> i64 { return self.get(); }
+pub struct Item<T> { pub value: T }
+fn (self: Item<T>) hidden<T>() -> T { return self.value; }
+pub struct Owned { pub value: string::String }
+fn (move self: Owned) deinit(allocator: Allocator) -> void {
+    self.value.deinit(allocator);
+}
+""")
+    for name, type_name, call in [
+        ("hidden", "Value", "value.hidden()"),
+        ("hidden", "Tag", "value.hidden()"),
+        ("hidden", "Choice", "value.hidden()"),
+        ("hidden", "Port", "value.hidden()"),
+        ("hidden", "Item<i64>", "value.hidden()"),
+        ("hidden", "Item<i64>", "value.hidden<i64>()"),
+        ("deinit", "Owned", "defer value.deinit(allocator)"),
+    ]:
+        write(source, f"""import acl::methods;
+fn probe(value: methods::{type_name}, allocator: Allocator) {{ {call}; }}
+""")
+        owner = type_name.split("<", 1)[0]
+        invoke("check", "--package", acl, source,
+               error=f"method `{name}` on `acl::methods::{owner}` is private")
+
+    write(source, """import acl::methods;
+import std::array;
+fn probe(move values: array::Array<methods::Owned>, allocator: Allocator) {
+    values.deinit(allocator);
+}
+""")
+    invoke("check", "--package", acl, source,
+           error="method `deinit` on `acl::methods::Owned` is private")
+
+    write(source, """import acl::methods;
+import std::mem;
+fn probe(move value: methods::Owned, allocator: Allocator) -> mem::Error!void {
+    let boxed = try mem::box<methods::Owned>(allocator, move value);
+    mem::leak<mem::Box<methods::Owned>>(move boxed);
+}
+""")
+    invoke("check", "--package", acl, source,
+           error="method `deinit` on `acl::methods::Owned` is private")
+
+    write(acl / "src/internal/value.kizu", """pub struct Value { pub number: i64 }
+pub fn (self: Value) number() -> i64 { return self.number; }
+pub fn value() -> i64 { return Value { number: 1 }.number(); }
+""")
+    write(acl / "src/methods/api.kizu", """import acl::internal;
+pub fn (self: Value) leak(value: internal::Value) -> void {}
+""")
+    write(source, """import acl::methods;
+fn main() { let value = methods::Value { count: 1 }; }
+""")
+    invoke("check", "--package", acl, source, error="exposes private type `acl::internal::Value`")
+    write(acl / "src/methods/api.kizu", """struct Hidden {}
+pub fn (self: Value) leak() -> Hidden { return Hidden {}; }
+""")
+    invoke("check", "--package", acl, source, error="exposes private type `acl::methods::Hidden`")
+    (acl / "src/methods/api.kizu").unlink()
+
     write(source, "import acl::internal;\nfn main() { print(internal::value()); }\n")
     invoke("check", source, mode=lazy_env, error="is internal to `acl`")
     invoke("check", "--package", acl, source, error="is internal to `acl`")
