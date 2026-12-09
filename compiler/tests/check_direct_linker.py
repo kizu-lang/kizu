@@ -88,8 +88,6 @@ OS_RUNTIME_SYMBOLS = {
     "std__internal__builtin__process_pipe_read",
     "std__internal__builtin__process_pipe_write_all",
     "std__internal__builtin__process_pipe_write_some",
-    "std__internal__builtin__process_spawn_output8",
-    "std__internal__builtin__process_spawn_wait8",
     "std__internal__builtin__process_unix_millis",
     "std__internal__builtin__test_seed",
     "std__internal__builtin__test_seed_set",

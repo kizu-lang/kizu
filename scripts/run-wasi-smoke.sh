@@ -297,9 +297,7 @@ run_failure "arena_handle_from_another_instance" \
   "runtime error: invalid arena handle" \
   "1
 2"
-run_failure "std_map_owner_value_overwrite" \
-  "examples/std_map_owner_value_overwrite.kizu" \
-  "runtime error: std::map::Map: insert would drop the owner value already stored for this key"
+run_example "std_map_owner_value_overwrite" "examples/std_map_owner_value_overwrite.kizu" "alice"
 run_failure "testing_fail" \
   "examples/negative/std_testing_run_fail.kizu" \
   "runtime error: custom failure"
