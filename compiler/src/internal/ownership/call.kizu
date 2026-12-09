@@ -30,6 +30,17 @@ fn (var self: Engine) check_call(var r: mem::Region, var tree: ast::Ast, env: Sc
     }
     self.note_thread_call_storage(var r, tree, env, call);
     let result = out;
+    if self.wrapped_view_type(var r, result) {
+        let base = self.borrow_sources_buf.len();
+        var recognized = false;
+        let failed = self.wrapped_view_call_sources(var r, tree, env, call, var recognized);
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        if failed {
+            return true;
+        }
+    }
     let payload = self.names.optional_elem(var r, result) orelse result;
     if self.names.is_sync_guard(payload) {
         var bound = false;
@@ -69,7 +80,7 @@ fn (var self: Engine) check_borrow_optional_result(var r: mem::Region, var tree:
         index = index + 1;
         var borrowed_param = false;
         if self.lookup_name(env, target.name) |holder| {
-            borrowed_param = self.store.binding_borrowed_param(holder);
+            borrowed_param = self.param_rooted_binding(holder);
         }
         if !borrowed_param {
             return self.fail2(var r, tree, ast::zero_span(), "borrow error: returned %s must borrow a borrowed parameter, not local `%s`", Arg::Str(result), Arg::Str(target.name));
@@ -563,11 +574,25 @@ fn (var self: Engine) capability_carrying_type_seen(var r: mem::Region, type_nam
     return false;
 }
 
+fn (var self: Engine) wrapped_view_type(var r: mem::Region, type_name: Name) -> bool {
+    if !self.names.is_optional(type_name) and !self.names.has_top_level_bang(type_name) {
+        return false;
+    }
+    return self.names.is_view_type(self.view_carrier_payload(var r, type_name));
+}
+
 fn (var self: Engine) view_carrier_payload(var r: mem::Region, type_name: Name) -> Name {
-    let after = self.names.after_bang(var r, type_name);
-    var payload = after;
-    while self.names.openable_elem(var r, payload) |elem| {
-        payload = elem;
+    var payload = type_name;
+    while true {
+        if self.names.error_union_parts(var r, payload) |parts| {
+            payload = parts.success;
+            continue;
+        }
+        if self.names.openable_elem(var r, payload) |elem| {
+            payload = elem;
+            continue;
+        }
+        break;
     }
     return payload;
 }
@@ -676,10 +701,34 @@ fn (var self: Engine) borrow_class_view_roots(var r: mem::Region, tree: ast::Ast
             }
             return self.borrow_class_view_roots(var r, tree, env, index.target);
         },
+        Cast(cast) => {
+            let written = self.names.intern_type(var r, tree, cast.target_type);
+            let target = self.substitute_ownership_type(var r, written);
+            if self.wrapped_view_type(var r, target) {
+                self.borrow_class_view_roots(var r, tree, env, cast.value);
+            }
+            return;
+        },
+        Call(call) => {
+            let copied = call;
+            let base = self.borrow_sources_buf.len();
+            var recognized = false;
+            if self.wrapped_view_call_sources(var r, tree, env, copied, var recognized) {
+                self.clear_failure(var r);
+            }
+            while self.borrow_sources_buf.len() > base {
+                let source = self.borrow_sources_buf.pop_or_panic();
+                merge_view_root(var r, var self.view_roots_buf, source.target);
+            }
+            return;
+        },
+        CatchGuard(guard) => return self.borrow_class_view_roots(var r, tree, env, guard.condition),
+        OrelseGuard(guard) => return self.borrow_class_view_roots(var r, tree, env, guard.condition),
         Binary(binary) => {
             if !text_equals(tree, binary.operator, "orelse") and !text_equals(tree, binary.operator, "catch") {
                 return;
             }
+            self.borrow_class_view_roots(var r, tree, env, binary.left);
             return self.borrow_class_view_roots(var r, tree, env, binary.right);
         },
         If(statement) => {
@@ -717,7 +766,7 @@ fn (var self: Engine) place_view_roots(var r: mem::Region, tree: ast::Ast, env: 
     if !is_empty(direct.path) {
         type_name = self.field_path_type(type_name, direct.path) orelse return;
     }
-    if !self.names.is_view_type(type_name) {
+    if !self.names.is_view_type(type_name) and !self.wrapped_view_type(var r, type_name) {
         return;
     }
     return merge_view_root(var r, var self.view_roots_buf, root);
