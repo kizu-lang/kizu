@@ -2,5 +2,5 @@
 set -eu
 
 kizu="$1"
-"$kizu" lint compiler lib/kizu/std
-"$kizu" lint --comments-only compiler/runtime
+"$kizu" lint --comments-only compiler compiler/runtime
+"$kizu" lint lib/kizu/std

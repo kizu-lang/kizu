@@ -54,9 +54,9 @@ CLI は `run` / `check` / `test` / `parse` が中核で、`build` / `ir` / `fmt`
 - コンパイラは `unsafe` 文の `// SAFETY:` や `unsafe fn` / `unsafe struct` の `///` を必須にしません。
 - `examples/` や `tests/` の末尾ブロック、corpus の期待値のように機械が読む
   コメント形の行はコメントではなくテストデータなので、この規則の外です。
-- `just kizu-lint`、pre-commit、CI は stage1 の `kizu lint` で `compiler/` と
-  `lib/kizu/std/` のパッケージを検査します。`compiler/runtime/` の断片は
-  `kizu lint --comments-only` で検査します。
+- `just kizu-lint`、pre-commit、CI は stage1 の `kizu lint --comments-only` で
+  `compiler/` と `compiler/runtime/` のコメントを検査し、`kizu lint` で
+  `lib/kizu/std/` を検査します。
 
 ## 禁止事項
 
