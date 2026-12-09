@@ -12,6 +12,7 @@ pub struct PrivateTypeNames {
 }
 
 union PublicAPIContext {
+    Constant(ast::Text),
     FunctionParameter(ast::Text),
     FunctionReturn(ast::Text),
     TypeBase(ast::Text),
@@ -29,8 +30,8 @@ union PublicAPIIssue {
 }
 
 fn (self: Checker) check_public_api(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
-    var private_names = collect_private_type_names(var r, tree, program);
-    var method_private_names = collect_method_private_type_names(var r, tree, private_names, program);
+    var private_names = collect_private_type_names(var r, tree, program, false);
+    var method_private_names = collect_private_type_names(var r, tree, program, true);
     var index = 0;
     while program.declarations.get(index) |declaration| {
         let issue = match tree.declarations.at(declaration.node) {
@@ -143,11 +144,8 @@ fn reject_private_type(table: typ::Table, type_name: typ::Type, var private_name
     return null;
 }
 
-fn collect_private_type_names(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> PrivateTypeNames {
-    var names = PrivateTypeNames {
-        values: array::new<string::String>(var r), found: null,
-        skip: array::new<string::String>(var r)
-    };
+fn collect_private_type_names(var r: mem::Region, tree: ast::Ast, program: ast::Program, include_internal: bool) -> PrivateTypeNames {
+    var names = empty_private_type_names(var r);
     var index = 0;
     while program.declarations.get(index) |declaration| {
         let node = tree.declarations.at(declaration.node);
@@ -159,43 +157,14 @@ fn collect_private_type_names(var r: mem::Region, tree: ast::Ast, program: ast::
             Union(value) => !value.public,
             _ => false,
         };
-        if private {
-            if declared_type_name(node) |name| {
-                let copied = copy_tree_text_in(var r, tree, name);
+        if declared_type_name(node) |name| {
+            let bytes = semantic_text(tree, name);
+            if private or (include_internal and internal_type_path(bytes)) {
+                let copied = string::from_bytes(var r, bytes);
                 names.values.push(var r, move copied);
             }
         }
         index = index + 1;
-    }
-    sort_strings_in(var names.values);
-    return move names;
-}
-
-fn collect_method_private_type_names(var r: mem::Region, tree: ast::Ast, private_names: PrivateTypeNames, program: ast::Program) -> PrivateTypeNames {
-    var names = PrivateTypeNames {
-        values: array::new<string::String>(var r), found: null,
-        skip: array::new<string::String>(var r)
-    };
-    var index = 0;
-    while private_names.values.at(index) |name| {
-        let bytes = name.as_bytes();
-        let copied = string::from_bytes(var r, bytes);
-        names.values.push(var r, move copied);
-        index = index + 1;
-    }
-    index = 0;
-    while program.declarations.get(index) |declaration| {
-        index = index + 1;
-        if declared_type_name(tree.declarations.at(declaration.node)) |name| {
-            let text = tree.texts.at(name.node);
-            let qualified = text.as_bytes();
-            if user_module_end(qualified) |end| {
-                if project::internal_module(qualified[0..end]).internal {
-                    let copied = string::from_bytes(var r, qualified);
-                    names.values.push(var r, move copied);
-                }
-            }
-        }
     }
     sort_strings_in(var names.values);
     return move names;
@@ -314,6 +283,11 @@ fn (self: Checker) public_api_diagnostic(var r: mem::Region, tree: ast::Ast, pri
         PrivateExposure(exposure) => {
             message.append_bytes(var r, "public ");
             match exposure.context {
+                Constant(name) => {
+                    message.append_bytes(var r, "const `");
+                    append_collection_text(var r, var message, tree, name);
+                    message.append_byte(var r, '`');
+                },
                 FunctionParameter(name) => {
                     append_function_name(var r, var message, tree, name);
                     message.append_bytes(var r, " parameter");
@@ -368,4 +342,55 @@ fn (self: Checker) public_api_diagnostic(var r: mem::Region, tree: ast::Ast, pri
         },
     }
     return move value;
+}
+
+fn internal_type_path(name: []u8) -> bool {
+    let end = user_module_end(name) orelse return false;
+    return project::internal_module(name[0..end]).internal;
+}
+
+fn (var self: Checker) check_const_declarations(var r: mem::Region, var tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
+    var private_names = empty_private_type_names(var r);
+    var collected = false;
+    var index = 0;
+    while program.declarations.get(index) |declaration| {
+        index = index + 1;
+        match tree.declarations.at(declaration.node) {
+            Const(value) => {
+                if !value.public {
+                    if value.declared |_| {} else {
+                        continue;
+                    }
+                }
+                let scope = self.scopes.new_scope(var r, null);
+                let name = value.name;
+                let public_api = value.public and !value.internal;
+                let initializer = value.value;
+                var got = empty_type();
+                if self.check_expr(var r, var tree, scope, initializer, var got) |problem| {
+                    return locate_decl(tree, move problem, declaration);
+                }
+                if public_api {
+                    if !collected {
+                        private_names = collect_private_type_names(var r, tree, program, true);
+                        collected = true;
+                    }
+                    let parsed = self.types.lookup(got) orelse continue;
+                    if reject_private_type(self.types.parsed, parsed, var private_names, PublicAPIContext::Constant(name)) |issue| {
+                        return locate_decl(tree, self.public_api_diagnostic(var r, tree, private_names, issue), declaration);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return null;
+}
+
+fn empty_private_type_names(var r: mem::Region) -> PrivateTypeNames {
+    return PrivateTypeNames {
+        values: array::new<string::String>(var r),
+        found: null,
+        skip: array::new<string::String>(var r)
+    };
 }

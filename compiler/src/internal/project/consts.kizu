@@ -16,6 +16,8 @@ enum ConstState {
 
 struct ConstEntry {
     file: arena::Handle<ModuleFile>,
+    declared: ?typ::Type,
+    public: bool,
     value: ast::Expression,
     span: ast::Span,
     state: ConstState,
@@ -37,7 +39,7 @@ fn (var self: Loader) collect_consts(
             position = position + 1;
             match tree.declarations.at(declaration.node) {
                 Const(value) => {
-                    if self.add_const(var r, tree, file, value.name, value.value, value.span) |failed| {
+                    if self.add_const(var r, tree, file, value) |failed| {
                         return move failed;
                     }
                 },
@@ -52,10 +54,11 @@ fn (var self: Loader) add_const(
     var r: mem::Region,
     tree: ast::Ast,
     file: arena::Handle<ModuleFile>,
-    name: ast::Text,
-    value: ast::Expression,
-    span: ast::Span
+    declaration: ast::ConstDecl
 ) -> ?diagnostic::Diagnostic {
+    let name = declaration.name;
+    let value = declaration.value;
+    let span = declaration.span;
     let key = self.const_key(var r, tree, file, name);
     let key_bytes = key.as_bytes();
     if self.consts.contains(key_bytes) or index_holds(self.functions, key) or index_holds(self.types, key) {
@@ -63,6 +66,8 @@ fn (var self: Loader) add_const(
     }
     if self.consts.put(var r, key_bytes, ConstEntry {
         file: file,
+        declared: declaration.declared,
+        public: declaration.public,
         value: value,
         span: span,
         state: ConstState::Pending,
@@ -159,7 +164,7 @@ fn (var self: Loader) qualify_const_ident(
     if tree.locate_names {
         tree.record_name_reference(var r, tree.text_span(node.name), key_bytes);
     }
-    return self.const_value(var r, var tree, key_bytes, node.name, node.span);
+    return self.const_value(var r, var tree, key_bytes, node.name, node.span, true);
 }
 
 fn (var self: Loader) const_value(
@@ -167,11 +172,12 @@ fn (var self: Loader) const_value(
     var tree: ast::Ast,
     key: []u8,
     name: ast::Text,
-    span: ast::Span
+    span: ast::Span,
+    used: bool
 ) -> Error!?ast::Expression {
     if self.consts.get(key) |found| {
         var entry = found;
-        entry.used = true;
+        entry.used = entry.used or used;
         match entry.state {
             Resolved => {
                 if self.consts.put(var r, key, entry) |_| {}
@@ -199,7 +205,16 @@ fn (var self: Loader) const_value(
         if self.consts.put(var r, key, entry) |_| {}
         let saved_has_consts = self.current_has_consts;
         self.current_has_consts = true;
-        let qualified_opt = try self.qualify_expr(var r, var tree, entry.file, entry.value);
+        var initializer = entry.value;
+        if entry.declared |target| {
+            initializer = tree.add_expression(var r, ast::ExpressionNode::Cast(ast::CastExpr {
+                contextual: true,
+                target_type: target,
+                value: entry.value,
+                keyword_span: entry.span
+            }));
+        }
+        let qualified_opt = try self.qualify_expr(var r, var tree, entry.file, initializer);
         self.current_has_consts = saved_has_consts;
         if qualified_opt |qualified| {
             entry.resolved = try default_typed(var r, var tree, qualified);
@@ -225,6 +240,7 @@ fn default_typed(var r: mem::Region, var tree: ast::Ast, value: ast::Expression)
     }
     let target_type = try tree.types.parse(var r, target);
     return tree.add_expression(var r, ast::ExpressionNode::Cast(ast::CastExpr {
+        contextual: false,
         target_type: target_type,
         value: value,
         keyword_span: ast::zero_span()
@@ -249,6 +265,8 @@ fn (self: Loader) is_const_form(
         Int(_) => return true,
         Float(_) => return true,
         String(_) => return true,
+        CString(_) => return true,
+        Null(_) => return true,
         Bool(_) => return true,
         Comptime(_) => return true,
         Ident(node) => return self.names_const(var r, tree, file, node.name),
@@ -304,7 +322,7 @@ fn (var self: Loader) const_integer(
     }
     let name_str = string::from_bytes(var r, name);
     let text = tree.add_text(var r, move name_str);
-    if try self.const_value(var r, var tree, key_bytes, text, span) |_| {} else {
+    if try self.const_value(var r, var tree, key_bytes, text, span, true) |_| {} else {
         if self.take_failure() |failed| {
             return ConstIntegerResult::Failed(move failed);
         }
@@ -522,7 +540,7 @@ fn (self: Loader) reject_unused_consts(var r: mem::Region, _tree: ast::Ast) -> ?
     while self.consts.key_at(index) |key| {
         index = index + 1;
         let entry = self.consts.get(key) orelse continue;
-        if entry.used {
+        if entry.used or entry.public {
             continue;
         }
         if self.std_signatures_only and self.module_is_std(entry.file) {
