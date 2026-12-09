@@ -151,11 +151,24 @@ def exercise(kizu, root, lib):
             configure(remote("geom", geom_url))
             invoke("check", app, error="requires a pinned sha256; run 'kizu fetch' to compute it")
             assert not requests
-            invoke("fetch", app, error=f'sha256 = "{geom}"')
-            assert not cached()
+            manifest_path = app / "kizu.toml"
+            original = manifest_path.read_bytes().replace(b"\r\n", b"\n")
+            original = original.replace(b"[dependencies.geom]\n", b"  [dependencies.geom] # preserve\n")
+            original = original.replace(b"\n", b"\r\n")
+            manifest_path.write_bytes(original)
+            invoke("fetch", app, output=f'Pinned geom sha256 = "{geom}"')
+            assert manifest_path.read_bytes() == original.replace(
+                b"# preserve\r\n", f'# preserve\r\nsha256 = "{geom}"\r\n'.encode()
+            )
+            invoke("check", app)
+            assert cached() == {geom, leaf}
+            shutil.rmtree(long_windows_path(packages))
+            requests.clear()
 
             configure(remote("geom", geom_url, "0" * 64))
+            original = manifest_path.read_bytes()
             invoke("fetch", app, error=f"expected {'0' * 64}, actual {geom}")
+            assert manifest_path.read_bytes() == original
             assert not cached()
 
             configure(remote("geom", base + "/downgrade.tar.gz", geom))
@@ -209,7 +222,19 @@ def exercise(kizu, root, lib):
             invoke("build", "--target", "native", app, "-o", exe, error="is not fetched; run 'kizu fetch'")
             invoke("lint", app, error="is not fetched; run 'kizu fetch'")
             assert requests == before
-            invoke("fetch", app)
+            if os.name == "nt":
+                store = ["certutil", "-user"]
+                subprocess.run([*store, "-addstore", "Root", str(ca)], check=True, capture_output=True)
+                env.pop("KIZU_CA_CERT")
+                env.pop("SSL_CERT_FILE", None)
+                try:
+                    invoke("fetch", app)
+                finally:
+                    thumbprint = hashlib.sha1(ssl.PEM_cert_to_DER_cert(ca.read_text())).hexdigest()
+                    subprocess.run([*store, "-delstore", "Root", thumbprint], check=True, capture_output=True)
+            else:
+                env["SSL_CERT_FILE"] = env.pop("KIZU_CA_CERT")
+                invoke("fetch", app)
             assert cached() == {geom, leaf}
             assert long_windows_path(packages / geom / long_path).read_text() == "PAX long name"
             assert long_windows_path(packages / leaf / long_path).read_text() == "GNU long name"

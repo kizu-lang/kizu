@@ -83,7 +83,7 @@ harness="$root/target/seed/harness/bin/harness"
 
 build_stage1() {
   mkdir -p "$(dirname "$stage1")"
-  set -- --target native --backend direct
+  set -- --target native
   if [ "$stage1_opt" = 1 ]; then
     set -- "$@" --opt
   fi
@@ -127,6 +127,7 @@ stage1_gates_lane() {
   "$stage1" test compiler/tests/harness
   "$harness" behavior "$stage1"
   "$harness" rebuild "$stage1"
+  python3 compiler/tests/check_cli.py "$stage1"
   python3 compiler/tests/check_local_packages.py "$stage1"
   python3 compiler/tests/check_competitive_examples.py "$stage1"
   "${KIZU_TEST_PYTHON:-python3}" compiler/tests/check_remote_packages.py "$stage1"
@@ -142,7 +143,7 @@ stage1_bootstrap_lane() {
   export TMPDIR="$lanes/stage1-bootstrap.tmp"
   mkdir -p "$TMPDIR"
   check_direct_bootstrap opt --opt
-  check_direct_bootstrap debug
+  check_direct_bootstrap debug -g
 }
 
 check_direct_bootstrap() {
@@ -151,7 +152,7 @@ check_direct_bootstrap() {
   direct_stage2="$root/target/seed/stage2-direct-$variant/bin/kizu"
   mkdir -p "$(dirname "$direct_stage2")"
   echo "direct $variant: stage2 build from stage1"
-  "$stage1" build --target native --backend direct "$@" -o "$direct_stage2" compiler
+  "$stage1" build --target native "$@" -o "$direct_stage2" compiler
   echo "direct $variant: stage3 build from stage2"
   "$harness" bootstrap "$direct_stage2" "$@"
   "$direct_stage2" test compiler

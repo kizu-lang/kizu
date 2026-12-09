@@ -150,7 +150,7 @@ def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt
             ("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])
         ):
             build = run(
-                [kizu, "build", "--target", "native", "--backend", "direct", *flags,
+                [kizu, "build", "--target", "native", *flags,
                  "-o", native, source],
                 build_env,
             )

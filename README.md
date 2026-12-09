@@ -84,10 +84,17 @@ just --list                  # List available recipes
 | `kizu lint` | Check source comment rules. |
 | `kizu lsp` | Start the language server. |
 | `kizu init` | Scaffold a package. |
+| `kizu fetch` | Fetch and pin remote package dependencies. |
 | `kizu cache status` / `kizu cache prune` | Inspect or clear the local build cache. |
 | `kizu version` | Print the compiler version. |
 
 See `kizu --help` for command usage and flags.
+
+Declare imported packages in `kizu.toml` or supply them explicitly with `--package`.
+A `[dependencies.name]` entry in the root manifest selects that dependency throughout
+the graph. Add a root entry to resolve conflicting transitive dependencies.
+`kizu fetch` verifies an existing SHA-256 pin or adds one after verifying the
+downloaded package.
 
 ## Design boundaries and project docs
 

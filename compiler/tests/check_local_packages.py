@@ -81,6 +81,18 @@ test "root test" { testing::expect(dsu::value() == 42); }
     for command in ("check", "lint", "fmt"):
         invoke(command, "--package", root / "missing", source, error="cannot resolve package directory")
     invoke("check", source, error="missing import `acl::dsu`")
+    invoke("check", source, mode=lazy_env, error="missing import `acl::dsu`")
+    invoke("check", "--lib-dir", lib, source, error="missing import `acl::dsu`")
+
+    alternative = root / "alternative_leaf"
+    package(alternative, "leaf")
+    write(alternative / "src/value.kizu", "pub fn value() -> i64 { return 7; }\n")
+    package(extra, "extra", leaf="../alternative_leaf")
+    invoke("check", app, error="pin leaf in the root kizu.toml under [dependencies.leaf]")
+    package(app, "app", acl=acl, extra="../extra", leaf="../alternative_leaf")
+    invoke("run", "--opt", app, output="15")
+    package(extra, "extra", leaf="../lib/leaf_alias")
+    package(app, "app", acl=acl, extra="../extra")
 
     protected = [acl, *acl.rglob("*")]
     before = {entry: entry.stat().st_mode for entry in protected}
@@ -89,8 +101,7 @@ test "root test" { testing::expect(dsu::value() == 42); }
             entry.chmod(entry.stat().st_mode & ~0o222)
         for options, mode in [
             (("--package", acl), {**judge_env, "KIZU_LIB_DIR": str(std_parent)}),
-            ((), judge_env),
-            (("--lib-dir", lib), env),
+            (("--lib-dir", lib, "--package", acl), env),
         ]:
             exe = root / "main"
             invoke("check", *options, source, mode=mode)
@@ -103,11 +114,11 @@ test "root test" { testing::expect(dsu::value() == 42); }
             entry.chmod(permissions)
 
     exe = root / "main"
-    invoke("build", "--target", "native", "--opt", source, "-o", exe, mode=lazy_env)
+    invoke("build", "--target", "native", "--opt", "--package", acl, source, "-o", exe, mode=lazy_env)
     write(lib / "leaf/src/value.kizu", "pub fn value() -> i64 { return 49; }\n")
-    invoke("build", "--target", "native", "--opt", source, "-o", exe, mode=lazy_env)
+    invoke("build", "--target", "native", "--opt", "--package", acl, source, "-o", exe, mode=lazy_env)
     executable(exe, "50")
-    invoke("run", source, mode=lazy_env, output="50")
+    invoke("run", "--package", acl, source, mode=lazy_env, output="50")
 
     other = root / "other_acl"
     package(other, "acl")
@@ -197,7 +208,6 @@ pub fn (self: Value) leak() -> Hidden { return Hidden {}; }
     (acl / "src/methods/api.kizu").unlink()
 
     write(source, "import acl::internal;\nfn main() { print(internal::value()); }\n")
-    invoke("check", source, mode=lazy_env, error="is internal to `acl`")
     invoke("check", "--package", acl, source, error="is internal to `acl`")
     write(app / "src/main.kizu", source.read_text())
     invoke("check", app, error="is internal to `acl`")
@@ -212,24 +222,19 @@ pub fn (self: Value) leak() -> Hidden { return Hidden {}; }
     package(acl, "acl", extra="../../extra")
     invoke("check", "--package", acl, source, error="acl -> extra -> acl")
     package(acl, "acl")
-    package(extra, "extra", leaf="../other_leaf")
-    package(root / "other_leaf", "leaf")
-    package(app, "app", acl="../lib/acl", extra="../extra", leaf="../lib/leaf")
-    invoke("check", app, error="conflicting directories for package `leaf`")
-
     write(root / "private.txt", "outside")
     write(acl / "src/dsu/main.kizu",
           'pub fn value() -> []u8 { return @embed_file("../../private.txt"); }\n')
     write(source, "import acl::dsu;\nfn main() { print(dsu::value()); }\n")
-    invoke("check", source, mode=lazy_env, error="outside its package")
+    invoke("check", "--package", acl, source, error="outside its package")
     (acl / "escape.txt").symlink_to(root / "private.txt")
     write(acl / "src/dsu/main.kizu",
           'pub fn value() -> []u8 { return @embed_file("escape.txt"); }\n')
-    invoke("check", source, mode=lazy_env, error="outside its package")
+    invoke("check", "--package", acl, source, error="outside its package")
     write(acl / "inside.txt", "inside")
     write(acl / "src/dsu/main.kizu",
           'pub fn value() -> []u8 { return @embed_file("inside.txt"); }\n')
-    invoke("run", source, mode=lazy_env, output="inside")
+    invoke("run", "--package", acl, source, output="inside")
     native = root / "linked"
     package(native, "linked", native_leaf="../native_leaf")
     native_leaf = root / "native_leaf"
