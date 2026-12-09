@@ -1,0 +1,447 @@
+pub enum PacketKind {
+    Initial,
+    ZeroRtt,
+    Handshake,
+    Retry,
+    VersionNegotiation,
+    UnsupportedVersion,
+    OneRtt,
+}
+
+pub struct PacketHeader {
+    pub kind: PacketKind,
+    pub version: u32,
+    pub dcid: ConnectionId,
+    pub scid: ConnectionId,
+    pub token_start: i64,
+    pub token_end: i64,
+    pub pn_offset: i64,
+    pub end: i64,
+}
+
+pub struct OpenedPacket {
+    pub number: VarInt,
+    pub length: i64,
+    pub spin: bool,
+    pub key_phase: bool,
+}
+
+pub struct PacketNumberSpace {
+    pub largest: ?std::quic::VarInt,
+    failures: u64,
+    seen: [4]u64,
+}
+
+pub fn packet_number_space() -> PacketNumberSpace {
+    return PacketNumberSpace { largest: null, failures: 0, seen: [4]u64{} };
+}
+
+pub fn reconstruct_packet_number(largest: ?std::quic::VarInt, truncated: u32, width: i64) -> Error!VarInt {
+    if width < 1 or width > 4 { return Error::InvalidPacket; }
+    let window = cast<u64>(1) << cast<u64>(8 * width);
+    let received = cast<u64>(truncated);
+    if received >= window { return Error::InvalidPacket; }
+    var expected: u64 = 0;
+    if largest |number| {
+        expected = cast<u64>(number) + 1;
+    }
+    let ceiling: u64 = 0x4000000000000000;
+    let half = window >> 1;
+    var candidate = (expected & ~(window - 1)) | received;
+    if candidate + half <= expected and candidate + window < ceiling {
+        candidate = candidate + window;
+    } else if candidate > expected + half and candidate >= window {
+        candidate = candidate - window;
+    }
+    return VarInt::try_from(candidate) orelse return Error::InvalidPacket;
+}
+
+fn (self: PacketNumberSpace) contains(pn: VarInt) -> bool {
+    if self.largest |largest| {
+        let value = cast<u64>(pn);
+        let high = cast<u64>(largest);
+        if value <= high {
+            let distance = high - value;
+            if distance >= 256 { return true; }
+            return self.saw_distance(distance);
+        }
+    }
+    return false;
+}
+
+fn (self: PacketNumberSpace) saw_distance(distance: u64) -> bool {
+    return (self.seen[cast<i64>(distance >> 6)] & (cast<u64>(1) << (distance & 63))) != 0;
+}
+
+fn (var self: PacketNumberSpace) record(pn: VarInt) -> void {
+    let value = cast<u64>(pn);
+    let previous = self.largest orelse pn;
+    let high = cast<u64>(previous);
+    if value > high {
+        let delta = value - high;
+        var next = [4]u64{};
+        if delta < 256 {
+            let words = cast<i64>(delta >> 6);
+            let bits = delta & 63;
+            for words..4 |index| {
+                let source = index - words;
+                next[index] = self.seen[source] << bits;
+                if bits != 0 and source > 0 {
+                    next[index] = next[index] | (self.seen[source - 1] >> (64 - bits));
+                }
+            }
+        }
+        self.seen = next;
+    }
+    let distance = if value > high { 0 } else { high - value };
+    let word = cast<i64>(distance >> 6);
+    self.seen[word] = self.seen[word] | (cast<u64>(1) << (distance & 63));
+    if self.largest == null or value > high {
+        self.largest = pn;
+    }
+    return;
+}
+
+pub fn decode_header(data: []u8) -> Error!PacketHeader {
+    return decode_header_with_cid_length(data, 8);
+}
+
+pub fn decode_header_with_cid_length(data: []u8, short_cid_length: CidLen) -> Error!PacketHeader {
+    let size = std::mem::len(data);
+    if size == 0 { return Error::Truncated; }
+    let first = data[0];
+    let empty = try connection_id("");
+    if (first & 128) == 0 {
+        let offset = 1 + cast<i64>(short_cid_length);
+        if size < offset { return Error::Truncated; }
+        if (first & 64) == 0 { return Error::InvalidPacket; }
+        let dcid = try connection_id(data[1..offset]);
+        return PacketHeader { kind: PacketKind::OneRtt, version: 1, dcid: dcid, scid: empty, token_start: 0, token_end: 0, pn_offset: offset, end: size };
+    }
+    if size < 7 { return Error::Truncated; }
+    let version = cast<u32>(read_be(data[1..5]));
+    let dcid_end = 6 + cast<i64>(data[5]);
+    if dcid_end >= size { return Error::Truncated; }
+    let scid_end = dcid_end + 1 + cast<i64>(data[dcid_end]);
+    if scid_end > size { return Error::Truncated; }
+    let dcid = try connection_id(data[6..dcid_end]);
+    let scid = try connection_id(data[dcid_end + 1..scid_end]);
+    var header = PacketHeader { kind: PacketKind::UnsupportedVersion, version: version, dcid: dcid, scid: scid, token_start: scid_end, token_end: scid_end, pn_offset: 0, end: size };
+    if version == 0 {
+        if size == scid_end or (size - scid_end) % 4 != 0 { return Error::InvalidPacket; }
+        header.kind = PacketKind::VersionNegotiation;
+        header.token_end = size;
+        return header;
+    }
+    if version != 1 { return header; }
+    if (first & 64) == 0 { return Error::InvalidPacket; }
+    let kind = first & 48;
+    var cursor = scid_end;
+    if kind == 48 {
+        if size - cursor <= 16 { return Error::Truncated; }
+        header.kind = PacketKind::Retry;
+        header.token_end = size - 16;
+        return header;
+    }
+    if kind == 0 {
+        header.kind = PacketKind::Initial;
+        let token = try decode_varint(data[cursor..size]);
+        cursor = cursor + token.length;
+        let length = cast<i64>(token.value);
+        if length > size - cursor { return Error::Truncated; }
+        header.token_start = cursor;
+        cursor = cursor + length;
+        header.token_end = cursor;
+    } else {
+        header.kind = if kind == 32 { PacketKind::Handshake } else { PacketKind::ZeroRtt };
+    }
+    let payload = try decode_varint(data[cursor..size]);
+    cursor = cursor + payload.length;
+    let length = cast<i64>(payload.value);
+    if length > size - cursor { return Error::Truncated; }
+    if length == 0 { return Error::InvalidPacket; }
+    header.pn_offset = cursor;
+    header.end = cursor + length;
+    return header;
+}
+
+/// Authenticates one packet. The input header bytes are restored before return.
+pub fn open_packet(keys: PacketKeys, var space: PacketNumberSpace, var packet: []u8, var output: []u8) -> Failure!?OpenedPacket {
+    return open_packet_with_cid_length(keys, 8, var space, var packet, var output);
+}
+
+pub fn open_packet_with_cid_length(keys: PacketKeys, cid_length: CidLen, var space: PacketNumberSpace, var packet: []u8, var output: []u8) -> Failure!?OpenedPacket {
+    let header = try remove_header_protection(keys, cid_length, space, packet) orelse return null;
+    return authenticate_packet(keys, header, var space, var packet, var output);
+}
+
+struct UnprotectedHeader {
+    number: VarInt,
+    offset: i64,
+    width: i64,
+    end: i64,
+    short: bool,
+    first: u8,
+    mask: [16]u8,
+}
+
+fn remove_header_protection(keys: PacketKeys, cid_length: CidLen, space: PacketNumberSpace, packet: []u8) -> Failure!?UnprotectedHeader {
+    let header = try decode_header_with_cid_length(packet, cid_length);
+    if header.kind != PacketKind::Initial and header.kind != PacketKind::Handshake and header.kind != PacketKind::OneRtt {
+        return null;
+    }
+    let offset = header.pn_offset;
+    if header.end - offset < 20 { return null; }
+    let mask = try keys.header_mask(packet[offset + 4..offset + 20]);
+    let short = header.kind == PacketKind::OneRtt;
+    let low_bits: u8 = if short { 31 } else { 15 };
+    let first = packet[0] ^ (mask[0] & low_bits);
+    let width = cast<i64>((first & 3) + 1);
+    var truncated: u32 = 0;
+    for 0..width |index| {
+        truncated = (truncated << 8) | cast<u32>(packet[offset + index] ^ mask[index + 1]);
+    }
+    let pn = try reconstruct_packet_number(space.largest, truncated, width);
+    if space.contains(pn) { return null; }
+    return UnprotectedHeader { number: pn, offset: offset, width: width, end: header.end, short: short, first: first, mask: mask };
+}
+
+fn authenticate_packet(keys: PacketKeys, header: UnprotectedHeader, var space: PacketNumberSpace, var packet: []u8, var output: []u8) -> Failure!?OpenedPacket {
+    let low_bits: u8 = if header.short { 31 } else { 15 };
+    apply_header_mask(var packet, header.offset, header.width, low_bits, header.mask);
+    defer apply_header_mask(var packet, header.offset, header.width, low_bits, header.mask);
+    let aad_end = header.offset + header.width;
+    let pn = header.number;
+    var length: i64 = 0;
+    if keys.open(pn, packet[0..aad_end], packet[aad_end..header.end], var output) |count| {
+        length = count;
+    } else |err| {
+        if err != std::crypto::Error::AuthenticationFailed { return err; }
+        space.failures = space.failures + 1;
+        let limit: u64 = if keys.suite == std::tls::CipherSuite::Aes128GcmSha256 { 4503599627370496 } else { 68719476736 };
+        if space.failures >= limit { return Error::AeadLimitReached; }
+        return null;
+    }
+    let reserved: u8 = if header.short { 24 } else { 12 };
+    if (header.first & reserved) != 0 { return Error::ProtocolViolation; }
+    space.record(pn);
+    return OpenedPacket { number: pn, length: length, spin: header.short and (header.first & 32) != 0, key_phase: header.short and (header.first & 4) != 0 };
+}
+
+fn apply_header_mask(var packet: []u8, offset: i64, width: i64, low_bits: u8, mask: [16]u8) -> void {
+    packet[0] = packet[0] ^ (mask[0] & low_bits);
+    for 0..width |index| {
+        packet[offset + index] = packet[offset + index] ^ mask[index + 1];
+    }
+    return;
+}
+
+pub struct PacketSpec {
+    pub kind: PacketKind,
+    pub dcid: ConnectionId,
+    pub scid: ConnectionId,
+    pub number: VarInt,
+    pub pn_width: i64,
+    pub spin: bool,
+    pub key_phase: bool,
+}
+
+/// Seals a protected packet at the start of out and returns its wire length.
+/// Long packets can be appended in the remaining space before a final short packet.
+pub fn seal_packet(keys: PacketKeys, spec: PacketSpec, token: []u8, plaintext: []u8, var out: []u8) -> Failure!i64 {
+    let width = spec.pn_width;
+    let size = std::mem::len(out);
+    let data_len = std::mem::len(plaintext);
+    if width < 1 or width > 4 or data_len > 65527 or data_len < 4 - width {
+        return Error::InvalidPacket;
+    }
+    let short = spec.kind == PacketKind::OneRtt;
+    var offset = 1 + cast<i64>(spec.dcid.len);
+    var first: u8 = 64 | cast<u8>(width - 1);
+    if short {
+        if size < offset { return Error::BufferTooSmall; }
+        copy_bytes(spec.dcid.as_slice(), var out[1..offset]);
+        if spec.spin { first = first | 32; }
+        if spec.key_phase { first = first | 4; }
+    } else {
+        if spec.kind != PacketKind::Initial and spec.kind != PacketKind::Handshake {
+            return Error::InvalidPacket;
+        }
+        first = first | 128;
+        if spec.kind == PacketKind::Handshake { first = first | 32; }
+        offset = try write_long_prefix(first, 1, spec.dcid, spec.scid, var out);
+        if spec.kind == PacketKind::Initial {
+            let length = std::mem::len(token);
+            let token_length = VarInt::try_from(cast<u64>(length)) orelse return Error::InvalidPacket;
+            offset = offset + try encode_varint(token_length, var out[offset..size]);
+            if length > size - offset { return Error::BufferTooSmall; }
+            copy_bytes(token, var out[offset..offset + length]);
+            offset = offset + length;
+        }
+        let encoded = VarInt::try_from(cast<u64>(width + data_len + 16)) orelse return Error::InvalidPacket;
+        offset = offset + try encode_varint(encoded, var out[offset..size]);
+    }
+    let aad_end = offset + width;
+    let end = aad_end + data_len + 16;
+    if end > size or end > 65527 { return Error::BufferTooSmall; }
+    out[0] = first;
+    write_be(cast<u64>(spec.number), var out[offset..aad_end]);
+    var associated = [65527]u8{};
+    let aad = associated.as_mut_bytes();
+    copy_bytes(out[0..aad_end], var aad[0..aad_end]);
+    let _ = try keys.seal(spec.number, aad[0..aad_end], plaintext, var out[aad_end..end]);
+    let mask = try keys.header_mask(out[offset + 4..offset + 20]);
+    apply_header_mask(var out, offset, width, if short { 31 } else { 15 }, mask);
+    return end;
+}
+
+fn write_long_prefix(first: u8, version: u32, dcid: ConnectionId, scid: ConnectionId, var out: []u8) -> Error!i64 {
+    let dcid_end = 6 + cast<i64>(dcid.len);
+    let end = dcid_end + 1 + cast<i64>(scid.len);
+    if std::mem::len(out) < end { return Error::BufferTooSmall; }
+    out[0] = first;
+    write_be(cast<u64>(version), var out[1..5]);
+    out[5] = cast<u8>(dcid.len);
+    copy_bytes(dcid.as_slice(), var out[6..dcid_end]);
+    out[dcid_end] = cast<u8>(scid.len);
+    copy_bytes(scid.as_slice(), var out[dcid_end + 1..end]);
+    return end;
+}
+
+pub fn encode_version_negotiation(dcid: ConnectionId, scid: ConnectionId, unused: u8, var out: []u8) -> Error!i64 {
+    let start = try write_long_prefix(unused | 128, 0, dcid, scid, var out);
+    if std::mem::len(out) - start < 4 { return Error::BufferTooSmall; }
+    write_be(1, var out[start..start + 4]);
+    return start + 4;
+}
+
+fn inspected_header(packet: []u8) -> ?PacketHeader {
+    return decode_header(packet) catch return null;
+}
+
+/// Selects the smallest packet number encoding that covers twice the distance
+/// to the largest packet the peer has acknowledged.
+pub fn packet_number_width(number: VarInt, largest_acked: ?std::quic::VarInt) -> Error!i64 {
+    let packet = cast<u64>(number);
+    var outstanding = packet + 1;
+    if largest_acked |acked| {
+        let largest = cast<u64>(acked);
+        if largest >= packet { return Error::InvalidPacket; }
+        outstanding = packet - largest;
+    }
+    if outstanding < 128 { return 1; }
+    if outstanding < 32768 { return 2; }
+    if outstanding < 8388608 { return 3; }
+    if outstanding < 2147483648 { return 4; }
+    return Error::InvalidPacket;
+}
+
+/// Tracks construction of one coalesced datagram in caller-owned storage.
+pub struct DatagramWriter {
+    limit: MaxUdpPayloadSize,
+    length: i64,
+    dcid: ConnectionId,
+    kinds: u8,
+}
+
+pub fn datagram_writer(limit: MaxUdpPayloadSize, dcid: ConnectionId) -> DatagramWriter {
+    return DatagramWriter { limit: limit, length: 0, dcid: dcid, kinds: 0 };
+}
+
+pub fn (self: DatagramWriter) len() -> i64 {
+    return self.length;
+}
+
+/// Appends a packet. Reuse the same output buffer for each append.
+pub fn (var self: DatagramWriter) append(keys: PacketKeys, spec: PacketSpec, token: []u8, plaintext: []u8, var out: []u8) -> Failure!void {
+    if (self.kinds & 4) != 0 or !self.dcid.equals(spec.dcid) {
+        return Error::InvalidPacket;
+    }
+    let bit: u8 = if spec.kind == PacketKind::Initial { 1 } else if spec.kind == PacketKind::Handshake { 2 } else { 4 };
+    if (self.kinds & bit) != 0 { return Error::InvalidPacket; }
+    let available = std::mem::len(out);
+    let limit = cast<i64>(self.limit);
+    let end = if available < limit { available } else { limit };
+    if end < self.length { return Error::BufferTooSmall; }
+    let size = try seal_packet(keys, spec, token, plaintext, var out[self.length..end]);
+    self.length = self.length + size;
+    self.kinds = self.kinds | bit;
+    return;
+}
+
+/// Receives 1-RTT packets, including reordered packets from the previous phase.
+pub struct ApplicationReadKeys {
+    current: PacketKeys,
+    next: PacketKeys,
+    previous: PacketKeys,
+    first: ?std::quic::VarInt,
+    phase: bool,
+    retained: bool,
+}
+
+pub fn application_read_keys(keys: PacketKeys) -> Failure!ApplicationReadKeys {
+    var phases = empty_application_keys();
+    phases.current = keys;
+    phases.next = try keys.next();
+    return phases;
+}
+
+fn empty_application_keys() -> ApplicationReadKeys {
+    return ApplicationReadKeys {
+        current: empty_keys(), next: empty_keys(), previous: empty_keys(),
+        first: null, phase: false, retained: false,
+    };
+}
+
+pub fn (self: ApplicationReadKeys) phase() -> bool {
+    return self.phase;
+}
+
+/// Discards the previous receive keys when their retention timer expires.
+pub fn (var self: ApplicationReadKeys) discard_previous() -> void {
+    self.previous.wipe();
+    self.retained = false;
+    return;
+}
+
+pub fn (var self: ApplicationReadKeys) wipe() -> void {
+    self.current.wipe();
+    self.next.wipe();
+    self.discard_previous();
+    self.phase = false;
+    self.first = null;
+    return;
+}
+
+/// Decrypts one 1-RTT packet and advances the key phase only after authentication.
+pub fn (var self: ApplicationReadKeys) open(confirmed: bool, cid_length: CidLen, var space: PacketNumberSpace, var packet: []u8, var out: []u8) -> Failure!?OpenedPacket {
+    let header = try remove_header_protection(self.current, cid_length, space, packet) orelse return null;
+    if !header.short { return Error::InvalidPacket; }
+    let phase = (header.first & 4) != 0;
+    if phase == self.phase {
+        let opened = try authenticate_packet(self.current, header, var space, var packet, var out) orelse return null;
+        if opened.number < (self.first orelse VarInt::MAX) or self.first == null {
+            self.first = opened.number;
+        }
+        return opened;
+    }
+    if !confirmed { return null; }
+    let first = self.first orelse VarInt::MIN;
+    if self.retained and header.number < first {
+        return authenticate_packet(self.previous, header, var space, var packet, var out);
+    }
+    if space.largest |largest| {
+        if header.number <= largest { return null; }
+    }
+    let opened = try authenticate_packet(self.next, header, var space, var packet, var out) orelse return null;
+    var future = try self.next.next();
+    defer future.wipe();
+    self.discard_previous();
+    self.previous = self.current;
+    self.retained = true;
+    self.current = self.next;
+    self.next = future;
+    self.phase = phase;
+    self.first = opened.number;
+    return opened;
+}

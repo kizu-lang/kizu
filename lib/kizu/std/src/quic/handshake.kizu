@@ -1,0 +1,724 @@
+pub error HandshakeFailure = Error or std::tls::Failure;
+
+pub enum HandshakeStatus {
+    Negotiating,
+    Complete,
+    Confirmed,
+    Closing,
+    Closed,
+}
+
+struct Epoch {
+    ready: bool,
+    read: PacketKeys,
+    write: PacketKeys,
+    numbers: PacketNumberSpace,
+    next_number: u64,
+    assembler: CryptoAssembler,
+    sent: i64,
+    ack: bool,
+    write_phase: bool,
+}
+
+pub resource struct Handshake {
+    tls: std::tls::HandshakeEngine,
+    role: std::tls::Role,
+    status: HandshakeStatus,
+    initial: Epoch,
+    handshake: Epoch,
+    application: Epoch,
+    application_read: ApplicationReadKeys,
+    initial_input: [16384]u8,
+    handshake_input: [65536]u8,
+    application_input: [16384]u8,
+    initial_output: std::string::String,
+    handshake_output: std::string::String,
+    local: ConnectionId,
+    peer: ConnectionId,
+    initial_dcid: ConnectionId,
+    original: ConnectionId,
+    retry: OptionalConnectionId,
+    token: [1200]u8,
+    token_length: i64,
+    address: AmplificationLimit,
+    local_params: TransportParameters,
+    remote_params: TransportParameters,
+    remote_params_known: bool,
+    close_code: ?std::quic::VarInt,
+    done_pending: bool,
+}
+
+pub fn default_group() -> std::tls::NamedGroup {
+    return std::tls::NamedGroup::X25519MLKEM768;
+}
+
+fn epoch(level: std::tls::EncryptionLevel) -> Epoch {
+    return Epoch { ready: false, read: empty_keys(), write: empty_keys(), numbers: packet_number_space(), next_number: 0, assembler: crypto_assembler(level), sent: 0, ack: false, write_phase: false };
+}
+
+fn (var self: Epoch) discard() -> void {
+    self.read.wipe();
+    self.write.wipe();
+    self.ready = false;
+    self.ack = false;
+    return;
+}
+
+fn new_handshake(
+    allocator: Allocator,
+    role: std::tls::Role,
+    group: std::tls::NamedGroup,
+    move entropy: std::tls::Entropy,
+    local: ConnectionId,
+    peer: ConnectionId,
+    initial_dcid: ConnectionId,
+    original: ConnectionId,
+    retry: ?std::quic::ConnectionId,
+    params: TransportParameters
+) -> HandshakeFailure!Handshake {
+    errdefer entropy.close();
+    if local.len != 8 or original.len < 8 {
+        return Error::InvalidConnectionId;
+    }
+    var initial = epoch(std::tls::EncryptionLevel::Initial);
+    let remote_role = if role == std::tls::Role::Client { std::tls::Role::Server } else { std::tls::Role::Client };
+    initial.read = try initial_keys(initial_dcid, remote_role);
+    initial.write = try initial_keys(initial_dcid, role);
+    initial.ready = true;
+    var local_params = params;
+    local_params.initial_source_connection_id = OptionalConnectionId::Present(local);
+    let retry_id = if retry |id| { OptionalConnectionId::Present(id) } else { OptionalConnectionId::Absent };
+    if role == std::tls::Role::Server {
+        local_params.original_destination_connection_id = OptionalConnectionId::Present(original);
+        local_params.retry_source_connection_id = retry_id;
+    }
+    return Handshake {
+        tls: std::tls::handshake_engine(allocator, role, std::tls::WireMode::Quic, group, move entropy),
+        role: role,
+        status: HandshakeStatus::Negotiating,
+        initial: initial,
+        handshake: epoch(std::tls::EncryptionLevel::Handshake),
+        application: epoch(std::tls::EncryptionLevel::Application),
+        application_read: empty_application_keys(),
+        initial_input: [16384]u8{},
+        handshake_input: [65536]u8{},
+        application_input: [16384]u8{},
+        initial_output: std::string::new_alloc(allocator),
+        handshake_output: std::string::new_alloc(allocator),
+        local: local,
+        peer: peer,
+        initial_dcid: initial_dcid,
+        original: original,
+        retry: retry_id,
+        token: [1200]u8{},
+        token_length: 0,
+        address: amplification_limit(role == std::tls::Role::Client or retry != null),
+        local_params: local_params,
+        remote_params: default_transport_parameters(),
+        remote_params_known: false,
+        close_code: null,
+        done_pending: false,
+    };
+}
+
+pub fn connect_handshake(
+    io: Io,
+    allocator: Allocator,
+    group: ?std::tls::NamedGroup,
+    move entropy: std::tls::Entropy,
+    local: ConnectionId,
+    original: ConnectionId,
+    params: TransportParameters,
+    host: []u8,
+    protocols: std::array::Array<std::string::String>
+) -> HandshakeFailure!Handshake {
+    var conn = try new_handshake(allocator, std::tls::Role::Client, group orelse default_group(), move entropy, local, original, original, original, null, params);
+    errdefer conn.deinit(allocator);
+    var params_wire = [256]u8{};
+    let size = try encode_transport_parameters(conn.local_params, std::tls::Role::Client, var params_wire.as_mut_bytes());
+    let wire = params_wire.as_bytes();
+    try conn.tls.start_client(io, allocator, host, protocols, wire[0..size]);
+    try conn.collect_output(allocator);
+    return move conn;
+}
+
+/// Creates server state for a client Initial. Feed the same datagram to receive.
+/// When Retry is required, authenticate the token before creating state.
+pub fn accept_handshake(
+    allocator: Allocator,
+    group: ?std::tls::NamedGroup,
+    move entropy: std::tls::Entropy,
+    local: ConnectionId,
+    params: TransportParameters,
+    datagram: []u8,
+    retry_secret: ?[16]u8,
+    address: PeerAddress,
+    now_ms: u64,
+    token_lifetime_ms: u64
+) -> HandshakeFailure!?Handshake {
+    if std::mem::len(datagram) < 1200 {
+        entropy.close();
+        return null;
+    }
+    let candidate = inspected_header(datagram);
+    if candidate |header| {
+        return accept_header(allocator, group orelse default_group(), move entropy, local, params, datagram, retry_secret, address, now_ms, token_lifetime_ms, header);
+    }
+    entropy.close();
+    return null;
+}
+
+fn accept_header(
+    allocator: Allocator, group: std::tls::NamedGroup, move entropy: std::tls::Entropy,
+    local: ConnectionId, params: TransportParameters, datagram: []u8, retry_secret: ?[16]u8,
+    address: PeerAddress, now_ms: u64, token_lifetime_ms: u64, header: PacketHeader
+) -> HandshakeFailure!?Handshake {
+    if header.kind != PacketKind::Initial or header.dcid.len < 8 {
+        entropy.close();
+        return null;
+    }
+    var original = header.dcid;
+    var retry: ?std::quic::ConnectionId = null;
+    if retry_secret |key| {
+        if open_retry_token(key, address, datagram[header.token_start..header.token_end], now_ms, token_lifetime_ms) |claims| {
+            if !claims.retry_dcid.equals(header.dcid) or !local.equals(header.dcid) {
+                entropy.close();
+                return null;
+            }
+            original = claims.original_dcid;
+            retry = claims.retry_dcid;
+        } else |_| {
+            entropy.close();
+            return null;
+        }
+    }
+    let conn = try new_handshake(allocator, std::tls::Role::Server, group, move entropy, local, header.scid, header.dcid, original, retry, params);
+    return move conn;
+}
+
+pub fn (move self: Handshake) deinit(allocator: Allocator) -> void {
+    var initial = self.initial;
+    var handshake = self.handshake;
+    var application = self.application;
+    var application_read = self.application_read;
+    initial.discard();
+    handshake.discard();
+    application.discard();
+    application_read.wipe();
+    self.tls.deinit(allocator);
+    self.initial_output.deinit(allocator);
+    self.handshake_output.deinit(allocator);
+    return;
+}
+
+pub fn (self: Handshake) status() -> HandshakeStatus {
+    return self.status;
+}
+
+pub fn (self: Handshake) close_code() -> ?std::quic::VarInt {
+    return self.close_code;
+}
+
+pub fn (self: Handshake) address_validated() -> bool {
+    return self.address.is_validated();
+}
+
+pub fn (self: Handshake) peer_transport_parameters() -> ?std::quic::TransportParameters {
+    if self.remote_params_known { return self.remote_params; }
+    return null;
+}
+
+fn (var self: Handshake) collect_output(allocator: Allocator) -> HandshakeFailure!void {
+    try self.tls.append_outbound(allocator, std::tls::EncryptionLevel::Initial, var self.initial_output);
+    try self.tls.append_outbound(allocator, std::tls::EncryptionLevel::Handshake, var self.handshake_output);
+    self.tls.clear_outbound();
+    if !self.handshake.ready and self.status == HandshakeStatus::Negotiating {
+        try install_epoch(self.tls, std::tls::EncryptionLevel::Handshake, var self.handshake);
+    }
+    if !self.application.ready {
+        try install_epoch(self.tls, std::tls::EncryptionLevel::Application, var self.application);
+        if self.application.ready {
+            self.application_read = try application_read_keys(self.application.read);
+            self.application.read.wipe();
+        }
+    }
+    return;
+}
+
+fn install_epoch(tls: std::tls::HandshakeEngine, level: std::tls::EncryptionLevel, var target: Epoch) -> Failure!void {
+    if tls.traffic_secrets(level) |value| {
+        var secrets = value;
+        defer std::crypto::wipe(var secrets.read.as_mut_bytes());
+        defer std::crypto::wipe(var secrets.write.as_mut_bytes());
+        target.read = try packet_keys(secrets.suite, secrets.read);
+        target.write = try packet_keys(secrets.suite, secrets.write);
+        target.ready = true;
+    }
+    return;
+}
+
+fn (var self: Handshake) receive_retry(header: PacketHeader, packet: []u8) -> Failure!void {
+    if self.role != std::tls::Role::Client or self.retry.value() != null or self.initial.numbers.largest != null or !header.dcid.equals(self.local) or header.scid.equals(self.original) {
+        return;
+    }
+    let len = header.token_end - header.token_start;
+    if len > 1200 { return; }
+    var scratch = [1280]u8{};
+    if !try verify_retry(self.original, packet, var scratch.as_mut_bytes()) { return; }
+    self.initial.discard();
+    self.initial.read = try initial_keys(header.scid, std::tls::Role::Server);
+    self.initial.write = try initial_keys(header.scid, std::tls::Role::Client);
+    self.initial.ready = true;
+    self.initial.sent = 0;
+    self.initial_dcid = header.scid;
+    self.peer = header.scid;
+    self.retry = OptionalConnectionId::Present(header.scid);
+    self.token_length = len;
+    copy_bytes(packet[header.token_start..header.token_end], var self.token.as_mut_bytes());
+    return;
+}
+
+fn (var self: Handshake) fail(code: TransportErrorCode) -> void {
+    self.close_code = code.wire_code();
+    self.status = HandshakeStatus::Closing;
+    return;
+}
+
+fn (var self: Handshake) fail_tls() -> void {
+    self.close_code = crypto_error_code(self.tls.alert() orelse 80);
+    self.status = HandshakeStatus::Closing;
+    return;
+}
+
+fn (var self: Handshake) check_peer_parameters(allocator: Allocator) -> ParameterFailure!void {
+    if self.remote_params_known { return; }
+    if self.tls.peer_quic_transport_params() |wire| {
+        let sender = if self.role == std::tls::Role::Client { std::tls::Role::Server } else { std::tls::Role::Client };
+        let params = try decode_transport_parameters(allocator, wire.as_bytes(), sender);
+        let source = params.initial_source_connection_id.value() orelse return Error::TransportParameter;
+        if !source.equals(self.peer) { return Error::TransportParameter; }
+        if sender == std::tls::Role::Server {
+            let original = params.original_destination_connection_id.value() orelse return Error::TransportParameter;
+            if !original.equals(self.original) { return Error::TransportParameter; }
+            if self.retry.value() |expected| {
+                let retry = params.retry_source_connection_id.value() orelse return Error::TransportParameter;
+                if !retry.equals(expected) { return Error::TransportParameter; }
+            } else if params.retry_source_connection_id.value() != null {
+                return Error::TransportParameter;
+            }
+        }
+        self.remote_params = params;
+        self.remote_params_known = true;
+    }
+    return;
+}
+
+fn (var self: Handshake) take_message(
+    io: Io, allocator: Allocator, level: std::tls::EncryptionLevel, message: []u8,
+    host: []u8, certificates: std::array::Array<std::string::String>, key_der: []u8,
+    protocols: std::array::Array<std::string::String>, now: i64
+) -> HandshakeFailure!void {
+    if self.role == std::tls::Role::Client {
+        if self.tls.receive_on_client(allocator, level, message, host, certificates, now) {} else |_| {
+            self.fail_tls();
+            return;
+        }
+    } else {
+        let private_key = try std::crypto::x509::parse_private_key(key_der);
+        var params_wire = [256]u8{};
+        let count = try encode_transport_parameters(self.local_params, self.role, var params_wire.as_mut_bytes());
+        let wire = params_wire.as_bytes();
+        if self.tls.receive_on_server(io, allocator, level, message, certificates, private_key, protocols, wire[0..count]) {} else |_| {
+            self.fail_tls();
+            return;
+        }
+    }
+    if self.check_peer_parameters(allocator) {} else |err| {
+        if err != Error::TransportParameter { return err; }
+        self.fail(TransportErrorCode::TransportParameterError);
+        return;
+    }
+    try self.collect_output(allocator);
+    if self.tls.connected() and self.status == HandshakeStatus::Negotiating {
+        if self.role == std::tls::Role::Server {
+            self.status = HandshakeStatus::Confirmed;
+            self.done_pending = true;
+            self.handshake.discard();
+        } else {
+            self.status = HandshakeStatus::Complete;
+        }
+    }
+    return;
+}
+
+/// Accepts a datagram for the configured peer. A client supplies its host and
+/// trust roots. A server supplies its certificate chain, DER key and ALPN list.
+/// The caller keeps the peer address bound to the connection after acceptance.
+pub fn (var self: Handshake) receive(
+    io: Io, allocator: Allocator, var datagram: []u8,
+    host: []u8, certificates: std::array::Array<std::string::String>, key_der: []u8,
+    protocols: std::array::Array<std::string::String>, now: i64
+) -> HandshakeFailure!void {
+    if self.status == HandshakeStatus::Closed or self.status == HandshakeStatus::Closing { return; }
+    errdefer self.fail(TransportErrorCode::InternalError);
+    let size = std::mem::len(datagram);
+    if size == 0 or size > 65527 { return; }
+    var plaintext = [65527]u8{};
+    let payload = plaintext.as_mut_bytes();
+    var cursor: i64 = 0;
+    var credited = false;
+    while cursor < size {
+        let header = inspected_header(datagram[cursor..size]) orelse return;
+        let start = cursor;
+        cursor = cursor + header.end;
+        if header.kind == PacketKind::Retry {
+            try self.receive_retry(header, datagram[start..cursor]);
+            return;
+        }
+        let initial = header.kind == PacketKind::Initial;
+        let handshake = header.kind == PacketKind::Handshake;
+        if !initial and !handshake and header.kind != PacketKind::OneRtt { continue; }
+        if initial and self.role == std::tls::Role::Server and size < 1200 { return; }
+        let original_initial = initial and self.role == std::tls::Role::Server and header.dcid.equals(self.initial_dcid);
+        if !header.dcid.equals(self.local) and !original_initial { continue; }
+        let level = if initial { std::tls::EncryptionLevel::Initial } else if handshake { std::tls::EncryptionLevel::Handshake } else { std::tls::EncryptionLevel::Application };
+        if !credited {
+            self.address.receive(cast<u16>(size));
+            credited = true;
+        }
+        var decoded: ?OpenedPacket = null;
+        if self.open_level(level, var datagram[start..cursor], var payload) |value| {
+            decoded = value;
+        } else |err| {
+            if err == Error::ProtocolViolation {
+                self.fail(TransportErrorCode::ProtocolViolation);
+            } else if err == Error::AeadLimitReached {
+                self.fail(TransportErrorCode::AeadLimitReached);
+            }
+            return;
+        }
+        if decoded |opened| {
+            if initial and self.role == std::tls::Role::Client and self.initial.assembler.contiguous == 0 {
+                self.peer = header.scid;
+            }
+            if handshake and self.role == std::tls::Role::Server {
+                self.address.validate();
+                self.initial.discard();
+            }
+            if self.take_frames(level, payload[0..opened.length]) {} else |err| {
+                if err == Error::CryptoBufferExceeded {
+                    self.fail(TransportErrorCode::CryptoBufferExceeded);
+                } else if err == Error::ProtocolViolation {
+                    self.fail(TransportErrorCode::ProtocolViolation);
+                } else {
+                    self.fail(TransportErrorCode::FrameEncodingError);
+                }
+            }
+            while self.status != HandshakeStatus::Closing and self.status != HandshakeStatus::Closed {
+                let bytes = self.readable_crypto(level);
+                let available = std::mem::len(bytes);
+                if available < 4 { break; }
+                let length = 4 + cast<i64>(read_be(bytes[1..4]));
+                let limit = if handshake { 65536 } else { 16384 };
+                if length > limit {
+                    self.fail(TransportErrorCode::CryptoBufferExceeded);
+                    return;
+                }
+                if available < length { break; }
+                try self.take_message(io, allocator, level, bytes[0..length], host, certificates, key_der, protocols, now);
+                try self.consume_crypto(level, length);
+            }
+            if self.status == HandshakeStatus::Closing or self.status == HandshakeStatus::Closed { return; }
+        }
+    }
+    return;
+}
+
+fn (var self: Handshake) open_level(level: std::tls::EncryptionLevel, var packet: []u8, var out: []u8) -> Failure!?OpenedPacket {
+    if level == std::tls::EncryptionLevel::Initial {
+        return self.initial.open(var packet, var out);
+    }
+    if level == std::tls::EncryptionLevel::Handshake {
+        return self.handshake.open(var packet, var out);
+    }
+    if !self.application.ready { return null; }
+    let confirmed = self.status == HandshakeStatus::Confirmed;
+    let opened = try self.application_read.open(confirmed, 8, var self.application.numbers, var packet, var out) orelse return null;
+    let phase = self.application_read.phase();
+    if phase != self.application.write_phase {
+        let next = try self.application.write.next();
+        self.application.write.wipe();
+        self.application.write = next;
+        self.application.write_phase = phase;
+    }
+    return opened;
+}
+
+fn (var self: Epoch) open(var packet: []u8, var out: []u8) -> Failure!?OpenedPacket {
+    if !self.ready { return null; }
+    return open_packet(self.read, var self.numbers, var packet, var out);
+}
+
+fn (self: Handshake) readable_crypto(level: std::tls::EncryptionLevel) -> []u8 {
+    if level == std::tls::EncryptionLevel::Initial {
+        let storage = self.initial_input.as_bytes();
+        return self.initial.assembler.readable(storage);
+    }
+    if level == std::tls::EncryptionLevel::Handshake {
+        let storage = self.handshake_input.as_bytes();
+        return self.handshake.assembler.readable(storage);
+    }
+    let storage = self.application_input.as_bytes();
+    return self.application.assembler.readable(storage);
+}
+
+fn (var self: Handshake) consume_crypto(level: std::tls::EncryptionLevel, length: i64) -> Error!void {
+    if level == std::tls::EncryptionLevel::Initial {
+        return self.initial.assembler.consume(length);
+    }
+    if level == std::tls::EncryptionLevel::Handshake {
+        return self.handshake.assembler.consume(length);
+    }
+    return self.application.assembler.consume(length);
+}
+
+fn (var self: Handshake) insert_crypto(level: std::tls::EncryptionLevel, offset: VarInt, bytes: []u8) -> Error!void {
+    if level == std::tls::EncryptionLevel::Initial {
+        return self.initial.assembler.insert(offset, bytes, var self.initial_input.as_mut_bytes());
+    }
+    if level == std::tls::EncryptionLevel::Handshake {
+        return self.handshake.assembler.insert(offset, bytes, var self.handshake_input.as_mut_bytes());
+    }
+    return self.application.assembler.insert(offset, bytes, var self.application_input.as_mut_bytes());
+}
+
+fn (var self: Handshake) mark_ack(level: std::tls::EncryptionLevel) -> void {
+    if level == std::tls::EncryptionLevel::Initial {
+        self.initial.ack = true;
+    } else if level == std::tls::EncryptionLevel::Handshake {
+        self.handshake.ack = true;
+    } else {
+        self.application.ack = true;
+    }
+    return;
+}
+
+fn take_int(payload: []u8, var cursor: i64) -> Error!VarInt {
+    let value = try decode_varint(payload[cursor..std::mem::len(payload)]);
+    cursor = cursor + value.length;
+    return value.value;
+}
+
+fn skip_ack(bytes: []u8, var cursor: i64, ecn: bool) -> Error!void {
+    let largest = cast<u64>(try take_int(bytes, var cursor));
+    let _ = try take_int(bytes, var cursor);
+    let ranges = cast<i64>(try take_int(bytes, var cursor));
+    let first = cast<u64>(try take_int(bytes, var cursor));
+    if first > largest or ranges > (std::mem::len(bytes) - cursor) / 2 { return Error::InvalidPacket; }
+    var bottom = largest - first;
+    for 0..ranges |_| {
+        let gap = cast<u64>(try take_int(bytes, var cursor));
+        let range = cast<u64>(try take_int(bytes, var cursor));
+        if bottom < gap + 2 or bottom - gap - 2 < range { return Error::InvalidPacket; }
+        bottom = bottom - gap - 2 - range;
+    }
+    if ecn {
+        for 0..3 |_| { let _ = try take_int(bytes, var cursor); }
+    }
+    return;
+}
+
+fn (var self: Handshake) take_frames(level: std::tls::EncryptionLevel, bytes: []u8) -> Error!void {
+    let size = std::mem::len(bytes);
+    if size == 0 { return Error::ProtocolViolation; }
+    var cursor: i64 = 0;
+    while cursor < size {
+        let start = cursor;
+        let kind = cast<u64>(try take_int(bytes, var cursor));
+        if cursor - start != 1 { return Error::InvalidPacket; }
+        match kind {
+            0 => {},
+            1 => self.mark_ack(level),
+            2 => try skip_ack(bytes, var cursor, false),
+            3 => try skip_ack(bytes, var cursor, true),
+            6 => {
+                let offset = try take_int(bytes, var cursor);
+                let length = cast<i64>(try take_int(bytes, var cursor));
+                if length > size - cursor { return Error::Truncated; }
+                try self.insert_crypto(level, offset, bytes[cursor..cursor + length]);
+                cursor = cursor + length;
+                self.mark_ack(level);
+            },
+            28 => {
+                self.close_code = try take_int(bytes, var cursor);
+                let _ = try take_int(bytes, var cursor);
+                let length = cast<i64>(try take_int(bytes, var cursor));
+                if length > size - cursor { return Error::Truncated; }
+                self.status = HandshakeStatus::Closed;
+                return;
+            },
+            30 => {
+                if level != std::tls::EncryptionLevel::Application or self.role != std::tls::Role::Client or !self.tls.connected() {
+                    return Error::ProtocolViolation;
+                }
+                self.status = HandshakeStatus::Confirmed;
+                self.handshake.discard();
+                self.mark_ack(level);
+            },
+            _ => return Error::InvalidPacket,
+        }
+    }
+    return;
+}
+
+/// Writes the next datagram. A zero length means no datagram is ready or the
+/// server has exhausted its amplification budget. Supply at least 1200 bytes.
+pub fn (var self: Handshake) poll_transmit(var out: []u8) -> Failure!i64 {
+    if self.status == HandshakeStatus::Closed { return 0; }
+    if std::mem::len(out) < 1200 { return Error::BufferTooSmall; }
+    let empty = "";
+    let token = self.token.as_bytes();
+    if self.status == HandshakeStatus::Closing {
+        if self.handshake.ready {
+            let written = try self.handshake.transmit(PacketKind::Handshake, self.local, self.peer, empty, empty, self.close_code, false, var self.address, var out);
+            if written != 0 { self.status = HandshakeStatus::Closed; }
+            return written;
+        }
+        if self.initial.ready {
+            let written = try self.initial.transmit(PacketKind::Initial, self.local, self.peer, token[0..self.token_length], empty, self.close_code, false, var self.address, var out);
+            if written != 0 { self.status = HandshakeStatus::Closed; }
+            return written;
+        }
+        let written = try self.application.transmit(PacketKind::OneRtt, self.local, self.peer, empty, empty, self.close_code, false, var self.address, var out);
+        if written != 0 { self.status = HandshakeStatus::Closed; }
+        return written;
+    }
+    let initial = try self.initial.transmit(PacketKind::Initial, self.local, self.peer, token[0..self.token_length], self.initial_output.as_bytes(), null, false, var self.address, var out);
+    if initial != 0 { return initial; }
+    if self.initial.sent < self.initial_output.len() and self.initial.ready { return 0; }
+    let handshake = try self.handshake.transmit(PacketKind::Handshake, self.local, self.peer, empty, self.handshake_output.as_bytes(), null, false, var self.address, var out);
+    if handshake != 0 {
+        if self.role == std::tls::Role::Client { self.initial.discard(); }
+        return handshake;
+    }
+    let application = try self.application.transmit(PacketKind::OneRtt, self.local, self.peer, empty, empty, null, self.done_pending, var self.address, var out);
+    if application != 0 { self.done_pending = false; }
+    return application;
+}
+
+fn (var self: Epoch) transmit(
+    kind: PacketKind, scid: ConnectionId, dcid: ConnectionId, token: []u8, crypto: []u8,
+    close: ?VarInt, done: bool, var address: AmplificationLimit, var out: []u8
+) -> Failure!i64 {
+    let remaining = std::mem::len(crypto) - self.sent;
+    if !self.ready or (remaining <= 0 and !self.ack and close == null and !done) { return 0; }
+    let pn = VarInt::try_from(self.next_number) orelse return Error::AeadLimitReached;
+    let width: i64 = if self.next_number < 32768 { 2 } else { 4 };
+    var payload = [1200]u8{};
+    let bytes = payload.as_mut_bytes();
+    var cursor: i64 = 0;
+    var copied: i64 = 0;
+    let initial = kind == PacketKind::Initial;
+    let token_length = std::mem::len(token);
+    let token_size = VarInt::try_from(cast<u64>(token_length)) orelse return Error::InvalidPacket;
+    let prefix = if kind == PacketKind::OneRtt { 9 } else { 7 + cast<i64>(scid.len) + cast<i64>(dcid.len) };
+    let token_field = if initial { varint_length(token_size) + token_length } else { 0 };
+    let length_budget = if kind == PacketKind::OneRtt { 0 } else { 2 };
+    let overhead = prefix + token_field + length_budget + width + 16;
+    if overhead + 4 > 1200 { return Error::InvalidRetryToken; }
+    if close |code| {
+        bytes[0] = 28;
+        cursor = 1 + try encode_varint(code, var bytes[1..1200]);
+        bytes[cursor] = 0;
+        bytes[cursor + 1] = 0;
+        cursor = cursor + 2;
+    } else {
+        if self.ack {
+            cursor = try write_ack(self.numbers, var bytes);
+        }
+        if done {
+            bytes[cursor] = 30;
+            cursor = cursor + 1;
+        }
+        if remaining > 0 {
+            let offset = VarInt::try_from(cast<u64>(self.sent)) orelse return Error::CryptoBufferExceeded;
+            let capacity = 1200 - overhead - cursor - 3 - varint_length(offset);
+            if capacity > 0 {
+                copied = if remaining < capacity { remaining } else { capacity };
+                bytes[cursor] = 6;
+                cursor = cursor + 1;
+                cursor = cursor + try encode_varint(offset, var bytes[cursor..1200]);
+                let length = VarInt::try_from(cast<u64>(copied)) orelse return Error::CryptoBufferExceeded;
+                cursor = cursor + try encode_varint(length, var bytes[cursor..1200]);
+                copy_bytes(crypto[self.sent..self.sent + copied], var bytes[cursor..cursor + copied]);
+                cursor = cursor + copied;
+            }
+        }
+    }
+    if cursor > 1200 - overhead { return Error::InvalidRetryToken; }
+    if initial {
+        cursor = 1200 - overhead;
+    } else if cursor < 4 - width {
+        cursor = 4 - width;
+    }
+    let spec = PacketSpec { kind: kind, dcid: dcid, scid: scid, number: pn, pn_width: width, spin: false, key_phase: self.write_phase };
+    let protected_length = width + cursor + 16;
+    let encoded_length = VarInt::try_from(cast<u64>(protected_length)) orelse return Error::InvalidPacket;
+    let length_field = if kind == PacketKind::OneRtt { 0 } else { varint_length(encoded_length) };
+    if !address.permits(prefix + token_field + length_field + protected_length) { return 0; }
+    let length = try seal_packet(self.write, spec, token, bytes[0..cursor], var out);
+    let _ = address.send(length);
+    self.sent = self.sent + copied;
+    self.ack = false;
+    self.next_number = self.next_number + 1;
+    return length;
+}
+
+/// Retires the previous application receive keys when the caller's PTO expires.
+pub fn (var self: Handshake) discard_previous_application_keys() -> void {
+    self.application_read.discard_previous();
+    return;
+}
+
+fn write_ack(numbers: PacketNumberSpace, var out: []u8) -> Error!i64 {
+    let largest = numbers.largest orelse return 0;
+    let size = std::mem::len(out);
+    if size < 5 { return Error::BufferTooSmall; }
+    out[0] = 2;
+    var cursor = 1 + try encode_varint(largest, var out[1..size]);
+    if cursor >= size { return Error::BufferTooSmall; }
+    out[cursor] = 0;
+    cursor = cursor + 1;
+
+    var distance: u64 = 1;
+    while distance < 256 and numbers.saw_distance(distance) {
+        distance = distance + 1;
+    }
+    let first = VarInt::try_from(distance - 1) orelse return Error::InvalidPacket;
+    var ranges = [512]u8{};
+    let bytes = ranges.as_mut_bytes();
+    var range_length: i64 = 0;
+    var count: u64 = 0;
+    while distance < 256 {
+        let gap_start = distance;
+        while distance < 256 and !numbers.saw_distance(distance) {
+            distance = distance + 1;
+        }
+        if distance == 256 { break; }
+        let gap = VarInt::try_from(distance - gap_start - 1) orelse return Error::InvalidPacket;
+        let range_start = distance;
+        while distance < 256 and numbers.saw_distance(distance) {
+            distance = distance + 1;
+        }
+        let range = VarInt::try_from(distance - range_start - 1) orelse return Error::InvalidPacket;
+        range_length = range_length + try encode_varint(gap, var bytes[range_length..512]);
+        range_length = range_length + try encode_varint(range, var bytes[range_length..512]);
+        count = count + 1;
+    }
+    let encoded_count = VarInt::try_from(count) orelse return Error::InvalidPacket;
+    cursor = cursor + try encode_varint(encoded_count, var out[cursor..size]);
+    cursor = cursor + try encode_varint(first, var out[cursor..size]);
+    if range_length > size - cursor { return Error::BufferTooSmall; }
+    copy_bytes(bytes[0..range_length], var out[cursor..cursor + range_length]);
+    return cursor + range_length;
+}

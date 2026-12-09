@@ -1,0 +1,110 @@
+pub struct PacketKeys {
+    suite: std::tls::CipherSuite,
+    secret: [32]u8,
+    key: [32]u8,
+    iv: [12]u8,
+    hp: [32]u8,
+}
+
+pub fn packet_keys(suite: std::tls::CipherSuite, secret: [32]u8) -> Failure!PacketKeys {
+    var key = [32]u8{};
+    var iv = [12]u8{};
+    var hp = [32]u8{};
+    let length = key_length(suite);
+    let bytes = secret.as_bytes();
+    {
+        let key_bytes = key.as_mut_bytes();
+        try std::crypto::hkdf_expand_tls13_label(bytes, "quic key", "", var key_bytes[0..length]);
+    }
+    try std::crypto::hkdf_expand_tls13_label(bytes, "quic iv", "", var iv.as_mut_bytes());
+    {
+        let hp_bytes = hp.as_mut_bytes();
+        try std::crypto::hkdf_expand_tls13_label(bytes, "quic hp", "", var hp_bytes[0..length]);
+    }
+    return PacketKeys { suite: suite, secret: secret, key: key, iv: iv, hp: hp };
+}
+
+pub fn initial_keys(dcid: ConnectionId, sender: std::tls::Role) -> Failure!PacketKeys {
+    let salt = [20]u8{ 0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a };
+    var initial = [32]u8{};
+    defer std::crypto::wipe(var initial.as_mut_bytes());
+    std::crypto::hkdf_extract(salt.as_bytes(), dcid.as_slice(), var initial.as_mut_bytes());
+    var secret = [32]u8{};
+    defer std::crypto::wipe(var secret.as_mut_bytes());
+    let label = if sender == std::tls::Role::Client { "client in" } else { "server in" };
+    try std::crypto::hkdf_expand_tls13_label(initial.as_bytes(), label, "", var secret.as_mut_bytes());
+    return packet_keys(std::tls::CipherSuite::Aes128GcmSha256, secret);
+}
+
+/// Derives the next packet protection keys while retaining the header protection key.
+pub fn (self: PacketKeys) next() -> Failure!PacketKeys {
+    var secret = [32]u8{};
+    defer std::crypto::wipe(var secret.as_mut_bytes());
+    try std::crypto::hkdf_expand_tls13_label(self.secret.as_bytes(), "quic ku", "", var secret.as_mut_bytes());
+    var next = try packet_keys(self.suite, secret);
+    next.hp = self.hp;
+    return next;
+}
+
+pub fn (var self: PacketKeys) wipe() -> void {
+    std::crypto::wipe(var self.secret.as_mut_bytes());
+    std::crypto::wipe(var self.key.as_mut_bytes());
+    std::crypto::wipe(var self.iv.as_mut_bytes());
+    std::crypto::wipe(var self.hp.as_mut_bytes());
+    return;
+}
+
+fn key_length(suite: std::tls::CipherSuite) -> i64 {
+    return if suite == std::tls::CipherSuite::Aes128GcmSha256 { 16 } else { 32 };
+}
+
+fn (self: PacketKeys) nonce(pn: VarInt) -> [12]u8 {
+    var nonce = self.iv;
+    let raw = cast<u64>(pn);
+    for 0..8 |index| {
+        nonce[11 - index] = nonce[11 - index] ^ cast<u8>(raw >> cast<u64>(index * 8));
+    }
+    return nonce;
+}
+
+fn (self: PacketKeys) header_mask(sample: []u8) -> Failure![16]u8{
+    var mask = [16]u8{};
+    if self.suite == std::tls::CipherSuite::Aes128GcmSha256 {
+        let hp = self.hp.as_bytes();
+        var aes = try std::crypto::aes_block_key(hp[0..16]);
+        defer aes.wipe();
+        try aes.encrypt_block(sample, var mask.as_mut_bytes());
+    } else {
+        let mask_bytes = mask.as_mut_bytes();
+        try std::crypto::chacha20_hp_mask(self.hp.as_bytes(), sample, var mask_bytes[0..5]);
+    }
+    return mask;
+}
+
+fn (self: PacketKeys) seal(pn: VarInt, aad: []u8, plaintext: []u8, var out: []u8) -> Failure!i64 {
+    let nonce = self.nonce(pn);
+    let key = self.key.as_bytes();
+    if self.suite == std::tls::CipherSuite::Aes128GcmSha256 {
+        return std::crypto::aes_gcm_seal_into(key[0..16], nonce.as_bytes(), aad, plaintext, var out);
+    }
+    return std::crypto::chacha20_poly1305_seal_into(key, nonce.as_bytes(), aad, plaintext, var out);
+}
+
+fn (self: PacketKeys) open(pn: VarInt, aad: []u8, ciphertext: []u8, var out: []u8) -> Failure!i64 {
+    let nonce = self.nonce(pn);
+    let key = self.key.as_bytes();
+    if self.suite == std::tls::CipherSuite::Aes128GcmSha256 {
+        return std::crypto::aes_gcm_open_into(key[0..16], nonce.as_bytes(), aad, ciphertext, var out);
+    }
+    return std::crypto::chacha20_poly1305_open_into(key, nonce.as_bytes(), aad, ciphertext, var out);
+}
+
+fn empty_keys() -> PacketKeys {
+    return PacketKeys {
+        suite: std::tls::CipherSuite::Aes128GcmSha256,
+        secret: [32]u8{},
+        key: [32]u8{},
+        iv: [12]u8{},
+        hp: [32]u8{},
+    };
+}

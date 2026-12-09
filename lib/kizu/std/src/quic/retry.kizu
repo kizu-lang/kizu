@@ -1,0 +1,150 @@
+pub struct PeerAddress {
+    pub ip: [16]u8,
+    pub port: u16,
+}
+
+pub struct RetryClaims {
+    pub original_dcid: ConnectionId,
+    pub retry_dcid: ConnectionId,
+    pub issued_ms: u64,
+}
+
+/// Seals address validation claims. Supply a fresh random nonce for every token
+/// issued under the same server secret.
+pub fn seal_retry_token(key: [16]u8, nonce: [12]u8, peer: PeerAddress, claims: RetryClaims, var out: []u8) -> Failure!i64 {
+    let size = std::mem::len(out);
+    if size < 12 { return Error::BufferTooSmall; }
+    var body = [50]u8{};
+    let bytes = body.as_mut_bytes();
+    let orig_end = 9 + cast<i64>(claims.original_dcid.len);
+    let end = orig_end + 1 + cast<i64>(claims.retry_dcid.len);
+    write_be(claims.issued_ms, var bytes[0..8]);
+    bytes[8] = cast<u8>(claims.original_dcid.len);
+    copy_bytes(claims.original_dcid.as_slice(), var bytes[9..orig_end]);
+    bytes[orig_end] = cast<u8>(claims.retry_dcid.len);
+    copy_bytes(claims.retry_dcid.as_slice(), var bytes[orig_end + 1..end]);
+    let aad = retry_address(peer);
+    let written = try std::crypto::aes_gcm_seal_into(key.as_bytes(), nonce.as_bytes(), aad.as_bytes(), bytes[0..end], var out[12..size]);
+    copy_bytes(nonce.as_bytes(), var out[0..12]);
+    return written + 12;
+}
+
+pub fn open_retry_token(key: [16]u8, peer: PeerAddress, token: []u8, now_ms: u64, lifetime_ms: u64) -> Failure!RetryClaims {
+    let size = std::mem::len(token);
+    if size < 38 or size > 78 { return Error::InvalidRetryToken; }
+    var body = [50]u8{};
+    let aad = retry_address(peer);
+    var length: i64 = 0;
+    if std::crypto::aes_gcm_open_into(key.as_bytes(), token[0..12], aad.as_bytes(), token[12..size], var body.as_mut_bytes()) |count| {
+        length = count;
+    } else |_| {
+        return Error::InvalidRetryToken;
+    }
+    let bytes = body.as_bytes();
+    let issued = read_be(bytes[0..8]);
+    if issued > now_ms or now_ms - issued > lifetime_ms { return Error::InvalidRetryToken; }
+    let original_end = 9 + cast<i64>(bytes[8]);
+    if original_end >= length or original_end + 1 + cast<i64>(bytes[original_end]) != length {
+        return Error::InvalidRetryToken;
+    }
+    let original = try connection_id(bytes[9..original_end]);
+    let retry = try connection_id(bytes[original_end + 1..length]);
+    return RetryClaims { original_dcid: original, retry_dcid: retry, issued_ms: issued };
+}
+
+fn retry_address(peer: PeerAddress) -> [18]u8 {
+    var aad = [18]u8{};
+    {
+        let bytes = aad.as_mut_bytes();
+        copy_bytes(peer.ip.as_bytes(), var bytes[0..16]);
+        write_be(cast<u64>(peer.port), var bytes[16..18]);
+    }
+    return aad;
+}
+
+fn retry_tag(odcid: ConnectionId, packet: []u8, var scratch: []u8) -> Failure![16]u8{
+    let key = [16]u8{ 0xbe, 0x0c, 0x69, 0x0b, 0x9f, 0x66, 0x57, 0x5a, 0x1d, 0x76, 0x6b, 0x54, 0xe3, 0x68, 0xc8, 0x4e };
+    let nonce = [12]u8{ 0x46, 0x15, 0x99, 0xd3, 0x5d, 0x63, 0x2b, 0xf2, 0x23, 0x98, 0x25, 0xbb };
+    let start = 1 + cast<i64>(odcid.len);
+    let size = std::mem::len(packet);
+    if std::mem::len(scratch) < start or std::mem::len(scratch) - start < size {
+        return Error::BufferTooSmall;
+    }
+    scratch[0] = cast<u8>(odcid.len);
+    copy_bytes(odcid.as_slice(), var scratch[1..start]);
+    copy_bytes(packet, var scratch[start..start + size]);
+    var tag = [16]u8{};
+    let _ = try std::crypto::aes_gcm_seal_into(key.as_bytes(), nonce.as_bytes(), scratch[0..start + size], "", var tag.as_mut_bytes());
+    return tag;
+}
+
+pub fn encode_retry(odcid: ConnectionId, dcid: ConnectionId, scid: ConnectionId, unused: u8, token: []u8, var scratch: []u8, var out: []u8) -> Failure!i64 {
+    let start = try write_long_prefix(240 | (unused & 15), 1, dcid, scid, var out);
+    let size = std::mem::len(token);
+    if size == 0 { return Error::InvalidRetryToken; }
+    if std::mem::len(out) - start < size + 16 { return Error::BufferTooSmall; }
+    let end = start + size;
+    copy_bytes(token, var out[start..end]);
+    let tag = try retry_tag(odcid, out[0..end], var scratch);
+    copy_bytes(tag.as_bytes(), var out[end..end + 16]);
+    return end + 16;
+}
+
+pub fn verify_retry(odcid: ConnectionId, packet: []u8, var scratch: []u8) -> Failure!bool {
+    let header = try decode_header(packet);
+    if header.kind != PacketKind::Retry { return false; }
+    let tag = try retry_tag(odcid, packet[0..header.token_end], var scratch);
+    return std::crypto::equal_constant_time(tag.as_bytes(), packet[header.token_end..header.end]);
+}
+
+/// Issues Retry directly from a client datagram without creating handshake state.
+pub fn stateless_retry(key: [16]u8, nonce: [12]u8, peer: PeerAddress, now_ms: u64, retry_cid: ConnectionId, datagram: []u8, var out: []u8) -> Failure!i64 {
+    if std::mem::len(datagram) < 1200 { return 0; }
+    let header = inspected_header(datagram) orelse return 0;
+    if header.kind != PacketKind::Initial or header.token_end != header.token_start or header.dcid.len < 8 or retry_cid.len != 8 {
+        return 0;
+    }
+    let claims = RetryClaims { original_dcid: header.dcid, retry_dcid: retry_cid, issued_ms: now_ms };
+    var token = [78]u8{};
+    let length = try seal_retry_token(key, nonce, peer, claims, var token.as_mut_bytes());
+    let bytes = token.as_bytes();
+    var scratch = [160]u8{};
+    return encode_retry(header.dcid, header.scid, retry_cid, 0, bytes[0..length], var scratch.as_mut_bytes(), var out);
+}
+
+pub struct AmplificationLimit {
+    validated: bool,
+    credit: u64,
+}
+
+pub fn amplification_limit(validated: bool) -> AmplificationLimit {
+    return AmplificationLimit { validated: validated, credit: 0 };
+}
+
+pub fn (var self: AmplificationLimit) receive(length: u16) -> void {
+    let additional = 3 * cast<u64>(length);
+    let max: u64 = 0xffffffffffffffff;
+    self.credit = if self.credit > max - additional { max } else { self.credit + additional };
+    return;
+}
+
+pub fn (var self: AmplificationLimit) validate() -> void {
+    self.validated = true;
+    return;
+}
+
+pub fn (self: AmplificationLimit) is_validated() -> bool {
+    return self.validated;
+}
+
+fn (self: AmplificationLimit) permits(length: i64) -> bool {
+    return length >= 0 and (self.validated or cast<u64>(length) <= self.credit);
+}
+
+pub fn (var self: AmplificationLimit) send(length: i64) -> bool {
+    if !self.permits(length) { return false; }
+    if !self.validated {
+        self.credit = self.credit - cast<u64>(length);
+    }
+    return true;
+}
