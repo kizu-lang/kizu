@@ -1362,9 +1362,31 @@ fn (var self: Emitter) write_binary(
     let result_type = node.result.type_name;
     let narrow = wraps_result(module.names, node.operand) and
         !module.names.is(result_type, "bool") and !is_float_type(module.names, result_type);
-    let wrapping_i64_div = module.names.is(node.operand, "/") and module.names.is(result_type, "i64");
-    let wrapping_i32_div = module.names.is(node.operand, "/") and
-        (module.names.is(result_type, "i32") or module.names.is(result_type, "isize"));
+    var wrapping_i64_div = false;
+    var wrapping_i32_div = false;
+    if module.names.is(node.operand, "/") and module.names.is_signed_integer_type(result_type) {
+        let wide = is_i64_integer_type(module.names, result_type);
+        let dividend = ir::scalar_hull(module, self.scalar_defs, node.args.get_or_panic(0), 32);
+        let divisor = ir::scalar_hull(module, self.scalar_defs, node.args.get_or_panic(1), 32);
+        var constant = self.const_i64_sym(var r, right);
+        if !wide {
+            if self.const_i32_sym(var r, right) |number| {
+                constant = cast<i64>(cast<i32>(number));
+            }
+        }
+        if dividend |hull| {
+            if hull.lower >= 0 {
+                if power_of_two_shift(constant orelse 0) |shift| {
+                    return self.write_division_shift(var r, module, node.result, left, wide, shift);
+                }
+            }
+        }
+        let minimum = if wide { -9223372036854775807 - 1 } else { -2147483648 };
+        if division_may_overflow(dividend, divisor, constant, minimum) {
+            wrapping_i64_div = wide;
+            wrapping_i32_div = module.names.is(result_type, "i32") or module.names.is(result_type, "isize");
+        }
+    }
     var expression = wasm_fragment(var r);
     if narrow {
         expression.template(var r, narrow_prefix(module.names, result_type));
@@ -1397,6 +1419,38 @@ fn (var self: Emitter) write_binary(
     }
     let expr = self.names.intern_fragment(var r, move expression);
     return self.write_scalar_result(var r, module, node.result, expr);
+}
+
+fn division_may_overflow(
+    dividend: ?ir::IntegerHull, divisor: ?ir::IntegerHull, constant: ?i64, minimum: i64
+) -> bool {
+    if constant |number| {
+        if number != -1 {
+            return false;
+        }
+    }
+    if divisor |hull| {
+        if hull.lower >= 0 or hull.upper <= -2 {
+            return false;
+        }
+    }
+    if dividend |hull| {
+        return hull.lower <= minimum and hull.upper >= minimum;
+    }
+    return true;
+}
+
+fn (var self: Emitter) write_division_shift(
+    var r: mem::Region, module: ir::Module, result: ir::Value, left: Sym, wide: bool, shift: i64
+) -> ?diagnostic::Diagnostic {
+    var expression = wasm_fragment(var r);
+    expression.template(var r, if wide { "(i64.shr_u " } else { "(i32.shr_u " });
+    expression.reference(var r, left);
+    expression.template(var r, if wide { " (i64.const " } else { " (i32.const " });
+    expression.integer(var r, shift);
+    expression.template(var r, "))");
+    let expr = self.names.intern_fragment(var r, move expression);
+    return self.write_scalar_result(var r, module, result, expr);
 }
 
 fn binary_operation(module: ir::Module, node: ir::InstrNode) -> []u8 {
@@ -1461,53 +1515,54 @@ fn (var self: Emitter) write_shift(
     } else {
         self.const_i32_sym(var r, right)
     };
+    var bounded = false;
     if const_amount |amount| {
-        if amount >= 0 and amount < bits {
-            if shift_left {
-                expression.template(var r, narrow_prefix(module.names, node.result.type_name));
-                expression.template(var r, if wide { "(i64.shl " } else { "(i32.shl " });
-            } else if signed_right {
+        if amount < 0 or amount >= bits {
+            if signed_right {
                 expression.template(var r, if wide { "(i64.shr_s " } else { "(i32.shr_s " });
+                expression.reference(var r, left);
+                expression.template(var r, if wide { " (i64.const 63))" } else { " (i32.const 31))" });
             } else {
-                expression.template(var r, if wide { "(i64.shr_u " } else { "(i32.shr_u " });
-            }
-            expression.reference(var r, left);
-            expression.punctuate(var r, ' ');
-            expression.reference(var r, right);
-            expression.punctuate(var r, ')');
-            if shift_left {
-                expression.template(var r, narrow_suffix(module.names, node.result.type_name));
+                expression.template(var r, if wide { "(i64.const 0)" } else { "(i32.const 0)" });
             }
             let expr = self.names.intern_fragment(var r, move expression);
             return self.write_scalar_result(var r, module, node.result, expr);
         }
-        if signed_right {
-            expression.template(var r, if wide { "(i64.shr_s " } else { "(i32.shr_s " });
-            expression.reference(var r, left);
-            expression.template(var r, if wide { " (i64.const 63))" } else { " (i32.const 31))" });
-        } else {
-            expression.template(var r, if wide { "(i64.const 0)" } else { "(i32.const 0)" });
-        }
-        let expr = self.names.intern_fragment(var r, move expression);
-        return self.write_scalar_result(var r, module, node.result, expr);
+        bounded = true;
+    } else if ir::scalar_hull(module, self.scalar_defs, node.args.get_or_panic(1), 32) |hull| {
+        bounded = hull.lower >= 0 and hull.upper < bits;
     }
     if shift_left {
         expression.template(var r, narrow_prefix(module.names, node.result.type_name));
     }
-    expression.template(var r, "(select (");
+    if !bounded {
+        expression.template(var r, "(select ");
+    }
     if shift_left {
-        expression.template(var r, if wide { "i64.shl " } else { "i32.shl " });
+        expression.template(var r, if wide { "(i64.shl " } else { "(i32.shl " });
+    } else if signed_right {
+        expression.template(var r, if wide { "(i64.shr_s " } else { "(i32.shr_s " });
     } else {
-        if signed_right {
-            expression.template(var r, if wide { "i64.shr_s " } else { "i32.shr_s " });
-        } else {
-            expression.template(var r, if wide { "i64.shr_u " } else { "i32.shr_u " });
-        }
+        expression.template(var r, if wide { "(i64.shr_u " } else { "(i32.shr_u " });
     }
     expression.reference(var r, left);
     expression.punctuate(var r, ' ');
     expression.reference(var r, right);
-    expression.template(var r, ") ");
+    expression.punctuate(var r, ')');
+    if !bounded {
+        append_shift_clamp(var r, var expression, left, right, bits, wide, signed_right);
+    }
+    if shift_left {
+        expression.template(var r, narrow_suffix(module.names, node.result.type_name));
+    }
+    let expr = self.names.intern_fragment(var r, move expression);
+    return self.write_scalar_result(var r, module, node.result, expr);
+}
+
+fn append_shift_clamp(
+    var r: mem::Region, var expression: WasmFragment, left: Sym, right: Sym, bits: i64, wide: bool, signed_right: bool
+) -> void {
+    expression.punctuate(var r, ' ');
     if signed_right {
         expression.template(var r, if wide { "(i64.shr_s " } else { "(i32.shr_s " });
         expression.reference(var r, left);
@@ -1520,11 +1575,7 @@ fn (var self: Emitter) write_shift(
     expression.template(var r, if wide { " (i64.const " } else { " (i32.const " });
     expression.integer(var r, bits);
     expression.template(var r, ")))");
-    if shift_left {
-        expression.template(var r, narrow_suffix(module.names, node.result.type_name));
-    }
-    let expr = self.names.intern_fragment(var r, move expression);
-    return self.write_scalar_result(var r, module, node.result, expr);
+    return;
 }
 
 fn (var self: Emitter) write_unary(
