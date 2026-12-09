@@ -1,0 +1,264 @@
+import std::array;
+import std::crypto::x509;
+import std::mem;
+import std::string;
+import std::testing;
+import std::tls;
+
+fn push_protocol(allocator: Allocator, var protocols: array::Array<string::String>, bytes: []u8) -> mem::Error!void {
+    var protocol = string::new_alloc(allocator);
+    errdefer protocol.deinit(allocator);
+    try protocol.append_bytes_alloc(allocator, bytes);
+    try protocols.push_alloc(allocator, move protocol);
+    return;
+}
+
+fn expect_secrets(client: tls::HandshakeEngine, server: tls::HandshakeEngine, level: tls::EncryptionLevel) -> tls::Error!void {
+    let client_secrets = client.traffic_secrets(level) orelse return tls::Error::UnexpectedMessage;
+    let server_secrets = server.traffic_secrets(level) orelse return tls::Error::UnexpectedMessage;
+    testing::expect(client_secrets.suite == server_secrets.suite);
+    let client_read_buffer = client_secrets.read;
+    let client_write_buffer = client_secrets.write;
+    let server_read_buffer = server_secrets.read;
+    let server_write_buffer = server_secrets.write;
+    let client_read = client_read_buffer.as_bytes();
+    let client_write = client_write_buffer.as_bytes();
+    let server_read = server_read_buffer.as_bytes();
+    let server_write = server_write_buffer.as_bytes();
+    testing::expect_equal<[]u8>(client_read, server_write);
+    testing::expect_equal<[]u8>(client_write, server_read);
+    testing::expect(!mem::equal_bytes(client_read, client_write));
+    return;
+}
+
+fn expect_handshake(mode: tls::WireMode, group: tls::NamedGroup, first: []u8, second: []u8, selected: []u8) -> Failure!void {
+    let allocator = mem::page_allocator();
+    let handle = testing::failing_io();
+    var chain = try chain_of(allocator, "localhost-p256");
+    defer chain.deinit(allocator);
+    let key_der = try key_der_of(allocator, "localhost-p256");
+    defer key_der.deinit(allocator);
+    let key_bytes = key_der.as_bytes();
+    let key = try x509::parse_private_key(key_bytes);
+    let pq = tls::NamedGroup::X25519MLKEM768;
+    var client = tls::handshake_engine(allocator, tls::Role::Client, mode, pq, tls::predictable_entropy("client"));
+    defer client.deinit(allocator);
+    var server = tls::handshake_engine(allocator, tls::Role::Server, mode, group, tls::predictable_entropy("server"));
+    defer server.deinit(allocator);
+    var client_config = tls::default_client_config(allocator);
+    defer client_config.deinit(allocator);
+    var server_config = tls::default_server_config(allocator);
+    defer server_config.deinit(allocator);
+
+    let quic = mode == tls::WireMode::Quic;
+    let client_params = if quic { "client params" } else { "" };
+    let server_params = if quic { "server params" } else { "" };
+    try push_protocol(allocator, var client_config.alpn_protocols, first);
+    if mem::len(second) != 0 {
+        try push_protocol(allocator, var client_config.alpn_protocols, second);
+    }
+    if quic {
+        try push_protocol(allocator, var server_config.alpn_protocols, "h3");
+    } else {
+        try push_protocol(allocator, var server_config.alpn_protocols, "h2");
+        try push_protocol(allocator, var server_config.alpn_protocols, "http/1.1");
+    }
+
+    let initial = tls::EncryptionLevel::Initial;
+    let handshake = tls::EncryptionLevel::Handshake;
+    let application = tls::EncryptionLevel::Application;
+    try client.start_client(handle, allocator, "localhost", client_config.alpn_protocols, client_params);
+    {
+        var outgoing = string::new_alloc(allocator);
+        defer outgoing.deinit(allocator);
+        try client.append_outbound(allocator, initial, var outgoing);
+        let hello = outgoing.as_bytes();
+        testing::expect(cast<i64>(hello[38]) == if quic { 0 } else { 32 });
+        if server.receive_on_server(handle, allocator, initial, hello, chain, key, server_config.alpn_protocols, server_params) {
+            testing::expect(mem::len(selected) != 0);
+        } else |err| {
+            testing::expect(mem::len(selected) == 0);
+            testing::expect(err == tls::Error::Alert);
+            testing::expect((server.alert() orelse 0) == 120);
+            return;
+        }
+    }
+    client.clear_outbound();
+    {
+        var outgoing = string::new_alloc(allocator);
+        defer outgoing.deinit(allocator);
+        try server.append_outbound(allocator, initial, var outgoing);
+        let hello = outgoing.as_bytes();
+        testing::expect(hello[0] == 2);
+        testing::expect(cast<i64>(hello[38]) == if quic { 0 } else { 32 });
+        try client.receive_on_client(allocator, initial, hello, "localhost", chain, 1893456000);
+        try expect_secrets(client, server, handshake);
+        testing::expect(!server.connected());
+    }
+    {
+        var outgoing = string::new_alloc(allocator);
+        defer outgoing.deinit(allocator);
+        try server.append_outbound(allocator, handshake, var outgoing);
+        let flight = outgoing.as_bytes();
+        let total = mem::len(flight);
+        var at = 0;
+        while at < total {
+            let length = std::tls::internal::message_length(flight[at..total]) orelse return tls::Error::BadRecord;
+            try client.receive_on_client(allocator, handshake, flight[at..at + length], "localhost", chain, 1893456000);
+            at = at + length;
+        }
+    }
+    {
+        var outgoing = string::new_alloc(allocator);
+        defer outgoing.deinit(allocator);
+        try client.append_outbound(allocator, handshake, var outgoing);
+        let finished = outgoing.as_bytes();
+        try server.receive_on_server(handle, allocator, handshake, finished, chain, key, server_config.alpn_protocols, server_params);
+    }
+    testing::expect(client.connected());
+    testing::expect(server.connected());
+    testing::expect((client.negotiated_group() orelse return tls::Error::UnexpectedMessage) == group);
+    testing::expect((server.negotiated_group() orelse return tls::Error::UnexpectedMessage) == group);
+    if client.alpn() |protocol| {
+        let bytes = protocol.as_bytes();
+        testing::expect_equal<[]u8>(selected, bytes);
+    } else {
+        return tls::Error::UnexpectedMessage;
+    }
+    if server.alpn() |protocol| {
+        let bytes = protocol.as_bytes();
+        testing::expect_equal<[]u8>(selected, bytes);
+    } else {
+        return tls::Error::UnexpectedMessage;
+    }
+    try expect_secrets(client, server, application);
+    if quic {
+        if client.peer_quic_transport_params() |params| {
+            let bytes = params.as_bytes();
+            testing::expect_equal<[]u8>(server_params, bytes);
+        } else {
+            return tls::Error::UnexpectedMessage;
+        }
+        if server.peer_quic_transport_params() |params| {
+            let bytes = params.as_bytes();
+            testing::expect_equal<[]u8>(client_params, bytes);
+        } else {
+            return tls::Error::UnexpectedMessage;
+        }
+        var message = string::new_alloc(allocator);
+        defer message.deinit(allocator);
+        try std::tls::internal::write_key_update(allocator, var message);
+        let bytes = message.as_bytes();
+        if client.receive_on_client(allocator, application, bytes, "localhost", chain, 1893456000) {
+            return tls::Error::UnexpectedMessage;
+        } else |err| {
+            testing::expect(err == tls::Error::UnexpectedMessage);
+            testing::expect((client.alert() orelse 0) == 10);
+        }
+    }
+    return;
+}
+
+test "TLS engine negotiates ALPN in server preference order and supports hybrid and classical exchange" {
+    try expect_handshake(tls::WireMode::TlsRecord, tls::NamedGroup::X25519MLKEM768, "http/1.1", "h2", "h2");
+    try expect_handshake(tls::WireMode::TlsRecord, tls::NamedGroup::X25519, "http/1.1", "", "http/1.1");
+    try expect_handshake(tls::WireMode::TlsRecord, tls::NamedGroup::X25519, "h3", "", "");
+}
+
+test "QUIC engine exports both secret epochs, exchanges transport parameters and rejects KeyUpdate" {
+    try expect_handshake(tls::WireMode::Quic, tls::NamedGroup::X25519MLKEM768, "h3", "", "h3");
+    try expect_handshake(tls::WireMode::Quic, tls::NamedGroup::X25519, "h2", "", "");
+}
+
+fn expect_extensions_alert(mode: tls::WireMode, extensions_hex: []u8, alert: u8) -> Failure!void {
+    let allocator = mem::page_allocator();
+    let handle = testing::failing_io();
+    let group = tls::NamedGroup::X25519;
+    var client = tls::handshake_engine(allocator, tls::Role::Client, mode, group, tls::predictable_entropy("client"));
+    defer client.deinit(allocator);
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    var config = tls::default_client_config(allocator);
+    defer config.deinit(allocator);
+    let quic = mode == tls::WireMode::Quic;
+    if quic {
+        try push_protocol(allocator, var config.alpn_protocols, "h3");
+    }
+    try client.start_client(handle, allocator, "localhost", config.alpn_protocols, "");
+    var hello = string::new_alloc(allocator);
+    defer hello.deinit(allocator);
+    {
+        var outgoing = string::new_alloc(allocator);
+        defer outgoing.deinit(allocator);
+        try client.append_outbound(allocator, tls::EncryptionLevel::Initial, var outgoing);
+        let client_hello = outgoing.as_bytes();
+        let offered = try std::tls::internal::read_client_hello(client_hello);
+        var scalar = [32]u8{};
+        let key = scalar.as_bytes();
+        var share_buffer = [32]u8{};
+        let share = share_buffer.as_mut_bytes();
+        std::crypto::x25519_base(key, var share);
+        try std::tls::internal::write_server_hello_share(allocator, var hello, key,
+            client_hello[offered.session_id_start..offered.session_id_end], tls::CipherSuite::Aes128GcmSha256, group, share);
+    }
+    let hello_bytes = hello.as_bytes();
+    try client.receive_on_client(allocator, tls::EncryptionLevel::Initial, hello_bytes, "localhost", roots, 1893456000);
+    var extensions = string::new_alloc(allocator);
+    defer extensions.deinit(allocator);
+    try append_unhex(allocator, extensions_hex, var extensions);
+    let bytes = extensions.as_bytes();
+    if client.receive_on_client(allocator, tls::EncryptionLevel::Handshake, bytes, "localhost", roots, 1893456000) {
+        return tls::Error::UnexpectedMessage;
+    } else |_| {
+        testing::expect((client.alert() orelse 0) == alert);
+    }
+    return;
+}
+
+test "TLS engine rejects unsolicited and malformed ALPN and missing QUIC transport parameters" {
+    try expect_extensions_alert(tls::WireMode::TlsRecord, "0800000b0009001000050003026832", 47);
+    try expect_extensions_alert(tls::WireMode::TlsRecord, "08000009000700100003000100", 47);
+    try expect_extensions_alert(tls::WireMode::TlsRecord, "0800000e000c001000080006026832026833", 47);
+    try expect_extensions_alert(tls::WireMode::Quic, "0800000b0009001000050003026833", 109);
+    try expect_extensions_alert(tls::WireMode::Quic, "08000006000400390000", 120);
+}
+
+fn expect_quic_client_hello_alert(session_id: []u8, include_params: bool, alert: u8) -> Failure!void {
+    let allocator = mem::page_allocator();
+    let handle = testing::failing_io();
+    let group = tls::NamedGroup::X25519;
+    var server = tls::handshake_engine(allocator, tls::Role::Server, tls::WireMode::Quic, group, tls::predictable_entropy("server"));
+    defer server.deinit(allocator);
+    var config = tls::default_server_config(allocator);
+    defer config.deinit(allocator);
+    try push_protocol(allocator, var config.alpn_protocols, "h3");
+    var chain = try chain_of(allocator, "localhost-p256");
+    defer chain.deinit(allocator);
+    let key_der = try key_der_of(allocator, "localhost-p256");
+    defer key_der.deinit(allocator);
+    let key_bytes = key_der.as_bytes();
+    let key = try x509::parse_private_key(key_bytes);
+    var hello = string::new_alloc(allocator);
+    defer hello.deinit(allocator);
+    var encoded = string::new_alloc(allocator);
+    defer encoded.deinit(allocator);
+    try std::tls::internal::encode_protocols(allocator, var encoded, config.alpn_protocols);
+    let offer = encoded.as_bytes();
+    let zero = [32]u8{};
+    let bytes = zero.as_bytes();
+    try std::tls::internal::write_configured_client_hello(allocator, var hello, bytes, session_id,
+        "localhost", bytes, "", offer, "", include_params);
+    let message = hello.as_bytes();
+    if server.receive_on_server(handle, allocator, tls::EncryptionLevel::Initial, message,
+        chain, key, config.alpn_protocols, "") {
+        return tls::Error::UnexpectedMessage;
+    } else |_| {
+        testing::expect((server.alert() orelse 0) == alert);
+    }
+    return;
+}
+
+test "QUIC server requires an empty legacy session ID and a transport parameter extension" {
+    try expect_quic_client_hello_alert("", false, 109);
+    try expect_quic_client_hello_alert("nonempty", true, 47);
+}

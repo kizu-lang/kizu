@@ -108,7 +108,7 @@ pub fn write_client_hello(
     session_id: []u8,
     host: []u8,
     key_share: []u8
-) -> std::mem::Error!void {
+) -> std::tls::Failure!void {
     return write_client_hello_shares(allocator, var out, random, session_id, host, key_share, "");
 }
 
@@ -120,14 +120,31 @@ pub fn write_client_hello_shares(
     host: []u8,
     x25519: []u8,
     hybrid: []u8
-) -> std::mem::Error!void {
+) -> std::tls::Failure!void {
+    return write_configured_client_hello(allocator, var out, random, session_id, host, x25519, hybrid, "", "", false);
+}
+
+pub fn write_configured_client_hello(
+    allocator: Allocator,
+    var out: std::string::String,
+    random: []u8,
+    session_id: []u8,
+    host: []u8,
+    x25519: []u8,
+    hybrid: []u8,
+    protocols: []u8,
+    transport: []u8, quic: bool
+) -> std::tls::Failure!void {
+    if std::mem::len(host) > 65530 {
+        return std::tls::Error::IllegalParameter;
+    }
     let has_hybrid = std::mem::len(hybrid) != 0;
     let start = out.len();
     try append_u8(allocator, var out, handshake_client_hello());
     try append_u24(allocator, var out, 0);
     try append_u16(allocator, var out, 0x0303);
     try out.append_bytes_alloc(allocator, random);
-    try append_u8(allocator, var out, 32);
+    try append_u8(allocator, var out, cast<u8>(std::mem::len(session_id)));
     try out.append_bytes_alloc(allocator, session_id);
     try append_u16(allocator, var out, 4);
     try append_u16(allocator, var out, suite_code(std::tls::CipherSuite::Aes128GcmSha256));
@@ -174,8 +191,9 @@ pub fn write_client_hello_shares(
         try write_share(allocator, var out, std::tls::NamedGroup::X25519MLKEM768, hybrid);
     }
     try write_share(allocator, var out, std::tls::NamedGroup::X25519, x25519);
+    try write_negotiation_extensions(allocator, var out, protocols, transport, quic);
     let end = out.len();
-    set_u16(var out, extensions_at, end - extensions_at - 2);
+    try finish_extensions(var out, extensions_at);
     set_u24(var out, start + 1, end - start - 4);
     return;
 }
@@ -411,6 +429,7 @@ pub struct ClientHello {
     pub schemes: i64,
     pub server_name_start: i64,
     pub server_name_end: i64,
+    pub negotiation: std::tls::internal::Negotiation,
 }
 
 pub fn scheme_bit(scheme: i64) -> i64 {
@@ -458,6 +477,7 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
         schemes: 0,
         server_name_start: 0,
         server_name_end: 0,
+        negotiation: empty_negotiation(),
     };
     at = at + id_length;
     let suites_length = read_u16(message, at);
@@ -493,6 +513,7 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
     var groups_seen = false;
     var hybrid_supported = false;
     var shares_seen = false;
+    var seen = [8192]u8{};
     while at < length {
         if at + 4 > length {
             return std::tls::Error::IllegalParameter;
@@ -503,6 +524,8 @@ pub fn read_client_hello(message: []u8) -> std::tls::Error!std::tls::internal::C
         if body + size > length {
             return std::tls::Error::IllegalParameter;
         }
+        try mark_extension(var seen, kind);
+        try read_negotiation(message, kind, body, size, var hello.negotiation);
         if kind == 0 {
             try read_server_name(message, body, body + size, var hello);
         }
@@ -673,6 +696,166 @@ pub fn write_encrypted_extensions(allocator: Allocator, var out: std::string::St
     try append_u24(allocator, var out, 2);
     try append_u16(allocator, var out, 0);
     return;
+}
+
+pub fn write_negotiated_extensions(
+    allocator: Allocator,
+    var out: std::string::String,
+    protocol: []u8,
+    transport: []u8, quic: bool
+) -> std::tls::Failure!void {
+    let start = out.len();
+    try write_encrypted_extensions(allocator, var out);
+    var protocols = std::string::new_alloc(allocator);
+    defer protocols.deinit(allocator);
+    if std::mem::len(protocol) != 0 {
+        try append_protocol(allocator, var protocols, protocol);
+    }
+    let names = protocols.as_bytes();
+    try write_negotiation_extensions(allocator, var out, names, transport, quic);
+    try finish_extensions(var out, start + 4);
+    let length = out.len() - start - 4;
+    set_u24(var out, start + 1, length);
+    return;
+}
+
+pub fn encode_protocols(allocator: Allocator, var out: std::string::String, protocols: std::array::Array<std::string::String>) -> std::tls::Failure!void {
+    for 0..protocols.len() |i| {
+        if protocols.at(i) |protocol| {
+            let name = protocol.as_bytes();
+            try append_protocol(allocator, var out, name);
+        }
+    }
+    return;
+}
+
+fn append_protocol(allocator: Allocator, var out: std::string::String, protocol: []u8) -> std::tls::Failure!void {
+    let length = std::mem::len(protocol);
+    if length == 0 or length > 255 or out.len() + 1 + length > 65533 {
+        return std::tls::Error::IllegalParameter;
+    }
+    try append_u8(allocator, var out, cast<u8>(length));
+    try out.append_bytes_alloc(allocator, protocol);
+    return;
+}
+
+fn write_negotiation_extensions(
+    allocator: Allocator,
+    var out: std::string::String,
+    protocols: []u8,
+    transport: []u8, quic: bool
+) -> std::tls::Failure!void {
+    let length = std::mem::len(protocols);
+    if length != 0 {
+        try append_u16(allocator, var out, 16);
+        try append_u16(allocator, var out, length + 2);
+        try append_u16(allocator, var out, length);
+        try out.append_bytes_alloc(allocator, protocols);
+    }
+    if quic {
+        let size = std::mem::len(transport);
+        if size > 65535 {
+            return std::tls::Error::IllegalParameter;
+        }
+        try append_u16(allocator, var out, 57);
+        try append_u16(allocator, var out, size);
+        try out.append_bytes_alloc(allocator, transport);
+    }
+    return;
+}
+
+fn finish_extensions(var out: std::string::String, length_at: i64) -> std::tls::Error!void {
+    let length = out.len() - length_at - 2;
+    if length > 65535 {
+        return std::tls::Error::IllegalParameter;
+    }
+    set_u16(var out, length_at, length);
+    return;
+}
+
+pub struct Negotiation {
+    pub alpn_start: i64,
+    pub alpn_end: i64,
+    pub transport_start: i64,
+    pub transport_end: i64,
+}
+
+fn empty_negotiation() -> std::tls::internal::Negotiation {
+    return Negotiation { alpn_start: 0, alpn_end: 0, transport_start: 0, transport_end: 0 };
+}
+
+fn mark_extension(var seen: [8192]u8, kind: i64) -> std::tls::Error!void {
+    let slot = kind / 8;
+    let mask = cast<u8>(1 << (kind % 8));
+    if seen[slot] & mask != 0 {
+        return std::tls::Error::IllegalParameter;
+    }
+    seen[slot] = seen[slot] | mask;
+    return;
+}
+
+fn read_negotiation(message: []u8, kind: i64, start: i64, size: i64, var result: std::tls::internal::Negotiation) -> std::tls::Error!void {
+    if kind == 16 {
+        if size < 4 or read_u16(message, start) != size - 2 {
+            return std::tls::Error::IllegalParameter;
+        }
+        let end = start + size;
+        var at = start + 2;
+        while at < end {
+            let length = cast<i64>(message[at]);
+            if length == 0 or at + 1 + length > end {
+                return std::tls::Error::IllegalParameter;
+            }
+            at = at + 1 + length;
+        }
+        result.alpn_start = start + 2;
+        result.alpn_end = end;
+    }
+    if kind == 57 {
+        result.transport_start = start;
+        result.transport_end = start + size;
+    }
+    return;
+}
+
+pub fn read_encrypted_extensions(message: []u8) -> std::tls::Error!std::tls::internal::Negotiation {
+    let length = std::mem::len(message);
+    if length < 6 or message[0] != handshake_encrypted_extensions() or read_u24(message, 1) != length - 4 or read_u16(message, 4) != length - 6 {
+        return std::tls::Error::IllegalParameter;
+    }
+    var result = empty_negotiation();
+    var seen = [8192]u8{};
+    var at = 6;
+    while at < length {
+        if at + 4 > length {
+            return std::tls::Error::IllegalParameter;
+        }
+        let kind = read_u16(message, at);
+        let size = read_u16(message, at + 2);
+        let body = at + 4;
+        if body + size > length {
+            return std::tls::Error::IllegalParameter;
+        }
+        try mark_extension(var seen, kind);
+        try read_negotiation(message, kind, body, size, var result);
+        at = body + size;
+    }
+    if result.alpn_start != 0 and cast<i64>(message[result.alpn_start]) + 1 != result.alpn_end - result.alpn_start {
+        return std::tls::Error::IllegalParameter;
+    }
+    return result;
+}
+
+pub fn has_protocol(protocols: []u8, protocol: []u8) -> bool {
+    var at = 0;
+    while at < std::mem::len(protocols) {
+        let end = at + 1 + cast<i64>(protocols[at]);
+        if std::mem::equal_bytes(protocol, protocols[at + 1..end]) {
+            return true;
+        }
+        at = end;
+    }
+    return false;
 }
 
 pub fn write_certificate(
