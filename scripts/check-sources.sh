@@ -76,7 +76,7 @@ tables="$(mktemp)"
 "$kizu" run scripts/machine-tla/main.kizu -- -check spec/tls_client.tla spec/tls_server.tla < "$tables"
 ownership_tables="$(mktemp)"
 "$kizu" run --package compiler spec/ownership_machine.kizu > "$ownership_tables"
-"$kizu" run scripts/machine-lean/main.kizu -- -check spec/CoreSafety.lean borrow resource < "$ownership_tables"
+"$kizu" run scripts/machine-lean/main.kizu -- -check spec/CoreSafety.lean borrow resource region < "$ownership_tables"
 "$kizu" test scripts/machine-lean/main.kizu
 "$kizu" test scripts/machine-tla/main.kizu
 echo "spec tables: ok"

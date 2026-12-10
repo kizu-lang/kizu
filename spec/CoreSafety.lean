@@ -1,26 +1,33 @@
 import Lean
 /-!
-# Kizu Core Memory Safety Specification
+# Kizu Core Memory Safety Specification (Phase 2)
 
 This file combines two verification layers for Kizu's memory safety:
 
-1. **Machine-extracted compiler decision tables** (`BorrowTable`, `ResourceTable`):
-   generated directly from `compiler::ownership_model` via
+1. **Machine-extracted compiler decision tables** (`BorrowTable`, `ResourceTable`,
+   `RegionTable`): generated directly from `compiler::ownership_model` via
    `spec/ownership_machine.kizu` and `scripts/machine-lean/main.kizu`, and kept in
    sync on every `just selfhost` by `scripts/check-sources.sh`.
 2. **Arbitrary-depth Core soundness proof** (`Core`):
-   a structured core language with arbitrary region nesting depth, lexical freeze,
-   MVS exclusive access (`with var`, disjoint mutable arguments), linear
-   resources, `defer` / `errdefer` (including retirement on consume), branches,
-   and arbitrary-iteration loops. The static checker `Core.check` calls the
-   extracted `BorrowTable.post` and `ResourceTable.post` directly, and
-   `Core.program_sound` proves that no accepted program can ever trigger any of
-   the seven memory/resource safety faults.
+   a structured core language with:
+   - arbitrary-depth **multi-root region trees** (two independent parameter regions
+     `r1` / `r2`, return region `-> T in r1`, child regions `regionChild`, and
+     independent sibling backing regions `regionFresh`),
+   - **hierarchical field paths** (`Place.field (path : List Nat)`) with
+     parent/child overlap vs disjoint sibling field MVS exclusivity,
+   - **lexical freeze** until enclosing block exit,
+   - **linear resources** with `defer` and `errdefer` (including retirement on
+     consume and inner-block expiration),
+   - structured branches (`ifElse`) and **arbitrary-iteration loops** (`loop`).
 
-Running `lean --run spec/CoreSafety.lean` emits a checked-in JSON fixture of
-programs, predicted static diagnostics, and expected runtime traces for
-accepted cases, which `compiler/src/core_safety_mbt_test.kizu` replays against
-the real Kizu type/ownership checker and Wasm (WASI) backend.
+   The static checker `Core.check` calls the extracted `BorrowTable.post`,
+   `ResourceTable.post`, and `RegionTable.post` directly, and `Core.program_sound`
+   proves that no accepted program can ever trigger any of the seven memory or
+   resource safety faults.
+
+Running `lean --run spec/CoreSafety.lean` emits `compiler/tests/mbt/core_safety.json`,
+which `compiler/src/core_safety_mbt_test.kizu` replays against both the real Kizu
+type/ownership checker and the Wasm (WASI) backend.
 -/
 open Lean (Json toJson)
 
@@ -330,28 +337,148 @@ theorem overwrite_rejected_when_cleanup_registered :
 
 end ResourceTable
 
+namespace RegionTable
+
+inductive Outcome
+  | fits
+  | rejectDepthEscape
+  | rejectRootMismatch
+  | rejectAmbiguousRoot
+deriving Repr, DecidableEq
+
+-- BEGIN GENERATED region state=RegionDepthRel event=RegionRootRel table=table post=post applied=Fits
+inductive RegionDepthRel
+  | valStatic
+  | valOuterOrEq
+  | valInner
+deriving Repr, DecidableEq
+
+inductive RegionRootRel
+  | sameKnown
+  | diffKnown
+  | oneUnscoped
+  | valAmbigDstAny
+  | valAmbigDstKnown
+deriving Repr, DecidableEq
+
+def table : RegionDepthRel → RegionRootRel → Option RegionDepthRel
+  | .valStatic, .sameKnown => some .valStatic
+  | .valStatic, .diffKnown => some .valStatic
+  | .valStatic, .oneUnscoped => some .valStatic
+  | .valStatic, .valAmbigDstAny => some .valStatic
+  | .valStatic, .valAmbigDstKnown => some .valStatic
+  | .valOuterOrEq, .sameKnown => some .valOuterOrEq
+  | .valOuterOrEq, .oneUnscoped => some .valOuterOrEq
+  | .valOuterOrEq, .valAmbigDstAny => some .valOuterOrEq
+  | _, _ => none
+
+def post : RegionDepthRel → RegionRootRel → RegionDepthRel × Outcome
+  | .valStatic, .sameKnown => (.valStatic, .fits)
+  | .valStatic, .diffKnown => (.valStatic, .fits)
+  | .valStatic, .oneUnscoped => (.valStatic, .fits)
+  | .valStatic, .valAmbigDstAny => (.valStatic, .fits)
+  | .valStatic, .valAmbigDstKnown => (.valStatic, .fits)
+  | .valOuterOrEq, .sameKnown => (.valOuterOrEq, .fits)
+  | .valOuterOrEq, .diffKnown => (.valOuterOrEq, .rejectRootMismatch)
+  | .valOuterOrEq, .oneUnscoped => (.valOuterOrEq, .fits)
+  | .valOuterOrEq, .valAmbigDstAny => (.valOuterOrEq, .fits)
+  | .valOuterOrEq, .valAmbigDstKnown => (.valOuterOrEq, .rejectAmbiguousRoot)
+  | .valInner, .sameKnown => (.valInner, .rejectDepthEscape)
+  | .valInner, .diffKnown => (.valInner, .rejectDepthEscape)
+  | .valInner, .oneUnscoped => (.valInner, .rejectDepthEscape)
+  | .valInner, .valAmbigDstAny => (.valInner, .rejectDepthEscape)
+  | .valInner, .valAmbigDstKnown => (.valInner, .rejectDepthEscape)
+-- END GENERATED
+
+theorem val_inner_rejected (r : RegionRootRel) :
+    (post .valInner r).2 = .rejectDepthEscape := by
+  cases r <;> rfl
+
+theorem diff_known_root_rejected :
+    (post .valOuterOrEq .diffKnown).2 = .rejectRootMismatch := by
+  rfl
+
+theorem ambiguous_val_into_known_rejected :
+    (post .valOuterOrEq .valAmbigDstKnown).2 = .rejectAmbiguousRoot := by
+  rfl
+
+theorem static_always_fits (r : RegionRootRel) :
+    (post .valStatic r).2 = .fits := by
+  cases r <;> rfl
+
+/-- For known region roots (`sameKnown` / `diffKnown`), `RegionTable.post`
+accepts if and only if the value is static or has depth ≤ destination depth
+within the same root family. -/
+theorem known_root_fits_iff (d : RegionDepthRel) (r : RegionRootRel)
+    (hKnown : r = .sameKnown ∨ r = .diffKnown) :
+    (post d r).2 = .fits ↔ d = .valStatic ∨ (d = .valOuterOrEq ∧ r = .sameKnown) := by
+  rcases hKnown with rfl | rfl <;> cases d <;> simp [post]
+
+end RegionTable
+
 namespace Core
 
-/-! ## Core language syntax -/
+/-! ## Core language syntax (Phase 2: multi-root regions & hierarchical fields) -/
 
-/-- Places live either in the function frame (depth 1) or in an active child
-region at arbitrary depth `d ≥ 1`. -/
+/-- A region identity `(depth, root)` where `depth ≥ 1` and `root ≥ 1`.
+Function entry provides two independent parameter regions `(1, 1)` (`r1`) and
+`(1, 2)` (`r2`), with return region `in r1 = (1, 1)`. -/
+abbrev RegTag := Nat × Nat
+
+/-- Prefix test on hierarchical field paths (`[]` = whole struct, `[0]` = `.a`,
+`[0, 0]` = `.a.x`, `[1]` = `.b`, etc.). -/
+def listPrefix : List Nat → List Nat → Bool
+  | [], _ => true
+  | _, [] => false
+  | a :: as, b :: bs => (a == b) && listPrefix as bs
+
+theorem listPrefix_refl (l : List Nat) : listPrefix l l = true := by
+  induction l with
+  | nil => rfl
+  | cons x xs ih => simp [listPrefix, ih]
+
+/-- Places are either an immutable root (`letBuf`), a mutable struct place with
+an arbitrary-depth field path (`field path`, rooted in `r1 = (1, 1)`), or a
+region-local buffer living in `(depth, root)`. -/
 inductive Place
   | letBuf
-  | fieldA
-  | fieldB
-  | regBuf (d : Nat)
+  | field (path : List Nat)
+  | regBuf (depth root : Nat)
 deriving Repr, DecidableEq
 
 def Place.isMut : Place → Bool
   | .letBuf => false
   | _ => true
 
-def Place.depth : Place → Nat
-  | .letBuf => 1
-  | .fieldA => 1
-  | .fieldB => 1
-  | .regBuf d => d
+def Place.regTag : Place → RegTag
+  | .letBuf => (1, 1)
+  | .field _ => (1, 1)
+  | .regBuf d r => (d, r)
+
+/-- Two places overlap iff they denote the same root and one path is a prefix of
+the other. Disjoint sibling fields (e.g. `[0, 0]` vs `[0, 1]`, `[0]` vs `[1]`)
+do not overlap. -/
+def Place.overlaps : Place → Place → Bool
+  | .letBuf, .letBuf => true
+  | .field a, .field b => listPrefix a b || listPrefix b a
+  | .regBuf d1 r1, .regBuf d2 r2 => (d1 == d2) && (r1 == r2)
+  | _, _ => false
+
+theorem Place.overlaps_refl (p : Place) : p.overlaps p = true := by
+  cases p with
+  | letBuf => rfl
+  | field path => simp [Place.overlaps, listPrefix_refl]
+  | regBuf d r => simp [Place.overlaps]
+
+theorem Place.overlaps_symm (p1 p2 : Place) : p1.overlaps p2 = p2.overlaps p1 := by
+  cases p1 <;> cases p2 <;> simp [Place.overlaps, Bool.or_comm]
+  case regBuf.regBuf d1 r1 d2 r2 =>
+    by_cases h1 : d1 = d2
+    · subst h1
+      by_cases h2 : r1 = r2
+      · subst h2; rfl
+      · simp [beq_false_of_ne h2, beq_false_of_ne (Ne.symm h2)]
+    · simp [beq_false_of_ne h1, beq_false_of_ne (Ne.symm h1)]
 
 /-- The seven memory/resource safety faults (matching `kizu_core_v1.tla`). -/
 inductive Fault
@@ -380,19 +507,22 @@ inductive CheckErr
   | resourceInRegion
 deriving Repr, DecidableEq
 
-/-- Structured statements supporting arbitrary region/block/loop/branch nesting. -/
+/-- Structured statements supporting arbitrary multi-root region nesting,
+hierarchical field-path MVS, lexical freeze, linear resources, `defer` /
+`errdefer` retirement, branches, and arbitrary-iteration loops. -/
 inductive Stmt
   | skip
   | seq (s1 s2 : Stmt)
   | block (body : Stmt)
-  | regionBlk (body : Stmt)
+  | regionChild (parentRoot : Nat) (body : Stmt)
+  | regionFresh (body : Stmt)
   | withMut (p : Place) (body : Stmt)
   | takeView (p : Place)
   | readView (p : Place)
   | mutate (p : Place)
   | callExcl (p1 p2 : Place)
   | callReadMut (p1 p2 : Place)
-  | storeReg (srcDepth : Nat)
+  | storeReg (src : RegTag) (dst : RegTag)
   | useRes
   | closeRes
   | deferClose
@@ -401,13 +531,16 @@ inductive Stmt
   | tryOp (bit : Nat)
   | ifElse (bit : Nat) (t e : Stmt)
   | loop (iters : Nat) (body : Stmt)
-  | ret (valDepth : Nat)
+  | ret (val : RegTag)
 deriving Repr, DecidableEq
 
-/-! ## Static checker (executable, backed by the extracted tables) -/
+/-! ## Static checker (executable, backed by all three extracted tables) -/
 
 structure StaticEnv where
-  regDepth : Nat
+  curDepth : Nat
+  nextRoot : Nat
+  liveRegs : List RegTag
+  retReg : RegTag
   frozen : List Place
   locked : List Place
   views : List Place
@@ -418,7 +551,10 @@ structure StaticEnv where
 deriving Repr, DecidableEq
 
 def StaticEnv.init : StaticEnv :=
-  { regDepth := 1
+  { curDepth := 1
+    nextRoot := 3
+    liveRegs := [(1, 1), (1, 2)]
+    retReg := (1, 1)
     frozen := []
     locked := []
     views := []
@@ -427,30 +563,51 @@ def StaticEnv.init : StaticEnv :=
     scopeHasErrDefer := false
     diverged := false }
 
-def placeInScope (Γ : StaticEnv) (p : Place) : Bool :=
-  1 ≤ p.depth && p.depth ≤ Γ.regDepth
+def hasOverlap (ps : List Place) (p : Place) : Bool :=
+  ps.any (fun q => q.overlaps p)
 
-/-- Maps a place's freeze/lock status into the compiler's extracted `BorrowState`. -/
+def placeInScope (Γ : StaticEnv) (p : Place) : Bool :=
+  decide (p.regTag ∈ Γ.liveRegs)
+
+/-- Maps a hierarchical place's overlap with active locks/freezes into the
+compiler's extracted `BorrowTable.BorrowState`. -/
 def placeBorrowState (Γ : StaticEnv) (p : Place) : BorrowTable.BorrowState :=
-  if p ∈ Γ.locked then .wholeMut
-  else if p ∈ Γ.frozen then .wholeShared
+  if hasOverlap Γ.locked p then .overlapFieldMut
+  else if hasOverlap Γ.frozen p then .overlapFieldShared
+  else if Γ.locked ≠ [] then .disjointFieldMut
+  else if Γ.frozen ≠ [] then .disjointFieldShared
   else .free
 
 def checkPlaceWrite (Γ : StaticEnv) (p : Place) : Except CheckErr Unit :=
   if !placeInScope Γ p then .error .outOfScopePlace
   else if !p.isMut then .error .immutableWrite
   else
-    match (BorrowTable.post (placeBorrowState Γ p) .wholeMut).2 with
+    match (BorrowTable.post (placeBorrowState Γ p) .fieldMut).2 with
     | .allowed => .ok ()
-    | .rejectWholeSharedForMut => .error .frozenWrite
+    | .rejectFieldSharedForMut => .error .frozenWrite
     | _ => .error .aliasedBorrow
 
 def checkPlaceRead (Γ : StaticEnv) (p : Place) : Except CheckErr Unit :=
   if !placeInScope Γ p then .error .outOfScopePlace
   else
-    match (BorrowTable.post (placeBorrowState Γ p) .wholeShared).2 with
+    match (BorrowTable.post (placeBorrowState Γ p) .fieldShared).2 with
     | .allowed => .ok ()
     | _ => .error .aliasedBorrow
+
+/-- Checks whether a region-backed value `src = (vd, vr)` fits destination
+`dst = (dd, dr)` using the compiler's extracted `RegionTable.post`. -/
+def checkRegionFits (src dst : RegTag) : Except CheckErr Unit :=
+  let depthRel : RegionTable.RegionDepthRel :=
+    if src.1 = 0 then .valStatic
+    else if src.1 > dst.1 then .valInner
+    else .valOuterOrEq
+  let rootRel : RegionTable.RegionRootRel :=
+    if src.2 = 0 || dst.2 = 0 then .valAmbigDstKnown
+    else if src.2 = dst.2 then .sameKnown
+    else .diffKnown
+  match (RegionTable.post depthRel rootRel).2 with
+  | .fits => .ok ()
+  | _ => .error .regionEscape
 
 def mapResourceErr : ResourceTable.Outcome → CheckErr
   | .rejectUseAfterConsume => .useAfterConsume
@@ -467,8 +624,6 @@ def stepResource (Γ : StaticEnv) (ev : ResourceTable.ResourceEvent) :
   if res.2 = .allowed then .ok res.1
   else .error (mapResourceErr res.2)
 
-/-- Applies the end-of-block effect of any `defer` / `errdefer` registered directly
-in that block, restoring outer scope tracking. -/
 def exitScopeStatic (outer inner : StaticEnv) : Except CheckErr StaticEnv :=
   if inner.diverged then
     .ok { outer with resState := inner.resState, diverged := true }
@@ -484,6 +639,9 @@ def exitScopeStatic (outer inner : StaticEnv) : Except CheckErr StaticEnv :=
   else
     .ok { outer with resState := inner.resState, diverged := false }
 
+def rootActive (regs : List RegTag) (root : Nat) : Bool :=
+  regs.any (fun reg => reg.2 == root)
+
 def check (Γ : StaticEnv) (s : Stmt) : Except CheckErr StaticEnv :=
   if Γ.diverged then .ok Γ
   else
@@ -498,9 +656,24 @@ def check (Γ : StaticEnv) (s : Stmt) : Except CheckErr StaticEnv :=
       match check inner body with
       | .error e => .error e
       | .ok Γ1 => exitScopeStatic Γ Γ1
-    | .regionBlk body =>
+    | .regionChild parentRoot body =>
+      if !rootActive Γ.liveRegs parentRoot then .error .outOfScopePlace
+      else
+        let newReg : RegTag := (Γ.curDepth + 1, parentRoot)
+        let inner := { Γ with
+          curDepth := Γ.curDepth + 1
+          liveRegs := newReg :: Γ.liveRegs
+          scopeHasDefer := false
+          scopeHasErrDefer := false }
+        match check inner body with
+        | .error e => .error e
+        | .ok Γ1 => exitScopeStatic Γ Γ1
+    | .regionFresh body =>
+      let newReg : RegTag := (Γ.curDepth + 1, Γ.nextRoot)
       let inner := { Γ with
-        regDepth := Γ.regDepth + 1
+        curDepth := Γ.curDepth + 1
+        nextRoot := Γ.nextRoot + 1
+        liveRegs := newReg :: Γ.liveRegs
         scopeHasDefer := false
         scopeHasErrDefer := false }
       match check inner body with
@@ -538,7 +711,7 @@ def check (Γ : StaticEnv) (s : Stmt) : Except CheckErr StaticEnv :=
         match checkPlaceWrite Γ p2 with
         | .error e => .error e
         | .ok () =>
-          if p1 = p2 then .error .aliasedBorrow
+          if p1.overlaps p2 then .error .aliasedBorrow
           else .ok Γ
     | .callReadMut p1 p2 =>
       match checkPlaceRead Γ p1 with
@@ -547,12 +720,14 @@ def check (Γ : StaticEnv) (s : Stmt) : Except CheckErr StaticEnv :=
         match checkPlaceWrite Γ p2 with
         | .error e => .error e
         | .ok () =>
-          if p1 = p2 then .error .aliasedBorrow
+          if p1.overlaps p2 then .error .aliasedBorrow
           else .ok Γ
-    | .storeReg srcDepth =>
-      if srcDepth < 1 || srcDepth > Γ.regDepth then .error .outOfScopePlace
-      else if srcDepth > 1 then .error .regionEscape
-      else .ok Γ
+    | .storeReg src dst =>
+      if src ∉ Γ.liveRegs || dst ∉ Γ.liveRegs then .error .outOfScopePlace
+      else
+        match checkRegionFits src dst with
+        | .error e => .error e
+        | .ok () => .ok Γ
     | .useRes =>
       match stepResource Γ .use with
       | .error e => .error e
@@ -611,13 +786,15 @@ def check (Γ : StaticEnv) (s : Stmt) : Except CheckErr StaticEnv :=
             .error .loopConsume
           else
             .ok Γ
-    | .ret valDepth =>
-      if valDepth < 1 || valDepth > Γ.regDepth then .error .outOfScopePlace
-      else if valDepth > 1 then .error .regionEscape
+    | .ret val =>
+      if val ∉ Γ.liveRegs then .error .outOfScopePlace
       else
-        match stepResource Γ .normalExit with
+        match checkRegionFits val Γ.retReg with
         | .error err => .error err
-        | .ok _ => .ok { Γ with diverged := true }
+        | .ok () =>
+          match stepResource Γ .normalExit with
+          | .error err => .error err
+          | .ok _ => .ok { Γ with diverged := true }
 
 def checkProgram (s : Stmt) : Except CheckErr StaticEnv :=
   match check StaticEnv.init s with
@@ -637,8 +814,10 @@ structure CleanupFrame where
 deriving Repr, DecidableEq
 
 structure RuntimeState where
-  regDepth : Nat
-  outerStored : List Nat
+  curDepth : Nat
+  nextRoot : Nat
+  liveRegs : List RegTag
+  stored : List (RegTag × RegTag)
   placeGen : Place → Nat
   views : List (List (Place × Nat))
   locked : List Place
@@ -647,8 +826,10 @@ structure RuntimeState where
   trace : List Int
 
 def RuntimeState.init : RuntimeState :=
-  { regDepth := 1
-    outerStored := []
+  { curDepth := 1
+    nextRoot := 3
+    liveRegs := [(1, 1), (1, 2)]
+    stored := []
     placeGen := fun _ => 0
     views := [[]]
     locked := []
@@ -665,8 +846,11 @@ inductive Outcome
 def bitSet (flag b : Nat) : Bool :=
   (flag / (2 ^ b)) % 2 == 1
 
-def bumpGen (gen : Place → Nat) (p : Place) : Place → Nat :=
-  fun q => if q = p then gen q + 1 else gen q
+/-- Mutating a place `p` invalidates (bumps generation of) every place `q` that
+overlaps `p` — including ancestors, descendants, and `p` itself — while leaving
+disjoint sibling fields untouched. -/
+def bumpGenOverlap (gen : Place → Nat) (p : Place) : Place → Nat :=
+  fun q => if p.overlaps q then gen q + 1 else gen q
 
 def sumDefers : List CleanupFrame → Nat
   | [] => 0
@@ -710,30 +894,40 @@ def runCloses (n : Nat) (alive : Bool) (tr : List Int) : Except Fault (Bool × L
     if alive then runCloses k false (tr ++ [9])
     else .error .doubleResourceClose
 
-def checkOuterStored (maxDepth : Nat) (ds : List Nat) : Bool :=
-  ds.all (fun d => d ≤ maxDepth)
+/-- Every slot whose destination region still lives in `live` must hold a value
+whose source region also still lives in `live`. -/
+def survivingSlotsSafe (live : List RegTag) (slots : List (RegTag × RegTag)) : Bool :=
+  slots.all (fun e => if decide (e.2 ∈ live) then decide (e.1 ∈ live) else true)
 
-def exitFrameRuntime (σ : RuntimeState) (newRegDepth : Nat) (newLocked : List Place) : Outcome :=
+def pruneDeadSlots (live : List RegTag) (slots : List (RegTag × RegTag)) : List (RegTag × RegTag) :=
+  slots.filter (fun e => decide (e.2 ∈ live))
+
+def exitFrameRuntime (σ : RuntimeState) (newDepth newNextRoot : Nat)
+    (newLiveRegs : List RegTag) (newLocked : List Place) : Outcome :=
   match σ.frames with
   | [] => .fault .doubleResourceClose
   | f :: rest =>
-    if !checkOuterStored newRegDepth σ.outerStored then
+    if !survivingSlotsSafe newLiveRegs σ.stored then
       .fault .regionEscape
     else
       match runCloses f.defers σ.resAlive σ.trace with
       | .error flt => .fault flt
       | .ok (alive', tr') =>
         .ok { σ with
-          regDepth := newRegDepth
+          curDepth := newDepth
+          nextRoot := newNextRoot
+          liveRegs := newLiveRegs
+          stored := pruneDeadSlots newLiveRegs σ.stored
           views := σ.views.tail
           locked := newLocked
           resAlive := alive'
           frames := rest
           trace := tr' }
 
-def exitFunctionNormal (valDepth : Nat) (σ : RuntimeState) : Outcome :=
-  if valDepth > 1 then .fault .regionEscape
-  else if !checkOuterStored 1 σ.outerStored then .fault .regionEscape
+def exitFunctionNormal (val : RegTag) (σ : RuntimeState) : Outcome :=
+  let paramRegs : List RegTag := [(1, 1), (1, 2)]
+  if val ≠ (1, 1) then .fault .regionEscape
+  else if !survivingSlotsSafe paramRegs σ.stored then .fault .regionEscape
   else
     match runCloses (sumDefers σ.frames) σ.resAlive σ.trace with
     | .error flt => .fault flt
@@ -742,12 +936,12 @@ def exitFunctionNormal (valDepth : Nat) (σ : RuntimeState) : Outcome :=
       else .returned { σ with resAlive := false, trace := tr' ++ [0] }
 
 def exitFunctionError (σ : RuntimeState) : Outcome :=
-  if !checkOuterStored 1 σ.outerStored then .fault .regionEscape
+  let paramRegs : List RegTag := [(1, 1), (1, 2)]
+  if !survivingSlotsSafe paramRegs σ.stored then .fault .regionEscape
   else
     match runCloses (sumDefers σ.frames) σ.resAlive σ.trace with
     | .error flt => .fault flt
     | .ok (alive1, tr1) =>
-      -- Retired errdefers do not run when the resource was already consumed.
       let errCount := if alive1 then sumErrDefers σ.frames else 0
       match runCloses errCount alive1 tr1 with
       | .error flt => .fault flt
@@ -763,7 +957,7 @@ def evalLoop (runTurn : RuntimeState → Outcome) : Nat → RuntimeState → Out
       frames := { defers := 0, errDefers := 0 } :: st.frames }
     match runTurn stIn with
     | .ok st1 =>
-      match exitFrameRuntime st1 st.regDepth st.locked with
+      match exitFrameRuntime st1 st.curDepth st.nextRoot st.liveRegs st.locked with
       | .ok st2 => evalLoop runTurn n st2
       | other => other
     | other => other
@@ -779,33 +973,46 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
       views := [] :: σ.views
       frames := { defers := 0, errDefers := 0 } :: σ.frames }
     match eval flag σIn body with
-    | .ok σ1 => exitFrameRuntime σ1 σ.regDepth σ.locked
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
     | other => other
-  | .regionBlk body =>
+  | .regionChild parentRoot body =>
+    let newReg : RegTag := (σ.curDepth + 1, parentRoot)
     let σIn := { σ with
-      regDepth := σ.regDepth + 1
+      curDepth := σ.curDepth + 1
+      liveRegs := newReg :: σ.liveRegs
       views := [] :: σ.views
       frames := { defers := 0, errDefers := 0 } :: σ.frames }
     match eval flag σIn body with
-    | .ok σ1 => exitFrameRuntime σ1 σ.regDepth σ.locked
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
+    | other => other
+  | .regionFresh body =>
+    let newReg : RegTag := (σ.curDepth + 1, σ.nextRoot)
+    let σIn := { σ with
+      curDepth := σ.curDepth + 1
+      nextRoot := σ.nextRoot + 1
+      liveRegs := newReg :: σ.liveRegs
+      views := [] :: σ.views
+      frames := { defers := 0, errDefers := 0 } :: σ.frames }
+    match eval flag σIn body with
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
     | other => other
   | .withMut p body =>
-    if p.depth < 1 || p.depth > σ.regDepth then .fault .useAfterFree
-    else if p ∈ σ.locked then .fault .aliasedMutation
+    if p.regTag ∉ σ.liveRegs then .fault .useAfterFree
+    else if hasOverlap σ.locked p then .fault .aliasedMutation
     else
       let σIn := { σ with
         views := [] :: σ.views
         locked := p :: σ.locked
         frames := { defers := 0, errDefers := 0 } :: σ.frames }
       match eval flag σIn body with
-      | .ok σ1 => exitFrameRuntime σ1 σ.regDepth σ.locked
+      | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
       | other => other
   | .takeView p =>
-    if p.depth < 1 || p.depth > σ.regDepth then .fault .useAfterFree
-    else if p ∈ σ.locked then .fault .aliasedMutation
+    if p.regTag ∉ σ.liveRegs then .fault .useAfterFree
+    else if hasOverlap σ.locked p then .fault .aliasedMutation
     else .ok { σ with views := pushView (p, σ.placeGen p) σ.views }
   | .readView p =>
-    if p.depth < 1 || p.depth > σ.regDepth then .fault .danglingView
+    if p.regTag ∉ σ.liveRegs then .fault .danglingView
     else
       match lookupView p σ.views with
       | none => .fault .danglingView
@@ -813,28 +1020,26 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
         if g = σ.placeGen p then .ok { σ with trace := σ.trace ++ [2] }
         else .fault .danglingView
   | .mutate p =>
-    if p.depth < 1 || p.depth > σ.regDepth then .fault .useAfterFree
-    else if p ∈ σ.locked then .fault .aliasedMutation
-    else .ok { σ with placeGen := bumpGen σ.placeGen p, trace := σ.trace ++ [3] }
+    if p.regTag ∉ σ.liveRegs then .fault .useAfterFree
+    else if hasOverlap σ.locked p then .fault .aliasedMutation
+    else .ok { σ with placeGen := bumpGenOverlap σ.placeGen p, trace := σ.trace ++ [3] }
   | .callExcl p1 p2 =>
-    if p1.depth < 1 || p1.depth > σ.regDepth || p2.depth < 1 || p2.depth > σ.regDepth then
-      .fault .useAfterFree
-    else if p1 = p2 || p1 ∈ σ.locked || p2 ∈ σ.locked then
+    if p1.regTag ∉ σ.liveRegs || p2.regTag ∉ σ.liveRegs then .fault .useAfterFree
+    else if p1.overlaps p2 || hasOverlap σ.locked p1 || hasOverlap σ.locked p2 then
       .fault .aliasedMutation
     else
-      let gen1 := bumpGen σ.placeGen p1
-      let gen2 := bumpGen gen1 p2
+      let gen1 := bumpGenOverlap σ.placeGen p1
+      let gen2 := bumpGenOverlap gen1 p2
       .ok { σ with placeGen := gen2, trace := σ.trace ++ [4] }
   | .callReadMut p1 p2 =>
-    if p1.depth < 1 || p1.depth > σ.regDepth || p2.depth < 1 || p2.depth > σ.regDepth then
-      .fault .useAfterFree
-    else if p1 = p2 || p1 ∈ σ.locked || p2 ∈ σ.locked then
+    if p1.regTag ∉ σ.liveRegs || p2.regTag ∉ σ.liveRegs then .fault .useAfterFree
+    else if p1.overlaps p2 || hasOverlap σ.locked p1 || hasOverlap σ.locked p2 then
       .fault .aliasedMutation
     else
-      .ok { σ with placeGen := bumpGen σ.placeGen p2, trace := σ.trace ++ [5] }
-  | .storeReg srcDepth =>
-    if srcDepth < 1 || srcDepth > σ.regDepth then .fault .useAfterFree
-    else .ok { σ with outerStored := srcDepth :: σ.outerStored }
+      .ok { σ with placeGen := bumpGenOverlap σ.placeGen p2, trace := σ.trace ++ [5] }
+  | .storeReg src dst =>
+    if src ∉ σ.liveRegs || dst ∉ σ.liveRegs then .fault .useAfterFree
+    else .ok { σ with stored := (src, dst) :: σ.stored }
   | .useRes =>
     if σ.resAlive then .ok { σ with trace := σ.trace ++ [1] }
     else .fault .useAfterFree
@@ -856,23 +1061,21 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
       frames := { defers := 0, errDefers := 0 } :: σ.frames }
     let res := if bitSet flag b then eval flag σIn t else eval flag σIn e
     match res with
-    | .ok σ1 => exitFrameRuntime σ1 σ.regDepth σ.locked
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
     | other => other
   | .loop iters body =>
     evalLoop (fun st => eval flag st body) iters σ
-  | .ret valDepth =>
-    exitFunctionNormal valDepth σ
+  | .ret val =>
+    exitFunctionNormal val σ
 termination_by s => sizeOf s
 
 def evalProgram (flag : Nat) (s : Stmt) : Outcome :=
   match eval flag RuntimeState.init s with
-  | .ok σ => exitFunctionNormal 1 σ
+  | .ok σ => exitFunctionNormal (1, 1) σ
   | other => other
 
-/-! ## Simulation relation and soundness proof (arbitrary depth & loop count) -/
+/-! ## Simulation relation and soundness proof (arbitrary depth, roots, paths, loops) -/
 
-/-- Resource/cleanup invariant linking `ResourceTable.ResourceState` to runtime
-liveness and cleanup frame counts across arbitrarily nested scopes. -/
 def ResInv (Γ : StaticEnv) (σ : RuntimeState) : Prop :=
   σ.frames ≠ [] ∧
   (Γ.scopeHasDefer = true → topDefers σ.frames = 1) ∧
@@ -887,27 +1090,41 @@ def ResInv (Γ : StaticEnv) (σ : RuntimeState) : Prop :=
   | .errDeferRetired => σ.resAlive = false ∧ sumDefers σ.frames = 0 ∧ sumErrDefers σ.frames = 1
   | .closed => False
 
-/-- View invariant: every statically tracked view is live in `σ.views` with an
-up-to-date generation, and every mutable view is lexically frozen in `Γ`. -/
+/-- Multi-root region invariant:
+1. Runtime and static region sets match exactly.
+2. Every live region has `1 ≤ depth ≤ curDepth`, `1 ≤ root < nextRoot`, and
+   parameter regions `(1, 1)`, `(1, 2)` are always live.
+3. Every stored slot `(src, dst)` has `src` live, `dst` live, same root family
+   `src.2 = dst.2`, and `src.1 ≤ dst.1` — which ensures `src` strictly outlives
+   `dst` across every child and sibling region exit. -/
+def RegionsInv (Γ : StaticEnv) (σ : RuntimeState) : Prop :=
+  σ.curDepth = Γ.curDepth ∧
+  σ.nextRoot = Γ.nextRoot ∧
+  σ.liveRegs = Γ.liveRegs ∧
+  Γ.retReg = (1, 1) ∧
+  (1, 1) ∈ Γ.liveRegs ∧
+  (1, 2) ∈ Γ.liveRegs ∧
+  (∀ reg, reg ∈ Γ.liveRegs → 1 ≤ reg.1 ∧ reg.1 ≤ Γ.curDepth ∧ 1 ≤ reg.2 ∧ reg.2 < Γ.nextRoot) ∧
+  (∀ src dst, (src, dst) ∈ σ.stored → src ∈ σ.liveRegs ∧ dst ∈ σ.liveRegs ∧ src.2 = dst.2 ∧ src.1 ≤ dst.1)
+
+/-- View invariant: every statically tracked view lives in a live region, has an
+up-to-date generation, and if mutable is lexically frozen in `Γ`. -/
 def ViewsInv (Γ : StaticEnv) (σ : RuntimeState) : Prop :=
   ∀ p, p ∈ Γ.views →
-    1 ≤ p.depth ∧ p.depth ≤ σ.regDepth ∧
+    p.regTag ∈ σ.liveRegs ∧
     lookupView p σ.views = some (σ.placeGen p) ∧
     (p.isMut = true → p ∈ Γ.frozen)
 
-/-- Full static-to-runtime simulation invariant. -/
 structure Rel (Γ : StaticEnv) (σ : RuntimeState) : Prop where
-  depthEq : σ.regDepth = Γ.regDepth
-  depthPos : 1 ≤ Γ.regDepth
-  outerSafe : checkOuterStored 1 σ.outerStored = true
+  regsOk : RegionsInv Γ σ
   lockedSub : ∀ p, p ∈ σ.locked → p ∈ Γ.locked
   viewsOk : ViewsInv Γ σ
   resOk : ResInv Γ σ
   notDiverged : Γ.diverged = false
 
-/-- Post-condition of evaluating a checked statement: never faults, preserves
-`Rel` on normal continuation, preserves frozen/immutable generations, and keeps
-the outer frame and view stacks intact. -/
+/-- Post-condition: never faults, preserves `Rel` on normal continuation,
+preserves generations of every place overlapping any outer frozen place (or
+immutable place), and keeps outer view/frame tails intact. -/
 def SafeOutcome (Γ0 Γ' : StaticEnv) (σ0 : RuntimeState) (o : Outcome) : Prop :=
   match o with
   | .fault _ => False
@@ -923,46 +1140,73 @@ def SafeOutcome (Γ0 Γ' : StaticEnv) (σ0 : RuntimeState) (o : Outcome) : Prop 
 
 /-! ### Helper lemmas -/
 
-theorem checkOuterStored_mono {a b : Nat} {ds : List Nat}
-    (hab : a ≤ b) (h : checkOuterStored a ds = true) :
-    checkOuterStored b ds = true := by
-  simp only [checkOuterStored, List.all_eq_true, decide_eq_true_eq] at h ⊢
-  intro d hd
-  have := h d hd
-  omega
+theorem hasOverlap_eq_true_iff {ps : List Place} {p : Place} :
+    hasOverlap ps p = true ↔ ∃ q ∈ ps, q.overlaps p = true := by
+  simp [hasOverlap]
+
+theorem hasOverlap_eq_false_iff {ps : List Place} {p : Place} :
+    hasOverlap ps p = false ↔ ∀ q ∈ ps, q.overlaps p = false := by
+  simp [hasOverlap]
+
+theorem hasOverlap_mono {ps1 ps2 : List Place} {p : Place}
+    (hSub : ∀ q, q ∈ ps1 → q ∈ ps2) (hFalse : hasOverlap ps2 p = false) :
+    hasOverlap ps1 p = false := by
+  rw [hasOverlap_eq_false_iff] at hFalse ⊢
+  intro q hq
+  exact hFalse q (hSub q hq)
 
 theorem checkPlaceWrite_ok {Γ : StaticEnv} {p : Place}
     (h : checkPlaceWrite Γ p = .ok ()) :
-    1 ≤ p.depth ∧ p.depth ≤ Γ.regDepth ∧ p.isMut = true ∧
-    p ∉ Γ.locked ∧ p ∉ Γ.frozen := by
+    p.regTag ∈ Γ.liveRegs ∧ p.isMut = true ∧
+    hasOverlap Γ.locked p = false ∧ hasOverlap Γ.frozen p = false := by
   unfold checkPlaceWrite at h
   cases hScope : placeInScope Γ p
   · simp [hScope] at h
   · cases hMut : p.isMut
     · simp [hScope, hMut] at h
     · simp only [hScope, hMut, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-      have hDepth : 1 ≤ p.depth ∧ p.depth ≤ Γ.regDepth := by
-        simpa [placeInScope, Bool.and_eq_true, decide_eq_true_eq] using hScope
+      have hMem : p.regTag ∈ Γ.liveRegs := by
+        simpa [placeInScope, decide_eq_true_eq] using hScope
       unfold placeBorrowState at h
-      by_cases hL : p ∈ Γ.locked
-      · simp [hL, BorrowTable.post] at h
-      · by_cases hF : p ∈ Γ.frozen
+      cases hL : hasOverlap Γ.locked p
+      · cases hF : hasOverlap Γ.frozen p
+        · exact ⟨hMem, rfl, rfl, rfl⟩
         · simp [hL, hF, BorrowTable.post] at h
-        · exact ⟨hDepth.1, hDepth.2, rfl, hL, hF⟩
+      · simp [hL, BorrowTable.post] at h
 
 theorem checkPlaceRead_ok {Γ : StaticEnv} {p : Place}
     (h : checkPlaceRead Γ p = .ok ()) :
-    1 ≤ p.depth ∧ p.depth ≤ Γ.regDepth ∧ p ∉ Γ.locked := by
+    p.regTag ∈ Γ.liveRegs ∧ hasOverlap Γ.locked p = false := by
   unfold checkPlaceRead at h
   cases hScope : placeInScope Γ p
   · simp [hScope] at h
   · simp only [hScope, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h
-    have hDepth : 1 ≤ p.depth ∧ p.depth ≤ Γ.regDepth := by
-      simpa [placeInScope, Bool.and_eq_true, decide_eq_true_eq] using hScope
+    have hMem : p.regTag ∈ Γ.liveRegs := by
+      simpa [placeInScope, decide_eq_true_eq] using hScope
     unfold placeBorrowState at h
-    by_cases hL : p ∈ Γ.locked
+    cases hL : hasOverlap Γ.locked p
+    · exact ⟨hMem, rfl⟩
     · simp [hL, BorrowTable.post] at h
-    · exact ⟨hDepth.1, hDepth.2, hL⟩
+
+theorem checkRegionFits_ok {src dst : RegTag}
+    (hSrcPos : 1 ≤ src.1 ∧ 1 ≤ src.2) (hDstPos : 1 ≤ dst.1 ∧ 1 ≤ dst.2)
+    (hOk : checkRegionFits src dst = .ok ()) :
+    src.1 ≤ dst.1 ∧ src.2 = dst.2 := by
+  unfold checkRegionFits at hOk
+  have hs1 : src.1 ≠ 0 := by omega
+  have hs2 : src.2 ≠ 0 := by omega
+  have hd2 : dst.2 ≠ 0 := by omega
+  have hOrFalse : (decide (src.2 = 0) || decide (dst.2 = 0)) = false := by simp [hs2, hd2]
+  simp only [hs1, ↓reduceIte, hOrFalse, Bool.false_eq_true] at hOk
+  by_cases hGt : src.1 > dst.1
+  · simp only [hGt, ↓reduceIte] at hOk
+    by_cases hEq : src.2 = dst.2
+    · simp [hEq, RegionTable.post] at hOk
+    · simp [hEq, RegionTable.post] at hOk
+  · simp only [hGt, ↓reduceIte] at hOk
+    by_cases hEq : src.2 = dst.2
+    · exact ⟨by omega, hEq⟩
+    · simp [hEq, RegionTable.post] at hOk
 
 theorem stepResource_ok {Γ : StaticEnv} {ev : ResourceTable.ResourceEvent}
     {next : ResourceTable.ResourceState}
@@ -992,47 +1236,68 @@ theorem lookupView_pushView_ne {p q : Place} {g : Nat} (hne : q ≠ p)
     have hbeq : (p == q) = false := beq_false_of_ne (Ne.symm hne)
     simp [pushView, lookupView, hbeq]
 
-theorem tail_pushView (v : Place × Nat) {vss : List (List (Place × Nat))}
-    (hne : vss ≠ []) :
-    (pushView v vss).tail = vss.tail := by
-  cases vss with
-  | nil => exact absurd rfl hne
-  | cons _ _ => rfl
+theorem bumpGenOverlap_disjoint {gen : Place → Nat} {p q : Place}
+    (hDisj : p.overlaps q = false) :
+    bumpGenOverlap gen p q = gen q := by
+  simp [bumpGenOverlap, hDisj]
 
-theorem tail_addTopDefer {fs : List CleanupFrame} (hne : fs ≠ []) :
-    (addTopDefer fs).tail = fs.tail := by
-  cases fs with
-  | nil => exact absurd rfl hne
-  | cons _ _ => rfl
+theorem bumpGenOverlap_pres {Γ : StaticEnv} {gen : Place → Nat} {p : Place}
+    (hMut : p.isMut = true) (hNotF : hasOverlap Γ.frozen p = false) :
+    ∀ q, (q ∈ Γ.frozen ∨ q.isMut = false) → bumpGenOverlap gen p q = gen q := by
+  intro q hq
+  apply bumpGenOverlap_disjoint
+  rcases hq with hF | hIm
+  · rw [Place.overlaps_symm]
+    exact (hasOverlap_eq_false_iff.mp hNotF) q hF
+  · cases p <;> cases q <;> simp [Place.isMut, Place.overlaps] at hMut hIm ⊢
 
-theorem tail_addTopErrDefer {fs : List CleanupFrame} (hne : fs ≠ []) :
-    (addTopErrDefer fs).tail = fs.tail := by
-  cases fs with
-  | nil => exact absurd rfl hne
-  | cons _ _ => rfl
+theorem survivingSlotsSafe_paramRegs {Γ : StaticEnv} {σ : RuntimeState}
+    (hRegs : RegionsInv Γ σ) :
+    survivingSlotsSafe [(1, 1), (1, 2)] σ.stored = true := by
+  rcases hRegs with ⟨_, _, hLiveEq, _, _, _, hBounds, hStored⟩
+  simp only [survivingSlotsSafe, List.all_eq_true]
+  intro e he
+  rcases e with ⟨src, dst⟩
+  rcases hStored src dst he with ⟨hSrcLive, _, hRootEq, hDepthLe⟩
+  rw [hLiveEq] at hSrcLive
+  have hSrcB := hBounds src hSrcLive
+  by_cases hDstMem : dst ∈ ([(1, 1), (1, 2)] : List RegTag)
+  · simp only [hDstMem, decide_true, ↓reduceIte, decide_eq_true_eq]
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hDstMem ⊢
+    rcases hDstMem with rfl | rfl
+    · left
+      rcases src with ⟨sd, sr⟩
+      simp only at hSrcB hRootEq hDepthLe
+      have : sd = 1 := by omega
+      subst this; subst hRootEq; rfl
+    · right
+      rcases src with ⟨sd, sr⟩
+      simp only at hSrcB hRootEq hDepthLe
+      have : sd = 1 := by omega
+      subst this; subst hRootEq; rfl
+  · simp [hDstMem]
 
-theorem bumpGen_ne {gen : Place → Nat} {p q : Place} (hne : q ≠ p) :
-    bumpGen gen p q = gen q := by
-  simp [bumpGen, hne]
-
-theorem exitFunctionNormal_safe {Γ : StaticEnv} {σ : RuntimeState} {valDepth : Nat}
+theorem exitFunctionNormal_safe {Γ : StaticEnv} {σ : RuntimeState} {val : RegTag}
     (hRel : Rel Γ σ)
-    (hDepth : valDepth ≤ 1)
+    (hVal : val = (1, 1))
     (hExit : (ResourceTable.post Γ.resState .normalExit).2 = .allowed) :
-    ∃ σ', exitFunctionNormal valDepth σ = .returned σ' := by
+    ∃ σ', exitFunctionNormal val σ = .returned σ' := by
   have hHandled := ResourceTable.normal_exit_requires_handled Γ.resState hExit
-  have hOut : checkOuterStored 1 σ.outerStored = true := hRel.outerSafe
+  have hSlots := survivingSlotsSafe_paramRegs hRel.regsOk
   have hRes := hRel.resOk.2.2.2.2.2
-  have hGt : ¬(valDepth > 1) := by omega
+  subst hVal
   rcases hHandled with h | h | h
   · rw [h] at hRes; rcases hRes with ⟨hAlive, hDef, _⟩
-    simp only [exitFunctionNormal, hGt, hOut, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDef, runCloses, hAlive]
+    simp only [exitFunctionNormal, ne_eq, not_true_eq_false, ↓reduceIte, hSlots, Bool.not_true,
+      Bool.false_eq_true, hDef, runCloses, hAlive]
     exact ⟨_, rfl⟩
   · rw [h] at hRes; rcases hRes with ⟨hAlive, hDef, _⟩
-    simp only [exitFunctionNormal, hGt, hOut, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDef, runCloses, hAlive]
+    simp only [exitFunctionNormal, ne_eq, not_true_eq_false, ↓reduceIte, hSlots, Bool.not_true,
+      Bool.false_eq_true, hDef, runCloses, hAlive]
     exact ⟨_, rfl⟩
   · rw [h] at hRes; rcases hRes with ⟨hAlive, hDef, _⟩
-    simp only [exitFunctionNormal, hGt, hOut, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDef, runCloses, hAlive]
+    simp only [exitFunctionNormal, ne_eq, not_true_eq_false, ↓reduceIte, hSlots, Bool.not_true,
+      Bool.false_eq_true, hDef, runCloses, hAlive]
     exact ⟨_, rfl⟩
 
 theorem exitFunctionError_safe {Γ : StaticEnv} {σ : RuntimeState}
@@ -1040,20 +1305,24 @@ theorem exitFunctionError_safe {Γ : StaticEnv} {σ : RuntimeState}
     (hExit : (ResourceTable.post Γ.resState .tryErrorExit).2 = .allowed) :
     ∃ σ', exitFunctionError σ = .errored σ' := by
   have hHandled := ResourceTable.error_exit_requires_handled Γ.resState hExit
-  have hOut : checkOuterStored 1 σ.outerStored = true := hRel.outerSafe
+  have hSlots := survivingSlotsSafe_paramRegs hRel.regsOk
   have hRes := hRel.resOk.2.2.2.2.2
   rcases hHandled with h | h | h | h
   · rw [h] at hRes; rcases hRes with ⟨hAlive, hDef, _⟩
-    simp only [exitFunctionError, hOut, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDef, runCloses, hAlive]
+    simp only [exitFunctionError, hSlots, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      hDef, runCloses, hAlive]
     exact ⟨_, rfl⟩
   · rw [h] at hRes; rcases hRes with ⟨hAlive, hDef, hErr⟩
-    simp only [exitFunctionError, hOut, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDef, hErr, runCloses, hAlive]
+    simp only [exitFunctionError, hSlots, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      hDef, hErr, runCloses, hAlive]
     exact ⟨_, rfl⟩
   · rw [h] at hRes; rcases hRes with ⟨hAlive, hDef, _⟩
-    simp only [exitFunctionError, hOut, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDef, runCloses, hAlive]
+    simp only [exitFunctionError, hSlots, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      hDef, runCloses, hAlive]
     exact ⟨_, rfl⟩
   · rw [h] at hRes; rcases hRes with ⟨hAlive, hDef, _⟩
-    simp only [exitFunctionError, hOut, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hDef, runCloses, hAlive]
+    simp only [exitFunctionError, hSlots, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      hDef, runCloses, hAlive]
     exact ⟨_, rfl⟩
 
 theorem pushFrame_resInv {Γ : StaticEnv} {σ : RuntimeState}
@@ -1064,67 +1333,139 @@ theorem pushFrame_resInv {Γ : StaticEnv} {σ : RuntimeState}
   refine ⟨by simp, by simp, by simp [topDefers], by simp, by simp [topErrDefers], ?_⟩
   cases hState : Γ.resState <;> simp [hState, sumDefers, sumErrDefers] at hMatch ⊢ <;> exact hMatch
 
-theorem pushFrame_rel {Γ : StaticEnv} {σ : RuntimeState}
-    (hRel : Rel Γ σ) (extraDepth : Nat) (extraLocked : List Place) :
+theorem pushFrame_rel_sameRegs {Γ : StaticEnv} {σ : RuntimeState}
+    (hRel : Rel Γ σ) (extraLocked : List Place) :
     Rel { Γ with
-      regDepth := Γ.regDepth + extraDepth
       locked := extraLocked ++ Γ.locked
       scopeHasDefer := false
-      scopeHasErrDefer := false }
+      scopeHasErrDefer := false
+      diverged := false }
     { σ with
-      regDepth := σ.regDepth + extraDepth
       views := [] :: σ.views
       locked := extraLocked ++ σ.locked
       frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
-  refine ⟨?_, ?_, hRel.outerSafe, ?_, ?_, ?_, hRel.notDiverged⟩
-  · simp [hRel.depthEq]
-  · dsimp; have := hRel.depthPos; omega
+  rcases hRel.regsOk with ⟨hD, hNR, hLR, hRR, h11, h12, hB, hSt⟩
+  refine ⟨⟨hD, hNR, hLR, hRR, h11, h12, hB, hSt⟩, ?_, ?_, ?_, rfl⟩
   · intro p hp
     simp only [List.mem_append] at hp ⊢
-    rcases hp with h | h
-    · exact Or.inl h
-    · exact Or.inr (hRel.lockedSub p h)
+    exact hp.elim Or.inl (fun h => Or.inr (hRel.lockedSub p h))
   · intro p hp
-    rcases hRel.viewsOk p hp with ⟨h1, h2, h3, h4⟩
-    refine ⟨h1, ?_, by simp [lookupView, h3], h4⟩
-    dsimp; omega
-  · exact pushFrame_resInv hRel.resOk
+    rcases hRel.viewsOk p hp with ⟨h1, h2, h3⟩
+    exact ⟨h1, by simp [lookupView, h2], h3⟩
+  · simpa [hRel.notDiverged] using pushFrame_resInv hRel.resOk
+
+theorem pushRegion_rel {Γ : StaticEnv} {σ : RuntimeState}
+    (hRel : Rel Γ σ) (newRoot extraNextRoot : Nat)
+    (hRootBounds : 1 ≤ newRoot ∧ newRoot < Γ.nextRoot + extraNextRoot) :
+    let newReg : RegTag := (Γ.curDepth + 1, newRoot)
+    Rel { Γ with
+      curDepth := Γ.curDepth + 1
+      nextRoot := Γ.nextRoot + extraNextRoot
+      liveRegs := newReg :: Γ.liveRegs
+      scopeHasDefer := false
+      scopeHasErrDefer := false
+      diverged := false }
+    { σ with
+      curDepth := σ.curDepth + 1
+      nextRoot := σ.nextRoot + extraNextRoot
+      liveRegs := (σ.curDepth + 1, newRoot) :: σ.liveRegs
+      views := [] :: σ.views
+      frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
+  rcases hRel.regsOk with ⟨hD, hNR, hLR, hRR, h11, h12, hB, hSt⟩
+  dsimp only
+  refine ⟨?_, hRel.lockedSub, ?_, ?_, rfl⟩
+  · refine ⟨by simp [hD], by simp [hNR], by simp [hD, hLR], hRR,
+      List.mem_cons_of_mem _ h11, List.mem_cons_of_mem _ h12, ?_, ?_⟩
+    · intro reg hreg
+      simp only [List.mem_cons] at hreg
+      rcases hreg with rfl | hOld
+      · dsimp; exact ⟨by omega, by omega, hRootBounds.1, hRootBounds.2⟩
+      · rcases hB reg hOld with ⟨a, b, c, d⟩
+        dsimp; exact ⟨a, by omega, c, by omega⟩
+    · intro src dst hsd
+      rcases hSt src dst hsd with ⟨h1, h2, h3, h4⟩
+      exact ⟨List.mem_cons_of_mem _ h1, List.mem_cons_of_mem _ h2, h3, h4⟩
+  · intro p hp
+    rcases hRel.viewsOk p hp with ⟨h1, h2, h3⟩
+    exact ⟨List.mem_cons_of_mem _ h1, by simp [lookupView, h2], h3⟩
+  · simpa [hRel.notDiverged] using pushFrame_resInv hRel.resOk
+
+/-- Crucial multi-root region exit lemma: when exiting a scope (whether same
+region, child region `(d+1, parentRoot)`, or fresh sibling region `(d+1, nextRoot)`),
+every slot whose destination lives in `ΓOuter.liveRegs` is guaranteed to hold a
+source that also lives in `ΓOuter.liveRegs`. -/
+theorem exitRegion_slots_safe
+    {ΓOuter ΓInnerOut : StaticEnv} {σOuter σInnerOut : RuntimeState}
+    (hOuterRegs : RegionsInv ΓOuter σOuter)
+    (hInnerRegs : RegionsInv ΓInnerOut σInnerOut)
+    (hNewFresh : ∀ reg, reg ∈ ΓInnerOut.liveRegs → reg ∉ ΓOuter.liveRegs → reg.1 > ΓOuter.curDepth) :
+    survivingSlotsSafe σOuter.liveRegs σInnerOut.stored = true ∧
+    (∀ src dst, (src, dst) ∈ pruneDeadSlots σOuter.liveRegs σInnerOut.stored →
+      src ∈ σOuter.liveRegs ∧ dst ∈ σOuter.liveRegs ∧ src.2 = dst.2 ∧ src.1 ≤ dst.1) := by
+  rcases hOuterRegs with ⟨_, _, hOLive, _, _, _, hOBounds, _⟩
+  rcases hInnerRegs with ⟨_, _, hILive, _, _, _, _, hIStored⟩
+  have hStep : ∀ src dst, (src, dst) ∈ σInnerOut.stored → dst ∈ σOuter.liveRegs →
+      src ∈ σOuter.liveRegs ∧ src.2 = dst.2 ∧ src.1 ≤ dst.1 := by
+    intro src dst hMem hDstOut
+    rcases hIStored src dst hMem with ⟨hSrcIn, _, hRootEq, hDepthLe⟩
+    rw [hILive] at hSrcIn
+    rw [hOLive] at hDstOut
+    have hDstB := hOBounds dst hDstOut
+    have hSrcOut : src ∈ ΓOuter.liveRegs := by
+      by_cases hm : src ∈ ΓOuter.liveRegs
+      · exact hm
+      · have hGt := hNewFresh src hSrcIn hm
+        omega
+    exact ⟨by rw [hOLive]; exact hSrcOut, hRootEq, hDepthLe⟩
+  refine ⟨?_, ?_⟩
+  · simp only [survivingSlotsSafe, List.all_eq_true]
+    intro e he
+    rcases e with ⟨src, dst⟩
+    by_cases hDst : dst ∈ σOuter.liveRegs
+    · simp only [hDst, decide_true, ↓reduceIte, decide_eq_true_eq]
+      exact (hStep src dst he hDst).1
+    · simp [hDst]
+  · intro src dst hMem
+    simp only [pruneDeadSlots, List.mem_filter, decide_eq_true_eq] at hMem
+    rcases hStep src dst hMem.1 hMem.2 with ⟨h1, h2, h3⟩
+    exact ⟨h1, hMem.2, h2, h3⟩
 
 theorem exitScope_safe
     {ΓOuter ΓInnerOut ΓFinal : StaticEnv} {σOuter σInnerOut : RuntimeState}
     (hOuterRel : Rel ΓOuter σOuter)
     (hInnerRel : Rel ΓInnerOut σInnerOut)
     (hExitStatic : exitScopeStatic ΓOuter ΓInnerOut = .ok ΓFinal)
+    (hNewFresh : ∀ reg, reg ∈ ΓInnerOut.liveRegs → reg ∉ ΓOuter.liveRegs → reg.1 > ΓOuter.curDepth)
     (hViewsTail : σInnerOut.views.tail = σOuter.views)
     (hFramesTail : σInnerOut.frames.tail = σOuter.frames)
     (hGenPres : ∀ p, (p ∈ ΓOuter.frozen ∨ p.isMut = false) → σInnerOut.placeGen p = σOuter.placeGen p) :
-    SafeOutcome ΓOuter ΓFinal σOuter (exitFrameRuntime σInnerOut σOuter.regDepth σOuter.locked) := by
+    SafeOutcome ΓOuter ΓFinal σOuter
+      (exitFrameRuntime σInnerOut σOuter.curDepth σOuter.nextRoot σOuter.liveRegs σOuter.locked) := by
   have hInnerDiv : ΓInnerOut.diverged = false := hInnerRel.notDiverged
   cases hFrames : σInnerOut.frames with
   | nil => exact absurd hFrames hInnerRel.resOk.1
   | cons top rest =>
-    have hRestEq : rest = σOuter.frames := by
-      simpa [hFrames] using hFramesTail
-    have hOutDepth : checkOuterStored σOuter.regDepth σInnerOut.outerStored = true :=
-      checkOuterStored_mono (by rw [hOuterRel.depthEq]; exact hOuterRel.depthPos) hInnerRel.outerSafe
+    have hRestEq : rest = σOuter.frames := by simpa [hFrames] using hFramesTail
+    rcases exitRegion_slots_safe hOuterRel.regsOk hInnerRel.regsOk hNewFresh with ⟨hSlotsOk, hPrunedOk⟩
     have hTopD := hInnerRel.resOk.2.1
     have hTopD0 := hInnerRel.resOk.2.2.1
     have hTopE := hInnerRel.resOk.2.2.2.1
     have hTopE0 := hInnerRel.resOk.2.2.2.2.1
     have hInnerMatch := hInnerRel.resOk.2.2.2.2.2
     have hOuterRes := hOuterRel.resOk
+    rcases hOuterRel.regsOk with ⟨hOD, hONR, hOLR, hORR, hO11, hO12, hOB, _⟩
     have mkViews : ∀ (st : RuntimeState),
-        st.regDepth = σOuter.regDepth →
+        st.liveRegs = σOuter.liveRegs →
         st.views = σOuter.views →
         st.placeGen = σInnerOut.placeGen →
         ViewsInv ΓOuter st := by
-      intro st hd hv hg p hp
-      rcases hOuterRel.viewsOk p hp with ⟨hp1, hp2, hp3, hp4⟩
+      intro st hl hv hg p hp
+      rcases hOuterRel.viewsOk p hp with ⟨hp1, hp2, hp3⟩
       have hGenEq : σInnerOut.placeGen p = σOuter.placeGen p := by
         cases hMut : p.isMut
         · exact hGenPres p (Or.inr hMut)
-        · exact hGenPres p (Or.inl (hp4 hMut))
-      exact ⟨hp1, by rw [hd]; exact hp2, by rw [hv, hg, hGenEq]; exact hp3, hp4⟩
+        · exact hGenPres p (Or.inl (hp3 hMut))
+      exact ⟨by rw [hl]; exact hp1, by rw [hv, hg, hGenEq]; exact hp2, hp3⟩
     unfold exitScopeStatic at hExitStatic
     simp only [hInnerDiv, Bool.false_eq_true, ↓reduceIte] at hExitStatic
     cases hSD : ΓInnerOut.scopeHasDefer
@@ -1134,10 +1475,10 @@ theorem exitScope_safe
       · have hte0 : top.errDefers = 0 := by simpa [hFrames, topErrDefers] using hTopE0 hSE
         simp only [hSE, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hExitStatic
         subst hExitStatic
-        simp only [exitFrameRuntime, hFrames, hOutDepth, Bool.not_true, Bool.false_eq_true,
+        simp only [exitFrameRuntime, hFrames, hSlotsOk, Bool.not_true, Bool.false_eq_true,
           ↓reduceIte, htd0, runCloses, hRestEq, SafeOutcome]
         refine ⟨trivial, ?_, fun _ h => h, hGenPres, by simp [hViewsTail], by simp⟩
-        refine ⟨hOuterRel.depthEq, hOuterRel.depthPos, hInnerRel.outerSafe, hOuterRel.lockedSub,
+        refine ⟨⟨hOD, hONR, hOLR, hORR, hO11, hO12, hOB, hPrunedOk⟩, hOuterRel.lockedSub,
           mkViews _ rfl hViewsTail rfl, ?_, rfl⟩
         refine ⟨hOuterRes.1, hOuterRes.2.1, hOuterRes.2.2.1, hOuterRes.2.2.2.1, hOuterRes.2.2.2.2.1, ?_⟩
         cases hSt : ΓInnerOut.resState <;>
@@ -1153,10 +1494,10 @@ theorem exitScope_safe
           simp only [hSt, hFrames, hRestEq, sumDefers, sumErrDefers, htd0, hte1] at hInnerMatch
           have hRestD : sumDefers σOuter.frames = 0 := by omega
           have hRestE : sumErrDefers σOuter.frames = 0 := by omega
-          simp only [exitFrameRuntime, hFrames, hOutDepth, Bool.not_true, Bool.false_eq_true,
+          simp only [exitFrameRuntime, hFrames, hSlotsOk, Bool.not_true, Bool.false_eq_true,
             ↓reduceIte, htd0, runCloses, hRestEq, SafeOutcome]
           refine ⟨trivial, ?_, fun _ h => h, hGenPres, by simp [hViewsTail], by simp⟩
-          refine ⟨hOuterRel.depthEq, hOuterRel.depthPos, hInnerRel.outerSafe, hOuterRel.lockedSub,
+          refine ⟨⟨hOD, hONR, hOLR, hORR, hO11, hO12, hOB, hPrunedOk⟩, hOuterRel.lockedSub,
             mkViews _ rfl hViewsTail rfl, ?_, rfl⟩
           refine ⟨hOuterRes.1, hOuterRes.2.1, hOuterRes.2.2.1, hOuterRes.2.2.2.1, hOuterRes.2.2.2.2.1, ?_⟩
           exact ⟨hInnerMatch.1, hRestD, hRestE⟩
@@ -1166,10 +1507,10 @@ theorem exitScope_safe
           simp only [hSt, hFrames, hRestEq, sumDefers, sumErrDefers, htd0, hte1] at hInnerMatch
           have hRestD : sumDefers σOuter.frames = 0 := by omega
           have hRestE : sumErrDefers σOuter.frames = 0 := by omega
-          simp only [exitFrameRuntime, hFrames, hOutDepth, Bool.not_true, Bool.false_eq_true,
+          simp only [exitFrameRuntime, hFrames, hSlotsOk, Bool.not_true, Bool.false_eq_true,
             ↓reduceIte, htd0, runCloses, hRestEq, SafeOutcome]
           refine ⟨trivial, ?_, fun _ h => h, hGenPres, by simp [hViewsTail], by simp⟩
-          refine ⟨hOuterRel.depthEq, hOuterRel.depthPos, hInnerRel.outerSafe, hOuterRel.lockedSub,
+          refine ⟨⟨hOD, hONR, hOLR, hORR, hO11, hO12, hOB, hPrunedOk⟩, hOuterRel.lockedSub,
             mkViews _ rfl hViewsTail rfl, ?_, rfl⟩
           refine ⟨hOuterRes.1, hOuterRes.2.1, hOuterRes.2.2.1, hOuterRes.2.2.2.1, hOuterRes.2.2.2.2.1, ?_⟩
           exact ⟨hInnerMatch.1, hRestD, hRestE⟩
@@ -1183,10 +1524,10 @@ theorem exitScope_safe
         simp only [hSt, hFrames, hRestEq, sumDefers, sumErrDefers, htd1] at hInnerMatch
         have hRestD : sumDefers σOuter.frames = 0 := by omega
         have hRestE : sumErrDefers σOuter.frames = 0 := by omega
-        simp only [exitFrameRuntime, hFrames, hOutDepth, Bool.not_true, Bool.false_eq_true,
+        simp only [exitFrameRuntime, hFrames, hSlotsOk, Bool.not_true, Bool.false_eq_true,
           ↓reduceIte, htd1, runCloses, hInnerMatch.1, hRestEq, SafeOutcome]
         refine ⟨trivial, ?_, fun _ h => h, hGenPres, by simp [hViewsTail], by simp⟩
-        refine ⟨hOuterRel.depthEq, hOuterRel.depthPos, hInnerRel.outerSafe, hOuterRel.lockedSub,
+        refine ⟨⟨hOD, hONR, hOLR, hORR, hO11, hO12, hOB, hPrunedOk⟩, hOuterRel.lockedSub,
           mkViews _ rfl hViewsTail rfl, ?_, rfl⟩
         refine ⟨hOuterRes.1, hOuterRes.2.1, hOuterRes.2.2.1, hOuterRes.2.2.2.1, hOuterRes.2.2.2.2.1, ?_⟩
         exact ⟨rfl, hRestD, hRestE⟩
@@ -1197,7 +1538,10 @@ theorem exitScope_safe
 
 theorem exitScope_preserves_shape {outer inner out : StaticEnv}
     (h : exitScopeStatic outer inner = .ok out) (hDiv : out.diverged = false) :
-    out.regDepth = outer.regDepth ∧
+    out.curDepth = outer.curDepth ∧
+    out.nextRoot = outer.nextRoot ∧
+    out.liveRegs = outer.liveRegs ∧
+    out.retReg = outer.retReg ∧
     out.frozen = outer.frozen ∧
     out.locked = outer.locked ∧
     out.views = outer.views ∧
@@ -1210,14 +1554,242 @@ theorem exitScope_preserves_shape {outer inner out : StaticEnv}
     · cases hPost : ResourceTable.post inner.resState .replayDefer with
       | mk nxt o =>
         cases o <;> simp [hPost] at h
-        subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+        subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
     · split at h
       · cases hSt : inner.resState <;> simp [hSt] at h
-        · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-        · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
-      · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+        · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        · subst h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-! ### Main soundness theorem (by structural induction on `Stmt` and `Nat` for loops) -/
+/-- Static checking never changes the active region list at the same lexical level. -/
+theorem check_preserves_regs (s : Stmt) :
+    ∀ {Γ Γ' : StaticEnv}, check Γ s = .ok Γ' →
+      Γ'.curDepth = Γ.curDepth ∧ Γ'.nextRoot = Γ.nextRoot ∧
+      Γ'.liveRegs = Γ.liveRegs ∧ Γ'.retReg = Γ.retReg := by
+  induction s with
+  | skip =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | seq s1 s2 ih1 ih2 =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      cases h1 : check Γ s1 with
+      | error e => simp [h1] at h
+      | ok Γ1 =>
+        simp only [h1] at h
+        rcases ih1 h1 with ⟨a1, b1, c1, d1⟩
+        rcases ih2 h with ⟨a2, b2, c2, d2⟩
+        exact ⟨by rw [a2, a1], by rw [b2, b1], by rw [c2, c1], by rw [d2, d1]⟩
+  | block body _ =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      cases h1 : check { Γ with scopeHasDefer := false, scopeHasErrDefer := false } body with
+      | error e => simp [h1] at h
+      | ok Γ1 =>
+        simp only [h1] at h
+        unfold exitScopeStatic at h
+        split at h
+        · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+        · split at h
+          · cases hP : ResourceTable.post Γ1.resState .replayDefer with
+            | mk nxt o => cases o <;> simp [hP] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+          · split at h
+            · cases hSt : Γ1.resState <;> simp [hSt] at h <;> subst h <;> exact ⟨rfl, rfl, rfl, rfl⟩
+            · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | regionChild parentRoot body _ =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; split at h
+      · cases h
+      · cases h1 : check { Γ with
+            curDepth := Γ.curDepth + 1
+            liveRegs := (Γ.curDepth + 1, parentRoot) :: Γ.liveRegs
+            scopeHasDefer := false
+            scopeHasErrDefer := false } body with
+        | error e => simp [h1] at h
+        | ok Γ1 =>
+          simp only [h1] at h
+          unfold exitScopeStatic at h
+          split at h
+          · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+          · split at h
+            · cases hP : ResourceTable.post Γ1.resState .replayDefer with
+              | mk nxt o => cases o <;> simp [hP] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+            · split at h
+              · cases hSt : Γ1.resState <;> simp [hSt] at h <;> subst h <;> exact ⟨rfl, rfl, rfl, rfl⟩
+              · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | regionFresh body _ =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      cases h1 : check { Γ with
+          curDepth := Γ.curDepth + 1
+          nextRoot := Γ.nextRoot + 1
+          liveRegs := (Γ.curDepth + 1, Γ.nextRoot) :: Γ.liveRegs
+          scopeHasDefer := false
+          scopeHasErrDefer := false } body with
+      | error e => simp [h1] at h
+      | ok Γ1 =>
+        simp only [h1] at h
+        unfold exitScopeStatic at h
+        split at h
+        · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+        · split at h
+          · cases hP : ResourceTable.post Γ1.resState .replayDefer with
+            | mk nxt o => cases o <;> simp [hP] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+          · split at h
+            · cases hSt : Γ1.resState <;> simp [hSt] at h <;> subst h <;> exact ⟨rfl, rfl, rfl, rfl⟩
+            · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | withMut p body _ =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      cases hW : checkPlaceWrite Γ p with
+      | error e => simp [hW] at h
+      | ok u =>
+        cases u; simp only [hW] at h
+        cases h1 : check { Γ with locked := p :: Γ.locked, scopeHasDefer := false, scopeHasErrDefer := false } body with
+        | error e => simp [h1] at h
+        | ok Γ1 =>
+          simp only [h1] at h
+          unfold exitScopeStatic at h
+          split at h
+          · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+          · split at h
+            · cases hP : ResourceTable.post Γ1.resState .replayDefer with
+              | mk nxt o => cases o <;> simp [hP] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+            · split at h
+              · cases hSt : Γ1.resState <;> simp [hSt] at h <;> subst h <;> exact ⟨rfl, rfl, rfl, rfl⟩
+              · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | takeView p =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; cases hR : checkPlaceRead Γ p <;> simp [hR] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | readView p =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      split at h
+      · cases h
+      · split at h
+        · cases h
+        · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | mutate p =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; cases hW : checkPlaceWrite Γ p <;> simp [hW] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | callExcl p1 p2 =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      cases hW1 : checkPlaceWrite Γ p1 <;> simp [hW1] at h
+      cases hW2 : checkPlaceWrite Γ p2 <;> simp [hW2] at h
+      split at h
+      · cases h
+      · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | callReadMut p1 p2 =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      cases hR1 : checkPlaceRead Γ p1 <;> simp [hR1] at h
+      cases hW2 : checkPlaceWrite Γ p2 <;> simp [hW2] at h
+      split at h
+      · cases h
+      · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | storeReg src dst =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; split at h; · cases h
+      · cases hF : checkRegionFits src dst <;> simp [hF] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | useRes =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; cases hS : stepResource Γ .use <;> simp [hS] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | closeRes =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; cases hS : stepResource Γ .consume <;> simp [hS] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | deferClose =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; cases hS : stepResource Γ .registerDefer <;> simp [hS] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | errDeferClose =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; cases hS : stepResource Γ .registerErrDefer <;> simp [hS] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | storeResInRegion =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · cases h
+  | tryOp b =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; cases hS : stepResource Γ .tryErrorExit <;> simp [hS] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | ifElse b t e _ _ =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      let bi := { Γ with scopeHasDefer := false, scopeHasErrDefer := false }
+      cases hT0 : check bi t with
+      | error _ => simp [bi, hT0] at h
+      | ok Γt0 =>
+        cases hT : exitScopeStatic Γ Γt0 with
+        | error _ => simp [bi, hT0, hT] at h
+        | ok Γt =>
+          cases hE0 : check bi e with
+          | error _ => simp [bi, hT0, hT, hE0] at h
+          | ok Γe0 =>
+            cases hE : exitScopeStatic Γ Γe0 with
+            | error _ => simp [bi, hT0, hT, hE0, hE] at h
+            | ok Γe =>
+              simp only [bi, hT0, hT, hE0, hE] at h
+              have hShapeOf : ∀ {x y : StaticEnv}, exitScopeStatic Γ x = .ok y →
+                  y.curDepth = Γ.curDepth ∧ y.nextRoot = Γ.nextRoot ∧ y.liveRegs = Γ.liveRegs ∧ y.retReg = Γ.retReg := by
+                intro x y hx
+                unfold exitScopeStatic at hx
+                split at hx
+                · cases hx; exact ⟨rfl, rfl, rfl, rfl⟩
+                · split at hx
+                  · cases hP : ResourceTable.post x.resState .replayDefer with
+                    | mk nxt o => cases o <;> simp [hP] at hx; subst hx; exact ⟨rfl, rfl, rfl, rfl⟩
+                  · split at hx
+                    · cases hSt : x.resState <;> simp [hSt] at hx <;> subst hx <;> exact ⟨rfl, rfl, rfl, rfl⟩
+                    · cases hx; exact ⟨rfl, rfl, rfl, rfl⟩
+              split at h
+              · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+              · split at h
+                · cases h; exact hShapeOf hE
+                · split at h
+                  · cases h; exact hShapeOf hT
+                  · split at h
+                    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+                    · cases h
+  | loop n body _ =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h
+      let bi := { Γ with scopeHasDefer := false, scopeHasErrDefer := false }
+      cases hB0 : check bi body with
+      | error _ => simp [bi, hB0] at h
+      | ok Γb0 =>
+        cases hB : exitScopeStatic Γ Γb0 with
+        | error _ => simp [bi, hB0, hB] at h
+        | ok Γb =>
+          simp only [bi, hB0, hB] at h
+          split at h; · cases h
+          · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | ret val =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; split at h; · cases h
+      · cases hF : checkRegionFits val Γ.retReg <;> simp [hF] at h
+        cases hS : stepResource Γ .normalExit <;> simp [hS] at h
+        subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-! ### Main soundness theorem -/
 
 theorem check_sound (flag : Nat) (s : Stmt) :
     ∀ {Γ Γ' : StaticEnv} {σ : RuntimeState},
@@ -1268,8 +1840,9 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       have hRelIn : Rel ΓIn { σ with
           views := [] :: σ.views
           frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
-        simpa [ΓIn, hRel.notDiverged] using pushFrame_rel hRel 0 []
+        simpa [ΓIn] using pushFrame_rel_sameRegs hRel []
       have hSafe1 := ih hRelIn h1
+      have hRegs1 := check_preserves_regs body h1
       simp only [eval]
       cases hEv1 : eval flag { σ with
           views := [] :: σ.views
@@ -1280,12 +1853,67 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       | ok σ1 =>
         simp only [hEv1, SafeOutcome] at hSafe1
         rcases hSafe1 with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
-        exact exitScope_safe hRel hRel1 hOk hVT1 hFT1 hGen1
-  | regionBlk body ih =>
+        have hFresh : ∀ reg, reg ∈ Γ1.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
+          intro reg hIn hOut
+          rw [hRegs1.2.2.1] at hIn
+          exact absurd hIn hOut
+        exact exitScope_safe hRel hRel1 hOk hFresh hVT1 hFT1 hGen1
+  | regionChild parentRoot body ih =>
+    intro Γ Γ' σ hRel hOk
+    simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hAct : rootActive Γ.liveRegs parentRoot
+    · simp [hAct] at hOk
+    · simp only [hAct, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
+      let ΓIn := { Γ with
+        curDepth := Γ.curDepth + 1
+        liveRegs := (Γ.curDepth + 1, parentRoot) :: Γ.liveRegs
+        scopeHasDefer := false
+        scopeHasErrDefer := false
+        diverged := false }
+      cases h1 : check ΓIn body with
+      | error e => simp [ΓIn, h1] at hOk
+      | ok Γ1 =>
+        simp only [ΓIn, h1] at hOk
+        have hRootB : 1 ≤ parentRoot ∧ parentRoot < Γ.nextRoot + 0 := by
+          simp only [rootActive, List.any_eq_true, beq_iff_eq] at hAct
+          rcases hAct with ⟨reg, hMem, hEq⟩
+          rcases hRel.regsOk.2.2.2.2.2.2.1 reg hMem with ⟨_, _, h1, h2⟩
+          rw [← hEq]; exact ⟨h1, by omega⟩
+        have hRelIn : Rel ΓIn { σ with
+            curDepth := σ.curDepth + 1
+            liveRegs := (σ.curDepth + 1, parentRoot) :: σ.liveRegs
+            views := [] :: σ.views
+            frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
+          simpa [ΓIn] using pushRegion_rel hRel parentRoot 0 hRootB
+        have hSafe1 := ih hRelIn h1
+        have hRegs1 := check_preserves_regs body h1
+        simp only [eval]
+        cases hEv1 : eval flag { σ with
+            curDepth := σ.curDepth + 1
+            liveRegs := (σ.curDepth + 1, parentRoot) :: σ.liveRegs
+            views := [] :: σ.views
+            frames := { defers := 0, errDefers := 0 } :: σ.frames } body with
+        | fault f => simp [hEv1, SafeOutcome] at hSafe1
+        | returned σr => simp [SafeOutcome]
+        | errored σe => simp [SafeOutcome]
+        | ok σ1 =>
+          simp only [hEv1, SafeOutcome] at hSafe1
+          rcases hSafe1 with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
+          have hFresh : ∀ reg, reg ∈ Γ1.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
+            intro reg hIn hOut
+            rw [hRegs1.2.2.1] at hIn
+            simp only [ΓIn, List.mem_cons] at hIn
+            rcases hIn with rfl | hOld
+            · omega
+            · exact absurd hOld hOut
+          exact exitScope_safe hRel hRel1 hOk hFresh hVT1 hFT1 hGen1
+  | regionFresh body ih =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
     let ΓIn := { Γ with
-      regDepth := Γ.regDepth + 1
+      curDepth := Γ.curDepth + 1
+      nextRoot := Γ.nextRoot + 1
+      liveRegs := (Γ.curDepth + 1, Γ.nextRoot) :: Γ.liveRegs
       scopeHasDefer := false
       scopeHasErrDefer := false
       diverged := false }
@@ -1293,15 +1921,23 @@ theorem check_sound (flag : Nat) (s : Stmt) :
     | error e => simp [ΓIn, h1] at hOk
     | ok Γ1 =>
       simp only [ΓIn, h1] at hOk
+      have hRootB : 1 ≤ Γ.nextRoot ∧ Γ.nextRoot < Γ.nextRoot + 1 := by
+        have h11 := hRel.regsOk.2.2.2.2.2.2.1 (1, 1) hRel.regsOk.2.2.2.2.1
+        exact ⟨by omega, by omega⟩
       have hRelIn : Rel ΓIn { σ with
-          regDepth := σ.regDepth + 1
+          curDepth := σ.curDepth + 1
+          nextRoot := σ.nextRoot + 1
+          liveRegs := (σ.curDepth + 1, σ.nextRoot) :: σ.liveRegs
           views := [] :: σ.views
           frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
-        simpa [ΓIn, hRel.notDiverged] using pushFrame_rel hRel 1 []
+        simpa [ΓIn, hRel.regsOk.2.1] using pushRegion_rel hRel Γ.nextRoot 1 hRootB
       have hSafe1 := ih hRelIn h1
+      have hRegs1 := check_preserves_regs body h1
       simp only [eval]
       cases hEv1 : eval flag { σ with
-          regDepth := σ.regDepth + 1
+          curDepth := σ.curDepth + 1
+          nextRoot := σ.nextRoot + 1
+          liveRegs := (σ.curDepth + 1, σ.nextRoot) :: σ.liveRegs
           views := [] :: σ.views
           frames := { defers := 0, errDefers := 0 } :: σ.frames } body with
       | fault f => simp [hEv1, SafeOutcome] at hSafe1
@@ -1310,7 +1946,14 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       | ok σ1 =>
         simp only [hEv1, SafeOutcome] at hSafe1
         rcases hSafe1 with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
-        exact exitScope_safe hRel hRel1 hOk hVT1 hFT1 hGen1
+        have hFresh : ∀ reg, reg ∈ Γ1.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
+          intro reg hIn hOut
+          rw [hRegs1.2.2.1] at hIn
+          simp only [ΓIn, List.mem_cons] at hIn
+          rcases hIn with rfl | hOld
+          · omega
+          · exact absurd hOld hOut
+        exact exitScope_safe hRel hRel1 hOk hFresh hVT1 hFT1 hGen1
   | withMut p body ih =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -1319,7 +1962,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
     | ok u =>
       cases u
       simp only [hW] at hOk
-      rcases checkPlaceWrite_ok hW with ⟨hD1, hD2, _, hNotL, _⟩
+      rcases checkPlaceWrite_ok hW with ⟨hLive, _, hNotL, _⟩
       let ΓIn := { Γ with
         locked := p :: Γ.locked
         scopeHasDefer := false
@@ -1333,12 +1976,12 @@ theorem check_sound (flag : Nat) (s : Stmt) :
             views := [] :: σ.views
             locked := p :: σ.locked
             frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
-          simpa [ΓIn, hRel.notDiverged] using pushFrame_rel hRel 0 [p]
+          simpa [ΓIn] using pushFrame_rel_sameRegs hRel [p]
         have hSafe1 := ih hRelIn h1
-        have hNoDepthErr : (p.depth < 1 || p.depth > σ.regDepth) = false := by
-          rw [hRel.depthEq]; simp; omega
-        have hNotLRun : p ∉ σ.locked := fun hm => hNotL (hRel.lockedSub p hm)
-        simp only [eval, hNoDepthErr, Bool.false_eq_true, ↓reduceIte, hNotLRun]
+        have hRegs1 := check_preserves_regs body h1
+        have hLiveRun : p.regTag ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact hLive
+        have hNotLRun : hasOverlap σ.locked p = false := hasOverlap_mono hRel.lockedSub hNotL
+        simp only [eval, hLiveRun, not_true_eq_false, ↓reduceIte, hNotLRun, Bool.false_eq_true]
         cases hEv1 : eval flag { σ with
             views := [] :: σ.views
             locked := p :: σ.locked
@@ -1349,7 +1992,11 @@ theorem check_sound (flag : Nat) (s : Stmt) :
         | ok σ1 =>
           simp only [hEv1, SafeOutcome] at hSafe1
           rcases hSafe1 with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
-          exact exitScope_safe hRel hRel1 hOk hVT1 hFT1 hGen1
+          have hFresh : ∀ reg, reg ∈ Γ1.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
+            intro reg hIn hOut
+            rw [hRegs1.2.2.1] at hIn
+            exact absurd hIn hOut
+          exact exitScope_safe hRel hRel1 hOk hFresh hVT1 hFT1 hGen1
   | takeView p =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -1359,31 +2006,30 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       cases u
       simp only [hR, Except.ok.injEq] at hOk
       subst hOk
-      rcases checkPlaceRead_ok hR with ⟨hD1, hD2, hNotL⟩
-      have hNoDepthErr : (p.depth < 1 || p.depth > σ.regDepth) = false := by
-        rw [hRel.depthEq]; simp; omega
-      have hNotLRun : p ∉ σ.locked := fun hm => hNotL (hRel.lockedSub p hm)
+      rcases checkPlaceRead_ok hR with ⟨hLive, hNotL⟩
+      have hLiveRun : p.regTag ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact hLive
+      have hNotLRun : hasOverlap σ.locked p = false := hasOverlap_mono hRel.lockedSub hNotL
       have hTailEq : (pushView (p, σ.placeGen p) σ.views).tail = σ.views.tail := by
         cases σ.views with
         | nil => rfl
         | cons _ _ => rfl
-      rw [eval]; simp only [hNoDepthErr, Bool.false_eq_true, ↓reduceIte, hNotLRun]
+      rw [eval]; simp only [hLiveRun, not_true_eq_false, ↓reduceIte, hNotLRun, Bool.false_eq_true]
       unfold SafeOutcome; dsimp
       refine ⟨rfl, ?_, ?_, fun _ _ => rfl, hTailEq, rfl⟩
-      · refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, ?_, hRel.resOk, rfl⟩
+      · refine ⟨hRel.regsOk, hRel.lockedSub, ?_, hRel.resOk, rfl⟩
         intro q hq
         simp only [List.mem_cons] at hq
         rcases hq with rfl | hqOld
-        · refine ⟨hD1, by rw [hRel.depthEq]; exact hD2, lookupView_pushView_self q _ _, ?_⟩
+        · refine ⟨hLiveRun, lookupView_pushView_self q _ _, ?_⟩
           intro hMut; simp [hMut]
-        · rcases hRel.viewsOk q hqOld with ⟨hq1, hq2, hq3, hq4⟩
+        · rcases hRel.viewsOk q hqOld with ⟨hq1, hq2, hq3⟩
           by_cases hEq : q = p
           · subst hEq
-            refine ⟨hq1, hq2, lookupView_pushView_self q _ _, ?_⟩
+            refine ⟨hq1, lookupView_pushView_self q _ _, ?_⟩
             intro hMut; simp [hMut]
-          · refine ⟨hq1, hq2, by rw [lookupView_pushView_ne hEq]; exact hq3, ?_⟩
+          · refine ⟨hq1, by rw [lookupView_pushView_ne hEq]; exact hq2, ?_⟩
             intro hMut
-            have := hq4 hMut
+            have := hq3 hMut
             split <;> simp [this]
       · intro q hq; split <;> simp [hq]
   | readView p =>
@@ -1395,13 +2041,11 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       · simp only [hScope, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hMem,
           not_true_eq_false, Except.ok.injEq] at hOk
         subst hOk
-        rcases hRel.viewsOk p hMem with ⟨hD1, hD2, hLookup, _⟩
-        have hNoDepthErr : (p.depth < 1 || p.depth > σ.regDepth) = false := by
-          simp; omega
-        rw [eval]; simp only [hNoDepthErr, Bool.false_eq_true, ↓reduceIte, hLookup]
+        rcases hRel.viewsOk p hMem with ⟨hLive, hLookup, _⟩
+        rw [eval]; simp only [hLive, not_true_eq_false, ↓reduceIte, hLookup]
         unfold SafeOutcome; dsimp
         exact ⟨hRel.notDiverged,
-          ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk, hRel.resOk, hRel.notDiverged⟩,
+          ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk, hRel.resOk, hRel.notDiverged⟩,
           fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
       · simp [hScope, hMem] at hOk
   | mutate p =>
@@ -1413,29 +2057,21 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       cases u
       simp only [hW, Except.ok.injEq] at hOk
       subst hOk
-      rcases checkPlaceWrite_ok hW with ⟨hD1, hD2, hMut, hNotL, hNotF⟩
-      have hNoDepthErr : (p.depth < 1 || p.depth > σ.regDepth) = false := by
-        rw [hRel.depthEq]; simp; omega
-      have hNotLRun : p ∉ σ.locked := fun hm => hNotL (hRel.lockedSub p hm)
-      have hGenPres : ∀ q, (q ∈ Γ.frozen ∨ q.isMut = false) → bumpGen σ.placeGen p q = σ.placeGen q := by
-        intro q hq
-        have hne : q ≠ p := by
-          intro heq; subst heq
-          rcases hq with hf | him
-          · exact hNotF hf
-          · rw [hMut] at him; cases him
-        exact bumpGen_ne hne
-      rw [eval]; simp only [hNoDepthErr, Bool.false_eq_true, ↓reduceIte, hNotLRun]
+      rcases checkPlaceWrite_ok hW with ⟨hLive, hMut, hNotL, hNotF⟩
+      have hLiveRun : p.regTag ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact hLive
+      have hNotLRun : hasOverlap σ.locked p = false := hasOverlap_mono hRel.lockedSub hNotL
+      have hGenPres := bumpGenOverlap_pres (gen := σ.placeGen) hMut hNotF
+      rw [eval]; simp only [hLiveRun, not_true_eq_false, ↓reduceIte, hNotLRun, Bool.false_eq_true]
       unfold SafeOutcome; dsimp
       refine ⟨hRel.notDiverged, ?_, fun _ h => h, hGenPres, rfl, rfl⟩
-      refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, ?_, hRel.resOk, hRel.notDiverged⟩
+      refine ⟨hRel.regsOk, hRel.lockedSub, ?_, hRel.resOk, hRel.notDiverged⟩
       intro q hq
-      rcases hRel.viewsOk q hq with ⟨hq1, hq2, hq3, hq4⟩
-      have hEq : bumpGen σ.placeGen p q = σ.placeGen q := by
+      rcases hRel.viewsOk q hq with ⟨hq1, hq2, hq3⟩
+      have hEq : bumpGenOverlap σ.placeGen p q = σ.placeGen q := by
         cases hqm : q.isMut
         · exact hGenPres q (Or.inr hqm)
-        · exact hGenPres q (Or.inl (hq4 hqm))
-      exact ⟨hq1, hq2, by dsimp; rw [hEq]; exact hq3, hq4⟩
+        · exact hGenPres q (Or.inl (hq3 hqm))
+      exact ⟨hq1, by dsimp; rw [hEq]; exact hq2, hq3⟩
   | callExcl p1 p2 =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -1447,41 +2083,35 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       | error e => simp [hW1, hW2] at hOk
       | ok u2 =>
         cases u2
-        by_cases hEq12 : p1 = p2
-        · subst hEq12; simp [hW1] at hOk
-        · simp only [hW1, hW2, hEq12, ↓reduceIte, Except.ok.injEq] at hOk
+        cases hOv : p1.overlaps p2
+        · simp only [hW1, hW2, hOv, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hOk
           subst hOk
-          rcases checkPlaceWrite_ok hW1 with ⟨h1D1, h1D2, h1Mut, h1NotL, h1NotF⟩
-          rcases checkPlaceWrite_ok hW2 with ⟨h2D1, h2D2, h2Mut, h2NotL, h2NotF⟩
-          have hNoDepthErr : (p1.depth < 1 || p1.depth > σ.regDepth || p2.depth < 1 || p2.depth > σ.regDepth) = false := by
-            rw [hRel.depthEq]; simp; omega
-          have hNotL1 : p1 ∉ σ.locked := fun hm => h1NotL (hRel.lockedSub p1 hm)
-          have hNotL2 : p2 ∉ σ.locked := fun hm => h2NotL (hRel.lockedSub p2 hm)
-          have hNoAlias : (decide (p1 = p2) || decide (p1 ∈ σ.locked) || decide (p2 ∈ σ.locked)) = false := by
-            simp [hEq12, hNotL1, hNotL2]
+          rcases checkPlaceWrite_ok hW1 with ⟨h1Live, h1Mut, h1NotL, h1NotF⟩
+          rcases checkPlaceWrite_ok hW2 with ⟨h2Live, h2Mut, h2NotL, h2NotF⟩
+          have h1LiveRun : p1.regTag ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact h1Live
+          have h2LiveRun : p2.regTag ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact h2Live
+          have hNotL1 : hasOverlap σ.locked p1 = false := hasOverlap_mono hRel.lockedSub h1NotL
+          have hNotL2 : hasOverlap σ.locked p2 = false := hasOverlap_mono hRel.lockedSub h2NotL
+          have hNoOut : (decide (p1.regTag ∉ σ.liveRegs) || decide (p2.regTag ∉ σ.liveRegs)) = false := by
+            simp [h1LiveRun, h2LiveRun]
+          have hNoAlias : (p1.overlaps p2 || hasOverlap σ.locked p1 || hasOverlap σ.locked p2) = false := by
+            simp [hOv, hNotL1, hNotL2]
           have hGenPres : ∀ q, (q ∈ Γ.frozen ∨ q.isMut = false) →
-              bumpGen (bumpGen σ.placeGen p1) p2 q = σ.placeGen q := by
+              bumpGenOverlap (bumpGenOverlap σ.placeGen p1) p2 q = σ.placeGen q := by
             intro q hq
-            have hne1 : q ≠ p1 := by
-              intro h; subst h; rcases hq with hf | him
-              · exact h1NotF hf
-              · rw [h1Mut] at him; cases him
-            have hne2 : q ≠ p2 := by
-              intro h; subst h; rcases hq with hf | him
-              · exact h2NotF hf
-              · rw [h2Mut] at him; cases him
-            rw [bumpGen_ne hne2, bumpGen_ne hne1]
-          rw [eval]; simp only [hNoDepthErr, hNoAlias, Bool.false_eq_true, ↓reduceIte]
+            rw [bumpGenOverlap_pres h2Mut h2NotF q hq, bumpGenOverlap_pres h1Mut h1NotF q hq]
+          rw [eval]; simp only [hNoOut, hNoAlias, Bool.false_eq_true, ↓reduceIte]
           unfold SafeOutcome; dsimp
           refine ⟨hRel.notDiverged, ?_, fun _ h => h, hGenPres, rfl, rfl⟩
-          refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, ?_, hRel.resOk, hRel.notDiverged⟩
+          refine ⟨hRel.regsOk, hRel.lockedSub, ?_, hRel.resOk, hRel.notDiverged⟩
           intro q hq
-          rcases hRel.viewsOk q hq with ⟨hq1, hq2, hq3, hq4⟩
-          have hEq : bumpGen (bumpGen σ.placeGen p1) p2 q = σ.placeGen q := by
+          rcases hRel.viewsOk q hq with ⟨hq1, hq2, hq3⟩
+          have hEq : bumpGenOverlap (bumpGenOverlap σ.placeGen p1) p2 q = σ.placeGen q := by
             cases hqm : q.isMut
             · exact hGenPres q (Or.inr hqm)
-            · exact hGenPres q (Or.inl (hq4 hqm))
-          exact ⟨hq1, hq2, by dsimp; rw [hEq]; exact hq3, hq4⟩
+            · exact hGenPres q (Or.inl (hq3 hqm))
+          exact ⟨hq1, by dsimp; rw [hEq]; exact hq2, hq3⟩
+        · simp [hW1, hW2, hOv] at hOk
   | callReadMut p1 p2 =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -1493,59 +2123,69 @@ theorem check_sound (flag : Nat) (s : Stmt) :
       | error e => simp [hR1, hW2] at hOk
       | ok u2 =>
         cases u2
-        by_cases hEq12 : p1 = p2
-        · subst hEq12; simp [hR1, hW2] at hOk
-        · simp only [hR1, hW2, hEq12, ↓reduceIte, Except.ok.injEq] at hOk
+        cases hOv : p1.overlaps p2
+        · simp only [hR1, hW2, hOv, Bool.false_eq_true, ↓reduceIte, Except.ok.injEq] at hOk
           subst hOk
-          rcases checkPlaceRead_ok hR1 with ⟨h1D1, h1D2, h1NotL⟩
-          rcases checkPlaceWrite_ok hW2 with ⟨h2D1, h2D2, h2Mut, h2NotL, h2NotF⟩
-          have hNoDepthErr : (p1.depth < 1 || p1.depth > σ.regDepth || p2.depth < 1 || p2.depth > σ.regDepth) = false := by
-            rw [hRel.depthEq]; simp; omega
-          have hNotL1 : p1 ∉ σ.locked := fun hm => h1NotL (hRel.lockedSub p1 hm)
-          have hNotL2 : p2 ∉ σ.locked := fun hm => h2NotL (hRel.lockedSub p2 hm)
-          have hNoAlias : (decide (p1 = p2) || decide (p1 ∈ σ.locked) || decide (p2 ∈ σ.locked)) = false := by
-            simp [hEq12, hNotL1, hNotL2]
-          have hGenPres : ∀ q, (q ∈ Γ.frozen ∨ q.isMut = false) → bumpGen σ.placeGen p2 q = σ.placeGen q := by
-            intro q hq
-            have hne2 : q ≠ p2 := by
-              intro h; subst h; rcases hq with hf | him
-              · exact h2NotF hf
-              · rw [h2Mut] at him; cases him
-            exact bumpGen_ne hne2
-          rw [eval]; simp only [hNoDepthErr, hNoAlias, Bool.false_eq_true, ↓reduceIte]
+          rcases checkPlaceRead_ok hR1 with ⟨h1Live, h1NotL⟩
+          rcases checkPlaceWrite_ok hW2 with ⟨h2Live, h2Mut, h2NotL, h2NotF⟩
+          have h1LiveRun : p1.regTag ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact h1Live
+          have h2LiveRun : p2.regTag ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact h2Live
+          have hNotL1 : hasOverlap σ.locked p1 = false := hasOverlap_mono hRel.lockedSub h1NotL
+          have hNotL2 : hasOverlap σ.locked p2 = false := hasOverlap_mono hRel.lockedSub h2NotL
+          have hNoOut : (decide (p1.regTag ∉ σ.liveRegs) || decide (p2.regTag ∉ σ.liveRegs)) = false := by
+            simp [h1LiveRun, h2LiveRun]
+          have hNoAlias : (p1.overlaps p2 || hasOverlap σ.locked p1 || hasOverlap σ.locked p2) = false := by
+            simp [hOv, hNotL1, hNotL2]
+          have hGenPres := bumpGenOverlap_pres (gen := σ.placeGen) h2Mut h2NotF
+          rw [eval]; simp only [hNoOut, hNoAlias, Bool.false_eq_true, ↓reduceIte]
           unfold SafeOutcome; dsimp
           refine ⟨hRel.notDiverged, ?_, fun _ h => h, hGenPres, rfl, rfl⟩
-          refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, ?_, hRel.resOk, hRel.notDiverged⟩
+          refine ⟨hRel.regsOk, hRel.lockedSub, ?_, hRel.resOk, hRel.notDiverged⟩
           intro q hq
-          rcases hRel.viewsOk q hq with ⟨hq1, hq2, hq3, hq4⟩
-          have hEq : bumpGen σ.placeGen p2 q = σ.placeGen q := by
+          rcases hRel.viewsOk q hq with ⟨hq1, hq2, hq3⟩
+          have hEq : bumpGenOverlap σ.placeGen p2 q = σ.placeGen q := by
             cases hqm : q.isMut
             · exact hGenPres q (Or.inr hqm)
-            · exact hGenPres q (Or.inl (hq4 hqm))
-          exact ⟨hq1, hq2, by dsimp; rw [hEq]; exact hq3, hq4⟩
-  | storeReg srcDepth =>
+            · exact hGenPres q (Or.inl (hq3 hqm))
+          exact ⟨hq1, by dsimp; rw [hEq]; exact hq2, hq3⟩
+        · simp [hR1, hW2, hOv] at hOk
+  | storeReg src dst =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
     split at hOk
     · cases hOk
-    · split at hOk
-      · cases hOk
-      · cases hOk
-        rename_i hNotOut hNotGt
-        have hRngRun : (srcDepth < 1 || srcDepth > σ.regDepth) = false := by
-          rw [hRel.depthEq]
-          cases h : (srcDepth < 1 || srcDepth > Γ.regDepth)
-          · rfl
-          · exact absurd h hNotOut
-        have hOut' : checkOuterStored 1 (srcDepth :: σ.outerStored) = true := by
-          have hPrev := hRel.outerSafe
-          unfold checkOuterStored at hPrev ⊢
-          simp [hPrev]; omega
-        rw [eval]; simp only [hRngRun, Bool.false_eq_true, ↓reduceIte]
+    · rename_i hNotOut
+      cases hFit : checkRegionFits src dst with
+      | error e => simp [hFit] at hOk
+      | ok u =>
+        cases u
+        simp only [hFit, Except.ok.injEq] at hOk
+        subst hOk
+        have hSrcIn : src ∈ Γ.liveRegs := by
+          by_cases hm : src ∈ Γ.liveRegs
+          · exact hm
+          · exfalso; exact hNotOut (by simp [hm])
+        have hDstIn : dst ∈ Γ.liveRegs := by
+          by_cases hm : dst ∈ Γ.liveRegs
+          · exact hm
+          · exfalso; exact hNotOut (by simp [hm])
+        have hSrcB := hRel.regsOk.2.2.2.2.2.2.1 src hSrcIn
+        have hDstB := hRel.regsOk.2.2.2.2.2.2.1 dst hDstIn
+        rcases checkRegionFits_ok ⟨hSrcB.1, hSrcB.2.2.1⟩ ⟨hDstB.1, hDstB.2.2.1⟩ hFit with ⟨hLe, hEq⟩
+        have hSrcRun : src ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact hSrcIn
+        have hDstRun : dst ∈ σ.liveRegs := by rw [hRel.regsOk.2.2.1]; exact hDstIn
+        have hNoOutRun : (decide (src ∉ σ.liveRegs) || decide (dst ∉ σ.liveRegs)) = false := by
+          simp [hSrcRun, hDstRun]
+        rw [eval]; simp only [hNoOutRun, Bool.false_eq_true, ↓reduceIte]
         unfold SafeOutcome; dsimp
-        exact ⟨hRel.notDiverged,
-          ⟨hRel.depthEq, hRel.depthPos, hOut', hRel.lockedSub, hRel.viewsOk, hRel.resOk, hRel.notDiverged⟩,
-          fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
+        rcases hRel.regsOk with ⟨hD, hNR, hLR, hRR, h11, h12, hB, hSt⟩
+        refine ⟨hRel.notDiverged, ?_, fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
+        refine ⟨⟨hD, hNR, hLR, hRR, h11, h12, hB, ?_⟩, hRel.lockedSub, hRel.viewsOk, hRel.resOk, hRel.notDiverged⟩
+        intro s0 d0 hMem
+        simp only [List.mem_cons, Prod.mk.injEq] at hMem
+        rcases hMem with ⟨rfl, rfl⟩ | hOld
+        · exact ⟨hSrcRun, hDstRun, hEq, hLe⟩
+        · exact hSt s0 d0 hOld
   | useRes =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -1562,21 +2202,21 @@ theorem check_sound (flag : Nat) (s : Stmt) :
         have hAlive : σ.resAlive = true := hMatch.1
         rw [eval]; simp only [hAlive, ↓reduceIte]; unfold SafeOutcome; dsimp
         refine ⟨rfl, ?_, fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
-        refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk,
+        refine ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk,
           ⟨hRes.1, hRes.2.1, hRes.2.2.1, hRes.2.2.2.1, hRes.2.2.2.2.1, ?_⟩, rfl⟩
         dsimp; exact ⟨rfl, hMatch.2.1, hMatch.2.2⟩
       · subst hNext; rw [hSt] at hMatch; dsimp at hMatch
         have hAlive : σ.resAlive = true := hMatch.1
         rw [eval]; simp only [hAlive, ↓reduceIte]; unfold SafeOutcome; dsimp
         refine ⟨rfl, ?_, fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
-        refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk,
+        refine ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk,
           ⟨hRes.1, hRes.2.1, hRes.2.2.1, hRes.2.2.2.1, hRes.2.2.2.2.1, ?_⟩, rfl⟩
         dsimp; exact ⟨rfl, hMatch.2.1, hMatch.2.2⟩
       · subst hNext; rw [hSt] at hMatch; dsimp at hMatch
         have hAlive : σ.resAlive = true := hMatch.1
         rw [eval]; simp only [hAlive, ↓reduceIte]; unfold SafeOutcome; dsimp
         refine ⟨rfl, ?_, fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
-        refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk,
+        refine ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk,
           ⟨hRes.1, hRes.2.1, hRes.2.2.1, hRes.2.2.2.1, hRes.2.2.2.2.1, ?_⟩, rfl⟩
         dsimp; exact ⟨rfl, hMatch.2.1, hMatch.2.2⟩
   | closeRes =>
@@ -1595,14 +2235,14 @@ theorem check_sound (flag : Nat) (s : Stmt) :
         rcases hMatch with ⟨hAlive, hDef, hErr⟩
         rw [eval]; simp only [hAlive, ↓reduceIte]; unfold SafeOutcome; dsimp
         exact ⟨rfl,
-          ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk,
+          ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk,
             ⟨hRes.1, hRes.2.1, hRes.2.2.1, hRes.2.2.2.1, hRes.2.2.2.2.1, ⟨rfl, hDef, hErr⟩⟩, rfl⟩,
           fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
       · subst hNext; rw [hSt] at hMatch
         rcases hMatch with ⟨hAlive, hDef, hErr⟩
         rw [eval]; simp only [hAlive, ↓reduceIte]; unfold SafeOutcome; dsimp
         exact ⟨rfl,
-          ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk,
+          ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk,
             ⟨hRes.1, hRes.2.1, hRes.2.2.1, hRes.2.2.2.1, hRes.2.2.2.2.1, ⟨rfl, hDef, hErr⟩⟩, rfl⟩,
           fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
   | deferClose =>
@@ -1635,7 +2275,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
             simp [hFs, topErrDefers] at ht; omega
         rw [eval]; simp only [hFs, addTopDefer]; unfold SafeOutcome; dsimp
         refine ⟨rfl, ?_, fun _ h => h, fun _ _ => rfl, rfl, by simp [hFs]⟩
-        refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk, ?_, rfl⟩
+        refine ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk, ?_, rfl⟩
         refine ⟨by simp, by simp [topDefers, hTopD0], by simp,
           by intro h; simp [hSEFalse] at h,
           by intro _; simp [topErrDefers, hTopE0], ?_⟩
@@ -1671,7 +2311,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
             simp [hFs, topDefers] at ht; omega
         rw [eval]; simp only [hFs, addTopErrDefer]; unfold SafeOutcome; dsimp
         refine ⟨rfl, ?_, fun _ h => h, fun _ _ => rfl, rfl, by simp [hFs]⟩
-        refine ⟨hRel.depthEq, hRel.depthPos, hRel.outerSafe, hRel.lockedSub, hRel.viewsOk, ?_, rfl⟩
+        refine ⟨hRel.regsOk, hRel.lockedSub, hRel.viewsOk, ?_, rfl⟩
         refine ⟨by simp,
           by intro h; simp [hSDFalse] at h,
           by intro _; simp [topDefers, hTopD0],
@@ -1716,11 +2356,12 @@ theorem check_sound (flag : Nat) (s : Stmt) :
             have hRelIn : Rel branchIn { σ with
                 views := [] :: σ.views
                 frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
-              simpa [branchIn, hRel.notDiverged] using pushFrame_rel hRel 0 []
+              simpa [branchIn] using pushFrame_rel_sameRegs hRel []
             rw [eval]
             cases hBit : bitSet flag b
             · simp only [Bool.false_eq_true, ↓reduceIte]
               have hSafeE := ihe hRelIn hE0
+              have hRegsE := check_preserves_regs e hE0
               cases hEvE : eval flag { σ with
                   views := [] :: σ.views
                   frames := { defers := 0, errDefers := 0 } :: σ.frames } e with
@@ -1730,8 +2371,10 @@ theorem check_sound (flag : Nat) (s : Stmt) :
               | ok σ1 =>
                 simp only [hEvE, SafeOutcome] at hSafeE
                 rcases hSafeE with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
-                have hEx := exitScope_safe hRel hRel1 hE hVT1 hFT1 hGen1
-                cases hExE : exitFrameRuntime σ1 σ.regDepth σ.locked with
+                have hFresh : ∀ reg, reg ∈ Γe0.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
+                  intro reg hIn hOut; rw [hRegsE.2.2.1] at hIn; exact absurd hIn hOut
+                have hEx := exitScope_safe hRel hRel1 hE hFresh hVT1 hFT1 hGen1
+                cases hExE : exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked with
                 | fault f => simp [hExE, SafeOutcome] at hEx
                 | returned σr => simp [hExE, SafeOutcome]
                 | errored σe => simp [hExE, SafeOutcome]
@@ -1747,7 +2390,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
                         subst hOk
                         cases Γ; cases Γe
                         simp only at hShape hEDiv hAgree
-                        rcases hShape with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+                        rcases hShape with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
                         simp [hEDiv]
                       · simp [hAgree] at hOk
                     · simp only [hTDiv, hEDiv, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
@@ -1757,6 +2400,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
                   exact ⟨hEDiv, hRel2, hFroz2, hGen2, hVT2, hFT2⟩
             · simp only [↓reduceIte]
               have hSafeT := iht hRelIn hT0
+              have hRegsT := check_preserves_regs t hT0
               cases hEvT : eval flag { σ with
                   views := [] :: σ.views
                   frames := { defers := 0, errDefers := 0 } :: σ.frames } t with
@@ -1766,8 +2410,10 @@ theorem check_sound (flag : Nat) (s : Stmt) :
               | ok σ1 =>
                 simp only [hEvT, SafeOutcome] at hSafeT
                 rcases hSafeT with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
-                have hEx := exitScope_safe hRel hRel1 hT hVT1 hFT1 hGen1
-                cases hExT : exitFrameRuntime σ1 σ.regDepth σ.locked with
+                have hFresh : ∀ reg, reg ∈ Γt0.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
+                  intro reg hIn hOut; rw [hRegsT.2.2.1] at hIn; exact absurd hIn hOut
+                have hEx := exitScope_safe hRel hRel1 hT hFresh hVT1 hFT1 hGen1
+                cases hExT : exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked with
                 | fault f => simp [hExT, SafeOutcome] at hEx
                 | returned σr => simp [hExT, SafeOutcome]
                 | errored σe => simp [hExT, SafeOutcome]
@@ -1783,7 +2429,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
                         subst hOk
                         cases Γ; cases Γt
                         simp only at hShape hTDiv hAgree
-                        rcases hShape with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+                        rcases hShape with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
                         simp [hTDiv, hAgree]
                       · simp [hAgree] at hOk
                     · simp only [hTDiv, hEDiv, Bool.false_and, Bool.false_eq_true, ↓reduceIte,
@@ -1821,10 +2467,12 @@ theorem check_sound (flag : Nat) (s : Stmt) :
             have hGD := hRel.notDiverged
             cases Γ; cases Γb
             simp only at hBShape hBDiv hBRes hGD
-            rcases hBShape with ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+            rcases hBShape with ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
             rw [hBDiv, hBRes, hGD]
           rw [hBeq] at hB
-          -- Induction on arbitrary iteration count `iters : Nat`.
+          have hRegsB := check_preserves_regs body hB0
+          have hFresh : ∀ reg, reg ∈ Γb0.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
+            intro reg hIn hOut; rw [hRegsB.2.2.1] at hIn; exact absurd hIn hOut
           have hLoop : ∀ (n : Nat) (st : RuntimeState),
               Rel Γ st → SafeOutcome Γ Γ st (evalLoop (fun s => eval flag s body) n st) := by
             intro n
@@ -1838,7 +2486,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
               have hRIn : Rel bodyIn { st with
                   views := [] :: st.views
                   frames := { defers := 0, errDefers := 0 } :: st.frames } := by
-                simpa [bodyIn, hR.notDiverged] using pushFrame_rel hR 0 []
+                simpa [bodyIn] using pushFrame_rel_sameRegs hR []
               have hSafeB := ih hRIn hB0
               rw [evalLoop]
               cases hEvB : eval flag { st with
@@ -1850,8 +2498,8 @@ theorem check_sound (flag : Nat) (s : Stmt) :
               | ok st1 =>
                 simp only [hEvB, SafeOutcome] at hSafeB
                 rcases hSafeB with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
-                have hEx := exitScope_safe hR hRel1 hB hVT1 hFT1 hGen1
-                cases hExB : exitFrameRuntime st1 st.regDepth st.locked with
+                have hEx := exitScope_safe hR hRel1 hB hFresh hVT1 hFT1 hGen1
+                cases hExB : exitFrameRuntime st1 st.curDepth st.nextRoot st.liveRegs st.locked with
                 | fault f => simp [hExB, SafeOutcome] at hEx
                 | returned σr => simp [hExB, SafeOutcome]
                 | errored σe => simp [hExB, SafeOutcome]
@@ -1872,34 +2520,53 @@ theorem check_sound (flag : Nat) (s : Stmt) :
                       by rw [hVT3, hVT2], by rw [hFT3, hFT2]⟩
           rw [eval]
           exact hLoop iters σ hRel
-  | ret valDepth =>
+  | ret val =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
     split at hOk
     · cases hOk
-    · split at hOk
-      · cases hOk
-      · rename_i _ hNotGt
+    · rename_i hNotOut
+      have hValIn : val ∈ Γ.liveRegs := by
+        by_cases hm : val ∈ Γ.liveRegs
+        · exact hm
+        · exact absurd hm hNotOut
+      cases hFit : checkRegionFits val Γ.retReg with
+      | error err => simp [hFit] at hOk
+      | ok u =>
+        cases u
+        simp only [hFit] at hOk
         cases hStep : stepResource Γ .normalExit with
         | error err => simp [hStep] at hOk
         | ok _ =>
           rcases stepResource_ok hStep with ⟨hAllow, _⟩
-          have hLe : valDepth ≤ 1 := by omega
-          rcases exitFunctionNormal_safe hRel hLe hAllow with ⟨σr, hRet⟩
+          have hValB := hRel.regsOk.2.2.2.2.2.2.1 val hValIn
+          have hRetEq : Γ.retReg = (1, 1) := hRel.regsOk.2.2.2.1
+          rw [hRetEq] at hFit
+          rcases checkRegionFits_ok ⟨hValB.1, hValB.2.2.1⟩ ⟨by omega, by omega⟩ hFit with ⟨hLe, hEq⟩
+          have hValIs11 : val = (1, 1) := by
+            rcases val with ⟨vd, vr⟩
+            simp only at hValB hLe hEq
+            have : vd = 1 := by omega
+            subst this; subst hEq; rfl
+          rcases exitFunctionNormal_safe hRel hValIs11 hAllow with ⟨σr, hRet⟩
           rw [eval, hRet]; simp [SafeOutcome]
 
 theorem init_rel : Rel StaticEnv.init RuntimeState.init := by
-  refine ⟨rfl, by decide, by decide, fun _ h => h, ?_, ?_, rfl⟩
+  refine ⟨?_, fun _ h => h, ?_, ?_, rfl⟩
+  · refine ⟨rfl, rfl, rfl, rfl, by decide, by decide, ?_, by simp [RuntimeState.init]⟩
+    intro reg hreg
+    simp only [StaticEnv.init, List.mem_cons, List.not_mem_nil, or_false] at hreg
+    rcases hreg with rfl | rfl <;> simp [StaticEnv.init]
   · intro p hp; simp [StaticEnv.init] at hp
   · refine ⟨by simp [RuntimeState.init], by simp [StaticEnv.init], by simp [RuntimeState.init, topDefers],
       by simp [StaticEnv.init], by simp [RuntimeState.init, topErrDefers], ?_⟩
     simp [StaticEnv.init, RuntimeState.init, sumDefers, sumErrDefers]
 
-/-- End-to-end memory & resource safety theorem: for every program accepted by
-`checkProgram`, for every runtime branch/error bitmask `flag`, evaluation never
-triggers any of the seven faults (no use-after-free, no region escape, no
-dangling view, no aliased mutation, no resource leak, no double close, no
-resource in region). -/
+/-- End-to-end Phase 2 memory & resource safety theorem: for every program
+accepted by `checkProgram`, for every runtime branch/error bitmask `flag`,
+evaluation never triggers any of the seven faults — across arbitrary region
+depth, independent sibling region roots, arbitrary hierarchical field paths,
+and arbitrary loop iteration counts. -/
 theorem program_sound (s : Stmt) (flag : Nat) {Γ' : StaticEnv}
     (hOk : checkProgram s = .ok Γ') :
     ∀ f, evalProgram flag s ≠ .fault f := by
@@ -1922,7 +2589,7 @@ theorem program_sound (s : Stmt) (flag : Nat) {Γ' : StaticEnv}
       | error e => simp [hStep] at hOk
       | ok _ =>
         rcases stepResource_ok hStep with ⟨hAllow, _⟩
-        rcases exitFunctionNormal_safe hRel (Nat.le_refl 1) hAllow with ⟨σr, hRet⟩
+        rcases exitFunctionNormal_safe hRel rfl hAllow with ⟨σr, hRet⟩
         intro f h
         dsimp at h
         rw [hRet] at h
@@ -1930,11 +2597,25 @@ theorem program_sound (s : Stmt) (flag : Nat) {Γ' : StaticEnv}
 
 /-! ## Fixture generation for compiler replay (static check + Wasm runtime) -/
 
+/-- Shorthand hierarchical places matching the rendered `Outer { left: Inner { x, y }, right: Inner { x, y } }`. -/
+def pBox : Place := .field []
+def pLeft : Place := .field [0]
+def pRight : Place := .field [1]
+def pLeftX : Place := .field [0, 0]
+def pLeftY : Place := .field [0, 1]
+def pRightX : Place := .field [1, 0]
+
 def Place.token : Place → String
   | .letBuf => "let_buf"
-  | .fieldA => "field_a"
-  | .fieldB => "field_b"
-  | .regBuf d => "reg " ++ toString d
+  | .field [] => "box"
+  | .field [0] => "box.left"
+  | .field [1] => "box.right"
+  | .field [0, 0] => "box.left.x"
+  | .field [0, 1] => "box.left.y"
+  | .field [1, 0] => "box.right.x"
+  | .field [1, 1] => "box.right.y"
+  | .field _ => "box.left.x"
+  | .regBuf d r => "reg " ++ toString d ++ " " ++ toString r
 
 def CheckErr.name : CheckErr → String
   | .immutableWrite => "ImmutableWrite"
@@ -1954,14 +2635,16 @@ def Stmt.toTokens : Stmt → List String
   | .skip => []
   | .seq s1 s2 => s1.toTokens ++ s2.toTokens
   | .block body => ["block"] ++ body.toTokens ++ ["end"]
-  | .regionBlk body => ["region"] ++ body.toTokens ++ ["end"]
+  | .regionChild pr body => ["region_child " ++ toString pr] ++ body.toTokens ++ ["end"]
+  | .regionFresh body => ["region_fresh"] ++ body.toTokens ++ ["end"]
   | .withMut p body => ["with_mut " ++ p.token] ++ body.toTokens ++ ["end"]
   | .takeView p => ["take_view " ++ p.token]
   | .readView p => ["read_view " ++ p.token]
   | .mutate p => ["mutate " ++ p.token]
   | .callExcl p1 p2 => ["call_excl " ++ p1.token ++ "," ++ p2.token]
   | .callReadMut p1 p2 => ["call_read_mut " ++ p1.token ++ "," ++ p2.token]
-  | .storeReg d => ["store_reg " ++ toString d]
+  | .storeReg src dst =>
+    ["store_reg " ++ toString src.1 ++ " " ++ toString src.2 ++ " " ++ toString dst.1 ++ " " ++ toString dst.2]
   | .useRes => ["use_res"]
   | .closeRes => ["close_res"]
   | .deferClose => ["defer_close"]
@@ -1970,7 +2653,7 @@ def Stmt.toTokens : Stmt → List String
   | .tryOp b => ["try " ++ toString b]
   | .ifElse b t e => ["if " ++ toString b] ++ t.toTokens ++ ["else"] ++ e.toTokens ++ ["end"]
   | .loop n body => ["loop " ++ toString n] ++ body.toTokens ++ ["end"]
-  | .ret d => ["ret " ++ toString d]
+  | .ret val => ["ret " ++ toString val.1 ++ " " ++ toString val.2]
 
 def seqList : List Stmt → Stmt
   | [] => .skip
@@ -1982,10 +2665,6 @@ def evalTrace (flag : Nat) (s : Stmt) : List Int :=
   | .returned σ => σ.trace
   | .errored σ => σ.trace
   | _ => []
-
-structure RunExpect where
-  flag : Nat
-  trace : List Int
 
 structure FixtureCase where
   name : String
@@ -2005,59 +2684,85 @@ def FixtureCase.json (c : FixtureCase) : Json :=
     ("expect_err", toJson expectErr),
     ("runs", Json.arr runs.toArray)]
 
-/-- Curated boundary cases covering every safety rule, arbitrary region depth
-(up to depth 4), arbitrary loop counts (0..3), MVS exclusivity, lexical freeze,
-linear resources, `defer` / `errdefer` retirement, and all 6 `kizu_core_v1`
-mutant classes. -/
+/-- Curated Phase 2 boundary suite: multi-root regions (`r1` vs `r2`, child &
+fresh sibling regions, `-> T in r1`), hierarchical field-path overlap & disjoint
+siblings (`box` / `box.left` / `box.left.x` / `box.left.y` / `box.right.x`),
+lexical freeze, linear resources, `defer` / `errdefer` retirement, branches,
+and loops. -/
 def curatedCases : List FixtureCase := [
-  -- Accepted: deep region nesting (depth 3 and depth 4, beyond kizu_core_v1's depth 2)
-  { name := "region_depth3_ok"
+  -- Accepted: deep multi-root region nesting (child of r1 + child of r2 + fresh backing)
+  { name := "region_depth3_child_ok"
     stmt := seqList [
       .deferClose,
-      .regionBlk (seqList [
-        .mutate (.regBuf 2),
-        .regionBlk (seqList [
-          .mutate (.regBuf 3),
-          .takeView (.regBuf 3),
-          .readView (.regBuf 3)
+      .regionChild 1 (seqList [
+        .mutate (.regBuf 2 1),
+        .regionChild 1 (seqList [
+          .mutate (.regBuf 3 1),
+          .takeView (.regBuf 3 1),
+          .readView (.regBuf 3 1)
         ]),
-        .takeView (.regBuf 2),
-        .readView (.regBuf 2)
+        .takeView (.regBuf 2 1),
+        .readView (.regBuf 2 1)
       ]),
       .useRes
     ] },
-  { name := "region_depth4_ok"
+  { name := "region_fresh_sibling_ok"
     stmt := seqList [
-      .regionBlk (.regionBlk (.regionBlk (seqList [
-        .mutate (.regBuf 4),
-        .storeReg 1
+      .deferClose,
+      .regionFresh (seqList [
+        .mutate (.regBuf 2 3),
+        .storeReg (2, 3) (2, 3),
+        .storeReg (1, 1) (1, 1),
+        .storeReg (1, 2) (1, 2)
+      ]),
+      .useRes
+    ] },
+  { name := "region_depth4_mixed_roots_ok"
+    stmt := seqList [
+      .regionChild 1 (.regionChild 2 (.regionFresh (seqList [
+        .mutate (.regBuf 4 3),
+        .storeReg (1, 2) (3, 2),
+        .storeReg (1, 1) (2, 1)
       ]))),
       .closeRes
+    ] },
+  -- Accepted: hierarchical disjoint field paths (nested siblings x vs y, left vs right)
+  { name := "field_path_disjoint_siblings_ok"
+    stmt := seqList [
+      .deferClose,
+      .callExcl pLeftX pLeftY,
+      .callReadMut pLeftX pRightX,
+      .withMut pLeftX (seqList [
+        .mutate pLeftY,
+        .mutate pRightX,
+        .takeView pLeftY,
+        .readView pLeftY
+      ]),
+      .mutate pLeftX
+    ] },
+  { name := "field_path_view_disjoint_mutate_ok"
+    stmt := seqList [
+      .deferClose,
+      .takeView pLeftX,
+      .mutate pLeftY,
+      .mutate pRightX,
+      .readView pLeftX
     ] },
   -- Accepted: lexical freeze released at block exit, then mutated
   { name := "lexical_freeze_block_release"
     stmt := seqList [
       .deferClose,
-      .block (seqList [.takeView .fieldA, .readView .fieldA]),
-      .mutate .fieldA,
+      .block (seqList [.takeView pLeftX, .readView pLeftX]),
+      .mutate pLeftX,
       .useRes
     ] },
-  -- Accepted: immutable view does not freeze mutable fields, multiple reads ok
+  -- Accepted: immutable view does not freeze mutable fields
   { name := "immutable_view_ok"
     stmt := seqList [
       .takeView .letBuf,
       .readView .letBuf,
-      .mutate .fieldA,
+      .mutate pLeftX,
       .closeRes
-    ] },
-  -- Accepted: MVS disjoint calls and with_mut on disjoint fields
-  { name := "mvs_disjoint_ok"
-    stmt := seqList [
-      .deferClose,
-      .callExcl .fieldA .fieldB,
-      .callReadMut .fieldA .fieldB,
-      .withMut .fieldA (seqList [.mutate .fieldB, .useRes]),
-      .mutate .fieldA
     ] },
   -- Accepted: errdefer protects try, then retired by closeRes before second try
   { name := "errdefer_retire_on_consume"
@@ -2068,50 +2773,44 @@ def curatedCases : List FixtureCase := [
       .closeRes,
       .tryOp 1
     ] },
-  -- Accepted: errdefer inside inner block expires on normal exit, then outer closeRes
   { name := "errdefer_inner_block_expires"
     stmt := seqList [
       .block (seqList [.errDeferClose, .tryOp 0]),
       .useRes,
       .closeRes
     ] },
-  -- Accepted: defer inside inner block closes before outer code continues
   { name := "defer_inner_block_closes"
     stmt := seqList [
       .block (seqList [.deferClose, .useRes]),
-      .mutate .fieldA
+      .mutate pLeftX
     ] },
-  -- Accepted: if/else both consume
   { name := "if_both_consume"
     stmt := seqList [
       .ifElse 0 (seqList [.useRes, .closeRes]) (seqList [.closeRes]),
-      .mutate .fieldA
+      .mutate pLeftX
     ] },
-  -- Accepted: if then-branch returns early with defer, else falls through
   { name := "if_one_diverges_with_defer"
     stmt := seqList [
       .deferClose,
-      .ifElse 0 (seqList [.useRes, .ret 1]) (seqList [.mutate .fieldA]),
+      .ifElse 0 (seqList [.useRes, .ret (1, 1)]) (seqList [.mutate pLeftX]),
       .useRes
     ] },
-  -- Accepted: if then-branch consumes & returns, else leaves live and consumes after
   { name := "if_diverge_asymmetric_consume"
     stmt := seqList [
-      .ifElse 0 (seqList [.closeRes, .ret 1]) (seqList [.useRes]),
+      .ifElse 0 (seqList [.closeRes, .ret (1, 1)]) (seqList [.useRes]),
       .closeRes
     ] },
-  -- Accepted: loop 0, 1, 3 turns with inner block view & defer outside
   { name := "loop_zero_turns"
     stmt := seqList [
       .deferClose,
-      .loop 0 (seqList [.useRes, .mutate .fieldA])
+      .loop 0 (seqList [.useRes, .mutate pLeftX])
     ] },
   { name := "loop_three_turns_scoped_view"
     stmt := seqList [
       .deferClose,
       .loop 3 (seqList [
-        .block (seqList [.takeView .fieldA, .readView .fieldA]),
-        .mutate .fieldA,
+        .block (seqList [.takeView pLeftX, .readView pLeftX]),
+        .mutate pLeftX,
         .useRes
       ])
     ] },
@@ -2119,65 +2818,51 @@ def curatedCases : List FixtureCase := [
     stmt := seqList [
       .deferClose,
       .loop 2 (seqList [
-        .regionBlk (seqList [
-          .loop 2 (seqList [.mutate (.regBuf 2), .tryOp 0, .useRes])
+        .regionChild 1 (seqList [
+          .loop 2 (seqList [.mutate (.regBuf 2 1), .tryOp 0, .useRes])
         ])
       ])
     ] },
-  -- Rejected: region escape via store (depth 2 and depth 3)
-  { name := "reject_region_escape_store_d2"
-    stmt := seqList [
-      .deferClose,
-      .regionBlk (.storeReg 2)
-    ] },
-  { name := "reject_region_escape_store_d3"
-    stmt := seqList [
-      .deferClose,
-      .regionBlk (.regionBlk (.storeReg 3))
-    ] },
-  -- Rejected: region escape via return (depth 2 and depth 3)
-  { name := "reject_region_escape_ret_d2"
-    stmt := seqList [
-      .deferClose,
-      .regionBlk (.ret 2)
-    ] },
-  { name := "reject_region_escape_ret_d3"
-    stmt := seqList [
-      .deferClose,
-      .regionBlk (.regionBlk (.ret 3))
-    ] },
-  -- Rejected: lexical freeze violations (direct mutate, in loop, in callExcl)
-  { name := "reject_frozen_mutate"
-    stmt := seqList [
-      .deferClose,
-      .takeView .fieldA,
-      .readView .fieldA,
-      .mutate .fieldA
-    ] },
+  -- Rejected: multi-root & depth region escapes
+  { name := "reject_region_escape_wrong_param_ret"
+    stmt := seqList [.deferClose, .ret (1, 2)] },
+  { name := "reject_region_escape_wrong_root_store"
+    stmt := seqList [.deferClose, .storeReg (1, 2) (1, 1)] },
+  { name := "reject_region_escape_fresh_store_outer"
+    stmt := seqList [.deferClose, .regionFresh (.storeReg (2, 3) (1, 1))] },
+  { name := "reject_region_escape_fresh_ret"
+    stmt := seqList [.deferClose, .regionFresh (.ret (2, 3))] },
+  { name := "reject_region_escape_child_store_d2"
+    stmt := seqList [.deferClose, .regionChild 1 (.storeReg (2, 1) (1, 1))] },
+  { name := "reject_region_escape_child_store_d3"
+    stmt := seqList [.deferClose, .regionChild 1 (.regionChild 1 (.storeReg (3, 1) (1, 1)))] },
+  { name := "reject_region_escape_child_ret_d2"
+    stmt := seqList [.deferClose, .regionChild 1 (.ret (2, 1))] },
+  { name := "reject_region_escape_cross_root_child"
+    stmt := seqList [.deferClose, .regionChild 2 (.storeReg (1, 1) (2, 2))] },
+  -- Rejected: hierarchical field-path overlap (parent vs child, ancestor freeze)
+  { name := "reject_field_overlap_call_excl_parent_child"
+    stmt := seqList [.deferClose, .callExcl pLeft pLeftX] },
+  { name := "reject_field_overlap_call_excl_root_leaf"
+    stmt := seqList [.deferClose, .callExcl pBox pLeftX] },
+  { name := "reject_field_overlap_call_read_mut_parent_child"
+    stmt := seqList [.deferClose, .callReadMut pLeft pLeftX] },
+  { name := "reject_field_overlap_with_mut_parent_mutate_child"
+    stmt := seqList [.deferClose, .withMut pLeft (.mutate pLeftX)] },
+  { name := "reject_field_overlap_with_mut_child_view_child"
+    stmt := seqList [.deferClose, .withMut pLeftX (.takeView pLeftX)] },
+  { name := "reject_frozen_child_mutate_child"
+    stmt := seqList [.deferClose, .takeView pLeftX, .readView pLeftX, .mutate pLeftX] },
   { name := "reject_frozen_in_loop"
-    stmt := seqList [
-      .deferClose,
-      .takeView .fieldA,
-      .loop 2 (seqList [.readView .fieldA, .mutate .fieldA])
-    ] },
-  { name := "reject_frozen_call_read_mut"
-    stmt := seqList [
-      .deferClose,
-      .takeView .fieldA,
-      .callReadMut .fieldB .fieldA
-    ] },
+    stmt := seqList [.deferClose, .takeView pLeftX, .loop 2 (seqList [.readView pLeftX, .mutate pLeftX])] },
   -- Rejected: immutable write
   { name := "reject_immutable_mutate"
     stmt := seqList [.deferClose, .mutate .letBuf] },
-  -- Rejected: MVS aliasing (callExcl, callReadMut, withMut)
+  -- Rejected: MVS aliasing on same place
   { name := "reject_alias_call_excl"
-    stmt := seqList [.deferClose, .callExcl .fieldA .fieldA] },
+    stmt := seqList [.deferClose, .callExcl pLeftX pLeftX] },
   { name := "reject_alias_call_read_mut"
-    stmt := seqList [.deferClose, .callReadMut .fieldA .fieldA] },
-  { name := "reject_alias_with_mut_write"
-    stmt := seqList [.deferClose, .withMut .fieldA (.mutate .fieldA)] },
-  { name := "reject_alias_with_mut_view"
-    stmt := seqList [.deferClose, .withMut .fieldA (.takeView .fieldA)] },
+    stmt := seqList [.deferClose, .callReadMut pLeftX pLeftX] },
   -- Rejected: linear resource errors
   { name := "reject_resource_leak_exit"
     stmt := seqList [.useRes] },
@@ -2207,70 +2892,66 @@ def curatedCases : List FixtureCase := [
     stmt := seqList [.deferClose, .storeResInRegion] }
 ]
 
-/-- Generates random structured programs at arbitrary depth (`depth` up to 3)
-to widen coverage beyond the curated cases. -/
-def genPlace (rng : StdGen) (regDepth : Nat) : Place × StdGen :=
-  let maxChoice := if regDepth ≥ 2 then 2 + (regDepth - 1) else 2
-  let (k, rng) := randNat rng 0 maxChoice
-  let p :=
-    if k == 0 then .letBuf
-    else if k == 1 then .fieldA
-    else if k == 2 then .fieldB
-    else .regBuf (k - 1)
-  (p, rng)
+def genMutPlace (rng : StdGen) (liveRegs : List RegTag) : Place × StdGen :=
+  let (k, rng) := randNat rng 0 3
+  if k == 0 then (pLeftX, rng)
+  else if k == 1 then (pLeftY, rng)
+  else if k == 2 then (pRightX, rng)
+  else
+    match liveRegs with
+    | (d, r) :: _ => if d ≥ 2 then (.regBuf d r, rng) else (pLeftX, rng)
+    | [] => (pLeftX, rng)
 
-def genMutPlace (rng : StdGen) (regDepth : Nat) : Place × StdGen :=
-  let maxChoice := if regDepth ≥ 2 then 1 + (regDepth - 1) else 1
-  let (k, rng) := randNat rng 0 maxChoice
-  let p :=
-    if k == 0 then .fieldA
-    else if k == 1 then .fieldB
-    else .regBuf k
-  (p, rng)
-
-def genSafeBody (fuel : Nat) (regDepth : Nat) (allowRes : Bool) (rng : StdGen) : Stmt × StdGen :=
+def genSafeBody (fuel : Nat) (curDepth nextRoot : Nat) (liveRegs : List RegTag)
+    (allowRes : Bool) (rng : StdGen) : Stmt × StdGen :=
   match fuel with
   | 0 => (.skip, rng)
   | f + 1 =>
-    let (kind, rng) := randNat rng 0 10
+    let (kind, rng) := randNat rng 0 11
     if kind == 0 then
-      let (p, rng) := genMutPlace rng regDepth
+      let (p, rng) := genMutPlace rng liveRegs
       (.mutate p, rng)
     else if kind == 1 then
-      let (p, rng) := genPlace rng regDepth
+      let (p, rng) := genMutPlace rng liveRegs
       (.block (seqList [.takeView p, .readView p]), rng)
     else if kind == 2 then
-      (.callExcl .fieldA .fieldB, rng)
+      (.callExcl pLeftX pLeftY, rng)
     else if kind == 3 then
-      (.callReadMut .fieldA .fieldB, rng)
+      (.callReadMut pLeftX pRightX, rng)
     else if kind == 4 then
-      let (b, rng) := genSafeBody f (regDepth + 1) allowRes rng
-      (.regionBlk b, rng)
+      let (pr, rng) := randNat rng 1 2
+      let live' := (curDepth + 1, pr) :: liveRegs
+      let (b, rng) := genSafeBody f (curDepth + 1) nextRoot live' allowRes rng
+      (.regionChild pr b, rng)
     else if kind == 5 then
-      let (b1, rng) := genSafeBody f regDepth allowRes rng
-      let (b2, rng) := genSafeBody f regDepth allowRes rng
-      (.seq b1 b2, rng)
+      let live' := (curDepth + 1, nextRoot) :: liveRegs
+      let (b, rng) := genSafeBody f (curDepth + 1) (nextRoot + 1) live' allowRes rng
+      (.regionFresh b, rng)
     else if kind == 6 then
-      let (bit, rng) := randNat rng 0 1
-      let (t, rng) := genSafeBody f regDepth allowRes rng
-      let (e, rng) := genSafeBody f regDepth allowRes rng
-      (.ifElse bit t e, rng)
+      let (b1, rng) := genSafeBody f curDepth nextRoot liveRegs allowRes rng
+      let (b2, rng) := genSafeBody f curDepth nextRoot liveRegs allowRes rng
+      (.seq b1 b2, rng)
     else if kind == 7 then
+      let (bit, rng) := randNat rng 0 1
+      let (t, rng) := genSafeBody f curDepth nextRoot liveRegs allowRes rng
+      let (e, rng) := genSafeBody f curDepth nextRoot liveRegs allowRes rng
+      (.ifElse bit t e, rng)
+    else if kind == 8 then
       let (iters, rng) := randNat rng 0 2
-      let (b, rng) := genSafeBody f regDepth allowRes rng
+      let (b, rng) := genSafeBody f curDepth nextRoot liveRegs allowRes rng
       (.loop iters b, rng)
-    else if kind == 8 && allowRes then
+    else if kind == 9 && allowRes then
       let (bit, rng) := randNat rng 0 1
       (.seq .useRes (.tryOp bit), rng)
-    else if kind == 9 then
-      (.withMut .fieldA (seqList [.mutate .fieldB, .storeReg 1]), rng)
+    else if kind == 10 then
+      (.withMut pLeftX (seqList [.mutate pLeftY, .storeReg (1, 1) (1, 1)]), rng)
     else
-      (.storeReg 1, rng)
+      (.storeReg (1, 1) (1, 1), rng)
 
 def genAcceptedProgram (seed : Nat) : FixtureCase :=
   let rng := mkStdGen seed
   let (mode, rng) := randNat rng 0 2
-  let (body, rng) := genSafeBody 2 1 (mode ≠ 2) rng
+  let (body, rng) := genSafeBody 2 1 3 [(1, 1), (1, 2)] (mode ≠ 2) rng
   let stmt :=
     if mode == 0 then
       seqList [.deferClose, body, .useRes]
@@ -2282,28 +2963,32 @@ def genAcceptedProgram (seed : Nat) : FixtureCase :=
   { name := "gen_ok_" ++ toString seed, stmt }
 
 def genFaultyProgram (seed : Nat) : FixtureCase :=
-  let rng := mkStdGen (seed + 10000)
-  let (kind, rng) := randNat rng 0 9
-  let (body, rng) := genSafeBody 1 1 false rng
+  let rng := mkStdGen (seed + 20000)
+  let (kind, rng) := randNat rng 0 11
+  let (body, rng) := genSafeBody 1 1 3 [(1, 1), (1, 2)] false rng
   let stmt :=
     if kind == 0 then
-      seqList [.deferClose, .regionBlk (.regionBlk (.storeReg 3))]
+      seqList [.deferClose, .regionFresh (.storeReg (2, 3) (1, 1))]
     else if kind == 1 then
-      seqList [.deferClose, .regionBlk (.ret 2)]
+      seqList [.deferClose, .ret (1, 2)]
     else if kind == 2 then
-      let (p, _) := genMutPlace rng 1
-      seqList [.deferClose, .takeView p, body, .mutate p]
+      seqList [.deferClose, .storeReg (1, 2) (1, 1)]
     else if kind == 3 then
-      seqList [.deferClose, .withMut .fieldA (seqList [body, .mutate .fieldA])]
+      seqList [.deferClose, .callExcl pLeft pLeftX]
     else if kind == 4 then
-      seqList [.deferClose, body, .callExcl .fieldA .fieldA]
+      seqList [.deferClose, .withMut pLeft (seqList [body, .mutate pLeftX])]
     else if kind == 5 then
-      seqList [body, .tryOp 0, .closeRes]
+      let (p, _) := genMutPlace rng [(1, 1), (1, 2)]
+      seqList [.deferClose, .takeView p, body, .mutate p]
     else if kind == 6 then
-      seqList [.deferClose, body, .closeRes]
+      seqList [.deferClose, body, .callExcl pLeftX pLeftX]
     else if kind == 7 then
-      seqList [.errDeferClose, body, .deferClose]
+      seqList [body, .tryOp 0, .closeRes]
     else if kind == 8 then
+      seqList [.deferClose, body, .closeRes]
+    else if kind == 9 then
+      seqList [.errDeferClose, body, .deferClose]
+    else if kind == 10 then
       seqList [body, .ifElse 0 .closeRes .skip]
     else
       seqList [body, .loop 2 .closeRes]
@@ -2312,7 +2997,7 @@ def genFaultyProgram (seed : Nat) : FixtureCase :=
 def allCases : List FixtureCase :=
   curatedCases ++
   (List.range 40).map (fun i => genAcceptedProgram (i + 1)) ++
-  (List.range 20).map (fun i => genFaultyProgram (i + 1))
+  (List.range 24).map (fun i => genFaultyProgram (i + 1))
 
 def main : IO Unit := do
   let cases := allCases

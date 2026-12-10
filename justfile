@@ -137,7 +137,7 @@ unicode-tables: stage1
 spec-table: stage1 && spec-verify
     {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/Tls.lean client server
     {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-tla/main.kizu -- spec/tls_client.tla spec/tls_server.tla
-    {{kizu}} run --package compiler spec/ownership_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/CoreSafety.lean borrow resource
+    {{kizu}} run --package compiler spec/ownership_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/CoreSafety.lean borrow resource region
 
 # Check every reachable state of the TLA+ machines with TLC (spec/README.md).
 spec-verify:
