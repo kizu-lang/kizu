@@ -1,0 +1,205 @@
+import std::array;
+import std::crypto::x509;
+import std::fs;
+import std::http;
+import std::http::h3;
+import std::io;
+import std::math;
+import std::mem;
+import std::net;
+import std::quic;
+import std::string;
+import std::testing;
+import std::time;
+import std::tls;
+
+pub error Failure = h3::EngineFailure or fs::Error;
+
+fn tls_settings(file_io: Io, allocator: Allocator, server: bool, copies: i64) -> Failure!quic::ConnectionTls {
+    let pem = try fs::read_file_alloc(file_io, allocator, "examples/fixtures/tls/localhost-p256.pem", mem::Limit::Unlimited);
+    defer pem.deinit(allocator);
+    var chain = array::new_alloc<string::String>(allocator);
+    errdefer chain.deinit(allocator);
+    for 0..copies |_| {
+        let cert = try x509::decode_pem(allocator, pem.as_bytes(), "CERTIFICATE");
+        try chain.push_alloc(allocator, move cert);
+    }
+    var protocols = array::new_alloc<string::String>(allocator);
+    errdefer protocols.deinit(allocator);
+    let protocol = try string::from_bytes_alloc(allocator, "h3");
+    try protocols.push_alloc(allocator, move protocol);
+    if server {
+        let key_pem = try fs::read_file_alloc(file_io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", mem::Limit::Unlimited);
+        defer key_pem.deinit(allocator);
+        let key = try x509::decode_pem(allocator, key_pem.as_bytes(), "PRIVATE KEY");
+        return quic::server_tls(allocator, move chain, move key, move protocols);
+    }
+    let host = try string::from_bytes_alloc(allocator, "localhost");
+    return quic::client_tls(allocator, move host, move chain, move protocols);
+}
+
+fn deliver(
+    allocator: Allocator, var source: quic::Endpoint, var dest: quic::Endpoint, peer: net::SocketAddr, now: time::Instant
+) -> Failure!void {
+    var buffer = [1500]u8{};
+    while (try source.poll_transmit(allocator, var buffer.as_mut_bytes(), now)) |packet| {
+        let bytes = buffer.as_bytes();
+        try dest.handle_datagram(testing::failing_io(), allocator, bytes[0..packet.len], peer, now);
+    }
+    return;
+}
+
+fn start_requests(allocator: Allocator, var engine: h3::Engine, var conn: quic::Connection) -> Failure!void {
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    testing::expect((try engine.open_request(allocator, var conn, "GET", "localhost", "/large", headers, true)) == 0);
+    testing::expect((try engine.open_request(allocator, var conn, "GET", "localhost", "/fast", headers, true)) == 4);
+    let grease = try conn.open_uni(allocator);
+    testing::expect((try conn.write_stream(allocator, grease, "\x21", true)) == 1);
+    let malformed = try conn.open_bidi(allocator);
+    testing::expect((try conn.write_stream(allocator, malformed, "\x01\x03\x00\x00\xd1", true)) == 5);
+    return;
+}
+
+struct ClientProgress {
+    received: i64,
+    finished: i64,
+    rejected: bool,
+    goaway: bool,
+    trailers: bool,
+}
+
+fn client_events(allocator: Allocator, var engine: h3::Engine, var progress: ClientProgress, var conn: quic::Connection) -> Failure!void {
+    try engine.step(allocator, var conn);
+    while engine.poll_event() |event| {
+        match event {
+            ResponseReceived(id) => {
+                let response = engine.take_response(id) orelse return h3::Error::RequestIncomplete;
+                defer response.deinit(allocator);
+                testing::expect(response.version == http::Version::Http3);
+                testing::expect(response.status == 200);
+            },
+            DataAvailable(id) => {
+                testing::expect(id == 0);
+                var bytes = [4096]u8{};
+                let count = engine.read_data(id, var bytes.as_mut_bytes());
+                for 0..count |index| { testing::expect(bytes[index] == 42); }
+                progress.received = progress.received + count;
+            },
+            TrailersReceived(id) => {
+                let trailers = engine.take_trailers(id) orelse return h3::Error::RequestIncomplete;
+                defer trailers.deinit(allocator);
+                testing::expect(trailers.has("x-check"));
+                progress.trailers = true;
+            },
+            StreamFinished(id) => {
+                if progress.finished == 0 { testing::expect(id == 4); }
+                progress.finished = progress.finished + 1;
+            },
+            PeerGoAway(id) => { testing::expect(id == 12); progress.goaway = true; },
+            ConnectionClosed(_) => { testing::expect(false); },
+            _ => {},
+        }
+    }
+    return;
+}
+
+fn server_events(allocator: Allocator, var engine: h3::Engine, var conn: quic::Connection, var sent: i64, var progress: ClientProgress) -> Failure!void {
+    try engine.step(allocator, var conn);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    while engine.poll_event() |event| {
+        match event {
+            RequestReceived(id) => {
+                let request = engine.take_request(id) orelse return h3::Error::RequestIncomplete;
+                defer request.deinit(allocator);
+                testing::expect(request.version == http::Version::Http3);
+                try engine.send_response_head(allocator, id, 200, headers, id == 4);
+            },
+            StreamReset(reset) => {
+                testing::expect(reset.stream_id == 8 and reset.error_code == 0x010e);
+                progress.rejected = true;
+                try engine.initiate_goaway(allocator, 12);
+            },
+            ConnectionClosed(_) => { testing::expect(false); },
+            _ => {},
+        }
+    }
+    if engine.writable(0) {
+        if sent < 70000 {
+            var payload = [4096]u8{};
+            for 0..4096 |index| { payload[index] = 42; }
+            let bytes = payload.as_bytes();
+            let count = math::min<i64>(4096, 70000 - sent);
+            sent = sent + try engine.write_data(allocator, 0, bytes[0..count], false);
+        } else {
+            var trailers = http::headers_new(allocator);
+            defer trailers.deinit(allocator);
+            try trailers.add(allocator, "x-check", "ok");
+            try engine.send_trailers(allocator, 0, trailers);
+        }
+    }
+    return;
+}
+
+pub fn main() -> Failure!void {
+    let file_io = io::blocking();
+    let entropy_io = testing::failing_io();
+    let allocator = mem::page_allocator();
+    let client_address = net::socket_addr_v4(127, 0, 0, 1, 12345);
+    let server_address = net::socket_addr_v4(127, 0, 0, 1, 443);
+    let start = time::instant(0);
+    let wall = time::unix_seconds(1893456000);
+    var config = quic::endpoint_config();
+    config.require_retry = true;
+    let client_tls = try tls_settings(file_io, allocator, false, 1);
+    var client = try quic::endpoint(entropy_io, allocator, tls::Role::Client, config, move client_tls, tls::predictable_entropy("http3 client"), start, wall);
+    defer client.deinit(allocator);
+    let server_tls = try tls_settings(file_io, allocator, true, 1);
+    var server = try quic::endpoint(entropy_io, allocator, tls::Role::Server, config, move server_tls, tls::predictable_entropy("http3 server"), start, wall);
+    defer server.deinit(allocator);
+    let client_id = try client.connect(entropy_io, allocator, server_address, start);
+    var client_engine = h3::engine(allocator, tls::Role::Client, http::default_limits());
+    defer client_engine.deinit(allocator);
+    var server_engine = h3::engine(allocator, tls::Role::Server, http::default_limits());
+    defer server_engine.deinit(allocator);
+    var server_id: ?quic::ConnectionHandle = null;
+    var started = false;
+    var sent = 0;
+    var progress = ClientProgress { received: 0, finished: 0, rejected: false, goaway: false, trailers: false };
+    for 0..1000 |tick| {
+        let now = time::instant(tick * 5);
+        try client.on_timeout(allocator, now);
+        try server.on_timeout(allocator, now);
+        try deliver(allocator, var client, var server, client_address, now);
+        try deliver(allocator, var server, var client, server_address, now);
+        {
+            let loan = client.take_connection(client_id);
+            var conn = (move loan) orelse return h3::Error::RequestIncomplete;
+            defer client.return_connection(move conn);
+            try client_events(allocator, var client_engine, var progress, var conn);
+            if conn.confirmed() and !started {
+                try start_requests(allocator, var client_engine, var conn);
+                started = true;
+            }
+        }
+        if server_id == null { server_id = server.accept(); }
+        if server_id |handle| {
+            let loan = server.take_connection(handle);
+            var conn = (move loan) orelse return h3::Error::RequestIncomplete;
+            defer server.return_connection(move conn);
+            try server_events(allocator, var server_engine, var conn, var sent, var progress);
+        }
+        if progress.finished == 2 and progress.goaway { break; }
+    }
+    testing::expect(progress.finished == 2 and progress.goaway and progress.trailers and progress.rejected);
+    testing::expect(progress.received == 70000);
+    print("HTTP/3 transferred 70000 bytes across multiplexed requests");
+    return;
+}
+
+// run
+// features: http quic tls error-union wasm-opt
+// dir: .
+// output:
+// HTTP/3 transferred 70000 bytes across multiplexed requests

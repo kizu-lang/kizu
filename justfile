@@ -146,6 +146,10 @@ spec-verify:
 spec-http2:
     spec/http2/verify.sh
 
+# Check the HTTP/3 connection model, witnesses, and mutants with TLC.
+spec-http3:
+    spec/http3/verify.sh
+
 # Check the QUIC transport model, witnesses, and mutants with TLC.
 spec-quic:
     spec/quic/verify.sh
@@ -267,3 +271,7 @@ h2-fixtures:
 # Exercise live HTTP/2 and HTTP/1.1 fallback against Node and HTTP/2-capable curl.
 interop-h2: stage1
     node scripts/record-h2-fixtures/interop.mjs {{kizu}}
+
+# Run live HTTP/3 tests with aioquic installed in the selected Python environment.
+interop-h3: stage1
+    "${KIZU_INTEROP_PYTHON:-python3}" scripts/interop-http3/interop.py {{kizu}}
