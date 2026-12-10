@@ -1,0 +1,389 @@
+struct RttEstimator {
+    sampled: bool,
+    latest_rtt: i64,
+    min_rtt: i64,
+    smoothed_rtt: i64,
+    rttvar: i64,
+}
+
+fn rtt_estimator() -> RttEstimator {
+    return RttEstimator { sampled: false, latest_rtt: 333, min_rtt: 333, smoothed_rtt: 333, rttvar: 166 };
+}
+
+fn (var self: RttEstimator) sample(elapsed: i64, delay: i64, max_ack_delay: i64, confirmed: bool) -> void {
+    let latest = std::math::max<i64>(0, elapsed);
+    self.latest_rtt = latest;
+    if !self.sampled {
+        self.sampled = true;
+        self.min_rtt = latest;
+        self.smoothed_rtt = latest;
+        self.rttvar = latest / 2;
+        return;
+    }
+    self.min_rtt = std::math::min<i64>(self.min_rtt, latest);
+    let ack_delay = if confirmed { std::math::min<i64>(delay, max_ack_delay) } else { delay };
+    let adjusted = if latest - self.min_rtt >= ack_delay { latest - ack_delay } else { latest };
+    let variation = self.smoothed_rtt - adjusted;
+    let absolute = if variation < 0 { -variation } else { variation };
+    self.rttvar = (3 * self.rttvar + absolute) / 4;
+    self.smoothed_rtt = (7 * self.smoothed_rtt + adjusted) / 8;
+    return;
+}
+
+fn (self: RttEstimator) loss_delay() -> std::time::Duration {
+    return std::time::millis(std::math::max<i64>(1, (9 * std::math::max<i64>(self.latest_rtt, self.smoothed_rtt)) / 8));
+}
+
+fn (self: RttEstimator) pto(max_ack_delay: i64, count: i64) -> std::time::Duration {
+    let estimate = if self.sampled { self.smoothed_rtt + std::math::max<i64>(4 * self.rttvar, 1) } else { 999 };
+    let base = estimate + max_ack_delay;
+    let multiplier = cast<i64>(1) << std::math::min<i64>(count, 16);
+    return std::time::millis(base * multiplier);
+}
+
+struct CryptoChunk {
+    offset: i64,
+    length: i64,
+}
+
+struct StreamChunk {
+    id: VarInt,
+    offset: VarInt,
+    length: i64,
+    fin: bool,
+}
+
+union Transmission {
+    None,
+    Crypto(CryptoChunk),
+    Stream(StreamChunk),
+    Control(Frame),
+}
+
+enum PacketDelivery {
+    Empty,
+    Sent,
+    Acked,
+    Lost,
+    Retried,
+}
+
+struct SentPacket {
+    state: PacketDelivery,
+    number: u64,
+    time_sent: std::time::Instant,
+    size: i64,
+    send: Transmission,
+    ack_eliciting: bool,
+    pending_ack: bool,
+}
+
+struct SentPackets {
+    allocator: Allocator,
+    packets: std::array::Array<SentPacket>,
+    largest_acked: ?std::quic::VarInt,
+    loss_time: ?std::time::Instant,
+    last_eliciting: ?std::time::Instant,
+    eliciting_in_flight: i64,
+}
+
+fn empty_sent_packet() -> SentPacket {
+    return SentPacket {
+        state: PacketDelivery::Empty, number: 0, time_sent: std::time::instant(0),
+        size: 0, send: Transmission::None, ack_eliciting: false, pending_ack: false,
+    };
+}
+
+fn sent_packets(allocator: Allocator) -> std::mem::Error!SentPackets {
+    var packets = std::array::new_alloc<SentPacket>(allocator);
+    errdefer packets.deinit(allocator);
+    try packets.reserve_alloc(allocator, 256);
+    for 0..256 |_| {
+        try packets.push_alloc(allocator, empty_sent_packet());
+    }
+    return SentPackets {
+        allocator: allocator, packets: move packets, largest_acked: null, loss_time: null,
+        last_eliciting: null, eliciting_in_flight: 0,
+    };
+}
+
+fn (move self: SentPackets) deinit(allocator: Allocator) -> void {
+    self.packets.deinit(allocator);
+    return;
+}
+
+fn (var self: SentPackets) replace(slot: i64, packet: SentPacket) -> void {
+    let _ = self.packets.replace(slot, packet);
+    return;
+}
+
+fn (var self: SentPackets) set_state(slot: i64, state: PacketDelivery, pending: bool) -> void {
+    if self.packets.at_mut(slot) |var packet| {
+        packet.state = state;
+        packet.pending_ack = pending;
+    }
+    return;
+}
+
+fn (var self: SentPackets) forget_send(slot: i64) -> void {
+    if self.packets.at_mut(slot) |var packet| {
+        packet.send = Transmission::None;
+        if packet.state == PacketDelivery::Lost { packet.state = PacketDelivery::Retried; }
+    }
+    return;
+}
+
+fn (self: SentPackets) slot(number: u64) -> i64 {
+    return cast<i64>(number % cast<u64>(self.packets.len()));
+}
+
+fn (var self: SentPackets) prepare(number: u64) -> std::mem::Error!void {
+    let slot = self.slot(number);
+    let packet = self.packets.get_or_panic(slot);
+    if packet.state != PacketDelivery::Sent and packet.state != PacketDelivery::Lost and !packet.pending_ack {
+        return;
+    }
+    let capacity = self.packets.len();
+    if capacity >= 16384 { return std::mem::Error::OutOfMemory; }
+    let allocator = self.allocator;
+    try self.packets.reserve_alloc(allocator, capacity);
+    for 0..capacity |_| {
+        try self.packets.push_alloc(allocator, empty_sent_packet());
+    }
+    for 0..capacity |index| {
+        let previous = self.packets.get_or_panic(index);
+        if previous.state == PacketDelivery::Empty { continue; }
+        let next = self.slot(previous.number);
+        if next != index {
+            self.packets.swap(index, next) catch std::internal::builtin::panic("QUIC sent packet reindex");
+        }
+    }
+    return;
+}
+
+fn (var self: SentPackets) record(
+    number: u64, now: std::time::Instant, size: i64, send: Transmission, ack_eliciting: bool
+) -> void {
+    if ack_eliciting {
+        self.last_eliciting = now;
+        self.eliciting_in_flight = self.eliciting_in_flight + 1;
+    }
+    let slot = self.slot(number);
+    self.replace(slot, SentPacket {
+        state: if size != 0 or ack_eliciting { PacketDelivery::Sent } else { PacketDelivery::Acked },
+        number: number, time_sent: now, size: size, send: send, ack_eliciting: ack_eliciting,
+        pending_ack: false,
+    });
+    return;
+}
+
+fn (var self: SentPackets) discard(var cc: Congestion) -> void {
+    for 0..self.packets.len() |slot| {
+        let packet = self.packets.get_or_panic(slot);
+        if packet.state == PacketDelivery::Sent {
+            cc.in_flight = cc.in_flight - packet.size;
+        }
+        self.replace(slot, empty_sent_packet());
+    }
+    self.largest_acked = null;
+    self.loss_time = null;
+    self.last_eliciting = null;
+    self.eliciting_in_flight = 0;
+    return;
+}
+
+fn (var self: SentPackets) mark_acked(range: AckRange, next: u64, var cc: Congestion) -> bool {
+    var eliciting = false;
+    let capacity = cast<u64>(self.packets.len());
+    let lower = if next > capacity { next - capacity } else { 0 };
+    let start = std::math::max<u64>(range.smallest, lower);
+    var number = start;
+    while number <= range.largest {
+        let slot = self.slot(number);
+        let packet = self.packets.get_or_panic(slot);
+        if packet.number == number and packet.state != PacketDelivery::Empty and packet.state != PacketDelivery::Acked {
+            if packet.state == PacketDelivery::Sent {
+                cc.acknowledge(packet.time_sent, packet.size);
+                if packet.ack_eliciting { self.eliciting_in_flight = self.eliciting_in_flight - 1; }
+            }
+            eliciting = eliciting or packet.ack_eliciting;
+            self.set_state(slot, PacketDelivery::Acked, true);
+        }
+        number = number + 1;
+    }
+    return eliciting;
+}
+
+fn (var self: SentPackets) acknowledge(
+    ack: AckFrame, payload: []u8, next: u64, delay_exponent: AckDelayExponent, max_ack_delay: i64,
+    confirmed: bool, now: std::time::Instant, var cc: Congestion, var rtt: RttEstimator
+) -> Error!bool {
+    let largest = cast<u64>(ack.largest);
+    if largest >= next { return Error::ProtocolViolation; }
+    let candidate = self.packets.get_or_panic(self.slot(largest));
+    let largest_new = self.largest_acked == null or ack.largest > (self.largest_acked orelse 0);
+    if largest_new { self.largest_acked = ack.largest; }
+    var any_eliciting = false;
+    var ranges = ack.iterator(payload);
+    while (try ranges.next()) |range| {
+        any_eliciting = self.mark_acked(range, next, var cc) or any_eliciting;
+    }
+    if largest_new and any_eliciting and candidate.state != PacketDelivery::Empty and candidate.number == largest {
+        let elapsed = now.since(candidate.time_sent).as_millis();
+        let delay_us = cast<u64>(ack.delay);
+        let unit = cast<u64>(1) << cast<u64>(delay_exponent);
+        let bounded = std::math::min<u64>(delay_us, 0x7fff_ffff_ffff_ffff / unit);
+        rtt.sample(elapsed, cast<i64>((bounded * unit) / 1000), max_ack_delay, confirmed);
+    }
+    return any_eliciting;
+}
+
+fn (var self: SentPackets) detect_loss(
+    rtt: RttEstimator, now: std::time::Instant, next: u64, max_ack_delay: i64, var cc: Congestion
+) -> void {
+    self.loss_time = null;
+    let acked = self.largest_acked orelse return;
+    let largest = cast<u64>(acked);
+    let delay = rtt.loss_delay();
+    let capacity = cast<u64>(self.packets.len());
+    let first = if next > capacity { next - capacity } else { 0 };
+    let persistent = rtt.pto(max_ack_delay, 0).times(3);
+    var oldest_loss: ?std::time::Instant = null;
+    var new_loss = false;
+    var number = first;
+    while number < largest {
+        let slot = self.slot(number);
+        let packet = self.packets.get_or_panic(slot);
+        number = number + 1;
+        if packet.number != number - 1 or packet.state == PacketDelivery::Empty {
+            oldest_loss = null;
+            new_loss = false;
+            continue;
+        }
+        if packet.state == PacketDelivery::Sent {
+            let deadline = packet.time_sent.add(delay);
+            if largest - packet.number >= 3 or !now.before(deadline) {
+                if packet.ack_eliciting { self.eliciting_in_flight = self.eliciting_in_flight - 1; }
+                cc.lose(packet.time_sent, packet.size, now);
+                let state = match packet.send {
+                    None => PacketDelivery::Retried,
+                    _ => PacketDelivery::Lost,
+                };
+                self.set_state(slot, state, false);
+                new_loss = true;
+            } else {
+                self.loss_time = earlier(self.loss_time, deadline);
+            }
+        }
+        let state = self.packets.get_or_panic(slot).state;
+        if state == PacketDelivery::Lost or state == PacketDelivery::Retried {
+            if packet.ack_eliciting {
+                let oldest = oldest_loss orelse packet.time_sent;
+                oldest_loss = oldest;
+                if new_loss and rtt.sampled and packet.time_sent.since(oldest).greater_than(persistent) {
+                    cc.persistent_congestion();
+                    new_loss = false;
+                }
+            }
+        } else {
+            oldest_loss = null;
+            new_loss = false;
+        }
+    }
+    return;
+}
+
+fn earlier(first: ?std::time::Instant, second: std::time::Instant) -> std::time::Instant {
+    if first |deadline| {
+        if deadline.before(second) { return deadline; }
+    }
+    return second;
+}
+
+test "QUIC estimates RTT and PTO using peer acknowledgement delay" {
+    var rtt = rtt_estimator();
+    std::testing::expect_equal<i64>(999, rtt.pto(0, 0).as_millis());
+    std::testing::expect_equal<i64>(2048, rtt.pto(25, 1).as_millis());
+    rtt.sample(100, 200, 25, true);
+    rtt.sample(140, 200, 25, true);
+    std::testing::expect_equal<i64>(140, rtt.latest_rtt);
+    std::testing::expect_equal<i64>(100, rtt.min_rtt);
+    std::testing::expect_equal<i64>(101, rtt.smoothed_rtt);
+    std::testing::expect_equal<i64>(41, rtt.rttvar);
+    std::testing::expect_equal<i64>(157, rtt.loss_delay().as_millis());
+    std::testing::expect_equal<i64>(290, rtt.pto(25, 0).as_millis());
+}
+
+test "QUIC detects packet and time threshold losses and enters NewReno recovery once" {
+    let alloc = std::mem::page_allocator();
+    var packets = try sent_packets(alloc);
+    defer packets.deinit(alloc);
+    var cc = congestion(1200);
+    var rtt = rtt_estimator();
+    rtt.sample(40, 0, 0, true);
+    for 0..4 |number| {
+        let now = std::time::instant(number * 3);
+        cc.sent(1200, true, now);
+        packets.record(cast<u64>(number), now, 1200, Transmission::Control(Frame::Ping), true);
+    }
+    let ack_wire = "\x03\x00\x00\x00";
+    var cursor: i64 = 0;
+    let ack = try decode_ack(ack_wire, var cursor, false);
+    let now = std::time::instant(20);
+    std::testing::expect(try packets.acknowledge(ack, ack_wire, 4, 0, 0, true, now, var cc, var rtt));
+    packets.detect_loss(rtt, now, 4, 0, var cc);
+    std::testing::expect(packets.packets.get_or_panic(0).state == PacketDelivery::Lost);
+    std::testing::expect(packets.packets.get_or_panic(1).state == PacketDelivery::Sent);
+    std::testing::expect_equal<i64>(6600, cc.window);
+    let deadline = packets.loss_time orelse return Error::InvalidPacket;
+    std::testing::expect_equal<i64>(43, deadline.as_millis());
+    packets.detect_loss(rtt, deadline, 4, 0, var cc);
+    std::testing::expect(packets.packets.get_or_panic(1).state == PacketDelivery::Lost);
+    std::testing::expect_equal<i64>(6600, cc.window);
+    std::testing::expect_equal<i64>(1200, cc.in_flight);
+}
+
+test "QUIC congestion avoidance accumulates fractional byte credit and paces bursts" {
+    var cc = congestion(1200);
+    cc.threshold = cc.window;
+    let now = std::time::instant(0);
+    for 0..10 |_| {
+        cc.sent(1, true, now);
+        cc.acknowledge(now, 1);
+    }
+    std::testing::expect_equal<i64>(12001, cc.window);
+    cc.sent(12000, false, now);
+    std::testing::expect(!cc.permits(1200, true, true, 333, now));
+    let next = cc.pacing_deadline orelse return Error::InvalidPacket;
+    std::testing::expect_equal<i64>(1, next.as_millis());
+    std::testing::expect(cc.permits(1200, true, false, 333, next));
+    cc.persistent_congestion();
+    std::testing::expect_equal<i64>(2400, cc.window);
+}
+
+test "QUIC keeps an outstanding packet when ACK-only traffic wraps the sent history" {
+    let alloc = std::mem::page_allocator();
+    var packets = try sent_packets(alloc);
+    defer packets.deinit(alloc);
+    let now = std::time::instant(0);
+    let send = Transmission::Control(Frame::Ping);
+    packets.record(0, now, 1200, send, true);
+    for 1..260 |number| {
+        let pn = cast<u64>(number);
+        try packets.prepare(pn);
+        packets.record(pn, now, 0, Transmission::None, false);
+    }
+    let old = packets.packets.get_or_panic(packets.slot(0));
+    std::testing::expect(old.state == PacketDelivery::Sent and old.number == 0);
+    std::testing::expect_equal<i64>(512, packets.packets.len());
+    let number = cast<u64>(260);
+    try packets.prepare(number);
+    packets.record(number, now, 1200, send, true);
+    var cc = congestion(1200);
+    cc.sent(2400, true, now);
+    let first = AckRange { smallest: 0, largest: 0 };
+    let probe = AckRange { smallest: number, largest: number };
+    std::testing::expect(packets.mark_acked(first, number + 1, var cc));
+    std::testing::expect(packets.mark_acked(probe, number + 1, var cc));
+    std::testing::expect_equal<i64>(0, cc.in_flight);
+}

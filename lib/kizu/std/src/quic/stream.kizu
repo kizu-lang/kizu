@@ -1,0 +1,316 @@
+enum SendState {
+    Ready,
+    Send,
+    DataSent,
+    DataRecvd,
+    ResetSent,
+    ResetRecvd,
+}
+
+enum ReceiveState {
+    Recv,
+    SizeKnown,
+    DataRecvd,
+    DataRead,
+    ResetRecvd,
+    ResetRead,
+}
+
+struct StreamBuffer {
+    storage: std::array::Array<u8>,
+    capacity: i64,
+}
+
+fn stream_buffer(allocator: Allocator, capacity: i64) -> StreamBuffer {
+    return StreamBuffer { storage: std::array::new_alloc<u8>(allocator), capacity: capacity };
+}
+
+fn (move self: StreamBuffer) deinit(allocator: Allocator) -> void {
+    self.storage.deinit(allocator);
+    return;
+}
+
+fn (var self: StreamBuffer) prepare(allocator: Allocator) -> std::mem::Error!void {
+    let size = 2 * self.capacity;
+    if self.storage.len() == size { return; }
+    try self.storage.reserve_alloc(allocator, size);
+    let zeros = [4096]u8{};
+    let zero_bytes = zeros.as_bytes();
+    while self.storage.len() < size {
+        let chunk = std::math::min<i64>(4096, size - self.storage.len());
+        try self.storage.push_bytes_alloc(allocator, zero_bytes[0..chunk]);
+    }
+    return;
+}
+
+fn (self: StreamBuffer) marked(offset: i64) -> bool {
+    if self.storage.len() == 0 { return false; }
+    let index = offset % self.capacity;
+    let marks = self.storage.as_bytes();
+    return marks[self.capacity + index] != 0;
+}
+
+fn (var self: StreamBuffer) store(offset: i64, data: []u8, mark: bool) -> void {
+    let bytes = self.storage.as_mut_bytes();
+    for 0..std::mem::len(data) |index| {
+        let slot = (offset + index) % self.capacity;
+        if !mark or bytes[self.capacity + slot] == 0 {
+            bytes[slot] = data[index];
+            bytes[self.capacity + slot] = if mark { 1 } else { 0 };
+        }
+    }
+    return;
+}
+
+fn (self: StreamBuffer) copy(offset: i64, count: i64, var out: []u8) -> void {
+    let bytes = self.storage.as_bytes();
+    for 0..count |index| {
+        out[index] = bytes[(offset + index) % self.capacity];
+    }
+    return;
+}
+
+fn (var self: StreamBuffer) set_marks(start: i64, end: i64, value: u8) -> void {
+    let bytes = self.storage.as_mut_bytes();
+    for start..end |offset| {
+        bytes[self.capacity + (offset % self.capacity)] = value;
+    }
+    return;
+}
+
+struct SendStream {
+    buffer: StreamBuffer,
+    state: SendState,
+    credit: i64,
+    base: i64,
+    written: i64,
+    sent: i64,
+    fin: bool,
+    fin_acked: bool,
+    reset_error: ?std::quic::VarInt,
+}
+
+struct ReceiveStream {
+    buffer: StreamBuffer,
+    state: ReceiveState,
+    credit: i64,
+    consumed: i64,
+    contiguous: i64,
+    highest: i64,
+    final_size: ?i64,
+    reset_error: ?std::quic::VarInt,
+    stop_error: ?std::quic::VarInt,
+    credit_dirty: bool,
+}
+
+struct Stream {
+    send: SendStream,
+    recv: ReceiveStream,
+    sendable: bool,
+    receivable: bool,
+}
+
+fn stream_id(raw: VarInt) -> QuicStreamId {
+    return QuicStreamId::try_from(cast<u64>(raw)) orelse QuicStreamId::MIN;
+}
+
+fn stream_varint(id: QuicStreamId) -> VarInt {
+    return VarInt::try_from(cast<u64>(id)) orelse VarInt::MIN;
+}
+
+fn unidirectional(id: VarInt) -> bool {
+    return (cast<u64>(id) & 2) != 0;
+}
+
+fn local_stream(id: VarInt, role: std::tls::Role) -> bool {
+    return ((cast<u64>(id) & 1) == 0) == (role == std::tls::Role::Client);
+}
+
+fn initial_stream_credit(params: TransportParameters, uni: bool, initiator_local: bool) -> i64 {
+    if uni { return cast<i64>(params.initial_max_stream_data_uni); }
+    if initiator_local { return cast<i64>(params.initial_max_stream_data_bidi_local); }
+    return cast<i64>(params.initial_max_stream_data_bidi_remote);
+}
+
+fn new_stream(
+    allocator: Allocator, id: VarInt, role: std::tls::Role, local: TransportParameters, remote: TransportParameters
+) -> Stream {
+    let own = local_stream(id, role);
+    let uni = unidirectional(id);
+    let recv_window = initial_stream_credit(local, uni, own);
+    return Stream {
+        send: SendStream {
+            buffer: stream_buffer(allocator, 16384), state: SendState::Ready, base: 0,
+            credit: initial_stream_credit(remote, uni, !own), written: 0, sent: 0,
+            fin: false, fin_acked: false, reset_error: null,
+        },
+        recv: ReceiveStream {
+            buffer: stream_buffer(allocator, recv_window), state: ReceiveState::Recv, credit: recv_window,
+            consumed: 0, contiguous: 0, highest: 0, final_size: null, reset_error: null, stop_error: null, credit_dirty: false,
+        },
+        sendable: !uni or own,
+        receivable: !uni or !own,
+    };
+}
+
+fn (move self: Stream) deinit(allocator: Allocator) -> void {
+    self.send.buffer.deinit(allocator);
+    self.recv.buffer.deinit(allocator);
+    return;
+}
+
+fn (self: SendStream) available(connection_credit: i64) -> i64 {
+    if self.fin or self.reset_error != null { return 0; }
+    let space = self.buffer.capacity - (self.written - self.base);
+    let stream_credit = self.credit - self.written;
+    return std::math::min<i64>(space, std::math::min<i64>(connection_credit, stream_credit));
+}
+
+fn (var self: SendStream) write(
+    allocator: Allocator, bytes: []u8, fin: bool, connection_credit: i64
+) -> HandshakeFailure!i64 {
+    if self.fin or self.reset_error != null { return Error::StreamState; }
+    let length = std::mem::len(bytes);
+    let count = std::math::min<i64>(length, self.available(connection_credit));
+    if count > 0 {
+        try self.buffer.prepare(allocator);
+        self.buffer.store(self.written, bytes[0..count], false);
+        self.written = self.written + count;
+        self.state = SendState::Send;
+    }
+    if fin and count == length {
+        self.fin = true;
+        self.state = SendState::Send;
+    }
+    return count;
+}
+
+fn (self: SendStream) next_chunk(id: VarInt, limit: i64) -> ?StreamChunk {
+    if self.state != SendState::Send { return null; }
+    let length = std::math::min<i64>(self.written - self.sent, limit);
+    if length == 0 and !self.fin { return null; }
+    let offset = VarInt::try_from(cast<u64>(self.sent)) orelse VarInt::MAX;
+    return StreamChunk { id: id, offset: offset, length: length, fin: self.fin and self.sent + length == self.written };
+}
+
+fn (var self: SendStream) sent_chunk(chunk: StreamChunk) -> void {
+    let end = cast<i64>(chunk.offset) + chunk.length;
+    self.sent = std::math::max<i64>(self.sent, end);
+    if chunk.fin and self.state == SendState::Send { self.state = SendState::DataSent; }
+    return;
+}
+
+fn (var self: SendStream) ack_chunk(chunk: StreamChunk) -> void {
+    if self.reset_error != null { return; }
+    let start = cast<i64>(chunk.offset);
+    self.buffer.set_marks(std::math::max<i64>(self.base, start), start + chunk.length, 1);
+    while self.base < self.sent and self.buffer.marked(self.base) {
+        self.base = self.base + 1;
+    }
+    self.fin_acked = self.fin_acked or chunk.fin;
+    if self.fin_acked and self.base == self.written { self.state = SendState::DataRecvd; }
+    return;
+}
+
+fn (self: SendStream) retry_chunk(chunk: StreamChunk) -> ?StreamChunk {
+    if self.reset_error != null { return null; }
+    let old = cast<i64>(chunk.offset);
+    let end = old + chunk.length;
+    var start = std::math::max<i64>(self.base, old);
+    while start < end and self.buffer.marked(start) { start = start + 1; }
+    let fin = chunk.fin and !self.fin_acked;
+    if start >= end and !fin { return null; }
+    let offset = VarInt::try_from(cast<u64>(start)) orelse VarInt::MAX;
+    return StreamChunk { id: chunk.id, offset: offset, length: end - start, fin: fin };
+}
+
+fn (self: ReceiveStream) check_end(end: i64, fin: bool, connection_credit: i64) -> Error!i64 {
+    if self.final_size |final| {
+        if (fin and end != final) or end > final { return Error::FinalSize; }
+    }
+    if fin and end < self.highest { return Error::FinalSize; }
+    let increase = std::math::max<i64>(0, end - self.highest);
+    if end > self.credit or increase > connection_credit { return Error::FlowControl; }
+    return increase;
+}
+
+fn (var self: ReceiveStream) insert(
+    allocator: Allocator, offset: i64, bytes: []u8, fin: bool, connection_credit: i64
+) -> HandshakeFailure!i64 {
+    let end = offset + std::mem::len(bytes);
+    let increase = try self.check_end(end, fin, connection_credit);
+    if self.reset_error != null or self.state == ReceiveState::DataRead { return 0; }
+    let start = std::math::max<i64>(offset, self.contiguous);
+    if end > start {
+        try self.buffer.prepare(allocator);
+        self.buffer.store(start, bytes[start - offset..end - offset], true);
+    }
+    self.highest = self.highest + increase;
+    while self.contiguous < self.highest and self.buffer.marked(self.contiguous) {
+        self.contiguous = self.contiguous + 1;
+    }
+    if fin {
+        self.final_size = end;
+        self.state = ReceiveState::SizeKnown;
+    }
+    if self.final_size |final| {
+        if self.contiguous == final { self.state = ReceiveState::DataRecvd; }
+    }
+    return increase;
+}
+
+fn (var self: ReceiveStream) reset(final: i64, error_code: VarInt, connection_credit: i64) -> Error!i64 {
+    let increase = try self.check_end(final, true, connection_credit);
+    if self.reset_error != null or self.state == ReceiveState::DataRead { return 0; }
+    self.final_size = final;
+    self.highest = final;
+    self.reset_error = error_code;
+    self.state = ReceiveState::ResetRecvd;
+    return increase;
+}
+
+/// The number of bytes copied and the terminal condition of a stream read.
+pub struct StreamRead {
+    /// Number of bytes copied into the caller's buffer.
+    pub bytes: i64,
+    /// The caller has read through the final byte and received FIN.
+    pub fin: bool,
+    /// The peer aborted the stream with this application error code.
+    pub reset_code: ?std::quic::VarInt,
+}
+
+fn (var self: ReceiveStream) read(var out: []u8, limit: i64) -> StreamRead {
+    if self.reset_error |code| {
+        self.state = ReceiveState::ResetRead;
+        return StreamRead { bytes: 0, fin: false, reset_code: code };
+    }
+    let count = std::math::min<i64>(limit, self.contiguous - self.consumed);
+    self.buffer.copy(self.consumed, count, var out);
+    self.buffer.set_marks(self.consumed, self.consumed + count, 0);
+    self.consumed = self.consumed + count;
+    let finished = self.final_size != null and self.consumed == (self.final_size orelse 0);
+    if finished { self.state = ReceiveState::DataRead; }
+    return StreamRead { bytes: count, fin: finished, reset_code: null };
+}
+
+test "QUIC reassembles reordered STREAM ranges and enforces the final offset on resets" {
+    let alloc = std::mem::page_allocator();
+    var params = connection_parameters();
+    params.initial_max_stream_data_bidi_remote = 8;
+    var stream = new_stream(alloc, 0, std::tls::Role::Server, params, params);
+    defer stream.deinit(alloc);
+    std::testing::expect_equal<i64>(6, try stream.recv.insert(alloc, 3, "def", true, 8));
+    std::testing::expect_equal<i64>(0, stream.recv.contiguous);
+    if stream.recv.reset(5, 9, 2) |_| {
+        return Error::InvalidPacket;
+    } else |err| { std::testing::expect(err == Error::FinalSize); }
+    if stream.recv.insert(alloc, 5, "bad", false, 2) |_| {
+        return Error::InvalidPacket;
+    } else |err| { std::testing::expect(err == Error::FinalSize); }
+    std::testing::expect_equal<i64>(0, try stream.recv.insert(alloc, 0, "abc", false, 2));
+    var storage = [8]u8{};
+    let result = stream.recv.read(var storage.as_mut_bytes(), 8);
+    let bytes = storage.as_bytes();
+    std::testing::expect(result.fin and result.bytes == 6);
+    std::testing::expect_equal<[]u8>("abcdef", bytes[0..6]);
+}
