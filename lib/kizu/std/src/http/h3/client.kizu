@@ -21,12 +21,15 @@ pub fn default_client_config() -> ClientConfig {
 struct ClientExchange {
     upload: std::string::String,
     uploaded: i64,
+    trailers: http::Headers,
+    upload_done: bool,
     body: std::string::String,
     deadline: ?time::Instant,
 }
 
 pub fn (move self: ClientExchange) deinit(allocator: Allocator) -> void {
     self.upload.deinit(allocator);
+    self.trailers.deinit(allocator);
     self.body.deinit(allocator);
 }
 
@@ -143,15 +146,29 @@ pub fn (move self: ClientConnection) deinit(allocator: Allocator) -> void {
 pub fn (var self: ClientConnection) start_request(
     io: Io, allocator: Allocator, method: []u8, authority: []u8, target: []u8, headers: http::Headers, body: []u8
 ) -> IoFailure!quic::QuicStreamId {
+    let trailers = http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    return self.start_request_with_trailers(io, allocator, method, authority, target, headers, body, trailers);
+}
+
+/// Starts a request with an upload and a trailing field section.
+pub fn (var self: ClientConnection) start_request_with_trailers(
+    io: Io, allocator: Allocator, method: []u8, authority: []u8, target: []u8,
+    headers: http::Headers, body: []u8, trailers: http::Headers
+) -> IoFailure!quic::QuicStreamId {
+    let trailing = try copy_headers(allocator, trailers);
+    errdefer trailing.deinit(allocator);
     let upload = try std::string::from_bytes_alloc(allocator, body);
     errdefer upload.deinit(allocator);
     let loan = self.endpoint.take_connection(self.handle);
     var conn = (move loan) orelse return Error::RequestIncomplete;
-    let opened = self.engine.open_request(allocator, var conn, method, authority, target, headers, upload.len() == 0);
+    let empty = upload.len() == 0 and trailing.count() == 0;
+    let opened = self.engine.open_request(allocator, var conn, method, authority, target, headers, empty);
     self.endpoint.return_connection(move conn);
     let id = try opened;
     let exchange = ClientExchange {
-        upload: move upload, uploaded: 0, body: std::string::new_alloc(allocator),
+        upload: move upload, uploaded: 0, trailers: move trailing, upload_done: empty,
+        body: std::string::new_alloc(allocator),
         deadline: phase_deadline(time::now(io), self.limits.read_head_millis)
     };
     errdefer exchange.deinit(allocator);
@@ -178,12 +195,20 @@ fn (var self: ClientConnection) upload(allocator: Allocator) -> IoFailure!bool {
     for 0..self.exchanges.len() |index| {
         if self.exchanges.key_at(index) |id| {
             if self.exchanges.at_mut(id) |var exchange| {
-                let length = exchange.upload.len();
-                if exchange.uploaded < length and self.engine.writable(id) {
-                    let bytes = exchange.upload.as_bytes();
-                    let count = try self.engine.write_data(allocator, id, bytes[exchange.uploaded..length], true);
-                    exchange.uploaded = exchange.uploaded + count;
-                    progress = progress or count > 0;
+                if !exchange.upload_done and self.engine.writable(id) {
+                    let length = exchange.upload.len();
+                    let trailing = exchange.trailers.count() != 0;
+                    if exchange.uploaded < length {
+                        let bytes = exchange.upload.as_bytes();
+                        let count = try self.engine.write_data(allocator, id, bytes[exchange.uploaded..length], !trailing);
+                        exchange.uploaded = exchange.uploaded + count;
+                        progress = progress or count > 0;
+                        exchange.upload_done = !trailing and exchange.uploaded == length;
+                    } else {
+                        try self.engine.send_trailers(allocator, id, exchange.trailers);
+                        exchange.upload_done = true;
+                        progress = true;
+                    }
                 }
             }
         }
@@ -191,15 +216,57 @@ fn (var self: ClientConnection) upload(allocator: Allocator) -> IoFailure!bool {
     return progress;
 }
 
+fn (var self: ClientConnection) discard(allocator: Allocator, id: quic::QuicStreamId) -> bool {
+    if self.engine.take_response(id) |response| { response.deinit(allocator); }
+    if self.engine.take_trailers(id) |trailers| { trailers.deinit(allocator); }
+    if self.exchanges.remove_alloc(allocator, id) |exchange| {
+        exchange.deinit(allocator);
+        return true;
+    }
+    return false;
+}
+
+fn (var self: ClientConnection) cancel(allocator: Allocator, id: quic::QuicStreamId) -> IoFailure!void {
+    let loan = self.endpoint.take_connection(self.handle);
+    var conn = (move loan) orelse return Error::RequestIncomplete;
+    let result = self.engine.cancel_stream(allocator, var conn, id);
+    self.endpoint.return_connection(move conn);
+    let _ = self.discard(allocator, id);
+    try result;
+    return;
+}
+
 fn (var self: ClientConnection) collect_body(allocator: Allocator, id: quic::QuicStreamId, max: i64) -> IoFailure!void {
+    var too_large = false;
     if self.exchanges.at_mut(id) |var exchange| {
         var buffer = [4096]u8{};
         let count = self.engine.read_data(id, var buffer.as_mut_bytes());
-        if count > max - exchange.body.len() { return http::Error::BodyTooLarge; }
-        let bytes = buffer.as_bytes();
-        try exchange.body.append_bytes_alloc(allocator, bytes[0..count]);
+        too_large = count > max - exchange.body.len();
+        if !too_large {
+            let bytes = buffer.as_bytes();
+            try exchange.body.append_bytes_alloc(allocator, bytes[0..count]);
+        }
+    }
+    if too_large {
+        try self.cancel(allocator, id);
+        return http::Error::BodyTooLarge;
     }
     return;
+}
+
+fn (var self: ClientConnection) reject_later_streams(allocator: Allocator, cutoff: quic::VarInt) -> IoFailure!bool {
+    var refused = false;
+    var index = 0;
+    while index < self.exchanges.len() {
+        let id = self.exchanges.key_at(index) orelse return Error::RequestIncomplete;
+        if cast<u64>(id) >= cast<u64>(cutoff) {
+            try self.cancel(allocator, id);
+            refused = true;
+        } else {
+            index = index + 1;
+        }
+    }
+    return refused;
 }
 
 fn (var self: ClientConnection) finish_response(allocator: Allocator, id: quic::QuicStreamId) -> IoFailure!CompletedResponse {
@@ -235,13 +302,17 @@ pub fn (var self: ClientConnection) wait_response(io: Io, allocator: Allocator, 
                 },
                 WriteStopped(stopped) => {
                     if self.exchanges.at_mut(stopped.stream_id) |var exchange| {
-                        exchange.uploaded = exchange.upload.len();
+                        exchange.upload_done = true;
                     }
                 },
-                StreamFinished(id) => return self.finish_response(allocator, id),
+                StreamFinished(id) => {
+                    if self.exchanges.contains(id) { return self.finish_response(allocator, id); }
+                },
                 StreamReset(reset) => {
-                    if self.exchanges.remove_alloc(allocator, reset.stream_id) |exchange| { exchange.deinit(allocator); }
-                    return Error::RequestCancelled;
+                    if self.discard(allocator, reset.stream_id) { return Error::RequestCancelled; }
+                },
+                PeerGoAway(cutoff) => {
+                    if try self.reject_later_streams(allocator, cutoff) { return Error::RequestRejected; }
                 },
                 ConnectionClosed(_) => return Error::RequestIncomplete,
                 _ => {},
