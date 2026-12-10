@@ -27,6 +27,7 @@ enum Mode {
 
 resource struct Service {
     ready: sync::Sender<i64>,
+    complete: sync::Receiver<bool>,
     mode: Mode,
 }
 
@@ -73,16 +74,27 @@ fn serve(move service: Service) -> Failure!void {
     let allocator = mem::page_allocator();
     let ready = move service.ready;
     defer ready.deinit(allocator);
+    let complete = move service.complete;
+    defer complete.deinit(allocator);
     let mode = service.mode;
     if mode == Mode::Http11Auto or mode == Mode::Http11Required {
-        return serve_h1(io, allocator, ready);
+        try serve_h1(io, allocator, ready);
+    } else {
+        return serve_h2(io, allocator, mode, ready, complete);
     }
+    let _ = try complete.recv();
+    return;
+}
+
+fn serve_h2(io: Io, allocator: Allocator, mode: Mode, ready: sync::Sender<i64>, complete: sync::Receiver<bool>) -> Failure!void {
     var server = try listener(io, allocator, mode);
-    errdefer server.deinit(allocator);
+    defer server.deinit(allocator);
     let port = try server.local_port();
     try ready.send(port);
     try serve_requests(io, allocator, var server, if mode == Mode::Multiplexed { 3 } else { 1 });
-    return server.close(io, allocator, time::now(io).add(time::seconds(5)));
+    try server.drain(io, allocator, time::now(io).add(time::seconds(5)));
+    let _ = try complete.recv();
+    return;
 }
 
 fn listener(io: Io, allocator: Allocator, mode: Mode) -> Failure!h2::Server {
@@ -155,7 +167,7 @@ fn exercise(io: Io, allocator: Allocator, port: i64) -> h2::Failure!void {
     defer address.deinit(allocator);
     let bytes = address.as_bytes();
     var client = try h2::connect_h2c(io, allocator, bytes, h2::default_client_config());
-    errdefer client.deinit(allocator);
+    defer client.deinit(allocator);
     let short_url = try url_text(allocator, "http://127.0.0.1:", port, "/small");
     defer short_url.deinit(allocator);
     let long_url = try url_text(allocator, "http://127.0.0.1:", port, "/large");
@@ -195,7 +207,7 @@ fn exercise(io: Io, allocator: Allocator, port: i64) -> h2::Failure!void {
             testing::expect(response.body.len() == 196608);
         }
     }
-    return client.close(io, allocator);
+    return;
 }
 
 fn pem_file(io: Io, allocator: Allocator, path: []u8, label: []u8) -> Failure!string::String {
@@ -246,6 +258,14 @@ fn fetch(io: Io, allocator: Allocator, port: i64, mode: Mode) -> Failure!void {
     return;
 }
 
+fn run_client(io: Io, allocator: Allocator, mode: Mode, ready: sync::Receiver<i64>) -> Failure!void {
+    let port = try ready.recv();
+    if mode == Mode::Multiplexed {
+        return exercise(io, allocator, port);
+    }
+    return fetch(io, allocator, port, mode);
+}
+
 fn run_case(mode: Mode) -> Failure!void {
     let io = io::blocking();
     let allocator = mem::page_allocator();
@@ -253,21 +273,27 @@ fn run_case(mode: Mode) -> Failure!void {
     let rx = move channel.rx;
     defer rx.deinit(allocator);
     let tx = move channel.tx;
-    let outcome = thread::spawn<Service, Failure!void>(io, allocator, serve, Service { ready: move tx, mode: mode });
+    errdefer tx.deinit(allocator);
+    let completion = try sync::channel<bool>(allocator, 1);
+    let finished = move completion.tx;
+    defer finished.deinit(allocator);
+    let complete = move completion.rx;
+    let outcome = thread::spawn<Service, Failure!void>(
+        io, allocator, serve, Service { ready: move tx, complete: move complete, mode: mode }
+    );
     match outcome {
         Started(worker) => {
-            errdefer worker.deinit(allocator);
-            let port = try rx.recv();
-            if mode == Mode::Multiplexed {
-                try exercise(io, allocator, port);
-            } else {
-                try fetch(io, allocator, port, mode);
-            }
-            return worker.join(allocator);
+            let client = run_client(io, allocator, mode, rx);
+            let signalled = finished.send(true);
+            let server = worker.join(allocator);
+            try server;
+            try client;
+            return move signalled;
         },
         Failed(failure) => {
             let unsent = failure.take_state();
             unsent.ready.deinit(allocator);
+            unsent.complete.deinit(allocator);
             return thread::Error::OutOfMemory;
         },
     }
