@@ -1,0 +1,136 @@
+import std::array;
+import std::crypto::x509;
+import std::fmt;
+import std::fs;
+import std::http;
+import std::http::h2;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::testing;
+import std::time;
+import std::tls;
+
+error Failure = h2::Failure or fs::Error or io::Error or process::Error;
+
+fn pem(io: Io, allocator: Allocator, path: []u8, label: []u8) -> Failure!string::String {
+    let text = try fs::read_file_alloc(io, allocator, path, mem::Limit::Unlimited);
+    defer text.deinit(allocator);
+    let bytes = text.as_bytes();
+    return x509::decode_pem(allocator, bytes, label);
+}
+
+fn roots(io: Io, allocator: Allocator) -> Failure!array::Array<string::String> {
+    let cert = try pem(io, allocator, "examples/fixtures/tls/localhost-p256.pem", "CERTIFICATE");
+    errdefer cert.deinit(allocator);
+    var chain = array::new_alloc<string::String>(allocator);
+    errdefer chain.deinit(allocator);
+    try chain.push_alloc(allocator, move cert);
+    return move chain;
+}
+
+fn listen(io: Io, allocator: Allocator, secure: bool) -> Failure!h2::Server {
+    var config = h2::default_server_config();
+    config.idle_millis = 5000;
+    if !secure {
+        return h2::listen_h2c(io, allocator, "127.0.0.1:0", config);
+    }
+    let chain = try roots(io, allocator);
+    defer chain.deinit(allocator);
+    let key = try pem(io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", "PRIVATE KEY");
+    defer key.deinit(allocator);
+    let bytes = key.as_bytes();
+    return h2::listen_tls(io, allocator, "127.0.0.1:0", chain, bytes, tls::NamedGroup::X25519, config);
+}
+
+fn serve_one(io: Io, allocator: Allocator, var server: h2::Server, move incoming: h2::IncomingRequest) -> Failure!void {
+    let head = move incoming.request;
+    defer head.deinit(allocator);
+    let body = move incoming.body;
+    defer body.deinit(allocator);
+    let trailers = move incoming.trailers;
+    defer trailers.deinit(allocator);
+    let ticket = move incoming.ticket;
+    let target = head.target.as_bytes();
+    if mem::equal_bytes(target, "/reset") {
+        return server.reset_stream(io, allocator, move ticket, 8);
+    }
+    errdefer cancel(io, allocator, var server, move ticket);
+    var response = http::response_new(allocator);
+    defer response.deinit(allocator);
+    var trailing = http::headers_new(allocator);
+    defer trailing.deinit(allocator);
+    if mem::equal_bytes(target, "/echo") {
+        testing::expect(trailers.count() == 1);
+        let bytes = body.as_bytes();
+        try response.write(allocator, bytes);
+    } else {
+        try response.write(allocator, "kizu");
+    }
+    try trailing.add(allocator, "x-end", "kizu");
+    return server.respond_with_trailers(io, allocator, move ticket, response, trailing);
+}
+
+fn cancel(io: Io, allocator: Allocator, var server: h2::Server, move ticket: http::StreamTicket) -> void {
+    if server.reset_stream(io, allocator, move ticket, 2) {} else |_| {}
+}
+
+fn serve(io: Io, allocator: Allocator, secure: bool, count: i64) -> Failure!void {
+    var server = try listen(io, allocator, secure);
+    errdefer server.deinit(allocator);
+    var port = string::new_alloc(allocator);
+    defer port.deinit(allocator);
+    try fmt::append_i64_alloc(allocator, var port, try server.local_port());
+    let bytes = port.as_bytes();
+    try io::write_stdout_line(io, bytes);
+    for 0..count |_| {
+        let incoming = try server.accept_stream(io, allocator, 262144);
+        try serve_one(io, allocator, var server, move incoming);
+    }
+    return server.close(io, allocator, time::now(io).add(time::seconds(5)));
+}
+
+fn fetch(io: Io, allocator: Allocator, url: []u8, protocol: []u8) -> Failure!void {
+    let chain = try roots(io, allocator);
+    defer chain.deinit(allocator);
+    var headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var body = string::new_alloc(allocator);
+    defer body.deinit(allocator);
+    for 0..12288 |_| {
+        try body.append_bytes_alloc(allocator, "0123456789abcdef");
+    }
+    let bytes = body.as_bytes();
+    var options = http::default_fetch_options();
+    options.limits.read_body_millis = 5000;
+    let prior = mem::equal_bytes(protocol, "h2c");
+    if prior {
+        options.protocol = http::ProtocolPreference::Http2PriorKnowledge;
+    }
+    let response = try http::fetch_with_options(io, allocator, "POST", url, headers, bytes, chain, options, 262144);
+    defer response.deinit(allocator);
+    let got = response.body.as_bytes();
+    testing::expect(response.status == 200 and mem::equal_bytes(got, bytes));
+    if mem::equal_bytes(protocol, "http/1.1") {
+        testing::expect(response.version == http::Version::Http11);
+    } else {
+        testing::expect(response.version == http::Version::Http2 and response.trailers.count() == 1);
+    }
+    print("196608 bytes echoed");
+    return;
+}
+
+fn main() -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let mode = try process::arg(0);
+    if mem::equal_bytes(mode, "server") {
+        let transport = try process::arg(1);
+        let workload = try process::arg(2);
+        return serve(io, allocator, mem::equal_bytes(transport, "tls"), if mem::equal_bytes(workload, "one") { 1 } else { 3 });
+    }
+    let url = try process::arg(1);
+    let protocol = try process::arg(2);
+    return fetch(io, allocator, url, protocol);
+}

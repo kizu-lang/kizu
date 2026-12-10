@@ -1,0 +1,736 @@
+/// Bounds a HTTP/2 listener and each session it accepts.
+pub struct ServerConfig {
+    /// Settings advertised to each peer.
+    pub settings: Settings,
+    /// Limits applied by each protocol engine.
+    pub dos: DoSLimits,
+    /// Maximum time between reads, including the handshake.
+    pub idle_millis: i64,
+    /// Maximum number of accepted connections held at a time.
+    pub max_connections: std::net::Capacity,
+    /// Maximum buffered response bytes per connection.
+    pub max_queued_response: i64,
+}
+
+/// Returns bounded defaults for an HTTP/2 listener.
+pub fn default_server_config() -> ServerConfig {
+    return ServerConfig {
+        settings: default_settings(), dos: default_dos_limits(), idle_millis: 30000,
+        max_connections: 64, max_queued_response: 1048576
+    };
+}
+
+/// A complete request and the obligation to answer its stream.
+pub resource struct IncomingRequest {
+    /// Ticket to pass to respond, finish_body, or reset_stream.
+    pub ticket: std::http::StreamTicket,
+    /// Owned request head with normalized HTTP fields.
+    pub request: std::http::Request,
+    /// Owned request body.
+    pub body: std::string::String,
+    /// Owned trailing fields, empty when the request carried none.
+    pub trailers: std::http::Headers,
+}
+
+struct PendingResponse {
+    bytes: std::string::String,
+    sent: i64,
+    trailers: std::array::Array<std::http::Headers>,
+}
+
+fn (move self: PendingResponse) deinit(allocator: Allocator) -> void {
+    self.bytes.deinit(allocator);
+    self.trailers.deinit(allocator);
+}
+
+resource struct Peer {
+    token: u64,
+    session: Session,
+    bodies: std::map::Map<u32, std::string::String>,
+    sending: std::map::Map<u32, PendingResponse>,
+    queued: i64,
+    handshaking: bool,
+    watched: bool,
+    watching_write: bool,
+}
+
+fn (move self: Peer) deinit(allocator: Allocator) -> void {
+    self.session.deinit(allocator);
+    self.bodies.deinit(allocator);
+    self.sending.deinit(allocator);
+}
+
+/// Owns an HTTP/2 listener and a poller shared by its active TCP sessions.
+pub resource struct Server {
+    listener: std::net::TcpListener,
+    poller: std::net::Poller,
+    peers: std::array::ResourceArray<Peer>,
+    config: ServerConfig,
+    chain: std::array::Array<std::string::String>,
+    key: std::string::String,
+    protocols: std::array::Array<std::string::String>,
+    group: std::tls::NamedGroup,
+    next_token: u64,
+    listening: bool,
+    listening_watched: bool,
+}
+
+fn listen(
+    io: Io, allocator: Allocator, address: []u8, config: ServerConfig,
+    chain: std::array::Array<std::string::String>, key: []u8, group: std::tls::NamedGroup
+) -> Failure!Server {
+    let capacity = std::net::Capacity::try_from(config.max_connections.get() * 2 + 1) orelse
+        return std::http::Error::MalformedRequest;
+    var owned_chain = std::array::new_alloc<std::string::String>(allocator);
+    errdefer owned_chain.deinit(allocator);
+    for 0..chain.len() |index| {
+        if chain.at(index) |certificate| {
+            let copy = try certificate.clone_alloc(allocator);
+            errdefer copy.deinit(allocator);
+            try owned_chain.push_alloc(allocator, move copy);
+        }
+    }
+    let owned_key = try std::string::from_bytes_alloc(allocator, key);
+    errdefer owned_key.deinit(allocator);
+    let protocols = try h2_protocols(allocator);
+    errdefer protocols.deinit(allocator);
+    let listener = try std::net::tcp_listen(io, address);
+    errdefer listener.deinit();
+    let poller = try std::net::poller_new(io, capacity);
+    errdefer poller.deinit();
+    let entropy = try std::crypto::random_bytes_alloc(io, allocator, 8);
+    defer entropy.deinit(allocator);
+    let bytes = entropy.as_bytes();
+    var token: u64 = 0;
+    for 0..8 |index| {
+        token = (token << 8) | cast<u64>(bytes[index]);
+    }
+    var heap = std::mem::heap_from_allocator(allocator);
+    return Server {
+        listener: move listener, poller: move poller, peers: std::array::new_resources<Peer>(var heap),
+        config: config, chain: move owned_chain, key: move owned_key, protocols: move protocols,
+        group: group, next_token: token, listening: true, listening_watched: false
+    };
+}
+
+/// Binds a cleartext prior-knowledge HTTP/2 listener.
+pub fn listen_h2c(io: Io, allocator: Allocator, address: []u8, config: ServerConfig) -> Failure!Server {
+    let chain = std::array::new_alloc<std::string::String>(allocator);
+    defer chain.deinit(allocator);
+    return listen(io, allocator, address, config, chain, "", std::tls::NamedGroup::X25519MLKEM768);
+}
+
+/// Binds a TLS listener requiring h2 ALPN, with a DER chain and private key.
+pub fn listen_tls(
+    io: Io, allocator: Allocator, address: []u8,
+    chain: std::array::Array<std::string::String>, key: []u8, group: std::tls::NamedGroup, config: ServerConfig
+) -> Failure!Server {
+    let _ = try std::crypto::x509::parse_private_key(key);
+    return listen(io, allocator, address, config, chain, key, group);
+}
+
+/// Returns the bound TCP port, including the one selected for port zero.
+pub fn (self: Server) local_port() -> Failure!i64 {
+    return self.listener.local_port();
+}
+
+/// Immediately releases the listener, its connections, and buffered data.
+pub fn (move self: Server) deinit(allocator: Allocator) -> void {
+    self.poller.deinit();
+    self.listener.deinit();
+    while self.peers.pop() |peer| {
+        peer.deinit(allocator);
+    }
+    var heap = std::mem::heap_from_allocator(allocator);
+    self.peers.close(var heap);
+    self.chain.deinit(allocator);
+    self.key.deinit(allocator);
+    self.protocols.deinit(allocator);
+}
+
+fn (var self: Server) take_socket(io: Io, allocator: Allocator, move stream: std::net::TcpStream) -> Failure!void {
+    let socket = move stream;
+    errdefer socket.deinit();
+    let now = std::time::now(io);
+    let engine = try server_engine_new(allocator, self.config.settings, self.config.dos, now);
+    let secure = self.key.len() > 0;
+    let wire = if secure {
+        var tls = std::tls::accepting_with_group(allocator, move socket, std::tls::system_entropy(), self.group);
+        tls.enable_queued_writes();
+        Transport::Secure(move tls)
+    } else {
+        Transport::Plain(move socket)
+    };
+    let peer = Peer {
+        token: self.next_token,
+        session: session_new(allocator, move wire, move engine, self.config.idle_millis, now),
+        bodies: std::map::new_alloc<u32, std::string::String>(allocator),
+        sending: std::map::new_alloc<u32, PendingResponse>(allocator),
+        queued: 0, handshaking: secure, watched: false, watching_write: false
+    };
+    errdefer peer.deinit(allocator);
+    var heap = std::mem::heap_from_allocator(allocator);
+    try self.peers.push(var heap, move peer);
+    self.next_token = self.next_token + 1;
+    return;
+}
+
+fn (var self: Peer) handshake(
+    io: Io, allocator: Allocator, chain: std::array::Array<std::string::String>, key: []u8,
+    protocols: std::array::Array<std::string::String>
+) -> Failure!bool {
+    match self.session.wire {
+        Secure(tls) => {
+            try tls.flush_ready(io);
+            if tls.has_queued_writes() {
+                return false;
+            }
+            let signer = try std::crypto::x509::parse_private_key(key);
+            if try std::tls::accept_ready_with(io, allocator, var tls, chain, signer, protocols) {
+                if !negotiated_h2(tls) {
+                    return std::http::Error::UnsupportedVersion;
+                }
+                self.handshaking = false;
+                self.session.idle_at = io_deadline(std::time::now(io), self.session.idle_millis);
+                return true;
+            }
+            return false;
+        },
+        Plain(_) => return true,
+    }
+}
+
+fn (self: Peer) wants_write() -> bool {
+    if self.handshaking {
+        return match self.session.wire {
+            Plain(_) => false,
+            Secure(tls) => tls.has_queued_writes(),
+        };
+    }
+    return self.session.writing();
+}
+
+fn (var self: Peer) watch(io: Io, var poller: std::net::Poller) -> Failure!void {
+    let write = self.wants_write();
+    if self.watched {
+        if self.watching_write == write {
+            return;
+        }
+        try self.session.wire.forget(io, var poller);
+    }
+    let interest = if write { std::net::Interest::ReadWrite } else { std::net::Interest::Read };
+    try self.session.wire.watch(io, var poller, cast<i64>(self.token), interest);
+    self.watched = true;
+    self.watching_write = write;
+    return;
+}
+
+fn (var self: Peer) discard_request(allocator: Allocator, id: StreamId) -> void {
+    if self.bodies.remove_alloc(allocator, id.get()) |body| {
+        body.deinit(allocator);
+    }
+}
+
+fn (var self: Peer) discard_response(allocator: Allocator, id: StreamId) -> void {
+    if self.sending.remove_alloc(allocator, id.get()) |response| {
+        self.queued = self.queued - response.bytes.len();
+        response.deinit(allocator);
+    }
+}
+
+fn (var self: Peer) collect(
+    allocator: Allocator, id: StreamId, max: i64, ended: bool
+) -> Failure!?IncomingRequest {
+    if self.bodies.at_mut(id.get()) |var body| {
+        if max < body.len() {
+            return std::http::Error::BodyTooLarge;
+        }
+        let left = max - body.len();
+        let read = try self.session.engine.read_data(allocator, id, var body, 1 + minimum(left, 16777215));
+        if body.len() > max {
+            return std::http::Error::BodyTooLarge;
+        }
+        if !read.end_stream or !ended {
+            return null;
+        }
+    } else {
+        return null;
+    }
+    let request = try self.session.engine.take_request(allocator, id);
+    errdefer request.deinit(allocator);
+    let body = self.bodies.remove_alloc(allocator, id.get()) orelse return Error::StreamClosed;
+    let trailers = self.session.engine.take_trailers(allocator, id) orelse std::http::headers_new(allocator);
+    return IncomingRequest {
+        ticket: unsafe std::http::stream_ticket(self.token, cast<u64>(id.get()), std::http::Version::Http2),
+        request: move request, body: move body, trailers: move trailers
+    };
+}
+
+fn (var self: Peer) collect_or_reset(
+    allocator: Allocator, id: StreamId, max: i64, ended: bool
+) -> Failure!?IncomingRequest {
+    if self.collect(allocator, id, max, ended) |incoming| {
+        return move incoming;
+    } else |failure| {
+        self.discard_request(allocator, id);
+        if failure == std::http::Error::BodyTooLarge {
+            try self.session.engine.reset_stream(allocator, id, 8);
+            return null;
+        }
+        if failure == Error::StreamClosed {
+            return null;
+        }
+        return failure;
+    }
+}
+
+fn (var self: Peer) request_events(allocator: Allocator, max: i64) -> Failure!?IncomingRequest {
+    while self.session.engine.poll_event() |event| {
+        var candidate: ?StreamId = null;
+        var ended = false;
+        match event {
+            RequestReceived(head) => {
+                let body = std::string::new_alloc(allocator);
+                if (try self.bodies.put_alloc(allocator, head.stream_id.get(), move body)) |old| {
+                    old.deinit(allocator);
+                }
+                candidate = head.stream_id;
+                ended = head.end_stream;
+            },
+            DataAvailable(data) => {
+                candidate = data.stream_id;
+                ended = data.end_stream;
+            },
+            TrailersReceived(id) => {
+                candidate = id;
+                ended = true;
+            },
+            StreamReset(reset) => {
+                self.discard_request(allocator, reset.stream_id);
+                self.discard_response(allocator, reset.stream_id);
+            },
+            ConnectionClosed(_) => return Error::StreamClosed,
+            _ => {},
+        }
+        if candidate |id| {
+            if (try self.collect_or_reset(allocator, id, max, ended)) |incoming| {
+                return move incoming;
+            }
+        }
+    }
+    return null;
+}
+
+fn (var self: Peer) pump_responses(allocator: Allocator) -> Failure!void {
+    var index = 0;
+    while self.sending.key_at(index) |raw| {
+        let id = StreamId::try_from(raw) orelse return Error::StreamClosed;
+        if try self.write_response(allocator, id) {
+            self.discard_response(allocator, id);
+        } else {
+            index = index + 1;
+        }
+    }
+    return;
+}
+
+fn (var self: Peer) write_response(allocator: Allocator, id: StreamId) -> Failure!bool {
+    if self.sending.at_mut(id.get()) |var response| {
+        let trailing = response.trailers.len() > 0;
+        if response.sent < response.bytes.len() {
+            let bytes = response.bytes.as_bytes();
+            if self.session.engine.write_data(allocator, id, bytes[response.sent..response.bytes.len()], !trailing) |count| {
+                response.sent = response.sent + count;
+            } else |failure| {
+                if failure == Error::StreamClosed {
+                    return true;
+                }
+                return failure;
+            }
+        }
+        if response.sent < response.bytes.len() {
+            return false;
+        }
+        if response.trailers.at(0) |trailers| {
+            if self.session.engine.send_trailers(allocator, id, trailers) {} else |failure| {
+                if failure == Error::QueueFull {
+                    return false;
+                }
+                if failure != Error::StreamClosed {
+                    return failure;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+fn (var self: Server) step_peer(
+    io: Io, allocator: Allocator, var peer: Peer, max: i64, var more: bool
+) -> Failure!?IncomingRequest {
+    try peer.session.tick(io, allocator);
+    if peer.handshaking {
+        let key = self.key.as_bytes();
+        if !try peer.handshake(io, allocator, self.chain, key, self.protocols) {
+            return null;
+        }
+    }
+    if !self.listening {
+        try peer.session.goaway(allocator, true);
+    }
+    for 0..4 |_| {
+        if (try peer.request_events(allocator, max)) |incoming| {
+            return move incoming;
+        }
+        try peer.pump_responses(allocator);
+        try peer.session.flush_ready(io, allocator);
+        if !try peer.session.receive(io, allocator) {
+            return null;
+        }
+    }
+    more = true;
+    return peer.request_events(allocator, max);
+}
+
+/// Drives ready connections and returns the next complete request.
+pub fn (var self: Server) accept_stream(io: Io, allocator: Allocator, max_body: i64) -> Failure!IncomingRequest {
+    while true {
+        let listening = self.listening and self.peers.len() < self.config.max_connections.get();
+        if listening {
+            if (try self.listener.accept_ready(io)) |socket| {
+                try self.take_socket(io, allocator, move socket);
+            }
+        }
+        var next: ?std::time::Instant = null;
+        var index = 0;
+        while index < self.peers.len() {
+            var peer = try self.peers.take_swap(index);
+            var more = false;
+            if self.step_peer(io, allocator, var peer, max_body, var more) |incoming| {
+                if (move incoming) |request| {
+                    self.peers.restore_swap(index, move peer);
+                    return move request;
+                }
+                if peer.watch(io, var self.poller) {} else |failure| {
+                    self.peers.restore_swap(index, move peer);
+                    return failure;
+                }
+                next = nearest(next, peer.session.deadline_at());
+                if more {
+                    next = std::time::now(io);
+                }
+                self.peers.restore_swap(index, move peer);
+                index = index + 1;
+            } else |failure| {
+                if peer.watched {
+                    if peer.session.wire.forget(io, var self.poller) {} else |_| {}
+                }
+                if peer.session.flush_ready(io, allocator) {} else |_| {}
+                peer.deinit(allocator);
+                if failure == std::mem::Error::OutOfMemory {
+                    return failure;
+                }
+            }
+        }
+        try self.watch_listener(io);
+        if !self.listening and self.peers.len() == 0 {
+            return Error::StreamClosed;
+        }
+        let _ = try self.poller.wait(io, next);
+    }
+    return Error::StreamClosed;
+}
+
+fn (var self: Server) watch_listener(io: Io) -> Failure!void {
+    let want = self.listening and self.peers.len() < self.config.max_connections.get();
+    if want != self.listening_watched {
+        if want {
+            try self.poller.watch_listener(io, self.listener, -1);
+        } else {
+            try self.poller.forget_listener(io, self.listener);
+        }
+        self.listening_watched = want;
+    }
+    return;
+}
+
+fn ticket_stream(route: std::http::StreamRoute) -> Failure!StreamId {
+    if route.protocol != std::http::Version::Http2 or route.stream > 0x7fff_ffff {
+        return Error::StreamClosed;
+    }
+    return StreamId::try_from(cast<u32>(route.stream)) orelse return Error::StreamClosed;
+}
+
+fn (var self: Server) peer_for(route: std::http::StreamRoute, var index: i64) -> Failure!Peer {
+    index = 0;
+    while index < self.peers.len() {
+        let peer = try self.peers.take_swap(index);
+        if peer.token == route.connection {
+            return move peer;
+        }
+        self.peers.restore_swap(index, move peer);
+        index = index + 1;
+    }
+    return Error::StreamClosed;
+}
+
+fn (var self: Server) queue_response(
+    io: Io, allocator: Allocator, route: std::http::StreamRoute, response: std::http::Response,
+    trailers: std::http::Headers
+) -> Failure!void {
+    let id = try ticket_stream(route);
+    var index = 0;
+    var peer = try self.peer_for(route, var index);
+    let config = self.config;
+    if peer.buffer_response(io, allocator, id, response, trailers, config.max_queued_response) {} else |failure| {
+        if peer.session.engine.reset_stream(allocator, id, 2) {} else |_| {}
+        peer.discard_response(allocator, id);
+        self.peers.restore_swap(index, move peer);
+        return failure;
+    }
+    self.peers.restore_swap(index, move peer);
+    return;
+}
+
+fn (var self: Peer) buffer_response(
+    io: Io, allocator: Allocator, id: StreamId, response: std::http::Response,
+    trailers: std::http::Headers, limit: i64
+) -> Failure!void {
+    let status = response.status();
+    var suppress = status.get() == 204 or status.get() == 304;
+    if self.session.engine.streams.at(id.get()) |stream| {
+        suppress = suppress or stream.head_method;
+    }
+    let length = if suppress { 0 } else { response.body_len() };
+    if length > 0 and (limit < self.queued or length > limit - self.queued) {
+        return std::http::Error::BodyTooLarge;
+    }
+    if status.get() < 200 {
+        return Error::MalformedHead;
+    }
+    let ended = length == 0 and trailers.count() == 0;
+    var declared: ?i64 = null;
+    if status.get() != 204 {
+        declared = response.body_len();
+    }
+    var pending = PendingResponse {
+        bytes: std::string::new_alloc(allocator), sent: 0,
+        trailers: std::array::new_alloc<std::http::Headers>(allocator)
+    };
+    errdefer pending.deinit(allocator);
+    if length > 0 {
+        let bytes = response.body_bytes();
+        try pending.bytes.append_bytes_alloc(allocator, bytes);
+    }
+    if trailers.count() > 0 {
+        let copy = try clone_headers(allocator, trailers);
+        errdefer copy.deinit(allocator);
+        try pending.trailers.push_alloc(allocator, move copy);
+    }
+    try self.session.engine.send_response_head(allocator, id, status, response.headers, declared, ended);
+    if ended {
+        pending.deinit(allocator);
+    } else {
+        if (try self.sending.put_alloc(allocator, id.get(), move pending)) |old| {
+            old.deinit(allocator);
+        }
+        self.queued = self.queued + length;
+        try self.pump_responses(allocator);
+    }
+    return self.session.flush_ready(io, allocator);
+}
+
+/// Consumes the ticket and queues a bounded response for multiplexed sending.
+pub fn (var self: Server) respond(
+    io: Io, allocator: Allocator, move ticket: std::http::StreamTicket, response: std::http::Response
+) -> Failure!void {
+    let route = ticket.route();
+    unsafe ticket.retire();
+    let trailers = std::http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    return self.queue_response(io, allocator, route, response, trailers);
+}
+
+/// Consumes the ticket and queues a response with trailing fields.
+pub fn (var self: Server) respond_with_trailers(
+    io: Io, allocator: Allocator, move ticket: std::http::StreamTicket,
+    response: std::http::Response, trailers: std::http::Headers
+) -> Failure!void {
+    let route = ticket.route();
+    unsafe ticket.retire();
+    return self.queue_response(io, allocator, route, response, trailers);
+}
+
+/// Consumes the ticket by cancelling the stream with the given HTTP/2 error code.
+pub fn (var self: Server) reset_stream(
+    io: Io, allocator: Allocator, move ticket: std::http::StreamTicket, code: u32
+) -> Failure!void {
+    let route = ticket.route();
+    unsafe ticket.retire();
+    let id = try ticket_stream(route);
+    var index = 0;
+    var peer = try self.peer_for(route, var index);
+    if peer.session.engine.reset_stream(allocator, id, code) {} else |failure| {
+        self.peers.restore_swap(index, move peer);
+        return failure;
+    }
+    if peer.session.flush_ready(io, allocator) {} else |failure| {
+        self.peers.restore_swap(index, move peer);
+        return failure;
+    }
+    self.peers.restore_swap(index, move peer);
+    return;
+}
+
+/// Sends a streaming response head while the caller keeps the ticket.
+pub fn (var self: Server) respond_head(
+    io: Io, allocator: Allocator, ticket: std::http::StreamTicket, status: std::http::StatusCode,
+    headers: std::http::Headers, length: ?i64
+) -> Failure!void {
+    let route = ticket.route();
+    let id = try ticket_stream(route);
+    var index = 0;
+    var peer = try self.peer_for(route, var index);
+    let result = peer.send_head(io, allocator, id, status, headers, length);
+    self.peers.restore_swap(index, move peer);
+    return move result;
+}
+
+/// Queues the writable prefix of a streaming response. The caller owns the suffix.
+pub fn (var self: Server) write_body_some(
+    io: Io, allocator: Allocator, ticket: std::http::StreamTicket, body: []u8
+) -> Failure!i64 {
+    let route = ticket.route();
+    let id = try ticket_stream(route);
+    var index = 0;
+    var peer = try self.peer_for(route, var index);
+    let result = peer.write_some(io, allocator, id, body);
+    self.peers.restore_swap(index, move peer);
+    return move result;
+}
+
+fn (var peer: Peer) send_head(
+    io: Io, allocator: Allocator, id: StreamId, status: std::http::StatusCode,
+    headers: std::http::Headers, length: ?i64
+) -> Failure!void {
+    try peer.session.engine.send_response_head(allocator, id, status, headers, length, false);
+    return peer.session.flush_ready(io, allocator);
+}
+
+fn (var peer: Peer) write_some(
+    io: Io, allocator: Allocator, id: StreamId, body: []u8
+) -> Failure!i64 {
+    try peer.session.tick(io, allocator);
+    try peer.session.flush_ready(io, allocator);
+    let _ = try peer.session.receive(io, allocator);
+    let written = try peer.session.engine.write_data(allocator, id, body, false);
+    try peer.session.flush_ready(io, allocator);
+    return written;
+}
+
+/// Queues the terminating frame for a streaming response and consumes its ticket.
+pub fn (var self: Server) finish_body(
+    io: Io, allocator: Allocator, move ticket: std::http::StreamTicket
+) -> Failure!void {
+    let route = ticket.route();
+    unsafe ticket.retire();
+    let id = try ticket_stream(route);
+    var index = 0;
+    var peer = try self.peer_for(route, var index);
+    let result = peer.end_body(io, allocator, id);
+    self.peers.restore_swap(index, move peer);
+    return move result;
+}
+
+fn (var peer: Peer) end_body(io: Io, allocator: Allocator, id: StreamId) -> Failure!void {
+    if peer.session.engine.write_data(allocator, id, "", true) |_| {} else |failure| {
+        if peer.session.engine.reset_stream(allocator, id, 2) {} else |_| {}
+        return failure;
+    }
+    return peer.session.flush_ready(io, allocator);
+}
+
+/// Stops accepting connections and queues GOAWAY for established peers.
+pub fn (var self: Server) initiate_goaway(io: Io, allocator: Allocator) -> Failure!void {
+    self.listening = false;
+    try self.watch_listener(io);
+    for 0..self.peers.len() |index| {
+        var peer = try self.peers.take_swap(index);
+        let result = peer.start_drain(io, allocator);
+        self.peers.restore_swap(index, move peer);
+        try result;
+    }
+    return;
+}
+
+/// Drains queued responses until finished or the supplied shutdown deadline arrives.
+pub fn (move self: Server) close(
+    io: Io, allocator: Allocator, until: std::time::Instant
+) -> Failure!void {
+    var server = move self;
+    defer server.deinit(allocator);
+    return server.drain(io, allocator, until);
+}
+
+/// Stops accepting and completes queued responses until the given deadline.
+pub fn (var self: Server) drain(io: Io, allocator: Allocator, until: std::time::Instant) -> Failure!void {
+    try self.initiate_goaway(io, allocator);
+    while true {
+        let now = std::time::now(io);
+        if !now.before(until) {
+            return std::net::Error::TimedOut;
+        }
+        var next: ?std::time::Instant = until;
+        var pending = false;
+        var index = 0;
+        while index < self.peers.len() {
+            var peer = try self.peers.take_swap(index);
+            if !peer.handshaking and (peer.session.writing() or peer.sending.len() > 0 or peer.session.engine.drain == Drain::AwaitingPing) {
+                if peer.drain_ready(io, allocator, var self.poller) |read| {
+                    if read {
+                        next = now;
+                    }
+                    pending = pending or peer.session.writing() or peer.sending.len() > 0 or peer.session.engine.drain == Drain::AwaitingPing;
+                    next = nearest(next, peer.session.deadline_at());
+                    self.peers.restore_swap(index, move peer);
+                    index = index + 1;
+                } else |_| {
+                    if peer.session.wire.forget(io, var self.poller) {} else |_| {}
+                    peer.deinit(allocator);
+                }
+            } else {
+                if peer.session.wire.forget(io, var self.poller) {} else |_| {}
+                peer.deinit(allocator);
+            }
+        }
+        if !pending {
+            return;
+        }
+        let _ = try self.poller.wait(io, next);
+    }
+    return;
+}
+
+fn (var self: Peer) drain_ready(io: Io, allocator: Allocator, var poller: std::net::Poller) -> Failure!bool {
+    try self.session.tick(io, allocator);
+    let read = try self.session.receive(io, allocator);
+    while self.session.engine.poll_event() |event| {
+        match event {
+            RequestReceived(head) => try self.session.engine.reset_stream(allocator, head.stream_id, 7),
+            StreamReset(reset) => self.discard_response(allocator, reset.stream_id),
+            _ => {},
+        }
+    }
+    try self.pump_responses(allocator);
+    try self.session.flush_ready(io, allocator);
+    try self.watch(io, var poller);
+    return read;
+}
+
+fn (var self: Peer) start_drain(io: Io, allocator: Allocator) -> Failure!void {
+    if !self.handshaking {
+        try self.session.goaway(allocator, true);
+        try self.session.flush_ready(io, allocator);
+    }
+    return;
+}

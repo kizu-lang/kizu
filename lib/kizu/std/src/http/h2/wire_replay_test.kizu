@@ -1,0 +1,148 @@
+error ReplayFailure = Failure or std::fs::Error;
+
+fn hex_digit(byte: u8) -> u8 {
+    if byte >= '0' and byte <= '9' {
+        return byte - '0';
+    }
+    return byte - 'a' + 10;
+}
+
+fn decode_wire(allocator: Allocator, line: []u8, var bytes: std::string::String) -> ReplayFailure!void {
+    let size = std::mem::len(line);
+    if size % 2 != 0 {
+        return Error::ProtocolError;
+    }
+    var index = 0;
+    while index < size {
+        let high = hex_digit(line[index]);
+        let low = hex_digit(line[index + 1]);
+        if high > 15 or low > 15 {
+            return Error::ProtocolError;
+        }
+        try bytes.append_byte_alloc(allocator, high * 16 + low);
+        index = index + 2;
+    }
+    return;
+}
+
+fn read_wire(
+    allocator: Allocator, path: []u8, var sent: std::string::String, var received: std::string::String
+) -> ReplayFailure!void {
+    let trace = try std::fs::read_file_alloc(std::io::blocking(), allocator, path, std::mem::Limit::Unlimited);
+    defer trace.deinit(allocator);
+    var hashed = std::string::new_alloc(allocator);
+    defer hashed.deinit(allocator);
+    var expected = std::string::new_alloc(allocator);
+    defer expected.deinit(allocator);
+    let bytes = trace.as_bytes();
+    var start = 0;
+    for 0..std::mem::len(bytes) |end| {
+        if bytes[end] == 10 {
+            let line = bytes[start..end];
+            if std::mem::starts_with(line, "# sha256: ") {
+                try decode_wire(allocator, line[10..std::mem::len(line)], var expected);
+            } else {
+                try hashed.append_bytes_alloc(allocator, bytes[start..end + 1]);
+                if std::mem::starts_with(line, "> ") {
+                    try decode_wire(allocator, line[2..std::mem::len(line)], var sent);
+                } else if std::mem::starts_with(line, "< ") {
+                    try decode_wire(allocator, line[2..std::mem::len(line)], var received);
+                }
+            }
+            start = end + 1;
+        }
+    }
+    var digest = [32]u8{};
+    let hashed_bytes = hashed.as_bytes();
+    {
+        let out = digest.as_mut_bytes();
+        std::crypto::sha256(hashed_bytes, var out);
+    }
+    let check = expected.as_bytes();
+    if !std::mem::equal_bytes(digest.as_bytes(), check) or start != std::mem::len(bytes) {
+        return Error::ProtocolError;
+    }
+    return;
+}
+
+fn feed_fragments(allocator: Allocator, var engine: Engine, bytes: []u8) -> Failure!void {
+    let now = std::time::instant(1);
+    var offset = 0;
+    while offset < std::mem::len(bytes) {
+        let end = minimum(offset + 7, std::mem::len(bytes));
+        try engine.feed_bytes(allocator, bytes[offset..end], now);
+        offset = end;
+    }
+    return;
+}
+
+fn replay_request(allocator: Allocator, bytes: []u8) -> Failure!void {
+    var engine = try server_engine_new(allocator, default_settings(), default_dos_limits(), std::time::instant(0));
+    defer engine.deinit(allocator);
+    try feed_fragments(allocator, var engine, bytes);
+    let request = try engine.take_request(allocator, 1);
+    defer request.deinit(allocator);
+    let target = request.target.as_bytes();
+    std::testing::expect(std::mem::equal_bytes(target, "/fixtures"));
+    var body = std::string::new_alloc(allocator);
+    defer body.deinit(allocator);
+    let data = try engine.read_data(allocator, 1, var body, 100);
+    std::testing::expect(data.end_stream);
+    let text = body.as_bytes();
+    std::testing::expect(std::mem::equal_bytes(text, "node request"));
+    let trailers = engine.take_trailers(allocator, 1) orelse return Error::MalformedHead;
+    defer trailers.deinit(allocator);
+    std::testing::expect(trailers.count() == 1);
+    return;
+}
+
+fn replay_response(allocator: Allocator, bytes: []u8) -> Failure!void {
+    let now = std::time::instant(0);
+    var engine = try client_engine_new(allocator, default_settings(), default_dos_limits(), now);
+    defer engine.deinit(allocator);
+    let url = try std::http::parse_url(allocator, "http://localhost/fixtures");
+    defer url.deinit(allocator);
+    let headers = std::http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    let id = try engine.open_request(allocator, "POST", url, headers, false, now);
+    let _ = try engine.write_data(allocator, id, "node request", true);
+    try feed_fragments(allocator, var engine, bytes);
+    var response = try engine.take_response(allocator, id);
+    defer response.deinit(allocator);
+    let data = try engine.read_data(allocator, id, var response.body, 100);
+    std::testing::expect(data.end_stream and response.status == 201);
+    let text = response.body.as_bytes();
+    std::testing::expect(std::mem::equal_bytes(text, "node response"));
+    let trailers = engine.take_trailers(allocator, id) orelse return Error::MalformedHead;
+    defer trailers.deinit(allocator);
+    std::testing::expect(trailers.count() == 1);
+    return;
+}
+
+test "Node HTTP/2 wire fixtures replay in both directions" {
+    let allocator = std::mem::page_allocator();
+    var sent = std::string::new_alloc(allocator);
+    defer sent.deinit(allocator);
+    var received = std::string::new_alloc(allocator);
+    defer received.deinit(allocator);
+    try read_wire(allocator, "examples/fixtures/h2/node-http2.trace", var sent, var received);
+    let request = sent.as_bytes();
+    let response = received.as_bytes();
+    try replay_request(allocator, request);
+    try replay_response(allocator, response);
+}
+
+test "Node HTTPS HTTP/1.1 fallback records a valid response" {
+    let allocator = std::mem::page_allocator();
+    var sent = std::string::new_alloc(allocator);
+    defer sent.deinit(allocator);
+    var received = std::string::new_alloc(allocator);
+    defer received.deinit(allocator);
+    try read_wire(allocator, "examples/fixtures/h2/node-https.trace", var sent, var received);
+    let wire = received.as_bytes();
+    let end = std::http::head_end(wire, 0) orelse std::mem::len(wire);
+    let response = try std::http::parse_response_head(allocator, wire[0..end], std::http::default_limits());
+    defer response.deinit(allocator);
+    std::testing::expect(response.status == 200 and response.version == std::http::Version::Http11);
+    std::testing::expect(std::mem::equal_bytes(wire[end..std::mem::len(wire)], "node response"));
+}

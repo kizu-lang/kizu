@@ -1,0 +1,289 @@
+import std::array;
+import std::crypto::x509;
+import std::fmt;
+import std::fs;
+import std::http;
+import std::http::h2;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+import std::time;
+import std::tls;
+
+error Failure = h2::Failure or fs::Error or sync::SendError or sync::RecvError or thread::Error;
+
+enum Mode {
+    Multiplexed,
+    PriorKnowledge,
+    TlsAuto,
+    TlsRequired,
+    Http11Auto,
+    Http11Required,
+}
+
+resource struct Service {
+    ready: sync::Sender<i64>,
+    mode: Mode,
+}
+
+fn receive(io: Io, allocator: Allocator, var server: h2::Server) -> h2::Failure!http::StreamTicket {
+    let incoming = try server.accept_stream(io, allocator, 262144);
+    let head = move incoming.request;
+    defer head.deinit(allocator);
+    let body = move incoming.body;
+    defer body.deinit(allocator);
+    let trailers = move incoming.trailers;
+    defer trailers.deinit(allocator);
+    let path = head.target.as_bytes();
+    if mem::equal_bytes(path, "/large") {
+        testing::expect(body.len() == 196608);
+        testing::expect(trailers.count() == 1);
+    }
+    return move incoming.ticket;
+}
+
+fn cancel(io: Io, allocator: Allocator, var server: h2::Server, move ticket: http::StreamTicket) -> void {
+    if server.reset_stream(io, allocator, move ticket, 2) {} else |_| {}
+}
+
+fn reply(
+    io: Io, allocator: Allocator, var server: h2::Server,
+    move ticket: http::StreamTicket, size: i64
+) -> h2::Failure!void {
+    let stream = move ticket;
+    errdefer cancel(io, allocator, var server, move stream);
+    var response = http::response_new(allocator);
+    defer response.deinit(allocator);
+    let piece = "0123456789abcdef";
+    for 0..size / mem::len(piece) |_| {
+        try response.write(allocator, piece);
+    }
+    var trailers = http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    try trailers.add(allocator, "x-end", "yes");
+    return server.respond_with_trailers(io, allocator, move stream, response, trailers);
+}
+
+fn serve(move service: Service) -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let ready = move service.ready;
+    defer ready.deinit(allocator);
+    let mode = service.mode;
+    if mode == Mode::Http11Auto or mode == Mode::Http11Required {
+        return serve_h1(io, allocator, ready);
+    }
+    var server = try listener(io, allocator, mode);
+    errdefer server.deinit(allocator);
+    let port = try server.local_port();
+    try ready.send(port);
+    try serve_requests(io, allocator, var server, if mode == Mode::Multiplexed { 3 } else { 1 });
+    return server.close(io, allocator, time::now(io).add(time::seconds(5)));
+}
+
+fn listener(io: Io, allocator: Allocator, mode: Mode) -> Failure!h2::Server {
+    var config = h2::default_server_config();
+    config.idle_millis = 5000;
+    if mode == Mode::Multiplexed or mode == Mode::PriorKnowledge {
+        return h2::listen_h2c(io, allocator, "127.0.0.1:0", config);
+    }
+    let chain = try read_roots(io, allocator);
+    defer chain.deinit(allocator);
+    let key = try pem_file(io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", "PRIVATE KEY");
+    defer key.deinit(allocator);
+    let der = key.as_bytes();
+    return h2::listen_tls(io, allocator, "127.0.0.1:0", chain, der, tls::NamedGroup::X25519, config);
+}
+
+fn serve_h1(io: Io, allocator: Allocator, ready: sync::Sender<i64>) -> Failure!void {
+    let chain = try read_roots(io, allocator);
+    defer chain.deinit(allocator);
+    let key = try pem_file(io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", "PRIVATE KEY");
+    defer key.deinit(allocator);
+    let der = key.as_bytes();
+    var server = try http::listen_secure(io, allocator, "127.0.0.1:0", chain, der, http::default_limits());
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+    try ready.send(port);
+    var incoming = try server.accept(io, allocator, 1024);
+    defer incoming.deinit(allocator);
+    return incoming.respond_text(io, allocator, 200, "text/plain", "http/1.1");
+}
+
+fn serve_requests(io: Io, allocator: Allocator, var server: h2::Server, exchanges: i64) -> h2::Failure!void {
+    if exchanges == 3 {
+        let first = try receive(io, allocator, var server);
+        errdefer cancel(io, allocator, var server, move first);
+        let second = try receive(io, allocator, var server);
+        errdefer cancel(io, allocator, var server, move second);
+        let third = try receive(io, allocator, var server);
+        try reply(io, allocator, var server, move third, 16);
+        try reply(io, allocator, var server, move first, 196608);
+        try reply(io, allocator, var server, move second, 16);
+    } else {
+        let ticket = try receive(io, allocator, var server);
+        try reply_stream(io, allocator, var server, move ticket);
+    }
+    return;
+}
+
+fn reply_stream(io: Io, allocator: Allocator, var server: h2::Server, move ticket: http::StreamTicket) -> h2::Failure!void {
+    let stream = move ticket;
+    errdefer cancel(io, allocator, var server, move stream);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    try server.respond_head(io, allocator, stream, 200, headers, 8);
+    let sent = try server.write_body_some(io, allocator, stream, "streamed");
+    testing::expect(sent == 8);
+    return server.finish_body(io, allocator, move stream);
+}
+
+fn url_text(allocator: Allocator, prefix: []u8, port: i64, path: []u8) -> h2::Failure!string::String {
+    var text = try string::from_bytes_alloc(allocator, prefix);
+    errdefer text.deinit(allocator);
+    try fmt::append_i64_alloc(allocator, var text, port);
+    try text.append_bytes_alloc(allocator, path);
+    return move text;
+}
+
+fn exercise(io: Io, allocator: Allocator, port: i64) -> h2::Failure!void {
+    let address = try url_text(allocator, "127.0.0.1:", port, "");
+    defer address.deinit(allocator);
+    let bytes = address.as_bytes();
+    var client = try h2::connect_h2c(io, allocator, bytes, h2::default_client_config());
+    errdefer client.deinit(allocator);
+    let short_url = try url_text(allocator, "http://127.0.0.1:", port, "/small");
+    defer short_url.deinit(allocator);
+    let long_url = try url_text(allocator, "http://127.0.0.1:", port, "/large");
+    defer long_url.deinit(allocator);
+    let short_text = short_url.as_bytes();
+    let long_text = long_url.as_bytes();
+    let short = try http::parse_url(allocator, short_text);
+    defer short.deinit(allocator);
+    let long = try http::parse_url(allocator, long_text);
+    defer long.deinit(allocator);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var trailers = http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    try trailers.add(allocator, "x-end", "yes");
+    var upload = string::new_alloc(allocator);
+    defer upload.deinit(allocator);
+    for 0..12288 |_| {
+        try upload.append_bytes_alloc(allocator, "0123456789abcdef");
+    }
+    let payload = upload.as_bytes();
+    let first = try client.start_request(io, allocator, "GET", short, headers, "");
+    let second = try client.start_request(io, allocator, "GET", short, headers, "");
+    let third = try client.start_request_with_trailers(io, allocator, "POST", long, headers, payload, trailers);
+    for 0..3 |index| {
+        let got = try client.wait_response(io, allocator, 262144);
+        let response = move got.response;
+        defer response.deinit(allocator);
+        testing::expect(response.status == 200);
+        testing::expect(response.trailers.count() == 1);
+        if index == 0 {
+            testing::expect(got.stream_id == third);
+        } else if index == 1 {
+            testing::expect(got.stream_id == second);
+        } else {
+            testing::expect(got.stream_id == first);
+            testing::expect(response.body.len() == 196608);
+        }
+    }
+    return client.close(io, allocator);
+}
+
+fn pem_file(io: Io, allocator: Allocator, path: []u8, label: []u8) -> Failure!string::String {
+    let source = try fs::read_file_alloc(io, allocator, path, mem::Limit::Unlimited);
+    defer source.deinit(allocator);
+    let pem = source.as_bytes();
+    return x509::decode_pem(allocator, pem, label);
+}
+
+fn read_roots(io: Io, allocator: Allocator) -> Failure!array::Array<string::String> {
+    var roots = array::new_alloc<string::String>(allocator);
+    errdefer roots.deinit(allocator);
+    let certificate = try pem_file(io, allocator, "examples/fixtures/tls/localhost-p256.pem", "CERTIFICATE");
+    errdefer certificate.deinit(allocator);
+    try roots.push_alloc(allocator, move certificate);
+    return move roots;
+}
+
+fn fetch(io: Io, allocator: Allocator, port: i64, mode: Mode) -> Failure!void {
+    let roots = try read_roots(io, allocator);
+    defer roots.deinit(allocator);
+    let prefix = if mode == Mode::PriorKnowledge { "http://localhost:" } else { "https://localhost:" };
+    let url = try url_text(allocator, prefix, port, "/");
+    defer url.deinit(allocator);
+    let bytes = url.as_bytes();
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var options = http::default_fetch_options();
+    options.protocol = match mode {
+        PriorKnowledge => http::ProtocolPreference::Http2PriorKnowledge,
+        TlsRequired => http::ProtocolPreference::Http2,
+        Http11Required => http::ProtocolPreference::Http11,
+        _ => http::ProtocolPreference::Auto,
+    };
+    let response = if options.protocol == http::ProtocolPreference::Auto {
+        try http::fetch_with(io, allocator, "GET", bytes, headers, "", roots, options.limits, 1024)
+    } else {
+        try http::fetch_with_options(io, allocator, "GET", bytes, headers, "", roots, options, 1024)
+    };
+    defer response.deinit(allocator);
+    testing::expect(response.status == 200);
+    let expected = if mode == Mode::Http11Auto or mode == Mode::Http11Required {
+        http::Version::Http11
+    } else {
+        http::Version::Http2
+    };
+    testing::expect(response.version == expected);
+    return;
+}
+
+fn run_case(mode: Mode) -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let channel = try sync::channel<i64>(allocator, 1);
+    let rx = move channel.rx;
+    defer rx.deinit(allocator);
+    let tx = move channel.tx;
+    let outcome = thread::spawn<Service, Failure!void>(io, allocator, serve, Service { ready: move tx, mode: mode });
+    match outcome {
+        Started(worker) => {
+            errdefer worker.deinit(allocator);
+            let port = try rx.recv();
+            if mode == Mode::Multiplexed {
+                try exercise(io, allocator, port);
+            } else {
+                try fetch(io, allocator, port, mode);
+            }
+            return worker.join(allocator);
+        },
+        Failed(failure) => {
+            let unsent = failure.take_state();
+            unsent.ready.deinit(allocator);
+            return thread::Error::OutOfMemory;
+        },
+    }
+}
+
+fn main() -> Failure!void {
+    try run_case(Mode::Multiplexed);
+    try run_case(Mode::PriorKnowledge);
+    try run_case(Mode::TlsAuto);
+    try run_case(Mode::TlsRequired);
+    try run_case(Mode::Http11Auto);
+    try run_case(Mode::Http11Required);
+    print("HTTP/2 loopback passed");
+    return;
+}
+
+// run
+// features: net http2 tls thread ownership
+// output:
+// HTTP/2 loopback passed

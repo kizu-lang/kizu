@@ -31,6 +31,8 @@ pub resource struct Engine {
     settings_deadline: ?i64,
     head_deadline: ?i64,
     ping_deadline: ?i64,
+    probe_deadline: ?i64,
+    probe: [8]u8,
     continuation: u32,
     continuations: i64,
     head_ends_stream: bool,
@@ -96,7 +98,7 @@ fn engine_new(
         output_at: 0, block: std::string::new_alloc(allocator), preface_at: 0,
         awaiting_settings: true, settings_ack_pending: true,
         effective_recv_window: initial_stream_window(settings.initial_window_size), settings_deadline: deadline(clock, dos.settings_ack_timeout_millis),
-        head_deadline: null, ping_deadline: null, continuation: 0, continuations: 0,
+        head_deadline: null, ping_deadline: null, probe_deadline: null, probe: [8]u8{}, continuation: 0, continuations: 0,
         head_ends_stream: false, conn_send: initial_window,
         conn_recv: cast<i64>(dos.connection_recv_window.get()), last_peer: 0, last_accepted: 0, last_local: 0,
         discarded: 0, recent: [64]u32{}, recent_at: 0, drain: Drain::Active, drain_code: 0,
@@ -109,7 +111,9 @@ fn engine_new(
         try self.output.append_bytes_alloc(allocator, preface);
         self.preface_at = std::mem::len(preface);
     }
-    try append_setting(allocator, var payload, 2, 0);
+    if role == Role::Client {
+        try append_setting(allocator, var payload, 2, 0);
+    }
     try append_setting(allocator, var payload, 1, settings.header_table_size);
     try append_setting(allocator, var payload, 3, settings.max_concurrent_streams);
     try append_setting(allocator, var payload, 4, settings.initial_window_size.get());
@@ -302,7 +306,7 @@ pub fn (self: Engine) next_deadline() -> ?std::time::Instant {
     if self.closed {
         return null;
     }
-    let next = earlier(earlier(self.settings_deadline, self.head_deadline), self.ping_deadline) orelse
+    let next = earlier(earlier(self.settings_deadline, self.head_deadline), earlier(self.ping_deadline, self.probe_deadline)) orelse
         return null;
     return std::time::instant(next);
 }
@@ -330,6 +334,10 @@ pub fn (var self: Engine) on_timeout(allocator: Allocator, now: std::time::Insta
     if expired(self.settings_deadline, clock) {
         self.abort(allocator, 4);
         return Error::SettingsTimeout;
+    }
+    if expired(self.probe_deadline, clock) {
+        self.abort(allocator, 4);
+        return Error::PingTimeout;
     }
     if expired(self.ping_deadline, clock) {
         try self.finish_goaway(allocator);
@@ -482,6 +490,8 @@ fn (var self: Engine) dispatch(
                 try self.queue(allocator, ping_frame, ack_flag, 0, bytes);
             } else if self.drain == Drain::AwaitingPing and std::mem::equal_bytes(bytes, graceful_ping) {
                 try self.finish_goaway(allocator);
+            } else if self.probe_deadline != null and std::mem::equal_bytes(bytes, self.probe.as_bytes()) {
+                self.probe_deadline = null;
             } else {
                 try self.spend_control(now);
             }
@@ -804,6 +814,21 @@ fn (var self: Engine) receive_goaway(allocator: Allocator, bytes: []u8) -> Failu
     return;
 }
 
+fn (var self: Engine) probe_peer(allocator: Allocator, payload: [8]u8, now: std::time::Instant) -> Failure!void {
+    if self.closed or self.drain != Drain::Active {
+        return Error::StreamClosed;
+    }
+    let bytes = payload.as_bytes();
+    if self.probe_deadline != null or std::mem::equal_bytes(bytes, graceful_ping) {
+        return Error::ProtocolError;
+    }
+    try self.on_timeout(allocator, now);
+    try self.queue(allocator, ping_frame, 0, 0, bytes);
+    self.probe = payload;
+    self.probe_deadline = deadline(self.clock, self.dos.ping_ack_timeout_millis);
+    return;
+}
+
 /// Starts draining. Graceful shutdown queues a GOAWAY and waits for a PING acknowledgment.
 pub fn (var self: Engine) initiate_goaway(
     allocator: Allocator, graceful: bool, error_code: u32
@@ -967,7 +992,9 @@ pub fn (var self: Engine) write_data(
     if self.closed {
         return Error::StreamClosed;
     }
-    let available = self.room() - control_reserve;
+    let requested = std::mem::len(bytes);
+    let reserve = if requested == 0 and end_stream { goaway_reserve } else { control_reserve };
+    let available = self.room() - reserve;
     let frame_size = cast<i64>(self.peer.max_frame_size.get());
     let full_frame = frame_size + frame_header_size;
     var budget: i64 = 0;
@@ -978,7 +1005,6 @@ pub fn (var self: Engine) write_data(
             budget = budget + tail;
         }
     }
-    let requested = std::mem::len(bytes);
     var count: i64 = 0;
     if self.streams.at(raw) |stream| {
         if !stream.local_head or !stream.state.can_send() {
@@ -996,7 +1022,13 @@ pub fn (var self: Engine) write_data(
         return Error::StreamClosed;
     }
     let ended = end_stream and count == requested;
-    if available < frame_header_size or (count == 0 and !ended) {
+    if available < frame_header_size {
+        if ended {
+            return Error::QueueFull;
+        }
+        return 0;
+    }
+    if count == 0 and !ended {
         return 0;
     }
     self.compact_output();
