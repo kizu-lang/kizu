@@ -1,0 +1,767 @@
+import std::http::internal::message;
+import std::quic;
+
+/// Failures returned by the HTTP/3 engine and its QUIC transport.
+pub error EngineFailure = Failure or quic::HandshakeFailure or std::http::h2::Failure;
+
+enum StreamKind {
+    Unclassified,
+    Control,
+    Encoder,
+    Decoder,
+    Ignored,
+    Request,
+    LocalCritical,
+}
+
+enum ReceivePhase {
+    WantHeaders,
+    Body,
+    TrailersDone,
+    Done,
+    Reset,
+}
+
+/// HTTP/3 events emitted after consuming QUIC stream input.
+pub union Event {
+    RequestReceived(quic::QuicStreamId),
+    ResponseReceived(quic::QuicStreamId),
+    InformationalResponse(quic::QuicStreamId),
+    DataAvailable(quic::QuicStreamId),
+    TrailersReceived(quic::QuicStreamId),
+    StreamFinished(quic::QuicStreamId),
+    StreamReset(quic::StreamError),
+    WriteStopped(quic::StreamError),
+    PeerGoAway(quic::VarInt),
+    ConnectionClosed(quic::VarInt),
+}
+
+struct Stream {
+    kind: StreamKind,
+    phase: ReceivePhase,
+    prefix: [16]u8,
+    prefix_bytes: i64,
+    frame: ?quic::VarInt,
+    remaining: i64,
+    payload: std::string::String,
+    body: std::string::String,
+    body_offset: i64,
+    recv_length: ?i64,
+    received: i64,
+    head_method: bool,
+    fin_received: bool,
+    sent_head: bool,
+    send_fin: bool,
+    sent_fin: bool,
+    output: std::string::String,
+    sent: i64,
+    request: std::array::Array<std::http::Request>,
+    response: std::array::Array<std::http::ClientResponse>,
+    trailers: std::array::Array<std::http::Headers>,
+}
+
+fn new_stream(allocator: Allocator, kind: StreamKind) -> Stream {
+    return Stream {
+        kind: kind, phase: ReceivePhase::WantHeaders,
+        prefix: [16]u8{}, prefix_bytes: 0, frame: null, remaining: 0,
+        payload: std::string::new_alloc(allocator), body: std::string::new_alloc(allocator),
+        body_offset: 0, recv_length: null, received: 0, head_method: false,
+        fin_received: false, sent_head: false, send_fin: false, sent_fin: false,
+        output: std::string::new_alloc(allocator), sent: 0,
+        request: std::array::new_alloc<std::http::Request>(allocator),
+        response: std::array::new_alloc<std::http::ClientResponse>(allocator),
+        trailers: std::array::new_alloc<std::http::Headers>(allocator),
+    };
+}
+
+pub fn (move self: Stream) deinit(allocator: Allocator) -> void {
+    self.payload.deinit(allocator);
+    self.body.deinit(allocator);
+    self.output.deinit(allocator);
+    self.request.deinit(allocator);
+    self.response.deinit(allocator);
+    self.trailers.deinit(allocator);
+}
+
+struct Protocol {
+    role: std::tls::Role,
+    limits: std::http::Limits,
+    events: std::array::Array<Event>,
+    control_rx: bool,
+    encoder_rx: bool,
+    decoder_rx: bool,
+    settings_seen: bool,
+    peer_max_fields: quic::VarInt,
+    peer_goaway: ?quic::VarInt,
+    max_push_id: ?quic::VarInt,
+    failure: ?quic::VarInt,
+}
+
+/// A Sans-I/O HTTP/3 connection driven alongside a single QUIC connection.
+pub resource struct Engine {
+    protocol: Protocol,
+    streams: std::map::Map<quic::QuicStreamId, Stream>,
+    control_tx: ?quic::QuicStreamId,
+    started: i64,
+    sent_goaway: ?quic::VarInt,
+}
+
+/// Creates an HTTP/3 engine with the supplied receive limits.
+pub fn engine(allocator: Allocator, role: std::tls::Role, limits: std::http::Limits) -> Engine {
+    return Engine {
+        protocol: Protocol {
+            role: role, limits: limits, events: std::array::new_alloc<Event>(allocator),
+            control_rx: false, encoder_rx: false, decoder_rx: false, settings_seen: false,
+            peer_max_fields: quic::VarInt::MAX, peer_goaway: null, max_push_id: null, failure: null,
+        },
+        streams: std::map::new_alloc<quic::QuicStreamId, Stream>(allocator),
+        control_tx: null, started: 0, sent_goaway: null,
+    };
+}
+
+/// Releases the engine's buffers and any unclaimed messages.
+pub fn (move self: Engine) deinit(allocator: Allocator) -> void {
+    self.streams.deinit(allocator);
+    self.protocol.deinit(allocator);
+}
+
+fn (move self: Protocol) deinit(allocator: Allocator) -> void {
+    self.events.deinit(allocator);
+}
+
+fn (var self: Protocol) emit(allocator: Allocator, event: Event) -> Failure!void {
+    if self.events.len() >= 1024 {
+        return Error::ExcessiveLoad;
+    }
+    try self.events.push_alloc(allocator, event);
+    return;
+}
+
+/// Removes the oldest pending HTTP/3 event.
+pub fn (var self: Engine) poll_event() -> ?Event {
+    return self.protocol.events.remove(0) catch return null;
+}
+
+fn (var self: Engine) insert(allocator: Allocator, id: quic::QuicStreamId, move stream: Stream) -> Failure!void {
+    if (try self.streams.put_alloc(allocator, id, move stream)) |previous| {
+        previous.deinit(allocator);
+    }
+    return;
+}
+
+fn (var self: Engine) start(allocator: Allocator, var conn: quic::Connection) -> EngineFailure!void {
+    while self.started < 3 {
+        var stream = new_stream(allocator, StreamKind::LocalCritical);
+        errdefer stream.deinit(allocator);
+        let kind = match self.started {
+            0 => control_stream,
+            1 => qpack_encoder_stream,
+            _ => qpack_decoder_stream,
+        };
+        try write_varint(allocator, var stream.output, kind);
+        if kind == control_stream {
+            let max_bytes = std::math::max<i64>(0, self.protocol.limits.max_head_bytes);
+            let max_fields = quic::VarInt::try_from(cast<u64>(max_bytes)) orelse quic::VarInt::MAX;
+            try write_settings(allocator, var stream.output, max_fields);
+        }
+        let id = try conn.open_uni(allocator);
+        try self.insert(allocator, id, move stream);
+        if kind == control_stream {
+            self.control_tx = id;
+        }
+        self.started = self.started + 1;
+    }
+    return;
+}
+
+fn (var self: Stream) flush(allocator: Allocator, var conn: quic::Connection, id: quic::QuicStreamId) -> EngineFailure!void {
+    if self.sent_fin or (self.output.len() == 0 and !self.send_fin) {
+        return;
+    }
+    {
+        let bytes = self.output.as_bytes();
+        self.sent = self.sent + try conn.write_stream(allocator, id, bytes[self.sent..self.output.len()], self.send_fin);
+    }
+    if self.sent == self.output.len() {
+        self.output.clear();
+        self.sent = 0;
+        self.sent_fin = self.send_fin;
+    }
+    return;
+}
+
+fn (var self: Protocol) classify(var stream: Stream, kind: quic::VarInt) -> Error!void {
+    match kind {
+        0 => {
+            if self.control_rx { return Error::StreamCreation; }
+            self.control_rx = true;
+            stream.kind = StreamKind::Control;
+        },
+        1 => return Error::IdError,
+        2 => {
+            if self.encoder_rx { return Error::StreamCreation; }
+            self.encoder_rx = true;
+            stream.kind = StreamKind::Encoder;
+        },
+        3 => {
+            if self.decoder_rx { return Error::StreamCreation; }
+            self.decoder_rx = true;
+            stream.kind = StreamKind::Decoder;
+        },
+        _ => { stream.kind = StreamKind::Ignored; },
+    }
+    return;
+}
+
+fn (var self: Protocol) start_frame(var stream: Stream, head: FrameHead) -> Error!void {
+    let kind = head.kind;
+    if reserved_frame(kind) {
+        return Error::FrameUnexpected;
+    }
+    if stream.kind == StreamKind::Control {
+        if !self.settings_seen and kind != settings_frame {
+            return Error::MissingSettings;
+        }
+        if (self.settings_seen and kind == settings_frame) or kind == data_frame or
+            kind == headers_frame or kind == push_promise_frame {
+            return Error::FrameUnexpected;
+        }
+        if kind == cancel_push_frame { return Error::IdError; }
+        if kind == max_push_id_frame and self.role == std::tls::Role::Client {
+            return Error::FrameUnexpected;
+        }
+    } else {
+        if request_or_control_frame(kind) and kind != data_frame and kind != headers_frame {
+            if kind == push_promise_frame and self.role == std::tls::Role::Client {
+                return Error::IdError;
+            }
+            return Error::FrameUnexpected;
+        }
+        if kind == data_frame and stream.phase != ReceivePhase::Body {
+            return Error::FrameUnexpected;
+        }
+        if kind == headers_frame and stream.phase == ReceivePhase::TrailersDone {
+            return Error::FrameUnexpected;
+        }
+    }
+    if kind == data_frame and stream.kind == StreamKind::Request {
+        if stream.recv_length |length| {
+            if cast<i64>(head.length) > length - stream.received {
+                return Error::MessageError;
+            }
+        }
+    }
+    if (kind == headers_frame or kind == settings_frame) and cast<i64>(head.length) > self.limits.max_head_bytes {
+        return Error::ExcessiveLoad;
+    }
+    if (kind == goaway_frame or kind == max_push_id_frame) and cast<i64>(head.length) > 8 {
+        return Error::FrameError;
+    }
+    stream.frame = head.kind;
+    stream.remaining = cast<i64>(head.length);
+    return;
+}
+
+fn (var self: Protocol) apply_headers(allocator: Allocator, id: quic::QuicStreamId, var stream: Stream) -> EngineFailure!void {
+    let fields = try decode_field_section(allocator, stream.payload.as_bytes(), self.limits.max_head_bytes, self.limits.max_headers);
+    defer fields.deinit(allocator);
+    let is_trailer = stream.phase == ReceivePhase::Body;
+    let head = try message::inspect_fields(fields, is_trailer);
+    if is_trailer {
+        var headers = std::http::headers_new(allocator);
+        errdefer headers.deinit(allocator);
+        try message::copy_headers(allocator, fields, var headers);
+        try stream.trailers.push_alloc(allocator, move headers);
+        stream.phase = ReceivePhase::TrailersDone;
+        try self.emit(allocator, Event::TrailersReceived(id));
+        return;
+    }
+    if self.role == std::tls::Role::Server {
+        var request = try message::parsed_request(allocator, fields, head);
+        errdefer request.deinit(allocator);
+        request.version = std::http::Version::Http3;
+        stream.head_method = std::mem::equal_bytes(request.method.as_bytes(), "HEAD");
+        try stream.request.push_alloc(allocator, move request);
+        stream.recv_length = head.length;
+        try self.emit(allocator, Event::RequestReceived(id));
+    } else {
+        let status = try message::parsed_status(fields, head);
+        if status.get() < 200 {
+            if head.length != null { return Error::MessageError; }
+            try self.emit(allocator, Event::InformationalResponse(id));
+            return;
+        }
+        if status.get() == 204 and head.length != null { return Error::MessageError; }
+        var response = try message::parsed_response(allocator, fields, status);
+        errdefer response.deinit(allocator);
+        response.version = std::http::Version::Http3;
+        try stream.response.push_alloc(allocator, move response);
+        stream.recv_length = head.length;
+        if stream.head_method or status.get() == 204 or status.get() == 304 {
+            stream.recv_length = 0;
+        }
+        try self.emit(allocator, Event::ResponseReceived(id));
+    }
+    stream.phase = ReceivePhase::Body;
+    return;
+}
+
+fn (var self: Protocol) finish_frame(
+    allocator: Allocator, id: quic::QuicStreamId, var stream: Stream, kind: quic::VarInt
+) -> EngineFailure!void {
+    if kind == settings_frame {
+        self.peer_max_fields = try read_settings(allocator, stream.payload.as_bytes());
+        self.settings_seen = true;
+    }
+    if kind == goaway_frame or kind == max_push_id_frame {
+        let value = quic::decode_varint(stream.payload.as_bytes()) catch return Error::FrameError;
+        if value.length != stream.payload.len() { return Error::FrameError; }
+        if kind == goaway_frame {
+            if self.role == std::tls::Role::Client and cast<u64>(value.value) % 4 != 0 {
+                return Error::IdError;
+            }
+            if value.value > (self.peer_goaway orelse quic::VarInt::MAX) { return Error::IdError; }
+            self.peer_goaway = value.value;
+            try self.emit(allocator, Event::PeerGoAway(value.value));
+        } else {
+            if value.value < (self.max_push_id orelse 0) { return Error::IdError; }
+            self.max_push_id = value.value;
+        }
+    }
+    if kind == headers_frame {
+        try self.apply_headers(allocator, id, var stream);
+    }
+    stream.payload.clear();
+    stream.frame = null;
+    return;
+}
+
+fn (var self: Protocol) finish_receive(allocator: Allocator, id: quic::QuicStreamId, var stream: Stream) -> Failure!void {
+    if stream.kind == StreamKind::Ignored or stream.kind == StreamKind::Unclassified {
+        stream.phase = ReceivePhase::Done;
+        return;
+    }
+    if stream.kind != StreamKind::Request { return Error::ClosedCriticalStream; }
+    if stream.frame != null or stream.prefix_bytes != 0 { return Error::FrameError; }
+    if stream.phase == ReceivePhase::WantHeaders { return Error::RequestIncomplete; }
+    if stream.recv_length |length| {
+        if length != stream.received { return Error::MessageError; }
+    }
+    stream.phase = ReceivePhase::Done;
+    try self.emit(allocator, Event::StreamFinished(id));
+    return;
+}
+
+fn (var self: Stream) decoder_instruction(byte: u8) -> Error!void {
+    if self.prefix_bytes == 0 and byte & 192 != 64 {
+        return Error::QpackDecoderStreamError;
+    }
+    self.prefix[self.prefix_bytes] = byte;
+    self.prefix_bytes = self.prefix_bytes + 1;
+    let complete = if self.prefix_bytes == 1 { byte & 63 != 63 } else { byte & 128 == 0 };
+    if complete {
+        let stored = self.prefix;
+        let bytes = stored.as_bytes();
+        var offset = 0;
+        let _ = read_integer(bytes[0..self.prefix_bytes], var offset, 63) catch return Error::QpackDecoderStreamError;
+        self.prefix_bytes = 0;
+    } else if self.prefix_bytes >= 10 {
+        return Error::QpackDecoderStreamError;
+    }
+    return;
+}
+
+fn (var self: Protocol) read_stream(
+    allocator: Allocator, var conn: quic::Connection, id: quic::QuicStreamId, var stream: Stream
+) -> EngineFailure!void {
+    var input = [4096]u8{};
+    for 0..64 |_| {
+        if stream.phase == ReceivePhase::Done or stream.phase == ReceivePhase::Reset or stream.body.len() != 0 {
+            break;
+        }
+        if stream.fin_received {
+            try self.finish_receive(allocator, id, var stream);
+            break;
+        }
+        var limit = 1;
+        if stream.frame |kind| {
+            if stream.remaining == 0 {
+                try self.finish_frame(allocator, id, var stream, kind);
+                continue;
+            }
+            limit = std::math::min<i64>(stream.remaining, 4096);
+        } else if stream.kind == StreamKind::Ignored {
+            limit = 4096;
+        }
+        let read = try conn.read_stream(allocator, id, var input.as_mut_bytes(), limit);
+        if read.reset_code |code| {
+            if stream.kind == StreamKind::Request {
+                stream.phase = ReceivePhase::Reset;
+                stream.sent_fin = true;
+                try conn.reset_stream(allocator, id, code);
+                try self.emit(allocator, Event::StreamReset(quic::StreamError { stream_id: id, error_code: code }));
+            } else {
+                try self.finish_receive(allocator, id, var stream);
+            }
+            break;
+        }
+        stream.fin_received = read.fin;
+        if read.bytes == 0 {
+            if read.fin { continue; }
+            break;
+        }
+        if stream.kind == StreamKind::Ignored { continue; }
+        if stream.kind == StreamKind::Encoder { return Error::QpackEncoderStreamError; }
+        if stream.kind == StreamKind::Decoder {
+            try stream.decoder_instruction(input[0]);
+            continue;
+        }
+        if stream.frame |kind| {
+            let bytes = input.as_bytes();
+            let chunk = bytes[0..read.bytes];
+            if kind == data_frame {
+                try stream.body.append_bytes_alloc(allocator, chunk);
+                stream.received = stream.received + read.bytes;
+                try self.emit(allocator, Event::DataAvailable(id));
+            } else if request_or_control_frame(kind) {
+                try stream.payload.append_bytes_alloc(allocator, chunk);
+            }
+            stream.remaining = stream.remaining - read.bytes;
+            if stream.remaining == 0 {
+                try self.finish_frame(allocator, id, var stream, kind);
+            }
+            continue;
+        }
+        stream.prefix[stream.prefix_bytes] = input[0];
+        stream.prefix_bytes = stream.prefix_bytes + 1;
+        let stored = stream.prefix;
+        let prefix = stored.as_bytes();
+        let bytes = prefix[0..stream.prefix_bytes];
+        if stream.kind == StreamKind::Unclassified {
+            if quic::decode_varint(bytes) |decoded| {
+                try self.classify(var stream, decoded.value);
+                stream.prefix_bytes = 0;
+                if stream.kind == StreamKind::Ignored {
+                    try conn.stop_sending(allocator, id, wire_code(Error::StreamCreation));
+                }
+            } else |_| {}
+        } else if read_frame_head(bytes) |head| {
+            stream.prefix_bytes = 0;
+            try self.start_frame(var stream, head);
+            if head.length == 0 {
+                try self.finish_frame(allocator, id, var stream, head.kind);
+            }
+        }
+    }
+    return;
+}
+
+fn connection_error(error: EngineFailure) -> ?quic::VarInt {
+    if error == Error::StreamCreation { return wire_code(Error::StreamCreation); }
+    if error == Error::ClosedCriticalStream { return wire_code(Error::ClosedCriticalStream); }
+    if error == Error::FrameUnexpected { return wire_code(Error::FrameUnexpected); }
+    if error == Error::FrameError { return wire_code(Error::FrameError); }
+    if error == Error::IdError { return wire_code(Error::IdError); }
+    if error == Error::SettingsError { return wire_code(Error::SettingsError); }
+    if error == Error::MissingSettings { return wire_code(Error::MissingSettings); }
+    if error == Error::QpackDecompressionFailed { return wire_code(Error::QpackDecompressionFailed); }
+    if error == Error::QpackEncoderStreamError { return wire_code(Error::QpackEncoderStreamError); }
+    if error == Error::QpackDecoderStreamError { return wire_code(Error::QpackDecoderStreamError); }
+    return null;
+}
+
+fn (var self: Protocol) close_connection(allocator: Allocator, var conn: quic::Connection, code: quic::VarInt) -> EngineFailure!void {
+    try conn.close(allocator, code, "", true);
+    self.failure = code;
+    try self.emit(allocator, Event::ConnectionClosed(code));
+    return;
+}
+
+fn (var self: Protocol) abort_stream(
+    allocator: Allocator, var conn: quic::Connection, id: quic::QuicStreamId, var stream: Stream, code: quic::VarInt
+) -> EngineFailure!void {
+    try conn.reset_stream(allocator, id, code);
+    try conn.stop_sending(allocator, id, code);
+    stream.phase = ReceivePhase::Reset;
+    stream.sent_fin = true;
+    stream.body.clear();
+    try self.emit(allocator, Event::StreamReset(quic::StreamError { stream_id: id, error_code: code }));
+    return;
+}
+
+fn (var self: Engine) transport_events(allocator: Allocator, var conn: quic::Connection) -> EngineFailure!void {
+    while conn.poll_event() |event| {
+        match event {
+            StreamOpened(opened) => {
+                var kind = StreamKind::Unclassified;
+                if opened.bidirectional {
+                    if self.protocol.role == std::tls::Role::Client {
+                        try self.protocol.close_connection(allocator, var conn, wire_code(Error::StreamCreation));
+                        return;
+                    }
+                    kind = StreamKind::Request;
+                }
+                var stream = new_stream(allocator, kind);
+                errdefer stream.deinit(allocator);
+                if opened.bidirectional and cast<u64>(opened.stream_id) >= cast<u64>(self.sent_goaway orelse quic::VarInt::MAX) {
+                    try self.protocol.abort_stream(allocator, var conn, opened.stream_id, var stream, wire_code(Error::RequestRejected));
+                }
+                try self.insert(allocator, opened.stream_id, move stream);
+            },
+            StopSending(stopped) => {
+                var critical = false;
+                if self.streams.at_mut(stopped.stream_id) |var stream| {
+                    critical = stream.kind == StreamKind::LocalCritical;
+                    stream.sent_fin = true;
+                }
+                if critical {
+                    try self.protocol.close_connection(allocator, var conn, wire_code(Error::ClosedCriticalStream));
+                    return;
+                }
+                try self.protocol.emit(allocator, Event::WriteStopped(stopped));
+            },
+            ConnectionDraining(closed) => {
+                self.protocol.failure = closed.error_code;
+                try self.protocol.emit(allocator, Event::ConnectionClosed(closed.error_code));
+                return;
+            },
+            ConnectionClosed => {
+                self.protocol.failure = 0x0100;
+                try self.protocol.emit(allocator, Event::ConnectionClosed(0x0100));
+                return;
+            },
+            _ => {},
+        }
+    }
+    return;
+}
+
+fn (var self: Protocol) drive_stream(allocator: Allocator, var conn: quic::Connection, id: quic::QuicStreamId, var stream: Stream) -> EngineFailure!void {
+    try stream.flush(allocator, var conn, id);
+    if stream.kind == StreamKind::LocalCritical { return; }
+    if self.read_stream(allocator, var conn, id, var stream) {} else |error| {
+        if stream.kind == StreamKind::Request {
+            var code: ?quic::VarInt = null;
+            if error == Error::MessageError or error == std::http::h2::Error::MalformedHead or error == std::http::Error::InvalidHeader {
+                code = wire_code(Error::MessageError);
+            } else if error == Error::RequestIncomplete {
+                code = wire_code(Error::RequestIncomplete);
+            } else if error == Error::ExcessiveLoad {
+                code = wire_code(Error::ExcessiveLoad);
+            }
+            if code |reason| {
+                try self.abort_stream(allocator, var conn, id, var stream, reason);
+                return;
+            }
+        }
+        if connection_error(error) |code| {
+            try self.close_connection(allocator, var conn, code);
+            return;
+        }
+        if error == Error::ExcessiveLoad {
+            try self.close_connection(allocator, var conn, wire_code(Error::ExcessiveLoad));
+            return;
+        }
+        return error;
+    }
+    return;
+}
+
+fn (self: Stream) consumed() -> bool {
+    return self.request.len() == 0 and self.response.len() == 0 and self.trailers.len() == 0 and self.body.len() == 0;
+}
+
+/// Processes QUIC events, pending output, and complete HTTP/3 frames.
+pub fn (var self: Engine) step(allocator: Allocator, var conn: quic::Connection) -> EngineFailure!void {
+    if self.protocol.failure != null { return; }
+    try self.transport_events(allocator, var conn);
+    if self.protocol.failure != null or !conn.confirmed() { return; }
+    try self.start(allocator, var conn);
+    var index = 0;
+    while index < self.streams.len() and self.protocol.failure == null {
+        let id = self.streams.key_at(index) orelse return Error::RequestIncomplete;
+        var release = false;
+        if self.streams.at_mut(id) |var stream| {
+            try self.protocol.drive_stream(allocator, var conn, id, var stream);
+            let ended = stream.phase == ReceivePhase::Done or stream.phase == ReceivePhase::Reset;
+            release = ended and stream.consumed();
+        }
+        if release and (try conn.release_stream(allocator, id)) {
+            if self.streams.remove_alloc(allocator, id) |stream| { stream.deinit(allocator); }
+        } else {
+            index = index + 1;
+        }
+    }
+    return;
+}
+
+fn (var self: Stream) queue_headers(
+    allocator: Allocator, fields: std::array::Array<message::HeaderField>, max_fields: quic::VarInt, fin: bool
+) -> Failure!void {
+    if self.output.len() != 0 or self.send_fin or self.sent_fin { return Error::MessageError; }
+    var size = 0;
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            size = size + field.size();
+        }
+    }
+    if size > cast<i64>(max_fields) { return Error::ExcessiveLoad; }
+    let section = try encode_field_section(allocator, fields);
+    defer section.deinit(allocator);
+    try write_frame(allocator, var self.output, headers_frame, section.as_bytes());
+    self.send_fin = fin;
+    return;
+}
+
+/// Opens a client request stream and queues its initial HEADERS.
+pub fn (var self: Engine) open_request(
+    allocator: Allocator, var conn: quic::Connection, method: []u8, authority: []u8, target: []u8,
+    headers: std::http::Headers, fin: bool
+) -> EngineFailure!quic::QuicStreamId {
+    if self.protocol.role != std::tls::Role::Client { return Error::WrongRole; }
+    if self.protocol.peer_goaway != null or self.sent_goaway != null or self.protocol.failure != null { return Error::RequestRejected; }
+    var fields = std::array::new_alloc<message::HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    try message::add_field(allocator, var fields, ":method", method);
+    try message::add_field(allocator, var fields, ":authority", authority);
+    if !std::mem::equal_bytes(method, "CONNECT") {
+        try message::add_field(allocator, var fields, ":scheme", "https");
+        try message::add_field(allocator, var fields, ":path", target);
+    }
+    try message::add_outbound_headers(allocator, headers, false, var fields);
+    let head = try message::inspect_fields(fields, false);
+    let validated = try message::parsed_request(allocator, fields, head);
+    validated.deinit(allocator);
+    var stream = new_stream(allocator, StreamKind::Request);
+    errdefer stream.deinit(allocator);
+    try stream.queue_headers(allocator, fields, self.protocol.peer_max_fields, fin);
+    stream.head_method = std::mem::equal_bytes(method, "HEAD");
+    stream.sent_head = true;
+    let id = try conn.open_bidi(allocator);
+    try self.insert(allocator, id, move stream);
+    return id;
+}
+
+/// Queues a response HEADERS frame. Informational heads keep the stream open.
+pub fn (var self: Engine) send_response_head(
+    allocator: Allocator, id: quic::QuicStreamId, status: std::http::StatusCode, headers: std::http::Headers, fin: bool
+) -> EngineFailure!void {
+    if self.protocol.role != std::tls::Role::Server { return Error::WrongRole; }
+    if status.get() == 101 or (status.get() < 200 and fin) { return Error::MessageError; }
+    let code = status.get();
+    var digits = [3]u8{ cast<u8>(code / 100) + '0', cast<u8>(code / 10 % 10) + '0', cast<u8>(code % 10) + '0' };
+    var fields = std::array::new_alloc<message::HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    try message::add_field(allocator, var fields, ":status", digits.as_bytes());
+    try message::add_outbound_headers(allocator, headers, false, var fields);
+    let head = try message::inspect_fields(fields, false);
+    if (code < 200 or code == 204) and head.length != null { return Error::MessageError; }
+    if self.streams.at_mut(id) |var stream| {
+        if stream.sent_head { return Error::MessageError; }
+        try stream.queue_headers(allocator, fields, self.protocol.peer_max_fields, fin);
+        stream.sent_head = code >= 200;
+        return;
+    }
+    return Error::RequestCancelled;
+}
+
+/// Queues up to one DATA chunk and returns the number of accepted body bytes.
+pub fn (var self: Engine) write_data(
+    allocator: Allocator, id: quic::QuicStreamId, bytes: []u8, fin: bool
+) -> Failure!i64 {
+    if self.streams.at_mut(id) |var stream| {
+        if !stream.sent_head or stream.send_fin or stream.sent_fin { return Error::MessageError; }
+        if stream.output.len() != 0 { return 0; }
+        let count = std::math::min<i64>(16384, std::mem::len(bytes));
+        if count != 0 { try write_frame(allocator, var stream.output, data_frame, bytes[0..count]); }
+        stream.send_fin = fin and count == std::mem::len(bytes);
+        return count;
+    }
+    return Error::RequestCancelled;
+}
+
+/// Returns whether the engine is ready to queue another frame on this stream.
+pub fn (self: Engine) writable(id: quic::QuicStreamId) -> bool {
+    if self.streams.at(id) |stream| {
+        return stream.sent_head and stream.output.len() == 0 and !stream.send_fin and !stream.sent_fin;
+    }
+    return false;
+}
+
+/// Copies available body bytes. Call step after draining to advance receive credit.
+pub fn (var self: Engine) read_data(id: quic::QuicStreamId, var out: []u8) -> i64 {
+    if self.streams.at_mut(id) |var stream| {
+        let count = std::math::min<i64>(std::mem::len(out), stream.body.len() - stream.body_offset);
+        {
+            let bytes = stream.body.as_bytes();
+            for 0..count |index| {
+                out[index] = bytes[stream.body_offset + index];
+            }
+        }
+        stream.body_offset = stream.body_offset + count;
+        if stream.body_offset == stream.body.len() {
+            stream.body.clear();
+            stream.body_offset = 0;
+        }
+        return count;
+    }
+    return 0;
+}
+
+/// Queues trailers and closes the local sending direction.
+pub fn (var self: Engine) send_trailers(allocator: Allocator, id: quic::QuicStreamId, trailers: std::http::Headers) -> EngineFailure!void {
+    var fields = std::array::new_alloc<message::HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    try message::add_outbound_headers(allocator, trailers, true, var fields);
+    if self.streams.at_mut(id) |var stream| {
+        if !stream.sent_head { return Error::MessageError; }
+        try stream.queue_headers(allocator, fields, self.protocol.peer_max_fields, true);
+        return;
+    }
+    return Error::RequestCancelled;
+}
+
+/// Takes the decoded request head, if available.
+pub fn (var self: Engine) take_request(id: quic::QuicStreamId) -> ?std::http::Request {
+    if self.streams.at_mut(id) |var stream| { return stream.request.pop(); }
+    return null;
+}
+
+/// Takes the decoded final response head, if available.
+pub fn (var self: Engine) take_response(id: quic::QuicStreamId) -> ?std::http::ClientResponse {
+    if self.streams.at_mut(id) |var stream| { return stream.response.pop(); }
+    return null;
+}
+
+/// Takes any decoded trailer section.
+pub fn (var self: Engine) take_trailers(id: quic::QuicStreamId) -> ?std::http::Headers {
+    if self.streams.at_mut(id) |var stream| { return stream.trailers.pop(); }
+    return null;
+}
+
+/// Aborts both directions of one request stream.
+pub fn (var self: Engine) cancel_stream(allocator: Allocator, var conn: quic::Connection, id: quic::QuicStreamId) -> EngineFailure!void {
+    if self.streams.at_mut(id) |var stream| {
+        if stream.kind != StreamKind::Request { return Error::WrongRole; }
+        return self.protocol.abort_stream(allocator, var conn, id, var stream, wire_code(Error::RequestCancelled));
+    }
+    return Error::RequestCancelled;
+}
+
+/// Queues a GOAWAY cutoff on the local control stream.
+pub fn (var self: Engine) initiate_goaway(allocator: Allocator, cutoff: quic::VarInt) -> Failure!void {
+    if cutoff > (self.sent_goaway orelse quic::VarInt::MAX) or
+        (self.protocol.role == std::tls::Role::Server and cast<u64>(cutoff) % 4 != 0) {
+        return Error::IdError;
+    }
+    let id = self.control_tx orelse return Error::MissingSettings;
+    var payload = std::string::new_alloc(allocator);
+    defer payload.deinit(allocator);
+    try write_varint(allocator, var payload, cutoff);
+    if self.streams.at_mut(id) |var stream| {
+        try write_frame(allocator, var stream.output, goaway_frame, payload.as_bytes());
+        self.sent_goaway = cutoff;
+        return;
+    }
+    return Error::ClosedCriticalStream;
+}

@@ -1,0 +1,250 @@
+fn read_integer(input: []u8, var position: i64, mask: u8) -> Error!i64 {
+    if position >= std::mem::len(input) {
+        return Error::QpackDecompressionFailed;
+    }
+    var value = cast<i64>(input[position] & mask);
+    position = position + 1;
+    if value < cast<i64>(mask) {
+        return value;
+    }
+    var shift = 0;
+    while position < std::mem::len(input) and shift <= 56 {
+        let byte = input[position];
+        position = position + 1;
+        let part = cast<i64>(byte & 127);
+        if part > ((0x3fff_ffff_ffff_ffff - value) >> shift) {
+            return Error::QpackDecompressionFailed;
+        }
+        value = value + (part << shift);
+        if byte < 128 {
+            return value;
+        }
+        shift = shift + 7;
+    }
+    return Error::QpackDecompressionFailed;
+}
+
+fn write_integer(
+    allocator: Allocator, var out: std::string::String, value: i64, mask: u8, tag: u8
+) -> std::mem::Error!void {
+    if value < cast<i64>(mask) {
+        try out.append_byte_alloc(allocator, tag | cast<u8>(value));
+        return;
+    }
+    try out.append_byte_alloc(allocator, tag | mask);
+    var remainder = value - cast<i64>(mask);
+    while remainder >= 128 {
+        try out.append_byte_alloc(allocator, 128 | cast<u8>(remainder & 127));
+        remainder = remainder >> 7;
+    }
+    try out.append_byte_alloc(allocator, cast<u8>(remainder));
+    return;
+}
+
+struct Literal {
+    start: i64,
+    end: i64,
+    size: i64,
+    coded: bool,
+}
+
+fn measure_literal(input: []u8, var position: i64, budget: i64, mask: u8, huffman: u8) -> Error!Literal {
+    if position >= std::mem::len(input) {
+        return Error::QpackDecompressionFailed;
+    }
+    let coded = input[position] & huffman != 0;
+    let length = try read_integer(input, var position, mask);
+    let start = position;
+    if length > std::mem::len(input) - start {
+        return Error::QpackDecompressionFailed;
+    }
+    let end = start + length;
+    var size = length;
+    if coded {
+        if std::http::internal::huffman::decoded_size(input[start..end], budget) |measured| {
+            size = measured;
+        } else |error| {
+            if error == std::http::internal::huffman::Error::OutputLimit {
+                return Error::ExcessiveLoad;
+            }
+            return Error::QpackDecompressionFailed;
+        }
+    }
+    if size > budget {
+        return Error::ExcessiveLoad;
+    }
+    position = end;
+    return Literal { start: start, end: end, size: size, coded: coded };
+}
+
+fn write_literal(
+    allocator: Allocator, var out: std::string::String, bytes: []u8,
+    mask: u8, tag: u8, huffman: u8
+) -> std::mem::Error!void {
+    let size = std::mem::len(bytes);
+    let coded = std::http::internal::huffman::encoded_size(bytes);
+    if coded < size {
+        try write_integer(allocator, var out, coded, mask, tag | huffman);
+        try std::http::internal::huffman::encode(allocator, bytes, var out);
+        return;
+    }
+    try write_integer(allocator, var out, size, mask, tag);
+    try out.append_bytes_alloc(allocator, bytes);
+    return;
+}
+
+fn sensitive(name: []u8) -> bool {
+    return std::mem::equal_bytes(name, "authorization") or
+        std::mem::equal_bytes(name, "proxy-authorization") or
+        std::mem::equal_bytes(name, "cookie") or
+        std::mem::equal_bytes(name, "set-cookie");
+}
+
+struct Text {
+    bytes: []u8,
+    coded: bool,
+    size: i64,
+}
+
+fn raw_text(bytes: []u8) -> Text {
+    return Text { bytes: bytes, coded: false, size: std::mem::len(bytes) };
+}
+
+fn literal_text(input: []u8, literal: Literal) -> Text {
+    return Text { bytes: input[literal.start..literal.end], coded: literal.coded, size: literal.size };
+}
+
+fn (self: Text) copy_text(allocator: Allocator) -> Failure!std::string::String {
+    if !self.coded {
+        return try std::string::from_bytes_alloc(allocator, self.bytes);
+    }
+    var out = std::string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    if std::http::internal::huffman::decode_measured(allocator, self.bytes, self.size, var out) {} else |error| {
+        if error == std::mem::Error::OutOfMemory {
+            return std::mem::Error::OutOfMemory;
+        }
+        return Error::QpackDecompressionFailed;
+    }
+    return move out;
+}
+
+fn read_static(input: []u8, var position: i64, mask: u8) -> Error!i64 {
+    let index = try read_integer(input, var position, mask);
+    if index >= static_count {
+        return Error::QpackDecompressionFailed;
+    }
+    return index;
+}
+
+fn decode_line(
+    allocator: Allocator, input: []u8, var position: i64, var budget: i64
+) -> Failure!std::http::internal::message::HeaderField {
+    let tag = input[position];
+    var never_index = false;
+    var name = raw_text("");
+    var value = raw_text("");
+    if tag & 128 != 0 {
+        if tag & 64 == 0 {
+            return Error::QpackDecompressionFailed;
+        }
+        let index = try read_static(input, var position, 63);
+        name = raw_text(static_name(index));
+        value = raw_text(static_value(index));
+    } else {
+        if tag & 64 != 0 {
+            if tag & 16 == 0 {
+                return Error::QpackDecompressionFailed;
+            }
+            let index = try read_static(input, var position, 15);
+            name = raw_text(static_name(index));
+            never_index = tag & 32 != 0;
+        } else if tag & 32 != 0 {
+            let measured = try measure_literal(input, var position, budget, 7, 8);
+            name = literal_text(input, measured);
+            never_index = tag & 16 != 0;
+        } else {
+            return Error::QpackDecompressionFailed;
+        }
+        if name.size > budget {
+            return Error::ExcessiveLoad;
+        }
+        let measured = try measure_literal(input, var position, budget - name.size, 127, 128);
+        value = literal_text(input, measured);
+    }
+    if name.size > budget or value.size > budget - name.size {
+        return Error::ExcessiveLoad;
+    }
+    budget = budget - name.size - value.size;
+    let own_name = try name.copy_text(allocator);
+    errdefer own_name.deinit(allocator);
+    let own_value = try value.copy_text(allocator);
+    return std::http::internal::message::HeaderField { name: move own_name, value: move own_value, never_index: never_index };
+}
+
+fn decode_field_section(
+    allocator: Allocator, input: []u8, max_header_list_size: i64, max_headers: i64
+) -> Failure!std::array::Array<std::http::internal::message::HeaderField> {
+    var position = 0;
+    let required = try read_integer(input, var position, 255);
+    if required != 0 or position >= std::mem::len(input) or input[position] & 128 != 0 {
+        return Error::QpackDecompressionFailed;
+    }
+    if try read_integer(input, var position, 127) != 0 {
+        return Error::QpackDecompressionFailed;
+    }
+    var out = std::array::new_alloc<std::http::internal::message::HeaderField>(allocator);
+    errdefer out.deinit(allocator);
+    var budget = max_header_list_size;
+    while position < std::mem::len(input) {
+        if out.len() >= max_headers or budget < 32 {
+            return Error::ExcessiveLoad;
+        }
+        budget = budget - 32;
+        let field = try decode_line(allocator, input, var position, var budget);
+        errdefer field.deinit(allocator);
+        try out.push_alloc(allocator, move field);
+    }
+    return move out;
+}
+
+fn encode_line(
+    allocator: Allocator, var out: std::string::String, name: []u8, value: []u8, never_index: bool
+) -> std::mem::Error!void {
+    let never = never_index or sensitive(name);
+    var name_index = -1;
+    for 0..static_count |index| {
+        if std::mem::equal_bytes(name, static_name(index)) {
+            if !never and std::mem::equal_bytes(value, static_value(index)) {
+                try write_integer(allocator, var out, index, 63, 192);
+                return;
+            }
+            if name_index == -1 {
+                name_index = index;
+            }
+        }
+    }
+    if name_index >= 0 {
+        let tag: u8 = if never { 112 } else { 80 };
+        try write_integer(allocator, var out, name_index, 15, tag);
+    } else {
+        let tag: u8 = if never { 48 } else { 32 };
+        try write_literal(allocator, var out, name, 7, tag, 8);
+    }
+    try write_literal(allocator, var out, value, 127, 0, 128);
+    return;
+}
+
+fn encode_field_section(
+    allocator: Allocator, fields: std::array::Array<std::http::internal::message::HeaderField>
+) -> std::mem::Error!std::string::String {
+    var out = std::string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    try out.append_bytes_alloc(allocator, "\x00\x00");
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            try encode_line(allocator, var out, field.name.as_bytes(), field.value.as_bytes(), field.never_index);
+        }
+    }
+    return move out;
+}

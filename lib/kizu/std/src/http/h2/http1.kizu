@@ -1,0 +1,64 @@
+fn (var self: Peer) step_http1(
+    io: Io, allocator: Allocator, limits: std::http::Limits, max: i64, var more: bool
+) -> Failure!?IncomingRequest {
+    if self.h1_answered {
+        match self.session.wire {
+            Secure(tls) => {
+                try tls.flush_ready(io);
+                if !tls.has_queued_writes() { return Error::StreamClosed; }
+            },
+            Plain(_) => return Error::WrongRole,
+        }
+        return null;
+    }
+    for 0..4 |_| {
+        let count = try self.session.read_ready(io, allocator) orelse return null;
+        if count == 0 { return Error::StreamClosed; }
+        var complete = false;
+        {
+            let bytes = self.session.input.as_bytes();
+            complete = try self.h1.feed(allocator, bytes, limits, max);
+        }
+        if complete { return self.take_http1(allocator); }
+    }
+    more = true;
+    return null;
+}
+
+fn (var self: Peer) take_http1(allocator: Allocator) -> Failure!?IncomingRequest {
+    var request = self.h1.take_request() orelse return null;
+    errdefer request.deinit(allocator);
+    let version = request.version;
+    self.h1_version = version;
+    self.h1_head_only = std::mem::equal_bytes(request.method.as_bytes(), "HEAD");
+    var body = std::string::new_alloc(allocator);
+    errdefer body.deinit(allocator);
+    try self.h1.take_body(allocator, var body);
+    var trailers = std::http::headers_new(allocator);
+    errdefer trailers.deinit(allocator);
+    try request.trailers.drain_into(allocator, var trailers);
+    return IncomingRequest {
+        ticket: unsafe std::http::stream_ticket(self.token, 0, version),
+        request: move request, body: move body, trailers: move trailers
+    };
+}
+
+fn (var self: Peer) respond_http1(
+    io: Io, allocator: Allocator, response: std::http::Response, trailers: std::http::Headers
+) -> Failure!void {
+    if !self.h1_active { return Error::WrongRole; }
+    let version = self.h1_version;
+    if self.h1_answered { return Error::StreamClosed; }
+    var bytes = std::string::new_alloc(allocator);
+    defer bytes.deinit(allocator);
+    try std::http::encode_http1_response(allocator, response, version, self.h1_head_only, trailers, var bytes);
+    match self.session.wire {
+        Secure(tls) => {
+            try tls.write(io, allocator, bytes.as_bytes());
+            try tls.flush_ready(io);
+        },
+        Plain(_) => return Error::WrongRole,
+    }
+    self.h1_answered = true;
+    return;
+}

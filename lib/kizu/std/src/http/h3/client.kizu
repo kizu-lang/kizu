@@ -1,0 +1,281 @@
+import std::http;
+import std::mem;
+import std::net;
+import std::quic;
+import std::time;
+import std::tls;
+
+/// TLS group preference and request limits for an HTTP/3 client.
+pub struct ClientConfig {
+    /// Bounds response fields and I/O deadlines.
+    pub limits: http::Limits,
+    /// Preferred TLS key-exchange group.
+    pub group: tls::NamedGroup,
+}
+
+/// Returns the standard HTTP limits and hybrid key exchange.
+pub fn default_client_config() -> ClientConfig {
+    return ClientConfig { limits: http::default_limits(), group: quic::default_group() };
+}
+
+struct ClientExchange {
+    upload: std::string::String,
+    uploaded: i64,
+    body: std::string::String,
+    deadline: ?time::Instant,
+}
+
+pub fn (move self: ClientExchange) deinit(allocator: Allocator) -> void {
+    self.upload.deinit(allocator);
+    self.body.deinit(allocator);
+}
+
+/// An explicit-I/O HTTP/3 connection with multiplexed requests.
+pub resource struct ClientConnection {
+    endpoint: quic::Endpoint,
+    handle: quic::ConnectionHandle,
+    socket: net::UdpSocket,
+    poller: net::Poller,
+    engine: Engine,
+    exchanges: std::map::Map<quic::QuicStreamId, ClientExchange>,
+    limits: http::Limits,
+}
+
+/// One completed response and the QUIC request stream it answers.
+pub struct CompletedResponse {
+    /// The stream returned by the corresponding start call.
+    pub stream_id: quic::QuicStreamId,
+    /// The owned HTTP response, including body and trailers.
+    pub response: http::ClientResponse,
+}
+
+fn client_tls_config(
+    allocator: Allocator, host: []u8, roots: std::array::Array<std::string::String>
+) -> IoFailure!quic::ConnectionTls {
+    if roots.len() == 0 { return http::Error::NoTrustedRoots; }
+    let name = try std::string::from_bytes_alloc(allocator, host);
+    errdefer name.deinit(allocator);
+    var owned = std::array::new_alloc<std::string::String>(allocator);
+    errdefer owned.deinit(allocator);
+    for 0..roots.len() |index| {
+        if roots.at(index) |root| {
+            let copy = try std::string::from_bytes_alloc(allocator, root.as_bytes());
+            errdefer copy.deinit(allocator);
+            try owned.push_alloc(allocator, move copy);
+        }
+    }
+    let alpn = try protocols(allocator);
+    return quic::client_tls(allocator, move name, move owned, move alpn);
+}
+
+/// Connects to an HTTP/3 peer using its certificate name and trusted DER roots.
+pub fn connect(
+    io: Io, allocator: Allocator, address: []u8, host: []u8,
+    roots: std::array::Array<std::string::String>, policy: ClientConfig
+) -> IoFailure!ClientConnection {
+    var region = mem::region(mem::allocator_backing(allocator));
+    defer region.deinit();
+    let peer = try net::resolve_udp(io, var region, address);
+    let local = if peer.family == net::IpFamily::Ipv6 { "[::]:0" } else { "0.0.0.0:0" };
+    let socket = try net::udp_bind(io, local);
+    errdefer socket.deinit();
+    var poller = try net::poller_new(io, 1);
+    errdefer poller.deinit();
+    try poller.watch_udp(io, socket, 0, net::Interest::Read);
+    let start = time::now(io);
+    let mut_config = try client_tls_config(allocator, host, roots);
+    var config = quic::endpoint_config();
+    config.group = policy.group;
+    let limits = policy.limits;
+    var endpoint = try quic::endpoint(
+        io, allocator, tls::Role::Client, config, move mut_config, tls::system_entropy(), start, time::unix(time::unix_millis(io))
+    );
+    errdefer endpoint.deinit(allocator);
+    let handle = try endpoint.connect(io, allocator, peer, start);
+    var client = ClientConnection {
+        endpoint: move endpoint, handle: handle, socket: move socket, poller: move poller,
+        engine: engine(allocator, tls::Role::Client, limits),
+        exchanges: std::map::new_alloc<quic::QuicStreamId, ClientExchange>(allocator), limits: limits
+    };
+    errdefer client.deinit(allocator);
+    let deadline = phase_deadline(start, limits.read_head_millis);
+    while !try client.tick(io, allocator) {
+        try client.wait(io, deadline);
+    }
+    return move client;
+}
+
+fn (var self: ClientConnection) tick(io: Io, allocator: Allocator) -> IoFailure!bool {
+    let now = time::now(io);
+    try receive_datagrams(io, allocator, var self.socket, var self.endpoint, now);
+    let confirmed = try self.drive(allocator);
+    try transmit_datagrams(io, allocator, var self.socket, var self.endpoint, now);
+    return confirmed;
+}
+
+fn (var self: ClientConnection) drive(allocator: Allocator) -> IoFailure!bool {
+    let loan = self.endpoint.take_connection(self.handle);
+    var conn = (move loan) orelse return Error::RequestIncomplete;
+    let stepped = self.engine.step(allocator, var conn);
+    let confirmed = conn.confirmed();
+    self.endpoint.return_connection(move conn);
+    try stepped;
+    return confirmed;
+}
+
+fn (var self: ClientConnection) wait(io: Io, at: ?time::Instant) -> IoFailure!void {
+    try check_deadline(time::now(io), at);
+    let when = earlier(at, self.endpoint.next_deadline());
+    let _ = try self.poller.wait(io, when);
+    return;
+}
+
+/// Closes the socket and frees all pending requests and responses.
+pub fn (move self: ClientConnection) deinit(allocator: Allocator) -> void {
+    self.exchanges.deinit(allocator);
+    self.engine.deinit(allocator);
+    self.endpoint.deinit(allocator);
+    self.poller.deinit();
+    self.socket.deinit();
+}
+
+/// Starts one request and retains its upload until QUIC can accept it.
+pub fn (var self: ClientConnection) start_request(
+    io: Io, allocator: Allocator, method: []u8, authority: []u8, target: []u8, headers: http::Headers, body: []u8
+) -> IoFailure!quic::QuicStreamId {
+    let upload = try std::string::from_bytes_alloc(allocator, body);
+    errdefer upload.deinit(allocator);
+    let loan = self.endpoint.take_connection(self.handle);
+    var conn = (move loan) orelse return Error::RequestIncomplete;
+    let opened = self.engine.open_request(allocator, var conn, method, authority, target, headers, upload.len() == 0);
+    self.endpoint.return_connection(move conn);
+    let id = try opened;
+    let exchange = ClientExchange {
+        upload: move upload, uploaded: 0, body: std::string::new_alloc(allocator),
+        deadline: phase_deadline(time::now(io), self.limits.read_head_millis)
+    };
+    errdefer exchange.deinit(allocator);
+    if (try self.exchanges.put_alloc(allocator, id, move exchange)) |old| { old.deinit(allocator); }
+    return id;
+}
+
+/// Starts a GET request.
+pub fn (var self: ClientConnection) start_get(
+    io: Io, allocator: Allocator, authority: []u8, target: []u8, headers: http::Headers
+) -> IoFailure!quic::QuicStreamId {
+    return self.start_request(io, allocator, "GET", authority, target, headers, "");
+}
+
+/// Starts a POST request with an owned copy of the upload.
+pub fn (var self: ClientConnection) start_post(
+    io: Io, allocator: Allocator, authority: []u8, target: []u8, headers: http::Headers, body: []u8
+) -> IoFailure!quic::QuicStreamId {
+    return self.start_request(io, allocator, "POST", authority, target, headers, body);
+}
+
+fn (var self: ClientConnection) upload(allocator: Allocator) -> IoFailure!bool {
+    var progress = false;
+    for 0..self.exchanges.len() |index| {
+        if self.exchanges.key_at(index) |id| {
+            if self.exchanges.at_mut(id) |var exchange| {
+                let length = exchange.upload.len();
+                if exchange.uploaded < length and self.engine.writable(id) {
+                    let bytes = exchange.upload.as_bytes();
+                    let count = try self.engine.write_data(allocator, id, bytes[exchange.uploaded..length], true);
+                    exchange.uploaded = exchange.uploaded + count;
+                    progress = progress or count > 0;
+                }
+            }
+        }
+    }
+    return progress;
+}
+
+fn (var self: ClientConnection) collect_body(allocator: Allocator, id: quic::QuicStreamId, max: i64) -> IoFailure!void {
+    if self.exchanges.at_mut(id) |var exchange| {
+        var buffer = [4096]u8{};
+        let count = self.engine.read_data(id, var buffer.as_mut_bytes());
+        if count > max - exchange.body.len() { return http::Error::BodyTooLarge; }
+        let bytes = buffer.as_bytes();
+        try exchange.body.append_bytes_alloc(allocator, bytes[0..count]);
+    }
+    return;
+}
+
+fn (var self: ClientConnection) finish_response(allocator: Allocator, id: quic::QuicStreamId) -> IoFailure!CompletedResponse {
+    let exchange = self.exchanges.remove_alloc(allocator, id) orelse return Error::RequestIncomplete;
+    defer exchange.deinit(allocator);
+    var response = self.engine.take_response(id) orelse return Error::RequestIncomplete;
+    errdefer response.deinit(allocator);
+    try response.body.append_bytes_alloc(allocator, exchange.body.as_bytes());
+    if self.engine.take_trailers(id) |var trailers| {
+        defer trailers.deinit(allocator);
+        try trailers.drain_into(allocator, var response.trailers);
+    }
+    return CompletedResponse { stream_id: id, response: move response };
+}
+
+/// Drives all pending streams and returns the next completed response.
+pub fn (var self: ClientConnection) wait_response(io: Io, allocator: Allocator, max_body: i64) -> IoFailure!CompletedResponse {
+    if max_body < 0 { return http::Error::BodyTooLarge; }
+    while self.exchanges.len() != 0 {
+        let confirmed = try self.tick(io, allocator);
+        if !confirmed { return Error::RequestIncomplete; }
+        var progress = try self.upload(allocator);
+        while self.engine.poll_event() |event| {
+            match event {
+                DataAvailable(id) => {
+                    try self.collect_body(allocator, id, max_body);
+                    progress = true;
+                },
+                ResponseReceived(id) => {
+                    if self.exchanges.at_mut(id) |var exchange| {
+                        exchange.deadline = phase_deadline(time::now(io), self.limits.read_body_millis);
+                    }
+                },
+                WriteStopped(stopped) => {
+                    if self.exchanges.at_mut(stopped.stream_id) |var exchange| {
+                        exchange.uploaded = exchange.upload.len();
+                    }
+                },
+                StreamFinished(id) => return self.finish_response(allocator, id),
+                StreamReset(reset) => {
+                    if self.exchanges.remove_alloc(allocator, reset.stream_id) |exchange| { exchange.deinit(allocator); }
+                    return Error::RequestCancelled;
+                },
+                ConnectionClosed(_) => return Error::RequestIncomplete,
+                _ => {},
+            }
+        }
+        var deadline: ?time::Instant = null;
+        for 0..self.exchanges.len() |index| {
+            if self.exchanges.key_at(index) |id| {
+                if self.exchanges.at(id) |exchange| { deadline = earlier(deadline, exchange.deadline); }
+            }
+        }
+        try check_deadline(time::now(io), deadline);
+        if !progress { try self.wait(io, deadline); }
+    }
+    return Error::RequestIncomplete;
+}
+
+/// Sends GOAWAY and keeps the connection available for pending responses.
+pub fn (var self: ClientConnection) goaway(io: Io, allocator: Allocator) -> IoFailure!void {
+    try self.engine.initiate_goaway(allocator, 0);
+    let _ = try self.tick(io, allocator);
+    return;
+}
+
+/// Schedules an HTTP/3 no-error close and releases the connection.
+pub fn (move self: ClientConnection) close(io: Io, allocator: Allocator) -> IoFailure!void {
+    var client = move self;
+    defer client.deinit(allocator);
+    {
+        let loan = client.endpoint.take_connection(client.handle);
+        var conn = (move loan) orelse return Error::RequestIncomplete;
+        let closing = conn.close(allocator, 0x0100, "", true);
+        client.endpoint.return_connection(move conn);
+        try closing;
+    }
+    return transmit_datagrams(io, allocator, var client.socket, var client.endpoint, time::now(io));
+}
