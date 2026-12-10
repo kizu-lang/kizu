@@ -356,38 +356,26 @@ deriving Repr, DecidableEq
 inductive RegionRootRel
   | sameKnown
   | diffKnown
-  | oneUnscoped
-  | valAmbigDstAny
-  | valAmbigDstKnown
+  | valAmbig
 deriving Repr, DecidableEq
 
 def table : RegionDepthRel → RegionRootRel → Option RegionDepthRel
   | .valStatic, .sameKnown => some .valStatic
   | .valStatic, .diffKnown => some .valStatic
-  | .valStatic, .oneUnscoped => some .valStatic
-  | .valStatic, .valAmbigDstAny => some .valStatic
-  | .valStatic, .valAmbigDstKnown => some .valStatic
+  | .valStatic, .valAmbig => some .valStatic
   | .valOuterOrEq, .sameKnown => some .valOuterOrEq
-  | .valOuterOrEq, .oneUnscoped => some .valOuterOrEq
-  | .valOuterOrEq, .valAmbigDstAny => some .valOuterOrEq
   | _, _ => none
 
 def post : RegionDepthRel → RegionRootRel → RegionDepthRel × Outcome
   | .valStatic, .sameKnown => (.valStatic, .fits)
   | .valStatic, .diffKnown => (.valStatic, .fits)
-  | .valStatic, .oneUnscoped => (.valStatic, .fits)
-  | .valStatic, .valAmbigDstAny => (.valStatic, .fits)
-  | .valStatic, .valAmbigDstKnown => (.valStatic, .fits)
+  | .valStatic, .valAmbig => (.valStatic, .fits)
   | .valOuterOrEq, .sameKnown => (.valOuterOrEq, .fits)
   | .valOuterOrEq, .diffKnown => (.valOuterOrEq, .rejectRootMismatch)
-  | .valOuterOrEq, .oneUnscoped => (.valOuterOrEq, .fits)
-  | .valOuterOrEq, .valAmbigDstAny => (.valOuterOrEq, .fits)
-  | .valOuterOrEq, .valAmbigDstKnown => (.valOuterOrEq, .rejectAmbiguousRoot)
+  | .valOuterOrEq, .valAmbig => (.valOuterOrEq, .rejectAmbiguousRoot)
   | .valInner, .sameKnown => (.valInner, .rejectDepthEscape)
   | .valInner, .diffKnown => (.valInner, .rejectDepthEscape)
-  | .valInner, .oneUnscoped => (.valInner, .rejectDepthEscape)
-  | .valInner, .valAmbigDstAny => (.valInner, .rejectDepthEscape)
-  | .valInner, .valAmbigDstKnown => (.valInner, .rejectDepthEscape)
+  | .valInner, .valAmbig => (.valInner, .rejectDepthEscape)
 -- END GENERATED
 
 theorem val_inner_rejected (r : RegionRootRel) :
@@ -398,21 +386,20 @@ theorem diff_known_root_rejected :
     (post .valOuterOrEq .diffKnown).2 = .rejectRootMismatch := by
   rfl
 
-theorem ambiguous_val_into_known_rejected :
-    (post .valOuterOrEq .valAmbigDstKnown).2 = .rejectAmbiguousRoot := by
+theorem ambiguous_root_rejected :
+    (post .valOuterOrEq .valAmbig).2 = .rejectAmbiguousRoot := by
   rfl
 
 theorem static_always_fits (r : RegionRootRel) :
     (post .valStatic r).2 = .fits := by
   cases r <;> rfl
 
-/-- For known region roots (`sameKnown` / `diffKnown`), `RegionTable.post`
-accepts if and only if the value is static or has depth ≤ destination depth
-within the same root family. -/
-theorem known_root_fits_iff (d : RegionDepthRel) (r : RegionRootRel)
-    (hKnown : r = .sameKnown ∨ r = .diffKnown) :
+/-- Unconditional soundness characterization of `RegionTable.post`: after removing
+the transitional wildcard variants, `RegionTable.post` accepts if and only if
+the value is static or has depth ≤ destination depth within the same known root. -/
+theorem fits_iff (d : RegionDepthRel) (r : RegionRootRel) :
     (post d r).2 = .fits ↔ d = .valStatic ∨ (d = .valOuterOrEq ∧ r = .sameKnown) := by
-  rcases hKnown with rfl | rfl <;> cases d <;> simp [post]
+  cases d <;> cases r <;> simp [post]
 
 end RegionTable
 
@@ -507,9 +494,20 @@ inductive CheckErr
   | resourceInRegion
 deriving Repr, DecidableEq
 
-/-- Structured statements supporting arbitrary multi-root region nesting,
-hierarchical field-path MVS, lexical freeze, linear resources, `defer` /
-`errdefer` retirement, branches, and arbitrary-iteration loops. -/
+/-- Interprocedural function signature:
+- `regArity`: number of region parameters (callee roots `1..regArity`)
+- `varBinds`: for each `var` parameter, `some k` binds it `in anchor_k` (into `regArgs ++ varArgs`)
+  and `none` gives it an independent `in _` fresh root (never `0`)
+- `moveBinds`: for each `move` parameter, `some k` binds it `in anchor_k` (into `regArgs ++ varArgs`)
+  and `none` gives it an independent `in _` fresh root (never `0`)
+- `retBind`: `some k` binds `-> T in r_k` (`k < regArity`); `none` leaves return ambiguous `(0, 0)`. -/
+structure FnSig where
+  regArity : Nat
+  varBinds : List (Option Nat)
+  moveBinds : List (Option Nat)
+  retBind : Option Nat
+deriving Repr, DecidableEq
+
 inductive Stmt
   | skip
   | seq (s1 s2 : Stmt)
@@ -523,6 +521,9 @@ inductive Stmt
   | callExcl (p1 p2 : Place)
   | callReadMut (p1 p2 : Place)
   | storeReg (src : RegTag) (dst : RegTag)
+  | callFn (sig : FnSig) (body : Stmt)
+      (regArgs : List RegTag) (varArgs : List RegTag) (moveArgs : List RegTag)
+      (retDst : Option RegTag)
   | useRes
   | closeRes
   | deferClose
@@ -549,6 +550,29 @@ structure StaticEnv where
   scopeHasErrDefer : Bool
   diverged : Bool
 deriving Repr, DecidableEq
+
+def paramRegsForSig (sig : FnSig) : List RegTag :=
+  let total := sig.regArity + sig.varBinds.length + sig.moveBinds.length
+  (List.range total).map (fun i => (1, i + 1))
+
+def retRegForSig (sig : FnSig) : RegTag :=
+  match sig.retBind with
+  | some k => if k < sig.regArity then (1, k + 1) else (0, 0)
+  | none => (0, 0)
+
+def StaticEnv.initForSig (sig : FnSig) : StaticEnv :=
+  let total := sig.regArity + sig.varBinds.length + sig.moveBinds.length
+  { curDepth := 1
+    nextRoot := total + 1
+    liveRegs := paramRegsForSig sig
+    retReg := retRegForSig sig
+    frozen := []
+    locked := []
+    views := []
+    resState := .live
+    scopeHasDefer := false
+    scopeHasErrDefer := false
+    diverged := false }
 
 def StaticEnv.init : StaticEnv :=
   { curDepth := 1
@@ -602,7 +626,7 @@ def checkRegionFits (src dst : RegTag) : Except CheckErr Unit :=
     else if src.1 > dst.1 then .valInner
     else .valOuterOrEq
   let rootRel : RegionTable.RegionRootRel :=
-    if src.2 = 0 || dst.2 = 0 then .valAmbigDstKnown
+    if src.2 = 0 || dst.2 = 0 then .valAmbig
     else if src.2 = dst.2 then .sameKnown
     else .diffKnown
   match (RegionTable.post depthRel rootRel).2 with
@@ -638,6 +662,64 @@ def exitScopeStatic (outer inner : StaticEnv) : Except CheckErr StaticEnv :=
     | _ => .error .useAfterConsume
   else
     .ok { outer with resState := inner.resState, diverged := false }
+
+def callAnchors (regArgs varArgs : List RegTag) : List RegTag :=
+  regArgs ++ varArgs
+
+def callAllArgs (regArgs varArgs moveArgs : List RegTag) (retDst : Option RegTag) : List RegTag :=
+  regArgs ++ varArgs ++ moveArgs ++ (match retDst with | some d => [d] | none => [])
+
+def checkAllLive (live : List RegTag) : List RegTag → Bool
+  | [] => true
+  | t :: ts => decide (t ∈ live) && checkAllLive live ts
+
+def collectVarPairs (anchors : List RegTag) :
+    List (RegTag × Option Nat) → Option (List (RegTag × RegTag))
+  | [] => some []
+  | (_v, none) :: rest => collectVarPairs anchors rest
+  | (v, some k) :: rest =>
+    match anchors[k]?, collectVarPairs anchors rest with
+    | some a, some ps => some ((a, v) :: (v, a) :: ps)
+    | _, _ => none
+
+def collectMovePairs (anchors : List RegTag) :
+    List (RegTag × Option Nat) → Option (List (RegTag × RegTag))
+  | [] => some []
+  | (_m, none) :: rest => collectMovePairs anchors rest
+  | (m, some k) :: rest =>
+    match anchors[k]?, collectMovePairs anchors rest with
+    | some a, some ps => some ((m, a) :: ps)
+    | _, _ => none
+
+def callTransferPairs (sig : FnSig) (regArgs varArgs moveArgs : List RegTag)
+    (retDst : Option RegTag) : Option (List (RegTag × RegTag)) :=
+  if regArgs.length ≠ sig.regArity || varArgs.length ≠ sig.varBinds.length ||
+      moveArgs.length ≠ sig.moveBinds.length then
+    none
+  else
+    let anchors := callAnchors regArgs varArgs
+    let retPairs? : Option (List (RegTag × RegTag)) :=
+      match retDst with
+      | none => some []
+      | some d =>
+        match sig.retBind with
+        | none => none
+        | some k =>
+          match regArgs[k]? with
+          | none => none
+          | some a => some [(a, d)]
+    match collectVarPairs anchors (varArgs.zip sig.varBinds),
+          collectMovePairs anchors (moveArgs.zip sig.moveBinds),
+          retPairs? with
+    | some vp, some mp, some rp => some (vp ++ mp ++ rp)
+    | _, _, _ => none
+
+def checkTransferPairs : List (RegTag × RegTag) → Except CheckErr Unit
+  | [] => .ok ()
+  | (s, d) :: ps =>
+    match checkRegionFits s d with
+    | .error e => .error e
+    | .ok () => checkTransferPairs ps
 
 def rootActive (regs : List RegTag) (root : Nat) : Bool :=
   regs.any (fun reg => reg.2 == root)
@@ -728,6 +810,24 @@ def check (Γ : StaticEnv) (s : Stmt) : Except CheckErr StaticEnv :=
         match checkRegionFits src dst with
         | .error e => .error e
         | .ok () => .ok Γ
+    | .callFn sig body regArgs varArgs moveArgs retDst =>
+      if !checkAllLive Γ.liveRegs (callAllArgs regArgs varArgs moveArgs retDst) then
+        .error .outOfScopePlace
+      else
+        match callTransferPairs sig regArgs varArgs moveArgs retDst with
+        | none => .error .regionEscape
+        | some pairs =>
+          match checkTransferPairs pairs with
+          | .error e => .error e
+          | .ok () =>
+            match check (StaticEnv.initForSig sig) body with
+            | .error e => .error e
+            | .ok Γc =>
+              if Γc.diverged then .ok Γ
+              else
+                match stepResource Γc .normalExit with
+                | .error e => .error e
+                | .ok _ => .ok Γ
     | .useRes =>
       match stepResource Γ .use with
       | .error e => .error e
@@ -817,6 +917,8 @@ structure RuntimeState where
   curDepth : Nat
   nextRoot : Nat
   liveRegs : List RegTag
+  paramRegs : List RegTag
+  retReg : RegTag
   stored : List (RegTag × RegTag)
   placeGen : Place → Nat
   views : List (List (Place × Nat))
@@ -825,10 +927,28 @@ structure RuntimeState where
   frames : List CleanupFrame
   trace : List Int
 
+def RuntimeState.initForSig (sig : FnSig) : RuntimeState :=
+  let total := sig.regArity + sig.varBinds.length + sig.moveBinds.length
+  let pRegs := paramRegsForSig sig
+  { curDepth := 1
+    nextRoot := total + 1
+    liveRegs := pRegs
+    paramRegs := pRegs
+    retReg := retRegForSig sig
+    stored := []
+    placeGen := fun _ => 0
+    views := [[]]
+    locked := []
+    resAlive := true
+    frames := [{ defers := 0, errDefers := 0 }]
+    trace := [] }
+
 def RuntimeState.init : RuntimeState :=
   { curDepth := 1
     nextRoot := 3
     liveRegs := [(1, 1), (1, 2)]
+    paramRegs := [(1, 1), (1, 2)]
+    retReg := (1, 1)
     stored := []
     placeGen := fun _ => 0
     views := [[]]
@@ -903,7 +1023,7 @@ def pruneDeadSlots (live : List RegTag) (slots : List (RegTag × RegTag)) : List
   slots.filter (fun e => decide (e.2 ∈ live))
 
 def exitFrameRuntime (σ : RuntimeState) (newDepth newNextRoot : Nat)
-    (newLiveRegs : List RegTag) (newLocked : List Place) : Outcome :=
+    (newLiveRegs newParamRegs : List RegTag) (newRetReg : RegTag) (newLocked : List Place) : Outcome :=
   match σ.frames with
   | [] => .fault .doubleResourceClose
   | f :: rest =>
@@ -917,6 +1037,8 @@ def exitFrameRuntime (σ : RuntimeState) (newDepth newNextRoot : Nat)
           curDepth := newDepth
           nextRoot := newNextRoot
           liveRegs := newLiveRegs
+          paramRegs := newParamRegs
+          retReg := newRetReg
           stored := pruneDeadSlots newLiveRegs σ.stored
           views := σ.views.tail
           locked := newLocked
@@ -925,9 +1047,8 @@ def exitFrameRuntime (σ : RuntimeState) (newDepth newNextRoot : Nat)
           trace := tr' }
 
 def exitFunctionNormal (val : RegTag) (σ : RuntimeState) : Outcome :=
-  let paramRegs : List RegTag := [(1, 1), (1, 2)]
-  if val ≠ (1, 1) then .fault .regionEscape
-  else if !survivingSlotsSafe paramRegs σ.stored then .fault .regionEscape
+  if val ≠ σ.retReg then .fault .regionEscape
+  else if !survivingSlotsSafe σ.paramRegs σ.stored then .fault .regionEscape
   else
     match runCloses (sumDefers σ.frames) σ.resAlive σ.trace with
     | .error flt => .fault flt
@@ -936,8 +1057,7 @@ def exitFunctionNormal (val : RegTag) (σ : RuntimeState) : Outcome :=
       else .returned { σ with resAlive := false, trace := tr' ++ [0] }
 
 def exitFunctionError (σ : RuntimeState) : Outcome :=
-  let paramRegs : List RegTag := [(1, 1), (1, 2)]
-  if !survivingSlotsSafe paramRegs σ.stored then .fault .regionEscape
+  if !survivingSlotsSafe σ.paramRegs σ.stored then .fault .regionEscape
   else
     match runCloses (sumDefers σ.frames) σ.resAlive σ.trace with
     | .error flt => .fault flt
@@ -957,10 +1077,16 @@ def evalLoop (runTurn : RuntimeState → Outcome) : Nat → RuntimeState → Out
       frames := { defers := 0, errDefers := 0 } :: st.frames }
     match runTurn stIn with
     | .ok st1 =>
-      match exitFrameRuntime st1 st.curDepth st.nextRoot st.liveRegs st.locked with
+      match exitFrameRuntime st1 st.curDepth st.nextRoot st.liveRegs st.paramRegs st.retReg st.locked with
       | .ok st2 => evalLoop runTurn n st2
       | other => other
     | other => other
+
+def transferPairsSafe (live : List RegTag) : List (RegTag × RegTag) → Bool
+  | [] => true
+  | (s, d) :: ps =>
+    decide (s ∈ live) && decide (d ∈ live) && decide (s.2 = d.2) && decide (s.1 ≤ d.1) &&
+      transferPairsSafe live ps
 
 def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
   | .skip => .ok σ
@@ -973,7 +1099,7 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
       views := [] :: σ.views
       frames := { defers := 0, errDefers := 0 } :: σ.frames }
     match eval flag σIn body with
-    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.paramRegs σ.retReg σ.locked
     | other => other
   | .regionChild parentRoot body =>
     let newReg : RegTag := (σ.curDepth + 1, parentRoot)
@@ -983,7 +1109,7 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
       views := [] :: σ.views
       frames := { defers := 0, errDefers := 0 } :: σ.frames }
     match eval flag σIn body with
-    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.paramRegs σ.retReg σ.locked
     | other => other
   | .regionFresh body =>
     let newReg : RegTag := (σ.curDepth + 1, σ.nextRoot)
@@ -994,7 +1120,7 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
       views := [] :: σ.views
       frames := { defers := 0, errDefers := 0 } :: σ.frames }
     match eval flag σIn body with
-    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.paramRegs σ.retReg σ.locked
     | other => other
   | .withMut p body =>
     if p.regTag ∉ σ.liveRegs then .fault .useAfterFree
@@ -1005,7 +1131,7 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
         locked := p :: σ.locked
         frames := { defers := 0, errDefers := 0 } :: σ.frames }
       match eval flag σIn body with
-      | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
+      | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.paramRegs σ.retReg σ.locked
       | other => other
   | .takeView p =>
     if p.regTag ∉ σ.liveRegs then .fault .useAfterFree
@@ -1040,6 +1166,23 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
   | .storeReg src dst =>
     if src ∉ σ.liveRegs || dst ∉ σ.liveRegs then .fault .useAfterFree
     else .ok { σ with stored := (src, dst) :: σ.stored }
+  | .callFn sig body regArgs varArgs moveArgs retDst =>
+    if !checkAllLive σ.liveRegs (callAllArgs regArgs varArgs moveArgs retDst) then
+      .fault .useAfterFree
+    else
+      match callTransferPairs sig regArgs varArgs moveArgs retDst with
+      | none => .fault .regionEscape
+      | some pairs =>
+        if !transferPairsSafe σ.liveRegs pairs then .fault .regionEscape
+        else
+          match eval flag (RuntimeState.initForSig sig) body with
+          | .fault flt => .fault flt
+          | .returned _ => .ok { σ with stored := pairs ++ σ.stored }
+          | .errored _ => .ok { σ with stored := pairs ++ σ.stored }
+          | .ok σc =>
+            match exitFunctionNormal σc.retReg σc with
+            | .fault flt => .fault flt
+            | _ => .ok { σ with stored := pairs ++ σ.stored }
   | .useRes =>
     if σ.resAlive then .ok { σ with trace := σ.trace ++ [1] }
     else .fault .useAfterFree
@@ -1061,7 +1204,7 @@ def eval (flag : Nat) (σ : RuntimeState) : Stmt → Outcome
       frames := { defers := 0, errDefers := 0 } :: σ.frames }
     let res := if bitSet flag b then eval flag σIn t else eval flag σIn e
     match res with
-    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked
+    | .ok σ1 => exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.paramRegs σ.retReg σ.locked
     | other => other
   | .loop iters body =>
     evalLoop (fun st => eval flag st body) iters σ
@@ -1101,9 +1244,9 @@ def RegionsInv (Γ : StaticEnv) (σ : RuntimeState) : Prop :=
   σ.curDepth = Γ.curDepth ∧
   σ.nextRoot = Γ.nextRoot ∧
   σ.liveRegs = Γ.liveRegs ∧
-  Γ.retReg = (1, 1) ∧
-  (1, 1) ∈ Γ.liveRegs ∧
-  (1, 2) ∈ Γ.liveRegs ∧
+  σ.retReg = Γ.retReg ∧
+  (1 ≤ Γ.nextRoot ∧ ∀ reg, reg ∈ σ.paramRegs → reg.1 = 1 ∧ 1 ≤ reg.2 ∧ reg ∈ Γ.liveRegs) ∧
+  (Γ.retReg = (0, 0) ∨ (Γ.retReg.1 = 1 ∧ 1 ≤ Γ.retReg.2 ∧ Γ.retReg ∈ Γ.liveRegs)) ∧
   (∀ reg, reg ∈ Γ.liveRegs → 1 ≤ reg.1 ∧ reg.1 ≤ Γ.curDepth ∧ 1 ≤ reg.2 ∧ reg.2 < Γ.nextRoot) ∧
   (∀ src dst, (src, dst) ∈ σ.stored → src ∈ σ.liveRegs ∧ dst ∈ σ.liveRegs ∧ src.2 = dst.2 ∧ src.1 ≤ dst.1)
 
@@ -1253,33 +1396,30 @@ theorem bumpGenOverlap_pres {Γ : StaticEnv} {gen : Place → Nat} {p : Place}
 
 theorem survivingSlotsSafe_paramRegs {Γ : StaticEnv} {σ : RuntimeState}
     (hRegs : RegionsInv Γ σ) :
-    survivingSlotsSafe [(1, 1), (1, 2)] σ.stored = true := by
-  rcases hRegs with ⟨_, _, hLiveEq, _, _, _, hBounds, hStored⟩
+    survivingSlotsSafe σ.paramRegs σ.stored = true := by
+  rcases hRegs with ⟨_, _, hLiveEq, _, ⟨_, hParams⟩, _, hBounds, hStored⟩
   simp only [survivingSlotsSafe, List.all_eq_true]
   intro e he
   rcases e with ⟨src, dst⟩
   rcases hStored src dst he with ⟨hSrcLive, _, hRootEq, hDepthLe⟩
   rw [hLiveEq] at hSrcLive
   have hSrcB := hBounds src hSrcLive
-  by_cases hDstMem : dst ∈ ([(1, 1), (1, 2)] : List RegTag)
+  by_cases hDstMem : dst ∈ σ.paramRegs
   · simp only [hDstMem, decide_true, ↓reduceIte, decide_eq_true_eq]
-    simp only [List.mem_cons, List.not_mem_nil, or_false] at hDstMem ⊢
-    rcases hDstMem with rfl | rfl
-    · left
-      rcases src with ⟨sd, sr⟩
-      simp only at hSrcB hRootEq hDepthLe
-      have : sd = 1 := by omega
+    have hDstP := hParams dst hDstMem
+    rcases src with ⟨sd, sr⟩
+    rcases dst with ⟨dd, dr⟩
+    simp only at hSrcB hDstP hRootEq hDepthLe
+    have hEq : (sd, sr) = (dd, dr) := by
+      have : sd = dd := by omega
       subst this; subst hRootEq; rfl
-    · right
-      rcases src with ⟨sd, sr⟩
-      simp only at hSrcB hRootEq hDepthLe
-      have : sd = 1 := by omega
-      subst this; subst hRootEq; rfl
+    rw [hEq]
+    exact hDstMem
   · simp [hDstMem]
 
 theorem exitFunctionNormal_safe {Γ : StaticEnv} {σ : RuntimeState} {val : RegTag}
     (hRel : Rel Γ σ)
-    (hVal : val = (1, 1))
+    (hVal : val = σ.retReg)
     (hExit : (ResourceTable.post Γ.resState .normalExit).2 = .allowed) :
     ∃ σ', exitFunctionNormal val σ = .returned σ' := by
   have hHandled := ResourceTable.normal_exit_requires_handled Γ.resState hExit
@@ -1371,11 +1511,12 @@ theorem pushRegion_rel {Γ : StaticEnv} {σ : RuntimeState}
       liveRegs := (σ.curDepth + 1, newRoot) :: σ.liveRegs
       views := [] :: σ.views
       frames := { defers := 0, errDefers := 0 } :: σ.frames } := by
-  rcases hRel.regsOk with ⟨hD, hNR, hLR, hRR, h11, h12, hB, hSt⟩
+  rcases hRel.regsOk with ⟨hD, hNR, hLR, hRR, ⟨hNRPos, hParams⟩, hRetInfo, hB, hSt⟩
   dsimp only
   refine ⟨?_, hRel.lockedSub, ?_, ?_, rfl⟩
   · refine ⟨by simp [hD], by simp [hNR], by simp [hD, hLR], hRR,
-      List.mem_cons_of_mem _ h11, List.mem_cons_of_mem _ h12, ?_, ?_⟩
+      ⟨by dsimp; omega, fun reg hr => let ⟨a, b, c⟩ := hParams reg hr; ⟨a, b, List.mem_cons_of_mem _ c⟩⟩,
+      hRetInfo.elim Or.inl (fun ⟨a, b, c⟩ => Or.inr ⟨a, b, List.mem_cons_of_mem _ c⟩), ?_, ?_⟩
     · intro reg hreg
       simp only [List.mem_cons] at hreg
       rcases hreg with rfl | hOld
@@ -1440,7 +1581,7 @@ theorem exitScope_safe
     (hFramesTail : σInnerOut.frames.tail = σOuter.frames)
     (hGenPres : ∀ p, (p ∈ ΓOuter.frozen ∨ p.isMut = false) → σInnerOut.placeGen p = σOuter.placeGen p) :
     SafeOutcome ΓOuter ΓFinal σOuter
-      (exitFrameRuntime σInnerOut σOuter.curDepth σOuter.nextRoot σOuter.liveRegs σOuter.locked) := by
+      (exitFrameRuntime σInnerOut σOuter.curDepth σOuter.nextRoot σOuter.liveRegs σOuter.paramRegs σOuter.retReg σOuter.locked) := by
   have hInnerDiv : ΓInnerOut.diverged = false := hInnerRel.notDiverged
   cases hFrames : σInnerOut.frames with
   | nil => exact absurd hFrames hInnerRel.resOk.1
@@ -1704,6 +1845,26 @@ theorem check_preserves_regs (s : Stmt) :
     · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
     · dsimp at h; split at h; · cases h
       · cases hF : checkRegionFits src dst <;> simp [hF] at h; subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+  | callFn sig body regArgs varArgs moveArgs retDst _ =>
+    intro Γ Γ' h; unfold check at h; split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+    · dsimp at h; split at h; · cases h
+      · cases hTP : callTransferPairs sig regArgs varArgs moveArgs retDst with
+        | none => simp [hTP] at h
+        | some pairs =>
+          simp only [hTP] at h
+          cases hCT : checkTransferPairs pairs with
+          | error _ => simp [hCT] at h
+          | ok u =>
+            cases u; simp only [hCT] at h
+            cases hC : check (StaticEnv.initForSig sig) body with
+            | error _ => simp [hC] at h
+            | ok Γc =>
+              simp only [hC] at h
+              split at h
+              · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
+              · cases hS : stepResource Γc .normalExit <;> simp [hS] at h
+                subst h; exact ⟨rfl, rfl, rfl, rfl⟩
   | useRes =>
     intro Γ Γ' h; unfold check at h; split at h
     · cases h; exact ⟨rfl, rfl, rfl, rfl⟩
@@ -1788,6 +1949,219 @@ theorem check_preserves_regs (s : Stmt) :
       · cases hF : checkRegionFits val Γ.retReg <;> simp [hF] at h
         cases hS : stepResource Γ .normalExit <;> simp [hS] at h
         subst h; exact ⟨rfl, rfl, rfl, rfl⟩
+
+/-! ### Interprocedural call lemmas -/
+
+theorem checkAllLive_mem {live xs : List RegTag}
+    (hAll : checkAllLive live xs = true) : ∀ t, t ∈ xs → t ∈ live := by
+  induction xs with
+  | nil => intro t ht; cases ht
+  | cons x xs ih =>
+    simp only [checkAllLive, Bool.and_eq_true, decide_eq_true_eq] at hAll
+    intro t ht
+    simp only [List.mem_cons] at ht
+    rcases ht with rfl | hrest
+    · exact hAll.1
+    · exact ih hAll.2 t hrest
+
+theorem collectVarPairs_mem {anchors : List RegTag} {zs : List (RegTag × Option Nat)}
+    {ps : List (RegTag × RegTag)}
+    (h : collectVarPairs anchors zs = some ps) :
+    ∀ s d, (s, d) ∈ ps →
+      (s ∈ anchors ∨ ∃ ob, (s, ob) ∈ zs) ∧ (d ∈ anchors ∨ ∃ ob, (d, ob) ∈ zs) := by
+  induction zs generalizing ps with
+  | nil =>
+    simp [collectVarPairs] at h; subst h; intro s d hmem; cases hmem
+  | cons hd tl ih =>
+    rcases hd with ⟨v, ob⟩
+    cases ob with
+    | none =>
+      simp only [collectVarPairs] at h
+      intro s d hmem
+      rcases ih h s d hmem with ⟨hs, hd'⟩
+      exact ⟨hs.elim Or.inl (fun ⟨o, ho⟩ => Or.inr ⟨o, List.mem_cons_of_mem _ ho⟩),
+             hd'.elim Or.inl (fun ⟨o, ho⟩ => Or.inr ⟨o, List.mem_cons_of_mem _ ho⟩)⟩
+    | some k =>
+      simp only [collectVarPairs] at h
+      cases ha : anchors[k]? with
+      | none => simp [ha] at h
+      | some a =>
+        cases hr : collectVarPairs anchors tl with
+        | none => simp [ha, hr] at h
+        | some rest =>
+          simp only [ha, hr, Option.some.injEq] at h
+          subst h
+          have haMem : a ∈ anchors := List.mem_of_getElem? ha
+          intro s d hmem
+          simp only [List.mem_cons, Prod.mk.injEq] at hmem
+          rcases hmem with ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | htl
+          · exact ⟨Or.inl haMem, Or.inr ⟨some k, List.mem_cons_self⟩⟩
+          · exact ⟨Or.inr ⟨some k, List.mem_cons_self⟩, Or.inl haMem⟩
+          · rcases ih hr s d htl with ⟨hs, hd'⟩
+            exact ⟨hs.elim Or.inl (fun ⟨o, ho⟩ => Or.inr ⟨o, List.mem_cons_of_mem _ ho⟩),
+                   hd'.elim Or.inl (fun ⟨o, ho⟩ => Or.inr ⟨o, List.mem_cons_of_mem _ ho⟩)⟩
+
+theorem collectMovePairs_mem {anchors : List RegTag} {zs : List (RegTag × Option Nat)}
+    {ps : List (RegTag × RegTag)}
+    (h : collectMovePairs anchors zs = some ps) :
+    ∀ s d, (s, d) ∈ ps → (∃ ob, (s, ob) ∈ zs) ∧ d ∈ anchors := by
+  induction zs generalizing ps with
+  | nil =>
+    simp [collectMovePairs] at h; subst h; intro s d hmem; cases hmem
+  | cons hd tl ih =>
+    rcases hd with ⟨m, ob⟩
+    cases ob with
+    | none =>
+      simp only [collectMovePairs] at h
+      intro s d hmem
+      rcases ih h s d hmem with ⟨⟨o, ho⟩, hd'⟩
+      exact ⟨⟨o, List.mem_cons_of_mem _ ho⟩, hd'⟩
+    | some k =>
+      simp only [collectMovePairs] at h
+      cases ha : anchors[k]? with
+      | none => simp [ha] at h
+      | some a =>
+        cases hr : collectMovePairs anchors tl with
+        | none => simp [ha, hr] at h
+        | some rest =>
+          simp only [ha, hr, Option.some.injEq] at h
+          subst h
+          have haMem : a ∈ anchors := List.mem_of_getElem? ha
+          intro s d hmem
+          simp only [List.mem_cons, Prod.mk.injEq] at hmem
+          rcases hmem with ⟨rfl, rfl⟩ | htl
+          · exact ⟨⟨some k, List.mem_cons_self⟩, haMem⟩
+          · rcases ih hr s d htl with ⟨⟨o, ho⟩, hd'⟩
+            exact ⟨⟨o, List.mem_cons_of_mem _ ho⟩, hd'⟩
+
+theorem callTransferPairs_mem {sig : FnSig} {regArgs varArgs moveArgs : List RegTag}
+    {retDst : Option RegTag} {pairs : List (RegTag × RegTag)}
+    (h : callTransferPairs sig regArgs varArgs moveArgs retDst = some pairs) :
+    ∀ s d, (s, d) ∈ pairs →
+      s ∈ callAllArgs regArgs varArgs moveArgs retDst ∧
+      d ∈ callAllArgs regArgs varArgs moveArgs retDst := by
+  unfold callTransferPairs at h
+  split at h
+  · cases h
+  · dsimp only at h
+    cases hvp : collectVarPairs (callAnchors regArgs varArgs) (varArgs.zip sig.varBinds) with
+    | none => simp [hvp] at h
+    | some vp =>
+      cases hmp : collectMovePairs (callAnchors regArgs varArgs) (moveArgs.zip sig.moveBinds) with
+      | none => simp [hvp, hmp] at h
+      | some mp =>
+        have hAncSub : ∀ t, t ∈ callAnchors regArgs varArgs →
+            t ∈ callAllArgs regArgs varArgs moveArgs retDst := by
+          intro t ht
+          simp only [callAllArgs, callAnchors, List.mem_append] at ht ⊢
+          exact Or.inl (Or.inl ht)
+        have hVarSub : ∀ t ob, (t, ob) ∈ varArgs.zip sig.varBinds →
+            t ∈ callAllArgs regArgs varArgs moveArgs retDst := by
+          intro t ob hmem
+          have ht : t ∈ varArgs := (List.of_mem_zip hmem).1
+          simp only [callAllArgs, List.mem_append]
+          exact Or.inl (Or.inl (Or.inr ht))
+        have hMoveSub : ∀ t ob, (t, ob) ∈ moveArgs.zip sig.moveBinds →
+            t ∈ callAllArgs regArgs varArgs moveArgs retDst := by
+          intro t ob hmem
+          have ht : t ∈ moveArgs := (List.of_mem_zip hmem).1
+          simp only [callAllArgs, List.mem_append]
+          exact Or.inl (Or.inr ht)
+        cases retDst with
+        | none =>
+          simp only [hvp, hmp, Option.some.injEq] at h
+          subst h
+          intro s d hmem
+          simp only [List.append_nil, List.mem_append] at hmem
+          rcases hmem with hInVp | hInMp
+          · rcases collectVarPairs_mem hvp s d hInVp with ⟨hs, hd⟩
+            exact ⟨hs.elim (hAncSub s) (fun ⟨o, ho⟩ => hVarSub s o ho),
+                   hd.elim (hAncSub d) (fun ⟨o, ho⟩ => hVarSub d o ho)⟩
+          · rcases collectMovePairs_mem hmp s d hInMp with ⟨⟨o, ho⟩, hd⟩
+            exact ⟨hMoveSub s o ho, hAncSub d hd⟩
+        | some d0 =>
+          cases hrb : sig.retBind with
+          | none => simp [hvp, hmp, hrb] at h
+          | some k =>
+            cases hra : regArgs[k]? with
+            | none => simp [hvp, hmp, hrb, hra] at h
+            | some a0 =>
+              simp only [hvp, hmp, hrb, hra, Option.some.injEq] at h
+              subst h
+              have ha0Mem : a0 ∈ regArgs := List.mem_of_getElem? hra
+              intro s d hmem
+              simp only [List.mem_append, List.mem_singleton, Prod.mk.injEq] at hmem
+              rcases hmem with (hInVp | hInMp) | ⟨rfl, rfl⟩
+              · rcases collectVarPairs_mem hvp s d hInVp with ⟨hs, hd⟩
+                exact ⟨hs.elim (hAncSub s) (fun ⟨o, ho⟩ => hVarSub s o ho),
+                       hd.elim (hAncSub d) (fun ⟨o, ho⟩ => hVarSub d o ho)⟩
+              · rcases collectMovePairs_mem hmp s d hInMp with ⟨⟨o, ho⟩, hd⟩
+                exact ⟨hMoveSub s o ho, hAncSub d hd⟩
+              · refine ⟨?_, ?_⟩
+                · simp only [callAllArgs, List.mem_append]; exact Or.inl (Or.inl (Or.inl ha0Mem))
+                · simp only [callAllArgs, List.mem_append, List.mem_singleton]; exact Or.inr trivial
+
+theorem checkTransferPairs_ok {pairs : List (RegTag × RegTag)}
+    (h : checkTransferPairs pairs = .ok ()) :
+    ∀ s d, (s, d) ∈ pairs → checkRegionFits s d = .ok () := by
+  induction pairs with
+  | nil => intro s d hmem; cases hmem
+  | cons hd tl ih =>
+    rcases hd with ⟨s0, d0⟩
+    simp only [checkTransferPairs] at h
+    cases hFit : checkRegionFits s0 d0 with
+    | error e => simp [hFit] at h
+    | ok u =>
+      cases u
+      simp only [hFit] at h
+      intro s d hmem
+      simp only [List.mem_cons, Prod.mk.injEq] at hmem
+      rcases hmem with ⟨rfl, rfl⟩ | htl
+      · exact hFit
+      · exact ih h s d htl
+
+theorem transferPairsSafe_of_forall {live : List RegTag} {pairs : List (RegTag × RegTag)}
+    (h : ∀ s d, (s, d) ∈ pairs → s ∈ live ∧ d ∈ live ∧ s.2 = d.2 ∧ s.1 ≤ d.1) :
+    transferPairsSafe live pairs = true := by
+  induction pairs with
+  | nil => rfl
+  | cons hd tl ih =>
+    rcases hd with ⟨s0, d0⟩
+    rcases h s0 d0 List.mem_cons_self with ⟨h1, h2, h3, h4⟩
+    simp only [transferPairsSafe, Bool.and_eq_true, decide_eq_true_eq]
+    exact ⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, ih (fun s d hm => h s d (List.mem_cons_of_mem _ hm))⟩
+
+theorem initForSig_rel (sig : FnSig) :
+    Rel (StaticEnv.initForSig sig) (RuntimeState.initForSig sig) := by
+  refine ⟨?_, fun _ h => h, ?_, ?_, rfl⟩
+  · refine ⟨rfl, rfl, rfl, rfl, ⟨by simp [StaticEnv.initForSig], ?_⟩, ?_, ?_, by simp [RuntimeState.initForSig]⟩
+    · intro reg hreg
+      simp only [RuntimeState.initForSig, paramRegsForSig, List.mem_map, List.mem_range] at hreg
+      rcases hreg with ⟨i, hi, rfl⟩
+      refine ⟨rfl, by omega, ?_⟩
+      simp only [StaticEnv.initForSig, paramRegsForSig, List.mem_map, List.mem_range]
+      exact ⟨i, hi, rfl⟩
+    · unfold StaticEnv.initForSig retRegForSig
+      cases hrb : sig.retBind with
+      | none => exact Or.inl rfl
+      | some k =>
+        by_cases hk : k < sig.regArity
+        · simp only [hk, ↓reduceIte]
+          right
+          refine ⟨trivial, by omega, ?_⟩
+          simp only [paramRegsForSig, List.mem_map, List.mem_range]
+          exact ⟨k, by omega, rfl⟩
+        · simp only [hk, ↓reduceIte]
+          exact Or.inl trivial
+    · intro reg hreg
+      simp only [StaticEnv.initForSig, paramRegsForSig, List.mem_map, List.mem_range] at hreg ⊢
+      rcases hreg with ⟨i, hi, rfl⟩
+      exact ⟨by omega, by omega, by omega, by omega⟩
+  · intro p hp; simp [StaticEnv.initForSig] at hp
+  · refine ⟨by simp [RuntimeState.initForSig], by simp [StaticEnv.initForSig],
+      by simp [RuntimeState.initForSig, topDefers], by simp [StaticEnv.initForSig],
+      by simp [RuntimeState.initForSig, topErrDefers], ?_⟩
+    simp [StaticEnv.initForSig, RuntimeState.initForSig, sumDefers, sumErrDefers]
 
 /-! ### Main soundness theorem -/
 
@@ -1922,8 +2296,8 @@ theorem check_sound (flag : Nat) (s : Stmt) :
     | ok Γ1 =>
       simp only [ΓIn, h1] at hOk
       have hRootB : 1 ≤ Γ.nextRoot ∧ Γ.nextRoot < Γ.nextRoot + 1 := by
-        have h11 := hRel.regsOk.2.2.2.2.2.2.1 (1, 1) hRel.regsOk.2.2.2.2.1
-        exact ⟨by omega, by omega⟩
+        have hNRPos := hRel.regsOk.2.2.2.2.1.1
+        exact ⟨hNRPos, by omega⟩
       have hRelIn : Rel ΓIn { σ with
           curDepth := σ.curDepth + 1
           nextRoot := σ.nextRoot + 1
@@ -2186,6 +2560,76 @@ theorem check_sound (flag : Nat) (s : Stmt) :
         rcases hMem with ⟨rfl, rfl⟩ | hOld
         · exact ⟨hSrcRun, hDstRun, hEq, hLe⟩
         · exact hSt s0 d0 hOld
+  | callFn sig body regArgs varArgs moveArgs retDst ih =>
+    intro Γ Γ' σ hRel hOk
+    simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
+    cases hLive : checkAllLive Γ.liveRegs (callAllArgs regArgs varArgs moveArgs retDst) with
+    | false => simp [hLive] at hOk
+    | true =>
+      simp only [hLive, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hOk
+      cases hTP : callTransferPairs sig regArgs varArgs moveArgs retDst with
+      | none => simp [hTP] at hOk
+      | some pairs =>
+        simp only [hTP] at hOk
+        cases hCT : checkTransferPairs pairs with
+        | error e => simp [hCT] at hOk
+        | ok u =>
+          cases u
+          simp only [hCT] at hOk
+          cases hCallee : check (StaticEnv.initForSig sig) body with
+          | error e => simp [hCallee] at hOk
+          | ok Γc =>
+            simp only [hCallee] at hOk
+            have hAllLive := checkAllLive_mem hLive
+            have hPairMem := callTransferPairs_mem hTP
+            have hPairFits := checkTransferPairs_ok hCT
+            have hPairsGood : ∀ s d, (s, d) ∈ pairs →
+                s ∈ σ.liveRegs ∧ d ∈ σ.liveRegs ∧ s.2 = d.2 ∧ s.1 ≤ d.1 := by
+              intro s d hsd
+              rcases hPairMem s d hsd with ⟨hsA, hdA⟩
+              have hsIn : s ∈ Γ.liveRegs := hAllLive s hsA
+              have hdIn : d ∈ Γ.liveRegs := hAllLive d hdA
+              have hsB := hRel.regsOk.2.2.2.2.2.2.1 s hsIn
+              have hdB := hRel.regsOk.2.2.2.2.2.2.1 d hdIn
+              rcases checkRegionFits_ok ⟨hsB.1, hsB.2.2.1⟩ ⟨hdB.1, hdB.2.2.1⟩ (hPairFits s d hsd) with ⟨hLe, hEq⟩
+              exact ⟨by rw [hRel.regsOk.2.2.1]; exact hsIn, by rw [hRel.regsOk.2.2.1]; exact hdIn, hEq, hLe⟩
+            have hLiveRun : checkAllLive σ.liveRegs (callAllArgs regArgs varArgs moveArgs retDst) = true := by
+              rw [hRel.regsOk.2.2.1]; exact hLive
+            have hSafePairs : transferPairsSafe σ.liveRegs pairs = true :=
+              transferPairsSafe_of_forall hPairsGood
+            have hPostRel : SafeOutcome Γ Γ σ (.ok { σ with stored := pairs ++ σ.stored }) := by
+              unfold SafeOutcome; dsimp
+              rcases hRel.regsOk with ⟨hD, hNR, hLR, hRR, h11, h12, hB, hSt⟩
+              refine ⟨hRel.notDiverged, ?_, fun _ h => h, fun _ _ => rfl, rfl, rfl⟩
+              refine ⟨⟨hD, hNR, hLR, hRR, h11, h12, hB, ?_⟩, hRel.lockedSub, hRel.viewsOk, hRel.resOk, hRel.notDiverged⟩
+              intro s0 d0 hm
+              simp only [List.mem_append] at hm
+              exact hm.elim (hPairsGood s0 d0) (hSt s0 d0)
+            have hCalleeSafe := ih (initForSig_rel sig) hCallee
+            have hΓEq : Γ' = Γ := by
+              split at hOk
+              · cases hOk; rfl
+              · cases hStep : stepResource Γc .normalExit <;> simp [hStep] at hOk
+                exact hOk.symm
+            subst hΓEq
+            rw [eval]
+            simp only [hLiveRun, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hTP, hSafePairs]
+            cases hEvC : eval flag (RuntimeState.initForSig sig) body with
+            | fault flt => simp [hEvC, SafeOutcome] at hCalleeSafe
+            | returned _ => exact hPostRel
+            | errored _ => exact hPostRel
+            | ok σc =>
+              simp only [hEvC, SafeOutcome] at hCalleeSafe
+              rcases hCalleeSafe with ⟨hDivC, hRelC, _, _, _, _⟩
+              simp only [hDivC, Bool.false_eq_true, ↓reduceIte] at hOk
+              cases hStep : stepResource Γc .normalExit with
+              | error e => simp [hStep] at hOk
+              | ok _ =>
+                rcases stepResource_ok hStep with ⟨hAllow, _⟩
+                rcases exitFunctionNormal_safe hRelC rfl hAllow with ⟨σr, hRet⟩
+                dsimp only
+                rw [hRet]
+                exact hPostRel
   | useRes =>
     intro Γ Γ' σ hRel hOk
     simp only [check, hRel.notDiverged, Bool.false_eq_true, ↓reduceIte] at hOk
@@ -2374,7 +2818,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
                 have hFresh : ∀ reg, reg ∈ Γe0.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
                   intro reg hIn hOut; rw [hRegsE.2.2.1] at hIn; exact absurd hIn hOut
                 have hEx := exitScope_safe hRel hRel1 hE hFresh hVT1 hFT1 hGen1
-                cases hExE : exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked with
+                cases hExE : exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.paramRegs σ.retReg σ.locked with
                 | fault f => simp [hExE, SafeOutcome] at hEx
                 | returned σr => simp [hExE, SafeOutcome]
                 | errored σe => simp [hExE, SafeOutcome]
@@ -2413,7 +2857,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
                 have hFresh : ∀ reg, reg ∈ Γt0.liveRegs → reg ∉ Γ.liveRegs → reg.1 > Γ.curDepth := by
                   intro reg hIn hOut; rw [hRegsT.2.2.1] at hIn; exact absurd hIn hOut
                 have hEx := exitScope_safe hRel hRel1 hT hFresh hVT1 hFT1 hGen1
-                cases hExT : exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.locked with
+                cases hExT : exitFrameRuntime σ1 σ.curDepth σ.nextRoot σ.liveRegs σ.paramRegs σ.retReg σ.locked with
                 | fault f => simp [hExT, SafeOutcome] at hEx
                 | returned σr => simp [hExT, SafeOutcome]
                 | errored σe => simp [hExT, SafeOutcome]
@@ -2499,7 +2943,7 @@ theorem check_sound (flag : Nat) (s : Stmt) :
                 simp only [hEvB, SafeOutcome] at hSafeB
                 rcases hSafeB with ⟨_, hRel1, _, hGen1, hVT1, hFT1⟩
                 have hEx := exitScope_safe hR hRel1 hB hFresh hVT1 hFT1 hGen1
-                cases hExB : exitFrameRuntime st1 st.curDepth st.nextRoot st.liveRegs st.locked with
+                cases hExB : exitFrameRuntime st1 st.curDepth st.nextRoot st.liveRegs st.paramRegs st.retReg st.locked with
                 | fault f => simp [hExB, SafeOutcome] at hEx
                 | returned σr => simp [hExB, SafeOutcome]
                 | errored σe => simp [hExB, SafeOutcome]
@@ -2540,23 +2984,30 @@ theorem check_sound (flag : Nat) (s : Stmt) :
         | ok _ =>
           rcases stepResource_ok hStep with ⟨hAllow, _⟩
           have hValB := hRel.regsOk.2.2.2.2.2.2.1 val hValIn
-          have hRetEq : Γ.retReg = (1, 1) := hRel.regsOk.2.2.2.1
-          rw [hRetEq] at hFit
-          rcases checkRegionFits_ok ⟨hValB.1, hValB.2.2.1⟩ ⟨by omega, by omega⟩ hFit with ⟨hLe, hEq⟩
-          have hValIs11 : val = (1, 1) := by
-            rcases val with ⟨vd, vr⟩
-            simp only at hValB hLe hEq
-            have : vd = 1 := by omega
-            subst this; subst hEq; rfl
-          rcases exitFunctionNormal_safe hRel hValIs11 hAllow with ⟨σr, hRet⟩
+          have hRetInfo := hRel.regsOk.2.2.2.2.2.1
+          have hRetEq : σ.retReg = Γ.retReg := hRel.regsOk.2.2.2.1
+          have hValIsRet : val = σ.retReg := by
+            rcases hRetInfo with hZero | ⟨hRd, hRr, _⟩
+            · rw [hZero] at hFit
+              unfold checkRegionFits at hFit
+              have hv1 : val.1 ≠ 0 := by omega
+              have hvPos : 0 < val.1 := by omega
+              simp [hv1, hvPos, RegionTable.post] at hFit
+            · rcases checkRegionFits_ok ⟨hValB.1, hValB.2.2.1⟩ ⟨by omega, hRr⟩ hFit with ⟨hLe, hEq⟩
+              rw [hRetEq]
+              exact Prod.ext (by omega) hEq
+          rcases exitFunctionNormal_safe hRel hValIsRet hAllow with ⟨σr, hRet⟩
           rw [eval, hRet]; simp [SafeOutcome]
 
 theorem init_rel : Rel StaticEnv.init RuntimeState.init := by
   refine ⟨?_, fun _ h => h, ?_, ?_, rfl⟩
-  · refine ⟨rfl, rfl, rfl, rfl, by decide, by decide, ?_, by simp [RuntimeState.init]⟩
-    intro reg hreg
-    simp only [StaticEnv.init, List.mem_cons, List.not_mem_nil, or_false] at hreg
-    rcases hreg with rfl | rfl <;> simp [StaticEnv.init]
+  · refine ⟨rfl, rfl, rfl, rfl, ⟨by decide, ?_⟩, Or.inr ⟨rfl, by decide, by decide⟩, ?_, by simp [RuntimeState.init]⟩
+    · intro reg hreg
+      simp only [RuntimeState.init, List.mem_cons, List.not_mem_nil, or_false] at hreg
+      rcases hreg with rfl | rfl <;> simp [StaticEnv.init]
+    · intro reg hreg
+      simp only [StaticEnv.init, List.mem_cons, List.not_mem_nil, or_false] at hreg
+      rcases hreg with rfl | rfl <;> simp [StaticEnv.init]
   · intro p hp; simp [StaticEnv.init] at hp
   · refine ⟨by simp [RuntimeState.init], by simp [StaticEnv.init], by simp [RuntimeState.init, topDefers],
       by simp [StaticEnv.init], by simp [RuntimeState.init, topErrDefers], ?_⟩
@@ -2589,7 +3040,11 @@ theorem program_sound (s : Stmt) (flag : Nat) {Γ' : StaticEnv}
       | error e => simp [hStep] at hOk
       | ok _ =>
         rcases stepResource_ok hStep with ⟨hAllow, _⟩
-        rcases exitFunctionNormal_safe hRel rfl hAllow with ⟨σr, hRet⟩
+        have hRet11 : (1, 1) = σ.retReg := by
+          have hRR := hRel.regsOk.2.2.2.1
+          have hΓR : Γ.retReg = (1, 1) := (check_preserves_regs s hCheck).2.2.2
+          rw [hRR, hΓR]
+        rcases exitFunctionNormal_safe hRel hRet11 hAllow with ⟨σr, hRet⟩
         intro f h
         dsimp at h
         rw [hRet] at h
@@ -2631,6 +3086,19 @@ def CheckErr.name : CheckErr → String
   | .branchMismatch => "BranchMismatch"
   | .resourceInRegion => "ResourceInRegion"
 
+def optNatTok : Option Nat → String
+  | none => "_"
+  | some k => toString k
+
+def optNatListTok (xs : List (Option Nat)) : String :=
+  if xs.isEmpty then "-" else String.intercalate "," (xs.map optNatTok)
+
+def regTagTok (t : RegTag) : String :=
+  toString t.1 ++ ":" ++ toString t.2
+
+def regTagListTok (xs : List RegTag) : String :=
+  if xs.isEmpty then "-" else String.intercalate "," (xs.map regTagTok)
+
 def Stmt.toTokens : Stmt → List String
   | .skip => []
   | .seq s1 s2 => s1.toTokens ++ s2.toTokens
@@ -2645,6 +3113,18 @@ def Stmt.toTokens : Stmt → List String
   | .callReadMut p1 p2 => ["call_read_mut " ++ p1.token ++ "," ++ p2.token]
   | .storeReg src dst =>
     ["store_reg " ++ toString src.1 ++ " " ++ toString src.2 ++ " " ++ toString dst.1 ++ " " ++ toString dst.2]
+  | .callFn sig body regArgs varArgs moveArgs retDst =>
+    let retDstTok := match retDst with | none => "-" | some d => regTagTok d
+    let header :=
+      "call_fn " ++ toString sig.regArity ++ " " ++
+      optNatListTok sig.varBinds ++ " " ++
+      optNatListTok sig.moveBinds ++ " " ++
+      optNatTok sig.retBind ++ " " ++
+      regTagListTok regArgs ++ " " ++
+      regTagListTok varArgs ++ " " ++
+      regTagListTok moveArgs ++ " " ++
+      retDstTok
+    [header] ++ body.toTokens ++ ["end"]
   | .useRes => ["use_res"]
   | .closeRes => ["close_res"]
   | .deferClose => ["defer_close"]
@@ -2863,6 +3343,63 @@ def curatedCases : List FixtureCase := [
     stmt := seqList [.deferClose, .callExcl pLeftX pLeftX] },
   { name := "reject_alias_call_read_mut"
     stmt := seqList [.deferClose, .callReadMut pLeftX pLeftX] },
+  -- Accepted: interprocedural calls (multi-region `in`, 1-region, 0-region, `-> T in r2`)
+  { name := "accept_call_multi_in_r0"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 2, varBinds := [some 0], moveBinds := [], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 1) (1, 1)])
+        [(1, 1), (2, 1)] [(1, 1)] [] none)] },
+  { name := "accept_call_one_var_same"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 1, varBinds := [some 0], moveBinds := [], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 1) (1, 1)])
+        [(2, 1)] [(2, 1)] [] none)] },
+  { name := "accept_call_zero_stash_same"
+    stmt := seqList [.deferClose,
+      .callFn { regArity := 0, varBinds := [none], moveBinds := [some 0], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 1) (1, 1)])
+        [] [(1, 1)] [(1, 1)] none] },
+  { name := "accept_call_multi_ret_r1"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 2, varBinds := [], moveBinds := [], retBind := some 1 }
+        (seqList [.deferClose, .ret (1, 2)])
+        [(1, 1), (2, 1)] [] [] (some (2, 1)))] },
+  -- Rejected: interprocedural region escapes (Holes A, B1, B2, E)
+  { name := "reject_call_hole_a_unannotated_multi"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 2, varBinds := [none], moveBinds := [], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 2) (1, 3)])
+        [(1, 1), (2, 1)] [(1, 1)] [] none)] },
+  { name := "reject_call_hole_a_wrong_in_multi"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 2, varBinds := [some 0], moveBinds := [], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 2) (1, 1)])
+        [(1, 1), (2, 1)] [(1, 1)] [] none)] },
+  { name := "reject_call_hole_b1_var_inner"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 1, varBinds := [some 0], moveBinds := [], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 1) (1, 1)])
+        [(2, 1)] [(1, 1)] [] none)] },
+  { name := "reject_call_hole_b1_pop_launder"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 1, varBinds := [some 0], moveBinds := [], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 1) (1, 1)])
+        [(1, 1)] [(2, 1)] [] none)] },
+  { name := "reject_call_hole_b1_move_launder"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 1, varBinds := [], moveBinds := [some 0], retBind := some 0 }
+        (seqList [.deferClose, .ret (1, 1)])
+        [(1, 1)] [] [(2, 1)] (some (1, 1)))] },
+  { name := "reject_call_hole_b2_zero_stash"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 0, varBinds := [none], moveBinds := [some 0], retBind := none }
+        (seqList [.deferClose, .storeReg (1, 1) (1, 1)])
+        [] [(1, 1)] [(2, 1)] none)] },
+  { name := "reject_call_hole_e_ret_in_r2"
+    stmt := seqList [.deferClose, .regionChild 1 (
+      .callFn { regArity := 2, varBinds := [], moveBinds := [], retBind := some 1 }
+        (seqList [.deferClose, .ret (1, 2)])
+        [(1, 1), (2, 1)] [] [] (some (1, 1)))] },
   -- Rejected: linear resource errors
   { name := "reject_resource_leak_exit"
     stmt := seqList [.useRes] },
