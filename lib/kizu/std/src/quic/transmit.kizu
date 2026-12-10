@@ -1,19 +1,20 @@
 struct SendChoice {
     send: Transmission,
     retry_slot: i64,
+    retry_number: u64,
     fresh: bool,
     control_queue: bool,
     stream_index: i64,
 }
 
 fn no_send() -> SendChoice {
-    return SendChoice { send: Transmission::None, retry_slot: -1, fresh: false, control_queue: false, stream_index: -1 };
+    return SendChoice { send: Transmission::None, retry_slot: -1, retry_number: 0, fresh: false, control_queue: false, stream_index: -1 };
 }
 
 fn (self: SentPackets) pending(probe: bool) -> SendChoice {
     var best = no_send();
     var number: u64 = 0;
-    for 0..256 |slot| {
+    for 0..self.packets.len() |slot| {
         let packet = self.packets.get_or_panic(slot);
         match packet.send {
             None => { continue; },
@@ -25,6 +26,7 @@ fn (self: SentPackets) pending(probe: bool) -> SendChoice {
         number = packet.number;
         best.send = packet.send;
         best.retry_slot = slot;
+        best.retry_number = packet.number;
     }
     return best;
 }
@@ -36,7 +38,7 @@ fn (self: Epoch) crypto_choice(output_length: i64, probe: bool, limit: i64) -> S
     if remaining <= 0 or limit <= 0 { return no_send(); }
     return SendChoice {
         send: Transmission::Crypto(CryptoChunk { offset: self.sent, length: std::math::min<i64>(limit, remaining) }),
-        retry_slot: -1, fresh: true, control_queue: false, stream_index: -1,
+        retry_slot: -1, retry_number: 0, fresh: true, control_queue: false, stream_index: -1,
     };
 }
 
@@ -92,7 +94,7 @@ fn (self: Epoch) overhead(kind: PacketKind, local: ConnectionId, peer: Connectio
 
 fn (self: Epoch) last_was_eliciting() -> bool {
     if self.next_number == 0 { return false; }
-    return self.delivery.packets.get_or_panic(sent_slot(self.next_number - 1)).ack_eliciting;
+    return self.delivery.packets.get_or_panic(self.delivery.slot(self.next_number - 1)).ack_eliciting;
 }
 
 fn (var self: Epoch) send_packet(
@@ -100,7 +102,7 @@ fn (var self: Epoch) send_packet(
     used: i64, pad_to: i64, send: Transmission, eliciting: bool, probe: bool, now: std::time::Instant,
     var address: AmplificationLimit, var cc: Congestion, rtt: RttEstimator, var out: []u8
 ) -> Failure!i64 {
-    if used == 0 or !self.ready or !self.delivery.can_record(self.next_number) { return 0; }
+    if used == 0 or !self.ready { return 0; }
     if self.write.suite == std::tls::CipherSuite::Aes128GcmSha256 and self.next_number - self.write_start >= 8388608 {
         return Error::AeadLimitReached;
     }
@@ -116,6 +118,7 @@ fn (var self: Epoch) send_packet(
     if size > std::mem::len(out) or !address.permits(size) or !cc.permits(size, inflight, probe, rtt.smoothed_rtt, now) {
         return 0;
     }
+    try self.delivery.prepare(self.next_number);
     for used..body |index| { payload[index] = 0; }
     let spec = PacketSpec {
         kind: kind, dcid: peer, scid: local, number: number, pn_width: width, spin: false, key_phase: self.write_phase,
@@ -177,8 +180,11 @@ fn (var self: Epoch) transmit_crypto(
 }
 
 fn (var self: Epoch) commit_choice(choice: SendChoice) -> void {
-    if choice.retry_slot >= 0 and self.delivery.packets.get_or_panic(choice.retry_slot).state == PacketDelivery::Lost {
-        self.delivery.set_state(choice.retry_slot, PacketDelivery::Retried, false);
+    if choice.retry_slot >= 0 {
+        let slot = self.delivery.slot(choice.retry_number);
+        if self.delivery.packets.get_or_panic(slot).state == PacketDelivery::Lost {
+            self.delivery.set_state(slot, PacketDelivery::Retried, false);
+        }
     }
     if choice.fresh {
         match choice.send {
