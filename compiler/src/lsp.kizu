@@ -47,7 +47,7 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
             libraries: project::Libraries {
                 dir: libraries.dir, packages: libraries.packages.clone(var r)
             },
-            documents: map::new<[]u8, string::String>(var r),
+            documents: map::new_alloc<[]u8, string::String>(lsp_heap_allocator()),
             published: array::new<map::Map<[]u8, bool>>(var r),
             snapshots: map::new<[]u8, Snapshot>(var r),
             valid_snapshots: map::new<[]u8, Snapshot>(var r),
@@ -57,9 +57,7 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
             initialized: false,
             shut_down: false
         };
-        defer clear_documents(var r, var session.documents, lsp_heap_allocator());
-        defer session.release_snapshot_regions(var r);
-        defer session.clear_published();
+        defer session.close_session(var r);
         var reader = lsp::new_reader(var r);
         var body = string::new(var r);
         var queued = string::new(var r);
@@ -118,7 +116,7 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
 
 fn remember_change(var r: mem::Region, var session: Session, uri: []u8, message: json::Value) -> mem::Error!void {
     if lsp::full_change(message) |text| {
-        try remember_document(var r, var session.documents, lsp_heap_allocator(), uri, text);
+        try remember_document(var session.documents, lsp_heap_allocator(), uri, text);
     }
     return;
 }
@@ -163,7 +161,7 @@ fn handle(io: Io, var storage: mem::Region, var r: mem::Region, var session: Ses
             return;
         }
         session.shut_down = true;
-        clear_documents(var storage, var session.documents, lsp_heap_allocator());
+        clear_documents(var session.documents, lsp_heap_allocator());
         session.clear_published();
         session.release_snapshot_regions(var storage);
         region enc_r(r) {
@@ -184,7 +182,7 @@ fn handle(io: Io, var storage: mem::Region, var r: mem::Region, var session: Ses
     let uri = lsp::text_at(message, "params.textDocument.uri");
     if mem::equal_bytes(method, "textDocument/didOpen") {
         let text = lsp::text_at(message, "params.textDocument.text");
-        try remember_document(var storage, var session.documents, lsp_heap_allocator(), uri, text);
+        try remember_document(var session.documents, lsp_heap_allocator(), uri, text);
         try refresh_snapshot(io, var storage, var session, uri);
         return publish(io, var storage, var r, var session);
     }
@@ -193,7 +191,7 @@ fn handle(io: Io, var storage: mem::Region, var r: mem::Region, var session: Ses
         return publish(io, var storage, var r, var session);
     }
     if mem::equal_bytes(method, "textDocument/didClose") {
-        forget_document(var storage, var session.documents, lsp_heap_allocator(), uri);
+        forget_document(var session.documents, lsp_heap_allocator(), uri);
         try close_snapshot(io, var storage, var r, var session, uri);
         return publish(io, var storage, var r, var session);
     }
@@ -235,22 +233,23 @@ fn answer_rpc_error(io: Io, var r: mem::Region, message: json::Value, code: i64,
     }
 }
 
-fn remember_document(var storage: mem::Region, var documents: map::Map<[]u8, string::String>, heap: Allocator, uri: []u8, text: []u8) -> mem::Error!void {
+fn remember_document(var documents: map::Map<[]u8, string::String>, heap: Allocator, uri: []u8, text: []u8) -> mem::Error!void {
     let entry = try string::from_bytes_alloc(heap, text);
-    if documents.put(var storage, uri, move entry) |old| {
+    errdefer entry.deinit(heap);
+    if try documents.put_alloc(heap, uri, move entry) |old| {
         old.deinit(heap);
     }
     return;
 }
 
-fn forget_document(var storage: mem::Region, var documents: map::Map<[]u8, string::String>, heap: Allocator, uri: []u8) -> void {
-    if documents.remove(var storage, uri) |old| {
+fn forget_document(var documents: map::Map<[]u8, string::String>, heap: Allocator, uri: []u8) -> void {
+    if documents.remove_alloc(heap, uri) |old| {
         old.deinit(heap);
     }
     return;
 }
 
-fn clear_documents(var storage: mem::Region, var documents: map::Map<[]u8, string::String>, heap: Allocator) -> void {
+fn clear_documents(var documents: map::Map<[]u8, string::String>, heap: Allocator) -> void {
     while documents.len() > 0 {
         region scratch(mem::page_backing()) {
             var copied = string::new(var scratch);
@@ -258,7 +257,7 @@ fn clear_documents(var storage: mem::Region, var documents: map::Map<[]u8, strin
                 copied.append_bytes(var scratch, uri);
             }
             let bytes = copied.as_bytes();
-            forget_document(var storage, var documents, heap, bytes);
+            forget_document(var documents, heap, bytes);
         }
     }
     return;
@@ -411,6 +410,16 @@ struct Snapshot {
     files: map::Map<[]u8, project::EditorFile>,
     problems: array::Array<Problem>,
     reusable: bool,
+}
+
+fn (move self: Session) close_session(var r: mem::Region) -> void {
+    var owned = move self;
+    let heap = lsp_heap_allocator();
+    clear_documents(var owned.documents, heap);
+    owned.release_snapshot_regions(var r);
+    owned.clear_published();
+    owned.documents.deinit(heap);
+    return;
 }
 
 fn (var self: Session) release_snapshot_region(var r: mem::Region, generation: i64) -> void {
