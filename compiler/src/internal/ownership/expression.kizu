@@ -686,6 +686,9 @@ fn (var self: Engine) check_if_expr_value(var r: mem::Region, var tree: ast::Ast
         self.store.undo_checkpoint(var r, left_cp);
         return true;
     }
+    if deferred.root |root| {
+        self.mark_field_deinit(var r, root, deferred.field);
+    }
     let void_type_1 = self.common.void_name;
     self.settle_owner_temps(var r, pending, places, void_type_1, null);
     var left_type = empty_name();
@@ -697,26 +700,34 @@ fn (var self: Engine) check_if_expr_value(var r: mem::Region, var tree: ast::Ast
         self.store.undo_checkpoint(var r, left_cp);
         return true;
     }
-    if self.store.checkpoint_has_mutations(left_cp) {
+    let left_live = !self.block_terminates(tree, statement.consequence);
+    if left_live and self.store.checkpoint_has_mutations(left_cp) {
         self.store.extract_branch_delta(var r, left_cp, var self.delta_buf, var self.delta_fields_buf);
     }
+    let left_end = self.delta_buf.len();
     self.store.undo_checkpoint(var r, left_cp);
     let void_type_2 = self.common.void_name;
     self.settle_owner_temps(var r, pending, places, void_type_2, null);
 
+    let right_start = left_end;
     let right_cp = self.store.begin_checkpoint(var r);
     let right_child = self.store.child(var r, env);
     self.define_if_err_capture(var r, tree, statement, head.cond_type, right_child);
+    if deferred.root |root| {
+        self.mark_field_deinit(var r, root, deferred.field);
+    }
     var right_type = empty_name();
     if self.check_value_block(var r, var tree, right_child, alternative, move_tail, var right_type) {
         self.store.undo_checkpoint(var r, right_cp);
         self.truncate_deltas(delta_base, fields_base);
         return true;
     }
-    if self.store.checkpoint_has_mutations(right_cp) {
+    let right_live = !self.block_terminates(tree, alternative);
+    if right_live and self.store.checkpoint_has_mutations(right_cp) {
         self.store.extract_branch_delta(var r, right_cp, var self.delta_buf, var self.delta_fields_buf);
     }
     self.store.undo_checkpoint(var r, right_cp);
+    let right_end = self.delta_buf.len();
 
     if !same_name(left_type, right_type) {
         if self.reconcile_branch_types(tree, statement.consequence, alternative, var left_type, var right_type) {
@@ -727,13 +738,18 @@ fn (var self: Engine) check_if_expr_value(var r: mem::Region, var tree: ast::Ast
         self.truncate_deltas(delta_base, fields_base);
         return self.fail2(var r, tree, ast::zero_span(), "move error: if expression branch types differ: %s vs %s", Arg::Str(left_type), Arg::Str(right_type));
     }
-    self.settle_owner_temps(var r, pending, places, left_type, producer);
-    let delta_end = self.delta_buf.len();
-    if delta_end > delta_base {
-        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, delta_end - delta_base, self.delta_fields_buf);
+    if left_live and right_live and right_end > delta_base {
+        if self.check_branch_consume_agreement_deltas(var r, tree, delta_base, left_end, right_start, right_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
+        }
     }
-    if deferred.root |root| {
-        self.mark_field_deinit(var r, root, deferred.field);
+    self.settle_owner_temps(var r, pending, places, left_type, producer);
+    if left_live and left_end > delta_base {
+        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, left_end - delta_base, self.delta_fields_buf);
+    }
+    if right_live and right_end > right_start {
+        self.store.apply_branch_delta(var r, self.delta_buf, right_start, right_end - right_start, self.delta_fields_buf);
     }
     self.truncate_deltas(delta_base, fields_base);
     out = left_type;
@@ -757,15 +773,24 @@ fn (var self: Engine) check_match_expr_value(var r: mem::Region, var tree: ast::
     if self.consume_moved_from_scrutinee(var r, var tree, env, head.value, arms, tags, owned_match, var consuming_union) {
         return true;
     }
+    let delta_base = self.delta_buf.len();
+    let fields_base = self.delta_fields_buf.len();
+    var live_ranges = array::new<DeltaRange>(var r);
     var result = empty_name();
     var result_is_literal = false;
     var index = 0;
     while arms.get(index) |arm| {
         let void_type_3 = self.common.void_name;
         self.settle_owner_temps(var r, pending, places, void_type_3, null);
+        let arm_start = self.delta_buf.len();
         var got = empty_name();
         if self.check_match_expr_arm_value(var r, var tree, env, arm, tags, consuming_union, owned_match, head.value, move_tail, var got) {
+            self.truncate_deltas(delta_base, fields_base);
             return true;
+        }
+        let arm_end = self.delta_buf.len();
+        if !self.stmt_terminates(tree, arm.body) {
+            live_ranges.push(var r, DeltaRange { start: arm_start, end: arm_end });
         }
         let current_is_literal = stmt_tail_is_literal(tree, arm.body);
         if index == 0 {
@@ -781,11 +806,27 @@ fn (var self: Engine) check_match_expr_value(var r: mem::Region, var tree: ast::
                 }
             }
             if !same_name(got, result) {
+                self.truncate_deltas(delta_base, fields_base);
                 return self.fail2(var r, tree, ast::zero_span(), "move error: match arm types differ: %s vs %s", Arg::Str(result), Arg::Str(got));
             }
         }
         index = index + 1;
     }
+    if live_ranges.len() > 1 and self.delta_buf.len() > delta_base {
+        let delta_end = self.delta_buf.len();
+        if self.check_arm_consume_agreement_deltas(var r, tree, live_ranges, delta_base, delta_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
+        }
+    }
+    var range_idx = 0;
+    while live_ranges.get(range_idx) |range| {
+        range_idx = range_idx + 1;
+        if range.end > range.start {
+            self.store.apply_branch_delta(var r, self.delta_buf, range.start, range.end - range.start, self.delta_fields_buf);
+        }
+    }
+    self.truncate_deltas(delta_base, fields_base);
     self.settle_owner_temps(var r, pending, places, result, expression);
     out = result;
     return false;
@@ -801,8 +842,6 @@ fn (var self: Engine) check_match_expr_arm_value(var r: mem::Region, var tree: a
             return self.fail1(var r, tree, ast::zero_span(), "move error: unknown match tag `%s`", Arg::Text(arm.tag));
         }
     }
-    let delta_base = self.delta_buf.len();
-    let fields_base = self.delta_fields_buf.len();
     let arm_cp = self.store.begin_checkpoint(var r);
     let child = self.store.child(var r, env);
     if self.define_match_arm_payload(var r, tree, arm, tags, consuming_union, owned_match, value, child) {
@@ -817,15 +856,10 @@ fn (var self: Engine) check_match_expr_arm_value(var r: mem::Region, var tree: a
         self.store.undo_checkpoint(var r, arm_cp);
         return true;
     }
-    if self.store.checkpoint_has_mutations(arm_cp) {
+    if !self.stmt_terminates(tree, arm.body) and self.store.checkpoint_has_mutations(arm_cp) {
         self.store.extract_branch_delta(var r, arm_cp, var self.delta_buf, var self.delta_fields_buf);
     }
     self.store.undo_checkpoint(var r, arm_cp);
-    let delta_end = self.delta_buf.len();
-    if delta_end > delta_base {
-        self.store.apply_branch_delta(var r, self.delta_buf, delta_base, delta_end - delta_base, self.delta_fields_buf);
-    }
-    self.truncate_deltas(delta_base, fields_base);
     return false;
 }
 
@@ -935,13 +969,22 @@ fn (var self: Engine) check_match_expr_value_stmt(var r: mem::Region, var tree: 
     if self.consume_moved_from_scrutinee(var r, var tree, env, head.value, arms, tags, owned_match, var consuming_union) {
         return true;
     }
+    let delta_base = self.delta_buf.len();
+    let fields_base = self.delta_fields_buf.len();
+    var live_ranges = array::new<DeltaRange>(var r);
     var result = empty_name();
     var result_is_literal = false;
     var index = 0;
     while arms.get(index) |arm| {
+        let arm_start = self.delta_buf.len();
         var got = empty_name();
         if self.check_match_expr_arm_value(var r, var tree, env, arm, tags, consuming_union, owned_match, head.value, move_tail, var got) {
+            self.truncate_deltas(delta_base, fields_base);
             return true;
+        }
+        let arm_end = self.delta_buf.len();
+        if !self.stmt_terminates(tree, arm.body) {
+            live_ranges.push(var r, DeltaRange { start: arm_start, end: arm_end });
         }
         let current_is_literal = stmt_tail_is_literal(tree, arm.body);
         if index == 0 {
@@ -957,11 +1000,27 @@ fn (var self: Engine) check_match_expr_value_stmt(var r: mem::Region, var tree: 
                 }
             }
             if !same_name(got, result) {
+                self.truncate_deltas(delta_base, fields_base);
                 return self.fail2(var r, tree, ast::zero_span(), "move error: match arm types differ: %s vs %s", Arg::Str(result), Arg::Str(got));
             }
         }
         index = index + 1;
     }
+    if live_ranges.len() > 1 and self.delta_buf.len() > delta_base {
+        let delta_end = self.delta_buf.len();
+        if self.check_arm_consume_agreement_deltas(var r, tree, live_ranges, delta_base, delta_end) {
+            self.truncate_deltas(delta_base, fields_base);
+            return true;
+        }
+    }
+    var range_idx = 0;
+    while live_ranges.get(range_idx) |range| {
+        range_idx = range_idx + 1;
+        if range.end > range.start {
+            self.store.apply_branch_delta(var r, self.delta_buf, range.start, range.end - range.start, self.delta_fields_buf);
+        }
+    }
+    self.truncate_deltas(delta_base, fields_base);
     out = result;
     return false;
 }
