@@ -553,6 +553,11 @@ fn (var self: Engine) move_bound_ident(var r: mem::Region, var tree: ast::Ast, e
         }
         return self.fail1(var r, tree, ident.span, "borrow error: borrowed value `%s` cannot escape", Arg::Text(ident.name));
     }
+    if self.view_carrying_type(var r, type_name) and self.has_non_allocator_borrow_targets(value) {
+        if !returned or !self.all_non_allocator_targets_param_rooted(value) {
+            return self.fail1(var r, tree, ident.span, "borrow error: borrowed value `%s` cannot escape", Arg::Text(ident.name));
+        }
+    }
     if self.store.binding_active_mut_borrows(value) > 0 or self.store.has_field_borrows(value, true) {
         let _ = self.fail1(var r, tree, ident.span, "borrow error: value `%s` cannot be read while mutably borrowed", Arg::Text(ident.name));
         return self.attach_borrower(var r, env, value);
@@ -913,6 +918,11 @@ fn (var self: Engine) check_block_value_statements(var r: mem::Region, var tree:
         if self.check_value_stmt(var r, var tree, env, last, move_tail, var out) {
             return true;
         }
+        if self.names.is_view_type(out) or self.view_carrying_type(var r, out) {
+            if self.check_block_local_view_escape(var r, tree, env, last, binding_mark) {
+                return true;
+            }
+        }
     } else {
         self.release_all_scope_borrows(var r, env);
         return false;
@@ -924,6 +934,117 @@ fn (var self: Engine) check_block_value_statements(var r: mem::Region, var tree:
     }
     self.release_all_scope_borrows(var r, env);
     return self.check_owners_consumed(var r, tree, env, binding_mark, plain_exit());
+}
+
+fn (self: Engine) has_non_allocator_borrow_targets(value: BindingHandle) -> bool {
+    var index = 0;
+    while self.borrow_target_at(value, index) |source| {
+        index = index + 1;
+        if !same_name(self.store.binding_type(source.target), self.common.allocator_name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (self: Engine) all_non_allocator_targets_param_rooted(value: BindingHandle) -> bool {
+    var index = 0;
+    while self.borrow_target_at(value, index) |source| {
+        index = index + 1;
+        if same_name(self.store.binding_type(source.target), self.common.allocator_name) {
+            continue;
+        }
+        if !self.param_rooted_binding(source.target) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn (self: Engine) binding_borrows_since(value: BindingHandle, mark: i64, depth: i64) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    if self.store.binding_id(value) > mark {
+        return true;
+    }
+    var index = 0;
+    while self.borrow_target_at(value, index) |source| {
+        index = index + 1;
+        if self.binding_borrows_since(source.target, mark, depth + 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) check_expr_local_view_escape(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, mark: i64) -> bool {
+    let unwrapped = unwrap_expression_markers(tree, expression);
+    match tree.expressions.at(unwrapped.node) {
+        Move(marked) => return self.check_expr_local_view_escape(var r, tree, env, marked.value, mark),
+        Index(index) => {
+            if index.slice {
+                if self.direct_field_root(var r, tree, env, index.target) |place| {
+                    if self.binding_borrows_since(place.root, mark, 0) {
+                        return self.fail1(var r, tree, index.span, "borrow error: borrowed value `%s` cannot escape", Arg::Str(self.store.binding_name(place.root)));
+                    }
+                }
+            }
+            return self.check_expr_local_view_escape(var r, tree, env, index.target, mark);
+        },
+        StructLiteral(literal) => {
+            var idx = 0;
+            while literal.fields.at(idx) |field| {
+                idx = idx + 1;
+                if self.check_expr_local_view_escape(var r, tree, env, field.value, mark) {
+                    return true;
+                }
+            }
+            return false;
+        },
+        Call(call) => {
+            if field_expr(tree, call.callee) |field| {
+                if !field.namespace {
+                    if self.direct_field_root(var r, tree, env, field.receiver) |place| {
+                        if self.binding_borrows_since(place.root, mark, 0) {
+                            return self.fail1(var r, tree, expression_span(tree, unwrapped), "borrow error: borrowed value `%s` cannot escape", Arg::Str(self.store.binding_name(place.root)));
+                        }
+                    }
+                }
+            }
+            return false;
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Engine) check_block_local_view_escape(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, mark: i64) -> bool {
+    let roots_base = self.view_roots_buf.len();
+    self.stmt_value_view_roots(var r, tree, env, statement);
+    var idx = roots_base;
+    let total = self.view_roots_buf.len();
+    while idx < total {
+        let root = self.view_roots_buf.get_or_panic(idx);
+        idx = idx + 1;
+        if self.binding_borrows_since(root, mark, 0) {
+            while self.view_roots_buf.len() > roots_base {
+                let _ = self.view_roots_buf.pop();
+            }
+            return self.fail1(var r, tree, tree.statement_span(statement), "borrow error: borrowed value `%s` cannot escape", Arg::Str(self.store.binding_name(root)));
+        }
+    }
+    while self.view_roots_buf.len() > roots_base {
+        let _ = self.view_roots_buf.pop();
+    }
+    match tree.statements.at(statement.node) {
+        Expr(value) => {
+            if !value.semicolon {
+                return self.check_expr_local_view_escape(var r, tree, env, value.expr, mark);
+            }
+        },
+        _ => {},
+    }
+    return false;
 }
 
 fn (var self: Engine) check_value_stmt(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, move_tail: bool, var out: Name) -> bool {
