@@ -133,10 +133,11 @@ unicode-tables: stage1
     {{kizu}} run scripts/unicode-tables/main.kizu -- target/ucd lib/kizu/std/src/unicode
     cp target/ucd/NormalizationTest.txt target/ucd/GraphemeBreakTest.txt tests/unicode/src/
 
-# Regenerate the tables of the TLS specification from std::tls, then check them (spec/README.md).
+# Regenerate the tables of the TLS and CoreSafety specifications from std::tls and compiler::ownership_model, then check them (spec/README.md).
 spec-table: stage1 && spec-verify
     {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/Tls.lean client server
     {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-tla/main.kizu -- spec/tls_client.tla spec/tls_server.tla
+    {{kizu}} run --package compiler spec/ownership_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/CoreSafety.lean borrow resource region
 
 # Check every reachable state of the TLA+ machines with TLC (spec/README.md).
 spec-verify:
@@ -225,6 +226,7 @@ spec-trace:
     cd spec && lean --run Ledger.lean > ../examples/fixtures/ledger_trace.json
     cd spec && lean --run Agreement.lean > ../examples/fixtures/agreement_trace.json
     cd spec && lean --run Tls.lean > ../examples/fixtures/tls_trace.json
+    cd spec && lean --run CoreSafety.lean > ../compiler/tests/mbt/core_safety.json
 
 # Record the TLS fixtures under examples/fixtures/tls/ again, every one of
 # them, against the devShell's node (scripts/record-tls-fixtures/record.mjs).

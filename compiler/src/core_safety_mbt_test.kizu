@@ -1,0 +1,925 @@
+import compiler::internal::fsutil;
+import compiler::internal::project;
+import compiler::internal::stdfmt;
+import std::array;
+import std::io;
+import std::json;
+import std::mem;
+import std::string;
+import std::testing;
+
+pub struct CoreSafetyRun {
+    pub flag: i64,
+    pub trace: array::Array<i64>,
+}
+
+pub struct CoreSafetyCase {
+    pub name: string::String,
+    pub prog: array::Array<string::String>,
+    pub expect_err: string::String,
+    pub runs: array::Array<CoreSafetyRun>,
+}
+
+pub struct CoreSafetyFixture {
+    pub note: string::String,
+    pub cases: array::Array<CoreSafetyCase>,
+}
+
+fn core_safety_uses_map(prog: array::Array<string::String>) -> bool {
+    var index = 0;
+    while prog.at(index) |stmt| {
+        index = index + 1;
+        let bytes = stmt.as_bytes();
+        if mem::equal_bytes(bytes, "store_res_in_region") {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn core_safety_prelude(var r: mem::Region, for_runtime: bool, with_map: bool, var out: string::String) -> TestError!void {
+    out.append_bytes(var r,
+        \\import std::array;
+        \\
+    );
+    if with_map {
+        out.append_bytes(var r,
+            \\import std::map;
+            \\
+        );
+    }
+    out.append_bytes(var r,
+        \\import std::mem;
+        \\import std::string;
+        \\
+    );
+    if for_runtime {
+        out.append_bytes(var r,
+            \\import std::process;
+            \\
+        );
+    }
+    out.append_bytes(var r,
+        \\error Exit {
+        \\    Boom,
+        \\}
+        \\
+    );
+    if for_runtime {
+        out.append_bytes(var r,
+            \\error RunError = Exit or process::Error;
+            \\
+        );
+    }
+    out.append_bytes(var r,
+        \\struct Inner {
+        \\    x: string::String,
+        \\    y: string::String,
+        \\}
+        \\
+        \\struct Outer {
+        \\    left: Inner,
+        \\    right: Inner,
+        \\}
+        \\
+        \\resource struct Handle {
+        \\    id: i64,
+        \\}
+        \\
+        \\fn (self: Handle) use_it() -> i64 {
+        \\    if self.id > 0 {
+        \\        return 1;
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+        \\fn (move self: Handle) close() -> void {
+        \\    print(self.id);
+        \\    return;
+        \\}
+        \\
+        \\fn touch_excl<T, U>(var _a: T, var _b: U) -> void {
+        \\    return;
+        \\}
+        \\
+        \\fn touch_read_mut<T, U>(_a: T, var _b: U) -> void {
+        \\    return;
+        \\}
+        \\
+        \\fn bit(x: i64, b: i64) -> bool {
+        \\    var v = x;
+        \\    for 0..b |_i| {
+        \\        v = v / 2;
+        \\    }
+        \\    return v % 2 == 1;
+        \\}
+        \\
+        \\fn step_fail(yes: bool) -> Exit!void {
+        \\    if yes {
+        \\        return Exit::Boom;
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\
+    );
+    if for_runtime {
+        out.append_bytes(var r, runtime_mbt_decimal_fn());
+    }
+    return;
+}
+
+fn core_safety_place_slot(place: []u8) -> i64 {
+    if mem::equal_bytes(place, "let_buf") {
+        return 0;
+    }
+    if mem::equal_bytes(place, "box") {
+        return 1;
+    }
+    if mem::equal_bytes(place, "box.left") {
+        return 2;
+    }
+    if mem::equal_bytes(place, "box.right") {
+        return 3;
+    }
+    if mem::equal_bytes(place, "box.left.x") {
+        return 4;
+    }
+    if mem::equal_bytes(place, "box.left.y") {
+        return 5;
+    }
+    if mem::equal_bytes(place, "box.right.x") {
+        return 6;
+    }
+    if mem::equal_bytes(place, "box.right.y") {
+        return 7;
+    }
+    if mem::starts_with(place, "reg ") {
+        let d = runtime_mbt_integer(runtime_mbt_word(place, 1)) orelse return 4;
+        let root = runtime_mbt_integer(runtime_mbt_word(place, 2)) orelse return 4;
+        return 8 + d * 16 + root;
+    }
+    return 4;
+}
+
+fn core_safety_append_place(var r: mem::Region, var out: string::String, place: []u8) -> TestError!bool {
+    if mem::equal_bytes(place, "let_buf") or
+        mem::equal_bytes(place, "box") or
+        mem::equal_bytes(place, "box.left") or
+        mem::equal_bytes(place, "box.right") or
+        mem::equal_bytes(place, "box.left.x") or
+        mem::equal_bytes(place, "box.left.y") or
+        mem::equal_bytes(place, "box.right.x") or
+        mem::equal_bytes(place, "box.right.y") {
+        out.append_bytes(var r, place);
+        return true;
+    }
+    if mem::starts_with(place, "reg ") {
+        let d = runtime_mbt_integer(runtime_mbt_word(place, 1)) orelse return false;
+        let root = runtime_mbt_integer(runtime_mbt_word(place, 2)) orelse return false;
+        out.append_bytes(var r, "reg_");
+        stdfmt::append_i64(var r, var out, d);
+        out.append_byte(var r, '_');
+        stdfmt::append_i64(var r, var out, root);
+        return true;
+    }
+    return false;
+}
+
+fn core_safety_append_place_region(var r: mem::Region, var out: string::String, place: []u8) -> TestError!bool {
+    if mem::starts_with(place, "reg ") {
+        let d = runtime_mbt_integer(runtime_mbt_word(place, 1)) orelse return false;
+        let root = runtime_mbt_integer(runtime_mbt_word(place, 2)) orelse return false;
+        out.append_bytes(var r, "r_");
+        stdfmt::append_i64(var r, var out, d);
+        out.append_byte(var r, '_');
+        stdfmt::append_i64(var r, var out, root);
+        return true;
+    }
+    out.append_bytes(var r, "r_1_1");
+    return true;
+}
+
+fn core_safety_append_place_type(var r: mem::Region, var out: string::String, place: []u8) -> void {
+    if mem::equal_bytes(place, "box") {
+        out.append_bytes(var r, "Outer");
+        return;
+    }
+    if mem::equal_bytes(place, "box.left") or mem::equal_bytes(place, "box.right") {
+        out.append_bytes(var r, "Inner");
+        return;
+    }
+    out.append_bytes(var r, "string::String");
+    return;
+}
+
+fn core_safety_set_view(var r: mem::Region, var view_ids: array::Array<i64>, slot: i64, id: i64) -> void {
+    while view_ids.len() <= slot {
+        view_ids.push(var r, -1);
+    }
+    if view_ids.set(slot, id) {} else |_| {}
+    return;
+}
+
+fn core_safety_latest_depth_for_root(live_depths: array::Array<i64>, live_roots: array::Array<i64>, root: i64) -> i64 {
+    var index = live_depths.len();
+    while index > 0 {
+        index = index - 1;
+        let r = live_roots.get(index) orelse 0;
+        if r == root {
+            return live_depths.get(index) orelse 1;
+        }
+    }
+    return 1;
+}
+
+fn core_safety_render_case_fn(
+    var r: mem::Region,
+    var out: string::String,
+    case_index: i64,
+    prog: array::Array<string::String>
+) -> TestError!bool {
+    out.append_bytes(var r, "fn case");
+    stdfmt::append_i64(var r, var out, case_index);
+    try runtime_mbt_line(var r, var out, "(flag: i64, var r_1_1: mem::Region, var r_1_2: mem::Region) -> Exit!string::String in r_1_1 {");
+    try runtime_mbt_line(var r, var out, "    let _ = flag;");
+    try runtime_mbt_line(var r, var out, "    let let_buf = string::from_bytes(var r_1_1, \"a\");");
+    try runtime_mbt_line(var r, var out, "    let _ = let_buf.len();");
+    try runtime_mbt_line(var r, var out, "    var box = Outer {");
+    try runtime_mbt_line(var r, var out, "        left: Inner { x: string::from_bytes(var r_1_1, \"a\"), y: string::from_bytes(var r_1_1, \"b\") },");
+    try runtime_mbt_line(var r, var out, "        right: Inner { x: string::from_bytes(var r_1_1, \"c\"), y: string::from_bytes(var r_1_1, \"d\") },");
+    try runtime_mbt_line(var r, var out, "    };");
+    try runtime_mbt_line(var r, var out, "    let _ = box.left.x.len();");
+    try runtime_mbt_line(var r, var out, "    var slot_1_1 = array::new<string::String>(var r_1_1);");
+    try runtime_mbt_line(var r, var out, "    let _ = slot_1_1.len();");
+    try runtime_mbt_line(var r, var out, "    var slot_1_2 = array::new<string::String>(var r_1_2);");
+    try runtime_mbt_line(var r, var out, "    let _ = slot_1_2.len();");
+    try runtime_mbt_line(var r, var out, "    let h = Handle { id: 9 };");
+
+    var indent_depth = 1;
+    var cur_depth = 1;
+    var next_root = 3;
+    var next_id = 0;
+    var open_kinds = array::new<i64>(var r);
+    var live_depths = array::new<i64>(var r);
+    var live_roots = array::new<i64>(var r);
+    live_depths.push(var r, 1);
+    live_roots.push(var r, 1);
+    live_depths.push(var r, 1);
+    live_roots.push(var r, 2);
+    var view_ids = array::new<i64>(var r);
+
+    var index = 0;
+    while prog.at(index) |stmt_string| {
+        index = index + 1;
+        let stmt = stmt_string.as_bytes();
+        if mem::equal_bytes(stmt, "end") {
+            let kind = open_kinds.pop() orelse return false;
+            if kind == 1 or kind == 2 {
+                cur_depth = cur_depth - 1;
+                let _ = live_depths.pop();
+                let _ = live_roots.pop();
+                if kind == 2 {
+                    next_root = next_root - 1;
+                }
+            }
+            indent_depth = indent_depth - 1;
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "}");
+        } else if mem::equal_bytes(stmt, "else") {
+            if indent_depth <= 1 {
+                return false;
+            }
+            try runtime_mbt_indent(var r, var out, indent_depth - 1);
+            try runtime_mbt_line(var r, var out, "} else {");
+        } else if mem::equal_bytes(stmt, "block") {
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "{");
+            open_kinds.push(var r, 0);
+            indent_depth = indent_depth + 1;
+        } else if mem::starts_with(stmt, "region_child ") {
+            let pr = runtime_mbt_integer(stmt[13..mem::len(stmt)]) orelse return false;
+            let parent_d = core_safety_latest_depth_for_root(live_depths, live_roots, pr);
+            cur_depth = cur_depth + 1;
+            live_depths.push(var r, cur_depth);
+            live_roots.push(var r, pr);
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "region r_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            out.append_bytes(var r, "(r_");
+            stdfmt::append_i64(var r, var out, parent_d);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            try runtime_mbt_line(var r, var out, ") {");
+            indent_depth = indent_depth + 1;
+            open_kinds.push(var r, 1);
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "var reg_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            out.append_bytes(var r, " = string::from_bytes(var r_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            try runtime_mbt_line(var r, var out, ", \"x\");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let _ = reg_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            try runtime_mbt_line(var r, var out, ".len();");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "var slot_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            out.append_bytes(var r, " = array::new<string::String>(var r_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            try runtime_mbt_line(var r, var out, ");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let _ = slot_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, pr);
+            try runtime_mbt_line(var r, var out, ".len();");
+        } else if mem::equal_bytes(stmt, "region_fresh") {
+            let new_r = next_root;
+            next_root = next_root + 1;
+            cur_depth = cur_depth + 1;
+            live_depths.push(var r, cur_depth);
+            live_roots.push(var r, new_r);
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "region r_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, new_r);
+            try runtime_mbt_line(var r, var out, "(mem::page_backing()) {");
+            indent_depth = indent_depth + 1;
+            open_kinds.push(var r, 2);
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "var reg_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, new_r);
+            out.append_bytes(var r, " = string::from_bytes(var r_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, new_r);
+            try runtime_mbt_line(var r, var out, ", \"x\");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let _ = reg_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, new_r);
+            try runtime_mbt_line(var r, var out, ".len();");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "var slot_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, new_r);
+            out.append_bytes(var r, " = array::new<string::String>(var r_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, new_r);
+            try runtime_mbt_line(var r, var out, ");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let _ = slot_");
+            stdfmt::append_i64(var r, var out, cur_depth);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, new_r);
+            try runtime_mbt_line(var r, var out, ".len();");
+        } else if mem::starts_with(stmt, "with_mut ") {
+            let place = stmt[9..mem::len(stmt)];
+            next_id = next_id + 1;
+            let wid = next_id;
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "with ");
+            if !try core_safety_append_place(var r, var out, place) {
+                return false;
+            }
+            out.append_bytes(var r, " |var w");
+            stdfmt::append_i64(var r, var out, wid);
+            try runtime_mbt_line(var r, var out, "| {");
+            indent_depth = indent_depth + 1;
+            open_kinds.push(var r, 0);
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let _ = w");
+            stdfmt::append_i64(var r, var out, wid);
+            if mem::equal_bytes(place, "box") {
+                try runtime_mbt_line(var r, var out, ".left.x.len();");
+            } else if mem::equal_bytes(place, "box.left") or mem::equal_bytes(place, "box.right") {
+                try runtime_mbt_line(var r, var out, ".x.len();");
+            } else {
+                try runtime_mbt_line(var r, var out, ".len();");
+            }
+        } else if mem::starts_with(stmt, "take_view ") {
+            let place = stmt[10..mem::len(stmt)];
+            next_id = next_id + 1;
+            let vid = next_id;
+            let slot = core_safety_place_slot(place);
+            core_safety_set_view(var r, var view_ids, slot, vid);
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let v");
+            stdfmt::append_i64(var r, var out, vid);
+            out.append_bytes(var r, " = ");
+            if !try core_safety_append_place(var r, var out, place) {
+                return false;
+            }
+            try runtime_mbt_line(var r, var out, ".as_bytes();");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let _ = mem::len(v");
+            stdfmt::append_i64(var r, var out, vid);
+            try runtime_mbt_line(var r, var out, ");");
+        } else if mem::starts_with(stmt, "read_view ") {
+            let place = stmt[10..mem::len(stmt)];
+            let slot = core_safety_place_slot(place);
+            let vid = view_ids.get(slot) orelse -1;
+            if vid < 0 {
+                return false;
+            }
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "if mem::len(v");
+            stdfmt::append_i64(var r, var out, vid);
+            try runtime_mbt_line(var r, var out, ") > 0 { print(2); }");
+        } else if mem::starts_with(stmt, "mutate ") {
+            let place = stmt[7..mem::len(stmt)];
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            if !try core_safety_append_place(var r, var out, place) {
+                return false;
+            }
+            out.append_bytes(var r, ".append_bytes(var ");
+            if !try core_safety_append_place_region(var r, var out, place) {
+                return false;
+            }
+            try runtime_mbt_line(var r, var out, ", \"x\");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "print(3);");
+        } else if mem::starts_with(stmt, "call_excl ") {
+            let pair = stmt[10..mem::len(stmt)];
+            let comma = runtime_mbt_byte_index(pair, ',');
+            if comma >= mem::len(pair) {
+                return false;
+            }
+            let p1 = pair[0..comma];
+            let p2 = pair[comma + 1..mem::len(pair)];
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "touch_excl<");
+            core_safety_append_place_type(var r, var out, p1);
+            out.append_bytes(var r, ", ");
+            core_safety_append_place_type(var r, var out, p2);
+            out.append_bytes(var r, ">(var ");
+            if !try core_safety_append_place(var r, var out, p1) {
+                return false;
+            }
+            out.append_bytes(var r, ", var ");
+            if !try core_safety_append_place(var r, var out, p2) {
+                return false;
+            }
+            try runtime_mbt_line(var r, var out, ");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "print(4);");
+        } else if mem::starts_with(stmt, "call_read_mut ") {
+            let pair = stmt[14..mem::len(stmt)];
+            let comma = runtime_mbt_byte_index(pair, ',');
+            if comma >= mem::len(pair) {
+                return false;
+            }
+            let p1 = pair[0..comma];
+            let p2 = pair[comma + 1..mem::len(pair)];
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "touch_read_mut<");
+            core_safety_append_place_type(var r, var out, p1);
+            out.append_bytes(var r, ", ");
+            core_safety_append_place_type(var r, var out, p2);
+            out.append_bytes(var r, ">(");
+            if !try core_safety_append_place(var r, var out, p1) {
+                return false;
+            }
+            out.append_bytes(var r, ", var ");
+            if !try core_safety_append_place(var r, var out, p2) {
+                return false;
+            }
+            try runtime_mbt_line(var r, var out, ");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "print(5);");
+        } else if mem::starts_with(stmt, "store_reg ") {
+            let sd = runtime_mbt_integer(runtime_mbt_word(stmt, 1)) orelse return false;
+            let sr = runtime_mbt_integer(runtime_mbt_word(stmt, 2)) orelse return false;
+            let dd = runtime_mbt_integer(runtime_mbt_word(stmt, 3)) orelse return false;
+            let dr = runtime_mbt_integer(runtime_mbt_word(stmt, 4)) orelse return false;
+            next_id = next_id + 1;
+            let sid = next_id;
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let s");
+            stdfmt::append_i64(var r, var out, sid);
+            out.append_bytes(var r, " = string::from_bytes(var r_");
+            stdfmt::append_i64(var r, var out, sd);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, sr);
+            try runtime_mbt_line(var r, var out, ", \"s\");");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "slot_");
+            stdfmt::append_i64(var r, var out, dd);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, dr);
+            out.append_bytes(var r, ".push(var r_");
+            stdfmt::append_i64(var r, var out, dd);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, dr);
+            out.append_bytes(var r, ", move s");
+            stdfmt::append_i64(var r, var out, sid);
+            try runtime_mbt_line(var r, var out, ");");
+        } else if mem::equal_bytes(stmt, "use_res") {
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "print(h.use_it());");
+        } else if mem::equal_bytes(stmt, "close_res") {
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "h.close();");
+        } else if mem::equal_bytes(stmt, "defer_close") {
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "defer h.close();");
+        } else if mem::equal_bytes(stmt, "errdefer_close") {
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "errdefer h.close();");
+        } else if mem::equal_bytes(stmt, "store_res_in_region") {
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "let bad_map = map::new<i64, Handle>(var r_1_1);");
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            try runtime_mbt_line(var r, var out, "let _ = bad_map.len();");
+        } else if mem::starts_with(stmt, "try ") {
+            let b = stmt[4..mem::len(stmt)];
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "try step_fail(bit(flag, ");
+            out.append_bytes(var r, b);
+            try runtime_mbt_line(var r, var out, "));");
+        } else if mem::starts_with(stmt, "if ") {
+            let b = stmt[3..mem::len(stmt)];
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "if bit(flag, ");
+            out.append_bytes(var r, b);
+            try runtime_mbt_line(var r, var out, ") {");
+            open_kinds.push(var r, 0);
+            indent_depth = indent_depth + 1;
+        } else if mem::starts_with(stmt, "loop ") {
+            let n = stmt[5..mem::len(stmt)];
+            next_id = next_id + 1;
+            let lid = next_id;
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "for 0..");
+            out.append_bytes(var r, n);
+            out.append_bytes(var r, " |i");
+            stdfmt::append_i64(var r, var out, lid);
+            try runtime_mbt_line(var r, var out, "| {");
+            indent_depth = indent_depth + 1;
+            open_kinds.push(var r, 0);
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "let _ = i");
+            stdfmt::append_i64(var r, var out, lid);
+            try runtime_mbt_line(var r, var out, ";");
+        } else if mem::starts_with(stmt, "ret ") {
+            let d = runtime_mbt_integer(runtime_mbt_word(stmt, 1)) orelse return false;
+            let root = runtime_mbt_integer(runtime_mbt_word(stmt, 2)) orelse return false;
+            try runtime_mbt_indent(var r, var out, indent_depth);
+            out.append_bytes(var r, "return string::from_bytes(var r_");
+            stdfmt::append_i64(var r, var out, d);
+            out.append_byte(var r, '_');
+            stdfmt::append_i64(var r, var out, root);
+            try runtime_mbt_line(var r, var out, ", \"ok\");");
+        } else {
+            return false;
+        }
+    }
+    if open_kinds.len() != 0 {
+        return false;
+    }
+    try runtime_mbt_line(var r, var out, "    return string::from_bytes(var r_1_1, \"ok\");");
+    try runtime_mbt_line(var r, var out, "}");
+    try runtime_mbt_line(var r, var out, "");
+    return true;
+}
+
+fn core_safety_render_single(var r: mem::Region, var out: string::String, prog: array::Array<string::String>) -> TestError!bool {
+    try core_safety_prelude(var r, false, core_safety_uses_map(prog), var out);
+    if !try core_safety_render_case_fn(var r, var out, 0, prog) {
+        return false;
+    }
+    out.append_bytes(var r,
+        \\fn main() -> void {
+        \\    region r_1_1(mem::page_backing()) {
+        \\        region r_1_2(mem::page_backing()) {
+        \\            if case0(0, var r_1_1, var r_1_2) |_done| {} else |_err| {}
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+        \\
+    );
+    return true;
+}
+
+fn core_safety_render_batch(
+    var r: mem::Region,
+    var out: string::String,
+    cases: array::Array<CoreSafetyCase>,
+    chosen: array::Array<i64>
+) -> TestError!bool {
+    try core_safety_prelude(var r, true, false, var out);
+    var index = 0;
+    while chosen.get(index) |n| {
+        index = index + 1;
+        if cases.at(n) |c| {
+            if !try core_safety_render_case_fn(var r, var out, n, c.prog) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    out.append_bytes(var r,
+        \\fn run_case(at: i64) -> RunError!void {
+        \\    let which = decimal(try process::arg(at));
+        \\    let flag = decimal(try process::arg(at + 1));
+        \\    region r_1_1(mem::page_backing()) {
+        \\        region r_1_2(mem::page_backing()) {
+        \\
+    );
+    index = 0;
+    while chosen.get(index) |n| {
+        index = index + 1;
+        out.append_bytes(var r, "            if which == ");
+        stdfmt::append_i64(var r, var out, n);
+        try runtime_mbt_line(var r, var out, " {");
+        out.append_bytes(var r, "                if case");
+        stdfmt::append_i64(var r, var out, n);
+        try runtime_mbt_line(var r, var out, "(flag, var r_1_1, var r_1_2) |_done| {");
+        try runtime_mbt_line(var r, var out, "                    print(0);");
+        try runtime_mbt_line(var r, var out, "                } else |_err| {");
+        try runtime_mbt_line(var r, var out, "                    print(-1);");
+        try runtime_mbt_line(var r, var out, "                }");
+        try runtime_mbt_line(var r, var out, "            }");
+    }
+    out.append_bytes(var r,
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> RunError!void {
+        \\    var at = 0;
+        \\    while at < process::arg_count() {
+        \\        try run_case(at);
+        \\        print("=");
+        \\        at = at + 2;
+        \\    }
+        \\    return;
+        \\}
+        \\
+    );
+    return true;
+}
+
+fn core_safety_classify(message: []u8) -> []u8 {
+    if contains_bytes(message, "region escape") {
+        return "RegionEscape";
+    }
+    if contains_bytes(message, "cannot be stored in region-backed container") {
+        return "ResourceInRegion";
+    }
+    if contains_bytes(message, "requires mutable") or
+        contains_bytes(message, "immutable value") or
+        contains_bytes(message, "cannot mutably borrow immutable") or
+        contains_bytes(message, "immutable binding") or
+        contains_bytes(message, "not mutable") {
+        return "ImmutableWrite";
+    }
+    if contains_bytes(message, "already scheduled for `defer` cleanup") {
+        return "DeferProtected";
+    }
+    if contains_bytes(message, "already has a registered") {
+        return "DoubleCleanup";
+    }
+    if contains_bytes(message, "consumed on one branch only") {
+        return "BranchMismatch";
+    }
+    if contains_bytes(message, "consumed inside a loop") {
+        return "LoopConsume";
+    }
+    if contains_bytes(message, "moved value") or
+        contains_bytes(message, "was deinitialized") {
+        return "UseAfterConsume";
+    }
+    if contains_bytes(message, "is never deinitialized") or
+        contains_bytes(message, "would leak on this `try`") or
+        contains_bytes(message, "would leak on this error return") {
+        return "ResourceLeak";
+    }
+    if contains_bytes(message, "cannot be mutably borrowed while") or
+        contains_bytes(message, "while string is borrowed") or
+        contains_bytes(message, "cannot be borrowed while mutably borrowed") or
+        contains_bytes(message, "cannot be read while mutably borrowed") {
+        return "BorrowConflict";
+    }
+    return "";
+}
+
+fn core_safety_error_matches(want: []u8, message: []u8) -> bool {
+    let got = core_safety_classify(message);
+    if mem::equal_bytes(want, got) {
+        return true;
+    }
+    if (mem::equal_bytes(want, "FrozenWrite") or mem::equal_bytes(want, "AliasedBorrow")) and
+        mem::equal_bytes(got, "BorrowConflict") {
+        return true;
+    }
+    return false;
+}
+
+fn core_safety_format_trace(var r: mem::Region, values: array::Array<i64>, var out: string::String) -> void {
+    var index = 0;
+    while values.get(index) |v| {
+        if index > 0 {
+            out.append_byte(var r, ' ');
+        }
+        stdfmt::append_i64(var r, var out, v);
+        index = index + 1;
+    }
+    return;
+}
+
+fn core_safety_load_fixture(io: Io, var r: mem::Region) -> TestError!CoreSafetyFixture {
+    let raw = try fsutil::read_file(io, var r, "compiler/tests/mbt/core_safety.json", mem::Limit::Unlimited);
+    let raw_bytes = raw.as_bytes();
+    return try json::decode<CoreSafetyFixture>(var r, raw_bytes);
+}
+
+test "core safety static checker agrees with proved Lean specification" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let fixture = try core_safety_load_fixture(io, var r);
+        testing::expect(fixture.cases.len() > 0);
+        let cached = try project::load_std_cache(io, var r, "lib/kizu");
+        match cached {
+            Error(_) => testing::fail("std signature cache could not be read"),
+            Cache(std_cache) => {
+                var mismatches = 0;
+                var index = 0;
+                while fixture.cases.at(index) |c| {
+                    index = index + 1;
+                    region case_r(r) {
+                        var source = string::new(var case_r);
+                        if !try core_safety_render_single(var case_r, var source, c.prog) {
+                            let name = c.name.as_bytes();
+                            try io::write_stderr(io, "core_safety render failed: ");
+                            try io::write_stderr_line(io, name);
+                            mismatches = mismatches + 1;
+                            continue;
+                        }
+                        var diagnostic = string::new(var case_r);
+                        let source_bytes = source.as_bytes();
+                        try check_source(io, var case_r, std_cache, source_bytes, var diagnostic);
+                        let want = c.expect_err.as_bytes();
+                        let got = diagnostic.as_bytes();
+                        var ok = false;
+                        if mem::len(want) == 0 {
+                            ok = mem::len(got) == 0;
+                        } else if mem::len(got) > 0 {
+                            ok = core_safety_error_matches(want, got);
+                        }
+                        if !ok {
+                            mismatches = mismatches + 1;
+                            let name = c.name.as_bytes();
+                            try io::write_stderr(io, "core_safety static mismatch [");
+                            try io::write_stderr(io, name);
+                            try io::write_stderr(io, "]: want=");
+                            try io::write_stderr(io, want);
+                            try io::write_stderr(io, " got=");
+                            try io::write_stderr_line(io, got);
+                        }
+                    }
+                }
+                testing::expect_equal<i64>(0, mismatches);
+            },
+        }
+    }
+}
+
+test "core safety accepted programs match proved Lean runtime traces on wasm" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let node = try runtime_mbt_find_node(io, var r);
+        let node_bytes = node.as_bytes();
+        if mem::len(node_bytes) == 0 {
+            try io::write_stderr_line(io, "core_safety wasm runtime test skipped: node not found in PATH");
+            return;
+        }
+        let fixture = try core_safety_load_fixture(io, var r);
+        var chosen = array::new<i64>(var r);
+        var index = 0;
+        while fixture.cases.at(index) |c| {
+            let want = c.expect_err.as_bytes();
+            if mem::len(want) == 0 {
+                chosen.push(var r, index);
+            }
+            index = index + 1;
+        }
+        testing::expect(chosen.len() > 0);
+        var source = string::new(var r);
+        testing::expect(try core_safety_render_batch(var r, var source, fixture.cases, chosen));
+        let directory = try fsutil::create_temp_dir(io, var r, "kizu-core-safety-wasm");
+        let directory_bytes = directory.as_bytes();
+        let module = fsutil::path_join(var r, directory_bytes, "cases.wasm");
+        let module_bytes = module.as_bytes();
+        defer runtime_mbt_cleanup(io, directory_bytes, module_bytes);
+        var build_problem = string::new(var r);
+        let source_bytes = source.as_bytes();
+        try runtime_mbt_build(io, var r, source_bytes, module_bytes, var build_problem);
+        if build_problem.len() > 0 {
+            let text = build_problem.as_bytes();
+            try io::write_stderr(io, "core_safety wasm build failed: ");
+            try io::write_stderr_line(io, text);
+            testing::fail("core_safety wasm batch build failed");
+        }
+        var argv = array::new<array::Array<string::String>>(var r);
+        var wants = array::new<string::String>(var r);
+        var labels = array::new<string::String>(var r);
+        index = 0;
+        while chosen.get(index) |case_idx| {
+            index = index + 1;
+            if fixture.cases.at(case_idx) |c| {
+                var r_idx = 0;
+                while c.runs.at(r_idx) |run| {
+                    r_idx = r_idx + 1;
+                    var one_args = array::new<string::String>(var r);
+                    var a0 = string::new(var r);
+                    stdfmt::append_i64(var r, var a0, case_idx);
+                    one_args.push(var r, move a0);
+                    var a1 = string::new(var r);
+                    stdfmt::append_i64(var r, var a1, run.flag);
+                    one_args.push(var r, move a1);
+                    argv.push(var r, move one_args);
+                    var want = string::new(var r);
+                    core_safety_format_trace(var r, run.trace, var want);
+                    wants.push(var r, move want);
+                    var label = string::new(var r);
+                    let cname = c.name.as_bytes();
+                    label.append_bytes(var r, cname);
+                    label.append_bytes(var r, " flag=");
+                    stdfmt::append_i64(var r, var label, run.flag);
+                    labels.push(var r, move label);
+                }
+            }
+        }
+        var results = array::new<RuntimeMbtResult>(var r);
+        var run_problem = string::new(var r);
+        try runtime_mbt_run_wasi(io, var r, node_bytes, module_bytes, argv, var results, var run_problem);
+        if run_problem.len() > 0 {
+            let text = run_problem.as_bytes();
+            try io::write_stderr(io, "core_safety wasi run failed: ");
+            try io::write_stderr_line(io, text);
+            testing::fail("core_safety wasi run failed");
+        }
+        testing::expect_equal<i64>(wants.len(), results.len());
+        var mismatches = 0;
+        index = 0;
+        while wants.at(index) |want| {
+            if results.at(index) |res| {
+                let code = res.code.as_bytes();
+                let stdout = res.stdout.as_bytes();
+                var got = string::new(var r);
+                if mem::equal_bytes(code, "0") {
+                    try runtime_mbt_append_fields(var r, var got, stdout);
+                } else {
+                    got.append_bytes(var r, "exit ");
+                    got.append_bytes(var r, code);
+                    got.append_bytes(var r, ": ");
+                    let stderr = res.stderr.as_bytes();
+                    try runtime_mbt_append_trimmed(var r, var got, stderr);
+                }
+                let wb = want.as_bytes();
+                let gb = got.as_bytes();
+                if !mem::equal_bytes(wb, gb) {
+                    mismatches = mismatches + 1;
+                    if labels.at(index) |label| {
+                        let lb = label.as_bytes();
+                        try io::write_stderr(io, "core_safety wasm trace mismatch [");
+                        try io::write_stderr(io, lb);
+                        try io::write_stderr(io, "]: want=");
+                        try io::write_stderr(io, wb);
+                        try io::write_stderr(io, " got=");
+                        try io::write_stderr_line(io, gb);
+                    }
+                }
+            } else {
+                mismatches = mismatches + 1;
+                break;
+            }
+            index = index + 1;
+        }
+        testing::expect_equal<i64>(0, mismatches);
+    }
+}

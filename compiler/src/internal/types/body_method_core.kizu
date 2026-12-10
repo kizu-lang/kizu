@@ -99,6 +99,18 @@ fn (var self: Checker) check_arena_or_impl_method(var r: mem::Region, var tree: 
             return null;
         }
         if self.impl_method(parts.base, name) |generic_method| {
+            if self.callable_param_facts(generic_method, 0) |self_parameter| {
+                if self_parameter.mutable {
+                    let full_name = self.copy_function_name(var r, generic_method);
+                    let full_name_bytes = full_name.as_bytes();
+                    if self.require_mutable_self_receiver(var r, tree, scope, full_name_bytes, field.receiver) |problem| {
+                        return move problem;
+                    }
+                    if self.require_unsafe_field_lend(var r, var tree, scope, field.receiver) |problem| {
+                        return move problem;
+                    }
+                }
+            }
             var type_args = array::new<Type>(var r);
             if split_generic_args(var r, parts.args) |parsed_args| {
                 var arg_idx = 0;
@@ -321,7 +333,7 @@ fn (self: Checker) missing_method_error(var r: mem::Region, receiver: Type, name
 }
 
 fn (var self: Checker) check_map_receiver_method(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, field: ast::FieldExpr, name: []u8, type_args: []u8, args: ast::ExpressionList, var out: Type) -> ?diagnostic::Diagnostic {
-    if self.check_map_receiver_borrow(var r, tree, scope, field.receiver, name) |problem| {
+    if self.check_map_receiver_borrow(var r, tree, scope, field, name) |problem| {
         return move problem;
     }
     if mem::equal_bytes(name, "at_mut") and
@@ -338,28 +350,30 @@ fn (var self: Checker) check_map_receiver_method(var r: mem::Region, var tree: a
     return self.check_map_method(var r, var tree, scope, checked.key, checked.value, name, args, 0, var out);
 }
 
-fn (self: Checker) check_map_receiver_borrow(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, receiver: ast::Expression, name: []u8) -> ?diagnostic::Diagnostic {
-    match tree.expressions.at(receiver.node) {
-        Ident(identifier) => {
-            let retained = tree.texts.at(identifier.name.node);
-            let binding = retained.as_bytes();
-            if mem::equal_bytes(name, "deinit") and
-                self.scopes.is_borrowed(scope, binding) {
-                return self.checker_error_at(var r, "type error", ast::zero_span(), "`Map.deinit` requires owned Map receiver");
-            }
-            if (mem::equal_bytes(name, "insert") or mem::equal_bytes(name, "replace") or mem::equal_bytes(name, "put_alloc") or
-                mem::equal_bytes(name, "put") or mem::equal_bytes(name, "try_put") or
-                mem::equal_bytes(name, "remove") or
-                mem::equal_bytes(name, "remove_bounded") or mem::equal_bytes(name, "remove_alloc")) and
-                self.scopes.is_borrowed(scope, binding) and
-                !self.scopes.is_mut_borrowed(scope, binding) {
-                var message = string::from_bytes(var r, "`Map.");
-                message.append_bytes(var r, name);
-                message.append_bytes(var r, "` requires mutable Map receiver");
-                return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
-            }
-        },
-        _ => {},
+fn (self: Checker) check_map_receiver_borrow(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, field: ast::FieldExpr, name: []u8) -> ?diagnostic::Diagnostic {
+    let receiver = field.receiver;
+    if mem::equal_bytes(name, "deinit") {
+        match tree.expressions.at(receiver.node) {
+            Ident(identifier) => {
+                let retained = tree.texts.at(identifier.name.node);
+                let binding = retained.as_bytes();
+                if self.scopes.is_borrowed(scope, binding) {
+                    return self.checker_error_at(var r, "type error", field.span, "`Map.deinit` requires owned Map receiver");
+                }
+            },
+            _ => {},
+        }
+        return null;
+    }
+    if (mem::equal_bytes(name, "insert") or mem::equal_bytes(name, "replace") or mem::equal_bytes(name, "put_alloc") or
+        mem::equal_bytes(name, "put") or mem::equal_bytes(name, "try_put") or
+        mem::equal_bytes(name, "remove") or
+        mem::equal_bytes(name, "remove_bounded") or mem::equal_bytes(name, "remove_alloc")) and
+        !self.mutable_receiver_place(var r, tree, scope, receiver) {
+        var message = string::from_bytes(var r, "`Map.");
+        message.append_bytes(var r, name);
+        message.append_bytes(var r, "` requires mutable Map receiver");
+        return self.checker_message_at(var r, "type error", field.span, move message);
     }
     return null;
 }
@@ -682,7 +696,7 @@ fn (var self: Checker) check_array_primitive_shrink(var r: mem::Region, var tree
 }
 
 fn (var self: Checker) check_array_receiver_method(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, field: ast::FieldExpr, name: []u8, element: Type, args: ast::ExpressionList, var out: Type) -> ?diagnostic::Diagnostic {
-    if self.check_array_receiver_borrow(var r, tree, scope, field.receiver, name) |problem| {
+    if self.check_array_receiver_borrow(var r, tree, scope, field, name) |problem| {
         return move problem;
     }
     if mem::equal_bytes(name, "at_mut") and
@@ -692,36 +706,32 @@ fn (var self: Checker) check_array_receiver_method(var r: mem::Region, var tree:
     return self.check_array_method(var r, var tree, scope, element, name, args, 0, var out);
 }
 
-fn (self: Checker) check_array_receiver_borrow(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, receiver: ast::Expression, name: []u8) -> ?diagnostic::Diagnostic {
+fn (self: Checker) check_array_receiver_borrow(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, field: ast::FieldExpr, name: []u8) -> ?diagnostic::Diagnostic {
     if !array_method_requires_mutable_receiver(name) {
         return null;
     }
-    match tree.expressions.at(receiver.node) {
-        Ident(identifier) => {
-            let retained = tree.texts.at(identifier.name.node);
-            let binding = retained.as_bytes();
-            if self.scopes.is_borrowed(scope, binding) and
-                !self.scopes.is_mut_borrowed(scope, binding) {
-                var message = string::new(var r);
-                message.append_bytes(var r, "`Array.");
-                message.append_bytes(var r, name);
-                message.append_bytes(var r, "` requires mutable Array receiver");
-                return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
-            }
-        },
-        _ => {},
+    if !self.mutable_receiver_place(var r, tree, scope, field.receiver) {
+        var message = string::new(var r);
+        message.append_bytes(var r, "`Array.");
+        message.append_bytes(var r, name);
+        message.append_bytes(var r, "` requires mutable Array receiver");
+        return self.checker_message_at(var r, "type error", field.span, move message);
     }
     return null;
 }
 
 fn array_method_requires_mutable_receiver(name: []u8) -> bool {
     return mem::equal_bytes(name, "swap") or mem::equal_bytes(name, "remove") or
-        mem::equal_bytes(name, "replace") or
+        mem::equal_bytes(name, "replace") or mem::equal_bytes(name, "set") or
+        mem::equal_bytes(name, "pop") or mem::equal_bytes(name, "pop_or_panic") or
         mem::equal_bytes(name, "truncate") or mem::equal_bytes(name, "clear") or
         mem::equal_bytes(name, "push") or mem::equal_bytes(name, "try_push") or
+        mem::equal_bytes(name, "push_alloc") or mem::equal_bytes(name, "append") or
         mem::equal_bytes(name, "push_bytes") or mem::equal_bytes(name, "try_push_bytes") or
+        mem::equal_bytes(name, "push_bytes_alloc") or
         mem::equal_bytes(name, "reserve") or
-        mem::equal_bytes(name, "reserve_alloc") or mem::equal_bytes(name, "try_reserve");
+        mem::equal_bytes(name, "reserve_alloc") or mem::equal_bytes(name, "try_reserve") or
+        mem::equal_bytes(name, "shrink_to_fit");
 }
 
 fn (var self: Checker) check_array_method(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, element: Type, name: []u8, args: ast::ExpressionList, offset: i64, var out: Type) -> ?diagnostic::Diagnostic {
