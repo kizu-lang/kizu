@@ -70,6 +70,9 @@ pub resource struct Connection {
     write_key: std::string::String,
     write_iv: std::string::String,
     write_sequence: i64,
+    queued: std::string::String,
+    queue_writes: bool,
+    queued_at: i64,
 }
 
 fn new_connection(
@@ -96,10 +99,14 @@ fn new_connection(
         write_key: std::string::new_alloc(allocator),
         write_iv: std::string::new_alloc(allocator),
         write_sequence: 0,
+        queued: std::string::new_alloc(allocator),
+        queue_writes: false,
+        queued_at: 0,
     };
 }
 
 pub fn (move self: Connection) deinit(allocator: Allocator) -> void {
+    self.queued.deinit(allocator);
     self.stream.deinit();
     self.engine.deinit(allocator);
     self.inbound.deinit(allocator);
@@ -483,7 +490,7 @@ fn (var self: Connection) send(
     try self.seal(allocator, content_type, content, var record);
     self.write_sequence = self.write_sequence + 1;
     let record_bytes = record.as_bytes();
-    try self.stream.write_all(io, record_bytes);
+    try self.send_record(io, allocator, record_bytes);
     return;
 }
 
@@ -503,7 +510,43 @@ fn (var self: Connection) send_plain(
     try record.append_byte_alloc(allocator, cast<u8>(length & 255));
     try record.append_bytes_alloc(allocator, content);
     let record_bytes = record.as_bytes();
-    try self.stream.write_all(io, record_bytes);
+    try self.send_record(io, allocator, record_bytes);
+    return;
+}
+
+fn (var self: Connection) send_record(io: Io, allocator: Allocator, bytes: []u8) -> std::tls::Failure!void {
+    if self.queue_writes {
+        if std::mem::len(bytes) > 1048576 - self.queued.len() {
+            return std::net::Error::LimitExceeded;
+        }
+        try self.queued.append_bytes_alloc(allocator, bytes);
+        return;
+    }
+    try self.stream.write_all(io, bytes);
+    return;
+}
+
+/// Enables caller-driven writes. Writes queue up to 1 MiB of records.
+/// Drive flush_ready to send them and reclaim queue space.
+pub fn (var self: Connection) enable_queued_writes() -> void {
+    self.queue_writes = true;
+}
+
+/// Reports whether TLS records still need to be written to the socket.
+pub fn (self: Connection) has_queued_writes() -> bool {
+    return self.queued.len() > self.queued_at;
+}
+
+/// Sends the available prefix of queued records without waiting for writability.
+pub fn (var self: Connection) flush_ready(io: Io) -> std::tls::Failure!void {
+    if self.queued_at < self.queued.len() {
+        let bytes = self.queued.as_bytes();
+        self.queued_at = self.queued_at + try self.stream.write_some(io, bytes[self.queued_at..self.queued.len()]);
+    }
+    if self.queued_at == self.queued.len() {
+        self.queued.clear();
+        self.queued_at = 0;
+    }
     return;
 }
 

@@ -255,3 +255,11 @@ release version:
     test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo "error: main is not in sync with origin/main" >&2; exit 1; }; \
     git tag "{{version}}"; \
     git push origin "{{version}}"
+
+# Regenerate the deterministic Node HTTP wire transcripts.
+h2-fixtures:
+    node scripts/record-h2-fixtures/record.mjs
+
+# Exercise live HTTP/2 and HTTP/1.1 fallback against Node and HTTP/2-capable curl.
+interop-h2: stage1
+    node scripts/record-h2-fixtures/interop.mjs {{kizu}}

@@ -437,56 +437,238 @@ pub fn fetch_with(
     limits: std::http::Limits,
     max: i64
 ) -> std::http::Failure!std::http::ClientResponse {
-    var response = empty_client_response(allocator);
-    errdefer response.deinit(allocator);
-    try fetch_with_into(io, allocator, method, url, headers, body, roots, limits, max, var response);
-    return move response;
+    var options = default_fetch_options();
+    options.limits = limits;
+    return fetch_with_options(io, allocator, method, url, headers, body, roots, options, max);
 }
 
-fn fetch_with_into(
+/// Selects how a one-shot request negotiates the HTTP version.
+pub enum ProtocolPreference {
+    /// Offers HTTP/2 first for HTTPS and uses HTTP/1.1 for HTTP.
+    Auto,
+    /// Uses HTTP/1.1, offering only http/1.1 on HTTPS.
+    Http11,
+    /// Requires an HTTPS server to negotiate h2.
+    Http2,
+    /// Uses cleartext HTTP/2 prior knowledge with an HTTP URL.
+    Http2PriorKnowledge,
+}
+
+/// TLS and HTTP policy for a one-shot request.
+pub struct FetchOptions {
+    /// Selects the HTTP version or negotiates it through ALPN.
+    pub protocol: ProtocolPreference,
+    /// Bounds message sizes and progress deadlines.
+    pub limits: Limits,
+    /// Preferred TLS key exchange group.
+    pub group: std::tls::NamedGroup,
+}
+
+/// Returns automatic protocol negotiation and the standard HTTP limits.
+pub fn default_fetch_options() -> FetchOptions {
+    return FetchOptions {
+        protocol: ProtocolPreference::Auto, limits: default_limits(),
+        group: std::tls::NamedGroup::X25519MLKEM768
+    };
+}
+
+fn offer_protocol(
+    allocator: Allocator, var config: std::tls::ClientConfig, name: []u8
+) -> Failure!void {
+    let protocol = try std::string::from_bytes_alloc(allocator, name);
+    errdefer protocol.deinit(allocator);
+    try config.alpn_protocols.push_alloc(allocator, move protocol);
+    return;
+}
+
+fn (self: FetchOptions) h2_config(body_size: i64) -> std::http::h2::ClientConfig {
+    var config = std::http::h2::default_client_config();
+    config.group = self.group;
+    config.idle_millis = self.limits.read_body_millis;
+    config.dos.read_head_millis = self.limits.read_head_millis;
+    config.dos.max_head_bytes = self.limits.max_head_bytes;
+    config.dos.max_headers = self.limits.max_headers;
+    config.max_queued_upload = body_size;
+    return config;
+}
+
+/// Performs one exchange with the requested HTTP version policy.
+pub fn fetch_with_options(
     io: Io,
     allocator: Allocator,
     method: []u8,
     url: []u8,
-    headers: std::http::Headers,
+    headers: Headers,
     body: []u8,
     roots: std::array::Array<std::string::String>,
-    limits: std::http::Limits,
-    max: i64,
-    var response: std::http::ClientResponse
-) -> std::http::Failure!void {
-    if !std::http::valid_field_name(method) {
-        return std::http::Error::MalformedRequest;
+    options: FetchOptions,
+    max: i64
+) -> Failure!ClientResponse {
+    if !valid_field_name(method) {
+        return Error::MalformedRequest;
     }
-    var parsed = try std::http::parse_url(allocator, url);
+    let parsed = try parse_url(allocator, url);
     defer parsed.deinit(allocator);
+    if (parsed.secure and options.protocol == ProtocolPreference::Http2PriorKnowledge) or
+        (!parsed.secure and options.protocol == ProtocolPreference::Http2) {
+        return Error::UnsupportedVersion;
+    }
     if parsed.secure and roots.len() == 0 {
-        return std::http::Error::NoTrustedRoots;
+        return Error::NoTrustedRoots;
     }
     var address = std::string::new_alloc(allocator);
     defer address.deinit(allocator);
     try parsed.authority(allocator, var address);
-    let address_bytes = address.as_bytes();
-    var open = try open_connection(io, allocator, parsed, address_bytes, roots, limits);
-    defer open.deinit(allocator);
-    try open.send_with(io, allocator, method, parsed, headers, body, limits.write_millis);
-    try open.receive_into(io, allocator, method, limits, var response);
-    return open.read_body(io, allocator, var response, max);
+    let destination = address.as_bytes();
+    let config = options.h2_config(std::mem::len(body));
+    if options.protocol == ProtocolPreference::Http2PriorKnowledge {
+        if std::http::h2::connect_h2c(io, allocator, destination, config) |client| {
+            return exchange_h2(io, allocator, move client, method, parsed, headers, body, max);
+        } else |failure| {
+            return fetch_failure(failure);
+        }
+    }
+    if parsed.secure {
+        var tls_config = std::tls::default_client_config(allocator);
+        defer tls_config.deinit(allocator);
+        tls_config.preferred_group = options.group;
+        if options.protocol != ProtocolPreference::Http11 {
+            try offer_protocol(allocator, var tls_config, "h2");
+        }
+        if options.protocol != ProtocolPreference::Http2 {
+            try offer_protocol(allocator, var tls_config, "http/1.1");
+        }
+        let host = parsed.host.as_bytes();
+        let tls = try std::tls::connect_config_before(
+            io, allocator, destination, host, roots, std::time::unix_millis(io) / 1000,
+            std::tls::system_entropy(), tls_config, phase_deadline(io, options.limits.read_head_millis)
+        );
+        errdefer tls.deinit(allocator);
+        var h2 = false;
+        if tls.alpn() |protocol| {
+            let bytes = protocol.as_bytes();
+            h2 = std::mem::equal_bytes(bytes, "h2");
+        }
+        if h2 {
+            if std::http::h2::take_tls(io, allocator, move tls, config) |client| {
+                return exchange_h2(io, allocator, move client, method, parsed, headers, body, max);
+            } else |failure| {
+                return fetch_failure(failure);
+            }
+        }
+        if options.protocol == ProtocolPreference::Http2 {
+            return Error::UnsupportedVersion;
+        }
+        return exchange_h1(io, allocator, Stream::Secure(move tls), method, parsed, headers, body, options.limits, max);
+    }
+    let socket = try std::net::tcp_connect(io, destination);
+    return exchange_h1(io, allocator, Stream::Plain(move socket), method, parsed, headers, body, options.limits, max);
 }
 
-fn open_connection(
-    io: Io,
-    allocator: Allocator,
-    url: std::http::Url,
-    address: []u8,
-    roots: std::array::Array<std::string::String>,
-    limits: std::http::Limits
-) -> std::http::Failure!std::http::Connection {
-    if url.secure {
-        let host = url.host.as_bytes();
-        return connect_secure(io, allocator, address, host, roots, limits);
+fn exchange_h1(
+    io: Io, allocator: Allocator, move stream: Stream, method: []u8, url: Url,
+    headers: Headers, body: []u8, limits: Limits, max: i64
+) -> Failure!ClientResponse {
+    var open = Connection { reader: reader_new(allocator, move stream, limits) };
+    defer open.deinit(allocator);
+    try open.send_with(io, allocator, method, url, headers, body, limits.write_millis);
+    var response = try open.receive(io, allocator, method, limits);
+    errdefer response.deinit(allocator);
+    try open.read_body(io, allocator, var response, max);
+    return move response;
+}
+
+fn exchange_h2(
+    io: Io, allocator: Allocator, move open: std::http::h2::ClientConnection, method: []u8,
+    url: Url, headers: Headers, body: []u8, max: i64
+) -> Failure!ClientResponse {
+    var client = move open;
+    if client.request(io, allocator, method, url, headers, body, max) |result| {
+        if client.close(io, allocator) {} else |_| {}
+        return move result;
+    } else |failure| {
+        client.deinit(allocator);
+        return fetch_failure(failure);
     }
-    return connect(io, allocator, address, limits);
+}
+
+fn fetch_failure(failure: std::http::h2::Failure) -> Failure!ClientResponse {
+    match failure {
+        std::http::h2::Error::HeaderLimit => return Error::HeadTooLarge,
+        std::http::h2::Error::SettingsTimeout => return std::net::Error::TimedOut,
+        std::http::h2::Error::PingTimeout => return std::net::Error::TimedOut,
+        std::http::h2::Error::StreamClosed => return Error::Incomplete,
+        std::http::h2::Error::QueueFull => return Error::HeadTooLarge,
+        std::http::h2::Error::ProtocolError => return Error::MalformedResponse,
+        std::http::h2::Error::FlowControlError => return Error::MalformedResponse,
+        std::http::h2::Error::FrameSizeError => return Error::MalformedResponse,
+        std::http::h2::Error::CompressionError => return Error::MalformedResponse,
+        std::http::h2::Error::EnhanceYourCalm => return Error::MalformedResponse,
+        std::http::h2::Error::StreamLimit => return Error::MalformedResponse,
+        std::http::h2::Error::WrongRole => return Error::MalformedResponse,
+        std::http::h2::Error::MalformedHead => return Error::MalformedResponse,
+        std::http::h2::Error::LengthMismatch => return Error::MalformedResponse,
+        Error::MalformedRequest => return Error::MalformedRequest,
+        Error::HeadTooLarge => return Error::HeadTooLarge,
+        Error::BodyTooLarge => return Error::BodyTooLarge,
+        Error::UnsupportedVersion => return Error::UnsupportedVersion,
+        Error::UnsupportedEncoding => return Error::UnsupportedEncoding,
+        Error::Incomplete => return Error::Incomplete,
+        Error::InvalidHeader => return Error::InvalidHeader,
+        Error::InvalidUrl => return Error::InvalidUrl,
+        Error::UnsupportedScheme => return Error::UnsupportedScheme,
+        Error::NoTrustedRoots => return Error::NoTrustedRoots,
+        Error::MalformedResponse => return Error::MalformedResponse,
+        Error::ResponseFinished => return Error::ResponseFinished,
+        Error::InvalidEncoding => return Error::InvalidEncoding,
+        Error::ConflictingFraming => return Error::ConflictingFraming,
+        Error::ExchangeUnfinished => return Error::ExchangeUnfinished,
+        Error::InvalidPattern => return Error::InvalidPattern,
+        Error::MalformedChunk => return Error::MalformedChunk,
+        Error::MalformedMultipart => return Error::MalformedMultipart,
+        Error::ResponseIncomplete => return Error::ResponseIncomplete,
+        Error::ResponseOverrun => return Error::ResponseOverrun,
+        std::net::Error::InvalidAddress => return std::net::Error::InvalidAddress,
+        std::net::Error::AddressNotFound => return std::net::Error::AddressNotFound,
+        std::net::Error::AddressInUse => return std::net::Error::AddressInUse,
+        std::net::Error::ConnectionRefused => return std::net::Error::ConnectionRefused,
+        std::net::Error::ConnectionReset => return std::net::Error::ConnectionReset,
+        std::net::Error::PermissionDenied => return std::net::Error::PermissionDenied,
+        std::net::Error::TooManyOpenFiles => return std::net::Error::TooManyOpenFiles,
+        std::net::Error::TimedOut => return std::net::Error::TimedOut,
+        std::net::Error::InvalidLength => return std::net::Error::InvalidLength,
+        std::net::Error::ReadFailed => return std::net::Error::ReadFailed,
+        std::net::Error::WriteFailed => return std::net::Error::WriteFailed,
+        std::net::Error::OutOfMemory => return std::net::Error::OutOfMemory,
+        std::net::Error::LimitExceeded => return std::net::Error::LimitExceeded,
+        std::net::Error::IoFailing => return std::net::Error::IoFailing,
+        std::net::Error::OperationFailed => return std::net::Error::OperationFailed,
+        std::net::Error::Closed => return std::net::Error::Closed,
+        std::net::Error::Canceled => return std::net::Error::Canceled,
+        std::net::Error::DatagramTooLarge => return std::net::Error::DatagramTooLarge,
+        std::mem::Error::OutOfMemory => return std::mem::Error::OutOfMemory,
+        std::array::Error::OutOfBounds => return std::array::Error::OutOfBounds,
+        std::tls::Error::BadRecord => return std::tls::Error::BadRecord,
+        std::tls::Error::IllegalParameter => return std::tls::Error::IllegalParameter,
+        std::tls::Error::Unsupported => return std::tls::Error::Unsupported,
+        std::tls::Error::UnexpectedMessage => return std::tls::Error::UnexpectedMessage,
+        std::tls::Error::BadSignature => return std::tls::Error::BadSignature,
+        std::tls::Error::Alert => return std::tls::Error::Alert,
+        std::tls::Error::Closed => return std::tls::Error::Closed,
+        std::crypto::Error::IoFailing => return std::crypto::Error::IoFailing,
+        std::crypto::Error::OutOfMemory => return std::crypto::Error::OutOfMemory,
+        std::crypto::Error::ReadFailed => return std::crypto::Error::ReadFailed,
+        std::crypto::Error::AuthenticationFailed => return std::crypto::Error::AuthenticationFailed,
+        std::crypto::Error::LowOrderPoint => return std::crypto::Error::LowOrderPoint,
+        std::crypto::Error::InvalidKey => return std::crypto::Error::InvalidKey,
+        std::crypto::Error::InvalidLength => return std::crypto::Error::InvalidLength,
+        std::crypto::x509::Error::Malformed => return std::crypto::x509::Error::Malformed,
+        std::crypto::x509::Error::Unsupported => return std::crypto::x509::Error::Unsupported,
+        std::crypto::x509::Error::Expired => return std::crypto::x509::Error::Expired,
+        std::crypto::x509::Error::NameMismatch => return std::crypto::x509::Error::NameMismatch,
+        std::crypto::x509::Error::BadSignature => return std::crypto::x509::Error::BadSignature,
+        std::crypto::x509::Error::UnknownIssuer => return std::crypto::x509::Error::UnknownIssuer,
+    }
 }
 
 fn build_request(
@@ -697,13 +879,27 @@ pub fn fetch_with_in(
 ) -> std::http::Failure!std::http::ClientResponse {
     var response = ClientResponse {
         status: 0,
-        version: std::http::Version::Http11,
+        version: Version::Http11,
         reason: std::string::new(var r),
-        headers: std::http::headers_new_in(io, var r),
+        headers: headers_new_in(io, var r),
         body: std::string::new(var r),
-        trailers: std::http::headers_new_in(io, var r),
+        trailers: headers_new_in(io, var r),
     };
     let allocator = std::mem::region_allocator(var r);
-    try fetch_with_into(io, allocator, method, url, headers, body, roots, limits, max, var response);
+    var staged = try fetch_with(io, allocator, method, url, headers, body, roots, limits, max);
+    defer staged.deinit(allocator);
+    try move_response(allocator, var staged, var response);
     return move response;
+}
+
+fn move_response(allocator: Allocator, var staged: ClientResponse, var response: ClientResponse) -> Failure!void {
+    response.status = staged.status;
+    response.version = staged.version;
+    let reason = staged.reason.as_bytes();
+    let body_bytes = staged.body.as_bytes();
+    try response.reason.append_bytes_alloc(allocator, reason);
+    try response.body.append_bytes_alloc(allocator, body_bytes);
+    try staged.headers.drain_into(allocator, var response.headers);
+    try staged.trailers.drain_into(allocator, var response.trailers);
+    return;
 }

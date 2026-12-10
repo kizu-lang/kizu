@@ -1,0 +1,213 @@
+resource union Transport {
+    Plain(std::net::TcpStream),
+    Secure(std::tls::Connection),
+}
+
+resource struct Session {
+    wire: Transport,
+    engine: Engine,
+    output: std::string::String,
+    output_at: i64,
+    input: std::string::String,
+    idle_millis: i64,
+    idle_at: ?std::time::Instant,
+    draining: bool,
+}
+
+fn session_new(
+    allocator: Allocator, move wire: Transport, move engine: Engine,
+    idle_millis: i64, now: std::time::Instant
+) -> Session {
+    return Session {
+        wire: move wire, engine: move engine,
+        output: std::string::new_alloc(allocator), output_at: 0,
+        input: std::string::new_alloc(allocator),
+        idle_millis: idle_millis, idle_at: io_deadline(now, idle_millis), draining: false
+    };
+}
+
+fn (move self: Transport) deinit(allocator: Allocator) -> void {
+    match self {
+        Plain(stream) => { stream.deinit(); },
+        Secure(tls) => { tls.deinit(allocator); },
+    }
+}
+
+fn (move self: Session) deinit(allocator: Allocator) -> void {
+    self.wire.deinit(allocator);
+    self.engine.deinit(allocator);
+    self.input.deinit(allocator);
+    self.output.deinit(allocator);
+}
+
+fn io_deadline(now: std::time::Instant, millis: i64) -> ?std::time::Instant {
+    let at = deadline(now.as_millis(), millis) orelse return null;
+    return std::time::instant(at);
+}
+
+fn nearest(a: ?std::time::Instant, b: ?std::time::Instant) -> ?std::time::Instant {
+    if a |left| {
+        if b |right| {
+            if right.before(left) {
+                return right;
+            }
+        }
+        return left;
+    }
+    return b;
+}
+
+fn (self: Session) deadline_at() -> ?std::time::Instant {
+    return nearest(self.idle_at, self.engine.next_deadline());
+}
+
+fn (self: Transport) watch(
+    io: Io, var poller: std::net::Poller, token: i64, interest: std::net::Interest
+) -> Failure!void {
+    match self {
+        Plain(stream) => { try poller.watch_stream(io, stream, token, interest); },
+        Secure(tls) => { try tls.watch(io, var poller, token, interest); },
+    }
+    return;
+}
+
+fn (self: Transport) forget(io: Io, var poller: std::net::Poller) -> Failure!void {
+    match self {
+        Plain(stream) => { try poller.forget(io, stream); },
+        Secure(tls) => { try tls.forget(io, var poller); },
+    }
+    return;
+}
+
+fn (var self: Session) stage(allocator: Allocator) -> Failure!void {
+    if self.output_at == self.output.len() {
+        self.output.clear();
+        self.output_at = 0;
+        let _ = try self.engine.poll_transmit(allocator, var self.output, 16384);
+    }
+    return;
+}
+
+fn (self: Session) writing() -> bool {
+    if self.output_at < self.output.len() or self.engine.output_at < self.engine.output.len() {
+        return true;
+    }
+    return match self.wire {
+        Plain(_) => false,
+        Secure(tls) => tls.has_queued_writes(),
+    };
+}
+
+fn (var self: Session) flush_ready(io: Io, allocator: Allocator) -> Failure!void {
+    try self.stage(allocator);
+    let bytes = self.output.as_bytes();
+    let pending = bytes[self.output_at..self.output.len()];
+    match self.wire {
+        Plain(stream) => {
+            if std::mem::len(pending) > 0 {
+                self.output_at = self.output_at + try stream.write_some(io, pending);
+            }
+        },
+        Secure(tls) => {
+            if !tls.has_queued_writes() and std::mem::len(pending) > 0 {
+                try tls.write(io, allocator, pending);
+                self.output_at = self.output.len();
+            }
+            try tls.flush_ready(io);
+        },
+    }
+    return;
+}
+
+fn (var self: Session) read_ready(io: Io, allocator: Allocator) -> Failure!?i64 {
+    self.input.clear();
+    return match self.wire {
+        Plain(stream) => try stream.read_ready(io, allocator, var self.input, 16384),
+        Secure(tls) => try tls.read_ready(io, allocator, var self.input, 16384),
+    };
+}
+
+fn (var self: Session) receive(io: Io, allocator: Allocator) -> Failure!bool {
+    let count = try self.read_ready(io, allocator) orelse return false;
+    if count == 0 {
+        return std::http::Error::Incomplete;
+    }
+    let now = std::time::now(io);
+    self.idle_at = io_deadline(now, self.idle_millis);
+    let bytes = self.input.as_bytes();
+    try self.engine.feed_bytes(allocator, bytes, now);
+    return true;
+}
+
+fn (var self: Session) tick(io: Io, allocator: Allocator) -> Failure!void {
+    let now = std::time::now(io);
+    if self.idle_at |limit| {
+        if !now.before(limit) {
+            return std::net::Error::TimedOut;
+        }
+    }
+    try self.engine.on_timeout(allocator, now);
+    return;
+}
+
+fn (var self: Session) goaway(allocator: Allocator, graceful: bool) -> Failure!void {
+    if !self.draining {
+        try self.engine.initiate_goaway(allocator, graceful, 0);
+        self.draining = true;
+    }
+    return;
+}
+
+fn (var self: Session) wait_ready(io: Io, var poller: std::net::Poller, read: bool) -> Failure!void {
+    let interest = if self.writing() {
+        if read { std::net::Interest::ReadWrite } else { std::net::Interest::Write }
+    } else {
+        std::net::Interest::Read
+    };
+    try self.wire.forget(io, var poller);
+    try self.wire.watch(io, var poller, 0, interest);
+    let _ = try poller.wait(io, self.deadline_at());
+    return;
+}
+
+fn (var self: Session) flush(io: Io, allocator: Allocator, var poller: std::net::Poller) -> Failure!void {
+    while self.writing() {
+        try self.tick(io, allocator);
+        try self.flush_ready(io, allocator);
+        if self.writing() {
+            try self.wait_ready(io, var poller, false);
+        }
+    }
+    return;
+}
+
+fn negotiated_h2(tls: std::tls::Connection) -> bool {
+    if tls.alpn() |protocol| {
+        let bytes = protocol.as_bytes();
+        return std::mem::equal_bytes(bytes, "h2");
+    }
+    return false;
+}
+
+fn h2_protocols(allocator: Allocator) -> Failure!std::array::Array<std::string::String> {
+    var protocols = std::array::new_alloc<std::string::String>(allocator);
+    errdefer protocols.deinit(allocator);
+    var protocol = std::string::new_alloc(allocator);
+    errdefer protocol.deinit(allocator);
+    try protocol.append_bytes_alloc(allocator, "h2");
+    try protocols.push_alloc(allocator, move protocol);
+    return move protocols;
+}
+
+fn clone_headers(allocator: Allocator, fields: std::http::Headers) -> Failure!std::http::Headers {
+    var copy = std::http::headers_new(allocator);
+    errdefer copy.deinit(allocator);
+    for 0..fields.count() |index| {
+        if fields.at(index) |field| {
+            let name = field.name.as_bytes();
+            let value = field.value.as_bytes();
+            try copy.add(allocator, name, value);
+        }
+    }
+    return move copy;
+}
