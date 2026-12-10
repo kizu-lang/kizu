@@ -25,11 +25,24 @@ fn (var self: Engine) check_let_stmt(var r: mem::Region, var tree: ast::Ast, env
             self.store.set_decl_span(var r, handle, expression_span(tree, statement.value));
         }
         self.note_thread_storage(var r, tree, env, handle, statement.value);
-        if !self.func_uses_regions and self.is_region_param_type(var r, self.store.binding_type(handle)) {
+        let handle_type = self.store.binding_type(handle);
+        let is_reg = self.is_region_param_type(var r, handle_type);
+        let contains_region = is_reg or self.type_contains_region(var r, handle_type);
+        if !self.func_uses_regions and contains_region {
             self.func_uses_regions = true;
         }
         if self.func_uses_regions {
             self.attach_region_provenance(var r, tree, env, handle, statement.value);
+            if is_reg {
+                let unwrapped_val = unwrap_expression_markers(tree, statement.value);
+                if ident_expr(tree, unwrapped_val) |_| {
+                    let fresh = self.fresh_local_region_expr();
+                    self.store.set_region_info(var r, handle, self.current_region_depth, fresh.depth, fresh.root, false);
+                }
+            } else if contains_region {
+                let fresh = self.fresh_local_region_expr();
+                self.store.set_owned_region_info(var r, handle, fresh.depth, fresh.root);
+            }
         }
     }
     return false;
@@ -502,7 +515,9 @@ fn (var self: Engine) returned_borrow_initializer(var r: mem::Region, var tree: 
     let called = self.resolve_borrow_call(var r, tree, env, call, var receiver, var ret_name) orelse return false;
     let wrapped_view = self.wrapped_view_type(var r, ret_name);
     if receiver |_| {
-        if !wrapped_view and !self.names.is_sync_guard(ret_name) and !self.has_borrowed_view_method_argument(called.function) {
+        if !wrapped_view and !self.names.is_sync_guard(ret_name) and
+            !self.capability_return(ret_name) and
+            !self.has_borrowed_view_method_argument(called.function) {
             return false;
         }
     }
@@ -520,13 +535,19 @@ fn (var self: Engine) returned_borrow_initializer(var r: mem::Region, var tree: 
         elem = parts.inner;
     } else if self.capability_return(ret_name) {
         allocator_return = true;
-        mutable = !same_name(ret_name, self.common.io_name);
+        mutable = !same_name(ret_name, self.common.io_name) and
+            !self.names.is(called.name, "std::mem::Heap.allocator");
         elem = ret_name;
     } else if self.tied_struct_return(ret_name) {
         tied_struct = true;
         let scope = self.scope_return(ret_name);
-        mutable = !self.task_set_return(ret_name) and !scope and !self.names.is_sync_guard(ret_name);
-        allocator_return = self.task_set_return(ret_name) or scope;
+        let mem_tied = self.names.is(ret_name, "std::mem::Backing") or
+            self.names.is(ret_name, "std::mem::Heap") or
+            self.names.is(ret_name, "std::mem::Region") or
+            self.names.is(ret_name, "std::mem::BoundedRegion");
+        mutable = !self.task_set_return(ret_name) and !scope and
+            !self.names.is_sync_guard(ret_name) and !self.names.is(ret_name, "std::mem::Heap");
+        allocator_return = self.task_set_return(ret_name) or scope or mem_tied;
         elem = self.view_carrier_payload(var r, ret_name);
     } else if wrapped_view or self.names.is_view_type(payload) or self.view_capture_struct_type(var r, payload) {
         view_return = true;
@@ -678,23 +699,23 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, tree: ast::
             !self.names.is_view_type(param.type_name) and
             !self.names.is_buffer_type(param.type_name) {
             if allocator_return {
-                if self.tied_capability_arg(tree, env, arg) |capability| {
-                    self.borrow_sources_buf.push(var r, BorrowSource { target: capability, field: empty_name() });
-                }
+                self.collect_tied_arg_sources(var r, tree, env, arg);
             }
             continue;
         }
         if !scope_context and (!param.borrow or (mutable and !param.mut_borrow)) {
             if allocator_return {
-                if self.tied_capability_arg(tree, env, arg) |alloc| {
-                    self.borrow_sources_buf.push(var r, BorrowSource { target: alloc, field: empty_name() });
-                }
+                self.collect_tied_arg_sources(var r, tree, env, arg);
             }
             if view_return and self.names.is_view_type(param.type_name) {
                 if self.borrow_class_view_root(var r, tree, env, arg) |view| {
                     self.borrow_sources_buf.push(var r, BorrowSource { target: view, field: empty_name() });
                 }
             }
+            continue;
+        }
+        if allocator_return and self.names.is(name, "std::mem::Heap.allocator") {
+            self.collect_tied_arg_sources(var r, tree, env, arg);
             continue;
         }
         var target = self.new_borrow_target();
@@ -718,6 +739,32 @@ fn (var self: Engine) call_borrow_return_sources(var r: mem::Region, tree: ast::
         return self.fail2(var r, tree, ast::zero_span(), "borrow error: `%s` borrow source `%s` must be a local binding or direct field", Arg::Str(name), Arg::Str(param.name));
     }
     return false;
+}
+
+fn (var self: Engine) collect_tied_arg_sources(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, arg: ast::Expression) -> void {
+    let unwrapped = unwrap_expression_markers(tree, arg);
+    if self.tied_capability_arg(tree, env, unwrapped) |capability| {
+        self.borrow_sources_buf.push(var r, BorrowSource { target: capability, field: empty_name() });
+        return;
+    }
+    if self.direct_assignment_root(tree, env, unwrapped) |bound| {
+        if self.tied_struct_return(self.store.binding_type(bound)) and self.has_borrow_targets(bound) {
+            self.borrow_sources_buf.push(var r, BorrowSource { target: bound, field: empty_name() });
+            return;
+        }
+    }
+    if call_expr(tree, unwrapped) |inner_call| {
+        var recv: ?ast::Expression = null;
+        var ret_name = empty_name();
+        if self.resolve_borrow_call(var r, tree, env, inner_call, var recv, var ret_name) |called| {
+            if self.capability_return(ret_name) or self.tied_struct_return(ret_name) {
+                let mut_flag = !self.names.is(ret_name, "std::mem::Heap") and
+                    !self.names.is(called.name, "std::mem::Heap.allocator");
+                let _ = self.call_borrow_return_sources(var r, tree, env, called.name, called.function, inner_call, mut_flag, true, false, recv);
+            }
+        }
+    }
+    return;
 }
 
 fn (self: Engine) tied_allocator_arg(tree: ast::Ast, env: ScopeHandle, arg: ast::Expression) -> ?BindingHandle {
