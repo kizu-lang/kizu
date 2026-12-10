@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::typ;
+import compiler::ownership_model;
 import std::array;
 import std::mem;
 
@@ -233,7 +234,7 @@ fn (var self: Engine) register_cleanup(var r: mem::Region, var tree: ast::Ast, e
         return true;
     }
     if owner.value |found| {
-        if self.check_cleanup_not_registered(var r, var tree, found, owner.expression) {
+        if self.check_cleanup_not_registered(var r, var tree, found, kind, owner.expression) {
             return true;
         }
     }
@@ -362,13 +363,35 @@ fn (var self: Engine) method_consumes_receiver(var r: mem::Region, value: Bindin
     return self.value_type_needs_consume(var r, type_name);
 }
 
-fn (var self: Engine) check_cleanup_not_registered(var r: mem::Region, var tree: ast::Ast, value: BindingHandle, receiver: ast::Expression) -> bool {
-    var spelling = empty_name();
+fn (self: Engine) resource_lifecycle_state(value: BindingHandle) -> ownership_model::ResourceState {
+    let has_err_defer = self.err_defer_covers_id(self.store.binding_id(value));
+    if self.binding_consumed(value) {
+        if has_err_defer {
+            return ownership_model::ResourceState::ErrDeferRetired;
+        }
+        return ownership_model::ResourceState::Consumed;
+    }
     if self.store.binding_defer_cleanup(value) {
-        spelling = self.common.defer_name;
-    } else if self.err_defer_covers_id(self.store.binding_id(value)) {
-        spelling = self.common.errdefer_name;
-    } else {
+        return ownership_model::ResourceState::DeferScheduled;
+    }
+    if has_err_defer {
+        return ownership_model::ResourceState::ErrDeferScheduled;
+    }
+    return ownership_model::ResourceState::Live;
+}
+
+fn (var self: Engine) check_cleanup_not_registered(var r: mem::Region, var tree: ast::Ast, value: BindingHandle, kind: CleanupKind, receiver: ast::Expression) -> bool {
+    let state = self.resource_lifecycle_state(value);
+    let event = match kind {
+        Defer => ownership_model::ResourceEvent::RegisterDefer,
+        ErrDefer => ownership_model::ResourceEvent::RegisterErrDefer,
+    };
+    let spelling = match ownership_model::resource_advance(state, event).outcome {
+        RejectDoubleDefer => self.common.defer_name,
+        RejectDoubleErrDefer => self.common.errdefer_name,
+        _ => empty_name(),
+    };
+    if is_empty(spelling) {
         return false;
     }
     return self.fail2(var r, tree, expression_span(tree, receiver), "move error: `%s` already has a registered `%s` cleanup; a second cleanup would release it twice", Arg::Str(self.store.binding_name(value)), Arg::Str(spelling));
@@ -573,6 +596,11 @@ fn (var self: Engine) check_owners_consumed(var r: mem::Region, tree: ast::Ast, 
         return false;
     }
     let error_path = exit.kind == LeakExitKind::Try or exit.kind == LeakExitKind::ErrorReturn;
+    let exit_event = if error_path {
+        ownership_model::ResourceEvent::TryErrorExit
+    } else {
+        ownership_model::ResourceEvent::NormalExit
+    };
     var leaked = none_binding();
     var leaked_id = 0;
     var walker = self.store.walk_owners(env);
@@ -581,7 +609,13 @@ fn (var self: Engine) check_owners_consumed(var r: mem::Region, tree: ast::Ast, 
         if id <= since_id or !self.binding_needs_consume(var r, value) {
             continue;
         }
-        if error_path and self.err_defer_covers_id(id) {
+        let state = self.resource_lifecycle_state(value);
+        let leaks = match ownership_model::resource_advance(state, exit_event).outcome {
+            RejectLeakOnError => true,
+            RejectLeakAtExit => true,
+            _ => false,
+        };
+        if !leaks {
             continue;
         }
         if leaked |_| {
@@ -616,12 +650,13 @@ fn (var self: Engine) fail_leak_error(var r: mem::Region, tree: ast::Ast, value:
 }
 
 fn (var self: Engine) check_cleanup_receiver_overwrite(var r: mem::Region, tree: ast::Ast, target: BindingHandle, statement: ast::AssignStmt) -> bool {
-    var spelling = empty_name();
-    if self.store.binding_defer_cleanup(target) {
-        spelling = self.common.defer_name;
-    } else if self.err_defer_covers_id(self.store.binding_id(target)) {
-        spelling = self.common.errdefer_name;
-    } else {
+    let state = self.resource_lifecycle_state(target);
+    let spelling = match ownership_model::resource_advance(state, ownership_model::ResourceEvent::Overwrite).outcome {
+        RejectOverwriteDeferReceiver => self.common.defer_name,
+        RejectOverwriteErrDeferReceiver => self.common.errdefer_name,
+        _ => empty_name(),
+    };
+    if is_empty(spelling) {
         return false;
     }
     return self.fail2(var r, tree, expression_span(tree, statement.value), "move error: `%s` cleanup receiver `%s` cannot be assigned over; bind the new value to its own name", Arg::Str(spelling), Arg::Str(self.store.binding_name(target)));

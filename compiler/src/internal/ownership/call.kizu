@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import compiler::internal::stdprim;
 import compiler::internal::typ;
+import compiler::ownership_model;
 import std::array;
 import std::map;
 import std::mem;
@@ -1379,49 +1380,71 @@ fn (var self: Engine) check_borrow_conflict_for_field(var r: mem::Region, tree: 
 }
 
 fn (var self: Engine) borrow_conflict_for_field(var r: mem::Region, tree: ast::Ast, value: BindingHandle, field: Name, mutable: bool) -> bool {
+    let name = self.store.binding_name(value);
     if is_empty(field) {
+        var consumed_field = empty_name();
+        var state = ownership_model::BorrowState::Free;
         if self.partially_consumed_field(value) |consumed| {
-            return self.fail3(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` is already consumed, so `%s` cannot be borrowed", Arg::Str(self.store.binding_name(value)), Arg::Str(consumed), Arg::Str(self.store.binding_name(value)));
+            consumed_field = consumed;
+            state = ownership_model::BorrowState::PartiallyConsumed;
+        } else if mutable and self.store.binding_active_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeShared;
+        } else if self.store.binding_active_mut_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeMut;
+        } else if self.store.has_field_borrows(value, true) {
+            state = ownership_model::BorrowState::OverlapFieldMut;
+        } else if self.store.has_field_borrows(value, false) {
+            state = ownership_model::BorrowState::OverlapFieldShared;
+        } else if self.store.binding_active_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeShared;
+        }
+        let req = if mutable {
+            ownership_model::BorrowRequest::WholeMut
+        } else {
+            ownership_model::BorrowRequest::WholeShared
+        };
+        match ownership_model::borrow_advance(state, req).outcome {
+            Allowed => return false,
+            RejectPartiallyConsumed => return self.fail3(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` is already consumed, so `%s` cannot be borrowed", Arg::Str(name), Arg::Str(consumed_field), Arg::Str(name)),
+            RejectWholeSharedForMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while borrowed", Arg::Str(name)),
+            RejectWholeMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name)),
+            RejectFieldMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name)),
+            RejectFieldSharedForMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while field is borrowed", Arg::Str(name)),
         }
     }
-    if !is_empty(field) {
-        return self.check_field_borrow_conflict(var r, tree, value, field, mutable);
-    }
-    return self.check_value_borrow_conflict(var r, tree, value, mutable);
-}
-
-fn (var self: Engine) check_field_borrow_conflict(var r: mem::Region, tree: ast::Ast, value: BindingHandle, field: Name, mutable: bool) -> bool {
-    let name = self.store.binding_name(value);
+    var state = ownership_model::BorrowState::Free;
     if self.store.binding_active_mut_borrows(value) > 0 {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name));
+        state = ownership_model::BorrowState::WholeMut;
+    } else if mutable and self.store.binding_active_borrows(value) > 0 {
+        state = ownership_model::BorrowState::WholeShared;
+    } else if self.store.binding_has_field_state(value) {
+        if mutable and self.overlapping_field_borrows(value, field, false) > 0 {
+            state = ownership_model::BorrowState::OverlapFieldShared;
+        } else if self.overlapping_field_borrows(value, field, true) > 0 {
+            state = ownership_model::BorrowState::OverlapFieldMut;
+        } else if self.store.has_field_borrows(value, true) {
+            state = ownership_model::BorrowState::DisjointFieldMut;
+        } else if self.store.has_field_borrows(value, false) {
+            state = ownership_model::BorrowState::DisjointFieldShared;
+        } else if self.store.binding_active_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeShared;
+        }
+    } else if self.store.binding_active_borrows(value) > 0 {
+        state = ownership_model::BorrowState::WholeShared;
     }
-    if mutable and self.store.binding_active_borrows(value) > 0 {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while value is borrowed", Arg::Str(name), Arg::Str(field));
+    let req = if mutable {
+        ownership_model::BorrowRequest::FieldMut
+    } else {
+        ownership_model::BorrowRequest::FieldShared
+    };
+    match ownership_model::borrow_advance(state, req).outcome {
+        Allowed => return false,
+        RejectWholeMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name)),
+        RejectWholeSharedForMut => return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while value is borrowed", Arg::Str(name), Arg::Str(field)),
+        RejectFieldSharedForMut => return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while borrowed", Arg::Str(name), Arg::Str(field)),
+        RejectFieldMut => return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be borrowed while mutably borrowed", Arg::Str(name), Arg::Str(field)),
+        RejectPartiallyConsumed => return false,
     }
-    if !self.store.binding_has_field_state(value) {
-        return false;
-    }
-    if mutable and self.overlapping_field_borrows(value, field, false) > 0 {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while borrowed", Arg::Str(name), Arg::Str(field));
-    }
-    if self.overlapping_field_borrows(value, field, true) > 0 {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be borrowed while mutably borrowed", Arg::Str(name), Arg::Str(field));
-    }
-    return false;
-}
-
-fn (var self: Engine) check_value_borrow_conflict(var r: mem::Region, tree: ast::Ast, value: BindingHandle, mutable: bool) -> bool {
-    let name = self.store.binding_name(value);
-    if mutable and self.store.binding_active_borrows(value) > 0 {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while borrowed", Arg::Str(name));
-    }
-    if self.store.binding_active_mut_borrows(value) > 0 or self.store.has_field_borrows(value, true) {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name));
-    }
-    if mutable and self.store.has_field_borrows(value, false) {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while field is borrowed", Arg::Str(name));
-    }
-    return false;
 }
 
 fn (var self: Engine) check_print_call(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, var out: Name) -> bool {

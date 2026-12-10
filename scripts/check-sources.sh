@@ -52,7 +52,8 @@ esac
 files_tmp="$(mktemp)"
 unformatted_tmp="$(mktemp)"
 tables=""
-trap 'rm -f "$files_tmp" "$unformatted_tmp" "$tables"' EXIT
+ownership_tables=""
+trap 'rm -f "$files_tmp" "$unformatted_tmp" "$tables" "$ownership_tables"' EXIT
 
 find lib/kizu/std/src examples tests/behavior/src tests/unicode/src compiler/src compiler/runtime compiler/tests/harness/src \
   -path examples/negative -prune -o -name '*.kizu' -print | sort > "$files_tmp"
@@ -73,6 +74,9 @@ tables="$(mktemp)"
 "$kizu" run spec/tls_machine.kizu > "$tables"
 "$kizu" run scripts/machine-lean/main.kizu -- -check spec/Tls.lean client server < "$tables"
 "$kizu" run scripts/machine-tla/main.kizu -- -check spec/tls_client.tla spec/tls_server.tla < "$tables"
+ownership_tables="$(mktemp)"
+"$kizu" run --package compiler spec/ownership_machine.kizu > "$ownership_tables"
+"$kizu" run scripts/machine-lean/main.kizu -- -check spec/CoreSafety.lean borrow resource < "$ownership_tables"
 "$kizu" test scripts/machine-lean/main.kizu
 "$kizu" test scripts/machine-tla/main.kizu
 echo "spec tables: ok"
