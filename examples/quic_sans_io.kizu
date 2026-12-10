@@ -1,0 +1,436 @@
+import std::array;
+import std::crypto::x509;
+import std::fs;
+import std::io;
+import std::mem;
+import std::net;
+import std::quic;
+import std::string;
+import std::testing;
+import std::time;
+import std::tls;
+
+pub error Failure = quic::HandshakeFailure or fs::Error;
+
+struct Datagram {
+    bytes: [1500]u8,
+    len: i64,
+    to_server: bool,
+    due: i64,
+    duplicate: bool,
+}
+
+struct Network {
+    packets: array::Array<Datagram>,
+    drop_initial: bool,
+    drop_handshake: bool,
+    drop_stream: i64,
+    transmitting_streams: bool,
+    serial: i64,
+}
+
+fn (move self: Network) deinit(allocator: Allocator) -> void {
+    self.packets.deinit(allocator);
+    return;
+}
+
+fn tls_settings(file_io: Io, allocator: Allocator, server: bool, copies: i64) -> Failure!quic::ConnectionTls {
+    let pem = try fs::read_file_alloc(file_io, allocator, "examples/fixtures/tls/localhost-p256.pem", mem::Limit::Unlimited);
+    defer pem.deinit(allocator);
+    var chain = array::new_alloc<string::String>(allocator);
+    errdefer chain.deinit(allocator);
+    for 0..copies |_| {
+        let cert = try x509::decode_pem(allocator, pem.as_bytes(), "CERTIFICATE");
+        try chain.push_alloc(allocator, move cert);
+    }
+    var protocols = array::new_alloc<string::String>(allocator);
+    errdefer protocols.deinit(allocator);
+    let protocol = try string::from_bytes_alloc(allocator, "h3");
+    try protocols.push_alloc(allocator, move protocol);
+    if server {
+        let key_pem = try fs::read_file_alloc(file_io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", mem::Limit::Unlimited);
+        defer key_pem.deinit(allocator);
+        let key = try x509::decode_pem(allocator, key_pem.as_bytes(), "PRIVATE KEY");
+        return quic::server_tls(allocator, move chain, move key, move protocols);
+    }
+    let host = try string::from_bytes_alloc(allocator, "localhost");
+    return quic::client_tls(allocator, move host, move chain, move protocols);
+}
+
+fn capture(var network: Network, var endpoint: quic::Endpoint, allocator: Allocator, tick: i64, to_server: bool) -> Failure!void {
+    let now = time::instant(tick);
+    var packet = [1500]u8{};
+    while (try endpoint.poll_transmit(allocator, var packet.as_mut_bytes(), now)) |transmit| {
+        let bytes = packet.as_bytes();
+        let header = try quic::decode_header(bytes[0..transmit.len]);
+        if to_server and network.drop_initial and header.kind == quic::PacketKind::Initial {
+            network.drop_initial = false;
+            continue;
+        }
+        if !to_server and network.drop_handshake and header.kind == quic::PacketKind::Handshake {
+            network.drop_handshake = false;
+            continue;
+        }
+        if to_server and network.transmitting_streams and network.drop_stream > 0 and header.kind == quic::PacketKind::OneRtt {
+            network.drop_stream = network.drop_stream - 1;
+            continue;
+        }
+        network.serial = network.serial + 1;
+        let latency = if network.serial % 3 == 0 { 22 } else { 9 };
+        try network.packets.push_alloc(allocator, Datagram {
+            bytes: packet, len: transmit.len, to_server: to_server,
+            due: tick + latency, duplicate: network.serial % 7 == 0,
+        });
+    }
+    return;
+}
+
+fn step(
+    var network: Network, var client: quic::Endpoint, var server: quic::Endpoint, allocator: Allocator,
+    client_addr: net::SocketAddr, server_addr: net::SocketAddr, tick: i64
+) -> Failure!void {
+    let entropy_io = testing::failing_io();
+    let now = time::instant(tick);
+    var index = network.packets.len();
+    while index > 0 {
+        index = index - 1;
+        let packet = network.packets.get_or_panic(index);
+        if packet.due > tick { continue; }
+        let bytes = packet.bytes.as_bytes();
+        let data = bytes[0..packet.len];
+        if packet.to_server {
+            try server.handle_datagram(entropy_io, allocator, data, client_addr, now);
+            if packet.duplicate { try server.handle_datagram(entropy_io, allocator, data, client_addr, now); }
+        } else {
+            try client.handle_datagram(entropy_io, allocator, data, server_addr, now);
+            if packet.duplicate { try client.handle_datagram(entropy_io, allocator, data, server_addr, now); }
+        }
+        let _ = network.packets.remove(index) catch return quic::Error::InvalidPacket;
+    }
+    try capture(var network, var client, allocator, tick, true);
+    try capture(var network, var server, allocator, tick, false);
+    return;
+}
+
+fn confirmed(var endpoint: quic::Endpoint, id: quic::ConnectionHandle) -> bool {
+    let loan = endpoint.take_connection(id);
+    let conn = (move loan) orelse return false;
+    defer endpoint.return_connection(move conn);
+    return conn.confirmed();
+}
+
+fn open_requests(var endpoint: quic::Endpoint, allocator: Allocator, handle: quic::ConnectionHandle) -> Failure!void {
+    let loan = endpoint.take_connection(handle);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    let first = try conn.open_bidi(allocator);
+    let uni = try conn.open_uni(allocator);
+    let second = try conn.open_bidi(allocator);
+    testing::expect(cast<u64>(first) == 0 and cast<u64>(uni) == 2 and cast<u64>(second) == 4);
+    testing::expect((try conn.write_stream(allocator, second, "more", true)) == 4);
+    testing::expect((try conn.write_stream(allocator, uni, "control", true)) == 7);
+    return;
+}
+
+fn write_body(
+    var endpoint: quic::Endpoint, allocator: Allocator, handle: quic::ConnectionHandle, body: []u8
+) -> Failure!i64 {
+    let loan = endpoint.take_connection(handle);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    while conn.poll_event() |_| {}
+    return conn.write_stream(allocator, 0, body, true);
+}
+
+struct Progress {
+    received: i64,
+    saw_uni: bool,
+    saw_second: bool,
+    fin: bool,
+}
+
+fn consume(
+    var endpoint: quic::Endpoint, allocator: Allocator, handle: quic::ConnectionHandle, body: []u8, var progress: Progress
+) -> Failure!void {
+    let loan = endpoint.take_connection(handle);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    var out = [1500]u8{};
+    let bytes = out.as_mut_bytes();
+    while conn.poll_event() |event| {
+        match event {
+            StreamOpened(opened) => {
+                if cast<u64>(opened.stream_id) == 2 { testing::expect(!opened.bidirectional); }
+            },
+            StreamReadable(id) => {
+                if cast<u64>(id) == 2 {
+                    let result = try conn.read_stream(allocator, id, var bytes, 1500);
+                    testing::expect(result.fin and mem::equal_bytes(bytes[0..result.bytes], "control"));
+                    progress.saw_uni = true;
+                } else if cast<u64>(id) == 4 {
+                    let result = try conn.read_stream(allocator, id, var bytes, 1500);
+                    testing::expect(result.fin and mem::equal_bytes(bytes[0..result.bytes], "more"));
+                    progress.saw_second = true;
+                }
+            },
+            _ => {},
+        }
+    }
+    while !progress.fin {
+        if conn.read_stream(allocator, 0, var bytes, 1500) |read| {
+            let end = progress.received + read.bytes;
+            testing::expect(mem::equal_bytes(body[progress.received..end], bytes[0..read.bytes]));
+            progress.received = end;
+            progress.fin = read.fin;
+            if read.bytes == 0 { break; }
+        } else |err| {
+            if err != quic::Error::StreamState { return err; }
+            break;
+        }
+    }
+    return;
+}
+
+fn write_before_update(var endpoint: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle) -> Failure!void {
+    let loan = endpoint.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    let paused = try conn.open_bidi(allocator);
+    testing::expect(cast<u64>(paused) == 8);
+    testing::expect((try conn.write_stream(allocator, paused, "pause", false)) == 5);
+    return;
+}
+
+fn update_and_probe(var endpoint: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle) -> Failure!void {
+    let loan = endpoint.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    try conn.request_key_update();
+    if conn.request_key_update() {} else |err| { testing::expect(err == quic::Error::KeyUpdate); }
+    try conn.probe_path(allocator, [8]u8{ 0x61, 0x2b, 0x44, 0x36, 0x8f, 0x99, 0xa1, 0xff });
+    let aborted = try conn.open_uni(allocator);
+    testing::expect(cast<u64>(aborted) == 6);
+    try conn.reset_stream(allocator, aborted, 99);
+    return;
+}
+
+struct Controls {
+    saw_old: bool,
+    saw_reset: bool,
+    saw_stop_reset: bool,
+}
+
+fn check_controls(var endpoint: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle, var progress: Controls) -> Failure!void {
+    let loan = endpoint.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    while conn.poll_event() |event| {
+        match event {
+            StreamReadable(stream) => {
+                if cast<u64>(stream) == 8 {
+                    var out = [32]u8{};
+                    let read = try conn.read_stream(allocator, stream, var out.as_mut_bytes(), 32);
+                    let bytes = out.as_bytes();
+                    testing::expect_equal<[]u8>("pause", bytes[0..read.bytes]);
+                    progress.saw_old = true;
+                    try conn.stop_sending(allocator, stream, 77);
+                }
+            },
+            StreamReset(reset) => {
+                var out = [1]u8{};
+                let read = try conn.read_stream(allocator, reset.stream_id, var out.as_mut_bytes(), 1);
+                if cast<u64>(reset.stream_id) == 6 {
+                    testing::expect((read.reset_code orelse 0) == 99);
+                    progress.saw_reset = true;
+                    testing::expect(try conn.release_stream(allocator, reset.stream_id));
+                } else if cast<u64>(reset.stream_id) == 8 {
+                    testing::expect((read.reset_code orelse 0) == 77);
+                    progress.saw_stop_reset = true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return;
+}
+
+fn checked_path(var endpoint: quic::Endpoint, id: quic::ConnectionHandle) -> bool {
+    let loan = endpoint.take_connection(id);
+    var conn = (move loan) orelse return false;
+    defer endpoint.return_connection(move conn);
+    while conn.poll_event() |_| {}
+    return conn.path_confirmed();
+}
+
+fn initial_rebinding_data(var endpoint: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle) -> Failure!quic::QuicStreamId {
+    let loan = endpoint.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    let stream = try conn.open_uni(allocator);
+    testing::expect((try conn.write_stream(allocator, stream, "rebound", true)) == 7);
+    return stream;
+}
+
+fn rebound_data(var endpoint: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle, stream: quic::QuicStreamId) -> Failure!bool {
+    let loan = endpoint.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer endpoint.return_connection(move conn);
+    if !conn.path_confirmed() { return false; }
+    var buffer = [8]u8{};
+    if conn.read_stream(allocator, stream, var buffer.as_mut_bytes(), 8) |read| {
+        if read.fin {
+            let bytes = buffer.as_bytes();
+            testing::expect_equal<[]u8>("rebound", bytes[0..read.bytes]);
+            return true;
+        }
+    } else |err| {
+        if err != quic::Error::StreamState { return err; }
+    }
+    return false;
+}
+
+fn stateless(
+    var endpoint: quic::Endpoint, allocator: Allocator, peer: net::SocketAddr
+) -> Failure!void {
+    let entropy_io = testing::failing_io();
+    var unsupported = [1200]u8{};
+    unsupported[0] = 0xc0;
+    unsupported[4] = 2;
+    unsupported[5] = 8;
+    unsupported[6] = 0xba;
+    unsupported[14] = 8;
+    unsupported[15] = 0xbe;
+    let now = time::instant(0);
+    try endpoint.handle_datagram(entropy_io, allocator, unsupported.as_bytes(), peer, now);
+    var out = [1500]u8{};
+    if (try endpoint.poll_transmit(allocator, var out.as_mut_bytes(), now)) |transmit| {
+        let bytes = out.as_bytes();
+        let header = try quic::decode_header(bytes[0..transmit.len]);
+        testing::expect(header.kind == quic::PacketKind::VersionNegotiation and transmit.peer.equals(peer));
+        testing::expect_equal<[]u8>("\x00\x00\x00\x01", bytes[header.token_start..header.token_end]);
+    } else { return quic::Error::InvalidPacket; }
+    var unknown = [22]u8{};
+    unknown[0] = 0x40;
+    unknown[1] = 0xf0;
+    try endpoint.handle_datagram(entropy_io, allocator, unknown.as_bytes(), peer, now);
+    if (try endpoint.poll_transmit(allocator, var out.as_mut_bytes(), now)) |transmit| {
+        testing::expect(transmit.len == 21);
+    } else { return quic::Error::InvalidPacket; }
+    let too_early = time::instant(1);
+    try endpoint.handle_datagram(entropy_io, allocator, unknown.as_bytes(), peer, too_early);
+    testing::expect((try endpoint.poll_transmit(allocator, var out.as_mut_bytes(), too_early)) == null);
+    return;
+}
+
+fn scenario(file_io: Io, allocator: Allocator, hybrid: bool) -> Failure!void {
+    let entropy_io = testing::failing_io();
+    let start = time::instant(0);
+    let wall = time::unix_seconds(1893456000);
+    var config = quic::endpoint_config();
+    config.params.initial_max_data = 10000;
+    config.params.initial_max_stream_data_bidi_remote = 4096;
+    if !hybrid {
+        config.group = tls::NamedGroup::X25519;
+        config.require_retry = true;
+    }
+    let client_tls = try tls_settings(file_io, allocator, false, 1);
+    var client = try quic::endpoint(entropy_io, allocator, tls::Role::Client, config, move client_tls, tls::predictable_entropy("client"), start, wall);
+    defer client.deinit(allocator);
+    let server_tls = try tls_settings(file_io, allocator, true, if hybrid { 16 } else { 1 });
+    var server = try quic::endpoint(entropy_io, allocator, tls::Role::Server, config, move server_tls, tls::predictable_entropy("server"), start, wall);
+    defer server.deinit(allocator);
+    let client_addr = net::socket_addr_v4(127, 0, 0, 1, 12345);
+    let server_addr = net::socket_addr_v4(127, 0, 0, 1, 443);
+    try stateless(var server, allocator, client_addr);
+    let client_id = try client.connect(entropy_io, allocator, server_addr, start);
+    var network = Network {
+        packets: array::new_alloc<Datagram>(allocator), drop_initial: hybrid,
+        drop_handshake: true, drop_stream: 1, transmitting_streams: false, serial: 0,
+    };
+    defer network.deinit(allocator);
+    var server_id: ?quic::ConnectionHandle = null;
+    var tick: i64 = 0;
+    while tick < 12000 {
+        try step(var network, var client, var server, allocator, client_addr, server_addr, tick);
+        if server_id == null { server_id = server.accept(); }
+        if confirmed(var client, client_id) { break; }
+        tick = tick + 5;
+    }
+    let peer = server_id orelse return quic::Error::InvalidConnectionId;
+    testing::expect(confirmed(var client, client_id) and confirmed(var server, peer));
+    testing::expect(!network.drop_handshake);
+    try open_requests(var client, allocator, client_id);
+    network.transmitting_streams = true;
+    var storage = [70000]u8{};
+    for 0..70000 |index| { storage[index] = cast<u8>((index * 17 + index / 23) % 251); }
+    let body = storage.as_bytes();
+    var progress = Progress { received: 0, saw_uni: false, saw_second: false, fin: false };
+    var written: i64 = 0;
+    var blocked = false;
+    let deadline = tick + 12000;
+    while tick < deadline and !progress.fin {
+        if written < mem::len(body) {
+            let n = try write_body(var client, allocator, client_id, body[written..mem::len(body)]);
+            written = written + n;
+            blocked = blocked or n == 0;
+        }
+        try step(var network, var client, var server, allocator, client_addr, server_addr, tick);
+        if tick % 50 == 0 {
+            try consume(var server, allocator, peer, body, var progress);
+        }
+        tick = tick + 5;
+    }
+    testing::expect(written == 70000 and progress.received == 70000 and progress.fin);
+    testing::expect(progress.saw_uni and progress.saw_second and blocked and network.drop_stream == 0);
+    for 0..15 |_| {
+        try step(var network, var client, var server, allocator, client_addr, server_addr, tick);
+        tick = tick + 5;
+    }
+    try write_before_update(var client, allocator, client_id);
+    var delayed = [1500]u8{};
+    let old = (try client.poll_transmit(allocator, var delayed.as_mut_bytes(), time::instant(tick))) orelse return quic::Error::InvalidPacket;
+    try update_and_probe(var client, allocator, client_id);
+    var controls = Controls { saw_old: false, saw_reset: false, saw_stop_reset: false };
+    for 0..80 |round| {
+        if round == 5 {
+            testing::expect(!controls.saw_old);
+            let bytes = delayed.as_bytes();
+            try server.handle_datagram(entropy_io, allocator, bytes[0..old.len], client_addr, time::instant(tick));
+            try check_controls(var server, allocator, peer, var controls);
+            testing::expect(controls.saw_old);
+        }
+        try step(var network, var client, var server, allocator, client_addr, server_addr, tick);
+        try check_controls(var server, allocator, peer, var controls);
+        tick = tick + 5;
+        if controls.saw_old and controls.saw_reset and controls.saw_stop_reset and checked_path(var client, client_id) { break; }
+    }
+    testing::expect(controls.saw_old and controls.saw_reset and controls.saw_stop_reset and checked_path(var client, client_id));
+    let rebound = net::socket_addr_v4(127, 0, 0, 1, 12346);
+    let moved_stream = try initial_rebinding_data(var client, allocator, client_id);
+    var delivered = false;
+    for 0..250 |_| {
+        try step(var network, var client, var server, allocator, rebound, server_addr, tick);
+        tick = tick + 5;
+        if try rebound_data(var server, allocator, peer, moved_stream) {
+            delivered = true;
+            break;
+        }
+    }
+    testing::expect(delivered);
+    return;
+}
+
+pub fn main() -> Failure!void {
+    let allocator = mem::page_allocator();
+    let files = io::blocking();
+    try scenario(files, allocator, true);
+    try scenario(files, allocator, false);
+    print("QUIC transferred 70000 bytes with loss, reordering, and flow control");
+    return;
+}
+
+// run
+// features: quic tls wasm-opt
+// dir: .
+// output:
+// QUIC transferred 70000 bytes with loss, reordering, and flow control

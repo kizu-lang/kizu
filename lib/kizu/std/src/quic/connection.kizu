@@ -1,0 +1,992 @@
+/// An outbound UDP datagram in the caller's packet buffer.
+pub struct Transmit {
+    /// Destination UDP address.
+    pub peer: std::net::SocketAddr,
+    /// Number of initialized bytes in the supplied packet buffer.
+    pub len: i64,
+}
+
+/// Identification and direction of a stream opened by the peer.
+pub struct StreamOpened {
+    /// Peer-initiated stream ID.
+    pub stream_id: QuicStreamId,
+    /// Whether both endpoints can send on this stream.
+    pub bidirectional: bool,
+}
+
+/// Stream capacity currently available for application writes.
+pub struct StreamWritable {
+    /// Stream whose write capacity increased.
+    pub stream_id: QuicStreamId,
+    /// Maximum number of bytes currently accepted by a write.
+    pub available_bytes: i64,
+}
+
+/// An application error reported for one direction of a stream.
+pub struct StreamError {
+    /// Affected stream ID.
+    pub stream_id: QuicStreamId,
+    /// Application error code.
+    pub error_code: VarInt,
+}
+
+/// Peer close information.
+pub struct ConnectionDraining {
+    /// Error code received in CONNECTION_CLOSE.
+    pub error_code: VarInt,
+    /// Whether the error belongs to the application protocol.
+    pub is_application: bool,
+}
+
+/// A notification that the connection or one of its streams advanced.
+pub union Event {
+    HandshakeConfirmed,
+    StreamOpened(StreamOpened),
+    StreamReadable(QuicStreamId),
+    StreamWritable(StreamWritable),
+    StreamReset(StreamError),
+    StopSending(StreamError),
+    ConnectionDraining(ConnectionDraining),
+    ConnectionClosed,
+}
+
+struct LocalCid {
+    sequence: VarInt,
+    id: ConnectionId,
+    retired: bool,
+}
+
+struct RemoteCid {
+    sequence: VarInt,
+    id: ConnectionId,
+    token: ?[16]u8,
+}
+
+resource struct Transport {
+    streams: std::map::Map<VarInt, Stream>,
+    control: std::array::Array<Frame>,
+    events: std::array::Array<Event>,
+    opened: [4]u64,
+    recv_highest: i64,
+    recv_credit: i64,
+    send_reserved: i64,
+    send_credit: i64,
+    recv_credit_dirty: bool,
+    send_limits: [2]u64,
+    recv_limits: [2]u64,
+    challenge: ?[8]u8,
+    path_confirmed: bool,
+    schedule: i64,
+    rtt: RttEstimator,
+    cc: Congestion,
+    pto_count: i64,
+    probe: PacketKind,
+    probe_pending: bool,
+    probe_at: ?std::time::Instant,
+    last_activity: ?std::time::Instant,
+    idle_can_extend: bool,
+    key_expiry: ?std::time::Instant,
+    update_start: ?u64,
+    read_update_unacked: bool,
+    close_until: ?std::time::Instant,
+    close_pending: bool,
+    close_application: bool,
+    reason: std::string::String,
+    draining: bool,
+    peer_ids: std::array::Array<RemoteCid>,
+    local_ids: std::array::Array<LocalCid>,
+    local_sequence: VarInt,
+    retire_before: VarInt,
+}
+
+fn new_transport(allocator: Allocator, params: TransportParameters) -> Transport {
+    return Transport {
+        streams: std::map::new_alloc<VarInt, Stream>(allocator),
+        control: std::array::new_alloc<Frame>(allocator),
+        events: std::array::new_alloc<Event>(allocator),
+        opened: [4]u64{}, recv_highest: 0, recv_credit: cast<i64>(params.initial_max_data),
+        send_reserved: 0, send_credit: 0, recv_credit_dirty: false, send_limits: [2]u64{},
+        recv_limits: [2]u64{ cast<u64>(params.initial_max_streams_bidi), cast<u64>(params.initial_max_streams_uni) },
+        challenge: null, path_confirmed: false, schedule: 0,
+        rtt: rtt_estimator(), cc: congestion(1200), pto_count: 0, probe: PacketKind::Initial, probe_pending: false,
+        probe_at: null, last_activity: null, idle_can_extend: true, key_expiry: null, update_start: null,
+        read_update_unacked: false, close_until: null,
+        close_pending: false, close_application: false, reason: std::string::new_alloc(allocator), draining: false,
+        peer_ids: std::array::new_alloc<RemoteCid>(allocator), local_ids: std::array::new_alloc<LocalCid>(allocator),
+        local_sequence: 0, retire_before: 0,
+    };
+}
+
+fn transport_with_local(allocator: Allocator, params: TransportParameters, local: ConnectionId) -> std::mem::Error!Transport {
+    var transport = new_transport(allocator, params);
+    errdefer transport.deinit(allocator);
+    try transport.local_ids.push_alloc(allocator, LocalCid { sequence: 0, id: local, retired: false });
+    return move transport;
+}
+
+fn (move self: Transport) deinit(allocator: Allocator) -> void {
+    self.streams.deinit(allocator);
+    self.control.deinit(allocator);
+    self.events.deinit(allocator);
+    self.reason.deinit(allocator);
+    self.peer_ids.deinit(allocator);
+    self.local_ids.deinit(allocator);
+    return;
+}
+
+fn wire_int(value: i64) -> VarInt {
+    return VarInt::try_from(cast<u64>(value)) orelse VarInt::MAX;
+}
+
+fn (var self: Handshake) event(allocator: Allocator, value: Event) -> HandshakeFailure!void {
+    if self.transport.events.len() >= 1024 {
+        return Error::StreamLimit;
+    }
+    try self.transport.events.push_alloc(allocator, value);
+    return;
+}
+
+fn (var self: Handshake) queue_control(allocator: Allocator, frame: Frame) -> HandshakeFailure!void {
+    if self.transport.control.len() >= 256 { return Error::StreamLimit; }
+    try self.transport.control.push_alloc(allocator, frame);
+    return;
+}
+
+fn (var self: Handshake) init_stream(allocator: Allocator, id: VarInt) -> HandshakeFailure!void {
+    let value = new_stream(allocator, id, self.role, self.local_params, self.remote_params);
+    let old = try self.transport.streams.put_alloc(allocator, id, move value);
+    if move old |previous| { previous.deinit(allocator); }
+    return;
+}
+
+fn (var self: Handshake) ensure_peer_stream(allocator: Allocator, id: VarInt) -> HandshakeFailure!bool {
+    if self.transport.streams.contains(id) { return true; }
+    let raw = cast<u64>(id);
+    let kind = cast<i64>(raw & 3);
+    let count = raw / 4 + 1;
+    if count <= self.transport.opened[kind] { return false; }
+    if local_stream(id, self.role) { return Error::StreamState; }
+    let uni = unidirectional(id);
+    let direction: i64 = if uni { 1 } else { 0 };
+    if count > self.transport.recv_limits[direction] { return Error::StreamLimit; }
+    while self.transport.opened[kind] < count {
+        let next = VarInt::try_from(self.transport.opened[kind] * 4 + cast<u64>(kind)) orelse return Error::StreamLimit;
+        try self.init_stream(allocator, next);
+        self.transport.opened[kind] = self.transport.opened[kind] + 1;
+        try self.event(allocator, Event::StreamOpened(StreamOpened { stream_id: stream_id(next), bidirectional: !uni }));
+    }
+    return true;
+}
+
+fn (var self: Handshake) open_stream(allocator: Allocator, uni: bool) -> HandshakeFailure!QuicStreamId {
+    if self.status == HandshakeStatus::Closed or self.status == HandshakeStatus::Closing { return Error::StreamState; }
+    let direction: i64 = if uni { 1 } else { 0 };
+    let role: i64 = if self.role == std::tls::Role::Client { 0 } else { 1 };
+    let kind = direction * 2 + role;
+    let current = self.transport.opened[kind];
+    if current >= self.transport.send_limits[direction] { return Error::StreamLimit; }
+    let id = VarInt::try_from(current * 4 + cast<u64>(kind)) orelse return Error::StreamLimit;
+    try self.init_stream(allocator, id);
+    self.transport.opened[kind] = current + 1;
+    return stream_id(id);
+}
+
+fn (var self: Handshake) on_stream(allocator: Allocator, frame: StreamFrame, payload: []u8) -> HandshakeFailure!void {
+    if !try self.ensure_peer_stream(allocator, frame.stream_id) { return; }
+    let credit = self.transport.recv_credit - self.transport.recv_highest;
+    var readable = false;
+    if self.transport.streams.at_mut(frame.stream_id) |var stream| {
+        if !stream.receivable { return Error::StreamState; }
+        let contiguous = stream.recv.contiguous;
+        let state = stream.recv.state;
+        let increase = try stream.recv.insert(allocator, cast<i64>(frame.offset), frame.bytes.slice(payload), frame.fin, credit);
+        self.transport.recv_highest = self.transport.recv_highest + increase;
+        readable = stream.recv.contiguous > contiguous or
+            (state != ReceiveState::DataRecvd and stream.recv.state == ReceiveState::DataRecvd);
+    }
+    if readable { try self.event(allocator, Event::StreamReadable(stream_id(frame.stream_id))); }
+    return;
+}
+
+fn (var self: Handshake) on_reset(allocator: Allocator, frame: ResetStreamFrame) -> HandshakeFailure!void {
+    if !try self.ensure_peer_stream(allocator, frame.stream_id) { return; }
+    let credit = self.transport.recv_credit - self.transport.recv_highest;
+    var notify = false;
+    if self.transport.streams.at_mut(frame.stream_id) |var stream| {
+        if !stream.receivable { return Error::StreamState; }
+        let previous = stream.recv.state;
+        let increase = try stream.recv.reset(cast<i64>(frame.final_size), frame.error_code, credit);
+        self.transport.recv_highest = self.transport.recv_highest + increase;
+        notify = previous != stream.recv.state;
+    }
+    if notify {
+        let value = StreamError { stream_id: stream_id(frame.stream_id), error_code: frame.error_code };
+        try self.event(allocator, Event::StreamReset(value));
+    }
+    return;
+}
+
+fn (var self: Handshake) reset_send(allocator: Allocator, id: VarInt, code: VarInt) -> HandshakeFailure!bool {
+    var reset: ?ResetStreamFrame = null;
+    if self.transport.streams.at_mut(id) |var stream| {
+        if !stream.sendable { return Error::StreamState; }
+        if stream.send.reset_error != null or stream.send.state == SendState::DataRecvd { return false; }
+        reset = ResetStreamFrame { stream_id: id, error_code: code, final_size: wire_int(stream.send.sent) };
+    } else { return Error::StreamState; }
+    let frame = reset orelse return false;
+    try self.queue_control(allocator, Frame::ResetStream(frame));
+    if self.transport.streams.at_mut(id) |var stream| {
+        self.transport.send_reserved = self.transport.send_reserved - (stream.send.written - stream.send.sent);
+        stream.send.reset_error = code;
+        stream.send.state = SendState::ResetSent;
+    }
+    return true;
+}
+
+fn (var self: Handshake) stream_writable(allocator: Allocator, id: VarInt) -> HandshakeFailure!void {
+    var available: i64 = 0;
+    if self.transport.streams.at(id) |stream| {
+        if stream.sendable { available = stream.send.available(self.transport.send_credit - self.transport.send_reserved); }
+    }
+    if available > 0 {
+        let writable = StreamWritable { stream_id: stream_id(id), available_bytes: available };
+        try self.event(allocator, Event::StreamWritable(writable));
+    }
+    return;
+}
+
+fn (var self: Handshake) set_stream_credit(allocator: Allocator, frame: MaxStreamDataFrame) -> HandshakeFailure!void {
+    if !try self.ensure_peer_stream(allocator, frame.stream_id) { return; }
+    var updated = false;
+    if self.transport.streams.at_mut(frame.stream_id) |var stream| {
+        if !stream.sendable { return Error::StreamState; }
+        let maximum = cast<i64>(frame.maximum);
+        updated = maximum > stream.send.credit;
+        if updated { stream.send.credit = maximum; }
+    }
+    if updated { try self.stream_writable(allocator, frame.stream_id); }
+    return;
+}
+
+fn (var self: Handshake) set_credit(allocator: Allocator, maximum: VarInt) -> HandshakeFailure!void {
+    let credit = cast<i64>(maximum);
+    if credit <= self.transport.send_credit { return; }
+    self.transport.send_credit = credit;
+    let count = self.transport.streams.len();
+    for 0..count |index| {
+        let id = self.transport.streams.key_at(index) orelse continue;
+        try self.stream_writable(allocator, id);
+    }
+    return;
+}
+
+fn (var self: Handshake) on_connection_id(allocator: Allocator, frame: NewConnectionIdFrame) -> HandshakeFailure!void {
+    if self.peer.len == 0 { return Error::ProtocolViolation; }
+    let old_retired = self.transport.retire_before;
+    let retired = if old_retired > frame.retire_prior_to { old_retired } else { frame.retire_prior_to };
+    var known = false;
+    var active: i64 = 0;
+    let count = self.transport.peer_ids.len();
+    for 0..count |index| {
+        let entry = self.transport.peer_ids.get_or_panic(index);
+        if entry.sequence == frame.sequence {
+            let token = entry.token orelse return Error::ProtocolViolation;
+            if !entry.id.equals(frame.cid) or !std::mem::equal_bytes(token.as_bytes(), frame.token.as_bytes()) {
+                return Error::ProtocolViolation;
+            }
+            known = true;
+        } else if entry.id.equals(frame.cid) { return Error::ProtocolViolation; }
+        if entry.sequence >= retired { active = active + 1; }
+    }
+    if !known and frame.sequence >= retired {
+        if active >= cast<i64>(self.local_params.active_connection_id_limit) { return Error::ConnectionIdLimit; }
+        try self.transport.peer_ids.push_alloc(allocator, RemoteCid { sequence: frame.sequence, id: frame.cid, token: frame.token });
+    }
+    if frame.sequence < retired and !known {
+        try self.queue_control(allocator, Frame::RetireConnectionId(frame.sequence));
+    }
+    var index = self.transport.peer_ids.len();
+    while index > 0 {
+        index = index - 1;
+        let entry = self.transport.peer_ids.get_or_panic(index);
+        if entry.sequence < retired {
+            try self.queue_control(allocator, Frame::RetireConnectionId(entry.sequence));
+            if entry.id.equals(self.peer) { self.peer = frame.cid; }
+            let _ = self.transport.peer_ids.remove(index) catch return Error::InvalidPacket;
+        }
+    }
+    self.transport.retire_before = retired;
+    return;
+}
+
+fn (self: Handshake) listens_on(id: ConnectionId) -> bool {
+    for 0..self.transport.local_ids.len() |index| {
+        let entry = self.transport.local_ids.get_or_panic(index);
+        if !entry.retired and entry.id.equals(id) { return true; }
+    }
+    return false;
+}
+
+fn (var self: Handshake) retire_local(sequence: VarInt, dcid: ConnectionId) -> Error!void {
+    if sequence > self.transport.local_sequence { return Error::ProtocolViolation; }
+    let count = self.transport.local_ids.len();
+    for 0..count |index| {
+        if self.transport.local_ids.at_mut(index) |var entry| {
+            if entry.sequence != sequence { continue; }
+            if entry.id.equals(dcid) { return Error::ProtocolViolation; }
+            entry.retired = true;
+            return;
+        }
+    }
+    return;
+}
+
+fn (var self: Handshake) on_transport_frame(
+    allocator: Allocator, frame: Frame, payload: []u8, dcid: ConnectionId
+) -> HandshakeFailure!void {
+    match frame {
+        Stream(value) => try self.on_stream(allocator, value, payload),
+        ResetStream(value) => try self.on_reset(allocator, value),
+        StopSending(value) => {
+            if !try self.ensure_peer_stream(allocator, value.stream_id) { return; }
+            if try self.reset_send(allocator, value.stream_id, value.error_code) {
+                let stopped = StreamError { stream_id: stream_id(value.stream_id), error_code: value.error_code };
+                try self.event(allocator, Event::StopSending(stopped));
+            }
+        },
+        MaxData(maximum) => try self.set_credit(allocator, maximum),
+        MaxStreamData(value) => try self.set_stream_credit(allocator, value),
+        MaxStreams(value) => {
+            let index: i64 = if value.uni { 1 } else { 0 };
+            self.transport.send_limits[index] = std::math::max<u64>(self.transport.send_limits[index], cast<u64>(value.maximum));
+        },
+        NewConnectionId(value) => try self.on_connection_id(allocator, value),
+        RetireConnectionId(sequence) => try self.retire_local(sequence, dcid),
+        PathChallenge(value) => try self.queue_control(allocator, Frame::PathResponse(value)),
+        PathResponse(response) => {
+            if self.transport.challenge |challenge| {
+                if std::crypto::equal_constant_time(challenge.as_bytes(), response.as_bytes()) {
+                    self.transport.path_confirmed = true;
+                    self.transport.challenge = null;
+                }
+            }
+        },
+        NewToken(_) => {},
+        DataBlocked(_) => {},
+        StreamDataBlocked(value) => {
+            if !try self.ensure_peer_stream(allocator, value.stream_id) { return; }
+            if self.transport.streams.at(value.stream_id) |stream| {
+                if !stream.receivable { return Error::StreamState; }
+            }
+        },
+        StreamsBlocked(_) => {},
+        _ => return Error::InvalidPacket,
+    }
+    return;
+}
+
+fn transport_error(err: HandshakeFailure) -> TransportErrorCode {
+    if err == Error::CryptoBufferExceeded { return TransportErrorCode::CryptoBufferExceeded; }
+    if err == Error::ProtocolViolation { return TransportErrorCode::ProtocolViolation; }
+    if err == Error::FlowControl { return TransportErrorCode::FlowControlError; }
+    if err == Error::StreamLimit { return TransportErrorCode::StreamLimitError; }
+    if err == Error::StreamState { return TransportErrorCode::StreamStateError; }
+    if err == Error::FinalSize { return TransportErrorCode::FinalSizeError; }
+    if err == Error::ConnectionIdLimit { return TransportErrorCode::ConnectionIdLimitError; }
+    if err == Error::KeyUpdate { return TransportErrorCode::KeyUpdateError; }
+    if err == Error::AeadLimitReached { return TransportErrorCode::AeadLimitReached; }
+    if err == Error::Truncated or err == Error::InvalidPacket { return TransportErrorCode::FrameEncodingError; }
+    return TransportErrorCode::InternalError;
+}
+
+fn (self: Handshake) ack_delay() -> i64 {
+    return if self.status == HandshakeStatus::Confirmed { cast<i64>(self.remote_params.max_ack_delay) } else { 0 };
+}
+
+fn (var self: Handshake) confirm(allocator: Allocator) -> HandshakeFailure!void {
+    if self.status == HandshakeStatus::Confirmed { return; }
+    self.status = HandshakeStatus::Confirmed;
+    self.handshake.discard();
+    self.handshake.delivery.discard(var self.transport.cc);
+    try self.event(allocator, Event::HandshakeConfirmed);
+    return;
+}
+
+fn (var self: Handshake) rotate_write_keys() -> Failure!void {
+    let future = try self.application_write_next.next();
+    self.application.write.wipe();
+    self.application.write = self.application_write_next;
+    self.application_write_next = future;
+    self.application.write_phase = !self.application.write_phase;
+    self.application.write_start = self.application.next_number;
+    self.transport.update_start = self.application.next_number;
+    return;
+}
+
+fn (var self: Handshake) drain(
+    allocator: Allocator, code: VarInt, application: bool, now: std::time::Instant
+) -> HandshakeFailure!void {
+    self.close_code = code;
+    self.transport.draining = true;
+    self.transport.close_until = now.add(self.transport.rtt.pto(self.ack_delay(), 0).times(3));
+    self.status = HandshakeStatus::Closed;
+    try self.event(allocator, Event::ConnectionDraining(ConnectionDraining { error_code: code, is_application: application }));
+    return;
+}
+
+fn (var self: Epoch) apply_ack(
+    ack: AckFrame, payload: []u8, exponent: AckDelayExponent, delay: i64, confirmed: bool, now: std::time::Instant,
+    var cc: Congestion, var rtt: RttEstimator
+) -> Error!bool {
+    let acked = try self.delivery.acknowledge(ack, payload, self.next_number, exponent, delay, confirmed, now, var cc, var rtt);
+    self.delivery.detect_loss(rtt, now, self.next_number, delay, var cc);
+    return acked;
+}
+
+fn (var self: Handshake) on_ack(
+    allocator: Allocator, kind: PacketKind, ack: AckFrame, payload: []u8, now: std::time::Instant
+) -> HandshakeFailure!void {
+    let confirmed = self.status == HandshakeStatus::Confirmed;
+    var eliciting = false;
+    if kind == PacketKind::Initial {
+        eliciting = try self.initial.apply_ack(ack, payload, 0, 0, confirmed, now, var self.transport.cc, var self.transport.rtt);
+    } else if kind == PacketKind::Handshake {
+        eliciting = try self.handshake.apply_ack(ack, payload, 0, 0, confirmed, now, var self.transport.cc, var self.transport.rtt);
+    } else {
+        let delay = self.ack_delay();
+        eliciting = try self.application.apply_ack(ack, payload, self.remote_params.ack_delay_exponent, delay, confirmed, now, var self.transport.cc, var self.transport.rtt);
+        if self.transport.update_start |number| {
+            if cast<u64>(ack.largest) >= number { self.transport.update_start = null; }
+        }
+        try self.stream_acks(allocator);
+    }
+    if eliciting and (self.role == std::tls::Role::Server or confirmed) { self.transport.pto_count = 0; }
+    if kind != PacketKind::OneRtt {
+        if kind == PacketKind::Initial { self.initial.delivery.finish_acks(); }
+        else { self.handshake.delivery.finish_acks(); }
+    }
+    return;
+}
+
+fn (var self: SentPackets) finish_acks() -> void {
+    for 0..256 |slot| {
+        if self.packets.at_mut(slot) |var packet| { packet.pending_ack = false; }
+    }
+    return;
+}
+
+fn (var self: Handshake) stream_acks(allocator: Allocator) -> HandshakeFailure!void {
+    for 0..256 |slot| {
+        let packet = self.application.delivery.packets.get_or_panic(slot);
+        if !packet.pending_ack { continue; }
+        self.application.delivery.set_state(slot, PacketDelivery::Acked, false);
+        match packet.send {
+            Stream(chunk) => {
+                if self.transport.streams.at_mut(chunk.id) |var stream| {
+                    stream.send.ack_chunk(chunk);
+                }
+                try self.stream_writable(allocator, chunk.id);
+            },
+            Control(frame) => {
+                match frame {
+                    ResetStream(value) => {
+                        if self.transport.streams.at_mut(value.stream_id) |var stream| {
+                            stream.send.state = SendState::ResetRecvd;
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    return;
+}
+
+struct ProbeDeadline {
+    when: std::time::Instant,
+    kind: PacketKind,
+}
+
+fn (self: Epoch) pto_deadline(rtt: RttEstimator, delay: i64, count: i64) -> ?std::time::Instant {
+    if !self.ready or self.delivery.eliciting_in_flight == 0 { return null; }
+    let last = self.delivery.last_eliciting orelse return null;
+    return last.add(rtt.pto(delay, count));
+}
+
+fn (self: Handshake) probe_deadline() -> ?ProbeDeadline {
+    if self.transport.probe_pending or self.transport.draining or self.status == HandshakeStatus::Closed or self.status == HandshakeStatus::Closing { return null; }
+    if self.role == std::tls::Role::Server and !self.address.permits(64) { return null; }
+    let count = self.transport.pto_count;
+    let rtt = self.transport.rtt;
+    var best: ?ProbeDeadline = null;
+    if self.initial.pto_deadline(rtt, 0, count) |deadline| {
+        best = ProbeDeadline { when: deadline, kind: PacketKind::Initial };
+    }
+    if self.handshake.pto_deadline(rtt, 0, count) |deadline| {
+        if best |previous| {
+            if deadline.before(previous.when) { best = ProbeDeadline { when: deadline, kind: PacketKind::Handshake }; }
+        } else { best = ProbeDeadline { when: deadline, kind: PacketKind::Handshake }; }
+    }
+    if self.status == HandshakeStatus::Confirmed {
+        if self.application.pto_deadline(rtt, self.ack_delay(), count) |deadline| {
+            if best |previous| {
+                if deadline.before(previous.when) { best = ProbeDeadline { when: deadline, kind: PacketKind::OneRtt }; }
+            } else { best = ProbeDeadline { when: deadline, kind: PacketKind::OneRtt }; }
+        }
+    } else if best == null and self.role == std::tls::Role::Client {
+        if self.transport.probe_at |last| {
+            let kind = if self.initial.ready { PacketKind::Initial } else { PacketKind::Handshake };
+            if self.initial.ready or self.handshake.ready {
+                best = ProbeDeadline { when: last.add(rtt.pto(0, count)), kind: kind };
+            }
+        }
+    }
+    return best;
+}
+
+fn (self: Handshake) loss_deadline() -> ?std::time::Instant {
+    var deadline = self.initial.delivery.loss_time;
+    if self.handshake.delivery.loss_time |when| { deadline = earlier(deadline, when); }
+    if self.application.delivery.loss_time |when| { deadline = earlier(deadline, when); }
+    return deadline;
+}
+
+fn (self: Handshake) idle_deadline() -> ?std::time::Instant {
+    let last = self.transport.last_activity orelse return null;
+    let local = cast<i64>(self.local_params.max_idle_timeout);
+    let peer = cast<i64>(self.remote_params.max_idle_timeout);
+    if local == 0 and peer == 0 { return null; }
+    let timeout = if local == 0 { peer } else if peer == 0 { local } else { std::math::min<i64>(local, peer) };
+    let pto = self.transport.rtt.pto(self.ack_delay(), 0).as_millis();
+    return last.add(std::time::millis(std::math::max<i64>(timeout, 3 * pto)));
+}
+
+fn (self: Handshake) next_timer() -> ?std::time::Instant {
+    if self.transport.close_until != null { return self.transport.close_until; }
+    if self.status == HandshakeStatus::Closed { return null; }
+    let loss = self.loss_deadline();
+    var deadline = loss;
+    if loss == null {
+        if self.probe_deadline() |probe| { deadline = probe.when; }
+    }
+    if self.transport.cc.pacing_deadline |when| { deadline = earlier(deadline, when); }
+    if self.transport.key_expiry |when| { deadline = earlier(deadline, when); }
+    if self.idle_deadline() |when| { deadline = earlier(deadline, when); }
+    return deadline;
+}
+
+fn (var self: Handshake) finish(allocator: Allocator) -> HandshakeFailure!void {
+    self.status = HandshakeStatus::Closed;
+    self.transport.close_until = null;
+    self.initial.discard();
+    self.handshake.discard();
+    self.application.discard();
+    self.application_read.wipe();
+    self.application_write_next.wipe();
+    try self.event(allocator, Event::ConnectionClosed);
+    return;
+}
+
+fn (var self: Handshake) timeout_at(allocator: Allocator, now: std::time::Instant) -> HandshakeFailure!void {
+    if self.transport.close_until |deadline| {
+        if !now.before(deadline) { try self.finish(allocator); }
+        return;
+    }
+    if self.status == HandshakeStatus::Closed { return; }
+    if self.idle_deadline() |deadline| {
+        if !now.before(deadline) {
+            try self.finish(allocator);
+            return;
+        }
+    }
+    if self.transport.key_expiry |when| {
+        if !now.before(when) {
+            self.application_read.discard_previous();
+            self.transport.key_expiry = null;
+        }
+    }
+    if self.transport.cc.pacing_deadline |when| {
+        if !now.before(when) { self.transport.cc.pacing_deadline = null; }
+    }
+    if self.loss_deadline() |when| {
+        if !now.before(when) {
+            let delay = self.ack_delay();
+            let rtt = self.transport.rtt;
+            self.initial.delivery.detect_loss(rtt, now, self.initial.next_number, 0, var self.transport.cc);
+            self.handshake.delivery.detect_loss(rtt, now, self.handshake.next_number, 0, var self.transport.cc);
+            self.application.delivery.detect_loss(rtt, now, self.application.next_number, delay, var self.transport.cc);
+        }
+    } else if self.probe_deadline() |probe| {
+        if !now.before(probe.when) {
+            self.transport.probe = probe.kind;
+            self.transport.probe_pending = true;
+            self.transport.pto_count = self.transport.pto_count + 1;
+        }
+    }
+    return;
+}
+
+/// TLS settings owned by a QUIC endpoint and shared by its connections.
+pub resource struct ConnectionTls {
+    host: std::string::String,
+    certificates: std::array::Array<std::string::String>,
+    key_der: std::string::String,
+    protocols: std::array::Array<std::string::String>,
+}
+
+/// Supplies the server name, trust roots, and offered ALPN protocols for a client.
+pub fn client_tls(
+    allocator: Allocator, move host: std::string::String,
+    move roots: std::array::Array<std::string::String>, move protocols: std::array::Array<std::string::String>
+) -> ConnectionTls {
+    return ConnectionTls { host: move host, certificates: move roots, key_der: std::string::new_alloc(allocator), protocols: move protocols };
+}
+
+/// Supplies the certificate chain, DER private key, and supported ALPN protocols for a server.
+pub fn server_tls(
+    allocator: Allocator, move chain: std::array::Array<std::string::String>,
+    move key_der: std::string::String, move protocols: std::array::Array<std::string::String>
+) -> ConnectionTls {
+    return ConnectionTls { host: std::string::new_alloc(allocator), certificates: move chain, key_der: move key_der, protocols: move protocols };
+}
+
+/// Releases the TLS configuration and its owned buffers.
+pub fn (move self: ConnectionTls) deinit(allocator: Allocator) -> void {
+    self.key_der.deinit(allocator);
+    self.host.deinit(allocator);
+    self.certificates.deinit(allocator);
+    self.protocols.deinit(allocator);
+    return;
+}
+
+/// A single QUIC v1 connection driven by caller-provided datagrams and time.
+pub resource struct Connection {
+    core: Handshake,
+    peer: std::net::SocketAddr,
+    path: CandidatePath,
+}
+
+/// Recommended transport parameters for a stream-multiplexed connection.
+pub fn connection_parameters() -> TransportParameters {
+    var params = default_transport_parameters();
+    params.max_udp_payload_size = 1200;
+    params.max_idle_timeout = 30000;
+    params.initial_max_data = 65536;
+    params.initial_max_stream_data_bidi_local = 16384;
+    params.initial_max_stream_data_bidi_remote = 16384;
+    params.initial_max_stream_data_uni = 16384;
+    params.initial_max_streams_bidi = 32;
+    params.initial_max_streams_uni = 16;
+    return params;
+}
+
+fn check_local_limits(params: TransportParameters) -> Error!void {
+    if cast<u64>(params.initial_max_streams_bidi) > 256 or cast<u64>(params.initial_max_streams_uni) > 256 {
+        return Error::TransportParameter;
+    }
+    if cast<u64>(params.initial_max_stream_data_bidi_local) > 1048576
+        or cast<u64>(params.initial_max_stream_data_bidi_remote) > 1048576 or cast<u64>(params.initial_max_stream_data_uni) > 1048576
+        or cast<u64>(params.active_connection_id_limit) > 16 {
+        return Error::TransportParameter;
+    }
+    return;
+}
+
+/// Starts a client connection. The caller provides independently selected local and original destination CIDs.
+pub fn connect_connection(
+    io: Io, allocator: Allocator, group: ?std::tls::NamedGroup, move entropy: std::tls::Entropy,
+    local: ConnectionId, original: ConnectionId, params: TransportParameters, peer: std::net::SocketAddr,
+    tls: ConnectionTls, now: std::time::Instant
+) -> HandshakeFailure!Connection {
+    if check_local_limits(params) {} else |err| {
+        entropy.close();
+        return err;
+    }
+    var core = try connect_handshake(io, allocator, group, move entropy, local, original, params, tls.host.as_bytes(), tls.protocols);
+    core.transport.last_activity = now;
+    core.transport.probe_at = now;
+    return Connection { core: move core, peer: peer, path: candidate_path(peer) };
+}
+
+/// Releases all connection state and wipes its packet keys.
+pub fn (move self: Connection) deinit(allocator: Allocator) -> void {
+    self.core.deinit(allocator);
+    return;
+}
+
+/// Reports whether the TLS handshake has been confirmed by the QUIC transport.
+pub fn (self: Connection) confirmed() -> bool {
+    return self.core.status == HandshakeStatus::Confirmed;
+}
+
+/// Returns the negotiated ALPN protocol.
+pub fn (self: Connection) alpn() -> ?&std::string::String {
+    return self.core.tls.alpn();
+}
+
+/// Receives a datagram for this connection. The certificate clock is Unix time.
+pub fn (var self: Connection) handle_datagram(
+    io: Io, allocator: Allocator, datagram: []u8, peer: std::net::SocketAddr, tls: ConnectionTls,
+    now: std::time::Instant, certificate_time: std::time::UnixTime
+) -> HandshakeFailure!void {
+    let length = std::mem::len(datagram);
+    if length == 0 or length > cast<i64>(self.core.local_params.max_udp_payload_size) or length > 1500 { return; }
+    try self.on_timeout(allocator, now);
+    if !peer.equals(self.peer) {
+        if self.try_new_path(datagram, peer, now) |validated| {
+            if !validated { return; }
+        } else |err| {
+            if err == Error::AeadLimitReached { self.core.fail(TransportErrorCode::AeadLimitReached); }
+            return;
+        }
+    }
+    if self.core.status == HandshakeStatus::Closing {
+        let delay = std::time::millis(std::math::max<i64>(1, self.core.transport.rtt.smoothed_rtt));
+        let last = self.core.transport.probe_at orelse now.sub(delay);
+        if !now.before(last.add(delay)) { self.core.transport.close_pending = true; }
+        return;
+    }
+    if self.core.status == HandshakeStatus::Closed { return; }
+    var storage = [1500]u8{};
+    let packet = storage.as_mut_bytes();
+    copy_bytes(datagram, var packet[0..length]);
+    try self.core.receive_at(io, allocator, var packet[0..length], tls.host.as_bytes(), tls.certificates, tls.key_der.as_bytes(), tls.protocols, certificate_time.as_seconds(), now);
+    if (datagram[0] & 128) == 0 and length >= 21 and self.core.status != HandshakeStatus::Closing {
+        let count = self.core.transport.peer_ids.len();
+        for 0..count |index| {
+            let cid = self.core.transport.peer_ids.get_or_panic(index);
+            if cid.token |token| {
+                if std::crypto::equal_constant_time(token.as_bytes(), datagram[length - 16..length]) {
+                    try self.core.drain(allocator, 0, false, now);
+                    break;
+                }
+            }
+        }
+    }
+    if self.core.status == HandshakeStatus::Closing and self.core.transport.close_until == null {
+        let delay = self.core.transport.rtt.pto(self.core.ack_delay(), 0).times(3);
+        self.core.transport.close_until = now.add(delay);
+    }
+    return;
+}
+
+/// Processes deadlines using a caller-provided monotonic instant.
+pub fn (var self: Connection) on_timeout(allocator: Allocator, now: std::time::Instant) -> HandshakeFailure!void {
+    if self.path.expires |expiry| {
+        if !now.before(expiry) {
+            self.path.active = false;
+            self.path.probe_at = null;
+            self.path.expires = null;
+        }
+    }
+    return self.core.timeout_at(allocator, now);
+}
+
+/// Returns the next loss, probe, pacing, key retirement, close, or idle deadline.
+pub fn (self: Connection) next_deadline() -> ?std::time::Instant {
+    var deadline = self.core.next_timer();
+    if !self.confirmed() { return deadline; }
+    if self.path.probe_at |when| { deadline = earlier(deadline, when); }
+    if self.path.expires |when| { deadline = earlier(deadline, when); }
+    return deadline;
+}
+
+/// Writes one UDP datagram to the caller's buffer of at least 1200 bytes.
+pub fn (var self: Connection) poll_transmit(
+    allocator: Allocator, var packet_buf: []u8, now: std::time::Instant
+) -> HandshakeFailure!?Transmit {
+    try self.on_timeout(allocator, now);
+    if (try self.transmit_path(var packet_buf, now)) |transmit| { return transmit; }
+    let length = try self.core.poll_at(var packet_buf, now);
+    if length == 0 { return null; }
+    return Transmit { peer: self.peer, len: length };
+}
+
+/// Opens a bidirectional stream subject to the peer's advertised stream limit.
+pub fn (var self: Connection) open_bidi(allocator: Allocator) -> HandshakeFailure!QuicStreamId {
+    return self.core.open_stream(allocator, false);
+}
+
+/// Opens a unidirectional send stream subject to the peer's advertised stream limit.
+pub fn (var self: Connection) open_uni(allocator: Allocator) -> HandshakeFailure!QuicStreamId {
+    return self.core.open_stream(allocator, true);
+}
+
+/// Accepts bytes up to both peer flow-control limits and the available send buffer.
+pub fn (var self: Connection) write_stream(
+    allocator: Allocator, id: QuicStreamId, bytes: []u8, fin: bool
+) -> HandshakeFailure!i64 {
+    if self.core.status == HandshakeStatus::Closed or self.core.status == HandshakeStatus::Closing { return Error::StreamState; }
+    let credit = self.core.transport.send_credit - self.core.transport.send_reserved;
+    if self.core.transport.streams.at_mut(stream_varint(id)) |var stream| {
+        if !stream.sendable { return Error::StreamState; }
+        let count = try stream.send.write(allocator, bytes, fin, credit);
+        self.core.transport.send_reserved = self.core.transport.send_reserved + count;
+        return count;
+    }
+    return Error::StreamState;
+}
+
+/// Consumes contiguous bytes and grants the peer an equal amount of receive credit.
+pub fn (var self: Connection) read_stream(
+    _allocator: Allocator, id: QuicStreamId, var out: []u8, max_bytes: i64
+) -> HandshakeFailure!StreamRead {
+    if max_bytes < 0 { return Error::BufferTooSmall; }
+    if self.core.transport.streams.at_mut(stream_varint(id)) |var stream| {
+        if !stream.receivable { return Error::StreamState; }
+        let count = std::math::min<i64>(std::mem::len(out), max_bytes);
+        let read = stream.recv.read(var out, count);
+        if read.bytes != 0 {
+            let maximum = cast<i64>(VarInt::MAX);
+            stream.recv.credit = std::math::min<i64>(maximum, stream.recv.credit + read.bytes);
+            stream.recv.credit_dirty = true;
+            self.core.transport.recv_credit = std::math::min<i64>(maximum, self.core.transport.recv_credit + read.bytes);
+            self.core.transport.recv_credit_dirty = true;
+        }
+        return read;
+    }
+    return Error::StreamState;
+}
+
+/// Aborts the send direction with a RESET_STREAM carrying the application error.
+pub fn (var self: Connection) reset_stream(allocator: Allocator, id: QuicStreamId, error_code: VarInt) -> HandshakeFailure!void {
+    let _ = try self.core.reset_send(allocator, stream_varint(id), error_code);
+    return;
+}
+
+/// Asks the peer to stop sending on the receive direction of a stream.
+pub fn (var self: Connection) stop_sending(allocator: Allocator, id: QuicStreamId, error_code: VarInt) -> HandshakeFailure!void {
+    let raw = stream_varint(id);
+    if self.core.transport.streams.at(raw) |stream| {
+        if !stream.receivable { return Error::StreamState; }
+        if stream.recv.stop_error != null or stream.recv.state == ReceiveState::DataRead or stream.recv.reset_error != null { return; }
+    } else { return Error::StreamState; }
+    try self.core.queue_control(allocator, Frame::StopSending(StopSendingFrame { stream_id: raw, error_code: error_code }));
+    if self.core.transport.streams.at_mut(raw) |var stream| { stream.recv.stop_error = error_code; }
+    return;
+}
+
+/// Releases a stream after the application has read its end and the peer has acknowledged its send end.
+pub fn (var self: Connection) release_stream(allocator: Allocator, id: QuicStreamId) -> HandshakeFailure!bool {
+    let raw = stream_varint(id);
+    if self.core.transport.streams.at(raw) |stream| {
+        let sent = !stream.sendable or stream.send.state == SendState::DataRecvd or stream.send.state == SendState::ResetRecvd;
+        let read = !stream.receivable or stream.recv.state == ReceiveState::DataRead or stream.recv.state == ReceiveState::ResetRead;
+        if !sent or !read { return false; }
+    } else { return false; }
+    if !local_stream(raw, self.core.role) {
+        let uni = unidirectional(raw);
+        let direction: i64 = if uni { 1 } else { 0 };
+        let current = self.core.transport.recv_limits[direction];
+        if current < 0x1000000000000000 {
+            let next = current + 1;
+            try self.core.queue_control(allocator, Frame::MaxStreams(MaxStreamsFrame { maximum: wire_int(cast<i64>(next)), uni: uni }));
+            self.core.transport.recv_limits[direction] = next;
+        }
+    }
+    let stream = self.core.transport.streams.remove_alloc(allocator, raw) orelse return false;
+    stream.deinit(allocator);
+    return true;
+}
+
+/// Sends a PATH_CHALLENGE on this connection. Supply a fresh unpredictable challenge.
+pub fn (var self: Connection) probe_path(allocator: Allocator, challenge: [8]u8) -> HandshakeFailure!void {
+    if !self.confirmed() { return Error::ProtocolViolation; }
+    try self.core.queue_control(allocator, Frame::PathChallenge(challenge));
+    self.core.transport.challenge = challenge;
+    self.core.transport.path_confirmed = false;
+    return;
+}
+
+/// Reports whether the outstanding path challenge received a matching response.
+pub fn (self: Connection) path_confirmed() -> bool {
+    return self.core.transport.path_confirmed;
+}
+
+/// Schedules a CONNECTION_CLOSE and stops accepting application writes.
+pub fn (var self: Connection) close(allocator: Allocator, error_code: VarInt, reason: []u8, is_application: bool) -> HandshakeFailure!void {
+    if self.core.status == HandshakeStatus::Closed or self.core.status == HandshakeStatus::Closing { return; }
+    let length = std::math::min<i64>(1024, std::mem::len(reason));
+    try self.core.transport.reason.append_bytes_alloc(allocator, reason[0..length]);
+    self.core.transport.close_application = is_application and self.core.application.ready;
+    let application_error = TransportErrorCode::ApplicationError;
+    self.core.close_code = if is_application and !self.core.application.ready { application_error.wire_code() } else { error_code };
+    self.core.status = HandshakeStatus::Closing;
+    self.core.transport.close_pending = true;
+    return;
+}
+
+/// Returns the oldest pending connection event.
+pub fn (var self: Connection) poll_event() -> ?Event {
+    if self.core.transport.events.len() == 0 { return null; }
+    return self.core.transport.events.remove(0) catch return null;
+}
+
+/// Rotates the 1-RTT write keys once the handshake and previous update are acknowledged.
+pub fn (var self: Connection) request_key_update() -> Failure!void {
+    if self.core.status != HandshakeStatus::Confirmed or self.core.transport.update_start != null {
+        return Error::KeyUpdate;
+    }
+    return self.core.rotate_write_keys();
+}
+
+fn wipe_string(var value: std::string::String) -> void {
+    let bytes = value.as_mut_bytes();
+    std::crypto::wipe(var bytes);
+    return;
+}
+
+test "QUIC client PTO has a padded Initial even after all outstanding packets were acknowledged" {
+    let alloc = std::mem::page_allocator();
+    let initial = try connection_id("original");
+    let local = try connection_id("clientid");
+    let remote = try connection_id("serverid");
+    let params = connection_parameters();
+    let group = std::tls::NamedGroup::X25519;
+    var client = try new_handshake(alloc, std::tls::Role::Client, group, std::tls::predictable_entropy("client"), local, initial, initial, initial, null, params);
+    defer client.deinit(alloc);
+    var server = try new_handshake(alloc, std::tls::Role::Server, group, std::tls::predictable_entropy("server"), remote, local, initial, initial, null, params);
+    defer server.deinit(alloc);
+    client.transport.probe_at = std::time::instant(0);
+    server.address.receive(1200);
+    std::testing::expect(server.address.send(3600));
+    server.transport.probe = PacketKind::Initial;
+    server.transport.probe_pending = true;
+    let due = client.next_timer() orelse return Error::InvalidPacket;
+    std::testing::expect_equal<i64>(999, due.as_millis());
+    var storage = [1500]u8{};
+    let wire = storage.as_mut_bytes();
+    std::testing::expect_equal<i64>(0, try server.poll_at(var wire, due));
+    try client.timeout_at(alloc, due);
+    let count = try client.poll_at(var wire, due);
+    std::testing::expect_equal<i64>(1200, count);
+    let certs = std::array::new_alloc<std::string::String>(alloc);
+    defer certs.deinit(alloc);
+    let protocols = std::array::new_alloc<std::string::String>(alloc);
+    defer protocols.deinit(alloc);
+    try server.receive_at(std::testing::failing_io(), alloc, var wire[0..count], "", certs, "", protocols, 0, due);
+    std::testing::expect_equal<i64>(1200, try server.poll_at(var wire, due));
+    std::testing::expect(!server.address.is_validated());
+}
+
+test "QUIC ACK of an unsent number produces a protocol violation" {
+    let alloc = std::mem::page_allocator();
+    let local = try connection_id("clientid");
+    let original = try connection_id("original");
+    let remote = try connection_id("serverid");
+    var client = try new_handshake(alloc, std::tls::Role::Client, std::tls::NamedGroup::X25519, std::tls::predictable_entropy("test"), local, original, original, original, null, connection_parameters());
+    defer client.deinit(alloc);
+    var keys = try initial_keys(original, std::tls::Role::Server);
+    defer keys.wipe();
+    var storage = [1500]u8{};
+    let wire = storage.as_mut_bytes();
+    let spec = PacketSpec { kind: PacketKind::Initial, dcid: local, scid: remote, number: 0, pn_width: 1, spin: false, key_phase: false };
+    let size = try seal_packet(keys, spec, "", "\x02\x00\x00\x00\x00", var wire);
+    let certs = std::array::new_alloc<std::string::String>(alloc);
+    defer certs.deinit(alloc);
+    let protocols = std::array::new_alloc<std::string::String>(alloc);
+    defer protocols.deinit(alloc);
+    try client.receive_at(std::testing::failing_io(), alloc, var wire[0..size], "", certs, "", protocols, 0, std::time::instant(0));
+    std::testing::expect((client.close_code orelse 0) == 10);
+}

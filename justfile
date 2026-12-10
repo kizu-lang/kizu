@@ -146,6 +146,10 @@ spec-verify:
 spec-http2:
     spec/http2/verify.sh
 
+# Check the QUIC transport model, witnesses, and mutants with TLC.
+spec-quic:
+    spec/quic/verify.sh
+
 # Check the synchronization TLA+ models and their mutants with TLC.
 spec-sync:
     spec/sync/verify.sh

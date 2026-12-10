@@ -1,0 +1,201 @@
+import std::array;
+import std::crypto::x509;
+import std::fs;
+import std::io;
+import std::mem;
+import std::net;
+import std::quic;
+import std::string;
+import std::testing;
+import std::time;
+import std::tls;
+
+pub error Failure = quic::HandshakeFailure or fs::Error or net::Error;
+
+fn tls_settings(file_io: Io, allocator: Allocator, server: bool, copies: i64) -> Failure!quic::ConnectionTls {
+    let pem = try fs::read_file_alloc(file_io, allocator, "examples/fixtures/tls/localhost-p256.pem", mem::Limit::Unlimited);
+    defer pem.deinit(allocator);
+    var chain = array::new_alloc<string::String>(allocator);
+    errdefer chain.deinit(allocator);
+    for 0..copies |_| {
+        let cert = try x509::decode_pem(allocator, pem.as_bytes(), "CERTIFICATE");
+        try chain.push_alloc(allocator, move cert);
+    }
+    var protocols = array::new_alloc<string::String>(allocator);
+    errdefer protocols.deinit(allocator);
+    let protocol = try string::from_bytes_alloc(allocator, "h3");
+    try protocols.push_alloc(allocator, move protocol);
+    if server {
+        let key_pem = try fs::read_file_alloc(file_io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", mem::Limit::Unlimited);
+        defer key_pem.deinit(allocator);
+        let key = try x509::decode_pem(allocator, key_pem.as_bytes(), "PRIVATE KEY");
+        return quic::server_tls(allocator, move chain, move key, move protocols);
+    }
+    let host = try string::from_bytes_alloc(allocator, "localhost");
+    return quic::client_tls(allocator, move host, move chain, move protocols);
+}
+
+fn pump(io: Io, allocator: Allocator, var socket: net::UdpSocket, var endpoint: quic::Endpoint, now: time::Instant) -> Failure!void {
+    var buffer = [1500]u8{};
+    while (try socket.recv_from_ready(io, var buffer.as_mut_bytes())) |message| {
+        let bytes = buffer.as_bytes();
+        try endpoint.handle_datagram(io, allocator, bytes[0..message.len], message.peer, now);
+    }
+    while (try endpoint.poll_transmit(allocator, var buffer.as_mut_bytes(), now)) |message| {
+        let bytes = buffer.as_bytes();
+        try socket.send_to(io, bytes[0..message.len], message.peer);
+    }
+    return;
+}
+
+fn start_streams(var client: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle) -> Failure!bool {
+    let loan = client.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer client.return_connection(move conn);
+    if !conn.confirmed() { return false; }
+    let bidi = try conn.open_bidi(allocator);
+    let uni = try conn.open_uni(allocator);
+    testing::expect((try conn.write_stream(allocator, bidi, "request", true)) == 7);
+    testing::expect((try conn.write_stream(allocator, uni, "control", true)) == 7);
+    return true;
+}
+
+struct Received {
+    bidi: bool,
+    uni: bool,
+}
+
+fn respond(var server: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle, var received: Received) -> Failure!void {
+    let loan = server.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer server.return_connection(move conn);
+    while conn.poll_event() |event| {
+        match event {
+            StreamReadable(stream_id) => {
+                var buffer = [32]u8{};
+                let read = try conn.read_stream(allocator, stream_id, var buffer.as_mut_bytes(), 32);
+                let bytes = buffer.as_bytes();
+                testing::expect(read.fin);
+                if cast<u64>(stream_id) == 0 {
+                    testing::expect_equal<[]u8>("request", bytes[0..read.bytes]);
+                    try conn.request_key_update();
+                    testing::expect((try conn.write_stream(allocator, stream_id, "response", true)) == 8);
+                    received.bidi = true;
+                } else if cast<u64>(stream_id) == 2 {
+                    testing::expect_equal<[]u8>("control", bytes[0..read.bytes]);
+                    received.uni = true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return;
+}
+
+fn client_close(var client: quic::Endpoint, allocator: Allocator, id: quic::ConnectionHandle) -> Failure!bool {
+    let loan = client.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer client.return_connection(move conn);
+    while conn.poll_event() |event| {
+        match event {
+            StreamReadable(stream_id) => {
+                var buffer = [32]u8{};
+                let read = try conn.read_stream(allocator, stream_id, var buffer.as_mut_bytes(), 32);
+                let bytes = buffer.as_bytes();
+                testing::expect(read.fin);
+                testing::expect_equal<[]u8>("response", bytes[0..read.bytes]);
+                try conn.close(allocator, 256, "complete", true);
+                return true;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn drained(var server: quic::Endpoint, id: quic::ConnectionHandle) -> Failure!bool {
+    let loan = server.take_connection(id);
+    var conn = (move loan) orelse return quic::Error::InvalidConnectionId;
+    defer server.return_connection(move conn);
+    while conn.poll_event() |event| {
+        match event {
+            ConnectionDraining(close) => return close.is_application and close.error_code == 256,
+            _ => {},
+        }
+    }
+    return false;
+}
+
+pub fn main() -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    var client_socket = try net::udp_bind(io, "127.0.0.1:0");
+    defer client_socket.deinit();
+    var server_socket = try net::udp_bind(io, "127.0.0.1:0");
+    defer server_socket.deinit();
+    var poller = try net::poller_new(io, 2);
+    defer poller.deinit();
+    try poller.watch_udp(io, client_socket, 0, net::Interest::Read);
+    try poller.watch_udp(io, server_socket, 1, net::Interest::Read);
+    let start = time::now(io);
+    let wall = time::unix_seconds(1893456000);
+    let config = quic::endpoint_config();
+    let client_tls = try tls_settings(io, allocator, false, 1);
+    var client = try quic::endpoint(io, allocator, tls::Role::Client, config, move client_tls, tls::system_entropy(), start, wall);
+    defer client.deinit(allocator);
+    let server_tls = try tls_settings(io, allocator, true, 1);
+    var server = try quic::endpoint(io, allocator, tls::Role::Server, config, move server_tls, tls::system_entropy(), start, wall);
+    defer server.deinit(allocator);
+    let remote = try server_socket.local_addr(io);
+    let client_id = try client.connect(io, allocator, remote, start);
+    let limit = start.add(time::seconds(5));
+    var server_id: ?quic::ConnectionHandle = null;
+    var started = false;
+    var closing = false;
+    var done = false;
+    var received = Received { bidi: false, uni: false };
+    while !done {
+        let now = time::now(io);
+        if !now.before(limit) { return net::Error::TimedOut; }
+        try pump(io, allocator, var client_socket, var client, now);
+        try pump(io, allocator, var server_socket, var server, now);
+        if server_id == null { server_id = server.accept(); }
+        if !started {
+            started = try start_streams(var client, allocator, client_id);
+            if started { continue; }
+        }
+        if server_id |handle| {
+            if !closing {
+                try respond(var server, allocator, handle, var received);
+            } else {
+                done = try drained(var server, handle);
+            }
+        }
+        if !closing { closing = try client_close(var client, allocator, client_id); }
+        if done { break; }
+        try pump(io, allocator, var client_socket, var client, now);
+        try pump(io, allocator, var server_socket, var server, now);
+        if closing {
+            if server_id |handle| {
+                done = try drained(var server, handle);
+                if done { break; }
+            }
+        }
+        var deadline = limit;
+        if client.next_deadline() |when| {
+            if when.before(deadline) { deadline = when; }
+        }
+        if server.next_deadline() |when| {
+            if when.before(deadline) { deadline = when; }
+        }
+        let _ = try poller.wait(io, deadline);
+    }
+    testing::expect(received.bidi and received.uni and closing and done);
+    print("QUIC UDP loopback exchanged streams, rotated keys, and closed");
+    return;
+}
+
+// run
+// features: net io quic tls
+// output:
+// QUIC UDP loopback exchanged streams, rotated keys, and closed

@@ -1,0 +1,379 @@
+struct SendChoice {
+    send: Transmission,
+    retry_slot: i64,
+    fresh: bool,
+    control_queue: bool,
+    stream_index: i64,
+}
+
+fn no_send() -> SendChoice {
+    return SendChoice { send: Transmission::None, retry_slot: -1, fresh: false, control_queue: false, stream_index: -1 };
+}
+
+fn (self: SentPackets) pending(probe: bool) -> SendChoice {
+    var best = no_send();
+    var number: u64 = 0;
+    for 0..256 |slot| {
+        let packet = self.packets.get_or_panic(slot);
+        match packet.send {
+            None => { continue; },
+            _ => {},
+        }
+        let lost = packet.state == PacketDelivery::Lost;
+        if !lost and !(probe and packet.state == PacketDelivery::Sent and packet.ack_eliciting) { continue; }
+        if best.retry_slot >= 0 and number < packet.number { continue; }
+        number = packet.number;
+        best.send = packet.send;
+        best.retry_slot = slot;
+    }
+    return best;
+}
+
+fn (self: Epoch) crypto_choice(output_length: i64, probe: bool, limit: i64) -> SendChoice {
+    let pending = self.delivery.pending(probe);
+    if pending.retry_slot >= 0 { return pending; }
+    let remaining = output_length - self.sent;
+    if remaining <= 0 or limit <= 0 { return no_send(); }
+    return SendChoice {
+        send: Transmission::Crypto(CryptoChunk { offset: self.sent, length: std::math::min<i64>(limit, remaining) }),
+        retry_slot: -1, fresh: true, control_queue: false, stream_index: -1,
+    };
+}
+
+fn (self: Handshake) app_choice(limit: i64, probe: bool) -> SendChoice {
+    let retry = self.application.delivery.pending(probe);
+    if retry.retry_slot >= 0 { return retry; }
+    var choice = no_send();
+    if self.done_pending {
+        choice.send = Transmission::Control(Frame::HandshakeDone);
+        choice.fresh = true;
+        return choice;
+    }
+    if self.transport.control.get(0) |control| {
+        choice.send = Transmission::Control(control);
+        choice.control_queue = true;
+        return choice;
+    }
+    if self.transport.recv_credit_dirty {
+        choice.send = Transmission::Control(Frame::MaxData(wire_int(self.transport.recv_credit)));
+        choice.fresh = true;
+        return choice;
+    }
+    let count = self.transport.streams.len();
+    for 0..count |offset| {
+        let index = (self.transport.schedule + offset) % count;
+        let id = self.transport.streams.key_at(index) orelse continue;
+        if self.transport.streams.at(id) |stream| {
+            if stream.recv.credit_dirty {
+                choice.send = Transmission::Control(Frame::MaxStreamData(MaxStreamDataFrame { stream_id: id, maximum: wire_int(stream.recv.credit) }));
+                choice.fresh = true;
+                choice.stream_index = index;
+                return choice;
+            }
+            if stream.send.next_chunk(id, limit) |chunk| {
+                choice.send = Transmission::Stream(chunk);
+                choice.fresh = true;
+                choice.stream_index = index;
+                return choice;
+            }
+        }
+    }
+    return choice;
+}
+
+fn (self: Epoch) overhead(kind: PacketKind, local: ConnectionId, peer: ConnectionId, token_length: i64) -> Error!i64 {
+    let number = VarInt::try_from(self.next_number) orelse return Error::AeadLimitReached;
+    let width = try packet_number_width(number, self.delivery.largest_acked);
+    if kind == PacketKind::OneRtt { return 1 + cast<i64>(peer.len) + width + 16; }
+    let prefix = 7 + cast<i64>(local.len) + cast<i64>(peer.len);
+    let token = if kind == PacketKind::Initial { varint_length(wire_int(token_length)) + token_length } else { 0 };
+    return prefix + token + 2 + width + 16;
+}
+
+fn (self: Epoch) last_was_eliciting() -> bool {
+    if self.next_number == 0 { return false; }
+    return self.delivery.packets.get_or_panic(sent_slot(self.next_number - 1)).ack_eliciting;
+}
+
+fn (var self: Epoch) send_packet(
+    kind: PacketKind, local: ConnectionId, peer: ConnectionId, token: []u8, var payload: []u8,
+    used: i64, pad_to: i64, send: Transmission, eliciting: bool, probe: bool, now: std::time::Instant,
+    var address: AmplificationLimit, var cc: Congestion, rtt: RttEstimator, var out: []u8
+) -> Failure!i64 {
+    if used == 0 or !self.ready or !self.delivery.can_record(self.next_number) { return 0; }
+    if self.write.suite == std::tls::CipherSuite::Aes128GcmSha256 and self.next_number - self.write_start >= 8388608 {
+        return Error::AeadLimitReached;
+    }
+    let number = VarInt::try_from(self.next_number) orelse return Error::AeadLimitReached;
+    let width = try packet_number_width(number, self.delivery.largest_acked);
+    let overhead = try self.overhead(kind, local, peer, std::mem::len(token));
+    let minimum = std::math::max<i64>(4 - width, pad_to - overhead);
+    let body = std::math::max<i64>(used, minimum);
+    if body > std::mem::len(payload) { return 0; }
+    var size = overhead + body;
+    if kind != PacketKind::OneRtt and body + width + 16 < 64 { size = size - 1; }
+    let inflight = eliciting or body > used;
+    if size > std::mem::len(out) or !address.permits(size) or !cc.permits(size, inflight, probe, rtt.smoothed_rtt, now) {
+        return 0;
+    }
+    for used..body |index| { payload[index] = 0; }
+    let spec = PacketSpec {
+        kind: kind, dcid: peer, scid: local, number: number, pn_width: width, spin: false, key_phase: self.write_phase,
+    };
+    let length = try seal_packet(self.write, spec, token, payload[0..body], var out);
+    let _ = address.send(length);
+    cc.sent(length, inflight, now);
+    self.delivery.record(self.next_number, now, if inflight { length } else { 0 }, send, eliciting);
+    self.next_number = self.next_number + 1;
+    self.ack = false;
+    return length;
+}
+
+fn (var self: Epoch) transmit_crypto(
+    kind: PacketKind, local: ConnectionId, peer: ConnectionId, token: []u8, crypto: []u8, probe: bool,
+    close: ?std::quic::VarInt, now: std::time::Instant, var address: AmplificationLimit,
+    var cc: Congestion, rtt: RttEstimator, var out: []u8
+) -> Failure!i64 {
+    if !self.ready { return 0; }
+    let limit = std::mem::len(out) - try self.overhead(kind, local, peer, std::mem::len(token));
+    if limit < 4 { return 0; }
+    var storage = [1452]u8{};
+    let payload = storage.as_mut_bytes();
+    var cursor: i64 = 0;
+    var choice = no_send();
+    var eliciting = false;
+    if close |code| {
+        let closing = TransportCloseFrame { error_code: code, frame_type: 0, bytes: FrameBytes { start: 0, end: 0 } };
+        cursor = try encode_frame(Frame::TransportClose(closing), "", var payload[0..limit]);
+    } else {
+        if self.ack {
+            cursor = write_ack(self.numbers, var payload[0..limit]) catch return 0;
+        }
+        choice = self.crypto_choice(std::mem::len(crypto), probe, limit - cursor - 17);
+        var fit = true;
+        match choice.send {
+            Crypto(chunk) => {
+                let end = chunk.offset + chunk.length;
+                let frame = CryptoFrame { offset: wire_int(chunk.offset), bytes: FrameBytes { start: chunk.offset, end: end } };
+                if encode_frame(Frame::Crypto(frame), crypto, var payload[cursor..limit]) |length| {
+                    cursor = cursor + length;
+                    eliciting = true;
+                } else |_| { fit = false; }
+            },
+            _ => {
+                if probe and cursor < limit {
+                    cursor = cursor + try encode_frame(Frame::Ping, "", var payload[cursor..limit]);
+                    eliciting = true;
+                }
+            },
+        }
+        if !fit { choice = no_send(); }
+    }
+    let written = try self.send_packet(kind, local, peer, token, var payload, cursor, if kind == PacketKind::Initial { 1200 } else { 0 }, choice.send, eliciting, probe or close != null, now, var address, var cc, rtt, var out);
+    if written != 0 {
+        self.commit_choice(choice);
+    }
+    return written;
+}
+
+fn (var self: Epoch) commit_choice(choice: SendChoice) -> void {
+    if choice.retry_slot >= 0 and self.delivery.packets.get_or_panic(choice.retry_slot).state == PacketDelivery::Lost {
+        self.delivery.set_state(choice.retry_slot, PacketDelivery::Retried, false);
+    }
+    if choice.fresh {
+        match choice.send {
+            Crypto(chunk) => { self.sent = chunk.offset + chunk.length; },
+            _ => {},
+        }
+    }
+    return;
+}
+
+fn (var self: Handshake) app_commit(choice: SendChoice) -> void {
+    self.application.commit_choice(choice);
+    if choice.stream_index >= 0 {
+        self.transport.schedule = choice.stream_index + 1;
+    }
+    if choice.control_queue {
+        let _ = self.transport.control.remove(0) catch return;
+    }
+    if !choice.fresh { return; }
+    match choice.send {
+        Stream(chunk) => {
+            if self.transport.streams.at_mut(chunk.id) |var stream| { stream.send.sent_chunk(chunk); }
+        },
+        Control(frame) => {
+            match frame {
+                HandshakeDone => { self.done_pending = false; },
+                MaxData(_) => { self.transport.recv_credit_dirty = false; },
+                MaxStreamData(value) => {
+                    if self.transport.streams.at_mut(value.stream_id) |var stream| { stream.recv.credit_dirty = false; }
+                },
+                _ => {},
+            }
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn (var self: Handshake) transmit_app(close: ?std::quic::VarInt, probe: bool, now: std::time::Instant, var out: []u8) -> Failure!i64 {
+    if !self.application.ready { return 0; }
+    let limit = std::mem::len(out) - try self.application.overhead(PacketKind::OneRtt, self.local, self.peer, 0);
+    if limit < 4 { return 0; }
+    var storage = [1452]u8{};
+    let payload = storage.as_mut_bytes();
+    var scratch = [1452]u8{};
+    let stream_bytes = scratch.as_mut_bytes();
+    var cursor: i64 = 0;
+    var eliciting = false;
+    var choice = no_send();
+    if close |code| {
+        let reason = self.transport.reason.as_bytes();
+        let length = std::math::min<i64>(std::mem::len(reason), std::math::max<i64>(limit - 20, 0));
+        let bytes = FrameBytes { start: 0, end: length };
+        let closing = if self.transport.close_application { Frame::ApplicationClose(ApplicationCloseFrame { error_code: code, bytes: bytes }) }
+        else { Frame::TransportClose(TransportCloseFrame { error_code: code, frame_type: 0, bytes: bytes }) };
+        cursor = encode_frame(closing, reason, var payload[0..limit]) catch return 0;
+    } else {
+        if self.application.ack {
+            cursor = write_ack(self.application.numbers, var payload[0..limit]) catch return 0;
+        }
+        let available = limit - cursor - 25;
+        while available > 0 {
+            choice = self.app_choice(available, probe);
+            let retry_slot = choice.retry_slot;
+            let fresh = choice.fresh;
+            var updated: ?StreamChunk = null;
+            var stale = false;
+            var fit = true;
+            match choice.send {
+                Stream(original) => {
+                    if self.transport.streams.at(original.id) |stream| {
+                        var chunk = StreamChunk { id: original.id, offset: original.offset, length: original.length, fin: original.fin };
+                        if !fresh {
+                            if stream.send.retry_chunk(original) |retry| { chunk = retry; }
+                            else { stale = true; }
+                        }
+                        if !stale and chunk.length <= available {
+                            stream.send.buffer.copy(cast<i64>(chunk.offset), chunk.length, var stream_bytes);
+                            let frame = StreamFrame {
+                                stream_id: chunk.id, offset: chunk.offset, bytes: FrameBytes { start: 0, end: chunk.length }, fin: chunk.fin,
+                            };
+                            cursor = cursor + try encode_frame(Frame::Stream(frame), stream_bytes, var payload[cursor..limit]);
+                            eliciting = true;
+                            updated = chunk;
+                        } else { fit = false; }
+                    } else { stale = true; }
+                },
+                Control(frame) => {
+                    if encode_frame(frame, "", var payload[cursor..limit]) |length| {
+                        cursor = cursor + length;
+                        eliciting = true;
+                    } else |_| { fit = false; }
+                },
+                _ => {},
+            }
+            if stale and retry_slot >= 0 {
+                self.application.delivery.forget_send(retry_slot);
+                continue;
+            }
+            if !fit { choice = no_send(); }
+            if updated |chunk| { choice.send = Transmission::Stream(chunk); }
+            break;
+        }
+        if !eliciting and (probe or (self.transport.update_start orelse 0xffff_ffff_ffff_ffff) == self.application.next_number) and cursor < limit {
+            cursor = cursor + try encode_frame(Frame::Ping, "", var payload[cursor..limit]);
+            eliciting = true;
+        }
+    }
+    let included_ack = close == null and self.application.ack;
+    let written = try self.application.send_packet(
+        PacketKind::OneRtt, self.local, self.peer, "", var payload, cursor, 0, choice.send, eliciting, probe or close != null, now,
+        var self.address, var self.transport.cc, self.transport.rtt, var out
+    );
+    if written != 0 {
+        self.app_commit(choice);
+        if included_ack { self.transport.read_update_unacked = false; }
+    }
+    return written;
+}
+
+fn (var self: Handshake) poll_at(var out: []u8, now: std::time::Instant) -> Failure!i64 {
+    if self.status == HandshakeStatus::Closed { return 0; }
+    let size = std::mem::len(out);
+    if size < 1200 { return Error::BufferTooSmall; }
+    let limit = std::math::min<i64>(size, self.transport.cc.datagram_size);
+    if self.application.ready and self.application.write.suite == std::tls::CipherSuite::Aes128GcmSha256
+        and self.application.next_number - self.application.write_start >= 8388607 and self.status != HandshakeStatus::Closing {
+        if self.status == HandshakeStatus::Confirmed and self.transport.update_start == null {
+            try self.rotate_write_keys();
+        } else {
+            self.fail(TransportErrorCode::AeadLimitReached);
+        }
+    }
+    let closing = self.status == HandshakeStatus::Closing;
+    if closing and self.transport.close_until == null {
+        self.transport.close_until = now.add(self.transport.rtt.pto(self.ack_delay(), 0).times(3));
+    }
+    if closing and !self.transport.close_pending { return 0; }
+    var close: ?std::quic::VarInt = null;
+    if closing { close = self.close_code; }
+    let probe = self.transport.probe_pending;
+    var cursor: i64 = 0;
+    var eliciting = false;
+    if !closing or (!self.application.ready and !self.handshake.ready) {
+        let token = self.token.as_bytes();
+        let initial_probe = probe and self.transport.probe == PacketKind::Initial;
+        let capacity = std::math::min<i64>(1200, limit);
+        cursor = try self.initial.transmit_crypto(
+            PacketKind::Initial, self.local, self.peer, token[0..self.token_length], self.initial_output.as_bytes(),
+            initial_probe, close, now, var self.address, var self.transport.cc, self.transport.rtt, var out[0..capacity]
+        );
+        if cursor != 0 {
+            eliciting = self.initial.last_was_eliciting();
+            if initial_probe and eliciting { self.transport.probe_pending = false; }
+        }
+        if cursor == 0 and self.initial.ready and self.initial.sent < self.initial_output.len() and !closing {
+            return 0;
+        }
+    }
+    if (!closing or (!self.application.ready and cursor == 0)) and cursor < limit {
+        let handshake_probe = probe and self.transport.probe == PacketKind::Handshake;
+        let written = try self.handshake.transmit_crypto(
+            PacketKind::Handshake, self.local, self.peer, "", self.handshake_output.as_bytes(), handshake_probe,
+            close, now, var self.address, var self.transport.cc, self.transport.rtt, var out[cursor..limit]
+        );
+        cursor = cursor + written;
+        if written != 0 {
+            if self.role == std::tls::Role::Client {
+                self.initial.discard();
+                self.initial.delivery.discard(var self.transport.cc);
+            }
+            let handshake_eliciting = self.handshake.last_was_eliciting();
+            eliciting = eliciting or handshake_eliciting;
+            if handshake_probe and handshake_eliciting { self.transport.probe_pending = false; }
+        }
+    }
+    if cursor < limit and (self.status == HandshakeStatus::Confirmed or self.status == HandshakeStatus::Complete or closing) and (!closing or cursor == 0) {
+        let app_probe = probe and self.transport.probe == PacketKind::OneRtt;
+        let length = try self.transmit_app(close, app_probe, now, var out[cursor..limit]);
+        cursor = cursor + length;
+        if length != 0 {
+            let app_eliciting = self.application.last_was_eliciting();
+            eliciting = eliciting or app_eliciting;
+            if app_probe and app_eliciting { self.transport.probe_pending = false; }
+        }
+    }
+    if cursor > 0 {
+        self.transport.probe_at = now;
+        if self.transport.last_activity == null or (eliciting and self.transport.idle_can_extend) {
+            self.transport.last_activity = now;
+            self.transport.idle_can_extend = false;
+        }
+        if closing {
+            self.transport.close_pending = false;
+        }
+    }
+    return cursor;
+}
