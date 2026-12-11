@@ -1,0 +1,374 @@
+import std;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn expect_identity(left: fs::FileId, right: fs::FileId) -> void {
+    testing::expect(left.device == right.device);
+    testing::expect(left.inode == right.inode);
+}
+
+fn expect_entry_kind(actual: fs::EntryKind, expected: fs::EntryKind) -> void {
+    if actual == fs::EntryKind::Unknown {
+        comptime if std::target::is_windows() {
+            testing::fail("Windows enumeration lost the file attributes");
+        }
+        return;
+    }
+    testing::expect(actual == expected);
+}
+
+test "metadata follows paths and agrees with the open file identity" {
+    let io = io::blocking();
+    let path = "examples/fixtures/config.txt";
+    let followed = try fs::file_metadata(io, path);
+    let nofollow = try fs::symlink_metadata(io, path);
+    let file = try fs::open(io, path);
+    defer file.deinit();
+    let opened = try file.metadata(io);
+    testing::expect(followed.kind == fs::EntryKind::File);
+    testing::expect(followed.size == 16);
+    testing::expect(nofollow.kind == fs::EntryKind::File);
+    testing::expect(nofollow.size == followed.size);
+    testing::expect(opened.kind == fs::EntryKind::File);
+    testing::expect(opened.size == followed.size);
+    expect_identity(followed.id, nofollow.id);
+    expect_identity(followed.id, opened.id);
+    let directory = try fs::file_metadata(io, "examples/fixtures/read_dir");
+    let directory_link = try fs::symlink_metadata(io, "examples/fixtures/read_dir");
+    testing::expect(directory.kind == fs::EntryKind::Directory);
+    testing::expect(directory_link.kind == fs::EntryKind::Directory);
+    expect_identity(directory.id, directory_link.id);
+}
+
+test "streaming directory iteration reuses storage and skips dot entries" {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    var directory = try fs::open_dir(io, "examples/fixtures/read_dir");
+    defer directory.close(io);
+    var name = string::new_alloc(allocator);
+    defer name.deinit(allocator);
+    try name.reserve_alloc(allocator, 1024);
+    let capacity = name.capacity();
+    var files = 0;
+    var directories = 0;
+    while try directory.next(io, allocator, var name) |kind| {
+        let bytes = name.as_bytes();
+        testing::expect(name.capacity() == capacity);
+        if mem::equal_bytes(bytes, "nested") {
+            expect_entry_kind(kind, fs::EntryKind::Directory);
+            directories = directories + 1;
+        } else {
+            testing::expect(mem::equal_bytes(bytes, "alpha.txt") or mem::equal_bytes(bytes, "beta.txt"));
+            expect_entry_kind(kind, fs::EntryKind::File);
+            files = files + 1;
+        }
+    }
+    testing::expect(files == 2 and directories == 1);
+    testing::expect(name.len() == 0);
+    testing::expect(try directory.next(io, allocator, var name) == null);
+}
+
+error Failure = fs::Error or mem::Error or std::crypto::Error;
+
+fn temporary_directory(io: Io, allocator: Allocator) -> Failure!string::String {
+    var path = try string::from_bytes_alloc(allocator, ".kizu-fs-walk");
+    errdefer path.deinit(allocator);
+    let random = try std::crypto::random_bytes_alloc(io, allocator, 12);
+    defer random.deinit(allocator);
+    let bytes = random.as_bytes();
+    for 0..12 |index| {
+        try path.append_byte_alloc(allocator, '-');
+        try std::fmt::append_u64_alloc(allocator, var path, cast<u64>(bytes[index]));
+    }
+    try fs::create_dir(io, path.as_bytes());
+    return move path;
+}
+
+fn child_path(allocator: Allocator, parent: []u8, name: []u8) -> mem::Error!string::String {
+    var path = try string::from_bytes_alloc(allocator, parent);
+    errdefer path.deinit(allocator);
+    try path.append_byte_alloc(allocator, '/');
+    try path.append_bytes_alloc(allocator, name);
+    return move path;
+}
+
+fn remove_test_directory(io: Io, allocator: Allocator, path: []u8) -> void {
+    {
+        var directory = fs::open_dir(io, path) catch return;
+        defer directory.close(io);
+        var name = string::new_alloc(allocator);
+        defer name.deinit(allocator);
+        while (directory.next(io, allocator, var name) catch return) |kind| {
+            let child = child_path(allocator, path, name.as_bytes()) catch return;
+            defer child.deinit(allocator);
+            if kind == fs::EntryKind::Directory {
+                fs::remove_dir(io, child.as_bytes()) catch return;
+            } else {
+                if fs::remove_file(io, child.as_bytes()) {} else |_| {
+                    fs::remove_dir(io, child.as_bytes()) catch return;
+                }
+            }
+        }
+    }
+    fs::remove_dir(io, path) catch return;
+}
+
+test "streaming hundreds of names reuses one buffer and preserves sorted convenience APIs" {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let parent = try temporary_directory(io, allocator);
+    defer parent.deinit(allocator);
+    let path = parent.as_bytes();
+    defer remove_test_directory(io, allocator, path);
+    var filename = string::new_alloc(allocator);
+    defer filename.deinit(allocator);
+    for 0..256 |index| {
+        filename.clear();
+        try filename.append_bytes_alloc(allocator, "file-");
+        try std::fmt::append_i64_alloc(allocator, var filename, 255 - index);
+        let child = try child_path(allocator, path, filename.as_bytes());
+        defer child.deinit(allocator);
+        try fs::write_file(io, child.as_bytes(), "x");
+    }
+    var name = string::new_alloc(allocator);
+    defer name.deinit(allocator);
+    try name.reserve_alloc(allocator, 1024);
+    let capacity = name.capacity();
+    var directory = try fs::open_dir(io, path);
+    defer directory.close(io);
+    var seen = [256]bool{};
+    var count = 0;
+    while try directory.next(io, allocator, var name) |kind| {
+        expect_entry_kind(kind, fs::EntryKind::File);
+        testing::expect(name.capacity() == capacity);
+        let bytes = name.as_bytes();
+        testing::expect(mem::starts_with(bytes, "file-"));
+        testing::expect(name.len() >= 6 and name.len() <= 8);
+        var number = 0;
+        for 5..name.len() |index| {
+            testing::expect(bytes[index] >= '0' and bytes[index] <= '9');
+            number = number * 10 + cast<i64>(bytes[index] - '0');
+        }
+        testing::expect(number >= 0 and number < 256);
+        testing::expect(!seen[number]);
+        seen[number] = true;
+        count = count + 1;
+    }
+    testing::expect(count == 256);
+    for 0..256 |index| { testing::expect(seen[index]); }
+    var sorted = try fs::read_dir_alloc(io, allocator, path);
+    defer sorted.deinit(allocator);
+    testing::expect(sorted.len() == 256);
+    for 1..256 |index| {
+        if sorted.at(index - 1) |left| {
+            if sorted.at(index) |right| {
+                testing::expect(mem::compare(left.name.as_bytes(), right.name.as_bytes()) < 0);
+            } else { testing::fail("missing entry"); }
+        } else { testing::fail("missing entry"); }
+    }
+    region r(mem::page_backing()) {
+        var copied = try fs::read_dir(io, var r, path);
+        testing::expect(copied.len() == 256);
+        for 0..256 |index| {
+            if sorted.at(index) |left| {
+                if copied.at(index) |right| {
+                    testing::expect_equal<[]u8>(left.name.as_bytes(), right.name.as_bytes());
+                    testing::expect_equal<[]u8>(left.path.as_bytes(), right.path.as_bytes());
+                    testing::expect(!right.is_dir);
+                } else { testing::fail("missing entry"); }
+            } else { testing::fail("missing entry"); }
+        }
+    }
+}
+
+extern "c" fn symlink(target: ptr<const u8>, path: ptr<const u8>) -> i32
+extern "c" fn CreateSymbolicLinkW(path: ptr<const u16>, target: ptr<const u16>, flags: u32) -> u8
+extern "c" fn GetLastError() -> u32
+fn create_test_link(path: []u8, target: []u8, directory: bool) -> bool {
+    comptime if std::target::is_windows() {
+        var wide_path = [512]u16{};
+        var wide_target = [512]u16{};
+        for 0..mem::len(path) |index| { wide_path[index] = cast<u16>(path[index]); }
+        for 0..mem::len(target) |index| { wide_target[index] = cast<u16>(target[index]); }
+        let path_view = wide_path.as_slice();
+        let target_view = wide_target.as_slice();
+        let flags = cast<u32>(2) | if directory { cast<u32>(1) } else { cast<u32>(0) };
+        if unsafe CreateSymbolicLinkW(ptr_of(path_view), ptr_of(target_view), flags) == 0 {
+            testing::expect(unsafe GetLastError() == 1314);
+            return false;
+        }
+    } else {
+        var path_bytes = [512]u8{};
+        var target_bytes = [512]u8{};
+        for 0..mem::len(path) |index| { path_bytes[index] = path[index]; }
+        for 0..mem::len(target) |index| { target_bytes[index] = target[index]; }
+        let path_view = path_bytes.as_bytes();
+        let target_view = target_bytes.as_bytes();
+        testing::expect(unsafe symlink(ptr_of(target_view), ptr_of(path_view)) == 0);
+    }
+    return true;
+}
+
+test "streaming and no-follow metadata distinguish file directory and dangling symlinks" {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let parent = try temporary_directory(io, allocator);
+    defer parent.deinit(allocator);
+    let path = parent.as_bytes();
+    defer remove_test_directory(io, allocator, path);
+    let regular = try child_path(allocator, path, "regular");
+    defer regular.deinit(allocator);
+    try fs::write_file(io, regular.as_bytes(), "hello");
+    let nested = try child_path(allocator, path, "nested");
+    defer nested.deinit(allocator);
+    try fs::create_dir(io, nested.as_bytes());
+    let unicode = try child_path(allocator, path, "é-😀.txt");
+    defer unicode.deinit(allocator);
+    try fs::write_file(io, unicode.as_bytes(), "unicode");
+    let file_link = try child_path(allocator, path, "file-link");
+    defer file_link.deinit(allocator);
+    let dir_link = try child_path(allocator, path, "dir-link");
+    defer dir_link.deinit(allocator);
+    let dangling = try child_path(allocator, path, "dangling");
+    defer dangling.deinit(allocator);
+    let links = create_test_link(file_link.as_bytes(), "regular", false);
+    if links {
+        testing::expect(create_test_link(dir_link.as_bytes(), "nested", true));
+        testing::expect(create_test_link(dangling.as_bytes(), "absent", false));
+        let file_target = try fs::file_metadata(io, regular.as_bytes());
+        let directory_target = try fs::file_metadata(io, nested.as_bytes());
+        let followed_file = try fs::file_metadata(io, file_link.as_bytes());
+        let followed_dir = try fs::file_metadata(io, dir_link.as_bytes());
+        testing::expect(followed_file.kind == fs::EntryKind::File and followed_file.size == 5);
+        testing::expect(followed_dir.kind == fs::EntryKind::Directory);
+        expect_identity(file_target.id, followed_file.id);
+        expect_identity(directory_target.id, followed_dir.id);
+        let nofollow_file = try fs::symlink_metadata(io, file_link.as_bytes());
+        let nofollow_dir = try fs::symlink_metadata(io, dir_link.as_bytes());
+        let nofollow_missing = try fs::symlink_metadata(io, dangling.as_bytes());
+        testing::expect(nofollow_file.kind == fs::EntryKind::Symlink);
+        testing::expect(nofollow_dir.kind == fs::EntryKind::Symlink);
+        testing::expect(nofollow_missing.kind == fs::EntryKind::Symlink);
+        testing::expect(nofollow_file.id.inode != file_target.id.inode);
+        testing::expect(nofollow_dir.id.inode != directory_target.id.inode);
+        if fs::file_metadata(io, dangling.as_bytes()) |_| {
+            testing::fail("followed a dangling link");
+        } else |err| {
+            testing::expect(err == fs::Error::NotFound);
+        }
+    }
+    var stream = try fs::open_dir(io, path);
+    defer stream.close(io);
+    var name = string::new_alloc(allocator);
+    defer name.deinit(allocator);
+    var count = 0;
+    var symlinks = 0;
+    var unicode_count = 0;
+    while try stream.next(io, allocator, var name) |kind| {
+        let bytes = name.as_bytes();
+        if mem::equal_bytes(bytes, "regular") or mem::equal_bytes(bytes, "é-😀.txt") {
+            expect_entry_kind(kind, fs::EntryKind::File);
+            if mem::equal_bytes(bytes, "é-😀.txt") { unicode_count = unicode_count + 1; }
+        } else if mem::equal_bytes(bytes, "nested") {
+            expect_entry_kind(kind, fs::EntryKind::Directory);
+        } else {
+            testing::expect(mem::equal_bytes(bytes, "file-link") or mem::equal_bytes(bytes, "dir-link") or mem::equal_bytes(bytes, "dangling"));
+            expect_entry_kind(kind, fs::EntryKind::Symlink);
+            symlinks = symlinks + 1;
+        }
+        count = count + 1;
+    }
+    testing::expect(count == if links { 6 } else { 3 });
+    testing::expect(symlinks == if links { 3 } else { 0 });
+    testing::expect(unicode_count == 1);
+}
+
+test "directory and metadata failures are explicit and handles close before EOF" {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let parent = try temporary_directory(io, allocator);
+    defer parent.deinit(allocator);
+    let path = parent.as_bytes();
+    defer remove_test_directory(io, allocator, path);
+    let absent = try child_path(allocator, path, "absent");
+    defer absent.deinit(allocator);
+    if fs::open_dir(io, absent.as_bytes()) |unexpected| {
+        unexpected.close(io);
+        testing::fail("opened a missing directory");
+    } else |err| { testing::expect(err == fs::Error::NotFound); }
+    if fs::open_dir(io, "examples/fixtures/config.txt") |unexpected| {
+        unexpected.close(io);
+        testing::fail("opened a regular file as directory");
+    } else |err| { testing::expect(err == fs::Error::NotDirectory); }
+    if fs::open_dir(testing::failing_io(), path) |unexpected| {
+        unexpected.close(io);
+        testing::fail("opened with failing Io");
+    } else |err| { testing::expect(err == fs::Error::IoFailing); }
+    if fs::open_dir(io, "invalid\0path") |unexpected| {
+        unexpected.close(io);
+        testing::fail("opened an invalid path");
+    } else |err| { testing::expect(err == fs::Error::InvalidPath); }
+    if fs::symlink_metadata(io, absent.as_bytes()) |_| {
+        testing::fail("found missing metadata");
+    } else |err| { testing::expect(err == fs::Error::NotFound); }
+    if fs::file_metadata(testing::failing_io(), path) |_| {
+        testing::fail("metadata with failing Io");
+    } else |err| { testing::expect(err == fs::Error::IoFailing); }
+    if fs::symlink_metadata(io, "invalid\0path") |_| {
+        testing::fail("metadata with invalid path");
+    } else |err| { testing::expect(err == fs::Error::InvalidPath); }
+    let file = try fs::open(io, "examples/fixtures/config.txt");
+    defer file.deinit();
+    if file.metadata(testing::failing_io()) |_| {
+        testing::fail("handle metadata with failing Io");
+    } else |err| { testing::expect(err == fs::Error::IoFailing); }
+    var name = string::new_alloc(allocator);
+    defer name.deinit(allocator);
+    var empty = try fs::open_dir(io, path);
+    defer empty.close(io);
+    testing::expect(try empty.next(io, allocator, var name) == null);
+    testing::expect(try empty.next(io, allocator, var name) == null);
+    var early = try fs::open_dir(io, "examples/fixtures/read_dir");
+    defer early.close(testing::failing_io());
+    if early.next(testing::failing_io(), allocator, var name) |_| {
+        testing::fail("advanced with failing Io");
+    } else |err| { testing::expect(err == fs::Error::IoFailing); }
+    testing::expect(try early.next(io, allocator, var name) != null);
+}
+
+extern "c" fn mkfifo(path: ptr<const u8>, mode: u32) -> i32
+test "special files retain Other kind without opening them" {
+    comptime if !std::target::is_windows() {
+        let io = io::blocking();
+        let allocator = mem::page_allocator();
+        let parent = try temporary_directory(io, allocator);
+        defer parent.deinit(allocator);
+        let path = parent.as_bytes();
+        defer remove_test_directory(io, allocator, path);
+        let fifo = try child_path(allocator, path, "pipe");
+        defer fifo.deinit(allocator);
+        let fifo_path = fifo.as_bytes();
+        var storage = [512]u8{};
+        for 0..mem::len(fifo_path) |index| { storage[index] = fifo_path[index]; }
+        let bytes = storage.as_bytes();
+        testing::expect(unsafe mkfifo(ptr_of(bytes), 384) == 0);
+        let info = try fs::symlink_metadata(io, fifo_path);
+        testing::expect(info.kind == fs::EntryKind::Other);
+        var stream = try fs::open_dir(io, path);
+        defer stream.close(io);
+        var name = string::new_alloc(allocator);
+        defer name.deinit(allocator);
+        if try stream.next(io, allocator, var name) |kind| {
+            expect_entry_kind(kind, fs::EntryKind::Other);
+        } else { testing::fail("missing FIFO"); }
+        testing::expect_equal<[]u8>("pipe", name.as_bytes());
+        testing::expect(try stream.next(io, allocator, var name) == null);
+    }
+}
+
+// Promises unsorted, dot-free enumeration, reusable names, preserved byte-sorted
+// convenience APIs, no-follow link kinds, file identities, handle metadata,
+// explicit path and Io errors, EOF and early close, Unicode names, and FIFO kinds.

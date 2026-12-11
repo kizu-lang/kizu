@@ -964,3 +964,81 @@ export "c" fn kizu_rt_futex_wake_one(addr: usize) -> void {
 export "c" fn kizu_rt_futex_wake_all(addr: usize) -> void {
     unsafe WakeByAddressAll(addr);
 }
+
+extern "c" fn GetFileInformationByHandle(handle: usize, information: usize) -> i32
+fn windows_entry_kind(attributes: u32) -> i64 {
+    if (attributes & 0x400) != 0 { return 3; }
+    if (attributes & 0x10) != 0 { return 2; }
+    return 1;
+}
+
+fn windows_metadata_into(handle: usize, dst: RuntimeSlice) -> i64 {
+    var information = [13]u32{};
+    let view = information.as_mut_slice();
+    let buffer = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    if unsafe GetFileInformationByHandle(handle, buffer) == 0 {
+        return fs_failure(win_errno(unsafe GetLastError()));
+    }
+    store_file_metadata(
+        dst, windows_entry_kind(view[0]),
+        (cast<u64>(view[8]) << 32) | cast<u64>(view[9]),
+        cast<u64>(view[7]),
+        (cast<u64>(view[11]) << 32) | cast<u64>(view[12])
+    );
+    return 0;
+}
+
+fn path_metadata_into(path: usize, follow: bool, dst: RuntimeSlice) -> i64 {
+    let wide = wide_path(path);
+    if wide == 0 {
+        return fs_failure(errno_value());
+    }
+    let flags = cast<u32>(0x02000000) | if follow { cast<u32>(0) } else { cast<u32>(0x00200000) };
+    let handle = unsafe CreateFileW(wide, 0, 7, 0, 3, flags, 0);
+    let code = unsafe GetLastError();
+    free_address(wide);
+    if handle == invalid_handle {
+        set_errno(win_errno(code));
+        refine_not_found(path);
+        return fs_failure(errno_value());
+    }
+    let failure = windows_metadata_into(handle, dst);
+    let _ = unsafe CloseHandle(handle);
+    return failure;
+}
+
+fn handle_metadata_into(stream: usize, dst: RuntimeSlice) -> i64 {
+    let handle = unsafe _get_osfhandle(unsafe _fileno(stream));
+    if handle == invalid_handle {
+        return fs_failure(errno_value());
+    }
+    return windows_metadata_into(handle, dst);
+}
+
+fn next_directory_into(directory: usize, allocator: usize, dst: ptr<ArrayHeader>) -> FileResult {
+    let dir = unsafe ptr_from_int<ptr<WindowsDirectory>>(directory);
+    while true {
+        if !unsafe dir.*.pending and unsafe FindNextFileW(unsafe dir.*.handle, directory + 20) == 0 {
+            let code = unsafe GetLastError();
+            return if code == 18 { file_ok(-1) } else { file_error(fs_failure(win_errno(code))) };
+        }
+        unsafe dir.*.pending = false;
+        let wide = directory + 64;
+        if wide_at(wide) == 46 and (wide_at(wide + 2) == 0 or (wide_at(wide + 2) == 46 and wide_at(wide + 4) == 0)) {
+            continue;
+        }
+        let count = unsafe WideCharToMultiByte(65001, 0, wide, cast<i32>(0 - 1), 0, 0, 0, 0);
+        if count <= 0 {
+            return file_error(KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED);
+        }
+        if !kizu_array_reserve_storage(allocator, dst, cast<i64>(count), 1) {
+            return file_error(KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY);
+        }
+        if unsafe WideCharToMultiByte(65001, 0, wide, cast<i32>(0 - 1), unsafe dst.*.data, count, 0, 0) != count {
+            return file_error(KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED);
+        }
+        unsafe dst.*.len = cast<i64>(count) - 1;
+        return file_ok(windows_entry_kind(unsafe ptr_from_int<ptr<const u32>>(directory + 20).*));
+    }
+    return file_ok(-1);
+}
