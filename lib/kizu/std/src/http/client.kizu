@@ -39,6 +39,8 @@ pub fn (move self: ClientResponse) deinit(allocator: Allocator) -> void {
 /// same reason.
 pub resource struct Connection {
     reader: std::http::Reader,
+    upload_open: bool,
+    upload_remaining: ?i64,
 }
 
 /// connect opens one in the clear. `connect_secure` opens one over TLS: the
@@ -52,9 +54,10 @@ pub fn connect(
     address: []u8,
     limits: std::http::Limits
 ) -> std::http::Failure!std::http::Connection {
-    var stream = try std::net::tcp_connect(io, address);
+    var stream = try std::net::tcp_connect_with(io, allocator, address, limits.address_family, limits.connect_address, limits.connect_deadline(io));
     errdefer stream.deinit();
     return Connection {
+        upload_open: false, upload_remaining: 0,
         reader: std::http::reader_new(allocator, std::http::Stream::Plain(move stream), limits),
     };
 }
@@ -82,9 +85,16 @@ pub fn connect_secure_with(
     move entropy: std::tls::Entropy
 ) -> std::http::Failure!std::http::Connection {
     let now = std::time::unix_millis(io) / 1000;
-    var client = try std::tls::connect_with(io, allocator, address, host, roots, now, move entropy);
+    var source = move entropy;
+    errdefer source.close();
+    let config = std::tls::default_client_config(allocator);
+    defer config.deinit(allocator);
+    let at = limits.connect_deadline(io);
+    let socket = try std::net::tcp_connect_with(io, allocator, address, limits.address_family, limits.connect_address, at);
+    var client = try std::tls::take_client_config_before(io, allocator, move socket, host, roots, now, move source, config, at);
     errdefer client.deinit(allocator);
     return Connection {
+        upload_open: false, upload_remaining: 0,
         reader: std::http::reader_new(allocator, std::http::Stream::Secure(move client), limits),
     };
 }
@@ -95,6 +105,7 @@ pub fn take(
     limits: std::http::Limits
 ) -> std::http::Connection {
     return Connection {
+        upload_open: false, upload_remaining: 0,
         reader: std::http::reader_new(allocator, std::http::Stream::Plain(move stream), limits),
     };
 }
@@ -130,15 +141,66 @@ pub fn (var self: Connection) send_with(
     body: []u8,
     write_millis: i64
 ) -> std::http::Failure!void {
-    if !std::http::valid_field_name(method) {
-        return std::http::Error::MalformedRequest;
-    }
+    if self.upload_open or !self.finished() { return Error::ExchangeUnfinished; }
     var request = std::string::new_alloc(allocator);
     defer request.deinit(allocator);
-    try build_request(allocator, url, var request, method, headers, body);
-    let wire = request.as_bytes();
+    try build_request_head(allocator, url, var request, method, headers, std::mem::len(body));
+    try request.append_bytes_alloc(allocator, body);
+    try self.reader.limits.check_deadline(io);
     self.reader.arm_write(io, write_millis);
-    try self.reader.write_all(io, allocator, wire);
+    return self.reader.write_all(io, allocator, request.as_bytes());
+}
+
+/// Writes a request head; null length selects chunked transfer encoding.
+/// A single caller Host field overrides the URL authority. Framing fields must agree.
+pub fn (var self: Connection) send_head(
+    io: Io, allocator: Allocator, method: []u8, url: Url, headers: Headers, content_length: ?i64
+) -> Failure!void {
+    if self.upload_open or !self.finished() { return Error::ExchangeUnfinished; }
+    if content_length |length| { if length < 0 { return Error::MalformedRequest; } }
+    var head = std::string::new_alloc(allocator);
+    defer head.deinit(allocator);
+    try build_request_head(allocator, url, var head, method, headers, content_length);
+    let write_millis = self.reader.limits.write_millis;
+    self.reader.arm_write(io, write_millis);
+    try self.reader.limits.check_deadline(io);
+    try self.reader.write_all(io, allocator, head.as_bytes());
+    self.upload_open = true;
+    self.upload_remaining = content_length;
+    return;
+}
+
+/// Writes one body chunk without retaining its bytes. Empty chunks do not finish the body.
+pub fn (var self: Connection) write_body_chunk(io: Io, allocator: Allocator, bytes: []u8) -> Failure!void {
+    if !self.upload_open { return Error::ResponseFinished; }
+    try self.reader.limits.check_deadline(io);
+    let length = std::mem::len(bytes);
+    if self.upload_remaining |remaining| {
+        if length > remaining { return Error::ResponseOverrun; }
+        try self.reader.write_all(io, allocator, bytes);
+        self.upload_remaining = remaining - length;
+    } else if length > 0 {
+        var prefix = std::string::new_alloc(allocator);
+        defer prefix.deinit(allocator);
+        try append_hex(allocator, var prefix, length);
+        try append_crlf(allocator, var prefix);
+        try self.reader.write_all(io, allocator, prefix.as_bytes());
+        try self.reader.write_all(io, allocator, bytes);
+        try self.reader.write_all(io, allocator, "\r\n");
+    }
+    return;
+}
+
+/// Finishes a chunked upload or verifies that the declared length was written.
+pub fn (var self: Connection) finish_body(io: Io, allocator: Allocator) -> Failure!void {
+    if !self.upload_open { return Error::ResponseFinished; }
+    try self.reader.limits.check_deadline(io);
+    if self.upload_remaining |remaining| {
+        if remaining != 0 { return Error::ResponseIncomplete; }
+    } else {
+        try self.reader.write_all(io, allocator, "0\r\n\r\n");
+    }
+    self.upload_open = false;
     return;
 }
 
@@ -182,6 +244,7 @@ fn (var self: Connection) receive_into(
     limits: std::http::Limits,
     var response: std::http::ClientResponse
 ) -> std::http::Failure!void {
+    try self.reader.limits.check_deadline(io);
     if !self.finished() {
         return std::http::Error::ExchangeUnfinished;
     }
@@ -496,6 +559,10 @@ fn (self: FetchOptions) h2_config(body_size: i64) -> std::http::h2::ClientConfig
     config.group = self.group;
     config.danger_skip_certificate_verification = self.danger_skip_certificate_verification;
     config.idle_millis = self.limits.read_body_millis;
+    config.connect_millis = if self.limits.connect_millis > 0 { self.limits.connect_millis } else { self.limits.read_head_millis };
+    config.deadline = self.limits.deadline;
+    config.address_family = self.limits.address_family;
+    config.connect_address = self.limits.connect_address;
     config.dos.read_head_millis = self.limits.read_head_millis;
     config.dos.max_head_bytes = self.limits.max_head_bytes;
     config.dos.max_headers = self.limits.max_headers;
@@ -584,9 +651,11 @@ fn fetch_tcp(
             try offer_protocol(allocator, var tls_config, "http/1.1");
         }
         let host = parsed.host.as_bytes();
-        let tls = try std::tls::connect_config_before(
-            io, allocator, destination, host, roots, std::time::unix_millis(io) / 1000,
-            std::tls::system_entropy(), tls_config, phase_deadline(io, options.limits.read_head_millis)
+        let at = options.limits.connect_deadline(io);
+        let socket = try std::net::tcp_connect_with(io, allocator, destination, options.limits.address_family, options.limits.connect_address, at);
+        let tls = try std::tls::take_client_config_before(
+            io, allocator, move socket, host, roots, std::time::unix_millis(io) / 1000,
+            std::tls::system_entropy(), tls_config, at
         );
         errdefer tls.deinit(allocator);
         var h2 = false;
@@ -606,7 +675,7 @@ fn fetch_tcp(
         }
         return exchange_h1(io, allocator, Stream::Secure(move tls), method, parsed, headers, body, options.limits, max);
     }
-    let socket = try std::net::tcp_connect(io, destination);
+    let socket = try std::net::tcp_connect_with(io, allocator, destination, options.limits.address_family, options.limits.connect_address, options.limits.connect_deadline(io));
     return exchange_h1(io, allocator, Stream::Plain(move socket), method, parsed, headers, body, options.limits, max);
 }
 
@@ -614,7 +683,7 @@ fn exchange_h1(
     io: Io, allocator: Allocator, move stream: Stream, method: []u8, url: Url,
     headers: Headers, body: []u8, limits: Limits, max: i64
 ) -> Failure!ClientResponse {
-    var open = Connection { reader: reader_new(allocator, move stream, limits) };
+    var open = Connection { upload_open: false, upload_remaining: 0, reader: reader_new(allocator, move stream, limits) };
     defer open.deinit(allocator);
     try open.send_with(io, allocator, method, url, headers, body, limits.write_millis);
     var response = try open.receive(io, allocator, method, limits);
@@ -716,45 +785,73 @@ fn fetch_failure(failure: std::http::h2::Failure) -> Failure!ClientResponse {
     }
 }
 
-fn build_request(
-    allocator: Allocator,
-    url: std::http::Url,
-    var out: std::string::String,
-    method: []u8,
-    headers: std::http::Headers,
-    body: []u8
-) -> std::http::Failure!void {
+fn build_request_head(
+    allocator: Allocator, url: Url, var out: std::string::String,
+    method: []u8, headers: Headers, content_length: ?i64
+) -> Failure!void {
+    if !valid_field_name(method) { return Error::MalformedRequest; }
     let target = url.target.as_bytes();
+    if std::mem::len(target) == 0 { return Error::MalformedRequest; }
+    for 0..std::mem::len(target) |index| {
+        if target[index] <= 32 or target[index] == 127 or target[index] == '#' { return Error::MalformedRequest; }
+    }
+    var hosts = 0;
+    var lengths = 0;
+    var encodings = 0;
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| {
+            let name = field.name.as_bytes();
+            let value = field.value.as_bytes();
+            if !valid_field_name(name) or !valid_field_value(value) { return Error::InvalidHeader; }
+            if equal_ascii_fold(name, "Host") {
+                hosts = hosts + 1;
+                if hosts > 1 or std::mem::len(value) == 0 { return Error::InvalidHeader; }
+            }
+            if equal_ascii_fold(name, "Content-Length") {
+                lengths = lengths + 1;
+                let declared = parse_decimal(value) orelse return Error::ConflictingFraming;
+                let expected = content_length orelse return Error::ConflictingFraming;
+                if declared != expected or lengths > 1 { return Error::ConflictingFraming; }
+            }
+            if equal_ascii_fold(name, "Transfer-Encoding") {
+                encodings = encodings + 1;
+                if content_length != null or !equal_ascii_fold(value, "chunked") or encodings > 1 { return Error::ConflictingFraming; }
+            }
+        }
+    }
     try out.append_bytes_alloc(allocator, method);
     try out.append_byte_alloc(allocator, ' ');
     try out.append_bytes_alloc(allocator, target);
-    try out.append_byte_alloc(allocator, ' ');
-    try out.append_bytes_alloc(allocator, std::http::version_text(std::http::Version::Http11));
-    try std::http::append_crlf(allocator, var out);
-    try out.append_bytes_alloc(allocator, "Host: ");
-    try url.authority(allocator, var out);
-    try std::http::append_crlf(allocator, var out);
-    var index = 0;
-    while headers.at(index) |field| {
-        let name = field.name.as_bytes();
-        if !is_message_field(name) {
-            let value = field.value.as_bytes();
-            try out.append_bytes_alloc(allocator, name);
-            try out.append_bytes_alloc(allocator, ": ");
-            try out.append_bytes_alloc(allocator, value);
-            try std::http::append_crlf(allocator, var out);
+    try out.append_bytes_alloc(allocator, " HTTP/1.1\r\nHost: ");
+    if headers.find("Host") |field| {
+        try out.append_bytes_alloc(allocator, field.value.as_bytes());
+    } else {
+        let host = url.host.as_bytes();
+        if !valid_field_value(host) { return Error::InvalidHeader; }
+        try url.authority(allocator, var out);
+    }
+    try append_crlf(allocator, var out);
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| {
+            let name = field.name.as_bytes();
+            if !is_message_field(name) {
+                try out.append_bytes_alloc(allocator, name);
+                try out.append_bytes_alloc(allocator, ": ");
+                try out.append_bytes_alloc(allocator, field.value.as_bytes());
+                try append_crlf(allocator, var out);
+            }
         }
-        index = index + 1;
     }
-    if std::mem::len(body) > 0 {
-        try out.append_bytes_alloc(allocator, "Content-Length: ");
-        try std::fmt::append_i64_alloc(allocator, var out, std::mem::len(body));
-        try std::http::append_crlf(allocator, var out);
+    if content_length |length| {
+        if length > 0 or headers.has("Content-Length") {
+            try out.append_bytes_alloc(allocator, "Content-Length: ");
+            try std::fmt::append_i64_alloc(allocator, var out, length);
+            try append_crlf(allocator, var out);
+        }
+    } else {
+        try out.append_bytes_alloc(allocator, "Transfer-Encoding: chunked\r\n");
     }
-    try out.append_bytes_alloc(allocator, "Connection: close");
-    try std::http::append_crlf(allocator, var out);
-    try std::http::append_crlf(allocator, var out);
-    try out.append_bytes_alloc(allocator, body);
+    try out.append_bytes_alloc(allocator, "Connection: close\r\n\r\n");
     return;
 }
 
@@ -981,4 +1078,17 @@ pub fn (self: Connection) peer_cert_der() -> []u8 {
 /// Returns the selected ALPN protocol, absent for plaintext or no selection.
 pub fn (self: Connection) alpn() -> ?&std::string::String {
     return match self.reader.stream { Plain(_) => null, Secure(tls) => tls.alpn() };
+}
+
+/// A response head with no buffered body and the peer's end-of-stream flag.
+pub struct ResponseHead {
+    /// Status, ordered headers, version and connection metadata; body remains empty.
+    pub response: ClientResponse,
+    /// Whether no response body remains to be read.
+    pub end_stream: bool,
+}
+
+/// Releases a streaming response head.
+pub fn (move self: ResponseHead) deinit(allocator: Allocator) -> void {
+    self.response.deinit(allocator);
 }

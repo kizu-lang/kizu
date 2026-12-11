@@ -390,3 +390,92 @@ test "nothing listening is refused rather than waited on" {
         testing::expect(err == net::Error::ConnectionRefused);
     }
 }
+
+test "resolver selects address families and preserves multiple loopback candidates" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let v4 = try net::resolve_addrs(handle, allocator, "127.0.0.1", 443, net::AddressFamily::Ipv4);
+    defer v4.deinit(allocator);
+    testing::expect(v4.len() > 0);
+    for 0..v4.len() |index| {
+        if v4.at(index) |addr| {
+            testing::expect(addr.family == net::IpFamily::Ipv4 and addr.port == 443);
+        }
+    }
+    let v6 = try net::resolve_addrs(handle, allocator, "::1", 443, net::AddressFamily::Ipv6);
+    defer v6.deinit(allocator);
+    testing::expect(v6.len() > 0);
+    for 0..v6.len() |index| {
+        if v6.at(index) |addr| {
+            testing::expect(addr.family == net::IpFamily::Ipv6 and addr.port == 443);
+        }
+    }
+    let both = try net::resolve_addrs(handle, allocator, "", 443, net::AddressFamily::Any);
+    defer both.deinit(allocator);
+    var ipv4 = false;
+    var ipv6 = false;
+    for 0..both.len() |index| {
+        if both.at(index) |addr| {
+            ipv4 = ipv4 or addr.family == net::IpFamily::Ipv4;
+            ipv6 = ipv6 or addr.family == net::IpFamily::Ipv6;
+        }
+    }
+    testing::expect(ipv4 and ipv6);
+    if net::resolve_addrs(testing::failing_io(), allocator, "localhost", 443, net::AddressFamily::Any) |bad| {
+        bad.deinit(allocator);
+        testing::fail("resolver ignored failing IO");
+    } else |failure| { testing::expect(failure == net::Error::IoFailing); }
+}
+
+test "resolved TCP endpoint connects directly and rejects an expired deadline" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    let addr = net::socket_addr_v4(127, 0, 0, 1, cast<u16>(port));
+    var client = try net::tcp_connect_addr_before(handle, addr, time::after(handle, time::seconds(1)));
+    defer client.deinit();
+    var server = try listener.accept(handle);
+    defer server.deinit();
+    try client.write_all(handle, "direct");
+    var text = string::new_alloc(allocator);
+    defer text.deinit(allocator);
+    let count = try server.read_into(handle, allocator, var text, 6);
+    testing::expect(count == 6);
+    testing::expect_equal<[]u8>("direct", text.as_bytes());
+    if net::tcp_connect_addr_before(handle, addr, time::now(handle)) |bad| {
+        bad.deinit();
+        testing::fail("expired connect succeeded");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+}
+
+// Native resolution filters families, returns ordered candidates, and direct
+// TCP connections preserve endpoint bytes and enforce absolute deadlines.
+
+test "resolved IPv6 TCP endpoints preserve family and deadline" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    if net::tcp_listen(handle, "[::1]:0") |var listener| {
+        defer listener.deinit();
+        let port = net::Port::try_from(try listener.local_port()) orelse return net::Error::InvalidAddress;
+        let addresses = try net::resolve_addrs(handle, allocator, "::1", port, net::AddressFamily::Ipv6);
+        defer addresses.deinit(allocator);
+        if addresses.at(0) |addr| {
+            testing::expect(addr.family == net::IpFamily::Ipv6);
+            var client = try net::tcp_connect_addr_before(handle, addr, time::after(handle, time::seconds(1)));
+            defer client.deinit();
+            var server = try listener.accept(handle);
+            defer server.deinit();
+            try client.write_all(handle, "v6");
+            var bytes = string::new_alloc(allocator);
+            defer bytes.deinit(allocator);
+            testing::expect(try server.read_into(handle, allocator, var bytes, 2) == 2);
+            testing::expect_equal<[]u8>("v6", bytes.as_bytes());
+        } else { testing::fail("IPv6 loopback did not resolve"); }
+    } else |failure| {
+        if failure != net::Error::InvalidAddress { return failure; }
+    }
+}
+
+// Resolved endpoints connect over IPv6 when the OS exposes its loopback interface.

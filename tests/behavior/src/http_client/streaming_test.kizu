@@ -1,0 +1,178 @@
+import std::array;
+import std::http;
+import std::http::h2;
+import std::http::h3;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::testing;
+import std::time;
+
+test "HTTP client connect and absolute deadlines cover TCP TLS and QUIC" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    let roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    var limits = http::default_limits();
+    limits.deadline = time::now(handle);
+    limits.connect_address = net::socket_addr_v4(127, 0, 0, 1, cast<u16>(port));
+    if http::connect(handle, allocator, "unresolved.invalid:80", limits) |bad| {
+        bad.deinit(allocator);
+        testing::fail("expired HTTP connect succeeded");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+    var h2_config = h2::default_client_config();
+    h2_config.deadline = limits.deadline;
+    h2_config.connect_address = limits.connect_address;
+    if h2::connect_h2c(handle, allocator, "unresolved.invalid:80", h2_config) |bad| {
+        bad.deinit(allocator);
+        testing::fail("expired HTTP/2 connect succeeded");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+    var h3_config = h3::default_client_config();
+    h3_config.limits = limits;
+    if h3::connect(handle, allocator, "unresolved.invalid:443", "localhost", roots, h3_config) |bad| {
+        bad.deinit(allocator);
+        testing::fail("expired HTTP/3 connect succeeded");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+    limits.deadline = null;
+    limits.connect_millis = 10;
+    if http::connect_secure(handle, allocator, "unresolved.invalid:443", "localhost", roots, limits) |bad| {
+        bad.deinit(allocator);
+        testing::fail("silent TLS peer ignored connect deadline");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+    h2_config.deadline = null;
+    h2_config.connect_millis = 10;
+    if h2::connect_tls(handle, allocator, "unresolved.invalid:443", "localhost", roots, h2_config) |bad| {
+        bad.deinit(allocator);
+        testing::fail("silent HTTP/2 TLS peer ignored connect deadline");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+    var udp = try net::udp_bind(handle, "127.0.0.1:0");
+    defer udp.deinit();
+    h3_config.limits.deadline = null;
+    h3_config.limits.connect_millis = 10;
+    h3_config.limits.connect_address = try udp.local_addr(handle);
+    h3_config.danger_skip_certificate_verification = true;
+    if h3::connect(handle, allocator, "unresolved.invalid:443", "localhost", roots, h3_config) |bad| {
+        bad.deinit(allocator);
+        testing::fail("silent QUIC peer ignored connect deadline");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+}
+
+test "HTTP total deadline bounds a silent response even with phase timers disabled" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    var limits = http::default_limits();
+    limits.read_head_millis = 0;
+    limits.read_body_millis = 0;
+    limits.connect_address = net::socket_addr_v4(127, 0, 0, 1, cast<u16>(port));
+    limits.deadline = time::after(handle, time::millis(20));
+    var client = try http::connect(handle, allocator, "unused.invalid:80", limits);
+    defer client.deinit(allocator);
+    var peer = try listener.accept(handle);
+    defer peer.deinit();
+    if client.receive(handle, allocator, "GET", limits) |bad| {
+        bad.deinit(allocator);
+        testing::fail("silent response ignored total deadline");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+    var config = h2::default_client_config();
+    config.deadline = time::after(handle, time::millis(20));
+    config.idle_millis = 0;
+    config.dos.read_head_millis = 0;
+    config.connect_address = limits.connect_address;
+    var multiplexed = try h2::connect_h2c(handle, allocator, "unused.invalid:80", config);
+    defer multiplexed.deinit(allocator);
+    var peer2 = try listener.accept(handle);
+    defer peer2.deinit();
+    let url = try http::parse_url(allocator, "http://localhost/");
+    defer url.deinit(allocator);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    let id = try multiplexed.open_stream(handle, allocator, "GET", url, headers, true);
+    if multiplexed.wait_response_head(handle, allocator, id) |bad| {
+        bad.deinit(allocator);
+        testing::fail("silent HTTP/2 response ignored total deadline");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+}
+
+test "HTTP streaming head refuses conflicting framing and duplicate Host" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    var limits = http::default_limits();
+    limits.connect_address = net::socket_addr_v4(127, 0, 0, 1, cast<u16>(port));
+    var client = try http::connect(handle, allocator, "unused.invalid:80", limits);
+    defer client.deinit(allocator);
+    var peer = try listener.accept(handle);
+    defer peer.deinit();
+    let url = try http::parse_url(allocator, "http://localhost/");
+    defer url.deinit(allocator);
+    var headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    try headers.add(allocator, "content-length", "8");
+    if client.send_head(handle, allocator, "POST", url, headers, 4) {
+        testing::fail("conflicting content length reached the wire");
+    } else |failure| { testing::expect(failure == http::Error::ConflictingFraming); }
+    headers.clear(allocator);
+    try headers.add(allocator, "transfer-encoding", "chunked");
+    if client.send_head(handle, allocator, "POST", url, headers, 4) {
+        testing::fail("both length and transfer encoding reached the wire");
+    } else |failure| { testing::expect(failure == http::Error::ConflictingFraming); }
+    headers.clear(allocator);
+    try headers.add(allocator, "Host", "first");
+    try headers.add(allocator, "host", "second");
+    if client.send_head(handle, allocator, "POST", url, headers, 4) {
+        testing::fail("duplicate Host reached the wire");
+    } else |failure| { testing::expect(failure == http::Error::InvalidHeader); }
+    headers.clear(allocator);
+    try client.send_head(handle, allocator, "POST", url, headers, 4);
+    try client.write_body_chunk(handle, allocator, "abc");
+    if client.finish_body(handle, allocator) {
+        testing::fail("short upload was finished");
+    } else |failure| { testing::expect(failure == http::Error::ResponseIncomplete); }
+    if client.write_body_chunk(handle, allocator, "de") {
+        testing::fail("upload overrun reached the wire");
+    } else |failure| { testing::expect(failure == http::Error::ResponseOverrun); }
+    try client.write_body_chunk(handle, allocator, "d");
+    try client.finish_body(handle, allocator);
+    if client.write_body_chunk(handle, allocator, "e") {
+        testing::fail("finished upload accepted more bytes");
+    } else |failure| { testing::expect(failure == http::Error::ResponseFinished); }
+}
+
+// Client timeouts cover DNS return, TCP, TLS, QUIC and silent response heads.
+// Streaming request framing rejects conflicts, duplicate Host and length mismatches.
+
+test "HTTP total deadline also rejects already buffered response bytes" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    var limits = http::default_limits();
+    limits.deadline = time::after(handle, time::millis(100));
+    limits.connect_address = net::socket_addr_v4(127, 0, 0, 1, cast<u16>(port));
+    var client = try http::connect(handle, allocator, "unused.invalid:80", limits);
+    defer client.deinit(allocator);
+    var peer = try listener.accept(handle);
+    defer peer.deinit();
+    try peer.write_all(handle, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata");
+    var response = try client.receive(handle, allocator, "GET", limits);
+    defer response.deinit(allocator);
+    var poller = try net::poller_new(handle, 1);
+    defer poller.deinit();
+    let _ = try poller.wait(handle, time::after(handle, time::millis(110)));
+    client.clear_read_deadline();
+    if client.read_body(handle, allocator, var response, 4) {
+        testing::fail("buffered body bypassed the absolute deadline");
+    } else |failure| { testing::expect(failure == net::Error::TimedOut); }
+}
+
+// Buffered reads and clearing a phase timer cannot extend the absolute deadline.

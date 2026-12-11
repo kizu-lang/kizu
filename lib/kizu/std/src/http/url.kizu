@@ -5,11 +5,14 @@ pub type Port = i64 where 1..=65535;
 /// because a client keeps them across the connect and the write, and the text
 /// they came from is usually a literal the caller no longer holds.
 pub struct Url {
+    /// The lowercase HTTP scheme.
     pub scheme: std::string::String,
     /// secure is the scheme read as a fact: `https`, so the connection goes
     /// over TLS to `host`.
     pub secure: bool,
+    /// The host without IPv6 brackets.
     pub host: std::string::String,
+    /// The explicit or scheme-default port.
     pub port: Port,
     /// The request target: the path, and the query behind its `?` if there was
     /// one. It is kept whole because that is exactly what goes on the request
@@ -18,6 +21,7 @@ pub struct Url {
     pub target: std::string::String,
 }
 
+/// Releases the owned URL components.
 pub fn (move self: Url) deinit(allocator: Allocator) -> void {
     self.scheme.deinit(allocator);
     self.host.deinit(allocator);
@@ -69,8 +73,9 @@ fn parse_url_into(
     text: []u8,
     var url: std::http::Url
 ) -> std::http::Failure!void {
-    let length = std::mem::len(text);
-    let mark = find_scheme_end(text) orelse return std::http::Error::InvalidUrl;
+    try validate_url_bytes(text);
+    let length = std::http::index_of(text, '#', 0) orelse std::mem::len(text);
+    let mark = find_scheme_end(text[0..length]) orelse return std::http::Error::InvalidUrl;
     let scheme = text[0..mark];
     let secure = std::http::equal_ascii_fold(scheme, "https");
     if !secure and !std::http::equal_ascii_fold(scheme, "http") {
@@ -79,8 +84,11 @@ fn parse_url_into(
     let rest = text[mark + 3..length];
     let rest_length = std::mem::len(rest);
     var authority_end = rest_length;
-    if std::http::index_of(rest, '/', 0) |slash| {
-        authority_end = slash;
+    for 0..rest_length |index| {
+        if rest[index] == '/' or rest[index] == '?' {
+            authority_end = index;
+            break;
+        }
     }
     let authority = rest[0..authority_end];
     let target = rest[authority_end..rest_length];
@@ -88,11 +96,10 @@ fn parse_url_into(
     url.port = default_port(secure);
     try url.scheme.append_bytes_alloc(allocator, if secure { "https" } else { "http" });
     try split_authority(allocator, var url, authority);
-    if std::mem::len(target) == 0 {
+    if std::mem::len(target) == 0 or target[0] == '?' {
         try url.target.append_byte_alloc(allocator, '/');
-    } else {
-        try url.target.append_bytes_alloc(allocator, target);
     }
+    try url.target.append_bytes_alloc(allocator, target);
     return;
 }
 
@@ -114,12 +121,19 @@ fn split_authority(
     authority: []u8
 ) -> std::http::Failure!void {
     let length = std::mem::len(authority);
-    if length == 0 {
+    if length == 0 or std::http::index_of(authority, '@', 0) != null {
         return std::http::Error::InvalidUrl;
     }
     if authority[0] == '\x5b' {
         let close = std::http::index_of(authority, '\x5d', 0) orelse
             return std::http::Error::InvalidUrl;
+        var numeric = std::string::new_alloc(allocator);
+        defer numeric.deinit(allocator);
+        try numeric.append_bytes_alloc(allocator, authority[0..close + 1]);
+        try numeric.append_bytes_alloc(allocator, ":0");
+        if std::net::parse_socket_addr(numeric.as_bytes()) == null {
+            return std::http::Error::InvalidUrl;
+        }
         try url.host.append_bytes_alloc(allocator, authority[1..close]);
         if close + 1 == length {
             return;
@@ -131,6 +145,7 @@ fn split_authority(
         return;
     }
     if std::http::index_of(authority, ':', 0) |colon| {
+        if colon == 0 { return std::http::Error::InvalidUrl; }
         try url.host.append_bytes_alloc(allocator, authority[0..colon]);
         url.port = try read_port(authority[colon + 1..length]);
         return;
@@ -150,6 +165,126 @@ fn read_port(text: []u8) -> std::http::Failure!Port {
     let value = std::http::parse_decimal(text) orelse
         return std::http::Error::InvalidUrl;
     return Port::try_from(value) orelse return std::http::Error::InvalidUrl;
+}
+
+fn validate_url_bytes(text: []u8) -> std::http::Failure!void {
+    for 0..std::mem::len(text) |index| {
+        let byte = text[index];
+        if byte <= 32 or byte == 127 or byte == '\\' {
+            return std::http::Error::InvalidUrl;
+        }
+        if byte == '%' {
+            if index + 2 >= std::mem::len(text) { return std::http::Error::InvalidUrl; }
+            if hex_value(text[index + 1]) == null or hex_value(text[index + 2]) == null {
+                return std::http::Error::InvalidUrl;
+            }
+        }
+    }
+    return;
+}
+
+/// Compares schemes, ASCII case-insensitive hosts and effective ports.
+pub fn same_origin(a: Url, b: Url) -> bool {
+    return std::http::equal_ascii_fold(a.scheme.as_bytes(), b.scheme.as_bytes()) and
+        std::http::equal_ascii_fold(a.host.as_bytes(), b.host.as_bytes()) and a.port == b.port;
+}
+
+/// Resolves an HTTP URI reference using RFC 3986 section 5.2 and omits its fragment.
+/// User information and schemes other than HTTP and HTTPS are rejected.
+pub fn resolve_url(allocator: Allocator, base: Url, reference: []u8) -> std::http::Failure!Url {
+    try validate_url_bytes(reference);
+    let end = std::http::index_of(reference, '#', 0) orelse std::mem::len(reference);
+    let ref = reference[0..end];
+    var text = std::string::new_alloc(allocator);
+    defer text.deinit(allocator);
+    var absolute = false;
+    for 0..end |index| {
+        if ref[index] == '/' or ref[index] == '?' { break; }
+        if ref[index] == ':' { absolute = true; break; }
+    }
+    if absolute {
+        try text.append_bytes_alloc(allocator, ref);
+    } else {
+        try text.append_bytes_alloc(allocator, base.scheme.as_bytes());
+        try text.append_byte_alloc(allocator, ':');
+        if end >= 2 and ref[0] == '/' and ref[1] == '/' {
+            try text.append_bytes_alloc(allocator, ref);
+        } else {
+            try text.append_bytes_alloc(allocator, "//");
+            try base.authority(allocator, var text);
+            let target = base.target.as_bytes();
+            let path_end = std::http::index_of(target, '?', 0) orelse std::mem::len(target);
+            if end == 0 {
+                try text.append_bytes_alloc(allocator, target);
+            } else if ref[0] == '?' {
+                try text.append_bytes_alloc(allocator, target[0..path_end]);
+                try text.append_bytes_alloc(allocator, ref);
+            } else if ref[0] == '/' {
+                try text.append_bytes_alloc(allocator, ref);
+            } else {
+                var directory_end = path_end;
+                while directory_end > 0 and target[directory_end - 1] != '/' {
+                    directory_end = directory_end - 1;
+                }
+                if directory_end == 0 { try text.append_byte_alloc(allocator, '/'); }
+                try text.append_bytes_alloc(allocator, target[0..directory_end]);
+                try text.append_bytes_alloc(allocator, ref);
+            }
+        }
+    }
+    var url = try parse_url(allocator, text.as_bytes());
+    errdefer url.deinit(allocator);
+    if end > 0 and ref[0] != '?' {
+        var normalized = std::string::new_alloc(allocator);
+        defer normalized.deinit(allocator);
+        {
+            let target = url.target.as_bytes();
+            let path_end = std::http::index_of(target, '?', 0) orelse std::mem::len(target);
+            try remove_dot_segments(allocator, target[0..path_end], var normalized);
+            try normalized.append_bytes_alloc(allocator, target[path_end..std::mem::len(target)]);
+        }
+        url.target.clear();
+        try url.target.append_bytes_alloc(allocator, normalized.as_bytes());
+    }
+    return move url;
+}
+
+fn remove_dot_segments(allocator: Allocator, path: []u8, var out: std::string::String) -> std::http::Failure!void {
+    var at = 0;
+    let length = std::mem::len(path);
+    while at < length {
+        let rest = path[at..length];
+        if url_prefix(rest, "../") { at = at + 3; }
+        else if url_prefix(rest, "./") { at = at + 2; }
+        else if url_prefix(rest, "/./") { at = at + 2; }
+        else if std::mem::equal_bytes(rest, "/.") {
+            try out.append_byte_alloc(allocator, '/');
+            break;
+        } else if url_prefix(rest, "/../") or std::mem::equal_bytes(rest, "/..") {
+            var end = out.len();
+            {
+                let bytes = out.as_bytes();
+                while end > 0 and bytes[end - 1] != '/' { end = end - 1; }
+                if end > 0 { end = end - 1; }
+            }
+            out.truncate(end) catch return std::http::Error::InvalidUrl;
+            at = at + 3;
+            if at == length { try out.append_byte_alloc(allocator, '/'); }
+        } else if std::mem::equal_bytes(rest, ".") or std::mem::equal_bytes(rest, "..") {
+            break;
+        } else {
+            var end = at + 1;
+            while end < length and path[end] != '/' { end = end + 1; }
+            try out.append_bytes_alloc(allocator, path[at..end]);
+            at = end;
+        }
+    }
+    return;
+}
+
+fn url_prefix(text: []u8, prefix: []u8) -> bool {
+    let length = std::mem::len(prefix);
+    return std::mem::len(text) >= length and std::mem::equal_bytes(text[0..length], prefix);
 }
 
 /// percent_decode appends `text` with every `%XX` turned back into its byte.

@@ -1,5 +1,13 @@
 /// Bounds a client session and selects its TLS key exchange group.
 pub struct ClientConfig {
+    /// Bounds connecting and TLS; zero uses the response-head timeout.
+    pub connect_millis: i64,
+    /// Absolute deadline across connect, handshake and all stream operations.
+    pub deadline: ?std::time::Instant,
+    /// Selects resolved address families.
+    pub address_family: std::net::AddressFamily,
+    /// Overrides the endpoint while preserving SNI and request authority.
+    pub connect_address: ?std::net::SocketAddr,
     /// Settings advertised to the server.
     pub settings: Settings,
     /// Limits applied by the protocol engine.
@@ -17,6 +25,7 @@ pub struct ClientConfig {
 /// Returns bounded defaults for a multiplexed client.
 pub fn default_client_config() -> ClientConfig {
     return ClientConfig {
+        connect_millis: 0, deadline: null, address_family: std::net::AddressFamily::Any, connect_address: null,
         settings: default_settings(), dos: default_dos_limits(), idle_millis: 30000,
         max_queued_upload: 1048576, group: std::tls::NamedGroup::X25519MLKEM768,
         danger_skip_certificate_verification: false
@@ -24,6 +33,11 @@ pub fn default_client_config() -> ClientConfig {
 }
 
 struct ClientStream {
+    streaming: bool,
+    head_taken: bool,
+    ended: bool,
+    write_ended: bool,
+    read_done: bool,
     upload: std::string::String,
     sent: i64,
     trailers: std::array::Array<std::http::Headers>,
@@ -41,6 +55,7 @@ pub resource struct ClientConnection {
     session: Session,
     poller: std::net::Poller,
     streams: std::map::Map<u32, ClientStream>,
+    failures: std::array::Array<Error>,
     upload_limit: i64,
     upload_bytes: i64,
 }
@@ -62,9 +77,12 @@ fn take_transport(
     let engine = try client_engine_new(allocator, config.settings, config.dos, now);
     errdefer engine.deinit(allocator);
     let poller = try std::net::poller_new(io, 1);
+    var session = session_new(allocator, move wire, move engine, config.idle_millis, now);
+    session.total_at = config.deadline;
     return ClientConnection {
-        session: session_new(allocator, move wire, move engine, config.idle_millis, now), poller: move poller,
+        session: move session, poller: move poller,
         streams: std::map::new_alloc<u32, ClientStream>(allocator),
+        failures: std::array::new_alloc<Error>(allocator),
         upload_limit: config.max_queued_upload, upload_bytes: 0
     };
 }
@@ -87,7 +105,7 @@ pub fn take_tls(io: Io, allocator: Allocator, move connection: std::tls::Connect
 
 /// Opens an HTTP/2 prior-knowledge connection to a host:port address.
 pub fn connect_h2c(io: Io, allocator: Allocator, address: []u8, config: ClientConfig) -> Failure!ClientConnection {
-    let socket = try std::net::tcp_connect_before(io, address, io_deadline(std::time::now(io), config.idle_millis));
+    let socket = try std::net::tcp_connect_with(io, allocator, address, config.address_family, config.connect_address, config.connect_deadline(io));
     return take_h2c(io, allocator, move socket, config);
 }
 
@@ -99,9 +117,11 @@ pub fn connect_tls(
     let protocols = try h2_protocols(allocator);
     let tls_config = std::tls::ClientConfig { alpn_protocols: move protocols, preferred_group: config.group, danger_skip_certificate_verification: config.danger_skip_certificate_verification };
     defer tls_config.deinit(allocator);
-    let tls = try std::tls::connect_config_before(
-        io, allocator, address, host, roots, std::time::unix_millis(io) / 1000,
-        std::tls::system_entropy(), tls_config, io_deadline(std::time::now(io), config.idle_millis)
+    let at = config.connect_deadline(io);
+    let socket = try std::net::tcp_connect_with(io, allocator, address, config.address_family, config.connect_address, at);
+    let tls = try std::tls::take_client_config_before(
+        io, allocator, move socket, host, roots, std::time::unix_millis(io) / 1000,
+        std::tls::system_entropy(), tls_config, at
     );
     return take_tls(io, allocator, move tls, config);
 }
@@ -111,6 +131,7 @@ pub fn (move self: ClientConnection) deinit(allocator: Allocator) -> void {
     self.poller.deinit();
     self.session.deinit(allocator);
     self.streams.deinit(allocator);
+    self.failures.deinit(allocator);
 }
 
 /// Queues a request and copies its body within the configured aggregate upload limit.
@@ -132,6 +153,7 @@ pub fn (var self: ClientConnection) start_request_with_trailers(
         return std::http::Error::BodyTooLarge;
     }
     var pending = ClientStream {
+        streaming: false, head_taken: false, ended: false, read_done: false, write_ended: false,
         upload: std::string::new_alloc(allocator), sent: 0,
         trailers: std::array::new_alloc<std::http::Headers>(allocator),
         response: std::array::new_alloc<std::http::ClientResponse>(allocator)
@@ -252,63 +274,33 @@ fn (var self: ClientConnection) discard(allocator: Allocator, id: StreamId) -> v
     }
 }
 
-fn (var self: ClientConnection) handle_event(
-    allocator: Allocator, event: Event, max: i64
-) -> Failure!?CompletedResponse {
-    match event {
-        ResponseReceived(head) => {
-            if self.streams.at_mut(head.stream_id.get()) |var stream| {
-                let next = try self.session.engine.take_response(allocator, head.stream_id);
-                errdefer next.deinit(allocator);
-                try stream.response.push_alloc(allocator, move next);
-            }
-            return self.read_response(allocator, head.stream_id, max, head.end_stream);
-        },
-        DataAvailable(data) => return self.read_response(allocator, data.stream_id, max, data.end_stream),
-        TrailersReceived(id) => return self.read_response(allocator, id, max, true),
-        StreamReset(reset) => {
-            if self.remove(allocator, reset.stream_id) |stream| {
-                stream.deinit(allocator);
-                return Error::StreamClosed;
-            }
-            return null;
-        },
-        PeerGoAway(goaway) => {
-            var index = 0;
-            var refused = false;
-            while self.streams.key_at(index) |raw| {
-                if raw > goaway.last_stream_id {
-                    let id = StreamId::try_from(raw) orelse return Error::StreamClosed;
-                    self.discard(allocator, id);
-                    refused = true;
-                } else {
-                    index = index + 1;
-                }
-            }
-            if refused {
-                return Error::StreamClosed;
-            }
-            return null;
-        },
-        ConnectionClosed(_) => return Error::StreamClosed,
-        _ => return null,
-    }
-}
-
-/// Advances all active requests until the next response completes.
+/// Advances buffered requests until the next response completes; streaming requests stay bounded.
 pub fn (var self: ClientConnection) wait_response(io: Io, allocator: Allocator, max_body: i64) -> Failure!CompletedResponse {
-    while self.streams.len() > 0 {
+    if max_body < 0 { return std::http::Error::BodyTooLarge; }
+    while true {
+        if self.failures.pop() |failure| { return failure; }
+        if self.streams.len() == 0 { return Error::StreamClosed; }
         try self.session.tick(io, allocator);
-        while self.session.engine.poll_event() |event| {
-            if (try self.handle_event(allocator, event, max_body)) |completed| {
-                return move completed;
+        try self.stream_events(allocator);
+        if self.failures.len() > 0 { continue; }
+        var index = 0;
+        var pending = false;
+        while self.streams.key_at(index) |raw| {
+            let id = StreamId::try_from(raw) orelse return Error::StreamClosed;
+            var buffered = false;
+            var ended = false;
+            if self.streams.at(raw) |stream| {
+                buffered = !stream.streaming;
+                ended = stream.ended;
             }
+            if buffered {
+                pending = true;
+                if (try self.read_response(allocator, id, max_body, ended)) |completed| { return move completed; }
+            }
+            index = index + 1;
         }
-        try self.pump_uploads(allocator);
-        try self.session.flush_ready(io, allocator);
-        if !try self.session.receive(io, allocator) {
-            try self.session.wait_ready(io, var self.poller, true);
-        }
+        if !pending { return Error::StreamClosed; }
+        try self.stream_step(io, allocator);
     }
     return Error::StreamClosed;
 }
@@ -387,4 +379,177 @@ pub fn (self: ClientConnection) peer_cert_der() -> []u8 {
 /// Returns the selected ALPN protocol, absent for h2c.
 pub fn (self: ClientConnection) alpn() -> ?&std::string::String {
     return match self.session.wire { Plain(_) => null, Secure(tls) => tls.alpn() };
+}
+
+fn (self: ClientConfig) connect_deadline(io: Io) -> ?std::time::Instant {
+    let millis = if self.connect_millis > 0 { self.connect_millis } else { self.dos.read_head_millis };
+    return nearest(self.deadline, io_deadline(std::time::now(io), millis));
+}
+
+/// Opens a request with HEADERS only; subsequent body writes retain at most one accepted chunk.
+pub fn (var self: ClientConnection) open_stream(
+    io: Io, allocator: Allocator, method: []u8, url: std::http::Url,
+    headers: std::http::Headers, end_stream: bool
+) -> Failure!StreamId {
+    try self.session.tick(io, allocator);
+    let pending = ClientStream {
+        streaming: true, head_taken: false, ended: false, read_done: false, write_ended: end_stream,
+        upload: std::string::new_alloc(allocator), sent: 0,
+        trailers: std::array::new_alloc<std::http::Headers>(allocator),
+        response: std::array::new_alloc<std::http::ClientResponse>(allocator)
+    };
+    errdefer pending.deinit(allocator);
+    let id = try self.session.engine.open_request(allocator, method, url, headers, end_stream, std::time::now(io));
+    errdefer self.cancel(allocator, id);
+    if (try self.streams.put_alloc(allocator, id.get(), move pending)) |old| { old.deinit(allocator); }
+    try self.session.flush_ready(io, allocator);
+    return id;
+}
+
+fn (var self: ClientConnection) fail_stream(allocator: Allocator, id: StreamId) -> Failure!void {
+    if self.streams.at(id.get()) |stream| {
+        if !stream.streaming { try self.failures.push_alloc(allocator, Error::StreamClosed); }
+    }
+    self.discard(allocator, id);
+    return;
+}
+
+fn (var self: ClientConnection) stream_events(allocator: Allocator) -> Failure!void {
+    while self.session.engine.poll_event() |event| {
+        match event {
+            ResponseReceived(head) => {
+                if self.streams.at_mut(head.stream_id.get()) |var stream| {
+                    let response = try self.session.engine.take_response(allocator, head.stream_id);
+                    errdefer response.deinit(allocator);
+                    try stream.response.push_alloc(allocator, move response);
+                    stream.ended = head.end_stream;
+                }
+            },
+            DataAvailable(data) => {
+                if self.streams.at_mut(data.stream_id.get()) |var stream| { stream.ended = data.end_stream; }
+            },
+            TrailersReceived(id) => {
+                if self.streams.at_mut(id.get()) |var stream| { stream.ended = true; }
+            },
+            StreamReset(reset) => { try self.fail_stream(allocator, reset.stream_id); },
+            PeerGoAway(goaway) => {
+                var index = 0;
+                while self.streams.key_at(index) |raw| {
+                    if raw > goaway.last_stream_id {
+                        try self.fail_stream(allocator, StreamId::try_from(raw) orelse return Error::StreamClosed);
+                    } else { index = index + 1; }
+                }
+            },
+            ConnectionClosed(_) => return Error::StreamClosed,
+            _ => {},
+        }
+    }
+    return;
+}
+
+fn (var self: ClientConnection) stream_step(io: Io, allocator: Allocator) -> Failure!void {
+    try self.session.tick(io, allocator);
+    try self.pump_uploads(allocator);
+    try self.session.flush_ready(io, allocator);
+    if !try self.session.receive(io, allocator) {
+        try self.session.wait_ready(io, var self.poller, true);
+        let _ = try self.session.receive(io, allocator);
+    }
+    try self.stream_events(allocator);
+    return;
+}
+
+/// Accepts a bounded prefix, waiting for stream and connection flow-control credit.
+/// END_STREAM is sent only when the entire supplied slice was accepted.
+pub fn (var self: ClientConnection) write_stream_body(
+    io: Io, allocator: Allocator, stream_id: StreamId, bytes: []u8, end_stream: bool
+) -> Failure!i64 {
+    while true {
+        try self.session.tick(io, allocator);
+        if self.streams.at(stream_id.get()) |stream| {
+            if !stream.streaming or stream.write_ended { return Error::StreamClosed; }
+        } else { return Error::StreamClosed; }
+        let limit = minimum(std::mem::len(bytes), 16384);
+        if self.session.engine.write_data(allocator, stream_id, bytes[0..limit], end_stream and limit == std::mem::len(bytes)) |count| {
+            if count > 0 or std::mem::len(bytes) == 0 {
+                if end_stream and count == std::mem::len(bytes) {
+                    if self.streams.at_mut(stream_id.get()) |var stream| { stream.write_ended = true; }
+                }
+                try self.session.flush_ready(io, allocator);
+                return count;
+            }
+        } else |error| {
+            if error != Error::QueueFull { return error; }
+        }
+        try self.stream_step(io, allocator);
+    }
+    return Error::StreamClosed;
+}
+
+/// Returns the final head while leaving response data in the flow-controlled engine.
+pub fn (var self: ClientConnection) wait_response_head(
+    io: Io, allocator: Allocator, stream_id: StreamId
+) -> Failure!std::http::ResponseHead {
+    while true {
+        try self.session.tick(io, allocator);
+        try self.stream_events(allocator);
+        var taken = std::array::new_alloc<std::http::ClientResponse>(allocator);
+        defer taken.deinit(allocator);
+        var ended = false;
+        if self.streams.at_mut(stream_id.get()) |var stream| {
+            if stream.head_taken { return Error::StreamClosed; }
+            if stream.response.pop() |response| {
+                errdefer response.deinit(allocator);
+                try taken.push_alloc(allocator, move response);
+                stream.head_taken = true;
+                ended = stream.ended;
+            }
+        } else { return Error::StreamClosed; }
+        if taken.pop() |var response| {
+            errdefer response.deinit(allocator);
+            let info = try self.connection_info(allocator);
+            defer info.deinit(allocator);
+            try response.connection_info.copy_from(allocator, info);
+            let read = try self.session.engine.read_data(allocator, stream_id, var response.body, 0);
+            if self.streams.at_mut(stream_id.get()) |var stream| { stream.read_done = ended and read.end_stream; }
+            return std::http::ResponseHead { response: move response, end_stream: ended and read.end_stream };
+        }
+        try self.stream_step(io, allocator);
+    }
+    return Error::StreamClosed;
+}
+
+/// Appends at most max_bytes and replenishes receive windows as bytes are consumed.
+pub fn (var self: ClientConnection) read_stream_body(
+    io: Io, allocator: Allocator, stream_id: StreamId, var out: std::string::String, max_bytes: i64
+) -> Failure!StreamRead {
+    if max_bytes <= 0 { return std::net::Error::InvalidLength; }
+    while true {
+        try self.session.tick(io, allocator);
+        try self.stream_events(allocator);
+        if self.streams.at(stream_id.get()) |stream| {
+            if !stream.head_taken { return std::http::Error::ExchangeUnfinished; }
+        } else { return Error::StreamClosed; }
+        if self.session.engine.read_data(allocator, stream_id, var out, max_bytes) |read| {
+            if read.bytes > 0 or read.end_stream {
+                if self.streams.at_mut(stream_id.get()) |var stream| { stream.read_done = read.end_stream; }
+                try self.session.flush_ready(io, allocator);
+                return read;
+            }
+        } else |error| {
+            if error != Error::QueueFull { return error; }
+        }
+        try self.stream_step(io, allocator);
+    }
+    return Error::StreamClosed;
+}
+
+/// Takes trailers after the body ended and releases the client's stream bookkeeping.
+pub fn (var self: ClientConnection) take_stream_trailers(allocator: Allocator, stream_id: StreamId) -> ?std::http::Headers {
+    if self.streams.at(stream_id.get()) |stream| {
+        if !stream.read_done or !stream.head_taken { return null; }
+    } else { return null; }
+    let trailers = self.session.engine.take_trailers(allocator, stream_id);
+    self.discard(allocator, stream_id);
+    return move trailers;
 }
