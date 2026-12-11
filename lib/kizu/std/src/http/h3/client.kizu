@@ -47,6 +47,7 @@ pub resource struct ClientConnection {
     poller: net::Poller,
     engine: Engine,
     exchanges: std::map::Map<quic::QuicStreamId, ClientExchange>,
+    failures: std::array::Array<Error>,
     limits: http::Limits,
     info: tls::ConnectionInfo,
     close: ?quic::ConnectionClose,
@@ -109,7 +110,8 @@ pub fn connect(
     var client = ClientConnection {
         endpoint: move endpoint, handle: handle, socket: move socket, poller: move poller,
         engine: engine(allocator, tls::Role::Client, limits),
-        exchanges: std::map::new_alloc<quic::QuicStreamId, ClientExchange>(allocator), limits: limits,
+        exchanges: std::map::new_alloc<quic::QuicStreamId, ClientExchange>(allocator),
+        failures: std::array::new_alloc<Error>(allocator), limits: limits,
         info: tls::empty_connection_info(allocator), close: null
     };
     errdefer client.deinit(allocator);
@@ -167,6 +169,7 @@ fn (var self: ClientConnection) wait(io: Io, at: ?time::Instant) -> IoFailure!vo
 pub fn (move self: ClientConnection) deinit(allocator: Allocator) -> void {
     self.info.deinit(allocator);
     self.exchanges.deinit(allocator);
+    self.failures.deinit(allocator);
     self.engine.deinit(allocator);
     self.endpoint.deinit(allocator);
     self.poller.deinit();
@@ -227,7 +230,7 @@ fn (var self: ClientConnection) upload(allocator: Allocator) -> IoFailure!bool {
     for 0..self.exchanges.len() |index| {
         if self.exchanges.key_at(index) |id| {
             if self.exchanges.at_mut(id) |var exchange| {
-                if !exchange.upload_done and self.engine.writable(id) {
+                if !exchange.streaming and !exchange.upload_done and self.engine.writable(id) {
                     let length = exchange.upload.len();
                     let trailing = exchange.trailers.count() != 0;
                     if exchange.uploaded < length {
@@ -292,6 +295,7 @@ fn (var self: ClientConnection) reject_later_streams(allocator: Allocator, cutof
     while index < self.exchanges.len() {
         let id = self.exchanges.key_at(index) orelse return Error::RequestIncomplete;
         if cast<u64>(id) >= cast<u64>(cutoff) {
+            try self.record_failure(allocator, id, Error::RequestRejected);
             try self.cancel(allocator, id);
             refused = true;
         } else {
@@ -318,9 +322,12 @@ fn (var self: ClientConnection) finish_response(allocator: Allocator, id: quic::
 /// Drives buffered requests to completion while streaming requests retain bounded input.
 pub fn (var self: ClientConnection) wait_response(io: Io, allocator: Allocator, max_body: i64) -> IoFailure!CompletedResponse {
     if max_body < 0 { return http::Error::BodyTooLarge; }
-    while self.exchanges.len() != 0 {
+    while true {
+        if self.failures.pop() |failure| { return failure; }
+        if self.exchanges.len() == 0 { return Error::RequestIncomplete; }
         if !try self.tick(io, allocator) { return Error::RequestIncomplete; }
         try self.stream_events(io, allocator);
+        if self.failures.len() > 0 { continue; }
         var progress = try self.upload(allocator);
         var pending = false;
         var deadline = self.limits.deadline;
@@ -442,6 +449,13 @@ pub fn (var self: ClientConnection) open_stream(
     return id;
 }
 
+fn (var self: ClientConnection) record_failure(allocator: Allocator, id: quic::QuicStreamId, failure: Error) -> mem::Error!void {
+    if self.exchanges.at(id) |exchange| {
+        if !exchange.streaming { try self.failures.push_alloc(allocator, failure); }
+    }
+    return;
+}
+
 fn (var self: ClientConnection) stream_events(io: Io, allocator: Allocator) -> IoFailure!void {
     while self.engine.poll_event() |event| {
         match event {
@@ -456,7 +470,10 @@ fn (var self: ClientConnection) stream_events(io: Io, allocator: Allocator) -> I
             WriteStopped(stopped) => {
                 if self.exchanges.at_mut(stopped.stream_id) |var exchange| { exchange.upload_done = true; }
             },
-            StreamReset(reset) => { let _ = self.discard(allocator, reset.stream_id); },
+            StreamReset(reset) => {
+                try self.record_failure(allocator, reset.stream_id, Error::RequestCancelled);
+                let _ = self.discard(allocator, reset.stream_id);
+            },
             PeerGoAway(cutoff) => { let _ = try self.reject_later_streams(allocator, cutoff); },
             ConnectionClosed(_) => return Error::RequestIncomplete,
             _ => {},

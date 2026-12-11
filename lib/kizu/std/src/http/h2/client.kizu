@@ -55,6 +55,7 @@ pub resource struct ClientConnection {
     session: Session,
     poller: std::net::Poller,
     streams: std::map::Map<u32, ClientStream>,
+    failures: std::array::Array<Error>,
     upload_limit: i64,
     upload_bytes: i64,
 }
@@ -81,6 +82,7 @@ fn take_transport(
     return ClientConnection {
         session: move session, poller: move poller,
         streams: std::map::new_alloc<u32, ClientStream>(allocator),
+        failures: std::array::new_alloc<Error>(allocator),
         upload_limit: config.max_queued_upload, upload_bytes: 0
     };
 }
@@ -129,6 +131,7 @@ pub fn (move self: ClientConnection) deinit(allocator: Allocator) -> void {
     self.poller.deinit();
     self.session.deinit(allocator);
     self.streams.deinit(allocator);
+    self.failures.deinit(allocator);
 }
 
 /// Queues a request and copies its body within the configured aggregate upload limit.
@@ -274,9 +277,12 @@ fn (var self: ClientConnection) discard(allocator: Allocator, id: StreamId) -> v
 /// Advances buffered requests until the next response completes; streaming requests stay bounded.
 pub fn (var self: ClientConnection) wait_response(io: Io, allocator: Allocator, max_body: i64) -> Failure!CompletedResponse {
     if max_body < 0 { return std::http::Error::BodyTooLarge; }
-    while self.streams.len() > 0 {
+    while true {
+        if self.failures.pop() |failure| { return failure; }
+        if self.streams.len() == 0 { return Error::StreamClosed; }
         try self.session.tick(io, allocator);
         try self.stream_events(allocator);
+        if self.failures.len() > 0 { continue; }
         var index = 0;
         var pending = false;
         while self.streams.key_at(index) |raw| {
@@ -400,6 +406,14 @@ pub fn (var self: ClientConnection) open_stream(
     return id;
 }
 
+fn (var self: ClientConnection) fail_stream(allocator: Allocator, id: StreamId) -> Failure!void {
+    if self.streams.at(id.get()) |stream| {
+        if !stream.streaming { try self.failures.push_alloc(allocator, Error::StreamClosed); }
+    }
+    self.discard(allocator, id);
+    return;
+}
+
 fn (var self: ClientConnection) stream_events(allocator: Allocator) -> Failure!void {
     while self.session.engine.poll_event() |event| {
         match event {
@@ -417,12 +431,12 @@ fn (var self: ClientConnection) stream_events(allocator: Allocator) -> Failure!v
             TrailersReceived(id) => {
                 if self.streams.at_mut(id.get()) |var stream| { stream.ended = true; }
             },
-            StreamReset(reset) => { self.discard(allocator, reset.stream_id); },
+            StreamReset(reset) => { try self.fail_stream(allocator, reset.stream_id); },
             PeerGoAway(goaway) => {
                 var index = 0;
                 while self.streams.key_at(index) |raw| {
                     if raw > goaway.last_stream_id {
-                        self.discard(allocator, StreamId::try_from(raw) orelse return Error::StreamClosed);
+                        try self.fail_stream(allocator, StreamId::try_from(raw) orelse return Error::StreamClosed);
                     } else { index = index + 1; }
                 }
             },
