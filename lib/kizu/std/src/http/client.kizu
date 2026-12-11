@@ -16,6 +16,8 @@ pub struct ClientResponse {
     /// streaming the body moves them in with `take_trailers` once `read_into`
     /// has answered 0.
     pub trailers: std::http::Headers,
+    /// Negotiated TLS metadata and server certificate; empty for plaintext or parsed heads.
+    pub connection_info: std::tls::ConnectionInfo,
 }
 
 pub fn (move self: ClientResponse) deinit(allocator: Allocator) -> void {
@@ -23,6 +25,7 @@ pub fn (move self: ClientResponse) deinit(allocator: Allocator) -> void {
     self.headers.deinit(allocator);
     self.body.deinit(allocator);
     self.trailers.deinit(allocator);
+    self.connection_info.deinit(allocator);
     return;
 }
 
@@ -166,6 +169,9 @@ pub fn (var self: Connection) receive(
     var response = empty_client_response(allocator);
     errdefer response.deinit(allocator);
     try self.receive_into(io, allocator, method, limits, var response);
+    let info = try self.connection_info(allocator);
+    defer info.deinit(allocator);
+    try response.connection_info.copy_from(allocator, info);
     return move response;
 }
 
@@ -464,13 +470,15 @@ pub struct FetchOptions {
     pub limits: Limits,
     /// Preferred TLS key exchange group.
     pub group: std::tls::NamedGroup,
+    /// Explicitly disables server certificate verification; false by default.
+    pub danger_skip_certificate_verification: bool,
 }
 
 /// Returns automatic protocol negotiation and the standard HTTP limits.
 pub fn default_fetch_options() -> FetchOptions {
     return FetchOptions {
         protocol: ProtocolPreference::Auto, limits: default_limits(),
-        group: std::tls::NamedGroup::X25519MLKEM768
+        group: std::tls::NamedGroup::X25519MLKEM768, danger_skip_certificate_verification: false
     };
 }
 
@@ -486,6 +494,7 @@ fn offer_protocol(
 fn (self: FetchOptions) h2_config(body_size: i64) -> std::http::h2::ClientConfig {
     var config = std::http::h2::default_client_config();
     config.group = self.group;
+    config.danger_skip_certificate_verification = self.danger_skip_certificate_verification;
     config.idle_millis = self.limits.read_body_millis;
     config.dos.read_head_millis = self.limits.read_head_millis;
     config.dos.max_head_bytes = self.limits.max_head_bytes;
@@ -517,7 +526,7 @@ pub fn fetch_with_options(
     defer address.deinit(allocator);
     try parsed.authority(allocator, var address);
     let destination = address.as_bytes();
-    let config = std::http::h3::ClientConfig { limits: options.limits, group: options.group };
+    let config = std::http::h3::ClientConfig { limits: options.limits, group: options.group, danger_skip_certificate_verification: options.danger_skip_certificate_verification };
     var client = try std::http::h3::connect(io, allocator, destination, parsed.host.as_bytes(), roots, config);
     errdefer client.deinit(allocator);
     let _ = try client.start_request(io, allocator, method, destination, parsed.target.as_bytes(), headers, body);
@@ -548,7 +557,7 @@ fn fetch_tcp(
         (!parsed.secure and options.protocol == ProtocolPreference::Http2) {
         return Error::UnsupportedVersion;
     }
-    if parsed.secure and roots.len() == 0 {
+    if parsed.secure and roots.len() == 0 and !options.danger_skip_certificate_verification {
         return Error::NoTrustedRoots;
     }
     var address = std::string::new_alloc(allocator);
@@ -567,6 +576,7 @@ fn fetch_tcp(
         var tls_config = std::tls::default_client_config(allocator);
         defer tls_config.deinit(allocator);
         tls_config.preferred_group = options.group;
+        tls_config.danger_skip_certificate_verification = options.danger_skip_certificate_verification;
         if options.protocol != ProtocolPreference::Http11 {
             try offer_protocol(allocator, var tls_config, "h2");
         }
@@ -783,6 +793,7 @@ fn empty_client_response(allocator: Allocator) -> std::http::ClientResponse {
         headers: std::http::headers_new(allocator),
         body: std::string::new_alloc(allocator),
         trailers: std::http::headers_new(allocator),
+        connection_info: std::tls::empty_connection_info(allocator),
     };
 }
 
@@ -919,6 +930,10 @@ pub fn fetch_with_in(
         headers: headers_new_in(io, var r),
         body: std::string::new(var r),
         trailers: headers_new_in(io, var r),
+        connection_info: std::tls::ConnectionInfo {
+            cipher_suite: null, negotiated_group: null,
+            alpn: std::string::new(var r), peer_cert_der: std::string::new(var r)
+        },
     };
     let allocator = std::mem::region_allocator(var r);
     var staged = try fetch_with(io, allocator, method, url, headers, body, roots, limits, max);
@@ -930,6 +945,7 @@ pub fn fetch_with_in(
 fn move_response(allocator: Allocator, var staged: ClientResponse, var response: ClientResponse in staged) -> Failure!void {
     response.status = staged.status;
     response.version = staged.version;
+    try response.connection_info.copy_from(allocator, staged.connection_info);
     let reason = staged.reason.as_bytes();
     let body_bytes = staged.body.as_bytes();
     try response.reason.append_bytes_alloc(allocator, reason);
@@ -937,4 +953,32 @@ fn move_response(allocator: Allocator, var staged: ClientResponse, var response:
     try staged.headers.drain_into(allocator, var response.headers);
     try staged.trailers.drain_into(allocator, var response.trailers);
     return;
+}
+
+/// Copies TLS negotiation and the server certificate, or an empty snapshot for plaintext.
+pub fn (self: Connection) connection_info(allocator: Allocator) -> std::mem::Error!std::tls::ConnectionInfo {
+    return match self.reader.stream {
+        Plain(_) => std::tls::empty_connection_info(allocator),
+        Secure(tls) => try tls.connection_info(allocator),
+    };
+}
+
+/// Returns the negotiated TLS cipher suite, absent for plaintext.
+pub fn (self: Connection) cipher_suite() -> ?std::tls::CipherSuite {
+    return match self.reader.stream { Plain(_) => null, Secure(tls) => tls.cipher_suite() };
+}
+
+/// Returns the negotiated TLS key exchange group, absent for plaintext.
+pub fn (self: Connection) negotiated_group() -> ?std::tls::NamedGroup {
+    return match self.reader.stream { Plain(_) => null, Secure(tls) => tls.negotiated_group() };
+}
+
+/// Returns the borrowed server leaf DER, empty for plaintext.
+pub fn (self: Connection) peer_cert_der() -> []u8 {
+    return match self.reader.stream { Plain(_) => "", Secure(tls) => tls.peer_cert_der() };
+}
+
+/// Returns the selected ALPN protocol, absent for plaintext or no selection.
+pub fn (self: Connection) alpn() -> ?&std::string::String {
+    return match self.reader.stream { Plain(_) => null, Secure(tls) => tls.alpn() };
 }

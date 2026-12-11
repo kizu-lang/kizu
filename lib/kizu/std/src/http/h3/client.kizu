@@ -11,11 +11,13 @@ pub struct ClientConfig {
     pub limits: http::Limits,
     /// Preferred TLS key-exchange group.
     pub group: tls::NamedGroup,
+    /// Explicitly disables server certificate verification; false by default.
+    pub danger_skip_certificate_verification: bool,
 }
 
 /// Returns the standard HTTP limits and hybrid key exchange.
 pub fn default_client_config() -> ClientConfig {
-    return ClientConfig { limits: http::default_limits(), group: quic::default_group() };
+    return ClientConfig { limits: http::default_limits(), group: quic::default_group(), danger_skip_certificate_verification: false };
 }
 
 struct ClientExchange {
@@ -42,6 +44,8 @@ pub resource struct ClientConnection {
     engine: Engine,
     exchanges: std::map::Map<quic::QuicStreamId, ClientExchange>,
     limits: http::Limits,
+    info: tls::ConnectionInfo,
+    close: ?quic::ConnectionClose,
 }
 
 /// One completed response and the QUIC request stream it answers.
@@ -53,9 +57,9 @@ pub struct CompletedResponse {
 }
 
 fn client_tls_config(
-    allocator: Allocator, host: []u8, roots: std::array::Array<std::string::String>
+    allocator: Allocator, host: []u8, roots: std::array::Array<std::string::String>, danger_skip_certificate_verification: bool
 ) -> IoFailure!quic::ConnectionTls {
-    if roots.len() == 0 { return http::Error::NoTrustedRoots; }
+    if roots.len() == 0 and !danger_skip_certificate_verification { return http::Error::NoTrustedRoots; }
     let name = try std::string::from_bytes_alloc(allocator, host);
     errdefer name.deinit(allocator);
     var owned = std::array::new_alloc<std::string::String>(allocator);
@@ -68,7 +72,9 @@ fn client_tls_config(
         }
     }
     let alpn = try protocols(allocator);
-    return quic::client_tls(allocator, move name, move owned, move alpn);
+    var config = quic::client_tls(allocator, move name, move owned, move alpn);
+    config.danger_skip_certificate_verification = danger_skip_certificate_verification;
+    return move config;
 }
 
 /// Connects to an HTTP/3 peer using its certificate name and trusted DER roots.
@@ -86,7 +92,7 @@ pub fn connect(
     errdefer poller.deinit();
     try poller.watch_udp(io, socket, 0, net::Interest::Read);
     let start = time::now(io);
-    let mut_config = try client_tls_config(allocator, host, roots);
+    let mut_config = try client_tls_config(allocator, host, roots, policy.danger_skip_certificate_verification);
     var config = quic::endpoint_config();
     config.group = policy.group;
     let limits = policy.limits;
@@ -98,11 +104,13 @@ pub fn connect(
     var client = ClientConnection {
         endpoint: move endpoint, handle: handle, socket: move socket, poller: move poller,
         engine: engine(allocator, tls::Role::Client, limits),
-        exchanges: std::map::new_alloc<quic::QuicStreamId, ClientExchange>(allocator), limits: limits
+        exchanges: std::map::new_alloc<quic::QuicStreamId, ClientExchange>(allocator), limits: limits,
+        info: tls::empty_connection_info(allocator), close: null
     };
     errdefer client.deinit(allocator);
     let deadline = phase_deadline(start, limits.read_head_millis);
     while !try client.tick(io, allocator) {
+        if client.close != null { return Error::RequestIncomplete; }
         try client.wait(io, deadline);
     }
     return move client;
@@ -121,7 +129,19 @@ fn (var self: ClientConnection) drive(allocator: Allocator) -> IoFailure!bool {
     var conn = (move loan) orelse return Error::RequestIncomplete;
     let stepped = self.engine.step(allocator, var conn);
     let confirmed = conn.confirmed();
-    self.endpoint.return_connection(move conn);
+    self.close = conn.close_info();
+    if confirmed and self.info.cipher_suite == null {
+        if conn.connection_info(allocator) |info| {
+            self.endpoint.return_connection(move conn);
+            defer info.deinit(allocator);
+            try self.info.copy_from(allocator, info);
+        } else |error| {
+            self.endpoint.return_connection(move conn);
+            return error;
+        }
+    } else {
+        self.endpoint.return_connection(move conn);
+    }
     try stepped;
     return confirmed;
 }
@@ -135,6 +155,7 @@ fn (var self: ClientConnection) wait(io: Io, at: ?time::Instant) -> IoFailure!vo
 
 /// Closes the socket and frees all pending requests and responses.
 pub fn (move self: ClientConnection) deinit(allocator: Allocator) -> void {
+    self.info.deinit(allocator);
     self.exchanges.deinit(allocator);
     self.engine.deinit(allocator);
     self.endpoint.deinit(allocator);
@@ -279,6 +300,7 @@ fn (var self: ClientConnection) finish_response(allocator: Allocator, id: quic::
         defer trailers.deinit(allocator);
         try trailers.drain_into(allocator, var response.trailers);
     }
+    try response.connection_info.copy_from(allocator, self.info);
     return CompletedResponse { stream_id: id, response: move response };
 }
 
@@ -349,4 +371,36 @@ pub fn (move self: ClientConnection) close(io: Io, allocator: Allocator) -> IoFa
         try closing;
     }
     return transmit_datagrams(io, allocator, var client.socket, var client.endpoint, time::now(io));
+}
+
+/// Returns the retained QUIC transport or HTTP/3 application close code and origin.
+pub fn (self: ClientConnection) close_info() -> ?quic::ConnectionClose {
+    return self.close;
+}
+
+/// Copies the negotiated TLS metadata and server leaf certificate.
+pub fn (self: ClientConnection) connection_info(allocator: Allocator) -> mem::Error!tls::ConnectionInfo {
+    return self.info.clone(allocator);
+}
+
+/// Returns the negotiated TLS cipher suite.
+pub fn (self: ClientConnection) cipher_suite() -> ?tls::CipherSuite {
+    return self.info.cipher_suite;
+}
+
+/// Returns the negotiated TLS key exchange group.
+pub fn (self: ClientConnection) negotiated_group() -> ?tls::NamedGroup {
+    return self.info.negotiated_group;
+}
+
+/// Returns the borrowed server leaf certificate DER.
+pub fn (self: ClientConnection) peer_cert_der() -> []u8 {
+    let bytes = self.info.peer_cert_der.as_bytes();
+    return bytes;
+}
+
+/// Returns the negotiated ALPN protocol.
+pub fn (self: ClientConnection) alpn() -> []u8 {
+    let bytes = self.info.alpn.as_bytes();
+    return bytes;
 }
