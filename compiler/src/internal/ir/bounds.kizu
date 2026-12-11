@@ -242,6 +242,63 @@ fn (self: BoundsFacts) proves_offset_less(left: Name, right: Name, offset: i64) 
     return false;
 }
 
+fn (self: BoundsFacts) min_margin(left: Name, right: Name) -> i64 {
+    var best: i64 = 0;
+    if self.less.contains(pair_key(left, right)) {
+        best = 1;
+    }
+    var current = left;
+    var total: i64 = 0;
+    var steps = 0;
+    while steps < 8 {
+        if self.less.contains(pair_key(current, right)) {
+            let candidate = if total < 9223372036854775807 { total + 1 } else { total };
+            if candidate > best {
+                best = candidate;
+            }
+        }
+        let edge = self.upper.get(name_id(current)) orelse return best;
+        if edge.margin > 0 {
+            if edge.margin >= 9223372036854775807 - total {
+                total = 9223372036854775807;
+            } else {
+                total = total + edge.margin;
+            }
+        }
+        current = edge.upper;
+        if same_name(current, right) {
+            if total > best {
+                best = total;
+            }
+            return best;
+        }
+        steps = steps + 1;
+    }
+    return best;
+}
+
+fn (self: BoundsFacts) resolve_upper_for_offset(base: Name, offset: i64) -> ?UpperRelation {
+    var current = base;
+    var total: i64 = 0;
+    var steps = 0;
+    while steps < 8 {
+        let edge = self.upper.get(name_id(current)) orelse return null;
+        if edge.margin > 0 {
+            if edge.margin >= 9223372036854775807 - total {
+                total = 9223372036854775807;
+            } else {
+                total = total + edge.margin;
+            }
+        }
+        current = edge.upper;
+        if total >= offset {
+            return UpperRelation { upper: current, margin: total - offset };
+        }
+        steps = steps + 1;
+    }
+    return null;
+}
+
 fn (var self: BoundsFacts) add_less_const(var r: mem::Region, left: Name, bound: i64) -> void {
     let key = name_id(left);
     if self.less_const.get(key) |existing| {
@@ -1537,15 +1594,26 @@ fn (self: BoundsWalker) learn_less(
         if high_node.op == Op::Binary and module.names.is(high_node.operand, "-") and high_node.args.len() == 2 {
             let base = high_node.args.get_or_panic(0);
             let sub = high_node.args.get_or_panic(1);
-            if strict {
-                if constant_value(module, low_arg, self.defs) |floor| {
-                    if floor >= 0 and self.non_negative(module, counters, plan, facts, base) and
-                        self.non_negative(module, counters, plan, facts, sub) {
-                        let sub_name = self.fact_name(plan, sub.name);
-                        let base_name = self.fact_name(plan, base.name);
-                        if !same_name(sub_name, base_name) {
-                            facts.add_less(var r, sub_name, base_name);
-                            let _ = facts.upper.put(var r, name_id(sub_name), UpperRelation { upper: base_name, margin: 1 });
+            if constant_value(module, low_arg, self.defs) |floor| {
+                var least = floor;
+                if strict and least < 9223372036854775807 {
+                    least = least + 1;
+                }
+                if least >= 1 and self.non_negative(module, counters, plan, facts, base) and
+                    self.non_negative(module, counters, plan, facts, sub) {
+                    let sub_name = self.fact_name(plan, sub.name);
+                    let base_name = self.fact_name(plan, base.name);
+                    if !same_name(sub_name, base_name) {
+                        facts.add_less(var r, sub_name, base_name);
+                        facts.add_headroom(var r, sub_name, least);
+                        var keep_sub = false;
+                        if facts.upper.get(name_id(sub_name)) |existing| {
+                            if same_name(existing.upper, base_name) and existing.margin >= least {
+                                keep_sub = true;
+                            }
+                        }
+                        if !keep_sub {
+                            let _ = facts.upper.put(var r, name_id(sub_name), UpperRelation { upper: base_name, margin: least });
                         }
                     }
                 }
@@ -1740,19 +1808,20 @@ fn (self: BoundsWalker) visit_binary(
         }
         let low_name = self.fact_name(plan, right.name);
         let high_name = self.fact_name(plan, left.name);
-        if self.non_negative(module, counters, plan, facts, right) and facts.proves_less(low_name, high_name) {
+        if self.non_negative(module, counters, plan, facts, right) and facts.proves_at_most(low_name, high_name) {
             let _ = facts.nonneg.put(var facts_r, name_id(res_name), true);
-            var diff_floor = 1;
-            if facts.upper.get(name_id(low_name)) |rel| {
-                if same_name(rel.upper, high_name) and rel.margin > diff_floor {
-                    diff_floor = rel.margin;
-                }
-            }
-            if (facts.lower_const.get(name_id(res_name)) orelse 0) < diff_floor {
+            let diff_floor = facts.min_margin(low_name, high_name);
+            if diff_floor > (facts.lower_const.get(name_id(res_name)) orelse 0) {
                 let _ = facts.lower_const.put(var facts_r, name_id(res_name), diff_floor);
             }
             if !same_name(res_name, high_name) {
-                let _ = facts.upper.put(var facts_r, name_id(res_name), UpperRelation { upper: high_name, margin: 0 });
+                let right_floor = facts.lower_const.get(name_id(low_name)) orelse 0;
+                let margin = if right_floor > 0 { right_floor } else { 0 };
+                let _ = facts.upper.put(var facts_r, name_id(res_name), UpperRelation { upper: high_name, margin: margin });
+                if margin >= 1 {
+                    facts.add_less(var facts_r, res_name, high_name);
+                    facts.add_headroom(var facts_r, res_name, margin);
+                }
             }
         }
         return;
@@ -1787,11 +1856,10 @@ fn (self: BoundsWalker) visit_binary(
                     if rem_headroom > 0 {
                         facts.add_headroom(var facts_r, res_name, rem_headroom);
                     }
-                    if facts.upper.get(name_id(base_name)) |rel| {
-                        if rel.margin >= sum.offset and !same_name(res_name, rel.upper) {
-                            let rem = rel.margin - sum.offset;
-                            let _ = facts.upper.put(var facts_r, name_id(res_name), UpperRelation { upper: rel.upper, margin: rem });
-                            if rem >= 1 {
+                    if facts.resolve_upper_for_offset(base_name, sum.offset) |rel| {
+                        if !same_name(res_name, rel.upper) {
+                            let _ = facts.upper.put(var facts_r, name_id(res_name), rel);
+                            if rel.margin >= 1 {
                                 facts.add_less(var facts_r, res_name, rel.upper);
                             }
                         }
@@ -1799,6 +1867,32 @@ fn (self: BoundsWalker) visit_binary(
                 }
             }
             return;
+        }
+        for 0..2 |side| {
+            let base_v = if side == 0 { left } else { right };
+            let off_v = if side == 0 { right } else { left };
+            let base_name = self.fact_name(plan, base_v.name);
+            let off_name = self.fact_name(plan, off_v.name);
+            if self.non_negative(module, counters, plan, facts, base_v) and
+                self.non_negative(module, counters, plan, facts, off_v) {
+                if self.inclusive_upper_bound(module, counters, plan, facts, off_v, off_name) |max_off| {
+                    if max_off >= 0 and facts.headroom_of(base_name) >= max_off {
+                        let _ = facts.nonneg.put(var facts_r, name_id(res_name), true);
+                        let rem_headroom = facts.headroom_of(base_name) - max_off;
+                        if rem_headroom > 0 {
+                            facts.add_headroom(var facts_r, res_name, rem_headroom);
+                        }
+                        if facts.resolve_upper_for_offset(base_name, max_off) |rel| {
+                            if !same_name(res_name, rel.upper) {
+                                let _ = facts.upper.put(var facts_r, name_id(res_name), rel);
+                                if rel.margin >= 1 {
+                                    facts.add_less(var facts_r, res_name, rel.upper);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         for 0..2 |side| {
             let base_v = if side == 0 { left } else { right };
