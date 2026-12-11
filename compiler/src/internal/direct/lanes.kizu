@@ -25,6 +25,13 @@ fn is_vector_type(module: ir::Module, type_name: ir::Name) -> bool {
     return typ::is_vector(bytes);
 }
 
+fn (var self: Selector) vector_reg(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
+    let held = self.val(value.name);
+    if held.kind == ValKind::Vector { return held.reg; }
+    let address = self.addr(var mem_r, module, value) orelse return null;
+    return self.emit_packed_load(var mem_r, address, 0, 16);
+}
+
 fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     if module.names.is(node.result.type_name, "$v2f64") {
         let low = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
@@ -52,6 +59,23 @@ fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Mo
     if node.args.len() != lane.count {
         return self.fail_op(var mem_r, module, node);
     }
+    let first = node.args.get_or_panic(0);
+    let first_held = self.val(first.name);
+    var uniform = true;
+    for 1..node.args.len() |index| {
+        let arg = node.args.get_or_panic(index);
+        let held = self.val(arg.name);
+        if !ir::same_name(first.name, arg.name) and
+            !(first_held.kind == ValKind::Const and held.kind == ValKind::Const and first_held.imm == held.imm) {
+            uniform = false;
+        }
+    }
+    if uniform {
+        let source = self.reg(var mem_r, module, first) orelse return self.fail_op(var mem_r, module, node);
+        let reg = self.emit_packed_splat(var mem_r, source, lane.shape.size, 16);
+        self.set_val(var mem_r, node.result.name, vector_val(reg));
+        return null;
+    }
     let shape = self.shapes.of(module, node.result.type_name);
     let address = self.new_slot(var mem_r, shape);
     var index = 0;
@@ -61,7 +85,8 @@ fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Mo
         }
         index = index + 1;
     }
-    self.set_val(var mem_r, node.result.name, fresh_val(address));
+    let reg = self.emit_packed_load(var mem_r, address, 0, 16);
+    self.set_val(var mem_r, node.result.name, vector_val(reg));
     return null;
 }
 
@@ -200,10 +225,7 @@ fn (var self: Selector) select_vector_binary(var mem_r: mem::Region, module: ir:
     if kind < 0 {
         return self.fail_op(var mem_r, module, node);
     }
-    let lhs = self.addr(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
-    let rhs = self.addr(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
     let result = self.shapes.of(module, node.result.type_name);
-    let address = self.new_slot(var mem_r, result);
     let size = lane.shape.size;
     if !float and (result.size == 16 or (result.size == 32 and self.cpu == Cpu::X86_64V3 and is_x86(self.arch))) and op != MOp::Mul {
         var pkind = packed_add();
@@ -217,14 +239,16 @@ fn (var self: Selector) select_vector_binary(var mem_r: mem::Region, module: ir:
             pkind = packed_xor();
         }
         let vbytes = result.size;
-        let va = self.emit_packed_load(var mem_r, lhs, 0, vbytes);
-        let vb = self.emit_packed_load(var mem_r, rhs, 0, vbytes);
+        let va = self.vector_reg(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+        let vb = self.vector_reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
         let vd = self.new_ivec_reg(var mem_r, vbytes);
         self.emit_packed_ibin(var mem_r, pkind, size, vbytes, vd, va, vb);
-        self.emit_packed_store(var mem_r, vd, address, 0, vbytes);
-        self.set_val(var mem_r, node.result.name, fresh_val(address));
+        self.set_val(var mem_r, node.result.name, vector_val(vd));
         return null;
     }
+    let lhs = self.addr(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+    let rhs = self.addr(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+    let address = self.new_slot(var mem_r, result);
     var index = 0;
     while index < lane.count {
         let offset = index * size;
@@ -326,15 +350,8 @@ fn (var self: Selector) select_vector_load(var mem_r: mem::Region, module: ir::M
     let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let address = self.element_addr(var mem_r, module, regs.reg, offset_arg, lane.shape.size) orelse
         return self.fail_op(var mem_r, module, node);
-    let result = self.shapes.of(module, node.result.type_name);
-    let slot = self.new_slot(var mem_r, result);
-    let lo = self.func.new_vreg();
-    let hi = self.func.new_vreg();
-    self.load(var mem_r, lo, address, 0, 8, false);
-    self.load(var mem_r, hi, address, 8, 8, false);
-    self.store(var mem_r, lo, slot, 0, 8);
-    self.store(var mem_r, hi, slot, 8, 8);
-    self.set_val(var mem_r, node.result.name, fresh_val(slot));
+    let reg = self.emit_packed_load(var mem_r, address, 0, 16);
+    self.set_val(var mem_r, node.result.name, vector_val(reg));
     return null;
 }
 
@@ -346,13 +363,8 @@ fn (var self: Selector) select_vector_store(var mem_r: mem::Region, module: ir::
     let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let dst = self.element_addr(var mem_r, module, regs.reg, offset_arg, lane.shape.size) orelse
         return self.fail_op(var mem_r, module, node);
-    let src = self.addr(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
-    let lo = self.func.new_vreg();
-    let hi = self.func.new_vreg();
-    self.load(var mem_r, lo, src, 0, 8, false);
-    self.load(var mem_r, hi, src, 8, 8, false);
-    self.store(var mem_r, lo, dst, 0, 8);
-    self.store(var mem_r, hi, dst, 8, 8);
+    let src = self.vector_reg(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
+    self.emit_packed_store(var mem_r, src, dst, 0, 16);
     self.set_val(var mem_r, node.result.name, no_val());
     return null;
 }
