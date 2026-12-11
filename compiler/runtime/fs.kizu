@@ -217,21 +217,46 @@ fn directory_entry_pointer(array: ArrayHeader, index: i64) -> ptr<DirectoryEntry
     return unsafe ptr_from_int<ptr<DirectoryEntry>>(array.data + cast<usize>(index * dir_entry_size));
 }
 
-fn sort_directory(array: ArrayHeader) -> void {
-    for 1..array.len |index| {
-        let item = unsafe directory_entry_pointer(array, index).*;
-        var place = index;
-        while place > 0 {
-            let previous = unsafe directory_entry_pointer(array, place - 1).*;
-            let shared = if previous.name.len < item.name.len { previous.name.len } else { item.name.len };
-            let order = unsafe memcmp(unsafe ptr_from_int<ptr<const u8>>(previous.name.data), unsafe ptr_from_int<ptr<const u8>>(item.name.data), cast<usize>(shared));
-            if order < 0 or (order == 0 and previous.name.len <= item.name.len) {
-                break;
-            }
-            unsafe directory_entry_pointer(array, place).* = previous;
-            place = place - 1;
+fn directory_entry_after(left: DirectoryEntry, right: DirectoryEntry) -> bool {
+    let shared = if left.name.len < right.name.len { left.name.len } else { right.name.len };
+    let order = unsafe memcmp(unsafe ptr_from_int<ptr<const u8>>(left.name.data), unsafe ptr_from_int<ptr<const u8>>(right.name.data), cast<usize>(shared));
+    return order > 0 or (order == 0 and left.name.len > right.name.len);
+}
+
+fn sift_directory(array: ArrayHeader, root: i64, end: i64) -> void {
+    let item = unsafe directory_entry_pointer(array, root).*;
+    var place = root;
+    while place < end / 2 {
+        var child = place * 2 + 1;
+        if child + 1 < end and directory_entry_after(
+            unsafe directory_entry_pointer(array, child + 1).*,
+            unsafe directory_entry_pointer(array, child).*
+        ) {
+            child = child + 1;
         }
-        unsafe directory_entry_pointer(array, place).* = item;
+        let next = unsafe directory_entry_pointer(array, child).*;
+        if !directory_entry_after(next, item) {
+            break;
+        }
+        unsafe directory_entry_pointer(array, place).* = next;
+        place = child;
+    }
+    unsafe directory_entry_pointer(array, place).* = item;
+}
+
+fn sort_directory(array: ArrayHeader) -> void {
+    var root = array.len / 2;
+    while root > 0 {
+        root = root - 1;
+        sift_directory(array, root, array.len);
+    }
+    var end = array.len;
+    while end > 1 {
+        end = end - 1;
+        let largest = unsafe directory_entry_pointer(array, 0).*;
+        unsafe directory_entry_pointer(array, 0).* = unsafe directory_entry_pointer(array, end).*;
+        unsafe directory_entry_pointer(array, end).* = largest;
+        sift_directory(array, 0, end);
     }
 }
 
@@ -440,4 +465,82 @@ export "c" fn std__internal__builtin__fs_file_close(out: ptr<i64>, io: usize, ha
 
 export "c" fn std__internal__builtin__fs_file_discard(handle: i64) -> void {
     let _ = unsafe fclose(cast<usize>(handle));
+}
+
+fn store_file_metadata(dst: RuntimeSlice, kind: i64, size: u64, device: u64, inode: u64) -> void {
+    if dst.len != 32 { unsafe abort(); }
+    let words = [4]u64{ cast<u64>(kind), size, device, inode };
+    for 0..4 |word| {
+        for 0..8 |byte| {
+            unsafe ptr_from_int<ptr<u8>>(dst.data + cast<usize>(word * 8 + byte)).* =
+                cast<u8>((words[word] >> cast<u64>(byte * 8)) & 255);
+        }
+    }
+}
+
+fn checked_fs_path(io: usize, path: RuntimeSlice) -> FileResult {
+    if io == io_failing {
+        return file_error(KIZU_ERR_STD_FS_ERROR_IO_FAILING);
+    }
+    for 0..path.len |index| {
+        if byte_at(path.data, index) == 0 {
+            return file_error(KIZU_ERR_STD_FS_ERROR_INVALID_PATH);
+        }
+    }
+    let text = c_string(path);
+    return if text == 0 { file_error(KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY) } else { file_ok(cast<i64>(text)) };
+}
+
+export "c" fn std__internal__builtin__fs_path_metadata(
+    out: ptr<i64>, io: usize, path: ptr<const RuntimeSlice>, follow: i64, dst: ptr<const RuntimeSlice>
+) -> void {
+    let checked = checked_fs_path(io, unsafe path.*);
+    let text = cast<usize>(checked.value);
+    var failure = checked.error;
+    if failure == 0 {
+        failure = path_metadata_into(text, follow != 0, unsafe dst.*);
+        free_address(text);
+    }
+    unsafe out.* = failure;
+}
+
+export "c" fn std__internal__builtin__fs_handle_metadata(
+    out: ptr<i64>, io: usize, handle: i64, dst: ptr<const RuntimeSlice>
+) -> void {
+    if io == io_failing {
+        unsafe out.* = KIZU_ERR_STD_FS_ERROR_IO_FAILING;
+        return;
+    }
+    unsafe out.* = handle_metadata_into(cast<usize>(handle), unsafe dst.*);
+}
+
+export "c" fn std__internal__builtin__fs_dir_open(
+    out: ptr<FileResult>, io: usize, path: ptr<const RuntimeSlice>
+) -> void {
+    let checked = checked_fs_path(io, unsafe path.*);
+    let text = cast<usize>(checked.value);
+    let failure = checked.error;
+    if failure != 0 {
+        unsafe out.* = file_error(failure);
+        return;
+    }
+    let directory = open_directory(text);
+    let code = errno_value();
+    free_address(text);
+    unsafe out.* = if directory == 0 { file_error(fs_failure(code)) } else { file_ok(cast<i64>(directory)) };
+}
+
+export "c" fn std__internal__builtin__fs_dir_next(
+    out: ptr<FileResult>, io: usize, allocator: usize, dst: ptr<ArrayHeader>, handle: i64
+) -> void {
+    unsafe dst.*.len = 0;
+    if io == io_failing {
+        unsafe out.* = file_error(KIZU_ERR_STD_FS_ERROR_IO_FAILING);
+        return;
+    }
+    unsafe out.* = next_directory_into(cast<usize>(handle), allocator, dst);
+}
+
+export "c" fn std__internal__builtin__fs_dir_close(_io: usize, handle: i64) -> void {
+    let _ = close_directory(cast<usize>(handle));
 }
