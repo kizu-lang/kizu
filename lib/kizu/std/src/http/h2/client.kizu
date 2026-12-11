@@ -10,13 +10,16 @@ pub struct ClientConfig {
     pub max_queued_upload: i64,
     /// Preferred TLS key exchange group.
     pub group: std::tls::NamedGroup,
+    /// Explicitly disables server certificate verification; false by default.
+    pub danger_skip_certificate_verification: bool,
 }
 
 /// Returns bounded defaults for a multiplexed client.
 pub fn default_client_config() -> ClientConfig {
     return ClientConfig {
         settings: default_settings(), dos: default_dos_limits(), idle_millis: 30000,
-        max_queued_upload: 1048576, group: std::tls::NamedGroup::X25519MLKEM768
+        max_queued_upload: 1048576, group: std::tls::NamedGroup::X25519MLKEM768,
+        danger_skip_certificate_verification: false
     };
 }
 
@@ -94,7 +97,7 @@ pub fn connect_tls(
     roots: std::array::Array<std::string::String>, config: ClientConfig
 ) -> Failure!ClientConnection {
     let protocols = try h2_protocols(allocator);
-    let tls_config = std::tls::ClientConfig { alpn_protocols: move protocols, preferred_group: config.group };
+    let tls_config = std::tls::ClientConfig { alpn_protocols: move protocols, preferred_group: config.group, danger_skip_certificate_verification: config.danger_skip_certificate_verification };
     defer tls_config.deinit(allocator);
     let tls = try std::tls::connect_config_before(
         io, allocator, address, host, roots, std::time::unix_millis(io) / 1000,
@@ -232,7 +235,11 @@ fn (var self: ClientConnection) read_response(
     }
     var finished = self.remove(allocator, id) orelse return Error::StreamClosed;
     defer finished.deinit(allocator);
-    let response = finished.response.pop() orelse return Error::StreamClosed;
+    var response = finished.response.pop() orelse return Error::StreamClosed;
+    errdefer response.deinit(allocator);
+    let info = try self.connection_info(allocator);
+    defer info.deinit(allocator);
+    try response.connection_info.copy_from(allocator, info);
     if finished.sent < finished.upload.len() or finished.trailers.len() > 0 {
         self.cancel(allocator, id);
     }
@@ -352,4 +359,32 @@ pub fn (var self: ClientConnection) start_post(
     io: Io, allocator: Allocator, url: std::http::Url, headers: std::http::Headers, body: []u8
 ) -> Failure!StreamId {
     return self.start_request(io, allocator, "POST", url, headers, body);
+}
+
+/// Copies TLS negotiation and the server certificate, or an empty snapshot for h2c.
+pub fn (self: ClientConnection) connection_info(allocator: Allocator) -> std::mem::Error!std::tls::ConnectionInfo {
+    return match self.session.wire {
+        Plain(_) => std::tls::empty_connection_info(allocator),
+        Secure(tls) => try tls.connection_info(allocator),
+    };
+}
+
+/// Returns the negotiated TLS cipher suite, absent for h2c.
+pub fn (self: ClientConnection) cipher_suite() -> ?std::tls::CipherSuite {
+    return match self.session.wire { Plain(_) => null, Secure(tls) => tls.cipher_suite() };
+}
+
+/// Returns the negotiated TLS key exchange group, absent for h2c.
+pub fn (self: ClientConnection) negotiated_group() -> ?std::tls::NamedGroup {
+    return match self.session.wire { Plain(_) => null, Secure(tls) => tls.negotiated_group() };
+}
+
+/// Returns the borrowed server leaf DER, empty for h2c.
+pub fn (self: ClientConnection) peer_cert_der() -> []u8 {
+    return match self.session.wire { Plain(_) => "", Secure(tls) => tls.peer_cert_der() };
+}
+
+/// Returns the selected ALPN protocol, absent for h2c.
+pub fn (self: ClientConnection) alpn() -> ?&std::string::String {
+    return match self.session.wire { Plain(_) => null, Secure(tls) => tls.alpn() };
 }

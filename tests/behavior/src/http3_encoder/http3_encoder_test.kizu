@@ -1,0 +1,132 @@
+import std::array;
+import std::crypto::x509;
+import std::fs;
+import std::http;
+import std::http::h3;
+import std::io;
+import std::mem;
+import std::net;
+import std::quic;
+import std::string;
+import std::testing;
+import std::time;
+import std::tls;
+
+error Failure = h3::EngineFailure or tls::RootsFailure;
+
+fn settings(allocator: Allocator, server: bool) -> Failure!quic::ConnectionTls {
+    let roots = try tls::load_roots_pem_file(io::blocking(), allocator, "examples/fixtures/tls/localhost-p256.pem");
+    errdefer roots.deinit(allocator);
+    var protocols = array::new_alloc<string::String>(allocator);
+    errdefer protocols.deinit(allocator);
+    try protocols.push_alloc(allocator, try string::from_bytes_alloc(allocator, "h3"));
+    if server {
+        let pem = try fs::read_file_alloc(io::blocking(), allocator, "examples/fixtures/tls/localhost-p256.key.pem", mem::Limit::Bytes(8192));
+        defer pem.deinit(allocator);
+        let key = try x509::decode_pem(allocator, pem.as_bytes(), "PRIVATE KEY");
+        return quic::server_tls(allocator, move roots, move key, move protocols);
+    }
+    let host = try string::from_bytes_alloc(allocator, "localhost");
+    return quic::client_tls(allocator, move host, move roots, move protocols);
+}
+
+fn deliver(allocator: Allocator, var sender: quic::Endpoint, var receiver: quic::Endpoint, peer: net::SocketAddr, now: time::Instant) -> Failure!void {
+    var buffer = [1500]u8{};
+    while (try sender.poll_transmit(allocator, var buffer.as_mut_bytes(), now)) |packet| {
+        let bytes = buffer.as_bytes();
+        try receiver.handle_datagram(testing::failing_io(), allocator, bytes[0..packet.len], peer, now);
+    }
+    return;
+}
+
+fn exercise(instructions: []u8, reject: bool) -> Failure!void {
+    let allocator = mem::page_allocator();
+    let no_io = testing::failing_io();
+    let local = net::socket_addr_v4(127, 0, 0, 1, 10000);
+    let remote = net::socket_addr_v4(127, 0, 0, 1, 443);
+    let epoch = time::instant(0);
+    let wall = time::unix_seconds(1893456000);
+    var config = quic::endpoint_config();
+    config.group = tls::NamedGroup::X25519;
+    let client_tls = try settings(allocator, false);
+    var client = try quic::endpoint(no_io, allocator, tls::Role::Client, config, move client_tls, tls::predictable_entropy("encoder client"), epoch, wall);
+    defer client.deinit(allocator);
+    let server_tls = try settings(allocator, true);
+    var server = try quic::endpoint(no_io, allocator, tls::Role::Server, config, move server_tls, tls::predictable_entropy("encoder server"), epoch, wall);
+    defer server.deinit(allocator);
+    let client_id = try client.connect(no_io, allocator, remote, epoch);
+    var engine = h3::engine(allocator, tls::Role::Client, http::default_limits());
+    defer engine.deinit(allocator);
+    var server_id: ?quic::ConnectionHandle = null;
+    var encoder: ?quic::QuicStreamId = null;
+    var sent = 0;
+    var settled = false;
+    for 0..100 |tick| {
+        let now = time::instant(tick * 5);
+        try client.on_timeout(allocator, now);
+        try server.on_timeout(allocator, now);
+        try deliver(allocator, var client, var server, local, now);
+        try deliver(allocator, var server, var client, remote, now);
+        {
+            let loan = client.take_connection(client_id);
+            var conn = (move loan) orelse return h3::Error::RequestIncomplete;
+            defer client.return_connection(move conn);
+            try engine.step(allocator, var conn);
+            if conn.close_info() |closed| {
+                testing::expect(reject);
+                testing::expect(closed.error_code == 0x0201 and closed.is_application and !closed.is_remote);
+                var observed = false;
+                while engine.poll_event() |event| {
+                    match event { ConnectionClosed(code) => { testing::expect(code == 0x0201); observed = true; }, _ => {} }
+                }
+                testing::expect(observed);
+                settled = true;
+            } else if conn.confirmed() and sent == mem::len(instructions) {
+                testing::expect(!reject);
+                let info = try conn.connection_info(allocator);
+                defer info.deinit(allocator);
+                testing::expect(info.cipher_suite != null);
+                testing::expect((info.negotiated_group orelse return tls::Error::UnexpectedMessage) == tls::NamedGroup::X25519);
+                testing::expect_equal<[]u8>("h3", info.alpn.as_bytes());
+                let der = info.peer_cert_der.as_bytes();
+                let certificate = try x509::parse(der);
+                testing::expect(certificate.matches_host("localhost"));
+                settled = true;
+            }
+        }
+        if settled { break; }
+        if server_id == null { server_id = server.accept(); }
+        if server_id |handle| {
+            let loan = server.take_connection(handle);
+            var conn = (move loan) orelse return h3::Error::RequestIncomplete;
+            defer server.return_connection(move conn);
+            if conn.confirmed() {
+                if encoder == null {
+                    let control = try conn.open_uni(allocator);
+                    testing::expect(try conn.write_stream(allocator, control, "\x00\x04\x00", false) == 3);
+                    let id = try conn.open_uni(allocator);
+                    testing::expect(try conn.write_stream(allocator, id, "\x02", false) == 1);
+                    encoder = id;
+                } else if encoder |id| {
+                    if sent < mem::len(instructions) {
+                        sent = sent + try conn.write_stream(allocator, id, instructions[sent..sent + 1], false);
+                    }
+                }
+            }
+        }
+    }
+    testing::expect(settled);
+    return;
+}
+
+test "encrypted HTTP/3 accepts fragmented zero capacity encoder instructions" {
+    try exercise("\x20\x20\x20", false);
+}
+
+test "HTTP/3 preserves QPACK encoder wire errors for capacity and insertion violations" {
+    try exercise("\x21", true);
+    try exercise("\x3f\x80\x00", true);
+    try exercise("\x80", true);
+    try exercise("\x40", true);
+    try exercise("\x00", true);
+}

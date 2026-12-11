@@ -1,6 +1,7 @@
 /// Error is what parsing and verifying can fail with. `Malformed` is DER
 /// that is not a certificate; `Unsupported` is a certificate this reader
-/// cannot judge -- another key or signature kind, or a critical extension
+/// cannot authorize for TLS server authentication, or cannot judge because
+/// of another key or signature kind, or a critical extension
 /// it does not know. The rest are a chain that does not vouch for the
 /// host: a certificate out of date (`Expired`), a leaf that does not name
 /// the host (`NameMismatch`), a signature that does not verify under the
@@ -66,6 +67,16 @@ pub struct Certificate {
     signature_end: i64,
     /// Whether basicConstraints says this certificate may sign others.
     pub is_ca: bool,
+    /// Maximum number of non-self-issued intermediate CAs below this CA.
+    pub path_len: ?i64,
+    /// Whether the keyUsage extension is present.
+    pub has_key_usage: bool,
+    /// RFC 5280 keyUsage bits, with digitalSignature at bit 0 and decipherOnly at bit 8.
+    pub key_usage: u16,
+    /// Whether the extendedKeyUsage extension is present.
+    pub has_extended_key_usage: bool,
+    /// Recognized purposes: bit 0 is anyExtendedKeyUsage; bits 1 through 9 are id-kp purposes.
+    pub extended_key_usage: u16,
     alt_names: std::crypto::x509::Element,
 }
 
@@ -141,7 +152,12 @@ pub fn parse(der: []u8) -> std::crypto::x509::Error!std::crypto::x509::Certifica
     }
 
     at = spki.end;
-    var is_ca = false;
+    var constraints = BasicConstraints { is_ca: false, path_len: null };
+    var has_key_usage = false;
+    var key_usage: u16 = 0;
+    var has_extended_key_usage = false;
+    var extended_key_usage: u16 = 0;
+    var seen_extensions: u8 = 0;
     var alt_names = Element { tag: 0, head: 0, start: 0, end: 0 };
     while at < tbs.end {
         let part = try std::crypto::x509::read_element(der, at, tbs.end);
@@ -157,6 +173,9 @@ pub fn parse(der: []u8) -> std::crypto::x509::Error!std::crypto::x509::Certifica
             while extension_at < list.end {
                 let extension = try std::crypto::x509::expect_element(der, extension_at, list.end, std::crypto::x509::tag_sequence());
                 let oid = try std::crypto::x509::expect_element(der, extension.start, extension.end, std::crypto::x509::tag_oid());
+                let kind = extension_kind(der, oid);
+                if seen_extensions & kind != 0 { return Error::Malformed; }
+                seen_extensions = seen_extensions | kind;
                 var value_at = oid.end;
                 var critical = false;
                 let flag = try std::crypto::x509::read_element(der, value_at, extension.end);
@@ -171,19 +190,19 @@ pub fn parse(der: []u8) -> std::crypto::x509::Error!std::crypto::x509::Certifica
                 if value.end != extension.end {
                     return Error::Malformed;
                 }
-                if std::crypto::x509::content_is_hex(der, oid, oid_basic_constraints()) {
-                    is_ca = try read_basic_constraints(der, value);
-                } else {
-                    if std::crypto::x509::content_is_hex(der, oid, oid_subject_alt_name()) {
-                        alt_names = try std::crypto::x509::expect_element(der, value.start, value.end, std::crypto::x509::tag_sequence());
-                        if alt_names.end != value.end {
-                            return Error::Malformed;
-                        }
-                    } else {
-                        if critical and !known_extension(der, oid) {
-                            return Error::Unsupported;
-                        }
-                    }
+                if kind == 1 {
+                    constraints = try read_basic_constraints(der, value);
+                } else if kind == 2 {
+                    key_usage = try read_key_usage(der, value);
+                    has_key_usage = true;
+                } else if kind == 4 {
+                    extended_key_usage = try read_extended_key_usage(der, value);
+                    has_extended_key_usage = true;
+                } else if kind == 8 {
+                    alt_names = try std::crypto::x509::expect_element(der, value.start, value.end, std::crypto::x509::tag_sequence());
+                    if alt_names.end != value.end { return Error::Malformed; }
+                } else if critical {
+                    return Error::Unsupported;
                 }
                 extension_at = extension.end;
             }
@@ -226,32 +245,103 @@ pub fn parse(der: []u8) -> std::crypto::x509::Error!std::crypto::x509::Certifica
         signature_algorithm: signature_kind,
         signature_start: signature.start + 1,
         signature_end: signature.end,
-        is_ca: is_ca,
+        is_ca: constraints.is_ca,
+        path_len: constraints.path_len,
+        has_key_usage: has_key_usage, key_usage: key_usage,
+        has_extended_key_usage: has_extended_key_usage, extended_key_usage: extended_key_usage,
         alt_names: alt_names,
     };
 }
 
-fn read_basic_constraints(der: []u8, value: std::crypto::x509::Element) -> std::crypto::x509::Error!bool {
-    let list = try std::crypto::x509::expect_element(der, value.start, value.end, std::crypto::x509::tag_sequence());
-    if list.end != value.end {
-        return Error::Malformed;
-    }
-    if list.start == list.end {
-        return false;
-    }
-    let first = try std::crypto::x509::read_element(der, list.start, list.end);
-    if first.tag != std::crypto::x509::tag_boolean() {
-        return false;
-    }
-    if first.end - first.start != 1 {
-        return Error::Malformed;
-    }
-    return der[first.start] != 0;
+fn extension_kind(der: []u8, oid: Element) -> u8 {
+    if content_is_hex(der, oid, oid_basic_constraints()) { return 1; }
+    if content_is_hex(der, oid, oid_key_usage()) { return 2; }
+    if content_is_hex(der, oid, oid_extended_key_usage()) { return 4; }
+    if content_is_hex(der, oid, oid_subject_alt_name()) { return 8; }
+    return 0;
 }
 
-fn known_extension(der: []u8, oid: std::crypto::x509::Element) -> bool {
-    return std::crypto::x509::content_is_hex(der, oid, oid_key_usage())
-        or std::crypto::x509::content_is_hex(der, oid, oid_extended_key_usage());
+struct BasicConstraints {
+    is_ca: bool,
+    path_len: ?i64,
+}
+
+fn read_basic_constraints(der: []u8, value: Element) -> Error!BasicConstraints {
+    let list = try expect_element(der, value.start, value.end, tag_sequence());
+    if list.end != value.end { return Error::Malformed; }
+    var result = BasicConstraints { is_ca: false, path_len: null };
+    var at = list.start;
+    if at < list.end {
+        let first = try read_element(der, at, list.end);
+        if first.tag == tag_boolean() {
+            if first.end - first.start != 1 { return Error::Malformed; }
+            if der[first.start] != 0 and der[first.start] != 255 { return Error::Malformed; }
+            result.is_ca = der[first.start] == 255;
+            at = first.end;
+        }
+    }
+    if at < list.end {
+        let number = try expect_element(der, at, list.end, tag_integer());
+        let length = number.end - number.start;
+        if !result.is_ca or length == 0 or length > 8 or der[number.start] & 128 != 0 {
+            return Error::Malformed;
+        }
+        if length > 1 and der[number.start] == 0 and der[number.start + 1] & 128 == 0 {
+            return Error::Malformed;
+        }
+        var count = 0;
+        for number.start..number.end |index| { count = (count << 8) | cast<i64>(der[index]); }
+        result.path_len = count;
+        at = number.end;
+    }
+    if at != list.end { return Error::Malformed; }
+    return result;
+}
+
+fn read_key_usage(der: []u8, value: Element) -> Error!u16 {
+    let bits = try expect_element(der, value.start, value.end, tag_bit_string());
+    let length = bits.end - bits.start;
+    if bits.end != value.end or length < 2 or length > 3 { return Error::Malformed; }
+    let unused = cast<i64>(der[bits.start]);
+    if unused > 7 { return Error::Malformed; }
+    let count = (length - 1) * 8 - unused;
+    if count > 9 { return Error::Malformed; }
+    let last = cast<i64>(der[bits.end - 1]);
+    if last & ((1 << unused) - 1) != 0 { return Error::Malformed; }
+    var usage: u16 = 0;
+    for 0..count |bit| {
+        if cast<i64>(der[bits.start + 1 + bit / 8]) & (128 >> (bit % 8)) != 0 {
+            usage = usage | cast<u16>(1 << bit);
+        }
+    }
+    if usage == 0 or (usage & 384 != 0 and usage & 16 == 0) { return Error::Malformed; }
+    return usage;
+}
+
+fn read_extended_key_usage(der: []u8, value: Element) -> Error!u16 {
+    let list = try expect_element(der, value.start, value.end, tag_sequence());
+    if list.end != value.end or list.start == list.end { return Error::Malformed; }
+    var at = list.start;
+    var purposes: u16 = 0;
+    while at < list.end {
+        let oid = try expect_element(der, at, list.end, tag_oid());
+        if oid.start == oid.end or der[oid.end - 1] & 128 != 0 { return Error::Malformed; }
+        var first = true;
+        for oid.start..oid.end |index| {
+            if first and der[index] == 128 { return Error::Malformed; }
+            first = der[index] & 128 == 0;
+        }
+        if content_is_hex(der, oid, "551d2500") { purposes = purposes | 1; }
+        if oid.end - oid.start == 8 {
+            let prefix = Element { tag: oid.tag, head: oid.head, start: oid.start, end: oid.end - 1 };
+            let purpose = cast<i64>(der[oid.end - 1]);
+            if content_is_hex(der, prefix, "2b060105050703") and purpose >= 1 and purpose <= 9 {
+                purposes = purposes | cast<u16>(1 << purpose);
+            }
+        }
+        at = oid.end;
+    }
+    return purposes;
 }
 
 fn oid_ec_public_key() -> []u8 {
@@ -407,7 +497,7 @@ fn fold(byte: u8) -> u8 {
 /// key or signature kind std::crypto lacks cannot be verified and gives
 /// false.
 pub fn (self: Certificate) issued_by(issuer: std::crypto::x509::Certificate) -> bool {
-    if !issuer.is_ca {
+    if !issuer.is_ca or (issuer.has_key_usage and issuer.key_usage & 32 == 0) {
         return false;
     }
     let mine = self.issuer();
@@ -543,7 +633,10 @@ fn copy_integer(der: []u8, value: std::crypto::x509::Element, var out: []u8, at:
 /// program trusts. The first must name the host, each must be in date
 /// and signed by the next, and one must be signed by a trusted root; a
 /// certificate that is itself a trusted root ends the chain too. The
-/// first failure is the answer.
+/// leaf must permit digital signatures and server authentication when KU/EKU
+/// are present. Issuers must permit certificate signing and server authentication;
+/// their pathLen constraints count non-self-issued intermediates, excluding the leaf.
+/// Usage or path constraints that forbid this purpose return `Unsupported`.
 pub fn verify_chain(
     chain: std::array::Array<std::string::String>,
     roots: std::array::Array<std::string::String>,
@@ -554,9 +647,17 @@ pub fn verify_chain(
     if count == 0 {
         return Error::Malformed;
     }
+    var ca_below = 0;
     for 0..count |index| {
-        try verify_link(chain, index, host, now);
-        if try trusted(chain, roots, index) {
+        try verify_link(chain, index, host, now, ca_below);
+        if chain.at(index) |item| {
+            let der = item.as_bytes();
+            let current = try parse(der);
+            if index > 0 and !std::mem::equal_bytes(current.subject(), current.issuer()) {
+                ca_below = ca_below + 1;
+            }
+        }
+        if try trusted(chain, roots, index, ca_below) {
             return;
         }
     }
@@ -567,7 +668,8 @@ fn verify_link(
     chain: std::array::Array<std::string::String>,
     index: i64,
     host: []u8,
-    now: i64
+    now: i64,
+    ca_below: i64
 ) -> std::crypto::x509::Error!void {
     if chain.at(index) |item| {
         let der = item.as_bytes();
@@ -577,6 +679,12 @@ fn verify_link(
         }
         if index == 0 and !current.matches_host(host) {
             return Error::NameMismatch;
+        }
+        if !current.permits_server_auth() { return Error::Unsupported; }
+        if index == 0 {
+            if current.has_key_usage and current.key_usage & 1 == 0 { return Error::Unsupported; }
+        } else if !current.permits_ca_path(ca_below) {
+            return Error::Unsupported;
         }
         if index + 1 < chain.len() {
             if chain.at(index + 1) |next_item| {
@@ -595,7 +703,8 @@ fn verify_link(
 fn trusted(
     chain: std::array::Array<std::string::String>,
     roots: std::array::Array<std::string::String>,
-    index: i64
+    index: i64,
+    ca_below: i64
 ) -> std::crypto::x509::Error!bool {
     if chain.at(index) |item| {
         let der = item.as_bytes();
@@ -607,11 +716,68 @@ fn trusted(
                     return true;
                 }
                 let root = try std::crypto::x509::parse(root_der);
-                if current.issued_by(root) {
+                if root.permits_ca_path(ca_below) and current.issued_by(root) {
                     return true;
                 }
             }
         }
     }
     return false;
+}
+
+fn (self: Certificate) permits_server_auth() -> bool {
+    return !self.has_extended_key_usage or self.extended_key_usage & 3 != 0;
+}
+
+fn (self: Certificate) permits_ca_path(ca_below: i64) -> bool {
+    if !self.is_ca or !self.permits_server_auth() { return false; }
+    if self.has_key_usage and self.key_usage & 32 == 0 { return false; }
+    if self.path_len |limit| { return ca_below <= limit; }
+    return true;
+}
+
+/// Returns the subject's first UTF-8, PrintableString, or IA5String common name.
+pub fn (self: Certificate) subject_common_name() -> ?[]u8 {
+    return common_name(self.der, self.subject);
+}
+
+/// Returns the issuer's first UTF-8, PrintableString, or IA5String common name.
+pub fn (self: Certificate) issuer_common_name() -> ?[]u8 {
+    return common_name(self.der, self.issuer);
+}
+
+fn common_name(der: []u8, name: Element) -> ?[]u8 {
+    var at = name.start;
+    while at < name.end {
+        let set = expect_element(der, at, name.end, 49) catch return null;
+        var member_at = set.start;
+        while member_at < set.end {
+            let member = expect_element(der, member_at, set.end, tag_sequence()) catch return null;
+            let oid = expect_element(der, member.start, member.end, tag_oid()) catch return null;
+            let value = read_element(der, oid.end, member.end) catch return null;
+            if value.end != member.end { return null; }
+            if content_is_hex(der, oid, "550403") and (value.tag == 12 or value.tag == 19 or value.tag == 22) {
+                return der[value.start..value.end];
+            }
+            member_at = member.end;
+        }
+        at = set.end;
+    }
+    return null;
+}
+
+/// Returns the zero-based DNS subjectAltName, or null when there are no more names.
+pub fn (self: Certificate) dns_name(index: i64) -> ?[]u8 {
+    if index < 0 { return null; }
+    var remaining = index;
+    var at = self.alt_names.start;
+    while at < self.alt_names.end {
+        let name = read_element(self.der, at, self.alt_names.end) catch return null;
+        if name.tag == tag_dns_name() {
+            if remaining == 0 { return self.der[name.start..name.end]; }
+            remaining = remaining - 1;
+        }
+        at = name.end;
+    }
+    return null;
 }
