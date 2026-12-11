@@ -432,11 +432,13 @@ def main():
             Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"),
             Path("compiler/tests/fixtures/wasm_codegen_w2b.kizu"),
             Path("compiler/tests/fixtures/wasm_simd128_w3a.kizu"),
+            Path("compiler/tests/fixtures/byte_simd_abi.kizu"),
             Path("compiler/tests/fixtures/wasm_codegen_w3b.kizu"),
             Path("examples/nullable_pointer_memory.kizu"),
             Path("examples/std_crypto_sha3.kizu"),
             Path("lib/kizu/std/src/crypto/quic_test.kizu"),
             Path("examples/std_simd_lanes.kizu"),
+            Path("examples/std_simd_bytes.kizu"),
             Path("examples/std_sync_atomics.kizu"),
         )
         for source in binary_sources:

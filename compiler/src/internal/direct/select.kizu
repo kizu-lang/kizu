@@ -16,6 +16,7 @@ pub enum ValKind {
     Agg,
     Flags,
     PackedConst,
+    Vector,
 }
 
 pub struct Val {
@@ -60,6 +61,12 @@ fn reg_val(reg: i64) -> Val {
     var val = no_val();
     val.kind = ValKind::Reg;
     val.reg = reg;
+    return val;
+}
+
+fn vector_val(reg: i64) -> Val {
+    var val = reg_val(reg);
+    val.kind = ValKind::Vector;
     return val;
 }
 
@@ -639,6 +646,7 @@ fn (var self: Selector) reg(var mem_r: mem::Region, module: ir::Module, value: i
     let held = self.val(value.name);
     match held.kind {
         Reg => return held.reg,
+        Vector => return held.reg,
         Const => return self.imm_reg(var mem_r, held.imm),
         Flags => {
             let cond = self.flags_compare(var mem_r, module, held) orelse return null;
@@ -714,6 +722,9 @@ fn (var self: Selector) new_slot(var mem_r: mem::Region, shape: Shape) -> i64 {
 
 fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
     let held = self.val(value.name);
+    if held.kind == ValKind::Vector {
+        return self.vector_slot(var mem_r, held.reg);
+    }
     if held.kind == ValKind::Agg {
         return held.reg;
     }
@@ -740,6 +751,12 @@ fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: 
         return self.code_slot(var mem_r, held);
     }
     return null;
+}
+
+fn (var self: Selector) vector_slot(var mem_r: mem::Region, source: i64) -> i64 {
+    let address = self.new_slot(var mem_r, aggregate(16, 16));
+    self.emit_packed_store(var mem_r, source, address, 0, 16);
+    return address;
 }
 
 fn (var self: Selector) code_slot(var mem_r: mem::Region, held: Val) -> i64 {
@@ -848,6 +865,11 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
         return true;
     }
     let held = self.val(value.name);
+    if shape.class == Class::Aggregate and shape.size == 16 and is_vector_type(module, value.type_name) {
+        let reg = self.vector_reg(var mem_r, module, value) orelse return false;
+        self.emit_packed_store(var mem_r, reg, base, offset, 16);
+        return true;
+    }
     if is_word(shape) {
         let reg = self.reg(var mem_r, module, value) orelse return false;
         self.store(var mem_r, reg, base, offset, shape.size);
@@ -883,6 +905,9 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
 
 fn (var self: Selector) load_value(var mem_r: mem::Region, module: ir::Module, type_name: ir::Name, base: i64, offset: i64, copy: bool) -> ?Val {
     let shape = self.shapes.of(module, type_name);
+    if copy and shape.class == Class::Aggregate and shape.size == 16 and is_vector_type(module, type_name) {
+        return vector_val(self.emit_packed_load(var mem_r, base, offset, 16));
+    }
     match shape.class {
         Void => return no_val(),
         Scalar => {
@@ -1272,6 +1297,11 @@ fn (var self: Selector) reverse_postorder(var mem_r: mem::Region, module: ir::Mo
 
 fn (var self: Selector) bind_phi(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, mir: i64) -> ?diagnostic::Diagnostic {
     let shape = self.shapes.of(module, node.result.type_name);
+    if shape.class == Class::Aggregate and shape.size == 16 and is_vector_type(module, node.result.type_name) {
+        let reg = self.func.new_vector(var mem_r);
+        self.set_val(var mem_r, node.result.name, vector_val(reg));
+        return null;
+    }
     match shape.class {
         Void => {
             self.set_val(var mem_r, node.result.name, no_val());
@@ -1571,6 +1601,11 @@ fn (var self: Selector) push_words(var mem_r: mem::Region, module: ir::Module, v
 }
 
 fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Module, held: Val, type_name: ir::Name, var words: array::Array<i64>) -> bool {
+    if held.kind == ValKind::Vector {
+        let address = self.vector_slot(var mem_r, held.reg);
+        words.push(var mem_r, address);
+        return true;
+    }
     let shape = self.shapes.of(module, type_name);
     match shape.class {
         Void => return true,
@@ -1815,6 +1850,15 @@ fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, module: ir:
         words.push(var mem_r, held.reg);
         words.push(var mem_r, held.reg2);
         words.push(var mem_r, held.reg3);
+        return true;
+    }
+    if held.kind == ValKind::Vector {
+        let address = self.vector_slot(var mem_r, held.reg);
+        for 0..agg_words |w| {
+            let reg = self.func.new_vreg();
+            self.load(var mem_r, reg, address, w * 8, 8, false);
+            words.push(var mem_r, reg);
+        }
         return true;
     }
     if held.kind != ValKind::Agg and !(held.kind == ValKind::Reg and module.names.starts_with(arg_type, "&")) {
