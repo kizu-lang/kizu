@@ -1,0 +1,280 @@
+import std::array;
+import std::mem;
+import std::simd;
+import std::testing;
+
+fn scalar_lookup_nibble_16(table: []u8, idx: []u8, lane: i64) -> u8 {
+    return table[cast<i64>(idx[lane] & 15)];
+}
+
+fn scalar_lookup_nibble_32(table: []u8, idx: []u8, lane: i64) -> u8 {
+    let base = if lane >= 16 { 16 } else { 0 };
+    return table[base + cast<i64>(idx[lane] & 15)];
+}
+
+fn scan_u8x32_128b(buf: []u8, needle: u8) -> i64 {
+    let n = mem::len(buf);
+    let vn = simd::splat_u8x32(needle);
+    let limit = n - 128;
+    var hits: i64 = 0;
+    var i: i64 = 0;
+    while i <= limit {
+        let a = simd::load_u8x32(buf, i);
+        let b = simd::load_u8x32(buf, i + 32);
+        let c = simd::load_u8x32(buf, i + 64);
+        let d = simd::load_u8x32(buf, i + 96);
+        let m = simd::bitmask_u8x32(
+            simd::eq_u8x32(a, vn) |
+            simd::eq_u8x32(b, vn) |
+            simd::eq_u8x32(c, vn) |
+            simd::eq_u8x32(d, vn)
+        );
+        if m != 0 {
+            hits = hits + 1;
+        }
+        i = i + 128;
+    }
+    return hits;
+}
+
+fn teddy_u8x32_128b(buf: []u8, lo_tbl: u8x16, hi_tbl: u8x16) -> i64 {
+    let lo_mask = simd::broadcast_u8x16_to_u8x32(lo_tbl);
+    let hi_mask = simd::broadcast_u8x16_to_u8x32(hi_tbl);
+    let low_nib = simd::splat_u8x32(15);
+    let zero = simd::splat_u8x32(0);
+    let n = mem::len(buf);
+    let limit = n - 128;
+    var hits: i64 = 0;
+    var i: i64 = 0;
+    while i <= limit {
+        let v0 = simd::load_u8x32(buf, i);
+        let v1 = simd::load_u8x32(buf, i + 32);
+        let v2 = simd::load_u8x32(buf, i + 64);
+        let v3 = simd::load_u8x32(buf, i + 96);
+        let c0 = simd::lookup_nibble_u8x32(lo_mask, v0 & low_nib) & simd::lookup_nibble_u8x32(hi_mask, simd::shr4_u8x32(v0));
+        let c1 = simd::lookup_nibble_u8x32(lo_mask, v1 & low_nib) & simd::lookup_nibble_u8x32(hi_mask, simd::shr4_u8x32(v1));
+        let c2 = simd::lookup_nibble_u8x32(lo_mask, v2 & low_nib) & simd::lookup_nibble_u8x32(hi_mask, simd::shr4_u8x32(v2));
+        let c3 = simd::lookup_nibble_u8x32(lo_mask, v3 & low_nib) & simd::lookup_nibble_u8x32(hi_mask, simd::shr4_u8x32(v3));
+        let any = c0 | c1 | c2 | c3;
+        let nz = ~simd::bitmask_u8x32(simd::eq_u8x32(any, zero));
+        if nz != 0 {
+            hits = hits + 1;
+        }
+        i = i + 128;
+    }
+    return hits;
+}
+
+fn wide_mix(a: u8x32, b: u8x32) -> u8x32 {
+    return (a ^ b) | (a & simd::splat_u8x32(0x0f));
+}
+
+struct WidePair {
+    first: u8x32,
+    second: i8x32,
+}
+
+fn wide_phi_cycle(seed: u8x32, step: u8x32, rounds: i64) -> u8x32 {
+    var cur = seed;
+    for 0..rounds |i| {
+        if (i & 1) == 0 {
+            cur = cur ^ step;
+        } else {
+            cur = cur + step;
+        }
+    }
+    return cur;
+}
+
+test "u8x32 and i8x32 load store splat eq bitwise and bitmask cover all 32 lanes" {
+    let allocator = mem::page_allocator();
+    var data = array::new_alloc<u8>(allocator);
+    defer data.deinit(allocator);
+    for 0..48 |_i| {
+        try data.push_alloc(allocator, 0);
+    }
+    let bytes = data.as_mut_slice();
+    for 0..32 |lane| {
+        for 0..8 |sample| {
+            let value = cast<u8>((sample * 37 + lane * 13) & 255);
+            bytes[lane] = value;
+            let v = simd::load_u8x32(bytes, 0);
+            let expected = cast<u32>(value >> 7) << cast<u32>(lane);
+            testing::expect_equal<u32>(expected, simd::bitmask_u8x32(v));
+            testing::expect_equal<u32>(expected, simd::bitmask_i8x32(simd::i8x32_from_u8x32(v)));
+            testing::expect_equal<u32>(0xffffffff, simd::bitmask_u8x32(simd::eq_u8x32(v, v)));
+            let eq = simd::eq_u8x32(v, simd::splat_u8x32(value));
+            let expected_eq = if value == 0 { cast<u32>(0xffffffff) } else { cast<u32>(1) << cast<u32>(lane) };
+            testing::expect_equal<u32>(expected_eq, simd::bitmask_u8x32(eq));
+            let eq_i = simd::eq_i8x32(simd::i8x32_from_u8x32(v), simd::splat_i8x32(cast<i8>(value)));
+            testing::expect_equal<u32>(expected_eq, simd::bitmask_u8x32(eq_i));
+            simd::store_u8x32(var bytes, 0, eq);
+            for 0..32 |i| {
+                testing::expect_equal<u8>(if value == 0 or i == lane { 255 } else { 0 }, bytes[i]);
+                bytes[i] = 0;
+            }
+        }
+    }
+    for 0..16 |unaligned| {
+        for 0..48 |k| {
+            bytes[k] = cast<u8>((k * 19 + 5) & 255);
+        }
+        let v = simd::load_u8x32(bytes, unaligned);
+        let iv = simd::load_i8x32_from_u8(bytes, unaligned);
+        testing::expect_equal<u32>(simd::bitmask_u8x32(v), simd::bitmask_i8x32(iv));
+        var out = [32]u8{};
+        let out_view = out.as_mut_bytes();
+        simd::store_u8x32(var out_view, 0, simd::u8x32_from_i8x32(iv));
+        for 0..32 |i| {
+            testing::expect_equal<u8>(bytes[unaligned + i], out_view[i]);
+        }
+    }
+    let all_hi = simd::splat_u8x32(0x80);
+    testing::expect_equal<u32>(0xffffffff, simd::bitmask_u8x32(all_hi));
+    testing::expect_equal<u32>(0, simd::bitmask_u8x32(~all_hi));
+    var signed_buf = [32]i8{};
+    let signed_slice = signed_buf.as_mut_slice();
+    simd::store_i8x32(var signed_slice, 0, simd::splat_i8x32(-1));
+    let loaded_i = simd::load_i8x32(signed_slice, 0);
+    testing::expect_equal<u32>(0xffffffff, simd::bitmask_i8x32(loaded_i));
+}
+
+test "shr4_u8x16 and shr4_u8x32 extract exact high nibbles for all 256 byte values" {
+    var src = [256]u8{};
+    let src_view = src.as_mut_bytes();
+    for 0..256 |i| {
+        src_view[i] = cast<u8>(i);
+    }
+    var out16 = [16]u8{};
+    let out16_view = out16.as_mut_bytes();
+    var off: i64 = 0;
+    while off < 256 {
+        let v16 = simd::load_u8x16(src_view, off);
+        simd::store_u8x16(var out16_view, 0, simd::shr4_u8x16(v16));
+        for 0..16 |lane| {
+            testing::expect_equal<u8>(cast<u8>((off + lane) >> 4), out16_view[lane]);
+        }
+        off = off + 16;
+    }
+    var out32 = [32]u8{};
+    let out32_view = out32.as_mut_bytes();
+    off = 0;
+    while off < 256 {
+        let v32 = simd::load_u8x32(src_view, off);
+        simd::store_u8x32(var out32_view, 0, simd::shr4_u8x32(v32));
+        for 0..32 |lane| {
+            testing::expect_equal<u8>(cast<u8>((off + lane) >> 4), out32_view[lane]);
+        }
+        off = off + 32;
+    }
+}
+
+test "lookup_nibble_u8x16 and lookup_nibble_u8x32 mask high bits identically across all 256 bytes" {
+    let t0 = u8x16 { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01 };
+    let t1 = u8x16 { 0xf0, 0xe1, 0xd2, 0xc3, 0xb4, 0xa5, 0x96, 0x87, 0x78, 0x69, 0x5a, 0x4b, 0x3c, 0x2d, 0x1e, 0x0f };
+    var t0_buf = [16]u8{};
+    let t0_view = t0_buf.as_mut_bytes();
+    simd::store_u8x16(var t0_view, 0, t0);
+    let t_both = simd::splat_lo_hi_u8x32(t0, t1);
+    var tb_buf = [32]u8{};
+    let tb_view = tb_buf.as_mut_bytes();
+    simd::store_u8x32(var tb_view, 0, t_both);
+    let t_bcast = simd::broadcast_u8x16_to_u8x32(t0);
+    var bc_buf = [32]u8{};
+    let bc_view = bc_buf.as_mut_bytes();
+    simd::store_u8x32(var bc_view, 0, t_bcast);
+    for 0..16 |i| {
+        testing::expect_equal<u8>(t0_view[i], bc_view[i]);
+        testing::expect_equal<u8>(t0_view[i], bc_view[i + 16]);
+    }
+    var src = [256]u8{};
+    let src_view = src.as_mut_bytes();
+    for 0..256 |i| {
+        src_view[i] = cast<u8>(i);
+    }
+    var out16 = [16]u8{};
+    let out16_view = out16.as_mut_bytes();
+    var out16_masked = [16]u8{};
+    let out16_masked_view = out16_masked.as_mut_bytes();
+    var off: i64 = 0;
+    while off < 256 {
+        let idx = simd::load_u8x16(src_view, off);
+        let raw = simd::lookup_nibble_u8x16(t0, idx);
+        let pre = simd::lookup_nibble_u8x16(t0, idx & simd::splat_u8x16(15));
+        simd::store_u8x16(var out16_view, 0, raw);
+        simd::store_u8x16(var out16_masked_view, 0, pre);
+        for 0..16 |lane| {
+            let expected = scalar_lookup_nibble_16(t0_view, src_view[off..off + 16], lane);
+            testing::expect_equal<u8>(expected, out16_view[lane]);
+            testing::expect_equal<u8>(expected, out16_masked_view[lane]);
+        }
+        off = off + 16;
+    }
+    var out32 = [32]u8{};
+    let out32_view = out32.as_mut_bytes();
+    var out32_masked = [32]u8{};
+    let out32_masked_view = out32_masked.as_mut_bytes();
+    off = 0;
+    while off < 256 {
+        let idx = simd::load_u8x32(src_view, off);
+        let raw = simd::lookup_nibble_u8x32(t_both, idx);
+        let pre = simd::lookup_nibble_u8x32(t_both, idx & simd::splat_u8x32(15));
+        simd::store_u8x32(var out32_view, 0, raw);
+        simd::store_u8x32(var out32_masked_view, 0, pre);
+        for 0..32 |lane| {
+            let expected = scalar_lookup_nibble_32(tb_view, src_view[off..off + 32], lane);
+            testing::expect_equal<u8>(expected, out32_view[lane]);
+            testing::expect_equal<u8>(expected, out32_masked_view[lane]);
+        }
+        off = off + 32;
+    }
+}
+
+test "u8x32 scans Teddy loops phi cycles calls structs and spills work cleanly" {
+    var hay = [512]u8{};
+    let view = hay.as_mut_bytes();
+    for 0..512 |i| {
+        view[i] = cast<u8>(0x20);
+    }
+    view[73] = 0x5a;
+    view[311] = 0x5a;
+    testing::expect_equal<i64>(2, scan_u8x32_128b(view, 0x5a));
+    var lo_arr = [16]u8{};
+    var hi_arr = [16]u8{};
+    let lo_slice = lo_arr.as_mut_bytes();
+    let hi_slice = hi_arr.as_mut_bytes();
+    lo_slice[0x0a] = 1;
+    hi_slice[0x05] = 1;
+    let lo_tbl = simd::load_u8x16(lo_slice, 0);
+    let hi_tbl = simd::load_u8x16(hi_slice, 0);
+    testing::expect_equal<i64>(2, teddy_u8x32_128b(view, lo_tbl, hi_tbl));
+    let p = WidePair {
+        first: wide_phi_cycle(simd::splat_u8x32(0x13), simd::splat_u8x32(0x25), 7),
+        second: simd::i8x32_from_u8x32(wide_mix(simd::splat_u8x32(0x90), simd::splat_u8x32(0x0f)))
+    };
+    let s0 = simd::load_u8x32(view, 0);
+    let s1 = simd::load_u8x32(view, 32);
+    let s2 = simd::load_u8x32(view, 64);
+    let s3 = simd::load_u8x32(view, 96);
+    let s4 = simd::load_u8x32(view, 128);
+    let s5 = simd::load_u8x32(view, 160);
+    let s6 = simd::load_u8x32(view, 192);
+    let s7 = simd::load_u8x32(view, 224);
+    let s8 = simd::load_u8x32(view, 256);
+    let s9 = simd::load_u8x32(view, 288);
+    let s10 = simd::load_u8x32(view, 320);
+    let s11 = simd::load_u8x32(view, 352);
+    let s12 = simd::load_u8x32(view, 384);
+    let s13 = simd::load_u8x32(view, 416);
+    let s14 = simd::load_u8x32(view, 448);
+    let s15 = simd::load_u8x32(view, 480);
+    let mixed = wide_mix(p.first, simd::u8x32_from_i8x32(p.second));
+    let combined = s0 ^ s1 ^ s2 ^ s3 ^ s4 ^ s5 ^ s6 ^ s7 ^ s8 ^ s9 ^ s10 ^ s11 ^ s12 ^ s13 ^ s14 ^ s15 ^ mixed;
+    let check_mask = simd::bitmask_u8x32(simd::eq_u8x32(combined, combined));
+    testing::expect_equal<u32>(0xffffffff, check_mask);
+    testing::expect_equal<i64>(2, scan_u8x32_128b(view, 0x5a));
+    let expected_byte: u8 = cast<u8>((((((((0x13 ^ 0x25) + 0x25) & 255) ^ 0x25) + 0x25) & 255) ^ 0x25) + 0x25) ^ 0x25;
+    testing::expect_equal<u8>(expected_byte, p.first[31]);
+    testing::expect_equal<u8>(expected_byte, p.first[0]);
+    testing::expect_equal<u32>(0xffffffff, simd::bitmask_i8x32(p.second));
+}

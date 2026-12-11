@@ -25,11 +25,38 @@ fn is_vector_type(module: ir::Module, type_name: ir::Name) -> bool {
     return typ::is_vector(bytes);
 }
 
-fn (var self: Selector) vector_reg(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
+fn vector_bytes_of(module: ir::Module, type_name: ir::Name) -> i64 {
+    let text = ir::name_text(module.names, type_name);
+    let bytes = text.as_bytes();
+    let size = typ::vector_bytes(bytes);
+    return if size == 32 { 32 } else { 16 };
+}
+
+fn (self: Selector) has_ymm() -> bool {
+    return is_x86(self.arch) and self.cpu == Cpu::X86_64V3;
+}
+
+struct VectorPairRegs {
+    lo: i64,
+    hi: i64,
+}
+
+fn (var self: Selector) vector_reg(var mem_r: mem::Region, module: ir::Module, value: ir::Value, vbytes: i64) -> ?i64 {
     let held = self.val(value.name);
     if held.kind == ValKind::Vector { return held.reg; }
     let address = self.addr(var mem_r, module, value) orelse return null;
-    return self.emit_packed_load(var mem_r, address, 0, 16);
+    return self.emit_packed_load(var mem_r, address, 0, vbytes);
+}
+
+fn (var self: Selector) vector_pair(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?VectorPairRegs {
+    let held = self.val(value.name);
+    if held.kind == ValKind::VectorPair {
+        return VectorPairRegs { lo: held.reg, hi: held.reg2 };
+    }
+    let address = self.addr(var mem_r, module, value) orelse return null;
+    let lo = self.emit_packed_load(var mem_r, address, 0, 16);
+    let hi = self.emit_packed_load(var mem_r, address, 16, 16);
+    return VectorPairRegs { lo: lo, hi: hi };
 }
 
 fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
@@ -62,6 +89,7 @@ fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Mo
     let first = node.args.get_or_panic(0);
     let first_held = self.val(first.name);
     var uniform = true;
+    var all_nibble = lane.shape.size == 1 and first_held.kind == ValKind::Const and first_held.imm >= 0 and first_held.imm <= 15;
     for 1..node.args.len() |index| {
         let arg = node.args.get_or_panic(index);
         let held = self.val(arg.name);
@@ -69,11 +97,28 @@ fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Mo
             !(first_held.kind == ValKind::Const and held.kind == ValKind::Const and first_held.imm == held.imm) {
             uniform = false;
         }
+        if !(lane.shape.size == 1 and held.kind == ValKind::Const and held.imm >= 0 and held.imm <= 15) {
+            all_nibble = false;
+        }
     }
+    let vbytes = vector_bytes_of(module, node.result.type_name);
     if uniform {
-        let source = self.reg(var mem_r, module, first) orelse return self.fail_op(var mem_r, module, node);
-        let reg = self.emit_packed_splat(var mem_r, source, lane.shape.size, 16);
-        self.set_val(var mem_r, node.result.name, vector_val(reg));
+        let splat_bytes = if vbytes == 32 and !self.has_ymm() { 16 } else { vbytes };
+        let reg = if first_held.kind == ValKind::Const {
+            self.entry_packed_splat(var mem_r, first_held.imm, lane.shape.size, splat_bytes)
+        } else {
+            let source = self.reg(var mem_r, module, first) orelse return self.fail_op(var mem_r, module, node);
+            self.emit_packed_splat(var mem_r, source, lane.shape.size, splat_bytes)
+        };
+        if vbytes == 32 and !self.has_ymm() {
+            var res = vector_pair_val(reg, reg);
+            res.nibble = all_nibble;
+            self.set_val(var mem_r, node.result.name, res);
+            return null;
+        }
+        var res = vector_val(reg);
+        res.nibble = all_nibble;
+        self.set_val(var mem_r, node.result.name, res);
         return null;
     }
     let shape = self.shapes.of(module, node.result.type_name);
@@ -85,8 +130,18 @@ fn (var self: Selector) select_vector_new(var mem_r: mem::Region, module: ir::Mo
         }
         index = index + 1;
     }
-    let reg = self.emit_packed_load(var mem_r, address, 0, 16);
-    self.set_val(var mem_r, node.result.name, vector_val(reg));
+    if vbytes == 32 and !self.has_ymm() {
+        let lo = self.emit_packed_load(var mem_r, address, 0, 16);
+        let hi = self.emit_packed_load(var mem_r, address, 16, 16);
+        var res = vector_pair_val(lo, hi);
+        res.nibble = all_nibble;
+        self.set_val(var mem_r, node.result.name, res);
+        return null;
+    }
+    let reg = self.emit_packed_load(var mem_r, address, 0, vbytes);
+    var res = vector_val(reg);
+    res.nibble = all_nibble;
+    self.set_val(var mem_r, node.result.name, res);
     return null;
 }
 
@@ -227,7 +282,7 @@ fn (var self: Selector) select_vector_binary(var mem_r: mem::Region, module: ir:
     }
     let result = self.shapes.of(module, node.result.type_name);
     let size = lane.shape.size;
-    if !float and (result.size == 16 or (result.size == 32 and self.cpu == Cpu::X86_64V3 and is_x86(self.arch))) and op != MOp::Mul {
+    if !float and (result.size == 16 or result.size == 32) and op != MOp::Mul {
         var pkind = packed_add();
         if op == MOp::Sub {
             pkind = packed_sub();
@@ -238,12 +293,27 @@ fn (var self: Selector) select_vector_binary(var mem_r: mem::Region, module: ir:
         } else if op == MOp::Eor {
             pkind = packed_xor();
         }
+        let nibble = op == MOp::And and size == 1 and (self.val(left.name).nibble or self.val(right.name).nibble);
+        if result.size == 32 and !self.has_ymm() {
+            let a = self.vector_pair(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+            let b = self.vector_pair(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+            let d_lo = self.func.new_vector(var mem_r);
+            let d_hi = self.func.new_vector(var mem_r);
+            self.emit_packed_ibin(var mem_r, pkind, size, 16, d_lo, a.lo, b.lo);
+            self.emit_packed_ibin(var mem_r, pkind, size, 16, d_hi, a.hi, b.hi);
+            var res = vector_pair_val(d_lo, d_hi);
+            res.nibble = nibble;
+            self.set_val(var mem_r, node.result.name, res);
+            return null;
+        }
         let vbytes = result.size;
-        let va = self.vector_reg(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
-        let vb = self.vector_reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+        let va = self.vector_reg(var mem_r, module, left, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let vb = self.vector_reg(var mem_r, module, right, vbytes) orelse return self.fail_op(var mem_r, module, node);
         let vd = self.new_ivec_reg(var mem_r, vbytes);
         self.emit_packed_ibin(var mem_r, pkind, size, vbytes, vd, va, vb);
-        self.set_val(var mem_r, node.result.name, vector_val(vd));
+        var res = vector_val(vd);
+        res.nibble = nibble;
+        self.set_val(var mem_r, node.result.name, res);
         return null;
     }
     let lhs = self.addr(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
@@ -280,8 +350,27 @@ fn (var self: Selector) select_vector_unary(var mem_r: mem::Region, module: ir::
     if is_not and lane.shape.class == Class::Float {
         return self.fail_op(var mem_r, module, node);
     }
-    let base = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let result = self.shapes.of(module, node.result.type_name);
+    if is_not and (result.size == 16 or result.size == 32) {
+        if result.size == 32 and !self.has_ymm() {
+            let pair = self.vector_pair(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+            let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, 16);
+            let d_lo = self.func.new_vector(var mem_r);
+            let d_hi = self.func.new_vector(var mem_r);
+            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d_lo, pair.lo, ones);
+            self.emit_packed_ibin(var mem_r, packed_xor(), 1, 16, d_hi, pair.hi, ones);
+            self.set_val(var mem_r, node.result.name, vector_pair_val(d_lo, d_hi));
+            return null;
+        }
+        let vbytes = result.size;
+        let src = self.vector_reg(var mem_r, module, source, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let ones = self.entry_packed_splat(var mem_r, 0 - 1, 1, vbytes);
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_xor(), 1, vbytes, dst, src, ones);
+        self.set_val(var mem_r, node.result.name, vector_val(dst));
+        return null;
+    }
+    let base = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let address = self.new_slot(var mem_r, result);
     let size = lane.shape.size;
     var index = 0;
@@ -350,7 +439,14 @@ fn (var self: Selector) select_vector_load(var mem_r: mem::Region, module: ir::M
     let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let address = self.element_addr(var mem_r, module, regs.reg, offset_arg, lane.shape.size) orelse
         return self.fail_op(var mem_r, module, node);
-    let reg = self.emit_packed_load(var mem_r, address, 0, 16);
+    let vbytes = vector_bytes_of(module, node.result.type_name);
+    if vbytes == 32 and !self.has_ymm() {
+        let lo = self.emit_packed_load(var mem_r, address, 0, 16);
+        let hi = self.emit_packed_load(var mem_r, address, 16, 16);
+        self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
+        return null;
+    }
+    let reg = self.emit_packed_load(var mem_r, address, 0, vbytes);
     self.set_val(var mem_r, node.result.name, vector_val(reg));
     return null;
 }
@@ -363,9 +459,148 @@ fn (var self: Selector) select_vector_store(var mem_r: mem::Region, module: ir::
     let regs = self.slice_regs(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let dst = self.element_addr(var mem_r, module, regs.reg, offset_arg, lane.shape.size) orelse
         return self.fail_op(var mem_r, module, node);
-    let src = self.vector_reg(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
-    self.emit_packed_store(var mem_r, src, dst, 0, 16);
+    let vbytes = vector_bytes_of(module, value.type_name);
+    if vbytes == 32 and !self.has_ymm() {
+        let pair = self.vector_pair(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
+        self.emit_packed_store(var mem_r, pair.lo, dst, 0, 16);
+        self.emit_packed_store(var mem_r, pair.hi, dst, 16, 16);
+        self.set_val(var mem_r, node.result.name, no_val());
+        return null;
+    }
+    let src = self.vector_reg(var mem_r, module, value, vbytes) orelse return self.fail_op(var mem_r, module, node);
+    self.emit_packed_store(var mem_r, src, dst, 0, vbytes);
     self.set_val(var mem_r, node.result.name, no_val());
+    return null;
+}
+
+fn (var self: Selector) emit_packed_shr4_reg(var mem_r: mem::Region, src: i64, vbytes: i64, mask: i64) -> i64 {
+    if !is_x86(self.arch) {
+        let dst = self.func.new_vector(var mem_r);
+        var sh = blank(MOp::PackedIShift);
+        sh.rd = dst;
+        sh.rn = src;
+        sh.width = 1;
+        sh.disp = 1;
+        sh.imm = 4;
+        self.inst(var mem_r, sh);
+        return dst;
+    }
+    let shifted = self.new_ivec_reg(var mem_r, vbytes);
+    var sh = blank(MOp::PackedIShift);
+    sh.rd = shifted;
+    sh.rn = src;
+    sh.width = 2;
+    sh.disp = 1;
+    sh.imm = 4;
+    if vbytes == 32 {
+        sh.vec = 32;
+    }
+    self.inst(var mem_r, sh);
+    let dst = self.new_ivec_reg(var mem_r, vbytes);
+    self.emit_packed_ibin(var mem_r, packed_and(), 1, vbytes, dst, shifted, mask);
+    return dst;
+}
+
+fn (var self: Selector) select_vector_shr4(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if node.args.len() != 1 {
+        return self.fail_op(var mem_r, module, node);
+    }
+    let source = node.args.get_or_panic(0);
+    let vbytes = vector_bytes_of(module, node.result.type_name);
+    var mask = reg_none();
+    if is_x86(self.arch) {
+        mask = self.entry_packed_splat(var mem_r, 15, 1, if vbytes == 32 and self.has_ymm() { 32 } else { 16 });
+    }
+    if vbytes == 32 and !self.has_ymm() {
+        let pair = self.vector_pair(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+        let lo = self.emit_packed_shr4_reg(var mem_r, pair.lo, 16, mask);
+        let hi = self.emit_packed_shr4_reg(var mem_r, pair.hi, 16, mask);
+        var res = vector_pair_val(lo, hi);
+        res.nibble = true;
+        self.set_val(var mem_r, node.result.name, res);
+        return null;
+    }
+    let src = self.vector_reg(var mem_r, module, source, vbytes) orelse return self.fail_op(var mem_r, module, node);
+    let dst = self.emit_packed_shr4_reg(var mem_r, src, vbytes, mask);
+    var res = vector_val(dst);
+    res.nibble = true;
+    self.set_val(var mem_r, node.result.name, res);
+    return null;
+}
+
+fn (var self: Selector) emit_packed_shuffle_nibble(var mem_r: mem::Region, tbl: i64, idx: i64, vbytes: i64, mask: i64) -> i64 {
+    var use_idx = idx;
+    if mask != reg_none() {
+        use_idx = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_and(), 1, vbytes, use_idx, idx, mask);
+    }
+    let dst = self.new_ivec_reg(var mem_r, vbytes);
+    var shuf = blank(MOp::PackedShuffleB);
+    shuf.rd = dst;
+    shuf.rn = tbl;
+    shuf.rm = use_idx;
+    if vbytes == 32 {
+        shuf.vec = 32;
+    }
+    self.inst(var mem_r, shuf);
+    return dst;
+}
+
+fn (var self: Selector) select_vector_lookup_nibble(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if node.args.len() != 2 {
+        return self.fail_op(var mem_r, module, node);
+    }
+    let tbl_arg = node.args.get_or_panic(0);
+    let idx_arg = node.args.get_or_panic(1);
+    let vbytes = vector_bytes_of(module, node.result.type_name);
+    if is_x86(self.arch) and !self.has_ymm() {
+        let tbl = self.addr(var mem_r, module, tbl_arg) orelse return self.fail_op(var mem_r, module, node);
+        let idx = self.addr(var mem_r, module, idx_arg) orelse return self.fail_op(var mem_r, module, node);
+        let result = self.shapes.of(module, node.result.type_name);
+        let slot = self.new_slot(var mem_r, result);
+        let mask15 = self.imm_reg(var mem_r, 15);
+        for 0..vbytes |lane| {
+            let k = self.func.new_vreg();
+            self.load(var mem_r, k, idx, lane, 1, false);
+            let nib = self.func.new_vreg();
+            self.op3(var mem_r, MOp::And, nib, k, mask15);
+            let val = self.func.new_vreg();
+            var ld = blank(MOp::LoadIdx);
+            ld.rd = val;
+            ld.rn = tbl;
+            ld.rm = nib;
+            ld.imm = if lane >= 16 { 16 } else { 0 };
+            ld.width = 1;
+            ld.signed = false;
+            self.inst(var mem_r, ld);
+            self.store(var mem_r, val, slot, lane, 1);
+        }
+        if vbytes == 32 {
+            let lo = self.emit_packed_load(var mem_r, slot, 0, 16);
+            let hi = self.emit_packed_load(var mem_r, slot, 16, 16);
+            self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
+            return null;
+        }
+        let reg = self.emit_packed_load(var mem_r, slot, 0, 16);
+        self.set_val(var mem_r, node.result.name, vector_val(reg));
+        return null;
+    }
+    var mask = reg_none();
+    if !self.val(idx_arg.name).nibble {
+        mask = self.entry_packed_splat(var mem_r, 15, 1, if vbytes == 32 and self.has_ymm() { 32 } else { 16 });
+    }
+    if vbytes == 32 and !self.has_ymm() {
+        let tbl = self.vector_pair(var mem_r, module, tbl_arg) orelse return self.fail_op(var mem_r, module, node);
+        let idx = self.vector_pair(var mem_r, module, idx_arg) orelse return self.fail_op(var mem_r, module, node);
+        let lo = self.emit_packed_shuffle_nibble(var mem_r, tbl.lo, idx.lo, 16, mask);
+        let hi = self.emit_packed_shuffle_nibble(var mem_r, tbl.hi, idx.hi, 16, mask);
+        self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
+        return null;
+    }
+    let tbl = self.vector_reg(var mem_r, module, tbl_arg, vbytes) orelse return self.fail_op(var mem_r, module, node);
+    let idx = self.vector_reg(var mem_r, module, idx_arg, vbytes) orelse return self.fail_op(var mem_r, module, node);
+    let dst = self.emit_packed_shuffle_nibble(var mem_r, tbl, idx, vbytes, mask);
+    self.set_val(var mem_r, node.result.name, vector_val(dst));
     return null;
 }
 
@@ -445,8 +680,36 @@ fn (var self: Selector) select_vector_sdot(var mem_r: mem::Region, module: ir::M
 fn (var self: Selector) select_vector_convert(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
     if (module.names.is(source.type_name, "u8x16") and module.names.is(node.result.type_name, "i8x16")) or
-        (module.names.is(source.type_name, "i8x16") and module.names.is(node.result.type_name, "u8x16")) {
+        (module.names.is(source.type_name, "i8x16") and module.names.is(node.result.type_name, "u8x16")) or
+        (module.names.is(source.type_name, "u8x32") and module.names.is(node.result.type_name, "i8x32")) or
+        (module.names.is(source.type_name, "i8x32") and module.names.is(node.result.type_name, "u8x32")) {
         self.set_val(var mem_r, node.result.name, self.val(source.name));
+        return null;
+    }
+    if module.names.is(source.type_name, "u8x16") and module.names.is(node.result.type_name, "u8x32") {
+        let lo = self.vector_reg(var mem_r, module, source, 16) orelse return self.fail_op(var mem_r, module, node);
+        var hi = lo;
+        var nibble = self.val(source.name).nibble;
+        if node.args.len() == 2 {
+            let hi_arg = node.args.get_or_panic(1);
+            hi = self.vector_reg(var mem_r, module, hi_arg, 16) orelse return self.fail_op(var mem_r, module, node);
+            nibble = nibble and self.val(hi_arg.name).nibble;
+        }
+        if self.has_ymm() {
+            let dst = self.func.new_ymm(var mem_r);
+            var concat = blank(MOp::PackedConcat128);
+            concat.rd = dst;
+            concat.rn = lo;
+            concat.rm = hi;
+            self.inst(var mem_r, concat);
+            var res = vector_val(dst);
+            res.nibble = nibble;
+            self.set_val(var mem_r, node.result.name, res);
+            return null;
+        }
+        var res = vector_pair_val(lo, hi);
+        res.nibble = nibble;
+        self.set_val(var mem_r, node.result.name, res);
         return null;
     }
     let src = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
