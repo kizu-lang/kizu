@@ -38,10 +38,21 @@ fn (var self: Selector) select_vector_compare(var mem_r: mem::Region, module: ir
     let right = node.args.get_or_panic(1);
     let lane = vector_lane(module, left.type_name) orelse return self.fail_op(var mem_r, module, node);
     if lane.shape.class != Class::Float and module.names.is(node.operand, "==") and lane.shape.size <= 4 {
-        let a = self.vector_reg(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
-        let b = self.vector_reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
-        let dst = self.func.new_vector(var mem_r);
-        self.emit_packed_ibin(var mem_r, packed_cmpeq(), lane.shape.size, 16, dst, a, b);
+        let vbytes = vector_bytes_of(module, left.type_name);
+        if vbytes == 32 and !self.has_ymm() {
+            let a = self.vector_pair(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
+            let b = self.vector_pair(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+            let d_lo = self.func.new_vector(var mem_r);
+            let d_hi = self.func.new_vector(var mem_r);
+            self.emit_packed_ibin(var mem_r, packed_cmpeq(), lane.shape.size, 16, d_lo, a.lo, b.lo);
+            self.emit_packed_ibin(var mem_r, packed_cmpeq(), lane.shape.size, 16, d_hi, a.hi, b.hi);
+            self.set_val(var mem_r, node.result.name, vector_pair_val(d_lo, d_hi));
+            return null;
+        }
+        let a = self.vector_reg(var mem_r, module, left, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let b = self.vector_reg(var mem_r, module, right, vbytes) orelse return self.fail_op(var mem_r, module, node);
+        let dst = self.new_ivec_reg(var mem_r, vbytes);
+        self.emit_packed_ibin(var mem_r, packed_cmpeq(), lane.shape.size, vbytes, dst, a, b);
         self.set_val(var mem_r, node.result.name, vector_val(dst));
         return null;
     }
@@ -165,15 +176,42 @@ fn (var self: Selector) select_vector_bitmask(var mem_r: mem::Region, module: ir
     let source = node.args.get_or_panic(0);
     let lane = vector_lane(module, source.type_name) orelse return self.fail_op(var mem_r, module, node);
     if lane.shape.size != 1 { return self.fail_op(var mem_r, module, node); }
-    let src = self.vector_reg(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+    let vbytes = vector_bytes_of(module, source.type_name);
+    if vbytes == 32 and !self.has_ymm() {
+        let pair = self.vector_pair(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+        var weights_vec = reg_none();
+        if !is_x86(self.arch) {
+            weights_vec = self.entry_packed_splat(var mem_r, cast<i64>(0x8040201008040201), 8, 16);
+        }
+        let lo_mask = self.func.new_vreg();
+        var lo_inst = blank(MOp::PackedBitmask);
+        lo_inst.rd = lo_mask;
+        lo_inst.rn = pair.lo;
+        lo_inst.rm = weights_vec;
+        lo_inst.width = 16;
+        self.inst(var mem_r, lo_inst);
+        let hi_mask = self.func.new_vreg();
+        var hi_inst = blank(MOp::PackedBitmask);
+        hi_inst.rd = hi_mask;
+        hi_inst.rn = pair.hi;
+        hi_inst.rm = weights_vec;
+        hi_inst.width = 16;
+        self.inst(var mem_r, hi_inst);
+        let hi_shifted = self.func.new_vreg();
+        self.op_imm(var mem_r, MOp::LslImm, hi_shifted, hi_mask, 16);
+        let dst = self.func.new_vreg();
+        self.op3(var mem_r, MOp::Orr, dst, lo_mask, hi_shifted);
+        self.set_val(var mem_r, node.result.name, reg_val(dst));
+        return null;
+    }
+    let src = self.vector_reg(var mem_r, module, source, vbytes) orelse return self.fail_op(var mem_r, module, node);
     let dst = self.func.new_vreg();
     var inst = blank(MOp::PackedBitmask);
     inst.rd = dst;
     inst.rn = src;
-    inst.width = 16;
+    inst.width = vbytes;
     if !is_x86(self.arch) {
-        let weights = self.imm_reg(var mem_r, cast<i64>(0x8040201008040201));
-        inst.rm = self.emit_packed_splat(var mem_r, weights, 8, 16);
+        inst.rm = self.entry_packed_splat(var mem_r, cast<i64>(0x8040201008040201), 8, 16);
     }
     self.inst(var mem_r, inst);
     self.set_val(var mem_r, node.result.name, reg_val(dst));

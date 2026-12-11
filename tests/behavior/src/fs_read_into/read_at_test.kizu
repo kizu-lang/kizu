@@ -1,0 +1,196 @@
+import std::array;
+import std::crypto;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+
+error ReadAtTestError = fs::Error or mem::Error or crypto::Error or thread::Error;
+
+resource struct ReadAtShared {
+    file: fs::File,
+    ok_chunks: sync::AtomicU64,
+    bad_bytes: sync::AtomicU64,
+    file_size: i64,
+}
+
+fn (move self: ReadAtShared) deinit() -> void {
+    self.file.deinit();
+    return;
+}
+
+fn temporary_file_path(stdio: Io, allocator: Allocator) -> ReadAtTestError!string::String {
+    var path = try string::from_bytes_alloc(allocator, ".kizu-read-at");
+    errdefer path.deinit(allocator);
+    let random = try crypto::random_bytes_alloc(stdio, allocator, 12);
+    defer random.deinit(allocator);
+    let bytes = random.as_bytes();
+    for 0..12 |index| {
+        try path.append_byte_alloc(allocator, '-');
+        try fmt::append_u64_alloc(allocator, var path, cast<u64>(bytes[index]));
+    }
+    try path.append_bytes_alloc(allocator, ".bin");
+    return move path;
+}
+
+fn remove_temp_file(stdio: Io, path: []u8) -> void {
+    fs::remove_file(stdio, path) catch return;
+    return;
+}
+
+fn read_at_worker(shared: ReadAtShared, move worker_id: i64) -> void {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    var storage = array::new_alloc<u8>(allocator);
+    defer storage.deinit(allocator);
+    for 0..64 |round| {
+        let offset = (worker_id * 173 + round * 97) % (shared.file_size - 256);
+        let want = 1 + ((worker_id * 31 + round * 19) % 255);
+        storage.clear(allocator);
+        var fill_ok = true;
+        for 0..want |_i| {
+            if storage.push_alloc(allocator, 0) {} else |_| {
+                fill_ok = false;
+                break;
+            }
+        }
+        if !fill_ok {
+            let _ = shared.bad_bytes.fetch_add(1, sync::Ordering::Relaxed);
+            continue;
+        }
+        let part = storage.as_mut_slice();
+        if shared.file.read_at(stdio, cast<u64>(offset), var part) |got| {
+            if got != want {
+                let _ = shared.bad_bytes.fetch_add(1, sync::Ordering::Relaxed);
+                continue;
+            }
+            var mismatch = false;
+            for 0..got |k| {
+                let expected = cast<u8>(((offset + k) * 131 + 17) & 255);
+                if part[k] != expected {
+                    mismatch = true;
+                    break;
+                }
+            }
+            if mismatch {
+                let _ = shared.bad_bytes.fetch_add(1, sync::Ordering::Relaxed);
+            } else {
+                let _ = shared.ok_chunks.fetch_add(1, sync::Ordering::Relaxed);
+            }
+        } else |_| {
+            let _ = shared.bad_bytes.fetch_add(1, sync::Ordering::Relaxed);
+        }
+    }
+    return;
+}
+
+test "File.read_at reads arbitrary offsets without disturbing sequential cursor" {
+    let stdio = io::blocking();
+    var file = try fs::open(stdio, "examples/fixtures/config.txt");
+    defer file.deinit();
+
+    var head = [5]u8{};
+    let head_slice = head.as_mut_bytes();
+    let n0 = try file.read(stdio, var head_slice);
+    testing::expect_equal<i64>(5, n0);
+    testing::expect_equal<[]u8>("kizu ", head_slice);
+
+    var mid = [7]u8{};
+    let mid_slice = mid.as_mut_bytes();
+    let n1 = try file.read_at(stdio, 8, var mid_slice);
+    testing::expect_equal<i64>(7, n1);
+    testing::expect_equal<[]u8>("fixture", mid_slice);
+
+    var tail = [16]u8{};
+    let tail_slice = tail.as_mut_bytes();
+    let n2 = try file.read_at(stdio, 12, var tail_slice);
+    testing::expect_equal<i64>(4, n2);
+    testing::expect_equal<[]u8>("ure\n", tail_slice[0..4]);
+
+    var eof_buf = [8]u8{};
+    let eof_slice = eof_buf.as_mut_bytes();
+    testing::expect_equal<i64>(0, try file.read_at(stdio, 16, var eof_slice));
+    testing::expect_equal<i64>(0, try file.read_at(stdio, 1024, var eof_slice));
+
+    var empty_arr = array::new_alloc<u8>(mem::page_allocator());
+    defer empty_arr.deinit(mem::page_allocator());
+    let empty_slice = empty_arr.as_mut_slice();
+    testing::expect_equal<i64>(0, try file.read_at(stdio, 0, var empty_slice));
+
+    var next = [10]u8{};
+    let next_slice = next.as_mut_bytes();
+    let n3 = try file.read(stdio, var next_slice);
+    testing::expect_equal<i64>(10, n3);
+    testing::expect_equal<[]u8>("fs fixture", next_slice);
+
+    var fail_buf = [4]u8{};
+    let fail_slice = fail_buf.as_mut_bytes();
+    if file.read_at(testing::failing_io(), 0, var fail_slice) |_| {
+        testing::fail("expected failing Io error");
+    } else |err| {
+        testing::expect(err == fs::Error::IoFailing);
+    }
+}
+
+fn run_concurrent_read_at() -> ReadAtTestError!void {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    let path = try temporary_file_path(stdio, allocator);
+    defer path.deinit(allocator);
+    let path_bytes = path.as_bytes();
+    defer remove_temp_file(stdio, path_bytes);
+
+    let total: i64 = 16384;
+    var payload = [16384]u8{};
+    let payload_slice = payload.as_mut_bytes();
+    for 0..total |i| {
+        payload_slice[i] = cast<u8>((i * 131 + 17) & 255);
+    }
+    try fs::write_file(stdio, path_bytes, payload_slice);
+
+    let file = try fs::open(stdio, path_bytes);
+    var shared = ReadAtShared {
+        file: move file,
+        ok_chunks: sync::atomic_u64(0),
+        bad_bytes: sync::atomic_u64(0),
+        file_size: total
+    };
+    defer shared.deinit();
+
+    var before = [16]u8{};
+    let before_slice = before.as_mut_bytes();
+    testing::expect_equal<i64>(16, try shared.file.read(stdio, var before_slice));
+
+    {
+        var group = try thread::scope<ReadAtShared>(stdio, allocator, shared);
+        defer group.deinit(allocator);
+        for 0..8 |worker_id| {
+            match group.spawn<i64>(read_at_worker, worker_id) {
+                Started => {},
+                Failed(failure) => {
+                    let _ = failure.take_state();
+                    testing::fail("failed to spawn read_at worker");
+                },
+            }
+        }
+    }
+
+    testing::expect_equal<u64>(512, shared.ok_chunks.load(sync::Ordering::Acquire));
+    testing::expect_equal<u64>(0, shared.bad_bytes.load(sync::Ordering::Acquire));
+
+    var after = [16]u8{};
+    let after_slice = after.as_mut_bytes();
+    testing::expect_equal<i64>(16, try shared.file.read(stdio, var after_slice));
+    for 0..16 |k| {
+        testing::expect_equal<u8>(payload_slice[16 + k], after_slice[k]);
+    }
+    return;
+}
+
+test "File.read_at supports concurrent multi-threaded reads via thread::scope" {
+    try run_concurrent_read_at();
+}

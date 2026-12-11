@@ -439,6 +439,7 @@ def main():
             Path("lib/kizu/std/src/crypto/quic_test.kizu"),
             Path("examples/std_simd_lanes.kizu"),
             Path("examples/std_simd_bytes.kizu"),
+            Path("examples/std_simd_bytes256.kizu"),
             Path("examples/std_sync_atomics.kizu"),
         )
         for source in binary_sources:
