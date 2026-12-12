@@ -10,7 +10,7 @@ Kizu は、動作の明示性とメモリ安全性を重視したシステムプ
 
 [Language Tour](docs/tour.md) · [設計原則](docs/principles.md) · [English README](README.md)
 
-- **セルフホストコンパイラ。** Direct バックエンドが x86-64 と ARM64 の機械語を直接生成します。LLVM バックエンドや C コンパイラは不要です。Wasm32 をターゲットにでき、Metal と SPIR-V の GPU カーネルも生成できます。ネイティブビルドはプラットフォームのリンカを直接呼び出します。約 7〜9 MB のバイナリにコンパイラ、`fmt`、`lint`、pure-Kizu の `lsp`、`test` が入っています。圧縮した配布アーカイブは約 3 MB です。
+- **セルフホストコンパイラ。** Direct バックエンドが x86-64 と ARM64 の機械語を直接生成します。LLVM バックエンドや C コンパイラは不要です。Wasm32 をターゲットにでき、Metal と SPIR-V の GPU カーネルも生成できます。ネイティブビルドはプラットフォームのリンカを直接呼び出します。コンパイラ、`fmt`、`lint`、pure-Kizu の `lsp`、`test` が 1 つのバイナリに入っています。v0.35.0 では Darwin arm64 のバイナリは展開後で約 11 MB、4 プラットフォーム向けの圧縮アーカイブは 4.4〜4.9 MB です。各バージョンのアーカイブのサイズは [GitHub Releases](https://github.com/kizu-lang/kizu/releases) で確認できます。
 - **明示的な安全性。** MVS の引数は読み取り専用の借用（`x: T`）、変更可能な借用（`var x: T`）、所有権移動（`move x: T`）を明示します。制約付きの独自型、レキシカル freeze、`with` による射影、スコープ付きの `region`、線形な `resource` 型、型付きエラー共用体（`E!T`）、オプショナル（`?T`）を備えます。[コアの TLA+ モデル](spec/core/kizu_core_v1.tla)の健全性は TLC で検査します。
 - **高速なネイティブバイナリと上限付きキャッシュ。** 型付き SSA の最適化はオプトインです。ローカルのビルドキャッシュは内容でアドレス付けされ、容量に上限があります。[決定的ベンチマークの公開計測結果](https://kizu-lang.github.io/bench/)を参照してください。
 - **Kizu 製の標準ライブラリ。** `std::tls` は外部の暗号ライブラリに依存せず TLS 1.3 を実装します。既定で耐量子ハイブリッドグループ `X25519MLKEM768`（[RFC 10024](https://www.rfc-editor.org/info/rfc10024/)）を使い、同じハンドシェイクで `X25519` も提示するため、そちらが選ばれても 1 往復で確立できます。`std::crypto` は SHA-3/SHAKE、ML-KEM、ML-DSA、SHAKE ベースの SLH-DSA を備えます。`std::io` はゼロコピーの `Scanner` と、バッファ付きの `StdinReader`、`StdoutWriter` を提供します。`std::sync` は同期プリミティブを、`std::thread::scope` はスコープ付きのスレッドを提供します。
@@ -50,7 +50,7 @@ kizu test examples/std_testing.kizu
 | --- | --- | --- |
 | Tier 1 · 主要 | `darwin-arm64`、`linux-amd64`、`linux-arm64`、`wasm32-wasi` | ネイティブリリースは各プラットフォームでブートストラップとスモークテストを行います。PR の CI は Linux amd64 で完全なセルフホスト検査を行い、ネイティブと Wasmtime 上の WASI で例の出力を比較します。 |
 | Tier 2 · サポート対象 | `windows-amd64`、`wasm32-browser` | CI は Windows コンパイラをクロスビルドし、Windows 上でテストします。ブラウザ向けには `--target wasm32-browser --emit esm` で Wasm モジュールと JavaScript ローダーを出力できます。 |
-| Experimental · オプトイン、変更の可能性あり | `msl`（Metal 出力）、`spirv`（Vulkan） | `--target metal` で Metal Shading Language を、`--target spirv` で Vulkan 用の SPIR-V モジュールを出力します。 |
+| Experimental · オプトイン、変更の可能性あり | `metal`（Metal 出力）、`spirv`（Vulkan） | `--target metal` で Metal Shading Language を、`--target spirv` で Vulkan 用の SPIR-V モジュールを出力します。 |
 
 ネイティブビルドはプラットフォームのリンカを使います。`--target native --emit unit-obj` はリンカを呼ばずにオブジェクトを出力します。
 
@@ -60,8 +60,8 @@ kizu test examples/std_testing.kizu
 
 | 安定度 | モジュール |
 | --- | --- |
-| Core · 安定度の高い層 | `mem`、`array`、`map`、`string`、`arena`、`fmt`、`float`、`io`、`fs`、`path`、`process`、`net`、`time`、`date`、`math`、`rand`、`sort`、`unicode`、`json`、`compress`、`crypto`、`tls`、`http`、`sync`、`thread`、`testing`、`meta`、`target` |
-| Experimental · 実験的 | `gpu`、`coro`、`simd`、`machine` |
+| Core · 安定度の高い層 | `mem`、`array`、`map`、`string`、`arena`、`fmt`、`float`、`io`、`fs`、`path`、`process`、`net`、`time`、`date`、`math`、`rand`、`sort`、`unicode`、`json`、`compress`、`crypto`、`tls`、`http`（HTTP/1.1、HTTP/2、HTTP/3）、`sync`、`thread`、`testing`、`meta`、`target` |
+| Experimental · 実験的 | `quic`、`gpu`、`coro`、`simd`、`machine` |
 
 ## バイナリの入手と開発
 
@@ -88,7 +88,7 @@ just --list                  # 利用できるレシピを表示
 | `kizu build` | ネイティブ、WebAssembly、GPU 向けの成果物を出力します。 |
 | `kizu ir` | コンパイラの中間表現を表示します。 |
 | `kizu fmt` | ソースを整形するか、整形済みかどうかを検査します。 |
-| `kizu lint` | ソースのコメント規約を検査します。 |
+| `kizu lint` | 未使用の非公開コードと、ソースのコメント規約に反する箇所を検出します。`--comments-only` を指定すると、コメント規約のみを検査します。 |
 | `kizu lsp` | 言語サーバーを起動します。 |
 | `kizu init` | パッケージのひな形を作ります。 |
 | `kizu fetch` | リモートパッケージの依存関係を取得して固定します。 |
