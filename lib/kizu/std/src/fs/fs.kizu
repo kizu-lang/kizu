@@ -206,7 +206,19 @@ pub struct FileId {
     pub inode: u64,
 }
 
-/// File kind, byte size, and identity from one metadata lookup.
+/// Filesystem timestamps in signed Unix milliseconds, rounded down when the
+/// filesystem provides finer precision. Negative values precede the Unix epoch.
+/// Each field is null when its timestamp is unavailable.
+pub struct FileTimes {
+    /// The last data modification time.
+    pub modified: ?std::time::UnixTime,
+    /// The last access time recorded by the filesystem.
+    pub accessed: ?std::time::UnixTime,
+    /// The creation time, or null when the filesystem or target cannot report it.
+    pub created: ?std::time::UnixTime,
+}
+
+/// File kind, byte size, identity, and timestamps from one metadata lookup.
 pub struct FileMetadata {
     /// The file kind observed by the lookup.
     pub kind: EntryKind,
@@ -214,21 +226,41 @@ pub struct FileMetadata {
     pub size: u64,
     /// The identity of the object observed by the lookup.
     pub id: FileId,
+    /// The timestamps of the same object.
+    pub times: FileTimes,
 }
 
-/// Looks up kind, size, and identity, following symbolic links.
+/// Looks up kind, size, identity, and timestamps, following symbolic links.
 pub fn file_metadata(io: Io, path: []u8) -> Error!FileMetadata {
-    var words = [32]u8{};
+    var words = [64]u8{};
     try std::internal::builtin::fs_path_metadata(io, path, 1, words.as_mut_bytes());
     return decode_file_metadata(words.as_bytes());
 }
 
-/// Looks up kind, size, and identity without following the final symbolic link.
+/// Looks up kind, size, identity, and timestamps without following the final symbolic link.
 /// On Windows, reparse points are reported as Symlink.
 pub fn symlink_metadata(io: Io, path: []u8) -> Error!FileMetadata {
-    var words = [32]u8{};
+    var words = [64]u8{};
     try std::internal::builtin::fs_path_metadata(io, path, 0, words.as_mut_bytes());
     return decode_file_metadata(words.as_bytes());
+}
+
+/// Reads FileTimes for the target, following symbolic links.
+/// On WASI, timestamps use the host's unsigned Unix clock and created is null.
+pub fn file_times(io: Io, path: []u8) -> Error!FileTimes {
+    return path_times(io, path, 1);
+}
+
+/// Reads FileTimes without following the final symbolic link.
+/// On WASI, timestamps use the host's unsigned Unix clock and created is null.
+pub fn symlink_times(io: Io, path: []u8) -> Error!FileTimes {
+    return path_times(io, path, 0);
+}
+
+fn path_times(io: Io, path: []u8, follow: i64) -> Error!FileTimes {
+    var words = [64]u8{};
+    try std::internal::builtin::fs_path_times(io, path, follow, words.as_mut_bytes());
+    return decode_file_times(words.as_bytes());
 }
 
 fn decode_entry_kind(kind: i64) -> EntryKind {
@@ -239,16 +271,35 @@ fn decode_entry_kind(kind: i64) -> EntryKind {
     return EntryKind::Unknown;
 }
 
-fn decode_file_metadata(bytes: []u8) -> FileMetadata {
-    var words = [4]u64{};
-    for 0..4 |word| {
-        for 0..8 |byte| {
-            words[word] = words[word] | (cast<u64>(bytes[word * 8 + byte]) << cast<u64>(byte * 8));
-        }
+fn metadata_word(bytes: []u8, word: i64) -> u64 {
+    var value: u64 = 0;
+    for 0..8 |byte| {
+        value = value | (cast<u64>(bytes[word * 8 + byte]) << cast<u64>(byte * 8));
     }
+    return value;
+}
+
+fn decode_file_time(bytes: []u8, mask: u64, index: i64) -> ?std::time::UnixTime {
+    if (mask & (cast<u64>(1) << cast<u64>(index))) == 0 {
+        return null;
+    }
+    return std::time::unix(cast<i64>(metadata_word(bytes, 5 + index)));
+}
+
+fn decode_file_times(bytes: []u8) -> FileTimes {
+    let mask = metadata_word(bytes, 4);
+    return FileTimes {
+        modified: decode_file_time(bytes, mask, 0),
+        accessed: decode_file_time(bytes, mask, 1),
+        created: decode_file_time(bytes, mask, 2),
+    };
+}
+
+fn decode_file_metadata(bytes: []u8) -> FileMetadata {
     return FileMetadata {
-        kind: decode_entry_kind(cast<i64>(words[0])),
-        size: words[1],
-        id: FileId { device: words[2], inode: words[3] },
+        kind: decode_entry_kind(cast<i64>(metadata_word(bytes, 0))),
+        size: metadata_word(bytes, 1),
+        id: FileId { device: metadata_word(bytes, 2), inode: metadata_word(bytes, 3) },
+        times: decode_file_times(bytes),
     };
 }

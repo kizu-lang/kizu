@@ -7,6 +7,62 @@ import sys
 import tempfile
 
 
+def exercise_file_times(invoke, root):
+    fixture = root / "timestamped"
+    fixture.write_bytes(b"before")
+    os.utime(fixture, ns=(-1_765_432_000, -1_234_567_800))
+    program = root / "file_times.kizu"
+    program.write_text(
+        'import std;\n'
+        'fn millis(time: ?std::time::UnixTime) -> i64 {\n'
+        '    let present = time orelse return 0;\n'
+        '    return present.as_millis();\n'
+        '}\n'
+        'fn main() -> std::fs::Error!void {\n'
+        '    let io = std::io::blocking();\n'
+        '    let initial = try std::fs::file_times(io, "timestamped");\n'
+        '    print(millis(initial.accessed));\n'
+        '    print(millis(initial.modified));\n'
+        '    try std::fs::write_file(io, "timestamped", "after");\n'
+        '    let current = try std::fs::file_times(io, "timestamped");\n'
+        '    print(millis(current.modified) > millis(initial.modified));\n'
+        '    if initial.created |created| {\n'
+        '        print(created.as_millis() > 0 and created.as_millis() == millis(current.created));\n'
+        '    } else {\n'
+        '        print(current.created == null);\n'
+        '    }\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    failed = invoke("build", "--target", "wasm32-browser", program,
+                    error="target wasm32-browser does not support std::fs")
+    assert "target wasm32-browser does not support std::fs::" not in failed.stderr
+    invoke("run", program, expected="-1766\n-1235\ntrue\ntrue")
+
+    if os.name != "nt":
+        link = root / "timestamp-link"
+        link.symlink_to(fixture.name)
+        os.utime(link, ns=(1_234_567_890_000_000_000, 1_234_567_890_000_000_000),
+                 follow_symlinks=False)
+        program.write_text(
+            'import std;\n'
+            'fn main() -> std::fs::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    let link = try std::fs::symlink_times(io, "timestamp-link");\n'
+            '    let target = try std::fs::file_times(io, "timestamp-link");\n'
+            '    let info = try std::fs::symlink_metadata(io, "timestamp-link");\n'
+            '    let modified = link.modified orelse return std::fs::Error::OperationFailed;\n'
+            '    let followed = target.modified orelse return std::fs::Error::OperationFailed;\n'
+            '    let detail = info.times.modified orelse return std::fs::Error::OperationFailed;\n'
+            '    print(modified.as_millis());\n'
+            '    print(followed.after(modified));\n'
+            '    print(detail.equals(modified));\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        invoke("run", program, expected="1234567890000\ntrue\ntrue")
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -115,6 +171,8 @@ def exercise(kizu, root):
              str(binary)],
             check=True, cwd=root, timeout=30,
         )
+
+    exercise_file_times(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
