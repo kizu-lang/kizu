@@ -20,6 +20,17 @@ def exercise(kizu, root):
             assert result.returncode == 0, detail
         if expected is not None:
             assert result.stdout.strip() == expected, detail
+        return result
+
+    commands = (
+        "parse", "check", "run", "test", "init", "fetch", "lsp", "fmt",
+        "lint", "ir", "build", "cache", "import-c-header", "version",
+    )
+    for flag in ("--help", "-h"):
+        assert "usage: kizu" in invoke(flag).stderr
+        for command in commands:
+            assert f"usage: kizu {command}" in invoke(command, flag).stderr
+            assert not list(root.iterdir()), (command, flag, list(root.iterdir()))
 
     src = root / "src"
     src.mkdir()
@@ -36,6 +47,68 @@ def exercise(kizu, root):
     invoke("build", "--target", "wasm32-wasi", "--emit", "made-up", main, error="invalid wasm emit")
     invoke("build", "--target", "metal", "--emit", "wasm", main, error="invalid GPU --emit")
     invoke("build", "--target", "spirv", "--emit", "msl", main, error="invalid GPU --emit")
+    for target in ("native", "wasm32-browser", "wasm32-wasi"):
+        invoke("build", "--target", target, "--opt", "--opt", main, error="duplicate --opt")
+
+    header = root / "api.h"
+    header.write_text("int add(int left, int right);\n", encoding="utf-8")
+    invoke("import-c-header", header)
+    invoke("import-c-header", header, "junk", error="import-c-header takes one file")
+
+    privacy = root / "std_privacy.kizu"
+    private_uses = (
+        ("import std;", "fn hidden(x: std::http::Phase) {}", "std::http::Phase"),
+        ("import std::http;", "fn hidden(x: http::Phase) {}", "http::Phase"),
+        ("import std::http;", "fn main() { print(http::Phase::Ready == http::Phase::Ready); }", "http::Phase"),
+        ("import std;", "fn main() { print(std::http::Phase::Ready == std::http::Phase::Ready); }", "std::http::Phase"),
+        ("import std::http::h3; import std::mem;",
+         "fn main() { print(mem::size_of<h3::ClientExchange>()); }", "h3::ClientExchange"),
+    )
+    for imports, source, private_type in private_uses:
+        privacy.write_text(f"{imports}\n{source}\n", encoding="utf-8")
+        invoke("check", privacy, error=f"type `{private_type}` is private")
+    privacy.write_text(
+        "import std; import std::http; import std::mem;\n"
+        "fn version() -> std::http::Version { return http::Version::Http11; }\n"
+        "fn main() { print(mem::size_of<http::Headers>()); }\n",
+        encoding="utf-8",
+    )
+    invoke("check", privacy)
+
+    browser_export = 'export "browser" fn add(a: i32, b: i32) -> i32 { return a + b; }\n'
+    for target, source, formats in (
+        ("wasm32-browser", browser_export, ("wat", "wasm", "esm")),
+        ("wasm32-wasi", "fn library() -> i32 { return 1; }\n", ("wat", "wasm")),
+    ):
+        library = root / "library.kizu"
+        library.write_text(source, encoding="utf-8")
+        invoke("check", "--target", target, library)
+        for fmt in formats:
+            output = root / f"missing-main-{fmt}"
+            failed = invoke("build", "--target", target, "--emit", fmt, "-o", output, library,
+                            error="executable requires a `main` function")
+            assert "invalid generated module" not in failed.stderr and not output.exists()
+
+    browser = root / "browser.kizu"
+    browser.write_text("fn main() {}\n" + browser_export, encoding="utf-8")
+    for fmt in ("wat", "wasm", "esm"):
+        output = root / f"browser.{fmt}"
+        invoke("build", "--target", "wasm32-browser", "--emit", fmt, "-o", output, browser)
+        if fmt == "wat":
+            assert output.stat().st_size > 0
+            continue
+        binary = output / "app.wasm" if fmt == "esm" else output
+        subprocess.run(
+            ["node", "-e",
+             "const bytes = require('node:fs').readFileSync(process.argv[1]);"
+             "const module = new WebAssembly.Module(bytes);"
+             "const { add, kizu_start } = new WebAssembly.Instance(module, { kizu: { write() {} } }).exports;"
+             "require('node:assert/strict').equal(kizu_start(), 0);"
+             "require('node:assert/strict').equal(add(2, 3), 5);",
+             str(binary)],
+            check=True, cwd=root, timeout=30,
+        )
+
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
     invoke("fmt", src, "--check")
@@ -74,7 +147,7 @@ def exercise(kizu, root):
         'import std::process;\nfn main() -> process::Error!void {\n' + argv_body + '    return;\n}\n',
         encoding="utf-8",
     )
-    child_args = [*(f"a{index}" for index in range(1, 11)), "", "two words", 'a"b', "end"]
+    child_args = [*(f"a{index}" for index in range(1, 11)), "", "two words", 'a"b', "-h", "--help", "end"]
     expected_args = "\n".join(child_args)
     invoke("run", argv_program, "--", *child_args, expected=expected_args)
     invoke("run", argv_program, "--", *child_args, expected=expected_args)
