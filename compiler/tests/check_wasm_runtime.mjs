@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-const [computePath, helloPath, churnPath] = process.argv.slice(2);
+const [computePath, helloPath, churnPath, stdioErrorsPath] = process.argv.slice(2);
 const compute = new WebAssembly.Module(readFileSync(computePath));
 assert.deepEqual(WebAssembly.Module.imports(compute), []);
 const computeInstance = new WebAssembly.Instance(compute);
@@ -52,3 +52,28 @@ const churnInstance = new WebAssembly.Instance(churn, {
 });
 churnInstance.exports._start();
 assert.ok(churnInstance.exports.memory.buffer.byteLength <= 16 * 65536);
+
+const stdioErrors = new WebAssembly.Module(readFileSync(stdioErrorsPath));
+for (const [errno, expectedExit] of [[0, 0], [64, 10], [8, 11], [47, 11]]) {
+  const writes = [];
+  const exit = new Error("WASI process exited");
+  const instance = new WebAssembly.Instance(stdioErrors, {
+    wasi_snapshot_preview1: {
+      fd_write(fd, iov, count, written) {
+        assert.equal(count, 1);
+        const view = new DataView(instance.exports.memory.buffer);
+        const length = view.getUint32(iov + 4, true);
+        writes.push([fd, length]);
+        if (errno !== 0) return errno;
+        view.setUint32(written, length, true);
+        return 0;
+      },
+      proc_exit(code) {
+        assert.equal(code, expectedExit);
+        throw exit;
+      },
+    },
+  });
+  assert.throws(() => instance.exports._start(), (error) => error === exit);
+  assert.deepEqual(writes, [[1, 5], [1, 16384], [2, 6]]);
+}

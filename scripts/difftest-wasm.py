@@ -222,7 +222,8 @@ def verify_wasm_runtime(kizu, work, env):
     compute = work / "compute.kizu"
     compute.write_text("fn main() -> void {}\n")
     sources = (compute, ROOT / "examples/hello.kizu",
-               fixtures / "wasm_alloc_churn.kizu", fixtures / "wasm_preopens.kizu")
+               fixtures / "wasm_alloc_churn.kizu", fixtures / "stdio_write_errors.kizu",
+               fixtures / "wasm_preopens.kizu")
     binaries = []
     for source in sources:
         wasm = work / (source.stem + ".wasm")
