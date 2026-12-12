@@ -12,7 +12,7 @@ The name comes from the Japanese word *kizu*, meaning “wound” or “scratch�
 
 [Language Tour](docs/tour.md) · [Design principles](docs/principles.md) · [日本語版 README](README.ja.md)
 
-- **Self-hosted compiler.** The compiler in [`compiler/`](compiler/) emits x86-64 and ARM64 machine code directly, without an LLVM backend or C compiler. It also targets WebAssembly and emits GPU kernels for Metal and SPIR-V. Native builds call the platform linker directly. One ~7–9 MB binary includes the compiler, `fmt`, `lint`, `lsp`, and `test`. Release archives are ~3 MB compressed.
+- **Self-hosted compiler.** The compiler in [`compiler/`](compiler/) emits x86-64 and ARM64 machine code directly, without an LLVM backend or C compiler. It also targets WebAssembly and emits GPU kernels for Metal and SPIR-V. Native builds call the platform linker directly. A single binary includes the compiler, `fmt`, `lint`, `lsp`, and `test`. In v0.35.0, the Darwin arm64 binary is about 11 MB uncompressed, and release archives range from 4.4 to 4.9 MB across the four platforms. See [GitHub Releases](https://github.com/kizu-lang/kizu/releases) for archive sizes.
 - **Explicit safety.** MVS parameters spell out read-only borrowing (`x: T`), mutable borrowing (`var x: T`), and ownership transfer (`move x: T`). Kizu also has lexical freeze, `with` projections, scoped `region` memory, linear `resource` types, typed error unions (`E!T`), and optionals (`?T`). TLC checks soundness in the [core TLA+ model](spec/core/kizu_core_v1.tla).
 - **Fast native binaries and a bounded cache.** The direct backend has an opt-in typed SSA optimizer. The local build cache is bounded and content-addressed. See the [live deterministic benchmarks](https://kizu-lang.github.io/bench/).
 - **Pure-Kizu standard library.** `std::tls` implements TLS 1.3 with no external crypto dependencies. It defaults to the [RFC 10024](https://www.rfc-editor.org/info/rfc10024/) hybrid group `X25519MLKEM768` and offers `X25519` in the same handshake for a 1-RTT fallback. `std::crypto` includes SHA-3/SHAKE, ML-KEM, ML-DSA, and SHAKE-based SLH-DSA. `std::io` provides the zero-copy `Scanner` and buffered `StdinReader` and `StdoutWriter`.
@@ -54,7 +54,7 @@ Browse [`examples/`](examples/README.md) for runnable programs and [`examples/ne
 | --- | --- | --- |
 | Tier 1 · Primary | `darwin-arm64`, `linux-amd64`, `linux-arm64`, `wasm32-wasi` | Native release builds bootstrap and smoke-test on their platforms. PR CI runs the full self-host check on Linux amd64 and compares native and WASI example output under Wasmtime. |
 | Tier 2 · Supported | `windows-amd64`, `wasm32-browser` | CI cross-builds and tests the Windows compiler. Browser builds can emit a Wasm module and JavaScript loader with `--target wasm32-browser --emit esm`. |
-| Experimental · Opt-in and subject to change | `msl` (Metal output), `spirv` (Vulkan) | Use `--target metal` for Metal Shading Language and `--target spirv` for a Vulkan SPIR-V module. |
+| Experimental · Opt-in and subject to change | `metal` (Metal output), `spirv` (Vulkan) | Use `--target metal` for Metal Shading Language and `--target spirv` for a Vulkan SPIR-V module. |
 
 Native builds use the platform linker. `--target native --emit unit-obj` emits an object
 without invoking a linker.
@@ -66,8 +66,8 @@ during 0.x. APIs can change and availability depends on target capabilities.
 
 | Stability | Modules |
 | --- | --- |
-| Core · Stable tier | `mem`, `array`, `map`, `string`, `arena`, `fmt`, `float`, `io`, `fs`, `path`, `process`, `net`, `time`, `date`, `math`, `rand`, `sort`, `unicode`, `json`, `compress`, `crypto`, `tls`, `http`, `sync`, `thread`, `testing`, `meta`, `target` |
-| Experimental | `gpu`, `coro`, `simd`, `machine` |
+| Core · Stable tier | `mem`, `array`, `map`, `string`, `arena`, `fmt`, `float`, `io`, `fs`, `path`, `process`, `net`, `time`, `date`, `math`, `rand`, `sort`, `unicode`, `json`, `compress`, `crypto`, `tls`, `http` (HTTP/1.1, HTTP/2, HTTP/3), `sync`, `thread`, `testing`, `meta`, `target` |
+| Experimental | `quic`, `gpu`, `coro`, `simd`, `machine` |
 
 ## Getting a binary and developing
 
@@ -94,7 +94,7 @@ just --list                  # List available recipes
 | `kizu build` | Emit native, WebAssembly, or GPU artifacts. |
 | `kizu ir` | Print the compiler's intermediate representation. |
 | `kizu fmt` | Format or check source formatting. |
-| `kizu lint` | Check source comment rules. |
+| `kizu lint` | Check for unused private code and enforce source comment rules. Use `--comments-only` to check only comments. |
 | `kizu lsp` | Start the language server. |
 | `kizu init` | Scaffold a package. |
 | `kizu fetch` | Fetch and pin remote package dependencies. |
