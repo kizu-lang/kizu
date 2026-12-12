@@ -87,6 +87,29 @@ def exercise_hostname_targets(invoke, root):
                    error=f"target {target} does not support std::process::hostname")
 
 
+def exercise_stdio_write_errors(invoke, root):
+    source = Path(__file__).resolve().parent / "fixtures" / "stdio_write_errors.kizu"
+    program = root / ("stdio-errors.exe" if os.name == "nt" else "stdio-errors")
+    invoke("build", "--target", "native", "-o", program, source)
+
+    normal = subprocess.run([program], capture_output=True, timeout=10)
+    assert (normal.returncode, normal.stdout, normal.stderr) == (
+        0, b"small" + bytes(16384), b"stderr",
+    )
+
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        broken = subprocess.run([program], stdout=write_end, stderr=write_end, timeout=10)
+        assert broken.returncode == 10, broken
+    finally:
+        os.close(write_end)
+
+    with source.open("rb") as read_only:
+        failed = subprocess.run([program], stdout=read_only, stderr=read_only, timeout=10)
+        assert failed.returncode == 11, failed
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -198,6 +221,7 @@ def exercise(kizu, root):
 
     exercise_file_times(invoke, root)
     exercise_hostname_targets(invoke, root)
+    exercise_stdio_write_errors(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
