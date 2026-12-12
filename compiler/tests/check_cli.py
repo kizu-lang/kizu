@@ -32,6 +32,13 @@ def exercise(kizu, root):
             assert f"usage: kizu {command}" in invoke(command, flag).stderr
             assert not list(root.iterdir()), (command, flag, list(root.iterdir()))
 
+    check_help = invoke("check", "--help").stderr
+    assert all(phrase in check_help for phrase in (
+        "syntax", "types", "ownership", "borrowing", "target scalar widths",
+        "32-bit usize/isize", "kizu build checks target capability availability",
+        "after reachability pruning",
+    )), check_help
+
     src = root / "src"
     src.mkdir()
     main = src / "main.kizu"

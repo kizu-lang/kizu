@@ -1,3 +1,4 @@
+/// Packet classification from the wire header.
 pub enum PacketKind {
     Initial,
     ZeroRtt,
@@ -8,34 +9,47 @@ pub enum PacketKind {
     OneRtt,
 }
 
+/// Parsed header with offsets relative to the start of the supplied packet.
 pub struct PacketHeader {
     pub kind: PacketKind,
+    /// Wire version for long headers, or version 1 for short headers.
     pub version: u32,
     pub dcid: ConnectionId,
     pub scid: ConnectionId,
+    /// Inclusive start of the token or version negotiation payload.
     pub token_start: i64,
+    /// Exclusive end of that range.
     pub token_end: i64,
+    /// Start of the protected packet number, or zero for packets without one.
     pub pn_offset: i64,
+    /// Exclusive packet end within the input. Short headers use the full input length.
     pub end: i64,
 }
 
+/// Authenticated packet metadata. The plaintext stays in the caller's output buffer.
 pub struct OpenedPacket {
     pub number: VarInt,
+    /// Number of plaintext bytes written.
     pub length: i64,
     pub spin: bool,
     pub key_phase: bool,
 }
 
+/// Receive state for one packet number space, including duplicate tracking.
 pub struct PacketNumberSpace {
+    /// Largest authenticated packet number seen in this space.
     pub largest: ?std::quic::VarInt,
     failures: u64,
     seen: [4]u64,
 }
 
+/// Creates empty receive state for a packet number space.
 pub fn packet_number_space() -> PacketNumberSpace {
     return PacketNumberSpace { largest: null, failures: 0, seen: [4]u64{} };
 }
 
+/// Expands a 1- to 4-byte truncated packet number relative to the largest
+/// received number. Pass null before receiving the first packet.
 pub fn reconstruct_packet_number(largest: ?std::quic::VarInt, truncated: u32, width: i64) -> Error!VarInt {
     if width < 1 or width > 4 { return Error::InvalidPacket; }
     let window = cast<u64>(1) << cast<u64>(8 * width);
@@ -102,10 +116,13 @@ fn (var self: PacketNumberSpace) record(pn: VarInt) -> void {
     return;
 }
 
+/// Parses the first header without authenticating it, assuming an 8-byte short-header destination ID.
 pub fn decode_header(data: []u8) -> Error!PacketHeader {
     return decode_header_with_cid_length(data, 8);
 }
 
+/// Parses the first header without authenticating it. Supply the destination ID
+/// length for short headers. Advance by the returned `end` in a coalesced datagram.
 pub fn decode_header_with_cid_length(data: []u8, short_cid_length: CidLen) -> Error!PacketHeader {
     let size = std::mem::len(data);
     if size == 0 { return Error::Truncated; }
@@ -165,11 +182,17 @@ pub fn decode_header_with_cid_length(data: []u8, short_cid_length: CidLen) -> Er
     return header;
 }
 
-/// Authenticates one packet. The input header bytes are restored before return.
+/// Opens one packet assuming an 8-byte short-header destination ID.
+/// Uses the buffer and receive-state contract of `open_packet_with_cid_length`.
 pub fn open_packet(keys: PacketKeys, var space: PacketNumberSpace, var packet: []u8, var output: []u8) -> Failure!?OpenedPacket {
     return open_packet_with_cid_length(keys, 8, var space, var packet, var output);
 }
 
+/// Opens one packet using the supplied short-header destination ID length.
+/// Size `output` for the plaintext. The wire packet length is an upper bound.
+/// The packet bytes are restored before return. Use output only on a non-null
+/// success. Null means the packet was skipped. Authentication failures count
+/// against the receive limit.
 pub fn open_packet_with_cid_length(keys: PacketKeys, cid_length: CidLen, var space: PacketNumberSpace, var packet: []u8, var output: []u8) -> Failure!?OpenedPacket {
     let header = try remove_header_protection(keys, cid_length, space, packet) orelse return null;
     return authenticate_packet(keys, header, var space, var packet, var output);
@@ -236,18 +259,21 @@ fn apply_header_mask(var packet: []u8, offset: i64, width: i64, low_bits: u8, ma
     return;
 }
 
+/// Header values for sealing one protected packet.
 pub struct PacketSpec {
     pub kind: PacketKind,
     pub dcid: ConnectionId,
     pub scid: ConnectionId,
     pub number: VarInt,
+    /// Encoded packet number width in bytes (1 through 4).
     pub pn_width: i64,
     pub spin: bool,
     pub key_phase: bool,
 }
 
 /// Seals a protected packet at the start of out and returns its wire length.
-/// Long packets can be appended in the remaining space before a final short packet.
+/// Provide room for the header, plaintext, and 16-byte tag. An error may
+/// leave partial output. Append long packets before a final short packet.
 pub fn seal_packet(keys: PacketKeys, spec: PacketSpec, token: []u8, plaintext: []u8, var out: []u8) -> Failure!i64 {
     let width = spec.pn_width;
     let size = std::mem::len(out);
@@ -308,6 +334,8 @@ fn write_long_prefix(first: u8, version: u32, dcid: ConnectionId, scid: Connecti
     return end;
 }
 
+/// Writes a Version Negotiation packet advertising QUIC v1. Provide at least
+/// 11 bytes plus both connection ID lengths. Returns the number of bytes written.
 pub fn encode_version_negotiation(dcid: ConnectionId, scid: ConnectionId, unused: u8, var out: []u8) -> Error!i64 {
     let start = try write_long_prefix(unused | 128, 0, dcid, scid, var out);
     if std::mem::len(out) - start < 4 { return Error::BufferTooSmall; }
@@ -344,15 +372,18 @@ pub struct DatagramWriter {
     kinds: u8,
 }
 
+/// Starts an empty datagram with a wire size limit and shared destination ID.
 pub fn datagram_writer(limit: MaxUdpPayloadSize, dcid: ConnectionId) -> DatagramWriter {
     return DatagramWriter { limit: limit, length: 0, dcid: dcid, kinds: 0 };
 }
 
+/// Returns the committed datagram length in bytes.
 pub fn (self: DatagramWriter) len() -> i64 {
     return self.length;
 }
 
-/// Appends a packet. Reuse the same output buffer for each append.
+/// Appends a packet within the datagram limit, reusing the same output buffer.
+/// On error, the committed prefix stays valid. Bytes beyond `len()` may change.
 pub fn (var self: DatagramWriter) append(keys: PacketKeys, spec: PacketSpec, token: []u8, plaintext: []u8, var out: []u8) -> Failure!void {
     if (self.kinds & 4) != 0 or !self.dcid.equals(spec.dcid) {
         return Error::InvalidPacket;
@@ -379,6 +410,8 @@ pub struct ApplicationReadKeys {
     retained: bool,
 }
 
+/// Starts in key phase zero and derives the next receive keys. Wipe the returned
+/// state and the original packet key copy separately.
 pub fn application_read_keys(keys: PacketKeys) -> Failure!ApplicationReadKeys {
     var phases = empty_application_keys();
     phases.current = keys;
@@ -393,6 +426,7 @@ fn empty_application_keys() -> ApplicationReadKeys {
     };
 }
 
+/// Returns the current receive key phase.
 pub fn (self: ApplicationReadKeys) phase() -> bool {
     return self.phase;
 }
@@ -404,6 +438,7 @@ pub fn (var self: ApplicationReadKeys) discard_previous() -> void {
     return;
 }
 
+/// Wipes current, next, and retained packet keys and resets phase tracking.
 pub fn (var self: ApplicationReadKeys) wipe() -> void {
     self.current.wipe();
     self.next.wipe();
@@ -413,7 +448,9 @@ pub fn (var self: ApplicationReadKeys) wipe() -> void {
     return;
 }
 
-/// Decrypts one 1-RTT packet and advances the key phase only after authentication.
+/// Opens one 1-RTT packet into caller-owned storage. Use output only on a
+/// non-null success. A new phase requires a confirmed handshake and an
+/// authenticated packet. The input packet bytes are restored before return.
 pub fn (var self: ApplicationReadKeys) open(confirmed: bool, cid_length: CidLen, var space: PacketNumberSpace, var packet: []u8, var out: []u8) -> Failure!?OpenedPacket {
     let header = try remove_header_protection(self.current, cid_length, space, packet) orelse return null;
     if !header.short { return Error::InvalidPacket; }

@@ -40,10 +40,19 @@ against mutation while the borrow is active. Use a local binding or a `with`
 projection to give the borrow a scope.
 
 `region r(mem::page_backing())` supplies memory reclaimed at block exit.
+Short-lived, request-scoped standard library APIs generally take a
+`Region`, with `*_alloc` variants where they offer an explicit `Allocator`.
 Use a `BoundedRegion` and its `try_*` APIs when a memory budget can be
-exhausted. Use `*_alloc` APIs with an explicit `Allocator` for values that
-need a lifetime outside a region, then release them with that allocator.
-[Bounded region example](../examples/region_bounded_try.kizu)
+exhausted. [Bounded region example](../examples/region_bounded_try.kizu)
+
+HTTP's `http::get_in`, `http::headers_new_in`, and `http::parse_url_in`
+take `(io, var r, ...)` and store their results in the caller's region.
+Use those results within the region's lifetime. Long-lived protocol objects
+such as HTTP/2 and HTTP/3 connections, `quic::Endpoint`, and `tls::Connection`
+take an explicit `Allocator`, with `(io, allocator, ...)` for constructors
+that perform I/O. Existing allocator-based HTTP client helpers such as
+`http::get` also use `(io, allocator, ...)`. Release allocator-backed
+objects and results with their `deinit` method and the same allocator.
 
 Linear `resource` types require explicit consumption. The example schedules
 a consuming method with `defer`. The same pattern closes an `fs::File` or
@@ -112,8 +121,14 @@ Run `kizu run examples/tour/modules`. [Manifest](../examples/tour/modules/kizu.t
 [Entry point](../examples/tour/modules/src/main.kizu) ·
 [Internal module](../examples/tour/modules/src/internal/config/config.kizu)
 
-Use `kizu run` to build and execute, `kizu build` to emit an artifact,
-and `kizu check --target wasm32-wasi` to check for a selected target.
+Use `kizu run` to build and execute and `kizu build` to emit an artifact.
+`kizu check --target <target>` validates syntax, types, ownership, and
+borrowing for the selected target, including scalar widths such as 32-bit
+`usize` and `isize` on Wasm. `kizu build` checks target capability availability
+after pruning unreachable code. On `wasm32-wasi` and `wasm32-browser`, this is
+when reachable uses of unsupported APIs such as `std::fs::File`,
+`std::fs::ReadDir`, `std::fs::FileMetadata`, or `std::thread` are rejected.
+
 `kizu test --opt --filter` runs selected test blocks with optimization.
 `kizu fmt`, `kizu lint`, and `kizu lsp` handle formatting, source lint,
 and editor integration. [CLI reference](../README.md#cli)
