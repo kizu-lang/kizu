@@ -63,6 +63,30 @@ def exercise_file_times(invoke, root):
         invoke("run", program, expected="1234567890000\ntrue\ntrue")
 
 
+def exercise_hostname_targets(invoke, root):
+    program = root / "hostname.kizu"
+    for call in (
+        "let name = try std::process::hostname(io, var r);",
+        "let allocator = std::mem::page_allocator();\n"
+        "        let name = try std::process::hostname_alloc(io, allocator);\n"
+        "        defer name.deinit(allocator);",
+    ):
+        program.write_text(
+            'import std;\n'
+            'fn main() -> std::process::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    region r(std::mem::page_backing()) {\n'
+            f'        {call}\n'
+            '        print(name.as_bytes());\n'
+            '    }\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, program,
+                   error=f"target {target} does not support std::process::hostname")
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -173,6 +197,7 @@ def exercise(kizu, root):
         )
 
     exercise_file_times(invoke, root)
+    exercise_hostname_targets(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
