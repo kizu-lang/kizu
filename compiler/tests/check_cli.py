@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import platform
 import select
+import shutil
 import signal
 import struct
 import subprocess
@@ -343,6 +344,160 @@ def exercise_cpu_feature_select(invoke, root):
         invoke("check", "--cpu", "x86-64-v4", program, error="--cpu x86-64-v4 requires an x86_64 target")
 
 
+def parse_elf64_exec(image):
+    assert image[:4] == b"\x7fELF", image[:4]
+    ei_class, ei_data = image[4], image[5]
+    assert (ei_class, ei_data) == (2, 1), (ei_class, ei_data)
+    e_type, e_machine, _, e_entry, e_phoff, e_shoff = struct.unpack_from("<HHIQQQ", image, 16)
+    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", image, 54)
+    phdrs = [
+        struct.unpack_from("<IIQQQQQQ", image, e_phoff + i * e_phentsize)
+        for i in range(e_phnum)
+    ]
+    shdrs = [
+        struct.unpack_from("<IIQQQQIIQQ", image, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    shstr = shdrs[e_shstrndx]
+    sections = {}
+    for sh in shdrs:
+        start = shstr[4] + sh[0]
+        name = image[start:image.index(b"\0", start)]
+        sections[name] = sh
+    symtab = sections[b".symtab"]
+    strtab = shdrs[symtab[6]]
+    symbols = {}
+    for off in range(symtab[4], symtab[4] + symtab[5], 24):
+        name_at, info, _, shndx, value, size = struct.unpack_from("<IBBHQQ", image, off)
+        if name_at == 0:
+            continue
+        start = strtab[4] + name_at
+        name = image[start:image.index(b"\0", start)]
+        symbols[name] = (value, size, shndx, info)
+    return {
+        "type": e_type,
+        "machine": e_machine,
+        "entry": e_entry,
+        "phdrs": phdrs,
+        "sections": sections,
+        "symbols": symbols,
+    }
+
+
+def exercise_aarch64_freestanding(invoke, root):
+    kernel = root / "hello_kernel.kizu"
+    kernel.write_text(
+        'import std::aarch64;\n'
+        'import std::mem;\n'
+        'const UART0_DR: usize = 0x09000000;\n'
+        'const PSCI_SYSTEM_OFF: u64 = 0x84000008;\n'
+        'fn uart_puts(bytes: []u8) {\n'
+        '    for 0..mem::len(bytes) |i| {\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, bytes[i]);\n'
+        '    }\n'
+        '}\n'
+        'fn main() {\n'
+        '    comptime if !std::target::is_freestanding() or !std::target::is_arm64() or std::target::is_native() {\n'
+        '        let wrong_target: i64 = "expected aarch64-freestanding";\n'
+        '    }\n'
+        '    let el = unsafe aarch64::mrs(aarch64::SysReg::CurrentEl);\n'
+        '    unsafe aarch64::mmio_write_u32(UART0_DR + 0x24, cast<u32>(el & 0xFF));\n'
+        '    unsafe aarch64::mmio_write_u32(UART0_DR + 0x24, 1);\n'
+        '    uart_puts("hello\\n");\n'
+        '    aarch64::dsb_sy();\n'
+        '    aarch64::isb();\n'
+        '    aarch64::nop();\n'
+        '    let _ = unsafe aarch64::hvc(PSCI_SYSTEM_OFF, 0, 0, 0);\n'
+        '    while true { aarch64::wfi(); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    invoke("check", "--target", "aarch64-freestanding", kernel)
+
+    out_elf = root / "hello_kernel.elf"
+    invoke("build", "--target", "aarch64-freestanding", "--opt", "-o", out_elf, kernel)
+    image = out_elf.read_bytes()
+    elf = parse_elf64_exec(image)
+    assert elf["type"] == 2 and elf["machine"] == 183, (elf["type"], elf["machine"])
+    assert elf["entry"] == 0x40080000, hex(elf["entry"])
+    assert len(elf["phdrs"]) == 2, elf["phdrs"]
+    rx_phdr, rw_phdr = elf["phdrs"]
+    assert (rx_phdr[0], rx_phdr[1], rx_phdr[3], rx_phdr[4]) == (1, 5, 0x40080000, 0x40080000), rx_phdr
+    assert (rw_phdr[0], rw_phdr[1]) == (1, 6) and rw_phdr[6] >= 65536, rw_phdr
+    assert elf["symbols"][b"_start"][0] == 0x40080000
+    assert elf["symbols"][b"__stack_top"][0] % 16 == 0
+    assert elf["symbols"][b"__stack_top"][0] - elf["symbols"][b"__bss_start"][0] >= 65536
+    assert b"hello\n" in image
+
+    text_sh = elf["sections"][b".text"]
+    text_bytes = image[text_sh[4]:text_sh[4] + text_sh[5]]
+    insns = [struct.unpack_from("<I", text_bytes, off)[0] for off in range(0, len(text_bytes), 4)]
+    assert 0xD5033F9F in insns
+    assert 0xD5033FDF in insns
+    assert 0xD4000002 in insns
+    assert 0xD503207F in insns
+    assert any((w & 0xFFFFFFE0) == 0xD5384240 for w in insns)
+    str_w_count = sum(1 for w in insns if (w & 0xFFC00000) == 0xB9000000)
+    assert str_w_count >= 2, str_w_count
+
+    qemu = shutil.which("qemu-system-aarch64")
+    if qemu:
+        ran = subprocess.run(
+            [qemu, "-M", "virt", "-cpu", "cortex-a57", "-nographic", "-kernel", str(out_elf)],
+            capture_output=True, timeout=15,
+        )
+        assert ran.returncode == 0 and ran.stdout == b"hello\n", (ran.returncode, ran.stdout, ran.stderr)
+
+    custom = root / "custom_entry.kizu"
+    custom.write_text(
+        'import std::aarch64;\n'
+        'fn kmain() {\n'
+        '    let v = unsafe aarch64::mrs_raw<49152>();\n'
+        '    unsafe aarch64::msr_raw<49664>(v);\n'
+        '    let _ = unsafe aarch64::smc(0x84000008, 0, 0, 0);\n'
+        '    while true { aarch64::wfe(); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    custom_elf = root / "custom.elf"
+    invoke(
+        "build", "--target", "aarch64-freestanding",
+        "--load-addr", "0x80000000", "--entry", "kmain",
+        "-o", custom_elf, custom,
+    )
+    c_img = custom_elf.read_bytes()
+    c_elf = parse_elf64_exec(c_img)
+    assert c_elf["entry"] == 0x80000000, hex(c_elf["entry"])
+    c_text_sh = c_elf["sections"][b".text"]
+    c_text = c_img[c_text_sh[4]:c_text_sh[4] + c_text_sh[5]]
+    c_insns = [struct.unpack_from("<I", c_text, off)[0] for off in range(0, len(c_text), 4)]
+    assert 0xD4000003 in c_insns
+    assert 0xD503205F in c_insns
+    bl_off = 15 * 4
+    bl_word = struct.unpack_from("<I", c_text, bl_off)[0]
+    assert (bl_word >> 26) == 0b100101, hex(bl_word)
+    imm26 = bl_word & 0x03FFFFFF
+    if imm26 & 0x02000000:
+        imm26 -= 0x04000000
+    bl_target = 0x80000000 + bl_off + imm26 * 4
+    assert bl_target == c_elf["symbols"][b"kz_kmain"][0], (hex(bl_target), hex(c_elf["symbols"][b"kz_kmain"][0]))
+
+    invoke("build", "--target", "aarch64-freestanding", kernel)
+    default_elf = root / "target" / "aarch64-freestanding" / "hello_kernel.elf"
+    assert default_elf.is_file()
+
+    invoke("build", "--target", "aarch64-freestanding", "--load-addr", "nothex", kernel,
+           error="--load-addr expects a 64-bit hex address")
+    invoke("build", "--target", "aarch64-freestanding", "--load-addr", "0x40080001", kernel,
+           error="16-byte aligned")
+    invoke("build", "--target", "aarch64-freestanding", "--entry", "nonexistent", kernel,
+           error="not found")
+
+    hosted = root / "hosted_in_freestanding.kizu"
+    hosted.write_text('fn main() { print("nope"); }\n', encoding="utf-8")
+    invoke("build", "--target", "aarch64-freestanding", hosted, error="undefined symbol")
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -473,6 +628,7 @@ def exercise(kizu, root):
     exercise_current_dir_and_sleep_targets(invoke, root)
     exercise_shutdown_wakeup(invoke, root)
     exercise_cpu_feature_select(invoke, root)
+    exercise_aarch64_freestanding(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)

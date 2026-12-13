@@ -1,0 +1,618 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import std::array;
+import std::mem;
+import std::string;
+
+pub fn emit_freestanding_elf(
+    var mem_r: mem::Region,
+    module: ir::Module,
+    entry_name: []u8,
+    load_addr: i64,
+    var out: string::String
+) -> ?diagnostic::Diagnostic {
+    if module.function_named(entry_name) |entry_fn| {
+        return emit_freestanding_elf_entry(var mem_r, module, entry_fn, entry_name, load_addr, var out);
+    }
+    var message = string::from_bytes(var mem_r, "freestanding error: entry function `");
+    message.append_bytes(var mem_r, entry_name);
+    message.append_bytes(var mem_r, "` not found");
+    let bytes = message.as_bytes();
+    return diagnostic::from_text_in(var mem_r, diagnostic::Severity::Error, ast::zero_span(), bytes);
+}
+
+fn emit_freestanding_elf_entry(
+    var mem_r: mem::Region,
+    module: ir::Module,
+    entry_fn: ir::Function,
+    entry_name: []u8,
+    load_addr: i64,
+    var out: string::String
+) -> ?diagnostic::Diagnostic {
+    if module.function_param_count(entry_fn) != 0 {
+        var message = string::from_bytes(var mem_r, "freestanding error: entry function `");
+        message.append_bytes(var mem_r, entry_name);
+        message.append_bytes(var mem_r, "` must take no parameters");
+        let bytes = message.as_bytes();
+        return diagnostic::from_text_in(var mem_r, diagnostic::Severity::Error, ast::zero_span(), bytes);
+    }
+    var sink = new_out(var mem_r, Format::Elf);
+    sink.optimized = module.optimized;
+    var selector = new_selector(var mem_r, Arch::Arm64);
+    selector.freestanding = true;
+    selector.stacks_variadics = false;
+    selector.index_functions(var mem_r, module);
+    selector.shapes.cover(var mem_r, module);
+    let entry_ret = selector.shapes.of(module, module.function_return(entry_fn));
+    if entry_ret.class != Class::Void and entry_ret.class != Class::Scalar {
+        var message = string::from_bytes(var mem_r, "freestanding error: entry function `");
+        message.append_bytes(var mem_r, entry_name);
+        message.append_bytes(var mem_r, "` must return void or a scalar");
+        let bytes = message.as_bytes();
+        return diagnostic::from_text_in(var mem_r, diagnostic::Severity::Error, ast::zero_span(), bytes);
+    }
+    let entry_ir_name = module.function_name(entry_fn);
+    let entry_sym = selector.function_symbol(var mem_r, module, entry_ir_name);
+    sink.obj.enter(var mem_r, var selector.syms, SectionKind::Text);
+    emit_aarch64_boot_stub(var mem_r, var sink.obj, var selector.syms, entry_sym);
+    var order = callee_first(var mem_r, module, selector);
+    var inliner = new_inliner(var mem_r);
+    var reuse = new_reuse(var mem_r);
+    reuse.enabled = false;
+    var position = 0;
+    while order.get(position) |index| {
+        position = position + 1;
+        let function = module.functions.get_or_panic(index);
+        let function_node = module.function_nodes.at(function.node);
+        let name = function_node.name;
+        let symbol = selector.function_symbol(var mem_r, module, name);
+        let c_symbol = selector.export_symbol(var mem_r, module, function_node);
+        let thunk = selector.export_has_thunk(module, function_node);
+        var exported = c_symbol;
+        if thunk {
+            exported = empty_sym();
+        }
+        if selector.select_function(var mem_r, module, function) |failed| {
+            return move failed;
+        }
+        emit_selected(var mem_r, var sink, var selector, var inliner, var reuse, "", symbol, exported, Arch::Arm64, Format::Elf);
+        if thunk {
+            selector.select_export_thunk(var mem_r, module, function_node);
+            let thunk_symbol = selector.export_thunk_symbol(var mem_r, module, name);
+            emit_selected(var mem_r, var sink, var selector, var inliner, var reuse, "", thunk_symbol, c_symbol, Arch::Arm64, Format::Elf);
+        }
+    }
+    emit_freestanding_mem_stubs(var mem_r, var sink.obj, var selector.syms);
+    if selector.table_starts.len() > 0 {
+        write_tables(var mem_r, var selector, var sink);
+    }
+    if selector.literals.len() > 0 {
+        write_literal_bytes(var mem_r, var selector, var sink.obj);
+    }
+    sink.obj.write_elf_exec(var mem_r, var selector.syms, load_addr, var sink.file);
+    if sink.obj.failure.len() > 0 {
+        var message = string::from_bytes(var mem_r, "freestanding error: ");
+        message.append_string(var mem_r, sink.obj.failure);
+        let bytes = message.as_bytes();
+        return diagnostic::from_text_in(var mem_r, diagnostic::Severity::Error, ast::zero_span(), bytes);
+    }
+    out.append_string(var mem_r, sink.file);
+    return null;
+}
+
+fn emit_aarch64_boot_stub(var mem_r: mem::Region, var obj: Obj, var syms: SymTable, entry_sym: Sym) -> void {
+    let start_sym = syms.intern(var mem_r, "__start");
+    let stack_top = syms.intern(var mem_r, "___stack_top");
+    let bss_start = syms.intern(var mem_r, "___bss_start");
+    let bss_end = syms.intern(var mem_r, "___bss_end");
+    obj.global(var mem_r, syms, start_sym);
+    obj.align(var mem_r, 4);
+    let begin = obj.here();
+    obj.define(var mem_r, syms, start_sym);
+    obj.word(var mem_r, 0xD5381040, "mrs cpacr_el1");
+    obj.word(var mem_r, 0xB26C0400, "orr fpen");
+    obj.word(var mem_r, 0xD5181040, "msr cpacr_el1");
+    obj.word(var mem_r, enc_isb(), "isb");
+    obj.relocate(var mem_r, syms, stack_top, reloc_page21());
+    obj.word(var mem_r, 0x90000000, "adrp");
+    obj.relocate(var mem_r, syms, stack_top, reloc_pageoff12());
+    obj.word(var mem_r, 0x91000000, "add");
+    obj.word(var mem_r, 0x9100001F, "mov sp");
+    obj.relocate(var mem_r, syms, bss_start, reloc_page21());
+    obj.word(var mem_r, 0x90000000, "adrp");
+    obj.relocate(var mem_r, syms, bss_start, reloc_pageoff12());
+    obj.word(var mem_r, 0x91000000, "add");
+    obj.relocate(var mem_r, syms, bss_end, reloc_page21());
+    obj.word(var mem_r, 0x90000001, "adrp");
+    obj.relocate(var mem_r, syms, bss_end, reloc_pageoff12());
+    obj.word(var mem_r, 0x91000021, "add");
+    obj.word(var mem_r, 0xEB01001F, "cmp");
+    obj.word(var mem_r, 0x54000062, "b.hs");
+    obj.word(var mem_r, 0xF800841F, "str xzr");
+    obj.word(var mem_r, 0x17FFFFFD, "b");
+    obj.call(var mem_r, syms, entry_sym);
+    obj.word(var mem_r, enc_wfi(), "wfi");
+    obj.word(var mem_r, 0x17FFFFFF, "b");
+    let start_idx = obj.symbol_of(var mem_r, syms, start_sym);
+    obj.set_symbol_size(start_idx, obj.here() - begin);
+    return;
+}
+
+fn (self: Obj) needs_undefined_symbol(syms: SymTable, name: []u8) -> bool {
+    let sym = syms.lookup(name) orelse return false;
+    let slot = self.by_name.get(sym_id(sym)) orelse return false;
+    if slot == 0 {
+        return false;
+    }
+    return self.symbols.get_or_panic(slot - 1).section < 0;
+}
+
+fn emit_freestanding_mem_stubs(var mem_r: mem::Region, var obj: Obj, var syms: SymTable) -> void {
+    obj.enter(var mem_r, var syms, SectionKind::Text);
+    if obj.needs_undefined_symbol(syms, "_memcpy") {
+        let sym = syms.intern(var mem_r, "_memcpy");
+        obj.align(var mem_r, 4);
+        let begin = obj.here();
+        obj.define(var mem_r, syms, sym);
+        obj.word(var mem_r, 0xAA0003E3, "mov");
+        obj.word(var mem_r, 0xB40000A2, "cbz");
+        obj.word(var mem_r, 0x38401424, "ldrb");
+        obj.word(var mem_r, 0x38001464, "strb");
+        obj.word(var mem_r, 0xF1000442, "subs");
+        obj.word(var mem_r, 0x54FFFFA1, "b.ne");
+        obj.word(var mem_r, enc_ret(), "ret");
+        let idx = obj.symbol_of(var mem_r, syms, sym);
+        obj.set_symbol_size(idx, obj.here() - begin);
+    }
+    if obj.needs_undefined_symbol(syms, "_memset") {
+        let sym = syms.intern(var mem_r, "_memset");
+        obj.align(var mem_r, 4);
+        let begin = obj.here();
+        obj.define(var mem_r, syms, sym);
+        obj.word(var mem_r, 0xAA0003E3, "mov");
+        obj.word(var mem_r, 0xB4000082, "cbz");
+        obj.word(var mem_r, 0x38001461, "strb");
+        obj.word(var mem_r, 0xF1000442, "subs");
+        obj.word(var mem_r, 0x54FFFFC1, "b.ne");
+        obj.word(var mem_r, enc_ret(), "ret");
+        let idx = obj.symbol_of(var mem_r, syms, sym);
+        obj.set_symbol_size(idx, obj.here() - begin);
+    }
+    if obj.needs_undefined_symbol(syms, "_memcmp") {
+        let sym = syms.intern(var mem_r, "_memcmp");
+        obj.align(var mem_r, 4);
+        let begin = obj.here();
+        obj.define(var mem_r, syms, sym);
+        obj.word(var mem_r, 0xB40000E2, "cbz");
+        obj.word(var mem_r, 0x38401403, "ldrb");
+        obj.word(var mem_r, 0x38401424, "ldrb");
+        obj.word(var mem_r, 0xEB040065, "subs");
+        obj.word(var mem_r, 0x540000A1, "b.ne");
+        obj.word(var mem_r, 0xF1000442, "subs");
+        obj.word(var mem_r, 0x54FFFF61, "b.ne");
+        obj.word(var mem_r, 0xD2800000, "mov");
+        obj.word(var mem_r, enc_ret(), "ret");
+        obj.word(var mem_r, 0xAA0503E0, "mov");
+        obj.word(var mem_r, enc_ret(), "ret");
+        let idx = obj.symbol_of(var mem_r, syms, sym);
+        obj.set_symbol_size(idx, obj.here() - begin);
+    }
+    return;
+}
+
+fn is_rx_section(kind: SectionKind) -> bool {
+    return kind == SectionKind::Text or kind == SectionKind::Cstring or kind == SectionKind::TextConst;
+}
+
+fn is_rw_section(kind: SectionKind) -> bool {
+    return kind == SectionKind::DataConst or kind == SectionKind::Data;
+}
+
+fn read_section_u32(section: Section, at: i64) -> i64 {
+    let bytes = section.bytes.as_bytes();
+    var value = 0;
+    for 0..4 |byte| {
+        value = value | (cast<i64>(bytes[at + byte]) << (8 * byte));
+    }
+    return value;
+}
+
+fn put_program_header(
+    var mem_r: mem::Region,
+    var out: string::String,
+    kind: i64,
+    flags: i64,
+    offset: i64,
+    vaddr: i64,
+    paddr: i64,
+    filesz: i64,
+    memsz: i64,
+    align: i64
+) -> void {
+    put(var mem_r, var out, kind, 4);
+    put(var mem_r, var out, flags, 4);
+    put(var mem_r, var out, offset, 8);
+    put(var mem_r, var out, vaddr, 8);
+    put(var mem_r, var out, paddr, 8);
+    put(var mem_r, var out, filesz, 8);
+    put(var mem_r, var out, memsz, 8);
+    return put(var mem_r, var out, align, 8);
+}
+
+fn put_exec_section_header(
+    var mem_r: mem::Region,
+    var out: string::String,
+    name: i64,
+    kind: i64,
+    flags: i64,
+    addr: i64,
+    offset: i64,
+    size: i64,
+    link: i64,
+    info: i64,
+    align: i64,
+    entry: i64
+) -> void {
+    put(var mem_r, var out, name, 4);
+    put(var mem_r, var out, kind, 4);
+    put(var mem_r, var out, flags, 8);
+    put(var mem_r, var out, addr, 8);
+    put(var mem_r, var out, offset, 8);
+    put(var mem_r, var out, size, 8);
+    put(var mem_r, var out, link, 4);
+    put(var mem_r, var out, info, 4);
+    put(var mem_r, var out, align, 8);
+    return put(var mem_r, var out, entry, 8);
+}
+
+fn round_up_u64(value: i64, align: i64) -> i64 {
+    let rem = cast<i64>(cast<u64>(value) % cast<u64>(align));
+    if rem == 0 {
+        return value;
+    }
+    return value + (align - rem);
+}
+
+fn (var self: Obj) fail_undefined_symbol(var mem_r: mem::Region, syms: SymTable, sym_index: i64) -> void {
+    if self.failure.len() > 0 {
+        return;
+    }
+    let symbol = self.symbols.get_or_panic(sym_index);
+    var name = string::new(var mem_r);
+    elf_symbol_name(var mem_r, syms, symbol, var name);
+    self.failure.append_bytes(var mem_r, "undefined symbol `");
+    self.failure.append_string(var mem_r, name);
+    self.failure.append_bytes(var mem_r, "`");
+    return;
+}
+
+pub fn (var self: Obj) write_elf_exec(
+    var mem_r: mem::Region,
+    var syms: SymTable,
+    load_addr: i64,
+    var out: string::String
+) -> void {
+    let bss_start_sym = syms.intern(var mem_r, "___bss_start");
+    let bss_end_sym = syms.intern(var mem_r, "___bss_end");
+    let stack_top_sym = syms.intern(var mem_r, "___stack_top");
+    let bss_start_idx = self.symbol_of(var mem_r, syms, bss_start_sym);
+    let bss_end_idx = self.symbol_of(var mem_r, syms, bss_end_sym);
+    let stack_top_idx = self.symbol_of(var mem_r, syms, stack_top_sym);
+    if self.symbols.at_mut(bss_start_idx) |s| { s.global = true; }
+    if self.symbols.at_mut(bss_end_idx) |s| { s.global = true; }
+    if self.symbols.at_mut(stack_top_idx) |s| { s.global = true; }
+    var rx_order = array::new<i64>(var mem_r);
+    var rw_order = array::new<i64>(var mem_r);
+    var sec_index = 0;
+    while self.sections.at(sec_index) |section| {
+        if section.kind == SectionKind::Text {
+            rx_order.push(var mem_r, sec_index);
+        }
+        sec_index = sec_index + 1;
+    }
+    sec_index = 0;
+    while self.sections.at(sec_index) |section| {
+        if is_rx_section(section.kind) and section.kind != SectionKind::Text {
+            rx_order.push(var mem_r, sec_index);
+        } else if is_rw_section(section.kind) {
+            rw_order.push(var mem_r, sec_index);
+        }
+        sec_index = sec_index + 1;
+    }
+    let section_count = self.sections.len();
+    var sec_vaddr = array::new<i64>(var mem_r);
+    var sec_off = array::new<i64>(var mem_r);
+    var sec_shndx = array::new<i64>(var mem_r);
+    for 0..section_count |_i| {
+        sec_vaddr.push(var mem_r, 0);
+        sec_off.push(var mem_r, 0);
+        sec_shndx.push(var mem_r, 0);
+    }
+    let rx_vaddr = load_addr;
+    let rx_file_off = 4096 + (load_addr & 4095);
+    var cur_va = rx_vaddr;
+    var next_shndx = 2;
+    var pos = 0;
+    while rx_order.get(pos) |idx| {
+        pos = pos + 1;
+        if self.sections.at(idx) |section| {
+            let align = 1 << section.align;
+            if pos > 1 and align > 1 {
+                cur_va = round_up_u64(cur_va, align);
+            }
+            sec_vaddr[idx] = cur_va;
+            sec_off[idx] = rx_file_off + (cur_va - rx_vaddr);
+            sec_shndx[idx] = next_shndx;
+            next_shndx = next_shndx + 1;
+            cur_va = cur_va + section.bytes.len();
+        }
+    }
+    let rx_filesz = cur_va - rx_vaddr;
+    let rx_file_end = rx_file_off + rx_filesz;
+    let rw_vaddr = round_up_u64(cur_va, 4096);
+    let rw_file_off = round_up_u64(rx_file_end, 4096);
+    var rw_cur = rw_vaddr;
+    pos = 0;
+    while rw_order.get(pos) |idx| {
+        pos = pos + 1;
+        if self.sections.at(idx) |section| {
+            let align = 1 << section.align;
+            if align > 1 {
+                rw_cur = round_up_u64(rw_cur, align);
+            }
+            sec_vaddr[idx] = rw_cur;
+            sec_off[idx] = rw_file_off + (rw_cur - rw_vaddr);
+            sec_shndx[idx] = next_shndx;
+            next_shndx = next_shndx + 1;
+            rw_cur = rw_cur + section.bytes.len();
+        }
+    }
+    let rw_filesz = rw_cur - rw_vaddr;
+    let bss_vaddr = round_up_u64(rw_cur, 16);
+    let bss_end_vaddr = bss_vaddr;
+    let stack_size = 65536;
+    let stack_top_vaddr = round_up_u64(bss_end_vaddr + stack_size, 16);
+    let bss_total_size = stack_top_vaddr - bss_vaddr;
+    let rw_memsz = stack_top_vaddr - rw_vaddr;
+    let bss_shndx = next_shndx;
+    next_shndx = next_shndx + 1;
+    let sh_count = next_shndx + 1;
+    let sym_count = self.symbols.len();
+    var sym_vaddr = array::new<i64>(var mem_r);
+    var sym_defined = array::new<bool>(var mem_r);
+    var sym_shndx = array::new<i64>(var mem_r);
+    for 0..sym_count |i| {
+        if i == bss_start_idx {
+            sym_vaddr.push(var mem_r, bss_vaddr);
+            sym_defined.push(var mem_r, true);
+            sym_shndx.push(var mem_r, bss_shndx);
+        } else if i == bss_end_idx {
+            sym_vaddr.push(var mem_r, bss_end_vaddr);
+            sym_defined.push(var mem_r, true);
+            sym_shndx.push(var mem_r, bss_shndx);
+        } else if i == stack_top_idx {
+            sym_vaddr.push(var mem_r, stack_top_vaddr);
+            sym_defined.push(var mem_r, true);
+            sym_shndx.push(var mem_r, bss_shndx);
+        } else {
+            let symbol = self.symbols.get_or_panic(i);
+            if symbol.section >= 0 and sec_shndx.get_or_panic(symbol.section) > 0 {
+                sym_vaddr.push(var mem_r, sec_vaddr.get_or_panic(symbol.section) + symbol.value);
+                sym_defined.push(var mem_r, true);
+                sym_shndx.push(var mem_r, sec_shndx.get_or_panic(symbol.section));
+            } else {
+                sym_vaddr.push(var mem_r, 0);
+                sym_defined.push(var mem_r, false);
+                sym_shndx.push(var mem_r, 0);
+            }
+        }
+    }
+    var all_order = array::new<i64>(var mem_r);
+    pos = 0;
+    while rx_order.get(pos) |idx| {
+        pos = pos + 1;
+        all_order.push(var mem_r, idx);
+    }
+    pos = 0;
+    while rw_order.get(pos) |idx| {
+        pos = pos + 1;
+        all_order.push(var mem_r, idx);
+    }
+    pos = 0;
+    while all_order.get(pos) |idx| {
+        pos = pos + 1;
+        let relocs = self.relocs_of(var mem_r, idx);
+        var reloc_index = 0;
+        while relocs.get(reloc_index) |reloc| {
+            reloc_index = reloc_index + 1;
+            if !sym_defined.get_or_panic(reloc.symbol) {
+                self.fail_undefined_symbol(var mem_r, syms, reloc.symbol);
+                continue;
+            }
+            let pc_va = sec_vaddr.get_or_panic(idx) + reloc.address;
+            let target_va = sym_vaddr.get_or_panic(reloc.symbol) + reloc.addend;
+            if reloc.kind == reloc_branch26() or reloc.kind == reloc_jump26() {
+                let delta = target_va - pc_va;
+                if delta % 4 != 0 {
+                    self.fail(var mem_r, "unaligned branch target", delta);
+                    continue;
+                }
+                let imm26 = delta / 4;
+                if imm26 < 0 - (1 << 25) or imm26 >= (1 << 25) {
+                    self.fail(var mem_r, "branch out of range", imm26);
+                    continue;
+                }
+                let opcode = if reloc.kind == reloc_branch26() { 0x94000000 } else { 0x14000000 };
+                self.patch(idx, reloc.address, opcode | (imm26 & 0x3FFFFFF), 4);
+            } else if reloc.kind == reloc_page21() {
+                let page_diff = ((target_va & (~4095)) - (pc_va & (~4095))) >> 12;
+                if page_diff < 0 - (1 << 20) or page_diff >= (1 << 20) {
+                    self.fail(var mem_r, "adrp out of range", page_diff);
+                    continue;
+                }
+                var existing = 0x90000000;
+                if self.sections.at(idx) |held| {
+                    existing = read_section_u32(held, reloc.address);
+                }
+                let immlo = (page_diff & 3) << 29;
+                let immhi = ((page_diff >> 2) & 0x7FFFF) << 5;
+                self.patch(idx, reloc.address, (existing & 0x9000001F) | immlo | immhi, 4);
+            } else if reloc.kind == reloc_pageoff12() {
+                var existing = 0x91000000;
+                if self.sections.at(idx) |held| {
+                    existing = read_section_u32(held, reloc.address);
+                }
+                let imm12 = target_va & 4095;
+                self.patch(idx, reloc.address, (existing & (~0x003FFC00)) | (imm12 << 10), 4);
+            } else if reloc.kind == reloc_unsigned() {
+                self.patch(idx, reloc.address, target_va, 8);
+            } else {
+                self.fail(var mem_r, "unsupported relocation kind in freestanding ELF", reloc.kind);
+            }
+        }
+    }
+    if self.failure.len() > 0 {
+        return;
+    }
+    var table = array::new<i64>(var mem_r);
+    for 0..2 |pass| {
+        var symbol_index = 0;
+        while self.symbols.at(symbol_index) |symbol| {
+            let defined = sym_defined.get_or_panic(symbol_index);
+            let is_local = !symbol.global;
+            if defined and symbol.kind == SymbolKind::Named and !symbol.temp and is_local == (pass == 0) {
+                table.push(var mem_r, symbol_index);
+            }
+            symbol_index = symbol_index + 1;
+        }
+    }
+    var locals = 1;
+    var sym_pos = 0;
+    while table.get(sym_pos) |idx| {
+        sym_pos = sym_pos + 1;
+        let symbol = self.symbols.get_or_panic(idx);
+        if !symbol.global {
+            locals = locals + 1;
+        }
+    }
+    var names = array::new<string::String>(var mem_r);
+    let strtab_name = string::from_bytes(var mem_r, ".strtab");
+    names.push(var mem_r, move strtab_name);
+    pos = 0;
+    while all_order.get(pos) |idx| {
+        pos = pos + 1;
+        if self.sections.at(idx) |section| {
+            let sec_name = string::from_bytes(var mem_r, elf_section_name(section.kind));
+            names.push(var mem_r, move sec_name);
+        }
+    }
+    let bss_name = string::from_bytes(var mem_r, ".bss");
+    names.push(var mem_r, move bss_name);
+    let symtab_name = string::from_bytes(var mem_r, ".symtab");
+    names.push(var mem_r, move symtab_name);
+    let section_name_count = names.len();
+    sym_pos = 0;
+    while table.get(sym_pos) |idx| {
+        sym_pos = sym_pos + 1;
+        let symbol = self.symbols.get_or_panic(idx);
+        var name = string::new(var mem_r);
+        elf_symbol_name(var mem_r, syms, symbol, var name);
+        names.push(var mem_r, move name);
+    }
+    var strings = string::new(var mem_r);
+    var offsets = array::new<i64>(var mem_r);
+    merge_strings(var mem_r, names, var strings, var offsets);
+    let data_file_end = if rw_filesz > 0 { rw_file_off + rw_filesz } else { rx_file_end };
+    let symtab_at = round_up(data_file_end, 8);
+    let strtab_at = symtab_at + 24 * (table.len() + 1);
+    let headers_at = round_up(strtab_at + strings.len(), 8);
+    put(var mem_r, var out, 0x464C457F, 4);
+    put(var mem_r, var out, 0x010102, 4);
+    put(var mem_r, var out, 0, 8);
+    put(var mem_r, var out, 2, 2);
+    put(var mem_r, var out, 183, 2);
+    put(var mem_r, var out, 1, 4);
+    put(var mem_r, var out, load_addr, 8);
+    put(var mem_r, var out, 64, 8);
+    put(var mem_r, var out, headers_at, 8);
+    put(var mem_r, var out, 0, 4);
+    put(var mem_r, var out, 64, 2);
+    put(var mem_r, var out, 56, 2);
+    put(var mem_r, var out, 2, 2);
+    put(var mem_r, var out, 64, 2);
+    put(var mem_r, var out, sh_count, 2);
+    put(var mem_r, var out, 1, 2);
+    let rw_ph_offset = if rw_filesz > 0 { rw_file_off } else { 0 };
+    let bss_file_off = if rw_filesz > 0 { rw_file_off + rw_filesz } else { rx_file_end };
+    put_program_header(var mem_r, var out, 1, 5, rx_file_off, rx_vaddr, rx_vaddr, rx_filesz, rx_filesz, 4096);
+    put_program_header(var mem_r, var out, 1, 6, rw_ph_offset, rw_vaddr, rw_vaddr, rw_filesz, rw_memsz, 4096);
+    pos = 0;
+    while all_order.get(pos) |idx| {
+        pos = pos + 1;
+        if self.sections.at(idx) |section| {
+            pad_to(var mem_r, var out, sec_off.get_or_panic(idx));
+            out.append_string(var mem_r, section.bytes);
+        }
+    }
+    pad_to(var mem_r, var out, symtab_at);
+    put(var mem_r, var out, 0, 24);
+    sym_pos = 0;
+    var named_pos = section_name_count;
+    while table.get(sym_pos) |idx| {
+        sym_pos = sym_pos + 1;
+        let symbol = self.symbols.get_or_panic(idx);
+        let name = offsets.get_or_panic(named_pos);
+        named_pos = named_pos + 1;
+        var info = 0;
+        if symbol.section >= 0 {
+            if self.sections.at(symbol.section) |section| {
+                if section.kind == SectionKind::Text {
+                    if symbol.size > 0 {
+                        info = 2;
+                    }
+                } else {
+                    info = 1;
+                }
+            }
+        }
+        if symbol.global {
+            info = info | 0x10;
+        }
+        put(var mem_r, var out, name, 4);
+        put(var mem_r, var out, info, 1);
+        put(var mem_r, var out, 0, 1);
+        put(var mem_r, var out, sym_shndx.get_or_panic(idx), 2);
+        put(var mem_r, var out, sym_vaddr.get_or_panic(idx), 8);
+        put(var mem_r, var out, symbol.size, 8);
+    }
+    out.append_string(var mem_r, strings);
+    pad_to(var mem_r, var out, headers_at);
+    put(var mem_r, var out, 0, 64);
+    put_exec_section_header(var mem_r, var out, offsets.get_or_panic(0), 3, 0, 0, strtab_at, strings.len(), 0, 0, 1, 0);
+    var name_pos = 1;
+    pos = 0;
+    while all_order.get(pos) |idx| {
+        pos = pos + 1;
+        if self.sections.at(idx) |section| {
+            put_exec_section_header(
+                var mem_r,
+                var out,
+                offsets.get_or_panic(name_pos),
+                1,
+                elf_section_flags(section.kind),
+                sec_vaddr.get_or_panic(idx),
+                sec_off.get_or_panic(idx),
+                section.bytes.len(),
+                0,
+                0,
+                1 << section.align,
+                elf_entry_size(section.kind)
+            );
+            name_pos = name_pos + 1;
+        }
+    }
+    put_exec_section_header(var mem_r, var out, offsets.get_or_panic(name_pos), 8, 3, bss_vaddr, bss_file_off, bss_total_size, 0, 0, 16, 0);
+    name_pos = name_pos + 1;
+    return put_exec_section_header(var mem_r, var out, offsets.get_or_panic(name_pos), 2, 0, 0, symtab_at, 24 * (table.len() + 1), 1, locals, 8, 24);
+}

@@ -880,6 +880,79 @@ fn (self: Lowerer) gpu_math_kind(name: Name) -> ?[]u8 {
     return null;
 }
 
+fn (self: Lowerer) aarch64_sys_kind(name: Name) -> ?[]u8 {
+    if self.name_is(name, "std::internal::builtin::aarch64_nop") {
+        return "nop";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_dsb_sy") {
+        return "dsb_sy";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_dsb_ish") {
+        return "dsb_ish";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_isb") {
+        return "isb";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_wfi") {
+        return "wfi";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_wfe") {
+        return "wfe";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_sev") {
+        return "sev";
+    }
+    return null;
+}
+
+fn (self: Lowerer) const_int_value(value: Value) -> ?i64 {
+    let direct = name_text(self.module.names, value.name);
+    let direct_bytes = direct.as_bytes();
+    if parse_const_int(direct_bytes) |parsed| {
+        return parsed;
+    }
+    let block = self.module.blocks.at(self.block.node);
+    var index = block.instrs.len();
+    while index > 0 {
+        index = index - 1;
+        let instr = block.instrs.get_or_panic(index);
+        let node = self.module.instrs.at(instr.node);
+        if same_name(node.result.name, value.name) {
+            if node.op != Op::Const {
+                return null;
+            }
+            let text = name_text(self.module.names, node.immediate);
+            let bytes = text.as_bytes();
+            return parse_const_int(bytes);
+        }
+    }
+    return null;
+}
+
+fn parse_const_int(text: []u8) -> ?i64 {
+    if mem::len(text) > 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X') {
+        var value = 0;
+        var index = 2;
+        while index < mem::len(text) {
+            let b = text[index];
+            index = index + 1;
+            var digit = 0 - 1;
+            if b >= '0' and b <= '9' {
+                digit = cast<i64>(b - '0');
+            } else if b >= 'a' and b <= 'f' {
+                digit = cast<i64>(b - 'a') + 10;
+            } else if b >= 'A' and b <= 'F' {
+                digit = cast<i64>(b - 'A') + 10;
+            } else {
+                return null;
+            }
+            value = (value << 4) | digit;
+        }
+        return value;
+    }
+    return parse_i64(text);
+}
+
 fn (self: Lowerer) float_unary_primitive(name: Name) -> ?Op {
     if self.name_is(name, "std::internal::builtin::f64_sqrt") or
         self.name_is(name, "std::internal::builtin::f32_sqrt") {
@@ -1058,6 +1131,60 @@ fn (var self: Lowerer) lower_builtin_named_call(
         }
         let common_void_type_arg_9 = self.common.void_type;
         out = self.emit_with_buf(var r, Op::GpuSimdMatrixStoreF32, empty_name(), common_void_type_arg_9, empty_name(), base, end);
+        return false;
+    }
+    if self.aarch64_sys_kind(name) |kind| {
+        handled = true;
+        if argc != 0 {
+            return self.fail0(var r, "ir error: aarch64 system builtin expects no args");
+        }
+        let op_name = self.module.names.intern(var r, kind);
+        let common_void = self.common.void_type;
+        out = self.emit_with_buf(var r, Op::Aarch64Sys, op_name, common_void, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_mrs") {
+        handled = true;
+        if argc != 1 {
+            return self.fail0(var r, "ir error: std::internal::builtin::aarch64_mrs expects 1 arg");
+        }
+        let reg_val = self.call_args_buf.get_or_panic(base);
+        let code = self.const_int_value(reg_val) orelse
+            return self.fail0(var r, "ir error: aarch64_mrs system register must be a compile-time constant");
+        if code < 0x8000 or code > 0xFFFF {
+            return self.fail0(var r, "ir error: aarch64_mrs system register encoding out of range (0x8000..0xFFFF)");
+        }
+        let imm = self.module.names.intern_i64(var r, code);
+        let u64_type = self.module.names.intern(var r, "u64");
+        out = self.emit_with_buf(var r, Op::Aarch64Mrs, empty_name(), u64_type, imm, base, base);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_msr") {
+        handled = true;
+        if argc != 2 {
+            return self.fail0(var r, "ir error: std::internal::builtin::aarch64_msr expects 2 args");
+        }
+        let reg_val = self.call_args_buf.get_or_panic(base);
+        let code = self.const_int_value(reg_val) orelse
+            return self.fail0(var r, "ir error: aarch64_msr system register must be a compile-time constant");
+        if code < 0x8000 or code > 0xFFFF {
+            return self.fail0(var r, "ir error: aarch64_msr system register encoding out of range (0x8000..0xFFFF)");
+        }
+        let imm = self.module.names.intern_i64(var r, code);
+        let common_void = self.common.void_type;
+        out = self.emit_with_buf(var r, Op::Aarch64Msr, empty_name(), common_void, imm, base + 1, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_hvc") or
+        self.name_is(name, "std::internal::builtin::aarch64_smc") {
+        handled = true;
+        if argc != 4 {
+            return self.fail0(var r, "ir error: aarch64_hvc/smc expects 4 args");
+        }
+        let kind = if self.name_is(name, "std::internal::builtin::aarch64_hvc") { "hvc" } else { "smc" };
+        let op_name = self.module.names.intern(var r, kind);
+        let u64_type = self.module.names.intern(var r, "u64");
+        out = self.emit_with_buf(var r, Op::Aarch64Call, op_name, u64_type, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::f32_bits") {
