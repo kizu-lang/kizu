@@ -1,0 +1,305 @@
+fn is_ascii_alpha(byte: u8) -> bool {
+    return (byte >= 'A' and byte <= 'Z') or (byte >= 'a' and byte <= 'z');
+}
+
+fn is_path_separator(byte: u8) -> bool {
+    comptime if std::target::is_windows() {
+        return byte == '/' or byte == '\\';
+    }
+    return byte == '/';
+}
+
+fn has_embedded_nul(path: []u8) -> bool {
+    let n = std::mem::len(path);
+    var index = 0;
+    while index < n {
+        if path[index] == 0 {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn root_prefix_len(path: []u8) -> i64 {
+    let n = std::mem::len(path);
+    if n == 0 {
+        return 0;
+    }
+    comptime if std::target::is_windows() {
+        if n >= 2 and is_ascii_alpha(path[0]) and path[1] == ':' {
+            var pos = 2;
+            while pos < n and is_path_separator(path[pos]) {
+                pos = pos + 1;
+            }
+            return pos;
+        }
+        if n >= 2 and is_path_separator(path[0]) and is_path_separator(path[1]) {
+            var pos = 2;
+            while pos < n and is_path_separator(path[pos]) {
+                pos = pos + 1;
+            }
+            while pos < n and !is_path_separator(path[pos]) {
+                pos = pos + 1;
+            }
+            while pos < n and is_path_separator(path[pos]) {
+                pos = pos + 1;
+            }
+            if pos + 2 <= n and is_ascii_alpha(path[pos]) and path[pos + 1] == ':' and
+                (pos + 2 == n or is_path_separator(path[pos + 2])) {
+                pos = pos + 2;
+                while pos < n and is_path_separator(path[pos]) {
+                    pos = pos + 1;
+                }
+                return pos;
+            }
+            while pos < n and !is_path_separator(path[pos]) {
+                pos = pos + 1;
+            }
+            while pos < n and is_path_separator(path[pos]) {
+                pos = pos + 1;
+            }
+            return pos;
+        }
+        if is_path_separator(path[0]) {
+            var pos = 1;
+            while pos < n and is_path_separator(path[pos]) {
+                pos = pos + 1;
+            }
+            return pos;
+        }
+        return 0;
+    }
+    if path[0] == '/' {
+        var pos = 1;
+        while pos < n and path[pos] == '/' {
+            pos = pos + 1;
+        }
+        return pos;
+    }
+    return 0;
+}
+
+fn ensure_directory(io: Io, prefix: []u8) -> Error!void {
+    if metadata(io, prefix) |info| {
+        if info.is_dir {
+            return;
+        }
+        return Error::NotDirectory;
+    } else |failure| {
+        if failure != Error::NotFound {
+            return failure;
+        }
+    }
+    try create_dir(io, prefix);
+    if metadata(io, prefix) |created| {
+        if created.is_dir {
+            return;
+        }
+        return Error::NotDirectory;
+    } else |failure| {
+        if failure == Error::NotFound {
+            return Error::AlreadyExists;
+        }
+        return failure;
+    }
+}
+
+/// Recursively creates `path` and any missing parent directories.
+/// Succeeds if `path` already exists as a directory, and fails with
+/// `Error::NotDirectory` if any existing path component is not a directory.
+pub fn create_dir_all(io: Io, path: []u8) -> Error!void {
+    let n = std::mem::len(path);
+    if n == 0 {
+        let _ = try exists(io, ".");
+        return Error::InvalidPath;
+    }
+    if has_embedded_nul(path) {
+        let _ = try exists(io, ".");
+        return Error::InvalidPath;
+    }
+    let root = root_prefix_len(path);
+    var end = n;
+    while end > root and is_path_separator(path[end - 1]) {
+        end = end - 1;
+    }
+    if end == root and root > 0 {
+        let info = try metadata(io, path);
+        if !info.is_dir {
+            return Error::NotDirectory;
+        }
+        return;
+    }
+    let target = path[0..end];
+    if metadata(io, target) |info| {
+        if info.is_dir {
+            return;
+        }
+        return Error::NotDirectory;
+    } else |failure| {
+        if failure != Error::NotFound {
+            return failure;
+        }
+    }
+    var cursor = root;
+    while cursor < end {
+        while cursor < end and is_path_separator(target[cursor]) {
+            cursor = cursor + 1;
+        }
+        if cursor >= end {
+            break;
+        }
+        while cursor < end and !is_path_separator(target[cursor]) {
+            cursor = cursor + 1;
+        }
+        try ensure_directory(io, target[0..cursor]);
+    }
+    return;
+}
+
+fn remove_symlink_entry(io: Io, path: []u8) -> Error!void {
+    if remove_file(io, path) {
+        return;
+    } else |failure| {
+        comptime if std::target::is_windows() {
+            if failure == Error::PermissionDenied or
+                failure == Error::IsDirectory or
+                failure == Error::OperationFailed {
+                try remove_dir(io, path);
+                return;
+            }
+        }
+        return failure;
+    }
+}
+
+fn build_child_path(
+    allocator: Allocator,
+    parent: []u8,
+    name: []u8,
+    var out: std::string::String
+) -> Error!void {
+    out.clear();
+    let parent_len = std::mem::len(parent);
+    out.append_bytes_alloc(allocator, parent) catch return Error::OutOfMemory;
+    if parent_len > 0 and !is_path_separator(parent[parent_len - 1]) {
+        out.append_byte_alloc(allocator, '/') catch return Error::OutOfMemory;
+    }
+    out.append_bytes_alloc(allocator, name) catch return Error::OutOfMemory;
+    return;
+}
+
+fn scan_and_remove_children(
+    io: Io,
+    allocator: Allocator,
+    dir_path: []u8,
+    var dirs: std::array::Array<std::string::String>,
+    var expanded: std::array::Array<bool>,
+    var name: std::string::String,
+    var child_path: std::string::String
+) -> Error!void {
+    var stream = try open_dir(io, dir_path);
+    defer stream.close(io);
+    while try stream.next(io, allocator, var name) |raw_kind| {
+        let name_bytes = name.as_bytes();
+        try build_child_path(allocator, dir_path, name_bytes, var child_path);
+        let child_bytes = child_path.as_bytes();
+        var kind = raw_kind;
+        if kind == EntryKind::Unknown {
+            let info = try symlink_metadata(io, child_bytes);
+            kind = info.kind;
+        }
+        if kind == EntryKind::Directory {
+            let owned_child = std::string::from_bytes_alloc(allocator, child_bytes) catch
+                return Error::OutOfMemory;
+            dirs.push_alloc(allocator, move owned_child) catch return Error::OutOfMemory;
+            expanded.push_alloc(allocator, false) catch return Error::OutOfMemory;
+        } else if kind == EntryKind::Symlink {
+            try remove_symlink_entry(io, child_bytes);
+        } else {
+            try remove_file(io, child_bytes);
+        }
+    }
+    return;
+}
+
+/// Recursively deletes a directory and all of its contents without ever
+/// following symbolic links.
+/// Symbolic links (including directory symlinks and Windows reparse points)
+/// are unlinked themselves rather than traversed. Fails with `Error::NotFound`
+/// if `path` does not exist, or `Error::NotDirectory` if `path` is a non-symlink
+/// regular file.
+pub fn remove_dir_all(io: Io, path: []u8) -> Error!void {
+    if std::mem::len(path) == 0 {
+        let _ = try symlink_metadata(io, ".");
+        return Error::InvalidPath;
+    }
+    let root_info = try symlink_metadata(io, path);
+    if root_info.kind == EntryKind::Symlink {
+        try remove_symlink_entry(io, path);
+        return;
+    }
+    if root_info.kind != EntryKind::Directory {
+        return Error::NotDirectory;
+    }
+    let allocator = std::mem::page_allocator();
+    var dirs = std::array::new_alloc<std::string::String>(allocator);
+    defer dirs.deinit(allocator);
+    var expanded = std::array::new_alloc<bool>(allocator);
+    defer expanded.deinit(allocator);
+    let root_copy = std::string::from_bytes_alloc(allocator, path) catch return Error::OutOfMemory;
+    dirs.push_alloc(allocator, move root_copy) catch return Error::OutOfMemory;
+    expanded.push_alloc(allocator, false) catch return Error::OutOfMemory;
+    var name = std::string::new_alloc(allocator);
+    defer name.deinit(allocator);
+    var child_path = std::string::new_alloc(allocator);
+    defer child_path.deinit(allocator);
+    while dirs.len() > 0 {
+        let top = dirs.len() - 1;
+        let is_expanded = expanded.get_or_panic(top);
+        if is_expanded {
+            let _ = expanded.pop_or_panic();
+            let finished = dirs.pop_or_panic();
+            defer finished.deinit(allocator);
+            let finished_bytes = finished.as_bytes();
+            try remove_dir(io, finished_bytes);
+        } else {
+            expanded.set(top, true) catch
+                std::internal::builtin::panic("std::fs::remove_dir_all: stack index out of range");
+            var current_copy = std::string::new_alloc(allocator);
+            defer current_copy.deinit(allocator);
+            if dirs.at(top) |entry| {
+                let entry_bytes = entry.as_bytes();
+                current_copy.append_bytes_alloc(allocator, entry_bytes) catch
+                    return Error::OutOfMemory;
+            }
+            let current_bytes = current_copy.as_bytes();
+            try scan_and_remove_children(
+                io, allocator, current_bytes, var dirs, var expanded, var name, var child_path
+            );
+        }
+    }
+    return;
+}
+
+/// Returns the operating system's temporary directory path in Region `r`.
+/// On POSIX this reads `TMPDIR` when non-empty and falls back to `/tmp`.
+/// On Windows this queries `GetTempPathW` and converts the result to UTF-8.
+/// Wasm targets reject calls at build time.
+pub fn temp_dir(io: Io, var r: std::mem::Region) -> Error!std::string::String {
+    var out = std::string::new(var r);
+    let allocator = std::mem::region_allocator(var r);
+    try std::internal::builtin::fs_temp_dir_into(io, allocator, var out);
+    return move out;
+}
+
+/// Returns the operating system's temporary directory path owned by `allocator`.
+/// On POSIX this reads `TMPDIR` when non-empty and falls back to `/tmp`.
+/// On Windows this queries `GetTempPathW` and converts the result to UTF-8.
+/// Wasm targets reject calls at build time.
+pub fn temp_dir_alloc(io: Io, allocator: Allocator) -> Error!std::string::String {
+    var out = std::string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    try std::internal::builtin::fs_temp_dir_into(io, allocator, var out);
+    return move out;
+}
