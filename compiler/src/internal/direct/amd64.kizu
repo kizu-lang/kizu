@@ -55,7 +55,7 @@ fn amd64_init_state(out: Out, func: MFunction, allocation: Allocation, arch: Arc
         format: format,
         windows: windows,
         avx2: avx2,
-        uses_ymm: avx2 and func.wide_regs.len() > 0 and has_ymm_regs(func.wide_regs),
+        uses_ymm: avx2 and func.wide_regs.len() > 0 and (has_ymm_regs(func.wide_regs) or func_has_ymm_inst(func)),
         ymm_dirty: false,
         rdx: 2,
         rcx: 3,
@@ -187,6 +187,21 @@ fn amd64_print_prepared(var mem_r: mem::Region, var out: Out, func: MFunction, a
     return;
 }
 
+fn func_has_ymm_inst(func: MFunction) -> bool {
+    var b = 0;
+    while func.blocks.at(b) |blk| {
+        b = b + 1;
+        var i = 0;
+        while blk.insts.at(i) |inst| {
+            i = i + 1;
+            if inst_uses_ymm(inst) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn inst_uses_ymm(inst: MInst) -> bool {
     return match inst.op {
         Mov => is_float_reg(inst.rd) and is_float_reg(inst.rn) and inst.width == 32,
@@ -220,6 +235,15 @@ fn inst_uses_ymm(inst: MInst) -> bool {
         PackedI32ToF64 => inst.vec == 32,
         PackedF64ToI32 => inst.vec == 32,
         PackedStoreNarrow => inst.vec == 32,
+        PackedFMAdd => inst.width == 32,
+        PackedFSplat => inst.vec == 32,
+        PackedBroadcastLoad => inst.vec == 32,
+        PackedFNeg => inst.width == 32,
+        PackedFReduceAdd => inst.width == 32,
+        PackedI8ToF32 => inst.width == 32,
+        PackedLoadI8ToF32 => inst.width == 32,
+        PackedSDot => true,
+        PackedExtractHi128 => true,
         _ => false,
     };
 }
@@ -229,7 +253,7 @@ fn ymm_reg_bit(reg: i64) -> i64 {
         return 0;
     }
     let idx = float_reg_index(reg);
-    if idx < 0 or idx >= 16 {
+    if idx < 0 or idx >= 32 {
         return 0;
     }
     return 1 << idx;
@@ -2383,25 +2407,46 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         ExtractF64 => {
             let src = self.xmm_of(inst.rn);
             let elem = if inst.vec == 4 { 4 } else { 8 };
-            if inst.imm == 0 {
-                return self.xmm_result(var mem_r, var out, src, inst.rd, elem);
-            }
             let dst = self.xmm_dest(inst.rd);
             if elem == 4 {
                 if self.avx2 {
+                    let snum = self.xmm_number(src);
+                    let dnum = self.xmm_number(dst);
                     if inst.imm >= 4 {
-                        out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x19, self.xmm_number(src), 0, self.xmm_number(dst), 1, "vextractf128");
+                        out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x19, snum, 0, dnum, 1, "vextractf128");
                         let sub = inst.imm - 4;
-                        if sub > 0 {
-                            out.obj.x86_vex_rr_imm(var mem_r, 1, 1, false, false, 0x70, self.xmm_number(dst), 0, self.xmm_number(dst), sub, "vpshufd");
+                        if is_float_reg(inst.rd) {
+                            out.obj.x86_vex_rr_imm(var mem_r, 3, 1, false, false, 0x21, dnum, dnum, dnum, (sub << 6) | 0x0E, "vinsertps");
+                            return;
                         }
-                    } else {
-                        out.obj.x86_vex_rr_imm(var mem_r, 1, 1, false, false, 0x70, self.xmm_number(dst), 0, self.xmm_number(src), inst.imm, "vpshufd");
+                        if sub > 0 {
+                            out.obj.x86_vex_rr_imm(var mem_r, 1, 1, false, false, 0x70, dnum, 0, dnum, sub, "vpshufd");
+                        }
+                        return self.xmm_result(var mem_r, var out, dst, inst.rd, 4);
                     }
+                    if is_float_reg(inst.rd) {
+                        out.obj.x86_vex_rr_imm(var mem_r, 3, 1, false, false, 0x21, dnum, snum, snum, (inst.imm << 6) | 0x0E, "vinsertps");
+                        return;
+                    }
+                    if inst.imm == 0 {
+                        return self.xmm_result(var mem_r, var out, src, inst.rd, 4);
+                    }
+                    out.obj.x86_vex_rr_imm(var mem_r, 1, 1, false, false, 0x70, dnum, 0, snum, inst.imm, "vpshufd");
                     return self.xmm_result(var mem_r, var out, dst, inst.rd, 4);
                 }
-                out.obj.x86_shuffle_dwords(var mem_r, self.xmm_number(src), self.xmm_number(dst), inst.imm);
-                return self.xmm_result(var mem_r, var out, dst, inst.rd, 4);
+                var from = src;
+                if inst.imm > 0 {
+                    out.obj.x86_shuffle_dwords(var mem_r, self.xmm_number(src), self.xmm_number(dst), inst.imm);
+                    from = dst;
+                }
+                if is_float_reg(inst.rd) {
+                    self.float_out(var mem_r, var out, from, 16, 4);
+                    return self.float_in(var mem_r, var out, 16, dst, 4);
+                }
+                return self.xmm_result(var mem_r, var out, from, inst.rd, 4);
+            }
+            if inst.imm == 0 {
+                return self.xmm_result(var mem_r, var out, src, inst.rd, 8);
             }
             if self.avx2 {
                 if inst.imm >= 2 {
@@ -2442,6 +2487,13 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         },
         PackedLoad => {
             let at = self.mem(func, inst.rn, inst.imm, inst.slot);
+            if inst.vec == 4 or inst.vec == 8 {
+                let move_op = if inst.vec == 4 { "movups" } else { "movupd" };
+                if self.avx2 {
+                    return out.obj.x86_vex_load(var mem_r, move_op, inst.width == 32, self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, self.xmm_number(self.xmm_of(inst.rd)));
+                }
+                return out.obj.x86_mx(var mem_r, move_op, self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, self.xmm_number(self.xmm_of(inst.rd)));
+            }
             if self.avx2 {
                 return out.obj.x86_vex_packed_load(var mem_r, inst.width == 32, self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, self.xmm_number(self.xmm_of(inst.rd)));
             }
@@ -2600,6 +2652,23 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         PackedI32ToF64 => return self.packed_i32_to_f64(var mem_r, var out, inst),
         PackedF64ToI32 => return self.packed_f64_to_i32(var mem_r, var out, inst),
         PackedStoreNarrow => return self.packed_store_narrow(var mem_r, var out, func, inst),
+        PackedFMAdd => return self.packed_fmadd(var mem_r, var out, func, inst),
+        PackedFSplat => return self.packed_fsplat(var mem_r, var out, inst),
+        PackedBroadcastLoad => return self.packed_broadcast_load(var mem_r, var out, func, inst),
+        PackedFNeg => return self.fail(var mem_r, var out, "amd64: PackedFNeg uses xor mask"),
+        PackedFReduceAdd => return self.packed_freduce_add(var mem_r, var out, inst),
+        PackedI8ToF32 => return self.packed_i8_to_f32(var mem_r, var out, inst),
+        PackedLoadI8ToF32 => return self.packed_load_i8_to_f32(var mem_r, var out, func, inst),
+        PackedI32ToF32 => return self.packed_i32_to_f32(var mem_r, var out, inst),
+        PackedSDot => return self.packed_sdot(var mem_r, var out, inst),
+        PackedExtractHi128 => {
+            if !self.avx2 {
+                return self.fail(var mem_r, var out, "amd64: PackedExtractHi128 requires x86-64-v3");
+            }
+            let dst = self.xmm_number(self.xmm_of(inst.rd));
+            let src = self.xmm_number(self.xmm_of(inst.rn));
+            return out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x39, src, 0, dst, 1, "vextracti128");
+        },
         FBin => return self.float_binary(var mem_r, var out, inst),
         FBinMem => {
             if uses_fp_literal(inst) {
@@ -4131,8 +4200,8 @@ fn float_binary_mnemonic(kind: i64) -> []u8 {
     if kind == float_sub() { return "sub"; }
     if kind == float_mul() { return "mul"; }
     if kind == float_div() { return "div"; }
-    if kind == float_min() { return "min"; }
-    if kind == float_max() { return "max"; }
+    if kind == float_min() or kind == float_pmin() { return "min"; }
+    if kind == float_max() or kind == float_pmax() { return "max"; }
     return "unknown float binary op";
 }
 
@@ -4227,6 +4296,43 @@ fn (self: Amd) vex_fmadd(var mem_r: mem::Region, var out: Out, inst: MInst) -> v
     let x_is_fp = is_float_reg(inst.rn);
     let y_is_fp = is_float_reg(inst.rm);
     let z_is_fp = is_float_reg(inst.ra);
+    if !is_float_reg(inst.rd) {
+        if x_is_fp {
+            let x = self.xmm_of(inst.rn);
+            let y = self.xmm_source(var mem_r, var out, inst.rm, width, 14);
+            self.xmm_into(var mem_r, var out, inst.ra, 15, width);
+            out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xB9, self.xmm_number(15), self.xmm_number(x), self.xmm_number(y), "vfmadd231");
+            return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
+        }
+        if y_is_fp {
+            let y = self.xmm_of(inst.rm);
+            let x = self.xmm_source(var mem_r, var out, inst.rn, width, 14);
+            self.xmm_into(var mem_r, var out, inst.ra, 15, width);
+            out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xB9, self.xmm_number(15), self.xmm_number(x), self.xmm_number(y), "vfmadd231");
+            return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
+        }
+        if z_is_fp {
+            let z = self.xmm_of(inst.ra);
+            self.xmm_into(var mem_r, var out, inst.rn, 15, width);
+            let y = self.xmm_source(var mem_r, var out, inst.rm, width, 14);
+            out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(15), self.xmm_number(y), self.xmm_number(z), "vfmadd213");
+            return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
+        }
+        var z_reg = inst.ra;
+        if is_zr(z_reg) {
+            self.mov_imm(var mem_r, var out, 0, 16);
+            z_reg = 16;
+        }
+        self.r1(var mem_r, var out, "pushq", z_reg, 8);
+        self.xmm_into(var mem_r, var out, inst.rn, 15, width);
+        self.xmm_into(var mem_r, var out, inst.rm, 14, width);
+        out.obj.x86_vex_mx(
+            var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(15), self.xmm_number(14),
+            self.number(reg_sp()), 0 - 1, 0, 0, "vfmadd213"
+        );
+        self.mr(var mem_r, var out, "leaq", based(reg_sp(), 8), reg_sp());
+        return self.xmm_result(var mem_r, var out, 15, inst.rd, width);
+    }
     if z_is_fp and self.xmm_of(inst.ra) == dest and (!x_is_fp or self.xmm_of(inst.rn) != dest) and (!y_is_fp or self.xmm_of(inst.rm) != dest) {
         let x = self.xmm_source(var mem_r, var out, inst.rn, width, 14);
         let y = self.xmm_source(var mem_r, var out, inst.rm, width, if x == 14 { 15 } else { 14 });
@@ -4252,6 +4358,230 @@ fn (self: Amd) vex_fmadd(var mem_r: mem::Region, var out: Out, inst: MInst) -> v
     self.xmm_into(var mem_r, var out, inst.rn, work, width);
     out.obj.x86_vex_rr(var mem_r, 2, 1, false, w, 0xA9, self.xmm_number(work), self.xmm_number(y), self.xmm_number(z), "vfmadd213");
     return self.xmm_result(var mem_r, var out, work, inst.rd, width);
+}
+
+fn (var self: Amd) packed_fmadd(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst) -> void {
+    if !self.avx2 {
+        return self.fail(var mem_r, var out, "amd64: PackedFMAdd requires x86-64-v3");
+    }
+    let l = inst.width == 32;
+    let w = inst.vec == 8;
+    let dst = self.xmm_number(self.xmm_of(inst.rd));
+    let a = self.xmm_number(self.xmm_of(inst.rn));
+    let c = self.xmm_number(self.xmm_of(inst.ra));
+    if inst.rm == reg_frame() {
+        let at = self.mem(func, inst.rm, inst.disp, inst.slot);
+        if dst == c {
+            return out.obj.x86_vex_mx(
+                var mem_r, 2, 1, l, w, 0xB8, dst, a,
+                self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, "vfmadd231"
+            );
+        }
+        if dst == a {
+            return out.obj.x86_vex_mx(
+                var mem_r, 2, 1, l, w, 0x98, dst, c,
+                self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, "vfmadd132"
+            );
+        }
+        out.obj.x86_vex_rr(var mem_r, 1, 1, l, false, 0x28, dst, 0, c, "vmovapd");
+        return out.obj.x86_vex_mx(
+            var mem_r, 2, 1, l, w, 0xB8, dst, a,
+            self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, "vfmadd231"
+        );
+    }
+    let b = self.xmm_number(self.xmm_of(inst.rm));
+    if dst == c {
+        return out.obj.x86_vex_rr(var mem_r, 2, 1, l, w, 0xB8, dst, a, b, "vfmadd231");
+    }
+    if dst == a {
+        return out.obj.x86_vex_rr(var mem_r, 2, 1, l, w, 0xA8, dst, b, c, "vfmadd213");
+    }
+    if dst == b {
+        return out.obj.x86_vex_rr(var mem_r, 2, 1, l, w, 0xA8, dst, a, c, "vfmadd213");
+    }
+    out.obj.x86_vex_rr(var mem_r, 1, 1, l, false, 0x28, dst, 0, c, "vmovapd");
+    return out.obj.x86_vex_rr(var mem_r, 2, 1, l, w, 0xB8, dst, a, b, "vfmadd231");
+}
+
+fn (self: Amd) packed_fsplat(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    let dst_idx = self.xmm_of(inst.rd);
+    let dst = self.xmm_number(dst_idx);
+    if self.avx2 {
+        let src = self.xmm_number(self.xmm_source(var mem_r, var out, inst.rn, inst.width, 15));
+        let l = inst.vec == 32;
+        if inst.width == 4 {
+            return out.obj.x86_vex_rr(var mem_r, 2, 1, l, false, 0x18, dst, 0, src, "vbroadcastss");
+        }
+        if l {
+            return out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x19, dst, 0, src, "vbroadcastsd");
+        }
+        return out.obj.x86_vex_rr(var mem_r, 1, 3, false, false, 0x12, dst, 0, src, "vmovddup");
+    }
+    self.xmm_into(var mem_r, var out, inst.rn, dst_idx, inst.width);
+    if inst.width == 4 {
+        return out.obj.x86_shuffle_dwords(var mem_r, dst, dst, 0);
+    }
+    return self.xx(var mem_r, var out, "unpcklpd", dst_idx, dst_idx);
+}
+
+fn (self: Amd) packed_broadcast_load(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst) -> void {
+    let at = self.mem(func, inst.rn, inst.imm, inst.slot);
+    let dst_idx = self.xmm_of(inst.rd);
+    let dst = self.xmm_number(dst_idx);
+    if self.avx2 {
+        let l = inst.vec == 32;
+        if inst.width == 4 {
+            return out.obj.x86_vex_mx(
+                var mem_r, 2, 1, l, false, 0x18, dst, 0,
+                self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, "vbroadcastss"
+            );
+        }
+        if l {
+            return out.obj.x86_vex_mx(
+                var mem_r, 2, 1, true, false, 0x19, dst, 0,
+                self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, "vbroadcastsd"
+            );
+        }
+        return out.obj.x86_vex_mx(
+            var mem_r, 1, 3, false, false, 0x12, dst, 0,
+            self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, "vmovddup"
+        );
+    }
+    if inst.width == 4 {
+        out.obj.x86_mx(var mem_r, "movss", self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, dst);
+        return out.obj.x86_shuffle_dwords(var mem_r, dst, dst, 0);
+    }
+    out.obj.x86_mx(var mem_r, "movsd", self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, dst);
+    return self.xx(var mem_r, var out, "unpcklpd", dst_idx, dst_idx);
+}
+
+fn (self: Amd) packed_freduce_add(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    let src_idx = self.xmm_of(inst.rn);
+    let src = self.xmm_number(src_idx);
+    let dest_idx = self.xmm_dest(inst.rd);
+    let dest = self.xmm_number(dest_idx);
+    let s14 = self.xmm_number(14);
+    let s15 = self.xmm_number(15);
+    let elem = if inst.vec == 4 { 4 } else { 8 };
+    let l = inst.width == 32;
+    if self.avx2 {
+        if elem == 4 {
+            out.obj.x86_vex_rr_imm(var mem_r, 1, 0, l, false, 0xC6, s15, src, src, 0xB1, "vshufps");
+            out.obj.x86_vex_packed_float_rr(var mem_r, "add", inst.width, true, src, s15, s14);
+            out.obj.x86_vex_rr_imm(var mem_r, 1, 0, l, false, 0xC6, s15, s14, s14, 0x02, "vshufps");
+            if l {
+                out.obj.x86_vex_packed_float_rr(var mem_r, "add", 32, true, s14, s15, s14);
+                out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x19, s14, 0, s15, 1, "vextractf128");
+            }
+            out.obj.x86_vex_float_rr(var mem_r, "add", 4, s14, s15, dest);
+            if is_float_reg(inst.rd) {
+                out.obj.x86_vex_rr_imm(var mem_r, 3, 1, false, false, 0x21, dest, dest, dest, 0x0E, "vinsertps");
+                return;
+            }
+            return self.xmm_result(var mem_r, var out, dest_idx, inst.rd, 4);
+        }
+        out.obj.x86_vex_rr(var mem_r, 1, 1, l, false, 0x15, s15, src, src, "vunpckhpd");
+        if l {
+            out.obj.x86_vex_packed_float_rr(var mem_r, "add", 32, false, src, s15, s14);
+            out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x19, s14, 0, s15, 1, "vextractf128");
+            out.obj.x86_vex_float_rr(var mem_r, "add", 8, s14, s15, dest);
+        } else {
+            out.obj.x86_vex_float_rr(var mem_r, "add", 8, src, s15, dest);
+        }
+        return self.xmm_result(var mem_r, var out, dest_idx, inst.rd, 8);
+    }
+    if elem == 4 {
+        self.xmm_copy(var mem_r, var out, src_idx, 14);
+        out.obj.x86_shuffle_dwords(var mem_r, src, s15, 0xB1);
+        out.obj.x86_packed_float_rr(var mem_r, "add", true, s15, s14);
+        out.obj.x86_shuffle_dwords(var mem_r, s14, s15, 0x02);
+        self.float_rr(var mem_r, var out, "add", 4, 15, 14);
+        if is_float_reg(inst.rd) {
+            self.float_out(var mem_r, var out, 14, 16, 4);
+            return self.float_in(var mem_r, var out, 16, dest_idx, 4);
+        }
+        return self.xmm_result(var mem_r, var out, 14, inst.rd, 4);
+    }
+    self.xmm_copy(var mem_r, var out, src_idx, 14);
+    out.obj.x86_shuffle_dwords(var mem_r, src, s15, 0xEE);
+    self.float_rr(var mem_r, var out, "add", 8, 15, 14);
+    return self.xmm_result(var mem_r, var out, 14, inst.rd, 8);
+}
+
+fn (self: Amd) packed_i8_to_f32(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    let dst = self.xmm_number(self.xmm_of(inst.rd));
+    let src = self.xmm_number(self.xmm_of(inst.rn));
+    if self.avx2 {
+        let l = inst.width == 32;
+        let shift_bytes = if l { inst.imm * 8 } else { inst.imm * 4 };
+        var from = src;
+        if shift_bytes > 0 {
+            out.obj.x86_vex_rr_imm(var mem_r, 1, 1, false, false, 0x73, 3, dst, src, shift_bytes, "vpsrldq");
+            from = dst;
+        }
+        out.obj.x86_vex_rr(var mem_r, 2, 1, l, false, 0x21, dst, 0, from, "vpmovsxbd");
+        return out.obj.x86_vex_rr(var mem_r, 1, 0, l, false, 0x5B, dst, 0, dst, "vcvtdq2ps");
+    }
+    if inst.imm > 0 {
+        out.obj.x86_shuffle_dwords(var mem_r, src, dst, inst.imm);
+    } else if dst != src {
+        out.obj.x86_packed_rr(var mem_r, 0x0F6F, src, dst, "movdqa");
+    }
+    out.obj.x86_packed_rr(var mem_r, 0x0F60, dst, dst, "punpcklbw");
+    out.obj.x86_packed_rr(var mem_r, 0x0F61, dst, dst, "punpcklwd");
+    out.obj.x86_packed_shift_imm(var mem_r, 4, 2, dst, 24);
+    return out.obj.x86_packed_rr_pref(var mem_r, 0, 0x0F5B, dst, dst, "cvtdq2ps");
+}
+
+fn (self: Amd) packed_load_i8_to_f32(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst) -> void {
+    let dst = self.xmm_number(self.xmm_of(inst.rd));
+    let at = self.mem(func, inst.rn, inst.imm, inst.slot);
+    if self.avx2 {
+        let l = inst.width == 32;
+        out.obj.x86_vex_mx(
+            var mem_r, 2, 1, l, false, 0x21, dst, 0,
+            self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, "vpmovsxbd"
+        );
+        return out.obj.x86_vex_rr(var mem_r, 1, 0, l, false, 0x5B, dst, 0, dst, "vcvtdq2ps");
+    }
+    out.obj.x86_movd_load(var mem_r, self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp, dst);
+    out.obj.x86_packed_rr(var mem_r, 0x0F60, dst, dst, "punpcklbw");
+    out.obj.x86_packed_rr(var mem_r, 0x0F61, dst, dst, "punpcklwd");
+    out.obj.x86_packed_shift_imm(var mem_r, 4, 2, dst, 24);
+    return out.obj.x86_packed_rr_pref(var mem_r, 0, 0x0F5B, dst, dst, "cvtdq2ps");
+}
+
+fn (self: Amd) packed_i32_to_f32(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    let dst = self.xmm_number(self.xmm_of(inst.rd));
+    let src = self.xmm_number(self.xmm_of(inst.rn));
+    if self.avx2 {
+        return out.obj.x86_vex_rr(var mem_r, 1, 0, false, false, 0x5B, dst, 0, src, "vcvtdq2ps");
+    }
+    return out.obj.x86_packed_rr_pref(var mem_r, 0, 0x0F5B, src, dst, "cvtdq2ps");
+}
+
+fn (var self: Amd) packed_sdot(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
+    if !self.avx2 {
+        return self.fail(var mem_r, var out, "amd64: PackedSDot requires x86-64-v3");
+    }
+    let dst = self.xmm_number(self.xmm_of(inst.rd));
+    let a = self.xmm_number(self.xmm_of(inst.rn));
+    let b = self.xmm_number(self.xmm_of(inst.rm));
+    let tmp = if dst != self.xmm_number(15) { self.xmm_number(15) } else { self.xmm_number(14) };
+    if a == b {
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, dst, 0, a, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 1, 1, true, false, 0xF5, dst, dst, dst, "vpmaddwd");
+    } else if dst == b {
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, dst, 0, b, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, tmp, 0, a, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 1, 1, true, false, 0xF5, dst, dst, tmp, "vpmaddwd");
+    } else {
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, dst, 0, a, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, tmp, 0, b, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 1, 1, true, false, 0xF5, dst, dst, tmp, "vpmaddwd");
+    }
+    out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x39, dst, 0, tmp, 1, "vextracti128");
+    return out.obj.x86_vex_rr(var mem_r, 2, 1, false, false, 0x02, dst, dst, tmp, "vphaddd");
 }
 
 fn (self: Amd) packed_splat(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
