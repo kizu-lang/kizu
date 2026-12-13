@@ -441,6 +441,7 @@ def main():
             Path("examples/std_simd_lanes.kizu"),
             Path("examples/std_simd_bytes.kizu"),
             Path("examples/std_simd_bytes256.kizu"),
+            Path("examples/std_simd_float256_quant.kizu"),
             Path("examples/std_sync_atomics.kizu"),
         )
         for source in binary_sources:
