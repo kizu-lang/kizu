@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import platform
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -192,6 +193,77 @@ def exercise_temp_dir_and_shutdown(invoke, root):
             child.wait(timeout=5)
 
 
+def elf_functions(image):
+    shoff, = struct.unpack_from("<Q", image, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", image, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", image, shoff + index * shentsize) for index in range(shnum)]
+    symtab = next(section for section in sections if section[1] == 2)
+    strtab = sections[symtab[6]]
+    found = {}
+    for offset in range(symtab[4], symtab[4] + symtab[5], 24):
+        name_at, info, _, shndx, value, size = struct.unpack_from("<IBBHQQ", image, offset)
+        if info & 0x0F == 2:
+            start = strtab[4] + name_at
+            text = sections[shndx][4] + value
+            found[image[start:image.index(b"\0", start)]] = image[text:text + size]
+    return found
+
+
+def evex_512_count(code):
+    return sum(
+        1 for index in range(len(code) - 3)
+        if code[index] == 0x62 and code[index + 1] & 0x0C == 0 and code[index + 1] & 0x03
+        and code[index + 2] & 0x04 and code[index + 3] & 0x60 == 0x40
+    )
+
+
+def exercise_cpu_feature_select(invoke, root):
+    program = root / "cpu_select.kizu"
+    program.write_text(
+        'import std::simd;\n'
+        'fn scale(var data: []f64, factor: f64) -> void {\n'
+        '    comptime if std::target::has_avx512() {\n'
+        '        let v = simd::load_f64x8(data, 0);\n'
+        '        simd::store_f64x8(var data, 0, simd::fma_f64x8(v, simd::splat_f64x8(factor), v));\n'
+        '    } else {\n'
+        '        let v = simd::load_f64x4(data, 0);\n'
+        '        simd::store_f64x4(var data, 0, simd::fma_f64x4(v, simd::splat_f64x4(factor), v));\n'
+        '    }\n'
+        '}\n'
+        'fn main() {\n'
+        '    var buffer = [8]f64{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };\n'
+        '    scale(var buffer.as_mut_slice(), 2.0);\n'
+        '    comptime if std::target::has_avx2() and !std::target::has_avx512() { print("avx2"); }\n'
+        '    comptime if std::target::has_avx512() { print("avx512"); }\n'
+        '    print(buffer[0]);\n'
+        '}\n', encoding="utf-8",
+    )
+    for cpu, wide in (("baseline", False), ("x86-64-v3", False), ("x86-64-v4", True)):
+        for opt in ((), ("--opt",)):
+            output = root / f"cpu_select-{cpu}.o"
+            invoke("build", "--target", "native", "--triple", "x86_64-unknown-linux-gnu", "--cpu", cpu,
+                   *opt, "--emit", "unit-obj", "-o", output, program)
+            image = output.read_bytes()
+            functions = elf_functions(image)
+            assert b"main" in functions, (cpu, opt, sorted(functions))
+            if not opt:
+                assert (b"f64x8" in image) == wide, (cpu, sorted(functions))
+                assert (b"f64x4" in image) != wide, (cpu, sorted(functions))
+            evex = [name for name, code in functions.items() if evex_512_count(code)]
+            assert bool(evex) == wide, (cpu, opt, evex)
+    invoke("build", "--target", "wasm32-wasi", "--cpu", "x86-64-v4", program,
+           error="--cpu x86-64-v4 requires an x86_64 target")
+    invoke("check", "--target", "wasm32-wasi", "--cpu", "x86-64-v3", program,
+           error="--cpu x86-64-v3 requires an x86_64 target")
+    host_x86 = platform.machine().lower() in {"x86_64", "amd64"}
+    invoke("run", program, expected="3.0")
+    invoke("check", "--cpu", "baseline", program)
+    if host_x86:
+        invoke("check", "--cpu", "x86-64-v4", program)
+    else:
+        invoke("check", "--cpu", "x86-64-v4", program, error="--cpu x86-64-v4 requires an x86_64 target")
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -305,6 +377,7 @@ def exercise(kizu, root):
     exercise_hostname_targets(invoke, root)
     exercise_stdio_write_errors(invoke, root)
     exercise_temp_dir_and_shutdown(invoke, root)
+    exercise_cpu_feature_select(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
