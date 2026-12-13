@@ -3853,6 +3853,10 @@ pub fn allocate_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
 }
 
 fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, use_x86_bp: bool, split_frame: bool, optimized: bool, vex: bool) -> Allocation {
+    return allocate_for_frame_evex(var mem_r, var func, arch, symbol, use_x86_bp, split_frame, optimized, vex, false);
+}
+
+fn allocate_for_frame_evex(var mem_r: mem::Region, var func: MFunction, arch: Arch, symbol: Sym, use_x86_bp: bool, split_frame: bool, optimized: bool, vex: bool, evex: bool) -> Allocation {
     let split_float_calls = run_passes_named(var mem_r, var func, arch, symbol, optimized);
     var parked = array::new<i64>(var mem_r);
     let split_entry = if split_frame { split_frame_live_ranges(var mem_r, var func, var parked, arch) } else { -1 };
@@ -3870,7 +3874,7 @@ fn allocate_for_frame(var mem_r: mem::Region, var func: MFunction, arch: Arch, s
     for 0..parked.len() |index| {
         float[parked.get_or_panic(index)] = true;
     }
-    var result = allocate_laid_out_opt(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp, split_float_calls, optimized, vex);
+    var result = allocate_laid_out_evex(var mem_r, var func, cold_flags, move order, allocation_depth, float, arch, use_x86_bp, split_float_calls, optimized, vex, evex);
     result.split_entry = split_entry;
     place_loop_test_after_latch(func, cold_flags, allocation_depth, var result.order);
     prefer_hot_branches(var func, result.order, cold_flags, allocation_depth);
@@ -7326,6 +7330,10 @@ fn allocate_laid_out(var mem_r: mem::Region, var func: MFunction, cold: array::A
 }
 
 fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch, use_x86_bp: bool, split_float_calls: bool, optimized: bool, vex: bool) -> Allocation {
+    return allocate_laid_out_evex(var mem_r, var func, cold, move order_in, depth, float, arch, use_x86_bp, split_float_calls, optimized, vex, false);
+}
+
+fn allocate_laid_out_evex(var mem_r: mem::Region, var func: MFunction, cold: array::Array<bool>, move order_in: array::Array<i64>, depth: array::Array<i64>, float: array::Array<bool>, arch: Arch, use_x86_bp: bool, split_float_calls: bool, optimized: bool, vex: bool, evex: bool) -> Allocation {
     if func.extended_args {
         capture_extended_arguments(var func);
     }
@@ -7953,13 +7961,14 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
         }
         let first_to = ranges.seg_to.get_or_panic(ranges.first.get_or_panic(v));
         let crosses = crosses_call.get_or_panic(v);
+        let v_wb = if has_wide { wide_bytes(func.wide_regs, v + first_vreg()) } else { 8 };
         if has_wide and crosses {
-            let wb = wide_bytes(func.wide_regs, v + first_vreg());
-            if wb == 32 or (wb == 16 and arch != Arch::Amd64Windows) {
+            if v_wb >= 32 or (v_wb == 16 and arch != Arch::Amd64Windows) {
                 spill[v] = spill_place(var mem_r, var func, remat, v);
                 continue;
             }
         }
+        let is_zmm = evex and v_wb == 64;
         if optimized and crosses {
             let recipe = remat.get_or_panic(v);
             if recipe.op != MOp::Trap and recipe.op != MOp::Load {
@@ -8011,6 +8020,14 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
             candidates.push(var mem_r, wanted);
         }
         if wants_float {
+            if is_zmm and !crosses {
+                for 56..physical_register_count() |r| {
+                    candidates.push(var mem_r, r);
+                }
+                for first_arg_float_reg()..first_float_reg() |r| {
+                    candidates.push(var mem_r, r);
+                }
+            }
             if !crosses {
                 for float_caller_saved_first(arch)..float_named_end(arch) |r| {
                     candidates.push(var mem_r, r);
@@ -8046,7 +8063,7 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
         var candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, arch, last_saved) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved) {
                 continue;
             }
             if register_free(ranges, holders, cursor, copy_of, write_at, write_next, write_first, v, r) {
@@ -8076,7 +8093,7 @@ fn allocate_laid_out_opt(var mem_r: mem::Region, var func: MFunction, cold: arra
         candidate_index = 0;
         while candidates.get(candidate_index) |r| {
             candidate_index = candidate_index + 1;
-            if !may_take(ranges, marks, v, r, crosses, wants_float, arch, last_saved) {
+            if !may_take(ranges, marks, v, r, crosses, wants_float, is_zmm, arch, last_saved) {
                 continue;
             }
             let cost = holders_weight(ranges, holders, cursor, weight, v, r);
@@ -8699,13 +8716,19 @@ fn closes_cycle(avoid_first: array::Array<i64>, avoid_next: array::Array<i64>, a
     return false;
 }
 
-fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, arch: Arch, last_saved: i64) -> bool {
+fn may_take(ranges: Ranges, marks: Marks, v: i64, reg: i64, crosses: bool, float: bool, is_zmm: bool, arch: Arch, last_saved: i64) -> bool {
     if float or is_float_reg(reg) {
         if !float or !is_float_reg(reg) {
             return false;
         }
         if reg < first_float_reg() {
-            return !is_x86(arch) and !crosses and !marks.spans(ranges, v, 9);
+            if is_x86(arch) {
+                return is_zmm and !crosses;
+            }
+            return !crosses and !marks.spans(ranges, v, 9);
+        }
+        if is_x86(arch) and reg >= 56 {
+            return is_zmm and !crosses;
         }
         if reg >= float_caller_saved_end(arch) {
             return reg < float_named_end(arch) and !marks.spans(ranges, v, 9);
@@ -9646,7 +9669,7 @@ fn rewrite_inst(var mem_r: mem::Region, inst: MInst, wide_regs: array::Array<i64
             inst.rn != inst.rm and inst.rn != inst.ra and inst.rm != inst.ra {
             let s0 = vector_scratch(locations.arch, 0);
             let s1 = vector_scratch(locations.arch, 1);
-            let wbytes = if inst.op == MOp::PackedFMAdd { inst.width } else if inst.vec == 32 { 32 } else { 16 };
+            let wbytes = if inst.op == MOp::PackedFMAdd { inst.width } else if inst.vec >= 32 { inst.vec } else { 16 };
             vector_reload(var mem_r, var out, s0, loc_rn.slot, wbytes);
             vector_reload(var mem_r, var out, s1, loc_ra.slot, wbytes);
             fixed.rn = s0;

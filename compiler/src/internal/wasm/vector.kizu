@@ -32,13 +32,13 @@ fn wasm_vector_binary_op(names: ir::NameTable, op: ir::Name, kind: i64) -> []u8 
     if names.is(op, "&") { return "v128.and"; }
     if names.is(op, "|") { return "v128.or"; }
     if names.is(op, "^") { return "v128.xor"; }
-    if kind == 0 or kind == 12 {
+    if kind == 0 or kind == 12 or kind == 14 {
         if names.is(op, "-") { return "f64x2.sub"; }
         if names.is(op, "*") { return "f64x2.mul"; }
         if names.is(op, "/") { return "f64x2.div"; }
         return "f64x2.add";
     }
-    if kind == 1 or kind == 13 {
+    if kind == 1 or kind == 13 or kind == 15 {
         if names.is(op, "-") { return "f32x4.sub"; }
         if names.is(op, "*") { return "f32x4.mul"; }
         if names.is(op, "/") { return "f32x4.div"; }
@@ -64,8 +64,8 @@ fn wasm_vector_binary_op(names: ir::NameTable, op: ir::Name, kind: i64) -> []u8 
 }
 
 fn vector_shape(typ: []u8) -> []u8 {
-    if mem::equal_bytes(typ, "$v2f64") or mem::equal_bytes(typ, "f64x4") { return "f64x2"; }
-    if mem::equal_bytes(typ, "f32x8") { return "f32x4"; }
+    if mem::equal_bytes(typ, "$v2f64") or mem::equal_bytes(typ, "f64x4") or mem::equal_bytes(typ, "f64x8") { return "f64x2"; }
+    if mem::equal_bytes(typ, "f32x8") or mem::equal_bytes(typ, "f32x16") { return "f32x4"; }
     if mem::equal_bytes(typ, "u64x2") { return "i64x2"; }
     if mem::equal_bytes(typ, "u32x4") { return "i32x4"; }
     if mem::equal_bytes(typ, "u16x8") { return "i16x8"; }
@@ -112,18 +112,29 @@ fn (var self: Emitter) write_vector_new(
     }
     let first = self.arg_expr(var r, module, node, 0);
     if typ::is_wide_vector(result_bytes) {
-        let half_lanes = lanes / 2;
+        let chunks = typ::vector_bytes(result_bytes) / 16;
+        let chunk_lanes = lanes / chunks;
         if all_same {
             var splat = wasm_template(var r, "(");
             splat.template(var r, shape);
             splat.template(var r, ".splat ");
             self.append_vector_lane_in(var r, var splat, elem, first);
             splat.punctuate(var r, ')');
-            let half = self.names.intern_fragment(var r, move splat);
-            return self.write_wide_pair(var r, module, node.result, half, half);
+            let part = self.names.intern_fragment(var r, move splat);
+            if chunks == 4 {
+                return self.write_wide_quad(var r, module, node.result, part, part, part, part);
+            }
+            return self.write_wide_pair(var r, module, node.result, part, part);
         }
-        let lo = self.build_half_vec_from_args(var r, module, node, shape, elem, 0, half_lanes);
-        let hi = self.build_half_vec_from_args(var r, module, node, shape, elem, half_lanes, half_lanes);
+        if chunks == 4 {
+            let q0 = self.build_half_vec_from_args(var r, module, node, shape, elem, 0, chunk_lanes);
+            let q1 = self.build_half_vec_from_args(var r, module, node, shape, elem, chunk_lanes, chunk_lanes);
+            let q2 = self.build_half_vec_from_args(var r, module, node, shape, elem, chunk_lanes * 2, chunk_lanes);
+            let q3 = self.build_half_vec_from_args(var r, module, node, shape, elem, chunk_lanes * 3, chunk_lanes);
+            return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+        }
+        let lo = self.build_half_vec_from_args(var r, module, node, shape, elem, 0, chunk_lanes);
+        let hi = self.build_half_vec_from_args(var r, module, node, shape, elem, chunk_lanes, chunk_lanes);
         return self.write_wide_pair(var r, module, node.result, lo, hi);
     }
     if all_same {
@@ -184,22 +195,23 @@ fn (var self: Emitter) write_vector_lane(
     let value = self.arg_expr(var r, module, node, 0);
     if typ::is_wide_vector(vector_bytes) {
         let lanes = typ::vector_lanes(vector_bytes);
-        let half_lanes = lanes / 2;
+        let chunks = typ::vector_bytes(vector_bytes) / 16;
+        let chunk_lanes = lanes / chunks;
         let imm_text = ir::name_text(module.names, node.immediate);
         let lane_idx = wasm_parse_i64(imm_text.as_bytes()) orelse
             return self.fail0(var r, "wasm error: invalid vector.lane index");
         if lane_idx < 0 or lane_idx >= lanes {
             return self.fail0(var r, "wasm error: vector.lane index out of bounds");
         }
-        let half_off = if lane_idx >= half_lanes { 16 } else { 0 };
-        let sub_lane = lane_idx % half_lanes;
-        let half = self.mem_load_expr(var r, "v128.load", value, half_off);
+        let chunk_off = (lane_idx / chunk_lanes) * 16;
+        let sub_lane = lane_idx % chunk_lanes;
+        let part = self.mem_load_expr(var r, "v128.load", value, chunk_off);
         var expression = wasm_template(var r, "(");
         expression.template(var r, vector_extract_lane(elem));
         expression.punctuate(var r, ' ');
         expression.integer(var r, sub_lane);
         expression.punctuate(var r, ' ');
-        expression.reference(var r, half);
+        expression.reference(var r, part);
         expression.punctuate(var r, ')');
         let expr = self.names.intern_fragment(var r, move expression);
         return self.write_scalar_result(var r, module, node.result, expr);
@@ -296,6 +308,13 @@ fn (var self: Emitter) write_vector_select(var r: mem::Region, module: ir::Modul
             op_buf.append_word_string(var r, ir::name_text(module.names, node.operand));
             op_buf.punctuate(var r, ' ');
             let op_prefix = self.names.intern_fragment(var r, move op_buf);
+            if typ::vector_bytes(result_bytes) == 64 {
+                let q0 = self.wide_half_bin(var r, op_prefix, on_false, on_true, 0);
+                let q1 = self.wide_half_bin(var r, op_prefix, on_false, on_true, 16);
+                let q2 = self.wide_half_bin(var r, op_prefix, on_false, on_true, 32);
+                let q3 = self.wide_half_bin(var r, op_prefix, on_false, on_true, 48);
+                return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+            }
             let lo = self.wide_half_bin(var r, op_prefix, on_false, on_true, 0);
             let hi = self.wide_half_bin(var r, op_prefix, on_false, on_true, 16);
             return self.write_wide_pair(var r, module, node.result, lo, hi);
@@ -457,10 +476,25 @@ fn (var self: Emitter) write_vector_memory(var r: mem::Region, module: ir::Modul
                     let load_op = if width == 4 { "v128.load32_splat" } else { "v128.load64_splat" };
                     let loaded = self.mem_load_expr(var r, load_op, address, 0);
                     let res_text = ir::name_text(module.names, node.result.type_name);
-                    if typ::is_wide_vector(res_text.as_bytes()) {
+                    let res_bytes = res_text.as_bytes();
+                    if typ::is_wide_vector(res_bytes) {
+                        if typ::vector_bytes(res_bytes) == 64 {
+                            return self.write_wide_quad(var r, module, node.result, loaded, loaded, loaded, loaded);
+                        }
                         return self.write_wide_pair(var r, module, node.result, loaded, loaded);
                     }
                     return self.write_scalar_result(var r, module, node.result, loaded);
+                }
+                if width == 1 and module.names.is(node.result.type_name, "f32x16") {
+                    let l0 = self.mem_load_expr(var r, "v128.load32_zero", address, 0);
+                    let l1 = self.mem_load_expr(var r, "v128.load32_zero", address, 4);
+                    let l2 = self.mem_load_expr(var r, "v128.load32_zero", address, 8);
+                    let l3 = self.mem_load_expr(var r, "v128.load32_zero", address, 12);
+                    let q0 = self.extend_i8x4_to_f32x4(var r, l0);
+                    let q1 = self.extend_i8x4_to_f32x4(var r, l1);
+                    let q2 = self.extend_i8x4_to_f32x4(var r, l2);
+                    let q3 = self.extend_i8x4_to_f32x4(var r, l3);
+                    return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
                 }
                 if width == 1 and module.names.is(node.result.type_name, "f32x8") {
                     let load_lo = self.mem_load_expr(var r, "v128.load32_zero", address, 0);
@@ -604,6 +638,12 @@ fn (var self: Emitter) write_vector_convert(var r: mem::Region, module: ir::Modu
         }
         let expr = self.names.intern_fragment(var r, move expression);
         return self.write_scalar_result(var r, module, node.result, expr);
+    } else if module.names.is(src, "i8x16") and module.names.is(dst, "f32x16") {
+        let q0 = self.extend_i8x16_quarter_to_f32x4(var r, value, 0);
+        let q1 = self.extend_i8x16_quarter_to_f32x4(var r, value, 1);
+        let q2 = self.extend_i8x16_quarter_to_f32x4(var r, value, 2);
+        let q3 = self.extend_i8x16_quarter_to_f32x4(var r, value, 3);
+        return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
     } else if module.names.is(src, "i8x16") and module.names.is(dst, "f32x8") {
         let ext16 = if module.names.is(node.immediate, "1") {
             "(i16x8.extend_high_i8x16_s "
@@ -762,9 +802,20 @@ fn (var self: Emitter) write_float_fma(var r: mem::Region, module: ir::Module, n
         let a1 = self.mem_load_expr(var r, "v128.load", a_ptr, 16);
         let b1 = self.mem_load_expr(var r, "v128.load", b_ptr, 16);
         let c1 = self.mem_load_expr(var r, "v128.load", c_ptr, 16);
-        let lo = self.build_fma_128_expr(var r, module, node.operand, shape, lanes, a0, b0, c0);
-        let hi = self.build_fma_128_expr(var r, module, node.operand, shape, lanes, a1, b1, c1);
-        return self.write_wide_pair(var r, module, node.result, lo, hi);
+        let q0 = self.build_fma_128_expr(var r, module, node.operand, shape, lanes, a0, b0, c0);
+        let q1 = self.build_fma_128_expr(var r, module, node.operand, shape, lanes, a1, b1, c1);
+        if typ::vector_bytes(type_bytes) == 64 {
+            let a2 = self.mem_load_expr(var r, "v128.load", a_ptr, 32);
+            let b2 = self.mem_load_expr(var r, "v128.load", b_ptr, 32);
+            let c2 = self.mem_load_expr(var r, "v128.load", c_ptr, 32);
+            let a3 = self.mem_load_expr(var r, "v128.load", a_ptr, 48);
+            let b3 = self.mem_load_expr(var r, "v128.load", b_ptr, 48);
+            let c3 = self.mem_load_expr(var r, "v128.load", c_ptr, 48);
+            let q2 = self.build_fma_128_expr(var r, module, node.operand, shape, lanes, a2, b2, c2);
+            let q3 = self.build_fma_128_expr(var r, module, node.operand, shape, lanes, a3, b3, c3);
+            return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+        }
+        return self.write_wide_pair(var r, module, node.result, q0, q1);
     }
     if lanes > 0 {
         let a = self.arg_expr(var r, module, node, 0);
@@ -818,7 +869,27 @@ fn (var self: Emitter) write_vector_reduce_add(var r: mem::Region, module: ir::M
         let v1 = self.mem_load_expr(var r, "v128.load", v, 16);
         let s0 = self.reduce_add_128_expr(var r, is_f32, v0);
         let s1 = self.reduce_add_128_expr(var r, is_f32, v1);
-        var expr = wasm_template(var r, if is_f32 { "(f32.add " } else { "(f64.add " });
+        let add_op = if is_f32 { "(f32.add " } else { "(f64.add " };
+        if typ::vector_bytes(src_bytes) == 64 {
+            let v2 = self.mem_load_expr(var r, "v128.load", v, 32);
+            let v3 = self.mem_load_expr(var r, "v128.load", v, 48);
+            let s2 = self.reduce_add_128_expr(var r, is_f32, v2);
+            let s3 = self.reduce_add_128_expr(var r, is_f32, v3);
+            var expr = wasm_template(var r, add_op);
+            expr.template(var r, add_op);
+            expr.reference(var r, s0);
+            expr.punctuate(var r, ' ');
+            expr.reference(var r, s1);
+            expr.template(var r, ") ");
+            expr.template(var r, add_op);
+            expr.reference(var r, s2);
+            expr.punctuate(var r, ' ');
+            expr.reference(var r, s3);
+            expr.template(var r, "))");
+            let interned = self.names.intern_fragment(var r, move expr);
+            return self.write_scalar_result(var r, module, node.result, interned);
+        }
+        var expr = wasm_template(var r, add_op);
         expr.reference(var r, s0);
         expr.punctuate(var r, ' ');
         expr.reference(var r, s1);
@@ -863,8 +934,8 @@ fn (var self: Emitter) write_vector_shift(
 }
 
 fn vector_float_unary_instruction(op: ir::Op, type_bytes: []u8) -> []u8 {
-    let is_f32x4 = mem::equal_bytes(type_bytes, "f32x4") or mem::equal_bytes(type_bytes, "f32x8");
-    let is_f64x2 = mem::equal_bytes(type_bytes, "f64x2") or mem::equal_bytes(type_bytes, "f64x4") or mem::equal_bytes(type_bytes, "$v2f64");
+    let is_f32x4 = mem::equal_bytes(type_bytes, "f32x4") or mem::equal_bytes(type_bytes, "f32x8") or mem::equal_bytes(type_bytes, "f32x16");
+    let is_f64x2 = mem::equal_bytes(type_bytes, "f64x2") or mem::equal_bytes(type_bytes, "f64x4") or mem::equal_bytes(type_bytes, "f64x8") or mem::equal_bytes(type_bytes, "$v2f64");
     if !is_f32x4 and !is_f64x2 {
         return "";
     }
@@ -897,6 +968,30 @@ fn (var self: Emitter) vector_byte_mul_expr(var r: mem::Region, left: Sym, right
     return self.names.intern_fragment(var r, move expression);
 }
 
+fn (var self: Emitter) extend_i8x4_to_f32x4(var r: mem::Region, loaded: Sym) -> Sym {
+    var buf = wasm_template(var r, "(f32x4.convert_i32x4_s (i32x4.extend_low_i16x8_s (i16x8.extend_low_i8x16_s ");
+    buf.reference(var r, loaded);
+    buf.template(var r, ")))");
+    return self.names.intern_fragment(var r, move buf);
+}
+
+fn (var self: Emitter) extend_i8x16_quarter_to_f32x4(var r: mem::Region, value: Sym, quarter: i64) -> Sym {
+    var buf = wasm_template(var r, "(f32x4.convert_i32x4_s ");
+    buf.template(var r, if quarter % 2 == 0 {
+        "(i32x4.extend_low_i16x8_s "
+    } else {
+        "(i32x4.extend_high_i16x8_s "
+    });
+    buf.template(var r, if quarter < 2 {
+        "(i16x8.extend_low_i8x16_s "
+    } else {
+        "(i16x8.extend_high_i8x16_s "
+    });
+    buf.reference(var r, value);
+    buf.template(var r, ")))");
+    return self.names.intern_fragment(var r, move buf);
+}
+
 fn (var self: Emitter) write_wide_pair(
     var r: mem::Region, module: ir::Module, result: ir::Value, lo: Sym, hi: Sym
 ) -> ?diagnostic::Diagnostic {
@@ -904,6 +999,19 @@ fn (var self: Emitter) write_wide_pair(
         return self.fail0(var r, "wasm error: no frame slot for wide vector result");
     self.write_mem_store(var r, "            ", "v128.store", slot, 0, lo);
     self.write_mem_store(var r, "            ", "v128.store", slot, 16, hi);
+    self.set_value(var r, module, result, slot);
+    return null;
+}
+
+fn (var self: Emitter) write_wide_quad(
+    var r: mem::Region, module: ir::Module, result: ir::Value, q0: Sym, q1: Sym, q2: Sym, q3: Sym
+) -> ?diagnostic::Diagnostic {
+    let slot = self.result_slot(var r, module, result) orelse
+        return self.fail0(var r, "wasm error: no frame slot for wide vector result");
+    self.write_mem_store(var r, "            ", "v128.store", slot, 0, q0);
+    self.write_mem_store(var r, "            ", "v128.store", slot, 16, q1);
+    self.write_mem_store(var r, "            ", "v128.store", slot, 32, q2);
+    self.write_mem_store(var r, "            ", "v128.store", slot, 48, q3);
     self.set_value(var r, module, result, slot);
     return null;
 }
@@ -971,9 +1079,25 @@ fn (var self: Emitter) write_wide_vector_binary(
     prefix.template(var r, op);
     prefix.punctuate(var r, ' ');
     let op_prefix = self.names.intern_fragment(var r, move prefix);
+    if typ::vector_bytes(rt.as_bytes()) == 64 {
+        let q0 = self.wide_half_bin(var r, op_prefix, left, right, 0);
+        let q1 = self.wide_half_bin(var r, op_prefix, left, right, 16);
+        let q2 = self.wide_half_bin(var r, op_prefix, left, right, 32);
+        let q3 = self.wide_half_bin(var r, op_prefix, left, right, 48);
+        return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+    }
     let lo = self.wide_half_bin(var r, op_prefix, left, right, 0);
     let hi = self.wide_half_bin(var r, op_prefix, left, right, 16);
     return self.write_wide_pair(var r, module, node.result, lo, hi);
+}
+
+fn (var self: Emitter) wide_half_un(var r: mem::Region, op_prefix: Sym, value: Sym, offset: i64) -> Sym {
+    let v = self.mem_load_expr(var r, "v128.load", value, offset);
+    var buf = wasm_fragment(var r);
+    buf.reference(var r, op_prefix);
+    buf.reference(var r, v);
+    buf.punctuate(var r, ')');
+    return self.names.intern_fragment(var r, move buf);
 }
 
 fn (var self: Emitter) write_wide_vector_unary(
@@ -991,18 +1115,15 @@ fn (var self: Emitter) write_wide_vector_unary(
         op_buf.template(var r, ".neg ");
     }
     let op_prefix = self.names.intern_fragment(var r, move op_buf);
-    let v0 = self.mem_load_expr(var r, "v128.load", value, 0);
-    let v1 = self.mem_load_expr(var r, "v128.load", value, 16);
-    var lo_buf = wasm_fragment(var r);
-    lo_buf.reference(var r, op_prefix);
-    lo_buf.reference(var r, v0);
-    lo_buf.punctuate(var r, ')');
-    let lo = self.names.intern_fragment(var r, move lo_buf);
-    var hi_buf = wasm_fragment(var r);
-    hi_buf.reference(var r, op_prefix);
-    hi_buf.reference(var r, v1);
-    hi_buf.punctuate(var r, ')');
-    let hi = self.names.intern_fragment(var r, move hi_buf);
+    if typ::vector_bytes(rt_bytes) == 64 {
+        let q0 = self.wide_half_un(var r, op_prefix, value, 0);
+        let q1 = self.wide_half_un(var r, op_prefix, value, 16);
+        let q2 = self.wide_half_un(var r, op_prefix, value, 32);
+        let q3 = self.wide_half_un(var r, op_prefix, value, 48);
+        return self.write_wide_quad(var r, module, node.result, q0, q1, q2, q3);
+    }
+    let lo = self.wide_half_un(var r, op_prefix, value, 0);
+    let hi = self.wide_half_un(var r, op_prefix, value, 16);
     return self.write_wide_pair(var r, module, node.result, lo, hi);
 }
 
