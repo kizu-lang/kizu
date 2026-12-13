@@ -1,0 +1,1196 @@
+struct ZstdFwdBits {
+    pos: i64,
+    buf: u64,
+    avail: i64,
+    consumed: i64,
+}
+
+fn zstd_fwd_init(start: i64) -> ZstdFwdBits {
+    return ZstdFwdBits { pos: start, buf: 0, avail: 0, consumed: 0 };
+}
+
+fn zstd_fwd_read(src: []u8, end: i64, var fb: ZstdFwdBits, k: i64) -> std::compress::Error!i64 {
+    if k == 0 {
+        return 0;
+    }
+    while fb.avail < k and fb.pos < end {
+        fb.buf = fb.buf | (cast<u64>(src[fb.pos]) << cast<u64>(fb.avail));
+        fb.pos = fb.pos + 1;
+        fb.avail = fb.avail + 8;
+    }
+    if fb.avail < k {
+        return std::compress::Error::Malformed;
+    }
+    let mask = (cast<u64>(1) << cast<u64>(k)) - 1;
+    let val = fb.buf & mask;
+    fb.buf = fb.buf >> cast<u64>(k);
+    fb.avail = fb.avail - k;
+    fb.consumed = fb.consumed + k;
+    return cast<i64>(val);
+}
+
+struct ZstdRevBits {
+    byte_pos: i64,
+    buf: u64,
+    avail: i64,
+    bits_left: i64,
+}
+
+fn zstd_rev_init(src: []u8) -> std::compress::Error!ZstdRevBits {
+    let n = std::mem::len(src);
+    if n <= 0 {
+        return std::compress::Error::Malformed;
+    }
+    let last = cast<i64>(src[n - 1]);
+    if last == 0 {
+        return std::compress::Error::Malformed;
+    }
+    let sentinel = zstd_highbit(last);
+    let mask = (cast<u64>(1) << cast<u64>(sentinel)) - 1;
+    let buf = cast<u64>(last) & mask;
+    let byte_pos = n - 1;
+    return ZstdRevBits {
+        byte_pos: byte_pos,
+        buf: buf,
+        avail: sentinel,
+        bits_left: byte_pos * 8 + sentinel,
+    };
+}
+
+fn zstd_rev_refill(src: []u8, var rb: ZstdRevBits) -> void {
+    while rb.avail <= 56 and rb.byte_pos > 0 {
+        rb.byte_pos = rb.byte_pos - 1;
+        rb.buf = (rb.buf << 8) | cast<u64>(src[rb.byte_pos]);
+        rb.avail = rb.avail + 8;
+    }
+    return;
+}
+
+fn zstd_rev_read(src: []u8, var rb: ZstdRevBits, k: i64) -> std::compress::Error!i64 {
+    if k == 0 {
+        return 0;
+    }
+    if k > rb.bits_left {
+        return std::compress::Error::Malformed;
+    }
+    if rb.avail < k {
+        zstd_rev_refill(src, var rb);
+    }
+    let shift = cast<u64>(rb.avail - k);
+    let mask = (cast<u64>(1) << cast<u64>(k)) - 1;
+    let val = (rb.buf >> shift) & mask;
+    rb.avail = rb.avail - k;
+    rb.bits_left = rb.bits_left - k;
+    return cast<i64>(val);
+}
+
+fn zstd_rev_peek_padded(src: []u8, var rb: ZstdRevBits, k: i64) -> i64 {
+    if rb.avail < k and rb.byte_pos > 0 {
+        zstd_rev_refill(src, var rb);
+    }
+    if rb.avail >= k {
+        let shift = cast<u64>(rb.avail - k);
+        let mask = (cast<u64>(1) << cast<u64>(k)) - 1;
+        return cast<i64>((rb.buf >> shift) & mask);
+    }
+    let mask = (cast<u64>(1) << cast<u64>(rb.avail)) - 1;
+    let shift = cast<u64>(k - rb.avail);
+    return cast<i64>((rb.buf & mask) << shift);
+}
+
+fn zstd_rev_consume(var rb: ZstdRevBits, k: i64) -> std::compress::Error!void {
+    if k > rb.bits_left {
+        return std::compress::Error::Malformed;
+    }
+    rb.avail = rb.avail - k;
+    rb.bits_left = rb.bits_left - k;
+    return;
+}
+
+struct ZstdFseParsed {
+    al: i64,
+    bytes_used: i64,
+}
+
+fn zstd_read_fse_table(
+    src: []u8,
+    start: i64,
+    end: i64,
+    max_sym: i64,
+    max_al: i64,
+    var table: []u32
+) -> std::compress::Error!ZstdFseParsed {
+    var fb = zstd_fwd_init(start);
+    let al = try zstd_fwd_read(src, end, var fb, 4) + 5;
+    if al > max_al {
+        return std::compress::Error::Malformed;
+    }
+    var remaining = (1 << al) + 1;
+    var threshold = 1 << al;
+    var nb_bits = al + 1;
+    var sym = 0;
+    var prev_zero = false;
+    var norm = [64]i64{};
+    while remaining > 1 and sym <= max_sym {
+        if prev_zero {
+            var rep = try zstd_fwd_read(src, end, var fb, 2);
+            while rep == 3 {
+                sym = sym + 3;
+                if sym > max_sym {
+                    return std::compress::Error::Malformed;
+                }
+                rep = try zstd_fwd_read(src, end, var fb, 2);
+            }
+            sym = sym + rep;
+            if sym > max_sym {
+                return std::compress::Error::Malformed;
+            }
+            prev_zero = false;
+        }
+        let max_val = (2 * threshold - 1) - remaining;
+        let low_bits = nb_bits - 1;
+        let small = try zstd_fwd_read(src, end, var fb, low_bits);
+        var val = small;
+        if small >= max_val {
+            let hi = try zstd_fwd_read(src, end, var fb, 1);
+            let full = small | (hi << low_bits);
+            if full >= threshold {
+                val = full - max_val;
+            } else {
+                val = full;
+            }
+        }
+        let prob = val - 1;
+        if prob == -1 {
+            remaining = remaining - 1;
+        } else {
+            remaining = remaining - prob;
+        }
+        if remaining < 1 {
+            return std::compress::Error::Malformed;
+        }
+        norm[sym] = prob;
+        sym = sym + 1;
+        prev_zero = prob == 0;
+        while remaining < threshold {
+            nb_bits = nb_bits - 1;
+            threshold = threshold >> 1;
+        }
+    }
+    if remaining != 1 {
+        return std::compress::Error::Malformed;
+    }
+    let bytes_used = (fb.consumed + 7) / 8;
+    if start + bytes_used > end {
+        return std::compress::Error::Malformed;
+    }
+    let norm_view = norm.as_slice();
+    try zstd_build_fse_decode_table(norm_view, sym, al, var table);
+    return ZstdFseParsed { al: al, bytes_used: bytes_used };
+}
+
+fn zstd_huf_pack(sym: i64, bits: i64) -> u32 {
+    return cast<u32>(sym | (bits << 8));
+}
+
+fn zstd_build_huf_table(
+    weights: []u8,
+    num_weights: i64,
+    var huf_table: []u32
+) -> std::compress::Error!i64 {
+    if num_weights <= 0 or num_weights > 255 {
+        return std::compress::Error::Malformed;
+    }
+    var weight_sum = 0;
+    for 0..num_weights |i| {
+        let w = cast<i64>(weights[i]);
+        if w > 11 {
+            return std::compress::Error::Malformed;
+        }
+        if w > 0 {
+            weight_sum = weight_sum + (1 << (w - 1));
+        }
+    }
+    if weight_sum <= 0 {
+        return std::compress::Error::Malformed;
+    }
+    let max_bits = zstd_highbit(weight_sum) + 1;
+    if max_bits > 11 {
+        return std::compress::Error::Malformed;
+    }
+    let total_weight = 1 << max_bits;
+    let left = total_weight - weight_sum;
+    if left <= 0 or (left & (left - 1)) != 0 {
+        return std::compress::Error::Malformed;
+    }
+    let last_weight = zstd_highbit(left) + 1;
+    if last_weight > 11 {
+        return std::compress::Error::Malformed;
+    }
+    var rank_count = [13]i64{};
+    for 0..num_weights |i| {
+        let w = cast<i64>(weights[i]);
+        rank_count[w] = rank_count[w] + 1;
+    }
+    rank_count[last_weight] = rank_count[last_weight] + 1;
+
+    var rank_idx = [13]i64{};
+    var cursor = 0;
+    for 1..max_bits + 1 |w| {
+        rank_idx[w] = cursor;
+        cursor = cursor + rank_count[w] * (1 << (w - 1));
+    }
+    if cursor != total_weight {
+        return std::compress::Error::Malformed;
+    }
+    for 0..num_weights |sym| {
+        let w = cast<i64>(weights[sym]);
+        if w > 0 {
+            let span = 1 << (w - 1);
+            let nb = max_bits + 1 - w;
+            let entry = zstd_huf_pack(sym, nb);
+            let idx = rank_idx[w];
+            for 0..span |j| {
+                huf_table[idx + j] = entry;
+            }
+            rank_idx[w] = idx + span;
+        }
+    }
+    let last_span = 1 << (last_weight - 1);
+    let last_nb = max_bits + 1 - last_weight;
+    let last_entry = zstd_huf_pack(num_weights, last_nb);
+    let last_idx = rank_idx[last_weight];
+    for 0..last_span |j| {
+        huf_table[last_idx + j] = last_entry;
+    }
+    return max_bits;
+}
+
+struct ZstdHufParsed {
+    max_bits: i64,
+    bytes_used: i64,
+}
+
+fn zstd_read_huf_tree(
+    src: []u8,
+    start: i64,
+    end: i64,
+    var huf_table: []u32
+) -> std::compress::Error!ZstdHufParsed {
+    if start >= end {
+        return std::compress::Error::Malformed;
+    }
+    let hb = cast<i64>(src[start]);
+    var weights = [256]u8{};
+    if hb >= 128 {
+        let num_weights = hb - 127;
+        let weight_bytes = (num_weights + 1) / 2;
+        if start + 1 + weight_bytes > end {
+            return std::compress::Error::Malformed;
+        }
+        for 0..num_weights |i| {
+            let b = src[start + 1 + (i / 2)];
+            if i % 2 == 0 {
+                weights[i] = b >> 4;
+            } else {
+                weights[i] = b & 0x0F;
+            }
+        }
+        let wview = weights.as_bytes();
+        let max_bits = try zstd_build_huf_table(wview, num_weights, var huf_table);
+        return ZstdHufParsed { max_bits: max_bits, bytes_used: 1 + weight_bytes };
+    }
+    let comp_size = hb;
+    if comp_size <= 0 or start + 1 + comp_size > end {
+        return std::compress::Error::Malformed;
+    }
+    var fse_table = [64]u32{};
+    let fse_start = start + 1;
+    let fse_end = fse_start + comp_size;
+    let parsed = try zstd_read_fse_table(src, fse_start, fse_end, 12, 6, var fse_table);
+    let stream_start = fse_start + parsed.bytes_used;
+    if stream_start >= fse_end {
+        return std::compress::Error::Malformed;
+    }
+    let stream = src[stream_start..fse_end];
+    var rb = try zstd_rev_init(stream);
+    var state1 = try zstd_rev_read(stream, var rb, parsed.al);
+    var state2 = try zstd_rev_read(stream, var rb, parsed.al);
+    var num_weights = 0;
+    while true {
+        if num_weights >= 255 {
+            return std::compress::Error::Malformed;
+        }
+        let e1 = fse_table[state1];
+        weights[num_weights] = cast<u8>(zstd_fse_sym(e1));
+        num_weights = num_weights + 1;
+        let nb1 = zstd_fse_bits(e1);
+        if rb.bits_left < nb1 {
+            if num_weights >= 255 {
+                return std::compress::Error::Malformed;
+            }
+            weights[num_weights] = cast<u8>(zstd_fse_sym(fse_table[state2]));
+            num_weights = num_weights + 1;
+            break;
+        }
+        state1 = zstd_fse_base(e1) + try zstd_rev_read(stream, var rb, nb1);
+
+        if num_weights >= 255 {
+            return std::compress::Error::Malformed;
+        }
+        let e2 = fse_table[state2];
+        weights[num_weights] = cast<u8>(zstd_fse_sym(e2));
+        num_weights = num_weights + 1;
+        let nb2 = zstd_fse_bits(e2);
+        if rb.bits_left < nb2 {
+            if num_weights >= 255 {
+                return std::compress::Error::Malformed;
+            }
+            weights[num_weights] = cast<u8>(zstd_fse_sym(fse_table[state1]));
+            num_weights = num_weights + 1;
+            break;
+        }
+        state2 = zstd_fse_base(e2) + try zstd_rev_read(stream, var rb, nb2);
+    }
+    let wview = weights.as_bytes();
+    let max_bits = try zstd_build_huf_table(wview, num_weights, var huf_table);
+    return ZstdHufParsed { max_bits: max_bits, bytes_used: 1 + comp_size };
+}
+
+fn zstd_huf_decode_stream(
+    allocator: Allocator,
+    stream: []u8,
+    huf_table: []u32,
+    max_bits: i64,
+    out_len: i64,
+    var literals: std::string::String
+) -> std::compress::Failure!void {
+    if out_len == 0 {
+        if std::mem::len(stream) == 0 {
+            return;
+        }
+        let rb = try zstd_rev_init(stream);
+        if rb.bits_left != 0 {
+            return std::compress::Error::Malformed;
+        }
+        return;
+    }
+    var rb = try zstd_rev_init(stream);
+    var chunk = [256]u8{};
+    var filled = 0;
+    for 0..out_len |_| {
+        let idx = zstd_rev_peek_padded(stream, var rb, max_bits);
+        let entry = huf_table[idx];
+        let nb = cast<i64>(entry >> 8);
+        if nb <= 0 {
+            return std::compress::Error::Malformed;
+        }
+        try zstd_rev_consume(var rb, nb);
+        chunk[filled] = cast<u8>(entry & 0xFF);
+        filled = filled + 1;
+        if filled == 256 {
+            let view = chunk.as_bytes();
+            try literals.append_bytes_alloc(allocator, view);
+            filled = 0;
+        }
+    }
+    if filled > 0 {
+        let view = chunk.as_bytes();
+        try literals.append_bytes_alloc(allocator, view[0..filled]);
+    }
+    if rb.bits_left != 0 {
+        return std::compress::Error::Malformed;
+    }
+    return;
+}
+
+fn zstd_room(out: std::string::String, cap: i64, base: i64, n: i64) -> std::compress::Error!void {
+    if n < 0 {
+        return std::compress::Error::Malformed;
+    }
+    if cap >= 0 {
+        let written = out.len() - base;
+        if n > cap - written {
+            return std::compress::Error::LimitExceeded;
+        }
+    }
+    return;
+}
+
+fn zstd_append_rle(
+    allocator: Allocator,
+    var out: std::string::String,
+    byte: u8,
+    count: i64
+) -> std::mem::Error!void {
+    if count <= 0 {
+        return;
+    }
+    var chunk = [256]u8{};
+    var chunk_len = count;
+    if chunk_len > 256 {
+        chunk_len = 256;
+    }
+    for 0..chunk_len |i| {
+        chunk[i] = byte;
+    }
+    let view = chunk.as_bytes();
+    var left = count;
+    while left >= 256 {
+        try out.append_bytes_alloc(allocator, view);
+        left = left - 256;
+    }
+    if left > 0 {
+        try out.append_bytes_alloc(allocator, view[0..left]);
+    }
+    return;
+}
+
+fn zstd_copy_match_chunk(out: std::string::String, start: i64, len: i64, var chunk: []u8) -> void {
+    let view = out.as_bytes();
+    for 0..len |i| {
+        chunk[i] = view[start + i];
+    }
+    return;
+}
+
+fn zstd_append_match(
+    allocator: Allocator,
+    var out: std::string::String,
+    offset: i64,
+    match_len: i64
+) -> std::mem::Error!void {
+    if match_len <= 0 {
+        return;
+    }
+    if offset == 1 {
+        let b = std::compress::byte_of(out, out.len() - 1);
+        return zstd_append_rle(allocator, var out, b, match_len);
+    }
+    var chunk = [256]u8{};
+    var left = match_len;
+    while left > 0 {
+        var take = left;
+        if take > offset {
+            take = offset;
+        }
+        if take > 256 {
+            take = 256;
+        }
+        let start = out.len() - offset;
+        zstd_copy_match_chunk(out, start, take, var chunk);
+        let view = chunk.as_bytes();
+        try out.append_bytes_alloc(allocator, view[0..take]);
+        left = left - take;
+    }
+    return;
+}
+
+struct ZstdDecState {
+    rep0: i64,
+    rep1: i64,
+    rep2: i64,
+    has_huf: bool,
+    huf_max_bits: i64,
+    has_ll: bool,
+    ll_al: i64,
+    has_of: bool,
+    of_al: i64,
+    has_ml: bool,
+    ml_al: i64,
+}
+
+fn zstd_dec_state_init() -> ZstdDecState {
+    return ZstdDecState {
+        rep0: 1,
+        rep1: 4,
+        rep2: 8,
+        has_huf: false,
+        huf_max_bits: 0,
+        has_ll: false,
+        ll_al: 0,
+        has_of: false,
+        of_al: 0,
+        has_ml: false,
+        ml_al: 0,
+    };
+}
+
+fn zstd_resolve_offset(var st: ZstdDecState, offset_val: i64, lit_len: i64) -> std::compress::Error!i64 {
+    if offset_val > 3 {
+        let off = offset_val - 3;
+        st.rep2 = st.rep1;
+        st.rep1 = st.rep0;
+        st.rep0 = off;
+        return off;
+    }
+    if lit_len == 0 {
+        if offset_val == 1 {
+            let off = st.rep1;
+            st.rep1 = st.rep0;
+            st.rep0 = off;
+            return off;
+        }
+        if offset_val == 2 {
+            let off = st.rep2;
+            st.rep2 = st.rep1;
+            st.rep1 = st.rep0;
+            st.rep0 = off;
+            return off;
+        }
+        let off = st.rep0 - 1;
+        if off <= 0 {
+            return std::compress::Error::Malformed;
+        }
+        st.rep2 = st.rep1;
+        st.rep1 = st.rep0;
+        st.rep0 = off;
+        return off;
+    }
+    if offset_val == 1 {
+        return st.rep0;
+    }
+    if offset_val == 2 {
+        let off = st.rep1;
+        st.rep1 = st.rep0;
+        st.rep0 = off;
+        return off;
+    }
+    let off = st.rep2;
+    st.rep2 = st.rep1;
+    st.rep1 = st.rep0;
+    st.rep0 = off;
+    return off;
+}
+
+fn zstd_decode_literals(
+    allocator: Allocator,
+    blk: []u8,
+    block_max: i64,
+    var st: ZstdDecState,
+    var huf_table: []u32,
+    var literals: std::string::String
+) -> std::compress::Failure!i64 {
+    let blk_len = std::mem::len(blk);
+    if blk_len <= 0 {
+        return std::compress::Error::Malformed;
+    }
+    literals.clear();
+    let b0 = cast<i64>(blk[0]);
+    let lit_type = b0 & 3;
+    let size_fmt = (b0 >> 2) & 3;
+    if lit_type == 0 or lit_type == 1 {
+        var regen = 0;
+        var off = 0;
+        if (size_fmt & 1) == 0 {
+            regen = b0 >> 3;
+            off = 1;
+        } else if size_fmt == 1 {
+            if blk_len < 2 {
+                return std::compress::Error::Malformed;
+            }
+            regen = (b0 >> 4) | (cast<i64>(blk[1]) << 4);
+            off = 2;
+        } else {
+            if blk_len < 3 {
+                return std::compress::Error::Malformed;
+            }
+            regen = (b0 >> 4) | (cast<i64>(blk[1]) << 4) | (cast<i64>(blk[2]) << 12);
+            off = 3;
+        }
+        if regen > block_max or regen > 131072 {
+            return std::compress::Error::Malformed;
+        }
+        if lit_type == 0 {
+            if off + regen > blk_len {
+                return std::compress::Error::Malformed;
+            }
+            try literals.append_bytes_alloc(allocator, blk[off..off + regen]);
+            return off + regen;
+        }
+        if off + 1 > blk_len {
+            return std::compress::Error::Malformed;
+        }
+        try zstd_append_rle(allocator, var literals, blk[off], regen);
+        return off + 1;
+    }
+
+    var regen = 0;
+    var comp = 0;
+    var num_streams = 4;
+    var off = 0;
+    if size_fmt == 0 or size_fmt == 1 {
+        if blk_len < 3 {
+            return std::compress::Error::Malformed;
+        }
+        let val = cast<i64>(blk[0]) | (cast<i64>(blk[1]) << 8) | (cast<i64>(blk[2]) << 16);
+        regen = (val >> 4) & 0x3FF;
+        comp = (val >> 14) & 0x3FF;
+        if size_fmt == 0 {
+            num_streams = 1;
+        }
+        off = 3;
+    } else if size_fmt == 2 {
+        if blk_len < 4 {
+            return std::compress::Error::Malformed;
+        }
+        let val = cast<i64>(zstd_read_u32_le(blk, 0));
+        regen = (val >> 4) & 0x3FFF;
+        comp = (val >> 18) & 0x3FFF;
+        off = 4;
+    } else {
+        if blk_len < 5 {
+            return std::compress::Error::Malformed;
+        }
+        let val = zstd_read_u32_le(blk, 0) | (cast<u64>(blk[4]) << 32);
+        regen = cast<i64>((val >> 4) & 0x3FFFF);
+        comp = cast<i64>((val >> 22) & 0x3FFFF);
+        off = 5;
+    }
+    if regen > block_max or regen > 131072 {
+        return std::compress::Error::Malformed;
+    }
+    if off + comp > blk_len {
+        return std::compress::Error::Malformed;
+    }
+    let streams_end = off + comp;
+    if lit_type == 2 {
+        let parsed = try zstd_read_huf_tree(blk, off, streams_end, var huf_table);
+        st.has_huf = true;
+        st.huf_max_bits = parsed.max_bits;
+        off = off + parsed.bytes_used;
+    } else {
+        if !st.has_huf {
+            return std::compress::Error::Malformed;
+        }
+    }
+    if num_streams == 1 {
+        try zstd_huf_decode_stream(
+            allocator, blk[off..streams_end], huf_table, st.huf_max_bits, regen, var literals);
+        return streams_end;
+    }
+    if regen < 6 {
+        return std::compress::Error::Malformed;
+    }
+    if off + 6 > streams_end {
+        return std::compress::Error::Malformed;
+    }
+    let s1 = zstd_read_u16_le(blk, off);
+    let s2 = zstd_read_u16_le(blk, off + 2);
+    let s3 = zstd_read_u16_le(blk, off + 4);
+    let p1 = off + 6;
+    let p2 = p1 + s1;
+    let p3 = p2 + s2;
+    let p4 = p3 + s3;
+    if p4 > streams_end {
+        return std::compress::Error::Malformed;
+    }
+    let seg = (regen + 3) / 4;
+    if seg * 3 > regen {
+        return std::compress::Error::Malformed;
+    }
+    let last_seg = regen - seg * 3;
+    try zstd_huf_decode_stream(
+        allocator, blk[p1..p2], huf_table, st.huf_max_bits, seg, var literals);
+    try zstd_huf_decode_stream(
+        allocator, blk[p2..p3], huf_table, st.huf_max_bits, seg, var literals);
+    try zstd_huf_decode_stream(
+        allocator, blk[p3..p4], huf_table, st.huf_max_bits, seg, var literals);
+    try zstd_huf_decode_stream(
+        allocator, blk[p4..streams_end], huf_table, st.huf_max_bits, last_seg, var literals);
+    return streams_end;
+}
+
+fn zstd_load_seq_table(
+    blk: []u8,
+    off: i64,
+    blk_len: i64,
+    mode: i64,
+    kind: i64,
+    var has_table: bool,
+    var al: i64,
+    var table: []u32
+) -> std::compress::Error!i64 {
+    var max_sym = 35;
+    var max_al = 9;
+    if kind == 1 {
+        max_sym = 31;
+        max_al = 8;
+    } else if kind == 2 {
+        max_sym = 52;
+        max_al = 9;
+    }
+    if mode == 0 {
+        if kind == 0 {
+            al = try zstd_load_predefined_ll(var table);
+        } else if kind == 1 {
+            al = try zstd_load_predefined_of(var table);
+        } else {
+            al = try zstd_load_predefined_ml(var table);
+        }
+        has_table = true;
+        return off;
+    }
+    if mode == 1 {
+        if off >= blk_len {
+            return std::compress::Error::Malformed;
+        }
+        let sym = cast<i64>(blk[off]);
+        if sym > max_sym {
+            return std::compress::Error::Malformed;
+        }
+        table[0] = zstd_fse_pack(sym, 0, 0);
+        al = 0;
+        has_table = true;
+        return off + 1;
+    }
+    if mode == 2 {
+        let parsed = try zstd_read_fse_table(blk, off, blk_len, max_sym, max_al, var table);
+        al = parsed.al;
+        has_table = true;
+        return off + parsed.bytes_used;
+    }
+    if !has_table {
+        return std::compress::Error::Malformed;
+    }
+    return off;
+}
+
+fn zstd_decode_compressed_block(
+    allocator: Allocator,
+    blk: []u8,
+    block_max: i64,
+    window_size: i64,
+    frame_base: i64,
+    cap: i64,
+    base: i64,
+    var st: ZstdDecState,
+    var huf_table: []u32,
+    var ll_table: []u32,
+    var of_table: []u32,
+    var ml_table: []u32,
+    var literals: std::string::String,
+    var out: std::string::String
+) -> std::compress::Failure!void {
+    let blk_len = std::mem::len(blk);
+    var off = try zstd_decode_literals(allocator, blk, block_max, var st, var huf_table, var literals);
+    if off >= blk_len {
+        return std::compress::Error::Malformed;
+    }
+    let lit_bytes = literals.as_bytes();
+    let lit_total = literals.len();
+    let block_out_start = out.len();
+
+    let b0 = cast<i64>(blk[off]);
+    off = off + 1;
+    var num_seq = 0;
+    if b0 == 0 {
+        if off != blk_len {
+            return std::compress::Error::Malformed;
+        }
+        if lit_total > block_max {
+            return std::compress::Error::Malformed;
+        }
+        try zstd_room(out, cap, base, lit_total);
+        try out.append_bytes_alloc(allocator, lit_bytes);
+        return;
+    } else if b0 < 128 {
+        num_seq = b0;
+    } else if b0 < 255 {
+        if off >= blk_len {
+            return std::compress::Error::Malformed;
+        }
+        num_seq = ((b0 - 128) << 8) + cast<i64>(blk[off]);
+        off = off + 1;
+    } else {
+        if off + 2 > blk_len {
+            return std::compress::Error::Malformed;
+        }
+        num_seq = cast<i64>(blk[off]) + (cast<i64>(blk[off + 1]) << 8) + 0x7F00;
+        off = off + 2;
+    }
+
+    if off >= blk_len {
+        return std::compress::Error::Malformed;
+    }
+    let modes = cast<i64>(blk[off]);
+    off = off + 1;
+    if (modes & 3) != 0 {
+        return std::compress::Error::Malformed;
+    }
+    let ll_mode = (modes >> 6) & 3;
+    let of_mode = (modes >> 4) & 3;
+    let ml_mode = (modes >> 2) & 3;
+
+    var has_ll = st.has_ll;
+    var ll_al = st.ll_al;
+    off = try zstd_load_seq_table(blk, off, blk_len, ll_mode, 0, var has_ll, var ll_al, var ll_table);
+    st.has_ll = has_ll;
+    st.ll_al = ll_al;
+
+    var has_of = st.has_of;
+    var of_al = st.of_al;
+    off = try zstd_load_seq_table(blk, off, blk_len, of_mode, 1, var has_of, var of_al, var of_table);
+    st.has_of = has_of;
+    st.of_al = of_al;
+
+    var has_ml = st.has_ml;
+    var ml_al = st.ml_al;
+    off = try zstd_load_seq_table(blk, off, blk_len, ml_mode, 2, var has_ml, var ml_al, var ml_table);
+    st.has_ml = has_ml;
+    st.ml_al = ml_al;
+
+    if off >= blk_len {
+        return std::compress::Error::Malformed;
+    }
+    let seq_stream = blk[off..blk_len];
+    var rb = try zstd_rev_init(seq_stream);
+    var ll_state = try zstd_rev_read(seq_stream, var rb, st.ll_al);
+    var of_state = try zstd_rev_read(seq_stream, var rb, st.of_al);
+    var ml_state = try zstd_rev_read(seq_stream, var rb, st.ml_al);
+
+    var lit_pos = 0;
+    for 0..num_seq |seq_i| {
+        let ll_e = ll_table[ll_state];
+        let of_e = of_table[of_state];
+        let ml_e = ml_table[ml_state];
+        let ll_code = zstd_fse_sym(ll_e);
+        let of_code = zstd_fse_sym(of_e);
+        let ml_code = zstd_fse_sym(ml_e);
+        if ll_code > 35 or of_code > 31 or ml_code > 52 {
+            return std::compress::Error::Malformed;
+        }
+        let of_extra = try zstd_rev_read(seq_stream, var rb, of_code);
+        let offset_val = (1 << of_code) + of_extra;
+        let match_len = zstd_ml_base(ml_code)
+            + try zstd_rev_read(seq_stream, var rb, zstd_ml_bits(ml_code));
+        let lit_len = zstd_ll_base(ll_code)
+            + try zstd_rev_read(seq_stream, var rb, zstd_ll_bits(ll_code));
+
+        if seq_i + 1 < num_seq {
+            ll_state = zstd_fse_base(ll_e) + try zstd_rev_read(seq_stream, var rb, zstd_fse_bits(ll_e));
+            ml_state = zstd_fse_base(ml_e) + try zstd_rev_read(seq_stream, var rb, zstd_fse_bits(ml_e));
+            of_state = zstd_fse_base(of_e) + try zstd_rev_read(seq_stream, var rb, zstd_fse_bits(of_e));
+        }
+
+        let offset = try zstd_resolve_offset(var st, offset_val, lit_len);
+        if lit_len > lit_total - lit_pos {
+            return std::compress::Error::Malformed;
+        }
+        let produced = out.len() - block_out_start;
+        if lit_len + match_len > block_max - produced {
+            return std::compress::Error::Malformed;
+        }
+        try zstd_room(out, cap, base, lit_len + match_len);
+        if lit_len > 0 {
+            try out.append_bytes_alloc(allocator, lit_bytes[lit_pos..lit_pos + lit_len]);
+            lit_pos = lit_pos + lit_len;
+        }
+        let history = out.len() - frame_base;
+        if offset <= 0 or offset > history or offset > window_size {
+            return std::compress::Error::Malformed;
+        }
+        try zstd_append_match(allocator, var out, offset, match_len);
+    }
+
+    if rb.bits_left != 0 {
+        return std::compress::Error::Malformed;
+    }
+    let rem = lit_total - lit_pos;
+    if rem > 0 {
+        let produced = out.len() - block_out_start;
+        if rem > block_max - produced {
+            return std::compress::Error::Malformed;
+        }
+        try zstd_room(out, cap, base, rem);
+        try out.append_bytes_alloc(allocator, lit_bytes[lit_pos..lit_total]);
+    }
+    return;
+}
+
+fn zstd_max_window() -> u64 {
+    return cast<u64>(134217728);
+}
+
+fn zstd_decode_frame(
+    allocator: Allocator,
+    bytes: []u8,
+    start: i64,
+    cap: i64,
+    base: i64,
+    var huf_arr: std::array::Array<u32>,
+    var ll_arr: std::array::Array<u32>,
+    var of_arr: std::array::Array<u32>,
+    var ml_arr: std::array::Array<u32>,
+    var literals: std::string::String,
+    var out: std::string::String
+) -> std::compress::Failure!i64 {
+    let end = std::mem::len(bytes);
+    var pos = start + 4;
+    if pos >= end {
+        return std::compress::Error::Truncated;
+    }
+    let fhd = cast<i64>(bytes[pos]);
+    pos = pos + 1;
+    let fcs_flag = (fhd >> 6) & 3;
+    let single_segment = ((fhd >> 5) & 1) != 0;
+    let reserved = (fhd >> 3) & 1;
+    let has_checksum = ((fhd >> 2) & 1) != 0;
+    let dict_flag = fhd & 3;
+    if reserved != 0 {
+        return std::compress::Error::Malformed;
+    }
+
+    var window_size: u64 = 0;
+    if !single_segment {
+        if pos >= end {
+            return std::compress::Error::Truncated;
+        }
+        let wd = cast<u64>(bytes[pos]);
+        pos = pos + 1;
+        let exp = wd >> 3;
+        let mant = wd & 7;
+        let wbase = cast<u64>(1) << (cast<u64>(10) + exp);
+        let wadd = (wbase >> 3) * mant;
+        window_size = wbase + wadd;
+        if window_size > zstd_max_window() {
+            return std::compress::Error::Malformed;
+        }
+    }
+
+    var dict_size = 0;
+    if dict_flag == 1 { dict_size = 1; }
+    if dict_flag == 2 { dict_size = 2; }
+    if dict_flag == 3 { dict_size = 4; }
+    if pos + dict_size > end {
+        return std::compress::Error::Truncated;
+    }
+    var dict_id: u64 = 0;
+    for 0..dict_size |i| {
+        dict_id = dict_id | (cast<u64>(bytes[pos + i]) << cast<u64>(i * 8));
+    }
+    pos = pos + dict_size;
+    if dict_id != 0 {
+        return std::compress::Error::Malformed;
+    }
+
+    var has_fcs = false;
+    var fcs: u64 = 0;
+    if fcs_flag == 0 {
+        if single_segment {
+            if pos >= end {
+                return std::compress::Error::Truncated;
+            }
+            fcs = cast<u64>(bytes[pos]);
+            pos = pos + 1;
+            has_fcs = true;
+        }
+    } else if fcs_flag == 1 {
+        if pos + 2 > end {
+            return std::compress::Error::Truncated;
+        }
+        fcs = cast<u64>(zstd_read_u16_le(bytes, pos) + 256);
+        pos = pos + 2;
+        has_fcs = true;
+    } else if fcs_flag == 2 {
+        if pos + 4 > end {
+            return std::compress::Error::Truncated;
+        }
+        fcs = zstd_read_u32_le(bytes, pos);
+        pos = pos + 4;
+        has_fcs = true;
+    } else {
+        if pos + 8 > end {
+            return std::compress::Error::Truncated;
+        }
+        fcs = zstd_read_u64_le(bytes, pos);
+        pos = pos + 8;
+        has_fcs = true;
+    }
+
+    if has_fcs {
+        if cap >= 0 {
+            let written = out.len() - base;
+            let avail = cap - written;
+            if avail < 0 or fcs > cast<u64>(avail) {
+                return std::compress::Error::LimitExceeded;
+            }
+        }
+        if fcs > cast<u64>(0x7FFFFFFFFFFFFFFF) {
+            return std::compress::Error::LimitExceeded;
+        }
+    }
+    if single_segment {
+        window_size = fcs;
+    }
+    var block_max: i64 = 131072;
+    if window_size < cast<u64>(131072) {
+        block_max = cast<i64>(window_size);
+    }
+    var window_i64: i64 = 134217728;
+    if window_size < cast<u64>(134217728) {
+        window_i64 = cast<i64>(window_size);
+    } else if single_segment {
+        window_i64 = cast<i64>(window_size);
+    }
+
+    let frame_base = out.len();
+    var st = zstd_dec_state_init();
+    let huf_table = huf_arr.as_mut_slice();
+    let ll_table = ll_arr.as_mut_slice();
+    let of_table = of_arr.as_mut_slice();
+    let ml_table = ml_arr.as_mut_slice();
+
+    var last_block = false;
+    while !last_block {
+        if pos + 3 > end {
+            return std::compress::Error::Truncated;
+        }
+        let bh = cast<i64>(bytes[pos])
+            | (cast<i64>(bytes[pos + 1]) << 8)
+            | (cast<i64>(bytes[pos + 2]) << 16);
+        pos = pos + 3;
+        last_block = (bh & 1) != 0;
+        let block_type = (bh >> 1) & 3;
+        let block_size = bh >> 3;
+
+        if block_type == 3 {
+            return std::compress::Error::Malformed;
+        }
+        if block_type == 0 {
+            if block_size > block_max or block_size > 131072 {
+                return std::compress::Error::Malformed;
+            }
+            if pos + block_size > end {
+                return std::compress::Error::Truncated;
+            }
+            try zstd_room(out, cap, base, block_size);
+            try out.append_bytes_alloc(allocator, bytes[pos..pos + block_size]);
+            pos = pos + block_size;
+        } else if block_type == 1 {
+            if block_size > block_max or block_size > 131072 {
+                return std::compress::Error::Malformed;
+            }
+            if pos + 1 > end {
+                return std::compress::Error::Truncated;
+            }
+            try zstd_room(out, cap, base, block_size);
+            try zstd_append_rle(allocator, var out, bytes[pos], block_size);
+            pos = pos + 1;
+        } else {
+            if block_size > block_max or block_size > 131072 {
+                return std::compress::Error::Malformed;
+            }
+            if pos + block_size > end {
+                return std::compress::Error::Truncated;
+            }
+            try zstd_decode_compressed_block(
+                allocator,
+                bytes[pos..pos + block_size],
+                block_max,
+                window_i64,
+                frame_base,
+                cap,
+                base,
+                var st,
+                var huf_table,
+                var ll_table,
+                var of_table,
+                var ml_table,
+                var literals,
+                var out);
+            pos = pos + block_size;
+        }
+    }
+
+    let frame_written = out.len() - frame_base;
+    if has_fcs and cast<u64>(frame_written) != fcs {
+        return std::compress::Error::Malformed;
+    }
+    if has_checksum {
+        if pos + 4 > end {
+            return std::compress::Error::Truncated;
+        }
+        let want = zstd_read_u32_le(bytes, pos);
+        pos = pos + 4;
+        let got = zstd_xxhash64_of(out, frame_base) & cast<u64>(0xFFFFFFFF);
+        if got != want {
+            return std::compress::Error::ChecksumMismatch;
+        }
+    }
+    return pos;
+}
+
+fn zstd_xxhash64_of(out: std::string::String, start: i64) -> u64 {
+    let view = out.as_bytes();
+    return zstd_xxhash64(view[start..out.len()], 0);
+}
+
+fn zstd_alloc_u32_buf(allocator: Allocator, count: i64) -> std::mem::Error!std::array::Array<u32> {
+    var arr = std::array::new_alloc<u32>(allocator);
+    errdefer arr.deinit(allocator);
+    try arr.reserve_alloc(allocator, count);
+    for 0..count |_| {
+        try arr.push_alloc(allocator, 0);
+    }
+    return move arr;
+}
+
+fn zstd_decode_stream(
+    allocator: Allocator,
+    bytes: []u8,
+    var out: std::string::String,
+    cap: i64,
+    base: i64
+) -> std::compress::Failure!void {
+    let end = std::mem::len(bytes);
+    if end == 0 {
+        return std::compress::Error::Truncated;
+    }
+    var huf_arr = try zstd_alloc_u32_buf(allocator, 2048);
+    defer huf_arr.deinit(allocator);
+    var ll_arr = try zstd_alloc_u32_buf(allocator, 512);
+    defer ll_arr.deinit(allocator);
+    var of_arr = try zstd_alloc_u32_buf(allocator, 256);
+    defer of_arr.deinit(allocator);
+    var ml_arr = try zstd_alloc_u32_buf(allocator, 512);
+    defer ml_arr.deinit(allocator);
+    var literals = std::string::new_alloc(allocator);
+    defer literals.deinit(allocator);
+
+    var pos = 0;
+    while pos < end {
+        if pos + 4 > end {
+            return std::compress::Error::Truncated;
+        }
+        let magic = zstd_read_u32_le(bytes, pos);
+        if magic == cast<u64>(0xFD2FB528) {
+            pos = try zstd_decode_frame(
+                allocator,
+                bytes,
+                pos,
+                cap,
+                base,
+                var huf_arr,
+                var ll_arr,
+                var of_arr,
+                var ml_arr,
+                var literals,
+                var out);
+        } else if magic >= cast<u64>(0x184D2A50) and magic <= cast<u64>(0x184D2A5F) {
+            if pos + 8 > end {
+                return std::compress::Error::Truncated;
+            }
+            let skip_len = zstd_read_u32_le(bytes, pos + 4);
+            pos = pos + 8;
+            let rem = cast<u64>(end - pos);
+            if skip_len > rem {
+                return std::compress::Error::Truncated;
+            }
+            pos = pos + cast<i64>(skip_len);
+        } else {
+            return std::compress::Error::Malformed;
+        }
+    }
+    return;
+}
