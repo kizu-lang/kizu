@@ -60,7 +60,7 @@ kizu test examples/std_testing.kizu
 
 | 安定度 | モジュール |
 | --- | --- |
-| Core · 安定度の高い層 | `mem`、`array`、`map`、`string`、`arena`、`fmt`、`float`、`io`、`fs`、`path`、`process`、`net`、`time`、`date`、`math`、`rand`、`sort`、`unicode`、`encoding`、`json`、`compress`、`crypto`、`tls`、`http`（HTTP/1.1、HTTP/2、HTTP/3）、`sync`、`thread`、`testing`、`meta`、`target` |
+| Core · 安定度の高い層 | `mem`、`array`、`map`、`string`、`arena`、`fmt`、`float`、`io`、`fs`、`path`、`process`、`net`、`time`、`date`、`math`、`rand`、`sort`、`unicode`、`encoding`、`json`、`compress`、`crypto`、`tls`、`http`（HTTP/1.1、HTTP/2、HTTP/3、WebSocket）、`sync`、`thread`、`testing`、`meta`、`target` |
 | Experimental · 実験的 | `quic`、`gpu`、`coro`、`simd`、`machine` |
 
 ## バイナリの入手と開発

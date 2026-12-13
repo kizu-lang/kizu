@@ -1,0 +1,683 @@
+resource union Transport {
+    Server(std::http::Exchange),
+    Client(std::http::Connection),
+}
+
+fn (move self: Transport) deinit(allocator: Allocator) -> void {
+    match self {
+        Server(exchange) => exchange.deinit(allocator),
+        Client(connection) => connection.deinit(allocator),
+    }
+    return;
+}
+
+fn (var self: Transport) read_into(
+    io: Io,
+    allocator: Allocator,
+    var out: std::string::String,
+    max: i64
+) -> std::http::Failure!i64 {
+    return match self {
+        Server(exchange) => exchange.read_into(io, allocator, var out, max),
+        Client(connection) => connection.read_into(io, allocator, var out, max),
+    };
+}
+
+fn (var self: Transport) read_ready_into(
+    io: Io,
+    allocator: Allocator,
+    var out: std::string::String,
+    max: i64
+) -> std::http::Failure!?i64 {
+    return match self {
+        Server(exchange) => exchange.read_ready_into(io, allocator, var out, max),
+        Client(connection) => connection.read_ready_into(io, allocator, var out, max),
+    };
+}
+
+fn (var self: Transport) write_all(
+    io: Io,
+    allocator: Allocator,
+    bytes: []u8
+) -> std::http::Failure!void {
+    match self {
+        Server(exchange) => try exchange.write_all(io, allocator, bytes),
+        Client(connection) => try connection.write_all(io, allocator, bytes),
+    }
+    return;
+}
+
+fn (self: Transport) watch_read(
+    io: Io,
+    var poller: std::net::Poller,
+    token: i64
+) -> std::http::Failure!void {
+    match self {
+        Server(exchange) => try exchange.watch_read(io, var poller, token),
+        Client(connection) => try connection.watch_read(io, var poller, token),
+    }
+    return;
+}
+
+fn (var self: Transport) set_read_deadline(at: ?std::time::Instant) -> void {
+    match self {
+        Server(exchange) => exchange.set_read_deadline(at),
+        Client(connection) => connection.set_read_deadline(at),
+    }
+    return;
+}
+
+fn (var self: Transport) set_write_deadline(at: ?std::time::Instant) -> void {
+    match self {
+        Server(exchange) => exchange.set_write_deadline(at),
+        Client(connection) => connection.set_write_deadline(at),
+    }
+    return;
+}
+
+fn (var self: Transport) clear_read_deadline() -> void {
+    match self {
+        Server(exchange) => exchange.clear_read_deadline(),
+        Client(connection) => connection.clear_read_deadline(),
+    }
+    return;
+}
+
+fn (var self: Transport) clear_write_deadline() -> void {
+    match self {
+        Server(exchange) => exchange.clear_write_deadline(),
+        Client(connection) => connection.clear_write_deadline(),
+    }
+    return;
+}
+
+/// An established RFC 6455 WebSocket connection over plaintext `ws://` or TLS `wss://`.
+/// Owns its underlying HTTP exchange or client connection and preserves unread bytes after 101.
+pub resource struct Connection {
+    transport: Transport,
+    role: Role,
+    limits: Limits,
+    decoder: Decoder,
+    subprotocol: std::string::String,
+    close_sent: bool,
+    close_received: bool,
+    custom_read_deadline: bool,
+    custom_write_deadline: bool,
+}
+
+/// Validates an incoming HTTP/1.1 WebSocket upgrade on `exchange`, sends the 101 Switching
+/// Protocols response, and takes ownership of the underlying connection (plain or TLS).
+/// On validation failure, writes the appropriate HTTP refusal response before closing `exchange`.
+pub fn upgrade(
+    io: Io,
+    allocator: Allocator,
+    move exchange: std::http::Exchange,
+    config: ServerConfig
+) -> Failure!Connection {
+    var held = move exchange;
+    errdefer held.deinit(allocator);
+    var selected = std::string::new_alloc(allocator);
+    errdefer selected.deinit(allocator);
+    if validate_upgrade_request(allocator, held.request, config) |negotiated| {
+        defer negotiated.deinit(allocator);
+        try selected.append_bytes_alloc(allocator, negotiated.as_bytes());
+    } else |err| {
+        refuse_upgrade(io, allocator, var held, err);
+        return err;
+    }
+    return complete_server_upgrade(io, allocator, move held, move selected, config.limits);
+}
+
+/// Validates an incoming HTTP/1.1 WebSocket upgrade on `exchange` using a caller-provided
+/// `check_origin` predicate, sends the 101 Switching Protocols response, and takes ownership.
+pub fn upgrade_with_origin(
+    io: Io,
+    allocator: Allocator,
+    move exchange: std::http::Exchange,
+    config: ServerConfig,
+    check_origin: fn([]u8) -> bool
+) -> Failure!Connection {
+    var held = move exchange;
+    errdefer held.deinit(allocator);
+    var selected = std::string::new_alloc(allocator);
+    errdefer selected.deinit(allocator);
+    if validate_upgrade_request_with_origin(allocator, held.request, config, check_origin) |negotiated| {
+        defer negotiated.deinit(allocator);
+        try selected.append_bytes_alloc(allocator, negotiated.as_bytes());
+    } else |err| {
+        refuse_upgrade(io, allocator, var held, err);
+        return err;
+    }
+    return complete_server_upgrade(io, allocator, move held, move selected, config.limits);
+}
+
+fn complete_server_upgrade(
+    io: Io,
+    allocator: Allocator,
+    move exchange: std::http::Exchange,
+    move negotiated: std::string::String,
+    limits: Limits
+) -> Failure!Connection {
+    var held = move exchange;
+    errdefer held.deinit(allocator);
+    var selected = move negotiated;
+    errdefer selected.deinit(allocator);
+    var key_copy = std::string::new_alloc(allocator);
+    defer key_copy.deinit(allocator);
+    if held.request.headers.find("Sec-WebSocket-Key") |field| {
+        let raw_key = field.value.as_bytes();
+        try key_copy.append_bytes_alloc(allocator, trim_ws_ows(raw_key));
+    } else {
+        refuse_upgrade_status(io, allocator, var held, 400);
+        return Error::BadHandshake;
+    }
+    let accept = try accept_key(allocator, key_copy.as_bytes());
+    defer accept.deinit(allocator);
+    try held.response.set_status(101);
+    try held.response.header(allocator, "Upgrade", "websocket");
+    try held.response.header(allocator, "Connection", "Upgrade");
+    try held.response.header(allocator, "Sec-WebSocket-Accept", accept.as_bytes());
+    if selected.len() > 0 {
+        try held.response.header(allocator, "Sec-WebSocket-Protocol", selected.as_bytes());
+    }
+    try held.respond_head(io, allocator, std::http::Framing::Raw);
+    held.clear_read_deadline();
+    held.clear_write_deadline();
+    return Connection {
+        transport: Transport::Server(move held),
+        role: Role::Server,
+        limits: limits,
+        decoder: decoder_new(allocator, Role::Server, limits),
+        subprotocol: move selected,
+        close_sent: false,
+        close_received: false,
+        custom_read_deadline: false,
+        custom_write_deadline: false,
+    };
+}
+
+/// Opens a plaintext `ws://` WebSocket client connection. Rejects `wss://` with
+/// `Error::NoTrustedRoots`; use `connect_secure` when connecting over TLS.
+pub fn connect(
+    io: Io,
+    allocator: Allocator,
+    url: []u8,
+    config: ClientConfig
+) -> Failure!Connection {
+    let roots = std::array::new_alloc<std::string::String>(allocator);
+    defer roots.deinit(allocator);
+    return connect_secure(io, allocator, url, roots, config);
+}
+
+/// Opens a `ws://` or TLS `wss://` WebSocket client connection verified against `roots`.
+pub fn connect_secure(
+    io: Io,
+    allocator: Allocator,
+    url: []u8,
+    roots: std::array::Array<std::string::String>,
+    config: ClientConfig
+) -> Failure!Connection {
+    let parsed = try parse_url(allocator, url);
+    defer parsed.deinit(allocator);
+    if parsed.secure and roots.len() == 0 {
+        return Error::NoTrustedRoots;
+    }
+    var address = std::string::new_alloc(allocator);
+    defer address.deinit(allocator);
+    try parsed.authority(allocator, var address);
+    let destination = address.as_bytes();
+    var http_conn = if parsed.secure {
+        try std::http::connect_secure(
+            io, allocator, destination, parsed.host.as_bytes(), roots, config.http_limits
+        )
+    } else {
+        try std::http::connect(io, allocator, destination, config.http_limits)
+    };
+    errdefer http_conn.deinit(allocator);
+    return upgrade_client(io, allocator, move http_conn, parsed, config);
+}
+
+/// Performs the RFC 6455 client opening handshake over an already-connected `std::http::Connection`.
+pub fn upgrade_client(
+    io: Io,
+    allocator: Allocator,
+    move conn: std::http::Connection,
+    url: std::http::Url,
+    config: ClientConfig
+) -> Failure!Connection {
+    var open = move conn;
+    errdefer open.deinit(allocator);
+    let expected = try send_client_upgrade(io, allocator, var open, url, config);
+    defer expected.deinit(allocator);
+    return finish_client_upgrade(io, allocator, move open, expected.as_bytes(), config);
+}
+
+/// Sends a client HTTP/1.1 WebSocket Upgrade request with a fresh random 16-byte key and
+/// returns the expected 28-byte `Sec-WebSocket-Accept` value for `finish_client_upgrade`.
+pub fn send_client_upgrade(
+    io: Io,
+    allocator: Allocator,
+    var conn: std::http::Connection,
+    url: std::http::Url,
+    config: ClientConfig
+) -> Failure!std::string::String {
+    var nonce = std::string::new_alloc(allocator);
+    defer nonce.deinit(allocator);
+    try std::crypto::random_into_alloc(io, allocator, var nonce, 16);
+    var key_buf = [24]u8{};
+    var key_dst = key_buf.as_mut_bytes();
+    let key_len = try std::encoding::base64_encode_into(nonce.as_bytes(), var key_dst);
+    let key = key_dst[0..key_len];
+    var expected = try accept_key(allocator, key);
+    errdefer expected.deinit(allocator);
+    var wire = std::string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    try build_client_upgrade_request(allocator, url, key, config, var wire);
+    conn.set_write_deadline(config.http_limits.phase_deadline(io, config.http_limits.write_millis));
+    try conn.write_all(io, allocator, wire.as_bytes());
+    return move expected;
+}
+
+/// Reads and validates the server's 101 response against `expected_accept` and transitions
+/// `conn` into an active client WebSocket `Connection`.
+pub fn finish_client_upgrade(
+    io: Io,
+    allocator: Allocator,
+    move conn: std::http::Connection,
+    expected_accept: []u8,
+    config: ClientConfig
+) -> Failure!Connection {
+    var open = move conn;
+    errdefer open.deinit(allocator);
+    let response = try open.receive(io, allocator, "GET", config.http_limits);
+    defer response.deinit(allocator);
+    var selected = try validate_upgrade_response(allocator, response, expected_accept, config);
+    errdefer selected.deinit(allocator);
+    open.clear_read_deadline();
+    open.clear_write_deadline();
+    return Connection {
+        transport: Transport::Client(move open),
+        role: Role::Client,
+        limits: config.limits,
+        decoder: decoder_new(allocator, Role::Client, config.limits),
+        subprotocol: move selected,
+        close_sent: false,
+        close_received: false,
+        custom_read_deadline: false,
+        custom_write_deadline: false,
+    };
+}
+
+/// Releases the underlying transport and all WebSocket buffers.
+pub fn (move self: Connection) deinit(allocator: Allocator) -> void {
+    self.transport.deinit(allocator);
+    self.decoder.deinit(allocator);
+    self.subprotocol.deinit(allocator);
+    return;
+}
+
+/// Returns whether this connection operates as a server or client.
+pub fn (self: Connection) role() -> Role {
+    return self.role;
+}
+
+/// Returns the negotiated `Sec-WebSocket-Protocol` value, or empty bytes if none was negotiated.
+pub fn (self: Connection) subprotocol() -> []u8 {
+    let bytes = self.subprotocol.as_bytes();
+    return bytes;
+}
+
+/// Reports whether a Close frame has been sent on this connection.
+pub fn (self: Connection) close_sent() -> bool {
+    return self.close_sent;
+}
+
+/// Reports whether a Close frame has been received from the peer.
+pub fn (self: Connection) close_received() -> bool {
+    return self.close_received;
+}
+
+/// Reports whether both directions of the Close handshake have completed.
+pub fn (self: Connection) is_closed() -> bool {
+    return self.close_sent and self.close_received;
+}
+
+/// Registers the underlying socket with `poller` for read readiness under `token`.
+pub fn (self: Connection) watch_read(
+    io: Io,
+    var poller: std::net::Poller,
+    token: i64
+) -> Failure!void {
+    try self.transport.watch_read(io, var poller, token);
+    return;
+}
+
+/// Overrides the read deadline used by subsequent reads until `clear_read_deadline`.
+pub fn (var self: Connection) set_read_deadline(at: ?std::time::Instant) -> void {
+    self.custom_read_deadline = true;
+    self.transport.set_read_deadline(at);
+    return;
+}
+
+/// Overrides the write deadline used by subsequent writes until `clear_write_deadline`.
+pub fn (var self: Connection) set_write_deadline(at: ?std::time::Instant) -> void {
+    self.custom_write_deadline = true;
+    self.transport.set_write_deadline(at);
+    return;
+}
+
+/// Clears any custom read deadline and restores automatic per-read `Limits.read_millis` deadlines.
+pub fn (var self: Connection) clear_read_deadline() -> void {
+    self.custom_read_deadline = false;
+    self.transport.clear_read_deadline();
+    return;
+}
+
+/// Clears any custom write deadline and restores automatic per-write `Limits.write_millis` deadlines.
+pub fn (var self: Connection) clear_write_deadline() -> void {
+    self.custom_write_deadline = false;
+    self.transport.clear_write_deadline();
+    return;
+}
+
+/// Sends a complete UTF-8 validated text message.
+pub fn (var self: Connection) send_text(
+    io: Io,
+    allocator: Allocator,
+    text: []u8
+) -> Failure!void {
+    if self.close_sent {
+        return Error::Closed;
+    }
+    if !std::unicode::is_valid_utf8(text) {
+        return Error::InvalidUtf8;
+    }
+    return self.write_frame(io, allocator, true, Opcode::Text, text);
+}
+
+/// Sends a complete binary message.
+pub fn (var self: Connection) send_binary(
+    io: Io,
+    allocator: Allocator,
+    data: []u8
+) -> Failure!void {
+    if self.close_sent {
+        return Error::Closed;
+    }
+    return self.write_frame(io, allocator, true, Opcode::Binary, data);
+}
+
+/// Sends one data fragment (`Text`, `Binary`, or `Continuation`) with explicit `fin`.
+pub fn (var self: Connection) send_fragment(
+    io: Io,
+    allocator: Allocator,
+    opcode: Opcode,
+    fin: bool,
+    payload: []u8
+) -> Failure!void {
+    if self.close_sent {
+        return Error::Closed;
+    }
+    if is_control_opcode(opcode) {
+        return Error::ProtocolError;
+    }
+    return self.write_frame(io, allocator, fin, opcode, payload);
+}
+
+/// Sends a Ping control frame (payload at most 125 bytes).
+pub fn (var self: Connection) send_ping(
+    io: Io,
+    allocator: Allocator,
+    payload: []u8
+) -> Failure!void {
+    if self.close_sent {
+        return Error::Closed;
+    }
+    if std::mem::len(payload) > 125 {
+        return Error::ProtocolError;
+    }
+    return self.write_frame(io, allocator, true, Opcode::Ping, payload);
+}
+
+/// Sends a Pong control frame (payload at most 125 bytes).
+pub fn (var self: Connection) send_pong(
+    io: Io,
+    allocator: Allocator,
+    payload: []u8
+) -> Failure!void {
+    if self.close_sent {
+        return Error::Closed;
+    }
+    if std::mem::len(payload) > 125 {
+        return Error::ProtocolError;
+    }
+    return self.write_frame(io, allocator, true, Opcode::Pong, payload);
+}
+
+/// Sends a Close control frame once without waiting for the peer's reply.
+/// Subsequent calls are no-ops to prevent double-close.
+pub fn (var self: Connection) send_close(
+    io: Io,
+    allocator: Allocator,
+    code: ?u16,
+    reason: []u8
+) -> Failure!void {
+    if self.close_sent {
+        return;
+    }
+    var payload = std::string::new_alloc(allocator);
+    defer payload.deinit(allocator);
+    try encode_close_payload(allocator, code, reason, var payload);
+    try self.write_frame(io, allocator, true, Opcode::Close, payload.as_bytes());
+    self.close_sent = true;
+    return;
+}
+
+/// Performs a clean RFC 6455 close handshake without double-closing: sends a Close frame if
+/// not already sent, then waits for the peer's Close frame (or EOF) if not already received.
+pub fn (var self: Connection) close(
+    io: Io,
+    allocator: Allocator,
+    code: ?u16,
+    reason: []u8
+) -> Failure!void {
+    try self.send_close(io, allocator, code, reason);
+    if self.close_received {
+        return;
+    }
+    if !self.custom_read_deadline {
+        self.transport.set_read_deadline(ws_phase_deadline(io, self.limits.close_millis, self.limits.deadline));
+    }
+    while !self.close_received {
+        if self.read_message_inner(io, allocator) |msg| {
+            msg.deinit(allocator);
+        } else |err| {
+            match err {
+                Error::Closed => {
+                    self.close_received = true;
+                    return;
+                },
+                _ => return err,
+            }
+        }
+    }
+    return;
+}
+
+/// Reads the next complete message (reassembling fragments and yielding interleaved control
+/// frames immediately). On protocol or UTF-8 violations, sends the corresponding RFC 6455
+/// Close frame before returning the error.
+pub fn (var self: Connection) read_message(
+    io: Io,
+    allocator: Allocator
+) -> Failure!Message {
+    if !self.custom_read_deadline {
+        self.transport.set_read_deadline(ws_phase_deadline(io, self.limits.read_millis, self.limits.deadline));
+    }
+    return self.read_message_inner(io, allocator);
+}
+
+/// Non-blocking variant of `read_message` for poller loops; returns null when no complete
+/// message is available yet.
+pub fn (var self: Connection) read_message_ready(
+    io: Io,
+    allocator: Allocator
+) -> Failure!?Message {
+    if try self.poll_decoder(io, allocator) |msg| {
+        return move msg;
+    }
+    var chunk = std::string::new_alloc(allocator);
+    defer chunk.deinit(allocator);
+    let maybe_got = try self.transport.read_ready_into(io, allocator, var chunk, 4096);
+    let got = maybe_got orelse return null;
+    if got == 0 {
+        return Error::Closed;
+    }
+    try self.decoder.feed(allocator, chunk.as_bytes());
+    return self.poll_decoder(io, allocator);
+}
+
+fn (var self: Connection) read_message_inner(
+    io: Io,
+    allocator: Allocator
+) -> Failure!Message {
+    while true {
+        if try self.poll_decoder(io, allocator) |msg| {
+            return move msg;
+        }
+        var chunk = std::string::new_alloc(allocator);
+        defer chunk.deinit(allocator);
+        let got = try self.transport.read_into(io, allocator, var chunk, 4096);
+        if got == 0 {
+            return Error::Closed;
+        }
+        try self.decoder.feed(allocator, chunk.as_bytes());
+    }
+    return Error::Closed;
+}
+
+fn (var self: Connection) poll_decoder(
+    io: Io,
+    allocator: Allocator
+) -> Failure!?Message {
+    if self.decoder.next_message(allocator) |maybe_msg| {
+        if self.decoder.last_close {
+            self.close_received = true;
+        }
+        return move maybe_msg;
+    } else |err| {
+        self.send_protocol_close_best_effort(io, allocator, err);
+        return err;
+    }
+}
+
+fn (var self: Connection) write_frame(
+    io: Io,
+    allocator: Allocator,
+    fin: bool,
+    opcode: Opcode,
+    payload: []u8
+) -> Failure!void {
+    if !self.custom_write_deadline {
+        self.transport.set_write_deadline(ws_phase_deadline(io, self.limits.write_millis, self.limits.deadline));
+    }
+    var mask: ?[4]u8 = null;
+    if self.role == Role::Client {
+        var key_str = std::string::new_alloc(allocator);
+        defer key_str.deinit(allocator);
+        try std::crypto::random_into_alloc(io, allocator, var key_str, 4);
+        let key_bytes = key_str.as_bytes();
+        var key_arr = [4]u8{};
+        key_arr[0] = key_bytes[0];
+        key_arr[1] = key_bytes[1];
+        key_arr[2] = key_bytes[2];
+        key_arr[3] = key_bytes[3];
+        mask = key_arr;
+    }
+    var wire = std::string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    try encode_frame(allocator, fin, opcode, payload, mask, var wire);
+    try self.transport.write_all(io, allocator, wire.as_bytes());
+    return;
+}
+
+fn (var self: Connection) send_protocol_close_best_effort(
+    io: Io,
+    allocator: Allocator,
+    err: Failure
+) -> void {
+    if self.close_sent {
+        return;
+    }
+    var code: ?u16 = null;
+    match err {
+        Error::ProtocolError => { code = CLOSE_PROTOCOL_ERROR; },
+        Error::UnmaskedFrame => { code = CLOSE_PROTOCOL_ERROR; },
+        Error::MaskedFrame => { code = CLOSE_PROTOCOL_ERROR; },
+        Error::InvalidCloseCode => { code = CLOSE_PROTOCOL_ERROR; },
+        Error::InvalidUtf8 => { code = CLOSE_INVALID_PAYLOAD; },
+        Error::FrameTooLarge => { code = CLOSE_MESSAGE_TOO_BIG; },
+        Error::MessageTooLarge => { code = CLOSE_MESSAGE_TOO_BIG; },
+        Error::TooManyFragments => { code = CLOSE_MESSAGE_TOO_BIG; },
+        _ => {},
+    }
+    if code |status| {
+        self.send_close(io, allocator, status, "") catch return;
+    }
+    return;
+}
+
+fn refuse_upgrade(
+    io: Io,
+    allocator: Allocator,
+    var held: std::http::Exchange,
+    err: Failure
+) -> void {
+    let bad_request: std::http::StatusCode = 400;
+    let forbidden: std::http::StatusCode = 403;
+    let method_not_allowed: std::http::StatusCode = 405;
+    let upgrade_required: std::http::StatusCode = 426;
+    var status: std::http::StatusCode = bad_request;
+    match err {
+        Error::MethodNotAllowed => { status = method_not_allowed; },
+        Error::UnsupportedVersion => { status = upgrade_required; },
+        Error::OriginRejected => { status = forbidden; },
+        _ => {},
+    }
+    refuse_upgrade_status(io, allocator, var held, status);
+    return;
+}
+
+fn refuse_upgrade_status(
+    io: Io,
+    allocator: Allocator,
+    var held: std::http::Exchange,
+    status: std::http::StatusCode
+) -> void {
+    held.response.set_status(status) catch return;
+    if status.get() == 426 {
+        held.response.header(allocator, "Sec-WebSocket-Version", "13") catch return;
+    }
+    held.response.header(allocator, "Content-Type", "text/plain") catch return;
+    held.response.write(allocator, std::http::status_text(status.get())) catch return;
+    held.respond(io, allocator) catch return;
+    return;
+}
+
+fn ws_phase_deadline(
+    io: Io,
+    millis: i64,
+    total: ?std::time::Instant
+) -> ?std::time::Instant {
+    var phase: ?std::time::Instant = null;
+    if millis > 0 {
+        phase = std::time::after(io, std::time::millis(millis));
+    }
+    let cap = total orelse return phase;
+    if phase |at| {
+        if at.before(cap) {
+            return at;
+        }
+    }
+    return cap;
+}

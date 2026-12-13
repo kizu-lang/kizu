@@ -1,0 +1,493 @@
+/// One decoded RFC 6455 frame and the exact wire byte count consumed.
+pub struct DecodedFrame {
+    /// Decoded and unmasked WebSocket frame.
+    pub frame: Frame,
+    /// Number of wire bytes consumed from the input buffer.
+    pub consumed: i64,
+}
+
+/// Releases the decoded frame payload.
+pub fn (move self: DecodedFrame) deinit(allocator: Allocator) -> void {
+    self.frame.deinit(allocator);
+    return;
+}
+
+struct FrameHeader {
+    fin: bool,
+    opcode: Opcode,
+    masked: bool,
+    mask_key: [4]u8,
+    header_len: i64,
+    payload_len: i64,
+}
+
+/// Encodes one RFC 6455 frame into `out`, applying `mask_key` when non-null.
+pub fn encode_frame(
+    allocator: Allocator,
+    fin: bool,
+    opcode: Opcode,
+    payload: []u8,
+    mask_key: ?[4]u8,
+    var out: std::string::String
+) -> Failure!void {
+    let payload_len = std::mem::len(payload);
+    if is_control_opcode(opcode) {
+        if !fin or payload_len > 125 {
+            return Error::ProtocolError;
+        }
+    }
+    var b0 = opcode_byte(opcode);
+    if fin {
+        b0 = b0 | 0x80;
+    }
+    let masked = mask_key != null;
+    var mask_bit: u8 = if masked { 0x80 } else { 0x00 };
+    var header_bytes = 2;
+    if payload_len <= 125 {
+        header_bytes = 2;
+    } else if payload_len <= 65535 {
+        header_bytes = 4;
+    } else {
+        header_bytes = 10;
+    }
+    if masked {
+        header_bytes = header_bytes + 4;
+    }
+    out.reserve_alloc(allocator, header_bytes + payload_len) catch
+        return std::mem::Error::OutOfMemory;
+    try out.append_byte_alloc(allocator, b0);
+    if payload_len <= 125 {
+        try out.append_byte_alloc(allocator, mask_bit | cast<u8>(payload_len));
+    } else if payload_len <= 65535 {
+        try out.append_byte_alloc(allocator, mask_bit | 126);
+        try out.append_byte_alloc(allocator, cast<u8>((payload_len >> 8) & 0xFF));
+        try out.append_byte_alloc(allocator, cast<u8>(payload_len & 0xFF));
+    } else {
+        try out.append_byte_alloc(allocator, mask_bit | 127);
+        for 0..8 |index| {
+            let shift = (7 - index) * 8;
+            try out.append_byte_alloc(allocator, cast<u8>((payload_len >> shift) & 0xFF));
+        }
+    }
+    if mask_key |key| {
+        try out.append_byte_alloc(allocator, key[0]);
+        try out.append_byte_alloc(allocator, key[1]);
+        try out.append_byte_alloc(allocator, key[2]);
+        try out.append_byte_alloc(allocator, key[3]);
+        for 0..payload_len |index| {
+            try out.append_byte_alloc(allocator, payload[index] ^ key[index & 3]);
+        }
+    } else {
+        try out.append_bytes_alloc(allocator, payload);
+    }
+    return;
+}
+
+/// Decodes one RFC 6455 frame from `bytes`, enforcing `role` masking rules and `limits`
+/// before allocating payload storage. Returns null when more bytes are needed.
+pub fn decode_frame(
+    allocator: Allocator,
+    bytes: []u8,
+    role: Role,
+    limits: Limits
+) -> Failure!?DecodedFrame {
+    let maybe_header = try parse_frame_header(bytes, role, limits);
+    let header = maybe_header orelse return null;
+    let avail = std::mem::len(bytes);
+    if avail - header.header_len < header.payload_len {
+        return null;
+    }
+    var payload = std::string::new_alloc(allocator);
+    errdefer payload.deinit(allocator);
+    try copy_unmasked(allocator, bytes[header.header_len..header.header_len + header.payload_len], header.masked, header.mask_key, var payload);
+    let total = header.header_len + header.payload_len;
+    return DecodedFrame {
+        frame: Frame {
+            fin: header.fin,
+            opcode: header.opcode,
+            masked: header.masked,
+            mask_key: header.mask_key,
+            payload: move payload,
+        },
+        consumed: total,
+    };
+}
+
+/// Encodes a Close frame payload from an optional status code and UTF-8 reason into `out`.
+pub fn encode_close_payload(
+    allocator: Allocator,
+    code: ?u16,
+    reason: []u8,
+    var out: std::string::String
+) -> Failure!void {
+    let reason_len = std::mem::len(reason);
+    if code |status| {
+        if !is_valid_close_code(status) {
+            return Error::InvalidCloseCode;
+        }
+        if reason_len > 123 {
+            return Error::ProtocolError;
+        }
+        if !std::unicode::is_valid_utf8(reason) {
+            return Error::InvalidUtf8;
+        }
+        try out.append_byte_alloc(allocator, cast<u8>((status >> 8) & 0xFF));
+        try out.append_byte_alloc(allocator, cast<u8>(status & 0xFF));
+        try out.append_bytes_alloc(allocator, reason);
+        return;
+    }
+    if reason_len > 0 {
+        return Error::ProtocolError;
+    }
+    return;
+}
+
+/// Decodes and validates a Close frame payload per RFC 6455 §5.5.1 and §7.4.
+pub fn decode_close_payload(allocator: Allocator, payload: []u8) -> Failure!CloseFrame {
+    let length = std::mem::len(payload);
+    if length == 0 {
+        return CloseFrame { code: null, reason: std::string::new_alloc(allocator) };
+    }
+    if length == 1 or length > 125 {
+        return Error::ProtocolError;
+    }
+    let code = (cast<u16>(payload[0]) << 8) | cast<u16>(payload[1]);
+    if !is_valid_close_code(code) {
+        return Error::InvalidCloseCode;
+    }
+    let reason_bytes = payload[2..length];
+    if !std::unicode::is_valid_utf8(reason_bytes) {
+        return Error::InvalidUtf8;
+    }
+    var reason = try std::string::from_bytes_alloc(allocator, reason_bytes);
+    return CloseFrame { code: code, reason: move reason };
+}
+
+/// Pure sans-I/O streaming RFC 6455 frame decoder and fragmented message reassembler.
+/// Supports interleaved control frames in the middle of fragmented data messages.
+pub struct Decoder {
+    role: Role,
+    limits: Limits,
+    buf: std::string::String,
+    cursor: i64,
+    in_fragment: bool,
+    fragment_opcode: Opcode,
+    fragment_count: i64,
+    fragment_buf: std::string::String,
+    last_close: bool,
+}
+
+/// Creates a sans-I/O WebSocket `Decoder` enforcing `role` and `limits`.
+pub fn decoder_new(allocator: Allocator, role: Role, limits: Limits) -> Decoder {
+    return Decoder {
+        role: role,
+        limits: limits,
+        buf: std::string::new_alloc(allocator),
+        cursor: 0,
+        in_fragment: false,
+        fragment_opcode: Opcode::Continuation,
+        fragment_count: 0,
+        fragment_buf: std::string::new_alloc(allocator),
+        last_close: false,
+    };
+}
+
+/// Releases all buffers owned by `Decoder`.
+pub fn (move self: Decoder) deinit(allocator: Allocator) -> void {
+    self.buf.deinit(allocator);
+    self.fragment_buf.deinit(allocator);
+    return;
+}
+
+/// Appends incoming wire bytes to the decoder buffer.
+pub fn (var self: Decoder) feed(allocator: Allocator, bytes: []u8) -> std::mem::Error!void {
+    try self.buf.append_bytes_alloc(allocator, bytes);
+    return;
+}
+
+/// Returns the number of unconsumed wire bytes buffered inside `Decoder`.
+pub fn (self: Decoder) pending_bytes() -> i64 {
+    return self.buf.len() - self.cursor;
+}
+
+/// Reports whether a fragmented data message is currently being reassembled.
+pub fn (self: Decoder) is_in_fragment() -> bool {
+    return self.in_fragment;
+}
+
+/// Decodes the next complete application or control message from buffered bytes,
+/// returning null when more wire bytes are needed.
+pub fn (var self: Decoder) next_message(allocator: Allocator) -> Failure!?Message {
+    self.last_close = false;
+    while true {
+        let maybe_header = try self.peek_validated_header();
+        let header = maybe_header orelse return null;
+        let pending = self.buf.len() - self.cursor;
+        if pending - header.header_len < header.payload_len {
+            return null;
+        }
+        let start = self.cursor + header.header_len;
+        let end = start + header.payload_len;
+        let is_ctrl = is_control_opcode(header.opcode);
+        if is_ctrl {
+            var payload = std::string::new_alloc(allocator);
+            errdefer payload.deinit(allocator);
+            {
+                let wire = self.buf.as_bytes();
+                try copy_unmasked(allocator, wire[start..end], header.masked, header.mask_key, var payload);
+            }
+            try self.consume(allocator, header.header_len + header.payload_len);
+            if header.opcode == Opcode::Close {
+                let close_frame = try decode_close_payload(allocator, payload.as_bytes());
+                defer close_frame.deinit(allocator);
+                let reason = try std::string::from_bytes_alloc(allocator, close_frame.reason.as_bytes());
+                payload.deinit(allocator);
+                self.last_close = true;
+                return Message {
+                    kind: MessageKind::Close,
+                    data: move reason,
+                    close_code: close_frame.code,
+                };
+            }
+            if header.opcode == Opcode::Ping {
+                return Message {
+                    kind: MessageKind::Ping,
+                    data: move payload,
+                    close_code: null,
+                };
+            }
+            return Message {
+                kind: MessageKind::Pong,
+                data: move payload,
+                close_code: null,
+            };
+        }
+        if header.opcode == Opcode::Continuation {
+            {
+                let wire = self.buf.as_bytes();
+                try copy_unmasked(allocator, wire[start..end], header.masked, header.mask_key, var self.fragment_buf);
+            }
+            try self.consume(allocator, header.header_len + header.payload_len);
+            self.fragment_count = self.fragment_count + 1;
+            if header.fin {
+                let kind = self.fragment_opcode;
+                let completed = try self.finish_fragment(allocator);
+                errdefer completed.deinit(allocator);
+                if kind == Opcode::Text {
+                    if !std::unicode::is_valid_utf8(completed.as_bytes()) {
+                        return Error::InvalidUtf8;
+                    }
+                    return Message {
+                        kind: MessageKind::Text,
+                        data: move completed,
+                        close_code: null,
+                    };
+                }
+                return Message {
+                    kind: MessageKind::Binary,
+                    data: move completed,
+                    close_code: null,
+                };
+            }
+            continue;
+        }
+        if header.fin {
+            var payload = std::string::new_alloc(allocator);
+            errdefer payload.deinit(allocator);
+            {
+                let wire = self.buf.as_bytes();
+                try copy_unmasked(allocator, wire[start..end], header.masked, header.mask_key, var payload);
+            }
+            try self.consume(allocator, header.header_len + header.payload_len);
+            if header.opcode == Opcode::Text {
+                if !std::unicode::is_valid_utf8(payload.as_bytes()) {
+                    return Error::InvalidUtf8;
+                }
+                return Message {
+                    kind: MessageKind::Text,
+                    data: move payload,
+                    close_code: null,
+                };
+            }
+            return Message {
+                kind: MessageKind::Binary,
+                data: move payload,
+                close_code: null,
+            };
+        }
+        self.fragment_buf.clear();
+        {
+            let wire = self.buf.as_bytes();
+            try copy_unmasked(allocator, wire[start..end], header.masked, header.mask_key, var self.fragment_buf);
+        }
+        try self.consume(allocator, header.header_len + header.payload_len);
+        self.in_fragment = true;
+        self.fragment_opcode = header.opcode;
+        self.fragment_count = 1;
+    }
+    return null;
+}
+
+fn (self: Decoder) peek_validated_header() -> Failure!?FrameHeader {
+    let wire = self.buf.as_bytes();
+    let bytes = wire[self.cursor..std::mem::len(wire)];
+    let maybe_header = try parse_frame_header(bytes, self.role, self.limits);
+    let header = maybe_header orelse return null;
+    if !is_control_opcode(header.opcode) {
+        if header.opcode == Opcode::Continuation {
+            if !self.in_fragment {
+                return Error::ProtocolError;
+            }
+            if self.limits.max_fragments > 0 and self.fragment_count + 1 > self.limits.max_fragments {
+                return Error::TooManyFragments;
+            }
+            if self.limits.max_message_size >= 0 and header.payload_len > self.limits.max_message_size - self.fragment_buf.len() {
+                return Error::MessageTooLarge;
+            }
+        } else {
+            if self.in_fragment {
+                return Error::ProtocolError;
+            }
+            if self.limits.max_message_size >= 0 and header.payload_len > self.limits.max_message_size {
+                return Error::MessageTooLarge;
+            }
+        }
+    }
+    return header;
+}
+
+fn (var self: Decoder) finish_fragment(allocator: Allocator) -> std::mem::Error!std::string::String {
+    var out = std::string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    {
+        let bytes = self.fragment_buf.as_bytes();
+        try out.append_bytes_alloc(allocator, bytes);
+    }
+    self.fragment_buf.clear();
+    self.in_fragment = false;
+    self.fragment_opcode = Opcode::Continuation;
+    self.fragment_count = 0;
+    return move out;
+}
+
+fn (var self: Decoder) consume(allocator: Allocator, count: i64) -> std::mem::Error!void {
+    self.cursor = self.cursor + count;
+    if self.cursor >= self.buf.len() {
+        self.buf.clear();
+        self.cursor = 0;
+        return;
+    }
+    if self.cursor >= 4096 and self.cursor * 2 >= self.buf.len() {
+        var tail = std::string::new_alloc(allocator);
+        defer tail.deinit(allocator);
+        {
+            let wire = self.buf.as_bytes();
+            try tail.append_bytes_alloc(allocator, wire[self.cursor..std::mem::len(wire)]);
+        }
+        self.buf.clear();
+        self.cursor = 0;
+        try self.buf.append_bytes_alloc(allocator, tail.as_bytes());
+    }
+    return;
+}
+
+fn parse_frame_header(bytes: []u8, role: Role, limits: Limits) -> Failure!?FrameHeader {
+    let avail = std::mem::len(bytes);
+    if avail < 2 {
+        return null;
+    }
+    let b0 = bytes[0];
+    let b1 = bytes[1];
+    if (b0 & 0x70) != 0 {
+        return Error::ProtocolError;
+    }
+    let fin = (b0 & 0x80) != 0;
+    let opcode = decode_opcode(b0 & 0x0F) orelse return Error::ProtocolError;
+    let is_ctrl = is_control_opcode(opcode);
+    if is_ctrl and !fin {
+        return Error::ProtocolError;
+    }
+    let masked = (b1 & 0x80) != 0;
+    if role == Role::Server and !masked {
+        return Error::UnmaskedFrame;
+    }
+    if role == Role::Client and masked {
+        return Error::MaskedFrame;
+    }
+    let len7 = cast<i64>(b1 & 0x7F);
+    if is_ctrl and len7 > 125 {
+        return Error::ProtocolError;
+    }
+    var header_len = 2;
+    var payload_len = len7;
+    if len7 == 126 {
+        if avail < 4 {
+            return null;
+        }
+        payload_len = (cast<i64>(bytes[2]) << 8) | cast<i64>(bytes[3]);
+        if payload_len < 126 {
+            return Error::ProtocolError;
+        }
+        header_len = 4;
+    } else if len7 == 127 {
+        if avail < 10 {
+            return null;
+        }
+        if (bytes[2] & 0x80) != 0 {
+            return Error::ProtocolError;
+        }
+        var wide: u64 = 0;
+        for 0..8 |index| {
+            wide = (wide << 8) | cast<u64>(bytes[2 + index]);
+        }
+        if wide <= 65535 {
+            return Error::ProtocolError;
+        }
+        payload_len = cast<i64>(wide);
+        header_len = 10;
+    }
+    if limits.max_frame_size >= 0 and payload_len > limits.max_frame_size {
+        return Error::FrameTooLarge;
+    }
+    var mask_key = [4]u8{};
+    if masked {
+        if avail < header_len + 4 {
+            return null;
+        }
+        mask_key[0] = bytes[header_len];
+        mask_key[1] = bytes[header_len + 1];
+        mask_key[2] = bytes[header_len + 2];
+        mask_key[3] = bytes[header_len + 3];
+        header_len = header_len + 4;
+    }
+    return FrameHeader {
+        fin: fin,
+        opcode: opcode,
+        masked: masked,
+        mask_key: mask_key,
+        header_len: header_len,
+        payload_len: payload_len,
+    };
+}
+
+fn copy_unmasked(
+    allocator: Allocator,
+    src: []u8,
+    masked: bool,
+    mask_key: [4]u8,
+    var dst: std::string::String
+) -> std::mem::Error!void {
+    let length = std::mem::len(src);
+    if length == 0 {
+        return;
+    }
+    dst.reserve_alloc(allocator, length) catch return std::mem::Error::OutOfMemory;
+    if !masked {
+        try dst.append_bytes_alloc(allocator, src);
+        return;
+    }
+    for 0..length |index| {
+        try dst.append_byte_alloc(allocator, src[index] ^ mask_key[index & 3]);
+    }
+    return;
+}

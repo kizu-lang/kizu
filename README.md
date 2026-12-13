@@ -66,7 +66,7 @@ during 0.x. APIs can change and availability depends on target capabilities.
 
 | Stability | Modules |
 | --- | --- |
-| Core · Stable tier | `mem`, `array`, `map`, `string`, `arena`, `fmt`, `float`, `io`, `fs`, `path`, `process`, `net`, `time`, `date`, `math`, `rand`, `sort`, `unicode`, `encoding`, `json`, `compress`, `crypto`, `tls`, `http` (HTTP/1.1, HTTP/2, HTTP/3), `sync`, `thread`, `testing`, `meta`, `target` |
+| Core · Stable tier | `mem`, `array`, `map`, `string`, `arena`, `fmt`, `float`, `io`, `fs`, `path`, `process`, `net`, `time`, `date`, `math`, `rand`, `sort`, `unicode`, `encoding`, `json`, `compress`, `crypto`, `tls`, `http` (HTTP/1.1, HTTP/2, HTTP/3, WebSocket), `sync`, `thread`, `testing`, `meta`, `target` |
 | Experimental | `quic`, `gpu`, `coro`, `simd`, `machine` |
 
 ## Getting a binary and developing

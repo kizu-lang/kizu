@@ -1,0 +1,594 @@
+fn ws_guid() -> []u8 {
+    return "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+}
+
+/// Writes the 28-byte RFC 6455 §1.3 `Sec-WebSocket-Accept` value for `key` into
+/// `dst` without allocating, returning 28.
+pub fn accept_key_into(key: []u8, var dst: []u8) -> Error!i64 {
+    if std::mem::len(dst) < 28 {
+        return Error::BufferTooSmall;
+    }
+    var digest = [20]u8{};
+    {
+        var digest_mut = digest.as_mut_bytes();
+        sha1_two_parts(key, ws_guid(), var digest_mut);
+    }
+    let written = std::encoding::base64_encode_into(digest.as_bytes(), var dst) catch
+        return Error::BufferTooSmall;
+    return written;
+}
+
+/// Computes the RFC 6455 §1.3 `Sec-WebSocket-Accept` value for `key`.
+pub fn accept_key(allocator: Allocator, key: []u8) -> std::mem::Error!std::string::String {
+    var buf = [28]u8{};
+    var dst = buf.as_mut_bytes();
+    let written = accept_key_into(key, var dst) catch return std::mem::Error::OutOfMemory;
+    return std::string::from_bytes_alloc(allocator, dst[0..written]);
+}
+
+/// Reports whether `key` is a valid RFC 6455 `Sec-WebSocket-Key` (strict Base64 of 16 bytes).
+pub fn is_valid_key(key: []u8) -> bool {
+    if std::mem::len(key) != 24 {
+        return false;
+    }
+    var raw = [16]u8{};
+    var dst = raw.as_mut_bytes();
+    if std::encoding::base64_decode_into(key, var dst) |decoded| {
+        return decoded == 16;
+    } else |_| {
+        return false;
+    }
+}
+
+/// Validates a server-side HTTP/1.1 WebSocket upgrade request against RFC 6455 §4.2.1
+/// and `config`, returning the negotiated `Sec-WebSocket-Protocol` (empty if none).
+pub fn validate_upgrade_request(
+    allocator: Allocator,
+    request: std::http::Request,
+    config: ServerConfig
+) -> Failure!std::string::String {
+    try validate_upgrade_request_core(allocator, request, config, true);
+    return negotiate_server_subprotocol(allocator, request.headers, config.subprotocols);
+}
+
+/// Validates a server-side HTTP/1.1 WebSocket upgrade request using a caller-provided
+/// `check_origin` predicate (receiving empty bytes when no Origin header is present).
+pub fn validate_upgrade_request_with_origin(
+    allocator: Allocator,
+    request: std::http::Request,
+    config: ServerConfig,
+    check_origin: fn([]u8) -> bool
+) -> Failure!std::string::String {
+    try validate_upgrade_request_core(allocator, request, config, false);
+    let origin_count = header_count(request.headers, "Origin");
+    if origin_count > 1 {
+        return Error::OriginRejected;
+    }
+    var origin_copy = std::string::new_alloc(allocator);
+    defer origin_copy.deinit(allocator);
+    if request.headers.find("Origin") |field| {
+        let raw_origin = field.value.as_bytes();
+        try origin_copy.append_bytes_alloc(allocator, trim_ws_ows(raw_origin));
+    }
+    if !check_origin(origin_copy.as_bytes()) {
+        return Error::OriginRejected;
+    }
+    return negotiate_server_subprotocol(allocator, request.headers, config.subprotocols);
+}
+
+fn validate_upgrade_request_core(
+    allocator: Allocator,
+    request: std::http::Request,
+    config: ServerConfig,
+    enforce_policy: bool
+) -> Failure!void {
+    if !std::mem::equal_bytes(request.method.as_bytes(), "GET") {
+        return Error::MethodNotAllowed;
+    }
+    if request.version != std::http::Version::Http11 {
+        return Error::UnsupportedVersion;
+    }
+    if header_count(request.headers, "Host") != 1 {
+        return Error::BadHandshake;
+    }
+    var host_copy = std::string::new_alloc(allocator);
+    defer host_copy.deinit(allocator);
+    if request.headers.find("Host") |host_field| {
+        let hv = host_field.value.as_bytes();
+        if std::mem::len(hv) == 0 {
+            return Error::BadHandshake;
+        }
+        try host_copy.append_bytes_alloc(allocator, hv);
+    } else {
+        return Error::BadHandshake;
+    }
+    if request.headers.has("Transfer-Encoding") {
+        return Error::BadHandshake;
+    }
+    if header_count(request.headers, "Content-Length") > 1 {
+        return Error::BadHandshake;
+    }
+    if request.headers.find("Content-Length") |cl| {
+        if !std::mem::equal_bytes(cl.value.as_bytes(), "0") {
+            return Error::BadHandshake;
+        }
+    }
+    if !header_has_token(request.headers, "Upgrade", "websocket") {
+        return Error::BadHandshake;
+    }
+    if !header_has_token(request.headers, "Connection", "upgrade") {
+        return Error::BadHandshake;
+    }
+    if header_count(request.headers, "Sec-WebSocket-Version") != 1 {
+        return Error::UnsupportedVersion;
+    }
+    if request.headers.find("Sec-WebSocket-Version") |version_field| {
+        let raw_version = version_field.value.as_bytes();
+        if !std::mem::equal_bytes(trim_ws_ows(raw_version), "13") {
+            return Error::UnsupportedVersion;
+        }
+    } else {
+        return Error::UnsupportedVersion;
+    }
+    if header_count(request.headers, "Sec-WebSocket-Key") != 1 {
+        return Error::BadHandshake;
+    }
+    if request.headers.find("Sec-WebSocket-Key") |key_field| {
+        let raw_key = key_field.value.as_bytes();
+        if !is_valid_key(trim_ws_ows(raw_key)) {
+            return Error::BadHandshake;
+        }
+    } else {
+        return Error::BadHandshake;
+    }
+    if enforce_policy {
+        try check_origin_policy(allocator, request.headers, host_copy.as_bytes(), config);
+    }
+    return;
+}
+
+/// Appends an HTTP/1.1 client WebSocket Upgrade request head for `url` and `key` into `out`.
+pub fn build_client_upgrade_request(
+    allocator: Allocator,
+    url: std::http::Url,
+    key: []u8,
+    config: ClientConfig,
+    var out: std::string::String
+) -> Failure!void {
+    if !is_valid_key(key) {
+        return Error::BadHandshake;
+    }
+    let target = url.target.as_bytes();
+    if std::mem::len(target) == 0 {
+        return Error::InvalidUrl;
+    }
+    for 0..std::mem::len(target) |index| {
+        let b = target[index];
+        if b <= 32 or b == 127 or b == '#' {
+            return Error::InvalidUrl;
+        }
+    }
+    let host = url.host.as_bytes();
+    if std::mem::len(host) == 0 or !ws_valid_field_value(host) {
+        return Error::InvalidUrl;
+    }
+    let origin = config.origin.as_bytes();
+    if std::mem::len(origin) > 0 and !ws_valid_field_value(origin) {
+        return std::http::Error::InvalidHeader;
+    }
+    for 0..config.subprotocols.len() |index| {
+        if config.subprotocols.at(index) |proto| {
+            if !ws_valid_token(proto.as_bytes()) {
+                return std::http::Error::InvalidHeader;
+            }
+        }
+    }
+    for 0..config.headers.count() |index| {
+        if config.headers.at(index) |field| {
+            let name = field.name.as_bytes();
+            let value = field.value.as_bytes();
+            if !ws_valid_token(name) or !ws_valid_field_value(value) {
+                return std::http::Error::InvalidHeader;
+            }
+            if is_managed_upgrade_header(name) {
+                return std::http::Error::InvalidHeader;
+            }
+        }
+    }
+    try out.append_bytes_alloc(allocator, "GET ");
+    try out.append_bytes_alloc(allocator, target);
+    try out.append_bytes_alloc(allocator, " HTTP/1.1\r\nHost: ");
+    try append_host_header(allocator, url, var out);
+    try out.append_bytes_alloc(allocator, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ");
+    try out.append_bytes_alloc(allocator, key);
+    try out.append_bytes_alloc(allocator, "\r\nSec-WebSocket-Version: 13\r\n");
+    if std::mem::len(origin) > 0 {
+        try out.append_bytes_alloc(allocator, "Origin: ");
+        try out.append_bytes_alloc(allocator, origin);
+        try out.append_bytes_alloc(allocator, "\r\n");
+    }
+    if config.subprotocols.len() > 0 {
+        try out.append_bytes_alloc(allocator, "Sec-WebSocket-Protocol: ");
+        for 0..config.subprotocols.len() |index| {
+            if config.subprotocols.at(index) |proto| {
+                if index > 0 {
+                    try out.append_bytes_alloc(allocator, ", ");
+                }
+                try out.append_bytes_alloc(allocator, proto.as_bytes());
+            }
+        }
+        try out.append_bytes_alloc(allocator, "\r\n");
+    }
+    for 0..config.headers.count() |index| {
+        if config.headers.at(index) |field| {
+            try out.append_bytes_alloc(allocator, field.name.as_bytes());
+            try out.append_bytes_alloc(allocator, ": ");
+            try out.append_bytes_alloc(allocator, field.value.as_bytes());
+            try out.append_bytes_alloc(allocator, "\r\n");
+        }
+    }
+    try out.append_bytes_alloc(allocator, "\r\n");
+    return;
+}
+
+/// Validates a server's 101 Switching Protocols response against RFC 6455 §4.1 and
+/// `expected_accept`, returning the negotiated `Sec-WebSocket-Protocol` (empty if none).
+pub fn validate_upgrade_response(
+    allocator: Allocator,
+    response: std::http::ClientResponse,
+    expected_accept: []u8,
+    config: ClientConfig
+) -> Failure!std::string::String {
+    if response.status != 101 {
+        return Error::HandshakeRejected;
+    }
+    if response.version != std::http::Version::Http11 {
+        return Error::UnsupportedVersion;
+    }
+    if !header_has_token(response.headers, "Upgrade", "websocket") {
+        return Error::BadHandshake;
+    }
+    if !header_has_token(response.headers, "Connection", "upgrade") {
+        return Error::BadHandshake;
+    }
+    if header_count(response.headers, "Sec-WebSocket-Accept") != 1 {
+        return Error::BadHandshake;
+    }
+    if response.headers.find("Sec-WebSocket-Accept") |accept_field| {
+        let raw_accept = accept_field.value.as_bytes();
+        if !std::mem::equal_bytes(trim_ws_ows(raw_accept), expected_accept) {
+            return Error::BadHandshake;
+        }
+    } else {
+        return Error::BadHandshake;
+    }
+    var ext_index = 0;
+    while response.headers.at(ext_index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), "Sec-WebSocket-Extensions") {
+            let raw_ext = field.value.as_bytes();
+            if std::mem::len(trim_ws_ows(raw_ext)) > 0 {
+                return Error::BadHandshake;
+            }
+        }
+        ext_index = ext_index + 1;
+    }
+    let proto_count = header_count(response.headers, "Sec-WebSocket-Protocol");
+    if proto_count == 0 {
+        return std::string::new_alloc(allocator);
+    }
+    if proto_count > 1 {
+        return Error::BadHandshake;
+    }
+    if response.headers.find("Sec-WebSocket-Protocol") |proto_field| {
+        let raw_proto = proto_field.value.as_bytes();
+        let selected = trim_ws_ows(raw_proto);
+        if !ws_valid_token(selected) {
+            return Error::BadHandshake;
+        }
+        for 0..config.subprotocols.len() |index| {
+            if config.subprotocols.at(index) |offered| {
+                if std::mem::equal_bytes(offered.as_bytes(), selected) {
+                    return try std::string::from_bytes_alloc(allocator, selected);
+                }
+            }
+        }
+        return Error::BadHandshake;
+    }
+    return Error::BadHandshake;
+}
+
+fn check_origin_policy(
+    allocator: Allocator,
+    headers: std::http::Headers,
+    host_value: []u8,
+    config: ServerConfig
+) -> Failure!void {
+    let origin_count = header_count(headers, "Origin");
+    if origin_count > 1 {
+        return Error::OriginRejected;
+    }
+    var has_origin = false;
+    var origin_copy = std::string::new_alloc(allocator);
+    defer origin_copy.deinit(allocator);
+    if headers.find("Origin") |field| {
+        has_origin = true;
+        let raw_origin = field.value.as_bytes();
+        try origin_copy.append_bytes_alloc(allocator, trim_ws_ows(raw_origin));
+    }
+    let origin = origin_copy.as_bytes();
+    match config.origin_policy {
+        DangerAllowAnyOrigin => return,
+        AllowedList => {
+            if !has_origin or std::mem::len(origin) == 0 {
+                return Error::OriginRejected;
+            }
+            for 0..config.allowed_origins.len() |index| {
+                if config.allowed_origins.at(index) |allowed| {
+                    if origin_matches_allowed(allocator, origin, allowed.as_bytes()) {
+                        return;
+                    }
+                }
+            }
+            return Error::OriginRejected;
+        },
+        SameHost => {
+            if !has_origin {
+                return;
+            }
+            if !origin_matches_host(allocator, origin, host_value) {
+                return Error::OriginRejected;
+            }
+            return;
+        },
+    }
+}
+
+fn origin_matches_allowed(allocator: Allocator, origin: []u8, allowed: []u8) -> bool {
+    if std::mem::equal_bytes(origin, allowed) {
+        return true;
+    }
+    let parsed_origin = std::http::parse_url(allocator, origin) catch return false;
+    defer parsed_origin.deinit(allocator);
+    let parsed_allowed = std::http::parse_url(allocator, allowed) catch return false;
+    defer parsed_allowed.deinit(allocator);
+    if !origin_target_is_root(parsed_origin.target.as_bytes()) {
+        return false;
+    }
+    if !origin_target_is_root(parsed_allowed.target.as_bytes()) {
+        return false;
+    }
+    return std::http::same_origin(parsed_origin, parsed_allowed);
+}
+
+fn origin_matches_host(allocator: Allocator, origin: []u8, host_header: []u8) -> bool {
+    if std::mem::len(origin) == 0 or std::mem::len(host_header) == 0 {
+        return false;
+    }
+    let parsed = std::http::parse_url(allocator, origin) catch return false;
+    defer parsed.deinit(allocator);
+    if !origin_target_is_root(parsed.target.as_bytes()) {
+        return false;
+    }
+    var synthetic = std::string::new_alloc(allocator);
+    defer synthetic.deinit(allocator);
+    synthetic.append_bytes_alloc(allocator, parsed.scheme.as_bytes()) catch return false;
+    synthetic.append_bytes_alloc(allocator, "://") catch return false;
+    synthetic.append_bytes_alloc(allocator, host_header) catch return false;
+    let host_url = std::http::parse_url(allocator, synthetic.as_bytes()) catch return false;
+    defer host_url.deinit(allocator);
+    if !origin_target_is_root(host_url.target.as_bytes()) {
+        return false;
+    }
+    return std::http::same_origin(parsed, host_url);
+}
+
+fn origin_target_is_root(target: []u8) -> bool {
+    return std::mem::equal_bytes(target, "/");
+}
+
+fn negotiate_server_subprotocol(
+    allocator: Allocator,
+    headers: std::http::Headers,
+    supported: std::array::Array<std::string::String>
+) -> Failure!std::string::String {
+    var index = 0;
+    while headers.at(index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), "Sec-WebSocket-Protocol") {
+            try validate_subprotocol_list(field.value.as_bytes());
+        }
+        index = index + 1;
+    }
+    for 0..supported.len() |s_idx| {
+        if supported.at(s_idx) |candidate| {
+            let token = candidate.as_bytes();
+            if header_has_exact_token(headers, "Sec-WebSocket-Protocol", token) {
+                return try std::string::from_bytes_alloc(allocator, token);
+            }
+        }
+    }
+    return std::string::new_alloc(allocator);
+}
+
+fn validate_subprotocol_list(value: []u8) -> Failure!void {
+    let length = std::mem::len(value);
+    if length == 0 {
+        return Error::BadHandshake;
+    }
+    var start = 0;
+    var count = 0;
+    while start <= length {
+        var end = start;
+        while end < length and value[end] != ',' {
+            end = end + 1;
+        }
+        let item = trim_ws_ows(value[start..end]);
+        if !ws_valid_token(item) {
+            return Error::BadHandshake;
+        }
+        count = count + 1;
+        start = end + 1;
+    }
+    if count == 0 {
+        return Error::BadHandshake;
+    }
+    return;
+}
+
+fn append_host_header(
+    allocator: Allocator,
+    url: std::http::Url,
+    var out: std::string::String
+) -> std::mem::Error!void {
+    let host = url.host.as_bytes();
+    var is_ipv6 = false;
+    for 0..std::mem::len(host) |index| {
+        if host[index] == ':' {
+            is_ipv6 = true;
+            break;
+        }
+    }
+    if is_ipv6 {
+        try out.append_byte_alloc(allocator, '\x5b');
+        try out.append_bytes_alloc(allocator, host);
+        try out.append_byte_alloc(allocator, '\x5d');
+    } else {
+        try out.append_bytes_alloc(allocator, host);
+    }
+    let default_port = if url.secure { 443 } else { 80 };
+    if url.port.get() != default_port {
+        try out.append_byte_alloc(allocator, ':');
+        try std::fmt::append_i64_alloc(allocator, var out, url.port.get());
+    }
+    return;
+}
+
+fn is_managed_upgrade_header(name: []u8) -> bool {
+    if std::http::equal_ascii_fold(name, "Host") { return true; }
+    if std::http::equal_ascii_fold(name, "Upgrade") { return true; }
+    if std::http::equal_ascii_fold(name, "Connection") { return true; }
+    if std::http::equal_ascii_fold(name, "Sec-WebSocket-Key") { return true; }
+    if std::http::equal_ascii_fold(name, "Sec-WebSocket-Version") { return true; }
+    if std::http::equal_ascii_fold(name, "Sec-WebSocket-Protocol") { return true; }
+    if std::http::equal_ascii_fold(name, "Origin") { return true; }
+    if std::http::equal_ascii_fold(name, "Content-Length") { return true; }
+    if std::http::equal_ascii_fold(name, "Transfer-Encoding") { return true; }
+    return false;
+}
+
+fn header_count(headers: std::http::Headers, name: []u8) -> i64 {
+    var count = 0;
+    var index = 0;
+    while headers.at(index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), name) {
+            count = count + 1;
+        }
+        index = index + 1;
+    }
+    return count;
+}
+
+fn header_has_token(headers: std::http::Headers, name: []u8, token: []u8) -> bool {
+    var index = 0;
+    while headers.at(index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), name) {
+            if list_has_token_fold(field.value.as_bytes(), token) {
+                return true;
+            }
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn header_has_exact_token(headers: std::http::Headers, name: []u8, token: []u8) -> bool {
+    var index = 0;
+    while headers.at(index) |field| {
+        if std::http::equal_ascii_fold(field.name.as_bytes(), name) {
+            if list_has_token_exact(field.value.as_bytes(), token) {
+                return true;
+            }
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
+fn list_has_token_fold(value: []u8, token: []u8) -> bool {
+    let length = std::mem::len(value);
+    var start = 0;
+    while start <= length {
+        var end = start;
+        while end < length and value[end] != ',' {
+            end = end + 1;
+        }
+        let item = trim_ws_ows(value[start..end]);
+        if std::http::equal_ascii_fold(item, token) {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+fn list_has_token_exact(value: []u8, token: []u8) -> bool {
+    let length = std::mem::len(value);
+    var start = 0;
+    while start <= length {
+        var end = start;
+        while end < length and value[end] != ',' {
+            end = end + 1;
+        }
+        let item = trim_ws_ows(value[start..end]);
+        if std::mem::equal_bytes(item, token) {
+            return true;
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+fn trim_ws_ows(value: []u8) -> []u8 {
+    let length = std::mem::len(value);
+    var start = 0;
+    while start < length and (value[start] == ' ' or value[start] == '\t') {
+        start = start + 1;
+    }
+    var end = length;
+    while end > start and (value[end - 1] == ' ' or value[end - 1] == '\t') {
+        end = end - 1;
+    }
+    return value[start..end];
+}
+
+fn ws_valid_token(name: []u8) -> bool {
+    let length = std::mem::len(name);
+    if length == 0 {
+        return false;
+    }
+    for 0..length |index| {
+        if !ws_is_token_byte(name[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn ws_is_token_byte(byte: u8) -> bool {
+    if byte >= '0' and byte <= '9' { return true; }
+    if byte >= 'A' and byte <= 'Z' { return true; }
+    if byte >= 'a' and byte <= 'z' { return true; }
+    if byte == '!' or byte == '#' or byte == '$' or byte == '%' or byte == '&' { return true; }
+    if byte == '\'' or byte == '*' or byte == '+' or byte == '-' or byte == '.' { return true; }
+    if byte == '^' or byte == '_' or byte == '`' or byte == '|' or byte == '~' { return true; }
+    return false;
+}
+
+fn ws_valid_field_value(value: []u8) -> bool {
+    for 0..std::mem::len(value) |index| {
+        let byte = value[index];
+        if byte != '\t' and (byte < ' ' or byte == 127) {
+            return false;
+        }
+    }
+    return true;
+}
