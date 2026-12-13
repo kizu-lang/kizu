@@ -1051,6 +1051,32 @@ fn has_acyclic_control_flow(var mem_r: mem::Region, func: MFunction) -> bool {
     return true;
 }
 
+fn is_x86_packed_mem_op(op: MOp) -> bool {
+    return op == MOp::PackedLoad or op == MOp::PackedStore or
+        op == MOp::PackedBroadcastLoad or op == MOp::PackedLoadI8ToF32 or
+        op == MOp::PackedLoadF64;
+}
+
+fn clean_range_for_regs(
+    block: MBlock, copies: array::Array<Copy>, start: i64, end: i64, r0: i64, r1: i64
+) -> bool {
+    var k = start;
+    while k < end {
+        let mid = block.insts.get_or_panic(k);
+        k = k + 1;
+        if mid.op == MOp::ParCopy or mid.op == MOp::Call or mid.op == MOp::CallReg {
+            return false;
+        }
+        if r0 >= 0 and inst_writes_reg(mid, copies, r0) {
+            return false;
+        }
+        if r1 >= 0 and inst_writes_reg(mid, copies, r1) {
+            return false;
+        }
+    }
+    return true;
+}
+
 fn fold_indexed_addresses(var mem_r: mem::Region, var func: MFunction, arch: Arch) -> void {
     fold_indexed_addresses_opt(var mem_r, var func, arch, true);
 }
@@ -1062,6 +1088,7 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
     }
     var reads_buf = array::new<i64>(var mem_r);
     var use_count = array::new<i64>(var mem_r);
+    var non_mem_use_count = array::new<i64>(var mem_r);
     var def_count = array::new<i64>(var mem_r);
     var def_block = array::new<i64>(var mem_r);
     var def_pos = array::new<i64>(var mem_r);
@@ -1074,6 +1101,7 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
     }
     for 0..nv |_index| {
         use_count.push(var mem_r, 0);
+        non_mem_use_count.push(var mem_r, 0);
         def_count.push(var mem_r, 0);
         def_block.push(var mem_r, 0 - 1);
         def_pos.push(var mem_r, 0 - 1);
@@ -1082,12 +1110,19 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
     while func.blocks.at(block_id) |block| {
         var inst_index = 0;
         while block.insts.at(inst_index) |inst| {
+            let mem_fold_base = (inst.op == MOp::Load or inst.op == MOp::Store or
+                (is_x86(arch) and is_x86_packed_mem_op(inst.op) and inst.rm == reg_none())) and
+                inst.slot < 0 and !((inst.op == MOp::Store or inst.op == MOp::PackedStore) and inst.rd == inst.rn);
             reads(inst, var reads_buf, var mem_r, func.copies);
             var read_index = 0;
             while reads_buf.get(read_index) |reg| {
                 read_index = read_index + 1;
                 if is_vreg(reg) {
-                    bump(var use_count, reg - first_vreg());
+                    let vid = reg - first_vreg();
+                    bump(var use_count, vid);
+                    if !(mem_fold_base and reg == inst.rn) {
+                        bump(var non_mem_use_count, vid);
+                    }
                 }
             }
             if writes_rd(inst.op) and is_vreg(inst.rd) {
@@ -1113,7 +1148,9 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
             inst_index = inst_index + 1;
         }
         if is_vreg(block.treg) {
-            bump(var use_count, block.treg - first_vreg());
+            let tid = block.treg - first_vreg();
+            bump(var use_count, tid);
+            bump(var non_mem_use_count, tid);
         }
         block_id = block_id + 1;
     }
@@ -1123,7 +1160,8 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
         while inst_index < block.insts.len() {
             let inst = block.insts.get_or_panic(inst_index);
             inst_index = inst_index + 1;
-            if inst.op != MOp::Load and inst.op != MOp::Store {
+            let is_packed = is_x86(arch) and is_x86_packed_mem_op(inst.op);
+            if inst.op != MOp::Load and inst.op != MOp::Store and !is_packed {
                 if !optimized or (inst.op != MOp::AddImm and inst.op != MOp::SubImm) or !is_vreg(inst.rn) or !fits_frame_offset(inst.imm) {
                     continue;
                 }
@@ -1157,7 +1195,10 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
             if inst.slot >= 0 or !is_vreg(inst.rn) {
                 continue;
             }
-            if inst.op == MOp::Store and inst.rd == inst.rn {
+            if is_packed and inst.rm != reg_none() {
+                continue;
+            }
+            if (inst.op == MOp::Store or inst.op == MOp::PackedStore) and inst.rd == inst.rn {
                 continue;
             }
             let id = inst.rn - first_vreg();
@@ -1168,8 +1209,8 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
                 if cross_block and fits_frame_offset(inst.imm) {
                     let address = addresses.get_or_panic(id);
                     let offset = inst.imm + address.offset;
-                    if is_vreg(address.base) and def_count.get_or_panic(address.base - first_vreg()) == 1 and
-                        encodable_displacement(arch, inst.width, offset) {
+                    let ok_disp = if is_packed { fits_i32(offset) } else { encodable_displacement(arch, inst.width, offset) };
+                    if is_vreg(address.base) and def_count.get_or_panic(address.base - first_vreg()) == 1 and ok_disp {
                         var folded = inst;
                         folded.rn = address.base;
                         folded.imm = offset;
@@ -1184,11 +1225,25 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
             }
             let earlier = block.insts.get_or_panic(pos);
             let immediate = earlier.op == MOp::AddImm or earlier.op == MOp::SubImm;
-            if use_count.get_or_panic(id) != 1 and (!immediate or !is_vreg(earlier.rn)) {
+            if earlier.rd == earlier.rn or (!immediate and earlier.rd == earlier.rm) {
                 continue;
             }
-            if !immediate and (inst.imm != 0 or (earlier.op != MOp::AddShift and earlier.op != MOp::Add)) {
-                continue;
+            if use_count.get_or_panic(id) != 1 {
+                if immediate {
+                    if !is_vreg(earlier.rn) {
+                        continue;
+                    }
+                } else if !is_x86(arch) or non_mem_use_count.get_or_panic(id) != 0 {
+                    continue;
+                }
+            }
+            if !immediate {
+                if earlier.op != MOp::AddShift and earlier.op != MOp::Add {
+                    continue;
+                }
+                if !is_x86(arch) and inst.imm != 0 {
+                    continue;
+                }
             }
             if earlier.disp != 0 and (!is_x86(arch) or !fits_i32(earlier.disp)) {
                 continue;
@@ -1197,8 +1252,15 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
             if earlier.op == MOp::AddShift {
                 shift = earlier.imm;
             }
-            if !indexed_shift_valid(arch, inst.width, shift) {
-                continue;
+            if !immediate {
+                let shift_ok = if is_packed {
+                    shift >= 0 and shift <= 3
+                } else {
+                    indexed_shift_valid(arch, inst.width, shift)
+                };
+                if !shift_ok {
+                    continue;
+                }
             }
             if !valid_index_reg(earlier.rn) or (!immediate and !valid_index_reg(earlier.rm)) {
                 continue;
@@ -1213,31 +1275,35 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
                 } else {
                     offset = offset - earlier.imm;
                 }
-                if !encodable_displacement(arch, inst.width, offset) {
+                let ok_disp = if is_packed { fits_i32(offset) } else { encodable_displacement(arch, inst.width, offset) };
+                if !ok_disp {
                     continue;
                 }
-            }
-            var clean = true;
-            var between = pos + 1;
-            while between < inst_index - 1 {
-                let middle = block.insts.get_or_panic(between);
-                between = between + 1;
-                if middle.op == MOp::ParCopy or middle.op == MOp::Call or middle.op == MOp::CallReg {
-                    clean = false;
-                    break;
-                }
-                if writes_rd(middle.op) and (middle.rd == earlier.rn or middle.rd == earlier.rm) {
-                    clean = false;
-                    break;
+            } else {
+                if is_x86(arch) {
+                    if !fits_i32(earlier.disp) or !fits_i32(inst.imm) {
+                        continue;
+                    }
+                    offset = earlier.disp + inst.imm;
+                    if !fits_i32(offset) {
+                        continue;
+                    }
+                } else {
+                    offset = earlier.disp;
                 }
             }
-            if !clean {
+            let check_r1 = if immediate { 0 - 1 } else { earlier.rm };
+            if !clean_range_for_regs(block, func.copies, pos + 1, inst_index - 1, earlier.rn, check_r1) {
                 continue;
             }
             var folded = inst;
             folded.rn = earlier.rn;
             if immediate {
                 folded.imm = offset;
+            } else if is_packed {
+                folded.rm = earlier.rm;
+                folded.imm = offset;
+                folded.disp = shift;
             } else {
                 if inst.op == MOp::Load {
                     folded.op = MOp::LoadIdx;
@@ -1246,7 +1312,7 @@ fn fold_indexed_addresses_opt(var mem_r: mem::Region, var func: MFunction, arch:
                 }
                 folded.rm = earlier.rm;
                 folded.imm = shift;
-                folded.disp = earlier.disp;
+                folded.disp = offset;
             }
             block.insts[inst_index - 1] = folded;
         }
@@ -5121,8 +5187,11 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
         thread_empty_jumps(var func);
         remove_dead(var mem_r, var func);
     }
-    if optimized and merge_single_pred_blocks(var mem_r, var func) {
+    if optimized {
         clear_unreachable(var mem_r, var func);
+        if merge_single_pred_blocks(var mem_r, var func) {
+            clear_unreachable(var mem_r, var func);
+        }
     }
     if fold_bool_conditions(var mem_r, var func) {
         remove_dead(var mem_r, var func);
@@ -5174,7 +5243,15 @@ fn run_passes_named(var mem_r: mem::Region, var func: MFunction, arch: Arch, sym
     }
     sink_conditional_loads(var mem_r, var func);
     if is_x86(arch) {
+        if fold_lea_displacements(var mem_r, var func) {
+            remove_dead(var mem_r, var func);
+        }
+        fold_indexed_addresses_opt(var mem_r, var func, arch, optimized);
+        remove_dead(var mem_r, var func);
         if fold_float_loads(var mem_r, var func) {
+            remove_dead(var mem_r, var func);
+        }
+        if fold_lea_displacements(var mem_r, var func) {
             remove_dead(var mem_r, var func);
         }
         sink_lea_to_csel(var mem_r, var func);
@@ -5303,33 +5380,46 @@ fn lea_imm_delta(inst: MInst) -> ?i64 {
     return null;
 }
 
+fn is_lea_disp_target(inst: MInst) -> bool {
+    if inst.op == MOp::AddShift {
+        return inst.imm >= 0 and inst.imm <= 3 and fits_i32(inst.disp);
+    }
+    if inst.op == MOp::Add {
+        return inst.disp == 0;
+    }
+    if inst.op == MOp::LoadIdx or inst.op == MOp::StoreIdx {
+        return inst.slot < 0 and inst.imm >= 0 and inst.imm <= 3 and fits_i32(inst.disp);
+    }
+    if inst.op == MOp::FBinMemIdx {
+        return inst.slot < 0 and inst.vec >= 0 and inst.vec <= 3 and fits_i32(inst.disp);
+    }
+    if is_x86_packed_mem_op(inst.op) {
+        return inst.slot < 0 and !is_zr(inst.rm) and inst.disp >= 0 and inst.disp <= 3 and fits_i32(inst.imm);
+    }
+    return false;
+}
+
 fn has_lea_disp_candidate(func: MFunction) -> bool {
     var block_id = 0;
     while func.blocks.at(block_id) |block| {
         block_id = block_id + 1;
         var has_add = false;
+        var has_imm = false;
         var q = 0;
         while block.insts.at(q) |inst| {
+            let is_imm = lea_imm_delta(inst) != null;
+            let is_target = is_lea_disp_target(inst);
+            if is_imm and has_add {
+                return true;
+            }
+            if is_target and has_imm {
+                return true;
+            }
+            if is_imm {
+                has_imm = true;
+            }
             if (inst.op == MOp::AddShift and inst.imm >= 0 and inst.imm <= 3) or inst.op == MOp::Add {
                 has_add = true;
-            } else if has_add and is_vreg(inst.rn) {
-                if lea_imm_delta(inst) |_| {
-                    var p = q - 1;
-                    while p >= 0 {
-                        let earlier = block.insts.get_or_panic(p);
-                        if earlier.op == MOp::ParCopy or earlier.op == MOp::Call or earlier.op == MOp::CallReg {
-                            break;
-                        }
-                        if writes_rd(earlier.op) and earlier.rd == inst.rn {
-                            if (earlier.op == MOp::AddShift and earlier.imm >= 0 and earlier.imm <= 3) or
-                                earlier.op == MOp::Add {
-                                return true;
-                            }
-                            break;
-                        }
-                        p = p - 1;
-                    }
-                }
             }
             q = q + 1;
         }
@@ -5395,65 +5485,148 @@ fn fold_lea_displacements(var mem_r: mem::Region, var func: MFunction) -> bool {
         while q < block.insts.len() {
             let inst = block.insts.get_or_panic(q);
             q = q + 1;
-            let delta = lea_imm_delta(inst) orelse continue;
-            if !is_vreg(inst.rn) {
-                continue;
-            }
-            let id = inst.rn - first_vreg();
-            if def_count.get_or_panic(id) != 1 or use_count.get_or_panic(id) != 1 {
-                continue;
-            }
-            if def_block.get_or_panic(id) != block_id {
-                continue;
-            }
-            let p = def_pos.get_or_panic(id);
-            if p < 0 or p >= q - 1 {
-                continue;
-            }
-            let earlier = block.insts.get_or_panic(p);
-            var shift = 0;
-            if earlier.op == MOp::AddShift {
-                if earlier.imm < 0 or earlier.imm > 3 or !fits_i32(earlier.disp) or
-                    !valid_lea_base(earlier.rn) or !valid_lea_index(earlier.rm) {
+            if lea_imm_delta(inst) |delta| {
+                if !is_vreg(inst.rn) {
                     continue;
                 }
-                shift = earlier.imm;
-            } else if earlier.op == MOp::Add {
-                if earlier.disp != 0 or !valid_lea_index(earlier.rn) or !valid_lea_index(earlier.rm) {
+                let id = inst.rn - first_vreg();
+                if def_count.get_or_panic(id) != 1 or use_count.get_or_panic(id) != 1 {
                     continue;
                 }
+                if def_block.get_or_panic(id) != block_id {
+                    continue;
+                }
+                let p = def_pos.get_or_panic(id);
+                if p < 0 or p >= q - 1 {
+                    continue;
+                }
+                let earlier = block.insts.get_or_panic(p);
+                var shift = 0;
+                if earlier.op == MOp::AddShift {
+                    if earlier.imm < 0 or earlier.imm > 3 or !fits_i32(earlier.disp) or
+                        !valid_lea_base(earlier.rn) or !valid_lea_index(earlier.rm) {
+                        continue;
+                    }
+                    shift = earlier.imm;
+                } else if earlier.op == MOp::Add {
+                    if earlier.disp != 0 or !valid_lea_index(earlier.rn) or !valid_lea_index(earlier.rm) {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+                let new_disp = earlier.disp + delta;
+                if !fits_i32(new_disp) {
+                    continue;
+                }
+                if !clean_range_for_regs(block, func.copies, p + 1, q - 1, earlier.rn, earlier.rm) {
+                    continue;
+                }
+                var folded = earlier;
+                folded.op = MOp::AddShift;
+                folded.rd = inst.rd;
+                folded.imm = shift;
+                folded.disp = new_disp;
+                block.insts[q - 1] = folded;
+                use_count[id] = 0;
+                changed = true;
+                continue;
+            }
+            if !is_lea_disp_target(inst) {
+                continue;
+            }
+            var folded = inst;
+            let is_fbin = inst.op == MOp::FBinMemIdx;
+            let is_packed = is_x86_packed_mem_op(inst.op);
+            var base_reg = if is_fbin { inst.rm } else { inst.rn };
+            var idx_reg = if is_fbin { inst.ra } else { inst.rm };
+            var shift = if inst.op == MOp::Add {
+                0
+            } else if is_fbin {
+                inst.vec
+            } else if is_packed {
+                inst.disp
             } else {
-                continue;
-            }
-            let new_disp = earlier.disp + delta;
-            if !fits_i32(new_disp) {
-                continue;
-            }
-            var clean = true;
-            var k = p + 1;
-            while k < q - 1 {
-                let mid = block.insts.get_or_panic(k);
-                k = k + 1;
-                if mid.op == MOp::ParCopy or mid.op == MOp::Call or mid.op == MOp::CallReg {
-                    clean = false;
-                    break;
+                inst.imm
+            };
+            var cur_disp = if is_packed { inst.imm } else { inst.disp };
+            var inst_changed = false;
+            if is_vreg(idx_reg) {
+                let iid = idx_reg - first_vreg();
+                if def_count.get_or_panic(iid) == 1 and def_block.get_or_panic(iid) == block_id {
+                    let p = def_pos.get_or_panic(iid);
+                    if p >= 0 and p < q - 1 {
+                        let earlier = block.insts.get_or_panic(p);
+                        if earlier.rd != earlier.rn {
+                            if lea_imm_delta(earlier) |delta| {
+                                let scaled = delta * (1 << shift);
+                                let new_disp = cur_disp + scaled;
+                                if valid_lea_index(earlier.rn) and valid_lea_base(base_reg) and
+                                    fits_i32(new_disp) and
+                                    clean_range_for_regs(block, func.copies, p + 1, q - 1, earlier.rn, 0 - 1) {
+                                    use_count[iid] = use_count.get_or_panic(iid) - 1;
+                                    if is_vreg(earlier.rn) {
+                                        bump(var use_count, earlier.rn - first_vreg());
+                                    }
+                                    idx_reg = earlier.rn;
+                                    cur_disp = new_disp;
+                                    if folded.op == MOp::Add {
+                                        folded.op = MOp::AddShift;
+                                        folded.imm = 0;
+                                    }
+                                    inst_changed = true;
+                                }
+                            }
+                        }
+                    }
                 }
-                if inst_writes_reg(mid, func.copies, earlier.rn) or inst_writes_reg(mid, func.copies, earlier.rm) {
-                    clean = false;
-                    break;
+            }
+            if is_vreg(base_reg) {
+                let bid = base_reg - first_vreg();
+                if def_count.get_or_panic(bid) == 1 and def_block.get_or_panic(bid) == block_id {
+                    let p = def_pos.get_or_panic(bid);
+                    if p >= 0 and p < q - 1 {
+                        let earlier = block.insts.get_or_panic(p);
+                        if earlier.rd != earlier.rn {
+                            if lea_imm_delta(earlier) |delta| {
+                                let new_disp = cur_disp + delta;
+                                if valid_lea_base(earlier.rn) and valid_lea_index(idx_reg) and
+                                    fits_i32(new_disp) and
+                                    clean_range_for_regs(block, func.copies, p + 1, q - 1, earlier.rn, 0 - 1) {
+                                    use_count[bid] = use_count.get_or_panic(bid) - 1;
+                                    if is_vreg(earlier.rn) {
+                                        bump(var use_count, earlier.rn - first_vreg());
+                                    }
+                                    base_reg = earlier.rn;
+                                    cur_disp = new_disp;
+                                    if folded.op == MOp::Add {
+                                        folded.op = MOp::AddShift;
+                                        folded.imm = 0;
+                                    }
+                                    inst_changed = true;
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            if !clean {
-                continue;
+            if inst_changed {
+                if is_fbin {
+                    folded.rm = base_reg;
+                    folded.ra = idx_reg;
+                    folded.disp = cur_disp;
+                } else if is_packed {
+                    folded.rn = base_reg;
+                    folded.rm = idx_reg;
+                    folded.imm = cur_disp;
+                } else {
+                    folded.rn = base_reg;
+                    folded.rm = idx_reg;
+                    folded.disp = cur_disp;
+                }
+                block.insts[q - 1] = folded;
+                changed = true;
             }
-            var folded = earlier;
-            folded.op = MOp::AddShift;
-            folded.rd = inst.rd;
-            folded.imm = shift;
-            folded.disp = new_disp;
-            block.insts[q - 1] = folded;
-            use_count[id] = 0;
-            changed = true;
         }
         block_id = block_id + 1;
     }
@@ -5691,7 +5864,7 @@ fn merge_single_pred_blocks(var mem_r: mem::Region, var func: MFunction) -> bool
             continue;
         }
         var hops = 0;
-        while hops < 16 {
+        while hops < 64 {
             hops = hops + 1;
             var b = -1;
             var a_cold = false;
