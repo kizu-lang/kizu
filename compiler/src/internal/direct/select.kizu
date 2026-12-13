@@ -18,6 +18,7 @@ pub enum ValKind {
     PackedConst,
     Vector,
     VectorPair,
+    VectorQuad,
 }
 
 pub struct Val {
@@ -25,6 +26,7 @@ pub struct Val {
     pub reg: i64,
     pub reg2: i64,
     pub reg3: i64,
+    pub reg4: i64,
     pub imm: i64,
     pub cond: Cond,
     pub lhs: ir::Value,
@@ -45,6 +47,7 @@ fn no_val() -> Val {
         reg: reg_none(),
         reg2: reg_none(),
         reg3: reg_none(),
+        reg4: reg_none(),
         imm: 0,
         cond: Cond::Eq,
         lhs: ir::empty_value(),
@@ -78,6 +81,16 @@ fn vector_pair_val(lo: i64, hi: i64) -> Val {
     val.kind = ValKind::VectorPair;
     val.reg = lo;
     val.reg2 = hi;
+    return val;
+}
+
+fn vector_quad_val(q0: i64, q1: i64, q2: i64, q3: i64) -> Val {
+    var val = no_val();
+    val.kind = ValKind::VectorQuad;
+    val.reg = q0;
+    val.reg2 = q1;
+    val.reg3 = q2;
+    val.reg4 = q3;
     return val;
 }
 
@@ -646,7 +659,7 @@ fn (var self: Selector) entry_packed_splat(var mem_r: mem::Region, imm: i64, wid
     while self.entry_splat_key.get(index) |known| {
         if known == key {
             let inst = self.entry_splat_inst.get_or_panic(index);
-            if inst.width == width and (if inst.vec == 32 { 32 } else { 16 }) == vbytes {
+            if inst.width == width and (if inst.vec >= 32 { inst.vec } else { 16 }) == vbytes {
                 return inst.rd;
             }
         }
@@ -658,8 +671,8 @@ fn (var self: Selector) entry_packed_splat(var mem_r: mem::Region, imm: i64, wid
     inst.rd = rd;
     inst.rn = src;
     inst.width = width;
-    if vbytes == 32 {
-        inst.vec = 32;
+    if vbytes >= 32 {
+        inst.vec = vbytes;
     }
     self.entry_splat_key.push(var mem_r, key);
     self.entry_splat_inst.push(var mem_r, inst);
@@ -782,7 +795,7 @@ fn (var self: Selector) new_slot(var mem_r: mem::Region, shape: Shape) -> i64 {
 
 fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
     let held = self.val(value.name);
-    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair {
+    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
         return self.vector_slot(var mem_r, held);
     }
     if held.kind == ValKind::Agg {
@@ -814,14 +827,24 @@ fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: 
 }
 
 fn (var self: Selector) vector_slot(var mem_r: mem::Region, held: Val) -> i64 {
-    if held.kind == ValKind::VectorPair {
-        let address = self.new_slot(var mem_r, aggregate(32, 16));
+    if held.kind == ValKind::VectorQuad {
+        let address = self.new_slot(var mem_r, aggregate(64, 16));
         self.emit_packed_store(var mem_r, held.reg, address, 0, 16);
         self.emit_packed_store(var mem_r, held.reg2, address, 16, 16);
+        self.emit_packed_store(var mem_r, held.reg3, address, 32, 16);
+        self.emit_packed_store(var mem_r, held.reg4, address, 48, 16);
+        return address;
+    }
+    if held.kind == ValKind::VectorPair {
+        let part = wide_bytes(self.func.wide_regs, held.reg);
+        let psize = if part == 32 { 32 } else { 16 };
+        let address = self.new_slot(var mem_r, aggregate(psize * 2, 16));
+        self.emit_packed_store(var mem_r, held.reg, address, 0, psize);
+        self.emit_packed_store(var mem_r, held.reg2, address, psize, psize);
         return address;
     }
     let vbytes = wide_bytes(self.func.wide_regs, held.reg);
-    let size = if vbytes == 32 { 32 } else { 16 };
+    let size = if vbytes == 64 { 64 } else if vbytes == 32 { 32 } else { 16 };
     let address = self.new_slot(var mem_r, aggregate(size, 16));
     self.emit_packed_store(var mem_r, held.reg, address, 0, size);
     return address;
@@ -933,9 +956,23 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
         return true;
     }
     let held = self.val(value.name);
-    if shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32) and is_vector_type(module, value.type_name) {
+    if shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32 or shape.size == 64) and is_vector_type(module, value.type_name) {
+        if shape.size == 64 and !self.has_zmm() {
+            if self.has_ymm() {
+                let pair = self.vector_pair(var mem_r, module, value, 32) orelse return false;
+                self.emit_packed_store(var mem_r, pair.lo, base, offset, 32);
+                self.emit_packed_store(var mem_r, pair.hi, base, offset + 32, 32);
+                return true;
+            }
+            let quad = self.vector_quad(var mem_r, module, value) orelse return false;
+            self.emit_packed_store(var mem_r, quad.q0, base, offset, 16);
+            self.emit_packed_store(var mem_r, quad.q1, base, offset + 16, 16);
+            self.emit_packed_store(var mem_r, quad.q2, base, offset + 32, 16);
+            self.emit_packed_store(var mem_r, quad.q3, base, offset + 48, 16);
+            return true;
+        }
         if shape.size == 32 and !self.has_ymm() {
-            let pair = self.vector_pair(var mem_r, module, value) orelse return false;
+            let pair = self.vector_pair(var mem_r, module, value, 16) orelse return false;
             self.emit_packed_store(var mem_r, pair.lo, base, offset, 16);
             self.emit_packed_store(var mem_r, pair.hi, base, offset + 16, 16);
             return true;
@@ -979,7 +1016,19 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
 
 fn (var self: Selector) load_value(var mem_r: mem::Region, module: ir::Module, type_name: ir::Name, base: i64, offset: i64, copy: bool) -> ?Val {
     let shape = self.shapes.of(module, type_name);
-    if copy and shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32) and is_vector_type(module, type_name) {
+    if copy and shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32 or shape.size == 64) and is_vector_type(module, type_name) {
+        if shape.size == 64 and !self.has_zmm() {
+            if self.has_ymm() {
+                let lo = self.emit_packed_load(var mem_r, base, offset, 32);
+                let hi = self.emit_packed_load(var mem_r, base, offset + 32, 32);
+                return vector_pair_val(lo, hi);
+            }
+            let q0 = self.emit_packed_load(var mem_r, base, offset, 16);
+            let q1 = self.emit_packed_load(var mem_r, base, offset + 16, 16);
+            let q2 = self.emit_packed_load(var mem_r, base, offset + 32, 16);
+            let q3 = self.emit_packed_load(var mem_r, base, offset + 48, 16);
+            return vector_quad_val(q0, q1, q2, q3);
+        }
         if shape.size == 32 and !self.has_ymm() {
             let lo = self.emit_packed_load(var mem_r, base, offset, 16);
             let hi = self.emit_packed_load(var mem_r, base, offset + 16, 16);
@@ -1400,7 +1449,21 @@ fn (var self: Selector) reverse_postorder(var mem_r: mem::Region, module: ir::Mo
 
 fn (var self: Selector) bind_phi(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, mir: i64) -> ?diagnostic::Diagnostic {
     let shape = self.shapes.of(module, node.result.type_name);
-    if shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32) and is_vector_type(module, node.result.type_name) {
+    if shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32 or shape.size == 64) and is_vector_type(module, node.result.type_name) {
+        if shape.size == 64 and !self.has_zmm() {
+            if self.has_ymm() {
+                let lo = self.func.new_ymm(var mem_r);
+                let hi = self.func.new_ymm(var mem_r);
+                self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
+                return null;
+            }
+            let q0 = self.func.new_vector(var mem_r);
+            let q1 = self.func.new_vector(var mem_r);
+            let q2 = self.func.new_vector(var mem_r);
+            let q3 = self.func.new_vector(var mem_r);
+            self.set_val(var mem_r, node.result.name, vector_quad_val(q0, q1, q2, q3));
+            return null;
+        }
         if shape.size == 32 and !self.has_ymm() {
             let lo = self.func.new_vector(var mem_r);
             let hi = self.func.new_vector(var mem_r);
@@ -1710,7 +1773,7 @@ fn (var self: Selector) push_words(var mem_r: mem::Region, module: ir::Module, v
 }
 
 fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Module, held: Val, type_name: ir::Name, var words: array::Array<i64>) -> bool {
-    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair {
+    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
         let address = self.vector_slot(var mem_r, held);
         words.push(var mem_r, address);
         return true;
@@ -1961,7 +2024,7 @@ fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, module: ir:
         words.push(var mem_r, held.reg3);
         return true;
     }
-    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair {
+    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
         let address = self.vector_slot(var mem_r, held);
         for 0..agg_words |w| {
             let reg = self.func.new_vreg();

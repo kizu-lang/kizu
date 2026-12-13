@@ -37,6 +37,24 @@ pub fn cpuid_supports_x86_64_v3(
     return (ext1_ecx & need_ext1) == need_ext1;
 }
 
+pub fn cpuid_supports_x86_64_v4(
+    leaf0_eax: u32,
+    leaf1_ecx: u32,
+    leaf7_ebx: u32,
+    ext0_eax: u32,
+    ext1_ecx: u32,
+    xcr0: u64
+) -> bool {
+    if !cpuid_supports_x86_64_v3(leaf0_eax, leaf1_ecx, leaf7_ebx, ext0_eax, ext1_ecx, xcr0) {
+        return false;
+    }
+    if (xcr0 & 0xE6) != 0xE6 {
+        return false;
+    }
+    let need_leaf7_v4: u32 = 0xD0030000;
+    return (leaf7_ebx & need_leaf7_v4) == need_leaf7_v4;
+}
+
 fn read_u32_le(bytes: []u8, offset: i64) -> u32 {
     let b0 = cast<u32>(bytes[offset]);
     let b1 = cast<u32>(bytes[offset + 1]);
@@ -56,7 +74,7 @@ fn write_probe_bytes(page: usize, offset: usize, bytes: []u8) -> void {
     return;
 }
 
-fn run_x86_cpuid_probe(page: usize) -> bool {
+fn run_x86_cpuid_probe(page: usize) -> direct::Cpu {
     let cpuid_fn = unsafe cast<extern "c" fn(u32, u32, ptr<u8>) -> void>(unsafe ptr_from_int<ptr<u8>>(page));
     let xgetbv_fn = unsafe cast<extern "c" fn() -> u64>(unsafe ptr_from_int<ptr<u8>>(page + 32));
     var buf = [16]u8{};
@@ -65,13 +83,13 @@ fn run_x86_cpuid_probe(page: usize) -> bool {
     unsafe cpuid_fn(0, 0, out_ptr);
     let leaf0_eax = read_u32_le(view, 0);
     if leaf0_eax < 7 {
-        return false;
+        return direct::Cpu::Baseline;
     }
     unsafe cpuid_fn(1, 0, out_ptr);
     let leaf1_ecx = read_u32_le(view, 8);
     let osxsave: u32 = 0x08000000;
     if (leaf1_ecx & osxsave) == 0 {
-        return false;
+        return direct::Cpu::Baseline;
     }
     let xcr0 = unsafe xgetbv_fn();
     unsafe cpuid_fn(7, 0, out_ptr);
@@ -83,12 +101,18 @@ fn run_x86_cpuid_probe(page: usize) -> bool {
         unsafe cpuid_fn(0x80000001, 0, out_ptr);
         ext1_ecx = read_u32_le(view, 8);
     }
-    return cpuid_supports_x86_64_v3(leaf0_eax, leaf1_ecx, leaf7_ebx, ext0_eax, ext1_ecx, xcr0);
+    if cpuid_supports_x86_64_v4(leaf0_eax, leaf1_ecx, leaf7_ebx, ext0_eax, ext1_ecx, xcr0) {
+        return direct::Cpu::X86_64V4;
+    }
+    if cpuid_supports_x86_64_v3(leaf0_eax, leaf1_ecx, leaf7_ebx, ext0_eax, ext1_ecx, xcr0) {
+        return direct::Cpu::X86_64V3;
+    }
+    return direct::Cpu::Baseline;
 }
 
-pub fn host_supports_x86_64_v3(host: []u8) -> bool {
+pub fn host_x86_cpu(host: []u8) -> direct::Cpu {
     if !ends_with_ascii_fold(host, "-amd64") {
-        return false;
+        return direct::Cpu::Baseline;
     }
     let xgetbv_code = [13]u8{
         0x31, 0xC9,
@@ -100,7 +124,7 @@ pub fn host_supports_x86_64_v3(host: []u8) -> bool {
     comptime if std::target::is_windows() {
         let page = unsafe VirtualAlloc(0, 4096, 0x3000, 0x04);
         if page == 0 {
-            return false;
+            return direct::Cpu::Baseline;
         }
         let cpuid_code = [24]u8{
             0x53,
@@ -120,12 +144,12 @@ pub fn host_supports_x86_64_v3(host: []u8) -> bool {
         write_probe_bytes(page, 32, xgetbv_bytes);
         var old_prot = [4]u8{};
         let old_view = old_prot.as_mut_bytes();
-        var supported = false;
+        var detected = direct::Cpu::Baseline;
         if unsafe VirtualProtect(page, 4096, 0x20, mut_ptr_of(old_view)) != 0 {
-            supported = run_x86_cpuid_probe(page);
+            detected = run_x86_cpuid_probe(page);
         }
         let _ = unsafe VirtualFree(page, 0, 0x8000);
-        return supported;
+        return detected;
     } else {
         var anon_flags: i32 = 0x22;
         comptime if std::target::is_darwin() {
@@ -134,7 +158,7 @@ pub fn host_supports_x86_64_v3(host: []u8) -> bool {
         let page = unsafe mmap(0, 4096, 3, anon_flags, cast<i32>(0 - 1), 0);
         let invalid: usize = cast<usize>(0) - 1;
         if page == 0 or page == invalid {
-            return false;
+            return direct::Cpu::Baseline;
         }
         let cpuid_code = [27]u8{
             0x53,
@@ -153,13 +177,21 @@ pub fn host_supports_x86_64_v3(host: []u8) -> bool {
         let xgetbv_bytes = xgetbv_code.as_bytes();
         write_probe_bytes(page, 0, cpuid_bytes);
         write_probe_bytes(page, 32, xgetbv_bytes);
-        var supported = false;
+        var detected = direct::Cpu::Baseline;
         if unsafe mprotect(page, 4096, 5) == 0 {
-            supported = run_x86_cpuid_probe(page);
+            detected = run_x86_cpuid_probe(page);
         }
         let _ = unsafe munmap(page, 4096);
-        return supported;
+        return detected;
     }
+}
+
+pub fn host_supports_x86_64_v3(host: []u8) -> bool {
+    return direct::is_x86_64_v3(host_x86_cpu(host));
+}
+
+pub fn host_supports_x86_64_v4(host: []u8) -> bool {
+    return direct::is_x86_64_v4(host_x86_cpu(host));
 }
 
 pub fn resolve_cpu(
@@ -180,13 +212,20 @@ pub fn resolve_cpu(
         out = direct::Cpu::X86_64V3;
         return null;
     }
+    if mem::equal_bytes(spec, "x86-64-v4") {
+        if !target_x86 {
+            return fail_parts(var r, "native error: --cpu x86-64-v4 requires an x86_64 target", "", "");
+        }
+        out = direct::Cpu::X86_64V4;
+        return null;
+    }
     if mem::equal_bytes(spec, "native") {
-        if target_x86 and host_supports_x86_64_v3(host) {
-            out = direct::Cpu::X86_64V3;
+        if target_x86 {
+            out = host_x86_cpu(host);
         } else {
             out = direct::Cpu::Baseline;
         }
         return null;
     }
-    return fail_parts(var r, "native error: unknown --cpu `", spec, "`; expected baseline, x86-64-v3, or native");
+    return fail_parts(var r, "native error: unknown --cpu `", spec, "`; expected baseline, x86-64-v3, x86-64-v4, or native");
 }

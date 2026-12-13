@@ -132,6 +132,10 @@ fn (var self: Obj) x86(var mem_r: mem::Region, inst: X86, what: []u8) -> void {
 }
 
 fn (var self: Obj) x86_modrm_tail(var mem_r: mem::Region, reg_num: i64, kind: i64, base: i64, index_num: i64, shift: i64, disp: i64, imm: i64, imm_size: i64) -> void {
+    return self.x86_modrm_tail_scaled(var mem_r, reg_num, kind, base, index_num, shift, disp, 1, imm, imm_size);
+}
+
+fn (var self: Obj) x86_modrm_tail_scaled(var mem_r: mem::Region, reg_num: i64, kind: i64, base: i64, index_num: i64, shift: i64, disp: i64, disp8_scale: i64, imm: i64, imm_size: i64) -> void {
     let reg = (reg_num & 7) << 3;
     if kind == 0 {
         self.byte(var mem_r, 0xC0 | reg | (base & 7));
@@ -141,10 +145,12 @@ fn (var self: Obj) x86_modrm_tail(var mem_r: mem::Region, reg_num: i64, kind: i6
         self.little(var mem_r, disp, 4);
     } else {
         var mode = 0x80;
+        var scaled = disp;
         if disp == 0 and (base & 7) != 5 {
             mode = 0;
-        } else if fits_i8(disp) {
+        } else if disp8_scale > 0 and (disp % disp8_scale) == 0 and fits_i8(disp / disp8_scale) {
             mode = 0x40;
+            scaled = disp / disp8_scale;
         }
         if index_num >= 0 or (base & 7) == 4 {
             var index = 4;
@@ -157,7 +163,7 @@ fn (var self: Obj) x86_modrm_tail(var mem_r: mem::Region, reg_num: i64, kind: i6
             self.byte(var mem_r, mode | reg | (base & 7));
         }
         if mode == 0x40 {
-            self.byte(var mem_r, disp);
+            self.byte(var mem_r, scaled);
         } else if mode == 0x80 {
             self.little(var mem_r, disp, 4);
         }
@@ -205,6 +211,157 @@ fn (var self: Obj) x86_vex(var mem_r: mem::Region, inst: Vex, what: []u8) -> voi
     }
     self.byte(var mem_r, inst.opcode);
     return self.x86_modrm_tail(var mem_r, inst.reg, inst.kind, base, inst.index, inst.shift, inst.disp, inst.imm, inst.imm_size);
+}
+
+struct Evex {
+    map: i64,
+    pp: i64,
+    ll: i64,
+    w: bool,
+    vvvv: i64,
+    opcode: i64,
+    reg: i64,
+    kind: i64,
+    rm: i64,
+    index: i64,
+    shift: i64,
+    disp: i64,
+    disp8_scale: i64,
+    imm: i64,
+    imm_size: i64,
+}
+
+fn (var self: Obj) x86_evex(var mem_r: mem::Region, inst: Evex, what: []u8) -> void {
+    let base = inst.rm;
+    if inst.map < 1 or inst.map > 3 or inst.ll < 0 or inst.ll > 2 or
+        inst.reg < 0 or inst.reg > 31 or inst.vvvv < 0 or inst.vvvv > 31 or
+        (inst.kind == 0 and (base < 0 or base > 31)) or
+        (inst.kind == 1 and (base > 15 or inst.index == 4 or inst.index > 15 or (base < 0 and inst.index < 0))) {
+        return self.fail(var mem_r, what, inst.reg);
+    }
+    let r_inv = if (inst.reg & 8) != 0 { 0 } else { 1 };
+    let r_prime_inv = if (inst.reg & 16) != 0 { 0 } else { 1 };
+    let x_inv = if inst.kind == 0 {
+        if (base & 16) != 0 { 0 } else { 1 }
+    } else {
+        if inst.index >= 8 { 0 } else { 1 }
+    };
+    let b_inv = if base >= 0 and (base & 8) != 0 { 0 } else { 1 };
+    let vvvv_inv = (15 - (inst.vvvv & 15)) & 15;
+    let v_prime_inv = if (inst.vvvv & 16) != 0 { 0 } else { 1 };
+    let w_bit = if inst.w { 1 } else { 0 };
+    self.byte(var mem_r, 0x62);
+    self.byte(var mem_r, (r_inv << 7) | (x_inv << 6) | (b_inv << 5) | (r_prime_inv << 4) | (inst.map & 3));
+    self.byte(var mem_r, (w_bit << 7) | (vvvv_inv << 3) | 4 | (inst.pp & 3));
+    self.byte(var mem_r, ((inst.ll & 3) << 5) | (v_prime_inv << 3));
+    self.byte(var mem_r, inst.opcode);
+    return self.x86_modrm_tail_scaled(var mem_r, inst.reg, inst.kind, base, inst.index, inst.shift, inst.disp, inst.disp8_scale, inst.imm, inst.imm_size);
+}
+
+fn (var self: Obj) x86_evex_rr(var mem_r: mem::Region, map: i64, pp: i64, ll: i64, w: bool, opcode: i64, dst: i64, src1: i64, src2: i64, what: []u8) -> void {
+    return self.x86_evex(var mem_r, Evex {
+        map: map,
+        pp: pp,
+        ll: ll,
+        w: w,
+        vvvv: src1,
+        opcode: opcode,
+        reg: dst,
+        kind: 0,
+        rm: src2,
+        index: 0 - 1,
+        shift: 0,
+        disp: 0,
+        disp8_scale: 0,
+        imm: 0,
+        imm_size: 0
+    }, what);
+}
+
+fn (var self: Obj) x86_evex_rr_imm(var mem_r: mem::Region, map: i64, pp: i64, ll: i64, w: bool, opcode: i64, dst: i64, src1: i64, src2: i64, imm: i64, what: []u8) -> void {
+    return self.x86_evex(var mem_r, Evex {
+        map: map,
+        pp: pp,
+        ll: ll,
+        w: w,
+        vvvv: src1,
+        opcode: opcode,
+        reg: dst,
+        kind: 0,
+        rm: src2,
+        index: 0 - 1,
+        shift: 0,
+        disp: 0,
+        disp8_scale: 0,
+        imm: imm,
+        imm_size: 1
+    }, what);
+}
+
+fn (var self: Obj) x86_evex_mx(var mem_r: mem::Region, map: i64, pp: i64, ll: i64, w: bool, opcode: i64, dst: i64, src1: i64, base: i64, index: i64, shift: i64, disp: i64, disp8_scale: i64, what: []u8) -> void {
+    return self.x86_evex(var mem_r, Evex {
+        map: map,
+        pp: pp,
+        ll: ll,
+        w: w,
+        vvvv: src1,
+        opcode: opcode,
+        reg: dst,
+        kind: 1,
+        rm: base,
+        index: index,
+        shift: shift,
+        disp: disp,
+        disp8_scale: disp8_scale,
+        imm: 0,
+        imm_size: 0
+    }, what);
+}
+
+fn (var self: Obj) x86_evex_packed_float_rr(var mem_r: mem::Region, mnemonic: []u8, single: bool, src1: i64, src2: i64, dst: i64) -> void {
+    let pp = if single { 0 } else { 1 };
+    let w = !single;
+    var opcode = float_binary_opcode(mnemonic);
+    if mem::equal_bytes(mnemonic, "sqrt") {
+        opcode = 0x0F51;
+    }
+    if opcode < 0 {
+        return self.fail(var mem_r, mnemonic, dst);
+    }
+    let vvvv = if opcode == 0x0F51 { 0 } else { src1 };
+    return self.x86_evex_rr(var mem_r, 1, pp, 2, w, opcode & 255, dst, vvvv, src2, mnemonic);
+}
+
+fn (var self: Obj) x86_evex_packed_float_mx(var mem_r: mem::Region, mnemonic: []u8, single: bool, src1: i64, base: i64, index: i64, shift: i64, disp: i64, dst: i64) -> void {
+    let pp = if single { 0 } else { 1 };
+    let w = !single;
+    var opcode = float_binary_opcode(mnemonic);
+    if mem::equal_bytes(mnemonic, "sqrt") {
+        opcode = 0x0F51;
+    }
+    if opcode < 0 {
+        return self.fail(var mem_r, mnemonic, disp);
+    }
+    let vvvv = if opcode == 0x0F51 { 0 } else { src1 };
+    return self.x86_evex_mx(var mem_r, 1, pp, 2, w, opcode & 255, dst, vvvv, base, index, shift, disp, 64, mnemonic);
+}
+
+fn (var self: Obj) x86_evex_load(var mem_r: mem::Region, single: bool, base: i64, index: i64, shift: i64, disp: i64, dst: i64) -> void {
+    let pp = if single { 0 } else { 1 };
+    return self.x86_evex_mx(var mem_r, 1, pp, 2, !single, 0x10, dst, 0, base, index, shift, disp, 64, if single { "vmovups" } else { "vmovupd" });
+}
+
+fn (var self: Obj) x86_evex_store(var mem_r: mem::Region, single: bool, src: i64, base: i64, index: i64, shift: i64, disp: i64) -> void {
+    let pp = if single { 0 } else { 1 };
+    return self.x86_evex_mx(var mem_r, 1, pp, 2, !single, 0x11, src, 0, base, index, shift, disp, 64, if single { "vmovups" } else { "vmovupd" });
+}
+
+fn (var self: Obj) x86_evex_packed_load(var mem_r: mem::Region, base: i64, index: i64, shift: i64, disp: i64, dst: i64) -> void {
+    return self.x86_evex_mx(var mem_r, 1, 2, 2, true, 0x6F, dst, 0, base, index, shift, disp, 64, "vmovdqu64");
+}
+
+fn (var self: Obj) x86_evex_packed_store(var mem_r: mem::Region, src: i64, base: i64, index: i64, shift: i64, disp: i64) -> void {
+    return self.x86_evex_mx(var mem_r, 1, 2, 2, true, 0x7F, src, 0, base, index, shift, disp, 64, "vmovdqu64");
 }
 
 fn (var self: Obj) x86_vzeroupper(var mem_r: mem::Region) -> void {
