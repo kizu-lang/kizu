@@ -1,0 +1,237 @@
+import std;
+import std::crypto;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+error Failure = fs::Error or mem::Error or crypto::Error;
+
+fn make_sandbox(io: Io, var r: mem::Region, label: []u8) -> Failure!string::String {
+    let base = try fs::temp_dir(io, var r);
+    var path = string::from_bytes(var r, base.as_bytes());
+    let base_bytes = base.as_bytes();
+    let n = mem::len(base_bytes);
+    if n > 0 and base_bytes[n - 1] != '/' and base_bytes[n - 1] != '\\' {
+        path.append_byte(var r, '/');
+    }
+    path.append_bytes(var r, "kizu-fs-ops-");
+    path.append_bytes(var r, label);
+    region scratch(r) {
+        let allocator = mem::region_allocator(var scratch);
+        let random = try crypto::random_bytes_alloc(io, allocator, 10);
+        defer random.deinit(allocator);
+        let rand_bytes = random.as_bytes();
+        for 0..10 |index| {
+            path.append_byte(var r, '-');
+            fmt::append_u64(var r, var path, cast<u64>(rand_bytes[index]));
+        }
+    }
+    try fs::create_dir(io, path.as_bytes());
+    return move path;
+}
+
+fn cleanup_dir(io: Io, path: []u8) -> void {
+    if fs::remove_dir_all(io, path) {} else |_| {}
+}
+
+fn join_child(var r: mem::Region, parent: []u8, child: []u8) -> string::String {
+    var out = string::from_bytes(var r, parent);
+    let n = mem::len(parent);
+    if n > 0 and parent[n - 1] != '/' and parent[n - 1] != '\\' {
+        out.append_byte(var r, '/');
+    }
+    out.append_bytes(var r, child);
+    return move out;
+}
+
+extern "c" fn symlink(target: ptr<const u8>, path: ptr<const u8>) -> i32
+extern "c" fn CreateSymbolicLinkW(path: ptr<const u16>, target: ptr<const u16>, flags: u32) -> u8
+extern "c" fn GetLastError() -> u32
+fn create_test_link(path: []u8, target: []u8, directory: bool) -> bool {
+    comptime if std::target::is_windows() {
+        var wide_path = [1024]u16{};
+        var wide_target = [1024]u16{};
+        for 0..mem::len(path) |index| { wide_path[index] = cast<u16>(path[index]); }
+        for 0..mem::len(target) |index| { wide_target[index] = cast<u16>(target[index]); }
+        let path_view = wide_path.as_slice();
+        let target_view = wide_target.as_slice();
+        let flags = cast<u32>(2) | if directory { cast<u32>(1) } else { cast<u32>(0) };
+        if unsafe CreateSymbolicLinkW(ptr_of(path_view), ptr_of(target_view), flags) == 0 {
+            testing::expect(unsafe GetLastError() == 1314);
+            return false;
+        }
+    } else {
+        var path_bytes = [1024]u8{};
+        var target_bytes = [1024]u8{};
+        for 0..mem::len(path) |index| { path_bytes[index] = path[index]; }
+        for 0..mem::len(target) |index| { target_bytes[index] = target[index]; }
+        let path_view = path_bytes.as_bytes();
+        let target_view = target_bytes.as_bytes();
+        testing::expect(unsafe symlink(ptr_of(target_view), ptr_of(path_view)) == 0);
+    }
+    return true;
+}
+
+test "temp_dir and temp_dir_alloc agree and point to an existing directory" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let allocator = mem::page_allocator();
+        let dir = try fs::temp_dir(handle, var r);
+        let owned = try fs::temp_dir_alloc(handle, allocator);
+        defer owned.deinit(allocator);
+        let bytes = dir.as_bytes();
+        testing::expect(mem::len(bytes) > 0);
+        testing::expect_equal<[]u8>(bytes, owned.as_bytes());
+        for 0..mem::len(bytes) |index| {
+            testing::expect(bytes[index] != 0);
+        }
+        let info = try fs::file_metadata(handle, bytes);
+        testing::expect(info.kind == fs::EntryKind::Directory);
+        if fs::temp_dir(testing::failing_io(), var r) |_| {
+            testing::fail("temp_dir unexpectedly accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+        if fs::temp_dir_alloc(testing::failing_io(), allocator) |unexpected| {
+            unexpected.deinit(allocator);
+            testing::fail("temp_dir_alloc unexpectedly accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+    }
+}
+
+test "create_dir_all creates nested dirs idempotently and rejects file collisions" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "create");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+
+        let nested = join_child(var r, root, "a/b/c/d");
+        try fs::create_dir_all(handle, nested.as_bytes());
+        testing::expect((try fs::file_metadata(handle, nested.as_bytes())).kind == fs::EntryKind::Directory);
+
+        try fs::create_dir_all(handle, nested.as_bytes());
+        let with_slash = join_child(var r, nested.as_bytes(), "");
+        try fs::create_dir_all(handle, with_slash.as_bytes());
+
+        let file_path = join_child(var r, root, "plain.txt");
+        try fs::write_file(handle, file_path.as_bytes(), "content");
+        if fs::create_dir_all(handle, file_path.as_bytes()) {
+            testing::fail("create_dir_all succeeded on existing regular file");
+        } else |err| {
+            testing::expect(err == fs::Error::NotDirectory);
+        }
+
+        let under_file = join_child(var r, file_path.as_bytes(), "sub/leaf");
+        if fs::create_dir_all(handle, under_file.as_bytes()) {
+            testing::fail("create_dir_all succeeded under regular file");
+        } else |err| {
+            testing::expect(err == fs::Error::NotDirectory);
+        }
+
+        if fs::create_dir_all(handle, "") {
+            testing::fail("create_dir_all accepted empty path");
+        } else |err| {
+            testing::expect(err == fs::Error::InvalidPath);
+        }
+
+        if fs::create_dir_all(handle, "bad\0dir") {
+            testing::fail("create_dir_all accepted embedded NUL");
+        } else |err| {
+            testing::expect(err == fs::Error::InvalidPath);
+        }
+
+        if fs::create_dir_all(testing::failing_io(), nested.as_bytes()) {
+            testing::fail("create_dir_all accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+
+        comptime if std::target::is_windows() {
+            var win_path = string::new(var r);
+            for 0..mem::len(root) |index| {
+                let b = root[index];
+                win_path.append_byte(var r, if b == '/' { '\\' } else { b });
+            }
+            win_path.append_bytes(var r, "\\win\\sub\\leaf");
+            try fs::create_dir_all(handle, win_path.as_bytes());
+            testing::expect((try fs::file_metadata(handle, win_path.as_bytes())).kind == fs::EntryKind::Directory);
+        }
+    }
+}
+
+test "remove_dir_all removes nested trees without following symlinks outside the tree" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "remove");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+
+        let outside = join_child(var r, root, "outside");
+        let outside_file = join_child(var r, outside.as_bytes(), "keep.txt");
+        try fs::create_dir_all(handle, outside.as_bytes());
+        try fs::write_file(handle, outside_file.as_bytes(), "precious");
+
+        let target = join_child(var r, root, "target");
+        let deep = join_child(var r, target.as_bytes(), "sub1/sub2/empty");
+        try fs::create_dir_all(handle, deep.as_bytes());
+        let file1 = join_child(var r, target.as_bytes(), "root.txt");
+        let file2 = join_child(var r, target.as_bytes(), "sub1/sub2/leaf.txt");
+        try fs::write_file(handle, file1.as_bytes(), "one");
+        try fs::write_file(handle, file2.as_bytes(), "two");
+
+        let dir_link = join_child(var r, target.as_bytes(), "sub1/link-outside");
+        let file_link = join_child(var r, target.as_bytes(), "link-file");
+        let dangling = join_child(var r, target.as_bytes(), "link-dangling");
+        let links_enabled = create_test_link(dir_link.as_bytes(), outside.as_bytes(), true);
+        if links_enabled {
+            testing::expect(create_test_link(file_link.as_bytes(), outside_file.as_bytes(), false));
+            testing::expect(create_test_link(dangling.as_bytes(), "no-such-target", false));
+        }
+
+        try fs::remove_dir_all(handle, target.as_bytes());
+        testing::expect(!(try fs::exists(handle, target.as_bytes())));
+        testing::expect(try fs::exists(handle, outside.as_bytes()));
+        let kept = try fs::read_file(handle, var r, outside_file.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("precious", kept.as_bytes());
+
+        if links_enabled {
+            let direct_link = join_child(var r, root, "direct-link");
+            testing::expect(create_test_link(direct_link.as_bytes(), outside.as_bytes(), true));
+            try fs::remove_dir_all(handle, direct_link.as_bytes());
+            if fs::symlink_metadata(handle, direct_link.as_bytes()) |_| {
+                testing::fail("direct symlink was not removed");
+            } else |err| {
+                testing::expect(err == fs::Error::NotFound);
+            }
+            let still_kept = try fs::read_file(handle, var r, outside_file.as_bytes(), mem::Limit::Unlimited);
+            testing::expect_equal<[]u8>("precious", still_kept.as_bytes());
+        }
+
+        if fs::remove_dir_all(handle, target.as_bytes()) {
+            testing::fail("remove_dir_all succeeded on missing path");
+        } else |err| {
+            testing::expect(err == fs::Error::NotFound);
+        }
+
+        if fs::remove_dir_all(handle, outside_file.as_bytes()) {
+            testing::fail("remove_dir_all succeeded on regular file");
+        } else |err| {
+            testing::expect(err == fs::Error::NotDirectory);
+        }
+
+        if fs::remove_dir_all(testing::failing_io(), outside.as_bytes()) {
+            testing::fail("remove_dir_all accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+    }
+}
+
+// Promises create_dir_all, remove_dir_all (without following symlinks),
+// and temp_dir / temp_dir_alloc across POSIX and Windows.

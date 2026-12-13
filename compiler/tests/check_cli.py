@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import signal
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,87 @@ def exercise_stdio_write_errors(invoke, root):
     with source.open("rb") as read_only:
         failed = subprocess.run([program], stdout=read_only, stderr=read_only, timeout=10)
         assert failed.returncode == 11, failed
+
+
+def exercise_temp_dir_and_shutdown(invoke, root):
+    temp_program = root / "temp_dir.kizu"
+    for call in (
+        "let dir = try std::fs::temp_dir(io, var r);",
+        "let allocator = std::mem::page_allocator();\n"
+        "        let dir = try std::fs::temp_dir_alloc(io, allocator);\n"
+        "        defer dir.deinit(allocator);",
+    ):
+        temp_program.write_text(
+            'import std;\n'
+            'fn main() -> std::fs::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    region r(std::mem::page_backing()) {\n'
+            f'        {call}\n'
+            '        print(dir.as_bytes());\n'
+            '    }\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, temp_program,
+                   error=f"target {target} does not support std::fs::temp_dir")
+
+    if os.name != "nt":
+        temp_bin = root / "temp-dir-check"
+        invoke("build", "--target", "native", "-o", temp_bin, temp_program)
+        custom_env = dict(os.environ)
+        custom_env["TMPDIR"] = "/custom/kizu-tmp"
+        got = subprocess.run([temp_bin], env=custom_env, text=True, capture_output=True, timeout=10, check=True)
+        assert got.stdout.strip() == "/custom/kizu-tmp", got.stdout
+        empty_env = dict(os.environ)
+        empty_env["TMPDIR"] = ""
+        fallback = subprocess.run([temp_bin], env=empty_env, text=True, capture_output=True, timeout=10, check=True)
+        assert fallback.stdout.strip() == "/tmp", fallback.stdout
+
+    shutdown_diag = root / "shutdown_diag.kizu"
+    for call, capability in (
+        ("try std::process::install_shutdown_handler(io);", "std::process::install_shutdown_handler"),
+        ("print(std::process::shutdown_requested(io));", "std::process::shutdown_requested"),
+        ("std::process::clear_shutdown_request(io);", "std::process::clear_shutdown_request"),
+    ):
+        shutdown_diag.write_text(
+            'import std;\n'
+            'fn main() -> std::process::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            f'    {call}\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, shutdown_diag,
+                   error=f"target {target} does not support {capability}")
+
+    source = Path(__file__).resolve().parent / "fixtures" / "shutdown_signal.kizu"
+    binary = root / ("shutdown-signal.exe" if os.name == "nt" else "shutdown-signal")
+    invoke("build", "--target", "native", "-o", binary, source)
+    if os.name == "nt":
+        checked = subprocess.run(
+            [binary, "--check-install"], text=True, capture_output=True, timeout=10, check=True,
+        )
+        assert checked.stdout.strip() == "installed", checked.stdout
+        return
+
+    child = subprocess.Popen(
+        [binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        child.send_signal(signal.SIGTERM)
+        assert child.stdout.readline().strip() == "sigterm"
+        assert child.stdout.readline().strip() == "cleared"
+        child.send_signal(signal.SIGINT)
+        assert child.stdout.readline().strip() == "sigint"
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, f"rc={child.returncode} stderr={stderr}"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
 
 
 def exercise(kizu, root):
@@ -222,6 +304,7 @@ def exercise(kizu, root):
     exercise_file_times(invoke, root)
     exercise_hostname_targets(invoke, root)
     exercise_stdio_write_errors(invoke, root)
+    exercise_temp_dir_and_shutdown(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
