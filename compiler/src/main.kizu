@@ -15,6 +15,7 @@ import compiler::internal::native;
 import compiler::internal::ownership;
 import compiler::internal::parser;
 import compiler::internal::project;
+import compiler::internal::ptx;
 import compiler::internal::source;
 import compiler::internal::spirv;
 import compiler::internal::stdfmt;
@@ -112,7 +113,7 @@ fn main() -> CliError!process::ExitStatus {
                 try io::write_stderr_line(io, "error: check takes one target");
                 return process::ExitStatus::Specific(1);
             }
-            let code = try lower_target(io, var r, libraries, target, false, false, Output::Check, "");
+            let code = try lower_target(io, var r, libraries, target, false, false, Output::Check, "", "");
             return exit_of(code);
         }
         if mem::equal_bytes(command, "fmt") {
@@ -338,11 +339,12 @@ enum Output {
     WasmBrowserEsm,
     Metal,
     Spirv,
+    Ptx,
     Check,
 }
 
 fn output_target(output: Output) -> stdtarget::Target {
-    if output == Output::Metal or output == Output::Spirv {
+    if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
         return stdtarget::Target::GpuMetal;
     }
     if output == Output::WasmBrowser or output == Output::WasmBrowserBinary or
@@ -422,14 +424,14 @@ fn ir_command(
     if args.len() - start == 1 {
         let only = args.get_or_panic(start);
         if !mem::equal_bytes(only, "--opt") {
-            return lower_target(io, var r, libraries, only, false, false, Output::Ir, "");
+            return lower_target(io, var r, libraries, only, false, false, Output::Ir, "", "");
         }
     }
     if args.len() - start == 2 {
         let flag = args.get_or_panic(start);
         if mem::equal_bytes(flag, "--opt") {
             let target = args.get_or_panic(start + 1);
-            return lower_target(io, var r, libraries, target, true, false, Output::Ir, "");
+            return lower_target(io, var r, libraries, target, true, false, Output::Ir, "", "");
         }
     }
     try usage(io);
@@ -468,6 +470,9 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
     if mem::equal_bytes(target_kind, "spirv") {
         return gpu_build_command(io, var r, libraries, next + 3, args, Output::Spirv);
     }
+    if mem::equal_bytes(target_kind, "ptx") {
+        return gpu_build_command(io, var r, libraries, next + 3, args, Output::Ptx);
+    }
     try usage(io);
     var message = string::from_bytes(var r, "error: invalid build target `");
     message.append_bytes(var r, target_kind);
@@ -480,6 +485,8 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
 fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, start: i64, args: array::Array<[]u8>, output: Output) -> CliError!i64 {
     var opt = false;
     var gpu_unchecked = false;
+    var gpu_arch = "sm_89";
+    var gpu_arch_set = false;
     var output_file = "";
     var source = "";
     var index = start;
@@ -492,6 +499,12 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
         }
         if mem::equal_bytes(argument, "--gpu-unchecked") and !gpu_unchecked {
             gpu_unchecked = true;
+            continue;
+        }
+        if mem::equal_bytes(argument, "--gpu-arch") and index < args.len() and !gpu_arch_set {
+            gpu_arch = args.get_or_panic(index);
+            gpu_arch_set = true;
+            index = index + 1;
             continue;
         }
         if mem::equal_bytes(argument, "-o") and index < args.len() and mem::len(output_file) == 0 {
@@ -517,7 +530,7 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
         try io::write_stderr_line(io, "error: --target spirv writes a binary module; name it with -o");
         return 1;
     }
-    return lower_target(io, var r, libraries, source, opt, gpu_unchecked, output, output_file);
+    return lower_target(io, var r, libraries, source, opt, gpu_unchecked, output, output_file, gpu_arch);
 }
 
 struct WasmBuildOptions {
@@ -598,7 +611,8 @@ fn wasm_build_command(
         options.opt,
         false,
         output,
-        output_file
+        output_file,
+        ""
     );
 }
 
@@ -728,7 +742,7 @@ fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser [--emit wat] [--opt] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit wasm -o file [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit esm -o directory [--opt] <file|package>");
-    try io::write_stderr_line(io, "usage: kizu build --target metal|spirv [--opt] [-o file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target metal|spirv|ptx [--opt] [--gpu-arch sm_89|sm_120] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu cache <status|prune>");
     try io::write_stderr_line(io, "usage: kizu import-c-header <file>");
     return io::write_stderr_line(io, "usage: kizu version");
@@ -1733,7 +1747,8 @@ fn lower_target(
     opt: bool,
     gpu_unchecked: bool,
     output: Output,
-    output_file: []u8
+    output_file: []u8,
+    gpu_arch: []u8
 ) -> CliError!i64 {
     let build_target = output_target(output);
     var tree = ast::new(var r);
@@ -1781,7 +1796,7 @@ fn lower_target(
                         try report(io, var r, loader.sources, failed);
                         return 1;
                     }
-                    if output == Output::Metal or output == Output::Spirv {
+                    if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
                         keep_gpu_roots(var r, var lowerer.module);
                     }
                     if opt {
@@ -1900,6 +1915,21 @@ fn lower_target(
                         }
                         let word_bytes = words.as_bytes();
                         try fs::write_file(io, output_file, word_bytes);
+                        return 0;
+                    }
+                    if output == Output::Ptx {
+                        keep_gpu_roots(var r, var lowerer.module);
+                        var text = string::new(var r);
+                        if ptx::emit_in_region_opt(var r, lowerer.module, var text, gpu_unchecked, gpu_arch) |failed| {
+                            try report(io, var r, loader.sources, failed);
+                            return 1;
+                        }
+                        let text_bytes = text.as_bytes();
+                        if mem::len(output_file) > 0 {
+                            try fs::write_file(io, output_file, text_bytes);
+                            return 0;
+                        }
+                        try io::write_stdout_line(io, text_bytes);
                         return 0;
                     }
                     keep_target_program(var r, var lowerer.module, "c");

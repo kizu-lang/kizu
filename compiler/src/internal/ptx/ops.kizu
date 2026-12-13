@@ -1,0 +1,2933 @@
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import compiler::internal::msl;
+import compiler::internal::typ;
+import std::mem;
+import std::string;
+
+fn parse_int_literal(text: []u8) -> ?i64 {
+    let length = mem::len(text);
+    var index: i64 = 0;
+    var negative = false;
+    if length > 0 and text[0] == '-' {
+        negative = true;
+        index = 1;
+    }
+    var radix: u64 = 10;
+    if index + 1 < length and text[index] == '0' and (text[index + 1] == 'x' or text[index + 1] == 'X') {
+        radix = 16;
+        index = index + 2;
+    }
+    if index >= length {
+        return null;
+    }
+    var value: u64 = 0;
+    while index < length {
+        let b = text[index];
+        index = index + 1;
+        if b == '_' {
+            continue;
+        }
+        var digit: u64 = 99;
+        if b >= '0' and b <= '9' {
+            digit = cast<u64>(b - '0');
+        } else if b >= 'a' and b <= 'f' {
+            digit = cast<u64>(b - 87);
+        } else if b >= 'A' and b <= 'F' {
+            digit = cast<u64>(b - 55);
+        }
+        if digit >= radix {
+            return null;
+        }
+        value = value * radix + digit;
+    }
+    if negative {
+        return 0 - cast<i64>(value);
+    }
+    return cast<i64>(value);
+}
+
+fn (var self: Emitter) emit_elem_addr(var r: mem::Region, base_rd: i64, idx_rd: i64, elem_bytes: i64) -> i64 {
+    let out = self.alloc_rd();
+    if elem_bytes == 1 {
+        self.b_str(var r, "    add.u64 ");
+        self.b_rd(var r, out);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, base_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, idx_rd);
+        self.b_str(var r, ";\n");
+        return out;
+    }
+    self.b_str(var r, "    mad.lo.u64 ");
+    self.b_rd(var r, out);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx_rd);
+    self.b_str(var r, ", ");
+    self.b_int(var r, elem_bytes);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, base_rd);
+    self.b_str(var r, ";\n");
+    return out;
+}
+
+fn (var self: Emitter) emit_load_scalar(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, dst_reg: i64) -> void {
+    let sp = ptx_space_name(space);
+    if s == msl::Scalar::Bool {
+        let tmp = self.alloc_r();
+        self.b_str(var r, "    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u8 ");
+        self.b_r(var r, tmp);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "];\n    setp.ne.u32 ");
+        self.b_p(var r, dst_reg);
+        self.b_str(var r, ", ");
+        self.b_r(var r, tmp);
+        self.b_str(var r, ", 0;\n");
+        return;
+    }
+    if s == msl::Scalar::F32 {
+        self.b_str(var r, "    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".f32 ");
+        self.b_f(var r, dst_reg);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "];\n");
+        return;
+    }
+    if s == msl::Scalar::F32x4 {
+        self.b_str(var r, "    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".v4.f32 {");
+        self.b_f(var r, dst_reg);
+        self.b_str(var r, ", ");
+        self.b_f(var r, dst_reg + 1);
+        self.b_str(var r, ", ");
+        self.b_f(var r, dst_reg + 2);
+        self.b_str(var r, ", ");
+        self.b_f(var r, dst_reg + 3);
+        self.b_str(var r, "}, [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "];\n");
+        return;
+    }
+    if s == msl::Scalar::U32x4 {
+        self.b_str(var r, "    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".v4.u32 {");
+        self.b_r(var r, dst_reg);
+        self.b_str(var r, ", ");
+        self.b_r(var r, dst_reg + 1);
+        self.b_str(var r, ", ");
+        self.b_r(var r, dst_reg + 2);
+        self.b_str(var r, ", ");
+        self.b_r(var r, dst_reg + 3);
+        self.b_str(var r, "}, [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "];\n");
+        return;
+    }
+    if is_wide_scalar(s) {
+        self.b_str(var r, "    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u64 ");
+        self.b_rd(var r, dst_reg);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "];\n");
+        return;
+    }
+    self.b_str(var r, "    ld.");
+    self.b_str(var r, sp);
+    self.b_str(var r, ".");
+    self.b_str(var r, ptx_mem_type(s));
+    self.b_str(var r, " ");
+    self.b_r(var r, dst_reg);
+    self.b_str(var r, ", [");
+    self.b_rd(var r, addr_rd);
+    self.b_str(var r, "];\n");
+    return;
+}
+
+fn (var self: Emitter) emit_store_scalar(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, val_reg: i64) -> void {
+    let sp = ptx_space_name(space);
+    if s == msl::Scalar::Bool {
+        let tmp = self.alloc_r();
+        self.b_str(var r, "    selp.u32 ");
+        self.b_r(var r, tmp);
+        self.b_str(var r, ", 1, 0, ");
+        self.b_p(var r, val_reg);
+        self.b_str(var r, ";\n    st.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u8 [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "], ");
+        self.b_r(var r, tmp);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    if s == msl::Scalar::F32 {
+        self.b_str(var r, "    st.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".f32 [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "], ");
+        self.b_f(var r, val_reg);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    if s == msl::Scalar::F32x4 {
+        self.b_str(var r, "    st.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".v4.f32 [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "], {");
+        self.b_f(var r, val_reg);
+        self.b_str(var r, ", ");
+        self.b_f(var r, val_reg + 1);
+        self.b_str(var r, ", ");
+        self.b_f(var r, val_reg + 2);
+        self.b_str(var r, ", ");
+        self.b_f(var r, val_reg + 3);
+        self.b_str(var r, "};\n");
+        return;
+    }
+    if s == msl::Scalar::U32x4 {
+        self.b_str(var r, "    st.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".v4.u32 [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "], {");
+        self.b_r(var r, val_reg);
+        self.b_str(var r, ", ");
+        self.b_r(var r, val_reg + 1);
+        self.b_str(var r, ", ");
+        self.b_r(var r, val_reg + 2);
+        self.b_str(var r, ", ");
+        self.b_r(var r, val_reg + 3);
+        self.b_str(var r, "};\n");
+        return;
+    }
+    if is_wide_scalar(s) {
+        self.b_str(var r, "    st.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u64 [");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, "], ");
+        self.b_rd(var r, val_reg);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    self.b_str(var r, "    st.");
+    self.b_str(var r, sp);
+    self.b_str(var r, ".");
+    self.b_str(var r, ptx_store_mem_type(s));
+    self.b_str(var r, " [");
+    self.b_rd(var r, addr_rd);
+    self.b_str(var r, "], ");
+    self.b_r(var r, val_reg);
+    self.b_str(var r, ";\n");
+    return;
+}
+
+fn (var self: Emitter) emit_local_zero(var r: mem::Region, ptr_rd: i64, total_bytes: i64) -> void {
+    if total_bytes <= 0 {
+        return;
+    }
+    if total_bytes <= 64 and total_bytes % 4 == 0 {
+        var off: i64 = 0;
+        while off < total_bytes {
+            self.b_str(var r, "    st.local.u32 [");
+            self.b_rd(var r, ptr_rd);
+            if off > 0 {
+                self.b_str(var r, " + ");
+                self.b_int(var r, off);
+            }
+            self.b_str(var r, "], 0;\n");
+            off = off + 4;
+        }
+        return;
+    }
+    let idx = self.alloc_rd();
+    let addr = self.alloc_rd();
+    let pred = self.alloc_p();
+    let lbl = self.alloc_lbl();
+    let step: i64 = if total_bytes % 4 == 0 { 4 } else { 1 };
+    let ty = if step == 4 { "u32" } else { "u8" };
+    self.b_str(var r, "    mov.u64 ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", 0;\n$L_z");
+    self.b_int(var r, lbl);
+    self.b_str(var r, ":\n    add.u64 ");
+    self.b_rd(var r, addr);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, ptr_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ";\n    st.local.");
+    self.b_str(var r, ty);
+    self.b_str(var r, " [");
+    self.b_rd(var r, addr);
+    self.b_str(var r, "], 0;\n    add.u64 ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", ");
+    self.b_int(var r, step);
+    self.b_str(var r, ";\n    setp.lt.u64 ");
+    self.b_p(var r, pred);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", ");
+    self.b_int(var r, total_bytes);
+    self.b_str(var r, ";\n    @");
+    self.b_p(var r, pred);
+    self.b_str(var r, " bra $L_z");
+    self.b_int(var r, lbl);
+    self.b_str(var r, ";\n");
+    return;
+}
+
+fn (var self: Emitter) emit_mem_copy(var r: mem::Region, dst_sp: i64, dst_rd: i64, src_sp: i64, src_rd: i64, total_bytes: i64) -> void {
+    let idx = self.alloc_rd();
+    let s_addr = self.alloc_rd();
+    let d_addr = self.alloc_rd();
+    let tmp = self.alloc_r();
+    let pred = self.alloc_p();
+    let lbl = self.alloc_lbl();
+    let step: i64 = if total_bytes % 4 == 0 { 4 } else { 1 };
+    let ty = if step == 4 { "u32" } else { "u8" };
+    self.b_str(var r, "    mov.u64 ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", 0;\n$L_cp");
+    self.b_int(var r, lbl);
+    self.b_str(var r, ":\n    add.u64 ");
+    self.b_rd(var r, s_addr);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, src_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ";\n    add.u64 ");
+    self.b_rd(var r, d_addr);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, dst_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ";\n    ld.");
+    self.b_str(var r, ptx_space_name(src_sp));
+    self.b_str(var r, ".");
+    self.b_str(var r, ty);
+    self.b_str(var r, " ");
+    self.b_r(var r, tmp);
+    self.b_str(var r, ", [");
+    self.b_rd(var r, s_addr);
+    self.b_str(var r, "];\n    st.");
+    self.b_str(var r, ptx_space_name(dst_sp));
+    self.b_str(var r, ".");
+    self.b_str(var r, ty);
+    self.b_str(var r, " [");
+    self.b_rd(var r, d_addr);
+    self.b_str(var r, "], ");
+    self.b_r(var r, tmp);
+    self.b_str(var r, ";\n    add.u64 ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", ");
+    self.b_int(var r, step);
+    self.b_str(var r, ";\n    setp.lt.u64 ");
+    self.b_p(var r, pred);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, idx);
+    self.b_str(var r, ", ");
+    self.b_int(var r, total_bytes);
+    self.b_str(var r, ";\n    @");
+    self.b_p(var r, pred);
+    self.b_str(var r, " bra $L_cp");
+    self.b_int(var r, lbl);
+    self.b_str(var r, ";\n");
+    return;
+}
+
+fn (var self: Emitter) emit_mat16_load_role(
+    var r: mem::Region,
+    base_rd: i64,
+    row_bytes_rd: i64,
+    space: i64,
+    transpose: bool,
+    role_is_b: bool,
+    dst_r: i64
+) -> void {
+    let sp = ptx_space_name(space);
+    let lane = self.alloc_r();
+    let gid = self.alloc_r();
+    let tid = self.alloc_r();
+    let gid64 = self.alloc_rd();
+    let gid8_64 = self.alloc_rd();
+    let tid64 = self.alloc_rd();
+    self.b_str(var r, "    mov.u32 ");
+    self.b_r(var r, lane);
+    self.b_str(var r, ", %laneid;\n    shr.u32 ");
+    self.b_r(var r, gid);
+    self.b_str(var r, ", ");
+    self.b_r(var r, lane);
+    self.b_str(var r, ", 2;\n    and.b32 ");
+    self.b_r(var r, tid);
+    self.b_str(var r, ", ");
+    self.b_r(var r, lane);
+    self.b_str(var r, ", 3;\n    cvt.u64.u32 ");
+    self.b_rd(var r, gid64);
+    self.b_str(var r, ", ");
+    self.b_r(var r, gid);
+    self.b_str(var r, ";\n    add.u64 ");
+    self.b_rd(var r, gid8_64);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, gid64);
+    self.b_str(var r, ", 8;\n    cvt.u64.u32 ");
+    self.b_rd(var r, tid64);
+    self.b_str(var r, ", ");
+    self.b_r(var r, tid);
+    self.b_str(var r, ";\n");
+
+    let contig = (!role_is_b and !transpose) or (role_is_b and transpose);
+    if contig {
+        let a0 = self.alloc_rd();
+        let a1 = self.alloc_rd();
+        let col_off = self.alloc_rd();
+        self.b_str(var r, "    shl.b64 ");
+        self.b_rd(var r, col_off);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, tid64);
+        self.b_str(var r, ", 2;\n    mad.lo.u64 ");
+        self.b_rd(var r, a0);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, gid64);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, row_bytes_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, base_rd);
+        self.b_str(var r, ";\n    add.u64 ");
+        self.b_rd(var r, a0);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, a0);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, col_off);
+        self.b_str(var r, ";\n    mad.lo.u64 ");
+        self.b_rd(var r, a1);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, gid8_64);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, row_bytes_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, base_rd);
+        self.b_str(var r, ";\n    add.u64 ");
+        self.b_rd(var r, a1);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, a1);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, col_off);
+        self.b_str(var r, ";\n");
+
+        let d1 = if role_is_b { dst_r + 2 } else { dst_r + 1 };
+        let d2 = if role_is_b { dst_r + 1 } else { dst_r + 2 };
+        self.b_str(var r, "    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u32 ");
+        self.b_r(var r, dst_r);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, a0);
+        self.b_str(var r, "];\n    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u32 ");
+        self.b_r(var r, d1);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, a1);
+        self.b_str(var r, "];\n    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u32 ");
+        self.b_r(var r, d2);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, a0);
+        self.b_str(var r, " + 16];\n    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u32 ");
+        self.b_r(var r, dst_r + 3);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, a1);
+        self.b_str(var r, " + 16];\n");
+        return;
+    }
+
+    let k0 = self.alloc_rd();
+    let k1 = self.alloc_rd();
+    let k8 = self.alloc_rd();
+    let k9 = self.alloc_rd();
+    let c0 = self.alloc_rd();
+    let c8 = self.alloc_rd();
+    let p_a = self.alloc_rd();
+    let p_b = self.alloc_rd();
+    let lo = self.alloc_r();
+    let hi = self.alloc_r();
+    self.b_str(var r, "    shl.b64 ");
+    self.b_rd(var r, k0);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, tid64);
+    self.b_str(var r, ", 1;\n    add.u64 ");
+    self.b_rd(var r, k1);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, k0);
+    self.b_str(var r, ", 1;\n    add.u64 ");
+    self.b_rd(var r, k8);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, k0);
+    self.b_str(var r, ", 8;\n    add.u64 ");
+    self.b_rd(var r, k9);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, k0);
+    self.b_str(var r, ", 9;\n    shl.b64 ");
+    self.b_rd(var r, c0);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, gid64);
+    self.b_str(var r, ", 1;\n    add.u64 ");
+    self.b_rd(var r, c8);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, c0);
+    self.b_str(var r, ", 16;\n");
+
+    var q: i64 = 0;
+    while q < 4 {
+        let rk_lo = if q == 0 or q == 2 { k0 } else { k8 };
+        let rk_hi = if q == 0 or q == 2 { k1 } else { k9 };
+        let rc = if q < 2 { c0 } else { c8 };
+        var dst_slot = dst_r + q;
+        if !role_is_b {
+            if q == 1 {
+                dst_slot = dst_r + 2;
+            } else if q == 2 {
+                dst_slot = dst_r + 1;
+            }
+        }
+        self.b_str(var r, "    mad.lo.u64 ");
+        self.b_rd(var r, p_a);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, rk_lo);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, row_bytes_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, base_rd);
+        self.b_str(var r, ";\n    add.u64 ");
+        self.b_rd(var r, p_a);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, p_a);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, rc);
+        self.b_str(var r, ";\n    mad.lo.u64 ");
+        self.b_rd(var r, p_b);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, rk_hi);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, row_bytes_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, base_rd);
+        self.b_str(var r, ";\n    add.u64 ");
+        self.b_rd(var r, p_b);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, p_b);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, rc);
+        self.b_str(var r, ";\n    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u16 ");
+        self.b_r(var r, lo);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, p_a);
+        self.b_str(var r, "];\n    ld.");
+        self.b_str(var r, sp);
+        self.b_str(var r, ".u16 ");
+        self.b_r(var r, hi);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, p_b);
+        self.b_str(var r, "];\n    shl.b32 ");
+        self.b_r(var r, hi);
+        self.b_str(var r, ", ");
+        self.b_r(var r, hi);
+        self.b_str(var r, ", 16;\n    or.b32 ");
+        self.b_r(var r, dst_slot);
+        self.b_str(var r, ", ");
+        self.b_r(var r, lo);
+        self.b_str(var r, ", ");
+        self.b_r(var r, hi);
+        self.b_str(var r, ";\n");
+        q = q + 1;
+    }
+    return;
+}
+
+fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let result = node.result.name;
+    match node.op {
+        CondFail => {
+            if self.unchecked {
+                return null;
+            }
+            let cond = self.reg_of(node.args.get_or_panic(0).name);
+            self.emit_fail_when(var r, cond);
+            return null;
+        },
+        Const => {
+            if module.names.is(node.result.type_name, "f64") {
+                return null;
+            }
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "a kernel has a constant of type `", node.result.type_name
+            );
+            let dst = self.ensure_val_reg(var r, result, vt);
+            let lit_text = ir::name_text(module.names, node.immediate);
+            let lit = lit_text.as_bytes();
+            if vt.kind == ValKind::Pred {
+                let p_val = if mem::equal_bytes(lit, "true") { "1" } else { "0" };
+                self.b_str(var r, "    setp.ne.u32 ");
+                self.b_p(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_str(var r, p_val);
+                self.b_str(var r, ", 0;\n");
+                return null;
+            }
+            if vt.kind == ValKind::F32 {
+                let parsed = typ::parse_f32_literal(var r, lit) orelse return fail_ptx(
+                    var r, module, node.span, "invalid float literal `", node.immediate, "`"
+                );
+                let bits = msl::binary32_bits(cast<f32>(parsed));
+                self.b_str(var r, "    mov.f32 ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", ");
+                append_f32_hex(var r, var self.body, bits);
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            let iv = parse_int_literal(lit) orelse return fail_ptx(
+                var r, module, node.span, "invalid int literal `", node.immediate, "`"
+            );
+            if is_ptx_reg_scalar_i64(vt.kind) {
+                self.b_str(var r, "    mov.u64 ");
+                self.b_rd(var r, dst);
+                self.b_str(var r, ", ");
+                append_u64_dec(var r, var self.body, cast<u64>(iv));
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            self.b_str(var r, "    mov.u32 ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            append_u64_dec(var r, var self.body, cast<u64>(iv) & 4294967295);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        GpuGroupArray => {
+            if self.role == Role::Helper {
+                return fail_ptx(var r, module, node.span, "`std::gpu::group_array` not allowed in helper `", result, "`");
+            }
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "group_array of type `", node.result.type_name
+            );
+            let bytes = vt.count * scalar_bytes(vt.elem);
+            let sh_id = self.alloc_sh();
+            self.locals.append_bytes(var r, "    .shared .align 16 .b8 __sh_");
+            append_int(var r, var self.locals, sh_id);
+            self.locals.append_bytes(var r, "[");
+            append_int(var r, var self.locals, if bytes > 0 { bytes } else { 16 });
+            self.locals.append_bytes(var r, "];");
+            self.locals.append_byte(var r, 10);
+            let dst = self.ensure_val_reg(var r, result, vt);
+            self.b_str(var r, "    mov.u64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", __sh_");
+            self.b_int(var r, sh_id);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        BufferNew => {
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "buffer of type `", node.result.type_name
+            );
+            let bytes = vt.count * scalar_bytes(vt.elem);
+            let loc_id = self.alloc_loc();
+            self.locals.append_bytes(var r, "    .local .align 16 .b8 __loc_");
+            append_int(var r, var self.locals, loc_id);
+            self.locals.append_bytes(var r, "[");
+            append_int(var r, var self.locals, if bytes > 0 { bytes } else { 16 });
+            self.locals.append_bytes(var r, "];");
+            self.locals.append_byte(var r, 10);
+            let dst = self.ensure_val_reg(var r, result, vt);
+            self.b_str(var r, "    mov.u64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", __loc_");
+            self.b_int(var r, loc_id);
+            self.b_str(var r, ";\n");
+            self.emit_local_zero(var r, dst, bytes);
+            return null;
+        },
+        LocalSlot => {
+            let src = node.args.get_or_panic(0);
+            let svt = val_type_named(module, src.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "local slot of type `", src.type_name
+            );
+            let src_reg = self.reg_of(src.name);
+            if svt.kind == ValKind::Array and (self.aliased_slots.get(ir::name_id(result)) orelse false) {
+                let _ = self.val_regs.put(var r, ir::name_id(result), src_reg);
+                return null;
+            }
+            let rvt = val_type_named(module, node.result.type_name) orelse ValType { kind: ValKind::Ptr, elem: svt.elem, count: svt.count };
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            var bytes: i64 = 8;
+            if svt.kind == ValKind::View {
+                bytes = 16;
+            } else if svt.kind == ValKind::Array {
+                bytes = svt.count * scalar_bytes(svt.elem);
+            } else if svt.kind == ValKind::F32x4 or svt.kind == ValKind::U32x4 {
+                bytes = 16;
+            } else if svt.kind == ValKind::Mat16F16 {
+                bytes = if self.mat_role_of(src.name) == 3 { 32 } else { 16 };
+            } else if svt.kind == ValKind::Mat16F32 {
+                bytes = 32;
+            }
+            let loc_id = self.alloc_loc();
+            self.locals.append_bytes(var r, "    .local .align 16 .b8 __loc_");
+            append_int(var r, var self.locals, loc_id);
+            self.locals.append_bytes(var r, "[");
+            append_int(var r, var self.locals, if bytes > 0 { bytes } else { 16 });
+            self.locals.append_bytes(var r, "];");
+            self.locals.append_byte(var r, 10);
+            self.b_str(var r, "    mov.u64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", __loc_");
+            self.b_int(var r, loc_id);
+            self.b_str(var r, ";\n");
+            if svt.kind == ValKind::View {
+                self.b_str(var r, "    st.local.u64 [");
+                self.b_rd(var r, dst);
+                self.b_str(var r, "], ");
+                self.b_rd(var r, src_reg);
+                self.b_str(var r, ";\n    st.local.u64 [");
+                self.b_rd(var r, dst);
+                self.b_str(var r, " + 8], ");
+                self.b_rd(var r, src_reg + 1);
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            if svt.kind == ValKind::Array {
+                let src_sp = self.space_of(src.name);
+                self.emit_mem_copy(var r, 1, dst, src_sp, src_reg, bytes);
+                return null;
+            }
+            if svt.kind == ValKind::Mat16F32 {
+                var k: i64 = 0;
+                while k < 8 {
+                    self.b_str(var r, "    st.local.f32 [");
+                    self.b_rd(var r, dst);
+                    if k > 0 {
+                        self.b_str(var r, " + ");
+                        self.b_int(var r, k * 4);
+                    }
+                    self.b_str(var r, "], ");
+                    self.b_f(var r, src_reg + k);
+                    self.b_str(var r, ";\n");
+                    k = k + 1;
+                }
+                return null;
+            }
+            if svt.kind == ValKind::Mat16F16 {
+                let cnt: i64 = if self.mat_role_of(src.name) == 3 { 8 } else { 4 };
+                var k: i64 = 0;
+                while k < cnt {
+                    self.b_str(var r, "    st.local.u32 [");
+                    self.b_rd(var r, dst);
+                    if k > 0 {
+                        self.b_str(var r, " + ");
+                        self.b_int(var r, k * 4);
+                    }
+                    self.b_str(var r, "], ");
+                    self.b_r(var r, src_reg + k);
+                    self.b_str(var r, ";\n");
+                    k = k + 1;
+                }
+                return null;
+            }
+            self.emit_store_scalar(var r, 1, svt.elem, dst, src_reg);
+            return null;
+        },
+        RefLoad => {
+            let ptr_arg = node.args.get_or_panic(0);
+            let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "ref load of type `", node.result.type_name
+            );
+            let ptr_reg = self.reg_of(ptr_arg.name);
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            if rvt.kind == ValKind::View {
+                self.b_str(var r, "    ld.local.u64 ");
+                self.b_rd(var r, dst);
+                self.b_str(var r, ", [");
+                self.b_rd(var r, ptr_reg);
+                self.b_str(var r, "];\n    ld.local.u64 ");
+                self.b_rd(var r, dst + 1);
+                self.b_str(var r, ", [");
+                self.b_rd(var r, ptr_reg);
+                self.b_str(var r, " + 8];\n");
+                return null;
+            }
+            if rvt.kind == ValKind::Array {
+                let bytes = rvt.count * scalar_bytes(rvt.elem);
+                let loc_id = self.alloc_loc();
+                self.locals.append_bytes(var r, "    .local .align 16 .b8 __loc_");
+                append_int(var r, var self.locals, loc_id);
+                self.locals.append_bytes(var r, "[");
+                append_int(var r, var self.locals, if bytes > 0 { bytes } else { 16 });
+                self.locals.append_bytes(var r, "];");
+            self.locals.append_byte(var r, 10);
+                self.b_str(var r, "    mov.u64 ");
+                self.b_rd(var r, dst);
+                self.b_str(var r, ", __loc_");
+                self.b_int(var r, loc_id);
+                self.b_str(var r, ";\n");
+                let ptr_sp = self.space_of(ptr_arg.name);
+                self.emit_mem_copy(var r, 1, dst, ptr_sp, ptr_reg, bytes);
+                return null;
+            }
+            if rvt.kind == ValKind::Mat16F32 {
+                var k: i64 = 0;
+                while k < 8 {
+                    self.b_str(var r, "    ld.local.f32 ");
+                    self.b_f(var r, dst + k);
+                    self.b_str(var r, ", [");
+                    self.b_rd(var r, ptr_reg);
+                    if k > 0 {
+                        self.b_str(var r, " + ");
+                        self.b_int(var r, k * 4);
+                    }
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+                return null;
+            }
+            if rvt.kind == ValKind::Mat16F16 {
+                let cnt: i64 = if self.mat_role_of(result) == 3 { 8 } else { 4 };
+                var k: i64 = 0;
+                while k < cnt {
+                    self.b_str(var r, "    ld.local.u32 ");
+                    self.b_r(var r, dst + k);
+                    self.b_str(var r, ", [");
+                    self.b_rd(var r, ptr_reg);
+                    if k > 0 {
+                        self.b_str(var r, " + ");
+                        self.b_int(var r, k * 4);
+                    }
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+                return null;
+            }
+            let ptr_sp = self.space_of(ptr_arg.name);
+            self.emit_load_scalar(var r, ptr_sp, rvt.elem, ptr_reg, dst);
+            return null;
+        },
+        RefStore => {
+            let ptr_arg = node.args.get_or_panic(0);
+            let val_arg = node.args.get_or_panic(1);
+            let svt = val_type_named(module, val_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "ref store of type `", val_arg.type_name
+            );
+            let ptr_reg = self.reg_of(ptr_arg.name);
+            let val_reg = self.reg_of(val_arg.name);
+            if svt.kind == ValKind::View {
+                self.b_str(var r, "    st.local.u64 [");
+                self.b_rd(var r, ptr_reg);
+                self.b_str(var r, "], ");
+                self.b_rd(var r, val_reg);
+                self.b_str(var r, ";\n    st.local.u64 [");
+                self.b_rd(var r, ptr_reg);
+                self.b_str(var r, " + 8], ");
+                self.b_rd(var r, val_reg + 1);
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            if svt.kind == ValKind::Array {
+                let bytes = svt.count * scalar_bytes(svt.elem);
+                let dst_sp = self.space_of(ptr_arg.name);
+                let src_sp = self.space_of(val_arg.name);
+                self.emit_mem_copy(var r, dst_sp, ptr_reg, src_sp, val_reg, bytes);
+                return null;
+            }
+            if svt.kind == ValKind::Mat16F32 {
+                var k: i64 = 0;
+                while k < 8 {
+                    self.b_str(var r, "    st.local.f32 [");
+                    self.b_rd(var r, ptr_reg);
+                    if k > 0 {
+                        self.b_str(var r, " + ");
+                        self.b_int(var r, k * 4);
+                    }
+                    self.b_str(var r, "], ");
+                    self.b_f(var r, val_reg + k);
+                    self.b_str(var r, ";\n");
+                    k = k + 1;
+                }
+                return null;
+            }
+            if svt.kind == ValKind::Mat16F16 {
+                let cnt: i64 = if self.mat_role_of(val_arg.name) == 3 { 8 } else { 4 };
+                var k: i64 = 0;
+                while k < cnt {
+                    self.b_str(var r, "    st.local.u32 [");
+                    self.b_rd(var r, ptr_reg);
+                    if k > 0 {
+                        self.b_str(var r, " + ");
+                        self.b_int(var r, k * 4);
+                    }
+                    self.b_str(var r, "], ");
+                    self.b_r(var r, val_reg + k);
+                    self.b_str(var r, ";\n");
+                    k = k + 1;
+                }
+                return null;
+            }
+            let ptr_sp = self.space_of(ptr_arg.name);
+            self.emit_store_scalar(var r, ptr_sp, svt.elem, ptr_reg, val_reg);
+            return null;
+        },
+        BufferAddr => {
+            let base_arg = node.args.get_or_panic(0);
+            let idx_arg = node.args.get_or_panic(1);
+            let bvt = val_type_named(module, base_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "buffer addr of type `", base_arg.type_name
+            );
+            let base_reg = self.reg_of(base_arg.name);
+            let idx_reg = self.reg_of(idx_arg.name);
+            let addr = self.emit_elem_addr(var r, base_reg, idx_reg, scalar_bytes(bvt.elem));
+            let _ = self.val_regs.put(var r, ir::name_id(result), addr);
+            return null;
+        },
+        BufferAsBytes => {
+            let slot_arg = node.args.get_or_panic(0);
+            let svt = val_type_named(module, slot_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "buffer view of type `", slot_arg.type_name
+            );
+            let rvt = val_type_named(module, node.result.type_name) orelse ValType { kind: ValKind::View, elem: svt.elem, count: 0 };
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            let slot_reg = self.reg_of(slot_arg.name);
+            self.b_str(var r, "    mov.b64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, slot_reg);
+            self.b_str(var r, ";\n    mov.u64 ");
+            self.b_rd(var r, dst + 1);
+            self.b_str(var r, ", ");
+            self.b_int(var r, svt.count);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        SliceSlice => {
+            let view_arg = node.args.get_or_panic(0);
+            let lo_reg = self.reg_of(node.args.get_or_panic(1).name);
+            let hi_reg = self.reg_of(node.args.get_or_panic(2).name);
+            let vvt = val_type_named(module, view_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "slice of type `", view_arg.type_name
+            );
+            let dst = self.ensure_val_reg(var r, result, vvt);
+            let view_reg = self.reg_of(view_arg.name);
+            let new_ptr = self.emit_elem_addr(var r, view_reg, lo_reg, scalar_bytes(vvt.elem));
+            self.b_str(var r, "    mov.b64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, new_ptr);
+            self.b_str(var r, ";\n    sub.s64 ");
+            self.b_rd(var r, dst + 1);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, hi_reg);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, lo_reg);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        SliceLen => {
+            let view_arg = node.args.get_or_panic(0);
+            let rvt = ValType { kind: ValKind::I64, elem: msl::Scalar::I64, count: 0 };
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            let view_len_reg = self.reg_of(view_arg.name) + 1;
+            self.b_str(var r, "    mov.b64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, view_len_reg);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        SliceIndex => {
+            let view_arg = node.args.get_or_panic(0);
+            let idx_reg = self.reg_of(node.args.get_or_panic(1).name);
+            let vvt = val_type_named(module, view_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "slice index of type `", view_arg.type_name
+            );
+            let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "slice index result `", node.result.type_name
+            );
+            let view_reg = self.reg_of(view_arg.name);
+            let view_sp = self.space_of(view_arg.name);
+            let addr = self.emit_elem_addr(var r, view_reg, idx_reg, scalar_bytes(vvt.elem));
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            self.emit_load_scalar(var r, view_sp, vvt.elem, addr, dst);
+            return null;
+        },
+        SliceStore => {
+            let view_arg = node.args.get_or_panic(0);
+            let idx_reg = self.reg_of(node.args.get_or_panic(1).name);
+            let val_reg = self.reg_of(node.args.get_or_panic(2).name);
+            let vvt = val_type_named(module, view_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "slice store of type `", view_arg.type_name
+            );
+            let view_reg = self.reg_of(view_arg.name);
+            let view_sp = self.space_of(view_arg.name);
+            let addr = self.emit_elem_addr(var r, view_reg, idx_reg, scalar_bytes(vvt.elem));
+            self.emit_store_scalar(var r, view_sp, vvt.elem, addr, val_reg);
+            return null;
+        },
+        GpuLoadPacked => {
+            let src = node.args.get_or_panic(0);
+            let off_reg = self.reg_of(node.args.get_or_panic(1).name);
+            let svt = val_type_named(module, src.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "packed load from `", src.type_name
+            );
+            let dvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "packed load to `", node.result.type_name
+            );
+            let src_reg = self.reg_of(src.name);
+            let src_sp = self.space_of(src.name);
+            let addr = self.emit_elem_addr(var r, src_reg, off_reg, scalar_bytes(svt.elem));
+            let dst = self.ensure_val_reg(var r, result, dvt);
+            self.emit_load_scalar(var r, src_sp, dvt.elem, addr, dst);
+            return null;
+        },
+        GpuStorePacked => {
+            let dst_arg = node.args.get_or_panic(0);
+            let off_reg = self.reg_of(node.args.get_or_panic(1).name);
+            let val_arg = node.args.get_or_panic(2);
+            let dvt = val_type_named(module, dst_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "packed store to `", dst_arg.type_name
+            );
+            let vvt = val_type_named(module, val_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "packed store val `", val_arg.type_name
+            );
+            let dst_reg = self.reg_of(dst_arg.name);
+            let dst_sp = self.space_of(dst_arg.name);
+            let val_reg = self.reg_of(val_arg.name);
+            let addr = self.emit_elem_addr(var r, dst_reg, off_reg, scalar_bytes(dvt.elem));
+            self.emit_store_scalar(var r, dst_sp, vvt.elem, addr, val_reg);
+            return null;
+        },
+        Id => {
+            let src = node.args.get_or_panic(0);
+            let svt = val_type_named(module, src.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "copy of type `", src.type_name
+            );
+            if svt.kind == ValKind::Array {
+                let bytes = svt.count * scalar_bytes(svt.elem);
+                let dst = self.ensure_val_reg(var r, result, svt);
+                let loc_id = self.alloc_loc();
+                self.locals.append_bytes(var r, "    .local .align 16 .b8 __loc_");
+                append_int(var r, var self.locals, loc_id);
+                self.locals.append_bytes(var r, "[");
+                append_int(var r, var self.locals, if bytes > 0 { bytes } else { 16 });
+                self.locals.append_bytes(var r, "];");
+            self.locals.append_byte(var r, 10);
+                self.b_str(var r, "    mov.u64 ");
+                self.b_rd(var r, dst);
+                self.b_str(var r, ", __loc_");
+                self.b_int(var r, loc_id);
+                self.b_str(var r, ";\n");
+                let src_sp = self.space_of(src.name);
+                let src_reg = self.reg_of(src.name);
+                self.emit_mem_copy(var r, 1, dst, src_sp, src_reg, bytes);
+                return null;
+            }
+            let dst = self.ensure_val_reg(var r, result, svt);
+            let src_reg = self.reg_of(src.name);
+            let dst_mr = self.mat_role_of(result);
+            let src_mr = self.mat_role_of(src.name);
+            self.emit_mov_val(var r, svt, dst, src_reg, dst_mr, src_mr);
+            return null;
+        },
+        GpuBarrier => {
+            self.b_str(var r, "    bar.sync 0;\n");
+            return null;
+        },
+        GpuIndex => {
+            let rvt = ValType { kind: ValKind::I64, elem: msl::Scalar::I64, count: 0 };
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            let t = self.alloc_r();
+            if module.names.is(node.immediate, "thread") or module.names.is(node.immediate, "thread_x") {
+                let a = self.alloc_r();
+                let b = self.alloc_r();
+                let c = self.alloc_r();
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, a);
+                self.b_str(var r, ", %ctaid.x;\n    mov.u32 ");
+                self.b_r(var r, b);
+                self.b_str(var r, ", %ntid.x;\n    mov.u32 ");
+                self.b_r(var r, c);
+                self.b_str(var r, ", %tid.x;\n    mad.lo.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b);
+                self.b_str(var r, ", ");
+                self.b_r(var r, c);
+                self.b_str(var r, ";\n");
+            } else if module.names.is(node.immediate, "thread_y") {
+                let a = self.alloc_r();
+                let b = self.alloc_r();
+                let c = self.alloc_r();
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, a);
+                self.b_str(var r, ", %ctaid.y;\n    mov.u32 ");
+                self.b_r(var r, b);
+                self.b_str(var r, ", %ntid.y;\n    mov.u32 ");
+                self.b_r(var r, c);
+                self.b_str(var r, ", %tid.y;\n    mad.lo.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b);
+                self.b_str(var r, ", ");
+                self.b_r(var r, c);
+                self.b_str(var r, ";\n");
+            } else if module.names.is(node.immediate, "thread_z") {
+                let a = self.alloc_r();
+                let b = self.alloc_r();
+                let c = self.alloc_r();
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, a);
+                self.b_str(var r, ", %ctaid.z;\n    mov.u32 ");
+                self.b_r(var r, b);
+                self.b_str(var r, ", %ntid.z;\n    mov.u32 ");
+                self.b_r(var r, c);
+                self.b_str(var r, ", %tid.z;\n    mad.lo.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b);
+                self.b_str(var r, ", ");
+                self.b_r(var r, c);
+                self.b_str(var r, ";\n");
+            } else if module.names.is(node.immediate, "group") or module.names.is(node.immediate, "group_x") {
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", %ctaid.x;\n");
+            } else if module.names.is(node.immediate, "group_y") {
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", %ctaid.y;\n");
+            } else if module.names.is(node.immediate, "group_z") {
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", %ctaid.z;\n");
+            } else if module.names.is(node.immediate, "local_x") {
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", %tid.x;\n");
+            } else if module.names.is(node.immediate, "local_y") {
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", %tid.y;\n");
+            } else if module.names.is(node.immediate, "local_z") {
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", %tid.z;\n");
+            } else if module.names.is(node.immediate, "lane") {
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", %laneid;\n");
+            } else if module.names.is(node.immediate, "local") or module.names.is(node.immediate, "simdgroup") {
+                let tz = self.alloc_r();
+                let ny = self.alloc_r();
+                let ty = self.alloc_r();
+                let nx = self.alloc_r();
+                let tx = self.alloc_r();
+                self.b_str(var r, "    mov.u32 ");
+                self.b_r(var r, tz);
+                self.b_str(var r, ", %tid.z;\n    mov.u32 ");
+                self.b_r(var r, ny);
+                self.b_str(var r, ", %ntid.y;\n    mov.u32 ");
+                self.b_r(var r, ty);
+                self.b_str(var r, ", %tid.y;\n    mad.lo.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", ");
+                self.b_r(var r, tz);
+                self.b_str(var r, ", ");
+                self.b_r(var r, ny);
+                self.b_str(var r, ", ");
+                self.b_r(var r, ty);
+                self.b_str(var r, ";\n    mov.u32 ");
+                self.b_r(var r, nx);
+                self.b_str(var r, ", %ntid.x;\n    mov.u32 ");
+                self.b_r(var r, tx);
+                self.b_str(var r, ", %tid.x;\n    mad.lo.u32 ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", ");
+                self.b_r(var r, t);
+                self.b_str(var r, ", ");
+                self.b_r(var r, nx);
+                self.b_str(var r, ", ");
+                self.b_r(var r, tx);
+                self.b_str(var r, ";\n");
+                if module.names.is(node.immediate, "simdgroup") {
+                    self.b_str(var r, "    shr.u32 ");
+                    self.b_r(var r, t);
+                    self.b_str(var r, ", ");
+                    self.b_r(var r, t);
+                    self.b_str(var r, ", 5;\n");
+                }
+            }
+            self.b_str(var r, "    cvt.u64.u32 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, t);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        GpuShuffleXor => {
+            let dst = self.ensure_val_reg(var r, result, ValType { kind: ValKind::F32, elem: msl::Scalar::F32, count: 0 });
+            let src_f = self.reg_of(node.args.get_or_panic(0).name);
+            let mask_rd = self.reg_of(node.args.get_or_panic(1).name);
+            let b_in = self.alloc_r();
+            let b_out = self.alloc_r();
+            let m32 = self.alloc_r();
+            self.b_str(var r, "    mov.b32 ");
+            self.b_r(var r, b_in);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src_f);
+            self.b_str(var r, ";\n    cvt.u32.u64 ");
+            self.b_r(var r, m32);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, mask_rd);
+            self.b_str(var r, ";\n    shfl.sync.bfly.b32 ");
+            self.b_r(var r, b_out);
+            self.b_str(var r, ", ");
+            self.b_r(var r, b_in);
+            self.b_str(var r, ", ");
+            self.b_r(var r, m32);
+            self.b_str(var r, ", 31, 0xffffffff;\n    mov.b32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, b_out);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        GpuShuffle => {
+            let dst = self.ensure_val_reg(var r, result, ValType { kind: ValKind::F32, elem: msl::Scalar::F32, count: 0 });
+            let src_f = self.reg_of(node.args.get_or_panic(0).name);
+            let lane_rd = self.reg_of(node.args.get_or_panic(1).name);
+            let b_in = self.alloc_r();
+            let b_out = self.alloc_r();
+            let l32 = self.alloc_r();
+            self.b_str(var r, "    mov.b32 ");
+            self.b_r(var r, b_in);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src_f);
+            self.b_str(var r, ";\n    cvt.u32.u64 ");
+            self.b_r(var r, l32);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, lane_rd);
+            self.b_str(var r, ";\n    shfl.sync.idx.b32 ");
+            self.b_r(var r, b_out);
+            self.b_str(var r, ", ");
+            self.b_r(var r, b_in);
+            self.b_str(var r, ", ");
+            self.b_r(var r, l32);
+            self.b_str(var r, ", 31, 0xffffffff;\n    mov.b32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, b_out);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        GpuSimdSum => {
+            let dst = self.ensure_val_reg(var r, result, ValType { kind: ValKind::F32, elem: msl::Scalar::F32, count: 0 });
+            let src_f = self.reg_of(node.args.get_or_panic(0).name);
+            let b0 = self.alloc_r();
+            let b1 = self.alloc_r();
+            let tf = self.alloc_f();
+            self.b_str(var r, "    mov.f32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src_f);
+            self.b_str(var r, ";\n");
+            var mask: i64 = 16;
+            while mask >= 1 {
+                self.b_str(var r, "    mov.b32 ");
+                self.b_r(var r, b0);
+                self.b_str(var r, ", ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ";\n    shfl.sync.bfly.b32 ");
+                self.b_r(var r, b1);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b0);
+                self.b_str(var r, ", ");
+                self.b_int(var r, mask);
+                self.b_str(var r, ", 31, 0xffffffff;\n    mov.b32 ");
+                self.b_f(var r, tf);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b1);
+                self.b_str(var r, ";\n    add.f32 ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_f(var r, tf);
+                self.b_str(var r, ";\n");
+                mask = mask / 2;
+            }
+            return null;
+        },
+        GpuSimdMax => {
+            let dst = self.ensure_val_reg(var r, result, ValType { kind: ValKind::F32, elem: msl::Scalar::F32, count: 0 });
+            let src_f = self.reg_of(node.args.get_or_panic(0).name);
+            let b0 = self.alloc_r();
+            let b1 = self.alloc_r();
+            let tf = self.alloc_f();
+            self.b_str(var r, "    mov.f32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src_f);
+            self.b_str(var r, ";\n");
+            var mask: i64 = 16;
+            while mask >= 1 {
+                self.b_str(var r, "    mov.b32 ");
+                self.b_r(var r, b0);
+                self.b_str(var r, ", ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ";\n    shfl.sync.bfly.b32 ");
+                self.b_r(var r, b1);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b0);
+                self.b_str(var r, ", ");
+                self.b_int(var r, mask);
+                self.b_str(var r, ", 31, 0xffffffff;\n    mov.b32 ");
+                self.b_f(var r, tf);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b1);
+                self.b_str(var r, ";\n    max.f32 ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_f(var r, tf);
+                self.b_str(var r, ";\n");
+                mask = mask / 2;
+            }
+            return null;
+        },
+        GpuSimdMatrixZeroF32 => {
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "matrix zero of type `", node.result.type_name
+            );
+            let dst = self.ensure_val_reg(var r, result, vt);
+            var k: i64 = 0;
+            while k < 8 {
+                if vt.kind == ValKind::Mat16I32 {
+                    self.b_str(var r, "    mov.u32 ");
+                    self.b_r(var r, dst + k);
+                    self.b_str(var r, ", 0;\n");
+                } else {
+                    self.b_str(var r, "    mov.f32 ");
+                    self.b_f(var r, dst + k);
+                    self.b_str(var r, ", 0f00000000;\n");
+                }
+                k = k + 1;
+            }
+            return null;
+        },
+        GpuSimdMatrixLoadF16 => {
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "matrix load of type `", node.result.type_name
+            );
+            let src = node.args.get_or_panic(0);
+            let off_rd = self.reg_of(node.args.get_or_panic(1).name);
+            let stride_rd = self.reg_of(node.args.get_or_panic(2).name);
+            let tr_arg = node.args.get_or_panic(3);
+            let elem_bytes: i64 = if module.names.is(src.type_name, "[]i32") { 4 } else if vt.kind == ValKind::Mat16I8 { 1 } else { 2 };
+            let src_reg = self.reg_of(src.name);
+            let base = self.emit_elem_addr(var r, src_reg, off_rd, elem_bytes);
+            let row_bytes = self.alloc_rd();
+            self.b_str(var r, "    mul.lo.u64 ");
+            self.b_rd(var r, row_bytes);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, stride_rd);
+            self.b_str(var r, ", ");
+            self.b_int(var r, elem_bytes);
+            self.b_str(var r, ";\n");
+            let dst = self.ensure_val_reg(var r, result, vt);
+            let mr = self.mat_role_of(result);
+            let sp = self.space_of(src.name);
+            if self.bool_lits.get(ir::name_id(tr_arg.name)) |tr| {
+                if mr == 3 {
+                    self.emit_mat16_load_role(var r, base, row_bytes, sp, tr, false, dst);
+                    self.emit_mat16_load_role(var r, base, row_bytes, sp, tr, true, dst + 4);
+                } else {
+                    self.emit_mat16_load_role(var r, base, row_bytes, sp, tr, mr == 2, dst);
+                }
+                return null;
+            }
+            let tr_p = self.reg_of(tr_arg.name);
+            let l_t = self.alloc_lbl();
+            let l_end = self.alloc_lbl();
+            self.b_str(var r, "    @");
+            self.b_p(var r, tr_p);
+            self.b_str(var r, " bra $L_mt");
+            self.b_int(var r, l_t);
+            self.b_str(var r, ";\n");
+            if mr == 3 {
+                self.emit_mat16_load_role(var r, base, row_bytes, sp, false, false, dst);
+                self.emit_mat16_load_role(var r, base, row_bytes, sp, false, true, dst + 4);
+            } else {
+                self.emit_mat16_load_role(var r, base, row_bytes, sp, false, mr == 2, dst);
+            }
+            self.b_str(var r, "    bra $L_me");
+            self.b_int(var r, l_end);
+            self.b_str(var r, ";\n$L_mt");
+            self.b_int(var r, l_t);
+            self.b_str(var r, ":\n");
+            if mr == 3 {
+                self.emit_mat16_load_role(var r, base, row_bytes, sp, true, false, dst);
+                self.emit_mat16_load_role(var r, base, row_bytes, sp, true, true, dst + 4);
+            } else {
+                self.emit_mat16_load_role(var r, base, row_bytes, sp, true, mr == 2, dst);
+            }
+            self.b_str(var r, "$L_me");
+            self.b_int(var r, l_end);
+            self.b_str(var r, ":\n");
+            return null;
+        },
+        GpuSimdMatrixMmaF16 => {
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "matrix mma of type `", node.result.type_name
+            );
+            let acc_reg = self.reg_of(node.args.get_or_panic(0).name);
+            let a_arg = node.args.get_or_panic(1);
+            let b_arg = node.args.get_or_panic(2);
+            let a_reg = self.reg_of(a_arg.name);
+            let b_base = self.reg_of(b_arg.name);
+            let b_reg = if self.mat_role_of(b_arg.name) == 3 { b_base + 4 } else { b_base };
+            let dst = self.ensure_val_reg(var r, result, vt);
+            if vt.kind == ValKind::Mat16I32 {
+                self.b_str(var r, "    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {");
+                self.b_r(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_r(var r, dst + 1);
+                self.b_str(var r, ", ");
+                self.b_r(var r, dst + 2);
+                self.b_str(var r, ", ");
+                self.b_r(var r, dst + 3);
+                self.b_str(var r, "}, {");
+                self.b_r(var r, a_reg);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a_reg + 1);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a_reg + 2);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a_reg + 3);
+                self.b_str(var r, "}, {");
+                self.b_r(var r, b_reg);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b_reg + 1);
+                self.b_str(var r, "}, {");
+                self.b_r(var r, acc_reg);
+                self.b_str(var r, ", ");
+                self.b_r(var r, acc_reg + 1);
+                self.b_str(var r, ", ");
+                self.b_r(var r, acc_reg + 2);
+                self.b_str(var r, ", ");
+                self.b_r(var r, acc_reg + 3);
+                self.b_str(var r, "};\n    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {");
+                self.b_r(var r, dst + 4);
+                self.b_str(var r, ", ");
+                self.b_r(var r, dst + 5);
+                self.b_str(var r, ", ");
+                self.b_r(var r, dst + 6);
+                self.b_str(var r, ", ");
+                self.b_r(var r, dst + 7);
+                self.b_str(var r, "}, {");
+                self.b_r(var r, a_reg);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a_reg + 1);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a_reg + 2);
+                self.b_str(var r, ", ");
+                self.b_r(var r, a_reg + 3);
+                self.b_str(var r, "}, {");
+                self.b_r(var r, b_reg + 2);
+                self.b_str(var r, ", ");
+                self.b_r(var r, b_reg + 3);
+                self.b_str(var r, "}, {");
+                self.b_r(var r, acc_reg + 4);
+                self.b_str(var r, ", ");
+                self.b_r(var r, acc_reg + 5);
+                self.b_str(var r, ", ");
+                self.b_r(var r, acc_reg + 6);
+                self.b_str(var r, ", ");
+                self.b_r(var r, acc_reg + 7);
+                self.b_str(var r, "};\n");
+                return null;
+            }
+            self.b_str(var r, "    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_f(var r, dst + 1);
+            self.b_str(var r, ", ");
+            self.b_f(var r, dst + 2);
+            self.b_str(var r, ", ");
+            self.b_f(var r, dst + 3);
+            self.b_str(var r, "}, {");
+            self.b_r(var r, a_reg);
+            self.b_str(var r, ", ");
+            self.b_r(var r, a_reg + 1);
+            self.b_str(var r, ", ");
+            self.b_r(var r, a_reg + 2);
+            self.b_str(var r, ", ");
+            self.b_r(var r, a_reg + 3);
+            self.b_str(var r, "}, {");
+            self.b_r(var r, b_reg);
+            self.b_str(var r, ", ");
+            self.b_r(var r, b_reg + 1);
+            self.b_str(var r, "}, {");
+            self.b_f(var r, acc_reg);
+            self.b_str(var r, ", ");
+            self.b_f(var r, acc_reg + 1);
+            self.b_str(var r, ", ");
+            self.b_f(var r, acc_reg + 2);
+            self.b_str(var r, ", ");
+            self.b_f(var r, acc_reg + 3);
+            self.b_str(var r, "};\n    mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {");
+            self.b_f(var r, dst + 4);
+            self.b_str(var r, ", ");
+            self.b_f(var r, dst + 5);
+            self.b_str(var r, ", ");
+            self.b_f(var r, dst + 6);
+            self.b_str(var r, ", ");
+            self.b_f(var r, dst + 7);
+            self.b_str(var r, "}, {");
+            self.b_r(var r, a_reg);
+            self.b_str(var r, ", ");
+            self.b_r(var r, a_reg + 1);
+            self.b_str(var r, ", ");
+            self.b_r(var r, a_reg + 2);
+            self.b_str(var r, ", ");
+            self.b_r(var r, a_reg + 3);
+            self.b_str(var r, "}, {");
+            self.b_r(var r, b_reg + 2);
+            self.b_str(var r, ", ");
+            self.b_r(var r, b_reg + 3);
+            self.b_str(var r, "}, {");
+            self.b_f(var r, acc_reg + 4);
+            self.b_str(var r, ", ");
+            self.b_f(var r, acc_reg + 5);
+            self.b_str(var r, ", ");
+            self.b_f(var r, acc_reg + 6);
+            self.b_str(var r, ", ");
+            self.b_f(var r, acc_reg + 7);
+            self.b_str(var r, "};\n");
+            return null;
+        },
+        GpuSimdMatrixStoreF32 => {
+            let acc_arg = node.args.get_or_panic(0);
+            let acc_vt = val_type_named(module, acc_arg.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "matrix store of type `", acc_arg.type_name
+            );
+            let is_i32_mat = acc_vt.kind == ValKind::Mat16I32;
+            let acc_reg = self.reg_of(acc_arg.name);
+            let dst_arg = node.args.get_or_panic(1);
+            let off_rd = self.reg_of(node.args.get_or_panic(2).name);
+            let stride_rd = self.reg_of(node.args.get_or_panic(3).name);
+            let sp = ptx_space_name(self.space_of(dst_arg.name));
+            let dst_reg = self.reg_of(dst_arg.name);
+            let base = self.emit_elem_addr(var r, dst_reg, off_rd, 4);
+            let row_bytes = self.alloc_rd();
+            let lane = self.alloc_r();
+            let gid = self.alloc_r();
+            let tid = self.alloc_r();
+            let gid64 = self.alloc_rd();
+            let gid8_64 = self.alloc_rd();
+            let col_off = self.alloc_rd();
+            let a0 = self.alloc_rd();
+            let a1 = self.alloc_rd();
+            self.b_str(var r, "    shl.b64 ");
+            self.b_rd(var r, row_bytes);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, stride_rd);
+            self.b_str(var r, ", 2;\n    mov.u32 ");
+            self.b_r(var r, lane);
+            self.b_str(var r, ", %laneid;\n    shr.u32 ");
+            self.b_r(var r, gid);
+            self.b_str(var r, ", ");
+            self.b_r(var r, lane);
+            self.b_str(var r, ", 2;\n    and.b32 ");
+            self.b_r(var r, tid);
+            self.b_str(var r, ", ");
+            self.b_r(var r, lane);
+            self.b_str(var r, ", 3;\n    cvt.u64.u32 ");
+            self.b_rd(var r, gid64);
+            self.b_str(var r, ", ");
+            self.b_r(var r, gid);
+            self.b_str(var r, ";\n    add.u64 ");
+            self.b_rd(var r, gid8_64);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, gid64);
+            self.b_str(var r, ", 8;\n    cvt.u64.u32 ");
+            self.b_rd(var r, col_off);
+            self.b_str(var r, ", ");
+            self.b_r(var r, tid);
+            self.b_str(var r, ";\n    shl.b64 ");
+            self.b_rd(var r, col_off);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, col_off);
+            self.b_str(var r, ", 3;\n    mad.lo.u64 ");
+            self.b_rd(var r, a0);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, gid64);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, row_bytes);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, base);
+            self.b_str(var r, ";\n    add.u64 ");
+            self.b_rd(var r, a0);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, a0);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, col_off);
+            self.b_str(var r, ";\n    mad.lo.u64 ");
+            self.b_rd(var r, a1);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, gid8_64);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, row_bytes);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, base);
+            self.b_str(var r, ";\n    add.u64 ");
+            self.b_rd(var r, a1);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, a1);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, col_off);
+            self.b_str(var r, ";\n");
+
+            if is_i32_mat {
+                self.b_str(var r, "    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a0);
+                self.b_str(var r, "], ");
+                self.b_r(var r, acc_reg);
+                self.b_str(var r, ";\n    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a0);
+                self.b_str(var r, " + 4], ");
+                self.b_r(var r, acc_reg + 1);
+                self.b_str(var r, ";\n    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a1);
+                self.b_str(var r, "], ");
+                self.b_r(var r, acc_reg + 2);
+                self.b_str(var r, ";\n    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a1);
+                self.b_str(var r, " + 4], ");
+                self.b_r(var r, acc_reg + 3);
+                self.b_str(var r, ";\n    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a0);
+                self.b_str(var r, " + 32], ");
+                self.b_r(var r, acc_reg + 4);
+                self.b_str(var r, ";\n    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a0);
+                self.b_str(var r, " + 36], ");
+                self.b_r(var r, acc_reg + 5);
+                self.b_str(var r, ";\n    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a1);
+                self.b_str(var r, " + 32], ");
+                self.b_r(var r, acc_reg + 6);
+                self.b_str(var r, ";\n    st.");
+                self.b_str(var r, sp);
+                self.b_str(var r, ".u32 [");
+                self.b_rd(var r, a1);
+                self.b_str(var r, " + 36], ");
+                self.b_r(var r, acc_reg + 7);
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            self.b_str(var r, "    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a0);
+            self.b_str(var r, "], ");
+            self.b_f(var r, acc_reg);
+            self.b_str(var r, ";\n    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a0);
+            self.b_str(var r, " + 4], ");
+            self.b_f(var r, acc_reg + 1);
+            self.b_str(var r, ";\n    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a1);
+            self.b_str(var r, "], ");
+            self.b_f(var r, acc_reg + 2);
+            self.b_str(var r, ";\n    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a1);
+            self.b_str(var r, " + 4], ");
+            self.b_f(var r, acc_reg + 3);
+            self.b_str(var r, ";\n    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a0);
+            self.b_str(var r, " + 32], ");
+            self.b_f(var r, acc_reg + 4);
+            self.b_str(var r, ";\n    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a0);
+            self.b_str(var r, " + 36], ");
+            self.b_f(var r, acc_reg + 5);
+            self.b_str(var r, ";\n    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a1);
+            self.b_str(var r, " + 32], ");
+            self.b_f(var r, acc_reg + 6);
+            self.b_str(var r, ";\n    st.");
+            self.b_str(var r, sp);
+            self.b_str(var r, ".f32 [");
+            self.b_rd(var r, a1);
+            self.b_str(var r, " + 36], ");
+            self.b_f(var r, acc_reg + 7);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        Call => return self.emit_call(var r, module, node),
+        GpuMath => return self.emit_gpu_math(var r, module, node),
+        FloatBits => {
+            let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "float bits result `", node.result.type_name
+            );
+            let src_f = self.reg_of(node.args.get_or_panic(0).name);
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            if is_ptx_reg_scalar_i64(rvt.kind) {
+                let t32 = self.alloc_r();
+                self.b_str(var r, "    mov.b32 ");
+                self.b_r(var r, t32);
+                self.b_str(var r, ", ");
+                self.b_f(var r, src_f);
+                self.b_str(var r, ";\n    cvt.u64.u32 ");
+                self.b_rd(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_r(var r, t32);
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            self.b_str(var r, "    mov.b32 ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src_f);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        FloatFromBits => {
+            let src = node.args.get_or_panic(0);
+            let svt = val_type_named(module, src.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "float from bits `", src.type_name
+            );
+            let dst = self.ensure_val_reg(var r, result, ValType { kind: ValKind::F32, elem: msl::Scalar::F32, count: 0 });
+            let src_reg = self.reg_of(src.name);
+            if is_ptx_reg_scalar_i64(svt.kind) {
+                let t32 = self.alloc_r();
+                self.b_str(var r, "    cvt.u32.u64 ");
+                self.b_r(var r, t32);
+                self.b_str(var r, ", ");
+                self.b_rd(var r, src_reg);
+                self.b_str(var r, ";\n    mov.b32 ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_r(var r, t32);
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            self.b_str(var r, "    mov.b32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, src_reg);
+            self.b_str(var r, ";\n");
+            return null;
+        },
+        VectorNew => {
+            let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "vector of type `", node.result.type_name
+            );
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            var k: i64 = 0;
+            while k < 4 {
+                let arg_reg = self.reg_of(node.args.get_or_panic(k).name);
+                if rvt.kind == ValKind::F32x4 {
+                    self.b_str(var r, "    mov.f32 ");
+                    self.b_f(var r, dst + k);
+                    self.b_str(var r, ", ");
+                    self.b_f(var r, arg_reg);
+                    self.b_str(var r, ";\n");
+                } else {
+                    self.b_str(var r, "    mov.b32 ");
+                    self.b_r(var r, dst + k);
+                    self.b_str(var r, ", ");
+                    self.b_r(var r, arg_reg);
+                    self.b_str(var r, ";\n");
+                }
+                k = k + 1;
+            }
+            return null;
+        },
+        VectorLane => {
+            let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "vector lane `", node.result.type_name
+            );
+            let lane_text = ir::name_text(module.names, node.immediate);
+            let lane_bytes = lane_text.as_bytes();
+            let lane = parse_int_literal(lane_bytes) orelse return fail_ptx(
+                var r, module, node.span, "invalid vector lane `", node.immediate, "`"
+            );
+            let src_reg = self.reg_of(node.args.get_or_panic(0).name);
+            let dst = self.ensure_val_reg(var r, result, rvt);
+            if rvt.kind == ValKind::F32 {
+                self.b_str(var r, "    mov.f32 ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_f(var r, src_reg + lane);
+                self.b_str(var r, ";\n");
+            } else {
+                self.b_str(var r, "    mov.b32 ");
+                self.b_r(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_r(var r, src_reg + lane);
+                self.b_str(var r, ";\n");
+            }
+            return null;
+        },
+        Cast => return self.emit_cast(var r, module, node),
+        Unary => return self.emit_unary(var r, module, node),
+        Binary => return self.emit_binary(var r, module, node),
+        _ => {
+            var msg = string::from_bytes(var r, "ptx error: unsupported op `");
+            msg.append_bytes(var r, ir::op_spelling(node.op));
+            msg.append_bytes(var r, "`");
+            let bytes = msg.as_bytes();
+            return diagnostic::from_text_in(var r, diagnostic::Severity::Error, node.span, bytes);
+        },
+    }
+}
+
+fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let callee_text = ir::name_text(module.names, node.operand);
+    let callee_bytes = callee_text.as_bytes();
+    let callee = module.function_named(callee_bytes) orelse return fail_ptx(
+        var r, module, node.span, "unresolved helper `", node.operand, "`"
+    );
+    var sig = string::new(var r);
+    var a_idx: i64 = 0;
+    while node.args.get(a_idx) |arg| {
+        a_idx = a_idx + 1;
+        let avt = val_type_named(module, arg.type_name) orelse return unsupported_ptx(
+            var r, module, node.span, "helper arg type `", arg.type_name
+        );
+        if avt.kind == ValKind::View or avt.kind == ValKind::Ptr or avt.kind == ValKind::ViewSlot {
+            sig.append_byte(var r, ptx_space_char(self.space_of(arg.name)));
+        } else if avt.kind == ValKind::Mat16F16 {
+            let mr = self.mat_role_of(arg.name);
+            if mr == 2 {
+                sig.append_byte(var r, 'B');
+            } else {
+                sig.append_byte(var r, 'A');
+            }
+        }
+    }
+    let callee_node = module.function_nodes.at(callee.node);
+    let rvt = val_type_named(module, callee_node.return_type) orelse return unsupported_ptx(
+        var r, module, node.span, "helper return type `", callee_node.return_type
+    );
+    var ret_mr: i64 = 0;
+    if rvt.kind == ValKind::Mat16F16 {
+        ret_mr = self.mat_role_of(node.result.name);
+    }
+    let sig_bytes = sig.as_bytes();
+    let pname = self.request_helper(var r, module, callee, sig_bytes, ret_mr);
+    let pname_bytes = pname.as_bytes();
+
+    self.b_str(var r, "    {\n");
+    var call_args = string::new(var r);
+    var first = true;
+    a_idx = 0;
+    while node.args.get(a_idx) |arg| {
+        let avt = val_type_named(module, arg.type_name) orelse return unsupported_ptx(
+            var r, module, node.span, "helper arg type `", arg.type_name
+        );
+        let reg = self.reg_of(arg.name);
+        if !first {
+            call_args.append_bytes(var r, ", ");
+        }
+        first = false;
+        if avt.kind == ValKind::View {
+            self.b_str(var r, "        .param .u64 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "_ptr;\n        .param .u64 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "_len;\n        st.param.u64 [ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "_ptr], ");
+            self.b_rd(var r, reg);
+            self.b_str(var r, ";\n        st.param.u64 [ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "_len], ");
+            self.b_rd(var r, reg + 1);
+            self.b_str(var r, ";\n");
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+            call_args.append_bytes(var r, "_ptr, ca");
+            append_int(var r, var call_args, a_idx);
+            call_args.append_bytes(var r, "_len");
+        } else if avt.kind == ValKind::Pred {
+            let tmp = self.alloc_r();
+            self.b_str(var r, "        .param .b32 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, ";\n        selp.u32 ");
+            self.b_r(var r, tmp);
+            self.b_str(var r, ", 1, 0, ");
+            self.b_p(var r, reg);
+            self.b_str(var r, ";\n        st.param.b32 [ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "], ");
+            self.b_r(var r, tmp);
+            self.b_str(var r, ";\n");
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+        } else if is_ptx_reg_scalar_i32(avt.kind) {
+            self.b_str(var r, "        .param .b32 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, ";\n        st.param.b32 [ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "], ");
+            self.b_r(var r, reg);
+            self.b_str(var r, ";\n");
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+        } else if is_ptx_reg_scalar_i64(avt.kind) {
+            self.b_str(var r, "        .param .b64 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, ";\n        st.param.b64 [ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "], ");
+            self.b_rd(var r, reg);
+            self.b_str(var r, ";\n");
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+        } else if avt.kind == ValKind::F32 {
+            self.b_str(var r, "        .param .f32 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, ";\n        st.param.f32 [ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "], ");
+            self.b_f(var r, reg);
+            self.b_str(var r, ";\n");
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+        } else if avt.kind == ValKind::F32x4 {
+            self.b_str(var r, "        .param .align 16 .b8 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "[16];\n");
+            var k: i64 = 0;
+            while k < 4 {
+                self.b_str(var r, "        st.param.f32 [ca");
+                self.b_int(var r, a_idx);
+                self.b_str(var r, " + ");
+                self.b_int(var r, k * 4);
+                self.b_str(var r, "], ");
+                self.b_f(var r, reg + k);
+                self.b_str(var r, ";\n");
+                k = k + 1;
+            }
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+        } else if avt.kind == ValKind::U32x4 or avt.kind == ValKind::Mat16F16 {
+            self.b_str(var r, "        .param .align 16 .b8 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "[16];\n");
+            var k: i64 = 0;
+            while k < 4 {
+                self.b_str(var r, "        st.param.b32 [ca");
+                self.b_int(var r, a_idx);
+                self.b_str(var r, " + ");
+                self.b_int(var r, k * 4);
+                self.b_str(var r, "], ");
+                self.b_r(var r, reg + k);
+                self.b_str(var r, ";\n");
+                k = k + 1;
+            }
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+        } else if avt.kind == ValKind::Mat16F32 {
+            self.b_str(var r, "        .param .align 16 .b8 ca");
+            self.b_int(var r, a_idx);
+            self.b_str(var r, "[32];\n");
+            var k: i64 = 0;
+            while k < 8 {
+                self.b_str(var r, "        st.param.f32 [ca");
+                self.b_int(var r, a_idx);
+                self.b_str(var r, " + ");
+                self.b_int(var r, k * 4);
+                self.b_str(var r, "], ");
+                self.b_f(var r, reg + k);
+                self.b_str(var r, ";\n");
+                k = k + 1;
+            }
+            call_args.append_bytes(var r, "ca");
+            append_int(var r, var call_args, a_idx);
+        }
+        a_idx = a_idx + 1;
+    }
+    if !self.unchecked {
+        if !first {
+            call_args.append_bytes(var r, ", ");
+        }
+        let st_reg = self.status_reg;
+        self.b_str(var r, "        .param .u64 ca_st;\n        st.param.u64 [ca_st], ");
+        self.b_rd(var r, st_reg);
+        self.b_str(var r, ";\n");
+        call_args.append_bytes(var r, "ca_st");
+    }
+
+    if rvt.kind != ValKind::Void {
+        if rvt.kind == ValKind::Pred or is_ptx_reg_scalar_i32(rvt.kind) {
+            self.b_str(var r, "        .param .b32 crv;\n");
+        } else if is_ptx_reg_scalar_i64(rvt.kind) {
+            self.b_str(var r, "        .param .b64 crv;\n");
+        } else if rvt.kind == ValKind::F32 {
+            self.b_str(var r, "        .param .f32 crv;\n");
+        } else if rvt.kind == ValKind::F32x4 or rvt.kind == ValKind::U32x4 {
+            self.b_str(var r, "        .param .align 16 .b8 crv[16];\n");
+        } else if rvt.kind == ValKind::Mat16F16 {
+            if ret_mr == 3 {
+                self.b_str(var r, "        .param .align 16 .b8 crv[32];\n");
+            } else {
+                self.b_str(var r, "        .param .align 16 .b8 crv[16];\n");
+            }
+        } else if rvt.kind == ValKind::Mat16F32 {
+            self.b_str(var r, "        .param .align 16 .b8 crv[32];\n");
+        }
+        let call_args_bytes = call_args.as_bytes();
+        self.b_str(var r, "        call.uni (crv), ");
+        self.b_str(var r, pname_bytes);
+        self.b_str(var r, ", (");
+        self.b_str(var r, call_args_bytes);
+        self.b_str(var r, ");\n");
+        if !ir::is_empty(node.result.name) {
+            let dst = self.ensure_val_reg(var r, node.result.name, rvt);
+            if rvt.kind == ValKind::Pred {
+                let tmp = self.alloc_r();
+                self.b_str(var r, "        ld.param.b32 ");
+                self.b_r(var r, tmp);
+                self.b_str(var r, ", [crv];\n        setp.ne.u32 ");
+                self.b_p(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_r(var r, tmp);
+                self.b_str(var r, ", 0;\n");
+            } else if is_ptx_reg_scalar_i32(rvt.kind) {
+                self.b_str(var r, "        ld.param.b32 ");
+                self.b_r(var r, dst);
+                self.b_str(var r, ", [crv];\n");
+            } else if is_ptx_reg_scalar_i64(rvt.kind) {
+                self.b_str(var r, "        ld.param.b64 ");
+                self.b_rd(var r, dst);
+                self.b_str(var r, ", [crv];\n");
+            } else if rvt.kind == ValKind::F32 {
+                self.b_str(var r, "        ld.param.f32 ");
+                self.b_f(var r, dst);
+                self.b_str(var r, ", [crv];\n");
+            } else if rvt.kind == ValKind::F32x4 {
+                var k: i64 = 0;
+                while k < 4 {
+                    self.b_str(var r, "        ld.param.f32 ");
+                    self.b_f(var r, dst + k);
+                    self.b_str(var r, ", [crv + ");
+                    self.b_int(var r, k * 4);
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+            } else if rvt.kind == ValKind::U32x4 {
+                var k: i64 = 0;
+                while k < 4 {
+                    self.b_str(var r, "        ld.param.b32 ");
+                    self.b_r(var r, dst + k);
+                    self.b_str(var r, ", [crv + ");
+                    self.b_int(var r, k * 4);
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+            } else if rvt.kind == ValKind::Mat16F16 {
+                let cnt: i64 = if ret_mr == 3 { 8 } else { 4 };
+                var k: i64 = 0;
+                while k < cnt {
+                    self.b_str(var r, "        ld.param.b32 ");
+                    self.b_r(var r, dst + k);
+                    self.b_str(var r, ", [crv + ");
+                    self.b_int(var r, k * 4);
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+            } else if rvt.kind == ValKind::Mat16F32 {
+                var k: i64 = 0;
+                while k < 8 {
+                    self.b_str(var r, "        ld.param.f32 ");
+                    self.b_f(var r, dst + k);
+                    self.b_str(var r, ", [crv + ");
+                    self.b_int(var r, k * 4);
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+            }
+        }
+    } else {
+        let call_args_bytes = call_args.as_bytes();
+        self.b_str(var r, "        call.uni ");
+        self.b_str(var r, pname_bytes);
+        self.b_str(var r, ", (");
+        self.b_str(var r, call_args_bytes);
+        self.b_str(var r, ");\n");
+    }
+    self.b_str(var r, "    }\n");
+    return null;
+}
+
+fn (var self: Emitter) emit_gpu_math(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let result = node.result.name;
+    let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+        var r, module, node.span, "gpu math result `", node.result.type_name
+    );
+    let dst = self.ensure_val_reg(var r, result, rvt);
+    let name = node.immediate;
+
+    if module.names.is(name, "fma") {
+        let a = self.reg_of(node.args.get_or_panic(0).name);
+        let b = self.reg_of(node.args.get_or_panic(1).name);
+        let c = self.reg_of(node.args.get_or_panic(2).name);
+        self.b_str(var r, "    fma.rn.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ", ");
+        self.b_f(var r, b);
+        self.b_str(var r, ", ");
+        self.b_f(var r, c);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "f32_from_half") {
+        let src = self.reg_of(node.args.get_or_panic(0).name);
+        self.b_str(var r, "    cvt.u16.u32 %h0, ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n    cvt.f32.f16 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", %h0;\n");
+        return null;
+    }
+    if module.names.is(name, "half_from_f32") {
+        let src = self.reg_of(node.args.get_or_panic(0).name);
+        self.b_str(var r, "    cvt.rn.f16.f32 %h0, ");
+        self.b_f(var r, src);
+        self.b_str(var r, ";\n    cvt.u32.u16 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", %h0;\n");
+        return null;
+    }
+    if module.names.is(name, "pack_half2") {
+        let lo = self.reg_of(node.args.get_or_panic(0).name);
+        let hi = self.reg_of(node.args.get_or_panic(1).name);
+        self.b_str(var r, "    cvt.rn.f16x2.f32 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, hi);
+        self.b_str(var r, ", ");
+        self.b_f(var r, lo);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "unpack_half2_lo") or module.names.is(name, "unpack_half2_hi") {
+        let src = self.reg_of(node.args.get_or_panic(0).name);
+        self.b_str(var r, "    mov.b32 {%h0, %h1}, ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n    cvt.f32.f16 ");
+        self.b_f(var r, dst);
+        if module.names.is(name, "unpack_half2_hi") {
+            self.b_str(var r, ", %h1;\n");
+        } else {
+            self.b_str(var r, ", %h0;\n");
+        }
+        return null;
+    }
+    if module.names.is(name, "dp4a_i8") or module.names.is(name, "dp4a_u8") or module.names.is(name, "dp4a_su8") {
+        let a = self.reg_of(node.args.get_or_panic(0).name);
+        let b = self.reg_of(node.args.get_or_panic(1).name);
+        let c = self.reg_of(node.args.get_or_panic(2).name);
+        let suf = if module.names.is(name, "dp4a_u8") { "u32.u32" } else if module.names.is(name, "dp4a_su8") { "s32.u32" } else { "s32.s32" };
+        self.b_str(var r, "    dp4a.");
+        self.b_str(var r, suf);
+        self.b_str(var r, " ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, a);
+        self.b_str(var r, ", ");
+        self.b_r(var r, b);
+        self.b_str(var r, ", ");
+        self.b_r(var r, c);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "fma_half2") {
+        let a = self.reg_of(node.args.get_or_panic(0).name);
+        let b = self.reg_of(node.args.get_or_panic(1).name);
+        let c = self.reg_of(node.args.get_or_panic(2).name);
+        self.b_str(var r, "    fma.rn.f16x2 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, a);
+        self.b_str(var r, ", ");
+        self.b_r(var r, b);
+        self.b_str(var r, ", ");
+        self.b_r(var r, c);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "add_half2") or module.names.is(name, "mul_half2") {
+        let a = self.reg_of(node.args.get_or_panic(0).name);
+        let b = self.reg_of(node.args.get_or_panic(1).name);
+        let op = if module.names.is(name, "mul_half2") { "mul.rn.f16x2 " } else { "add.rn.f16x2 " };
+        self.b_str(var r, "    ");
+        self.b_str(var r, op);
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, a);
+        self.b_str(var r, ", ");
+        self.b_r(var r, b);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "dot_half2") {
+        let a = self.reg_of(node.args.get_or_panic(0).name);
+        let b = self.reg_of(node.args.get_or_panic(1).name);
+        let prod = self.alloc_r();
+        let f0 = self.alloc_f();
+        let f1 = self.alloc_f();
+        self.b_str(var r, "    mul.rn.f16x2 ");
+        self.b_r(var r, prod);
+        self.b_str(var r, ", ");
+        self.b_r(var r, a);
+        self.b_str(var r, ", ");
+        self.b_r(var r, b);
+        self.b_str(var r, ";\n    mov.b32 {%h0, %h1}, ");
+        self.b_r(var r, prod);
+        self.b_str(var r, ";\n    cvt.f32.f16 ");
+        self.b_f(var r, f0);
+        self.b_str(var r, ", %h0;\n    cvt.f32.f16 ");
+        self.b_f(var r, f1);
+        self.b_str(var r, ", %h1;\n    add.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, f0);
+        self.b_str(var r, ", ");
+        self.b_f(var r, f1);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "f32_from_bf16") {
+        let src = self.reg_of(node.args.get_or_panic(0).name);
+        let sh = self.alloc_r();
+        self.b_str(var r, "    shl.b32 ");
+        self.b_r(var r, sh);
+        self.b_str(var r, ", ");
+        self.b_r(var r, src);
+        self.b_str(var r, ", 16;\n    mov.b32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, sh);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "bf16_from_f32") {
+        let src = self.reg_of(node.args.get_or_panic(0).name);
+        self.b_str(var r, "    cvt.rn.bf16.f32 %h0, ");
+        self.b_f(var r, src);
+        self.b_str(var r, ";\n    cvt.u32.u16 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", %h0;\n");
+        return null;
+    }
+    if module.names.is(name, "min") or module.names.is(name, "max") {
+        let a = self.reg_of(node.args.get_or_panic(0).name);
+        let b = self.reg_of(node.args.get_or_panic(1).name);
+        self.b_str(var r, if module.names.is(name, "min") { "    min.f32 " } else { "    max.f32 " });
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ", ");
+        self.b_f(var r, b);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "pow") {
+        let a = self.reg_of(node.args.get_or_panic(0).name);
+        let b = self.reg_of(node.args.get_or_panic(1).name);
+        let t = self.alloc_f();
+        self.b_str(var r, "    lg2.approx.f32 ");
+        self.b_f(var r, t);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n    mul.f32 ");
+        self.b_f(var r, t);
+        self.b_str(var r, ", ");
+        self.b_f(var r, t);
+        self.b_str(var r, ", ");
+        self.b_f(var r, b);
+        self.b_str(var r, ";\n    ex2.approx.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, t);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    let a = self.reg_of(node.args.get_or_panic(0).name);
+    if module.names.is(name, "abs") {
+        self.b_str(var r, "    abs.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "floor") {
+        self.b_str(var r, "    cvt.rmi.f32.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "sin") {
+        self.b_str(var r, "    sin.approx.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "cos") {
+        self.b_str(var r, "    cos.approx.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "tanh") {
+        self.b_str(var r, "    tanh.approx.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "sqrt") {
+        self.b_str(var r, "    sqrt.rn.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "rsqrt") {
+        self.b_str(var r, "    rsqrt.approx.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "exp") {
+        let t = self.alloc_f();
+        self.b_str(var r, "    mul.f32 ");
+        self.b_f(var r, t);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ", 0f3FB8AA3B;\n    ex2.approx.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, t);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(name, "log") {
+        let t = self.alloc_f();
+        self.b_str(var r, "    lg2.approx.f32 ");
+        self.b_f(var r, t);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n    mul.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, t);
+        self.b_str(var r, ", 0f3F317218;\n");
+        return null;
+    }
+    return fail_ptx(var r, module, node.span, "unsupported gpu math `", name, "`");
+}
+
+fn (var self: Emitter) emit_cast(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let src_val = node.args.get_or_panic(0);
+    let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+        var r, module, node.span, "cast target `", node.result.type_name
+    );
+    let dst = self.ensure_val_reg(var r, node.result.name, rvt);
+    if self.wide_consts.get(ir::name_id(src_val.name)) |lit_name| {
+        if rvt.kind == ValKind::F32 {
+            let lit = ir::name_text(module.names, lit_name);
+            let lit_bytes = lit.as_bytes();
+            let parsed = typ::parse_f32_literal(var r, lit_bytes) orelse return fail_ptx(
+                var r, module, node.span, "invalid f64->f32 literal `", lit_name, "`"
+            );
+            let bits = msl::binary32_bits(cast<f32>(parsed));
+            self.b_str(var r, "    mov.f32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            append_f32_hex(var r, var self.body, bits);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+    }
+    let svt = val_type_named(module, src_val.type_name) orelse return unsupported_ptx(
+        var r, module, node.span, "cast source `", src_val.type_name
+    );
+    let src = self.reg_of(src_val.name);
+    if svt.kind == rvt.kind {
+        self.emit_mov_val(var r, rvt, dst, src, 0, 0);
+        return null;
+    }
+    if rvt.kind == ValKind::Pred {
+        if is_ptx_reg_scalar_i64(svt.kind) {
+            self.b_str(var r, "    setp.ne.u64 ");
+            self.b_p(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, src);
+            self.b_str(var r, ", 0;\n");
+        } else {
+            self.b_str(var r, "    setp.ne.u32 ");
+            self.b_p(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, src);
+            self.b_str(var r, ", 0;\n");
+        }
+        return null;
+    }
+    if svt.kind == ValKind::Pred {
+        if rvt.kind == ValKind::F32 {
+            self.b_str(var r, "    selp.f32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", 0f3F800000, 0f00000000, ");
+            self.b_p(var r, src);
+            self.b_str(var r, ";\n");
+        } else if is_ptx_reg_scalar_i64(rvt.kind) {
+            self.b_str(var r, "    selp.u64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", 1, 0, ");
+            self.b_p(var r, src);
+            self.b_str(var r, ";\n");
+        } else {
+            self.b_str(var r, "    selp.u32 ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", 1, 0, ");
+            self.b_p(var r, src);
+            self.b_str(var r, ";\n");
+        }
+        return null;
+    }
+    if svt.kind == ValKind::F32 {
+        let sign = is_signed_scalar(rvt.elem);
+        if is_ptx_reg_scalar_i64(rvt.kind) {
+            self.b_str(var r, if sign { "    cvt.rzi.s64.f32 " } else { "    cvt.rzi.u64.f32 " });
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        self.b_str(var r, if sign { "    cvt.rzi.s32.f32 " } else { "    cvt.rzi.u32.f32 " });
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, src);
+        self.b_str(var r, ";\n");
+        if rvt.kind == ValKind::I8 {
+            self.b_str(var r, "    cvt.s32.s8 ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ";\n");
+        } else if rvt.kind == ValKind::U8 {
+            self.b_str(var r, "    and.b32 ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", 255;\n");
+        } else if rvt.kind == ValKind::I16 {
+            self.b_str(var r, "    cvt.s32.s16 ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ";\n");
+        } else if rvt.kind == ValKind::U16 {
+            self.b_str(var r, "    and.b32 ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, dst);
+            self.b_str(var r, ", 65535;\n");
+        }
+        return null;
+    }
+    if rvt.kind == ValKind::F32 {
+        let sign = is_signed_scalar(svt.elem);
+        if is_ptx_reg_scalar_i64(svt.kind) {
+            self.b_str(var r, if sign { "    cvt.rn.f32.s64 " } else { "    cvt.rn.f32.u64 " });
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, src);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        self.b_str(var r, if sign { "    cvt.rn.f32.s32 " } else { "    cvt.rn.f32.u32 " });
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    let src_wide = is_ptx_reg_scalar_i64(svt.kind);
+    let dst_wide = is_ptx_reg_scalar_i64(rvt.kind);
+    if src_wide and dst_wide {
+        self.b_str(var r, "    mov.b64 ");
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, src);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if !src_wide and dst_wide {
+        let sign = is_signed_scalar(svt.elem);
+        self.b_str(var r, if sign { "    cvt.s64.s32 " } else { "    cvt.u64.u32 " });
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if src_wide and !dst_wide {
+        self.b_str(var r, "    cvt.u32.u64 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, src);
+        self.b_str(var r, ";\n");
+    } else {
+        self.b_str(var r, "    mov.b32 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n");
+    }
+    if rvt.kind == ValKind::I8 {
+        self.b_str(var r, "    cvt.s32.s8 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ";\n");
+    } else if rvt.kind == ValKind::U8 {
+        self.b_str(var r, "    and.b32 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", 255;\n");
+    } else if rvt.kind == ValKind::I16 {
+        self.b_str(var r, "    cvt.s32.s16 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ";\n");
+    } else if rvt.kind == ValKind::U16 {
+        self.b_str(var r, "    and.b32 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", 65535;\n");
+    }
+    return null;
+}
+
+fn (var self: Emitter) emit_unary(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let op_arg = node.args.get_or_panic(0);
+    let vt = val_type_named(module, op_arg.type_name) orelse return unsupported_ptx(
+        var r, module, node.span, "unary type `", op_arg.type_name
+    );
+    let src = self.reg_of(op_arg.name);
+    let dst = self.ensure_val_reg(var r, node.result.name, vt);
+    if module.names.is(node.operand, "-") {
+        if vt.kind == ValKind::F32 {
+            self.b_str(var r, "    neg.f32 ");
+            self.b_f(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        if vt.kind == ValKind::F32x4 {
+            var k: i64 = 0;
+            while k < 4 {
+                self.b_str(var r, "    neg.f32 ");
+                self.b_f(var r, dst + k);
+                self.b_str(var r, ", ");
+                self.b_f(var r, src + k);
+                self.b_str(var r, ";\n");
+                k = k + 1;
+            }
+            return null;
+        }
+        if is_ptx_reg_scalar_i64(vt.kind) {
+            self.b_str(var r, "    neg.s64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, src);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        self.b_str(var r, "    neg.s32 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(node.operand, "!") or module.names.is(node.operand, "~") {
+        if vt.kind == ValKind::Pred {
+            self.b_str(var r, "    not.pred ");
+            self.b_p(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_p(var r, src);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        if vt.kind == ValKind::U32x4 {
+            var k: i64 = 0;
+            while k < 4 {
+                self.b_str(var r, "    not.b32 ");
+                self.b_r(var r, dst + k);
+                self.b_str(var r, ", ");
+                self.b_r(var r, src + k);
+                self.b_str(var r, ";\n");
+                k = k + 1;
+            }
+            return null;
+        }
+        if is_ptx_reg_scalar_i64(vt.kind) {
+            self.b_str(var r, "    not.b64 ");
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, src);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        self.b_str(var r, "    not.b32 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    return fail_ptx(var r, module, node.span, "unsupported unary op `", node.operand, "`");
+}
+
+fn (var self: Emitter) emit_f32_bin(var r: mem::Region, op: []u8, dst: i64, a: i64, b: i64) -> bool {
+    if mem::equal_bytes(op, "+") {
+        self.b_str(var r, "    add.f32 ");
+    } else if mem::equal_bytes(op, "-") {
+        self.b_str(var r, "    sub.f32 ");
+    } else if mem::equal_bytes(op, "*") {
+        self.b_str(var r, "    mul.f32 ");
+    } else if mem::equal_bytes(op, "/") {
+        self.b_str(var r, "    div.rn.f32 ");
+    } else if mem::equal_bytes(op, "%") {
+        let q = self.alloc_f();
+        let nq = self.alloc_f();
+        self.b_str(var r, "    div.rn.f32 ");
+        self.b_f(var r, q);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ", ");
+        self.b_f(var r, b);
+        self.b_str(var r, ";\n    cvt.rzi.f32.f32 ");
+        self.b_f(var r, q);
+        self.b_str(var r, ", ");
+        self.b_f(var r, q);
+        self.b_str(var r, ";\n    neg.f32 ");
+        self.b_f(var r, nq);
+        self.b_str(var r, ", ");
+        self.b_f(var r, q);
+        self.b_str(var r, ";\n    fma.rn.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, nq);
+        self.b_str(var r, ", ");
+        self.b_f(var r, b);
+        self.b_str(var r, ", ");
+        self.b_f(var r, a);
+        self.b_str(var r, ";\n");
+        return true;
+    } else {
+        return false;
+    }
+    self.b_f(var r, dst);
+    self.b_str(var r, ", ");
+    self.b_f(var r, a);
+    self.b_str(var r, ", ");
+    self.b_f(var r, b);
+    self.b_str(var r, ";\n");
+    return true;
+}
+
+fn (var self: Emitter) emit_i32_bin(var r: mem::Region, op: []u8, signed: bool, dst: i64, a: i64, b: i64) -> bool {
+    if mem::equal_bytes(op, "+") {
+        self.b_str(var r, "    add.s32 ");
+    } else if mem::equal_bytes(op, "-") {
+        self.b_str(var r, "    sub.s32 ");
+    } else if mem::equal_bytes(op, "*") {
+        self.b_str(var r, "    mul.lo.s32 ");
+    } else if mem::equal_bytes(op, "/") {
+        self.b_str(var r, if signed { "    div.s32 " } else { "    div.u32 " });
+    } else if mem::equal_bytes(op, "%") {
+        self.b_str(var r, if signed { "    rem.s32 " } else { "    rem.u32 " });
+    } else if mem::equal_bytes(op, "&") {
+        self.b_str(var r, "    and.b32 ");
+    } else if mem::equal_bytes(op, "|") {
+        self.b_str(var r, "    or.b32 ");
+    } else if mem::equal_bytes(op, "^") {
+        self.b_str(var r, "    xor.b32 ");
+    } else if mem::equal_bytes(op, "<<") {
+        self.b_str(var r, "    shl.b32 ");
+    } else if mem::equal_bytes(op, ">>") {
+        self.b_str(var r, if signed { "    shr.s32 " } else { "    shr.u32 " });
+    } else {
+        return false;
+    }
+    self.b_r(var r, dst);
+    self.b_str(var r, ", ");
+    self.b_r(var r, a);
+    self.b_str(var r, ", ");
+    self.b_r(var r, b);
+    self.b_str(var r, ";\n");
+    return true;
+}
+
+fn (var self: Emitter) emit_binary(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let left = node.args.get_or_panic(0);
+    let right = node.args.get_or_panic(1);
+    let lvt = val_type_named(module, left.type_name) orelse return unsupported_ptx(
+        var r, module, node.span, "binary operand `", left.type_name
+    );
+    let rvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+        var r, module, node.span, "binary result `", node.result.type_name
+    );
+    let op_text = ir::name_text(module.names, node.operand);
+    let op = op_text.as_bytes();
+    let a = self.reg_of(left.name);
+    let b = self.reg_of(right.name);
+    let dst = self.ensure_val_reg(var r, node.result.name, rvt);
+
+    if rvt.kind == ValKind::Pred {
+        if lvt.kind == ValKind::Pred {
+            if mem::equal_bytes(op, "&") or mem::equal_bytes(op, "&&") or mem::equal_bytes(op, "and") {
+                self.b_str(var r, "    and.pred ");
+            } else if mem::equal_bytes(op, "|") or mem::equal_bytes(op, "||") or mem::equal_bytes(op, "or") {
+                self.b_str(var r, "    or.pred ");
+            } else if mem::equal_bytes(op, "^") or mem::equal_bytes(op, "!=") {
+                self.b_str(var r, "    xor.pred ");
+            } else if mem::equal_bytes(op, "==") {
+                let tmp = self.alloc_p();
+                self.b_str(var r, "    xor.pred ");
+                self.b_p(var r, tmp);
+                self.b_str(var r, ", ");
+                self.b_p(var r, a);
+                self.b_str(var r, ", ");
+                self.b_p(var r, b);
+                self.b_str(var r, ";\n    not.pred ");
+                self.b_p(var r, dst);
+                self.b_str(var r, ", ");
+                self.b_p(var r, tmp);
+                self.b_str(var r, ";\n");
+                return null;
+            } else {
+                return fail_ptx(var r, module, node.span, "unsupported bool op `", node.operand, "`");
+            }
+            self.b_p(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_p(var r, a);
+            self.b_str(var r, ", ");
+            self.b_p(var r, b);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        var cmp = "";
+        if mem::equal_bytes(op, "==") {
+            cmp = "eq";
+        } else if mem::equal_bytes(op, "!=") {
+            cmp = if lvt.kind == ValKind::F32 { "neu" } else { "ne" };
+        } else if mem::equal_bytes(op, "<") {
+            cmp = "lt";
+        } else if mem::equal_bytes(op, "<=") {
+            cmp = "le";
+        } else if mem::equal_bytes(op, ">") {
+            cmp = "gt";
+        } else if mem::equal_bytes(op, ">=") {
+            cmp = "ge";
+        } else {
+            return fail_ptx(var r, module, node.span, "unsupported cmp op `", node.operand, "`");
+        }
+        self.b_str(var r, "    setp.");
+        self.b_str(var r, cmp);
+        if lvt.kind == ValKind::F32 {
+            self.b_str(var r, ".f32 ");
+            self.b_p(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_f(var r, a);
+            self.b_str(var r, ", ");
+            self.b_f(var r, b);
+            self.b_str(var r, ";\n");
+        } else if is_ptx_reg_scalar_i64(lvt.kind) {
+            self.b_str(var r, if is_signed_scalar(lvt.elem) { ".s64 " } else { ".u64 " });
+            self.b_p(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, a);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, b);
+            self.b_str(var r, ";\n");
+        } else {
+            self.b_str(var r, if is_signed_scalar(lvt.elem) { ".s32 " } else { ".u32 " });
+            self.b_p(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, a);
+            self.b_str(var r, ", ");
+            self.b_r(var r, b);
+            self.b_str(var r, ";\n");
+        }
+        return null;
+    }
+
+    if lvt.kind == ValKind::F32 {
+        if self.emit_f32_bin(var r, op, dst, a, b) {
+            return null;
+        }
+        return fail_ptx(var r, module, node.span, "unsupported f32 op `", node.operand, "`");
+    }
+    if lvt.kind == ValKind::F32x4 {
+        var k: i64 = 0;
+        while k < 4 {
+            if !self.emit_f32_bin(var r, op, dst + k, a + k, b + k) {
+                return fail_ptx(var r, module, node.span, "unsupported f32x4 op `", node.operand, "`");
+            }
+            k = k + 1;
+        }
+        return null;
+    }
+    if lvt.kind == ValKind::U32x4 {
+        var k: i64 = 0;
+        while k < 4 {
+            if !self.emit_i32_bin(var r, op, false, dst + k, a + k, b + k) {
+                return fail_ptx(var r, module, node.span, "unsupported u32x4 op `", node.operand, "`");
+            }
+            k = k + 1;
+        }
+        return null;
+    }
+    let signed = is_signed_scalar(lvt.elem);
+    if is_ptx_reg_scalar_i64(lvt.kind) {
+        if mem::equal_bytes(op, "<<") or mem::equal_bytes(op, ">>") {
+            let sh = self.alloc_r();
+            self.b_str(var r, "    cvt.u32.u64 ");
+            self.b_r(var r, sh);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, b);
+            self.b_str(var r, ";\n");
+            if mem::equal_bytes(op, "<<") {
+                self.b_str(var r, "    shl.b64 ");
+            } else {
+                self.b_str(var r, if signed { "    shr.s64 " } else { "    shr.u64 " });
+            }
+            self.b_rd(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, a);
+            self.b_str(var r, ", ");
+            self.b_r(var r, sh);
+            self.b_str(var r, ";\n");
+            return null;
+        }
+        if mem::equal_bytes(op, "+") {
+            self.b_str(var r, "    add.s64 ");
+        } else if mem::equal_bytes(op, "-") {
+            self.b_str(var r, "    sub.s64 ");
+        } else if mem::equal_bytes(op, "*") {
+            self.b_str(var r, "    mul.lo.s64 ");
+        } else if mem::equal_bytes(op, "/") {
+            self.b_str(var r, if signed { "    div.s64 " } else { "    div.u64 " });
+        } else if mem::equal_bytes(op, "%") {
+            self.b_str(var r, if signed { "    rem.s64 " } else { "    rem.u64 " });
+        } else if mem::equal_bytes(op, "&") {
+            self.b_str(var r, "    and.b64 ");
+        } else if mem::equal_bytes(op, "|") {
+            self.b_str(var r, "    or.b64 ");
+        } else if mem::equal_bytes(op, "^") {
+            self.b_str(var r, "    xor.b64 ");
+        } else {
+            return fail_ptx(var r, module, node.span, "unsupported i64 op `", node.operand, "`");
+        }
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, a);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, b);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if self.emit_i32_bin(var r, op, signed, dst, a, b) {
+        return null;
+    }
+    return fail_ptx(var r, module, node.span, "unsupported i32 op `", node.operand, "`");
+}
