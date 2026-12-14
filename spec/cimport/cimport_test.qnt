@@ -1,7 +1,8 @@
 // -*- mode: Bluespec; -*-
 // Known shapes for the C header import model: what SPEC §12.2 and the
-// importer's tests say about each, under the faithful mapping and under the
-// importer as it is, and which property each divergence breaks.
+// importer's tests say about each, under the faithful mapping (which the
+// importer now is), and which property each of findings F1–F3, the importer's
+// former rules, breaks.
 // `quint test cimport_test.qnt --main cimport_test`.
 //
 // compiler/src/cimport_mbt_test.kizu puts the same shapes to the importer and
@@ -24,11 +25,16 @@ module cimport_test {
   pure def k(base: str, consts: List[bool], nullable: bool): KTy = { base: base, consts: consts, nullable: nullable }
   pure def kp(name: str, t: KTy): KParam = { name: name, ty: t }
   pure val I32: KTy = k("i32", List(), false)
+  pure def kfn(name: str, params: List[KParam], ret: KTy): KDecl =
+    { kind: "fn", name: name, params: params, ret: ret, value: 0 }
   pure val VOID: KTy = k("void", List(), false)
 
   pure val IMPL_POL: Policy = IMPL
   pure def specOut(h: List[Decl], u: Use): Outcome = outcomeOf(POL, h, u)
   pure def implOut(h: List[Decl], u: Use): Outcome = outcomeOf(IMPL_POL, h, u)
+  pure def f1Out(h: List[Decl], u: Use): Outcome = outcomeOf({ ...POL, constCollapse: true }, h, u)
+  pure def f2Out(h: List[Decl], u: Use): Outcome = outcomeOf({ ...POL, retNonNull: true }, h, u)
+  pure def f3Out(h: List[Decl], u: Use): Outcome = outcomeOf({ ...POL, dropVolatile: true }, h, u)
   // Both mappings write the same and accept.
   pure def agreeAccept(h: List[Decl], u: Use): bool =
     specOut(h, u) == implOut(h, u) and specOut(h, u).errs == Set() and broken(h, u, specOut(h, u)) == Set()
@@ -40,7 +46,7 @@ module cimport_test {
     val h = only(proto("f", INT, List(param(cty(List("char"), List(STAR)), "s"))))
     all {
       assert(agreeAccept(h, NO_USE)),
-      assert(specOut(h, NO_USE).decls == List({ name: "f", params: List(kp("s", k("i8", List(true), false))), ret: I32 })),
+      assert(specOut(h, NO_USE).decls == List(kfn("f", List(kp("s", k("i8", List(true), false))), I32))),
     }
   }
 
@@ -79,17 +85,17 @@ module cimport_test {
   // An unnamed scalar: its type is taken as the name, and nothing is left.
   run unnamedScalarTest = assert(rejects(only(proto("f", INT, List(param(INT, "")))), NO_USE, Set("Import:type")))
 
-  // F1: `char *const p` — the pointer is const, the chars are not. The importer
+  // F1: `char *const p` — the pointer is const, the chars are not. The F1 rule
   // writes `ptr<const i8>`, so read-only memory reaches a parameter C writes through.
   run constPointerTest = {
     val h = only(proto("f", ty(List("void"), List()), List(param(ty(List("char"), List(CSTAR)), "p"))))
     val u = call(List("readonly"), "faithful")
     all {
       assert(specOut(h, NO_USE).decls[0].params[0].ty == k("i8", List(false), false)),
-      assert(implOut(h, NO_USE).decls[0].params[0].ty == k("i8", List(true), false)),
+      assert(f1Out(h, NO_USE).decls[0].params[0].ty == k("i8", List(true), false)),
       assert(specOut(h, u).errs == Set("Use:arg_type")),
-      assert(implOut(h, u).errs == Set()),
-      assert(broken(h, u, implOut(h, u)) == Set("declsTrue", "noWriteThroughConst")),
+      assert(f1Out(h, u).errs == Set()),
+      assert(broken(h, u, f1Out(h, u)) == Set("declsTrue", "noWriteThroughConst")),
     }
   }
 
@@ -98,21 +104,21 @@ module cimport_test {
     val h = only(proto("f", ty(List("void"), List()), List(param(ty(List("char"), List(CSTAR, STAR)), "p"))))
     all {
       assert(specOut(h, NO_USE).decls[0].params[0].ty == k("i8", List(false, true), false)),
-      assert(implOut(h, NO_USE).decls[0].params[0].ty == k("i8", List(true, false), false)),
-      assert(broken(h, NO_USE, implOut(h, NO_USE)) == Set("declsTrue")),
+      assert(f1Out(h, NO_USE).decls[0].params[0].ty == k("i8", List(true, false), false)),
+      assert(broken(h, NO_USE, f1Out(h, NO_USE)) == Set("declsTrue")),
     }
   }
 
-  // F2: `char* getenv(const char* name);` — C may return NULL; the importer writes `ptr<i8>`.
+  // F2: `char* getenv(const char* name);` — C may return NULL; the F2 rule writes `ptr<i8>`.
   run pointerResultTest = {
     val h = only(proto("f", ty(List("char"), List(STAR)), List(param(cty(List("char"), List(STAR)), "name"))))
     val u = call(List("faithful"), "nonnull")
     all {
       assert(specOut(h, NO_USE).decls[0].ret == k("i8", List(false), true)),
-      assert(implOut(h, NO_USE).decls[0].ret == k("i8", List(false), false)),
+      assert(f2Out(h, NO_USE).decls[0].ret == k("i8", List(false), false)),
       assert(specOut(h, u).errs == Set("Use:ret_type")),
-      assert(implOut(h, u).errs == Set()),
-      assert(broken(h, u, implOut(h, u)) == Set("declsTrue", "noNullLaundering")),
+      assert(f2Out(h, u).errs == Set()),
+      assert(broken(h, u, f2Out(h, u)) == Set("declsTrue", "noNullLaundering")),
       // A caller that checks for null is accepted either way.
       assert(specOut(h, call(List("faithful"), "nullable")).errs == Set()),
       assert(implOut(h, call(List("faithful"), "nullable")).errs == Set()),
@@ -123,13 +129,13 @@ module cimport_test {
   run gluedResultTest =
     assert(rejects(only({ ...proto("f", ty(List("int"), List(STAR)), List()), glue: true }), NO_USE, Set("Import:declaration")))
 
-  // F3: `volatile int *x` — Kizu has no volatile pointee; the importer drops it.
+  // F3: `volatile int *x` — Kizu has no volatile pointee; the F3 rule drops it.
   run volatileTest = {
     val h = only(proto("f", ty(List("void"), List()), List(param({ ...ty(List("int"), List(STAR)), bv: true }, "x"))))
     all {
       assert(specOut(h, NO_USE).errs == Set("Import:volatile")),
-      assert(implOut(h, NO_USE).decls[0].params[0].ty == k("i32", List(false), false)),
-      assert(broken(h, NO_USE, implOut(h, NO_USE)) == Set("declsTrue")),
+      assert(f3Out(h, NO_USE).decls[0].params[0].ty == k("i32", List(false), false)),
+      assert(broken(h, NO_USE, f3Out(h, NO_USE)) == Set("declsTrue")),
     }
   }
 
@@ -139,10 +145,7 @@ module cimport_test {
 
   // The unsupported features of SPEC §12.2.
   run unsupportedTest = all {
-    assert(rejects(only({ ...NO_DECL, kind: "define" }), NO_USE, Set("Import:preprocessor"))),
-    assert(rejects(only({ ...NO_DECL, kind: "typedef" }), NO_USE, Set("Import:typedef"))),
-    assert(rejects(only({ ...NO_DECL, kind: "struct" }), NO_USE, Set("Import:struct"))),
-    assert(rejects(only({ ...NO_DECL, kind: "enum" }), NO_USE, Set("Import:enum"))),
+    assert(rejects(only({ ...NO_DECL, kind: "ifdef" }), NO_USE, Set("Import:preprocessor"))),
     assert(rejects(only({ ...NO_DECL, kind: "var" }), NO_USE, Set("Import:declaration"))),
     assert(rejects(only(proto("f", INT, List(param(INT, "x"), { ...NO_PARAM, form: "ellipsis" }))), NO_USE,
       Set("Import:variadic"))),
@@ -154,10 +157,26 @@ module cimport_test {
     assert(rejects(only(proto("f", INT, List(param(ty(List("_Bool"), List()), "b")))), NO_USE, Set("Import:type"))),
   }
 
-  // A `#define` runs into the declaration after it.
-  run defineSwallowsNextTest = {
+  // An integer `#define`, an enum and a flat struct are written; a typedef is
+  // resolved where it is used and writes nothing of its own.
+  run definitionsTest = all {
+    assert(agreeAccept(only({ ...NO_DECL, kind: "define" }), NO_USE)),
+    assert(specOut(only({ ...NO_DECL, kind: "define" }), NO_USE).decls == List(kconst("X", 1))),
+    assert(specOut(only({ ...NO_DECL, kind: "enum" }), NO_USE).decls == List(kconst("RED", 0))),
+    assert(specOut(only({ ...NO_DECL, kind: "struct" }), NO_USE).decls == List({ kind: "struct", name: "point",
+      params: List(kp("x", I32)), ret: k("", List(), false), value: 0 })),
+    assert(agreeAccept(only({ ...NO_DECL, kind: "typedef" }), NO_USE)),
+    assert(specOut(only({ ...NO_DECL, kind: "typedef" }), NO_USE).decls == List()),
+  }
+
+  // A directive is its own line: it does not take the declaration after it.
+  run defineThenProtoTest = {
     val h = List({ ...NO_DECL, kind: "define" }, proto("f", INT, List()))
-    assert(rejects(h, NO_USE, Set("Import:preprocessor")))
+    val u = call(List(), "faithful")
+    all {
+      assert(agreeAccept(h, u)),
+      assert(specOut(h, u).decls == List(kconst("X", 1), kfn("f", List(), I32))),
+    }
   }
 
   // The first rejected statement ends the import.

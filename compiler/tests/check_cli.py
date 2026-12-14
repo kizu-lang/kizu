@@ -763,6 +763,35 @@ def exercise(kizu, root):
     header.write_text("int add(int left, int right);\n", encoding="utf-8")
     invoke("import-c-header", header)
     invoke("import-c-header", header, "junk", error="import-c-header takes one file")
+    header.write_text(
+        "#ifndef API_H\n#define API_H\n#include <stdint.h>\n"
+        "#define API_VERSION 3\n#define API_MASK 0xFFu\n#define API_FLAG (1 << 4)\n"
+        "#define API_MAX(a, b) ((a) > (b) ? (a) : (b))\n#define API_NAME \"api\"\n"
+        "typedef int32_t status_t;\n"
+        "enum level { LEVEL_LOW, LEVEL_HIGH = 4, LEVEL_TOP };\n"
+        "typedef struct point { int x; int y; } point_t;\n"
+        "typedef struct { double scale; const char *label; } style_t;\n"
+        "struct node { struct node *next; const point_t *where; enum level level; style_t style; };\n"
+        "status_t draw(const struct node *head, point_t origin);\n"
+        "#endif\n",
+        encoding="utf-8",
+    )
+    generated = root / "api.kizu"
+    generated.write_text(invoke("import-c-header", header).stdout, encoding="utf-8", newline="\n")
+    declarations = generated.read_text(encoding="utf-8")
+    for line in (
+        'extern "c" fn draw(head: ptr<const node>, origin: point) -> i32',
+        'extern "c" struct node {', "    next: ?ptr<node>,", "    where: ?ptr<const point>,",
+        "    level: i32,", "    style: style_t,", 'extern "c" struct style_t {',
+        "pub const API_FLAG: i32 = 16;", "pub const API_MASK: u32 = 255;", "pub const LEVEL_TOP: i32 = 5;",
+    ):
+        assert line in declarations.splitlines(), (line, declarations)
+    assert "API_MAX" not in declarations and "API_NAME" not in declarations, declarations
+    invoke("check", generated)
+    invoke("lint", generated)
+    invoke("fmt", "--check", generated)
+    header.write_text("#ifdef API_H\nint f(void);\n#endif\n", encoding="utf-8")
+    invoke("import-c-header", header, error="preprocessor directives are unsupported")
 
     privacy = root / "std_privacy.kizu"
     private_uses = (

@@ -110,3 +110,127 @@ test "cimport rejects volatile pointees and accepts top-level volatile values" {
         "scalar(x: i32) -> i32"
     );
 }
+
+fn expect_import(header: []u8, expected: []u8) -> void {
+    region r(mem::page_backing()) {
+        let result = import_header_in(var r, header);
+        match result {
+            Declarations(decls) => {
+                let bytes = decls.as_bytes();
+                testing::expect_equal<[]u8>(expected, bytes);
+            },
+            Error(message) => {
+                let bytes = message.as_bytes();
+                testing::expect_equal<[]u8>(expected, bytes);
+            },
+        }
+    }
+    return;
+}
+
+test "cimport resolves typedef names through every later signature" {
+    expect_import(
+        "typedef int32_t status_t;\ntypedef const char *cstr;\nstatus_t put(cstr text);",
+        "extern \"c\" fn put(text: ptr<const i8>) -> i32"
+    );
+    expect_import(
+        "typedef int *ip;\nvoid f(const ip *p, ip q);",
+        "extern \"c\" fn f(p: ptr<const ptr<i32>>, q: ptr<i32>) -> void"
+    );
+    expect_import(
+        "typedef const int cint;\ncint* first(cint *values);",
+        "extern \"c\" fn first(values: ptr<const i32>) -> ?ptr<const i32>"
+    );
+    expect_import_error_contains(
+        "typedef volatile int vint;\nvoid f(vint *p);",
+        "volatile pointees"
+    );
+    expect_import_error_contains("typedef int row[4];", "arrays are unsupported");
+    expect_import_error_contains("void f(my_int x);", "unsupported C type `my_int`");
+}
+
+test "cimport writes flat structs as extern c structs with nullable pointer fields" {
+    expect_import(
+        "struct point { int x; int y; };\ndouble norm(struct point p);",
+        "extern \"c\" fn norm(p: point) -> f64\nextern \"c\" struct point {\n    x: i32,\n    y: i32,\n}"
+    );
+    expect_import(
+        "typedef struct { struct point *origin; const char *label; } frame_t;\nstruct point { int x; };",
+        "extern \"c\" struct frame_t {\n    origin: ?ptr<point>,\n    label: ?ptr<const i8>,\n}\n\nextern \"c\" struct point {\n    x: i32,\n}"
+    );
+    expect_import(
+        "typedef struct node node_t;\nstruct node { node_t *next; unsigned char tag; };\nnode_t* head(void);",
+        "extern \"c\" fn head() -> ?ptr<node>\nextern \"c\" struct node {\n    next: ?ptr<node>,\n    tag: u8,\n}"
+    );
+    expect_import(
+        "typedef struct { double re; double im; } complex_t;\ncomplex_t conj(complex_t z);",
+        "extern \"c\" fn conj(z: complex_t) -> complex_t\nextern \"c\" struct complex_t {\n    re: f64,\n    im: f64,\n}"
+    );
+    expect_import(
+        "typedef struct pair { int a; } pair_t;\nint sum(const pair_t *p);",
+        "extern \"c\" fn sum(p: ptr<const pair>) -> i32\nextern \"c\" struct pair {\n    a: i32,\n}"
+    );
+    expect_import_error_contains("struct opaque;\nvoid use(struct opaque *o);", "opaque structs are unsupported");
+    expect_import_error_contains("struct s { int bytes[4]; };", "arrays are unsupported");
+    expect_import_error_contains("struct s { int flag : 1; };", "bit-fields are unsupported");
+    expect_import_error_contains("struct s { int a, b; };", "several declarators");
+    expect_import_error_contains("struct s { struct { int a; } inner; };", "nested definitions");
+    expect_import_error_contains("struct s { int (*cb)(int); };", "function pointers are unsupported");
+    expect_import_error_contains("union u { int a; float b; };", "unsupported declaration");
+    expect_import_error_contains("struct s { int a; } value;", "unsupported declaration");
+}
+
+test "cimport writes enumerators as int constants numbered the way C numbers them" {
+    expect_import(
+        "enum color { RED, GREEN = 5, BLUE, LAST = BLUE + 10 };",
+        "pub const BLUE: i32 = 6;\n\npub const GREEN: i32 = 5;\n\npub const LAST: i32 = 16;\n\npub const RED: i32 = 0;"
+    );
+    expect_import(
+        "typedef enum { LOW = -2, MID, HIGH = 1 << 3, } level_t;\nvoid set(level_t level, enum shade s);",
+        "c import error: unsupported C type `enum shade`"
+    );
+    expect_import(
+        "enum shade { DARK };\ntypedef enum { LOW = -2, MID, } level_t;\nvoid set(level_t level, enum shade s);",
+        "extern \"c\" fn set(level: i32, s: i32) -> void\npub const DARK: i32 = 0;\n\npub const LOW: i32 = -2;\n\npub const MID: i32 = -1;"
+    );
+    expect_import_error_contains("enum big { HUGE = 3000000000 };", "not a C int constant");
+    expect_import_error_contains("enum edge { TOP = 2147483647, PAST };", "not a C int constant");
+    expect_import_error_contains("enum odd { A = sizeof(int) };", "not a C int constant");
+}
+
+test "cimport writes integer object-like macros with the C type of their value" {
+    expect_import(
+        "#define VERSION 3\n#define MASK 0xFF\n#define SHIFT (1 << 4)\n#define BOTH (MASK | SHIFT)",
+        "pub const BOTH: i32 = 255;\n\npub const MASK: i32 = 255;\n\npub const SHIFT: i32 = 16;\n\npub const VERSION: i32 = 3;"
+    );
+    expect_import(
+        "#define U 0xFFFFFFFFu\n#define H 0x80000000\n#define L 5000000000\n#define N -2147483648\n#define ALL (~0u)\n#define O 012\n#define W 1ULL",
+        "pub const ALL: u32 = 4294967295;\n\npub const H: u32 = 2147483648;\n\npub const L: i64 = 5000000000;\n\npub const N: i64 = -2147483648;\n\npub const O: i32 = 10;\n\npub const U: u32 = 4294967295;\n\npub const W: u64 = 1;"
+    );
+    expect_import(
+        "#define MAX(a, b) ((a) > (b) ? (a) : (b))\n#define NAME \"x\"\n#define PI 3.14\n#define EMPTY\n#define OVER (1 << 31)\n#define ZERO (1 / 0)\n#define SIGN (-1 >> 1)\n#define CAST ((int)1)\n#define TOO 18446744073709551615\n#define LATER (NEXT + 1)\n#define NEXT 1",
+        "pub const NEXT: i32 = 1;"
+    );
+    expect_import(
+        "#define SUM (5u + 0u)\n#define DIFF (1u - 2u)\n#define PROD (0x10000u * 0x10000u)\n#define QUOT (7u / 2u)\n#define REM (7u % 0u)\n#define WIDE (1L << 40)\n#define MIX (-1 + 0u)\n#define LMIX (-1L + 0u)",
+        "pub const DIFF: u32 = 4294967295;\n\npub const LMIX: i64 = -1;\n\npub const MIX: u32 = 4294967295;\n\npub const PROD: u32 = 0;\n\npub const QUOT: u32 = 3;\n\npub const SUM: u32 = 5;\n\npub const WIDE: i64 = 1099511627776;"
+    );
+    expect_import(
+        "#define A 1\nint f(void);\n#define B \\\n    2",
+        "extern \"c\" fn f() -> i32\npub const A: i32 = 1;\n\npub const B: i32 = 2;"
+    );
+}
+
+test "cimport accepts an include guard and refuses every other conditional" {
+    expect_import(
+        "#ifndef API_H\n#define API_H\n#include <stdint.h>\n#pragma once\nint f(void);\n#endif\n",
+        "extern \"c\" fn f() -> i32"
+    );
+    expect_import_error_contains("#ifdef X\nint f(void);\n#endif", "preprocessor directives are unsupported");
+    expect_import_error_contains("int f(void);\n#ifndef G\n#endif", "preprocessor directives are unsupported");
+    expect_import_error_contains("#pragma pack(1)\nstruct s { char c; };", "preprocessor directives are unsupported");
+    expect_import_error_contains("#undef X", "preprocessor directives are unsupported");
+    expect_import_error_contains("#ifndef G\nint f(void);", "has no #endif");
+    expect_import_error_contains("#ifndef G\n#endif\nint f(void);", "after the include guard");
+    expect_import_error_contains("int f(\n#define A 1\n);", "inside a declaration");
+}

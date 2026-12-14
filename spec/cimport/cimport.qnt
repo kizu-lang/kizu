@@ -1,8 +1,9 @@
 // -*- mode: Bluespec; -*-
 // The C header import (SPEC §12.2, `kizu import-c-header`) and the check of
 // what it writes, as a model: which C declarations the importer converts, to
-// which `extern "c" fn`, what the checker then says about those declarations,
-// and what it says about a Kizu function that calls the first of them.
+// which `extern "c" fn`, `extern "c" struct` or `pub const`, what the checker
+// then says about those declarations, and what it says about a Kizu function
+// that calls the prototype among them.
 //
 // A program is a header of one or two declarations and an optional caller:
 //
@@ -28,8 +29,8 @@
 // that the caller cannot use them to write through a read-only pointer, to
 // take a NULL result as non-null, or to call C with no marker.
 //
-// `spec` below fixes POL to the faithful mapping; `asImplemented` is the
-// importer as it is (findings/cimport-quint-findings.md), and the mutants each
+// `spec` below fixes POL to the faithful mapping, which is also the importer
+// as it is (`IMPL`) since findings F1–F3 were fixed, and the mutants each
 // break one rule, so `quint run --invariant soundness` must find a
 // counterexample on each (README.md, "不変条件").
 module cimport {
@@ -65,7 +66,8 @@ module cimport {
   type Param = { form: str, ty: CTy, name: str }
   // One declaration. kind:
   //   proto    <ret> <name>(<params>)      plist "void" / "empty" / "some"
-  //   define   #define X 1                 no `;`, so it runs into the next declaration
+  //   define   #define X 1                 a directive is its own line
+  //   ifdef    #ifdef X                    a conditional that is not an include guard
   //   typedef  typedef int my_int
   //   struct   struct point { int x; }
   //   enum     enum color { RED }
@@ -94,7 +96,21 @@ module cimport {
   // is `[]u8`, which only a caller writes.
   type KTy = { base: str, consts: List[bool], nullable: bool }
   type KParam = { name: str, ty: KTy }
-  type KDecl = { name: str, params: List[KParam], ret: KTy }
+  // A written declaration. kind "fn" is `extern "c" fn`; "struct" is an
+  // `extern "c" struct` whose fields are `params`; "const" is a `pub const`
+  // of type `ret` and value `value`.
+  type KDecl = { kind: str, name: str, params: List[KParam], ret: KTy, value: int }
+
+  pure val I32_TY: KTy = { base: "i32", consts: List(), nullable: false }
+  pure def kconst(name: str, value: int): KDecl =
+    { kind: "const", name: name, params: List(), ret: I32_TY, value: value }
+  // What the other kinds write: `#define X 1` and `enum color { RED }` are
+  // C int constants, `struct point { int x; }` the same struct, and a typedef
+  // is resolved where it is used, so it writes nothing.
+  pure val DEFINE_DECLS: List[KDecl] = List(kconst("X", 1))
+  pure val ENUM_DECLS: List[KDecl] = List(kconst("RED", 0))
+  pure val STRUCT_DECLS: List[KDecl] = List({ kind: "struct", name: "point",
+    params: List({ name: "x", ty: I32_TY }), ret: { base: "", consts: List(), nullable: false }, value: 0 })
 
   pure def depth(t: KTy): int = t.consts.length()
 
@@ -227,17 +243,18 @@ module cimport {
     else if (d.params.length() == 1 and d.params[0].form == "empty") List()
     else d.params
 
-  type DResult = { errs: Set[str], decl: KDecl }
+  type DResult = { errs: Set[str], decls: List[KDecl] }
 
   // One declaration statement: every class it can be rejected with (which one
   // the importer names first is not SPEC's to say), or what it writes.
   pure def importDecl(pol: Policy, d: Decl): DResult = {
     val noRet = { base: "", consts: List(), nullable: false }
-    if (d.kind == "define") { errs: Set("Import:preprocessor"), decl: { name: "", params: List(), ret: noRet } }
-    else if (d.kind == "typedef") { errs: Set("Import:typedef"), decl: { name: "", params: List(), ret: noRet } }
-    else if (d.kind == "struct") { errs: Set("Import:struct"), decl: { name: "", params: List(), ret: noRet } }
-    else if (d.kind == "enum") { errs: Set("Import:enum"), decl: { name: "", params: List(), ret: noRet } }
-    else if (d.kind == "var") { errs: Set("Import:declaration"), decl: { name: "", params: List(), ret: noRet } }
+    if (d.kind == "define") { errs: Set(), decls: DEFINE_DECLS }
+    else if (d.kind == "ifdef") { errs: Set("Import:preprocessor"), decls: List() }
+    else if (d.kind == "typedef") { errs: Set(), decls: List() }
+    else if (d.kind == "struct") { errs: Set(), decls: STRUCT_DECLS }
+    else if (d.kind == "enum") { errs: Set(), decls: ENUM_DECLS }
+    else if (d.kind == "var") { errs: Set("Import:declaration"), decls: List() }
     else {
       val ps = effectiveParams(d)
       val stmtErrs =
@@ -252,29 +269,35 @@ module cimport {
         if (stmtErrs != Set()) stmtErrs
         else if (glued) Set("Import:declaration")
         else (if (ret.err == "") Set() else Set(ret.err)).union(paramErrs)
-      { errs: errs, decl: { name: d.name, params: results.foldl(List(), (acc, r) => acc.append(r.param)), ret: ret.ty } }
+      { errs: errs, decls: List({ kind: "fn", name: d.name,
+        params: results.foldl(List(), (acc, r) => acc.append(r.param)), ret: ret.ty, value: 0 }) }
     }
   }
 
-  // The statements of a header: a `#define` has no `;` of its own, so it and
-  // the declaration after it are one statement, rejected as the directive.
-  pure def statements(h: List[Decl]): List[Decl] =
-    if (h.length() == 2 and h[0].kind == "define") List(h[0]) else h
+  // The prototype of a header (every generated header has one; a known shape
+  // without one has no caller).
+  pure def protoOf(h: List[Decl]): Decl = {
+    val protos = h.select(d => d.kind == "proto")
+    if (protos.length() > 0) protos[0] else NO_DECL
+  }
+  // The functions written, in header order.
+  pure def fnsOf(ds: List[KDecl]): List[KDecl] = ds.select(d => d.kind == "fn")
 
   type IResult = { errs: Set[str], decls: List[KDecl] }
 
   // The header: the first rejected statement ends the import.
   pure def importOf(pol: Policy, h: List[Decl]): IResult = {
-    val rs = statements(h).foldl(List(), (rsAcc, d) => rsAcc.append(importDecl(pol, d)))
+    val rs = h.foldl(List(), (rsAcc, d) => rsAcc.append(importDecl(pol, d)))
     val failed = rs.select(r => r.errs != Set())
     if (failed.length() > 0) { errs: failed[0].errs, decls: List() }
-    else { errs: Set(), decls: rs.foldl(List(), (dsAcc, r) => dsAcc.append(r.decl)) }
+    else { errs: Set(), decls: rs.foldl(List(), (dsAcc, r) => dsAcc.concat(r.decls)) }
   }
 
   // ---------------------------------------------------------------------------
   // The checker layer: what `kizu check` says about the written declarations.
 
-  pure def checkErrs(ds: List[KDecl]): Set[str] = {
+  pure def checkErrs(written: List[KDecl]): Set[str] = {
+    val ds = fnsOf(written)
     val names = ds.foldl(List(), (nmAcc, d) => nmAcc.append(d.name))
     val parse = ds.foldl(false, (seen, d) => seen or KEYWORDS.contains(d.name) or lexists(d.params, p => KEYWORDS.contains(p.name)))
     val voidParam = ds.foldl(false, (seen, d) => seen or lexists(d.params, p => p.ty.base == "void" and depth(p.ty) == 0))
@@ -355,7 +378,7 @@ module cimport {
     if (i.errs != Set()) { errs: i.errs, decls: List() }
     else {
       val c = checkErrs(i.decls)
-      val e = c.union(useErrs(pol, h[0], i.decls[0], u))
+      val e = if (fnsOf(i.decls).length() == 0) c else c.union(useErrs(pol, protoOf(h), fnsOf(i.decls)[0], u))
       { errs: e, decls: i.decls }
     }
   }
@@ -403,7 +426,7 @@ module cimport {
   }
 
   pure val IMPL: Policy =
-    { constCollapse: true, dropVolatile: true, retNonNull: true, unmarkedCall: false, signLoose: false }
+    { constCollapse: false, dropVolatile: false, retNonNull: false, unmarkedCall: false, signLoose: false }
 
   pure val GOOD_BASES: Set[List[str]] = Set(
     List("void"), List("char"), List("signed", "char"), List("unsigned", "char"),
@@ -475,8 +498,8 @@ module cimport {
     nondet f2 = pick(mode, slot, 9, Set("typed"), Set("array", "ellipsis", "fnptr", "empty")).oneOf()
     nondet f3 = pick(mode, slot, 10, Set("typed"), Set("array", "ellipsis", "fnptr", "empty")).oneOf()
     nondet plist = pick(mode, slot, 11, Set("some", "some", "void"), Set("empty")).oneOf()
-    nondet second = pick(mode, slot, 12, Set("none", "other"),
-      Set("dup", "define", "typedef", "struct", "enum", "var")).oneOf()
+    nondet second = pick(mode, slot, 12, Set("none", "other", "define", "typedef", "struct", "enum"),
+      Set("dup", "ifdef", "var")).oneOf()
     nondet secondFirst = BOOLS.oneOf()
     nondet s1 = (if (mode == 3) Set("faithful", "readonly")
       else pick(mode, slot, 13, Set("faithful"), Set("readonly", "nullable", "wide", "slice"))).oneOf()
@@ -543,13 +566,15 @@ module cimport {
   pure def broken(h: List[Decl], u: Use, o: Outcome): Set[str] = {
     if (o.errs != Set()) Set()
     else {
-      val ps = effectiveParams(h[0])
-      val declsOk = range(0, o.decls.length()).foldl(true, (ok, i) =>
-        ok and (h[i].kind == "proto" implies declTrue(h[i], o.decls[i])))
+      val ps = effectiveParams(protoOf(h))
+      val protos = h.select(d => d.kind == "proto")
+      val fns = fnsOf(o.decls)
+      val declsOk = protos.length() == fns.length() and range(0, fns.length()).foldl(true, (ok, i) =>
+        ok and declTrue(protos[i], fns[i]))
       val constOk = not(u.call) or range(0, ps.length()).foldl(true, (ok, i) => ok and (
         (u.args[i] == "readonly" and ps[i].ty.stars.length() > 0)
           implies truthOf(ps[i].ty, false).ty.consts[ps[i].ty.stars.length() - 1]))
-      val nullOk = not(u.call) or h[0].ret.stars.length() == 0 or u.ret == "nullable"
+      val nullOk = not(u.call) or protoOf(h).ret.stars.length() == 0 or u.ret == "nullable"
       val markOk = not(u.call) or u.marked
       val first: Set[str] = if (declsOk) Set() else Set("declsTrue")
       first.union(if (constOk) Set() else Set("noWriteThroughConst"))
@@ -569,27 +594,19 @@ module cimport {
 
   // Witnesses.
   val reachedAccept: bool = accepted
-  val reachedAcceptCall: bool = accepted and use.call and hdr[0].params.length() >= 2
-  val reachedAcceptPtrRet: bool = accepted and use.call and hdr[0].ret.stars.length() > 0
-  val reachedAcceptInnerConst: bool = accepted and lexists(hdr[0].params, p =>
+  val reachedAcceptCall: bool = accepted and use.call and protoOf(hdr).params.length() >= 2
+  val reachedAcceptPtrRet: bool = accepted and use.call and protoOf(hdr).ret.stars.length() > 0
+  val reachedAcceptInnerConst: bool = accepted and lexists(protoOf(hdr).params, p =>
     p.ty.stars.length() >= 2 and p.ty.stars[0].c)
   val reachedVolatile: bool = done and expected.errs == Set("Import:volatile")
-  val reachedDiverge: bool = done and expected != implemented
   val reachedCheck: bool = done and expected.errs.exists(e => e == "Check:parse")
   val reachedUse: bool = done and expected.errs == Set("Use:arg_type")
-  // The importer as it is lets read-only memory reach a parameter C writes through.
-  val reachedConstLaundering: bool = done and implemented.errs == Set() and expected.errs == Set("Use:arg_type")
+  val reachedDefinition: bool = accepted and lexists(hdr, d => d.kind == "define" or d.kind == "struct" or d.kind == "enum")
 }
 
 // The faithful mapping: every qualifier where C has it, a pointer result nullable.
 module spec {
   import cimport(POL = { constCollapse: false, dropVolatile: false, retNonNull: false,
-    unmarkedCall: false, signLoose: false }).*
-}
-
-// The importer as it is (findings F1–F3).
-module asImplemented {
-  import cimport(POL = { constCollapse: true, dropVolatile: true, retNonNull: true,
     unmarkedCall: false, signLoose: false }).*
 }
 

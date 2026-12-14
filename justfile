@@ -133,35 +133,28 @@ unicode-tables: stage1
     {{kizu}} run scripts/unicode-tables/main.kizu -- target/ucd lib/kizu/std/src/unicode
     cp target/ucd/NormalizationTest.txt target/ucd/GraphemeBreakTest.txt tests/unicode/src/
 
-# Regenerate the tables of the TLS and CoreSafety specifications from std::tls and compiler::ownership_model, then check them (spec/README.md).
-spec-table: stage1 && spec-verify
-    {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/Tls.lean client server
-    {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-tla/main.kizu -- spec/tls_client.tla spec/tls_server.tla
-    {{kizu}} run --package compiler spec/ownership_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/CoreSafety.lean borrow resource region
+# Regenerate every table-derived block and module spec/registry.txt lists, then check the TLS machines with TLC (spec/README.md).
+spec-table: stage1 && (spec-verify "tls")
+    scripts/spec-tables.sh {{kizu}}
 
-# Check every reachable state of the TLA+ machines with TLC (spec/README.md).
-spec-verify:
-    scripts/spec-verify.sh
+# Check the TLC models spec/registry.txt lists, or those of the named targets, with their witnesses and mutants (spec/README.md).
+spec-verify *targets:
+    scripts/spec-verify.sh {{targets}}
 
 # Check the HTTP/2 connection model, witnesses, and mutants with TLC.
-spec-http2:
-    spec/http2/verify.sh
+spec-http2: (spec-verify "http2")
 
 # Check the HTTP/3 connection model, witnesses, and mutants with TLC.
-spec-http3:
-    spec/http3/verify.sh
+spec-http3: (spec-verify "http3")
 
 # Check the QUIC transport model, witnesses, and mutants with TLC.
-spec-quic:
-    spec/quic/verify.sh
+spec-quic: (spec-verify "quic")
 
 # Check the synchronization TLA+ models and their mutants with TLC.
-spec-sync:
-    spec/sync/verify.sh
+spec-sync: (spec-verify "sync")
 
 # Check every reachable state of the Kizu v1.0 Core TLA+ spec and its 6 mutants with TLC (spec/README.md).
-spec-core:
-    spec/core/verify.sh
+spec-core: (spec-verify "core")
 
 # Test the internal/ir models, search them for a broken property, and resample the
 # programs compiler/ and internal/ir replay against the lowerer and the optimizer
@@ -212,9 +205,9 @@ spec-cimport: stage1
     cd spec/cimport && for init in initGuided initOneMistake initFree initReadonly; do \
         quint run cimport.qnt --main spec --init $init --backend typescript --seed 0x1 --max-samples 3000 \
             --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptCall \
-            reachedAcceptPtrRet reachedAcceptInnerConst reachedVolatile reachedDiverge reachedCheck \
-            reachedUse reachedConstLaundering || exit 1; done
-    cd spec/cimport && for mutant in asImplemented mutantConstCollapse mutantDropVolatile mutantRetNonNull \
+            reachedAcceptPtrRet reachedAcceptInnerConst reachedVolatile reachedCheck \
+            reachedUse reachedDefinition || exit 1; done
+    cd spec/cimport && for mutant in mutantConstCollapse mutantDropVolatile mutantRetNonNull \
         mutantUnmarked mutantSign; do \
         if quint run cimport.qnt --main $mutant --init initFree --backend typescript --seed 0x2 \
             --max-samples 3000 --max-steps 1 --invariant soundness > /dev/null; then \
@@ -223,10 +216,8 @@ spec-cimport: stage1
 
 # Regenerate the traces from the Lean specifications (spec/README.md).
 spec-trace:
-    cd spec && lean --run Ledger.lean > ../examples/fixtures/ledger_trace.json
-    cd spec && lean --run Agreement.lean > ../examples/fixtures/agreement_trace.json
-    cd spec && lean --run Tls.lean > ../examples/fixtures/tls_trace.json
-    cd spec && lean --run CoreSafety.lean > ../compiler/tests/mbt/core_safety.json
+    awk '$1 == "trace" { print $3, $4 }' spec/registry.txt | while read -r spec out; do \
+        (cd "$(dirname "$spec")" && lean --run "$(basename "$spec")") > "$out" || exit 1; done
 
 # Record the TLS fixtures under examples/fixtures/tls/ again, every one of
 # them, against the devShell's node (scripts/record-tls-fixtures/record.mjs).

@@ -96,8 +96,9 @@ commit 前は原則 `pre-commit run --all-files` を通してください(数秒
 | 変えたもの | 流すもの |
 | --- | --- |
 | `std::tls` の状態機械 | `just spec-table`(生成と TLC の検査)、`just spec-trace`(Lean) |
-| `spec/tls_*_properties.tla` | `just spec-verify` |
+| `spec/tls_*_properties.tla` | `just spec-verify tls` |
 | `spec/*.lean` | `just spec-trace` |
+| `spec/registry.txt` に登録した TLA+ モデル | `just spec-verify <対象>` |
 
 `std::tls` を変えて生成物が古いままなら `just selfhost`(`scripts/check-sources.sh`)が落ちます。生成された範囲と
 `spec/tls_client.tla`、`spec/tls_server.tla` は手で書き換えず、検査を通すために性質を弱めません。
