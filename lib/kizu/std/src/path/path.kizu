@@ -1,4 +1,106 @@
+fn append_root(allocator: Allocator, var out: std::string::String, path: []u8, root: i64) -> std::mem::Error!void {
+    if root == 0 {
+        return;
+    }
+    comptime if std::target::is_windows() {
+        if root >= 2 and path[1] == ':' {
+            try out.append_bytes_alloc(allocator, path[0..2]);
+            if root > 2 {
+                try out.append_byte_alloc(allocator, '/');
+            }
+            return;
+        }
+        if std::path::internal::bits::unc_share_end(path) |share_end| {
+            let server_end = std::path::internal::bits::skip_name(path, 2);
+            let share_start = std::path::internal::bits::skip_slashes(path, server_end);
+            try out.append_bytes_alloc(allocator, "//");
+            try out.append_bytes_alloc(allocator, path[2..server_end]);
+            try out.append_byte_alloc(allocator, '/');
+            try out.append_bytes_alloc(allocator, path[share_start..share_end]);
+            try out.append_byte_alloc(allocator, '/');
+            return;
+        }
+    }
+    try out.append_byte_alloc(allocator, '/');
+    return;
+}
+
+fn parent_length(bytes: []u8, base: i64) -> i64 {
+    var cut = std::mem::len(bytes);
+    while cut > base and bytes[cut - 1] != '/' {
+        cut = cut - 1;
+    }
+    return if cut > base { cut - 1 } else { base };
+}
+
+fn pop_segment(var out: std::string::String, base: i64) -> void {
+    let keep = parent_length(out.as_bytes(), base);
+    out.truncate(keep) catch std::internal::builtin::panic("path: parent length out of range");
+}
+
+fn append_segments(
+    allocator: Allocator,
+    var out: std::string::String,
+    path: []u8,
+    start: i64,
+    base: i64,
+    rooted: bool,
+    var depth: i64
+) -> std::mem::Error!void {
+    let length = std::mem::len(path);
+    var index = start;
+    while index < length {
+        let segment_start = std::path::internal::bits::skip_slashes(path, index);
+        index = std::path::internal::bits::skip_name(path, segment_start);
+        if segment_start == index {
+            continue;
+        }
+        let segment = path[segment_start..index];
+        if std::mem::equal_bytes(segment, ".") {
+            continue;
+        }
+        if std::mem::equal_bytes(segment, "..") and depth > 0 {
+            depth = depth - 1;
+            pop_segment(var out, base);
+            continue;
+        }
+        if std::mem::equal_bytes(segment, "..") and rooted {
+            continue;
+        }
+        if out.len() > base {
+            try out.append_byte_alloc(allocator, '/');
+        }
+        try out.append_bytes_alloc(allocator, segment);
+        if !std::mem::equal_bytes(segment, "..") {
+            depth = depth + 1;
+        }
+    }
+    return;
+}
+
+fn append_joined(allocator: Allocator, var out: std::string::String, left: []u8, right: []u8) -> std::mem::Error!void {
+    let root_source = if std::mem::len(left) > 0 { left } else { right };
+    let root = std::path::internal::bits::root_end(root_source);
+    let rooted = std::path::internal::bits::is_rooted(root_source, root);
+    let start = out.len();
+    try append_root(allocator, var out, root_source, root);
+    let base = out.len();
+    var depth = 0;
+    if std::mem::len(left) > 0 {
+        try append_segments(allocator, var out, left, root, base, rooted, var depth);
+        try append_segments(allocator, var out, right, 0, base, rooted, var depth);
+    } else {
+        try append_segments(allocator, var out, right, root, base, rooted, var depth);
+    }
+    if out.len() == start {
+        try out.append_bytes_alloc(allocator, ".");
+    }
+    return;
+}
+
 /// join joins slash-separated path fragments into an owned String.
+/// On Windows both `/` and `\` separate elements, a drive (`C:`) or UNC
+/// share (`\\server\share`) prefix is kept as the root, and the result uses `/`.
 pub fn join_alloc(
     allocator: Allocator,
     left: []u8,
@@ -6,152 +108,24 @@ pub fn join_alloc(
 ) -> std::mem::Error!std::string::String {
     var out = std::string::new_alloc(allocator);
     errdefer out.deinit(allocator);
-    let left_len = std::mem::len(left);
-    let right_len = std::mem::len(right);
-    let absolute = (left_len > 0 and std::path::internal::bits::is_slash(left[0])) or
-        (left_len == 0 and right_len > 0 and std::path::internal::bits::is_slash(right[0]));
-    if absolute {
-        try out.append_byte_alloc(allocator, '/');
-    }
-    var starts = std::array::new_alloc<i64>(allocator);
-    errdefer starts.deinit(allocator);
-    var depth = 0;
-    var pass = 0;
-    while pass < 2 {
-        let path = if pass == 0 { left } else { right };
-        var index = 0;
-        let length = std::mem::len(path);
-        while index < length {
-            while index < length and std::path::internal::bits::is_slash(path[index]) {
-                index = index + 1;
-            }
-            let start = index;
-            while index < length and !std::path::internal::bits::is_slash(path[index]) {
-                index = index + 1;
-            }
-            if start == index {
-                continue;
-            }
-
-            let segment = path[start..index];
-            if std::mem::equal_bytes(segment, ".") {
-                continue;
-            }
-            if std::mem::equal_bytes(segment, "..") {
-                if depth == 0 {
-                    if !absolute {
-                        let before_dotdot = out.len();
-                        if before_dotdot > 0 and !(absolute and before_dotdot == 1) {
-                            try out.append_byte_alloc(allocator, '/');
-                        }
-                        try out.append_bytes_alloc(allocator, segment);
-                    }
-                    continue;
-                }
-                depth = depth - 1;
-                let parent = starts.get_or_panic(depth);
-                out.truncate(parent) catch
-                    std::internal::builtin::panic("path: parent length out of range");
-                continue;
-            }
-
-            let before_segment = out.len();
-            if before_segment > 0 and !(absolute and before_segment == 1) {
-                try out.append_byte_alloc(allocator, '/');
-            }
-            let segment_start = before_segment;
-            try out.append_bytes_alloc(allocator, segment);
-            if depth < starts.len() {
-                starts.set(depth, segment_start) catch
-                    std::internal::builtin::panic("path: segment index out of range");
-            } else {
-                try starts.push_alloc(allocator, segment_start);
-            }
-            depth = depth + 1;
-        }
-        pass = pass + 1;
-    }
-    if out.len() == 0 {
-        try out.append_bytes_alloc(allocator, ".");
-    }
-    starts.deinit(allocator);
+    try append_joined(allocator, var out, left, right);
     return move out;
 }
 
 /// clean normalizes a slash-separated path into an owned String.
+/// Windows roots are kept as join_alloc describes.
 pub fn clean_alloc(allocator: Allocator, path: []u8) -> std::mem::Error!std::string::String {
-    var out = std::string::new_alloc(allocator);
-    errdefer out.deinit(allocator);
-    let length = std::mem::len(path);
-    let absolute = length > 0 and std::path::internal::bits::is_slash(path[0]);
-    if absolute {
-        try out.append_byte_alloc(allocator, '/');
-    }
-
-    var starts = std::array::new_alloc<i64>(allocator);
-    errdefer starts.deinit(allocator);
-    var index = 0;
-    var depth = 0;
-    while index < length {
-        while index < length and std::path::internal::bits::is_slash(path[index]) {
-            index = index + 1;
-        }
-        let start = index;
-        while index < length and !std::path::internal::bits::is_slash(path[index]) {
-            index = index + 1;
-        }
-        if start == index {
-            continue;
-        }
-
-        let segment = path[start..index];
-        if std::mem::equal_bytes(segment, ".") {
-            continue;
-        }
-        if std::mem::equal_bytes(segment, "..") {
-            if depth == 0 {
-                if !absolute {
-                    let before_dotdot = out.len();
-                    if before_dotdot > 0 and !(absolute and before_dotdot == 1) {
-                        try out.append_byte_alloc(allocator, '/');
-                    }
-                    try out.append_bytes_alloc(allocator, segment);
-                }
-                continue;
-            }
-            depth = depth - 1;
-            let parent = starts.get_or_panic(depth);
-            out.truncate(parent) catch
-                std::internal::builtin::panic("path: parent length out of range");
-            continue;
-        }
-        let before_segment = out.len();
-        if before_segment > 0 and !(absolute and before_segment == 1) {
-            try out.append_byte_alloc(allocator, '/');
-        }
-        let segment_start = before_segment;
-        try out.append_bytes_alloc(allocator, segment);
-        if depth < starts.len() {
-            starts.set(depth, segment_start) catch
-                std::internal::builtin::panic("path: segment index out of range");
-        } else {
-            try starts.push_alloc(allocator, segment_start);
-        }
-        depth = depth + 1;
-    }
-    if out.len() == 0 {
-        try out.append_bytes_alloc(allocator, ".");
-    }
-    starts.deinit(allocator);
-    return move out;
+    return join_alloc(allocator, path, "");
 }
 
 /// basename returns the final slash-separated path element.
+/// On Windows a path that is only a root returns the root.
 pub fn basename(path: []u8) -> []u8 {
     return std::path::internal::bits::basename(path);
 }
 
 /// dirname returns all but the final slash-separated path element.
+/// On Windows the drive or UNC share root is kept.
 pub fn dirname(path: []u8) -> []u8 {
     return std::path::internal::bits::dirname(path);
 }
@@ -161,6 +135,25 @@ pub fn extension(path: []u8) -> []u8 {
     return std::path::internal::bits::extension(path);
 }
 
+/// stem returns basename without its final extension, so stem followed by the
+/// extension of the basename is the basename. `.` and `..` are their own stem.
+pub fn stem(path: []u8) -> []u8 {
+    let base = basename(path);
+    if std::mem::equal_bytes(base, ".") or std::mem::equal_bytes(base, "..") {
+        return base;
+    }
+    let ext = extension(base);
+    return base[0..std::mem::len(base) - std::mem::len(ext)];
+}
+
+/// is_abs reports whether path names the same place from every working
+/// directory. On POSIX that is a leading `/`. On Windows it is a drive with a
+/// separator (`C:\`, `C:/`) or a UNC share (`\\server\share`); `\dir` and
+/// `C:dir` depend on the current drive or directory and are not absolute.
+pub fn is_abs(path: []u8) -> bool {
+    return std::path::internal::bits::is_abs(path);
+}
+
 /// Joins and normalizes two slash-separated path fragments into Region r.
 pub fn join(
     var r: std::mem::Region,
@@ -168,77 +161,123 @@ pub fn join(
     right: []u8
 ) -> std::string::String {
     var out = std::string::new(var r);
-    let left_len = std::mem::len(left);
-    let right_len = std::mem::len(right);
-    let absolute = (left_len > 0 and std::path::internal::bits::is_slash(left[0])) or
-        (left_len == 0 and right_len > 0 and std::path::internal::bits::is_slash(right[0]));
-    if absolute {
-        out.append_byte(var r, '/');
-    }
-    region scratch(r) {
-        var starts = std::array::new<i64>(var scratch);
-        var depth = 0;
-        var pass = 0;
-        while pass < 2 {
-            let path = if pass == 0 { left } else { right };
-            var index = 0;
-            let length = std::mem::len(path);
-            while index < length {
-                while index < length and std::path::internal::bits::is_slash(path[index]) {
-                    index = index + 1;
-                }
-                let start = index;
-                while index < length and !std::path::internal::bits::is_slash(path[index]) {
-                    index = index + 1;
-                }
-                if start == index {
-                    continue;
-                }
-                let segment = path[start..index];
-                if std::mem::equal_bytes(segment, ".") {
-                    continue;
-                }
-                if std::mem::equal_bytes(segment, "..") {
-                    if depth == 0 {
-                        if !absolute {
-                            let before_dotdot = out.len();
-                            if before_dotdot > 0 and !(absolute and before_dotdot == 1) {
-                                out.append_byte(var r, '/');
-                            }
-                            out.append_bytes(var r, segment);
-                        }
-                        continue;
-                    }
-                    depth = depth - 1;
-                    let parent = starts.get_or_panic(depth);
-                    out.truncate(parent) catch
-                        std::internal::builtin::panic("path: parent length out of range");
-                    continue;
-                }
-                let before_segment = out.len();
-                if before_segment > 0 and !(absolute and before_segment == 1) {
-                    out.append_byte(var r, '/');
-                }
-                let segment_start = before_segment;
-                out.append_bytes(var r, segment);
-                if depth < starts.len() {
-                    starts.set(depth, segment_start) catch
-                        std::internal::builtin::panic("path: segment index out of range");
-                } else {
-                    starts.push(var scratch, segment_start);
-                }
-                depth = depth + 1;
-            }
-            pass = pass + 1;
-        }
-    }
-    if out.len() == 0 {
-        out.append_bytes(var r, ".");
-    }
+    let allocator = std::mem::region_allocator(var r);
+    append_joined(allocator, var out, left, right) catch
+        std::internal::builtin::panic("path: region allocation failed");
     return move out;
 }
 
 /// Normalizes a slash-separated path into Region r.
 pub fn clean(var r: std::mem::Region, path: []u8) -> std::string::String {
     return join(var r, path, "");
+}
+
+fn same_byte(left: u8, right: u8) -> bool {
+    comptime if std::target::is_windows() {
+        let fold_left = if left >= 'A' and left <= 'Z' { left + 32 } else { left };
+        let fold_right = if right >= 'A' and right <= 'Z' { right + 32 } else { right };
+        if std::path::internal::bits::is_slash(left) and std::path::internal::bits::is_slash(right) {
+            return true;
+        }
+        return fold_left == fold_right;
+    }
+    return left == right;
+}
+
+fn same_text(left: []u8, right: []u8) -> bool {
+    let length = std::mem::len(left);
+    if length != std::mem::len(right) {
+        return false;
+    }
+    for 0..length |index| {
+        if !same_byte(left[index], right[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn segment_end(path: []u8, start: i64) -> i64 {
+    var end = start;
+    let length = std::mem::len(path);
+    while end < length and path[end] != '/' {
+        end = end + 1;
+    }
+    return end;
+}
+
+fn relative_into(
+    allocator: Allocator,
+    var out: std::string::String,
+    base: []u8,
+    target: []u8
+) -> std::fs::Error!void {
+    var clean_base = clean_alloc(allocator, base) catch return std::fs::Error::OutOfMemory;
+    defer clean_base.deinit(allocator);
+    var clean_target = clean_alloc(allocator, target) catch return std::fs::Error::OutOfMemory;
+    defer clean_target.deinit(allocator);
+    let from = clean_base.as_bytes();
+    let to = clean_target.as_bytes();
+    let from_root = std::path::internal::bits::root_end(from);
+    let to_root = std::path::internal::bits::root_end(to);
+    if !same_text(from[0..from_root], to[0..to_root]) {
+        return std::fs::Error::InvalidPath;
+    }
+    let from_length = std::mem::len(from);
+    let to_length = std::mem::len(to);
+    var from_at = if std::mem::equal_bytes(from[from_root..from_length], ".") { from_length } else { from_root };
+    var to_at = if std::mem::equal_bytes(to[to_root..to_length], ".") { to_length } else { to_root };
+    while from_at < from_length and to_at < to_length {
+        let from_end = segment_end(from, from_at);
+        let to_end = segment_end(to, to_at);
+        if !same_text(from[from_at..from_end], to[to_at..to_end]) {
+            break;
+        }
+        from_at = if from_end < from_length { from_end + 1 } else { from_end };
+        to_at = if to_end < to_length { to_end + 1 } else { to_end };
+    }
+    let start = out.len();
+    while from_at < from_length {
+        let from_end = segment_end(from, from_at);
+        if std::mem::equal_bytes(from[from_at..from_end], "..") {
+            out.truncate(start) catch std::internal::builtin::panic("path: relative length out of range");
+            return std::fs::Error::InvalidPath;
+        }
+        if out.len() > start {
+            out.append_byte_alloc(allocator, '/') catch return std::fs::Error::OutOfMemory;
+        }
+        out.append_bytes_alloc(allocator, "..") catch return std::fs::Error::OutOfMemory;
+        from_at = if from_end < from_length { from_end + 1 } else { from_end };
+    }
+    if to_at < to_length {
+        if out.len() > start {
+            out.append_byte_alloc(allocator, '/') catch return std::fs::Error::OutOfMemory;
+        }
+        out.append_bytes_alloc(allocator, to[to_at..to_length]) catch return std::fs::Error::OutOfMemory;
+    }
+    if out.len() == start {
+        out.append_byte_alloc(allocator, '.') catch return std::fs::Error::OutOfMemory;
+    }
+    return;
+}
+
+/// relative returns the slash-separated path that leads lexically from base to
+/// target, both cleaned first, into an owned String. Fails with
+/// std::fs::Error::InvalidPath when no such path exists without consulting the
+/// file system: the roots differ (one absolute and one relative, or different
+/// Windows drives or shares), or base climbs out through `..` after the common
+/// prefix. Windows compares drive letters and names case-insensitively.
+pub fn relative_alloc(allocator: Allocator, base: []u8, target: []u8) -> std::fs::Error!std::string::String {
+    var out = std::string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    try relative_into(allocator, var out, base, target);
+    return move out;
+}
+
+/// Returns the path from base to target like relative_alloc into Region r.
+pub fn relative(var r: std::mem::Region, base: []u8, target: []u8) -> std::fs::Error!std::string::String {
+    var out = std::string::new(var r);
+    let allocator = std::mem::region_allocator(var r);
+    try relative_into(allocator, var out, base, target);
+    return move out;
 }

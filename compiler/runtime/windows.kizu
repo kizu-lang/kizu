@@ -757,7 +757,7 @@ fn set_errno(value: i32) -> void {
 
 fn win_errno(code: u32) -> i32 {
     if code == 2 or code == 3 or code == 123 { return 2; }
-    if code == 5 or code == 32 { return 13; }
+    if code == 5 or code == 32 or code == 1314 { return 13; }
     if code == 183 or code == 80 { return 17; }
     if code == 145 { return errno_not_empty; }
     if code == 267 { return 20; }
@@ -928,7 +928,15 @@ fn open_file_mode(path: usize, write_mode: i64) -> usize {
     if wide == 0 {
         return 0;
     }
-    let mode = if write_mode == 2 { c_string_address(c"ab") } else if write_mode == 1 { c_string_address(c"wb") } else { c_string_address(c"rb") };
+    let mode = if write_mode == 3 {
+        c_string_address(c"wbx")
+    } else if write_mode == 2 {
+        c_string_address(c"ab")
+    } else if write_mode == 1 {
+        c_string_address(c"wb")
+    } else {
+        c_string_address(c"rb")
+    };
     let wide_mode = wide_from_utf8(mode);
     let file = if wide_mode == 0 { 0 } else { unsafe _wfopen(wide, wide_mode) };
     let code = errno_value();
@@ -1012,6 +1020,281 @@ fn rename_path(from: usize, to: usize) -> i32 {
         return 0 - cast<i32>(1);
     }
     return 0;
+}
+
+extern "c" fn FlushFileBuffers(handle: usize) -> i32
+extern "c" fn LockFileEx(handle: usize, flags: u32, reserved: u32, low: u32, high: u32, overlapped: usize) -> i32
+extern "c" fn UnlockFileEx(handle: usize, reserved: u32, low: u32, high: u32, overlapped: usize) -> i32
+extern "c" fn SetFileAttributesW(path: usize, attributes: u32) -> i32
+extern "c" fn CreateSymbolicLinkW(link: usize, target: usize, flags: u32) -> u8
+extern "c" fn DeviceIoControl(handle: usize, code: u32, input: usize, input_size: u32, output: usize, output_size: u32, var returned: WindowsInt, overlapped: usize) -> i32
+extern "c" fn GetFileSizeEx(handle: usize, var size: LargeInteger) -> i32
+extern "c" fn CreateFileMappingW(handle: usize, attributes: usize, protect: u32, high: u32, low: u32, name: usize) -> usize
+extern "c" fn MapViewOfFile(mapping: usize, access: u32, high: u32, low: u32, size: usize) -> usize
+extern "c" fn UnmapViewOfFile(address: usize) -> i32
+fn stream_handle(stream: usize) -> usize {
+    let fd = unsafe _fileno(stream);
+    if fd < 0 {
+        return invalid_handle;
+    }
+    return unsafe _get_osfhandle(fd);
+}
+
+fn sync_file(stream: usize) -> i64 {
+    if unsafe fflush(stream) != 0 {
+        return KIZU_ERR_STD_FS_ERROR_WRITE_FAILED;
+    }
+    let handle = stream_handle(stream);
+    if handle == invalid_handle {
+        return KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED;
+    }
+    if unsafe FlushFileBuffers(handle) == 0 {
+        return fs_failure(win_errno(unsafe GetLastError()));
+    }
+    return 0;
+}
+
+fn lock_file(stream: usize, operation: i64) -> FileResult {
+    let handle = stream_handle(stream);
+    if handle == invalid_handle {
+        return file_error(KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED);
+    }
+    var overlapped = [4]u64{ 0, 0, 0, 0 };
+    let ov_view = overlapped.as_mut_slice();
+    let ov_addr = unsafe int_from_ptr<usize>(mut_ptr_of(ov_view));
+    let nonblocking = (operation & 4) != 0;
+    let kind = operation & 3;
+    let whole = cast<u32>(0xffffffff);
+    var ok: i32 = 0;
+    if kind == 0 {
+        ok = unsafe UnlockFileEx(handle, 0, whole, whole, ov_addr);
+    } else {
+        var flags = if kind == 2 { cast<u32>(2) } else { cast<u32>(0) };
+        if nonblocking {
+            flags = flags | 1;
+        }
+        ok = unsafe LockFileEx(handle, flags, 0, whole, whole, ov_addr);
+    }
+    if ok != 0 {
+        return file_ok(1);
+    }
+    let code = unsafe GetLastError();
+    if nonblocking and code == 33 {
+        return file_ok(0);
+    }
+    return file_error(fs_failure(win_errno(code)));
+}
+
+fn set_path_permissions(path: usize, mode: i64) -> i64 {
+    let wide = wide_path(path);
+    if wide == 0 {
+        return fs_failure(errno_value());
+    }
+    let attributes = unsafe GetFileAttributesW(wide);
+    if attributes == invalid_attributes {
+        let code = unsafe GetLastError();
+        free_address(wide);
+        set_errno(win_errno(code));
+        refine_not_found(path);
+        return fs_failure(errno_value());
+    }
+    let updated = if (mode & 146) == 0 { attributes | 1 } else { attributes & ~cast<u32>(1) };
+    let result = unsafe SetFileAttributesW(wide, if updated == 0 { cast<u32>(128) } else { updated });
+    let code = unsafe GetLastError();
+    free_address(wide);
+    if result == 0 {
+        return fs_failure(win_errno(code));
+    }
+    return 0;
+}
+
+fn absolute_windows_path(path: usize) -> bool {
+    let first = byte_at(path, 0);
+    if first == 47 or first == 92 {
+        return true;
+    }
+    return ((first >= 65 and first <= 90) or (first >= 97 and first <= 122)) and byte_at(path, 1) == 58;
+}
+
+fn symlink_target_is_directory(target: usize, link: usize) -> bool {
+    var resolved = target;
+    var owned: usize = 0;
+    if !absolute_windows_path(target) {
+        let link_length = c_length(link);
+        var split = link_length;
+        while split > 0 and byte_at(link, split - 1) != 47 and byte_at(link, split - 1) != 92 {
+            split = split - 1;
+        }
+        if split > 0 {
+            let target_length = c_length(target);
+            owned = unsafe int_from_ptr<usize>(unsafe malloc(cast<usize>(split + target_length + 1)));
+            if owned == 0 {
+                return false;
+            }
+            copy_bytes(owned, link, split);
+            copy_bytes(owned + cast<usize>(split), target, target_length);
+            unsafe ptr_from_int<ptr<u8>>(owned + cast<usize>(split + target_length)).* = 0;
+            resolved = owned;
+        }
+    }
+    let wide = wide_path(resolved);
+    free_address(owned);
+    if wide == 0 {
+        return false;
+    }
+    let attributes = unsafe GetFileAttributesW(wide);
+    free_address(wide);
+    return attributes != invalid_attributes and (attributes & 16) != 0;
+}
+
+fn create_symlink(target: usize, link: usize) -> i64 {
+    let directory = symlink_target_is_directory(target, link);
+    let wide_target = wide_from_utf8(target);
+    if wide_target == 0 {
+        return KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY;
+    }
+    var cursor = wide_target;
+    while wide_at(cursor) != 0 {
+        if wide_at(cursor) == 47 {
+            let _ = write_wide(cursor, 92);
+        }
+        cursor = cursor + 2;
+    }
+    let wide_link = wide_path(link);
+    if wide_link == 0 {
+        free_address(wide_target);
+        return fs_failure(errno_value());
+    }
+    let flags = if directory { cast<u32>(3) } else { cast<u32>(2) };
+    let result = unsafe CreateSymbolicLinkW(wide_link, wide_target, flags);
+    let code = unsafe GetLastError();
+    free_address(wide_target);
+    free_address(wide_link);
+    if result == 0 {
+        set_errno(win_errno(code));
+        refine_not_found(link);
+        return fs_failure(errno_value());
+    }
+    return 0;
+}
+
+fn read_link_into(path: usize, allocator: usize, dst: ptr<ArrayHeader>) -> i64 {
+    let wide = wide_path(path);
+    if wide == 0 {
+        return fs_failure(errno_value());
+    }
+    let handle = unsafe CreateFileW(wide, 0, 7, 0, 3, 0x02200000, 0);
+    let open_code = unsafe GetLastError();
+    free_address(wide);
+    if handle == invalid_handle {
+        set_errno(win_errno(open_code));
+        refine_not_found(path);
+        return fs_failure(errno_value());
+    }
+    let room: i64 = 16384;
+    let buffer = unsafe int_from_ptr<usize>(unsafe malloc(cast<usize>(room)));
+    if buffer == 0 {
+        let _ = unsafe CloseHandle(handle);
+        return KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY;
+    }
+    var returned = WindowsInt { value: 0 };
+    let ok = unsafe DeviceIoControl(handle, 0x000900a8, 0, 0, buffer, cast<u32>(room), var returned, 0);
+    let code = unsafe GetLastError();
+    let _ = unsafe CloseHandle(handle);
+    if ok == 0 {
+        free_address(buffer);
+        return if code == 4390 { KIZU_ERR_STD_FS_ERROR_INVALID_PATH } else { fs_failure(win_errno(code)) };
+    }
+    let tag = unsafe ptr_from_int<ptr<const u32>>(buffer).*;
+    let names = if tag == 0xa000000c { buffer + 20 } else if tag == 0xa0000003 { buffer + 16 } else { 0 };
+    if names == 0 {
+        free_address(buffer);
+        return KIZU_ERR_STD_FS_ERROR_INVALID_PATH;
+    }
+    let substitute_offset = cast<usize>(unsafe ptr_from_int<ptr<const u16>>(buffer + 8).*);
+    let substitute_length = cast<i64>(unsafe ptr_from_int<ptr<const u16>>(buffer + 10).*);
+    let print_offset = cast<usize>(unsafe ptr_from_int<ptr<const u16>>(buffer + 12).*);
+    let print_length = cast<i64>(unsafe ptr_from_int<ptr<const u16>>(buffer + 14).*);
+    var source = names + print_offset;
+    var units = print_length / 2;
+    if units == 0 {
+        source = names + substitute_offset;
+        units = substitute_length / 2;
+        if units >= 4 and wide_at(source) == 92 and wide_at(source + 2) == 63 and
+            wide_at(source + 4) == 63 and wide_at(source + 6) == 92 {
+            source = source + 8;
+            units = units - 4;
+        }
+    }
+    if units == 0 {
+        free_address(buffer);
+        return 0;
+    }
+    let count = wide_to_utf8(source, cast<i32>(units), 0, 0);
+    if count <= 0 {
+        free_address(buffer);
+        return KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED;
+    }
+    let start = unsafe dst.*.len;
+    let length = cast<i64>(count);
+    if start > max_size - length or !kizu_array_reserve_storage(allocator, dst, start + length, 1) {
+        free_address(buffer);
+        return KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY;
+    }
+    let written = wide_to_utf8(source, cast<i32>(units), unsafe dst.*.data + cast<usize>(start), count);
+    free_address(buffer);
+    if written != count {
+        return KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED;
+    }
+    unsafe dst.*.len = start + length;
+    return 0;
+}
+
+fn map_file_readonly(path: usize) -> MapResult {
+    let wide = wide_path(path);
+    if wide == 0 {
+        return map_error(fs_failure(errno_value()));
+    }
+    let attributes = unsafe GetFileAttributesW(wide);
+    if attributes != invalid_attributes and (attributes & 16) != 0 {
+        free_address(wide);
+        return map_error(KIZU_ERR_STD_FS_ERROR_IS_DIRECTORY);
+    }
+    let handle = unsafe CreateFileW(wide, 0x80000000, 7, 0, 3, 0x80, 0);
+    let open_code = unsafe GetLastError();
+    free_address(wide);
+    if handle == invalid_handle {
+        set_errno(win_errno(open_code));
+        refine_not_found(path);
+        return map_error(fs_failure(errno_value()));
+    }
+    var size = LargeInteger { value: 0 };
+    if unsafe GetFileSizeEx(handle, var size) == 0 {
+        let code = unsafe GetLastError();
+        let _ = unsafe CloseHandle(handle);
+        return map_error(fs_failure(win_errno(code)));
+    }
+    if size.value <= 0 {
+        let _ = unsafe CloseHandle(handle);
+        return MapResult { error: 0, address: 0, length: 0 };
+    }
+    let mapping = unsafe CreateFileMappingW(handle, 0, 2, 0, 0, 0);
+    let mapping_code = unsafe GetLastError();
+    let _ = unsafe CloseHandle(handle);
+    if mapping == 0 {
+        return map_error(fs_failure(win_errno(mapping_code)));
+    }
+    let address = unsafe MapViewOfFile(mapping, 4, 0, 0, 0);
+    let view_code = unsafe GetLastError();
+    let _ = unsafe CloseHandle(mapping);
+    if address == 0 {
+        return map_error(fs_failure(win_errno(view_code)));
+    }
+    return MapResult { error: 0, address: address, length: size.value };
+}
+
+fn unmap_file(address: usize, _length: i64) -> void {
+    let _ = unsafe UnmapViewOfFile(address);
 }
 
 fn file_exists(path: usize) -> bool {
