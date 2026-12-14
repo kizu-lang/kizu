@@ -7,30 +7,60 @@ import std::process;
 import std::string;
 import std::testing;
 
-// The kernels are built from tests/behavior/fixtures/gpu/kernels.kizu by the
-// compiler under test, which the behavior harness names in KIZU, so the
-// `kizu-gpu-v1` table they carry is the one this compiler writes.
+// The kernels are built from tests/behavior/fixtures/gpu/ by the compiler
+// under test, which the behavior harness names in KIZU, so the `kizu-gpu-v1`
+// table they carry is the one this compiler writes. macOS builds them with
+// `--target metal` for Metal; Linux and Windows with `--target spirv` for
+// Vulkan.
+//
+// The Vulkan loader ignores VK_ICD_FILENAMES in an elevated Windows process,
+// so the driverless open runs on Linux only.
+//
+// KIZU_GPU_EXPECT says what the host must find: `device` makes a missing GPU
+// a failure (CI runs lavapipe on Linux), `none` makes a found one a failure
+// (the Windows CI runner has no GPU). Unset, a host without a device skips the
+// kernels and only checks that open reports NoDevice.
 fn push_arg(var r: mem::Region, var argv: array::Array<string::String>, text: []u8) -> void {
     let arg = string::from_bytes(var r, text);
     argv.push(var r, move arg);
     return;
 }
 
-fn compile_kernels(var r: mem::Region) -> string::String {
+fn native_target() -> []u8 {
+    comptime if std::target::is_darwin() {
+        return "metal";
+    }
+    return "spirv";
+}
+
+fn foreign_target() -> []u8 {
+    comptime if std::target::is_darwin() {
+        return "spirv";
+    }
+    return "metal";
+}
+
+fn compile_fixture(var r: mem::Region, fixture: []u8, target: []u8) -> string::String {
     let stdio = io::blocking();
     let kizu = process::env("KIZU") orelse "";
     let tmp = process::env("TMPDIR") orelse "";
     testing::expect(mem::len(kizu) > 0 and mem::len(tmp) > 0);
     var output = string::from_bytes(var r, tmp);
-    output.append_bytes(var r, "/gpu_host_kernels.metal");
+    output.append_bytes(var r, "/gpu_host_");
+    output.append_bytes(var r, fixture);
+    output.append_bytes(var r, ".");
+    output.append_bytes(var r, target);
+    var source = string::from_bytes(var r, "tests/behavior/fixtures/gpu/");
+    source.append_bytes(var r, fixture);
+    source.append_bytes(var r, ".kizu");
     var argv = array::new<string::String>(var r);
     push_arg(var r, var argv, kizu);
     push_arg(var r, var argv, "build");
     push_arg(var r, var argv, "--target");
-    push_arg(var r, var argv, "metal");
+    push_arg(var r, var argv, target);
     push_arg(var r, var argv, "-o");
     push_arg(var r, var argv, output.as_bytes());
-    push_arg(var r, var argv, "tests/behavior/fixtures/gpu/kernels.kizu");
+    push_arg(var r, var argv, source.as_bytes());
     if process::run(stdio, var r, argv) |result| {
         testing::expect_equal<i64>(0, result.status);
     } else |_| {
@@ -41,6 +71,23 @@ fn compile_kernels(var r: mem::Region) -> string::String {
     } else |_| {
         testing::fail("the compiled kernels could not be read");
         return string::new(var r);
+    }
+}
+
+fn compile_kernels(var r: mem::Region) -> string::String {
+    return compile_fixture(var r, "kernels", native_target());
+}
+
+fn device_present(stdio: Io, allocator: Allocator) -> bool {
+    let expected = process::env("KIZU_GPU_EXPECT") orelse "";
+    if gpu::open(stdio, allocator) |device| {
+        device.deinit(allocator);
+        testing::expect(!mem::equal_bytes(expected, "none"));
+        return true;
+    } else |failed| {
+        testing::expect(failed == gpu::Error::NoDevice);
+        testing::expect(!mem::equal_bytes(expected, "device"));
+        return false;
     }
 }
 
@@ -70,122 +117,231 @@ fn half(value: i64) -> u16 {
     return 0;
 }
 
-test "gpu::open reports NoDevice where no backend exists yet" {
-    comptime if !std::target::is_darwin() {
-        let allocator = mem::page_allocator();
-        if gpu::open(io::blocking(), allocator) |device| {
-            device.deinit(allocator);
-            testing::fail("expected Error::NoDevice");
-        } else |failed| {
-            testing::expect(failed == gpu::Error::NoDevice);
+fn packed_bytes(values: [4]i64) -> u32 {
+    var word: u32 = 0;
+    for 0..4 |lane| {
+        word = word | (cast<u32>(values[lane] & 255) << cast<u32>(lane * 8));
+    }
+    return word;
+}
+
+test "gpu::open reports NoDevice when the Vulkan loader finds no driver" {
+    comptime if std::target::is_linux() {
+        let kizu = process::env("KIZU") orelse "";
+        if mem::len(kizu) > 0 {
+            let stdio = io::blocking();
+            let allocator = mem::page_allocator();
+            var command = try process::command(allocator, kizu);
+            defer command.deinit(allocator);
+            try command.arg(allocator, "run");
+            try command.arg(allocator, "tests/behavior/fixtures/gpu/no_device.kizu");
+            try command.env(allocator, "VK_ICD_FILENAMES", "/nonexistent");
+            try command.env(allocator, "VK_DRIVER_FILES", "/nonexistent");
+            command.set_stdin(process::Stdio::Null);
+            command.set_stdout(process::Stdio::Null);
+            command.set_stderr(process::Stdio::Null);
+            var child = try command.spawn(stdio);
+            defer child.deinit();
+            testing::expect_equal<i64>(0, try child.wait(stdio));
         }
     }
 }
 
-test "Metal kernels compiled by kizu compute CPU-exact results" {
-    comptime if std::target::is_darwin() {
-        let stdio = io::blocking();
-        let allocator = mem::page_allocator();
-        region r(mem::page_backing()) {
-            let kernels = compile_kernels(var r);
-            var device = try gpu::open(stdio, allocator);
-            defer device.deinit(allocator);
-            var library = try device.create_library(stdio, var r, kernels.as_bytes());
+test "kernels compiled by kizu compute CPU-exact results" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let kernels = compile_kernels(var r);
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        var library = try device.create_library(stdio, var r, kernels.as_bytes());
+        defer library.close(var device);
+
+        var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
+        defer add.close(var device);
+        testing::expect_equal<i64>(64, add.workgroup_size().x);
+        var total = [128]f32{};
+        var part = [128]f32{};
+        for 0..128 |index| {
+            total[index] = cast<f32>(index);
+            part[index] = cast<f32>(index % 5);
+        }
+        var d_total = try device.create_buffer<f32>(stdio, 128);
+        defer d_total.close(var device);
+        var d_part = try device.create_buffer<f32>(stdio, 128);
+        defer d_part.close(var device);
+        try device.write_buffer<f32>(stdio, var d_total, 0, total.as_slice());
+        try device.write_buffer<f32>(stdio, var d_part, 0, part.as_slice());
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(add);
+            try enc.arg_view_mut<f32>(var d_total);
+            try enc.arg_view<f32>(d_part);
+            try enc.arg_val<f32>(2.5);
+            try enc.dispatch(gpu::groups_1d(128, add.workgroup_size().x));
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var result = [128]f32{};
+        try device.read_buffer<f32>(stdio, d_total, 0, var result.as_mut_slice());
+        for 0..128 |index| {
+            testing::expect(result[index] == total[index] + part[index] * 2.5);
+        }
+
+        var scale = try device.create_pipeline(stdio, var r, library, "scale_into");
+        defer scale.close(var device);
+        var accumulate = try device.create_pipeline(stdio, var r, library, "add_into");
+        defer accumulate.close(var device);
+        var d_scaled = try device.create_buffer<f32>(stdio, 128);
+        defer d_scaled.close(var device);
+        try device.write_buffer<f32>(stdio, var d_total, 0, total.as_slice());
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(scale);
+            try enc.arg_view<f32>(d_total);
+            try enc.arg_view_mut<f32>(var d_scaled);
+            try enc.arg_val<f32>(3.0);
+            try enc.dispatch(gpu::groups_1d(128, 64));
+            try enc.bind_pipeline(accumulate);
+            try enc.arg_view_mut<f32>(var d_part);
+            try enc.arg_view<f32>(d_scaled);
+            try enc.dispatch(gpu::groups_1d(128, 64));
+            try enc.bind_pipeline(scale);
+            try enc.arg_view<f32>(d_part);
+            try enc.arg_view_mut<f32>(var d_scaled);
+            try enc.arg_val<f32>(0.5);
+            try enc.dispatch(gpu::groups_1d(128, 64));
+            try enc.submit_and_wait(var device, stdio);
+        }
+        try device.read_buffer<f32>(stdio, d_scaled, 0, var result.as_mut_slice());
+        for 0..128 |index| {
+            testing::expect(result[index] == (part[index] + total[index] * 3.0) * 0.5);
+        }
+
+        var sums = try device.create_pipeline(stdio, var r, library, "block_sums");
+        defer sums.close(var device);
+        testing::expect_equal<i64>(64, sums.workgroup_size().x);
+        var values = [256]f32{};
+        for 0..256 |index| {
+            values[index] = cast<f32>(index % 7);
+        }
+        var d_values = try device.create_buffer<f32>(stdio, 256);
+        defer d_values.close(var device);
+        var d_sums = try device.create_buffer<f32>(stdio, 4);
+        defer d_sums.close(var device);
+        try device.write_buffer<f32>(stdio, var d_values, 0, values.as_slice());
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(sums);
+            try enc.arg_view<f32>(d_values);
+            try enc.arg_view_mut<f32>(var d_sums);
+            try enc.dispatch(gpu::grid_1d(4));
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var got_sums = [4]f32{};
+        try device.read_buffer<f32>(stdio, d_sums, 0, var got_sums.as_mut_slice());
+        for 0..4 |group| {
+            var expected: f32 = 0.0;
+            for 0..64 |lane| {
+                expected = expected + values[group * 64 + lane];
+            }
+            testing::expect(got_sums[group] == expected);
+        }
+
+        var fill = try device.create_pipeline(stdio, var r, library, "fill_index");
+        defer fill.close(var device);
+        var narrow = try device.create_pipeline_1d(stdio, var r, library, "fill_index", 32);
+        defer narrow.close(var device);
+        testing::expect_equal<i64>(32, narrow.workgroup_size().x);
+        var d_ints = try device.create_buffer<i32>(stdio, 100);
+        defer d_ints.close(var device);
+        var d_narrow = try device.create_buffer<i32>(stdio, 100);
+        defer d_narrow.close(var device);
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(fill);
+            try enc.arg_view_mut<i32>(var d_ints);
+            try enc.arg_val<i32>(-40);
+            try enc.dispatch(gpu::groups_1d(100, 64));
+            try enc.bind_pipeline(narrow);
+            try enc.arg_view_mut<i32>(var d_narrow);
+            try enc.arg_val<i32>(7);
+            try enc.dispatch(gpu::groups_1d(100, 32));
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var ints = [100]i32{};
+        try device.read_buffer<i32>(stdio, d_ints, 0, var ints.as_mut_slice());
+        for 0..100 |index| {
+            testing::expect(ints[index] == cast<i32>(index) - 40);
+        }
+        try device.read_buffer<i32>(stdio, d_narrow, 0, var ints.as_mut_slice());
+        for 0..100 |index| {
+            testing::expect(ints[index] == cast<i32>(index) + 7);
+        }
+
+        var dot = try device.create_pipeline(stdio, var r, library, "dot_bytes");
+        defer dot.close(var device);
+        var left = [64]u32{};
+        var right = [64]u32{};
+        var expected_dots = [64]i32{};
+        for 0..64 |index| {
+            var a = [4]i64{};
+            var b = [4]i64{};
+            var sum = index;
+            for 0..4 |lane| {
+                a[lane] = (index * 7 + lane * 13) % 256 - 128;
+                b[lane] = (index * 3 + lane * 29) % 256 - 128;
+                sum = sum + a[lane] * b[lane];
+            }
+            left[index] = packed_bytes(a);
+            right[index] = packed_bytes(b);
+            expected_dots[index] = cast<i32>(sum);
+        }
+        var d_left = try device.create_buffer<u32>(stdio, 64);
+        defer d_left.close(var device);
+        var d_right = try device.create_buffer<u32>(stdio, 64);
+        defer d_right.close(var device);
+        var d_dots = try device.create_buffer<i32>(stdio, 64);
+        defer d_dots.close(var device);
+        try device.write_buffer<u32>(stdio, var d_left, 0, left.as_slice());
+        try device.write_buffer<u32>(stdio, var d_right, 0, right.as_slice());
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(dot);
+            try enc.arg_view<u32>(d_left);
+            try enc.arg_view<u32>(d_right);
+            try enc.arg_view_mut<i32>(var d_dots);
+            try enc.dispatch(gpu::grid_1d(1));
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var dots = [64]i32{};
+        try device.read_buffer<i32>(stdio, d_dots, 0, var dots.as_mut_slice());
+        for 0..64 |index| {
+            testing::expect(dots[index] == expected_dots[index]);
+        }
+    }
+}
+
+test "matrix kernels match CPU products, or the device reports MissingFeature" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let small = compile_fixture(var r, "matrix8", native_target());
+        let large = compile_fixture(var r, "matrix16", native_target());
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        if device.create_library(stdio, var r, small.as_bytes()) |library| {
             defer library.close(var device);
-
-            var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
-            defer add.close(var device);
-            testing::expect_equal<i64>(64, add.workgroup_size().x);
-            var total = [128]f32{};
-            var part = [128]f32{};
-            for 0..128 |index| {
-                total[index] = cast<f32>(index);
-                part[index] = cast<f32>(index % 5);
-            }
-            var d_total = try device.create_buffer<f32>(stdio, 128);
-            defer d_total.close(var device);
-            var d_part = try device.create_buffer<f32>(stdio, 128);
-            defer d_part.close(var device);
-            try device.write_buffer<f32>(stdio, var d_total, 0, total.as_slice());
-            try device.write_buffer<f32>(stdio, var d_part, 0, part.as_slice());
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                try enc.bind_pipeline(add);
-                try enc.arg_view_mut<f32>(var d_total);
-                try enc.arg_view<f32>(d_part);
-                try enc.arg_val<f32>(2.5);
-                try enc.dispatch(gpu::groups_1d(128, add.workgroup_size().x));
-                try enc.submit_and_wait(var device, stdio);
-            }
-            var result = [128]f32{};
-            try device.read_buffer<f32>(stdio, d_total, 0, var result.as_mut_slice());
-            for 0..128 |index| {
-                testing::expect(result[index] == total[index] + part[index] * 2.5);
-            }
-
-            var scale = try device.create_pipeline(stdio, var r, library, "scale_into");
-            defer scale.close(var device);
-            var accumulate = try device.create_pipeline(stdio, var r, library, "add_into");
-            defer accumulate.close(var device);
-            var d_scaled = try device.create_buffer<f32>(stdio, 128);
-            defer d_scaled.close(var device);
-            try device.write_buffer<f32>(stdio, var d_total, 0, total.as_slice());
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                try enc.bind_pipeline(scale);
-                try enc.arg_view<f32>(d_total);
-                try enc.arg_view_mut<f32>(var d_scaled);
-                try enc.arg_val<f32>(3.0);
-                try enc.dispatch(gpu::groups_1d(128, 64));
-                try enc.bind_pipeline(accumulate);
-                try enc.arg_view_mut<f32>(var d_part);
-                try enc.arg_view<f32>(d_scaled);
-                try enc.dispatch(gpu::groups_1d(128, 64));
-                try enc.bind_pipeline(scale);
-                try enc.arg_view<f32>(d_part);
-                try enc.arg_view_mut<f32>(var d_scaled);
-                try enc.arg_val<f32>(0.5);
-                try enc.dispatch(gpu::groups_1d(128, 64));
-                try enc.submit_and_wait(var device, stdio);
-            }
-            try device.read_buffer<f32>(stdio, d_scaled, 0, var result.as_mut_slice());
-            for 0..128 |index| {
-                testing::expect(result[index] == (part[index] + total[index] * 3.0) * 0.5);
-            }
-
-            var sums = try device.create_pipeline(stdio, var r, library, "block_sums");
-            defer sums.close(var device);
-            testing::expect_equal<i64>(64, sums.workgroup_size().x);
-            var values = [256]f32{};
-            for 0..256 |index| {
-                values[index] = cast<f32>(index % 7);
-            }
-            var d_values = try device.create_buffer<f32>(stdio, 256);
-            defer d_values.close(var device);
-            var d_sums = try device.create_buffer<f32>(stdio, 4);
-            defer d_sums.close(var device);
-            try device.write_buffer<f32>(stdio, var d_values, 0, values.as_slice());
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                try enc.bind_pipeline(sums);
-                try enc.arg_view<f32>(d_values);
-                try enc.arg_view_mut<f32>(var d_sums);
-                try enc.dispatch(gpu::grid_1d(4));
-                try enc.submit_and_wait(var device, stdio);
-            }
-            var got_sums = [4]f32{};
-            try device.read_buffer<f32>(stdio, d_sums, 0, var got_sums.as_mut_slice());
-            for 0..4 |group| {
-                var expected: f32 = 0.0;
-                for 0..64 |lane| {
-                    expected = expected + values[group * 64 + lane];
-                }
-                testing::expect(got_sums[group] == expected);
-            }
-
             var matmul = try device.create_pipeline_1d(stdio, var r, library, "matmul_f16_tile", 32);
             defer matmul.close(var device);
             testing::expect_equal<i64>(32, matmul.workgroup_size().x);
@@ -228,177 +384,223 @@ test "Metal kernels compiled by kizu compute CPU-exact results" {
                     testing::expect(product[row * 8 + col] == cast<f32>(expected));
                 }
             }
-
-            var fill = try device.create_pipeline(stdio, var r, library, "fill_index");
-            defer fill.close(var device);
-            var d_ints = try device.create_buffer<i32>(stdio, 100);
-            defer d_ints.close(var device);
+        } else |failed| {
+            comptime if std::target::is_darwin() {
+                testing::fail("Metal runs 8x8 simdgroup matrices");
+            }
+            testing::expect(failed == gpu::Error::MissingFeature);
+        }
+        if device.create_library(stdio, var r, large.as_bytes()) |library| {
+            defer library.close(var device);
+            var matmul = try device.create_pipeline_1d(stdio, var r, library, "matmul16_f16", 32);
+            defer matmul.close(var device);
+            var a = [512]u16{};
+            var b_t = [512]u16{};
+            for 0..16 |row| {
+                for 0..32 |k| {
+                    a[row * 32 + k] = half((row + k) % 3);
+                    b_t[row * 32 + k] = half((row + 2 * k) % 3);
+                }
+            }
+            var d_a = try device.create_buffer<u16>(stdio, 512);
+            defer d_a.close(var device);
+            var d_b = try device.create_buffer<u16>(stdio, 512);
+            defer d_b.close(var device);
+            var d_out = try device.create_buffer<f32>(stdio, 256);
+            defer d_out.close(var device);
+            try device.write_buffer<u16>(stdio, var d_a, 0, a.as_slice());
+            try device.write_buffer<u16>(stdio, var d_b, 0, b_t.as_slice());
             {
                 var enc = try device.begin_commands(stdio);
                 errdefer enc.cancel(var device);
-                try enc.bind_pipeline(fill);
-                try enc.arg_view_mut<i32>(var d_ints);
-                try enc.arg_val<i32>(-40);
-                try enc.dispatch(gpu::groups_1d(100, 64));
+                try enc.bind_pipeline(matmul);
+                try enc.arg_view<u16>(d_a);
+                try enc.arg_view<u16>(d_b);
+                try enc.arg_view_mut<f32>(var d_out);
+                try enc.arg_val<i64>(32);
+                try enc.dispatch(gpu::grid_1d(1));
                 try enc.submit_and_wait(var device, stdio);
             }
-            var ints = [100]i32{};
-            try device.read_buffer<i32>(stdio, d_ints, 0, var ints.as_mut_slice());
-            for 0..100 |index| {
-                testing::expect(ints[index] == cast<i32>(index) - 40);
+            var product = [256]f32{};
+            try device.read_buffer<f32>(stdio, d_out, 0, var product.as_mut_slice());
+            for 0..16 |row| {
+                for 0..16 |col| {
+                    var expected: i64 = 0;
+                    for 0..32 |k| {
+                        expected = expected + ((row + k) % 3) * ((col + 2 * k) % 3);
+                    }
+                    testing::expect(product[row * 16 + col] == cast<f32>(expected));
+                }
             }
+        } else |failed| {
+            testing::expect(failed == gpu::Error::MissingFeature);
         }
     }
 }
 
-test "Metal rejects mismatched, aliased, malformed, and out-of-bounds work" {
-    comptime if std::target::is_darwin() {
-        let stdio = io::blocking();
-        let allocator = mem::page_allocator();
-        region r(mem::page_backing()) {
-            let kernels = compile_kernels(var r);
-            var device = try gpu::open(stdio, allocator);
-            defer device.deinit(allocator);
-            if device.create_library(stdio, var r, "#include <metal_stdlib>\nkernel void k() {}\n") |unmarked| {
-                unmarked.close(var device);
-                testing::fail("expected Error::InvalidModule");
-            } else |failed| {
-                testing::expect(failed == gpu::Error::InvalidModule);
-            }
-            var library = try device.create_library(stdio, var r, kernels.as_bytes());
-            defer library.close(var device);
-            if device.create_pipeline(stdio, var r, library, "missing_kernel") |missing| {
-                missing.close(var device);
-                testing::fail("expected Error::KernelNotFound");
-            } else |failed| {
-                testing::expect(failed == gpu::Error::KernelNotFound);
-            }
-            if device.create_pipeline_1d(stdio, var r, library, "block_sums", 32) |fixed| {
-                fixed.close(var device);
-                testing::fail("expected Error::InvalidWorkgroupSize");
-            } else |failed| {
-                testing::expect(failed == gpu::Error::InvalidWorkgroupSize);
-            }
+test "gpu rejects mismatched, aliased, malformed, foreign, and out-of-bounds work" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let kernels = compile_kernels(var r);
+        let foreign = compile_fixture(var r, "kernels", foreign_target());
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        if device.create_library(stdio, var r, "#include <metal_stdlib>\nkernel void k() {}\n") |unmarked| {
+            unmarked.close(var device);
+            testing::fail("expected Error::InvalidModule");
+        } else |failed| {
+            testing::expect(failed == gpu::Error::InvalidModule);
+        }
+        if device.create_library(stdio, var r, foreign.as_bytes()) |other| {
+            other.close(var device);
+            testing::fail("expected Error::UnsupportedTarget");
+        } else |failed| {
+            testing::expect(failed == gpu::Error::UnsupportedTarget);
+        }
+        var library = try device.create_library(stdio, var r, kernels.as_bytes());
+        defer library.close(var device);
+        if device.create_pipeline(stdio, var r, library, "missing_kernel") |missing| {
+            missing.close(var device);
+            testing::fail("expected Error::KernelNotFound");
+        } else |failed| {
+            testing::expect(failed == gpu::Error::KernelNotFound);
+        }
+        if device.create_pipeline_1d(stdio, var r, library, "block_sums", 32) |fixed| {
+            fixed.close(var device);
+            testing::fail("expected Error::InvalidWorkgroupSize");
+        } else |failed| {
+            testing::expect(failed == gpu::Error::InvalidWorkgroupSize);
+        }
+        if device.create_pipeline_1d(stdio, var r, library, "fill_index", 1048576) |huge| {
+            huge.close(var device);
+            testing::fail("expected Error::InvalidWorkgroupSize");
+        } else |failed| {
+            testing::expect(failed == gpu::Error::InvalidWorkgroupSize);
+        }
 
-            var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
-            defer add.close(var device);
-            var pair = try device.create_pipeline(stdio, var r, library, "bump_pair");
-            defer pair.close(var device);
-            var d_total = try device.create_buffer<f32>(stdio, 100);
-            defer d_total.close(var device);
-            var d_part = try device.create_buffer<f32>(stdio, 100);
-            defer d_part.close(var device);
-            var d_ints = try device.create_buffer<i32>(stdio, 100);
-            defer d_ints.close(var device);
-            var long = [101]f32{};
-            expect_failure(device.write_buffer<f32>(stdio, var d_part, 0, long.as_slice()), gpu::Error::LengthMismatch);
-            var exact = [100]f32{};
-            expect_failure(device.read_buffer<f32>(stdio, d_part, 1, var exact.as_mut_slice()), gpu::Error::LengthMismatch);
+        var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
+        defer add.close(var device);
+        var pair = try device.create_pipeline(stdio, var r, library, "bump_pair");
+        defer pair.close(var device);
+        var d_total = try device.create_buffer<f32>(stdio, 100);
+        defer d_total.close(var device);
+        var d_part = try device.create_buffer<f32>(stdio, 100);
+        defer d_part.close(var device);
+        var d_ints = try device.create_buffer<i32>(stdio, 100);
+        defer d_ints.close(var device);
+        var long = [101]f32{};
+        expect_failure(device.write_buffer<f32>(stdio, var d_part, 0, long.as_slice()), gpu::Error::LengthMismatch);
+        var exact = [100]f32{};
+        expect_failure(device.read_buffer<f32>(stdio, d_part, 1, var exact.as_mut_slice()), gpu::Error::LengthMismatch);
 
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        if device.begin_commands(stdio) |second| {
+            second.cancel(var device);
+            testing::fail("expected Error::EncoderActive");
+        } else |failed| {
+            testing::expect(failed == gpu::Error::EncoderActive);
+        }
+        expect_failure(enc.arg_view<f32>(d_part), gpu::Error::SignatureMismatch);
+        try enc.bind_pipeline(add);
+        expect_failure(enc.arg_view<f32>(d_total), gpu::Error::SignatureMismatch);
+        expect_failure(enc.arg_view_mut<i32>(var d_ints), gpu::Error::SignatureMismatch);
+        try enc.arg_view_mut<f32>(var d_total);
+        expect_failure(enc.arg_view<f32>(d_total), gpu::Error::AliasedMutableBuffer);
+        expect_failure(enc.dispatch(gpu::groups_1d(100, 64)), gpu::Error::SignatureMismatch);
+        try enc.arg_view<f32>(d_part);
+        expect_failure(enc.arg_val<i32>(2), gpu::Error::SignatureMismatch);
+        try enc.arg_val<f32>(1.0);
+        expect_failure(enc.arg_val<f32>(1.0), gpu::Error::SignatureMismatch);
+        expect_failure(enc.dispatch(gpu::grid_1d(0)), gpu::Error::InvalidGridSize);
+        try enc.dispatch(gpu::groups_1d(100, 64));
+        try enc.bind_pipeline(pair);
+        try enc.arg_view_mut<f32>(var d_part);
+        expect_failure(enc.arg_view_mut<f32>(var d_part), gpu::Error::AliasedMutableBuffer);
+        try enc.arg_view_mut<f32>(var d_total);
+        try enc.dispatch(gpu::groups_1d(100, 64));
+        expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+    }
+}
+
+test "gpu keeps handles closed during an open encoder alive and cancels cleanly" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let kernels = compile_kernels(var r);
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        var library = try device.create_library(stdio, var r, kernels.as_bytes());
+        defer library.close(var device);
+        var ones = [64]f32{};
+        for 0..64 |index| {
+            ones[index] = 1.0;
+        }
+
+        var empty = try device.create_buffer<f32>(stdio, 0);
+        testing::expect_equal<i64>(0, empty.count());
+        {
+            let source = ones.as_slice();
+            must(device.write_buffer<f32>(stdio, var empty, 0, source[0..0]));
+            expect_failure(device.write_buffer<f32>(stdio, var empty, 1, source[0..0]), gpu::Error::LengthMismatch);
+            expect_failure(device.write_buffer<f32>(stdio, var empty, 0, source[0..1]), gpu::Error::LengthMismatch);
+        }
+        {
+            var view = ones.as_mut_slice();
+            must(device.read_buffer<f32>(stdio, empty, 0, var view[0..0]));
+        }
+        empty.close(var device);
+
+        var d_total = try device.create_buffer<f32>(stdio, 64);
+        defer d_total.close(var device);
+        try device.write_buffer<f32>(stdio, var d_total, 0, ones.as_slice());
+        {
             var enc = try device.begin_commands(stdio);
             errdefer enc.cancel(var device);
-            if device.begin_commands(stdio) |second| {
-                second.cancel(var device);
-                testing::fail("expected Error::EncoderActive");
-            } else |failed| {
-                testing::expect(failed == gpu::Error::EncoderActive);
-            }
-            expect_failure(enc.arg_view<f32>(d_part), gpu::Error::SignatureMismatch);
-            try enc.bind_pipeline(add);
-            expect_failure(enc.arg_view<f32>(d_total), gpu::Error::SignatureMismatch);
-            expect_failure(enc.arg_view_mut<i32>(var d_ints), gpu::Error::SignatureMismatch);
-            try enc.arg_view_mut<f32>(var d_total);
-            expect_failure(enc.arg_view<f32>(d_total), gpu::Error::AliasedMutableBuffer);
-            expect_failure(enc.dispatch(gpu::groups_1d(100, 64)), gpu::Error::SignatureMismatch);
-            try enc.arg_view<f32>(d_part);
-            expect_failure(enc.arg_val<i32>(2), gpu::Error::SignatureMismatch);
-            try enc.arg_val<f32>(1.0);
-            expect_failure(enc.arg_val<f32>(1.0), gpu::Error::SignatureMismatch);
-            expect_failure(enc.dispatch(gpu::grid_1d(0)), gpu::Error::InvalidGridSize);
-            try enc.dispatch(gpu::groups_1d(100, 64));
-            try enc.bind_pipeline(pair);
-            try enc.arg_view_mut<f32>(var d_part);
-            expect_failure(enc.arg_view_mut<f32>(var d_part), gpu::Error::AliasedMutableBuffer);
-            try enc.arg_view_mut<f32>(var d_total);
-            try enc.dispatch(gpu::groups_1d(100, 64));
-            expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+            var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
+            must(enc.bind_pipeline(add));
+            add.close(var device);
+            var part = try device.create_buffer<f32>(stdio, 64);
+            must(device.write_buffer<f32>(stdio, var part, 0, ones.as_slice()));
+            must(enc.arg_view_mut<f32>(var d_total));
+            must(enc.arg_view<f32>(part));
+            part.close(var device);
+            must(enc.arg_val<f32>(4.0));
+            must(enc.dispatch(gpu::grid_1d(1)));
+            try enc.submit_and_wait(var device, stdio);
         }
-    }
-}
-
-test "Metal keeps handles closed during an open encoder alive and cancels cleanly" {
-    comptime if std::target::is_darwin() {
-        let stdio = io::blocking();
-        let allocator = mem::page_allocator();
-        region r(mem::page_backing()) {
-            let kernels = compile_kernels(var r);
-            var device = try gpu::open(stdio, allocator);
-            defer device.deinit(allocator);
-            var library = try device.create_library(stdio, var r, kernels.as_bytes());
-            defer library.close(var device);
-            var ones = [64]f32{};
-            for 0..64 |index| {
-                ones[index] = 1.0;
-            }
-
-            var empty = try device.create_buffer<f32>(stdio, 0);
-            testing::expect_equal<i64>(0, empty.count());
-            {
-                let source = ones.as_slice();
-                must(device.write_buffer<f32>(stdio, var empty, 0, source[0..0]));
-                expect_failure(device.write_buffer<f32>(stdio, var empty, 1, source[0..0]), gpu::Error::LengthMismatch);
-                expect_failure(device.write_buffer<f32>(stdio, var empty, 0, source[0..1]), gpu::Error::LengthMismatch);
-            }
-            {
-                var view = ones.as_mut_slice();
-                must(device.read_buffer<f32>(stdio, empty, 0, var view[0..0]));
-            }
-            empty.close(var device);
-
-            var d_total = try device.create_buffer<f32>(stdio, 64);
-            defer d_total.close(var device);
-            try device.write_buffer<f32>(stdio, var d_total, 0, ones.as_slice());
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
-                must(enc.bind_pipeline(add));
-                add.close(var device);
-                var part = try device.create_buffer<f32>(stdio, 64);
-                must(device.write_buffer<f32>(stdio, var part, 0, ones.as_slice()));
-                must(enc.arg_view_mut<f32>(var d_total));
-                must(enc.arg_view<f32>(part));
-                part.close(var device);
-                must(enc.arg_val<f32>(4.0));
-                must(enc.dispatch(gpu::grid_1d(1)));
-                try enc.submit_and_wait(var device, stdio);
-            }
-            var result = [64]f32{};
-            try device.read_buffer<f32>(stdio, d_total, 0, var result.as_mut_slice());
-            for 0..64 |index| {
-                testing::expect(result[index] == 5.0);
-            }
-
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
-                must(enc.bind_pipeline(add));
-                add.close(var device);
-                must(enc.arg_view_mut<f32>(var d_total));
-                var temp = try device.create_buffer<f32>(stdio, 64);
-                must(enc.arg_view<f32>(temp));
-                temp.close(var device);
-                must(enc.arg_val<f32>(9.0));
-                must(enc.dispatch(gpu::grid_1d(1)));
-                enc.cancel(var device);
-            }
-            try device.read_buffer<f32>(stdio, d_total, 0, var result.as_mut_slice());
-            for 0..64 |index| {
-                testing::expect(result[index] == 5.0);
-            }
-            var again = try device.begin_commands(stdio);
-            again.cancel(var device);
+        var result = [64]f32{};
+        try device.read_buffer<f32>(stdio, d_total, 0, var result.as_mut_slice());
+        for 0..64 |index| {
+            testing::expect(result[index] == 5.0);
         }
+
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
+            must(enc.bind_pipeline(add));
+            add.close(var device);
+            must(enc.arg_view_mut<f32>(var d_total));
+            var temp = try device.create_buffer<f32>(stdio, 64);
+            must(enc.arg_view<f32>(temp));
+            temp.close(var device);
+            must(enc.arg_val<f32>(9.0));
+            must(enc.dispatch(gpu::grid_1d(1)));
+            enc.cancel(var device);
+        }
+        try device.read_buffer<f32>(stdio, d_total, 0, var result.as_mut_slice());
+        for 0..64 |index| {
+            testing::expect(result[index] == 5.0);
+        }
+        var again = try device.begin_commands(stdio);
+        again.cancel(var device);
     }
 }
