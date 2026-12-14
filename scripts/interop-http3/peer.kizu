@@ -1,0 +1,82 @@
+import std::array;
+import std::crypto::x509;
+import std::fs;
+import std::http;
+import std::http::h3;
+import std::io;
+import std::mem;
+import std::process;
+import std::string;
+import std::tls;
+
+error Failure = h3::IoFailure or fs::Error or process::Error;
+
+fn pem_file(io: Io, allocator: Allocator, path: []u8, label: []u8) -> Failure!string::String {
+    let source = try fs::read_file_alloc(io, allocator, path, mem::Limit::Unlimited);
+    defer source.deinit(allocator);
+    let pem = source.as_bytes();
+    return x509::decode_pem(allocator, pem, label);
+}
+
+fn read_roots(io: Io, allocator: Allocator) -> Failure!array::Array<string::String> {
+    var roots = array::new_alloc<string::String>(allocator);
+    errdefer roots.deinit(allocator);
+    let certificate = try pem_file(io, allocator, "examples/fixtures/tls/localhost-p256.pem", "CERTIFICATE");
+    errdefer certificate.deinit(allocator);
+    try roots.push_alloc(allocator, move certificate);
+    return move roots;
+}
+
+fn serve(io: Io, allocator: Allocator, address: []u8) -> Failure!void {
+    let cert = try read_roots(io, allocator);
+    defer cert.deinit(allocator);
+    let key = try pem_file(io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", "PRIVATE KEY");
+    defer key.deinit(allocator);
+    var config = h3::default_server_config();
+    config.transport.require_retry = true;
+    var server = try h3::listen(io, allocator, address, config, cert, key.as_bytes());
+    defer server.deinit(allocator);
+    let incoming = try server.accept_stream(io, allocator, 1024);
+    let ticket = move incoming.ticket;
+    let request = move incoming.request;
+    defer request.deinit(allocator);
+    let body = move incoming.body;
+    defer body.deinit(allocator);
+    let trailers = move incoming.trailers;
+    defer trailers.deinit(allocator);
+    var response = http::response_new(allocator);
+    defer response.deinit(allocator);
+    if response.write(allocator, "Kizu peer") {} else |error| {
+        try server.reset_stream(io, allocator, move ticket);
+        return error;
+    }
+    try server.respond(io, allocator, move ticket, response);
+    return server.initiate_goaway(io, allocator);
+}
+
+fn fetch(io: Io, allocator: Allocator, url: []u8) -> Failure!void {
+    let roots = try read_roots(io, allocator);
+    defer roots.deinit(allocator);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var options = http::default_fetch_options();
+    options.protocol = http::ProtocolPreference::Http3;
+    options.group = tls::NamedGroup::X25519;
+    let response = try http::fetch_with_options(io, allocator, "GET", url, headers, "", roots, options, 1024);
+    defer response.deinit(allocator);
+    if response.status != 200 or response.version != http::Version::Http3 or
+        !mem::equal_bytes(response.body.as_bytes(), "aioquic peer") {
+        return http::Error::MalformedResponse;
+    }
+    print("Kizu client to aioquic server: HTTP/3 200, exact body matched");
+    return;
+}
+
+fn main() -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let mode = try process::arg(0);
+    let endpoint = try process::arg(1);
+    if mem::equal_bytes(mode, "serve") { return serve(io, allocator, endpoint); }
+    return fetch(io, allocator, endpoint);
+}

@@ -1,0 +1,137 @@
+pub fn key_length(suite: std::tls::CipherSuite) -> i64 {
+    if suite == std::tls::CipherSuite::Aes128GcmSha256 {
+        return 16;
+    }
+    return 32;
+}
+
+pub fn content_handshake() -> u8 {
+    return 22;
+}
+
+pub fn content_application_data() -> u8 {
+    return 23;
+}
+
+pub fn content_alert() -> u8 {
+    return 21;
+}
+
+pub fn seal_record(
+    allocator: Allocator,
+    suite: std::tls::CipherSuite,
+    key: []u8,
+    iv: []u8,
+    sequence: i64,
+    content_type: u8,
+    content: []u8,
+    var out: std::string::String
+) -> std::mem::Error!void {
+    let length = std::mem::len(content);
+    if length > 16384 {
+        std::internal::builtin::panic("tls seal_record: content longer than a record");
+    }
+    var header = [5]u8{};
+    let sealed_length = length + 1 + 16;
+    header[0] = content_application_data();
+    header[1] = 3;
+    header[2] = 3;
+    header[3] = cast<u8>((sealed_length >> 8) & 255);
+    header[4] = cast<u8>(sealed_length & 255);
+    let aad = header.as_bytes();
+    try out.append_bytes_alloc(allocator, aad);
+    var nonce = [12]u8{};
+    record_nonce(iv, sequence, var nonce);
+    let nonce_bytes = nonce.as_bytes();
+    var plain = std::string::new_alloc(allocator);
+    defer plain.deinit(allocator);
+    try plain.append_bytes_alloc(allocator, content);
+    try plain.append_byte_alloc(allocator, content_type);
+    let plain_bytes = plain.as_bytes();
+    if suite == std::tls::CipherSuite::Aes128GcmSha256 {
+        try std::crypto::aes_gcm_seal(allocator, key, nonce_bytes, aad, plain_bytes, var out);
+    } else {
+        try std::crypto::chacha20_poly1305_seal(allocator, key, nonce_bytes, aad, plain_bytes, var out);
+    }
+    return;
+}
+
+pub fn open_record(
+    allocator: Allocator,
+    suite: std::tls::CipherSuite,
+    key: []u8,
+    iv: []u8,
+    sequence: i64,
+    record: []u8,
+    var out: std::string::String
+) -> std::tls::Failure!u8 {
+    let length = std::mem::len(record);
+    if length < 5 + 16 or record[0] != content_application_data() or record[1] != 3 or record[2] != 3 {
+        return std::tls::Error::BadRecord;
+    }
+    let sealed_length = (cast<i64>(record[3]) << 8) | cast<i64>(record[4]);
+    if sealed_length != length - 5 or sealed_length > 16384 + 256 {
+        return std::tls::Error::BadRecord;
+    }
+    let aad = record[0..5];
+    let sealed = record[5..length];
+    var nonce = [12]u8{};
+    record_nonce(iv, sequence, var nonce);
+    let nonce_bytes = nonce.as_bytes();
+    var plain = std::string::new_alloc(allocator);
+    defer plain.deinit(allocator);
+    try open_sealed(allocator, suite, key, nonce_bytes, aad, sealed, var plain);
+    let plain_bytes = plain.as_bytes();
+    var end = std::mem::len(plain_bytes);
+    while end > 0 and plain_bytes[end - 1] == 0 {
+        end = end - 1;
+    }
+    if end == 0 {
+        return std::tls::Error::BadRecord;
+    }
+    let content_type = plain_bytes[end - 1];
+    try out.append_bytes_alloc(allocator, plain_bytes[0..end - 1]);
+    return content_type;
+}
+
+fn open_sealed(
+    allocator: Allocator,
+    suite: std::tls::CipherSuite,
+    key: []u8,
+    nonce: []u8,
+    aad: []u8,
+    sealed: []u8,
+    var plain: std::string::String
+) -> std::tls::Failure!void {
+    if suite == std::tls::CipherSuite::Aes128GcmSha256 {
+        if std::crypto::aes_gcm_open(allocator, key, nonce, aad, sealed, var plain) {
+            return;
+        } else |err| {
+            return refusal(err);
+        }
+    }
+    if std::crypto::chacha20_poly1305_open(allocator, key, nonce, aad, sealed, var plain) {
+        return;
+    } else |err| {
+        return refusal(err);
+    }
+}
+
+fn refusal(err: std::crypto::Failure) -> std::tls::Failure!void {
+    if err == std::crypto::Error::AuthenticationFailed {
+        return std::tls::Error::BadRecord;
+    }
+    return err;
+}
+
+fn record_nonce(iv: []u8, sequence: i64, var out: []u8) -> void {
+    for 0..12 |index| {
+        out[index] = iv[index];
+    }
+    for 0..8 |index| {
+        let shift = (7 - index) * 8;
+        let byte = cast<u8>((sequence >> shift) & 255);
+        out[4 + index] = out[4 + index] ^ byte;
+    }
+    return;
+}

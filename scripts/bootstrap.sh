@@ -34,7 +34,7 @@
 # metadata atomically); seed-test gets its own cache directory so the pinned
 # seed release never races with stage1.
 #
-# --check-only runs the seed and stage1 compiler/ checks and the parallel
+# --check-only runs the seed and stage1 compiler/ checks, lint, and the parallel
 # native build smoke test. --stage1-only builds stage1 and nothing else (pass
 # --opt for an optimized direct build). Either way stage1 is left at
 # target/seed/stage1/bin/kizu.
@@ -83,7 +83,7 @@ harness="$root/target/seed/harness/bin/harness"
 
 build_stage1() {
   mkdir -p "$(dirname "$stage1")"
-  set -- --target native --backend direct
+  set -- --target native
   if [ "$stage1_opt" = 1 ]; then
     set -- "$@" --opt
   fi
@@ -97,6 +97,7 @@ if [ "$mode" != full ]; then
   build_stage1
   if [ "$mode" = stage1 ]; then exit 0; fi
   "$stage1" check compiler
+  scripts/check-lint.sh "$stage1"
   scripts/check-parallel-native.sh "$stage1"
   exit 0
 fi
@@ -113,6 +114,7 @@ stage1_test_lane() {
   export TMPDIR="$lanes/stage1-test.tmp"
   mkdir -p "$TMPDIR"
   "$stage1" test compiler
+  "$stage1" test lib/kizu/std
 }
 
 stage1_gates_lane() {
@@ -126,6 +128,7 @@ stage1_gates_lane() {
   "$stage1" test compiler/tests/harness
   "$harness" behavior "$stage1"
   "$harness" rebuild "$stage1"
+  python3 compiler/tests/check_cli.py "$stage1"
   python3 compiler/tests/check_local_packages.py "$stage1"
   python3 compiler/tests/check_competitive_examples.py "$stage1"
   "${KIZU_TEST_PYTHON:-python3}" compiler/tests/check_remote_packages.py "$stage1"
@@ -133,6 +136,7 @@ stage1_gates_lane() {
   "$harness" lint "$stage1"
   scripts/check-unicode.sh "$stage1"
   node scripts/check-wasm-construction.mjs "$stage1"
+  node --test tests/browser/random.test.mjs
 }
 
 stage1_bootstrap_lane() {
@@ -140,7 +144,7 @@ stage1_bootstrap_lane() {
   export TMPDIR="$lanes/stage1-bootstrap.tmp"
   mkdir -p "$TMPDIR"
   check_direct_bootstrap opt --opt
-  check_direct_bootstrap debug
+  check_direct_bootstrap debug -g
 }
 
 check_direct_bootstrap() {
@@ -149,10 +153,11 @@ check_direct_bootstrap() {
   direct_stage2="$root/target/seed/stage2-direct-$variant/bin/kizu"
   mkdir -p "$(dirname "$direct_stage2")"
   echo "direct $variant: stage2 build from stage1"
-  "$stage1" build --target native --backend direct "$@" -o "$direct_stage2" compiler
+  "$stage1" build --target native "$@" -o "$direct_stage2" compiler
   echo "direct $variant: stage3 build from stage2"
   "$harness" bootstrap "$direct_stage2" "$@"
   "$direct_stage2" test compiler
+  "$direct_stage2" test lib/kizu/std
   "$harness" behavior "$direct_stage2"
 }
 

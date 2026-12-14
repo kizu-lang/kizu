@@ -47,47 +47,9 @@ parse file="examples/hello.kizu": stage1
 kizu-check file="examples/hello.kizu": stage1
     {{kizu}} check {{file}}
 
-# Lint Kizu sources for comment rules.
-kizu-lint target="compiler": stage1
-    #!/usr/bin/env sh
-    set -eu
-    {{kizu}} lint "{{target}}"
-    runtime="$(mktemp -d)"
-    trap 'rm -rf "$runtime"' EXIT
-    for platform in darwin linux windows; do
-        cat compiler/runtime/core.kizu compiler/runtime/os.kizu compiler/runtime/fs.kizu \
-            compiler/runtime/spawn.kizu compiler/runtime/net.kizu compiler/runtime/net_poller.kizu \
-            compiler/runtime/net_child.kizu compiler/runtime/concurrency.kizu \
-            compiler/runtime/tasks.kizu compiler/runtime/thread_pool.kizu \
-            "compiler/runtime/$platform.kizu" "compiler/runtime/net_$platform.kizu" > "$runtime/$platform.kizu"
-        case "$platform" in
-            darwin)
-                printf '%s\n' 'const sysconf_page_size = cast<usize>(29);' \
-                    'const sysconf_cpu_count = cast<usize>(58);' \
-                    'const stat_mode_offset = cast<usize>(4);' \
-                    'const stat_size_offset = cast<usize>(96);' \
-                    'const dirent_name_offset = cast<usize>(21);' >> "$runtime/$platform.kizu"
-                ;;
-            linux)
-                printf '%s\n' 'const sysconf_page_size = cast<usize>(30);' \
-                    'const sysconf_cpu_count = cast<usize>(84);' \
-                    'const stat_mode_offset = cast<usize>(24);' \
-                    'const poller_event_size = cast<usize>(12);' >> "$runtime/$platform.kizu"
-                ;;
-        esac
-        if [ "$platform" = windows ]; then
-            cat compiler/runtime/concurrency_windows.kizu compiler/runtime/console_windows.kizu >> "$runtime/$platform.kizu"
-            printf '%s\n' 'const context_is_arm = cast<usize>(0);' 'const context_is_windows = cast<usize>(1);' \
-                'const poll_fd_bytes = cast<usize>(16);' >> "$runtime/$platform.kizu"
-        else
-            cat compiler/runtime/posix.kizu compiler/runtime/net_posix.kizu \
-                compiler/runtime/net_poller_posix.kizu compiler/runtime/net_child_posix.kizu \
-                compiler/runtime/concurrency_posix.kizu >> "$runtime/$platform.kizu"
-            printf '%s\n' 'const context_is_arm = cast<usize>(1);' 'const context_is_windows = cast<usize>(0);' \
-                'const poll_fd_bytes = cast<usize>(8);' >> "$runtime/$platform.kizu"
-        fi
-    done
-    {{kizu}} lint "$runtime/darwin.kizu" "$runtime/linux.kizu" "$runtime/windows.kizu"
+# Check compiler, runtime, and standard library sources, or lint a target.
+kizu-lint target="": stage1
+    @if [ -n "{{target}}" ]; then {{kizu}} lint "{{target}}"; else scripts/check-lint.sh {{kizu}}; fi
 
 # Print stable formatted Kizu source.
 kizu-fmt file="examples/hello.kizu": stage1
@@ -149,7 +111,7 @@ selfhost:
 conformance: stage1
     {{kizu}} run compiler/tests/harness -- conformance {{kizu}}
 
-# The form the commit hook runs: the seed and stage1 only check compiler/.
+# Run the commit hook checks with the seed and stage1.
 selfhost-check:
     scripts/bootstrap.sh --check-only
 
@@ -171,14 +133,31 @@ unicode-tables: stage1
     {{kizu}} run scripts/unicode-tables/main.kizu -- target/ucd lib/kizu/std/src/unicode
     cp target/ucd/NormalizationTest.txt target/ucd/GraphemeBreakTest.txt tests/unicode/src/
 
-# Regenerate the tables of the TLS specification from std::tls, then check them (spec/README.md).
+# Regenerate the tables of the TLS and CoreSafety specifications from std::tls and compiler::ownership_model, then check them (spec/README.md).
 spec-table: stage1 && spec-verify
     {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/Tls.lean client server
     {{kizu}} run spec/tls_machine.kizu | {{kizu}} run scripts/machine-tla/main.kizu -- spec/tls_client.tla spec/tls_server.tla
+    {{kizu}} run --package compiler spec/ownership_machine.kizu | {{kizu}} run scripts/machine-lean/main.kizu -- spec/CoreSafety.lean borrow resource region
 
 # Check every reachable state of the TLA+ machines with TLC (spec/README.md).
 spec-verify:
     scripts/spec-verify.sh
+
+# Check the HTTP/2 connection model, witnesses, and mutants with TLC.
+spec-http2:
+    spec/http2/verify.sh
+
+# Check the HTTP/3 connection model, witnesses, and mutants with TLC.
+spec-http3:
+    spec/http3/verify.sh
+
+# Check the QUIC transport model, witnesses, and mutants with TLC.
+spec-quic:
+    spec/quic/verify.sh
+
+# Check the synchronization TLA+ models and their mutants with TLC.
+spec-sync:
+    spec/sync/verify.sh
 
 # Check every reachable state of the Kizu v1.0 Core TLA+ spec and its 6 mutants with TLC (spec/README.md).
 spec-core:
@@ -247,6 +226,7 @@ spec-trace:
     cd spec && lean --run Ledger.lean > ../examples/fixtures/ledger_trace.json
     cd spec && lean --run Agreement.lean > ../examples/fixtures/agreement_trace.json
     cd spec && lean --run Tls.lean > ../examples/fixtures/tls_trace.json
+    cd spec && lean --run CoreSafety.lean > ../compiler/tests/mbt/core_safety.json
 
 # Record the TLS fixtures under examples/fixtures/tls/ again, every one of
 # them, against the devShell's node (scripts/record-tls-fixtures/record.mjs).
@@ -285,3 +265,15 @@ release version:
     test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo "error: main is not in sync with origin/main" >&2; exit 1; }; \
     git tag "{{version}}"; \
     git push origin "{{version}}"
+
+# Regenerate the deterministic Node HTTP wire transcripts.
+h2-fixtures:
+    node scripts/record-h2-fixtures/record.mjs
+
+# Exercise live HTTP/2 and HTTP/1.1 fallback against Node and HTTP/2-capable curl.
+interop-h2: stage1
+    node scripts/record-h2-fixtures/interop.mjs {{kizu}}
+
+# Run live HTTP/3 tests with aioquic installed in the selected Python environment.
+interop-h3: stage1
+    "${KIZU_INTEROP_PYTHON:-python3}" scripts/interop-http3/interop.py {{kizu}}

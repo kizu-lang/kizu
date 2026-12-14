@@ -1,0 +1,563 @@
+import std::array;
+import std::crypto::x509;
+import std::fmt;
+import std::fs;
+import std::http;
+import std::http::ws;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+import std::time;
+import std::tls;
+
+error Failure = ws::Failure or tls::RootsFailure or fs::Error or sync::SendError or sync::RecvError or thread::Error;
+
+fn load_localhost_roots(handle: Io, allocator: Allocator) -> Failure!array::Array<string::String> {
+    return tls::load_roots_pem_file(handle, allocator, "examples/fixtures/tls/localhost-p256.pem");
+}
+
+fn load_localhost_key(handle: Io, allocator: Allocator) -> Failure!string::String {
+    let pem = try fs::read_file_alloc(
+        handle, allocator, "examples/fixtures/tls/localhost-p256.key.pem", mem::Limit::Bytes(8192)
+    );
+    defer pem.deinit(allocator);
+    return x509::decode_pem(allocator, pem.as_bytes(), "PRIVATE KEY");
+}
+
+resource struct LoopbackArgs {
+    ready: sync::Sender<i64>,
+    secure: bool,
+}
+
+fn loopback_server(move args: LoopbackArgs) -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let ready = move args.ready;
+    defer ready.deinit(allocator);
+    let secure = args.secure;
+
+    var server = if secure {
+        let chain = try load_localhost_roots(handle, allocator);
+        defer chain.deinit(allocator);
+        let key = try load_localhost_key(handle, allocator);
+        defer key.deinit(allocator);
+        try http::listen_secure(
+            handle, allocator, "127.0.0.1:0", chain, key.as_bytes(), http::default_limits()
+        )
+    } else {
+        try http::listen(handle, allocator, "127.0.0.1:0")
+    };
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+    try ready.send(port);
+
+    var cfg = ws::default_server_config(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.subprotocols.push_alloc(allocator, try string::from_bytes_alloc(allocator, "echo.v1"));
+
+    var ex = try server.accept_head(handle, allocator);
+    var conn = try ws::upgrade(handle, allocator, move ex, cfg);
+    defer conn.deinit(allocator);
+    testing::expect(conn.role() == ws::Role::Server);
+    testing::expect_equal<[]u8>("echo.v1", conn.subprotocol());
+
+    // 1. Echo text
+    let m1 = try conn.read_message(handle, allocator);
+    defer m1.deinit(allocator);
+    testing::expect(m1.kind == ws::MessageKind::Text);
+    testing::expect_equal<[]u8>("hello over ws", m1.data.as_bytes());
+    try conn.send_text(handle, allocator, m1.data.as_bytes());
+
+    // 2. Echo large binary (>65535 bytes -> 64-bit extended length)
+    let m2 = try conn.read_message(handle, allocator);
+    defer m2.deinit(allocator);
+    testing::expect(m2.kind == ws::MessageKind::Binary);
+    testing::expect_equal<i64>(70000, m2.data.len());
+    try conn.send_binary(handle, allocator, m2.data.as_bytes());
+
+    // 3. Interleaved Ping mid-fragmented message
+    let ping = try conn.read_message(handle, allocator);
+    defer ping.deinit(allocator);
+    testing::expect(ping.kind == ws::MessageKind::Ping);
+    testing::expect_equal<[]u8>("mid-ping", ping.data.as_bytes());
+    try conn.send_pong(handle, allocator, ping.data.as_bytes());
+
+    // 4. Reassembled fragmented UTF-8 text message (with split multi-byte character)
+    let frag = try conn.read_message(handle, allocator);
+    defer frag.deinit(allocator);
+    testing::expect(frag.kind == ws::MessageKind::Text);
+    let expected_utf8 = [7]u8{ 'o', 'k', 0xf0, 0x9f, 0x8e, 0x89, '!' };
+    testing::expect_equal<[]u8>(expected_utf8.as_bytes(), frag.data.as_bytes());
+    try conn.send_text(handle, allocator, frag.data.as_bytes());
+
+    // 5. Close handshake (and idempotent second close call)
+    let closing = try conn.read_message(handle, allocator);
+    defer closing.deinit(allocator);
+    testing::expect(closing.kind == ws::MessageKind::Close);
+    if closing.close_code |code| {
+        testing::expect_equal<u16>(ws::CLOSE_NORMAL, code);
+    } else {
+        testing::fail("expected close code");
+    }
+    testing::expect_equal<[]u8>("clean", closing.data.as_bytes());
+    try conn.close(handle, allocator, ws::CLOSE_NORMAL, "clean");
+    try conn.close(handle, allocator, ws::CLOSE_NORMAL, "clean");
+    testing::expect(conn.is_closed());
+    if conn.send_text(handle, allocator, "after-close") {
+        testing::fail("send_text after close must fail");
+    } else |err| {
+        expect_ws_err(err, ws::Error::Closed);
+    }
+    return;
+}
+
+fn run_loopback_client(handle: Io, allocator: Allocator, ready: sync::Receiver<i64>, secure: bool) -> Failure!void {
+    let port = try ready.recv();
+    var url = string::new_alloc(allocator);
+    defer url.deinit(allocator);
+    if secure {
+        try url.append_bytes_alloc(allocator, "wss://localhost:");
+    } else {
+        try url.append_bytes_alloc(allocator, "ws://127.0.0.1:");
+    }
+    try fmt::append_i64_alloc(allocator, var url, port);
+    try url.append_bytes_alloc(allocator, "/echo");
+
+    var cfg = ws::default_client_config(allocator);
+    defer cfg.deinit(allocator);
+    try cfg.subprotocols.push_alloc(allocator, try string::from_bytes_alloc(allocator, "echo.v1"));
+
+    var conn = if secure {
+        let roots = try load_localhost_roots(handle, allocator);
+        defer roots.deinit(allocator);
+        try ws::connect_secure(handle, allocator, url.as_bytes(), roots, cfg)
+    } else {
+        try ws::connect(handle, allocator, url.as_bytes(), cfg)
+    };
+    defer conn.deinit(allocator);
+    testing::expect(conn.role() == ws::Role::Client);
+    testing::expect_equal<[]u8>("echo.v1", conn.subprotocol());
+
+    // 1. Text round-trip
+    try conn.send_text(handle, allocator, "hello over ws");
+    let r1 = try conn.read_message(handle, allocator);
+    defer r1.deinit(allocator);
+    testing::expect(r1.kind == ws::MessageKind::Text);
+    testing::expect_equal<[]u8>("hello over ws", r1.data.as_bytes());
+
+    // 2. Large binary (>65535 bytes) round-trip
+    var large = string::new_alloc(allocator);
+    defer large.deinit(allocator);
+    for 0..70000 |i| {
+        try large.append_byte_alloc(allocator, cast<u8>((i * 13) & 0xff));
+    }
+    try conn.send_binary(handle, allocator, large.as_bytes());
+    let r2 = try conn.read_message(handle, allocator);
+    defer r2.deinit(allocator);
+    testing::expect(r2.kind == ws::MessageKind::Binary);
+    testing::expect_equal<[]u8>(large.as_bytes(), r2.data.as_bytes());
+
+    // 3. Multi-fragment UTF-8 with interleaved Ping
+    let p1 = [3]u8{ 'o', 'k', 0xf0 };
+    let p2 = [2]u8{ 0x9f, 0x8e };
+    let p3 = [2]u8{ 0x89, '!' };
+    try conn.send_fragment(handle, allocator, ws::Opcode::Text, false, p1.as_bytes());
+    try conn.send_ping(handle, allocator, "mid-ping");
+    try conn.send_fragment(handle, allocator, ws::Opcode::Continuation, false, p2.as_bytes());
+    try conn.send_fragment(handle, allocator, ws::Opcode::Continuation, true, p3.as_bytes());
+
+    let pong = try conn.read_message(handle, allocator);
+    defer pong.deinit(allocator);
+    testing::expect(pong.kind == ws::MessageKind::Pong);
+    testing::expect_equal<[]u8>("mid-ping", pong.data.as_bytes());
+
+    let r3 = try conn.read_message(handle, allocator);
+    defer r3.deinit(allocator);
+    testing::expect(r3.kind == ws::MessageKind::Text);
+    let expected_utf8 = [7]u8{ 'o', 'k', 0xf0, 0x9f, 0x8e, 0x89, '!' };
+    testing::expect_equal<[]u8>(expected_utf8.as_bytes(), r3.data.as_bytes());
+
+    // 4. Clean close handshake + idempotent double-close check
+    try conn.close(handle, allocator, ws::CLOSE_NORMAL, "clean");
+    try conn.close(handle, allocator, ws::CLOSE_NORMAL, "clean");
+    testing::expect(conn.is_closed());
+    return;
+}
+
+fn run_loopback_case(secure: bool) -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let ch = try sync::channel<i64>(allocator, 1);
+    let rx = move ch.rx;
+    defer rx.deinit(allocator);
+    let tx = move ch.tx;
+    errdefer tx.deinit(allocator);
+
+    let spawned = thread::spawn<LoopbackArgs, Failure!void>(
+        handle, allocator, loopback_server, LoopbackArgs { ready: move tx, secure: secure }
+    );
+    match spawned {
+        Started(worker) => {
+            let client_res = run_loopback_client(handle, allocator, rx, secure);
+            let server_res = worker.join(allocator);
+            try server_res;
+            try client_res;
+            return;
+        },
+        Failed(failure) => {
+            let unsent = failure.take_state();
+            unsent.ready.deinit(allocator);
+            return thread::Error::OutOfMemory;
+        },
+    }
+}
+
+fn connect_raw_loopback(handle: Io, allocator: Allocator, port: i64) -> Failure!net::TcpStream {
+    var addr = string::new_alloc(allocator);
+    defer addr.deinit(allocator);
+    try addr.append_bytes_alloc(allocator, "127.0.0.1:");
+    try fmt::append_i64_alloc(allocator, var addr, port);
+    return net::tcp_connect(handle, addr.as_bytes());
+}
+
+fn run_pipelined_and_poller_case() -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var server = try http::listen(handle, allocator, "127.0.0.1:0");
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+
+    var raw_client = try connect_raw_loopback(handle, allocator, port);
+    errdefer raw_client.deinit();
+
+    // Send HTTP Upgrade head AND first masked WebSocket text frame in ONE write!
+    var req_and_frame = string::new_alloc(allocator);
+    defer req_and_frame.deinit(allocator);
+    try req_and_frame.append_bytes_alloc(
+        allocator,
+        "GET /pipe HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+    var mask = [4]u8{};
+    mask[0] = 0x11;
+    mask[1] = 0x22;
+    mask[2] = 0x33;
+    mask[3] = 0x44;
+    try ws::encode_frame(allocator, true, ws::Opcode::Text, "pipelined!", mask, var req_and_frame);
+    try raw_client.write_all(handle, req_and_frame.as_bytes());
+
+    let scfg = ws::default_server_config(allocator);
+    defer scfg.deinit(allocator);
+    var ex = try server.accept_head(handle, allocator);
+    var sconn = try ws::upgrade(handle, allocator, move ex, scfg);
+    defer sconn.deinit(allocator);
+
+    // Server must read the pipelined frame preserved behind the 101 head!
+    let m = try sconn.read_message(handle, allocator);
+    defer m.deinit(allocator);
+    testing::expect(m.kind == ws::MessageKind::Text);
+    testing::expect_equal<[]u8>("pipelined!", m.data.as_bytes());
+
+    // Client finishes handshake over the raw TcpStream via http::take + finish_client_upgrade
+    let ccfg = ws::default_client_config(allocator);
+    defer ccfg.deinit(allocator);
+    var http_conn = http::take(allocator, move raw_client, http::default_limits());
+    var cconn = try ws::finish_client_upgrade(
+        handle, allocator, move http_conn, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", ccfg
+    );
+    defer cconn.deinit(allocator);
+
+    // Exercise watch_read + read_message_ready on server
+    var poller = try net::poller_new(handle, 8);
+    defer poller.deinit();
+    try sconn.watch_read(handle, var poller, 42);
+    if try sconn.read_message_ready(handle, allocator) |unexpected| {
+        unexpected.deinit(allocator);
+        testing::fail("expected null when no data sent yet");
+    }
+    try cconn.send_text(handle, allocator, "polled!");
+    let ready_count = try poller.wait(handle, time::after(handle, time::millis(2000)));
+    testing::expect(ready_count >= 1);
+    if try sconn.read_message_ready(handle, allocator) |polled_msg| {
+        defer polled_msg.deinit(allocator);
+        testing::expect(polled_msg.kind == ws::MessageKind::Text);
+        testing::expect_equal<[]u8>("polled!", polled_msg.data.as_bytes());
+    } else {
+        testing::fail("expected polled message");
+    }
+
+    try cconn.send_close(handle, allocator, ws::CLOSE_NORMAL, "end");
+    let c1 = try sconn.read_message(handle, allocator);
+    defer c1.deinit(allocator);
+    testing::expect(c1.kind == ws::MessageKind::Close);
+    try sconn.close(handle, allocator, ws::CLOSE_NORMAL, "end");
+    let c2 = try cconn.read_message(handle, allocator);
+    defer c2.deinit(allocator);
+    testing::expect(c2.kind == ws::MessageKind::Close);
+    testing::expect(sconn.is_closed() and cconn.is_closed());
+    return;
+}
+
+fn run_wire_violation_case(
+    bad_frame: []u8,
+    expected_err: ws::Error,
+    expected_close_code: u16,
+    max_frame: i64
+) -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var server = try http::listen(handle, allocator, "127.0.0.1:0");
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+
+    var raw_client = try connect_raw_loopback(handle, allocator, port);
+    errdefer raw_client.deinit();
+    try raw_client.write_all(
+        handle,
+        "GET /err HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    );
+
+    var scfg = ws::default_server_config(allocator);
+    defer scfg.deinit(allocator);
+    scfg.limits.max_frame_size = max_frame;
+    var ex = try server.accept_head(handle, allocator);
+    var sconn = try ws::upgrade(handle, allocator, move ex, scfg);
+    defer sconn.deinit(allocator);
+
+    let ccfg = ws::default_client_config(allocator);
+    defer ccfg.deinit(allocator);
+    var http_conn = http::take(allocator, move raw_client, http::default_limits());
+    defer http_conn.deinit(allocator);
+    var resp = try http_conn.receive(handle, allocator, "GET", http::default_limits());
+    defer resp.deinit(allocator);
+    testing::expect_equal<i64>(101, resp.status);
+
+    // Write the offending raw frame and verify server returns expected_err AND sends Close(expected_close_code)
+    try http_conn.write_all(handle, allocator, bad_frame);
+    if sconn.read_message(handle, allocator) |m| {
+        m.deinit(allocator);
+        testing::fail("server accepted invalid frame");
+    } else |err| {
+        expect_ws_err(err, expected_err);
+    }
+
+    // Read the server's RFC 6455 Close frame off the wire
+    var raw_reply = string::new_alloc(allocator);
+    defer raw_reply.deinit(allocator);
+    let _ = try http_conn.read_into(handle, allocator, var raw_reply, 128);
+    var cdec = ws::decoder_new(allocator, ws::Role::Client, ws::default_limits());
+    defer cdec.deinit(allocator);
+    try cdec.feed(allocator, raw_reply.as_bytes());
+    if try cdec.next_message(allocator) |close_msg| {
+        defer close_msg.deinit(allocator);
+        testing::expect(close_msg.kind == ws::MessageKind::Close);
+        if close_msg.close_code |code| {
+            testing::expect_equal<u16>(expected_close_code, code);
+        } else {
+            testing::fail("expected close status code from server");
+        }
+    } else {
+        testing::fail("expected server close frame on wire");
+    }
+    return;
+}
+
+fn run_http_refusal_case(req_head: []u8, expected_err: ws::Error, expected_status: i64) -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var server = try http::listen(handle, allocator, "127.0.0.1:0");
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+
+    var raw_client = try connect_raw_loopback(handle, allocator, port);
+    errdefer raw_client.deinit();
+    try raw_client.write_all(handle, req_head);
+
+    let scfg = ws::default_server_config(allocator);
+    defer scfg.deinit(allocator);
+    var ex = try server.accept_head(handle, allocator);
+    if ws::upgrade(handle, allocator, move ex, scfg) |c| {
+        c.deinit(allocator);
+        testing::fail("expected upgrade rejection");
+    } else |err| {
+        expect_ws_err(err, expected_err);
+    }
+
+    var http_conn = http::take(allocator, move raw_client, http::default_limits());
+    defer http_conn.deinit(allocator);
+    let resp = try http_conn.receive(handle, allocator, "GET", http::default_limits());
+    defer resp.deinit(allocator);
+    testing::expect_equal<i64>(expected_status, resp.status);
+    if expected_status == 426 {
+        testing::expect(resp.headers.has("Sec-WebSocket-Version"));
+    }
+    return;
+}
+
+test "WebSocket ws:// loopback handles text, 70KB binary, interleaved ping/pong, fragments, and clean close" {
+    if run_loopback_case(false) {} else |_| {
+        testing::fail("ws:// loopback failed");
+    }
+}
+
+test "WebSocket wss:// TLS loopback handles text, 70KB binary, interleaved ping/pong, fragments, and clean close" {
+    if run_loopback_case(true) {} else |_| {
+        testing::fail("wss:// TLS loopback failed");
+    }
+}
+
+test "WebSocket connect rejects wss:// without trusted roots" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let cfg = ws::default_client_config(allocator);
+    defer cfg.deinit(allocator);
+    if ws::connect(handle, allocator, "wss://localhost:8443/ws", cfg) |c| {
+        c.deinit(allocator);
+        testing::fail("expected NoTrustedRoots");
+    } else |err| {
+        expect_ws_err(err, ws::Error::NoTrustedRoots);
+    }
+}
+
+test "WebSocket server preserves pipelined frame bytes behind 101 and supports poller watch_read" {
+    if run_pipelined_and_poller_case() {} else |_| {
+        testing::fail("pipelined/poller loopback failed");
+    }
+}
+
+test "WebSocket server sends HTTP 403/426/405/400 refusals on invalid upgrade requests" {
+    let bad_origin = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://evil.test\r\n\r\n";
+    if run_http_refusal_case(bad_origin, ws::Error::OriginRejected, 403) {} else |_| {
+        testing::fail("403 refusal failed");
+    }
+
+    let bad_ver = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n";
+    if run_http_refusal_case(bad_ver, ws::Error::UnsupportedVersion, 426) {} else |_| {
+        testing::fail("426 refusal failed");
+    }
+
+    let bad_method = "POST /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    if run_http_refusal_case(bad_method, ws::Error::MethodNotAllowed, 405) {} else |_| {
+        testing::fail("405 refusal failed");
+    }
+
+    let bad_key = "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: invalid\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    if run_http_refusal_case(bad_key, ws::Error::BadHandshake, 400) {} else |_| {
+        testing::fail("400 refusal failed");
+    }
+}
+
+test "WebSocket server closes with 1002, 1007, and 1009 on wire protocol violations" {
+    let allocator = mem::page_allocator();
+    var mask = [4]u8{};
+    mask[0] = 0x37;
+    mask[1] = 0xfa;
+    mask[2] = 0x21;
+    mask[3] = 0x3d;
+
+    // Unmasked client frame -> UnmaskedFrame + Close 1002
+    let unmasked = [4]u8{ 0x81, 0x02, 'h', 'i' };
+    if run_wire_violation_case(unmasked.as_bytes(), ws::Error::UnmaskedFrame, 1002, 1024) {} else |_| {
+        testing::fail("unmasked violation test failed");
+    }
+
+    // Invalid UTF-8 text frame -> InvalidUtf8 + Close 1007
+    var bad_utf8_wire = string::new_alloc(allocator);
+    defer bad_utf8_wire.deinit(allocator);
+    let bad_utf8 = [2]u8{ 0xff, 0xfe };
+    if ws::encode_frame(allocator, true, ws::Opcode::Text, bad_utf8.as_bytes(), mask, var bad_utf8_wire) {} else |_| {
+        testing::fail("encode bad utf8");
+    }
+    if run_wire_violation_case(bad_utf8_wire.as_bytes(), ws::Error::InvalidUtf8, 1007, 1024) {} else |_| {
+        testing::fail("invalid utf8 violation test failed");
+    }
+
+    // Oversized frame header -> FrameTooLarge + Close 1009 (only 10-byte header sent!)
+    let oversized_hdr = [10]u8{ 0x82, 0xff, 0, 0, 0, 0, 0x10, 0, 0, 0 };
+    if run_wire_violation_case(oversized_hdr.as_bytes(), ws::Error::FrameTooLarge, 1009, 64) {} else |_| {
+        testing::fail("oversized frame violation test failed");
+    }
+}
+
+fn run_client_rejects_masked_server_frame() -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var server = try http::listen(handle, allocator, "127.0.0.1:0");
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+
+    var addr = string::new_alloc(allocator);
+    defer addr.deinit(allocator);
+    try addr.append_bytes_alloc(allocator, "127.0.0.1:");
+    try fmt::append_i64_alloc(allocator, var addr, port);
+    var http_conn = try http::connect(handle, allocator, addr.as_bytes(), http::default_limits());
+    errdefer http_conn.deinit(allocator);
+
+    var ccfg = ws::default_client_config(allocator);
+    defer ccfg.deinit(allocator);
+    let url = try ws::parse_url(allocator, "ws://127.0.0.1/masked");
+    defer url.deinit(allocator);
+    let expected = try ws::send_client_upgrade(handle, allocator, var http_conn, url, ccfg);
+    defer expected.deinit(allocator);
+
+    // Raw server completes 101 and writes an illegal masked server frame
+    var ex = try server.accept_head(handle, allocator);
+    defer ex.deinit(allocator);
+    try ex.response.set_status(101);
+    try ex.response.header(allocator, "Upgrade", "websocket");
+    try ex.response.header(allocator, "Connection", "Upgrade");
+    try ex.response.header(allocator, "Sec-WebSocket-Accept", expected.as_bytes());
+    try ex.respond_head(handle, allocator, http::Framing::Raw);
+    var mask = [4]u8{};
+    mask[0] = 0xaa;
+    mask[1] = 0xbb;
+    mask[2] = 0xcc;
+    mask[3] = 0xdd;
+    var bad = string::new_alloc(allocator);
+    defer bad.deinit(allocator);
+    try ws::encode_frame(allocator, true, ws::Opcode::Text, "bad", mask, var bad);
+    try ex.write_all(handle, allocator, bad.as_bytes());
+
+    var cconn = try ws::finish_client_upgrade(
+        handle, allocator, move http_conn, expected.as_bytes(), ccfg
+    );
+    defer cconn.deinit(allocator);
+    if cconn.read_message(handle, allocator) |m| {
+        m.deinit(allocator);
+        testing::fail("client accepted masked server frame");
+    } else |err| {
+        expect_ws_err(err, ws::Error::MaskedFrame);
+    }
+
+    // Verify client sent masked Close(1002) back to the server
+    var reply = string::new_alloc(allocator);
+    defer reply.deinit(allocator);
+    let _ = try ex.read_into(handle, allocator, var reply, 128);
+    var sdec = ws::decoder_new(allocator, ws::Role::Server, ws::default_limits());
+    defer sdec.deinit(allocator);
+    try sdec.feed(allocator, reply.as_bytes());
+    if try sdec.next_message(allocator) |cm| {
+        defer cm.deinit(allocator);
+        testing::expect(cm.kind == ws::MessageKind::Close);
+        if cm.close_code |code| {
+            testing::expect_equal<u16>(1002, code);
+        } else {
+            testing::fail("expected close code 1002 from client");
+        }
+    } else {
+        testing::fail("expected client close frame on wire");
+    }
+    return;
+}
+
+test "WebSocket client rejects masked server frame and sends Close 1002" {
+    if run_client_rejects_masked_server_frame() {} else |_| {
+        testing::fail("client masked server frame test failed");
+    }
+}
+
+// Promises full RFC 6455 WebSocket client/server loopback over ws:// and wss:// (TLS),
+// unread-byte preservation behind 101, poller watch_read, HTTP refusals, and wire close codes.

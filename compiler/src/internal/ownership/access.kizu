@@ -1,4 +1,6 @@
 import compiler::internal::ast;
+import compiler::internal::constrained;
+import compiler::internal::stdtarget;
 import std::mem;
 import std::string;
 
@@ -24,11 +26,11 @@ fn (var self: Engine) read_field_expr(var r: mem::Region, var tree: ast::Ast, en
                     return true;
                 }
                 receiver_type = self.names.borrowed_value(var r, receiver_type);
-                out = self.field_type_name(receiver_type, tree, field.name);
+                out = self.field_type_name(var r, receiver_type, tree, field.name);
                 return false;
             }
             let path = self.names.intern_text(var r, tree, field.name);
-            if self.field_deinit_name(root, path) {
+            if self.overlapping_field_deinit(root, path) |_| {
                 return self.fail2(var r, tree, field.span, "move error: field `%s.%s` was deinitialized", Arg::Str(self.store.binding_name(root)), Arg::Str(path));
             }
             var receiver_type = empty_name();
@@ -36,13 +38,13 @@ fn (var self: Engine) read_field_expr(var r: mem::Region, var tree: ast::Ast, en
                 return true;
             }
             receiver_type = self.names.borrowed_value(var r, receiver_type);
-            out = self.field_type_name(receiver_type, tree, field.name);
+            out = self.field_type_name(var r, receiver_type, tree, field.name);
             return false;
         }
     }
     var receiver_type = empty_name();
     if self.direct_field_root_of_field(var r, tree, env, field) |found| {
-        if self.field_deinit_name(found.root, found.path) {
+        if self.overlapping_field_deinit(found.root, found.path) |_| {
             return self.fail2(var r, tree, field.span, "move error: field `%s.%s` was deinitialized", Arg::Str(self.store.binding_name(found.root)), Arg::Str(found.path));
         }
         if self.read_field_path_receiver(var r, var tree, env, field.receiver, found.path, var receiver_type) {
@@ -54,7 +56,7 @@ fn (var self: Engine) read_field_expr(var r: mem::Region, var tree: ast::Ast, en
         }
     }
     receiver_type = self.names.borrowed_value(var r, receiver_type);
-    out = self.field_type_name(receiver_type, tree, field.name);
+    out = self.field_type_name(var r, receiver_type, tree, field.name);
     return false;
 }
 
@@ -73,15 +75,15 @@ fn (var self: Engine) read_field_path_receiver(var r: mem::Region, var tree: ast
             return true;
         }
         receiver_type = self.names.borrowed_value(var r, receiver_type);
-        out = self.field_type_name(receiver_type, tree, inner.name);
+        out = self.field_type_name(var r, receiver_type, tree, inner.name);
         return false;
     }
     return self.read_expr(var r, var tree, env, receiver, var out);
 }
 
-fn (self: Engine) field_type_name(receiver_type: Name, tree: ast::Ast, field: ast::Text) -> Name {
+fn (var self: Engine) field_type_name(var r: mem::Region, receiver_type: Name, tree: ast::Ast, field: ast::Text) -> Name {
     if self.struct_field_type_text(receiver_type, tree, field) |field_type| {
-        return field_type;
+        return self.substitute_struct_field(var r, receiver_type, field_type);
     }
     if self.read_fs_field_type(receiver_type, tree, field) |field_type| {
         return field_type;
@@ -131,6 +133,17 @@ fn (var self: Engine) read_namespace_expr(var r: mem::Region, tree: ast::Ast, fi
         return self.fail1(var r, tree, field.span, "move error: invalid namespace lookup `%s`", Arg::Str(text));
     }
     let name = self.namespace_key(var r, dotted);
+    if self.is_primitive_bound(tree, name, field.name) {
+        out = name;
+        return false;
+    }
+    if self.scalar_direct_bases.len() > 0 {
+        let nominal = self.substitute_ownership_type(var r, name);
+        if self.scalar_direct_base(nominal) |_| {
+            out = nominal;
+            return false;
+        }
+    }
     if self.is_enum(name) {
         if !self.enum_has_tag_text(name, tree, field.name) {
             return self.fail2(var r, tree, field.span, "move error: unknown enum tag `%s::%s`", Arg::Str(name), Arg::Text(field.name));
@@ -197,16 +210,9 @@ fn (var self: Engine) consume_owner_field(var r: mem::Region, var tree: ast::Ast
         let text = self.field_expression_text(var r, tree, field);
         return self.fail1(var r, tree, field.span, "move error: field `%s` cannot be moved out of aggregate", Arg::Str(text));
     }
-    if self.names.contains_byte(path, '.') {
+    if self.owner_path_deinit(var r, root, path, false) |owner_type| {
         let text = self.field_expression_text(var r, tree, field);
-        let dot = self.names.last_index_of(path, '.');
-        let owner = self.names.intern_slice(var r, path, 0, dot);
-        return self.fail2(var r, tree, field.span, "move error: field `%s` belongs to `%s`; move that one out first", Arg::Str(text), Arg::Str(owner));
-    }
-    let root_type = self.store.binding_type(root);
-    if self.declares_deinit(var r, root_type) {
-        let text = self.field_expression_text(var r, tree, field);
-        return self.fail2(var r, tree, field.span, "move error: `%s` declares its own deinit and is consumed whole, so field `%s` cannot be moved out", Arg::Str(root_type), Arg::Str(text));
+        return self.fail2(var r, tree, field.span, "move error: `%s` declares its own deinit and is consumed whole, so field `%s` cannot be moved out", Arg::Str(owner_type), Arg::Str(text));
     }
     if self.store.binding_moved(root) or self.store.binding_deinitialized(root) {
         let _ = self.fail1(var r, tree, field.span, "move error: moved value `%s` was used", Arg::Str(self.store.binding_name(root)));
@@ -228,7 +234,7 @@ fn (var self: Engine) consume_owner_field(var r: mem::Region, var tree: ast::Ast
         let text = self.field_expression_text(var r, tree, field);
         return self.fail2(var r, tree, field.span, "borrow error: field `%s` cannot be moved while `%s` is borrowed", Arg::Str(text), Arg::Str(self.store.binding_name(root)));
     }
-    if self.field_deinit_name(root, path) {
+    if self.overlapping_field_deinit(root, path) |_| {
         let text = self.field_expression_text(var r, tree, field);
         return self.fail1(var r, tree, field.span, "move error: field `%s` was already consumed", Arg::Str(text));
     }
@@ -244,6 +250,10 @@ fn (var self: Engine) check_assignment_borrow_conflict(var r: mem::Region, var t
             return self.attach_borrower(var r, env, found.root);
         }
         return false;
+    }
+    if self.store.binding_moved(found.root) or self.store.binding_deinitialized(found.root) {
+        let _ = self.fail1(var r, tree, expression_span(tree, target), "move error: moved value `%s` was used", Arg::Str(self.store.binding_name(found.root)));
+        return self.attach_move(var r, tree, found.root);
     }
     if self.store.binding_borrowed_param(found.root) and !self.store.binding_mut_borrow(found.root) {
         return self.fail1(var r, tree, ast::zero_span(), "borrow error: cannot assign field through shared borrow `%s`", Arg::Str(self.store.binding_name(found.root)));
@@ -355,13 +365,20 @@ fn (var self: Engine) check_union_constructor(var r: mem::Region, var tree: ast:
     if count != 1 {
         return self.fail3(var r, tree, ast::zero_span(), "move error: union variant `%s::%s` expects 1 arg, got %d", Arg::Text(ident.name), Arg::Text(field.name), Arg::Int(count));
     }
-    var ignored = empty_name();
+    var argument = empty_name();
     if arg_at(tree, args, 0) |payload_arg| {
-        if self.move_expr(var r, var tree, env, payload_arg, var ignored) {
+        if self.move_expr(var r, var tree, env, payload_arg, var argument) {
             return true;
         }
     }
     out = union_name;
+    if self.generic_union(union_name) {
+        let inferred = self.generic_union_arguments(var r, union_name, payload, argument) orelse
+            return self.fail0(var r, ast::zero_span(), "move error: cannot infer generic union arguments from its payload");
+        let instance = self.names.format(var r, "%s<%s>", union_name, inferred, empty_name());
+        self.ensure_union_instance(var r, instance);
+        out = instance;
+    }
     return false;
 }
 
@@ -458,4 +475,15 @@ fn (self: Engine) union_variant_payload_text(union_name: Name, tree: ast::Ast, v
     let retained = tree.texts.at(variant.node);
     let bytes = retained.as_bytes();
     return self.union_variant_payload(union_name, bytes);
+}
+
+fn (self: Engine) is_primitive_bound(tree: ast::Ast, name: Name, member: ast::Text) -> bool {
+    let owner_text = name_text(self.names, name);
+    let member_text = tree.texts.at(member.node);
+    let owner = owner_text.as_bytes();
+    let bytes = member_text.as_bytes();
+    if constrained::primitive_limit(owner, bytes, stdtarget::pointer_width(self.target)) |_| {
+        return true;
+    }
+    return false;
 }

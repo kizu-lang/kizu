@@ -1,0 +1,252 @@
+/// The settings for TCP and UDP listeners sharing an HTTP handler.
+pub struct MultiplexConfig {
+    /// HTTP/1 request’s limits.
+    pub http1: Limits,
+    /// HTTP/2 settings and TCP connection bounds.
+    pub http2: std::http::h2::ServerConfig,
+    /// HTTP/3 settings and QUIC connection bounds.
+    pub http3: std::http::h3::ServerConfig,
+    /// Preferred TLS key exchange group for the TCP listener.
+    pub tcp_group: std::tls::NamedGroup,
+    /// Advertises the bound UDP port in TCP responses.
+    pub advertise_http3: bool,
+}
+
+/// Returns default limits and hybrid key exchange for both transports.
+pub fn default_multiplex_config() -> MultiplexConfig {
+    return MultiplexConfig {
+        http1: default_limits(), http2: std::http::h2::default_server_config(), http3: std::http::h3::default_server_config(),
+        tcp_group: std::tls::NamedGroup::X25519MLKEM768, advertise_http3: false
+    };
+}
+
+resource struct MixedListeners {
+    tcp: std::http::h2::Server,
+    udp: std::http::h3::Listener,
+}
+
+resource union MultiplexTransport {
+    Tcp(std::http::h2::Server),
+    Udp(std::http::h3::Server),
+    Both(MixedListeners),
+}
+
+/// A request from either transport with one linear reply obligation.
+pub resource struct IncomingRequest {
+    /// Pass this ticket to respond, respond_with_trailers, or reset_stream.
+    pub ticket: StreamTicket,
+    /// The parsed request head and its HTTP version.
+    pub request: Request,
+    /// The bounded, decoded request body.
+    pub body: std::string::String,
+    /// The request's trailing fields.
+    pub trailers: Headers,
+}
+
+/// Listens for HTTP/1.1, HTTP/2, and HTTP/3 using a single poller.
+pub resource struct MultiplexServer {
+    transport: MultiplexTransport,
+    alt_svc: std::string::String,
+}
+
+fn open_multiplex_transport(
+    io: Io, allocator: Allocator, tcp_address: []u8, udp_address: []u8,
+    chain: std::array::Array<std::string::String>, key: []u8, config: MultiplexConfig
+) -> std::http::h3::IoFailure!MultiplexTransport {
+    if std::mem::len(tcp_address) == 0 {
+        if std::mem::len(udp_address) == 0 { return Error::InvalidUrl; }
+        let udp = try std::http::h3::listen(io, allocator, udp_address, config.http3, chain, key);
+        return MultiplexTransport::Udp(move udp);
+    }
+    var tcp = try std::http::h2::listen_multiplexed(io, allocator, tcp_address, chain, key, config.tcp_group, config.http2, config.http1);
+    errdefer tcp.deinit(allocator);
+    if std::mem::len(udp_address) == 0 { return MultiplexTransport::Tcp(move tcp); }
+    let udp = try std::http::h3::bind(io, allocator, udp_address, config.http3, chain, key);
+    errdefer udp.deinit(allocator);
+    try udp.watch_multiplexed(io, var tcp);
+    let listeners = MixedListeners { tcp: move tcp, udp: move udp };
+    return MultiplexTransport::Both(move listeners);
+}
+
+/// Opens the configured listeners. An empty address disables that transport.
+pub fn listen_multiplexed(
+    io: Io, allocator: Allocator, tcp_address: []u8, udp_address: []u8,
+    chain: std::array::Array<std::string::String>, key: []u8, config: MultiplexConfig
+) -> std::http::h3::IoFailure!MultiplexServer {
+    let transport = try open_multiplex_transport(io, allocator, tcp_address, udp_address, chain, key, config);
+    var server = MultiplexServer { transport: move transport, alt_svc: std::string::new_alloc(allocator) };
+    errdefer server.deinit(allocator);
+    if config.advertise_http3 {
+        if (try server.udp_port(io)) |port| {
+            try server.alt_svc.append_bytes_alloc(allocator, "h3=\":");
+            try std::fmt::append_i64_alloc(allocator, var server.alt_svc, port);
+            try server.alt_svc.append_byte_alloc(allocator, '"');
+        }
+    }
+    return move server;
+}
+
+/// Returns the TCP port when the TCP listener is enabled.
+pub fn (self: MultiplexServer) tcp_port() -> std::http::h3::IoFailure!?i64 {
+    match self.transport {
+        Tcp(tcp) => return try tcp.local_port(),
+        Udp(_) => return null,
+        Both(listeners) => return try listeners.tcp.local_port(),
+    }
+}
+
+/// Returns the UDP port when the UDP listener is enabled.
+pub fn (self: MultiplexServer) udp_port(io: Io) -> std::http::h3::IoFailure!?i64 {
+    match self.transport {
+        Tcp(_) => return null,
+        Udp(udp) => return try udp.local_port(io),
+        Both(listeners) => return try listeners.udp.local_port(io),
+    }
+}
+
+fn (move self: MixedListeners) deinit(allocator: Allocator) -> void {
+    self.tcp.deinit(allocator);
+    self.udp.deinit(allocator);
+}
+
+fn (move self: MultiplexTransport) deinit(allocator: Allocator) -> void {
+    match self {
+        Tcp(tcp) => { tcp.deinit(allocator); },
+        Udp(udp) => { udp.deinit(allocator); },
+        Both(listeners) => { listeners.deinit(allocator); },
+    }
+}
+
+/// Releases both listeners and any remaining peers.
+pub fn (move self: MultiplexServer) deinit(allocator: Allocator) -> void {
+    self.transport.deinit(allocator);
+    self.alt_svc.deinit(allocator);
+}
+
+fn take_tcp(move incoming: std::http::h2::IncomingRequest) -> IncomingRequest {
+    let ticket = move incoming.ticket;
+    let request = move incoming.request;
+    let body = move incoming.body;
+    let trailers = move incoming.trailers;
+    return IncomingRequest { ticket: move ticket, request: move request, body: move body, trailers: move trailers };
+}
+
+fn take_udp(move incoming: std::http::h3::IncomingRequest) -> IncomingRequest {
+    let ticket = move incoming.ticket;
+    let request = move incoming.request;
+    let body = move incoming.body;
+    let trailers = move incoming.trailers;
+    return IncomingRequest { ticket: move ticket, request: move request, body: move body, trailers: move trailers };
+}
+
+fn (var self: MixedListeners) accept_stream(io: Io, allocator: Allocator, max_body: i64) -> std::http::h3::IoFailure!IncomingRequest {
+    while true {
+        let progressed = try self.udp.service(io, allocator, max_body);
+        var next = self.udp.next_deadline();
+        let incoming = try self.tcp.poll_stream(io, allocator, max_body, var next);
+        if (move incoming) |request| { return take_tcp(move request); }
+        let datagram = try self.udp.take_request(allocator);
+        if (move datagram) |request| { return take_udp(move request); }
+        if !progressed { try self.tcp.wait(io, next); }
+    }
+    return Error::Incomplete;
+}
+
+/// Advances all enabled transports until a complete request arrives.
+pub fn (var self: MultiplexServer) accept_stream(io: Io, allocator: Allocator, max_body: i64) -> std::http::h3::IoFailure!IncomingRequest {
+    if max_body < 0 { return Error::BodyTooLarge; }
+    match self.transport {
+        Tcp(tcp) => {
+            let incoming = try tcp.accept_stream(io, allocator, max_body);
+            return take_tcp(move incoming);
+        },
+        Udp(udp) => {
+            let incoming = try udp.accept_stream(io, allocator, max_body);
+            return take_udp(move incoming);
+        },
+        Both(listeners) => return listeners.accept_stream(io, allocator, max_body),
+    }
+}
+
+fn advertised_response(allocator: Allocator, response: Response, alt_svc: []u8) -> Failure!Response {
+    var copy = response_new(allocator);
+    errdefer copy.deinit(allocator);
+    try copy.set_status(response.status());
+    for 0..response.headers.count() |index| {
+        if response.headers.at(index) |field| {
+            try copy.headers.add(allocator, field.name.as_bytes(), field.value.as_bytes());
+        }
+    }
+    try copy.header(allocator, "alt-svc", alt_svc);
+    try copy.write(allocator, response.body_bytes());
+    return move copy;
+}
+
+fn (var self: MixedListeners) respond(
+    io: Io, allocator: Allocator, move ticket: StreamTicket, response: Response, trailers: Headers, alt_svc: []u8
+) -> std::http::h3::IoFailure!void {
+    let route = ticket.route();
+    if route.protocol == Version::Http3 {
+        return self.udp.respond_with_trailers(io, allocator, move ticket, response, trailers);
+    }
+    if std::mem::len(alt_svc) == 0 or response.headers.has("alt-svc") {
+        return self.tcp.respond_with_trailers(io, allocator, move ticket, response, trailers);
+    }
+    if advertised_response(allocator, response, alt_svc) |advertised| {
+        defer advertised.deinit(allocator);
+        return self.tcp.respond_with_trailers(io, allocator, move ticket, advertised, trailers);
+    } else |failure| {
+        if self.tcp.reset_stream(io, allocator, move ticket, 8) {} else |_| {}
+        return failure;
+    }
+}
+
+/// Consumes the ticket and queues a response without trailers.
+pub fn (var self: MultiplexServer) respond(
+    io: Io, allocator: Allocator, move ticket: StreamTicket, response: Response
+) -> std::http::h3::IoFailure!void {
+    let trailers = headers_new(allocator);
+    defer trailers.deinit(allocator);
+    return self.respond_with_trailers(io, allocator, move ticket, response, trailers);
+}
+
+/// Consumes the ticket and queues a response with trailers.
+pub fn (var self: MultiplexServer) respond_with_trailers(
+    io: Io, allocator: Allocator, move ticket: StreamTicket, response: Response, trailers: Headers
+) -> std::http::h3::IoFailure!void {
+    let alt_svc = self.alt_svc.as_bytes();
+    match self.transport {
+        Tcp(tcp) => return tcp.respond_with_trailers(io, allocator, move ticket, response, trailers),
+        Udp(udp) => return udp.respond_with_trailers(io, allocator, move ticket, response, trailers),
+        Both(listeners) => return listeners.respond(io, allocator, move ticket, response, trailers, alt_svc),
+    }
+}
+
+fn (var self: MixedListeners) reset(
+    io: Io, allocator: Allocator, move ticket: StreamTicket
+) -> std::http::h3::IoFailure!void {
+    let route = ticket.route();
+    if route.protocol == Version::Http3 { return self.udp.reset_stream(io, allocator, move ticket); }
+    return self.tcp.reset_stream(io, allocator, move ticket, 8);
+}
+
+/// Consumes the ticket and cancels its exchange.
+pub fn (var self: MultiplexServer) reset_stream(io: Io, allocator: Allocator, move ticket: StreamTicket) -> std::http::h3::IoFailure!void {
+    match self.transport {
+        Tcp(tcp) => return tcp.reset_stream(io, allocator, move ticket, 8),
+        Udp(udp) => return udp.reset_stream(io, allocator, move ticket),
+        Both(listeners) => return listeners.reset(io, allocator, move ticket),
+    }
+}
+
+/// Stops admitting new exchanges and begins draining established peers.
+pub fn (var self: MultiplexServer) initiate_goaway(io: Io, allocator: Allocator) -> std::http::h3::IoFailure!void {
+    match self.transport {
+        Tcp(tcp) => return tcp.initiate_goaway(io, allocator),
+        Udp(udp) => return udp.initiate_goaway(io, allocator),
+        Both(listeners) => {
+            try listeners.tcp.initiate_goaway(io, allocator);
+            return listeners.udp.initiate_goaway(io, allocator);
+        },
+    }
+}

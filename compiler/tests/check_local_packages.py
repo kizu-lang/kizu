@@ -81,6 +81,18 @@ test "root test" { testing::expect(dsu::value() == 42); }
     for command in ("check", "lint", "fmt"):
         invoke(command, "--package", root / "missing", source, error="cannot resolve package directory")
     invoke("check", source, error="missing import `acl::dsu`")
+    invoke("check", source, mode=lazy_env, error="missing import `acl::dsu`")
+    invoke("check", "--lib-dir", lib, source, error="missing import `acl::dsu`")
+
+    alternative = root / "alternative_leaf"
+    package(alternative, "leaf")
+    write(alternative / "src/value.kizu", "pub fn value() -> i64 { return 7; }\n")
+    package(extra, "extra", leaf="../alternative_leaf")
+    invoke("check", app, error="pin leaf in the root kizu.toml under [dependencies.leaf]")
+    package(app, "app", acl=acl, extra="../extra", leaf="../alternative_leaf")
+    invoke("run", "--opt", app, output="15")
+    package(extra, "extra", leaf="../lib/leaf_alias")
+    package(app, "app", acl=acl, extra="../extra")
 
     protected = [acl, *acl.rglob("*")]
     before = {entry: entry.stat().st_mode for entry in protected}
@@ -89,8 +101,7 @@ test "root test" { testing::expect(dsu::value() == 42); }
             entry.chmod(entry.stat().st_mode & ~0o222)
         for options, mode in [
             (("--package", acl), {**judge_env, "KIZU_LIB_DIR": str(std_parent)}),
-            ((), judge_env),
-            (("--lib-dir", lib), env),
+            (("--lib-dir", lib, "--package", acl), env),
         ]:
             exe = root / "main"
             invoke("check", *options, source, mode=mode)
@@ -103,11 +114,11 @@ test "root test" { testing::expect(dsu::value() == 42); }
             entry.chmod(permissions)
 
     exe = root / "main"
-    invoke("build", "--target", "native", "--opt", source, "-o", exe, mode=lazy_env)
+    invoke("build", "--target", "native", "--opt", "--package", acl, source, "-o", exe, mode=lazy_env)
     write(lib / "leaf/src/value.kizu", "pub fn value() -> i64 { return 49; }\n")
-    invoke("build", "--target", "native", "--opt", source, "-o", exe, mode=lazy_env)
+    invoke("build", "--target", "native", "--opt", "--package", acl, source, "-o", exe, mode=lazy_env)
     executable(exe, "50")
-    invoke("run", source, mode=lazy_env, output="50")
+    invoke("run", "--package", acl, source, mode=lazy_env, output="50")
 
     other = root / "other_acl"
     package(other, "acl")
@@ -128,8 +139,75 @@ test "root test" { testing::expect(dsu::value() == 42); }
     invoke("build", "--target", "native", "--package", alias, source, "-o", exe)
     executable(exe, "7")
 
+    write(acl / "src/methods/model.kizu", """import std::string;
+pub struct Value { pub count: i64 }
+fn (self: Value) hidden() -> i64 { return self.count; }
+pub enum Tag { A }
+fn (self: Tag) hidden() -> i64 { return 1; }
+pub union Choice { A(i64) }
+fn (self: Choice) hidden() -> i64 { return 1; }
+pub type Port = i64 where 1..;
+fn (self: Port) hidden() -> i64 { return self.get(); }
+pub struct Item<T> { pub value: T }
+fn (self: Item<T>) hidden<T>() -> T { return self.value; }
+pub struct Owned { pub value: string::String }
+fn (move self: Owned) deinit(allocator: Allocator) -> void {
+    self.value.deinit(allocator);
+}
+""")
+    for name, type_name, call in [
+        ("hidden", "Value", "value.hidden()"),
+        ("hidden", "Tag", "value.hidden()"),
+        ("hidden", "Choice", "value.hidden()"),
+        ("hidden", "Port", "value.hidden()"),
+        ("hidden", "Item<i64>", "value.hidden()"),
+        ("hidden", "Item<i64>", "value.hidden<i64>()"),
+        ("deinit", "Owned", "defer value.deinit(allocator)"),
+    ]:
+        write(source, f"""import acl::methods;
+fn probe(value: methods::{type_name}, allocator: Allocator) {{ {call}; }}
+""")
+        owner = type_name.split("<", 1)[0]
+        invoke("check", "--package", acl, source,
+               error=f"method `{name}` on `acl::methods::{owner}` is private")
+
+    write(source, """import acl::methods;
+import std::array;
+fn probe(move values: array::Array<methods::Owned>, allocator: Allocator) {
+    values.deinit(allocator);
+}
+""")
+    invoke("check", "--package", acl, source,
+           error="method `deinit` on `acl::methods::Owned` is private")
+
+    write(source, """import acl::methods;
+import std::mem;
+fn probe(move value: methods::Owned, allocator: Allocator) -> mem::Error!void {
+    let boxed = try mem::box<methods::Owned>(allocator, move value);
+    mem::leak<mem::Box<methods::Owned>>(move boxed);
+}
+""")
+    invoke("check", "--package", acl, source,
+           error="method `deinit` on `acl::methods::Owned` is private")
+
+    write(acl / "src/internal/value.kizu", """pub struct Value { pub number: i64 }
+pub fn (self: Value) number() -> i64 { return self.number; }
+pub fn value() -> i64 { return Value { number: 1 }.number(); }
+""")
+    write(acl / "src/methods/api.kizu", """import acl::internal;
+pub fn (self: Value) leak(value: internal::Value) -> void {}
+""")
+    write(source, """import acl::methods;
+fn main() { let value = methods::Value { count: 1 }; }
+""")
+    invoke("check", "--package", acl, source, error="exposes private type `acl::internal::Value`")
+    write(acl / "src/methods/api.kizu", """struct Hidden {}
+pub fn (self: Value) leak() -> Hidden { return Hidden {}; }
+""")
+    invoke("check", "--package", acl, source, error="exposes private type `acl::methods::Hidden`")
+    (acl / "src/methods/api.kizu").unlink()
+
     write(source, "import acl::internal;\nfn main() { print(internal::value()); }\n")
-    invoke("check", source, mode=lazy_env, error="is internal to `acl`")
     invoke("check", "--package", acl, source, error="is internal to `acl`")
     write(app / "src/main.kizu", source.read_text())
     invoke("check", app, error="is internal to `acl`")
@@ -144,24 +222,19 @@ test "root test" { testing::expect(dsu::value() == 42); }
     package(acl, "acl", extra="../../extra")
     invoke("check", "--package", acl, source, error="acl -> extra -> acl")
     package(acl, "acl")
-    package(extra, "extra", leaf="../other_leaf")
-    package(root / "other_leaf", "leaf")
-    package(app, "app", acl="../lib/acl", extra="../extra", leaf="../lib/leaf")
-    invoke("check", app, error="conflicting directories for package `leaf`")
-
     write(root / "private.txt", "outside")
     write(acl / "src/dsu/main.kizu",
           'pub fn value() -> []u8 { return @embed_file("../../private.txt"); }\n')
     write(source, "import acl::dsu;\nfn main() { print(dsu::value()); }\n")
-    invoke("check", source, mode=lazy_env, error="outside its package")
+    invoke("check", "--package", acl, source, error="outside its package")
     (acl / "escape.txt").symlink_to(root / "private.txt")
     write(acl / "src/dsu/main.kizu",
           'pub fn value() -> []u8 { return @embed_file("escape.txt"); }\n')
-    invoke("check", source, mode=lazy_env, error="outside its package")
+    invoke("check", "--package", acl, source, error="outside its package")
     write(acl / "inside.txt", "inside")
     write(acl / "src/dsu/main.kizu",
           'pub fn value() -> []u8 { return @embed_file("inside.txt"); }\n')
-    invoke("run", source, mode=lazy_env, output="inside")
+    invoke("run", "--package", acl, source, output="inside")
     native = root / "linked"
     package(native, "linked", native_leaf="../native_leaf")
     native_leaf = root / "native_leaf"

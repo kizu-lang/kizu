@@ -1,10 +1,22 @@
 import compiler::internal::ast;
 import compiler::internal::ownership;
 import compiler::internal::stdprim;
+import compiler::internal::stdtarget;
 import compiler::internal::typ;
 import std::array;
 import std::mem;
 import std::string;
+
+fn (var self: Lowerer) fma_software_callee(var r: mem::Region, result_type: Name) -> Name {
+    if self.target != stdtarget::Target::WasmWasi and self.target != stdtarget::Target::WasmBrowser {
+        return empty_name();
+    }
+    if self.name_is(result_type, "f32") or self.name_is(result_type, "f32x4") or
+        self.name_is(result_type, "f32x8") or self.name_is(result_type, "f32x16") {
+        return self.name(var r, "std::internal::builtin::software_fma_f32");
+    }
+    return self.name(var r, "std::internal::builtin::software_fma_f64");
+}
 
 fn (var self: Lowerer) lower_call_expr(
     var r: mem::Region, var tree: ast::Ast,
@@ -68,6 +80,9 @@ fn (var self: Lowerer) lower_call_expr(
     if field_copy |field| {
         if !field.namespace {
             return self.lower_method_call_expr(var r, var tree, field, call.args, var out);
+        }
+        if self.constrained_receiver(var r, tree, field.receiver) |info| {
+            return self.lower_scalar_constructor(var r, var tree, info, field.name, call.args, var out);
         }
         var handled = false;
         if self.lower_union_constructor(var r, var tree, field, call.args, var out, var handled) {
@@ -148,6 +163,28 @@ fn (var self: Lowerer) lower_type_apply_call(
 ) -> bool {
     let callee_name = self.expression_name(var r, tree, type_apply.callee);
     let type_arg = self.text_name(var r, tree, type_apply.type_arg);
+    if ownership::field_expr(tree, type_apply.callee) |field| {
+        if !field.namespace {
+            return self.lower_method_static_args(var r, var tree, field, type_arg, args, var out);
+        }
+    }
+    match tree.expressions.at(type_apply.callee.node) {
+        Field(field) => {
+            if field.namespace {
+                let base = self.expression_name(var r, tree, field.receiver);
+                if self.has_union(base) {
+                    let resolved = self.resolve_type_args(var r, type_arg);
+                    let owner = self.generic_union_name(var r, base, resolved);
+                    self.ensure_struct_instance(var r, tree, owner);
+                    let member = self.text_name(var r, tree, field.name);
+                    let variant = self.module.union_variant(owner, member) orelse
+                        return self.fail_op_for_union_variant(var r, tree, owner, member);
+                    return self.lower_union_variant_call(var r, var tree, ResolvedVariant { union_name: owner, variant: variant }, args, var out);
+                }
+            }
+        },
+        _ => {},
+    }
     if self.name_is(callee_name, "std::arena::new_alloc") {
         let elem = self.resolve_bound_type(var r, type_arg);
         return self.lower_arena_constructor(var r, var tree, elem, args, var out);
@@ -179,6 +216,35 @@ fn (var self: Lowerer) lower_type_apply_call(
             let symbol = self.module.names.intern(var r, "std::internal::builtin::mem_size_of");
             out = self.emit_with_buf(var r, Op::Call, symbol, usize_name, measured, 0, 0);
             return false;
+        }
+        let thread_name = self.module.names.copy_in(var r, callee_name);
+        let thread_bytes = thread_name.as_bytes();
+        if stdprim::sync_place(thread_bytes) |form| {
+            let elem = self.resolve_bound_type(var r, type_arg);
+            let place = args.get_or_panic(tree, 0);
+            var address = empty_value();
+            if form == stdprim::SyncPlace::Address and self.module.names.is_buffer_type(elem) {
+                if self.lower_array_storage(var r, var tree, place, var address) {
+                    return true;
+                }
+            } else if self.lower_place_address(var r, var tree, place, form == stdprim::SyncPlace::Write, var address) {
+                return true;
+            }
+            let result = if form == stdprim::SyncPlace::Address {
+                self.name(var r, "usize")
+            } else {
+                self.borrow_ir_type(var r, elem, form == stdprim::SyncPlace::Write)
+            };
+            if form == stdprim::SyncPlace::Read and same_name(result, elem) {
+                out = self.emit1(var r, Op::RefLoad, result, address);
+            } else {
+                out = self.emit_imm1(var r, Op::Cast, result, result, address);
+            }
+            return false;
+        }
+        if stdprim::typed_thread_builtin(thread_bytes) |form| {
+            let resolved = self.resolve_type_args(var r, type_arg);
+            return self.lower_thread_builtin(var r, var tree, form, callee_name, resolved, args, var out);
         }
         if self.name_is(callee_name, "std::internal::builtin::task_new") {
             let resolved = self.resolve_type_args(var r, type_arg);
@@ -708,7 +774,7 @@ fn (var self: Lowerer) lower_function_pointer_signature(var r: mem::Region, poin
                 let named = self.module.names.intern(var r, rendered_bytes);
                 let resolved = self.resolve_bound_type(var r, named);
                 type_name = self.borrow_ir_type(var r, resolved, mutable);
-                passing = self.borrow_passing(resolved, mutable);
+                passing = self.borrow_passing(var r, resolved, mutable);
                 if c_abi and !mutable {
                     type_name = self.module.names.prefixed(var r, "&", resolved);
                     passing = Passing::CopyAddress;
@@ -722,7 +788,7 @@ fn (var self: Lowerer) lower_function_pointer_signature(var r: mem::Region, poin
                         let named = self.module.names.intern(var r, rendered_bytes);
                         let resolved = self.resolve_bound_type(var r, named);
                         type_name = self.borrow_ir_type(var r, resolved, borrow.mutable);
-                        passing = self.borrow_passing(resolved, borrow.mutable);
+                        passing = self.borrow_passing(var r, resolved, borrow.mutable);
                         if c_abi and !borrow.mutable {
                             type_name = self.module.names.prefixed(var r, "&", resolved);
                             passing = Passing::CopyAddress;
@@ -948,6 +1014,34 @@ fn (self: Lowerer) gpu_load_packed_type(name: Name) -> ?[]u8 {
     return null;
 }
 
+fn (self: Lowerer) aarch64_sys_kind(name: Name) -> ?[]u8 {
+    if self.name_is(name, "std::internal::builtin::aarch64_nop") {
+        return "nop";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_dsb_sy") {
+        return "dsb_sy";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_dsb_ish") {
+        return "dsb_ish";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_isb") {
+        return "isb";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_wfi") {
+        return "wfi";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_wfe") {
+        return "wfe";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_sev") {
+        return "sev";
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_ic_iallu") {
+        return "ic_iallu";
+    }
+    return null;
+}
+
 fn (self: Lowerer) is_gpu_store_packed(name: Name) -> bool {
     return self.name_is(name, "std::internal::builtin::gpu_store_u32_u8") or
         self.name_is(name, "std::internal::builtin::gpu_store_u64_u8") or
@@ -959,20 +1053,84 @@ fn (self: Lowerer) is_gpu_store_packed(name: Name) -> bool {
         self.name_is(name, "std::internal::builtin::gpu_store_f32x4");
 }
 
+fn (self: Lowerer) const_int_value(value: Value) -> ?i64 {
+    let direct = name_text(self.module.names, value.name);
+    let direct_bytes = direct.as_bytes();
+    if parse_const_int(direct_bytes) |parsed| {
+        return parsed;
+    }
+    let block = self.module.blocks.at(self.block.node);
+    var index = block.instrs.len();
+    while index > 0 {
+        index = index - 1;
+        let instr = block.instrs.get_or_panic(index);
+        let node = self.module.instrs.at(instr.node);
+        if same_name(node.result.name, value.name) {
+            if node.op != Op::Const {
+                return null;
+            }
+            let text = name_text(self.module.names, node.immediate);
+            let bytes = text.as_bytes();
+            return parse_const_int(bytes);
+        }
+    }
+    return null;
+}
+
+fn parse_const_int(text: []u8) -> ?i64 {
+    if mem::len(text) > 2 and text[0] == '0' and (text[1] == 'x' or text[1] == 'X') {
+        var value = 0;
+        var index = 2;
+        while index < mem::len(text) {
+            let b = text[index];
+            index = index + 1;
+            var digit = 0 - 1;
+            if b >= '0' and b <= '9' {
+                digit = cast<i64>(b - '0');
+            } else if b >= 'a' and b <= 'f' {
+                digit = cast<i64>(b - 'a') + 10;
+            } else if b >= 'A' and b <= 'F' {
+                digit = cast<i64>(b - 'A') + 10;
+            } else {
+                return null;
+            }
+            value = (value << 4) | digit;
+        }
+        return value;
+    }
+    return parse_i64(text);
+}
+
 fn (self: Lowerer) float_unary_primitive(name: Name) -> ?Op {
-    if self.name_is(name, "std::internal::builtin::f64_sqrt") {
+    if self.name_is(name, "std::internal::builtin::f64_sqrt") or
+        self.name_is(name, "std::internal::builtin::f32_sqrt") {
         return Op::FloatSqrt;
     }
-    if self.name_is(name, "std::internal::builtin::f64_floor") {
+    if self.name_is(name, "std::internal::builtin::f64_abs") or
+        self.name_is(name, "std::internal::builtin::f32_abs") {
+        return Op::FloatAbs;
+    }
+    if self.name_is(name, "std::internal::builtin::f64_floor") or
+        self.name_is(name, "std::internal::builtin::f32_floor") {
         return Op::FloatFloor;
     }
-    if self.name_is(name, "std::internal::builtin::f64_ceil") {
+    if self.name_is(name, "std::internal::builtin::f64_ceil") or
+        self.name_is(name, "std::internal::builtin::f32_ceil") {
         return Op::FloatCeil;
     }
-    if self.name_is(name, "std::internal::builtin::f64_trunc") {
+    if self.name_is(name, "std::internal::builtin::f64_trunc") or
+        self.name_is(name, "std::internal::builtin::f32_trunc") {
         return Op::FloatTrunc;
     }
     return null;
+}
+
+fn (self: Lowerer) is_f32_unary_primitive(name: Name) -> bool {
+    return self.name_is(name, "std::internal::builtin::f32_sqrt") or
+        self.name_is(name, "std::internal::builtin::f32_abs") or
+        self.name_is(name, "std::internal::builtin::f32_floor") or
+        self.name_is(name, "std::internal::builtin::f32_ceil") or
+        self.name_is(name, "std::internal::builtin::f32_trunc");
 }
 
 fn (self: Lowerer) name_is_function_pointer(value: Name) -> bool {
@@ -1296,6 +1454,66 @@ fn (var self: Lowerer) lower_builtin_named_call(
         out = self.emit_with_buf(var r, Op::GpuStorePacked, empty_name(), common_void_type_arg_11, empty_name(), base, end);
         return false;
     }
+    if self.aarch64_sys_kind(name) |kind| {
+        handled = true;
+        if argc != 0 {
+            return self.fail0(var r, "ir error: aarch64 system builtin expects no args");
+        }
+        let op_name = self.module.names.intern(var r, kind);
+        let common_void = self.common.void_type;
+        out = self.emit_with_buf(var r, Op::Aarch64Sys, op_name, common_void, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_mrs") {
+        handled = true;
+        if argc != 1 {
+            return self.fail0(var r, "ir error: std::internal::builtin::aarch64_mrs expects 1 arg");
+        }
+        let reg_val = self.call_args_buf.get_or_panic(base);
+        let code = self.const_int_value(reg_val) orelse
+            return self.fail0(var r, "ir error: aarch64_mrs system register must be a compile-time constant");
+        if code < 0x8000 or code > 0xFFFF {
+            return self.fail0(var r, "ir error: aarch64_mrs system register encoding out of range (0x8000..0xFFFF)");
+        }
+        let imm = self.module.names.intern_i64(var r, code);
+        let u64_type = self.module.names.intern(var r, "u64");
+        out = self.emit_with_buf(var r, Op::Aarch64Mrs, empty_name(), u64_type, imm, base, base);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_msr") {
+        handled = true;
+        if argc != 2 {
+            return self.fail0(var r, "ir error: std::internal::builtin::aarch64_msr expects 2 args");
+        }
+        let reg_val = self.call_args_buf.get_or_panic(base);
+        let code = self.const_int_value(reg_val) orelse
+            return self.fail0(var r, "ir error: aarch64_msr system register must be a compile-time constant");
+        if code < 0x8000 or code > 0xFFFF {
+            return self.fail0(var r, "ir error: aarch64_msr system register encoding out of range (0x8000..0xFFFF)");
+        }
+        let imm = self.module.names.intern_i64(var r, code);
+        let common_void = self.common.void_type;
+        out = self.emit_with_buf(var r, Op::Aarch64Msr, empty_name(), common_void, imm, base + 1, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::aarch64_hvc") or
+        self.name_is(name, "std::internal::builtin::aarch64_smc") or
+        self.name_is(name, "std::internal::builtin::aarch64_jump") {
+        handled = true;
+        if argc != 4 {
+            return self.fail0(var r, "ir error: aarch64_hvc/smc/jump expects 4 args");
+        }
+        var kind: []u8 = "hvc";
+        if self.name_is(name, "std::internal::builtin::aarch64_smc") {
+            kind = "smc";
+        } else if self.name_is(name, "std::internal::builtin::aarch64_jump") {
+            kind = "br";
+        }
+        let op_name = self.module.names.intern(var r, kind);
+        let u64_type = self.module.names.intern(var r, "u64");
+        out = self.emit_with_buf(var r, Op::Aarch64Call, op_name, u64_type, empty_name(), base, end);
+        return false;
+    }
     if self.name_is(name, "std::internal::builtin::f32_bits") {
         handled = true;
         if argc != 1 {
@@ -1343,8 +1561,12 @@ fn (var self: Lowerer) lower_builtin_named_call(
                 return self.fail0(var r, message_bytes);
             }
         }
-        let common_f64_type_arg_11 = self.common.f64_type;
-        out = self.emit_with_buf(var r, op, empty_name(), common_f64_type_arg_11, empty_name(), base, end);
+        let result_type = if self.is_f32_unary_primitive(name) {
+            self.module.names.intern(var r, "f32")
+        } else {
+            self.common.f64_type
+        };
+        out = self.emit_with_buf(var r, op, empty_name(), result_type, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::f64_fma") {
@@ -1353,7 +1575,8 @@ fn (var self: Lowerer) lower_builtin_named_call(
             return self.fail0(var r, "ir error: std::internal::builtin::f64_fma expects 3 args");
         }
         let common_f64_type_arg_12 = self.common.f64_type;
-        out = self.emit_with_buf(var r, Op::FloatFma, empty_name(), common_f64_type_arg_12, empty_name(), base, end);
+        let callee = self.fma_software_callee(var r, common_f64_type_arg_12);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, common_f64_type_arg_12, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::simd_le_f32x4") or
@@ -1381,6 +1604,31 @@ fn (var self: Lowerer) lower_builtin_named_call(
         let mask_type = self.name(var r, "u32x4");
         let predicate = self.name(var r, "==");
         out = self.emit_with_buf(var r, Op::VectorCompare, predicate, mask_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_eq_u8x16") or
+        self.name_is(name, "std::internal::builtin::simd_eq_i8x16") {
+        handled = true;
+        let mask_type = self.name(var r, "u8x16");
+        let predicate = self.name(var r, "==");
+        out = self.emit_with_buf(var r, Op::VectorCompare, predicate, mask_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_eq_u8x32") or
+        self.name_is(name, "std::internal::builtin::simd_eq_i8x32") {
+        handled = true;
+        let mask_type = self.name(var r, "u8x32");
+        let predicate = self.name(var r, "==");
+        out = self.emit_with_buf(var r, Op::VectorCompare, predicate, mask_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_bitmask_u8x16") or
+        self.name_is(name, "std::internal::builtin::simd_bitmask_i8x16") or
+        self.name_is(name, "std::internal::builtin::simd_bitmask_u8x32") or
+        self.name_is(name, "std::internal::builtin::simd_bitmask_i8x32") {
+        handled = true;
+        let result_type = self.name(var r, "u32");
+        out = self.emit_with_buf(var r, Op::VectorBitmask, empty_name(), result_type, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::simd_select_f32x4") {
@@ -1416,19 +1664,186 @@ fn (var self: Lowerer) lower_builtin_named_call(
     if self.name_is(name, "std::internal::builtin::simd_fma_f32") {
         handled = true;
         let f32_type = self.name(var r, "f32");
-        out = self.emit_with_buf(var r, Op::FloatFma, empty_name(), f32_type, empty_name(), base, end);
+        let callee = self.fma_software_callee(var r, f32_type);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, f32_type, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::simd_fma_f32x4") {
         handled = true;
         let vec_type = self.name(var r, "f32x4");
-        out = self.emit_with_buf(var r, Op::FloatFma, empty_name(), vec_type, empty_name(), base, end);
+        let callee = self.fma_software_callee(var r, vec_type);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, vec_type, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::simd_fma_f64x2") {
         handled = true;
         let vec_type = self.name(var r, "f64x2");
-        out = self.emit_with_buf(var r, Op::FloatFma, empty_name(), vec_type, empty_name(), base, end);
+        let callee = self.fma_software_callee(var r, vec_type);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_fma_f32x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        let callee = self.fma_software_callee(var r, vec_type);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_fma_f64x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x4");
+        let callee = self.fma_software_callee(var r, vec_type);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_fma_f32x16") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x16");
+        let callee = self.fma_software_callee(var r, vec_type);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_fma_f64x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x8");
+        let callee = self.fma_software_callee(var r, vec_type);
+        out = self.emit_with_buf(var r, Op::FloatFma, callee, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_min_f32x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x4");
+        let op = self.name(var r, "pmin");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_max_f32x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x4");
+        let op = self.name(var r, "pmax");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_sqrt_f32x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x4");
+        out = self.emit_with_buf(var r, Op::FloatSqrt, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_min_f64x2") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x2");
+        let op = self.name(var r, "pmin");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_max_f64x2") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x2");
+        let op = self.name(var r, "pmax");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_sqrt_f64x2") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x2");
+        out = self.emit_with_buf(var r, Op::FloatSqrt, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_min_f32x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        let op = self.name(var r, "pmin");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_max_f32x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        let op = self.name(var r, "pmax");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_sqrt_f32x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        out = self.emit_with_buf(var r, Op::FloatSqrt, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_min_f64x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x4");
+        let op = self.name(var r, "pmin");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_max_f64x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x4");
+        let op = self.name(var r, "pmax");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_sqrt_f64x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x4");
+        out = self.emit_with_buf(var r, Op::FloatSqrt, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_min_f32x16") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x16");
+        let op = self.name(var r, "pmin");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_max_f32x16") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x16");
+        let op = self.name(var r, "pmax");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_sqrt_f32x16") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x16");
+        out = self.emit_with_buf(var r, Op::FloatSqrt, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_min_f64x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x8");
+        let op = self.name(var r, "pmin");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_max_f64x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x8");
+        let op = self.name(var r, "pmax");
+        out = self.emit_with_buf(var r, Op::VectorSelect, op, vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_sqrt_f64x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x8");
+        out = self.emit_with_buf(var r, Op::FloatSqrt, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_reduce_add_f32x4") or
+        self.name_is(name, "std::internal::builtin::simd_reduce_add_f32x8") or
+        self.name_is(name, "std::internal::builtin::simd_reduce_add_f32x16") {
+        handled = true;
+        let res_type = self.name(var r, "f32");
+        out = self.emit_with_buf(var r, Op::VectorReduceAdd, empty_name(), res_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_reduce_add_f64x2") or
+        self.name_is(name, "std::internal::builtin::simd_reduce_add_f64x4") or
+        self.name_is(name, "std::internal::builtin::simd_reduce_add_f64x8") {
+        handled = true;
+        let res_type = self.name(var r, "f64");
+        out = self.emit_with_buf(var r, Op::VectorReduceAdd, empty_name(), res_type, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::simd_load_f32x4") {
@@ -1441,6 +1856,76 @@ fn (var self: Lowerer) lower_builtin_named_call(
         handled = true;
         let vec_type = self.name(var r, "f64x2");
         out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_load_f32x8") or
+        self.name_is(name, "std::internal::builtin::simd_load_i8x8_as_f32x8") or
+        self.name_is(name, "std::internal::builtin::simd_load_i8x8_u8_as_f32x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_load_f64x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x4");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_load_f32x16") or
+        self.name_is(name, "std::internal::builtin::simd_load_i8x16_as_f32x16") or
+        self.name_is(name, "std::internal::builtin::simd_load_i8x16_u8_as_f32x16") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x16");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_load_f64x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x8");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_broadcast_load_f32x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x4");
+        let imm = self.name(var r, "splat");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, imm, base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_broadcast_load_f64x2") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x2");
+        let imm = self.name(var r, "splat");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, imm, base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_broadcast_load_f32x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        let imm = self.name(var r, "splat");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, imm, base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_broadcast_load_f64x4") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x4");
+        let imm = self.name(var r, "splat");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, imm, base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_broadcast_load_f32x16") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x16");
+        let imm = self.name(var r, "splat");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, imm, base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_broadcast_load_f64x8") {
+        handled = true;
+        let vec_type = self.name(var r, "f64x8");
+        let imm = self.name(var r, "splat");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, imm, base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::simd_load_i32x4") {
@@ -1462,11 +1947,30 @@ fn (var self: Lowerer) lower_builtin_named_call(
         out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
         return false;
     }
+    if self.name_is(name, "std::internal::builtin::simd_load_u8x32") {
+        handled = true;
+        let vec_type = self.name(var r, "u8x32");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_load_i8x32") or
+        self.name_is(name, "std::internal::builtin::simd_load_i8x32_u8") {
+        handled = true;
+        let vec_type = self.name(var r, "i8x32");
+        out = self.emit_with_buf(var r, Op::VectorLoad, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
     if self.name_is(name, "std::internal::builtin::simd_store_f32x4") or
         self.name_is(name, "std::internal::builtin::simd_store_f64x2") or
+        self.name_is(name, "std::internal::builtin::simd_store_f32x8") or
+        self.name_is(name, "std::internal::builtin::simd_store_f64x4") or
+        self.name_is(name, "std::internal::builtin::simd_store_f32x16") or
+        self.name_is(name, "std::internal::builtin::simd_store_f64x8") or
         self.name_is(name, "std::internal::builtin::simd_store_i32x4") or
         self.name_is(name, "std::internal::builtin::simd_store_u8x16") or
-        self.name_is(name, "std::internal::builtin::simd_store_i8x16") {
+        self.name_is(name, "std::internal::builtin::simd_store_i8x16") or
+        self.name_is(name, "std::internal::builtin::simd_store_u8x32") or
+        self.name_is(name, "std::internal::builtin::simd_store_i8x32") {
         handled = true;
         let common_void_type_arg_13 = self.common.void_type;
         out = self.emit_with_buf(var r, Op::VectorStore, empty_name(), common_void_type_arg_13, empty_name(), base, end);
@@ -1478,7 +1982,32 @@ fn (var self: Lowerer) lower_builtin_named_call(
         out = self.emit_with_buf(var r, Op::VectorTbl16, empty_name(), vec_type, empty_name(), base, end);
         return false;
     }
-    if self.name_is(name, "std::internal::builtin::simd_sdot_i8x16") {
+    if self.name_is(name, "std::internal::builtin::simd_lookup_nibble_u8x16") {
+        handled = true;
+        let vec_type = self.name(var r, "u8x16");
+        out = self.emit_with_buf(var r, Op::VectorLookupNibble, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_lookup_nibble_u8x32") {
+        handled = true;
+        let vec_type = self.name(var r, "u8x32");
+        out = self.emit_with_buf(var r, Op::VectorLookupNibble, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_shr4_u8x16") {
+        handled = true;
+        let vec_type = self.name(var r, "u8x16");
+        out = self.emit_with_buf(var r, Op::VectorShr4, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_shr4_u8x32") {
+        handled = true;
+        let vec_type = self.name(var r, "u8x32");
+        out = self.emit_with_buf(var r, Op::VectorShr4, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_sdot_i8x16") or
+        self.name_is(name, "std::internal::builtin::simd_sdot_i8x32") {
         handled = true;
         let vec_type = self.name(var r, "i32x4");
         out = self.emit_with_buf(var r, Op::VectorSdot, empty_name(), vec_type, empty_name(), base, end);
@@ -1512,6 +2041,26 @@ fn (var self: Lowerer) lower_builtin_named_call(
         out = self.emit_with_buf(var r, Op::VectorConvert, empty_name(), vec_type, imm, base, end);
         return false;
     }
+    if self.name_is(name, "std::internal::builtin::simd_i8x16_to_f32x8_0") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        let imm = self.name(var r, "0");
+        out = self.emit_with_buf(var r, Op::VectorConvert, empty_name(), vec_type, imm, base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_i8x16_to_f32x8_1") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x8");
+        let imm = self.name(var r, "1");
+        out = self.emit_with_buf(var r, Op::VectorConvert, empty_name(), vec_type, imm, base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_i8x16_to_f32x16") {
+        handled = true;
+        let vec_type = self.name(var r, "f32x16");
+        out = self.emit_with_buf(var r, Op::VectorConvert, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
     if self.name_is(name, "std::internal::builtin::simd_f32x4_from_i32x4") {
         handled = true;
         let vec_type = self.name(var r, "f32x4");
@@ -1536,6 +2085,20 @@ fn (var self: Lowerer) lower_builtin_named_call(
         out = self.emit_with_buf(var r, Op::VectorConvert, empty_name(), vec_type, empty_name(), base, end);
         return false;
     }
+    if self.name_is(name, "std::internal::builtin::simd_i8x32_from_u8x32") {
+        handled = true;
+        let vec_type = self.name(var r, "i8x32");
+        out = self.emit_with_buf(var r, Op::VectorConvert, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::simd_u8x32_from_i8x32") or
+        self.name_is(name, "std::internal::builtin::simd_broadcast_u8x16_to_u8x32") or
+        self.name_is(name, "std::internal::builtin::simd_splat_lo_hi_u8x32") {
+        handled = true;
+        let vec_type = self.name(var r, "u8x32");
+        out = self.emit_with_buf(var r, Op::VectorConvert, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
     if self.name_is(name, "std::internal::builtin::simd_popcount_u32") {
         handled = true;
         let u32_type = self.name(var r, "u32");
@@ -1552,6 +2115,60 @@ fn (var self: Lowerer) lower_builtin_named_call(
         handled = true;
         let vec_type = self.name(var r, "u8x16");
         out = self.emit_with_buf(var r, Op::IntPopcount, empty_name(), vec_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u32_ctz") {
+        handled = true;
+        let u32_type = self.name(var r, "u32");
+        out = self.emit_with_buf(var r, Op::IntCtz, empty_name(), u32_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u64_ctz") {
+        handled = true;
+        let u64_type = self.name(var r, "u64");
+        out = self.emit_with_buf(var r, Op::IntCtz, empty_name(), u64_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u32_clz") {
+        handled = true;
+        let u32_type = self.name(var r, "u32");
+        out = self.emit_with_buf(var r, Op::IntClz, empty_name(), u32_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u64_clz") {
+        handled = true;
+        let u64_type = self.name(var r, "u64");
+        out = self.emit_with_buf(var r, Op::IntClz, empty_name(), u64_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u32_bswap") {
+        handled = true;
+        let u32_type = self.name(var r, "u32");
+        out = self.emit_with_buf(var r, Op::IntBswap, empty_name(), u32_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u64_bswap") {
+        handled = true;
+        let u64_type = self.name(var r, "u64");
+        out = self.emit_with_buf(var r, Op::IntBswap, empty_name(), u64_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u64_mul_wide") {
+        handled = true;
+        let wide_type = self.name(var r, "std::math::WideU64");
+        out = self.emit_with_buf(var r, Op::IntMulWide, empty_name(), wide_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u64_add_carry") {
+        handled = true;
+        let carry_type = self.name(var r, "std::math::CarryU64");
+        out = self.emit_with_buf(var r, Op::IntAddCarry, empty_name(), carry_type, empty_name(), base, end);
+        return false;
+    }
+    if self.name_is(name, "std::internal::builtin::u64_sub_borrow") {
+        handled = true;
+        let carry_type = self.name(var r, "std::math::CarryU64");
+        out = self.emit_with_buf(var r, Op::IntSubBorrow, empty_name(), carry_type, empty_name(), base, end);
         return false;
     }
     if self.name_is(name, "std::internal::builtin::test_fail") {
@@ -1607,6 +2224,11 @@ fn (var self: Lowerer) lower_named_call_expr(
                 }
             }
         }
+    }
+    if self.atomic_intrinsic(name) |intrinsic| {
+        let failed = self.lower_atomic(var r, var tree, intrinsic, ret, base, end, var out);
+        self.truncate_call_args_buf(base);
+        return failed;
     }
     var symbol = name;
     var external = ExternDecl { abi: empty_name(), name: empty_name() };
@@ -1692,17 +2314,8 @@ fn (var self: Lowerer) lower_typed_named_call_expr(
                 Arg::Str(second.type_name)
             );
         }
-        var reporting_type = type_arg;
-        if self.module.names.is_pointer_value(first.type_name) {
-            reporting_type = self.common.i64_type;
-            let left = self.emit_imm1(var r, Op::Cast, reporting_type, reporting_type, first);
-            let right = self.emit_imm1(var r, Op::Cast, reporting_type, reporting_type, second);
-            let _ = self.call_args_buf.replace(base, left);
-            let _ = self.call_args_buf.replace(base + 1, right);
-        }
-        let common_void_type_arg_16 = self.common.void_type;
-        out = self.emit_with_buf(var r, Op::TestExpectEqual, empty_name(), common_void_type_arg_16, reporting_type, base, end);
         self.truncate_call_args_buf(base);
+        out = self.lower_test_equality(var r, first, second);
         return false;
     }
     var instance = self.blank_instance();
@@ -2145,18 +2758,15 @@ fn (var self: Lowerer) lower_method_call_expr(
     }
     let method = self.text_name(var r, tree, field.name);
     var receiver = empty_value();
-    var have_receiver = false;
-    if !is_empty(receiver_type) {
-        if self.method_receives_address(var r, receiver_type, method) {
-            if self.lower_field_storage(var r, var tree, field.receiver) |storage| {
-                receiver = storage;
-                have_receiver = true;
-            }
-        }
+    if self.lower_method_receiver(var r, var tree, field.receiver, receiver_type, method, var receiver) {
+        return true;
     }
-    if !have_receiver {
-        if self.lower_receiver_address(var r, var tree, field.receiver, var receiver) {
-            return true;
+    if self.module.has_constrained_types and self.name_is(method, "get") {
+        let held = self.deref_type(var r, receiver.type_name);
+        if self.module.constraint_of(held) |info| {
+            receiver = self.deref_if_reference(var r, receiver);
+            out = self.emit_imm1(var r, Op::Cast, info.direct_base, info.direct_base, receiver);
+            return false;
         }
     }
     let self_passing = self.method_self_passing(var r, receiver.type_name, method);
@@ -2189,6 +2799,18 @@ fn (var self: Lowerer) lower_method_call_expr(
     let failed = self.lower_resolved_method_buf(var r, var tree, receiver.type_name, method, base, end, var out);
     self.truncate_call_args_buf(base);
     return failed;
+}
+
+fn (var self: Lowerer) lower_method_receiver(
+    var r: mem::Region, var tree: ast::Ast, target: ast::Expression, receiver_type: Name, method: Name, var out: Value
+) -> bool {
+    if !is_empty(receiver_type) and self.method_receives_address(var r, receiver_type, method) {
+        if self.place_storage(var r, var tree, target) |storage| {
+            out = storage;
+            return false;
+        }
+    }
+    return self.lower_receiver_address(var r, var tree, target, var out);
 }
 
 fn (var self: Lowerer) lower_resolved_method_buf(
@@ -2266,9 +2888,11 @@ fn (var self: Lowerer) lower_array_storage(
         out = slot;
         return false;
     }
-    if self.lower_field_storage(var r, var tree, expression) |storage| {
-        out = storage;
-        return false;
+    if self.can_lower_place_address(var r, tree, expression, true) {
+        return self.lower_place_address(var r, var tree, expression, true, var out);
+    }
+    if self.can_lower_place_address(var r, tree, expression, false) {
+        return self.lower_place_address(var r, var tree, expression, false, var out);
     }
     var value = empty_value();
     if self.lower_expr(var r, var tree, expression, var value) {
@@ -2395,13 +3019,11 @@ fn (var self: Lowerer) method_self_passing(var r: mem::Region, receiver_type: Na
 
 fn (var self: Lowerer) generic_method_self_passing(var r: mem::Region, receiver_type: Name, method: Name) -> Passing {
     let container = self.deref_type(var r, receiver_type);
-    var base = empty_name();
+    var base = container;
     if self.std_container_type_name(var r, container) |found| {
         base = found;
     } else if self.module.names.split_generic(var r, container) |parts| {
         base = parts.base;
-    } else {
-        return Passing::Value;
     }
     let name = self.module.names.joined(var r, base, ".", method);
     let decl = self.generic_decl(name) orelse return Passing::Value;
@@ -2413,7 +3035,7 @@ fn (var self: Lowerer) generic_method_self_passing(var r: mem::Region, receiver_
         return Passing::CallerStorage;
     }
     if param.borrow {
-        return self.borrow_passing(container, false);
+        return self.borrow_passing(var r, container, false);
     }
     return Passing::Value;
 }
@@ -2463,6 +3085,9 @@ fn (var self: Lowerer) lower_impl_method_call_buf(
         tree, "ir error: unknown impl method `%s`", Arg::Str(name)
     );
     let return_type = self.signature_return(signature);
+    if self.atomic_intrinsic(name) |intrinsic| {
+        return self.lower_atomic(var r, var tree, intrinsic, return_type, base, end, var out);
+    }
     out = self.emit_with_buf(var r, Op::Call, name, return_type, empty_name(), base, end);
     return false;
 }
@@ -2884,12 +3509,25 @@ fn (var self: Lowerer) release_owner_on_failure(
     var cleanup = empty_cleanup();
     region tmp_r(r) {
         var args = array::new<Value>(var tmp_r);
-        args.push(var tmp_r, owner);
-        if self.release_names_allocator(owner.type_name) {
+        if self.module.names.has_flag(owner.type_name, flag_optional()) or self.module.names.is_buffer_type(owner.type_name) {
+            let release = self.name(var r, "std::mem::release_owned");
+            var instance = self.blank_instance();
+            if self.request_generic_instance(var r, var tree, release, owner.type_name, false, var instance) {
+                return true;
+            }
             args.push(var tmp_r, allocator);
-        }
-        if self.cleanup_from_method(var r, var tree, owner, method, args, var cleanup) {
-            return true;
+            args.push(var tmp_r, owner);
+            if self.cleanup_from_function(var r, var tree, instance.symbol, instance.signature, args, var cleanup) {
+                return true;
+            }
+        } else {
+            args.push(var tmp_r, owner);
+            if self.release_names_allocator(owner.type_name) {
+                args.push(var tmp_r, allocator);
+            }
+            if self.cleanup_from_method(var r, var tree, owner, method, args, var cleanup) {
+                return true;
+            }
         }
     }
     cleanup.on_error = true;
@@ -2903,5 +3541,89 @@ fn (var self: Lowerer) release_owner_on_failure(
         return false;
     }
     out = self.emit1(var r, Op::ErrorOk, result.type_name, value);
+    return false;
+}
+
+fn (var self: Lowerer) lower_test_equality(var r: mem::Region, first: Value, second: Value) -> Value {
+    let void_type = self.common.void_type;
+    if self.optional_elem_type(var r, first.type_name) |elem| {
+        let bool_type = self.common.bool_type;
+        let left_has = self.emit1(var r, Op::OptHas, bool_type, first);
+        let right_has = self.emit1(var r, Op::OptHas, bool_type, second);
+        let presence = self.emit_imm2(var r, Op::TestExpectEqual, void_type, bool_type, left_has, right_has);
+        let compare = self.new_block_kind(var r, -1, "test.optional.payload");
+        let done = self.new_block_kind(var r, -1, "test.optional.done");
+        let done_name = self.module.block_name(done);
+        self.terminate_branch(left_has, compare, done);
+        self.block = compare;
+        let left = self.emit1(var r, Op::OptValue, elem, first);
+        let right = self.emit1(var r, Op::OptValue, elem, second);
+        let _ = self.lower_test_equality(var r, left, right);
+        self.terminate(jump_terminator(done_name));
+        self.block = done;
+        return presence;
+    }
+    if self.module.names.is_pointer_value(first.type_name) {
+        let word = self.common.i64_type;
+        let left = self.emit_imm1(var r, Op::Cast, word, word, first);
+        let right = self.emit_imm1(var r, Op::Cast, word, word, second);
+        return self.emit_imm2(var r, Op::TestExpectEqual, void_type, word, left, right);
+    }
+    if self.module.names.is_float_type(first.type_name) {
+        let bool_type = self.common.bool_type;
+        let equals_op = self.common.equals_op;
+        let true_text = self.common.true_text;
+        let equal = self.emit_op2(var r, Op::Binary, equals_op, bool_type, first, second);
+        let yes = self.emit_const(var r, bool_type, true_text);
+        return self.emit_imm2(var r, Op::TestExpectEqual, void_type, bool_type, yes, equal);
+    }
+    return self.emit_imm2(var r, Op::TestExpectEqual, void_type, first.type_name, first, second);
+}
+
+fn (var self: Lowerer) generic_union_name(var r: mem::Region, base: Name, args: Name) -> Name {
+    var out = string::new(var r);
+    self.module.names.append_to_in(var r, var out, base);
+    out.append_byte(var r, '<');
+    self.module.names.append_to_in(var r, var out, args);
+    out.append_byte(var r, '>');
+    return self.module.names.intern_owned(var r, move out);
+}
+
+fn (var self: Lowerer) fail_op_for_union_variant(var r: mem::Region, tree: ast::Ast, owner: Name, member: Name) -> bool {
+    return self.fail2(var r, tree, "ir error: unknown union variant `%s::%s`", Arg::Str(owner), Arg::Str(member));
+}
+
+fn (var self: Lowerer) lower_method_static_args(var r: mem::Region, var tree: ast::Ast, field: ast::FieldExpr, types: Name, args: ast::ExpressionList, var out: Value) -> bool {
+    let method = self.text_name(var r, tree, field.name);
+    let receiver_type = self.assign_target_type(var r, tree, field.receiver);
+    var receiver = empty_value();
+    if self.lower_method_receiver(var r, var tree, field.receiver, receiver_type, method, var receiver) {
+        return true;
+    }
+    let owner = self.deref_type(var r, receiver.type_name);
+    var symbol = self.module.names.joined(var r, owner, ".", method);
+    var static_args = types;
+    if self.module.names.split_generic(var r, owner) |parts| {
+        symbol = self.module.names.joined(var r, parts.base, ".", method);
+        static_args = self.module.names.joined(var r, parts.args, ", ", types);
+    }
+    var instance = self.blank_instance();
+    if self.request_generic_instance(var r, var tree, symbol, static_args, false, var instance) {
+        return true;
+    }
+    let self_passing = self.method_self_passing(var r, receiver.type_name, method);
+    if self.is_reference_type(receiver.type_name) and self_passing == Passing::Value {
+        receiver = self.emit1(var r, Op::RefLoad, owner, receiver);
+    }
+    let base = self.call_args_buf.len();
+    self.call_args_buf.push(var r, receiver);
+    if self.lower_call_args_as_buf(var r, var tree, params_after_self(instance.signature), args) {
+        self.truncate_call_args_buf(base);
+        return true;
+    }
+    let end = self.call_args_buf.len();
+    let result = self.signature_return(instance.signature);
+    out = self.emit_with_buf(var r, Op::Call, instance.symbol, result, empty_name(), base, end);
+    self.truncate_call_args_buf(base);
     return false;
 }

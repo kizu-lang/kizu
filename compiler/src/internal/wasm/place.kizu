@@ -137,6 +137,35 @@ fn place_reads_now(op: ir::Op, arg: i64) -> bool {
         LocalSlot => arg == 0,
         RefStore => arg == 1,
         FieldRefSet => arg == 1,
+        ErrorOk => arg == 0,
+        OptSome => arg == 0,
+        UnionNew => arg == 0,
+        UnionTag => arg == 0,
+        UnionPayload => arg == 0,
+        OptHas => arg == 0,
+        OptValue => arg == 0,
+        ErrorHas => arg == 0,
+        ErrorValue => arg == 0,
+        ErrorCode => arg == 0,
+        ErrorTry => arg == 0,
+        ArrayAppend => arg == 2,
+        BoxNew => arg == 1,
+        _ => false,
+    };
+}
+
+fn owned_result_slot_op(op: ir::Op) -> bool {
+    return match op {
+        Call => true,
+        CallIndirect => true,
+        StructNew => true,
+        UnionNew => true,
+        ErrorOk => true,
+        OptSome => true,
+        SliceIndex => true,
+        ArrayGetOrPanic => true,
+        RefLoad => true,
+        BoxTake => true,
         _ => false,
     };
 }
@@ -195,11 +224,15 @@ fn (var self: Emitter) plan_places(var r: mem::Region, module: ir::Module, node:
         while p >= 0 {
             let instr = block_node.instrs.get_or_panic(p);
             let instr_node = module.instrs.at(instr.node);
-            if instr_node.op == ir::Op::Field or instr_node.op == ir::Op::FieldRef {
+            if instr_node.op == ir::Op::Field or instr_node.op == ir::Op::FieldRef or
+                instr_node.op == ir::Op::ErrorTry or instr_node.op == ir::Op::ErrorValue or
+                instr_node.op == ir::Op::OptValue or instr_node.op == ir::Op::UnionPayload {
                 if self.place_alias_reach(var r, module, node, uses, reach, instr_node, b, p) |last| {
                     let id = ir::name_id(instr_node.result.name);
                     let _ = self.place_aliases.put(var r, id, self.generation);
-                    let _ = reach.put(var r, id, last);
+                    if last >= 0 {
+                        let _ = reach.put(var r, id, last);
+                    }
                 }
             }
             p = p - 1;
@@ -235,32 +268,54 @@ fn (var self: Emitter) place_alias_reach(
 ) -> ?i64 {
     let result = instr_node.result;
     if !self.is_memory_type(var r, module, result.type_name) or self.is_flag_result(result.name) or
-        self.is_option_local(result.name) {
+        self.is_option_local(result.name) or self.is_mv_local(result.name) {
         return null;
     }
+    let source = instr_node.args.get(0) orelse return null;
+    let source_owned = self.is_immutable_owned_slot(module, uses, source.name);
+    var same_block = true;
     var last = p;
     var index = uses.first(result.name);
     while index >= 0 {
         let use = uses.list.get_or_panic(index);
         index = use.next;
-        if !use.direct or use.block != b or use.position <= p {
+        if !use.direct {
             return null;
         }
-        let user = module.instrs.at(place_instr(module, node, b, use.position).node);
-        if !place_reads_now(user.op, use.arg) {
+        let user = module.instrs.at(place_instr(module, node, use.block, use.position).node);
+        let readonly_call = source_owned and user.op == ir::Op::Call and ir::is_empty(user.extern_abi) and
+            use.arg >= 0 and self.call_arg_is_readonly(module, user, use.arg);
+        if !place_reads_now(user.op, use.arg) and !readonly_call {
             return null;
+        }
+        if use.block != b or use.position <= p {
+            if !source_owned {
+                return null;
+            }
+            same_block = false;
+            continue;
         }
         var end = use.position;
-        if user.op == ir::Op::Field {
+        if user.op == ir::Op::Field or user.op == ir::Op::ErrorTry or
+            user.op == ir::Op::ErrorValue or user.op == ir::Op::OptValue or
+            user.op == ir::Op::UnionPayload {
             if reach.get(ir::name_id(user.result.name)) |further| {
                 if further > end {
                     end = further;
                 }
+            } else if self.is_place_alias(user.result.name) {
+                same_block = false;
             }
         }
         if end > last {
             last = end;
         }
+    }
+    if source_owned {
+        if same_block {
+            return last;
+        }
+        return -1;
     }
     var q = p + 1;
     while q < last {
@@ -271,6 +326,30 @@ fn (var self: Emitter) place_alias_reach(
         q = q + 1;
     }
     return last;
+}
+
+fn (self: Emitter) is_immutable_owned_slot(module: ir::Module, uses: PlaceUses, name: ir::Name) -> bool {
+    let def = uses.defs.get(ir::name_id(name)) orelse return false;
+    let node = module.instrs.at(def.instr.node);
+    if self.is_place_update(name) or self.is_flag_result(name) or self.is_option_local(name) or
+        self.is_mv_local(name) {
+        return false;
+    }
+    if owned_result_slot_op(node.op) {
+        return true;
+    }
+    if self.is_place_alias(name) {
+        if node.args.get(0) |parent| {
+            return self.is_immutable_owned_slot(module, uses, parent.name);
+        }
+    }
+    return false;
+}
+
+fn (self: Emitter) call_arg_is_readonly(module: ir::Module, call: ir::InstrNode, arg_index: i64) -> bool {
+    let callee = self.functions_by_name.get(ir::name_id(call.operand)) orelse return false;
+    let param = module.function_param(callee, arg_index) orelse return false;
+    return param.passing != ir::Passing::CallerStorage;
 }
 
 fn (var self: Emitter) plan_place_update(

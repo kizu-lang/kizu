@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::typ;
+import compiler::ownership_model;
 import std::array;
 import std::mem;
 
@@ -132,7 +133,11 @@ fn (var self: Engine) release_consumed_borrows(var r: mem::Region, value: Bindin
 
 fn (var self: Engine) restore_err_defers(mark: i64) -> void {
     while self.live_err_defers.len() > mark {
-        let _ = self.live_err_defers.pop();
+        if self.live_err_defers.pop() |popped| {
+            while self.err_defer_reads.len() > popped.reads_start {
+                let _ = self.err_defer_reads.pop();
+            }
+        }
     }
     return;
 }
@@ -229,23 +234,39 @@ fn (var self: Engine) register_cleanup(var r: mem::Region, var tree: ast::Ast, e
     let call = call_expr(tree, unwrap_expression_markers(tree, expression)) orelse
         return self.fail1(var r, tree, ast::zero_span(), "move error: %s expects a void call", Arg::Str(keyword));
     var owner = DeferredOwner { value: null, expression: expression };
+    let reads_start = self.err_defer_reads.len();
     if self.read_deferred_call(var r, var tree, env, kind, call, var owner) {
+        while self.err_defer_reads.len() > reads_start {
+            let _ = self.err_defer_reads.pop();
+        }
         return true;
     }
     if owner.value |found| {
-        if self.check_cleanup_not_registered(var r, var tree, found, owner.expression) {
+        if self.check_cleanup_not_registered(var r, var tree, found, kind, owner.expression) {
+            while self.err_defer_reads.len() > reads_start {
+                let _ = self.err_defer_reads.pop();
+            }
             return true;
         }
     }
     match kind {
         Defer => {
+            while self.err_defer_reads.len() > reads_start {
+                let _ = self.err_defer_reads.pop();
+            }
             if owner.value |found| {
                 self.store.set_defer_cleanup(var r, found, true);
             }
             return false;
         },
         ErrDefer => {
-            var entry = ErrDeferEntry { receiver: owner.expression, name: empty_name(), id: 0 };
+            var entry = ErrDeferEntry {
+                receiver: owner.expression,
+                name: empty_name(),
+                id: 0,
+                reads_start: reads_start,
+                reads_len: self.err_defer_reads.len() - reads_start
+            };
             if owner.value |found| {
                 entry.name = self.store.binding_name(found);
                 entry.id = self.store.binding_id(found);
@@ -277,6 +298,18 @@ fn (var self: Engine) read_deferred_call(var r: mem::Region, var tree: ast::Ast,
                 if self.method_consumes_receiver(var r, found, tree, field.name) {
                     owner.value = found;
                     owner.expression = field.receiver;
+                } else if kind == CleanupKind::ErrDefer {
+                    self.err_defer_reads.push(var r, ErrDeferRead {
+                        name: self.store.binding_name(found),
+                        id: self.store.binding_id(found)
+                    });
+                }
+            } else if kind == CleanupKind::ErrDefer {
+                if self.direct_field_root(var r, tree, env, field.receiver) |root| {
+                    self.err_defer_reads.push(var r, ErrDeferRead {
+                        name: self.store.binding_name(root.root),
+                        id: self.store.binding_id(root.root)
+                    });
                 }
             }
         } else {
@@ -310,6 +343,19 @@ fn (var self: Engine) read_deferred_call(var r: mem::Region, var tree: ast::Ast,
             var ignored = empty_name();
             if self.read_expr(var r, var tree, env, read_target, var ignored) {
                 return true;
+            }
+            if kind == CleanupKind::ErrDefer {
+                if self.lookup_ident(tree, env, read_target) |found| {
+                    self.err_defer_reads.push(var r, ErrDeferRead {
+                        name: self.store.binding_name(found),
+                        id: self.store.binding_id(found)
+                    });
+                } else if self.direct_field_root(var r, tree, env, read_target) |root| {
+                    self.err_defer_reads.push(var r, ErrDeferRead {
+                        name: self.store.binding_name(root.root),
+                        id: self.store.binding_id(root.root)
+                    });
+                }
             }
         }
     }
@@ -362,19 +408,44 @@ fn (var self: Engine) method_consumes_receiver(var r: mem::Region, value: Bindin
     return self.value_type_needs_consume(var r, type_name);
 }
 
-fn (var self: Engine) check_cleanup_not_registered(var r: mem::Region, var tree: ast::Ast, value: BindingHandle, receiver: ast::Expression) -> bool {
-    var spelling = empty_name();
+fn (self: Engine) resource_lifecycle_state(value: BindingHandle) -> ownership_model::ResourceState {
+    let has_err_defer = self.err_defer_covers_id(self.store.binding_id(value));
+    if self.binding_consumed(value) {
+        if has_err_defer {
+            return ownership_model::ResourceState::ErrDeferRetired;
+        }
+        return ownership_model::ResourceState::Consumed;
+    }
     if self.store.binding_defer_cleanup(value) {
-        spelling = self.common.defer_name;
-    } else if self.err_defer_covers_id(self.store.binding_id(value)) {
-        spelling = self.common.errdefer_name;
-    } else {
+        return ownership_model::ResourceState::DeferScheduled;
+    }
+    if has_err_defer {
+        return ownership_model::ResourceState::ErrDeferScheduled;
+    }
+    return ownership_model::ResourceState::Live;
+}
+
+fn (var self: Engine) check_cleanup_not_registered(var r: mem::Region, var tree: ast::Ast, value: BindingHandle, kind: CleanupKind, receiver: ast::Expression) -> bool {
+    let state = self.resource_lifecycle_state(value);
+    let event = match kind {
+        Defer => ownership_model::ResourceEvent::RegisterDefer,
+        ErrDefer => ownership_model::ResourceEvent::RegisterErrDefer,
+    };
+    let spelling = match ownership_model::resource_advance(state, event).outcome {
+        RejectDoubleDefer => self.common.defer_name,
+        RejectDoubleErrDefer => self.common.errdefer_name,
+        _ => empty_name(),
+    };
+    if is_empty(spelling) {
         return false;
     }
     return self.fail2(var r, tree, expression_span(tree, receiver), "move error: `%s` already has a registered `%s` cleanup; a second cleanup would release it twice", Arg::Str(self.store.binding_name(value)), Arg::Str(spelling));
 }
 
 fn (var self: Engine) check_deferred_release_args(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, receiver_type: Name, field: ast::FieldExpr, args: ast::ExpressionList) -> bool {
+    if text_equals(tree, field.name, typ::cleanup_method()) and self.check_thread_handle_deinit(var r, tree, receiver_type) {
+        return true;
+    }
     if arg_count(tree, args) != 1 or !text_equals(tree, field.name, typ::cleanup_method()) {
         return false;
     }
@@ -395,17 +466,32 @@ fn (var self: Engine) validate_err_defer_receivers(var r: mem::Region, tree: ast
     var index = 0;
     while self.live_err_defers.get(index) |entry| {
         index = index + 1;
-        if entry.id == 0 {
-            continue;
+        var entry_retired = false;
+        if entry.id != 0 {
+            if self.store.find_named_id(env, entry.name, entry.id, self.names) |value| {
+                if self.binding_consumed(value) {
+                    retired.push(var r, entry.receiver);
+                    entry_retired = true;
+                } else if self.store.binding_active_borrows(value) - self.store.binding_reservations(value) > 0 or
+                    self.store.binding_active_mut_borrows(value) > 0 {
+                    return self.fail1(var r, tree, ast::zero_span(), "borrow error: errdefer cleanup receiver `%s` is borrowed on an error path", Arg::Str(entry.name));
+                }
+            }
         }
-        let value = self.store.find_named_id(env, entry.name, entry.id, self.names) orelse continue;
-        if self.binding_consumed(value) {
-            retired.push(var r, entry.receiver);
-            continue;
-        }
-        if self.store.binding_active_borrows(value) - self.store.binding_reservations(value) > 0 or
-            self.store.binding_active_mut_borrows(value) > 0 {
-            return self.fail1(var r, tree, ast::zero_span(), "borrow error: errdefer cleanup receiver `%s` is borrowed on an error path", Arg::Str(entry.name));
+        if !entry_retired and entry.reads_len > 0 {
+            var r_idx = 0;
+            while r_idx < entry.reads_len {
+                if self.err_defer_reads.get(entry.reads_start + r_idx) |read_entry| {
+                    if read_entry.id != entry.id {
+                        if self.store.find_named_id(env, read_entry.name, read_entry.id, self.names) |used| {
+                            if self.binding_consumed(used) {
+                                return self.fail1(var r, tree, ast::zero_span(), "move error: errdefer uses `%s` after it was consumed", Arg::Str(read_entry.name));
+                            }
+                        }
+                    }
+                }
+                r_idx = r_idx + 1;
+            }
         }
     }
     return false;
@@ -413,7 +499,7 @@ fn (var self: Engine) validate_err_defer_receivers(var r: mem::Region, tree: ast
 
 fn (var self: Engine) value_type_needs_consume(var r: mem::Region, type_name: Name) -> bool {
     if self.names.is_trivial_copy(type_name) or self.names.is_explicit_borrow(type_name) or
-        self.names.is_optional(type_name) or self.names.is_function_pointer(type_name) or
+        self.names.is_function_pointer(type_name) or
         self.names.is_arena_handle(type_name) {
         return false;
     }
@@ -430,11 +516,26 @@ fn (var self: Engine) value_type_needs_consume(var r: mem::Region, type_name: Na
         let bytes = retained.as_bytes();
         needs = ast::owner_type(self.deinit_owners, bytes);
     }
-    var mask = tp_consume_known();
-    if needs {
-        mask = mask | tp_consume_yes();
+    self.set_type_prop_bit(var r, type_name, tp_consume_known());
+    if !needs {
+        if self.names.split_generic(var r, type_name) |parts| {
+            if self.is_struct(parts.base) {
+                var fidx = 0;
+                while self.struct_field_at(parts.base, fidx) |fname| {
+                    fidx = fidx + 1;
+                    if self.instantiated_field_path_type(var r, type_name, fname) |ftype| {
+                        if self.field_type_needs_consume(var r, ftype) {
+                            needs = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
-    self.set_type_prop_bit(var r, type_name, mask);
+    if needs {
+        self.set_type_prop_bit(var r, type_name, tp_consume_known() | tp_consume_yes());
+    }
     return needs;
 }
 
@@ -490,18 +591,43 @@ fn (var self: Engine) all_owner_fields_consumed(var r: mem::Region, value: Bindi
     if !self.store.has_field_deinit(value) or self.declares_deinit(var r, type_name) {
         return false;
     }
-    if !self.is_struct(type_name) {
+    return self.owner_fields_consumed(var r, value, type_name, empty_name());
+}
+
+fn (var self: Engine) owner_fields_consumed(var r: mem::Region, value: BindingHandle, type_name: Name, prefix: Name) -> bool {
+    let base = self.names.generic_base_or_self(var r, type_name);
+    if !self.is_struct(base) {
         return false;
     }
+    var has_owner_field = false;
     var index = 0;
-    while self.struct_field_at(type_name, index) |field| {
+    while self.struct_field_at(base, index) |field| {
         index = index + 1;
-        let field_type = self.struct_field_type(type_name, field) orelse continue;
-        if self.field_type_needs_consume(var r, field_type) and !self.field_deinit_name(value, field) {
+        let declared = self.struct_field_type(base, field) orelse continue;
+        let field_type = self.substitute_struct_field(var r, type_name, declared);
+        if !self.field_type_needs_consume(var r, field_type) {
+            continue;
+        }
+        has_owner_field = true;
+        var path = field;
+        if !is_empty(prefix) {
+            path = self.names.format(var r, "%s.%s", prefix, field, empty_name());
+        }
+        if !self.owner_field_consumed(var r, value, field_type, path) {
             return false;
         }
     }
-    return true;
+    return has_owner_field;
+}
+
+fn (var self: Engine) owner_field_consumed(var r: mem::Region, value: BindingHandle, type_name: Name, path: Name) -> bool {
+    if self.field_deinit_name(value, path) {
+        return true;
+    }
+    if self.declares_deinit(var r, type_name) {
+        return false;
+    }
+    return self.owner_fields_consumed(var r, value, type_name, path);
 }
 
 fn (var self: Engine) declares_deinit(var r: mem::Region, type_name: Name) -> bool {
@@ -545,6 +671,11 @@ fn (var self: Engine) check_owners_consumed(var r: mem::Region, tree: ast::Ast, 
         return false;
     }
     let error_path = exit.kind == LeakExitKind::Try or exit.kind == LeakExitKind::ErrorReturn;
+    let exit_event = if error_path {
+        ownership_model::ResourceEvent::TryErrorExit
+    } else {
+        ownership_model::ResourceEvent::NormalExit
+    };
     var leaked = none_binding();
     var leaked_id = 0;
     var walker = self.store.walk_owners(env);
@@ -553,7 +684,13 @@ fn (var self: Engine) check_owners_consumed(var r: mem::Region, tree: ast::Ast, 
         if id <= since_id or !self.binding_needs_consume(var r, value) {
             continue;
         }
-        if error_path and self.err_defer_covers_id(id) {
+        let state = self.resource_lifecycle_state(value);
+        let leaks = match ownership_model::resource_advance(state, exit_event).outcome {
+            RejectLeakOnError => true,
+            RejectLeakAtExit => true,
+            _ => false,
+        };
+        if !leaks {
             continue;
         }
         if leaked |_| {
@@ -588,12 +725,13 @@ fn (var self: Engine) fail_leak_error(var r: mem::Region, tree: ast::Ast, value:
 }
 
 fn (var self: Engine) check_cleanup_receiver_overwrite(var r: mem::Region, tree: ast::Ast, target: BindingHandle, statement: ast::AssignStmt) -> bool {
-    var spelling = empty_name();
-    if self.store.binding_defer_cleanup(target) {
-        spelling = self.common.defer_name;
-    } else if self.err_defer_covers_id(self.store.binding_id(target)) {
-        spelling = self.common.errdefer_name;
-    } else {
+    let state = self.resource_lifecycle_state(target);
+    let spelling = match ownership_model::resource_advance(state, ownership_model::ResourceEvent::Overwrite).outcome {
+        RejectOverwriteDeferReceiver => self.common.defer_name,
+        RejectOverwriteErrDeferReceiver => self.common.errdefer_name,
+        _ => empty_name(),
+    };
+    if is_empty(spelling) {
         return false;
     }
     return self.fail2(var r, tree, expression_span(tree, statement.value), "move error: `%s` cleanup receiver `%s` cannot be assigned over; bind the new value to its own name", Arg::Str(spelling), Arg::Str(self.store.binding_name(target)));
@@ -670,7 +808,8 @@ fn (var self: Engine) check_deferred_cleanups(var r: mem::Region, var tree: ast:
 
 fn (var self: Engine) check_return_stmt(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, statement: ast::Statement, value: ast::ReturnStmt) -> bool {
     if self.current_function |function| {
-        if self.check_deinit_completeness(var r, tree, function, env) {
+        let span = tree.statement_span(statement);
+        if self.check_deinit_completeness(var r, tree, function, env, span) {
             return true;
         }
     }
@@ -682,10 +821,35 @@ fn (var self: Engine) check_return_stmt(var r: mem::Region, var tree: ast::Ast, 
     if self.check_return_value_escapes(var r, var tree, env, returned, var done) {
         return true;
     }
+    var got_type = empty_name();
     if done {
-        return false;
+        if self.returned_type_name(var r, tree, env, returned) |known| {
+            got_type = known;
+        }
+    } else {
+        let saved = self.borrow_return;
+        if self.current_function |function| {
+            if self.names.is_borrow_optional(self.return_type_name(function)) {
+                self.borrow_return = true;
+            }
+        }
+        var want = empty_name();
+        if self.current_function |function| {
+            want = self.return_type_name(function);
+            if self.names.error_union_parts(var r, want) |parts| {
+                want = parts.success;
+            }
+        }
+        if self.move_contextual_union_expr(var r, var tree, env, returned, want, var got_type) {
+            self.borrow_return = saved;
+            self.clear_returned_views();
+            return true;
+        }
+        self.borrow_return = saved;
     }
-    let error_path = self.return_takes_error_path(var r, tree, env, returned);
+    self.clear_returned_views();
+    let error_path = self.type_takes_error_path(got_type) or
+        self.return_takes_error_path(var r, tree, env, returned);
     if error_path {
         var retired = array::new<ast::Expression>(var r);
         if self.validate_err_defer_receivers(var r, tree, env, var retired) {
@@ -695,25 +859,21 @@ fn (var self: Engine) check_return_stmt(var r: mem::Region, var tree: ast::Ast, 
             node: statement.node, receivers: move retired
         });
     }
-    let saved = self.borrow_return;
-    if self.current_function |function| {
-        if self.names.is_borrow_optional(self.return_type_name(function)) {
-            self.borrow_return = true;
-        }
-    }
-    var ignored = empty_name();
-    if self.move_expr(var r, var tree, env, returned, var ignored) {
-        self.borrow_return = saved;
-        self.clear_returned_views();
-        return true;
-    }
-    self.borrow_return = saved;
-    self.clear_returned_views();
     var exit = plain_exit();
     if error_path {
         exit = LeakExit { kind: LeakExitKind::ErrorReturn, span: expression_span(tree, returned) };
     }
     return self.check_owners_consumed(var r, tree, env, 0, exit);
+}
+
+fn (self: Engine) type_takes_error_path(type_name: Name) -> bool {
+    if is_empty(type_name) {
+        return false;
+    }
+    if self.is_error_set(type_name) {
+        return true;
+    }
+    return self.names.has_top_level_bang(type_name);
 }
 
 fn (var self: Engine) return_takes_error_path(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> bool {
@@ -878,15 +1038,18 @@ fn (var self: Engine) check_arena_borrow_return(var r: mem::Region, var tree: as
 
 fn (var self: Engine) check_tied_allocator_return(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, var handled: bool) -> bool {
     handled = false;
-    let called = self.called_user_function(var r, tree, env, call.callee) orelse return false;
-    let ret_name = self.return_type_name(called.function);
+    var receiver: ?ast::Expression = null;
+    var ret_name = empty_name();
+    let called = self.resolve_borrow_call(var r, tree, env, call, var receiver, var ret_name) orelse return false;
     if !self.capability_return(ret_name) and !self.tied_struct_return(ret_name) {
         return false;
     }
     let base = self.borrow_sources_buf.len();
     handled = true;
-    let mutable = !self.task_set_return(ret_name);
-    if self.call_borrow_return_sources(var r, var tree, env, called.name, called.function, call, mutable, true, false, null) {
+    let mutable = !self.task_set_return(ret_name) and !self.scope_return(ret_name) and
+        !self.names.is(called.name, "std::mem::Heap.allocator") and
+        !self.names.is(ret_name, "std::mem::Heap");
+    if self.call_borrow_return_sources(var r, tree, env, called.name, called.function, call, mutable, true, false, receiver) {
         while self.borrow_sources_buf.len() > base {
             let _ = self.borrow_sources_buf.pop();
         }
@@ -910,6 +1073,10 @@ fn (var self: Engine) check_tied_allocator_return(var r: mem::Region, var tree: 
     }
     while self.borrow_sources_buf.len() > base {
         let _ = self.borrow_sources_buf.pop();
+    }
+    if receiver |_| {
+        handled = false;
+        return false;
     }
     var ignored = empty_name();
     return self.check_tied_factory_call(var r, var tree, env, called.name, call, var ignored);

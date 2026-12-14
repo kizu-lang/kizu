@@ -1,0 +1,132 @@
+import std::array;
+import std::crypto::x509;
+import std::fs;
+import std::mem;
+import std::string;
+
+/// A trust source contains no certificates or the platform has no system store.
+pub error RootsError {
+    NoCertificates,
+    SystemStoreUnavailable,
+}
+
+/// Failures reading a bounded PEM bundle or enumerating system trust anchors.
+pub error RootsFailure = RootsError or fs::Error or x509::Failure;
+
+const max_roots_pem_bytes: i64 = 8388608;
+
+/// Decodes CERTIFICATE blocks into owned DER, rejecting empty or malformed bundles.
+/// Text outside PEM blocks and blocks with other labels are ignored. Input is limited to 8 MiB.
+pub fn decode_roots_pem(allocator: Allocator, pem_bytes: []u8) -> RootsFailure!array::Array<string::String> {
+    if mem::len(pem_bytes) > max_roots_pem_bytes { return fs::Error::LimitExceeded; }
+    var roots = array::new_alloc<string::String>(allocator);
+    errdefer roots.deinit(allocator);
+    var at = 0;
+    while at < mem::len(pem_bytes) {
+        let begin = roots_find(pem_bytes, at, "-----BEGIN ") orelse break;
+        let block = x509::next_pem_block(pem_bytes, begin) orelse return x509::Error::Malformed;
+        let ending = roots_find(pem_bytes, block.label_end + 5, "-----END ") orelse return x509::Error::Malformed;
+        let label = block.label(pem_bytes);
+        let end_label = pem_bytes[ending + 9..block.next - 5];
+        if !mem::equal_bytes(label, end_label) { return x509::Error::Malformed; }
+        if mem::equal_bytes(label, "CERTIFICATE") {
+            let der = try x509::decode_pem_block(allocator, pem_bytes, block);
+            errdefer der.deinit(allocator);
+            {
+                let bytes = der.as_bytes();
+                let _ = try x509::parse(bytes);
+            }
+            try roots.push_alloc(allocator, move der);
+        }
+        at = block.next;
+    }
+    if roots.len() == 0 { return RootsError::NoCertificates; }
+    return move roots;
+}
+
+fn roots_find(bytes: []u8, start: i64, needle: []u8) -> ?i64 {
+    var at = start;
+    while at + mem::len(needle) <= mem::len(bytes) {
+        if mem::equal_bytes(bytes[at..at + mem::len(needle)], needle) { return at; }
+        at = at + 1;
+    }
+    return null;
+}
+
+/// Reads and decodes a PEM root bundle, bounded to 8 MiB, with explicit I/O.
+pub fn load_roots_pem_file(io: Io, allocator: Allocator, path: []u8) -> RootsFailure!array::Array<string::String> {
+    let pem = try fs::read_file_alloc(io, allocator, path, mem::Limit::Bytes(max_roots_pem_bytes));
+    defer pem.deinit(allocator);
+    return decode_roots_pem(allocator, pem.as_bytes());
+}
+
+/// Loads SSL_CERT_FILE when set, otherwise the first existing standard OS bundle.
+/// macOS reads /etc/ssl/cert.pem without Security.framework or Keychain custom trust policies.
+/// Windows enumerates the ROOT store through crypt32; WASI and browser targets have no system store.
+/// An explicit file or an existing bundle that fails to load is returned as an error.
+pub fn system_roots(io: Io, allocator: Allocator) -> RootsFailure!array::Array<string::String> {
+    if std::process::env("SSL_CERT_FILE") |path| { return load_roots_pem_file(io, allocator, path); }
+    comptime if std::target::is_windows() { return windows_roots(io, allocator); }
+    comptime if std::target::is_wasi() or std::target::is_browser() { return RootsError::SystemStoreUnavailable; }
+    for 0..6 |index| {
+        let path = roots_bundle_path(index);
+        if try fs::exists(io, path) { return load_roots_pem_file(io, allocator, path); }
+    }
+    return RootsError::SystemStoreUnavailable;
+}
+
+fn roots_bundle_path(index: i64) -> []u8 {
+    if index == 0 { return "/etc/ssl/cert.pem"; }
+    if index == 1 { return "/etc/ssl/certs/ca-certificates.crt"; }
+    if index == 2 { return "/etc/ssl/certs/ca-bundle.crt"; }
+    if index == 3 { return "/etc/pki/tls/certs/ca-bundle.crt"; }
+    if index == 4 { return "/etc/ssl/ca-bundle.pem"; }
+    return "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt";
+}
+
+@link_library("crypt32")
+extern "c" fn CertOpenSystemStoreA(provider: usize, name: ptr<const u8>) -> usize
+@link_library("crypt32")
+extern "c" fn CertEnumCertificatesInStore(store: usize, previous: usize) -> usize
+@link_library("crypt32")
+extern "c" fn CertFreeCertificateContext(context: usize) -> i32
+@link_library("crypt32")
+extern "c" fn CertCloseStore(store: usize, flags: u32) -> i32
+struct RootCertificateContext {
+    encoding: u32,
+    encoded: usize,
+    length: u32,
+}
+fn windows_roots(_io: Io, allocator: Allocator) -> RootsFailure!array::Array<string::String> {
+    let name = [5]u8{ 'R', 'O', 'O', 'T', 0 };
+    let view = name.as_bytes();
+    let store = unsafe CertOpenSystemStoreA(0, ptr_of(view));
+    if store == 0 { return RootsError::SystemStoreUnavailable; }
+    defer close_root_store(store);
+    var roots = array::new_alloc<string::String>(allocator);
+    errdefer roots.deinit(allocator);
+    var current: usize = 0;
+    defer free_root_context(current);
+    while true {
+        current = unsafe CertEnumCertificatesInStore(store, current);
+        if current == 0 { break; }
+        let certificate = unsafe ptr_from_int<ptr<RootCertificateContext>>(current).*;
+        var der = string::new_alloc(allocator);
+        errdefer der.deinit(allocator);
+        for 0..cast<i64>(certificate.length) |offset| {
+            let byte = unsafe ptr_from_int<ptr<u8>>(certificate.encoded + cast<usize>(offset)).*;
+            try der.append_byte_alloc(allocator, byte);
+        }
+        try roots.push_alloc(allocator, move der);
+    }
+    if roots.len() == 0 { return RootsError::NoCertificates; }
+    return move roots;
+}
+
+fn close_root_store(store: usize) -> void {
+    let _ = unsafe CertCloseStore(store, 0);
+}
+
+fn free_root_context(context: usize) -> void {
+    if context != 0 { let _ = unsafe CertFreeCertificateContext(context); }
+}

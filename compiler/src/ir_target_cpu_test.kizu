@@ -1,0 +1,200 @@
+import compiler::internal::ast;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn target_cpu_source() -> []u8 {
+    return
+        \\fn wide() -> i64 {
+        \\    return 8;
+        \\}
+        \\
+        \\fn mid() -> i64 {
+        \\    return 4;
+        \\}
+        \\
+        \\fn narrow() -> i64 {
+        \\    return 2;
+        \\}
+        \\
+        \\fn lanes() -> i64 {
+        \\    var count = 0;
+        \\    comptime if std::target::has_avx512() {
+        \\        count = wide();
+        \\    }
+        \\    comptime if std::target::has_avx2() and !std::target::has_avx512() {
+        \\        count = mid();
+        \\    }
+        \\    comptime if !std::target::has_avx2() {
+        \\        count = narrow();
+        \\    }
+        \\    return count;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    print(lanes());
+        \\    return;
+        \\}
+    ;
+}
+
+fn expect_function(var r: mem::Region, text: []u8, name: []u8, kept: []u8) -> void {
+    var call = string::from_bytes(var r, "= call.");
+    call.append_bytes(var r, name);
+    call.append_byte(var r, '\n');
+    testing::expect(mem::contains(text, call.as_bytes()) == mem::equal_bytes(name, kept));
+}
+
+fn expect_lowered_branch(
+    io: Io, var r: mem::Region, std_cache: project::StdCache, target: stdtarget::Target, cpu: stdtarget::Cpu, kept: []u8
+) -> CliError!void {
+    var tree = ast::new(var r);
+    var loader = project::new_loader(io, var r, "lib/kizu");
+    let loaded = try loader.load_source_cached(var r, var tree, "", target_cpu_source(), std_cache);
+    match loaded {
+        Error(_) => testing::fail("target cpu source did not load"),
+        Program(program) => {
+            if types::check_for_target_in_region(var r, var tree, program, target, cpu) |_| {
+                testing::fail("target cpu source did not type check");
+                return;
+            }
+            var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+            if checker.check_program(var r, var tree, program) |_| {
+                testing::fail("target cpu source did not pass ownership");
+                return;
+            }
+            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+            if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                testing::fail("target cpu source did not lower");
+                return;
+            }
+            let rendered = ir::render_in_region(var r, lowerer.module);
+            let text = rendered.as_bytes();
+            expect_function(var r, text, "wide", kept);
+            expect_function(var r, text, "mid", kept);
+            expect_function(var r, text, "narrow", kept);
+        },
+    }
+    return;
+}
+
+fn run_target_cpu_branches(io: Io, var r: mem::Region) -> CliError!void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::fail("std cache did not load"),
+        Cache(std_cache) => {
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::NativeLinux, stdtarget::Cpu::Baseline, "narrow");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::NativeLinux, stdtarget::Cpu::X86_64V3, "mid");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::NativeLinux, stdtarget::Cpu::X86_64V4, "wide");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::NativeWindows, stdtarget::Cpu::X86_64V4, "wide");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::NativeDarwin, stdtarget::Cpu::X86_64V3, "mid");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::NativeDarwinArm64, stdtarget::Cpu::Baseline, "narrow");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::NativeLinuxArm64, stdtarget::Cpu::Baseline, "narrow");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::WasmWasi, stdtarget::Cpu::Baseline, "narrow");
+            try expect_lowered_branch(io, var r, std_cache, stdtarget::Target::WasmBrowser, stdtarget::Cpu::Baseline, "narrow");
+        },
+    }
+    return;
+}
+
+test "comptime AVX predicates keep only the branch the target CPU level selects" {
+    region r(mem::page_backing()) {
+        return run_target_cpu_branches(io::blocking(), var r);
+    }
+}
+
+fn arm_simd_cpu_source() -> []u8 {
+    return
+        \\fn sdot_fast() -> i64 {
+        \\    return 3;
+        \\}
+        \\
+        \\fn neon_only() -> i64 {
+        \\    return 2;
+        \\}
+        \\
+        \\fn scalar_path() -> i64 {
+        \\    return 1;
+        \\}
+        \\
+        \\fn pick() -> i64 {
+        \\    var out = 0;
+        \\    comptime if std::target::has_dotprod() {
+        \\        out = sdot_fast();
+        \\    }
+        \\    comptime if std::target::has_neon() and !std::target::has_dotprod() {
+        \\        out = neon_only();
+        \\    }
+        \\    comptime if !std::target::has_neon() {
+        \\        out = scalar_path();
+        \\    }
+        \\    return out;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    print(pick());
+        \\    return;
+        \\}
+    ;
+}
+
+fn expect_arm_branch(
+    io: Io, var r: mem::Region, std_cache: project::StdCache, target: stdtarget::Target, cpu: stdtarget::Cpu, kept: []u8
+) -> CliError!void {
+    var tree = ast::new(var r);
+    var loader = project::new_loader(io, var r, "lib/kizu");
+    let loaded = try loader.load_source_cached(var r, var tree, "", arm_simd_cpu_source(), std_cache);
+    match loaded {
+        Error(_) => testing::fail("arm simd cpu source did not load"),
+        Program(program) => {
+            if types::check_for_target_in_region(var r, var tree, program, target, cpu) |_| {
+                testing::fail("arm simd cpu source did not type check");
+                return;
+            }
+            var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+            if checker.check_program(var r, var tree, program) |_| {
+                testing::fail("arm simd cpu source did not pass ownership");
+                return;
+            }
+            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+            if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                testing::fail("arm simd cpu source did not lower");
+                return;
+            }
+            let rendered = ir::render_in_region(var r, lowerer.module);
+            let text = rendered.as_bytes();
+            expect_function(var r, text, "sdot_fast", kept);
+            expect_function(var r, text, "neon_only", kept);
+            expect_function(var r, text, "scalar_path", kept);
+        },
+    }
+    return;
+}
+
+fn run_arm_simd_cpu_branches(io: Io, var r: mem::Region) -> CliError!void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::fail("std cache did not load"),
+        Cache(std_cache) => {
+            try expect_arm_branch(io, var r, std_cache, stdtarget::Target::NativeDarwinArm64, stdtarget::Cpu::Baseline, "sdot_fast");
+            try expect_arm_branch(io, var r, std_cache, stdtarget::Target::NativeLinuxArm64, stdtarget::Cpu::Baseline, "neon_only");
+            try expect_arm_branch(io, var r, std_cache, stdtarget::Target::NativeLinuxArm64, stdtarget::Cpu::Aarch64DotProd, "sdot_fast");
+            try expect_arm_branch(io, var r, std_cache, stdtarget::Target::NativeLinux, stdtarget::Cpu::X86_64V4, "scalar_path");
+            try expect_arm_branch(io, var r, std_cache, stdtarget::Target::NativeWindows, stdtarget::Cpu::Baseline, "scalar_path");
+            try expect_arm_branch(io, var r, std_cache, stdtarget::Target::WasmWasi, stdtarget::Cpu::Baseline, "scalar_path");
+        },
+    }
+    return;
+}
+
+test "comptime ARM64 NEON and DotProd predicates keep only the selected branch" {
+    region r(mem::page_backing()) {
+        return run_arm_simd_cpu_branches(io::blocking(), var r);
+    }
+}

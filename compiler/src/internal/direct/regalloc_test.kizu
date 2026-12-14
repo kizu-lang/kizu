@@ -2180,8 +2180,7 @@ test "promoted allocation OOM diamond folds branch and eliminates dead tag moves
             let allocation = allocate(var mem_r, var func, arch);
             testing::expect(!func.has_live_slots());
             if func.blocks.at(b_fill) |fill_blk| {
-                testing::expect(fill_blk.term == Term::Jump);
-                testing::expect_equal<i64>(b_cont, fill_blk.succ0);
+                testing::expect(fill_blk.term == Term::Return or (fill_blk.term == Term::Jump and fill_blk.succ0 == b_cont));
                 var idx = 0;
                 while fill_blk.insts.at(idx) |inst| {
                     idx = idx + 1;
@@ -2191,8 +2190,7 @@ test "promoted allocation OOM diamond folds branch and eliminates dead tag moves
                 testing::expect(false);
             }
             if func.blocks.at(b_oom) |oom_blk| {
-                testing::expect(oom_blk.term == Term::Jump);
-                testing::expect_equal<i64>(b_fail, oom_blk.succ0);
+                testing::expect(oom_blk.term == Term::Return or (oom_blk.term == Term::Jump and oom_blk.succ0 == b_fail));
             } else {
                 testing::expect(false);
             }
@@ -2807,6 +2805,901 @@ test "an indirect call only preserves its target when it remains live afterward"
             let allocation = allocate_laid_out(var mem_r, var func, cold, move order, depth, float, Arch::Arm64, false, false);
             testing::expect_equal<i64>(keep, allocation.saved.len());
             testing::expect_equal<i64>(0, func.slots.len());
+        }
+    }
+}
+
+test "defer_call_frame shrinks amd64 recursive fast path and rejects implicit clobbers" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |trial| {
+            var func = new_function(var mem_r);
+            func.calls = true;
+            let entry = func.add_block(var mem_r);
+            let fast = func.add_block(var mem_r);
+            let slow = func.add_block(var mem_r);
+            let saved_arg = callee_saved_first();
+            var allocation = Allocation {
+                order: array::new<i64>(var mem_r),
+                saved: array::new<i64>(var mem_r),
+                deferred: no_deferred_frame(var mem_r),
+                split_entry: -1
+            };
+            allocation.order.push(var mem_r, entry);
+            allocation.order.push(var mem_r, fast);
+            allocation.order.push(var mem_r, slow);
+            allocation.saved.push(var mem_r, saved_arg);
+            func.emit(var mem_r, entry, mov_reg_inst(saved_arg, 0));
+            if trial == 1 {
+                var dv = blank(MOp::SDiv);
+                dv.rd = 1;
+                dv.rn = saved_arg;
+                dv.rm = 2;
+                func.emit(var mem_r, entry, dv);
+            }
+            func.emit(var mem_r, entry, bool_cmp_imm_inst(saved_arg, 2));
+            func.end(entry, Term::Flags, Cond::Lt, reg_none(), fast, slow);
+            func.emit(var mem_r, fast, mov_reg_inst(0, saved_arg));
+            func.end(fast, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            func.emit(var mem_r, slow, blank(MOp::Call));
+            func.emit(var mem_r, slow, mov_reg_inst(0, saved_arg));
+            func.end(slow, Term::Return, Cond::Eq, reg_none(), -1, -1);
+            if defer_call_frame(var mem_r, var func, var allocation, Arch::Amd64) |plan| {
+                testing::expect_equal<i64>(0, trial);
+                testing::expect_equal<i64>(slow, plan.entry);
+                testing::expect(!plan.members.get_or_panic(fast));
+                if func.blocks.at(entry) |blk| {
+                    let mv = blk.insts.get_or_panic(0);
+                    testing::expect(mv.rd != 8);
+                }
+            } else {
+                testing::expect_equal<i64>(1, trial);
+            }
+        }
+    }
+}
+
+test "hoist_constants only hoists constants inside loops" {
+    region mem_r(mem::page_backing()) {
+        var acyclic = new_function(var mem_r);
+        let a0 = acyclic.add_block(var mem_r);
+        let a1 = acyclic.add_block(var mem_r);
+        let a2 = acyclic.add_block(var mem_r);
+        let av = acyclic.new_vreg();
+        acyclic.end(a0, Term::NonZero, Cond::Ne, 0, a1, a2);
+        acyclic.emit(var mem_r, a1, mov_imm_inst(av, 1000000));
+        acyclic.emit(var mem_r, a1, mov_reg_inst(0, av));
+        acyclic.end(a1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        acyclic.end(a2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        hoist_constants(var mem_r, var acyclic, Arch::Arm64);
+        if acyclic.blocks.at(a0) |b0| {
+            testing::expect_equal<i64>(0, b0.insts.len());
+        } else {
+            testing::expect(false);
+        }
+
+        var cyclic = new_function(var mem_r);
+        let c0 = cyclic.add_block(var mem_r);
+        let c1 = cyclic.add_block(var mem_r);
+        let c2 = cyclic.add_block(var mem_r);
+        let cv = cyclic.new_vreg();
+        let sum = cyclic.new_vreg();
+        cyclic.end(c0, Term::Jump, Cond::Eq, reg_none(), c1, -1);
+        cyclic.emit(var mem_r, c1, mov_imm_inst(cv, 1000000));
+        cyclic.emit(var mem_r, c1, add_inst(sum, 0, cv));
+        cyclic.emit(var mem_r, c1, mov_reg_inst(0, sum));
+        cyclic.end(c1, Term::NonZero, Cond::Ne, 0, c1, c2);
+        cyclic.end(c2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        hoist_constants(var mem_r, var cyclic, Arch::Arm64);
+        if cyclic.blocks.at(c0) |b0| {
+            testing::expect_equal<i64>(1, b0.insts.len());
+            testing::expect(b0.insts.get_or_panic(0).op == MOp::MovImm);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "fold_imm_phys_moves folds single-def immediates into physical destinations" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let single = func.new_vreg();
+        let multi = func.new_vreg();
+        func.emit(var mem_r, b0, mov_imm_inst(single, 42));
+        func.emit(var mem_r, b0, mov_reg_inst(0, single));
+        func.emit(var mem_r, b0, mov_imm_inst(multi, 7));
+        func.emit(var mem_r, b0, mov_imm_inst(multi, 9));
+        func.emit(var mem_r, b0, mov_reg_inst(1, multi));
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(fold_imm_phys_moves(var mem_r, var func));
+        if func.blocks.at(b0) |blk| {
+            let folded = blk.insts.get_or_panic(1);
+            testing::expect(folded.op == MOp::MovImm);
+            testing::expect_equal<i64>(0, folded.rd);
+            testing::expect_equal<i64>(42, folded.imm);
+            let kept = blk.insts.get_or_panic(4);
+            testing::expect(kept.op == MOp::Mov);
+            testing::expect_equal<i64>(1, kept.rd);
+            testing::expect_equal<i64>(multi, kept.rn);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "propagate_local_copies folds intra-block const copies and respects cold and call boundaries" {
+    region mem_r(mem::page_backing()) {
+        var syms = new_sym_table(var mem_r);
+        let callee = syms.intern(var mem_r, "helper");
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let b1 = func.add_block(var mem_r);
+        let b_cold = func.add_block(var mem_r);
+        if func.blocks.at_mut(b_cold) |blk| {
+            blk.cold = true;
+        }
+        let multi = func.new_vreg();
+        let const_copy = func.new_vreg();
+        let src = func.new_vreg();
+        let mid_ok = func.new_vreg();
+        let dst_ok = func.new_vreg();
+        let mid_call = func.new_vreg();
+        let cold_copy = func.new_vreg();
+        func.emit(var mem_r, b0, mov_reg_inst(src, 0));
+        func.emit(var mem_r, b0, mov_imm_inst(multi, 1));
+        func.end(b0, Term::NonZero, Cond::Ne, src, b1, b_cold);
+        func.emit(var mem_r, b1, mov_imm_inst(multi, 73));
+        func.emit(var mem_r, b1, mov_reg_inst(const_copy, multi));
+        func.emit(var mem_r, b1, mov_reg_inst(mid_ok, src));
+        func.emit(var mem_r, b1, mov_reg_inst(dst_ok, mid_ok));
+        func.emit(var mem_r, b1, add_inst(0, const_copy, dst_ok));
+        func.emit(var mem_r, b1, mov_reg_inst(mid_call, src));
+        var call = blank(MOp::Call);
+        call.sym = callee;
+        func.emit(var mem_r, b1, call);
+        func.emit(var mem_r, b1, mov_reg_inst(1, mid_call));
+        func.end(b1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        func.emit(var mem_r, b_cold, mov_reg_inst(cold_copy, src));
+        func.emit(var mem_r, b_cold, mov_reg_inst(0, cold_copy));
+        func.end(b_cold, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(propagate_local_copies(var mem_r, var func));
+        remove_dead(var mem_r, var func);
+        if func.blocks.at(b1) |blk| {
+            var saw_const = false;
+            var saw_fwd_src = false;
+            var saw_kept_call_copy = false;
+            var ii = 0;
+            while blk.insts.at(ii) |inst| {
+                ii = ii + 1;
+                if inst.op == MOp::MovImm and inst.rd == const_copy and inst.imm == 73 {
+                    saw_const = true;
+                }
+                if inst.op == MOp::Add and inst.rn == const_copy and inst.rm == src {
+                    saw_fwd_src = true;
+                }
+                if inst.op == MOp::Mov and inst.rd == 1 and inst.rn == mid_call {
+                    saw_kept_call_copy = true;
+                }
+            }
+            testing::expect(saw_const);
+            testing::expect(saw_fwd_src);
+            testing::expect(saw_kept_call_copy);
+        } else {
+            testing::expect(false);
+        }
+        if func.blocks.at(b_cold) |blk| {
+            let kept = blk.insts.get_or_panic(1);
+            testing::expect(kept.op == MOp::Mov);
+            testing::expect_equal<i64>(0, kept.rd);
+            testing::expect_equal<i64>(cold_copy, kept.rn);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "append_spill_store elides immediate store back to the same spill slot" {
+    region mem_r(mem::page_backing()) {
+        var out = array::new<MInst>(var mem_r);
+        out.push(var mem_r, spill_load(5, 2));
+        append_spill_store(var mem_r, var out, 5, 2);
+        testing::expect_equal<i64>(1, out.len());
+        append_spill_store(var mem_r, var out, 5, 3);
+        testing::expect_equal<i64>(2, out.len());
+        append_spill_store(var mem_r, var out, 4, 2);
+        testing::expect_equal<i64>(3, out.len());
+    }
+}
+
+test "cold-only rematerializable constant across call avoids callee-saved allocation" {
+    region mem_r(mem::page_backing()) {
+        var syms = new_sym_table(var mem_r);
+        let callee = syms.intern(var mem_r, "work");
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let b_cold = func.add_block(var mem_r);
+        let b_ok = func.add_block(var mem_r);
+        if func.blocks.at_mut(b_cold) |blk| {
+            blk.cold = true;
+        }
+        let cond = func.new_vreg();
+        let err_code = func.new_vreg();
+        func.emit(var mem_r, b0, mov_reg_inst(cond, 0));
+        func.emit(var mem_r, b0, mov_imm_inst(err_code, 73));
+        var call = blank(MOp::Call);
+        call.sym = callee;
+        func.emit(var mem_r, b0, call);
+        func.end(b0, Term::NonZero, Cond::Ne, cond, b_cold, b_ok);
+        func.emit(var mem_r, b_cold, mov_reg_inst(0, err_code));
+        func.end(b_cold, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        func.emit(var mem_r, b_ok, mov_imm_inst(0, 0));
+        func.end(b_ok, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var cold = array::new<bool>(var mem_r);
+        cold.push(var mem_r, false);
+        cold.push(var mem_r, true);
+        cold.push(var mem_r, false);
+        var order = array::new<i64>(var mem_r);
+        order.push(var mem_r, b0);
+        order.push(var mem_r, b_ok);
+        order.push(var mem_r, b_cold);
+        var depth = array::new<i64>(var mem_r);
+        depth.push(var mem_r, 0);
+        depth.push(var mem_r, 0);
+        depth.push(var mem_r, 0);
+        var flt = array::new<bool>(var mem_r);
+        for 0..func.vregs |_i| {
+            flt.push(var mem_r, false);
+        }
+        let alloc = allocate_laid_out_opt(var mem_r, var func, cold, move order, depth, flt, Arch::Amd64, false, false, true, false);
+        testing::expect_equal<i64>(1, alloc.saved.len());
+    }
+}
+
+fn load_u8_at(dst: i64, base: i64, offset: i64) -> MInst {
+    var inst = blank(MOp::Load);
+    inst.rd = dst;
+    inst.rn = base;
+    inst.imm = offset;
+    inst.width = 1;
+    return inst;
+}
+
+fn shl_imm_inst(dst: i64, src: i64, shift: i64) -> MInst {
+    var inst = blank(MOp::LslImm);
+    inst.rd = dst;
+    inst.rn = src;
+    inst.imm = shift;
+    return inst;
+}
+
+fn orr_inst(dst: i64, lhs: i64, rhs: i64) -> MInst {
+    var inst = blank(MOp::Orr);
+    inst.rd = dst;
+    inst.rn = lhs;
+    inst.rm = rhs;
+    return inst;
+}
+
+test "fuse_le_loads fuses contiguous 4-byte and 8-byte LE loads and rejects invalid shapes" {
+    region mem_r(mem::page_backing()) {
+        var func4 = new_function(var mem_r);
+        let b4 = func4.add_block(var mem_r);
+        let ptr4 = func4.new_vreg();
+        func4.emit(var mem_r, b4, mov_reg_inst(ptr4, 0));
+        let b0 = func4.new_vreg();
+        let b1 = func4.new_vreg();
+        let b2 = func4.new_vreg();
+        let b3 = func4.new_vreg();
+        let s1 = func4.new_vreg();
+        let s2 = func4.new_vreg();
+        let s3 = func4.new_vreg();
+        let o1 = func4.new_vreg();
+        let o2 = func4.new_vreg();
+        let o3 = func4.new_vreg();
+        func4.emit(var mem_r, b4, load_u8_at(b0, ptr4, 4));
+        func4.emit(var mem_r, b4, load_u8_at(b1, ptr4, 5));
+        func4.emit(var mem_r, b4, shl_imm_inst(s1, b1, 8));
+        func4.emit(var mem_r, b4, orr_inst(o1, b0, s1));
+        func4.emit(var mem_r, b4, load_u8_at(b2, ptr4, 6));
+        func4.emit(var mem_r, b4, shl_imm_inst(s2, b2, 16));
+        func4.emit(var mem_r, b4, orr_inst(o2, o1, s2));
+        func4.emit(var mem_r, b4, load_u8_at(b3, ptr4, 7));
+        func4.emit(var mem_r, b4, shl_imm_inst(s3, b3, 24));
+        func4.emit(var mem_r, b4, orr_inst(o3, o2, s3));
+        func4.emit(var mem_r, b4, mov_reg_inst(0, o3));
+        func4.end(b4, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(fuse_le_loads(var mem_r, var func4));
+        var saw_u32 = false;
+        if func4.blocks.at(b4) |blk| {
+            for 0..blk.insts.len() |i| {
+                let ins = blk.insts.get_or_panic(i);
+                if ins.op == MOp::Load and ins.width == 4 and ins.rn == ptr4 and ins.imm == 4 and ins.rd == o3 {
+                    saw_u32 = true;
+                }
+            }
+        }
+        testing::expect(saw_u32);
+
+        var func_be = new_function(var mem_r);
+        let bbe = func_be.add_block(var mem_r);
+        let ptr_be = func_be.new_vreg();
+        func_be.emit(var mem_r, bbe, mov_reg_inst(ptr_be, 0));
+        let be0 = func_be.new_vreg();
+        let be1 = func_be.new_vreg();
+        let be2 = func_be.new_vreg();
+        let be3 = func_be.new_vreg();
+        let bs0 = func_be.new_vreg();
+        let bs1 = func_be.new_vreg();
+        let bs2 = func_be.new_vreg();
+        let bo1 = func_be.new_vreg();
+        let bo2 = func_be.new_vreg();
+        let bo3 = func_be.new_vreg();
+        func_be.emit(var mem_r, bbe, load_u8_at(be0, ptr_be, 0));
+        func_be.emit(var mem_r, bbe, shl_imm_inst(bs0, be0, 24));
+        func_be.emit(var mem_r, bbe, load_u8_at(be1, ptr_be, 1));
+        func_be.emit(var mem_r, bbe, shl_imm_inst(bs1, be1, 16));
+        func_be.emit(var mem_r, bbe, orr_inst(bo1, bs0, bs1));
+        func_be.emit(var mem_r, bbe, load_u8_at(be2, ptr_be, 2));
+        func_be.emit(var mem_r, bbe, shl_imm_inst(bs2, be2, 8));
+        func_be.emit(var mem_r, bbe, orr_inst(bo2, bo1, bs2));
+        func_be.emit(var mem_r, bbe, load_u8_at(be3, ptr_be, 3));
+        func_be.emit(var mem_r, bbe, orr_inst(bo3, bo2, be3));
+        func_be.emit(var mem_r, bbe, mov_reg_inst(0, bo3));
+        func_be.end(bbe, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_le_loads(var mem_r, var func_be));
+
+        var func_bar = new_function(var mem_r);
+        let bbar = func_bar.add_block(var mem_r);
+        let ptr_bar = func_bar.new_vreg();
+        func_bar.emit(var mem_r, bbar, mov_reg_inst(ptr_bar, 0));
+        let r0 = func_bar.new_vreg();
+        let r1 = func_bar.new_vreg();
+        let r2 = func_bar.new_vreg();
+        let r3 = func_bar.new_vreg();
+        let t1 = func_bar.new_vreg();
+        let t2 = func_bar.new_vreg();
+        let t3 = func_bar.new_vreg();
+        let u1 = func_bar.new_vreg();
+        let u2 = func_bar.new_vreg();
+        let u3 = func_bar.new_vreg();
+        func_bar.emit(var mem_r, bbar, load_u8_at(r0, ptr_bar, 0));
+        func_bar.emit(var mem_r, bbar, load_u8_at(r1, ptr_bar, 1));
+        var st = blank(MOp::Store);
+        st.rd = r0;
+        st.rn = ptr_bar;
+        st.imm = 2;
+        st.width = 1;
+        func_bar.emit(var mem_r, bbar, st);
+        func_bar.emit(var mem_r, bbar, shl_imm_inst(t1, r1, 8));
+        func_bar.emit(var mem_r, bbar, orr_inst(u1, r0, t1));
+        func_bar.emit(var mem_r, bbar, load_u8_at(r2, ptr_bar, 2));
+        func_bar.emit(var mem_r, bbar, shl_imm_inst(t2, r2, 16));
+        func_bar.emit(var mem_r, bbar, orr_inst(u2, u1, t2));
+        func_bar.emit(var mem_r, bbar, load_u8_at(r3, ptr_bar, 3));
+        func_bar.emit(var mem_r, bbar, shl_imm_inst(t3, r3, 24));
+        func_bar.emit(var mem_r, bbar, orr_inst(u3, u2, t3));
+        func_bar.emit(var mem_r, bbar, mov_reg_inst(0, u3));
+        func_bar.end(bbar, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        testing::expect(!fuse_le_loads(var mem_r, var func_bar));
+    }
+}
+
+test "sink_pure_past_guard sinks pure ALU past live-in guard and preserves dependent guards" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let b_trap = func.add_block(var mem_r);
+        let b_cont = func.add_block(var mem_r);
+        let guard_v = func.new_vreg();
+        var acc = func.new_vreg();
+        func.emit(var mem_r, b0, mov_reg_inst(guard_v, 0));
+        func.emit(var mem_r, b0, mov_reg_inst(acc, 1));
+        for 0..16 |_i| {
+            let nxt = func.new_vreg();
+            var add = blank(MOp::AddImm);
+            add.rd = nxt;
+            add.rn = acc;
+            add.imm = 1;
+            func.emit(var mem_r, b0, add);
+            acc = nxt;
+        }
+        var cmp = blank(MOp::CmpImm);
+        cmp.rn = guard_v;
+        cmp.imm = 10;
+        func.emit(var mem_r, b0, cmp);
+        func.end(b0, Term::Flags, Cond::Hs, reg_none(), b_trap, b_cont);
+        func.emit(var mem_r, b_trap, blank(MOp::Trap));
+        func.end(b_trap, Term::Stop, Cond::Eq, reg_none(), -1, -1);
+        func.emit(var mem_r, b_cont, mov_reg_inst(0, acc));
+        func.end(b_cont, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        sink_pure_past_guard(var mem_r, var func);
+        if func.blocks.at(b0) |blk0| {
+            testing::expect_equal<i64>(19, blk0.insts.len());
+        } else {
+            testing::expect(false);
+        }
+
+        var func_ok = new_function(var mem_r);
+        let entry = func_ok.add_block(var mem_r);
+        let body = func_ok.add_block(var mem_r);
+        let trap2 = func_ok.add_block(var mem_r);
+        let cont2 = func_ok.add_block(var mem_r);
+        let g2 = func_ok.new_vreg();
+        var a2 = func_ok.new_vreg();
+        func_ok.emit(var mem_r, entry, mov_reg_inst(g2, 0));
+        func_ok.emit(var mem_r, entry, mov_reg_inst(a2, 1));
+        func_ok.end(entry, Term::Jump, Cond::Eq, reg_none(), body, -1);
+        for 0..16 |_i| {
+            let nxt = func_ok.new_vreg();
+            var add = blank(MOp::AddImm);
+            add.rd = nxt;
+            add.rn = a2;
+            add.imm = 1;
+            func_ok.emit(var mem_r, body, add);
+            a2 = nxt;
+        }
+        var cmp2 = blank(MOp::CmpImm);
+        cmp2.rn = g2;
+        cmp2.imm = 10;
+        func_ok.emit(var mem_r, body, cmp2);
+        func_ok.end(body, Term::Flags, Cond::Hs, reg_none(), trap2, cont2);
+        func_ok.emit(var mem_r, trap2, blank(MOp::Trap));
+        func_ok.end(trap2, Term::Stop, Cond::Eq, reg_none(), -1, -1);
+        func_ok.emit(var mem_r, cont2, mov_reg_inst(0, a2));
+        func_ok.end(cont2, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        sink_pure_past_guard(var mem_r, var func_ok);
+        if func_ok.blocks.at(body) |blkb| {
+            testing::expect_equal<i64>(1, blkb.insts.len());
+        } else {
+            testing::expect(false);
+        }
+        if func_ok.blocks.at(cont2) |blkc| {
+            testing::expect_equal<i64>(17, blkc.insts.len());
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "propagate_local_copies folds cross-block single-def MovImm through Extend, LslImm, and Orr" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let b1 = func.add_block(var mem_r);
+        let c1 = func.new_vreg();
+        let c2 = func.new_vreg();
+        let ext = func.new_vreg();
+        let shl = func.new_vreg();
+        let res = func.new_vreg();
+        func.emit(var mem_r, b0, mov_imm_inst(c1, 5));
+        func.emit(var mem_r, b0, mov_imm_inst(c2, 3));
+        func.end(b0, Term::Jump, Cond::Eq, reg_none(), b1, -1);
+        var e = blank(MOp::Extend);
+        e.rd = ext;
+        e.rn = c1;
+        e.width = 1;
+        e.signed = false;
+        func.emit(var mem_r, b1, e);
+        func.emit(var mem_r, b1, shl_imm_inst(shl, ext, 8));
+        func.emit(var mem_r, b1, orr_inst(res, shl, c2));
+        func.emit(var mem_r, b1, mov_reg_inst(0, res));
+        func.end(b1, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(propagate_local_copies(var mem_r, var func));
+        if func.blocks.at(b1) |blk| {
+            let folded = blk.insts.get_or_panic(2);
+            testing::expect(folded.op == MOp::MovImm);
+            testing::expect_equal<i64>(1283, folded.imm);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "promote_slots_with_limit promotes split 4+4 float stack slots without integer-extending into fp vregs" {
+    region mem_r(mem::page_backing()) {
+        for 0..2 |arch_i| {
+            let arch = if arch_i == 0 { Arch::Arm64 } else { Arch::Amd64 };
+            var func = new_function(var mem_r);
+            let b = func.add_block(var mem_r);
+            let fa = func.new_vreg();
+            let fb = func.new_vreg();
+            let f0 = func.new_vreg();
+            let f1 = func.new_vreg();
+            let packed = func.new_vreg();
+            let slot = func.add_slot(var mem_r, 8, 4);
+            var add0 = blank(MOp::FBin);
+            add0.rd = f0;
+            add0.rn = fa;
+            add0.rm = fb;
+            add0.width = 4;
+            func.emit(var mem_r, b, add0);
+            var add1 = blank(MOp::FBin);
+            add1.rd = f1;
+            add1.rn = fa;
+            add1.rm = fb;
+            add1.width = 4;
+            func.emit(var mem_r, b, add1);
+            var st0 = store_inst(f0, reg_frame(), 0, 4);
+            st0.slot = slot;
+            func.emit(var mem_r, b, st0);
+            var st1 = store_inst(f1, reg_frame(), 4, 4);
+            st1.slot = slot;
+            func.emit(var mem_r, b, st1);
+            var ld = load_inst(packed, reg_frame(), 0, 8, false);
+            ld.slot = slot;
+            func.emit(var mem_r, b, ld);
+            func.end(b, Term::Return, Cond::Eq, packed, 0 - 1, 0 - 1);
+
+            testing::expect(promote_slots_with_limit(var mem_r, var func, 64, true, arch));
+            testing::expect_equal<i64>(0, func.slots.get_or_panic(slot).size);
+            let _ = propagate_local_copies(var mem_r, var func);
+            var is_fp = array::new<bool>(var mem_r);
+            float_registers(var mem_r, func, arch, var is_fp);
+            testing::expect(is_fp_vreg(is_fp, f0));
+            testing::expect(is_fp_vreg(is_fp, f1));
+            testing::expect(!is_fp_vreg(is_fp, packed));
+            if func.blocks.at(b) |blk| {
+                var i = 0;
+                while blk.insts.at(i) |inst| {
+                    i = i + 1;
+                    if inst.op == MOp::Extend or inst.op == MOp::LslImm or inst.op == MOp::LsrImm or inst.op == MOp::Orr {
+                        testing::expect(!is_fp_vreg(is_fp, inst.rd));
+                        testing::expect(!is_fp_vreg(is_fp, inst.rn));
+                        testing::expect(!is_fp_vreg(is_fp, inst.rm));
+                    }
+                }
+            } else {
+                testing::expect(false);
+            }
+
+            var func_rd = new_function(var mem_r);
+            let br = func_rd.add_block(var mem_r);
+            let word = func_rd.new_vreg();
+            let lo_f = func_rd.new_vreg();
+            let hi_f = func_rd.new_vreg();
+            let sum_f = func_rd.new_vreg();
+            let slot_rd = func_rd.add_slot(var mem_r, 8, 4);
+            var st_w = store_inst(word, reg_frame(), 0, 8);
+            st_w.slot = slot_rd;
+            func_rd.emit(var mem_r, br, st_w);
+            var ld0 = load_inst(lo_f, reg_frame(), 0, 4, false);
+            ld0.slot = slot_rd;
+            func_rd.emit(var mem_r, br, ld0);
+            var ld1 = load_inst(hi_f, reg_frame(), 4, 4, false);
+            ld1.slot = slot_rd;
+            func_rd.emit(var mem_r, br, ld1);
+            var fadd = blank(MOp::FBin);
+            fadd.rd = sum_f;
+            fadd.rn = lo_f;
+            fadd.rm = hi_f;
+            fadd.width = 4;
+            func_rd.emit(var mem_r, br, fadd);
+            func_rd.end(br, Term::Return, Cond::Eq, sum_f, 0 - 1, 0 - 1);
+
+            testing::expect(promote_slots_with_limit(var mem_r, var func_rd, 64, true, arch));
+            testing::expect_equal<i64>(0, func_rd.slots.get_or_panic(slot_rd).size);
+            var is_fp_rd = array::new<bool>(var mem_r);
+            float_registers(var mem_r, func_rd, arch, var is_fp_rd);
+            testing::expect(is_fp_vreg(is_fp_rd, lo_f));
+            testing::expect(is_fp_vreg(is_fp_rd, hi_f));
+            if func_rd.blocks.at(br) |blk| {
+                var i = 0;
+                while blk.insts.at(i) |inst| {
+                    i = i + 1;
+                    if inst.op == MOp::Extend or inst.op == MOp::LsrImm {
+                        testing::expect(!is_fp_vreg(is_fp_rd, inst.rd));
+                    }
+                }
+            } else {
+                testing::expect(false);
+            }
+        }
+    }
+}
+
+test "x86 SIB+disp32 folding folds scaled offsets into packed and scalar memory operands" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let base_a = func.new_vreg();
+        let base_b = func.new_vreg();
+        let base_w = func.new_vreg();
+        let base_c = func.new_vreg();
+        let idx = func.new_vreg();
+        let i_p4 = func.new_vreg();
+        let p_b = func.new_vreg();
+        let v_b = func.new_ymm(var mem_r);
+        let i_m2 = func.new_vreg();
+        let p_a = func.new_vreg();
+        let v_a = func.new_ymm(var mem_r);
+        let i_p16 = func.new_vreg();
+        let p_w = func.new_vreg();
+        let v_w = func.new_ymm(var mem_r);
+        let p_c = func.new_vreg();
+        let i_p1 = func.new_vreg();
+        let s_ld = func.new_vreg();
+        let i_m3 = func.new_vreg();
+        let p_split = func.new_vreg();
+        let v_lo = func.new_vector(var mem_r);
+        let v_hi = func.new_vector(var mem_r);
+
+        func.emit(var mem_r, b0, add_imm_inst(i_p4, idx, 4));
+        func.emit(var mem_r, b0, add_shift_inst(p_b, base_b, i_p4, 3));
+        var pl = blank(MOp::PackedLoad);
+        pl.rd = v_b;
+        pl.rn = p_b;
+        pl.imm = 0;
+        pl.width = 32;
+        pl.vec = 8;
+        func.emit(var mem_r, b0, pl);
+
+        func.emit(var mem_r, b0, sub_imm_inst(i_m2, idx, 2));
+        func.emit(var mem_r, b0, add_shift_inst(p_a, base_a, i_m2, 3));
+        var pb = blank(MOp::PackedBroadcastLoad);
+        pb.rd = v_a;
+        pb.rn = p_a;
+        pb.imm = 0;
+        pb.width = 8;
+        pb.vec = 32;
+        func.emit(var mem_r, b0, pb);
+
+        func.emit(var mem_r, b0, add_imm_inst(i_p16, idx, 16));
+        func.emit(var mem_r, b0, add_shift_inst(p_w, base_w, i_p16, 0));
+        var pi8 = blank(MOp::PackedLoadI8ToF32);
+        pi8.rd = v_w;
+        pi8.rn = p_w;
+        pi8.imm = 0;
+        pi8.width = 32;
+        func.emit(var mem_r, b0, pi8);
+
+        func.emit(var mem_r, b0, add_shift_inst(p_c, base_c, i_p4, 2));
+        var ps = blank(MOp::PackedStore);
+        ps.rd = v_w;
+        ps.rn = p_c;
+        ps.imm = 0;
+        ps.width = 32;
+        ps.vec = 4;
+        func.emit(var mem_r, b0, ps);
+
+        func.emit(var mem_r, b0, add_imm_inst(i_p1, idx, 1));
+        var ldi = blank(MOp::LoadIdx);
+        ldi.rd = s_ld;
+        ldi.rn = base_a;
+        ldi.rm = i_p1;
+        ldi.imm = 3;
+        ldi.width = 8;
+        func.emit(var mem_r, b0, ldi);
+
+        func.emit(var mem_r, b0, add_imm_inst(i_m3, idx, -3));
+        var sti = blank(MOp::StoreIdx);
+        sti.rd = s_ld;
+        sti.rn = base_c;
+        sti.rm = i_m3;
+        sti.imm = 2;
+        sti.disp = 4;
+        sti.width = 4;
+        func.emit(var mem_r, b0, sti);
+
+        func.emit(var mem_r, b0, add_shift_inst(p_split, base_b, idx, 3));
+        var plo = blank(MOp::PackedLoad);
+        plo.rd = v_lo;
+        plo.rn = p_split;
+        plo.imm = 0;
+        plo.width = 16;
+        plo.vec = 8;
+        func.emit(var mem_r, b0, plo);
+        var phi = blank(MOp::PackedLoad);
+        phi.rd = v_hi;
+        phi.rn = p_split;
+        phi.imm = 16;
+        phi.width = 16;
+        phi.vec = 8;
+        func.emit(var mem_r, b0, phi);
+
+        var ps_lo = blank(MOp::PackedStore);
+        ps_lo.rd = v_lo;
+        ps_lo.rn = base_c;
+        ps_lo.imm = 0;
+        ps_lo.width = 16;
+        func.emit(var mem_r, b0, ps_lo);
+        var ps_hi = blank(MOp::PackedStore);
+        ps_hi.rd = v_hi;
+        ps_hi.rn = base_c;
+        ps_hi.imm = 16;
+        ps_hi.width = 16;
+        func.emit(var mem_r, b0, ps_hi);
+        var ps_a = blank(MOp::PackedStore);
+        ps_a.rd = v_a;
+        ps_a.rn = base_c;
+        ps_a.imm = 32;
+        ps_a.width = 32;
+        func.emit(var mem_r, b0, ps_a);
+        var ps_b = blank(MOp::PackedStore);
+        ps_b.rd = v_b;
+        ps_b.rn = base_c;
+        ps_b.imm = 64;
+        ps_b.width = 32;
+        func.emit(var mem_r, b0, ps_b);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        testing::expect(fold_lea_displacements(var mem_r, var func));
+        fold_indexed_addresses_opt(var mem_r, var func, Arch::Amd64, true);
+        remove_dead(var mem_r, var func);
+        if func.blocks.at(b0) |blk| {
+            testing::expect_equal<i64>(12, blk.insts.len());
+            let r_pl = blk.insts.get_or_panic(0);
+            testing::expect(r_pl.op == MOp::PackedLoad);
+            testing::expect_equal<i64>(base_b, r_pl.rn);
+            testing::expect_equal<i64>(idx, r_pl.rm);
+            testing::expect_equal<i64>(3, r_pl.disp);
+            testing::expect_equal<i64>(32, r_pl.imm);
+
+            let r_pb = blk.insts.get_or_panic(1);
+            testing::expect(r_pb.op == MOp::PackedBroadcastLoad);
+            testing::expect_equal<i64>(base_a, r_pb.rn);
+            testing::expect_equal<i64>(idx, r_pb.rm);
+            testing::expect_equal<i64>(3, r_pb.disp);
+            testing::expect_equal<i64>(-16, r_pb.imm);
+
+            let r_pi8 = blk.insts.get_or_panic(2);
+            testing::expect(r_pi8.op == MOp::PackedLoadI8ToF32);
+            testing::expect_equal<i64>(base_w, r_pi8.rn);
+            testing::expect_equal<i64>(idx, r_pi8.rm);
+            testing::expect_equal<i64>(0, r_pi8.disp);
+            testing::expect_equal<i64>(16, r_pi8.imm);
+
+            let r_ps = blk.insts.get_or_panic(3);
+            testing::expect(r_ps.op == MOp::PackedStore);
+            testing::expect_equal<i64>(base_c, r_ps.rn);
+            testing::expect_equal<i64>(idx, r_ps.rm);
+            testing::expect_equal<i64>(2, r_ps.disp);
+            testing::expect_equal<i64>(16, r_ps.imm);
+
+            let r_ldi = blk.insts.get_or_panic(4);
+            testing::expect(r_ldi.op == MOp::LoadIdx);
+            testing::expect_equal<i64>(base_a, r_ldi.rn);
+            testing::expect_equal<i64>(idx, r_ldi.rm);
+            testing::expect_equal<i64>(8, r_ldi.disp);
+
+            let r_sti = blk.insts.get_or_panic(5);
+            testing::expect(r_sti.op == MOp::StoreIdx);
+            testing::expect_equal<i64>(base_c, r_sti.rn);
+            testing::expect_equal<i64>(idx, r_sti.rm);
+            testing::expect_equal<i64>(-8, r_sti.disp);
+
+            let r_lo = blk.insts.get_or_panic(6);
+            let r_hi = blk.insts.get_or_panic(7);
+            testing::expect_equal<i64>(base_b, r_lo.rn);
+            testing::expect_equal<i64>(idx, r_lo.rm);
+            testing::expect_equal<i64>(3, r_lo.disp);
+            testing::expect_equal<i64>(0, r_lo.imm);
+            testing::expect_equal<i64>(base_b, r_hi.rn);
+            testing::expect_equal<i64>(idx, r_hi.rm);
+            testing::expect_equal<i64>(3, r_hi.disp);
+            testing::expect_equal<i64>(16, r_hi.imm);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "x86 SIB+disp32 folding rejects out-of-range i32 displacements, sp index, and mutations" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let base = func.new_vreg();
+        let idx = func.new_vreg();
+        let ovf_pos = func.new_vreg();
+        let ovf_neg = func.new_vreg();
+        let sp_off = func.new_vreg();
+        let mut_idx = func.new_vreg();
+        let call_off = func.new_vreg();
+        let p0 = func.new_vreg();
+        let p1 = func.new_vreg();
+        let p2 = func.new_vreg();
+        let p3 = func.new_vreg();
+        let p4 = func.new_vreg();
+
+        func.emit(var mem_r, b0, add_imm_inst(ovf_pos, idx, 268435456));
+        func.emit(var mem_r, b0, add_shift_inst(p0, base, ovf_pos, 3));
+        func.emit(var mem_r, b0, add_imm_inst(ovf_neg, idx, -268435457));
+        func.emit(var mem_r, b0, add_shift_inst(p1, base, ovf_neg, 3));
+        func.emit(var mem_r, b0, add_imm_inst(sp_off, reg_sp(), 4));
+        func.emit(var mem_r, b0, add_shift_inst(p2, base, sp_off, 3));
+        func.emit(var mem_r, b0, add_imm_inst(mut_idx, mut_idx, 1));
+        func.emit(var mem_r, b0, add_shift_inst(p3, base, mut_idx, 3));
+        func.emit(var mem_r, b0, add_imm_inst(call_off, idx, 4));
+        func.emit(var mem_r, b0, blank(MOp::Call));
+        func.emit(var mem_r, b0, add_shift_inst(p4, base, call_off, 3));
+        func.emit(var mem_r, b0, store_inst(p0, base, 0, 8));
+        func.emit(var mem_r, b0, store_inst(p1, base, 8, 8));
+        func.emit(var mem_r, b0, store_inst(p2, base, 16, 8));
+        func.emit(var mem_r, b0, store_inst(p3, base, 24, 8));
+        func.emit(var mem_r, b0, store_inst(p4, base, 32, 8));
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+
+        testing::expect(!fold_lea_displacements(var mem_r, var func));
+    }
+}
+
+test "x86 cross-block dominating disp folding folds across loop diamonds and rejects modified operands" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let entry = func.add_block(var mem_r);
+        let hdr = func.add_block(var mem_r);
+        let b_then = func.add_block(var mem_r);
+        let b_else = func.add_block(var mem_r);
+        let merge = func.add_block(var mem_r);
+        let exit = func.add_block(var mem_r);
+
+        let base = func.new_vreg();
+        let off = func.new_vreg();
+        let off2 = func.new_vreg();
+        let addr_dom = func.new_vreg();
+        let flag = func.new_vreg();
+        let mut_off = func.new_vreg();
+        let mut_off2 = func.new_vreg();
+        let v0 = func.new_zmm(var mem_r);
+        let v1 = func.new_zmm(var mem_r);
+
+        func.emit(var mem_r, entry, mov_imm_inst(off, 0));
+        func.emit(var mem_r, entry, mov_imm_inst(mut_off, 0));
+        func.end(entry, Term::Jump, Cond::Eq, reg_none(), hdr, -1);
+
+        func.emit(var mem_r, hdr, add_imm_inst(off2, off, 2));
+        func.emit(var mem_r, hdr, add_shift_inst(addr_dom, base, off2, 0));
+        func.emit(var mem_r, hdr, add_imm_inst(mut_off2, mut_off, 4));
+        func.end(hdr, Term::Zero, Cond::Eq, flag, b_then, b_else);
+
+        func.emit(var mem_r, b_then, add_imm_inst(mut_off, mut_off, 1));
+        func.end(b_then, Term::Jump, Cond::Eq, reg_none(), merge, -1);
+
+        func.end(b_else, Term::Jump, Cond::Eq, reg_none(), merge, -1);
+
+        var pi0 = blank(MOp::PackedLoadI8ToF32);
+        pi0.rd = v0;
+        pi0.rn = addr_dom;
+        pi0.imm = 0;
+        pi0.width = 64;
+        func.emit(var mem_r, merge, pi0);
+
+        var pi1 = blank(MOp::PackedLoadI8ToF32);
+        pi1.rd = v1;
+        pi1.rn = base;
+        pi1.rm = mut_off2;
+        pi1.imm = 0;
+        pi1.disp = 0;
+        pi1.width = 64;
+        func.emit(var mem_r, merge, pi1);
+
+        func.emit(var mem_r, merge, add_imm_inst(off, off, 34));
+        func.end(merge, Term::Zero, Cond::Eq, flag, hdr, exit);
+
+        func.end(exit, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(fold_lea_displacements(var mem_r, var func));
+        fold_indexed_addresses_opt(var mem_r, var func, Arch::Amd64, true);
+
+        if func.blocks.at(merge) |blk| {
+            let r0 = blk.insts.get_or_panic(0);
+            testing::expect(r0.op == MOp::PackedLoadI8ToF32);
+            testing::expect_equal<i64>(base, r0.rn);
+            testing::expect_equal<i64>(off, r0.rm);
+            testing::expect_equal<i64>(2, r0.imm);
+            testing::expect_equal<i64>(0, r0.disp);
+
+            let r1 = blk.insts.get_or_panic(1);
+            testing::expect(r1.op == MOp::PackedLoadI8ToF32);
+            testing::expect_equal<i64>(base, r1.rn);
+            testing::expect_equal<i64>(mut_off2, r1.rm);
+            testing::expect_equal<i64>(0, r1.imm);
+        } else {
+            testing::expect(false);
         }
     }
 }

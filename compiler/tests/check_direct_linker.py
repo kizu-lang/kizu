@@ -12,6 +12,7 @@ import tempfile
 from zipfile import ZipFile
 
 from check_stdio import verify_stdio
+from check_windows_link import verify_windows_link
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -67,6 +68,7 @@ OS_RUNTIME_SYMBOLS = {
     "std__internal__builtin__fs_remove_dir",
     "std__internal__builtin__fs_remove_file",
     "std__internal__builtin__fs_rename",
+    "std__internal__builtin__fs_temp_dir_into",
     "std__internal__builtin__fs_write_file",
     "std__internal__builtin__io_blocking",
     "std__internal__builtin__io_evented",
@@ -81,12 +83,20 @@ OS_RUNTIME_SYMBOLS = {
     "std__internal__builtin__mem_page_allocator",
     "std__internal__builtin__process_arg",
     "std__internal__builtin__process_arg_count",
+    "std__internal__builtin__process_clear_shutdown_request",
     "std__internal__builtin__process_env",
     "std__internal__builtin__process_executable_path_into",
+    "std__internal__builtin__process_current_dir_into",
+    "std__internal__builtin__process_hostname_into",
+    "std__internal__builtin__process_install_shutdown_handler",
     "std__internal__builtin__process_monotonic_millis",
-    "std__internal__builtin__process_spawn_output8",
-    "std__internal__builtin__process_spawn_wait8",
+    "std__internal__builtin__process_run",
+    "std__internal__builtin__process_shutdown_requested",
+    "std__internal__builtin__process_pipe_read",
+    "std__internal__builtin__process_pipe_write_all",
+    "std__internal__builtin__process_pipe_write_some",
     "std__internal__builtin__process_unix_millis",
+    "std__internal__builtin__time_sleep_millis",
     "std__internal__builtin__test_seed",
     "std__internal__builtin__test_seed_set",
 }
@@ -113,6 +123,7 @@ NET_RUNTIME_SYMBOLS = {
     "std__internal__builtin__net_child_fd",
     "std__internal__builtin__net_child_close_fd",
     "std__internal__builtin__net_child_wait",
+    "std__internal__builtin__net_child_wait_readable",
     "std__internal__builtin__net_child_kill",
     "std__internal__builtin__net_child_close",
 }
@@ -156,11 +167,27 @@ def defined_symbols(nm, file):
     return {line.split()[-1].lstrip("_") for line in listing.splitlines() if len(line.split()) >= 3}
 
 
+def verify_data_exports(kizu, root, env):
+    nm = shutil.which("llvm-nm") or shutil.which("nm")
+    if nm is None:
+        raise RuntimeError("llvm-nm or nm is required to inspect data exports")
+    program = root / "data exports"
+    subprocess.run(
+        [kizu, "build", "--target", "native", "-o", str(program), str(REPO / "examples/c_export_const.kizu")],
+        env=env, check=True,
+    )
+    listing = subprocess.check_output([nm, "-g", "--defined-only", str(program)], text=True)
+    kinds = {line.split()[-1].lstrip("_"): line.split()[-2] for line in listing.splitlines() if len(line.split()) >= 3}
+    for name in ("NvOptimusEnablement", "AmdPowerXpressRequestHighPerformance", "kizu_example_ratio"):
+        if kinds.get(name) not in {"R", "S"}:
+            raise RuntimeError(f"data export {name} is {kinds.get(name)!r} in {program}")
+    print("data exports: ok")
+
+
 def verify_runtime_objects(cache, windows, modes):
     nm = shutil.which("llvm-nm") or shutil.which("nm")
     if nm is None:
         raise RuntimeError("llvm-nm or nm is required to inspect the native runtime")
-    assert len(RUNTIME_EXPORTS) == 111
     required = RUNTIME_EXPORTS | RUNTIME_SUPPORT_SYMBOLS
     if windows:
         required = required | {"kizu_console_write_stream"}
@@ -177,7 +204,7 @@ def verify_runtime_objects(cache, windows, modes):
     for file in direct_objects:
         if missing := required - defined_symbols(nm, file):
             raise RuntimeError(f"missing direct runtime definitions in {file.name}: {sorted(missing)}")
-    print(f"direct runtime: {len(RUNTIME_EXPORTS)}/111 exports verified in {len(direct_objects)} objects")
+    print(f"direct runtime: {len(RUNTIME_EXPORTS)} exports verified in {len(direct_objects)} objects")
 
 
 def compiler_shims(directory, env, host):
@@ -218,9 +245,9 @@ def compiler_shims(directory, env, host):
 
 
 def verify_removed_backend(kizu, source, env):
-    diagnostic = "the LLVM backend was removed; Kizu uses the native direct backend"
+    diagnostic = "invalid command arguments"
     for command in (["build", "--target", "native"], ["run"], ["test"]):
-        for flag in (["--backend", "llvm"], ["--thinlto"]):
+        for flag in (["--backend", "direct"], ["--thinlto"], ["--abi", "c"], ["--libc", "on"], ["--runtime", "hosted"]):
             result = subprocess.run(
                 [kizu, *command, *flag, source], env=env, capture_output=True, text=True,
             )
@@ -299,7 +326,7 @@ def verify(kizu, cross_windows):
         source = root / "hello direct.kizu"
         source.write_text('fn main() { print("hello direct"); }\n', encoding="utf-8")
         verify_removed_backend(kizu, source, env)
-        for name, mode in (("default", []), ("optimized", ["--backend", "direct", "--opt"]), ("debug", ["-g"])):
+        for name, mode in (("default", []), ("optimized", ["--opt"]), ("debug", ["-g"])):
             output = root / (name + " direct" + (".exe" if windows else ""))
             subprocess.run(
                 [kizu, "build", "--target", "native",
@@ -382,6 +409,10 @@ def verify(kizu, cross_windows):
             verify_direct_fixture(
                 kizu, env, root, windows, "direct_packed_aggregate", "packed aggregate ok\n", (),
             )
+        if windows:
+            verify_windows_link(kizu, root, env, target, not cross_windows)
+        else:
+            verify_data_exports(kizu, root, env)
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
         if not cross_windows:

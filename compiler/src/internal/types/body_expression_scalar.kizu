@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::constrained;
 import compiler::internal::diagnostic;
 import compiler::internal::typ;
 import std::array;
@@ -14,7 +15,11 @@ fn (var self: Checker) check_scalar_expr(var r: mem::Region, tree: ast::Ast, exp
 
 fn (var self: Checker) check_scalar_expr_ok(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, var out: Type) -> bool {
     match tree.expressions.at(expression.node) {
-        Int(_) => {
+        Int(literal) => {
+            if tree.wide_integer(literal.value) {
+                out = self.types.intern(var r, "u64");
+                return false;
+            }
             out = self.types.i64_type(var r);
             return false;
         },
@@ -227,7 +232,13 @@ fn (var self: Checker) append_function_pointer_text(var r: mem::Region, var out:
     return out.append_string(var r, result);
 }
 
-fn (self: Checker) coerce_contextual_literal(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, want: Type, got: Type, var out: Type) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) coerce_contextual_literal(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, want: Type, got: Type, var out: Type) -> ?diagnostic::Diagnostic {
+    if !same_type(got, want) {
+        if self.constraint_of(want) |info| {
+            out = got;
+            return self.coerce_constrained_literal(var r, tree, expression, want, info, var out);
+        }
+    }
     if self.types.is_text(got, "f64") {
         return self.coerce_contextual_float_literal(var r, tree, expression, want, got, var out);
     }
@@ -262,7 +273,14 @@ fn (self: Checker) f32_literal_value(var r: mem::Region, tree: ast::Ast, express
             let bytes = retained.as_bytes();
             return parse_f32_literal_in(var r, bytes);
         },
-        Prefix(value) => return self.f32_literal_value(var r, tree, value.right),
+        Prefix(value) => {
+            if mem::equal_bytes(semantic_text(tree, value.operator), "-") {
+                if self.f32_literal_value(var r, tree, value.right) |magnitude| {
+                    return -magnitude;
+                }
+            }
+            return null;
+        },
         _ => return null,
     }
 }
@@ -281,7 +299,7 @@ fn (self: Checker) float_literal_value(var r: mem::Region, tree: ast::Ast, expre
                 return null;
             }
             if self.float_literal_value(var r, tree, value.right) |inner| {
-                return 0.0 - inner;
+                return -inner;
             }
             return null;
         },
@@ -289,21 +307,34 @@ fn (self: Checker) float_literal_value(var r: mem::Region, tree: ast::Ast, expre
     }
 }
 
-fn (self: Checker) coerce_contextual_integer_literal(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, want: Type, got: Type, var out: Type) -> ?diagnostic::Diagnostic {
-    if same_type(got, want) or
-        !self.types.is_text(got, "i64") or
-        !self.checker_integer_type(want) {
-        out = got;
+fn (var self: Checker) coerce_contextual_integer_literal(var r: mem::Region, tree: ast::Ast, expression: ast::Expression, want: Type, got: Type, var out: Type) -> ?diagnostic::Diagnostic {
+    out = got;
+    if same_type(got, want) or !self.checker_integer_type(want) {
         return null;
     }
-    var value = 0;
-    if integer_literal_value(tree, expression) |literal| {
-        value = literal;
-    } else {
-        out = got;
+    let pointer_sized = self.types.is_text(want, "usize") or self.types.is_text(want, "isize");
+    if !self.types.is_text(got, "i64") and !(pointer_sized and self.types.is_text(got, "u64")) {
         return null;
     }
-    if integer_literal_fits_type(self.types, value, want) {
+    var value = ComptimeValue::Integer(0);
+    match tree.expressions.at(expression.node) {
+        Comptime(marked) => {
+            if !pointer_sized {
+                return null;
+            }
+            if self.eval_comptime(var r, tree, marked.expr, var value) |problem| {
+                return move problem;
+            }
+        },
+        Int(literal) => {
+            value = constraint_integer_text(semantic_text(tree, literal.value)) orelse return null;
+        },
+        _ => {
+            let integer = integer_literal_value(tree, expression) orelse return null;
+            value = ComptimeValue::Integer(integer);
+        },
+    }
+    if self.integer_literal_fits_type(value, want) {
         out = want;
         return null;
     }
@@ -321,7 +352,7 @@ fn integer_literal_value(tree: ast::Ast, expression: ast::Expression) -> ?i64 {
         Int(value) => {
             let retained = tree.texts.at(value.value.node);
             let bytes = retained.as_bytes();
-            return decimal_i64(bytes);
+            return signed_decimal_i64(bytes);
         },
         Prefix(value) => {
             let retained = tree.texts.at(value.operator.node);
@@ -338,34 +369,17 @@ fn integer_literal_value(tree: ast::Ast, expression: ast::Expression) -> ?i64 {
     }
 }
 
-fn integer_literal_fits_type(table: TypeTable, value: i64, type_name: Type) -> bool {
-    if table.is_text(type_name, "i8") {
-        return value >= -128 and value <= 127;
+fn (self: Checker) integer_literal_fits_type(value: ComptimeValue, type_name: Type) -> bool {
+    let handle = type_name.node orelse return false;
+    let entry = self.types.entries.at(handle);
+    let bytes = entry.spelling.as_bytes();
+    let domain = constrained::primitive_domain(bytes, self.pointer_width()) orelse return false;
+    if domain.kind == constrained::NumericKind::Float {
+        return false;
     }
-    if table.is_text(type_name, "i16") {
-        return value >= -32768 and value <= 32767;
-    }
-    if table.is_text(type_name, "i32") {
-        return value >= -2147483648 and value <= 2147483647;
-    }
-    if table.is_text(type_name, "i64") or
-        table.is_text(type_name, "isize") {
-        return true;
-    }
-    if table.is_text(type_name, "u8") {
-        return value >= 0 and value <= 255;
-    }
-    if table.is_text(type_name, "u16") {
-        return value >= 0 and value <= 65535;
-    }
-    if table.is_text(type_name, "u32") {
-        return value >= 0 and value <= 4294967295;
-    }
-    if table.is_text(type_name, "u64") or
-        table.is_text(type_name, "usize") {
-        return value >= 0;
-    }
-    return false;
+    let key = constraint_value_key(domain, value) orelse return false;
+    let limits = domain.full_interval();
+    return key >= limits.lower and key <= limits.upper;
 }
 
 fn (self: Checker) checker_integer_type(value: Type) -> bool {
@@ -400,7 +414,7 @@ fn (var self: Checker) check_logical(var r: mem::Region, operator: []u8, left: T
 
 fn (var self: Checker) check_equality_ok(var r: mem::Region, operator: []u8, left: Type, right: Type, span: ast::Span, var out: Type) -> bool {
     if same_type(left, right) and
-        (self.types.is_numeric_fast(left) or self.types.is_text(left, "bool")) {
+        (self.types.is_numeric_fast(left) or self.types.is_text(left, "bool") or self.is_constrained_type(left)) {
         out = self.types.bool_type(var r);
         return false;
     }
@@ -488,8 +502,24 @@ fn is_comparison(operator: []u8) -> bool {
         mem::equal_bytes(operator, ">=");
 }
 
-fn (self: Checker) coerce_binary_literal(var r: mem::Region, tree: ast::Ast, expression: ast::BinaryExpr, var left: Type, var right: Type) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) coerce_binary_literal(var r: mem::Region, tree: ast::Ast, expression: ast::BinaryExpr, var left: Type, var right: Type) -> ?diagnostic::Diagnostic {
     if same_type(left, right) {
+        return null;
+    }
+    if self.constraint_of(left) |_| {
+        var coerced = right;
+        if self.coerce_contextual_literal(var r, tree, expression.right, left, right, var coerced) |problem| {
+            return move problem;
+        }
+        right = coerced;
+        return null;
+    }
+    if self.constraint_of(right) |_| {
+        var coerced = left;
+        if self.coerce_contextual_literal(var r, tree, expression.left, right, left, var coerced) |problem| {
+            return move problem;
+        }
+        left = coerced;
         return null;
     }
     if integer_literal_value(tree, expression.right) |_| {

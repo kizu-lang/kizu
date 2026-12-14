@@ -1,3 +1,4 @@
+import compiler::internal::stdtarget;
 import std::array;
 import std::fs;
 import std::io;
@@ -105,6 +106,81 @@ test "packed live ranges use full-width spills across calls" {
         check_packed_spills(var mem_r, Arch::Amd64);
         check_packed_spills(var mem_r, Arch::Arm64);
         check_packed_spills(var mem_r, Arch::Amd64Windows);
+    }
+}
+
+fn check_packed_int_spills(var mem_r: mem::Region, arch: Arch) -> void {
+    var func = new_function(var mem_r);
+    var values = array::new<i64>(var mem_r);
+    let block = func.add_block(var mem_r);
+    for 0..20 |index| {
+        let scalar = func.new_vreg();
+        func.emit(var mem_r, block, packed_test_imm(scalar, 100 + index));
+        let reg = func.new_vector(var mem_r);
+        var splat = blank(MOp::PackedSplat);
+        splat.rd = reg;
+        splat.rn = scalar;
+        splat.width = 4;
+        func.emit(var mem_r, block, splat);
+        values.push(var mem_r, reg);
+    }
+    func.calls = true;
+    func.emit(var mem_r, block, blank(MOp::Call));
+    var acc = values.get_or_panic(0);
+    for 1..values.len() |index| {
+        let next = func.new_vector(var mem_r);
+        var add = blank(MOp::PackedIBin);
+        add.rd = next;
+        add.rn = acc;
+        add.rm = values.get_or_panic(index);
+        add.width = 4;
+        add.imm = packed_add();
+        func.emit(var mem_r, block, add);
+        acc = next;
+    }
+    let reduced = func.new_vreg();
+    var red = blank(MOp::PackedReduce);
+    red.rd = reduced;
+    red.rn = acc;
+    red.width = 4;
+    red.imm = 0;
+    red.signed = true;
+    func.emit(var mem_r, block, red);
+    var st = blank(MOp::PackedStore);
+    st.rd = acc;
+    st.rn = 0;
+    st.imm = 0;
+    st.width = 16;
+    func.emit(var mem_r, block, st);
+    func.emit(var mem_r, block, packed_test_store(reduced, 0, 16, 8));
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate(var mem_r, var func, arch);
+    if arch == Arch::Amd64Windows {
+        var saved_vectors = 0;
+        for 0..allocation.saved.len() |index| {
+            if is_float_reg(allocation.saved.get_or_panic(index)) {
+                saved_vectors = saved_vectors + 1;
+            }
+        }
+        testing::expect_equal<i64>(10, saved_vectors);
+    }
+    var wide_slots = 0;
+    for 0..func.slots.len() |index| {
+        let slot = func.slots.get_or_panic(index);
+        if slot.size == 16 {
+            testing::expect_equal<i64>(16, slot.align);
+            wide_slots = wide_slots + 1;
+        }
+    }
+    testing::expect(wide_slots > 0);
+    return;
+}
+
+test "packed integer vectors preserve windows xmm6-xmm15 and 16-byte spills across calls" {
+    region mem_r(mem::page_backing()) {
+        check_packed_int_spills(var mem_r, Arch::Amd64);
+        check_packed_int_spills(var mem_r, Arch::Arm64);
+        check_packed_int_spills(var mem_r, Arch::Amd64Windows);
     }
 }
 
@@ -246,5 +322,1132 @@ test "emit native packed call stress fixture on request" {
         region r(mem::page_backing()) {
             try write_packed_fixture(var r, path, Arch::Amd64Windows, Format::Coff);
         }
+    }
+}
+
+fn count_vzeroupper(bytes: []u8) -> i64 {
+    var count = 0;
+    let n = mem::len(bytes);
+    var i = 0;
+    while i + 2 < n {
+        if bytes[i] == 0xC5 and bytes[i + 1] == 0xF8 and bytes[i + 2] == 0x77 {
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn check_ymm_call_spills_and_vzeroupper(var mem_r: mem::Region, arch: Arch, format: Format) -> void {
+    var func = new_function(var mem_r);
+    var values = array::new<i64>(var mem_r);
+    let block = func.add_block(var mem_r);
+    for 0..16 |index| {
+        let scalar = func.new_vreg();
+        func.emit(var mem_r, block, packed_test_imm(scalar, 100 + index));
+        let reg = func.new_ymm(var mem_r);
+        var splat = blank(MOp::PackedSplat);
+        splat.rd = reg;
+        splat.rn = scalar;
+        splat.width = 4;
+        splat.vec = 32;
+        func.emit(var mem_r, block, splat);
+        values.push(var mem_r, reg);
+    }
+    var syms = new_sym_table(var mem_r);
+    let callee = syms.intern(var mem_r, "_kz_ymm_callee");
+    var call = blank(MOp::Call);
+    call.sym = callee;
+    func.calls = true;
+    func.emit(var mem_r, block, call);
+    var acc = values.get_or_panic(0);
+    for 1..values.len() |index| {
+        let next = func.new_ymm(var mem_r);
+        var add = blank(MOp::PackedIBin);
+        add.rd = next;
+        add.rn = acc;
+        add.rm = values.get_or_panic(index);
+        add.width = 4;
+        add.vec = 32;
+        add.imm = packed_add();
+        func.emit(var mem_r, block, add);
+        acc = next;
+    }
+    let reduced = func.new_vreg();
+    var red = blank(MOp::PackedReduce);
+    red.rd = reduced;
+    red.rn = acc;
+    red.width = 4;
+    red.vec = 32;
+    red.imm = 0;
+    red.signed = true;
+    func.emit(var mem_r, block, red);
+    var st = blank(MOp::PackedStore);
+    st.rd = acc;
+    st.rn = 0;
+    st.imm = 0;
+    st.width = 32;
+    func.emit(var mem_r, block, st);
+    func.emit(var mem_r, block, packed_test_store(reduced, 0, 32, 8));
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate_for_frame(var mem_r, var func, arch, empty_sym(), true, false, true, true);
+    var ymm_slots = 0;
+    for 0..func.slots.len() |index| {
+        let slot = func.slots.get_or_panic(index);
+        if slot.size == 32 {
+            testing::expect_equal<i64>(16, slot.align);
+            ymm_slots = ymm_slots + 1;
+        }
+    }
+    testing::expect(ymm_slots >= 16);
+    var ymm_reloads = 0;
+    var ymm_stores = 0;
+    for 0..func.blocks.len() |id| {
+        if func.blocks.at(id) |body| {
+            for 0..body.insts.len() |index| {
+                let inst = body.insts.get_or_panic(index);
+                if (inst.op != MOp::Load and inst.op != MOp::Store) or inst.rn != reg_frame() or inst.slot < 0 {
+                    continue;
+                }
+                if func.slots.get_or_panic(inst.slot).size != 32 {
+                    continue;
+                }
+                testing::expect_equal<i64>(32, inst.width);
+                testing::expect(is_float_reg(inst.rd));
+                if inst.op == MOp::Load {
+                    ymm_reloads = ymm_reloads + 1;
+                } else {
+                    ymm_stores = ymm_stores + 1;
+                }
+            }
+        }
+    }
+    testing::expect(ymm_reloads >= 16);
+    testing::expect(ymm_stores >= 16);
+    var out = new_out(var mem_r, format);
+    out.cpu = stdtarget::Cpu::X86_64V3;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let fn_sym = syms.intern(var mem_r, "_kz_ymm_test");
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    if out.obj.sections.at(0) |section| {
+        with section.bytes.as_bytes() |code| {
+            testing::expect(count_vzeroupper(code) >= 2);
+        }
+    }
+    return;
+}
+
+test "avx2 ymm vectors spill 32 bytes across calls and emit vzeroupper on sysv and windows" {
+    region mem_r(mem::page_backing()) {
+        check_ymm_call_spills_and_vzeroupper(var mem_r, Arch::Amd64, Format::Elf);
+        check_ymm_call_spills_and_vzeroupper(var mem_r, Arch::Amd64Windows, Format::Coff);
+    }
+}
+
+test "avx2 non-ymm function emits no vzeroupper" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let block = func.add_block(var mem_r);
+        let x = func.new_vreg();
+        func.emit(var mem_r, block, packed_test_imm(x, 42));
+        var ret_mov = blank(MOp::Mov);
+        ret_mov.rd = 0;
+        ret_mov.rn = x;
+        func.emit(var mem_r, block, ret_mov);
+        func.ret_words = 1;
+        func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        let allocation = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), true, false, true, true);
+        var syms = new_sym_table(var mem_r);
+        var out = new_out(var mem_r, Format::Elf);
+        out.cpu = stdtarget::Cpu::X86_64V3;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let fn_sym = syms.intern(var mem_r, "_kz_scalar_v3");
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            with section.bytes.as_bytes() |code| {
+                testing::expect_equal<i64>(0, count_vzeroupper(code));
+            }
+        }
+    }
+}
+
+test "scoped vzeroupper emits once at ymm loop exit and skips scalar call loop" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b_entry = func.add_block(var mem_r);
+        let b_ymm = func.add_block(var mem_r);
+        let b_post = func.add_block(var mem_r);
+        let b_call_loop = func.add_block(var mem_r);
+        let b_ret = func.add_block(var mem_r);
+
+        let base = func.new_vreg();
+        let n = func.new_vreg();
+        var mv_base = blank(MOp::Mov);
+        mv_base.rd = base;
+        mv_base.rn = 0;
+        func.emit(var mem_r, b_entry, mv_base);
+        var mv_n = blank(MOp::Mov);
+        mv_n.rd = n;
+        mv_n.rn = 1;
+        func.emit(var mem_r, b_entry, mv_n);
+        let fill_scalar = func.new_vreg();
+        func.emit(var mem_r, b_entry, packed_test_imm(fill_scalar, 7));
+        let fill_vec = func.new_ymm(var mem_r);
+        var splat = blank(MOp::PackedSplat);
+        splat.rd = fill_vec;
+        splat.rn = fill_scalar;
+        splat.width = 4;
+        splat.vec = 32;
+        func.emit(var mem_r, b_entry, splat);
+        let i_ymm = func.new_vreg();
+        func.emit(var mem_r, b_entry, packed_test_imm(i_ymm, 0));
+        func.end(b_entry, Term::Jump, Cond::Eq, reg_none(), b_ymm, -1);
+
+        var pst = blank(MOp::PackedStore);
+        pst.rd = fill_vec;
+        pst.rn = base;
+        pst.imm = 0;
+        pst.width = 32;
+        func.emit(var mem_r, b_ymm, pst);
+        var inc = blank(MOp::AddImm);
+        inc.rd = i_ymm;
+        inc.rn = i_ymm;
+        inc.imm = 1;
+        func.emit(var mem_r, b_ymm, inc);
+        var cmp_ymm = blank(MOp::Cmp);
+        cmp_ymm.rn = i_ymm;
+        cmp_ymm.rm = n;
+        func.emit(var mem_r, b_ymm, cmp_ymm);
+        func.end(b_ymm, Term::Flags, Cond::Lt, reg_none(), b_ymm, b_post);
+
+        let j_call = func.new_vreg();
+        func.emit(var mem_r, b_post, packed_test_imm(j_call, 0));
+        func.end(b_post, Term::Jump, Cond::Eq, reg_none(), b_call_loop, -1);
+
+        var syms = new_sym_table(var mem_r);
+        let pop_sym = syms.intern(var mem_r, "_kz_pop");
+        let push_sym = syms.intern(var mem_r, "_kz_push");
+        var c1 = blank(MOp::Call);
+        c1.sym = pop_sym;
+        func.emit(var mem_r, b_call_loop, c1);
+        var c2 = blank(MOp::Call);
+        c2.sym = push_sym;
+        func.emit(var mem_r, b_call_loop, c2);
+        func.calls = true;
+        var inc_j = blank(MOp::AddImm);
+        inc_j.rd = j_call;
+        inc_j.rn = j_call;
+        inc_j.imm = 1;
+        func.emit(var mem_r, b_call_loop, inc_j);
+        var cmp_j = blank(MOp::Cmp);
+        cmp_j.rn = j_call;
+        cmp_j.rm = n;
+        func.emit(var mem_r, b_call_loop, cmp_j);
+        func.end(b_call_loop, Term::Flags, Cond::Lt, reg_none(), b_call_loop, b_ret);
+
+        func.emit(var mem_r, b_ret, packed_test_imm(0, 0));
+        func.ret_words = 1;
+        func.end(b_ret, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        let allocation = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), true, false, true, true);
+        var out = new_out(var mem_r, Format::Elf);
+        out.cpu = stdtarget::Cpu::X86_64V3;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let fn_sym = syms.intern(var mem_r, "_kz_scoped_vzu");
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            with section.bytes.as_bytes() |code| {
+                testing::expect_equal<i64>(1, count_vzeroupper(code));
+            }
+        }
+    }
+}
+
+test "scoped vzeroupper skips clean scalar branch in diamond function" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b_entry = func.add_block(var mem_r);
+        let b_ymm = func.add_block(var mem_r);
+        let b_scalar = func.add_block(var mem_r);
+
+        let flag = func.new_vreg();
+        let ptr_reg = func.new_vreg();
+        var mv_f = blank(MOp::Mov);
+        mv_f.rd = flag;
+        mv_f.rn = 0;
+        func.emit(var mem_r, b_entry, mv_f);
+        var mv_p = blank(MOp::Mov);
+        mv_p.rd = ptr_reg;
+        mv_p.rn = 1;
+        func.emit(var mem_r, b_entry, mv_p);
+        func.end(b_entry, Term::NonZero, Cond::Ne, flag, b_ymm, b_scalar);
+
+        let v = func.new_ymm(var mem_r);
+        var splat = blank(MOp::PackedSplat);
+        splat.rd = v;
+        splat.rn = flag;
+        splat.width = 4;
+        splat.vec = 32;
+        func.emit(var mem_r, b_ymm, splat);
+        var pst = blank(MOp::PackedStore);
+        pst.rd = v;
+        pst.rn = ptr_reg;
+        pst.imm = 0;
+        pst.width = 32;
+        func.emit(var mem_r, b_ymm, pst);
+        func.emit(var mem_r, b_ymm, packed_test_imm(0, 1));
+        func.end(b_ymm, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        var syms = new_sym_table(var mem_r);
+        let helper = syms.intern(var mem_r, "_kz_helper");
+        var call = blank(MOp::Call);
+        call.sym = helper;
+        func.emit(var mem_r, b_scalar, call);
+        func.calls = true;
+        func.emit(var mem_r, b_scalar, packed_test_imm(0, 2));
+        func.end(b_scalar, Term::Return, Cond::Eq, reg_none(), -1, -1);
+        func.ret_words = 1;
+
+        let allocation = allocate_for_frame(var mem_r, var func, Arch::Amd64, empty_sym(), true, false, true, true);
+        var out = new_out(var mem_r, Format::Elf);
+        out.cpu = stdtarget::Cpu::X86_64V3;
+        out.obj.x86 = true;
+        out.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let fn_sym = syms.intern(var mem_r, "_kz_scoped_vzu_diamond");
+        begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, Arch::Amd64, Format::Elf);
+        out.obj.end_function(var mem_r);
+        testing::expect_equal<i64>(0, out.obj.failure.len());
+        if out.obj.sections.at(0) |section| {
+            with section.bytes.as_bytes() |code| {
+                testing::expect_equal<i64>(1, count_vzeroupper(code));
+            }
+        }
+    }
+}
+
+fn check_wave5b_packed_spills(var mem_r: mem::Region, arch: Arch, avx2: bool) -> void {
+    var func = new_function(var mem_r);
+    let block = func.add_block(var mem_r);
+    let vbytes = if avx2 { 32 } else { 16 };
+    let base_ptr = func.new_vreg();
+    var mv = blank(MOp::Mov);
+    mv.rd = base_ptr;
+    mv.rn = 0;
+    func.emit(var mem_r, block, mv);
+    var vecs = array::new<i64>(var mem_r);
+    for 0..20 |i| {
+        let v = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var ld = blank(MOp::PackedLoadWiden);
+        ld.rd = v;
+        ld.rn = base_ptr;
+        ld.imm = i * 8;
+        ld.width = 4;
+        ld.vec = vbytes;
+        ld.signed = false;
+        func.emit(var mem_r, block, ld);
+        vecs.push(var mem_r, v);
+    }
+    func.calls = true;
+    func.emit(var mem_r, block, blank(MOp::Call));
+    var sel = blank(MOp::PackedSelect);
+    let sel_rd = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    sel.rd = sel_rd;
+    sel.rn = vecs.get_or_panic(0);
+    sel.rm = vecs.get_or_panic(1);
+    sel.ra = vecs.get_or_panic(2);
+    sel.width = 1;
+    sel.vec = vbytes;
+    func.emit(var mem_r, block, sel);
+    var cur = sel_rd;
+    if avx2 {
+        let next_i = func.new_ymm(var mem_r);
+        var imem = blank(MOp::PackedIBinMem);
+        imem.rd = next_i;
+        imem.rn = cur;
+        imem.rm = base_ptr;
+        imem.imm = packed_add();
+        imem.width = 4;
+        imem.vec = vbytes;
+        imem.slot = 32;
+        func.emit(var mem_r, block, imem);
+        cur = next_i;
+    }
+    let f0 = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var to_f = blank(MOp::PackedI32ToF64);
+    to_f.rd = f0;
+    to_f.rn = cur;
+    to_f.imm = 0;
+    to_f.vec = vbytes;
+    func.emit(var mem_r, block, to_f);
+    let f1 = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var to_f1 = blank(MOp::PackedI32ToF64);
+    to_f1.rd = f1;
+    to_f1.rn = cur;
+    to_f1.imm = 1;
+    to_f1.vec = vbytes;
+    func.emit(var mem_r, block, to_f1);
+    var fcur = f0;
+    if avx2 {
+        let next_f = func.new_ymm(var mem_r);
+        var fmem = blank(MOp::PackedFBinMem);
+        fmem.rd = next_f;
+        fmem.rn = f0;
+        fmem.rm = base_ptr;
+        fmem.disp = float_add();
+        fmem.width = vbytes;
+        fmem.vec = 8;
+        fmem.imm = 64;
+        func.emit(var mem_r, block, fmem);
+        fcur = next_f;
+    }
+    let back_i = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var to_i = blank(MOp::PackedF64ToI32);
+    to_i.rd = back_i;
+    to_i.rn = fcur;
+    to_i.rm = f1;
+    to_i.vec = vbytes;
+    func.emit(var mem_r, block, to_i);
+    var st = blank(MOp::PackedStoreNarrow);
+    st.rd = back_i;
+    st.rn = base_ptr;
+    st.imm = 128;
+    st.width = 4;
+    st.vec = vbytes;
+    func.emit(var mem_r, block, st);
+    for 3..vecs.len() |i| {
+        var keep = blank(MOp::PackedStore);
+        keep.rd = vecs.get_or_panic(i);
+        keep.rn = base_ptr;
+        keep.imm = 256 + i * vbytes;
+        keep.width = vbytes;
+        func.emit(var mem_r, block, keep);
+    }
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate(var mem_r, var func, arch);
+    var syms = new_sym_table(var mem_r);
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    if avx2 {
+        out.cpu = stdtarget::Cpu::X86_64V3;
+    }
+    out.obj.x86 = is_x86(arch);
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let fn_sym = syms.intern(var mem_r, "_kz_w5b_spills");
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    if is_x86(arch) {
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    } else {
+        print_function(var mem_r, var out, var func, allocation, var syms);
+    }
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+test "packed select mem-op widen and narrow ops spill cleanly across all ABIs" {
+    region mem_r(mem::page_backing()) {
+        check_wave5b_packed_spills(var mem_r, Arch::Amd64, true);
+        check_wave5b_packed_spills(var mem_r, Arch::Amd64Windows, true);
+        check_wave5b_packed_spills(var mem_r, Arch::Arm64, false);
+    }
+}
+
+fn check_f32_packed_spills(var mem_r: mem::Region, arch: Arch, avx2: bool) -> void {
+    var func = new_function(var mem_r);
+    let block = func.add_block(var mem_r);
+    let vbytes = if avx2 { 32 } else { 16 };
+    let lanes = vbytes / 4;
+    let base_ptr = func.new_vreg();
+    var mv = blank(MOp::Mov);
+    mv.rd = base_ptr;
+    mv.rn = 0;
+    func.emit(var mem_r, block, mv);
+    let scalar_f = func.new_vreg();
+    var sld = blank(MOp::Load);
+    sld.rd = scalar_f;
+    sld.rn = base_ptr;
+    sld.imm = 0;
+    sld.width = 4;
+    func.emit(var mem_r, block, sld);
+    let splat = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var pk = blank(MOp::PackF64);
+    pk.rd = splat;
+    pk.rn = scalar_f;
+    pk.rm = scalar_f;
+    pk.width = vbytes;
+    pk.vec = 4;
+    func.emit(var mem_r, block, pk);
+    var vecs = array::new<i64>(var mem_r);
+    for 0..18 |i| {
+        let v = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var ld = blank(MOp::PackedLoadF64);
+        ld.rd = v;
+        ld.rn = base_ptr;
+        ld.imm = i * vbytes;
+        ld.width = vbytes;
+        ld.vec = 4;
+        func.emit(var mem_r, block, ld);
+        vecs.push(var mem_r, v);
+    }
+    func.calls = true;
+    func.emit(var mem_r, block, blank(MOp::Call));
+    var cur = splat;
+    let kinds = [6]i64{ float_add(), float_sub(), float_mul(), float_div(), float_min(), float_max() };
+    for 0..6 |ki| {
+        let next = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var fb = blank(MOp::PackedFBin);
+        fb.rd = next;
+        fb.rn = cur;
+        fb.rm = vecs.get_or_panic(ki);
+        fb.imm = kinds[ki];
+        fb.width = vbytes;
+        fb.vec = 4;
+        func.emit(var mem_r, block, fb);
+        cur = next;
+    }
+    let sq = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+    var fsq = blank(MOp::PackedFSqrt);
+    fsq.rd = sq;
+    fsq.rn = cur;
+    fsq.width = vbytes;
+    fsq.vec = 4;
+    func.emit(var mem_r, block, fsq);
+    cur = sq;
+    if avx2 {
+        let fm = func.new_ymm(var mem_r);
+        var fmem = blank(MOp::PackedFBinMem);
+        fmem.rd = fm;
+        fmem.rn = cur;
+        fmem.rm = base_ptr;
+        fmem.disp = float_max();
+        fmem.width = vbytes;
+        fmem.vec = 4;
+        fmem.imm = 64;
+        func.emit(var mem_r, block, fmem);
+        cur = fm;
+    }
+    for 0..6 |pred| {
+        let msk = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var cmp = blank(MOp::PackedFCmp);
+        cmp.rd = msk;
+        cmp.rn = cur;
+        cmp.rm = vecs.get_or_panic(6 + pred);
+        cmp.imm = pred;
+        cmp.width = vbytes;
+        cmp.vec = 4;
+        func.emit(var mem_r, block, cmp);
+        let sel_rd = if avx2 { func.new_ymm(var mem_r) } else { func.new_vector(var mem_r) };
+        var sel = blank(MOp::PackedSelect);
+        sel.rd = sel_rd;
+        sel.rn = msk;
+        sel.rm = cur;
+        sel.ra = vecs.get_or_panic(12 + pred);
+        sel.width = 4;
+        sel.vec = vbytes;
+        func.emit(var mem_r, block, sel);
+        cur = sel_rd;
+    }
+    for 0..lanes |lane| {
+        let ex_rd = func.new_vreg();
+        var ex = blank(MOp::ExtractF64);
+        ex.rd = ex_rd;
+        ex.rn = cur;
+        ex.imm = lane;
+        ex.width = vbytes;
+        ex.vec = 4;
+        func.emit(var mem_r, block, ex);
+        var sst = blank(MOp::Store);
+        sst.rd = ex_rd;
+        sst.rn = base_ptr;
+        sst.imm = 512 + lane * 4;
+        sst.width = 4;
+        func.emit(var mem_r, block, sst);
+    }
+    var st = blank(MOp::PackedStore);
+    st.rd = cur;
+    st.rn = base_ptr;
+    st.imm = 640;
+    st.width = vbytes;
+    st.vec = 4;
+    func.emit(var mem_r, block, st);
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    let allocation = allocate(var mem_r, var func, arch);
+    var syms = new_sym_table(var mem_r);
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    if avx2 {
+        out.cpu = stdtarget::Cpu::X86_64V3;
+    }
+    out.obj.x86 = is_x86(arch);
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    let fn_sym = syms.intern(var mem_r, "_kz_w6c_f32_spills");
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    if is_x86(arch) {
+        amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    } else {
+        print_function(var mem_r, var out, var func, allocation, var syms);
+    }
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+test "f32 packed float ops and cmp spill cleanly across all ABIs" {
+    region mem_r(mem::page_backing()) {
+        check_f32_packed_spills(var mem_r, Arch::Amd64, false);
+        check_f32_packed_spills(var mem_r, Arch::Amd64, true);
+        check_f32_packed_spills(var mem_r, Arch::Amd64Windows, false);
+        check_f32_packed_spills(var mem_r, Arch::Amd64Windows, true);
+        check_f32_packed_spills(var mem_r, Arch::Arm64, false);
+    }
+}
+
+fn check_zmm_32_regs_no_spill(var mem_r: mem::Region, arch: Arch) -> void {
+    var func = new_function(var mem_r);
+    let block = func.add_block(var mem_r);
+    let base_ptr = func.new_vreg();
+    var mv = blank(MOp::Mov);
+    mv.rd = base_ptr;
+    mv.rn = 0;
+    func.emit(var mem_r, block, mv);
+    let bv = func.new_zmm(var mem_r);
+    var bld = blank(MOp::PackedLoad);
+    bld.rd = bv;
+    bld.rn = base_ptr;
+    bld.imm = 0;
+    bld.width = 64;
+    func.emit(var mem_r, block, bld);
+    var accs = array::new<i64>(var mem_r);
+    for 0..24 |i| {
+        let acc = func.new_zmm(var mem_r);
+        var ld = blank(MOp::PackedLoad);
+        ld.rd = acc;
+        ld.rn = base_ptr;
+        ld.imm = (i + 1) * 64;
+        ld.width = 64;
+        func.emit(var mem_r, block, ld);
+        accs.push(var mem_r, acc);
+    }
+    for 0..24 |i| {
+        let a = func.new_zmm(var mem_r);
+        var bc = blank(MOp::PackedBroadcastLoad);
+        bc.rd = a;
+        bc.rn = base_ptr;
+        bc.imm = i * 8;
+        bc.width = 8;
+        bc.vec = 64;
+        func.emit(var mem_r, block, bc);
+        let next = func.new_zmm(var mem_r);
+        var fma = blank(MOp::PackedFMAdd);
+        fma.rd = next;
+        fma.rn = a;
+        fma.rm = bv;
+        fma.ra = accs.get_or_panic(i);
+        fma.width = 64;
+        fma.vec = 8;
+        func.emit(var mem_r, block, fma);
+        accs[i] = next;
+    }
+    for 0..24 |i| {
+        var st = blank(MOp::PackedStore);
+        st.rd = accs.get_or_panic(i);
+        st.rn = base_ptr;
+        st.imm = (i + 1) * 64;
+        st.width = 64;
+        func.emit(var mem_r, block, st);
+    }
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    var syms = new_sym_table(var mem_r);
+    let fn_sym = syms.intern(var mem_r, "_kz_zmm32_test");
+    let allocation = allocate_for_frame_evex(var mem_r, var func, arch, fn_sym, false, false, true, true, true);
+    testing::expect_equal<i64>(0, func.slots.len());
+    var used_high_zmm = false;
+    for 0..func.blocks.len() |bid| {
+        if func.blocks.at(bid) |body| {
+            for 0..body.insts.len() |ii| {
+                let inst = body.insts.get_or_panic(ii);
+                if inst.op == MOp::PackedFMAdd or inst.op == MOp::PackedFMAddBcast {
+                    if inst.rd >= 56 or (inst.rd >= first_arg_float_reg() and inst.rd < first_float_reg()) {
+                        used_high_zmm = true;
+                    }
+                }
+            }
+        }
+    }
+    testing::expect(used_high_zmm);
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    out.cpu = stdtarget::Cpu::X86_64V4;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+fn check_zmm_spills_across_call(var mem_r: mem::Region, arch: Arch) -> void {
+    var func = new_function(var mem_r);
+    let block = func.add_block(var mem_r);
+    let base_ptr = func.new_vreg();
+    var mv = blank(MOp::Mov);
+    mv.rd = base_ptr;
+    mv.rn = 0;
+    func.emit(var mem_r, block, mv);
+    var vecs = array::new<i64>(var mem_r);
+    for 0..4 |i| {
+        let v = func.new_zmm(var mem_r);
+        var ld = blank(MOp::PackedLoad);
+        ld.rd = v;
+        ld.rn = base_ptr;
+        ld.imm = i * 64;
+        ld.width = 64;
+        func.emit(var mem_r, block, ld);
+        vecs.push(var mem_r, v);
+    }
+    func.calls = true;
+    func.emit(var mem_r, block, blank(MOp::Call));
+    let q = func.new_zmm(var mem_r);
+    var qld = blank(MOp::PackedLoadI8ToF32);
+    qld.rd = q;
+    qld.rn = base_ptr;
+    qld.imm = 0;
+    qld.width = 64;
+    func.emit(var mem_r, block, qld);
+    let fma_rd = func.new_zmm(var mem_r);
+    var fma = blank(MOp::PackedFMAdd);
+    fma.rd = fma_rd;
+    fma.rn = vecs.get_or_panic(0);
+    fma.rm = vecs.get_or_panic(1);
+    fma.ra = vecs.get_or_panic(2);
+    fma.width = 64;
+    fma.vec = 4;
+    func.emit(var mem_r, block, fma);
+    let add_rd = func.new_zmm(var mem_r);
+    var add = blank(MOp::PackedFBin);
+    add.rd = add_rd;
+    add.rn = fma_rd;
+    add.rm = vecs.get_or_panic(3);
+    add.imm = float_add();
+    add.width = 64;
+    add.vec = 4;
+    func.emit(var mem_r, block, add);
+    let sum_rd = func.new_zmm(var mem_r);
+    var sum = blank(MOp::PackedFBin);
+    sum.rd = sum_rd;
+    sum.rn = add_rd;
+    sum.rm = q;
+    sum.imm = float_add();
+    sum.width = 64;
+    sum.vec = 4;
+    func.emit(var mem_r, block, sum);
+    var st = blank(MOp::PackedStore);
+    st.rd = sum_rd;
+    st.rn = base_ptr;
+    st.imm = 256;
+    st.width = 64;
+    func.emit(var mem_r, block, st);
+    func.end(block, Term::Return, Cond::Eq, reg_none(), -1, -1);
+    var syms = new_sym_table(var mem_r);
+    let fn_sym = syms.intern(var mem_r, "_kz_zmm_spill_test");
+    let allocation = allocate_for_frame_evex(var mem_r, var func, arch, fn_sym, false, false, true, true, true);
+    var zmm_slots = 0;
+    for 0..func.slots.len() |index| {
+        let slot = func.slots.get_or_panic(index);
+        if slot.size == 64 {
+            testing::expect_equal<i64>(16, slot.align);
+            zmm_slots = zmm_slots + 1;
+        }
+    }
+    testing::expect(zmm_slots >= 4);
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    out.cpu = stdtarget::Cpu::X86_64V4;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+test "x86-64-v4 allocates zmm16-zmm31 without spills and spills 64-byte zmm across calls" {
+    region mem_r(mem::page_backing()) {
+        check_zmm_32_regs_no_spill(var mem_r, Arch::Amd64);
+        check_zmm_32_regs_no_spill(var mem_r, Arch::Amd64Windows);
+        check_zmm_spills_across_call(var mem_r, Arch::Amd64);
+        check_zmm_spills_across_call(var mem_r, Arch::Amd64Windows);
+    }
+}
+
+test "fuse_packed_load_i8_to_f32 fuses single-use loads and preserves store/multi-use barriers" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        let base = func.new_vreg();
+        let idx = func.new_vreg();
+        let v0 = func.new_vector(var mem_r);
+        let f0 = func.new_zmm(var mem_r);
+        let v1 = func.new_vector(var mem_r);
+        let f1 = func.new_ymm(var mem_r);
+        let v_bar = func.new_vector(var mem_r);
+        let f_bar = func.new_zmm(var mem_r);
+        let v_multi = func.new_vector(var mem_r);
+        let f_m0 = func.new_ymm(var mem_r);
+        let f_m1 = func.new_ymm(var mem_r);
+
+        var ld0 = blank(MOp::PackedLoad);
+        ld0.rd = v0;
+        ld0.rn = base;
+        ld0.rm = idx;
+        ld0.imm = 4;
+        ld0.disp = 0;
+        ld0.width = 16;
+        func.emit(var mem_r, b0, ld0);
+        var c0 = blank(MOp::PackedI8ToF32);
+        c0.rd = f0;
+        c0.rn = v0;
+        c0.imm = 0;
+        c0.width = 64;
+        func.emit(var mem_r, b0, c0);
+
+        var ld1 = blank(MOp::PackedLoad);
+        ld1.rd = v1;
+        ld1.rn = base;
+        ld1.imm = 16;
+        ld1.width = 16;
+        func.emit(var mem_r, b0, ld1);
+        var c1 = blank(MOp::PackedI8ToF32);
+        c1.rd = f1;
+        c1.rn = v1;
+        c1.imm = 1;
+        c1.width = 32;
+        func.emit(var mem_r, b0, c1);
+
+        var ld_bar = blank(MOp::PackedLoad);
+        ld_bar.rd = v_bar;
+        ld_bar.rn = base;
+        ld_bar.imm = 32;
+        ld_bar.width = 16;
+        func.emit(var mem_r, b0, ld_bar);
+        var st_bar = blank(MOp::Store);
+        st_bar.rd = idx;
+        st_bar.rn = base;
+        st_bar.imm = 32;
+        st_bar.width = 8;
+        func.emit(var mem_r, b0, st_bar);
+        var c_bar = blank(MOp::PackedI8ToF32);
+        c_bar.rd = f_bar;
+        c_bar.rn = v_bar;
+        c_bar.imm = 0;
+        c_bar.width = 64;
+        func.emit(var mem_r, b0, c_bar);
+
+        var ld_m = blank(MOp::PackedLoad);
+        ld_m.rd = v_multi;
+        ld_m.rn = base;
+        ld_m.imm = 48;
+        ld_m.width = 16;
+        func.emit(var mem_r, b0, ld_m);
+        var cm0 = blank(MOp::PackedI8ToF32);
+        cm0.rd = f_m0;
+        cm0.rn = v_multi;
+        cm0.imm = 0;
+        cm0.width = 32;
+        func.emit(var mem_r, b0, cm0);
+        var cm1 = blank(MOp::PackedI8ToF32);
+        cm1.rd = f_m1;
+        cm1.rn = v_multi;
+        cm1.imm = 1;
+        cm1.width = 32;
+        func.emit(var mem_r, b0, cm1);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+        testing::expect(fuse_packed_load_i8_to_f32(var mem_r, var func, Arch::Amd64));
+        if func.blocks.at(b0) |blk| {
+            let r0 = blk.insts.get_or_panic(1);
+            testing::expect(r0.op == MOp::PackedLoadI8ToF32);
+            testing::expect_equal<i64>(base, r0.rn);
+            testing::expect_equal<i64>(idx, r0.rm);
+            testing::expect_equal<i64>(4, r0.imm);
+            testing::expect_equal<i64>(64, r0.width);
+
+            let r1 = blk.insts.get_or_panic(3);
+            testing::expect(r1.op == MOp::PackedLoadI8ToF32);
+            testing::expect_equal<i64>(base, r1.rn);
+            testing::expect_equal<i64>(24, r1.imm);
+            testing::expect_equal<i64>(32, r1.width);
+
+            let rbar = blk.insts.get_or_panic(6);
+            testing::expect(rbar.op == MOp::PackedI8ToF32);
+            let rm0 = blk.insts.get_or_panic(8);
+            let rm1 = blk.insts.get_or_panic(9);
+            testing::expect(rm0.op == MOp::PackedI8ToF32);
+            testing::expect(rm1.op == MOp::PackedI8ToF32);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+fn check_evex_bcast_fma_pipeline(var mem_r: mem::Region, arch: Arch) -> void {
+    var func = new_function(var mem_r);
+    let b0 = func.add_block(var mem_r);
+    let base_a = func.new_vreg();
+    let idx = func.new_vreg();
+    let base_b = func.new_vreg();
+    var m0 = blank(MOp::Mov);
+    m0.rd = base_a;
+    m0.rn = arg_register(arch, 0);
+    func.emit(var mem_r, b0, m0);
+    var m1 = blank(MOp::Mov);
+    m1.rd = idx;
+    m1.rn = arg_register(arch, 1);
+    func.emit(var mem_r, b0, m1);
+    var m2 = blank(MOp::Mov);
+    m2.rd = base_b;
+    m2.rn = arg_register(arch, 2);
+    func.emit(var mem_r, b0, m2);
+
+    let bv = func.new_zmm(var mem_r);
+    var ldb = blank(MOp::PackedLoad);
+    ldb.rd = bv;
+    ldb.rn = base_b;
+    ldb.imm = 0;
+    ldb.width = 64;
+    func.emit(var mem_r, b0, ldb);
+
+    let c0 = func.new_zmm(var mem_r);
+    var ldc0 = blank(MOp::PackedLoad);
+    ldc0.rd = c0;
+    ldc0.rn = base_b;
+    ldc0.imm = 64;
+    ldc0.width = 64;
+    func.emit(var mem_r, b0, ldc0);
+
+    let bc0 = func.new_zmm(var mem_r);
+    var pb0 = blank(MOp::PackedBroadcastLoad);
+    pb0.rd = bc0;
+    pb0.rn = base_a;
+    pb0.rm = idx;
+    pb0.imm = 4;
+    pb0.disp = 2;
+    pb0.width = 4;
+    pb0.vec = 64;
+    func.emit(var mem_r, b0, pb0);
+
+    let f0 = func.new_zmm(var mem_r);
+    var fma0 = blank(MOp::PackedFMAdd);
+    fma0.rd = f0;
+    fma0.rn = bc0;
+    fma0.rm = bv;
+    fma0.ra = c0;
+    fma0.width = 64;
+    fma0.vec = 4;
+    func.emit(var mem_r, b0, fma0);
+
+    let bc1 = func.new_zmm(var mem_r);
+    var pb1 = blank(MOp::PackedBroadcastLoad);
+    pb1.rd = bc1;
+    pb1.rn = base_a;
+    pb1.rm = idx;
+    pb1.imm = 8;
+    pb1.disp = 3;
+    pb1.width = 8;
+    pb1.vec = 64;
+    func.emit(var mem_r, b0, pb1);
+
+    let f1 = func.new_zmm(var mem_r);
+    var fma1 = blank(MOp::PackedFMAdd);
+    fma1.rd = f1;
+    fma1.rn = bv;
+    fma1.rm = bc1;
+    fma1.ra = f0;
+    fma1.width = 64;
+    fma1.vec = 8;
+    func.emit(var mem_r, b0, fma1);
+
+    let bc_store = func.new_zmm(var mem_r);
+    var pbs = blank(MOp::PackedBroadcastLoad);
+    pbs.rd = bc_store;
+    pbs.rn = base_a;
+    pbs.imm = 16;
+    pbs.width = 4;
+    pbs.vec = 64;
+    func.emit(var mem_r, b0, pbs);
+
+    var st0 = blank(MOp::PackedStore);
+    st0.rd = f1;
+    st0.rn = base_b;
+    st0.imm = 128;
+    st0.width = 64;
+    func.emit(var mem_r, b0, st0);
+
+    let f2 = func.new_zmm(var mem_r);
+    var fma2 = blank(MOp::PackedFMAdd);
+    fma2.rd = f2;
+    fma2.rn = bc_store;
+    fma2.rm = bv;
+    fma2.ra = f1;
+    fma2.width = 64;
+    fma2.vec = 4;
+    func.emit(var mem_r, b0, fma2);
+
+    let bc_acc = func.new_zmm(var mem_r);
+    var pba = blank(MOp::PackedBroadcastLoad);
+    pba.rd = bc_acc;
+    pba.rn = base_a;
+    pba.imm = 20;
+    pba.width = 4;
+    pba.vec = 64;
+    func.emit(var mem_r, b0, pba);
+
+    let f3 = func.new_zmm(var mem_r);
+    var fma3 = blank(MOp::PackedFMAdd);
+    fma3.rd = f3;
+    fma3.rn = bv;
+    fma3.rm = f2;
+    fma3.ra = bc_acc;
+    fma3.width = 64;
+    fma3.vec = 4;
+    func.emit(var mem_r, b0, fma3);
+
+    var st1 = blank(MOp::PackedStore);
+    st1.rd = f3;
+    st1.rn = base_b;
+    st1.imm = 192;
+    st1.width = 64;
+    func.emit(var mem_r, b0, st1);
+    func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
+
+    var syms = new_sym_table(var mem_r);
+    let fn_sym = syms.intern(var mem_r, "_kz_evex_bcast_fma");
+    let allocation = allocate_for_frame_evex(var mem_r, var func, arch, fn_sym, false, false, true, true, true);
+    var bcast_fma_count = 0;
+    var plain_fma_count = 0;
+    var bcast_load_count = 0;
+    if func.blocks.at(b0) |blk| {
+        for 0..blk.insts.len() |i| {
+            let inst = blk.insts.get_or_panic(i);
+            if inst.op == MOp::PackedFMAddBcast {
+                bcast_fma_count = bcast_fma_count + 1;
+            } else if inst.op == MOp::PackedFMAdd {
+                plain_fma_count = plain_fma_count + 1;
+            } else if inst.op == MOp::PackedBroadcastLoad {
+                bcast_load_count = bcast_load_count + 1;
+            }
+        }
+    }
+    testing::expect_equal<i64>(2, bcast_fma_count);
+    testing::expect_equal<i64>(2, plain_fma_count);
+    testing::expect_equal<i64>(2, bcast_load_count);
+
+    let format = if arch == Arch::Amd64Windows { Format::Coff } else { Format::Elf };
+    var out = new_out(var mem_r, format);
+    out.cpu = stdtarget::Cpu::X86_64V4;
+    out.obj.x86 = true;
+    out.obj.enter(var mem_r, var syms, SectionKind::Text);
+    begin_symbol(var mem_r, var out, func, fn_sym, empty_sym(), syms);
+    amd64_print_function(var mem_r, var out, var func, allocation, var syms, arch, format);
+    out.obj.end_function(var mem_r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+test "fuse_evex_broadcast_fma fuses x86-64-v4 broadcast FMAs and respects stores and operand order" {
+    region mem_r(mem::page_backing()) {
+        check_evex_bcast_fma_pipeline(var mem_r, Arch::Amd64);
+        check_evex_bcast_fma_pipeline(var mem_r, Arch::Amd64Windows);
+    }
+}
+
+fn read_u32_le_word(bytes: []u8, offset: i64) -> i64 {
+    return cast<i64>(bytes[offset]) |
+        (cast<i64>(bytes[offset + 1]) << 8) |
+        (cast<i64>(bytes[offset + 2]) << 16) |
+        (cast<i64>(bytes[offset + 3]) << 24);
+}
+
+test "arm64 PackedSDot encodes hardware sdot with dotprod and 5-insn NEON fallback on baseline elf" {
+    region mem_r(mem::page_backing()) {
+        var func = new_function(var mem_r);
+        let b0 = func.add_block(var mem_r);
+        var s0 = blank(MOp::PackedSDot);
+        s0.rd = first_arg_float_reg() + 0;
+        s0.rn = first_arg_float_reg() + 1;
+        s0.rm = first_arg_float_reg() + 2;
+        s0.ra = first_arg_float_reg() + 0;
+        s0.width = 16;
+        var s1 = blank(MOp::PackedSDot);
+        s1.rd = first_arg_float_reg() + 31;
+        s1.rn = first_arg_float_reg() + 16;
+        s1.rm = first_arg_float_reg() + 15;
+        s1.ra = first_arg_float_reg() + 31;
+        s1.width = 16;
+        var s2 = blank(MOp::PackedSDot);
+        s2.rd = first_arg_float_reg() + 7;
+        s2.rn = first_arg_float_reg() + 3;
+        s2.rm = first_arg_float_reg() + 19;
+        s2.ra = first_arg_float_reg() + 7;
+        s2.width = 16;
+
+        var syms = new_sym_table(var mem_r);
+        var out_dp = new_out(var mem_r, Format::Elf);
+        out_dp.cpu = stdtarget::Cpu::Aarch64DotProd;
+        out_dp.obj.enter(var mem_r, var syms, SectionKind::Text);
+        let start_dp = out_dp.obj.here();
+        print_inst(var mem_r, var out_dp, func, s0, syms);
+        print_inst(var mem_r, var out_dp, func, s1, syms);
+        print_inst(var mem_r, var out_dp, func, s2, syms);
+        testing::expect_equal<i64>(0, out_dp.obj.failure.len());
+        testing::expect_equal<i64>(12, out_dp.obj.here() - start_dp);
+        if out_dp.obj.sections.at(0) |section| {
+            let text_dp = section.bytes.as_bytes();
+            testing::expect_equal<i64>(0x4E829420, read_u32_le_word(text_dp, start_dp));
+            testing::expect_equal<i64>(0x4E8F961F, read_u32_le_word(text_dp, start_dp + 4));
+            testing::expect_equal<i64>(0x4E939467, read_u32_le_word(text_dp, start_dp + 8));
+        } else {
+            testing::expect(false);
+        }
+
+        var s_ov = blank(MOp::PackedSDot);
+        s_ov.rd = first_arg_float_reg() + 1;
+        s_ov.rn = first_arg_float_reg() + 1;
+        s_ov.rm = first_arg_float_reg() + 2;
+        s_ov.ra = first_arg_float_reg() + 0;
+        s_ov.width = 16;
+        let ov_start = out_dp.obj.here();
+        print_inst(var mem_r, var out_dp, func, s_ov, syms);
+        testing::expect_equal<i64>(0, out_dp.obj.failure.len());
+        testing::expect_equal<i64>(12, out_dp.obj.here() - ov_start);
+
+        var out_base = new_out(var mem_r, Format::Elf);
+        out_base.cpu = stdtarget::Cpu::Baseline;
+        out_base.obj.enter(var mem_r, var syms, SectionKind::Text);
+        var s_fb = blank(MOp::PackedSDot);
+        s_fb.rd = first_arg_float_reg() + 0;
+        s_fb.rn = first_arg_float_reg() + 1;
+        s_fb.rm = first_arg_float_reg() + 2;
+        s_fb.width = 16;
+        let fb_start = out_base.obj.here();
+        print_inst(var mem_r, var out_base, func, s_fb, syms);
+        testing::expect_equal<i64>(0, out_base.obj.failure.len());
+        testing::expect_equal<i64>(20, out_base.obj.here() - fb_start);
+        func.end(b0, Term::Return, Cond::Eq, reg_none(), -1, -1);
     }
 }

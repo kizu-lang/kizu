@@ -1,5 +1,6 @@
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
+import compiler::internal::stdtarget;
 import compiler::internal::typ;
 import std::array;
 import std::mem;
@@ -32,15 +33,34 @@ fn (var self: Selector) select_instr(var mem_r: mem::Region, module: ir::Module,
         Binary => return self.select_binary(var mem_r, module, node, next, next_op),
         Unary => return self.select_unary(var mem_r, module, node, next, next_op),
         Cast => return self.select_cast(var mem_r, module, node),
-        Call => return self.select_call(var mem_r, module, node),
+        Call => {
+            if module.optimized and
+                next_op == ir::Op::ArrayAppend and
+                module.names.is(node.operand, "std::internal::builtin::mem_allocator_from") and
+                self.uses(node.result.name) == 1 and
+                ir::same_name(next.name, node.result.name) {
+                self.deferred_alloc_name = node.result.name;
+                return null;
+            }
+            return self.select_call(var mem_r, module, node);
+        },
         FuncAddr => return self.select_func_addr(var mem_r, module, node),
         CallIndirect => return self.select_indirect_call(var mem_r, module, node),
         CondFail => return self.select_cond_fail(var mem_r, module, node),
         LocalSlot => return self.select_local_slot(var mem_r, module, node),
         RefLoad => return self.select_ref_load(var mem_r, module, node, next_op),
-        VolatileLoad => return self.select_ref_load(var mem_r, module, node, ir::Op::Id),
+        AtomicLoad => return self.select_atomic(var mem_r, module, node),
+        AtomicStore => return self.select_atomic(var mem_r, module, node),
+        AtomicRmw => return self.select_atomic(var mem_r, module, node),
+        AtomicCas => return self.select_atomic(var mem_r, module, node),
+        AtomicFence => return self.select_atomic(var mem_r, module, node),
+        Aarch64Sys => return self.select_aarch64_sys(var mem_r, module, node),
+        Aarch64Mrs => return self.select_aarch64_mrs(var mem_r, module, node),
+        Aarch64Msr => return self.select_aarch64_msr(var mem_r, module, node),
+        Aarch64Call => return self.select_aarch64_call(var mem_r, module, node),
+        VolatileLoad => return self.select_volatile_load(var mem_r, module, node),
         RefStore => return self.select_ref_store(var mem_r, module, node),
-        VolatileStore => return self.select_ref_store(var mem_r, module, node),
+        VolatileStore => return self.select_volatile_store(var mem_r, module, node),
         FieldAddr => return self.select_field(var mem_r, module, node, FieldKind::Addr),
         FieldRef => return self.select_field(var mem_r, module, node, FieldKind::Ref),
         Field => return self.select_field(var mem_r, module, node, FieldKind::Value),
@@ -154,6 +174,7 @@ fn (var self: Selector) select_instr(var mem_r: mem::Region, module: ir::Module,
         FloatBits => return self.select_float_bits(var mem_r, module, node),
         FloatFromBits => return self.select_float_bits(var mem_r, module, node),
         FloatSqrt => return self.select_float_unary(var mem_r, module, node, float_sqrt()),
+        FloatAbs => return self.select_float_unary(var mem_r, module, node, float_abs()),
         FloatFloor => return self.select_float_unary(var mem_r, module, node, float_floor()),
         FloatCeil => return self.select_float_unary(var mem_r, module, node, float_ceil()),
         FloatTrunc => return self.select_float_unary(var mem_r, module, node, float_trunc()),
@@ -166,13 +187,23 @@ fn (var self: Selector) select_instr(var mem_r: mem::Region, module: ir::Module,
         VectorLoad => return self.select_vector_load(var mem_r, module, node),
         VectorStore => return self.select_vector_store(var mem_r, module, node),
         VectorTbl16 => return self.select_vector_tbl16(var mem_r, module, node),
+        VectorLookupNibble => return self.select_vector_lookup_nibble(var mem_r, module, node),
+        VectorShr4 => return self.select_vector_shr4(var mem_r, module, node),
         VectorSdot => return self.select_vector_sdot(var mem_r, module, node),
+        VectorBitmask => return self.select_vector_bitmask(var mem_r, module, node),
+        VectorReduceAdd => return self.select_vector_reduce_add(var mem_r, module, node),
         VectorCompare => return self.select_vector_compare(var mem_r, module, node),
         VectorSelect => return self.select_vector_mask_pick(var mem_r, module, node),
         VectorAny => return self.select_vector_mask_reduce(var mem_r, module, node, false),
         VectorAll => return self.select_vector_mask_reduce(var mem_r, module, node, true),
         VectorConvert => return self.select_vector_convert(var mem_r, module, node),
         IntPopcount => return self.select_int_popcount(var mem_r, module, node),
+        IntCtz => return self.select_int_bitop(var mem_r, module, node, MOp::Ctz),
+        IntClz => return self.select_int_bitop(var mem_r, module, node, MOp::Clz),
+        IntBswap => return self.select_int_bitop(var mem_r, module, node, MOp::Bswap),
+        IntMulWide => return self.select_int_mul_wide(var mem_r, module, node),
+        IntAddCarry => return self.select_int_carry(var mem_r, module, node, false),
+        IntSubBorrow => return self.select_int_carry(var mem_r, module, node, true),
         _ => return self.fail_op(var mem_r, module, node),
     }
 }
@@ -361,6 +392,13 @@ fn (var self: Selector) flags_compare(var mem_r: mem::Region, module: ir::Module
         return self.float_compare(var mem_r, module, held);
     }
     if held.test {
+        if held.reg2 != reg_none() {
+            var bt = blank(MOp::TstImm);
+            bt.rn = held.reg;
+            bt.rm = held.reg2;
+            self.inst(var mem_r, bt);
+            return held.cond;
+        }
         self.op_imm(var mem_r, MOp::TstImm, reg_none(), held.reg, held.imm);
         return held.cond;
     }
@@ -396,10 +434,26 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
             held.rhs = right;
             let left_held = self.val(left.name);
             let right_held = self.val(right.name);
-            if (cond == Cond::Eq or cond == Cond::Ne) and left_held.mask > 0 and right_held.kind == ValKind::Const and right_held.imm == 0 {
-                held.reg = left_held.masked;
-                held.imm = left_held.mask;
-                held.test = true;
+            if (cond == Cond::Eq or cond == Cond::Ne) and right_held.kind == ValKind::Const {
+                if module.optimized and is_x86(self.arch) and self.bit_val_reg != reg_none() and
+                    left_held.kind == ValKind::Reg and left_held.reg == self.bit_val_reg and left_held.mask == 1 and
+                    (right_held.imm == 0 or right_held.imm == 1) {
+                    let want_one = (cond == Cond::Eq and right_held.imm == 1) or (cond == Cond::Ne and right_held.imm == 0);
+                    held.reg = self.bit_base;
+                    held.reg2 = self.bit_index;
+                    held.cond = if want_one { Cond::Lo } else { Cond::Hs };
+                    held.test = true;
+                } else if left_held.mask > 0 and right_held.imm == 0 {
+                    held.reg = left_held.masked;
+                    held.imm = left_held.mask;
+                    held.test = true;
+                } else if left_held.mask > 0 and right_held.imm == left_held.mask and
+                    (left_held.mask & (left_held.mask - 1)) == 0 {
+                    held.reg = left_held.masked;
+                    held.imm = left_held.mask;
+                    held.cond = invert(cond);
+                    held.test = true;
+                }
             }
             return self.bind_flags(var mem_r, module, node.result, held, next, next_op);
         }
@@ -474,7 +528,7 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
             done = self.divide_by_constant(var mem_r, rd, lhs, right_val.imm, signed, remainder);
         }
         if done {
-            narrow = false;
+            narrow = shape.signed and !remainder and right_val.imm == 0 - 1;
             if remainder and right_val.imm > 1 and power_of_two(right_val.imm) > 0 {
                 var held = reg_val(rd);
                 held.masked = lhs;
@@ -484,29 +538,63 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
             }
         } else {
             let rhs = self.reg_nz(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+            let may_trap = !self.ranges.divisor_nonzero(node.result.name);
+            if self.arch == Arch::Arm64 and may_trap {
+                self.guard_divisor(var mem_r, rhs, right_val.kind == ValKind::Const);
+            }
             var div_op = MOp::UDiv;
             if shape.signed {
                 div_op = MOp::SDiv;
             }
+            var division = blank(div_op);
+            division.rd = if remainder { self.func.new_vreg() } else { rd };
+            division.rn = lhs;
+            division.rm = rhs;
+            if is_x86(self.arch) {
+                division.width = self.ranges.division_width(node.result.name);
+                division.division_may_trap = may_trap;
+                division.division_no_overflow = shape.signed and self.ranges.division_cannot_overflow(node.result.name);
+            }
+            let quotient = division.rd;
+            self.inst(var mem_r, division);
             if remainder {
-                let quotient = self.func.new_vreg();
-                self.op3(var mem_r, div_op, quotient, lhs, rhs);
                 var inst = blank(MOp::MSub);
                 inst.rd = rd;
                 inst.rn = quotient;
                 inst.rm = rhs;
                 inst.ra = lhs;
                 self.inst(var mem_r, inst);
-            } else {
-                self.op3(var mem_r, div_op, rd, lhs, rhs);
             }
             narrow = shape.signed;
         }
     } else if module.names.is(op, "&") and right_val.kind == ValKind::Const and logical_imm_ok(right_val.imm) {
         let lhs = self.reg_nz(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
         self.op_imm(var mem_r, MOp::AndImm, rd, lhs, right_val.imm);
-        narrow = false;
+        var held = reg_val(rd);
+        held.masked = lhs;
+        held.mask = right_val.imm;
+        if module.optimized and right_val.imm == 1 and self.bit_val_reg != reg_none() and
+            left_val.kind == ValKind::Reg and left_val.reg == self.bit_val_reg {
+            self.bit_val_reg = rd;
+        }
+        self.set_val(var mem_r, node.result.name, held);
+        return null;
     } else if module.names.is(op, "&") or module.names.is(op, "|") or module.names.is(op, "^") {
+        if module.optimized and module.names.is(op, "&") and (!is_x86(self.arch) or stdtarget::is_x86_64_v3(self.cpu)) {
+            if self.try_select_and_not(var mem_r, module, node, left, right, rd) {
+                return null;
+            }
+            if is_x86(self.arch) and (shape.size == 8 or (shape.size == 4 and !shape.signed)) and
+                self.try_select_bmi1_bit(var mem_r, module, node, left, right, rd, shape.size) {
+                return null;
+            }
+        }
+        if module.optimized and (module.names.is(op, "|") or module.names.is(op, "^")) and
+            !shape.signed and (shape.size == 4 or shape.size == 8) {
+            if self.try_select_rotate(var mem_r, module, node, left, right, rd, shape, module.names.is(op, "|")) {
+                return null;
+            }
+        }
         let lhs = self.reg_nz(var mem_r, module, left) orelse return self.fail_op(var mem_r, module, node);
         let rhs = self.reg(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
         var logic = MOp::And;
@@ -519,10 +607,7 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
         self.op3(var mem_r, logic, rd, lhs, rhs);
         narrow = false;
     } else if module.names.is(op, "<<") or module.names.is(op, ">>") {
-        if self.select_shift(var mem_r, module, node, rd, shape) |failed| {
-            return move failed;
-        }
-        narrow = module.names.is(op, "<<");
+        return self.select_shift(var mem_r, module, node, rd, shape);
     } else {
         return self.fail_op(var mem_r, module, node);
     }
@@ -532,6 +617,278 @@ fn (var self: Selector) select_binary(var mem_r: mem::Region, module: ir::Module
     }
     self.set_val(var mem_r, node.result.name, reg_val(out));
     return null;
+}
+
+fn (var self: Selector) try_select_and_not(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, left: ir::Value, right: ir::Value, rd: i64) -> bool {
+    if self.def_of(left.name) |ldef| {
+        let lnode = module.instrs.at(ldef.node);
+        if lnode.op == ir::Op::Unary and module.names.is(lnode.operand, "~") and
+            ir::same_name(lnode.result.type_name, node.result.type_name) {
+            if lnode.args.get(0) |inv_src| {
+                if self.reg(var mem_r, module, inv_src) |rn| {
+                    if self.reg(var mem_r, module, right) |rm| {
+                        var inst = blank(MOp::AndNot);
+                        inst.rd = rd;
+                        inst.rn = rn;
+                        inst.rm = rm;
+                        inst.width = 8;
+                        self.inst(var mem_r, inst);
+                        self.set_val(var mem_r, node.result.name, reg_val(rd));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if self.def_of(right.name) |rdef| {
+        let rnode = module.instrs.at(rdef.node);
+        if rnode.op == ir::Op::Unary and module.names.is(rnode.operand, "~") and
+            ir::same_name(rnode.result.type_name, node.result.type_name) {
+            if rnode.args.get(0) |inv_src| {
+                if self.reg(var mem_r, module, inv_src) |rn| {
+                    if self.reg(var mem_r, module, left) |rm| {
+                        var inst = blank(MOp::AndNot);
+                        inst.rd = rd;
+                        inst.rn = rn;
+                        inst.rm = rm;
+                        inst.width = 8;
+                        self.inst(var mem_r, inst);
+                        self.set_val(var mem_r, node.result.name, reg_val(rd));
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) match_bmi1_unary(module: ir::Module, type_name: ir::Name, src: ir::Value, other: ir::Value, width: i64) -> MOp {
+    let def = self.def_of(other.name) orelse return MOp::Trap;
+    let dnode = module.instrs.at(def.node);
+    if !ir::same_name(dnode.result.type_name, type_name) {
+        return MOp::Trap;
+    }
+    if dnode.op == ir::Op::Unary and module.names.is(dnode.operand, "-") {
+        if dnode.args.get(0) |a0| {
+            if ir::same_name(a0.name, src.name) {
+                return MOp::Blsi;
+            }
+        }
+        return MOp::Trap;
+    }
+    if dnode.op != ir::Op::Binary {
+        return MOp::Trap;
+    }
+    let a0 = dnode.args.get(0) orelse return MOp::Trap;
+    let a1 = dnode.args.get(1) orelse return MOp::Trap;
+    let v0 = self.val(a0.name);
+    let v1 = self.val(a1.name);
+    if module.names.is(dnode.operand, "-") {
+        if ir::same_name(a0.name, src.name) and v1.kind == ValKind::Const and v1.imm == 1 {
+            return MOp::Blsr;
+        }
+        if v0.kind == ValKind::Const and v0.imm == 0 and ir::same_name(a1.name, src.name) {
+            return MOp::Blsi;
+        }
+        return MOp::Trap;
+    }
+    if module.names.is(dnode.operand, "+") {
+        let neg1_a = (v1.kind == ValKind::Const and (v1.imm == -1 or (width == 4 and v1.imm == 4294967295)));
+        if ir::same_name(a0.name, src.name) and neg1_a {
+            return MOp::Blsr;
+        }
+        let neg1_b = (v0.kind == ValKind::Const and (v0.imm == -1 or (width == 4 and v0.imm == 4294967295)));
+        if ir::same_name(a1.name, src.name) and neg1_b {
+            return MOp::Blsr;
+        }
+        var inv_candidate = ir::empty_value();
+        var has_inv = false;
+        if v1.kind == ValKind::Const and v1.imm == 1 {
+            inv_candidate = a0;
+            has_inv = true;
+        } else if v0.kind == ValKind::Const and v0.imm == 1 {
+            inv_candidate = a1;
+            has_inv = true;
+        }
+        if has_inv {
+            if self.def_of(inv_candidate.name) |idef| {
+                let inode = module.instrs.at(idef.node);
+                if inode.op == ir::Op::Unary and module.names.is(inode.operand, "~") and
+                    ir::same_name(inode.result.type_name, type_name) {
+                    if inode.args.get(0) |inv_src| {
+                        if ir::same_name(inv_src.name, src.name) {
+                            return MOp::Blsi;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return MOp::Trap;
+}
+
+fn (var self: Selector) try_select_bmi1_bit(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, left: ir::Value, right: ir::Value, rd: i64, width: i64) -> bool {
+    var op = self.match_bmi1_unary(module, node.result.type_name, left, right, width);
+    var src = left;
+    if op == MOp::Trap {
+        op = self.match_bmi1_unary(module, node.result.type_name, right, left, width);
+        src = right;
+    }
+    if op == MOp::Trap {
+        return false;
+    }
+    if self.reg(var mem_r, module, src) |rn| {
+        var inst = blank(op);
+        inst.rd = rd;
+        inst.rn = rn;
+        inst.width = width;
+        self.inst(var mem_r, inst);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return true;
+    }
+    return false;
+}
+
+fn (self: Selector) unwrap_shift_mask(module: ir::Module, value: ir::Value, mask: i64) -> ir::Value {
+    let def = self.def_of(value.name) orelse return ir::empty_value();
+    let dnode = module.instrs.at(def.node);
+    if dnode.op != ir::Op::Binary or !module.names.is(dnode.operand, "&") {
+        return ir::empty_value();
+    }
+    let a = dnode.args.get(0) orelse return ir::empty_value();
+    let b = dnode.args.get(1) orelse return ir::empty_value();
+    let av = self.val(a.name);
+    let bv = self.val(b.name);
+    if bv.kind == ValKind::Const and bv.imm == mask {
+        return a;
+    }
+    if av.kind == ValKind::Const and av.imm == mask {
+        return b;
+    }
+    return ir::empty_value();
+}
+
+fn (self: Selector) is_sub_complement(module: ir::Module, expr: ir::Value, target: ir::Value, bits: i64, allow_zero: bool) -> bool {
+    let def = self.def_of(expr.name) orelse return false;
+    let dnode = module.instrs.at(def.node);
+    if dnode.op == ir::Op::Unary and module.names.is(dnode.operand, "-") and allow_zero {
+        let a = dnode.args.get(0) orelse return false;
+        return ir::same_name(a.name, target.name);
+    }
+    if dnode.op != ir::Op::Binary or !module.names.is(dnode.operand, "-") {
+        return false;
+    }
+    let a = dnode.args.get(0) orelse return false;
+    let b = dnode.args.get(1) orelse return false;
+    if !ir::same_name(b.name, target.name) {
+        return false;
+    }
+    let av = self.val(a.name);
+    if av.kind != ValKind::Const {
+        return false;
+    }
+    return av.imm == bits or (allow_zero and av.imm == 0);
+}
+
+fn (self: Selector) match_var_rotate_count(module: ir::Module, primary: ir::Value, primary_res: ir::Name, other: ir::Value, bits: i64) -> ?ir::Value {
+    let mask = bits - 1;
+    let pm = self.unwrap_shift_mask(module, primary, mask);
+    let om = self.unwrap_shift_mask(module, other, mask);
+    if !ir::is_empty(pm.name) {
+        if self.is_sub_complement(module, other, primary, bits, false) {
+            return primary;
+        }
+        if !ir::is_empty(om.name) {
+            if self.is_sub_complement(module, om, pm, bits, true) or
+                self.is_sub_complement(module, om, primary, bits, true) {
+                return pm;
+            }
+        }
+    }
+    if self.ranges.shift_in_bounds(primary_res, bits) and self.is_sub_complement(module, other, primary, bits, false) {
+        return primary;
+    }
+    return null;
+}
+
+fn (var self: Selector) try_select_rotate(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, left: ir::Value, right: ir::Value, rd: i64, shape: Shape, is_or: bool) -> bool {
+    let ldef = self.def_of(left.name) orelse return false;
+    let rdef = self.def_of(right.name) orelse return false;
+    let lnode = module.instrs.at(ldef.node);
+    let rnode = module.instrs.at(rdef.node);
+    if lnode.op != ir::Op::Binary or rnode.op != ir::Op::Binary {
+        return false;
+    }
+    var shl_instr = ldef;
+    var shr_instr = rdef;
+    if module.names.is(lnode.operand, "<<") and module.names.is(rnode.operand, ">>") {
+        shl_instr = ldef;
+        shr_instr = rdef;
+    } else if module.names.is(lnode.operand, ">>") and module.names.is(rnode.operand, "<<") {
+        shl_instr = rdef;
+        shr_instr = ldef;
+    } else {
+        return false;
+    }
+    let shl_node = module.instrs.at(shl_instr.node);
+    let shr_node = module.instrs.at(shr_instr.node);
+    if !ir::same_name(shl_node.result.type_name, node.result.type_name) or
+        !ir::same_name(shr_node.result.type_name, node.result.type_name) {
+        return false;
+    }
+    let x_l = shl_node.args.get(0) orelse return false;
+    let lc = shl_node.args.get(1) orelse return false;
+    let x_r = shr_node.args.get(0) orelse return false;
+    let rc = shr_node.args.get(1) orelse return false;
+    if !ir::same_name(x_l.name, x_r.name) or !ir::same_name(x_l.type_name, node.result.type_name) {
+        return false;
+    }
+    let bits = shape.size * 8;
+    let lv = self.val(lc.name);
+    let rv = self.val(rc.name);
+    if lv.kind == ValKind::Const and rv.kind == ValKind::Const {
+        if lv.imm > 0 and lv.imm < bits and rv.imm > 0 and rv.imm < bits and lv.imm + rv.imm == bits {
+            let x_reg = self.reg(var mem_r, module, x_l) orelse return false;
+            var inst = blank(MOp::RorImm);
+            inst.rd = rd;
+            inst.rn = x_reg;
+            inst.imm = rv.imm;
+            inst.width = shape.size;
+            self.inst(var mem_r, inst);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
+            return true;
+        }
+        return false;
+    }
+    if !is_or {
+        return false;
+    }
+    if self.match_var_rotate_count(module, lc, shl_node.result.name, rc, bits) |amt| {
+        let x_reg = self.reg(var mem_r, module, x_l) orelse return false;
+        let s_reg = self.reg(var mem_r, module, amt) orelse return false;
+        var inst = blank(MOp::Rol);
+        inst.rd = rd;
+        inst.rn = x_reg;
+        inst.rm = s_reg;
+        inst.width = shape.size;
+        self.inst(var mem_r, inst);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return true;
+    }
+    if self.match_var_rotate_count(module, rc, shr_node.result.name, lc, bits) |amt| {
+        let x_reg = self.reg(var mem_r, module, x_l) orelse return false;
+        let s_reg = self.reg(var mem_r, module, amt) orelse return false;
+        var inst = blank(MOp::Ror);
+        inst.rd = rd;
+        inst.rn = x_reg;
+        inst.rm = s_reg;
+        inst.width = shape.size;
+        self.inst(var mem_r, inst);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return true;
+    }
+    return false;
 }
 
 fn power_of_two(value: i64) -> i64 {
@@ -560,31 +917,46 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
     let right_val = self.val(right.name);
     if right_val.kind == ValKind::Const {
         let amount = right_val.imm;
+        if amount < 0 and self.shapes.of(module, right.type_name).signed {
+            self.mov_imm(var mem_r, rd, 0);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
+            return null;
+        }
         if shift_left {
-            if amount >= bits {
+            if amount < 0 or amount >= bits {
                 self.mov_imm(var mem_r, rd, 0);
             } else {
                 self.op_imm(var mem_r, MOp::LslImm, rd, lhs, amount);
             }
+            let out = self.normalize(var mem_r, rd, shape);
+            self.set_val(var mem_r, node.result.name, reg_val(out));
             return null;
         }
         if left_shape.signed {
             var clamped = amount;
-            if clamped >= bits {
+            if clamped < 0 or clamped >= bits {
                 clamped = 63;
             }
             self.op_imm(var mem_r, MOp::AsrImm, rd, lhs, clamped);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
             return null;
         }
-        if amount >= bits {
+        if amount < 0 or amount >= bits {
             self.mov_imm(var mem_r, rd, 0);
         } else {
             self.op_imm(var mem_r, MOp::LsrImm, rd, lhs, amount);
         }
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
         return null;
     }
     let rhs = self.reg_nz(var mem_r, module, right) orelse return self.fail_op(var mem_r, module, node);
+    let in_bounds = module.optimized and self.ranges.shift_in_bounds(node.result.name, bits);
     if !shift_left and left_shape.signed {
+        if in_bounds {
+            self.op3(var mem_r, MOp::Asr, rd, lhs, rhs);
+            self.set_val(var mem_r, node.result.name, reg_val(rd));
+            return null;
+        }
         self.op_imm(var mem_r, MOp::CmpImm, reg_none(), rhs, bits);
         let limit = self.imm_reg(var mem_r, 63);
         let amount = self.func.new_vreg();
@@ -595,6 +967,23 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
         pick.cond = Cond::Lo;
         self.inst(var mem_r, pick);
         self.op3(var mem_r, MOp::Asr, rd, lhs, amount);
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
+        return null;
+    }
+    if in_bounds {
+        if shift_left {
+            self.op3(var mem_r, MOp::Lsl, rd, lhs, rhs);
+            let out = self.normalize(var mem_r, rd, shape);
+            self.set_val(var mem_r, node.result.name, reg_val(out));
+            return null;
+        }
+        self.op3(var mem_r, MOp::Lsr, rd, lhs, rhs);
+        if module.optimized and is_x86(self.arch) and bits == 64 {
+            self.bit_val_reg = rd;
+            self.bit_base = lhs;
+            self.bit_index = rhs;
+        }
+        self.set_val(var mem_r, node.result.name, reg_val(rd));
         return null;
     }
     let raw = self.func.new_vreg();
@@ -610,6 +999,8 @@ fn (var self: Selector) select_shift(var mem_r: mem::Region, module: ir::Module,
     pick.rm = reg_zr();
     pick.cond = Cond::Lo;
     self.inst(var mem_r, pick);
+    let out = if shift_left { self.normalize(var mem_r, rd, shape) } else { rd };
+    self.set_val(var mem_r, node.result.name, reg_val(out));
     return null;
 }
 
@@ -633,6 +1024,17 @@ fn (var self: Selector) select_unary(var mem_r: mem::Region, module: ir::Module,
     }
     if shape.class != Class::Scalar {
         return self.fail_op(var mem_r, module, node);
+    }
+    let held = self.val(source.name);
+    if held.kind == ValKind::Const {
+        if module.names.is(node.operand, "-") {
+            self.set_val(var mem_r, node.result.name, const_val(normalize_imm(cast<i64>(0 - cast<u64>(held.imm)), shape)));
+            return null;
+        }
+        if module.names.is(node.operand, "~") {
+            self.set_val(var mem_r, node.result.name, const_val(normalize_imm(~held.imm, shape)));
+            return null;
+        }
     }
     let value = self.reg(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let rd = self.func.new_vreg();
@@ -749,6 +1151,20 @@ fn (var self: Selector) branch_on(var mem_r: mem::Region, module: ir::Module, co
     return null;
 }
 
+fn (var self: Selector) guard_divisor(var mem_r: mem::Region, divisor: i64, constant_zero: bool) -> void {
+    if constant_zero {
+        self.inst(var mem_r, blank(MOp::Trap));
+        return;
+    }
+    let fail_block = self.new_cold_block(var mem_r);
+    let cont = self.new_join(var mem_r);
+    self.func.end(self.current, Term::NonZero, Cond::Ne, divisor, cont, fail_block);
+    self.start_block(fail_block);
+    self.inst(var mem_r, blank(MOp::Trap));
+    self.func.end(self.current, Term::Stop, Cond::Eq, reg_none(), -1, -1);
+    self.start_block(cont);
+}
+
 fn (var self: Selector) new_cold_block(var mem_r: mem::Region) -> i64 {
     let block = self.func.add_block(var mem_r);
     self.cold.push(var mem_r, true);
@@ -756,6 +1172,11 @@ fn (var self: Selector) new_cold_block(var mem_r: mem::Region) -> i64 {
 }
 
 fn (var self: Selector) report_failure(var mem_r: mem::Region, entry: []u8, words: array::Array<i64>, line: i64, column: i64) -> void {
+    if self.freestanding {
+        self.inst(var mem_r, blank(MOp::Trap));
+        self.func.end(self.current, Term::Stop, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        return;
+    }
     var all = array::new<i64>(var mem_r);
     var index = 0;
     while words.get(index) |reg| {
@@ -949,6 +1370,137 @@ fn (var self: Selector) select_ref_store(var mem_r: mem::Region, module: ir::Mod
     return null;
 }
 
+fn (var self: Selector) mark_volatile_from(start: i64) -> void {
+    if self.func.blocks.at_mut(self.current) |block| {
+        var index = start;
+        while block.insts.at_mut(index) |inst| {
+            index = index + 1;
+            if inst.op == MOp::Load or inst.op == MOp::Store {
+                inst.volatile = true;
+            }
+        }
+    }
+    return;
+}
+
+fn (self: Selector) current_inst_count() -> i64 {
+    if self.func.blocks.at(self.current) |block| {
+        return block.insts.len();
+    }
+    return 0;
+}
+
+fn (var self: Selector) select_volatile_load(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let start = self.current_inst_count();
+    if self.select_ref_load(var mem_r, module, node, ir::Op::Id) |failed| {
+        return move failed;
+    }
+    self.mark_volatile_from(start);
+    return null;
+}
+
+fn (var self: Selector) select_volatile_store(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let start = self.current_inst_count();
+    if self.select_ref_store(var mem_r, module, node) |failed| {
+        return move failed;
+    }
+    self.mark_volatile_from(start);
+    return null;
+}
+
+fn (var self: Selector) select_aarch64_sys(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if is_x86(self.arch) {
+        return self.fail_op(var mem_r, module, node);
+    }
+    var word = 0;
+    if module.names.is(node.operand, "nop") {
+        word = enc_nop();
+    } else if module.names.is(node.operand, "dsb_sy") {
+        word = enc_dsb_sy();
+    } else if module.names.is(node.operand, "dsb_ish") {
+        word = enc_dsb_ish();
+    } else if module.names.is(node.operand, "isb") {
+        word = enc_isb();
+    } else if module.names.is(node.operand, "wfi") {
+        word = enc_wfi();
+    } else if module.names.is(node.operand, "wfe") {
+        word = enc_wfe();
+    } else if module.names.is(node.operand, "sev") {
+        word = enc_sev();
+    } else if module.names.is(node.operand, "ic_iallu") {
+        word = enc_ic_iallu();
+    } else {
+        return self.fail_op(var mem_r, module, node);
+    }
+    var inst = blank(MOp::Aarch64Sys);
+    inst.imm = word;
+    self.inst(var mem_r, inst);
+    self.set_val(var mem_r, node.result.name, no_val());
+    return null;
+}
+
+fn (var self: Selector) select_aarch64_mrs(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if is_x86(self.arch) {
+        return self.fail_op(var mem_r, module, node);
+    }
+    let imm_text = ir::name_text(module.names, node.immediate);
+    let imm_bytes = imm_text.as_bytes();
+    let code = parse_integer(imm_bytes) orelse return self.fail_op(var mem_r, module, node);
+    let rd = self.func.new_vreg();
+    var inst = blank(MOp::Aarch64Mrs);
+    inst.rd = rd;
+    inst.imm = code;
+    self.inst(var mem_r, inst);
+    self.set_val(var mem_r, node.result.name, reg_val(rd));
+    return null;
+}
+
+fn (var self: Selector) select_aarch64_msr(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if is_x86(self.arch) {
+        return self.fail_op(var mem_r, module, node);
+    }
+    let imm_text = ir::name_text(module.names, node.immediate);
+    let imm_bytes = imm_text.as_bytes();
+    let code = parse_integer(imm_bytes) orelse return self.fail_op(var mem_r, module, node);
+    let value = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
+    let rn = self.reg(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
+    var inst = blank(MOp::Aarch64Msr);
+    inst.rn = rn;
+    inst.imm = code;
+    self.inst(var mem_r, inst);
+    self.set_val(var mem_r, node.result.name, no_val());
+    return null;
+}
+
+fn (var self: Selector) select_aarch64_call(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if is_x86(self.arch) {
+        return self.fail_op(var mem_r, module, node);
+    }
+    var kind = 0;
+    if module.names.is(node.operand, "smc") {
+        kind = 1;
+    } else if module.names.is(node.operand, "br") {
+        kind = 2;
+    } else if !module.names.is(node.operand, "hvc") {
+        return self.fail_op(var mem_r, module, node);
+    }
+    var words = array::new<i64>(var mem_r);
+    for 0..4 |index| {
+        let arg = node.args.get(index) orelse return self.fail_op(var mem_r, module, node);
+        let reg = self.reg(var mem_r, module, arg) orelse return self.fail_op(var mem_r, module, node);
+        words.push(var mem_r, reg);
+    }
+    let count = self.place_words(var mem_r, words);
+    var inst = blank(MOp::Aarch64Call);
+    inst.imm = count;
+    inst.disp = kind;
+    self.inst(var mem_r, inst);
+    let res = self.func.new_vreg();
+    self.mov(var mem_r, res, 0);
+    self.set_val(var mem_r, node.result.name, reg_val(res));
+    return null;
+}
+
 enum FieldKind {
     Addr,
     Ref,
@@ -978,6 +1530,32 @@ fn (var self: Selector) select_field(var mem_r: mem::Region, module: ir::Module,
             return null;
         },
         Value => {
+            let held = self.val(source.name);
+            if is_word(place.shape) and place.shape.size == 8 {
+                if held.kind == ValKind::Pair {
+                    if place.offset == 0 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg));
+                        return null;
+                    }
+                    if place.offset == 8 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg2));
+                        return null;
+                    }
+                } else if held.kind == ValKind::Triple {
+                    if place.offset == 0 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg));
+                        return null;
+                    }
+                    if place.offset == 8 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg2));
+                        return null;
+                    }
+                    if place.offset == 16 {
+                        self.set_val(var mem_r, node.result.name, reg_val(held.reg3));
+                        return null;
+                    }
+                }
+            }
             let base = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
             let loaded = self.load_value(var mem_r, module, place.type_name, base, place.offset, false) orelse return self.fail_op(var mem_r, module, node);
             self.set_val(var mem_r, node.result.name, loaded);
@@ -1258,12 +1836,19 @@ fn is_sret_safe_op(op: ir::Op) -> bool {
         FloatBits => true,
         FloatFromBits => true,
         FloatSqrt => true,
+        FloatAbs => true,
         FloatFloor => true,
         FloatCeil => true,
         FloatTrunc => true,
         FloatFma => true,
         TableGet => true,
         IntPopcount => true,
+        IntCtz => true,
+        IntClz => true,
+        IntBswap => true,
+        IntMulWide => true,
+        IntAddCarry => true,
+        IntSubBorrow => true,
         _ => false,
     };
 }
@@ -1647,6 +2232,17 @@ fn (var self: Selector) select_error_ok(var mem_r: mem::Region, module: ir::Modu
     if shape.class != Class::Aggregate {
         return self.fail_op(var mem_r, module, node);
     }
+    if !self.built_in_place(node.result.name) {
+        if node.args.get(0) |value| {
+            let payload = self.shapes.success(module, node.result.type_name);
+            if shape.size == 16 and error_payload_offset(payload) == 8 and payload.class == Class::Scalar {
+                let reg = self.reg_nz(var mem_r, module, value) orelse return self.fail_op(var mem_r, module, node);
+                let zero = self.imm_reg_nz(var mem_r, 0);
+                self.set_val(var mem_r, node.result.name, pair_val(zero, reg));
+                return null;
+            }
+        }
+    }
     let dest = self.build_dest(var mem_r, module, node.result.name) orelse return self.fail_op(var mem_r, module, node);
     self.store(var mem_r, reg_zr(), dest.base, dest.offset, 8);
     if node.args.get(0) |value| {
@@ -1678,6 +2274,14 @@ fn (var self: Selector) select_error_error(var mem_r: mem::Region, module: ir::M
         return null;
     }
     let code_reg = self.reg(var mem_r, module, code) orelse return self.fail_op(var mem_r, module, node);
+    if !self.built_in_place(node.result.name) {
+        let payload = self.shapes.success(module, node.result.type_name);
+        if shape.size == 16 and error_payload_offset(payload) == 8 and payload.class == Class::Scalar {
+            let zero = self.imm_reg_nz(var mem_r, 0);
+            self.set_val(var mem_r, node.result.name, pair_val(code_reg, zero));
+            return null;
+        }
+    }
     let dest = self.build_dest(var mem_r, module, node.result.name) orelse return self.fail_op(var mem_r, module, node);
     self.zero_bytes_at(var mem_r, dest.base, dest.offset, shape.size);
     self.store(var mem_r, code_reg, dest.base, dest.offset, 8);
@@ -1687,7 +2291,7 @@ fn (var self: Selector) select_error_error(var mem_r: mem::Region, module: ir::M
 
 fn (var self: Selector) error_code_reg(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
     let held = self.val(value.name);
-    if held.kind == ValKind::Reg {
+    if held.kind == ValKind::Reg or held.kind == ValKind::Pair or held.kind == ValKind::Triple {
         return held.reg;
     }
     if held.kind == ValKind::Const {
@@ -1719,8 +2323,22 @@ fn (var self: Selector) select_error_code(var mem_r: mem::Region, module: ir::Mo
 
 fn (var self: Selector) select_error_value(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
     let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
-    let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let payload = self.shapes.success(module, source.type_name);
+    let held = self.val(source.name);
+    if held.kind == ValKind::Pair and (payload.class == Class::Scalar or (payload.class == Class::Float and payload.size == 8)) and error_payload_offset(payload) == 8 {
+        let normalized = self.normalize(var mem_r, held.reg2, payload);
+        self.set_val(var mem_r, node.result.name, reg_val(normalized));
+        return null;
+    }
+    if held.kind == ValKind::Triple and error_payload_offset(payload) == 8 {
+        let payload_text = ir::name_text(module.names, node.result.type_name);
+        let payload_bytes = payload_text.as_bytes();
+        if two_word_int_payload(module, payload_bytes) {
+            self.set_val(var mem_r, node.result.name, pair_val(held.reg2, held.reg3));
+            return null;
+        }
+    }
+    let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     let loaded = self.load_value(var mem_r, module, node.result.type_name, address, error_payload_offset(payload), false) orelse return self.fail_op(var mem_r, module, node);
     self.set_val(var mem_r, node.result.name, loaded);
     return null;
@@ -1749,8 +2367,21 @@ fn (var self: Selector) select_error_try(var mem_r: mem::Region, module: ir::Mod
         return self.fail_op(var mem_r, module, node);
     }
     let coded = self.shapes.is_coded(module, source.type_name);
+    let source_held = self.val(source.name);
+    let payload = self.shapes.success(module, source.type_name);
+    var direct_pair = false;
+    var direct_triple = false;
+    if !coded and error_payload_offset(payload) == 8 {
+        if source_held.kind == ValKind::Pair and (payload.class == Class::Scalar or (payload.class == Class::Float and payload.size == 8)) {
+            direct_pair = true;
+        } else if source_held.kind == ValKind::Triple {
+            let payload_text = ir::name_text(module.names, node.result.type_name);
+            let payload_bytes = payload_text.as_bytes();
+            direct_triple = two_word_int_payload(module, payload_bytes);
+        }
+    }
     var address = reg_none();
-    if !coded {
+    if !coded and !direct_pair and !direct_triple {
         address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
     }
     let code = self.error_code_reg(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
@@ -1759,17 +2390,30 @@ fn (var self: Selector) select_error_try(var mem_r: mem::Region, module: ir::Mod
     self.cold.push(var mem_r, self.cold.get(self.current) orelse false);
     self.func.end(self.current, Term::NonZero, Cond::Ne, code, fail_block, cont);
     self.start_block(fail_block);
-    if self.run_cleanups(var mem_r, module, node) |failed| {
-        return move failed;
+    var fail_code = code;
+    if node.cleanups.len() > 0 {
+        fail_code = self.func.new_vreg();
+        self.mov(var mem_r, fail_code, code);
+        if self.run_cleanups(var mem_r, module, node) |failed| {
+            return move failed;
+        }
     }
-    self.return_error_code(var mem_r, code);
+    self.return_error_code(var mem_r, fail_code);
     self.func.end(self.current, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
     self.start_block(cont);
     if coded {
         self.set_val(var mem_r, node.result.name, no_val());
         return null;
     }
-    let payload = self.shapes.success(module, source.type_name);
+    if direct_pair {
+        let normalized = self.normalize(var mem_r, source_held.reg2, payload);
+        self.set_val(var mem_r, node.result.name, reg_val(normalized));
+        return null;
+    }
+    if direct_triple {
+        self.set_val(var mem_r, node.result.name, pair_val(source_held.reg2, source_held.reg3));
+        return null;
+    }
     let loaded = self.load_value(var mem_r, module, node.result.type_name, address, error_payload_offset(payload), false) orelse return self.fail_op(var mem_r, module, node);
     self.set_val(var mem_r, node.result.name, loaded);
     return null;
@@ -2001,11 +2645,28 @@ fn (var self: Selector) run_cleanups(var mem_r: mem::Region, module: ir::Module,
                 words.push(var mem_r, held.reg);
                 continue;
             }
+            if takes_address and held.kind == ValKind::Pair {
+                let slot = self.func.add_slot(var mem_r, 16, 8);
+                let reg = self.frame_addr(var mem_r, slot, 0);
+                self.store(var mem_r, held.reg, reg, 0, 8);
+                self.store(var mem_r, held.reg2, reg, 8, 8);
+                words.push(var mem_r, reg);
+                continue;
+            }
+            if takes_address and held.kind == ValKind::Triple {
+                let slot = self.func.add_slot(var mem_r, 24, 8);
+                let reg = self.frame_addr(var mem_r, slot, 0);
+                self.store(var mem_r, held.reg, reg, 0, 8);
+                self.store(var mem_r, held.reg2, reg, 8, 8);
+                self.store(var mem_r, held.reg3, reg, 16, 8);
+                words.push(var mem_r, reg);
+                continue;
+            }
             if takes_address {
                 return self.fail(var mem_r, module, "cleanup argument", type_name);
             }
             if agg_words > 0 {
-                if !self.push_agg_param_words(var mem_r, held, agg_words, var words) {
+                if !self.push_agg_param_words(var mem_r, module, held, type_name, agg_words, var words) {
                     return self.fail(var mem_r, module, "cleanup argument", type_name);
                 }
                 continue;
@@ -2035,14 +2696,25 @@ fn (var self: Selector) select_terminator(var mem_r: mem::Region, module: ir::Mo
             if self.edge_copies(var mem_r, module, block_name, term.target) |failed| {
                 return move failed;
             }
-            if self.vector_candidate and self.vectorize_entry(var mem_r, module, block_name, term.target, false) {
-                return null;
+            if self.vector_candidate {
+                if self.vectorize_int_entry(var mem_r, module, block_name, term.target, is_x86(self.arch)) {
+                    return null;
+                }
+                if self.vectorize_entry(var mem_r, module, block_name, term.target, false) {
+                    return null;
+                }
+                if !is_x86(self.arch) and self.vectorize_int_entry(var mem_r, module, block_name, term.target, true) {
+                    return null;
+                }
             }
             self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), target, 0 - 1);
             return null;
         },
         Branch => {
             if self.if_convert(var mem_r, module, block_name, term) {
+                return null;
+            }
+            if self.join_select(var mem_r, module, block_name, term) {
                 return null;
             }
             if self.return_select(var mem_r, module, block_name, term) {
@@ -2076,7 +2748,17 @@ fn (var self: Selector) edge_block(var mem_r: mem::Region, module: ir::Module, f
     if self.edge_copies(var mem_r, module, from, target) |_| {
         return null;
     }
-    if !self.vector_candidate or !self.vectorize_entry(var mem_r, module, from, target, true) {
+    var vectorized = false;
+    if self.vector_candidate {
+        vectorized = self.vectorize_int_entry(var mem_r, module, from, target, is_x86(self.arch));
+        if !vectorized {
+            vectorized = self.vectorize_entry(var mem_r, module, from, target, true);
+        }
+        if !vectorized and !is_x86(self.arch) {
+            vectorized = self.vectorize_int_entry(var mem_r, module, from, target, true);
+        }
+    }
+    if !vectorized {
         self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), block, 0 - 1);
     }
     self.current = saved;
@@ -2156,6 +2838,31 @@ fn (var self: Selector) edge_copies(var mem_r: mem::Region, module: ir::Module, 
         let incoming = find_incoming(phi, from) orelse continue;
         let dst = self.val(phi.result.name);
         let source = self.val(incoming.name);
+        if dst.kind == ValKind::Vector {
+            let vbytes = wide_bytes(self.func.wide_regs, dst.reg);
+            let size = if vbytes == 64 { 64 } else if vbytes == 32 { 32 } else { 16 };
+            let reg = self.vector_reg(var mem_r, module, incoming, size) orelse
+                return self.fail(var mem_r, module, "phi value", incoming.type_name);
+            self.func.copies.push(var mem_r, Copy { dst: dst.reg, src: reg, imm: 0, src_imm: false });
+            continue;
+        }
+        if dst.kind == ValKind::VectorPair {
+            let part = if wide_bytes(self.func.wide_regs, dst.reg) == 32 { 32 } else { 16 };
+            let pair = self.vector_pair(var mem_r, module, incoming, part) orelse
+                return self.fail(var mem_r, module, "phi value", incoming.type_name);
+            self.func.copies.push(var mem_r, Copy { dst: dst.reg, src: pair.lo, imm: 0, src_imm: false });
+            self.func.copies.push(var mem_r, Copy { dst: dst.reg2, src: pair.hi, imm: 0, src_imm: false });
+            continue;
+        }
+        if dst.kind == ValKind::VectorQuad {
+            let quad = self.vector_quad(var mem_r, module, incoming) orelse
+                return self.fail(var mem_r, module, "phi value", incoming.type_name);
+            self.func.copies.push(var mem_r, Copy { dst: dst.reg, src: quad.q0, imm: 0, src_imm: false });
+            self.func.copies.push(var mem_r, Copy { dst: dst.reg2, src: quad.q1, imm: 0, src_imm: false });
+            self.func.copies.push(var mem_r, Copy { dst: dst.reg3, src: quad.q2, imm: 0, src_imm: false });
+            self.func.copies.push(var mem_r, Copy { dst: dst.reg4, src: quad.q3, imm: 0, src_imm: false });
+            continue;
+        }
         if dst.kind == ValKind::Reg {
             if source.kind == ValKind::Const {
                 if self.arch == Arch::Arm64 and arm64_immediate_words(source.imm) > 1 {
@@ -2214,21 +2921,31 @@ fn (var self: Selector) select_return(var mem_r: mem::Region, module: ir::Module
         self.mov(var mem_r, 1, regs.reg2);
     } else if self.ret.class == Class::Aggregate {
         if ir::same_name(value.type_name, self.ret_type) {
-            let address = self.addr(var mem_r, module, value) orelse return self.fail(var mem_r, module, "return value", value.type_name);
-            if self.func.ret_words > 0 {
-                var regs = array::new<i64>(var mem_r);
-                for 0..self.func.ret_words |word| {
-                    let value_reg = self.func.new_vreg();
-                    self.load(var mem_r, value_reg, address, word * 8, 8, false);
-                    regs.push(var mem_r, value_reg);
+            let held = self.val(value.name);
+            if self.func.ret_words == 2 and held.kind == ValKind::Pair {
+                self.mov(var mem_r, 0, held.reg);
+                self.mov(var mem_r, 1, held.reg2);
+            } else if self.func.ret_words == 3 and held.kind == ValKind::Triple {
+                self.mov(var mem_r, 0, held.reg);
+                self.mov(var mem_r, 1, held.reg2);
+                self.mov(var mem_r, 2, held.reg3);
+            } else {
+                let address = self.addr(var mem_r, module, value) orelse return self.fail(var mem_r, module, "return value", value.type_name);
+                if self.func.ret_words > 0 {
+                    var regs = array::new<i64>(var mem_r);
+                    for 0..self.func.ret_words |word| {
+                        let value_reg = self.func.new_vreg();
+                        self.load(var mem_r, value_reg, address, word * 8, 8, false);
+                        regs.push(var mem_r, value_reg);
+                    }
+                    for 0..self.func.ret_words |word| {
+                        self.mov(var mem_r, word, regs.get_or_panic(word));
+                    }
+                } else if address != self.sret {
+                    let sret_arg_3 = self.sret;
+                    let ret_size_arg_4 = self.ret.size;
+                    self.copy_bytes(var mem_r, sret_arg_3, address, ret_size_arg_4);
                 }
-                for 0..self.func.ret_words |word| {
-                    self.mov(var mem_r, word, regs.get_or_panic(word));
-                }
-            } else if address != self.sret {
-                let sret_arg_3 = self.sret;
-                let ret_size_arg_4 = self.ret.size;
-                self.copy_bytes(var mem_r, sret_arg_3, address, ret_size_arg_4);
             }
         } else {
             let value_text = ir::name_text(module.names, value.type_name);
@@ -2362,6 +3079,23 @@ fn (self: Selector) instrs_cost(module: ir::Module, node: ir::BlockNode) -> i64 
                 cost = cost + 1;
             },
             Unary => {
+                cost = cost + 1;
+            },
+            IntPopcount => {
+                if module.names.is(instr_node.result.type_name, "u32") or
+                    module.names.is(instr_node.result.type_name, "u64") {
+                    cost = cost + 1;
+                } else {
+                    return 0 - 1;
+                }
+            },
+            IntCtz => {
+                cost = cost + 1;
+            },
+            IntClz => {
+                cost = cost + 1;
+            },
+            IntBswap => {
                 cost = cost + 1;
             },
             Binary => {
@@ -2635,6 +3369,9 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
     if join < 0 or join == taken and side_taken >= 0 or join == other and side_other >= 0 {
         return false;
     }
+    if module.optimized and self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
+        return false;
+    }
     let join_block = self.ir_blocks.get(join) orelse return false;
     let join_node = module.blocks.at(join_block.node);
     var index = 0;
@@ -2833,11 +3570,375 @@ fn (var self: Selector) if_convert(var mem_r: mem::Region, module: ir::Module, b
     return true;
 }
 
-fn (var self: Selector) return_select(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
-    if is_x86(self.arch) or self.is_main or is_slice(module, self.ret_type) {
+fn is_ir_mem_load(op: ir::Op) -> bool {
+    return match op {
+        SliceIndex => true,
+        ArrayGetOrPanic => true,
+        ArrayGet => true,
+        RefLoad => true,
+        VolatileLoad => true,
+        TableGet => true,
+        UnionLoad => true,
+        _ => false,
+    };
+}
+
+fn names_contain(list: array::Array<ir::Name>, target: ir::Name) -> bool {
+    var i = 0;
+    while list.get(i) |item| {
+        i = i + 1;
+        if ir::same_name(item, target) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) value_reaches_any(var mem_r: mem::Region, module: ir::Module, start: ir::Name, targets: array::Array<ir::Name>) -> bool {
+    var queue = array::new<ir::Name>(var mem_r);
+    queue.push(var mem_r, start);
+    var head = 0;
+    while head < 32 {
+        let cur = queue.get(head) orelse return false;
+        head = head + 1;
+        if names_contain(targets, cur) {
+            return true;
+        }
+        let def = self.def_of(cur) orelse continue;
+        let dnode = module.instrs.at(def.node);
+        if dnode.op == ir::Op::Phi {
+            continue;
+        }
+        var ai = 0;
+        while dnode.args.get(ai) |arg| {
+            ai = ai + 1;
+            if !ir::is_empty(arg.name) and !names_contain(queue, arg.name) {
+                queue.push(var mem_r, arg.name);
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) is_load_address_recurrence(var mem_r: mem::Region, module: ir::Module, join: i64, cond_value: ir::Value) -> bool {
+    let join_block = self.ir_blocks.get(join) orelse return false;
+    let join_node = module.blocks.at(join_block.node);
+    var join_phis = array::new<ir::Name>(var mem_r);
+    var ii = 0;
+    while join_node.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let phi = module.instrs.at(instr.node);
+        if phi.op != ir::Op::Phi {
+            break;
+        }
+        join_phis.push(var mem_r, phi.result.name);
+    }
+    if join_phis.len() == 0 {
         return false;
     }
-    if self.ret.class != Class::Scalar and self.ret.class != Class::Float {
+    var cur = join;
+    var hops = 0;
+    var header = 0 - 1;
+    while hops < 3 {
+        let blk = self.ir_blocks.get(cur) orelse break;
+        let bnode = module.blocks.at(blk.node);
+        if bnode.terminator.op != ir::TermOp::Jump {
+            break;
+        }
+        let next = self.block(bnode.terminator.target);
+        if next < 0 or next == join {
+            break;
+        }
+        let nblk = self.ir_blocks.get(next) orelse break;
+        let nnode = module.blocks.at(nblk.node);
+        if nnode.instrs.get(0) |first| {
+            if module.instrs.at(first.node).op == ir::Op::Phi {
+                header = next;
+                break;
+            }
+        }
+        cur = next;
+        hops = hops + 1;
+    }
+    if header < 0 {
+        return false;
+    }
+    let hblk = self.ir_blocks.get(header) orelse return false;
+    let hnode = module.blocks.at(hblk.node);
+    var loop_phis = array::new<ir::Name>(var mem_r);
+    ii = 0;
+    while hnode.instrs.get(ii) |instr| {
+        ii = ii + 1;
+        let phi = module.instrs.at(instr.node);
+        if phi.op != ir::Op::Phi {
+            break;
+        }
+        var inc_i = 0;
+        while phi.incoming.get(inc_i) |inc| {
+            inc_i = inc_i + 1;
+            if names_contain(join_phis, inc.value.name) {
+                loop_phis.push(var mem_r, phi.result.name);
+                break;
+            }
+        }
+    }
+    if loop_phis.len() == 0 {
+        return false;
+    }
+    var queue = array::new<ir::Name>(var mem_r);
+    queue.push(var mem_r, cond_value.name);
+    var head = 0;
+    while head < 32 {
+        let name = queue.get(head) orelse return false;
+        head = head + 1;
+        let def = self.def_of(name) orelse continue;
+        let dnode = module.instrs.at(def.node);
+        if dnode.op == ir::Op::Phi {
+            continue;
+        }
+        if is_ir_mem_load(dnode.op) {
+            var ai = 0;
+            while dnode.args.get(ai) |arg| {
+                ai = ai + 1;
+                if !ir::is_empty(arg.name) and self.value_reaches_any(var mem_r, module, arg.name, loop_phis) {
+                    return true;
+                }
+            }
+            continue;
+        }
+        var ai = 0;
+        while dnode.args.get(ai) |arg| {
+            ai = ai + 1;
+            if !ir::is_empty(arg.name) and !names_contain(queue, arg.name) {
+                queue.push(var mem_r, arg.name);
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: Selector) block_has_phi(module: ir::Module, mir: i64) -> bool {
+    let ir_block = self.ir_blocks.get(mir) orelse return false;
+    let node = module.blocks.at(ir_block.node);
+    let first = node.instrs.get(0) orelse return false;
+    return module.instrs.at(first.node).op == ir::Op::Phi;
+}
+
+fn (self: Selector) find_dag_join(module: ir::Module, root: i64, start: i64) -> i64 {
+    var cur = start;
+    var hops = 0;
+    while cur >= 0 and hops < 8 {
+        if cur == root {
+            return 0 - 1;
+        }
+        if self.block_has_phi(module, cur) {
+            return cur;
+        }
+        let ir_block = self.ir_blocks.get(cur) orelse return 0 - 1;
+        let term = module.blocks.at(ir_block.node).terminator;
+        match term.op {
+            Jump => {
+                cur = self.block(term.target);
+            },
+            Branch => {
+                cur = self.block(term.target);
+            },
+            _ => return 0 - 1,
+        }
+        hops = hops + 1;
+    }
+    return 0 - 1;
+}
+
+fn index_of_i64(list: array::Array<i64>, value: i64) -> i64 {
+    var i = 0;
+    while list.get(i) |item| {
+        if item == value {
+            return i;
+        }
+        i = i + 1;
+    }
+    return 0 - 1;
+}
+
+fn (self: Selector) dag_check(var mem_r: mem::Region, module: ir::Module, root: i64, join: i64, cur: i64, pred_name: ir::Name, phi: ir::InstrNode, depth: i64, var visited: array::Array<i64>, var in_edges: array::Array<i64>, var cost: i64) -> bool {
+    if cur == join {
+        if find_incoming(phi, pred_name) |_| {
+            return true;
+        }
+        return false;
+    }
+    if cur < 0 or cur == root {
+        return false;
+    }
+    let existing = index_of_i64(visited, cur);
+    if existing >= 0 {
+        in_edges[existing] = in_edges.get_or_panic(existing) + 1;
+        return true;
+    }
+    if visited.len() >= 10 or self.block_has_phi(module, cur) {
+        return false;
+    }
+    let ir_block = self.ir_blocks.get(cur) orelse return false;
+    let node = module.blocks.at(ir_block.node);
+    let own = self.instrs_cost(module, node);
+    if own < 0 or cost + own > 12 {
+        return false;
+    }
+    cost = cost + own;
+    visited.push(var mem_r, cur);
+    in_edges.push(var mem_r, 1);
+    let term = node.terminator;
+    match term.op {
+        Jump => {
+            return self.dag_check(var mem_r, module, root, join, self.block(term.target), node.name, phi, depth, var visited, var in_edges, var cost);
+        },
+        Branch => {
+            if depth >= 3 or cost + 1 > 12 {
+                return false;
+            }
+            cost = cost + 1;
+            let t = self.block(term.target);
+            let e = self.block(term.else_target);
+            if t == e {
+                return false;
+            }
+            if !self.dag_check(var mem_r, module, root, join, t, node.name, phi, depth + 1, var visited, var in_edges, var cost) {
+                return false;
+            }
+            return self.dag_check(var mem_r, module, root, join, e, node.name, phi, depth + 1, var visited, var in_edges, var cost);
+        },
+        _ => return false,
+    }
+}
+
+fn (var self: Selector) dag_eval(var mem_r: mem::Region, module: ir::Module, join: i64, cur: i64, pred_name: ir::Name, phi: ir::InstrNode, visited: array::Array<i64>, var emitted: array::Array<bool>) -> ?i64 {
+    if cur == join {
+        let incoming = find_incoming(phi, pred_name) orelse return null;
+        return self.reg(var mem_r, module, incoming);
+    }
+    let idx = index_of_i64(visited, cur);
+    if idx < 0 {
+        return null;
+    }
+    if !emitted.get_or_panic(idx) {
+        emitted[idx] = true;
+        if !self.select_side(var mem_r, module, cur) {
+            return null;
+        }
+    }
+    let ir_block = self.ir_blocks.get(cur) orelse return null;
+    let node = module.blocks.at(ir_block.node);
+    let term = node.terminator;
+    match term.op {
+        Jump => {
+            return self.dag_eval(var mem_r, module, join, self.block(term.target), node.name, phi, visited, var emitted);
+        },
+        Branch => {
+            let a = self.dag_eval(var mem_r, module, join, self.block(term.target), node.name, phi, visited, var emitted) orelse return null;
+            let b = self.dag_eval(var mem_r, module, join, self.block(term.else_target), node.name, phi, visited, var emitted) orelse return null;
+            if a == b {
+                return a;
+            }
+            return self.pick_on(var mem_r, module, term.cond, a, b);
+        },
+        _ => return null,
+    }
+}
+
+fn (var self: Selector) join_select(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
+    if !module.optimized {
+        return false;
+    }
+    let root = self.block(block_name);
+    let taken = self.block(term.target);
+    let other = self.block(term.else_target);
+    if root < 0 or taken < 0 or other < 0 or taken == other {
+        return false;
+    }
+    let join = self.find_dag_join(module, root, taken);
+    if join < 0 or join == root {
+        return false;
+    }
+    let join_block = self.ir_blocks.get(join) orelse return false;
+    let join_node = module.blocks.at(join_block.node);
+    let first = join_node.instrs.get(0) orelse return false;
+    let phi = module.instrs.at(first.node);
+    if phi.op != ir::Op::Phi {
+        return false;
+    }
+    if join_node.instrs.get(1) |second| {
+        if module.instrs.at(second.node).op == ir::Op::Phi {
+            return false;
+        }
+    }
+    let phi_val = self.val(phi.result.name);
+    if phi_val.kind != ValKind::Reg {
+        return false;
+    }
+    if self.shapes.of(module, phi.result.type_name).class != Class::Scalar {
+        return false;
+    }
+    let cond_held = self.val(term.cond.name);
+    if cond_held.kind != ValKind::Flags and cond_held.kind != ValKind::Reg {
+        return false;
+    }
+    if self.is_load_address_recurrence(var mem_r, module, join, term.cond) {
+        return false;
+    }
+    var visited = array::new<i64>(var mem_r);
+    var in_edges = array::new<i64>(var mem_r);
+    var cost = 1;
+    if !self.dag_check(var mem_r, module, root, join, taken, block_name, phi, 0, var visited, var in_edges, var cost) {
+        return false;
+    }
+    if !self.dag_check(var mem_r, module, root, join, other, block_name, phi, 0, var visited, var in_edges, var cost) {
+        return false;
+    }
+    if visited.len() == 0 {
+        return false;
+    }
+    var vi = 0;
+    while visited.get(vi) |bid| {
+        if in_edges.get_or_panic(vi) != self.preds.get_or_panic(bid) {
+            return false;
+        }
+        vi = vi + 1;
+    }
+    var emitted = array::new<bool>(var mem_r);
+    for 0..visited.len() |_i| {
+        emitted.push(var mem_r, false);
+    }
+    let a = self.dag_eval(var mem_r, module, join, taken, block_name, phi, visited, var emitted) orelse return false;
+    let b = self.dag_eval(var mem_r, module, join, other, block_name, phi, visited, var emitted) orelse return false;
+    var picked = a;
+    if a != b {
+        picked = self.pick_on(var mem_r, module, term.cond, a, b) orelse return false;
+    }
+    let start = self.func.copies.len();
+    self.func.copies.push(var mem_r, Copy { dst: phi_val.reg, src: picked, imm: 0, src_imm: false });
+    var copy = blank(MOp::ParCopy);
+    copy.slot = start;
+    copy.imm = 1;
+    self.inst(var mem_r, copy);
+    self.func.end(self.current, Term::Jump, Cond::Eq, reg_none(), join, 0 - 1);
+    vi = 0;
+    while visited.get(vi) |bid| {
+        vi = vi + 1;
+        self.absorbed[bid] = true;
+    }
+    return true;
+}
+
+fn (var self: Selector) return_select(var mem_r: mem::Region, module: ir::Module, block_name: ir::Name, term: ir::Terminator) -> bool {
+    if self.is_main or is_slice(module, self.ret_type) {
+        return false;
+    }
+    if is_x86(self.arch) {
+        if !module.optimized or self.ret.class != Class::Scalar {
+            return false;
+        }
+    } else if self.ret.class != Class::Scalar and self.ret.class != Class::Float {
         return false;
     }
     let root = self.block(block_name);

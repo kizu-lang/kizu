@@ -1,0 +1,732 @@
+import json
+import os
+from pathlib import Path
+import platform
+import select
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+
+def exercise_file_times(invoke, root):
+    fixture = root / "timestamped"
+    fixture.write_bytes(b"before")
+    os.utime(fixture, ns=(-1_765_432_000, -1_234_567_800))
+    program = root / "file_times.kizu"
+    program.write_text(
+        'import std;\n'
+        'fn millis(time: ?std::time::UnixTime) -> i64 {\n'
+        '    let present = time orelse return 0;\n'
+        '    return present.as_millis();\n'
+        '}\n'
+        'fn main() -> std::fs::Error!void {\n'
+        '    let io = std::io::blocking();\n'
+        '    let initial = try std::fs::file_times(io, "timestamped");\n'
+        '    print(millis(initial.accessed));\n'
+        '    print(millis(initial.modified));\n'
+        '    try std::fs::write_file(io, "timestamped", "after");\n'
+        '    let current = try std::fs::file_times(io, "timestamped");\n'
+        '    print(millis(current.modified) > millis(initial.modified));\n'
+        '    if initial.created |created| {\n'
+        '        print(created.as_millis() > 0 and created.as_millis() == millis(current.created));\n'
+        '    } else {\n'
+        '        print(current.created == null);\n'
+        '    }\n'
+        '    return;\n'
+        '}\n', encoding="utf-8",
+    )
+    failed = invoke("build", "--target", "wasm32-browser", program,
+                    error="target wasm32-browser does not support std::fs")
+    assert "target wasm32-browser does not support std::fs::" not in failed.stderr
+    invoke("run", program, expected="-1766\n-1235\ntrue\ntrue")
+
+    if os.name != "nt":
+        link = root / "timestamp-link"
+        link.symlink_to(fixture.name)
+        os.utime(link, ns=(1_234_567_890_000_000_000, 1_234_567_890_000_000_000),
+                 follow_symlinks=False)
+        program.write_text(
+            'import std;\n'
+            'fn main() -> std::fs::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    let link = try std::fs::symlink_times(io, "timestamp-link");\n'
+            '    let target = try std::fs::file_times(io, "timestamp-link");\n'
+            '    let info = try std::fs::symlink_metadata(io, "timestamp-link");\n'
+            '    let modified = link.modified orelse return std::fs::Error::OperationFailed;\n'
+            '    let followed = target.modified orelse return std::fs::Error::OperationFailed;\n'
+            '    let detail = info.times.modified orelse return std::fs::Error::OperationFailed;\n'
+            '    print(modified.as_millis());\n'
+            '    print(followed.after(modified));\n'
+            '    print(detail.equals(modified));\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        invoke("run", program, expected="1234567890000\ntrue\ntrue")
+
+
+def exercise_hostname_targets(invoke, root):
+    program = root / "hostname.kizu"
+    for call in (
+        "let name = try std::process::hostname(io, var r);",
+        "let allocator = std::mem::page_allocator();\n"
+        "        let name = try std::process::hostname_alloc(io, allocator);\n"
+        "        defer name.deinit(allocator);",
+    ):
+        program.write_text(
+            'import std;\n'
+            'fn main() -> std::process::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    region r(std::mem::page_backing()) {\n'
+            f'        {call}\n'
+            '        print(name.as_bytes());\n'
+            '    }\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, program,
+                   error=f"target {target} does not support std::process::hostname")
+
+
+def exercise_current_dir_and_sleep_targets(invoke, root):
+    program = root / "current_dir.kizu"
+    for call in (
+        "let here = try std::process::current_dir(io, var r);",
+        "let allocator = std::mem::page_allocator();\n"
+        "        let here = try std::process::current_dir_alloc(io, allocator);\n"
+        "        defer here.deinit(allocator);",
+    ):
+        program.write_text(
+            'import std;\n'
+            'fn main() -> std::process::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    region r(std::mem::page_backing()) {\n'
+            f'        {call}\n'
+            '        print(here.as_bytes());\n'
+            '    }\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, program,
+                   error=f"target {target} does not support std::process::current_dir")
+    sleeper = root / "sleep.kizu"
+    sleeper.write_text(
+        'import std;\n'
+        'fn main() {\n'
+        '    std::time::sleep(std::io::blocking(), std::time::millis(1));\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("build", "--target", "wasm32-browser", sleeper,
+           error="target wasm32-browser does not support std::time::sleep")
+    invoke("build", "--target", "wasm32-wasi", "-o", root / "sleep.wat", sleeper)
+    assert '"poll_oneoff"' in (root / "sleep.wat").read_text()
+
+
+def exercise_shutdown_wakeup(invoke, root):
+    source = Path(__file__).resolve().parent / "fixtures" / "shutdown_wakeup.kizu"
+    binary = root / ("shutdown-wakeup.exe" if os.name == "nt" else "shutdown-wakeup")
+    invoke("build", "--target", "native", "-o", binary, source)
+    if os.name == "nt":
+        return
+    child = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    pending = b""
+
+    def next_line(signum, budget):
+        nonlocal pending
+        deadline = time.monotonic() + budget
+        while b"\n" not in pending:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"no wakeup within {budget}s after {pending!r}"
+            if signum is not None:
+                child.send_signal(signum)
+            ready, _, _ = select.select([child.stdout], [], [], min(0.1, remaining))
+            if ready:
+                chunk = os.read(child.stdout.fileno(), 4096)
+                assert chunk, f"rc={child.wait(timeout=5)} stderr={child.stderr.read()!r}"
+                pending += chunk
+        line, _, pending = pending.partition(b"\n")
+        return line.decode()
+
+    try:
+        assert next_line(None, 30) == "poller"
+        for expected, signum in (
+            ("accept", signal.SIGTERM),
+            ("server", signal.SIGINT),
+            ("sleep", signal.SIGTERM),
+            ("done", signal.SIGINT),
+        ):
+            assert next_line(signum, 3) == expected, expected
+        child.wait(timeout=10)
+        assert child.returncode == 0, f"rc={child.returncode} stderr={child.stderr.read()!r}"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def exercise_stdio_write_errors(invoke, root):
+    source = Path(__file__).resolve().parent / "fixtures" / "stdio_write_errors.kizu"
+    program = root / ("stdio-errors.exe" if os.name == "nt" else "stdio-errors")
+    invoke("build", "--target", "native", "-o", program, source)
+
+    normal = subprocess.run([program], capture_output=True, timeout=10)
+    assert (normal.returncode, normal.stdout, normal.stderr) == (
+        0, b"small" + bytes(16384), b"stderr",
+    )
+
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        broken = subprocess.run([program], stdout=write_end, stderr=write_end, timeout=10)
+        assert broken.returncode == 10, broken
+    finally:
+        os.close(write_end)
+
+    with source.open("rb") as read_only:
+        failed = subprocess.run([program], stdout=read_only, stderr=read_only, timeout=10)
+        assert failed.returncode == 11, failed
+
+
+def exercise_temp_dir_and_shutdown(invoke, root):
+    temp_program = root / "temp_dir.kizu"
+    for call in (
+        "let dir = try std::fs::temp_dir(io, var r);",
+        "let allocator = std::mem::page_allocator();\n"
+        "        let dir = try std::fs::temp_dir_alloc(io, allocator);\n"
+        "        defer dir.deinit(allocator);",
+    ):
+        temp_program.write_text(
+            'import std;\n'
+            'fn main() -> std::fs::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    region r(std::mem::page_backing()) {\n'
+            f'        {call}\n'
+            '        print(dir.as_bytes());\n'
+            '    }\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, temp_program,
+                   error=f"target {target} does not support std::fs::temp_dir")
+
+    if os.name != "nt":
+        temp_bin = root / "temp-dir-check"
+        invoke("build", "--target", "native", "-o", temp_bin, temp_program)
+        custom_env = dict(os.environ)
+        custom_env["TMPDIR"] = "/custom/kizu-tmp"
+        got = subprocess.run([temp_bin], env=custom_env, text=True, capture_output=True, timeout=10, check=True)
+        assert got.stdout.strip() == "/custom/kizu-tmp", got.stdout
+        empty_env = dict(os.environ)
+        empty_env["TMPDIR"] = ""
+        fallback = subprocess.run([temp_bin], env=empty_env, text=True, capture_output=True, timeout=10, check=True)
+        assert fallback.stdout.strip() == "/tmp", fallback.stdout
+
+    shutdown_diag = root / "shutdown_diag.kizu"
+    for call, capability in (
+        ("try std::process::install_shutdown_handler(io);", "std::process::install_shutdown_handler"),
+        ("print(std::process::shutdown_requested(io));", "std::process::shutdown_requested"),
+        ("std::process::clear_shutdown_request(io);", "std::process::clear_shutdown_request"),
+    ):
+        shutdown_diag.write_text(
+            'import std;\n'
+            'fn main() -> std::process::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            f'    {call}\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, shutdown_diag,
+                   error=f"target {target} does not support {capability}")
+
+    source = Path(__file__).resolve().parent / "fixtures" / "shutdown_signal.kizu"
+    binary = root / ("shutdown-signal.exe" if os.name == "nt" else "shutdown-signal")
+    invoke("build", "--target", "native", "-o", binary, source)
+    if os.name == "nt":
+        checked = subprocess.run(
+            [binary, "--check-install"], text=True, capture_output=True, timeout=10, check=True,
+        )
+        assert checked.stdout.strip() == "installed", checked.stdout
+        return
+
+    child = subprocess.Popen(
+        [binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        child.send_signal(signal.SIGTERM)
+        assert child.stdout.readline().strip() == "sigterm"
+        assert child.stdout.readline().strip() == "cleared"
+        child.send_signal(signal.SIGINT)
+        assert child.stdout.readline().strip() == "sigint"
+        _, stderr = child.communicate(timeout=10)
+        assert child.returncode == 0, f"rc={child.returncode} stderr={stderr}"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def elf_functions(image):
+    shoff, = struct.unpack_from("<Q", image, 0x28)
+    shentsize, shnum = struct.unpack_from("<HH", image, 0x3A)
+    sections = [struct.unpack_from("<IIQQQQIIQQ", image, shoff + index * shentsize) for index in range(shnum)]
+    symtab = next(section for section in sections if section[1] == 2)
+    strtab = sections[symtab[6]]
+    found = {}
+    for offset in range(symtab[4], symtab[4] + symtab[5], 24):
+        name_at, info, _, shndx, value, size = struct.unpack_from("<IBBHQQ", image, offset)
+        if info & 0x0F == 2:
+            start = strtab[4] + name_at
+            text = sections[shndx][4] + value
+            found[image[start:image.index(b"\0", start)]] = image[text:text + size]
+    return found
+
+
+def evex_512_count(code):
+    return sum(
+        1 for index in range(len(code) - 3)
+        if code[index] == 0x62 and code[index + 1] & 0x0C == 0 and code[index + 1] & 0x03
+        and code[index + 2] & 0x04 and code[index + 3] & 0x60 == 0x40
+    )
+
+
+def exercise_cpu_feature_select(invoke, root):
+    program = root / "cpu_select.kizu"
+    program.write_text(
+        'import std::simd;\n'
+        'fn scale(var data: []f64, factor: f64) -> void {\n'
+        '    comptime if std::target::has_avx512() {\n'
+        '        let v = simd::load_f64x8(data, 0);\n'
+        '        simd::store_f64x8(var data, 0, simd::fma_f64x8(v, simd::splat_f64x8(factor), v));\n'
+        '    } else {\n'
+        '        let v = simd::load_f64x4(data, 0);\n'
+        '        simd::store_f64x4(var data, 0, simd::fma_f64x4(v, simd::splat_f64x4(factor), v));\n'
+        '    }\n'
+        '}\n'
+        'fn main() {\n'
+        '    var buffer = [8]f64{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };\n'
+        '    scale(var buffer.as_mut_slice(), 2.0);\n'
+        '    comptime if std::target::has_avx2() and !std::target::has_avx512() { print("avx2"); }\n'
+        '    comptime if std::target::has_avx512() { print("avx512"); }\n'
+        '    print(buffer[0]);\n'
+        '}\n', encoding="utf-8",
+    )
+    for cpu, wide in (("baseline", False), ("x86-64-v3", False), ("x86-64-v4", True)):
+        for opt in ((), ("--opt",)):
+            output = root / f"cpu_select-{cpu}.o"
+            invoke("build", "--target", "native", "--triple", "x86_64-unknown-linux-gnu", "--cpu", cpu,
+                   *opt, "--emit", "unit-obj", "-o", output, program)
+            image = output.read_bytes()
+            functions = elf_functions(image)
+            assert b"main" in functions, (cpu, opt, sorted(functions))
+            if not opt:
+                assert (b"f64x8" in image) == wide, (cpu, sorted(functions))
+                assert (b"f64x4" in image) != wide, (cpu, sorted(functions))
+            evex = [name for name, code in functions.items() if evex_512_count(code)]
+            assert bool(evex) == wide, (cpu, opt, evex)
+    invoke("build", "--target", "wasm32-wasi", "--cpu", "x86-64-v4", program,
+           error="--cpu x86-64-v4 requires an x86_64 target")
+    invoke("check", "--target", "wasm32-wasi", "--cpu", "x86-64-v3", program,
+           error="--cpu x86-64-v3 requires an x86_64 target")
+    host_x86 = platform.machine().lower() in {"x86_64", "amd64"}
+    invoke("run", program, expected="3.0")
+    invoke("check", "--cpu", "baseline", program)
+    if host_x86:
+        invoke("check", "--cpu", "x86-64-v4", program)
+    else:
+        invoke("check", "--cpu", "x86-64-v4", program, error="--cpu x86-64-v4 requires an x86_64 target")
+
+
+def parse_elf64_exec(image):
+    assert image[:4] == b"\x7fELF", image[:4]
+    ei_class, ei_data = image[4], image[5]
+    assert (ei_class, ei_data) == (2, 1), (ei_class, ei_data)
+    e_type, e_machine, _, e_entry, e_phoff, e_shoff = struct.unpack_from("<HHIQQQ", image, 16)
+    e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx = struct.unpack_from("<HHHHH", image, 54)
+    phdrs = [
+        struct.unpack_from("<IIQQQQQQ", image, e_phoff + i * e_phentsize)
+        for i in range(e_phnum)
+    ]
+    shdrs = [
+        struct.unpack_from("<IIQQQQIIQQ", image, e_shoff + i * e_shentsize)
+        for i in range(e_shnum)
+    ]
+    shstr = shdrs[e_shstrndx]
+    sections = {}
+    for sh in shdrs:
+        start = shstr[4] + sh[0]
+        name = image[start:image.index(b"\0", start)]
+        sections[name] = sh
+    symtab = sections[b".symtab"]
+    strtab = shdrs[symtab[6]]
+    symbols = {}
+    for off in range(symtab[4], symtab[4] + symtab[5], 24):
+        name_at, info, _, shndx, value, size = struct.unpack_from("<IBBHQQ", image, off)
+        if name_at == 0:
+            continue
+        start = strtab[4] + name_at
+        name = image[start:image.index(b"\0", start)]
+        symbols[name] = (value, size, shndx, info)
+    return {
+        "type": e_type,
+        "machine": e_machine,
+        "entry": e_entry,
+        "phdrs": phdrs,
+        "sections": sections,
+        "symbols": symbols,
+    }
+
+
+def exercise_aarch64_freestanding(invoke, root):
+    kernel = root / "hello_kernel.kizu"
+    kernel.write_text(
+        'import std::aarch64;\n'
+        'import std::mem;\n'
+        'const UART0_DR: usize = 0x09000000;\n'
+        'const PSCI_SYSTEM_OFF: u64 = 0x84000008;\n'
+        'fn uart_puts(bytes: []u8) {\n'
+        '    for 0..mem::len(bytes) |i| {\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, bytes[i]);\n'
+        '    }\n'
+        '}\n'
+        'fn main() {\n'
+        '    comptime if !std::target::is_freestanding() or !std::target::is_arm64() or std::target::is_native() {\n'
+        '        let wrong_target: i64 = "expected aarch64-freestanding";\n'
+        '    }\n'
+        '    let el = unsafe aarch64::mrs(aarch64::SysReg::CurrentEl);\n'
+        '    unsafe aarch64::mmio_write_u32(UART0_DR + 0x24, cast<u32>(el & 0xFF));\n'
+        '    unsafe aarch64::mmio_write_u32(UART0_DR + 0x24, 1);\n'
+        '    let msg = "hello\\n";\n'
+        '    var pad = [1]u8{};\n'
+        '    pad[0] = 1;\n'
+        '    var buf = [24]u8{};\n'
+        '    for 0..mem::len(msg) |i| { buf[i] = msg[i]; }\n'
+        '    var copy = buf;\n'
+        '    let view = copy.as_bytes();\n'
+        '    uart_puts(view[0..mem::len(msg)]);\n'
+        '    let _ = pad[0];\n'
+        '    aarch64::dsb_sy();\n'
+        '    aarch64::isb();\n'
+        '    aarch64::nop();\n'
+        '    let _ = unsafe aarch64::hvc(PSCI_SYSTEM_OFF, 0, 0, 0);\n'
+        '    while true { aarch64::wfi(); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    invoke("check", "--target", "aarch64-freestanding", kernel)
+
+    out_elf = root / "hello_kernel.elf"
+    invoke("build", "--target", "aarch64-freestanding", "--opt", "-o", out_elf, kernel)
+    image = out_elf.read_bytes()
+    elf = parse_elf64_exec(image)
+    assert elf["type"] == 2 and elf["machine"] == 183, (elf["type"], elf["machine"])
+    assert elf["entry"] == 0x40080000, hex(elf["entry"])
+    assert len(elf["phdrs"]) == 2, elf["phdrs"]
+    rx_phdr, rw_phdr = elf["phdrs"]
+    assert (rx_phdr[0], rx_phdr[1], rx_phdr[3], rx_phdr[4]) == (1, 5, 0x40080000, 0x40080000), rx_phdr
+    assert (rw_phdr[0], rw_phdr[1]) == (1, 6) and rw_phdr[6] >= 65536, rw_phdr
+    assert elf["symbols"][b"_start"][0] == 0x40080000
+    assert elf["symbols"][b"__stack_top"][0] % 16 == 0
+    assert elf["symbols"][b"__stack_top"][0] - elf["symbols"][b"__bss_start"][0] >= 65536
+    assert b"hello\n" in image
+
+    text_sh = elf["sections"][b".text"]
+    text_bytes = image[text_sh[4]:text_sh[4] + text_sh[5]]
+    insns = [struct.unpack_from("<I", text_bytes, off)[0] for off in range(0, len(text_bytes), 4)]
+    assert 0xD5033F9F in insns
+    assert 0xD5033FDF in insns
+    assert 0xD4000002 in insns
+    assert 0xD503207F in insns
+    assert any((w & 0xFFFFFFE0) == 0xD5384240 for w in insns)
+    str_w_count = sum(1 for w in insns if (w & 0xFFC00000) == 0xB9000000)
+    assert str_w_count >= 2, str_w_count
+
+    qemu = shutil.which("qemu-system-aarch64")
+    if qemu:
+        ran = subprocess.run(
+            [qemu, "-M", "virt", "-cpu", "cortex-a57", "-nographic", "-kernel", str(out_elf)],
+            capture_output=True, timeout=15,
+        )
+        assert ran.returncode == 0 and ran.stdout == b"hello\n", (ran.returncode, ran.stdout, ran.stderr)
+
+    custom = root / "custom_entry.kizu"
+    custom.write_text(
+        'import std::aarch64;\n'
+        'fn kmain() {\n'
+        '    let v = unsafe aarch64::mrs_raw<49152>();\n'
+        '    unsafe aarch64::msr_raw<49664>(v);\n'
+        '    let _ = unsafe aarch64::smc(0x84000008, 0, 0, 0);\n'
+        '    aarch64::ic_iallu();\n'
+        '    if v == 1 { unsafe aarch64::jump(0x40080000, 0x40000000); }\n'
+        '    while true { aarch64::wfe(); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    custom_elf = root / "custom.elf"
+    invoke(
+        "build", "--target", "aarch64-freestanding",
+        "--load-addr", "0x80000000", "--entry", "kmain",
+        "-o", custom_elf, custom,
+    )
+    c_img = custom_elf.read_bytes()
+    c_elf = parse_elf64_exec(c_img)
+    assert c_elf["entry"] == 0x80000000, hex(c_elf["entry"])
+    c_text_sh = c_elf["sections"][b".text"]
+    c_text = c_img[c_text_sh[4]:c_text_sh[4] + c_text_sh[5]]
+    c_insns = [struct.unpack_from("<I", c_text, off)[0] for off in range(0, len(c_text), 4)]
+    assert 0xD4000003 in c_insns
+    assert 0xD503205F in c_insns
+    assert 0xD508751F in c_insns
+    assert 0xD61F0020 in c_insns
+    bl_off = 15 * 4
+    bl_word = struct.unpack_from("<I", c_text, bl_off)[0]
+    assert (bl_word >> 26) == 0b100101, hex(bl_word)
+    imm26 = bl_word & 0x03FFFFFF
+    if imm26 & 0x02000000:
+        imm26 -= 0x04000000
+    bl_target = 0x80000000 + bl_off + imm26 * 4
+    assert bl_target == c_elf["symbols"][b"kz_kmain"][0], (hex(bl_target), hex(c_elf["symbols"][b"kz_kmain"][0]))
+
+    invoke("build", "--target", "aarch64-freestanding", kernel)
+    default_elf = root / "target" / "aarch64-freestanding" / "hello_kernel.elf"
+    assert default_elf.is_file()
+
+    invoke("build", "--target", "aarch64-freestanding", "--load-addr", "nothex", kernel,
+           error="--load-addr expects a 64-bit hex address")
+    invoke("build", "--target", "aarch64-freestanding", "--load-addr", "0x40080001", kernel,
+           error="16-byte aligned")
+    invoke("build", "--target", "aarch64-freestanding", "--entry", "nonexistent", kernel,
+           error="not found")
+
+    exc_kernel = root / "exc_kernel.kizu"
+    exc_kernel.write_text(
+        'import std::aarch64;\n'
+        'const UART0_DR: usize = 0x09000000;\n'
+        'const PSCI_SYSTEM_OFF: u64 = 0x84000008;\n'
+        'pub fn aarch64_exception_handler(kind: u64, esr: u64, elr: u64, far: u64) {\n'
+        '    let _ = esr;\n'
+        '    let _ = elr;\n'
+        '    if kind == 0 and far == 1 {\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, 0x4F);\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, 0x4B);\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, 0x0A);\n'
+        '    }\n'
+        '    let _ = unsafe aarch64::hvc(PSCI_SYSTEM_OFF, 0, 0, 0);\n'
+        '    while true { aarch64::wfi(); }\n'
+        '}\n'
+        'fn main() {\n'
+        '    unsafe aarch64::irq_enable();\n'
+        '    let _ = unsafe aarch64::mmio_read_u64(1);\n'
+        '    while true { aarch64::wfi(); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    exc_elf = root / "exc_kernel.elf"
+    invoke("build", "--target", "aarch64-freestanding", "--opt", "-o", exc_elf, exc_kernel)
+    exc_parsed = parse_elf64_exec(exc_elf.read_bytes())
+    assert exc_parsed["symbols"][b"__aarch64_vectors"][0] % 2048 == 0
+    if qemu:
+        ran_exc = subprocess.run(
+            [qemu, "-M", "virt", "-cpu", "cortex-a57", "-nographic", "-kernel", str(exc_elf)],
+            capture_output=True, timeout=15,
+        )
+        assert ran_exc.returncode == 0 and ran_exc.stdout == b"OK\n", (ran_exc.returncode, ran_exc.stdout, ran_exc.stderr)
+
+    hosted = root / "hosted_in_freestanding.kizu"
+    hosted.write_text('fn main() { print("nope"); }\n', encoding="utf-8")
+    invoke("build", "--target", "aarch64-freestanding", hosted, error="undefined symbol")
+
+
+def exercise(kizu, root):
+    def invoke(*args, expected=None, error=None):
+        result = subprocess.run(
+            [str(kizu), *map(str, args)], cwd=root, text=True,
+            capture_output=True, timeout=30,
+        )
+        detail = f"{args!r}\nstdout: {result.stdout}\nstderr: {result.stderr}"
+        if error is not None:
+            assert result.returncode != 0 and error in result.stderr, detail
+        else:
+            assert result.returncode == 0, detail
+        if expected is not None:
+            assert result.stdout.strip() == expected, detail
+        return result
+
+    commands = (
+        "parse", "check", "run", "test", "init", "fetch", "lsp", "fmt",
+        "lint", "ir", "build", "cache", "import-c-header", "version",
+    )
+    for flag in ("--help", "-h"):
+        assert "usage: kizu" in invoke(flag).stderr
+        for command in commands:
+            assert f"usage: kizu {command}" in invoke(command, flag).stderr
+            assert not list(root.iterdir()), (command, flag, list(root.iterdir()))
+
+    check_help = invoke("check", "--help").stderr
+    assert all(phrase in check_help for phrase in (
+        "syntax", "types", "ownership", "borrowing", "target scalar widths",
+        "32-bit usize/isize", "kizu build checks target capability availability",
+        "after reachability pruning",
+    )), check_help
+
+    src = root / "src"
+    src.mkdir()
+    main = src / "main.kizu"
+    host_arm64 = platform.machine().lower() in {"aarch64", "arm64"}
+    main.write_text(
+        'fn main() {\n'
+        '    comptime if std::target::is_arm64() { print("arm64"); }\n'
+        '    comptime if std::target::is_x86_64() { print("x86_64"); }\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("run", "--opt", main, expected="arm64" if host_arm64 else "x86_64")
+    invoke("build", "--target", "native", "--emit", "made-up", main, error="invalid native --emit")
+    invoke("build", "--target", "wasm32-wasi", "--emit", "made-up", main, error="invalid wasm emit")
+    invoke("build", "--target", "metal", "--emit", "wasm", main, error="invalid GPU --emit")
+    invoke("build", "--target", "spirv", "--emit", "msl", main, error="invalid GPU --emit")
+    for target in ("native", "wasm32-browser", "wasm32-wasi"):
+        invoke("build", "--target", target, "--opt", "--opt", main, error="duplicate --opt")
+    windows = ("build", "--target", "native", "--triple", "x86_64-w64-windows-gnu", "--emit", "unit-obj",
+               "-o", root / "windows.o")
+    invoke(*windows, "--stack-size", "0", main, error="invalid --stack-size value: 0 (expected a positive byte count)")
+    invoke(*windows, "--stack-size", "8M", main, error="invalid --stack-size value: 8M")
+    invoke(*windows, "--subsystem", "gui", main, error="subsystem `gui` is not one of console, windows")
+    invoke(*windows, "--link-obj", error="missing value after --link-obj")
+    invoke(*windows, "--subsystem", "windows", "--stack-size", "16777216", "--link-obj", root / "app.res", main)
+    linux = ("build", "--target", "native", "--triple", "x86_64-unknown-linux-gnu", "--emit", "unit-obj",
+             "-o", root / "linux.o")
+    invoke(*linux, "--subsystem", "windows", main, error="a PE subsystem needs a Windows target")
+    invoke(*linux, "--stack-size", "4096", main, error="a stack size needs a Windows target")
+    invoke(*linux, "--link-obj", root / "app.res", main, error="needs a Windows target")
+    for output in (root / "windows.o", root / "linux.o"):
+        output.unlink(missing_ok=True)
+
+    header = root / "api.h"
+    header.write_text("int add(int left, int right);\n", encoding="utf-8")
+    invoke("import-c-header", header)
+    invoke("import-c-header", header, "junk", error="import-c-header takes one file")
+
+    privacy = root / "std_privacy.kizu"
+    private_uses = (
+        ("import std;", "fn hidden(x: std::http::Phase) {}", "std::http::Phase"),
+        ("import std::http;", "fn hidden(x: http::Phase) {}", "http::Phase"),
+        ("import std::http;", "fn main() { print(http::Phase::Ready == http::Phase::Ready); }", "http::Phase"),
+        ("import std;", "fn main() { print(std::http::Phase::Ready == std::http::Phase::Ready); }", "std::http::Phase"),
+        ("import std::http::h3; import std::mem;",
+         "fn main() { print(mem::size_of<h3::ClientExchange>()); }", "h3::ClientExchange"),
+    )
+    for imports, source, private_type in private_uses:
+        privacy.write_text(f"{imports}\n{source}\n", encoding="utf-8")
+        invoke("check", privacy, error=f"type `{private_type}` is private")
+    privacy.write_text(
+        "import std; import std::http; import std::mem;\n"
+        "fn version() -> std::http::Version { return http::Version::Http11; }\n"
+        "fn main() { print(mem::size_of<http::Headers>()); }\n",
+        encoding="utf-8",
+    )
+    invoke("check", privacy)
+
+    browser_export = 'export "browser" fn add(a: i32, b: i32) -> i32 { return a + b; }\n'
+    for target, source, formats in (
+        ("wasm32-browser", browser_export, ("wat", "wasm", "esm")),
+        ("wasm32-wasi", "fn library() -> i32 { return 1; }\n", ("wat", "wasm")),
+    ):
+        library = root / "library.kizu"
+        library.write_text(source, encoding="utf-8")
+        invoke("check", "--target", target, library)
+        for fmt in formats:
+            output = root / f"missing-main-{fmt}"
+            failed = invoke("build", "--target", target, "--emit", fmt, "-o", output, library,
+                            error="executable requires a `main` function")
+            assert "invalid generated module" not in failed.stderr and not output.exists()
+
+    browser = root / "browser.kizu"
+    browser.write_text("fn main() {}\n" + browser_export, encoding="utf-8")
+    for fmt in ("wat", "wasm", "esm"):
+        output = root / f"browser.{fmt}"
+        invoke("build", "--target", "wasm32-browser", "--emit", fmt, "-o", output, browser)
+        if fmt == "wat":
+            assert output.stat().st_size > 0
+            continue
+        binary = output / "app.wasm" if fmt == "esm" else output
+        subprocess.run(
+            ["node", "-e",
+             "const bytes = require('node:fs').readFileSync(process.argv[1]);"
+             "const module = new WebAssembly.Module(bytes);"
+             "const { add, kizu_start } = new WebAssembly.Instance(module, { kizu: { write() {} } }).exports;"
+             "require('node:assert/strict').equal(kizu_start(), 0);"
+             "require('node:assert/strict').equal(add(2, 3), 5);",
+             str(binary)],
+            check=True, cwd=root, timeout=30,
+        )
+
+    exercise_file_times(invoke, root)
+    exercise_hostname_targets(invoke, root)
+    exercise_stdio_write_errors(invoke, root)
+    exercise_temp_dir_and_shutdown(invoke, root)
+    exercise_current_dir_and_sleep_targets(invoke, root)
+    exercise_shutdown_wakeup(invoke, root)
+    exercise_cpu_feature_select(invoke, root)
+    exercise_aarch64_freestanding(invoke, root)
+
+    invoke("fmt", src, "--write")
+    invoke("fmt", "--check", src)
+    invoke("fmt", src, "--check")
+    invoke("lint", "--fix", src)
+    invoke("lint", src, "--fix")
+
+    suffix = ".exe" if os.name == "nt" else ""
+    default = root / "target" / "native" / f"main{suffix}"
+    invoke("build", "--target", "native", "-g", "--opt", main)
+    assert default.is_file()
+    metadata = json.loads(Path(f"{default}.kizu-build.json").read_text())
+    assert metadata["optimization_mode"] == "opt" and metadata["debug_info"] is True
+
+    width = root / "width.kizu"
+    width.write_text("fn main() { let value: usize = 4294967296; print(value); }\n", encoding="utf-8")
+    invoke("check", width)
+    invoke("check", "--target", "wasm32-wasi", width, error="4294967296")
+
+    tests = root / "selected.kizu"
+    tests.write_text(
+        'test "run selected 日本" { print("selected"); }\n'
+        'test "skip this" { print("skipped test ran"); }\n', encoding="utf-8",
+    )
+    invoke("test", "--opt", tests, expected="selected\nskipped test ran\ntest: ok")
+    invoke("test", "--opt", "--filter", "selected 日本", tests,
+           expected="test: 1 matched, 1 filtered out\nselected\ntest: ok")
+    invoke("test", "--filter", "missing", tests,
+           expected="test: 0 matched, 2 filtered out", error="no tests matched the filter")
+    argv_program = root / "argv.kizu"
+    argv_body = (
+        '    for 0..process::arg_count() |index| {\n'
+        '        print(try process::arg(index));\n'
+        '    }\n'
+    )
+    argv_program.write_text(
+        'import std::process;\nfn main() -> process::Error!void {\n' + argv_body + '    return;\n}\n',
+        encoding="utf-8",
+    )
+    child_args = [*(f"a{index}" for index in range(1, 11)), "", "two words", 'a"b', "-h", "--help", "end"]
+    expected_args = "\n".join(child_args)
+    invoke("run", argv_program, "--", *child_args, expected=expected_args)
+    invoke("run", argv_program, "--", *child_args, expected=expected_args)
+
+    argv_tests = root / "argv_tests.kizu"
+    argv_tests.write_text('import std::process;\ntest "forward arguments" {\n' + argv_body + '    return;\n}\n', encoding="utf-8")
+    invoke("test", argv_tests, "--", *child_args, expected=expected_args + "\ntest: ok")
+    print("CLI: ok")
+
+
+if __name__ == "__main__":
+    kizu = Path(sys.argv[1]).resolve()
+    os.environ.setdefault("KIZU_LIB_DIR", str(Path("lib/kizu").resolve()))
+    with tempfile.TemporaryDirectory(prefix="kizu-cli-") as temp:
+        exercise(kizu, Path(temp))

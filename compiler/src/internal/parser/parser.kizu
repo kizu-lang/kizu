@@ -44,7 +44,7 @@ fn append_i64(var r: mem::Region, var out: string::String, value: i64) -> void {
     var n = value;
     if n < 0 {
         out.append_byte(var r, '-');
-        if n == -9223372036854775807 - 1 {
+        if (n == i64::MIN) {
             out.append_bytes(var r, "9223372036854775808");
             return;
         }
@@ -161,11 +161,11 @@ fn (self: Parser) errors(
     return move out;
 }
 
-fn (self: Parser) diagnostics_len() -> i64 {
+pub fn (self: Parser) diagnostics_len() -> i64 {
     return self.diagnostics_store.len();
 }
 
-fn (self: Parser) diagnostic(index: i64) -> ?&diagnostic::Diagnostic {
+pub fn (self: Parser) diagnostic(index: i64) -> ?&diagnostic::Diagnostic {
     return self.diagnostics_store.at(index);
 }
 
@@ -323,11 +323,107 @@ fn (self: Parser) current_doc_text(var r: mem::Region, var tree: ast::Ast) -> as
     return tree.add_empty_text(var r);
 }
 
-fn (self: Parser) retain_current_literal(var r: mem::Region, var tree: ast::Ast) -> ast::Text {
-    if self.tokens.at(self.position) |cur| {
+fn (var self: Parser) retain_current_literal(var r: mem::Region, var tree: ast::Ast) -> ast::Text {
+    let cur = self.current_token();
+    if cur.kind == token::Kind::CString or
+        (cur.kind == token::Kind::String and
+        !(cur.start == cur.end and cur.extra >= 0 and self.quoted_literal_is_raw(cur))) {
+        return self.retain_quoted_literal(var r, var tree, cur);
+    }
+    return self.retain_literal_ref(var r, var tree, cur);
+}
+
+fn (self: Parser) quoted_literal_is_raw(cur: lexer::StreamLexeme) -> bool {
+    let start = cast<i64>(cur.start);
+    if start >= self.scanner.input_len() {
+        return false;
+    }
+    let bytes = self.scanner.slice(start, start + 1);
+    return bytes[0] == '\\';
+}
+
+fn (var self: Parser) retain_quoted_literal(
+    var r: mem::Region, var tree: ast::Ast, cur: lexer::StreamLexeme
+) -> ast::Text {
+    let end = cast<i64>(cur.end);
+    let is_cstring = cur.kind == token::Kind::CString;
+    if end >= self.scanner.input_len() or self.scanner.slice(end, end + 1)[0] != '"' {
+        if is_cstring and end < self.scanner.input_len() {
+            self.error_text(var r, "C string literal cannot contain a NUL byte");
+        } else {
+            self.error_text(var r, "unterminated string literal");
+        }
+        return tree.add_empty_text(var r);
+    }
+    let raw = self.token_bytes(cur);
+    let length = mem::len(raw);
+    var index = 0;
+    while index < length and raw[index] != '\\' {
+        index = index + 1;
+    }
+    if index == length {
         return self.retain_literal_ref(var r, var tree, cur);
     }
-    return self.retain_literal(var r, var tree, self.current_token());
+    var decoded = string::from_bytes(var r, raw[0..index]);
+    while index < length {
+        let byte = raw[index];
+        index = index + 1;
+        if byte != '\\' {
+            decoded.append_byte(var r, byte);
+            continue;
+        }
+        if index == length {
+            self.error_text(var r, "incomplete string escape");
+            return tree.add_empty_text(var r);
+        }
+        let escape = raw[index];
+        index = index + 1;
+        var value: u8 = 0;
+        if escape == 'x' {
+            if index + 1 >= length {
+                self.error_text(var r, "string hex escape requires two hexadecimal digits");
+                return tree.add_empty_text(var r);
+            }
+            let hi = digit_value(raw[index]) orelse
+                return self.invalid_quoted_literal(var r, var tree, "string hex escape requires two hexadecimal digits");
+            let lo = digit_value(raw[index + 1]) orelse
+                return self.invalid_quoted_literal(var r, var tree, "string hex escape requires two hexadecimal digits");
+            value = cast<u8>(hi * 16 + lo);
+            index = index + 2;
+        } else {
+            value = standard_escape(escape) orelse
+                return self.invalid_quoted_literal(var r, var tree, "unknown escape sequence in string literal");
+        }
+        if is_cstring and value == 0 {
+            self.error_text(var r, "C string literal cannot contain a NUL byte");
+            return tree.add_empty_text(var r);
+        }
+        decoded.append_byte(var r, value);
+    }
+    return tree.add_text(var r, move decoded);
+}
+
+fn (var self: Parser) invalid_quoted_literal(var r: mem::Region, var tree: ast::Ast, message: []u8) -> ast::Text {
+    self.error_text(var r, message);
+    return tree.add_empty_text(var r);
+}
+
+fn standard_escape(escape: u8) -> ?u8 {
+    match escape {
+        'n' => return '\n',
+        'r' => return '\r',
+        't' => return '\t',
+        '\\' => return '\\',
+        '"' => return '"',
+        '\'' => return '\'',
+        '0' => return 0,
+        _ => return null,
+    }
+}
+
+fn (self: Parser) starts_type_decl() -> bool {
+    return self.peek_kind() == token::Kind::Ident and
+        self.token_literal_equal(self.current_token(), "type");
 }
 
 fn (self: Parser) starts_error_set_decl() -> bool {
@@ -444,6 +540,11 @@ fn (var self: Parser) parse_top_level_decl_with_doc(
     move docs: string::String
 ) -> ast::Declaration {
     let kind = self.current_kind();
+    if kind == token::Kind::Ident and self.token_literal_equal(self.current_token(), "const") {
+        let doc = tree.add_text(var r, move docs);
+        let abi = tree.add_empty_text(var r);
+        return self.parse_const_decl(var r, var tree, true, doc, abi);
+    }
     if kind == token::Kind::Function {
         return self.parse_function_decl_with_doc(var r, var tree, move docs, true);
     }
@@ -466,6 +567,10 @@ fn (var self: Parser) parse_top_level_decl_with_doc(
     }
     if kind == token::Kind::Union {
         return self.parse_union_decl_with_doc(var r, var tree, move docs, true);
+    }
+    if kind == token::Kind::Ident and self.starts_type_decl() {
+        let doc = tree.add_text(var r, move docs);
+        return self.parse_type_decl(var r, var tree, doc, true);
     }
     if kind == token::Kind::Ident and self.starts_error_set_decl() {
         return self.parse_error_set_decl_with_doc(var r, var tree, move docs, true);
@@ -553,6 +658,10 @@ fn (var self: Parser) parse_ident_led_decl(
     if self.token_literal_equal(self.current_token(), "test") {
         return self.parse_test_decl(var r, var tree);
     }
+    if self.starts_type_decl() {
+        let doc = self.current_doc_text(var r, var tree);
+        return self.parse_type_decl(var r, var tree, doc, false);
+    }
     if self.starts_error_set_decl() {
         return self.parse_error_set_decl(var r, var tree);
     }
@@ -562,19 +671,168 @@ fn (var self: Parser) parse_ident_led_decl(
     }
     if self.token_literal_equal(self.current_token(), "const") and
         self.peek_kind() == token::Kind::Ident {
-        return self.parse_const_decl(var r, var tree);
+        let doc = tree.add_empty_text(var r);
+        let abi = tree.add_empty_text(var r);
+        return self.parse_const_decl(var r, var tree, false, doc, abi);
     }
     self.error_expected_declaration(var r);
     return null;
 }
 
-fn (var self: Parser) parse_const_decl(
+fn (var self: Parser) parse_type_decl(
     var r: mem::Region,
-    var tree: ast::Ast
+    var tree: ast::Ast,
+    doc: ast::Text,
+    public: bool
 ) -> ast::Declaration {
+    let first = token_span_at(self);
     self.next_token(var r);
+    let name = self.retain_current_literal(var r, var tree);
+    if !self.expect_peek(var r, token::Kind::Assign) {
+        return tree.add_recovered_declaration(var r, token_span_at(self));
+    }
+    self.next_token(var r);
+    let base = self.parse_type_name(var r, var tree) orelse
+        return tree.add_recovered_declaration(var r, token_span_at(self));
+    var constraints = array::new<ast::ConstraintAtom>(var r);
+    var predicate: ?ast::Expression = null;
+    if self.peek_kind() == token::Kind::Ident and self.token_literal_equal(self.peek_token(), "where") {
+        self.next_token(var r);
+        self.next_token(var r);
+        if self.current_kind() == token::Kind::Ident and
+            self.peek_kind() != token::Kind::Range and self.peek_kind() != token::Kind::RangeInclusive {
+            let leading = self.parse_constraint_name(var r, var tree);
+            if self.peek_kind() == token::Kind::Range or self.peek_kind() == token::Kind::RangeInclusive {
+                let atom = self.parse_constraint_interval(var r, var tree, leading) orelse
+                    return tree.add_recovered_declaration(var r, token_span_at(self));
+                constraints.push(var r, atom);
+            } else {
+                predicate = leading;
+            }
+        } else {
+            let atom = self.parse_constraint_atom(var r, var tree) orelse
+                return tree.add_recovered_declaration(var r, token_span_at(self));
+            constraints.push(var r, atom);
+        }
+        if constraints.len() > 0 {
+            while self.peek_kind() == token::Kind::Or {
+                self.next_token(var r);
+                self.next_token(var r);
+                let atom = self.parse_constraint_atom(var r, var tree) orelse
+                    return tree.add_recovered_declaration(var r, token_span_at(self));
+                constraints.push(var r, atom);
+            }
+            if self.peek_kind() == token::Kind::And {
+                self.next_token(var r);
+                if !self.expect_peek(var r, token::Kind::Ident) {
+                    return tree.add_recovered_declaration(var r, token_span_at(self));
+                }
+                predicate = self.parse_constraint_name(var r, var tree);
+            }
+        }
+    }
+    if !self.expect_peek(var r, token::Kind::Semicolon) {
+        return tree.add_recovered_declaration(var r, token_span_at(self));
+    }
+    return tree.add_declaration(var r, ast::DeclarationNode::Type(ast::TypeDecl {
+        name: name,
+        doc: doc,
+        base: base,
+        constraints: move constraints,
+        predicate: predicate,
+        public: public,
+        span: span_through(first, token_span_at(self))
+    }));
+}
+
+fn (var self: Parser) parse_constraint_name(var r: mem::Region, var tree: ast::Ast) -> ast::Expression {
     let span = token_span_at(self);
     let name = self.retain_current_literal(var r, var tree);
+    var value = tree.add_ident_expression(var r, name, span);
+    while self.peek_kind() == token::Kind::DoubleColon {
+        self.next_token(var r);
+        value = self.parse_field_expr(var r, var tree, value, true);
+    }
+    return value;
+}
+
+fn (var self: Parser) parse_constraint_atom(
+    var r: mem::Region,
+    var tree: ast::Ast
+) -> ?ast::ConstraintAtom {
+    if self.current_kind() == token::Kind::NotEq {
+        self.next_token(var r);
+        return ast::ConstraintAtom::Except(self.parse_constraint_bound(var r, var tree));
+    }
+    if self.current_kind() == token::Kind::Pipe {
+        self.error_token(var r, "expected an interval or named predicate, got ", self.current_token());
+        return null;
+    }
+    var lower: ?ast::Expression = null;
+    if self.current_kind() != token::Kind::Range and self.current_kind() != token::Kind::RangeInclusive {
+        lower = self.parse_constraint_bound(var r, var tree);
+    }
+    return self.parse_constraint_interval(var r, var tree, lower);
+}
+
+fn (var self: Parser) parse_constraint_interval(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    lower: ?ast::Expression
+) -> ?ast::ConstraintAtom {
+    var has_lower = false;
+    if lower |_| {
+        has_lower = true;
+        if self.peek_kind() != token::Kind::Range and self.peek_kind() != token::Kind::RangeInclusive {
+            self.error_token(var r, "expected .. or ..=, got ", self.peek_token());
+            return null;
+        }
+        self.next_token(var r);
+    }
+    let inclusive = self.current_kind() == token::Kind::RangeInclusive;
+    var upper: ?ast::Expression = null;
+    if inclusive or !has_lower or
+        (self.peek_kind() != token::Kind::Or and self.peek_kind() != token::Kind::And and
+        self.peek_kind() != token::Kind::Semicolon) {
+        self.next_token(var r);
+        upper = self.parse_constraint_bound(var r, var tree);
+    }
+    return ast::ConstraintAtom::Interval(ast::IntervalAtom {
+        lower: lower,
+        upper: upper,
+        inclusive: inclusive
+    });
+}
+
+fn (var self: Parser) parse_constraint_bound(var r: mem::Region, var tree: ast::Ast) -> ast::Expression {
+    let power = if self.current_kind() == token::Kind::LParen {
+        precedence(token::Kind::And)
+    } else {
+        precedence(token::Kind::LParen)
+    };
+    return self.parse_expression(var r, var tree, power);
+}
+
+fn (var self: Parser) parse_const_decl(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    public: bool,
+    doc: ast::Text,
+    export_abi: ast::Text
+) -> ast::Declaration {
+    if !self.expect_peek(var r, token::Kind::Ident) {
+        return tree.add_recovered_declaration(var r, token_span_at(self));
+    }
+    let span = token_span_at(self);
+    let name = self.retain_current_literal(var r, var tree);
+    var declared: ?typ::Type = null;
+    if self.peek_kind() == token::Kind::Colon {
+        self.next_token(var r);
+        self.next_token(var r);
+        let parsed = self.parse_type_name(var r, var tree) orelse
+            return tree.add_recovered_declaration(var r, token_span_at(self));
+        declared = parsed;
+    }
     if !self.expect_peek(var r, token::Kind::Assign) {
         return tree.add_recovered_declaration(var r, token_span_at(self));
     }
@@ -584,7 +842,12 @@ fn (var self: Parser) parse_const_decl(
     return tree.add_declaration(var r, ast::DeclarationNode::Const(ast::ConstDecl {
         name: name,
         value: value,
-        span: span
+        span: span,
+        declared: declared,
+        public: public,
+        doc: doc,
+        internal: false,
+        export_abi: export_abi
     }));
 }
 
@@ -1077,12 +1340,19 @@ fn (var self: Parser) parse_export_decl_with_doc(
     move docs: string::String,
     public: bool
 ) -> ast::Declaration {
-    var function = self.function_stub(var r, var tree, public, move docs);
     if !self.expect_peek(var r, token::Kind::String) {
         return tree.add_recovered_declaration(var r, token_span_at(self));
     }
+    let abi = self.retain_current_literal(var r, var tree);
+    if self.peek_kind() == token::Kind::Ident and self.token_literal_equal(self.peek_token(), "const") {
+        self.require_abi_name(var r, "parse error: export const needs an ABI name: `c`");
+        self.next_token(var r);
+        let doc = tree.add_text(var r, move docs);
+        return self.parse_const_decl(var r, var tree, public, doc, abi);
+    }
     self.require_abi_name(var r, "parse error: export fn needs an ABI name: `c` or `browser`");
-    function.signature.export_abi = self.retain_current_literal(var r, var tree);
+    var function = self.function_stub(var r, var tree, public, move docs);
+    function.signature.export_abi = abi;
     if !self.token_literal_is(self.current_token(), "") {
         self.take_workgroup_size(var function.signature);
     }
@@ -1582,7 +1852,7 @@ fn (var self: Parser) parse_function_signature_after_fn(
     var variadic = false;
     self.parse_params_into(var r, var tree, allow_variadic, var variadic, var signature.params);
     signature.variadic = variadic;
-    if text_equal(tree, signature.extern_abi, "") and text_equal(tree, signature.export_abi, "") {
+    if (text_equal(tree, signature.extern_abi, "") or text_equal(tree, signature.extern_abi, "atomic")) and text_equal(tree, signature.export_abi, "") {
         var index = 0;
         while signature.params.at_mut(index) |param| {
             if param.mode == ast::ParamMode::Default {
@@ -1697,6 +1967,15 @@ fn (var self: Parser) parse_params_into(
         }
         let parsed = self.parse_type_name(var r, var tree);
         if parsed |type_name| {
+            var param_region = tree.add_empty_text(var r);
+            if self.peek_kind_val == token::Kind::Ident and
+                self.token_literal_equal(self.peek_token(), "in") {
+                self.next_token(var r);
+                if !self.expect_peek(var r, token::Kind::Ident) {
+                    return;
+                }
+                param_region = self.retain_current_literal(var r, var tree);
+            }
             let name = self.retain_literal(var r, var tree, name_token);
             params.push(var r, ast::Param {
                 name: name,
@@ -1704,6 +1983,7 @@ fn (var self: Parser) parse_params_into(
                 borrow: mut_borrow,
                 mut_borrow: mut_borrow,
                 mode: mode,
+                region: param_region,
                 span: span_through(first, token_span_at(self))
             });
         } else {
@@ -2488,6 +2768,10 @@ fn (var self: Parser) parse_match_arm(var r: mem::Region, var tree: ast::Ast) ->
         let raw = self.token_bytes(self.current_token());
         if integer_literal_value(raw) |parsed| {
             tag = tree.small_int_text(var r, parsed);
+        } else if integer_magnitude(raw, u64::MAX) |wide| {
+            var digits = string::new(var r);
+            stdfmt::append_u64_in(var r, var digits, wide);
+            tag = tree.add_text(var r, move digits);
         } else {
             self.error_invalid_integer(var r);
             tag = tree.small_int_text(var r, 0);
@@ -2498,12 +2782,13 @@ fn (var self: Parser) parse_match_arm(var r: mem::Region, var tree: ast::Ast) ->
             return null;
         }
         let raw = self.token_bytes(self.current_token());
-        if integer_literal_value(raw) |parsed| {
-            if parsed == 0 {
+        let limit = cast<u64>(1) << 63;
+        if integer_magnitude(raw, limit) |magnitude| {
+            if magnitude == 0 {
                 tag = tree.small_int_text(var r, 0);
             } else {
                 var neg = string::new(var r);
-                append_i64(var r, var neg, 0 - parsed);
+                append_i64(var r, var neg, cast<i64>(cast<u64>(0) - magnitude));
                 tag = tree.add_text(var r, move neg);
             }
         } else {
@@ -2649,7 +2934,7 @@ fn (self: Parser) retain_operator(var r: mem::Region, var tree: ast::Ast, kind: 
     if slot >= 0 {
         return tree.operator_text(var r, slot);
     }
-    return self.retain_current_literal(var r, var tree);
+    return self.retain_literal_ref(var r, var tree, self.current_token());
 }
 
 fn (self: Parser) parse_keyword_literal_expression(
@@ -2868,7 +3153,7 @@ fn (var self: Parser) parse_expression(
             left.location = tree.add_span(var r, span_through(first, token_span_at(self)));
         }
     }
-    if self.peek_kind_val == token::Kind::LBrace {
+    if self.peek_kind_val == token::Kind::LBrace and self.brace_starts_struct_literal(var r) {
         var retained_type_opt: ?ast::Text = null;
         region scratch(r) {
             if self.struct_literal_type_name_in(var scratch, tree, left) |type_name| {
@@ -3052,7 +3337,7 @@ fn (var self: Parser) parse_builtin_expr(
     return expression;
 }
 
-fn (self: Parser) retain_literal_expression(
+fn (var self: Parser) retain_literal_expression(
     var r: mem::Region,
     var tree: ast::Ast,
     quoted: bool
@@ -3104,7 +3389,9 @@ fn byte_decode_error_text(err: ByteDecodeError) -> []u8 {
     return match err {
         Unterminated => "unterminated byte literal",
         Empty => "empty byte literal",
-        InvalidHex => "invalid hex escape in byte literal; expected \xHH",
+        InvalidHex =>
+            \\invalid hex escape in byte literal; expected \xHH
+        ,
         InvalidEscape => "invalid escape sequence in byte literal",
         NonAscii => "byte literal must be a single ASCII byte",
         MultiByte => "byte literal must contain a single ASCII byte",
@@ -3140,22 +3427,11 @@ fn decode_byte_literal(raw: []u8) -> ByteDecode {
             }
             return ByteDecode::Value(cast<u8>(hi * 16 + lo));
         }
-        var decoded: u8 = 0;
-        if esc == 'n' {
-            decoded = '\n';
-        } else if esc == 'r' {
-            decoded = '\r';
-        } else if esc == 't' {
-            decoded = '\t';
-        } else if esc == '\\' {
-            decoded = '\\';
-        } else if esc == '\'' {
-            decoded = '\'';
-        } else if esc == '0' {
-            decoded = 0;
-        } else {
+        if esc == '"' {
             return ByteDecode::Error(ByteDecodeError::InvalidEscape);
         }
+        let decoded = standard_escape(esc) orelse
+            return ByteDecode::Error(ByteDecodeError::InvalidEscape);
         if inner_len > 2 {
             return ByteDecode::Error(ByteDecodeError::MultiByte);
         }
@@ -3196,6 +3472,7 @@ fn (var self: Parser) parse_byte_literal_expression(
     if tree.parse_simple_type(var r, "u8") |target_type| {
         return tree.add_non_ident_expression(var r, ast::ExpressionNode::Cast(
             ast::CastExpr {
+            contextual: false,
             target_type: target_type,
             value: inner,
             keyword_span: span
@@ -3257,6 +3534,12 @@ fn (var self: Parser) parse_int_literal_expression(
     if integer_literal_value(first_bytes) |parsed| {
         value = parsed;
         ok = true;
+    } else if integer_magnitude(first_bytes, u64::MAX) |wide| {
+        tree.has_wide_ints = true;
+        var text = string::new(var r);
+        stdfmt::append_u64_in(var r, var text, wide);
+        let literal = tree.add_text(var r, move text);
+        return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(ast::IntExpr { value: literal }));
     } else {
         self.error_invalid_integer(var r);
     }
@@ -3362,7 +3645,12 @@ fn (var self: Parser) error_invalid_integer(var r: mem::Region) -> void {
 }
 
 fn integer_literal_value(text: []u8) -> ?i64 {
-    var base = 10;
+    let value = integer_magnitude(text, 9223372036854775807) orelse return null;
+    return cast<i64>(value);
+}
+
+fn integer_magnitude(text: []u8, maximum: u64) -> ?u64 {
+    var base: u64 = 10;
     var index = 0;
     if mem::starts_with(text, "0x") {
         base = 16;
@@ -3371,13 +3659,16 @@ fn integer_literal_value(text: []u8) -> ?i64 {
         if mem::starts_with(text, "0b") {
             base = 2;
             index = 2;
+        } else if mem::starts_with(text, "0o") or mem::starts_with(text, "0O") {
+            base = 8;
+            index = 2;
         }
     }
     let length = mem::len(text);
     if index >= length {
         return null;
     }
-    var value = 0;
+    var value: u64 = 0;
     var previous_digit = false;
     while index < length {
         let ch = text[index];
@@ -3389,11 +3680,12 @@ fn integer_literal_value(text: []u8) -> ?i64 {
             index = index + 1;
             continue;
         }
-        let digit = digit_value(ch) orelse return null;
+        let signed_digit = digit_value(ch) orelse return null;
+        let digit = cast<u64>(signed_digit);
         if digit >= base {
             return null;
         }
-        if value > (9223372036854775807 - digit) / base {
+        if value > (maximum - digit) / base {
             return null;
         }
         value = value * base + digit;
@@ -3434,9 +3726,25 @@ fn (var self: Parser) parse_unary_prefix_expression(
     var r: mem::Region,
     var tree: ast::Ast
 ) -> ast::Expression {
+    let negative = self.cur_kind == token::Kind::Minus;
     let operator = self.retain_operator(var r, var tree, self.cur_kind);
     self.next_token(var r);
     let right = self.parse_expression(var r, var tree, prefix_precedence());
+    if negative and tree.has_wide_ints {
+        var minimum = false;
+        match tree.expressions.at(right.node) {
+            Int(literal) => {
+                let held = tree.texts.at(literal.value.node);
+                let bytes = held.as_bytes();
+                minimum = mem::equal_bytes(bytes, "9223372036854775808");
+            },
+            _ => {},
+        }
+        if minimum {
+            let value = tree.add_text_from_bytes(var r, "-9223372036854775808");
+            return tree.add_non_ident_expression(var r, ast::ExpressionNode::Int(ast::IntExpr { value: value }));
+        }
+    }
     return tree.add_non_ident_expression(var r, ast::ExpressionNode::Prefix(ast::PrefixExpr {
         operator: operator,
         right: right
@@ -3508,7 +3816,9 @@ fn (var self: Parser) parse_ident_prefix_expression(
             }
         }
         if struct_type |retained_type| {
-            return self.parse_struct_literal_expr(var r, var tree, retained_type);
+            if self.brace_starts_struct_literal(var r) {
+                return self.parse_struct_literal_expr(var r, var tree, retained_type);
+            }
         }
         if is_vec {
             return self.parse_vector_literal_expr(var r, var tree);
@@ -3545,6 +3855,7 @@ fn (var self: Parser) parse_cast_expr(
     let value = self.parse_expression(var r, var tree, lowest_precedence());
     let _ = self.expect_peek(var r, token::Kind::RParen);
     return tree.add_expression(var r, ast::ExpressionNode::Cast(ast::CastExpr {
+        contextual: false,
         target_type: target_type,
         value: value,
         keyword_span: keyword_span
@@ -3894,6 +4205,19 @@ fn (var self: Parser) parse_field_expr(
         }));
     }
     return tree.add_recovered_expression(var r, operator);
+}
+
+fn (var self: Parser) brace_starts_struct_literal(var r: mem::Region) -> bool {
+    let first = self.kind_at(var r, 2);
+    if first == token::Kind::RBrace or first == token::Kind::Eof {
+        return true;
+    }
+    let second = self.kind_at(var r, 3);
+    if second == token::Kind::FatArrow or second == token::Kind::DoubleColon {
+        return false;
+    }
+    return first != token::Kind::Minus or second != token::Kind::Int or
+        self.kind_at(var r, 4) != token::Kind::FatArrow;
 }
 
 fn (self: Parser) struct_literal_type_name_in(
@@ -4641,6 +4965,9 @@ fn (var self: Parser) parse_static_type_arg(
     if kind == token::Kind::Ident or
         kind == token::Kind::Bang or
         kind == token::Kind::Amp or
+        kind == token::Kind::Function or
+        kind == token::Kind::Unsafe or
+        kind == token::Kind::Extern or
         kind == token::Kind::LBracket or
         kind == token::Kind::Question {
         var builder = typ::new_builder(var r);
@@ -4751,7 +5078,7 @@ fn (var self: Parser) parse_buffer_type(
         size = self.parse_length_expr(var r, var len);
     } else {
         let current = self.current_token();
-        if self.positive_decimal(current) |parsed| {
+        if self.positive_integer(current) |parsed| {
             size = parsed;
         } else {
             self.error_literal(var r, "buffer size must be a positive integer, got ", current);
@@ -4822,18 +5149,12 @@ fn type_path_is_ptr(path: array::Array<string::String>) -> bool {
     return false;
 }
 
-fn (self: Parser) positive_decimal(current: lexer::StreamLexeme) -> ?i64 {
-    let bytes = self.token_bytes(current);
-    var value = 0;
-    var index = 0;
-    while index < mem::len(bytes) {
-        let digit = cast<i64>(bytes[index] - '0');
-        if value > (9223372036854775807 - digit) / 10 {
-            return null;
-        }
-        value = value * 10 + digit;
-        index = index + 1;
+fn (self: Parser) positive_integer(current: lexer::StreamLexeme) -> ?i64 {
+    if current.kind != token::Kind::Int {
+        return null;
     }
+    let bytes = self.token_bytes(current);
+    let value = integer_literal_value(bytes) orelse return null;
     if value <= 0 {
         return null;
     }
@@ -5154,6 +5475,14 @@ fn (var self: Parser) should_parse_type_apply(
     if !can_type_apply_target(tree, expression) {
         return false;
     }
+    match tree.expressions.at(expression.node) {
+        Field(field) => {
+            if !field.namespace and self.current_token().end != self.peek_token().start {
+                return false;
+            }
+        },
+        _ => {},
+    }
     return self.type_apply_looks_like_call(var r, tree, expression);
 }
 
@@ -5196,7 +5525,7 @@ fn (var self: Parser) type_apply_looks_like_call(
 
 fn can_type_apply_target(tree: ast::Ast, expression: ast::Expression) -> bool {
     match tree.expressions.at(expression.node) {
-        Field(value) => return value.namespace,
+        Field(_) => return true,
         Ident(value) => return retained_text_has_bytes(tree.texts, value.name),
         _ => return false,
     }

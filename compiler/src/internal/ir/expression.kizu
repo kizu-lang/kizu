@@ -42,8 +42,8 @@ fn (var self: Lowerer) lower_expression(
         },
         Int(literal) => {
             let immediate = self.text_name(var r, tree, literal.value);
-            let common_i64_type_arg_1 = self.common.i64_type;
-            out = self.emit_const(var r, common_i64_type_arg_1, immediate);
+            let type_name = if tree.wide_integer(literal.value) { self.name(var r, "u64") } else { self.common.i64_type };
+            out = self.emit_const(var r, type_name, immediate);
             return false;
         },
         Float(literal) => {
@@ -96,6 +96,7 @@ fn (var self: Lowerer) lower_expression(
         },
         Cast(cast) => {
             let copied = ast::CastExpr {
+                contextual: cast.contextual,
                 target_type: cast.target_type,
                 value: cast.value,
                 keyword_span: cast.keyword_span
@@ -335,13 +336,17 @@ fn (var self: Lowerer) lend_storage(
         if !self.is_reference_type(want) {
             return null;
         }
-        let storage = self.place_storage(var r, var tree, expression) orelse return null;
-        let held = self.deref_type(var r, storage.type_name);
+        var storage = self.place_storage(var r, var tree, expression);
+        if storage |_| {} else {
+            storage = self.atomic_index_storage(var r, var tree, expression);
+        }
+        let place = storage orelse return null;
+        let held = self.deref_type(var r, place.type_name);
         let wanted = self.deref_type(var r, want);
         if !same_name(held, wanted) {
             return null;
         }
-        return storage;
+        return place;
     }
     let target = borrow_target_expr(tree, expression);
     if self.slot_pointer(var r, tree, target) |slot| {
@@ -388,6 +393,14 @@ fn (var self: Lowerer) lower_contextual_expr(
     if self.has_type_bindings or self.module.names.has_any_meta {
         want = self.resolve_bound_type(var r, want_type);
     }
+    var handled = false;
+    var constrained_want = false;
+    if self.lower_contextual_union(var r, var tree, expression, want, var handled, var out) {
+        return true;
+    }
+    if handled {
+        return false;
+    }
     if self.module.names.is_slice_type(want) {
         if ownership::prefix_expr(tree, expression) |prefix| {
             if text_is(tree, prefix.operator, "var") {
@@ -395,7 +408,15 @@ fn (var self: Lowerer) lower_contextual_expr(
             }
         }
     }
-    if self.module.names.is_plain_context_type(want) {
+    if self.module.constraint_of(want) |info| {
+        constrained_want = true;
+        if self.lower_constraint_context(var r, var tree, expression, want, info, var handled, var out) {
+            return true;
+        }
+        if handled {
+            return false;
+        }
+    } else if self.module.names.is_plain_context_type(want) {
         var value = empty_value();
         if self.lower_expr(var r, var tree, expression, var value) {
             return true;
@@ -422,7 +443,7 @@ fn (var self: Lowerer) lower_contextual_expr(
             return false;
         }
     }
-    if !self.narrows_integer_literal(want) and !self.narrows_float_literal(want) {
+    if !constrained_want and !self.narrows_integer_literal(want) and !self.narrows_float_literal(want) {
         var value = empty_value();
         if self.lower_expr(var r, var tree, expression, var value) {
             return true;
@@ -466,6 +487,16 @@ fn (var self: Lowerer) lower_contextual_expr(
         }
     }
     match tree.expressions.at(expression.node) {
+        Comptime(_) => {
+            if self.name_is(want, "usize") or self.name_is(want, "isize") {
+                var value = empty_value();
+                if self.lower_expr(var r, var tree, expression, var value) {
+                    return true;
+                }
+                out = if same_name(want, value.type_name) { value } else { self.emit_imm1(var r, Op::Cast, want, want, value) };
+                return false;
+            }
+        },
         If(branch) => {
             let copied = ast::IfStmt {
                 condition: branch.condition,
@@ -525,6 +556,7 @@ fn (var self: Lowerer) lower_optional_context_expr(
     if self.lower_contextual_expr(var r, var tree, expression, elem, var value) {
         return true;
     }
+    value = self.read_borrow_for_context(var r, value, want);
     if !same_name(value.type_name, elem) {
         out = value;
         return false;
@@ -544,12 +576,12 @@ fn (var self: Lowerer) lower_marked_expr(
     var out: Value
 ) -> bool {
     if ownership::comptime_expr(tree, marked) |_| {
-        if self.const_float(var r, tree, inner) |value| {
+        if self.const_typed_float(var r, tree, inner) |value| {
             region scratch(r) {
-                let text = stdmath::literal(var scratch, value);
+                let text = stdmath::literal(var scratch, value.value);
                 let bytes = text.as_bytes();
-                let common_f64_type_arg_11 = self.common.f64_type;
-                out = self.emit_const_text(var r, common_f64_type_arg_11, bytes);
+                let type_name = if value.single { self.name(var r, "f32") } else { self.common.f64_type };
+                out = self.emit_const_text(var r, type_name, bytes);
             }
             return false;
         }
@@ -564,8 +596,8 @@ fn (var self: Lowerer) lower_literal_expr(
 ) -> bool {
     if ownership::int_expr(tree, expression) |literal| {
         let immediate = self.text_name(var r, tree, literal.value);
-        let common_i64_type_arg_12 = self.common.i64_type;
-        out = self.emit_const(var r, common_i64_type_arg_12, immediate);
+        let type_name = if tree.wide_integer(literal.value) { self.name(var r, "u64") } else { self.common.i64_type };
+        out = self.emit_const(var r, type_name, immediate);
         return false;
     }
     if ownership::float_expr(tree, expression) |literal| {
@@ -777,12 +809,24 @@ fn (var self: Lowerer) lower_cast_expr(
     cast: ast::CastExpr,
     var out: Value
 ) -> bool {
+    if cast.contextual {
+        let written = self.intern_type(var r, tree, cast.target_type);
+        let target = self.resolve_bound_type(var r, written);
+        return self.lower_contextual_expr(var r, var tree, cast.value, target, var out);
+    }
     var value = empty_value();
     if self.lower_expr(var r, var tree, cast.value, var value) {
         return true;
     }
     value = self.deref_if_reference(var r, value);
-    let target = self.intern_type(var r, tree, cast.target_type);
+    let written = self.intern_type(var r, tree, cast.target_type);
+    let target = self.resolve_bound_type(var r, written);
+    if self.optional_elem_type(var r, target) |elem| {
+        if same_name(value.type_name, elem) {
+            out = self.emit1(var r, Op::OptSome, target, value);
+            return false;
+        }
+    }
     out = self.emit_imm1(var r, Op::Cast, target, target, value);
     return false;
 }
@@ -866,6 +910,29 @@ fn (var self: Lowerer) lower_binary_expr(
     if op_kind == 3 {
         return self.lower_catch_expr(var r, var tree, binary, var out);
     }
+    let operator = self.text_name(var r, tree, binary.operator);
+    if self.name_is(operator, "==") or self.name_is(operator, "!=") {
+        let left_null = is_null_expr(tree, binary.left);
+        let right_null = is_null_expr(tree, binary.right);
+        if left_null != right_null {
+            let operand = if left_null { binary.right } else { binary.left };
+            var value = empty_value();
+            if self.lower_expr(var r, var tree, operand, var value) {
+                return true;
+            }
+            value = self.deref_if_reference(var r, value);
+            let open = self.openable(var r, value.type_name) orelse
+                return self.fail0(var r, "ir error: null comparison requires an optional operand");
+            let bool_type = self.common.bool_type;
+            out = self.emit1(var r, open.has_op, bool_type, value);
+            if self.name_is(operator, "==") {
+                let negate = self.module.names.intern(var r, "!");
+                let present = out;
+                out = self.emit_op1(var r, Op::Unary, negate, bool_type, present);
+            }
+            return false;
+        }
+    }
     var left = empty_value();
     var right = empty_value();
     if self.lower_binary_operands(var r, var tree, binary, var left, var right) {
@@ -874,7 +941,6 @@ fn (var self: Lowerer) lower_binary_expr(
     if op_kind == 4 {
         self.check_shift_amount(var r, var tree, binary, right);
     }
-    let operator = self.text_name(var r, tree, binary.operator);
     let result_type = self.binary_result_type(operator, left.type_name);
     out = self.emit_op2(var r, Op::Binary, operator, result_type, left, right);
     return false;
@@ -891,7 +957,7 @@ fn (var self: Lowerer) lower_binary_operands(
     match tree.expressions.at(binary.left.node) {
         Int(lit) => {
             left_int = lit.value;
-            left_scalar = true;
+            left_scalar = !tree.wide_integer(lit.value);
         },
         Float(_) => {
             left_scalar = true;
@@ -916,7 +982,7 @@ fn (var self: Lowerer) lower_binary_operands(
     match tree.expressions.at(binary.right.node) {
         Int(lit) => {
             right_int = lit.value;
-            right_scalar = true;
+            right_scalar = !tree.wide_integer(lit.value);
         },
         Float(_) => {
             right_scalar = true;
@@ -935,6 +1001,14 @@ fn (var self: Lowerer) lower_binary_operands(
             }
         },
         _ => {},
+    }
+    if self.module.has_constrained_types {
+        if ownership::comptime_expr(tree, binary.left) |_| {
+            left_scalar = true;
+        }
+        if ownership::comptime_expr(tree, binary.right) |_| {
+            right_scalar = true;
+        }
     }
     if right_scalar and !left_scalar {
         if self.lower_expr(var r, var tree, binary.left, var left) {
@@ -985,6 +1059,13 @@ fn (var self: Lowerer) lower_literal_operand(
     other: Name,
     var out: Value
 ) -> bool {
+    if self.module.has_constrained_types {
+        if ownership::comptime_expr(tree, expression) |_| {
+            if self.module.constraint_of(other) |_| {
+                return self.lower_contextual_expr(var r, var tree, expression, other, var out);
+            }
+        }
+    }
     if is_integer_literal(tree, expression) and self.is_integer_type_name(other) {
         return self.lower_contextual_expr(var r, var tree, expression, other, var out);
     }
@@ -1133,6 +1214,24 @@ fn (var self: Lowerer) lower_field_access(
             namespace: true,
             span: ast::zero_span()
         };
+        if self.primitive_field_limit(tree, field) |limit| {
+            let ty = self.expression_name(var r, tree, receiver_expr);
+            out = self.emit_constraint_const(var r, limit.domain, ty, limit.key);
+            return false;
+        }
+        if self.constrained_receiver(var r, tree, receiver_expr) |info| {
+            if info.intervals.count == 1 {
+                let interval = info.intervals.intervals[0];
+                if text_is(tree, field_text, "MIN") {
+                    out = self.emit_constraint_const(var r, info.domain, info.name, interval.lower);
+                    return false;
+                }
+                if text_is(tree, field_text, "MAX") {
+                    out = self.emit_constraint_const(var r, info.domain, info.name, interval.upper);
+                    return false;
+                }
+            }
+        }
         if self.lower_enum_tag_expr(var r, var tree, field) |value| {
             out = value;
             return false;
@@ -1143,13 +1242,35 @@ fn (var self: Lowerer) lower_field_access(
         }
     }
     var receiver = empty_value();
-    if self.has_any_storage {
-        if self.lower_receiver_address(var r, var tree, receiver_expr, var receiver) {
-            return true;
+    var handled_place = false;
+    if ownership::field_expr(tree, receiver_expr) |_| {
+        if self.can_lower_place_address(var r, tree, receiver_expr, false) {
+            if self.lower_place_address(var r, var tree, receiver_expr, false, var receiver) {
+                return true;
+            }
+            handled_place = true;
         }
-    } else {
-        if self.lower_expr(var r, var tree, receiver_expr, var receiver) {
-            return true;
+    } else if ownership::index_expr(tree, receiver_expr) |idx| {
+        if !idx.slice {
+            let container = self.assign_target_type(var r, tree, idx.target);
+            if !self.module.names.is_slice_type(container) and
+                self.can_lower_place_address(var r, tree, receiver_expr, false) {
+                if self.lower_place_address(var r, var tree, receiver_expr, false, var receiver) {
+                    return true;
+                }
+                handled_place = true;
+            }
+        }
+    }
+    if !handled_place {
+        if self.has_any_storage {
+            if self.lower_receiver_address(var r, var tree, receiver_expr, var receiver) {
+                return true;
+            }
+        } else {
+            if self.lower_expr(var r, var tree, receiver_expr, var receiver) {
+                return true;
+            }
         }
     }
     let field_name = self.text_name(var r, tree, field_text);
@@ -1174,6 +1295,16 @@ fn (var self: Lowerer) lower_union_constructor(
     handled = false;
     let found = self.union_variant_of(var r, tree, field) orelse return false;
     handled = true;
+    if self.has_generic_unions {
+        let params = self.generic_union_params(var r, tree, found.union_name);
+        if params.len() > 0 {
+            return self.lower_inferred_union(var r, var tree, found, params, args, var out);
+        }
+    }
+    return self.lower_union_variant_call(var r, var tree, found, args, var out);
+}
+
+fn (var self: Lowerer) lower_union_variant_call(var r: mem::Region, var tree: ast::Ast, found: ResolvedVariant, args: ast::ExpressionList, var out: Value) -> bool {
     let variant = found.variant;
     if is_empty(variant.payload) {
         if ownership::arg_count(tree, args) != 0 {
@@ -1363,18 +1494,18 @@ fn (var self: Lowerer) lower_array_element_assign(
     target: ast::Expression,
     value: Value
 ) -> bool {
-    let index = ownership::index_expr(tree, target) orelse
+    let _ = ownership::index_expr(tree, target) orelse
         return self.fail0(var r, "ir error: array element write expects an index");
-    let base = self.array_place_root(var r, var tree, target);
-    if self.place_storage(var r, var tree, base) |_| {
+    if self.can_lower_place_address(var r, tree, target, true) {
         var element = empty_value();
-        if self.lower_array_element_address(var r, var tree, index, var element) {
+        if self.lower_place_address(var r, var tree, target, true, var element) {
             return true;
         }
         let common_void_type_arg_28 = self.common.void_type;
         let _ = self.emit2(var r, Op::RefStore, common_void_type_arg_28, element, value);
         return false;
     }
+    let base = self.array_place_root(var r, var tree, target);
     var whole = empty_value();
     if self.lower_expr(var r, var tree, base, var whole) {
         return true;
@@ -1420,6 +1551,13 @@ fn (var self: Lowerer) array_place_root(var r: mem::Region, var tree: ast::Ast, 
 }
 
 fn (var self: Lowerer) place_storage(var r: mem::Region, var tree: ast::Ast, expression: ast::Expression) -> ?Value {
+    let subject = self.assign_target_type(var r, tree, expression);
+    if self.module.contains_atomic_cell(var r, subject) and self.can_lower_place_address(var r, tree, expression, false) {
+        var address = empty_value();
+        if !self.lower_place_address(var r, var tree, expression, false, var address) {
+            return address;
+        }
+    }
     if self.slot_pointer(var r, tree, expression) |slot| {
         return slot;
     }
@@ -1454,24 +1592,56 @@ fn (var self: Lowerer) lower_array_element_address(
     var out: Value
 ) -> bool {
     var storage = empty_value();
-    var nested = false;
-    if ownership::index_expr(tree, index.target) |inner| {
-        let inner_type = self.assign_target_type(var r, tree, inner.target);
-        if self.module.names.is_buffer_type(inner_type) {
-            nested = true;
-            if self.lower_array_element_address(var r, var tree, inner, var storage) {
+    if self.bound_read_storage(var r, tree, index.target) |bound| {
+        storage = bound;
+    } else if self.can_lower_place_address(var r, tree, index.target, false) {
+        if self.lower_place_address(var r, var tree, index.target, false, var storage) {
+            return true;
+        }
+    } else {
+        var nested = false;
+        if ownership::index_expr(tree, index.target) |inner| {
+            let inner_type = self.assign_target_type(var r, tree, inner.target);
+            if self.module.names.is_buffer_type(inner_type) {
+                nested = true;
+                if self.lower_array_element_address(var r, var tree, inner, var storage) {
+                    return true;
+                }
+            }
+        }
+        if !nested {
+            if self.lower_array_storage(var r, var tree, index.target, var storage) {
                 return true;
             }
         }
     }
-    if !nested {
-        if self.bound_read_storage(var r, tree, index.target) |bound| {
-            storage = bound;
-        } else if self.lower_array_storage(var r, var tree, index.target, var storage) {
-            return true;
-        }
+    return self.index_array_storage_ref(var r, var tree, index, storage, var out);
+}
+
+fn (var self: Lowerer) index_array_storage_ref(
+    var r: mem::Region, var tree: ast::Ast,
+    index: ast::IndexExpr,
+    storage: Value,
+    var out: Value
+) -> bool {
+    var position = empty_value();
+    let index_expr = index.index orelse return self.fail0(var r, "ir error: array index is missing");
+    if self.lower_expr(var r, var tree, index_expr, var position) {
+        return true;
     }
-    return self.index_array_storage(var r, var tree, index, storage, var out);
+    let array = self.deref_type(var r, storage.type_name);
+    let length_text = self.module.names.buffer_length_text(var r, array);
+    let common_i64_type_arg_30 = self.common.i64_type;
+    let length = self.emit_const(var r, common_i64_type_arg_30, length_text);
+    let common_bounds_name_arg_31 = self.common.bounds_name;
+    self.check_index_in_range(var r, index.span, position, length, common_bounds_name_arg_31);
+    let elem = self.module.names.buffer_elem(var r, array);
+    var address_type = self.module.names.prefixed(var r, "&var ", elem);
+    if !self.is_mutable_reference_type(storage.type_name) {
+        address_type = self.module.names.prefixed(var r, "&", elem);
+    }
+    out = self.emit2(var r, Op::BufferAddr, address_type, storage, position);
+    return false;
 }
 
 fn (var self: Lowerer) index_array_storage(

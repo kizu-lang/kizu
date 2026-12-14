@@ -1,0 +1,287 @@
+import std::array;
+import std::math;
+import std::mem;
+import std::simd;
+import std::testing;
+
+fn byte_mask_scalar(bytes: []u8, at: i64) -> u32 {
+    var mask: u32 = 0;
+    for 0..16 |lane| {
+        mask = mask | (cast<u32>(bytes[at + lane] >> 7) << cast<u32>(lane));
+    }
+    return mask;
+}
+
+fn byte_pair_mask(bytes: []u8, at: i64, delta: i64, a: u8x16, b: u8x16) -> u32 {
+    return simd::bitmask_u8x16(simd::eq_u8x16(simd::load_u8x16(bytes, at), a) &
+        simd::eq_u8x16(simd::load_u8x16(bytes, at + delta), b));
+}
+
+fn byte_pair_find(bytes: []u8, a: u8, b: u8, delta: i64) -> i64 {
+    let n = mem::len(bytes) - delta;
+    let va = simd::splat_u8x16(a);
+    let vb = simd::splat_u8x16(b);
+    var at = 0;
+    while at >= 0 and n - at >= 64 {
+        let mask = cast<u64>(byte_pair_mask(bytes, at, delta, va, vb)) |
+            (cast<u64>(byte_pair_mask(bytes, at + 16, delta, va, vb)) << 16) |
+            (cast<u64>(byte_pair_mask(bytes, at + 32, delta, va, vb)) << 32) |
+            (cast<u64>(byte_pair_mask(bytes, at + 48, delta, va, vb)) << 48);
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(mask)); }
+        at = at + 64;
+    }
+    while at < n {
+        if bytes[at] == a and bytes[at + delta] == b { return at; }
+        at = at + 1;
+    }
+    return -1;
+}
+
+fn byte_either_mask(bytes: []u8, at: i64, a: u8x16, b: u8x16) -> u32 {
+    let v = simd::load_u8x16(bytes, at);
+    return simd::bitmask_u8x16(simd::eq_u8x16(v, a) | simd::eq_u8x16(v, b));
+}
+
+fn byte_either_find(bytes: []u8, a: u8, b: u8) -> i64 {
+    let n = mem::len(bytes);
+    let va = simd::splat_u8x16(a);
+    let vb = simd::splat_u8x16(b);
+    var at = 0;
+    while at >= 0 and n - at >= 64 {
+        let mask = cast<u64>(byte_either_mask(bytes, at, va, vb)) |
+            (cast<u64>(byte_either_mask(bytes, at + 16, va, vb)) << 16) |
+            (cast<u64>(byte_either_mask(bytes, at + 32, va, vb)) << 32) |
+            (cast<u64>(byte_either_mask(bytes, at + 48, va, vb)) << 48);
+        if mask != 0 { return at + cast<i64>(math::trailing_zeros<u64>(mask)); }
+        at = at + 64;
+    }
+    while at < n {
+        if bytes[at] == a or bytes[at] == b { return at; }
+        at = at + 1;
+    }
+    return -1;
+}
+
+test "byte SIMD extracts every MSB and returns complete equality masks" {
+    let allocator = mem::page_allocator();
+    var data = array::new_alloc<u8>(allocator);
+    defer data.deinit(allocator);
+    for 0..16 |_i| { try data.push_alloc(allocator, 0); }
+    let bytes = data.as_mut_slice();
+    for 0..16 |lane| {
+        for 0..256 |value| {
+            bytes[lane] = cast<u8>(value);
+            let v = simd::load_u8x16(bytes, 0);
+            let expected = cast<u32>(value >> 7) << cast<u32>(lane);
+            testing::expect_equal<u32>(expected, simd::bitmask_u8x16(v));
+            testing::expect_equal<u32>(expected, simd::bitmask_i8x16(simd::i8x16_from_u8x16(v)));
+            testing::expect_equal<u32>(65535, simd::bitmask_u8x16(simd::eq_u8x16(v, v)));
+            let eq = simd::eq_u8x16(v, simd::splat_u8x16(cast<u8>(value)));
+            testing::expect_equal<u32>(if value == 0 { 65535 } else { cast<u32>(1) << cast<u32>(lane) }, simd::bitmask_u8x16(eq));
+            simd::store_u8x16(var bytes, 0, eq);
+            for 0..16 |i| {
+                testing::expect_equal<u8>(if value == 0 or i == lane { 255 } else { 0 }, bytes[i]);
+                bytes[i] = 0;
+            }
+        }
+    }
+    for 0..256 |value| {
+        let a = simd::splat_u8x16(cast<u8>(value));
+        let b = simd::splat_u8x16(cast<u8>(value + 1));
+        testing::expect_equal<u32>(0, simd::bitmask_u8x16(simd::eq_u8x16(a, b)));
+        testing::expect_equal<u32>(65535, simd::bitmask_u8x16(simd::eq_i8x16(simd::i8x16_from_u8x16(a), simd::splat_i8x16(cast<i8>(value)))));
+    }
+    let mixed = u8x16 { 0x7f, 0x80, 0x81, 0x00, 0xff, 0x01, 0xfe, 0x40, 0xaa, 0x55, 0xc0, 0x3f, 0x82, 0x7e, 0xf0, 0x08 };
+    testing::expect_equal<u32>(0x5556, simd::bitmask_u8x16(mixed));
+    testing::expect_equal<u32>(0xaaa9, simd::bitmask_u8x16(mixed ^ simd::splat_u8x16(0x80)));
+}
+
+fn byte_guarded_mask(bytes: []u8, offset: i64) -> u32 {
+    if offset >= 0 and mem::len(bytes) - offset >= 16 {
+        return simd::bitmask_u8x16(simd::load_u8x16(bytes, offset));
+    }
+    return 65536;
+}
+
+test "byte SIMD unaligned loads and stores preserve slice neighbors" {
+    let allocator = mem::page_allocator();
+    var data = array::new_alloc<u8>(allocator);
+    defer data.deinit(allocator);
+    for 0..64 |i| { try data.push_alloc(allocator, cast<u8>(i * 79)); }
+    let bytes = data.as_mut_slice();
+    let guarded: fn([]u8, i64) -> u32 = byte_guarded_mask;
+    for 0..84 |position| {
+        let offset = position - 20;
+        let expected = if offset >= 0 and offset <= 48 { byte_mask_scalar(bytes, offset) } else { 65536 };
+        testing::expect_equal<u32>(expected, guarded(bytes, offset));
+    }
+    testing::expect_equal<u32>(65536, guarded(bytes, -9223372036854775808));
+    testing::expect_equal<u32>(65536, guarded(bytes, 9223372036854775807));
+    for 0..18 |offset| {
+        let v = simd::load_u8x16(bytes, offset);
+        testing::expect_equal<u32>(byte_mask_scalar(bytes, offset), simd::bitmask_u8x16(v));
+        let first = bytes[offset];
+        let last = bytes[offset + 15];
+        simd::store_u8x16(var bytes, offset, v ^ simd::splat_u8x16(0x80));
+        testing::expect_equal<u8>(first ^ 0x80, bytes[offset]);
+        testing::expect_equal<u8>(last ^ 0x80, bytes[offset + 15]);
+        simd::store_u8x16(var bytes, offset, v);
+        for 0..64 |i| { testing::expect_equal<u8>(cast<u8>(i * 79), bytes[i]); }
+    }
+}
+
+test "byte SIMD 64 byte scans cover empty slices tails and pair boundaries" {
+    let allocator = mem::page_allocator();
+    var data = array::new_alloc<u8>(allocator);
+    defer data.deinit(allocator);
+    for 0..161 |_i| { try data.push_alloc(allocator, 0); }
+    let bytes = data.as_mut_slice();
+    for 0..162 |length| {
+        testing::expect_equal<i64>(-1, byte_either_find(bytes[0..length], 0x80, 0xff));
+        for 1..18 |delta| {
+            testing::expect_equal<i64>(-1, byte_pair_find(bytes[0..length], 0x80, 0xff, delta));
+            for 0..(length - delta) |at| {
+                bytes[at] = 0x80;
+                bytes[at + delta] = 0xff;
+                testing::expect_equal<i64>(at, byte_pair_find(bytes[0..length], 0x80, 0xff, delta));
+                testing::expect_equal<i64>(at, byte_either_find(bytes[0..length], 0x80, 0xff));
+                bytes[at] = 0;
+                bytes[at + delta] = 0;
+            }
+        }
+    }
+}
+
+struct ByteVectors {
+    tag: i64,
+    low: u8x16,
+    high: u8x16,
+    tail: i64,
+}
+
+fn byte_swap_loop(a: u8x16, b: u8x16, count: i64) -> u8x16 {
+    var low = a;
+    var high = b;
+    for 0..count |_i| {
+        let saved = low;
+        low = high;
+        high = saved;
+    }
+    return low;
+}
+
+fn byte_mutate(var bytes: []u8, value: u8x16) -> u8x16 {
+    bytes[0] = bytes[0] ^ 0x80;
+    return value ^ simd::splat_u8x16(0x80);
+}
+
+fn byte_pressure(var bytes: []u8, callback: fn(var []u8, u8x16) -> u8x16) -> u64 {
+    let v0 = simd::load_u8x16(bytes, 0);
+    let v1 = simd::load_u8x16(bytes, 16);
+    let v2 = simd::load_u8x16(bytes, 32);
+    let v3 = simd::load_u8x16(bytes, 48);
+    let v4 = simd::load_u8x16(bytes, 64);
+    let v5 = simd::load_u8x16(bytes, 80);
+    let v6 = simd::load_u8x16(bytes, 96);
+    let v7 = simd::load_u8x16(bytes, 112);
+    let v8 = simd::load_u8x16(bytes, 128);
+    let v9 = simd::load_u8x16(bytes, 144);
+    let v10 = simd::load_u8x16(bytes, 160);
+    let v11 = simd::load_u8x16(bytes, 176);
+    let v12 = simd::load_u8x16(bytes, 192);
+    let v13 = simd::load_u8x16(bytes, 208);
+    let v14 = simd::load_u8x16(bytes, 224);
+    let v15 = simd::load_u8x16(bytes, 240);
+    let v16 = simd::load_u8x16(bytes, 256);
+    let v17 = simd::load_u8x16(bytes, 272);
+    let v18 = simd::load_u8x16(bytes, 288);
+    let v19 = simd::load_u8x16(bytes, 304);
+    let v20 = simd::load_u8x16(bytes, 320);
+    let v21 = simd::load_u8x16(bytes, 336);
+    let v22 = simd::load_u8x16(bytes, 352);
+    let v23 = simd::load_u8x16(bytes, 368);
+    let v24 = simd::load_u8x16(bytes, 384);
+    let v25 = simd::load_u8x16(bytes, 400);
+    let v26 = simd::load_u8x16(bytes, 416);
+    let v27 = simd::load_u8x16(bytes, 432);
+    let v28 = simd::load_u8x16(bytes, 448);
+    let v29 = simd::load_u8x16(bytes, 464);
+    let v30 = simd::load_u8x16(bytes, 480);
+    let v31 = simd::load_u8x16(bytes, 496);
+    let v32 = simd::load_u8x16(bytes, 512);
+    let v33 = simd::load_u8x16(bytes, 528);
+    let v34 = simd::load_u8x16(bytes, 544);
+    let v35 = simd::load_u8x16(bytes, 560);
+    let v36 = simd::load_u8x16(bytes, 576);
+    let v37 = simd::load_u8x16(bytes, 592);
+    let v38 = simd::load_u8x16(bytes, 608);
+    let v39 = simd::load_u8x16(bytes, 624);
+    let returned = callback(var bytes, simd::splat_u8x16(0));
+    var result = cast<u64>(simd::bitmask_u8x16(returned));
+    result = result + cast<u64>(simd::bitmask_u8x16(v0));
+    result = result + cast<u64>(simd::bitmask_u8x16(v1));
+    result = result + cast<u64>(simd::bitmask_u8x16(v2));
+    result = result + cast<u64>(simd::bitmask_u8x16(v3));
+    result = result + cast<u64>(simd::bitmask_u8x16(v4));
+    result = result + cast<u64>(simd::bitmask_u8x16(v5));
+    result = result + cast<u64>(simd::bitmask_u8x16(v6));
+    result = result + cast<u64>(simd::bitmask_u8x16(v7));
+    result = result + cast<u64>(simd::bitmask_u8x16(v8));
+    result = result + cast<u64>(simd::bitmask_u8x16(v9));
+    result = result + cast<u64>(simd::bitmask_u8x16(v10));
+    result = result + cast<u64>(simd::bitmask_u8x16(v11));
+    result = result + cast<u64>(simd::bitmask_u8x16(v12));
+    result = result + cast<u64>(simd::bitmask_u8x16(v13));
+    result = result + cast<u64>(simd::bitmask_u8x16(v14));
+    result = result + cast<u64>(simd::bitmask_u8x16(v15));
+    result = result + cast<u64>(simd::bitmask_u8x16(v16));
+    result = result + cast<u64>(simd::bitmask_u8x16(v17));
+    result = result + cast<u64>(simd::bitmask_u8x16(v18));
+    result = result + cast<u64>(simd::bitmask_u8x16(v19));
+    result = result + cast<u64>(simd::bitmask_u8x16(v20));
+    result = result + cast<u64>(simd::bitmask_u8x16(v21));
+    result = result + cast<u64>(simd::bitmask_u8x16(v22));
+    result = result + cast<u64>(simd::bitmask_u8x16(v23));
+    result = result + cast<u64>(simd::bitmask_u8x16(v24));
+    result = result + cast<u64>(simd::bitmask_u8x16(v25));
+    result = result + cast<u64>(simd::bitmask_u8x16(v26));
+    result = result + cast<u64>(simd::bitmask_u8x16(v27));
+    result = result + cast<u64>(simd::bitmask_u8x16(v28));
+    result = result + cast<u64>(simd::bitmask_u8x16(v29));
+    result = result + cast<u64>(simd::bitmask_u8x16(v30));
+    result = result + cast<u64>(simd::bitmask_u8x16(v31));
+    result = result + cast<u64>(simd::bitmask_u8x16(v32));
+    result = result + cast<u64>(simd::bitmask_u8x16(v33));
+    result = result + cast<u64>(simd::bitmask_u8x16(v34));
+    result = result + cast<u64>(simd::bitmask_u8x16(v35));
+    result = result + cast<u64>(simd::bitmask_u8x16(v36));
+    result = result + cast<u64>(simd::bitmask_u8x16(v37));
+    result = result + cast<u64>(simd::bitmask_u8x16(v38));
+    result = result + cast<u64>(simd::bitmask_u8x16(v39));
+    return result;
+}
+
+test "byte SIMD phi cycles indirect calls spills and aggregate fields" {
+    let a = simd::splat_u8x16(0x81);
+    let b = simd::splat_u8x16(0x7f);
+    var fields = ByteVectors { tag: 37, low: a, high: b, tail: 91 };
+    let swap: fn(u8x16, u8x16, i64) -> u8x16 = byte_swap_loop;
+    for 0..19 |count| {
+        let v = swap(fields.low, fields.high, count);
+        testing::expect_equal<u32>(if count % 2 == 0 { 65535 } else { 0 }, simd::bitmask_u8x16(v));
+    }
+    fields.low = fields.high ^ a;
+    testing::expect_equal<u8>(0xfe, fields.low[7]);
+    testing::expect_equal<i64>(37, fields.tag);
+    testing::expect_equal<i64>(91, fields.tail);
+    let allocator = mem::page_allocator();
+    var data = array::new_alloc<u8>(allocator);
+    defer data.deinit(allocator);
+    for 0..640 |i| { try data.push_alloc(allocator, cast<u8>(i * 79 + i / 7)); }
+    let bytes = data.as_mut_slice();
+    var expected: u64 = 65535;
+    for 0..40 |i| { expected = expected + cast<u64>(byte_mask_scalar(bytes, i * 16)); }
+    let old = bytes[0];
+    testing::expect_equal<u64>(expected, byte_pressure(var bytes, byte_mutate));
+    testing::expect_equal<u8>(old ^ 0x80, bytes[0]);
+}

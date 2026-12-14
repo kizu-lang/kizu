@@ -84,7 +84,11 @@ fn (var self: Selector) select_array_append(var mem_r: mem::Region, module: ir::
         return self.fail_op(var mem_r, module, node);
     }
     let header = self.header_addr(var mem_r, module, array_value) orelse return self.fail_op(var mem_r, module, node);
-    let allocator_reg = self.reg(var mem_r, module, allocator_value) orelse return self.fail_op(var mem_r, module, node);
+    var allocator_reg = reg_none();
+    if ir::is_empty(self.deferred_alloc_name) or !ir::same_name(self.deferred_alloc_name, allocator_value.name) {
+        self.deferred_alloc_name = ir::empty_name();
+        allocator_reg = self.reg(var mem_r, module, allocator_value) orelse return self.fail_op(var mem_r, module, node);
+    }
     let length = self.func.new_vreg();
     self.load(var mem_r, length, header, 8, 8, true);
     let code = self.append_at(var mem_r, module, header, length, allocator_reg, value, elem) orelse return self.fail_op(var mem_r, module, node);
@@ -102,6 +106,31 @@ fn (var self: Selector) append_at(var mem_r: mem::Region, module: ir::Module, he
     self.op3(var mem_r, MOp::Cmp, reg_none(), length, capacity);
     self.func.end(self.current, Term::Flags, Cond::Lt, reg_none(), fast, slow);
     self.start_block(slow);
+    var grow_alloc = allocator_reg;
+    var grow_cap = capacity;
+    if grow_alloc == reg_none() {
+        let def = self.def_of(self.deferred_alloc_name) orelse return null;
+        self.deferred_alloc_name = ir::empty_name();
+        let call_node = module.instrs.at(def.node);
+        var arg_i = 1;
+        while call_node.args.get(arg_i) |arg| {
+            arg_i = arg_i + 1;
+            if self.def_of(arg.name) |fdef| {
+                let fnode = module.instrs.at(fdef.node);
+                if fnode.op == ir::Op::FuncAddr {
+                    if self.select_func_addr(var mem_r, module, fnode) |_| {
+                        return null;
+                    }
+                }
+            }
+        }
+        if self.select_call(var mem_r, module, call_node) |_| {
+            return null;
+        }
+        grow_alloc = self.reg(var mem_r, module, call_node.result) orelse return null;
+        grow_cap = self.func.new_vreg();
+        self.load(var mem_r, grow_cap, header, 16, 8, true);
+    }
     let data_old = self.func.new_vreg();
     self.load(var mem_r, data_old, header, 0, 8, false);
     let storage_slot = self.func.add_slot(var mem_r, 16, 8);
@@ -111,9 +140,9 @@ fn (var self: Selector) append_at(var mem_r: mem::Region, module: ir::Module, he
     let size_reg = self.imm_reg_nz(var mem_r, elem.size);
     var words = array::new<i64>(var mem_r);
     words.push(var mem_r, storage);
-    words.push(var mem_r, allocator_reg);
+    words.push(var mem_r, grow_alloc);
     words.push(var mem_r, data_old);
-    words.push(var mem_r, capacity);
+    words.push(var mem_r, grow_cap);
     words.push(var mem_r, grown);
     words.push(var mem_r, size_reg);
     let count = self.place_words(var mem_r, words);
@@ -312,6 +341,7 @@ struct OptionalLayout {
     shape: Shape,
     offset: i64,
     word: i64,
+    word_size: i64,
 }
 
 fn (var self: Shapes) optional_layout(module: ir::Module, type_name: ir::Name) -> ?OptionalLayout {
@@ -327,17 +357,22 @@ fn optional_layout_bytes(module: ir::Module, bytes: []u8) -> ?OptionalLayout {
             return null;
         }
         let word = niche_word_offset(module, elem) orelse return null;
-        return OptionalLayout { niche: true, shape: inner, offset: 0, word: word };
+        return OptionalLayout { niche: true, shape: inner, offset: 0, word: word.offset, word_size: word.size };
     }
     let shape = shape_of_bytes(module, bytes, 1);
     if shape.class != Class::Aggregate {
         return null;
     }
     let payload_align = shape.align;
-    return OptionalLayout { niche: false, shape: shape, offset: round_up(1, payload_align), word: 0 };
+    return OptionalLayout { niche: false, shape: shape, offset: round_up(1, payload_align), word: 0, word_size: 1 };
 }
 
-fn niche_word_offset(module: ir::Module, elem: []u8) -> ?i64 {
+struct NicheWord {
+    offset: i64,
+    size: i64,
+}
+
+fn niche_word_offset(module: ir::Module, elem: []u8) -> ?NicheWord {
     if module.structs.at(elem) |declared| {
         var offset = 0;
         var index = 0;
@@ -355,14 +390,15 @@ fn niche_word_offset(module: ir::Module, elem: []u8) -> ?i64 {
             offset = round_up(offset, inner.align);
             if has_niche(module, field_bytes) {
                 let within = niche_word_offset(module, field_bytes) orelse return null;
-                return offset + within;
+                return NicheWord { offset: offset + within.offset, size: within.size };
             }
             offset = offset + inner.size;
         }
         return null;
     }
     if has_niche(module, elem) {
-        return 0;
+        let shape = shape_of_bytes(module, elem, 1);
+        return NicheWord { offset: 0, size: shape.size };
     }
     return null;
 }
@@ -411,13 +447,23 @@ fn (var self: Selector) select_optional(var mem_r: mem::Region, module: ir::Modu
         },
         OptHas => {
             let source = node.args.get_or_panic(0);
+            let source_held = self.val(source.name);
             var tested = reg_none();
             if layout.niche and layout.shape.class == Class::Scalar {
                 tested = self.reg_nz(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
             } else if layout.niche {
-                let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+                if layout.word_size == 8 and source_held.kind == ValKind::Pair and (layout.word == 0 or layout.word == 8) {
+                    tested = if layout.word == 0 { source_held.reg } else { source_held.reg2 };
+                } else if layout.word_size == 8 and source_held.kind == ValKind::Triple and (layout.word == 0 or layout.word == 8 or layout.word == 16) {
+                    tested = if layout.word == 0 { source_held.reg } else if layout.word == 8 { source_held.reg2 } else { source_held.reg3 };
+                } else {
+                    let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+                    tested = self.func.new_vreg();
+                    self.load(var mem_r, tested, address, layout.word, layout.word_size, false);
+                }
+            } else if source_held.kind == ValKind::Pair or source_held.kind == ValKind::Triple {
                 tested = self.func.new_vreg();
-                self.load(var mem_r, tested, address, layout.word, 8, false);
+                self.op_imm(var mem_r, MOp::AndImm, tested, source_held.reg, 255);
             } else {
                 let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
                 tested = self.func.new_vreg();
@@ -435,6 +481,22 @@ fn (var self: Selector) select_optional(var mem_r: mem::Region, module: ir::Modu
             if layout.niche {
                 self.set_val(var mem_r, node.result.name, self.val(source.name));
                 return null;
+            }
+            let source_held = self.val(source.name);
+            let result_shape = self.shapes.of(module, node.result.type_name);
+            if source_held.kind == ValKind::Pair and layout.offset == 8 and
+                (result_shape.class == Class::Scalar or (result_shape.class == Class::Float and result_shape.size == 8)) {
+                let normalized = self.normalize(var mem_r, source_held.reg2, result_shape);
+                self.set_val(var mem_r, node.result.name, reg_val(normalized));
+                return null;
+            }
+            if source_held.kind == ValKind::Triple and layout.offset == 8 {
+                let result_text = ir::name_text(module.names, node.result.type_name);
+                let result_bytes = result_text.as_bytes();
+                if two_word_int_payload(module, result_bytes) {
+                    self.set_val(var mem_r, node.result.name, pair_val(source_held.reg2, source_held.reg3));
+                    return null;
+                }
             }
             let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
             let loaded = self.load_value(var mem_r, module, node.result.type_name, address, layout.offset, false) orelse return self.fail_op(var mem_r, module, node);
@@ -476,7 +538,12 @@ fn (var self: Selector) select_union(var mem_r: mem::Region, module: ir::Module,
         },
         UnionTag => {
             let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
-            let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+            let base = if module.names.is_reference_type(source.type_name) {
+                self.reg_nz(var mem_r, module, source)
+            } else {
+                self.addr(var mem_r, module, source)
+            };
+            let address = base orelse return self.fail_op(var mem_r, module, node);
             let tag = self.func.new_vreg();
             self.load(var mem_r, tag, address, 0, 8, true);
             self.set_val(var mem_r, node.result.name, reg_val(tag));
@@ -484,7 +551,12 @@ fn (var self: Selector) select_union(var mem_r: mem::Region, module: ir::Module,
         },
         UnionPayload => {
             let source = node.args.get(0) orelse return self.fail_op(var mem_r, module, node);
-            let address = self.addr(var mem_r, module, source) orelse return self.fail_op(var mem_r, module, node);
+            let base = if module.names.is_reference_type(source.type_name) {
+                self.reg_nz(var mem_r, module, source)
+            } else {
+                self.addr(var mem_r, module, source)
+            };
+            let address = base orelse return self.fail_op(var mem_r, module, node);
             let loaded = self.load_value(var mem_r, module, node.result.type_name, address, 8, false) orelse return self.fail_op(var mem_r, module, node);
             self.set_val(var mem_r, node.result.name, loaded);
             return null;
@@ -734,6 +806,9 @@ fn has_niche(module: ir::Module, typ_name: []u8) -> bool {
     }
     if typ::optional_elem(typ_name) |_| {
         return false;
+    }
+    if module.zero_niche_base(typ_name) |_| {
+        return true;
     }
     if module.structs.at(typ_name) |declared| {
         var index = 0;

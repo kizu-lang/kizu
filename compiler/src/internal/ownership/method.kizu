@@ -86,13 +86,18 @@ fn (var self: Engine) dispatch_method_call(var r: mem::Region, var tree: ast::As
         self.clear_failure(var r);
         return self.check_local_receiver_method(var r, var tree, env, field, args, var out);
     }
+    if self.scalar_direct_base(receiver_type) |base| {
+        let method = self.names.intern_text(var r, tree, field.name);
+        if self.names.is(method, "get") {
+            out = base;
+            return false;
+        }
+    }
+    let source = unwrap_expression_markers(tree, field.receiver);
+    if call_expr(tree, source) |_| {
+        return self.check_temporary_receiver_method(var r, var tree, env, field, receiver_type, args, var out);
+    }
     if self.check_box_receiver_expr(var r, var tree, env, field, receiver_type, args, var handled, var out) {
-        return true;
-    }
-    if handled {
-        return false;
-    }
-    if self.check_copy_temporary_receiver_method(var r, var tree, env, field, receiver_type, args, var handled, var out) {
         return true;
     }
     if handled {
@@ -101,24 +106,30 @@ fn (var self: Engine) dispatch_method_call(var r: mem::Region, var tree: ast::As
     return self.check_local_receiver_method(var r, var tree, env, field, args, var out);
 }
 
-fn (var self: Engine) check_copy_temporary_receiver_method(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, receiver_type: Name, args: ast::ExpressionList, var handled: bool, var out: Name) -> bool {
-    handled = false;
-    if call_expr(tree, field.receiver) |_call| {
-        let copy = self.is_copy_type(var r, receiver_type);
-        if !copy {
-            return false;
+fn (var self: Engine) check_temporary_receiver_method(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, receiver_type: Name, args: ast::ExpressionList, var out: Name) -> bool {
+    let method = self.names.intern_text(var r, tree, field.name);
+    let base = self.names.generic_base_or_self(var r, receiver_type);
+    let function = self.impl_method(base, method) orelse
+        return self.fail2(var r, tree, field.span, "move error: `%s` has no method `%s`", Arg::Str(receiver_type), Arg::Str(method));
+    let first = self.param_at(function, 0) orelse return false;
+    let consumes = self.function_consumes_receiver(function);
+    if !consumes and self.value_type_needs_consume(var r, receiver_type) {
+        let region_info = self.compute_expr_region(var r, tree, env, field.receiver, receiver_type);
+        if !region_info.is_region_data or self.is_resource_type(receiver_type) {
+            return self.fail1(var r, tree, field.span, "move error: temporary receiver `%s` needs explicit cleanup; bind it before borrowing", Arg::Str(receiver_type));
         }
-        let method = self.names.intern_text(var r, tree, field.name);
-        let method_fn = self.impl_method(receiver_type, method) orelse return false;
-        let first = self.param_at(method_fn, 0) orelse return false;
-        if first.borrow or first.mut_borrow {
-            return false;
-        }
-        handled = true;
-        let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
-        let value = self.store.new_binding(receiver_name, receiver_type);
-        let receiver = self.store.retain(var r, value);
-        return self.check_non_arena_method(var r, var tree, env, receiver, method, args, var out);
+    }
+    if first.mut_borrow {
+        return self.fail0(var r, field.span, "borrow error: mutable method receiver must be a binding or field path");
+    }
+    let receiver_name = self.names.intern_expression(var r, tree, field.receiver);
+    let value = self.store.new_binding(receiver_name, receiver_type);
+    let receiver = self.store.retain(var r, value);
+    if self.check_non_arena_method(var r, var tree, env, receiver, method, args, var out) {
+        return true;
+    }
+    if !consumes and self.view_carrying_type(var r, out) {
+        return self.fail0(var r, field.span, "borrow error: a method on a temporary receiver cannot return a borrowed view");
     }
     return false;
 }
@@ -159,6 +170,9 @@ fn (var self: Engine) check_local_receiver_method(var r: mem::Region, var tree: 
     if self.store.binding_deinitialized(arena) {
         return self.fail1(var r, tree, receiver.span, "arena error: arena `%s` was deinitialized", Arg::Text(receiver.name));
     }
+    if self.check_dead_region_use(var r, tree, env, receiver.name, arena, receiver.span) {
+        return true;
+    }
     if self.store.binding_moved(arena) {
         let _ = self.fail1(var r, tree, receiver.span, "move error: moved value `%s` was used", Arg::Text(receiver.name));
         return self.attach_move(var r, tree, arena);
@@ -174,6 +188,12 @@ fn (var self: Engine) check_local_receiver_method(var r: mem::Region, var tree: 
 }
 
 fn (var self: Engine) check_non_arena_method(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, value: BindingHandle, method: Name, args: ast::ExpressionList, var out: Name) -> bool {
+    if self.scalar_direct_base(self.store.binding_type(value)) |base| {
+        if self.names.is(method, "get") {
+            out = base;
+            return false;
+        }
+    }
     if self.std_container_base(var r, self.store.binding_type(value)) |base| {
         return self.check_std_method_call(var r, var tree, env, value, base, method, args, var out);
     }
@@ -190,24 +210,18 @@ fn (var self: Engine) check_non_arena_method(var r: mem::Region, var tree: ast::
 fn (var self: Engine) check_direct_field_receiver_method(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, args: ast::ExpressionList, var handled: bool, var out: Name) -> bool {
     handled = false;
     let receiver_expr = field_expr(tree, field.receiver) orelse return false;
+    if receiver_expr.namespace {
+        return false;
+    }
     handled = true;
     var receiver = self.empty_direct_field_receiver();
     if self.direct_field_receiver(var r, var tree, env, receiver_expr, var receiver) {
         return true;
     }
     let method = self.names.intern_text(var r, tree, field.name);
-    if self.names.generic_base_is(receiver.type_name, "std::mem::Box") and self.names.is(method, "take") {
-        return self.fail0(var r, ast::zero_span(), "box error: `Box.take` requires local Box receiver");
-    }
-    let cleanup = same_name(method, self.common.deinit_name) or
-        self.receiver_method_consumes(var r, receiver.type_name, method);
-    if cleanup {
-        if self.names.contains_byte(receiver.field, '.') {
-            return self.fail2(var r, tree, ast::zero_span(), "move error: field cleanup `%s.%s` is only allowed on one direct field", Arg::Str(receiver.path), Arg::Str(method));
-        }
-        if !self.allows_owner_field_cleanup(var r, receiver.owner) {
-            return self.fail2(var r, tree, ast::zero_span(), "move error: field cleanup `%s.%s` is only allowed inside owner deinit", Arg::Str(receiver.path), Arg::Str(method));
-        }
+    let cleanup = self.field_method_consumes(var r, receiver.type_name, method);
+    if self.check_field_method_cleanup(var r, tree, receiver, method, cleanup) {
+        return true;
     }
     let value = self.binding_for_direct_field_receiver(var r, receiver);
     if self.check_method_region_escape(var r, tree, env, value, method, args) {
@@ -222,7 +236,23 @@ fn (var self: Engine) check_direct_field_receiver_method(var r: mem::Region, var
     return false;
 }
 
-fn (var self: Engine) receiver_method_consumes(var r: mem::Region, type_name: Name, method: Name) -> bool {
+fn (var self: Engine) check_field_method_cleanup(var r: mem::Region, tree: ast::Ast, receiver: DirectFieldReceiver, method: Name, cleanup: bool) -> bool {
+    if self.names.generic_base_is(receiver.type_name, "std::mem::Box") and self.names.is(method, "take") {
+        return self.fail0(var r, ast::zero_span(), "box error: `Box.take` requires local Box receiver");
+    }
+    if cleanup {
+        let has_enclosing_deinit = self.owner_path_deinit(var r, receiver.owner, receiver.field, true) != null;
+        if has_enclosing_deinit or !self.allows_owner_field_cleanup(var r, receiver.owner) {
+            return self.fail2(var r, tree, ast::zero_span(), "move error: field cleanup `%s.%s` is only allowed inside owner deinit", Arg::Str(receiver.path), Arg::Str(method));
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) field_method_consumes(var r: mem::Region, type_name: Name, method: Name) -> bool {
+    if same_name(method, self.common.deinit_name) {
+        return true;
+    }
     let base = self.names.generic_base_or_self(var r, type_name);
     if self.impl_method(base, method) |fn_handle| {
         return self.function_consumes_receiver(fn_handle);
@@ -317,4 +347,67 @@ fn (var self: Engine) check_box_receiver_expr(var r: mem::Region, var tree: ast:
     }
     let called_box_base_name = self.common.box_base_name;
     return self.check_std_method_call(var r, var tree, env, receiver, called_box_base_name, method, args, var out);
+}
+
+fn (var self: Engine) check_method_static_args(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, callee: ast::Expression, field: ast::FieldExpr, type_arg: Name, args: ast::ExpressionList, var out: Name) -> bool {
+    if self.check_consuming_receiver_owned(var r, var tree, env, field) {
+        return true;
+    }
+    let method = self.names.intern_text(var r, tree, field.name);
+    var value = BindingHandle { index: -1 };
+    var receiver_type = empty_name();
+    var projection: ?DirectFieldReceiver = null;
+    if field_expr(tree, field.receiver) |receiver_expr| {
+        var receiver = self.empty_direct_field_receiver();
+        if self.direct_field_receiver(var r, var tree, env, receiver_expr, var receiver) {
+            return true;
+        }
+        receiver_type = receiver.type_name;
+        value = self.binding_for_direct_field_receiver(var r, receiver);
+        projection = receiver;
+    } else {
+        value = self.lookup_ident(tree, env, field.receiver) orelse
+            return self.fail0(var r, field.span, "move error: typed method receiver must be a field path or local binding");
+        if self.read_expr(var r, var tree, env, field.receiver, var receiver_type) {
+            return true;
+        }
+    }
+    let base = self.names.generic_base_or_self(var r, receiver_type);
+    let method_name = self.names.format(var r, "%s.%s", base, method, empty_name());
+    let function = self.impl_method(receiver_type, method) orelse
+        return self.fail1(var r, tree, field.span, "move error: unknown typed method `%s`", Arg::Str(method_name));
+    var joined = type_arg;
+    if self.names.split_generic(var r, receiver_type) |parts| {
+        joined = self.names.format(var r, "%s, %s", parts.args, type_arg, empty_name());
+    }
+    var subst = self.empty_subst(var r);
+    if self.generic_call_subst(var r, tree, method_name, function, joined, var subst) {
+        return true;
+    }
+    let values = self.generic_call_values(var r, function, joined);
+    let instantiated = self.instantiate_function_info(var r, function, subst, values);
+    let cleanup = same_name(method, self.common.deinit_name) or self.function_consumes_receiver(instantiated);
+    if projection |receiver| {
+        if self.check_field_method_cleanup(var r, tree, receiver, method, cleanup) or
+            self.check_method_region_escape(var r, tree, env, value, method, args) {
+            return true;
+        }
+    }
+    if self.check_thread_method_boundary(var r, tree, env, receiver_type, method, instantiated, args) {
+        return true;
+    }
+    let key = method_call_key(tree, callee);
+    self.record_method_callee(var r, callee, key, method_name);
+    if self.check_bound_impl_method(var r, var tree, env, value, method, instantiated, args, var out) {
+        return true;
+    }
+    if projection |receiver| {
+        if cleanup {
+            self.mark_field_deinit(var r, receiver.owner, receiver.field);
+        }
+    }
+    if self.check_generic_instantiation(var r, var tree, function, move subst, values) {
+        return true;
+    }
+    return false;
 }

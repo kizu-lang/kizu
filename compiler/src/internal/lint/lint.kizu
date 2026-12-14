@@ -5,7 +5,6 @@ import compiler::internal::lexer;
 import compiler::internal::manifest;
 import compiler::internal::project;
 import compiler::internal::source;
-import compiler::internal::stdmethod;
 import compiler::internal::token;
 import std::array;
 import std::fs;
@@ -84,7 +83,7 @@ pub fn lint_targets_with_options(
     var diagnostics: array::Array<diagnostic::Diagnostic>
 ) -> Error!?string::String {
     let libraries = project::Libraries { dir: lib_dir, packages: array::new<[]u8>(var r) };
-    return lint_targets_with_libraries(io, var r, libraries, targets, fix, var sources, var diagnostics);
+    return lint_targets_with_libraries(io, var r, libraries, targets, fix, false, var sources, var diagnostics);
 }
 
 pub fn lint_targets_with_libraries(
@@ -93,6 +92,7 @@ pub fn lint_targets_with_libraries(
     libraries: project::Libraries,
     targets: array::Array<string::String>,
     fix: bool,
+    comments_only: bool,
     var sources: source::SourceMap,
     var diagnostics: array::Array<diagnostic::Diagnostic>
 ) -> Error!?string::String {
@@ -105,7 +105,8 @@ pub fn lint_targets_with_libraries(
             return move failure;
         }
     }
-    if fix and mem::len(libraries.dir) > 0 {
+    let check_dead_code = !comments_only and mem::len(libraries.dir) > 0;
+    if fix and check_dead_code {
         try run_fix_passes(io, var r, libraries, files);
     }
     var session = Session {
@@ -126,6 +127,9 @@ pub fn lint_targets_with_libraries(
         if try session.lint_file(var r, file_bytes, var sources, var diagnostics, var added_source) |failure| {
             return move failure;
         }
+        if !check_dead_code {
+            continue;
+        }
         if added_source |sid| {
             let canon = try canonical_path_in(io, var r, file_bytes);
             let canon_bytes = canon.as_bytes();
@@ -144,7 +148,7 @@ pub fn lint_targets_with_libraries(
         }
     }
 
-    if mem::len(libraries.dir) > 0 {
+    if check_dead_code {
         let empty_modified = map::new<[]u8, bool>(var r);
         var unused_removals = array::new<FixRemoval>(var r);
         var pkg_idx = 0;
@@ -419,7 +423,7 @@ fn is_public_type_in_memory(
     if project::internal_module(target_module).internal {
         return false;
     }
-    if stdmethod::container_of(resolved_path) |_| {
+    if project::is_builtin_std_type(resolved_path) {
         return true;
     }
     return false;
@@ -490,12 +494,7 @@ fn (var self: Session) is_public_receiver_type(
             qualified.append_bytes(var r, "::");
             qualified.append_bytes(var r, resolved_path);
             let qualified_bytes = qualified.as_bytes();
-            if stdmethod::container_of(qualified_bytes) |_| {
-                return true;
-            }
-            if mem::equal_bytes(qualified_bytes, "std::arena::Handle") or
-                mem::equal_bytes(qualified_bytes, "std::fs::Metadata") or
-                mem::equal_bytes(qualified_bytes, "std::fs::DirEntry") {
+            if project::is_builtin_std_type(qualified_bytes) {
                 return true;
             }
         }
@@ -511,7 +510,7 @@ fn (var self: Session) is_public_receiver_type(
     if project::internal_module(target_module).internal {
         return false;
     }
-    if stdmethod::container_of(resolved_path) |_| {
+    if project::is_builtin_std_type(resolved_path) {
         return true;
     }
     if !file_ctx.has_package {
@@ -580,7 +579,7 @@ fn (self: Session) scan_dir_types(
         return;
     }
     region dir_r(r) {
-        if fs::list_dir(var dir_r, self.io, dir) |entries| {
+        if fs::read_dir(self.io, var dir_r, dir) |entries| {
             var index = 0;
             while entries.at(index) |entry| {
                 index = index + 1;
@@ -593,7 +592,7 @@ fn (self: Session) scan_dir_types(
                     continue;
                 }
                 region file_r(dir_r) {
-                    if fs::read_file(var file_r, self.io, entry_path, mem::Limit::Unlimited) |text| {
+                    if fsutil::read_file(self.io, var file_r, entry_path, mem::Limit::Unlimited) |text| {
                         let bytes = text.as_bytes();
                         collect_file_declared_types(var r, bytes, var out);
                     } else |_| {}
@@ -844,7 +843,7 @@ fn clean_path_in(var r: mem::Region, value: []u8) -> string::String {
     return fsutil::path_clean(var r, value);
 }
 
-fn collect_target_files(
+pub fn collect_target_files(
     io: Io,
     var r: mem::Region,
     target: []u8,
@@ -957,7 +956,7 @@ fn walk_kizu_files(
     var out: array::Array<string::String>
 ) -> Error!?string::String {
     region dir_r(r) {
-        if fs::list_dir(var dir_r, io, dir) |entries| {
+        if fs::read_dir(io, var dir_r, dir) |entries| {
             var index = 0;
             while entries.at(index) |entry| {
                 index = index + 1;
@@ -1003,11 +1002,29 @@ fn scan_comments(var r: mem::Region, text: []u8) -> array::Array<Comment> {
             line_has_code = false;
             continue;
         }
+        if byte == '\'' {
+            line_has_code = true;
+            index = index + 1;
+            while index < length and text[index] != '\n' {
+                let current = text[index];
+                index = index + 1;
+                if current == '\'' {
+                    break;
+                }
+                if current == '\\' and index < length and text[index] != '\n' {
+                    index = index + 1;
+                }
+            }
+            continue;
+        }
         if byte == '"' {
             line_has_code = true;
             index = index + 1;
             while index < length and text[index] != '"' {
-                if text[index] == '\n' {
+                if text[index] == '\\' and index + 1 < length and
+                    (text[index + 1] == '"' or text[index + 1] == '\\') {
+                    index = index + 2;
+                } else if text[index] == '\n' {
                     line = line + 1;
                     index = index + 1;
                     line_start = index;
@@ -1279,6 +1296,14 @@ fn collect_file_declared_types(
                     type_keyword = after_unsafe;
                     name_index = cursor + 2;
                 }
+            } else if head.kind == token::Kind::Ident and
+                mem::equal_bytes(text[head.start..head.end], "resource") {
+                if lexemes.get(cursor + 1) |after_resource| {
+                    if after_resource.kind == token::Kind::Struct or after_resource.kind == token::Kind::Union {
+                        type_keyword = after_resource;
+                        name_index = cursor + 2;
+                    }
+                }
             } else if head.kind == token::Kind::Extern {
                 if lexemes.get(cursor + 1) |abi| {
                     if abi.kind == token::Kind::String {
@@ -1542,7 +1567,8 @@ fn analyze_source(var r: mem::Region, text: []u8) -> FileAnalysis {
             tok.kind == token::Kind::Enum or tok.kind == token::Kind::Union or
             (tok.kind == token::Kind::Ident and
             (mem::equal_bytes(text[tok.start..tok.end], "error") or
-                mem::equal_bytes(text[tok.start..tok.end], "resource"))) {
+                mem::equal_bytes(text[tok.start..tok.end], "resource") or
+                mem::equal_bytes(text[tok.start..tok.end], "type"))) {
             let next_pos = parse_pub_or_private_decl(
                 var r,
                 text,
@@ -1579,6 +1605,13 @@ fn parse_pub_or_private_decl(
         cursor = cursor + 1;
     }
     let head = lexemes.get(cursor) orelse return start;
+    if head.kind == token::Kind::Ident and mem::equal_bytes(text[head.start..head.end], "const") {
+        pending_container = Container::None;
+        if public {
+            if analysis.allowed_lines.put(var r, decl_line, true) |_| {}
+        }
+        return skip_until_semicolon(lexemes, cursor + 1);
+    }
     if head.kind == token::Kind::Function {
         pending_container = Container::None;
         return parse_fn_decl_head(var r, text, lexemes, decl_line, cursor, public, var analysis);
@@ -1701,6 +1734,17 @@ fn parse_pub_or_private_decl(
             );
         }
         return start;
+    }
+    if head.kind == token::Kind::Ident and mem::equal_bytes(text[head.start..head.end], "type") {
+        let name = lexemes.get(cursor + 1) orelse return start;
+        let assign = lexemes.get(cursor + 2) orelse return start;
+        if name.kind != token::Kind::Ident or assign.kind != token::Kind::Assign {
+            return start;
+        }
+        return parse_type_decl_head(
+            var r, text, lexemes, decl_line, cursor, public, Container::None,
+            var analysis, var pending_container
+        );
     }
     if head.kind == token::Kind::Ident and
         mem::equal_bytes(text[head.start..head.end], "error") {

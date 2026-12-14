@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import compiler::internal::stdprim;
 import compiler::internal::typ;
+import compiler::ownership_model;
 import std::array;
 import std::map;
 import std::mem;
@@ -9,15 +10,53 @@ import std::string;
 fn (var self: Engine) check_call(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, expression: ast::Expression, call: ast::CallExpr, var out: Name) -> bool {
     let pending = self.pending_owner_temps.len();
     let places = self.pending_moved_places.len();
+    let borrow_base = self.temp_borrows_buf.len();
+    let view_base = self.call_views.len();
+    if self.prepare_call_views(var r, var tree, env, call.args) {
+        self.release_call_views(var r, borrow_base, view_base);
+        return true;
+    }
     let outer = self.method_call;
     self.method_call = null;
     if self.dispatch_call_expr(var r, var tree, env, expression, call, var out) {
         self.method_call = outer;
+        self.release_call_views(var r, borrow_base, view_base);
         return true;
     }
     self.method_call = outer;
+    let has_views = self.call_views.len() > view_base;
+    self.release_call_views(var r, borrow_base, view_base);
+    if has_views and self.view_carrying_type(var r, out) {
+        return self.fail0(var r, expression_span(tree, expression), "borrow error: a call with a temporary view argument cannot return a borrowed view");
+    }
+    self.note_thread_call_storage(var r, tree, env, call);
     let result = out;
-    self.settle_owner_temps(var r, pending, places, result, expression);
+    if self.wrapped_view_type(var r, result) {
+        let base = self.borrow_sources_buf.len();
+        var recognized = false;
+        let failed = self.wrapped_view_call_sources(var r, tree, env, call, var recognized);
+        while self.borrow_sources_buf.len() > base {
+            let _ = self.borrow_sources_buf.pop();
+        }
+        if failed {
+            return true;
+        }
+    }
+    let payload = self.names.optional_elem(var r, result) orelse result;
+    if self.names.is_sync_guard(payload) {
+        var bound = false;
+        if self.view_capture_call |initializer| {
+            bound = initializer.node == expression.node;
+        }
+        if !bound {
+            return self.fail0(var r, expression_span(tree, expression), "borrow error: bind a lock guard in a local or optional capture");
+        }
+    }
+    var owner_producer: ?ast::Expression = expression;
+    if self.is_meta_field_projection(var r, tree, call.callee) {
+        owner_producer = null;
+    }
+    self.settle_owner_temps(var r, pending, places, result, owner_producer);
     if self.names.is_borrow_optional(result) {
         if self.check_borrow_optional_result(var r, var tree, env, call, result) {
             return true;
@@ -25,6 +64,21 @@ fn (var self: Engine) check_call(var r: mem::Region, var tree: ast::Ast, env: Sc
     }
     if self.func_has_tied_allocator {
         self.pend_tied_allocator_args(var r, tree, env, call.args, result);
+    }
+    return false;
+}
+
+fn (var self: Engine) is_meta_field_projection(var r: mem::Region, tree: ast::Ast, callee: ast::Expression) -> bool {
+    var target = callee;
+    if type_apply_expr(tree, callee) |apply| {
+        target = apply.callee;
+    }
+    if field_expr(tree, target) |field| {
+        if field.namespace {
+            if self.qualified_field_callee(var r, tree, field) |qname| {
+                return self.names.is(qname, "std::meta::field");
+            }
+        }
     }
     return false;
 }
@@ -46,7 +100,7 @@ fn (var self: Engine) check_borrow_optional_result(var r: mem::Region, var tree:
         index = index + 1;
         var borrowed_param = false;
         if self.lookup_name(env, target.name) |holder| {
-            borrowed_param = self.store.binding_borrowed_param(holder);
+            borrowed_param = self.param_rooted_binding(holder);
         }
         if !borrowed_param {
             return self.fail2(var r, tree, ast::zero_span(), "borrow error: returned %s must borrow a borrowed parameter, not local `%s`", Arg::Str(result), Arg::Str(target.name));
@@ -187,7 +241,8 @@ fn (var self: Engine) function_pointer_handle(var r: mem::Region, pointer: Name)
             type_name: type_name,
             borrow: borrow,
             mut_borrow: mut_borrow,
-            mode: mode
+            mode: mode,
+            region: empty_name()
         });
     }
     let empty_static = array::new<StaticParamInfo>(var r);
@@ -230,6 +285,21 @@ fn (var self: Engine) check_callable_call(var r: mem::Region, var tree: ast::Ast
     if has_arena_or_handle {
         if self.check_call_handle_pairing(var r, var tree, env, function, 0, args) {
             return true;
+        }
+    }
+    if self.check_call_region_compatibility(var r, tree, env, function, null, args) {
+        return true;
+    }
+    if self.func_has_tied_allocator {
+        if self.check_tied_allocator_var_args(var r, tree, env, function, null, args) {
+            return true;
+        }
+    }
+    if self.names.is(name, "std::thread::init") {
+        if arg_at(tree, args, 1) |allocator| {
+            if self.check_thread_allocator(var r, tree, env, allocator) {
+                return true;
+            }
         }
     }
     let ret_type = self.return_type_name(function);
@@ -295,7 +365,22 @@ fn (var self: Engine) check_callable_call(var r: mem::Region, var tree: ast::Ast
 
 fn (var self: Engine) check_user_call_arg(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, function: FunctionHandle, index: i64, arg: ast::Expression, sanctioned: bool) -> bool {
     let param = self.param_at(function, index) orelse return false;
+    if self.call_view(arg) |view| {
+        return self.check_call_view_param(var r, tree, function, param, view);
+    }
+    if self.check_atomic_order(var r, tree, function, index, arg) {
+        return true;
+    }
     var ignored = empty_name();
+    if !param.borrow {
+        var handled = false;
+        if self.check_contextual_union(var r, var tree, env, arg, param.type_name, var handled, var ignored) {
+            return true;
+        }
+        if handled {
+            return false;
+        }
+    }
     if param.borrow {
         if param.mut_borrow {
             return false;
@@ -319,8 +404,14 @@ fn (var self: Engine) read_shared_call_arg(var r: mem::Region, var tree: ast::As
     if self.read_expr(var r, var tree, env, arg, var type_name) {
         return true;
     }
-    if self.pending_owner_temps.len() == pending or !self.is_resource_type(type_name) {
+    if self.pending_owner_temps.len() == pending {
         return false;
+    }
+    if !self.is_resource_type(type_name) {
+        if !self.value_type_needs_consume(var r, type_name) or
+            self.compute_expr_region(var r, tree, env, arg, type_name).depth > 0 {
+            return false;
+        }
     }
     return self.fail0(var r, expression_span(tree, arg), "move error: a borrowed argument creates a resource that needs cleanup; bind it to a local first");
 }
@@ -388,6 +479,73 @@ fn (var self: Engine) sanctioned_view_lend(var r: mem::Region, tree: ast::Ast, e
     return false;
 }
 
+fn (var self: Engine) check_tied_allocator_var_args(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, function: FunctionHandle, receiver_opt: ?BindingHandle, args: ast::ExpressionList) -> bool {
+    var tied_alloc = none_binding();
+    var idx = 0;
+    while arg_at(tree, args, idx) |arg| {
+        idx = idx + 1;
+        if self.tied_allocator_arg(tree, env, arg) |alloc| {
+            tied_alloc = alloc;
+            break;
+        }
+    }
+    let alloc = tied_alloc orelse return false;
+    var alloc_region_root = 0;
+    var bi = 0;
+    while self.borrow_target_at(alloc, bi) |src| {
+        bi = bi + 1;
+        if self.is_region_param_type(var r, self.store.binding_type(src.target)) {
+            alloc_region_root = self.store.binding_region_root(src.target);
+        }
+    }
+    var param_offset = 0;
+    if receiver_opt |_| {
+        param_offset = 1;
+    }
+    var p_idx = 0;
+    while self.param_at(function, p_idx) |param| {
+        if param.mut_borrow and !self.is_plain_non_slice_type(var r, param.type_name) and
+            !self.is_region_param_type(var r, param.type_name) {
+            var owner_opt: ?BindingHandle = null;
+            var err_span = ast::zero_span();
+            if p_idx == 0 and param_offset == 1 {
+                if receiver_opt |recv| {
+                    owner_opt = self.region_binding_owner(recv);
+                    err_span = self.store.binding_decl_span(recv);
+                }
+            } else {
+                let a_idx = p_idx - param_offset;
+                if a_idx >= 0 {
+                    if arg_at(tree, args, a_idx) |v_arg| {
+                        owner_opt = self.region_arg_owner(tree, env, v_arg);
+                        err_span = expression_span(tree, v_arg);
+                    }
+                }
+            }
+            if owner_opt |owner| {
+                var matches = false;
+                var ti = 0;
+                while self.borrow_target_at(owner, ti) |tsrc| {
+                    ti = ti + 1;
+                    if self.store.binding_id(tsrc.target) == self.store.binding_id(alloc) {
+                        matches = true;
+                        break;
+                    }
+                }
+                if !matches and alloc_region_root > 0 and
+                    self.store.binding_region_root(owner) == alloc_region_root {
+                    matches = true;
+                }
+                if !matches {
+                    return self.fail2(var r, tree, err_span, "borrow error: tied allocator `%s` cannot mutate `%s` built from another allocator", Arg::Str(self.store.binding_name(alloc)), Arg::Str(self.store.binding_name(owner)));
+                }
+            }
+        }
+        p_idx = p_idx + 1;
+    }
+    return false;
+}
+
 fn (var self: Engine) pend_tied_allocator_args(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, args: ast::ExpressionList, return_type: Name) -> void {
     if !self.allocation_carrying_return_type(var r, return_type) {
         return;
@@ -448,7 +606,7 @@ fn (var self: Engine) view_smuggling_params(var r: mem::Region, function: Functi
 }
 
 fn (var self: Engine) view_carrying_type(var r: mem::Region, type_name: Name) -> bool {
-    if self.names.is_view_type(type_name) or self.names.is_explicit_borrow(type_name) {
+    if self.names.is_view_type(type_name) or self.names.is_explicit_borrow(type_name) or self.names.is_sync_guard(type_name) {
         return true;
     }
     if self.names.is_scalar_type(type_name) or self.names.is_arena_handle(type_name) {
@@ -525,9 +683,27 @@ fn (var self: Engine) capability_carrying_type_seen(var r: mem::Region, type_nam
     return false;
 }
 
+fn (var self: Engine) wrapped_view_type(var r: mem::Region, type_name: Name) -> bool {
+    if !self.names.is_optional(type_name) and !self.names.has_top_level_bang(type_name) {
+        return false;
+    }
+    return self.names.is_view_type(self.view_carrier_payload(var r, type_name));
+}
+
 fn (var self: Engine) view_carrier_payload(var r: mem::Region, type_name: Name) -> Name {
-    let after = self.names.after_bang(var r, type_name);
-    return self.names.optional_payload_name(var r, after);
+    var payload = type_name;
+    while true {
+        if self.names.error_union_parts(var r, payload) |parts| {
+            payload = parts.success;
+            continue;
+        }
+        if self.names.openable_elem(var r, payload) |elem| {
+            payload = elem;
+            continue;
+        }
+        break;
+    }
+    return payload;
 }
 
 fn (var self: Engine) view_carrying_type_seen(var r: mem::Region, type_name: Name, var seen: map::Map<i64, bool>) -> bool {
@@ -628,16 +804,49 @@ fn (var self: Engine) borrow_class_view_root(var r: mem::Region, tree: ast::Ast,
 fn (var self: Engine) borrow_class_view_roots(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, expression: ast::Expression) -> void {
     let unwrapped = unwrap_expression_markers(tree, expression);
     match tree.expressions.at(unwrapped.node) {
+        Move(marked) => return self.borrow_class_view_roots(var r, tree, env, marked.value),
+        StructLiteral(literal) => {
+            var idx = 0;
+            while literal.fields.at(idx) |field| {
+                idx = idx + 1;
+                self.borrow_class_view_roots(var r, tree, env, field.value);
+            }
+            return;
+        },
         Index(index) => {
             if !index.slice {
                 return;
             }
             return self.borrow_class_view_roots(var r, tree, env, index.target);
         },
+        Cast(cast) => {
+            let written = self.names.intern_type(var r, tree, cast.target_type);
+            let target = self.substitute_ownership_type(var r, written);
+            if self.wrapped_view_type(var r, target) {
+                self.borrow_class_view_roots(var r, tree, env, cast.value);
+            }
+            return;
+        },
+        Call(call) => {
+            let copied = call;
+            let base = self.borrow_sources_buf.len();
+            var recognized = false;
+            if self.wrapped_view_call_sources(var r, tree, env, copied, var recognized) {
+                self.clear_failure(var r);
+            }
+            while self.borrow_sources_buf.len() > base {
+                let source = self.borrow_sources_buf.pop_or_panic();
+                merge_view_root(var r, var self.view_roots_buf, source.target);
+            }
+            return;
+        },
+        CatchGuard(guard) => return self.borrow_class_view_roots(var r, tree, env, guard.condition),
+        OrelseGuard(guard) => return self.borrow_class_view_roots(var r, tree, env, guard.condition),
         Binary(binary) => {
             if !text_equals(tree, binary.operator, "orelse") and !text_equals(tree, binary.operator, "catch") {
                 return;
             }
+            self.borrow_class_view_roots(var r, tree, env, binary.left);
             return self.borrow_class_view_roots(var r, tree, env, binary.right);
         },
         If(statement) => {
@@ -675,7 +884,7 @@ fn (var self: Engine) place_view_roots(var r: mem::Region, tree: ast::Ast, env: 
     if !is_empty(direct.path) {
         type_name = self.field_path_type(type_name, direct.path) orelse return;
     }
-    if !self.names.is_view_type(type_name) {
+    if !self.names.is_view_type(type_name) and !self.wrapped_view_type(var r, type_name) {
         return;
     }
     return merge_view_root(var r, var self.view_roots_buf, root);
@@ -739,6 +948,26 @@ fn (var self: Engine) check_field_call(var r: mem::Region, var tree: ast::Ast, e
         return false;
     }
     if field.namespace {
+        if self.scalar_direct_bases.len() > 0 {
+            if self.qualified_name(var r, tree, field.receiver) |written| {
+                let namespace = self.namespace_key(var r, written);
+                let nominal = self.substitute_ownership_type(var r, namespace);
+                if self.scalar_direct_base(nominal) |_| {
+                    let argument = arg_at(tree, args, 0) orelse
+                        return self.fail0(var r, field.span, "move error: scalar constructor needs an argument");
+                    var source = empty_name();
+                    if self.read_expr(var r, var tree, env, argument, var source) {
+                        return true;
+                    }
+                    let method = self.names.intern_text(var r, tree, field.name);
+                    out = nominal;
+                    if self.names.is(method, "try_from") {
+                        out = self.names.prefixed(var r, "?", nominal);
+                    }
+                    return false;
+                }
+            }
+        }
         if self.qualified_field_callee(var r, tree, field) |qname| {
             if self.function_named(qname) |function| {
                 if !self.has_type_params(function) {
@@ -1186,6 +1415,9 @@ fn (var self: Engine) activate_variadic_borrows(var r: mem::Region, tree: ast::A
 }
 
 fn (var self: Engine) activate_borrow_arg(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, mutable: bool, arg: ast::Expression, borrow_base: i64) -> bool {
+    if self.call_view(arg) |_| {
+        return false;
+    }
     var target = self.new_borrow_target();
     var found = false;
     if self.call_borrow_target(var r, tree, env, arg, var found, var target) {
@@ -1265,49 +1497,71 @@ fn (var self: Engine) check_borrow_conflict_for_field(var r: mem::Region, tree: 
 }
 
 fn (var self: Engine) borrow_conflict_for_field(var r: mem::Region, tree: ast::Ast, value: BindingHandle, field: Name, mutable: bool) -> bool {
+    let name = self.store.binding_name(value);
     if is_empty(field) {
+        var consumed_field = empty_name();
+        var state = ownership_model::BorrowState::Free;
         if self.partially_consumed_field(value) |consumed| {
-            return self.fail3(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` is already consumed, so `%s` cannot be borrowed", Arg::Str(self.store.binding_name(value)), Arg::Str(consumed), Arg::Str(self.store.binding_name(value)));
+            consumed_field = consumed;
+            state = ownership_model::BorrowState::PartiallyConsumed;
+        } else if mutable and self.store.binding_active_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeShared;
+        } else if self.store.binding_active_mut_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeMut;
+        } else if self.store.has_field_borrows(value, true) {
+            state = ownership_model::BorrowState::OverlapFieldMut;
+        } else if self.store.has_field_borrows(value, false) {
+            state = ownership_model::BorrowState::OverlapFieldShared;
+        } else if self.store.binding_active_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeShared;
+        }
+        let req = if mutable {
+            ownership_model::BorrowRequest::WholeMut
+        } else {
+            ownership_model::BorrowRequest::WholeShared
+        };
+        match ownership_model::borrow_advance(state, req).outcome {
+            Allowed => return false,
+            RejectPartiallyConsumed => return self.fail3(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` is already consumed, so `%s` cannot be borrowed", Arg::Str(name), Arg::Str(consumed_field), Arg::Str(name)),
+            RejectWholeSharedForMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while borrowed", Arg::Str(name)),
+            RejectWholeMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name)),
+            RejectFieldMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name)),
+            RejectFieldSharedForMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while field is borrowed", Arg::Str(name)),
         }
     }
-    if !is_empty(field) {
-        return self.check_field_borrow_conflict(var r, tree, value, field, mutable);
-    }
-    return self.check_value_borrow_conflict(var r, tree, value, mutable);
-}
-
-fn (var self: Engine) check_field_borrow_conflict(var r: mem::Region, tree: ast::Ast, value: BindingHandle, field: Name, mutable: bool) -> bool {
-    let name = self.store.binding_name(value);
+    var state = ownership_model::BorrowState::Free;
     if self.store.binding_active_mut_borrows(value) > 0 {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name));
+        state = ownership_model::BorrowState::WholeMut;
+    } else if mutable and self.store.binding_active_borrows(value) > 0 {
+        state = ownership_model::BorrowState::WholeShared;
+    } else if self.store.binding_has_field_state(value) {
+        if mutable and self.overlapping_field_borrows(value, field, false) > 0 {
+            state = ownership_model::BorrowState::OverlapFieldShared;
+        } else if self.overlapping_field_borrows(value, field, true) > 0 {
+            state = ownership_model::BorrowState::OverlapFieldMut;
+        } else if self.store.has_field_borrows(value, true) {
+            state = ownership_model::BorrowState::DisjointFieldMut;
+        } else if self.store.has_field_borrows(value, false) {
+            state = ownership_model::BorrowState::DisjointFieldShared;
+        } else if self.store.binding_active_borrows(value) > 0 {
+            state = ownership_model::BorrowState::WholeShared;
+        }
+    } else if self.store.binding_active_borrows(value) > 0 {
+        state = ownership_model::BorrowState::WholeShared;
     }
-    if mutable and self.store.binding_active_borrows(value) > 0 {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while value is borrowed", Arg::Str(name), Arg::Str(field));
+    let req = if mutable {
+        ownership_model::BorrowRequest::FieldMut
+    } else {
+        ownership_model::BorrowRequest::FieldShared
+    };
+    match ownership_model::borrow_advance(state, req).outcome {
+        Allowed => return false,
+        RejectWholeMut => return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name)),
+        RejectWholeSharedForMut => return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while value is borrowed", Arg::Str(name), Arg::Str(field)),
+        RejectFieldSharedForMut => return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while borrowed", Arg::Str(name), Arg::Str(field)),
+        RejectFieldMut => return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be borrowed while mutably borrowed", Arg::Str(name), Arg::Str(field)),
+        RejectPartiallyConsumed => return false,
     }
-    if !self.store.binding_has_field_state(value) {
-        return false;
-    }
-    if mutable and self.overlapping_field_borrows(value, field, false) > 0 {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be mutably borrowed while borrowed", Arg::Str(name), Arg::Str(field));
-    }
-    if self.overlapping_field_borrows(value, field, true) > 0 {
-        return self.fail2(var r, tree, ast::zero_span(), "borrow error: field `%s.%s` cannot be borrowed while mutably borrowed", Arg::Str(name), Arg::Str(field));
-    }
-    return false;
-}
-
-fn (var self: Engine) check_value_borrow_conflict(var r: mem::Region, tree: ast::Ast, value: BindingHandle, mutable: bool) -> bool {
-    let name = self.store.binding_name(value);
-    if mutable and self.store.binding_active_borrows(value) > 0 {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while borrowed", Arg::Str(name));
-    }
-    if self.store.binding_active_mut_borrows(value) > 0 or self.store.has_field_borrows(value, true) {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be borrowed while mutably borrowed", Arg::Str(name));
-    }
-    if mutable and self.store.has_field_borrows(value, false) {
-        return self.fail1(var r, tree, ast::zero_span(), "borrow error: value `%s` cannot be mutably borrowed while field is borrowed", Arg::Str(name));
-    }
-    return false;
 }
 
 fn (var self: Engine) check_print_call(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, call: ast::CallExpr, var out: Name) -> bool {

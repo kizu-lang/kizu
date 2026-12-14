@@ -8,7 +8,9 @@ spec/Ledger.lean                  帳簿: 送金の意味、総和保存と再�
 spec/Agreement.lean               契約: 状態と事象の遷移表、終了の吸収性などの証明、trace 生成
 spec/Tls.lean                     TLS 1.3 の handshake: std::tls から生成した遷移表、順序の証明、trace 生成
 spec/tls_machine.kizu             std::tls の全組を読んで表を JSON で出す program
-scripts/machine-lean              その JSON を spec/Tls.lean の生成の block に書く道具
+spec/CoreSafety.lean              Core メモリ安全性: compiler::ownership_model から生成した借用競合表・resource ライフサイクル表・region 互換表、任意深さ multi-root region/階層 field path MVS/lexical freeze/linear resource/errdefer の健全性証明、fixture 生成
+spec/ownership_machine.kizu       compiler::ownership_model の全組を読んで表を JSON で出す program
+scripts/machine-lean              その JSON を spec/Tls.lean や spec/CoreSafety.lean の生成の block に書く道具
 spec/tls_client.tla, tls_server.tla  同じ JSON から scripts/machine-tla が作る TLA+ の機械
 spec/tls_*_properties.tla         その機械が守る性質(手書き)
 spec/core/                        Kizu v1.0 Core(region・MVS 排他・lexical freeze・制御フロー・linear resource)の素の TLA+ 仕様と 6 mutant の TLC 検査
@@ -60,6 +62,7 @@ trace は checked in なので、example を走らせるのに Lean は要りま
 ```sh
 just spec-table     # std::tls を読んで spec/Tls.lean の block と TLA+ の機械を作り直し、spec-verify を流す
 just spec-verify    # 到達できる全部の状態で TLA+ の性質を TLC で確かめる(tlc か nix が要る)
+just spec-sync      # spec/sync の futex、RwLock、Condvar のモデルと 4 mutant を TLC で確かめる
 just spec-core      # spec/core/kizu_core_v1.tla の全到達状態と 6 mutant を TLC で確かめる(tlc か nix が要る)
 just spec-trace     # lean --run spec/<Name>.lean > examples/fixtures/<name>_trace.json
 just spec-ir        # internal/ir モデルの quint test と性質の探索、compiler/tests/mbt の fixture の再生成

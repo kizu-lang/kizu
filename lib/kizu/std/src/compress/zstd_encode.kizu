@@ -1,0 +1,866 @@
+struct ZstdBitWriter {
+    buf: u64,
+    count: i64,
+}
+
+fn zstd_bw_write(
+    allocator: Allocator,
+    var out: std::string::String,
+    var w: ZstdBitWriter,
+    val: i64,
+    n: i64
+) -> std::mem::Error!void {
+    if n <= 0 {
+        return;
+    }
+    w.buf = w.buf | (cast<u64>(val) << cast<u64>(w.count));
+    w.count = w.count + n;
+    while w.count >= 8 {
+        try out.append_byte_alloc(allocator, cast<u8>(w.buf & 0xFF));
+        w.buf = w.buf >> 8;
+        w.count = w.count - 8;
+    }
+    return;
+}
+
+fn zstd_bw_finish(
+    allocator: Allocator,
+    var out: std::string::String,
+    var w: ZstdBitWriter
+) -> std::mem::Error!void {
+    try zstd_bw_write(allocator, var out, var w, 1, 1);
+    if w.count > 0 {
+        try out.append_byte_alloc(allocator, cast<u8>(w.buf & 0xFF));
+        w.buf = 0;
+        w.count = 0;
+    }
+    return;
+}
+
+struct ZstdFseEncTable {
+    al: i64,
+    table_size: i64,
+    sym_start: [64]i64,
+    sym_count: [64]i64,
+    sym_max_nb: [64]i64,
+    sym_split: [64]i64,
+    state_table: [64]i64,
+}
+
+fn zstd_build_fse_enc_table(norm: []i64, num_sym: i64, al: i64) -> ZstdFseEncTable {
+    let table_size = 1 << al;
+    let table_mask = table_size - 1;
+    let step = (table_size >> 1) + (table_size >> 3) + 3;
+    var ct = ZstdFseEncTable {
+        al: al,
+        table_size: table_size,
+        sym_start: [64]i64{},
+        sym_count: [64]i64{},
+        sym_max_nb: [64]i64{},
+        sym_split: [64]i64{},
+        state_table: [64]i64{},
+    };
+    var spread = [64]i64{};
+    var high_threshold = table_size - 1;
+    var cursor = [64]i64{};
+    var offset = 0;
+    for 0..num_sym |s| {
+        var c = norm[s];
+        if c == -1 {
+            spread[high_threshold] = s;
+            high_threshold = high_threshold - 1;
+            c = 1;
+        }
+        ct.sym_count[s] = c;
+        ct.sym_start[s] = offset;
+        cursor[s] = offset;
+        offset = offset + c;
+        if c > 0 {
+            let max_nb = al - zstd_highbit(c);
+            ct.sym_max_nb[s] = max_nb;
+            ct.sym_split[s] = (c << max_nb) - table_size;
+        }
+    }
+    var pos = 0;
+    for 0..num_sym |s| {
+        let count = norm[s];
+        if count > 0 {
+            for 0..count |_| {
+                spread[pos] = s;
+                pos = (pos + step) & table_mask;
+                while pos > high_threshold {
+                    pos = (pos + step) & table_mask;
+                }
+            }
+        }
+    }
+    for 0..table_size |u| {
+        let s = spread[u];
+        let slot = cursor[s];
+        ct.state_table[slot] = u;
+        cursor[s] = slot + 1;
+    }
+    return ct;
+}
+
+fn zstd_fse_enc_init(ct: ZstdFseEncTable, sym: i64) -> i64 {
+    return ct.state_table[ct.sym_start[sym]];
+}
+
+fn zstd_fse_enc_step(
+    allocator: Allocator,
+    var out: std::string::String,
+    var w: ZstdBitWriter,
+    ct: ZstdFseEncTable,
+    state: i64,
+    sym: i64
+) -> std::mem::Error!i64 {
+    let c = ct.sym_count[sym];
+    var nb = ct.sym_max_nb[sym];
+    if state < ct.sym_split[sym] {
+        nb = nb - 1;
+    }
+    let bits = state & ((1 << nb) - 1);
+    try zstd_bw_write(allocator, var out, var w, bits, nb);
+    let next_state = (state + ct.table_size) >> nb;
+    return ct.state_table[ct.sym_start[sym] + (next_state - c)];
+}
+
+fn zstd_append_u16_le(
+    allocator: Allocator,
+    var out: std::string::String,
+    val: i64
+) -> std::mem::Error!void {
+    try out.append_byte_alloc(allocator, cast<u8>(val & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((val >> 8) & 0xFF));
+    return;
+}
+
+fn zstd_append_u32_le(
+    allocator: Allocator,
+    var out: std::string::String,
+    val: u64
+) -> std::mem::Error!void {
+    try out.append_byte_alloc(allocator, cast<u8>(val & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((val >> 8) & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((val >> 16) & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((val >> 24) & 0xFF));
+    return;
+}
+
+fn zstd_append_block_header(
+    allocator: Allocator,
+    var out: std::string::String,
+    is_last: bool,
+    block_type: i64,
+    block_size: i64
+) -> std::mem::Error!void {
+    var last_bit = 0;
+    if is_last {
+        last_bit = 1;
+    }
+    let bh = last_bit | (block_type << 1) | (block_size << 3);
+    try out.append_byte_alloc(allocator, cast<u8>(bh & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((bh >> 8) & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((bh >> 16) & 0xFF));
+    return;
+}
+
+fn zstd_all_same(bytes: []u8) -> bool {
+    let n = std::mem::len(bytes);
+    if n <= 1 {
+        return true;
+    }
+    let first = bytes[0];
+    for 1..n |i| {
+        if bytes[i] != first {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn zstd_huf_build_lengths(
+    freq: []i64,
+    num_sym: i64,
+    max_bits: i64,
+    var lengths: []i64
+) -> i64 {
+    var weight = [512]i64{};
+    var parent = [512]i64{};
+    var used = 0;
+    var alone = 0;
+    for 0..num_sym |s| {
+        lengths[s] = 0;
+        weight[s] = freq[s];
+        if freq[s] > 0 {
+            used = used + 1;
+            alone = s;
+        }
+    }
+    if used == 0 {
+        return 0;
+    }
+    if used == 1 {
+        lengths[alone] = 1;
+        return 1;
+    }
+    var actual_max = 0;
+    var over = true;
+    while over {
+        for 0..num_sym |s| {
+            parent[s] = -1;
+        }
+        var total = num_sym;
+        let joins = used - 1;
+        for 0..joins |_| {
+            var a = -1;
+            var b = -1;
+            for 0..total |node| {
+                if weight[node] == 0 or parent[node] != -1 {
+                    continue;
+                }
+                let w = weight[node];
+                if a < 0 or w < weight[a] {
+                    b = a;
+                    a = node;
+                    continue;
+                }
+                if b < 0 or w < weight[b] {
+                    b = node;
+                }
+            }
+            weight[total] = weight[a] + weight[b];
+            parent[total] = -1;
+            parent[a] = total;
+            parent[b] = total;
+            total = total + 1;
+        }
+        over = false;
+        actual_max = 0;
+        for 0..num_sym |s| {
+            if weight[s] == 0 {
+                continue;
+            }
+            var depth = 0;
+            var node = s;
+            while parent[node] != -1 {
+                node = parent[node];
+                depth = depth + 1;
+            }
+            lengths[s] = depth;
+            if depth > actual_max {
+                actual_max = depth;
+            }
+            if depth > max_bits {
+                over = true;
+            }
+        }
+        if over {
+            for 0..num_sym |s| {
+                if weight[s] > 0 {
+                    weight[s] = (weight[s] + 1) / 2;
+                }
+            }
+        }
+    }
+    return actual_max;
+}
+
+fn zstd_huf_encode_segment(
+    allocator: Allocator,
+    seg: []u8,
+    codes: []i64,
+    nb_bits: []i64,
+    var out: std::string::String
+) -> std::mem::Error!void {
+    var w = ZstdBitWriter { buf: 0, count: 0 };
+    var i = std::mem::len(seg);
+    while i > 0 {
+        i = i - 1;
+        let sym = cast<i64>(seg[i]);
+        try zstd_bw_write(allocator, var out, var w, codes[sym], nb_bits[sym]);
+    }
+    try zstd_bw_finish(allocator, var out, var w);
+    return;
+}
+
+fn zstd_emit_raw_or_rle_literals(
+    allocator: Allocator,
+    lit_bytes: []u8,
+    is_rle: bool,
+    var out: std::string::String
+) -> std::mem::Error!void {
+    let n = std::mem::len(lit_bytes);
+    var lit_type = 0;
+    if is_rle {
+        lit_type = 1;
+    }
+    if n < 32 {
+        try out.append_byte_alloc(allocator, cast<u8>((n << 3) | lit_type));
+    } else if n < 4096 {
+        try out.append_byte_alloc(allocator, cast<u8>(((n & 0xF) << 4) | 0x04 | lit_type));
+        try out.append_byte_alloc(allocator, cast<u8>(n >> 4));
+    } else {
+        try out.append_byte_alloc(allocator, cast<u8>(((n & 0xF) << 4) | 0x0C | lit_type));
+        try out.append_byte_alloc(allocator, cast<u8>((n >> 4) & 0xFF));
+        try out.append_byte_alloc(allocator, cast<u8>(n >> 12));
+    }
+    if is_rle {
+        try out.append_byte_alloc(allocator, lit_bytes[0]);
+    } else {
+        try out.append_bytes_alloc(allocator, lit_bytes);
+    }
+    return;
+}
+
+fn zstd_emit_literals_section(
+    allocator: Allocator,
+    lit_bytes: []u8,
+    var huf_buf: std::string::String,
+    var out: std::string::String
+) -> std::mem::Error!void {
+    let n = std::mem::len(lit_bytes);
+    if n == 0 {
+        try out.append_byte_alloc(allocator, 0);
+        return;
+    }
+    if n >= 4 and zstd_all_same(lit_bytes) {
+        return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, true, var out);
+    }
+    if n < 64 {
+        return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, false, var out);
+    }
+    var freq = [256]i64{};
+    var last_sym = 0;
+    var distinct = 0;
+    for 0..n |i| {
+        let s = cast<i64>(lit_bytes[i]);
+        if freq[s] == 0 {
+            distinct = distinct + 1;
+            if s > last_sym {
+                last_sym = s;
+            }
+        }
+        freq[s] = freq[s] + 1;
+    }
+    if distinct < 2 or last_sym > 128 {
+        return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, false, var out);
+    }
+    var lengths = [256]i64{};
+    let freq_view = freq.as_slice();
+    let max_bits = zstd_huf_build_lengths(freq_view, last_sym + 1, 11, var lengths);
+    if max_bits <= 0 or max_bits > 11 {
+        return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, false, var out);
+    }
+    var weights = [256]i64{};
+    var rank_count = [13]i64{};
+    for 0..last_sym + 1 |s| {
+        if lengths[s] > 0 {
+            let w = max_bits + 1 - lengths[s];
+            weights[s] = w;
+            rank_count[w] = rank_count[w] + 1;
+        }
+    }
+    var rank_idx = [13]i64{};
+    var cursor = 0;
+    for 1..max_bits + 1 |w| {
+        rank_idx[w] = cursor;
+        cursor = cursor + rank_count[w] * (1 << (w - 1));
+    }
+    if cursor != (1 << max_bits) {
+        return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, false, var out);
+    }
+    var codes = [256]i64{};
+    for 0..last_sym + 1 |s| {
+        let w = weights[s];
+        if w > 0 {
+            let idx = rank_idx[w];
+            codes[s] = idx >> (w - 1);
+            rank_idx[w] = idx + (1 << (w - 1));
+        }
+    }
+
+    huf_buf.clear();
+    let num_weights = last_sym;
+    try huf_buf.append_byte_alloc(allocator, cast<u8>(127 + num_weights));
+    let weight_bytes = (num_weights + 1) / 2;
+    for 0..weight_bytes |i| {
+        let hi = weights[i * 2];
+        var lo = 0;
+        if i * 2 + 1 < num_weights {
+            lo = weights[i * 2 + 1];
+        }
+        try huf_buf.append_byte_alloc(allocator, cast<u8>((hi << 4) | lo));
+    }
+
+    let codes_view = codes.as_slice();
+    let lens_view = lengths.as_slice();
+    let use_four = n >= 1024;
+    if !use_four {
+        try zstd_huf_encode_segment(allocator, lit_bytes, codes_view, lens_view, var huf_buf);
+        if huf_buf.len() >= 1024 {
+            return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, false, var out);
+        }
+    } else {
+        let seg = (n + 3) / 4;
+        let jump_pos = huf_buf.len();
+        for 0..6 |_| {
+            try huf_buf.append_byte_alloc(allocator, 0);
+        }
+        let p1 = huf_buf.len();
+        try zstd_huf_encode_segment(allocator, lit_bytes[0..seg], codes_view, lens_view, var huf_buf);
+        let p2 = huf_buf.len();
+        try zstd_huf_encode_segment(allocator, lit_bytes[seg..seg * 2], codes_view, lens_view, var huf_buf);
+        let p3 = huf_buf.len();
+        try zstd_huf_encode_segment(allocator, lit_bytes[seg * 2..seg * 3], codes_view, lens_view, var huf_buf);
+        let p4 = huf_buf.len();
+        try zstd_huf_encode_segment(allocator, lit_bytes[seg * 3..n], codes_view, lens_view, var huf_buf);
+        let s1 = p2 - p1;
+        let s2 = p3 - p2;
+        let s3 = p4 - p3;
+        if s1 > 65535 or s2 > 65535 or s3 > 65535 {
+            return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, false, var out);
+        }
+        let hm = huf_buf.as_mut_bytes();
+        hm[jump_pos] = cast<u8>(s1 & 0xFF);
+        hm[jump_pos + 1] = cast<u8>((s1 >> 8) & 0xFF);
+        hm[jump_pos + 2] = cast<u8>(s2 & 0xFF);
+        hm[jump_pos + 3] = cast<u8>((s2 >> 8) & 0xFF);
+        hm[jump_pos + 4] = cast<u8>(s3 & 0xFF);
+        hm[jump_pos + 5] = cast<u8>((s3 >> 8) & 0xFF);
+    }
+
+    let comp = huf_buf.len();
+    var hdr_len = 5;
+    if !use_four {
+        hdr_len = 3;
+    } else if n < 1024 and comp < 1024 {
+        hdr_len = 3;
+    } else if n < 16384 and comp < 16384 {
+        hdr_len = 4;
+    }
+    var raw_hdr = 3;
+    if n < 32 { raw_hdr = 1; }
+    else if n < 4096 { raw_hdr = 2; }
+    if hdr_len + comp >= raw_hdr + n {
+        return zstd_emit_raw_or_rle_literals(allocator, lit_bytes, false, var out);
+    }
+
+    if !use_four {
+        let v = 2 | (0 << 2) | (n << 4) | (comp << 14);
+        try out.append_byte_alloc(allocator, cast<u8>(v & 0xFF));
+        try out.append_byte_alloc(allocator, cast<u8>((v >> 8) & 0xFF));
+        try out.append_byte_alloc(allocator, cast<u8>((v >> 16) & 0xFF));
+    } else if hdr_len == 3 {
+        let v = 2 | (1 << 2) | (n << 4) | (comp << 14);
+        try out.append_byte_alloc(allocator, cast<u8>(v & 0xFF));
+        try out.append_byte_alloc(allocator, cast<u8>((v >> 8) & 0xFF));
+        try out.append_byte_alloc(allocator, cast<u8>((v >> 16) & 0xFF));
+    } else if hdr_len == 4 {
+        let v = cast<u64>(2) | (cast<u64>(2) << 2) | (cast<u64>(n) << 4) | (cast<u64>(comp) << 18);
+        try zstd_append_u32_le(allocator, var out, v);
+    } else {
+        let v = cast<u64>(2) | (cast<u64>(3) << 2) | (cast<u64>(n) << 4) | (cast<u64>(comp) << 22);
+        try zstd_append_u32_le(allocator, var out, v);
+        try out.append_byte_alloc(allocator, cast<u8>((v >> 32) & 0xFF));
+    }
+    let huf_view = huf_buf.as_bytes();
+    try out.append_bytes_alloc(allocator, huf_view);
+    return;
+}
+
+fn zstd_emit_sequences_section(
+    allocator: Allocator,
+    seq_ll: []i64,
+    seq_ml: []i64,
+    seq_of: []i64,
+    num_seq: i64,
+    ll_ct: ZstdFseEncTable,
+    of_ct: ZstdFseEncTable,
+    ml_ct: ZstdFseEncTable,
+    var out: std::string::String
+) -> std::mem::Error!void {
+    if num_seq == 0 {
+        try out.append_byte_alloc(allocator, 0);
+        return;
+    }
+    if num_seq < 128 {
+        try out.append_byte_alloc(allocator, cast<u8>(num_seq));
+    } else if num_seq < 0x7F00 {
+        try out.append_byte_alloc(allocator, cast<u8>((num_seq >> 8) + 128));
+        try out.append_byte_alloc(allocator, cast<u8>(num_seq & 0xFF));
+    } else {
+        let rem = num_seq - 0x7F00;
+        try out.append_byte_alloc(allocator, 255);
+        try zstd_append_u16_le(allocator, var out, rem);
+    }
+
+    let first_ll = zstd_ll_code(seq_ll[0]);
+    let first_ml = zstd_ml_code(seq_ml[0]);
+    let first_of = zstd_highbit(seq_of[0]);
+    var ll_rle = true;
+    var ml_rle = true;
+    var of_rle = true;
+    for 1..num_seq |i| {
+        if ll_rle and zstd_ll_code(seq_ll[i]) != first_ll {
+            ll_rle = false;
+        }
+        if ml_rle and zstd_ml_code(seq_ml[i]) != first_ml {
+            ml_rle = false;
+        }
+        if of_rle and zstd_highbit(seq_of[i]) != first_of {
+            of_rle = false;
+        }
+    }
+    var modes = 0;
+    if ll_rle { modes = modes | (1 << 6); }
+    if of_rle { modes = modes | (1 << 4); }
+    if ml_rle { modes = modes | (1 << 2); }
+    try out.append_byte_alloc(allocator, cast<u8>(modes));
+    if ll_rle {
+        try out.append_byte_alloc(allocator, cast<u8>(first_ll));
+    }
+    if of_rle {
+        try out.append_byte_alloc(allocator, cast<u8>(first_of));
+    }
+    if ml_rle {
+        try out.append_byte_alloc(allocator, cast<u8>(first_ml));
+    }
+
+    var bw = ZstdBitWriter { buf: 0, count: 0 };
+    let last_i = num_seq - 1;
+    let last_ll = seq_ll[last_i];
+    let last_ml = seq_ml[last_i];
+    let last_of = seq_of[last_i];
+    let last_ll_c = zstd_ll_code(last_ll);
+    let last_ml_c = zstd_ml_code(last_ml);
+    let last_of_c = zstd_highbit(last_of);
+    try zstd_bw_write(allocator, var out, var bw, last_ll - zstd_ll_base(last_ll_c), zstd_ll_bits(last_ll_c));
+    try zstd_bw_write(allocator, var out, var bw, last_ml - zstd_ml_base(last_ml_c), zstd_ml_bits(last_ml_c));
+    try zstd_bw_write(allocator, var out, var bw, last_of - (1 << last_of_c), last_of_c);
+
+    var ll_state = 0;
+    var of_state = 0;
+    var ml_state = 0;
+    if !ll_rle { ll_state = zstd_fse_enc_init(ll_ct, last_ll_c); }
+    if !of_rle { of_state = zstd_fse_enc_init(of_ct, last_of_c); }
+    if !ml_rle { ml_state = zstd_fse_enc_init(ml_ct, last_ml_c); }
+
+    var i = last_i;
+    while i > 0 {
+        i = i - 1;
+        let ll = seq_ll[i];
+        let ml = seq_ml[i];
+        let of_val = seq_of[i];
+        let ll_c = zstd_ll_code(ll);
+        let ml_c = zstd_ml_code(ml);
+        let of_c = zstd_highbit(of_val);
+        if !of_rle {
+            of_state = try zstd_fse_enc_step(allocator, var out, var bw, of_ct, of_state, of_c);
+        }
+        if !ml_rle {
+            ml_state = try zstd_fse_enc_step(allocator, var out, var bw, ml_ct, ml_state, ml_c);
+        }
+        if !ll_rle {
+            ll_state = try zstd_fse_enc_step(allocator, var out, var bw, ll_ct, ll_state, ll_c);
+        }
+        try zstd_bw_write(allocator, var out, var bw, ll - zstd_ll_base(ll_c), zstd_ll_bits(ll_c));
+        try zstd_bw_write(allocator, var out, var bw, ml - zstd_ml_base(ml_c), zstd_ml_bits(ml_c));
+        try zstd_bw_write(allocator, var out, var bw, of_val - (1 << of_c), of_c);
+    }
+
+    if !ml_rle {
+        try zstd_bw_write(allocator, var out, var bw, ml_state, ml_ct.al);
+    }
+    if !of_rle {
+        try zstd_bw_write(allocator, var out, var bw, of_state, of_ct.al);
+    }
+    if !ll_rle {
+        try zstd_bw_write(allocator, var out, var bw, ll_state, ll_ct.al);
+    }
+    try zstd_bw_finish(allocator, var out, var bw);
+    return;
+}
+
+fn zstd_hash4(input: []u8, pos: i64) -> i64 {
+    let v = zstd_read_u32_le(input, pos);
+    return cast<i64>(((v * cast<u64>(2654435761)) >> 17) & 32767);
+}
+
+fn zstd_hash_insert(input: []u8, pos: i64, var head: []u32, var prev: []u32) -> void {
+    let h = zstd_hash4(input, pos);
+    prev[pos & 65535] = head[h];
+    head[h] = cast<u32>(pos + 1);
+    return;
+}
+
+fn zstd_match_len(input: []u8, a: i64, b: i64, limit: i64) -> i64 {
+    var n = 0;
+    while n < limit and input[a + n] == input[b + n] {
+        n = n + 1;
+    }
+    return n;
+}
+
+struct ZstdEncReps {
+    r0: i64,
+    r1: i64,
+    r2: i64,
+}
+
+fn zstd_encode_offset_val(var reps: ZstdEncReps, offset: i64, lit_len: i64) -> i64 {
+    if lit_len > 0 {
+        if offset == reps.r0 {
+            return 1;
+        }
+        if offset == reps.r1 {
+            reps.r1 = reps.r0;
+            reps.r0 = offset;
+            return 2;
+        }
+        if offset == reps.r2 {
+            reps.r2 = reps.r1;
+            reps.r1 = reps.r0;
+            reps.r0 = offset;
+            return 3;
+        }
+        reps.r2 = reps.r1;
+        reps.r1 = reps.r0;
+        reps.r0 = offset;
+        return offset + 3;
+    }
+    if offset == reps.r1 {
+        reps.r1 = reps.r0;
+        reps.r0 = offset;
+        return 1;
+    }
+    if offset == reps.r2 {
+        reps.r2 = reps.r1;
+        reps.r1 = reps.r0;
+        reps.r0 = offset;
+        return 2;
+    }
+    if reps.r0 > 1 and offset == reps.r0 - 1 {
+        reps.r2 = reps.r1;
+        reps.r1 = reps.r0;
+        reps.r0 = offset;
+        return 3;
+    }
+    reps.r2 = reps.r1;
+    reps.r1 = reps.r0;
+    reps.r0 = offset;
+    return offset + 3;
+}
+
+fn zstd_encode_stream(
+    allocator: Allocator,
+    input: []u8,
+    var out: std::string::String
+) -> std::mem::Error!void {
+    let n = std::mem::len(input);
+    try zstd_append_u32_le(allocator, var out, cast<u64>(0xFD2FB528));
+    if n <= 131072 {
+        if n <= 255 {
+            try out.append_byte_alloc(allocator, 0x24);
+            try out.append_byte_alloc(allocator, cast<u8>(n));
+        } else if n <= 65791 {
+            try out.append_byte_alloc(allocator, 0x64);
+            try zstd_append_u16_le(allocator, var out, n - 256);
+        } else {
+            try out.append_byte_alloc(allocator, 0xA4);
+            try zstd_append_u32_le(allocator, var out, cast<u64>(n));
+        }
+    } else {
+        if cast<u64>(n) <= cast<u64>(0xFFFFFFFF) {
+            try out.append_byte_alloc(allocator, 0x84);
+            try out.append_byte_alloc(allocator, 0x38);
+            try zstd_append_u32_le(allocator, var out, cast<u64>(n));
+        } else {
+            try out.append_byte_alloc(allocator, 0xC4);
+            try out.append_byte_alloc(allocator, 0x38);
+            try zstd_append_u32_le(allocator, var out, cast<u64>(n));
+            try zstd_append_u32_le(allocator, var out, cast<u64>(n) >> 32);
+        }
+    }
+
+    if n == 0 {
+        try zstd_append_block_header(allocator, var out, true, 0, 0);
+        let csum = zstd_xxhash64(input, 0) & cast<u64>(0xFFFFFFFF);
+        try zstd_append_u32_le(allocator, var out, csum);
+        return;
+    }
+
+    var ll_norm = [64]i64{};
+    let ll_n = zstd_predefined_ll_norm(var ll_norm);
+    let ll_ct = zstd_build_fse_enc_table(ll_norm.as_slice(), ll_n, 6);
+
+    var ml_norm = [64]i64{};
+    let ml_n = zstd_predefined_ml_norm(var ml_norm);
+    let ml_ct = zstd_build_fse_enc_table(ml_norm.as_slice(), ml_n, 6);
+
+    var of_norm = [64]i64{};
+    let of_n = zstd_predefined_of_norm(var of_norm);
+    let of_ct = zstd_build_fse_enc_table(of_norm.as_slice(), of_n, 5);
+
+    var head_arr = try zstd_alloc_u32_buf(allocator, 32768);
+    defer head_arr.deinit(allocator);
+    var prev_arr = try zstd_alloc_u32_buf(allocator, 65536);
+    defer prev_arr.deinit(allocator);
+    let head = head_arr.as_mut_slice();
+    let prev = prev_arr.as_mut_slice();
+
+    var lit_buf = std::string::new_alloc(allocator);
+    defer lit_buf.deinit(allocator);
+    var comp_buf = std::string::new_alloc(allocator);
+    defer comp_buf.deinit(allocator);
+    var huf_buf = std::string::new_alloc(allocator);
+    defer huf_buf.deinit(allocator);
+    var seq_ll = std::array::new_alloc<i64>(allocator);
+    defer seq_ll.deinit(allocator);
+    var seq_ml = std::array::new_alloc<i64>(allocator);
+    defer seq_ml.deinit(allocator);
+    var seq_of = std::array::new_alloc<i64>(allocator);
+    defer seq_of.deinit(allocator);
+
+    var reps = ZstdEncReps { r0: 1, r1: 4, r2: 8 };
+    var block_start = 0;
+    while block_start < n {
+        var block_end = block_start + 131072;
+        if block_end > n {
+            block_end = n;
+        }
+        let block_len = block_end - block_start;
+        let is_last = block_end == n;
+        let blk = input[block_start..block_end];
+
+        if block_len >= 4 and zstd_all_same(blk) {
+            try zstd_append_block_header(allocator, var out, is_last, 1, block_len);
+            try out.append_byte_alloc(allocator, blk[0]);
+            var tail_start = block_end - 8;
+            if tail_start < block_start {
+                tail_start = block_start;
+            }
+            var tp = tail_start;
+            while tp + 4 <= block_end {
+                zstd_hash_insert(input, tp, var head, var prev);
+                tp = tp + 1;
+            }
+            block_start = block_end;
+            continue;
+        }
+
+        let saved_reps = reps;
+        lit_buf.clear();
+        comp_buf.clear();
+        seq_ll.clear(allocator);
+        seq_ml.clear(allocator);
+        seq_of.clear(allocator);
+
+        var anchor = block_start;
+        var pos = block_start;
+        while pos + 4 <= block_end {
+            let max_ml = block_end - pos;
+            var best_len = 0;
+            var best_off = 0;
+
+            var rep_off = reps.r0;
+            if pos == anchor {
+                rep_off = reps.r1;
+            }
+            if rep_off > 0 and rep_off <= pos and rep_off <= 65536 {
+                let rlen = zstd_match_len(input, pos - rep_off, pos, max_ml);
+                if rlen >= 4 {
+                    best_len = rlen;
+                    best_off = rep_off;
+                }
+            }
+
+            let h = zstd_hash4(input, pos);
+            var cand = cast<i64>(head[h]) - 1;
+            var steps = 16;
+            while cand >= 0 and pos - cand <= 65536 and steps > 0 and best_len < max_ml {
+                if input[cand + best_len] == input[pos + best_len] {
+                    let mlen = zstd_match_len(input, cand, pos, max_ml);
+                    if mlen >= 4 and mlen > best_len + 1 {
+                        best_len = mlen;
+                        best_off = pos - cand;
+                    } else if best_len == 0 and mlen >= 4 {
+                        best_len = mlen;
+                        best_off = pos - cand;
+                    }
+                }
+                cand = cast<i64>(prev[cand & 65535]) - 1;
+                steps = steps - 1;
+            }
+            zstd_hash_insert(input, pos, var head, var prev);
+
+            if best_len >= 4 {
+                let lit_len = pos - anchor;
+                if lit_len > 0 {
+                    try lit_buf.append_bytes_alloc(allocator, input[anchor..pos]);
+                }
+                let of_val = zstd_encode_offset_val(var reps, best_off, lit_len);
+                try seq_ll.push_alloc(allocator, lit_len);
+                try seq_ml.push_alloc(allocator, best_len);
+                try seq_of.push_alloc(allocator, of_val);
+
+                if best_len <= 32 {
+                    for 1..best_len |step| {
+                        if pos + step + 4 <= block_end {
+                            zstd_hash_insert(input, pos + step, var head, var prev);
+                        }
+                    }
+                } else {
+                    for 1..9 |step| {
+                        if pos + step + 4 <= block_end {
+                            zstd_hash_insert(input, pos + step, var head, var prev);
+                        }
+                    }
+                    var end_step = best_len - 8;
+                    while end_step < best_len {
+                        if pos + end_step + 4 <= block_end {
+                            zstd_hash_insert(input, pos + end_step, var head, var prev);
+                        }
+                        end_step = end_step + 1;
+                    }
+                }
+                pos = pos + best_len;
+                anchor = pos;
+            } else {
+                pos = pos + 1;
+            }
+        }
+        if anchor < block_end {
+            try lit_buf.append_bytes_alloc(allocator, input[anchor..block_end]);
+        }
+
+        let lit_view = lit_buf.as_bytes();
+        try zstd_emit_literals_section(allocator, lit_view, var huf_buf, var comp_buf);
+        try zstd_emit_sequences_section(
+            allocator,
+            seq_ll.as_slice(),
+            seq_ml.as_slice(),
+            seq_of.as_slice(),
+            seq_ll.len(),
+            ll_ct,
+            of_ct,
+            ml_ct,
+            var comp_buf);
+
+        if comp_buf.len() >= block_len {
+            reps = saved_reps;
+            try zstd_append_block_header(allocator, var out, is_last, 0, block_len);
+            try out.append_bytes_alloc(allocator, blk);
+        } else {
+            let comp_view = comp_buf.as_bytes();
+            try zstd_append_block_header(allocator, var out, is_last, 2, comp_buf.len());
+            try out.append_bytes_alloc(allocator, comp_view);
+        }
+        block_start = block_end;
+    }
+
+    let csum = zstd_xxhash64(input, 0) & cast<u64>(0xFFFFFFFF);
+    try zstd_append_u32_le(allocator, var out, csum);
+    return;
+}

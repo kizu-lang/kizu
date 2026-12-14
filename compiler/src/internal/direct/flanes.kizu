@@ -1,4 +1,5 @@
 import compiler::internal::ir;
+import compiler::internal::stdtarget;
 import std::array;
 import std::map;
 import std::mem;
@@ -77,9 +78,13 @@ fn float_kind(module: ir::Module, op: ir::Name) -> i64 {
     return 0 - 1;
 }
 
-fn is_double(module: ir::Module, type_name: ir::Name) -> bool {
+fn is_float_width(module: ir::Module, type_name: ir::Name, width: i64) -> bool {
     let shape = shape_of(module, type_name);
-    return shape.class == Class::Float and shape.size == 8;
+    return shape.class == Class::Float and shape.size == width;
+}
+
+fn is_double(module: ir::Module, type_name: ir::Name) -> bool {
+    return is_float_width(module, type_name, 8);
 }
 
 fn add_fval(var mem_r: mem::Region, var tables: Tables, value: FVal) -> i64 {
@@ -176,14 +181,18 @@ fn is_number(tables: Tables, value: i64) -> bool {
 }
 
 fn (var self: Selector) plan_float_lanes(var mem_r: mem::Region, module: ir::Module, var plan: Plan, var tables: Tables, packed_edge: bool) -> bool {
+    if plan.width != 4 and plan.width != 8 {
+        return false;
+    }
     if self.plan_float_body(var mem_r, module, var plan, var tables) {
-        if tables.loads.len() > 0 and packed_profitable(tables) {
+        let avx2 = stdtarget::is_x86_64_v3(self.cpu) and is_x86(self.arch);
+        if tables.loads.len() > 0 and packed_profitable(tables, avx2, plan.width) {
             plan.copies = 2;
             plan.lanes = true;
             plan.packed_float = true;
             return true;
         }
-        if !packed_edge and !is_x86(self.arch) and self.plan_float_pool(var mem_r, var plan, var tables) {
+        if plan.width == 8 and !packed_edge and !is_x86(self.arch) and self.plan_float_pool(var mem_r, var plan, var tables) {
             plan.lanes = true;
             return true;
         }
@@ -266,7 +275,7 @@ fn (var self: Selector) plan_float_body(var mem_r: mem::Region, module: ir::Modu
                 },
                 FloatSqrt => {
                     let source = node.args.get(0) orelse return false;
-                    if !is_double(module, source.type_name) or !is_double(module, node.result.type_name) {
+                    if !is_float_width(module, source.type_name, plan.width) or !is_float_width(module, node.result.type_name, plan.width) {
                         return false;
                     }
                     let value = self.caller_fval(var mem_r, var tables, source.name);
@@ -282,7 +291,7 @@ fn (var self: Selector) plan_float_body(var mem_r: mem::Region, module: ir::Modu
                     }
                     let source = node.args.get(0) orelse return false;
                     let from = self.shapes.of(module, source.type_name);
-                    if from.class != Class::Scalar or from.size != 8 or !from.signed or !is_double(module, node.result.type_name) {
+                    if plan.width != 8 or from.class != Class::Scalar or from.size != 8 or !from.signed or !is_double(module, node.result.type_name) {
                         return false;
                     }
                     let value = self.caller_fval(var mem_r, var tables, source.name);
@@ -299,7 +308,7 @@ fn (var self: Selector) plan_float_body(var mem_r: mem::Region, module: ir::Modu
                     }
                 },
                 Call => {
-                    if !self.plan_float_call(var mem_r, module, node, var tables) {
+                    if !self.plan_float_call(var mem_r, module, node, plan.width, var tables) {
                         return false;
                     }
                 },
@@ -372,7 +381,7 @@ fn (var self: Selector) plan_float_load(var mem_r: mem::Region, module: ir::Modu
         return false;
     }
     let load = tables.loads.len() - 1;
-    if tables.loads.get_or_panic(load).elem != 8 {
+    if tables.loads.get_or_panic(load).elem != plan.width {
         return false;
     }
     let made = add_fop(var mem_r, var tables, FForm::Load, 0, load, 0 - 1);
@@ -401,8 +410,8 @@ fn (var self: Selector) plan_float_lane_binary(var mem_r: mem::Region, module: i
         return true;
     }
     let kind = float_kind(module, node.operand);
-    if kind < 0 or !is_double(module, node.result.type_name) or !is_double(module, left.type_name) or
-        !is_double(module, right.type_name) {
+    if kind < 0 or !is_float_width(module, node.result.type_name, plan.width) or !is_float_width(module, left.type_name, plan.width) or
+        !is_float_width(module, right.type_name, plan.width) {
         return false;
     }
     if lr == Role::Acc or rr == Role::Acc {
@@ -439,8 +448,8 @@ fn (var self: Selector) plan_float_lane_binary(var mem_r: mem::Region, module: i
     return true;
 }
 
-fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, var tables: Tables) -> bool {
-    if !ir::is_empty(node.extern_abi) or !is_double(module, node.result.type_name) {
+fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, width: i64, var tables: Tables) -> bool {
+    if !ir::is_empty(node.extern_abi) or !is_float_width(module, node.result.type_name, width) {
         return false;
     }
     var callee_node_found = false;
@@ -472,7 +481,7 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
     while callee_node.params.get(index) |param| {
         let arg = node.args.get_or_panic(index);
         index = index + 1;
-        if !ir::same_name(param.type_name, arg.type_name) or !is_double(module, arg.type_name) {
+        if !ir::same_name(param.type_name, arg.type_name) or !is_float_width(module, arg.type_name, width) {
             return false;
         }
         let value = self.caller_fval(var mem_r, var tables, arg.name);
@@ -485,7 +494,7 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
     while block_node.instrs.get(index) |instr| {
         index = index + 1;
         let inner = module.instrs.at(instr.node);
-        if inner.fields.len() > 0 or inner.cleanups.len() > 0 or !is_double(module, inner.result.type_name) {
+        if inner.fields.len() > 0 or inner.cleanups.len() > 0 or !is_float_width(module, inner.result.type_name, width) {
             return false;
         }
         if inner.op == ir::Op::Const {
@@ -499,7 +508,7 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
         if inner.op == ir::Op::FloatSqrt {
             let source = inner.args.get(0) orelse return false;
             let value = fval_of(scope, source.name);
-            if value < 0 or !is_double(module, source.type_name) {
+            if value < 0 or !is_float_width(module, source.type_name, width) {
                 return false;
             }
             let made = add_fop(var mem_r, var tables, FForm::Sqrt, 0, value, -1);
@@ -514,7 +523,7 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
         let kind = float_kind(module, inner.operand);
         let a = fval_of(scope, left.name);
         let b = fval_of(scope, right.name);
-        if kind < 0 or a < 0 or b < 0 or !is_double(module, left.type_name) or !is_double(module, right.type_name) {
+        if kind < 0 or a < 0 or b < 0 or !is_float_width(module, left.type_name, width) or !is_float_width(module, right.type_name, width) {
             return false;
         }
         let made = add_fop(var mem_r, var tables, FForm::Bin, kind, a, b);
@@ -528,7 +537,7 @@ fn (var self: Selector) plan_float_call(var mem_r: mem::Region, module: ir::Modu
     return true;
 }
 
-fn packed_profitable(tables: Tables) -> bool {
+fn packed_profitable(tables: Tables, avx2: bool, width: i64) -> bool {
     for 0..tables.fvals.len() |index| {
         if tables.fvals.get_or_panic(index).kind == FKind::Index {
             return false;
@@ -539,6 +548,9 @@ fn packed_profitable(tables: Tables) -> bool {
         if op.form == FForm::Sqrt or (op.form == FForm::Bin and op.kind == float_div()) {
             return true;
         }
+    }
+    if (avx2 or width == 4) and tables.loads.len() >= 1 and tables.fops.len() >= 2 {
+        return true;
     }
     return false;
 }
@@ -654,7 +666,10 @@ fn (var self: Selector) lane_inst(var mem_r: mem::Region, op: MOp, kind: i64, vd
 
 fn (var self: Selector) emit_float_lanes(var mem_r: mem::Region, module: ir::Module, plan: Plan, var tables: Tables) -> void {
     let copies = plan.copies;
-    let step = 2 * copies;
+    let vbytes = if plan.packed_float and stdtarget::is_x86_64_v3(self.cpu) and is_x86(self.arch) { 32 } else { 16 };
+    let lanes = if plan.packed_float { vbytes / plan.width } else { 2 };
+    let elem_shift = power_of_two(plan.width);
+    let step = lanes * copies;
     let k = self.val(plan.k).reg;
     var sources = array::new<Val>(var mem_r);
     let rest = self.emit_guard(var mem_r, module, plan, tables, step, var sources);
@@ -669,7 +684,7 @@ fn (var self: Selector) emit_float_lanes(var mem_r: mem::Region, module: ir::Mod
         at.rd = ptr;
         at.rn = source.reg;
         at.rm = k;
-        at.imm = 3;
+        at.imm = elem_shift;
         self.inst(var mem_r, at);
         ptrs.push(var mem_r, ptr);
     }
@@ -901,13 +916,16 @@ fn (var self: Selector) fold_lane(var mem_r: mem::Region, acc: FAcc, reg: i64, x
 }
 
 fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Plan, tables: Tables, ptrs: array::Array<i64>, k: i64, count: i64) -> void {
+    let vbytes = if stdtarget::is_x86_64_v3(self.cpu) and is_x86(self.arch) { 32 } else { 16 };
+    let elem = plan.width;
+    let lanes = vbytes / elem;
     let first = ptrs.get_or_panic(0);
     let end = self.func.new_vreg();
     var past = blank(MOp::AddShift);
     past.rd = end;
     past.rn = first;
     past.rm = count;
-    past.imm = 3;
+    past.imm = power_of_two(elem);
     self.inst(var mem_r, past);
     var regs = array::new<i64>(var mem_r);
     for 0..tables.fvals.len() |index| {
@@ -920,11 +938,13 @@ fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Pla
             } else {
                 self.mov(var mem_r, scalar, self.val(value.name).reg);
             }
-            reg = self.func.new_vector(var mem_r);
+            reg = if vbytes == 32 { self.func.new_ymm(var mem_r) } else { self.func.new_vector(var mem_r) };
             var pack = blank(MOp::PackF64);
             pack.rd = reg;
             pack.rn = scalar;
             pack.rm = scalar;
+            pack.width = vbytes;
+            pack.vec = elem;
             self.inst(var mem_r, pack);
         }
         for 0..plan.copies |_copy| {
@@ -945,14 +965,15 @@ fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Pla
     for 0..tables.fops.len() |index| {
         let op = tables.fops.get_or_panic(index);
         for 0..plan.copies |u| {
-            let result = self.func.new_vector(var mem_r);
+            let result = if vbytes == 32 { self.func.new_ymm(var mem_r) } else { self.func.new_vector(var mem_r) };
             regs[op.dst * plan.copies + u] = result;
             var inst = blank(MOp::PackedLoadF64);
             inst.rd = result;
-            inst.width = 16;
+            inst.width = vbytes;
+            inst.vec = elem;
             if op.form == FForm::Load {
                 inst.rn = ptrs.get_or_panic(op.a);
-                inst.imm = 16 * u;
+                inst.imm = vbytes * u;
             } else {
                 inst.rn = regs.get_or_panic(op.a * plan.copies + u);
                 if op.form == FForm::Sqrt {
@@ -968,10 +989,10 @@ fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Pla
     }
     for 0..ptrs.len() |index| {
         let ptr = ptrs.get_or_panic(index);
-        self.op_imm(var mem_r, MOp::AddImm, ptr, ptr, 16 * plan.copies);
+        self.op_imm(var mem_r, MOp::AddImm, ptr, ptr, vbytes * plan.copies);
     }
     for 0..plan.copies |u| {
-        for 0..2 |lane| {
+        for 0..lanes |lane| {
             for 0..tables.faccs.len() |index| {
                 let acc = tables.faccs.get_or_panic(index);
                 let sum = sums.get_or_panic(index);
@@ -983,11 +1004,12 @@ fn (var self: Selector) emit_packed_float_loop(var mem_r: mem::Region, plan: Pla
                     extract.rd = scalar;
                     extract.rn = vector;
                     extract.imm = lane;
+                    extract.vec = elem;
                     self.inst(var mem_r, extract);
                 }
                 let lhs = if acc.x_first { scalar } else { sum };
                 let rhs = if acc.x_first { sum } else { scalar };
-                self.float_op(var mem_r, MOp::FBin, acc.kind, 8, sum, lhs, rhs);
+                self.float_op(var mem_r, MOp::FBin, acc.kind, elem, sum, lhs, rhs);
             }
         }
     }

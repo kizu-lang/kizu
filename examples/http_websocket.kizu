@@ -1,0 +1,163 @@
+// RFC 6455 WebSocket loopback over std::http::ws.
+//
+// Exercises the full client <-> server HTTP/1.1 101 Upgrade handshake with
+// subprotocol negotiation, text and binary messages, a multi-fragment UTF-8
+// message with an interleaved Ping/Pong exchange, and a clean Close handshake.
+
+import std::fmt;
+import std::http;
+import std::http::ws;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+
+error Failure = ws::Failure or sync::SendError or sync::RecvError or thread::Error;
+
+resource struct ServerArgs {
+    ready: sync::Sender<i64>,
+}
+
+fn run_server(move args: ServerArgs) -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let ready = move args.ready;
+    defer ready.deinit(allocator);
+
+    var server = try http::listen(handle, allocator, "127.0.0.1:0");
+    defer server.deinit(allocator);
+    let port = try server.local_port();
+    try ready.send(port);
+
+    var config = ws::default_server_config(allocator);
+    defer config.deinit(allocator);
+    try config.subprotocols.push_alloc(allocator, try string::from_bytes_alloc(allocator, "chat.v1"));
+
+    var exchange = try server.accept_head(handle, allocator);
+    var conn = try ws::upgrade(handle, allocator, move exchange, config);
+    defer conn.deinit(allocator);
+    testing::expect(mem::equal_bytes(conn.subprotocol(), "chat.v1"));
+
+    let first = try conn.read_message(handle, allocator);
+    defer first.deinit(allocator);
+    testing::expect(first.kind == ws::MessageKind::Text);
+    testing::expect(mem::equal_bytes(first.data.as_bytes(), "hello websocket"));
+    try conn.send_text(handle, allocator, first.data.as_bytes());
+
+    let second = try conn.read_message(handle, allocator);
+    defer second.deinit(allocator);
+    testing::expect(second.kind == ws::MessageKind::Binary);
+    testing::expect(mem::equal_bytes(second.data.as_bytes(), "\x00\x01\x02\xff"));
+    try conn.send_binary(handle, allocator, second.data.as_bytes());
+
+    let mid_ping = try conn.read_message(handle, allocator);
+    defer mid_ping.deinit(allocator);
+    testing::expect(mid_ping.kind == ws::MessageKind::Ping);
+    testing::expect(mem::equal_bytes(mid_ping.data.as_bytes(), "heartbeat"));
+    try conn.send_pong(handle, allocator, mid_ping.data.as_bytes());
+
+    let reassembled = try conn.read_message(handle, allocator);
+    defer reassembled.deinit(allocator);
+    testing::expect(reassembled.kind == ws::MessageKind::Text);
+    testing::expect(mem::equal_bytes(reassembled.data.as_bytes(), "split-frame-ok"));
+    try conn.send_text(handle, allocator, reassembled.data.as_bytes());
+
+    let closing = try conn.read_message(handle, allocator);
+    defer closing.deinit(allocator);
+    testing::expect(closing.kind == ws::MessageKind::Close);
+    if closing.close_code |code| {
+        testing::expect(code == ws::CLOSE_NORMAL);
+    } else {
+        testing::fail("expected close code");
+    }
+    testing::expect(mem::equal_bytes(closing.data.as_bytes(), "bye"));
+    try conn.close(handle, allocator, ws::CLOSE_NORMAL, "bye");
+    return;
+}
+
+fn run_client(handle: Io, allocator: Allocator, ready: sync::Receiver<i64>) -> Failure!void {
+    let port = try ready.recv();
+    var url = string::new_alloc(allocator);
+    defer url.deinit(allocator);
+    try url.append_bytes_alloc(allocator, "ws://127.0.0.1:");
+    try fmt::append_i64_alloc(allocator, var url, port);
+    try url.append_bytes_alloc(allocator, "/chat");
+
+    var config = ws::default_client_config(allocator);
+    defer config.deinit(allocator);
+    try config.subprotocols.push_alloc(allocator, try string::from_bytes_alloc(allocator, "chat.v1"));
+
+    var conn = try ws::connect(handle, allocator, url.as_bytes(), config);
+    defer conn.deinit(allocator);
+    print(conn.subprotocol());
+
+    try conn.send_text(handle, allocator, "hello websocket");
+    let text_reply = try conn.read_message(handle, allocator);
+    defer text_reply.deinit(allocator);
+    testing::expect(text_reply.kind == ws::MessageKind::Text);
+    print(text_reply.data.as_bytes());
+
+    try conn.send_binary(handle, allocator, "\x00\x01\x02\xff");
+    let bin_reply = try conn.read_message(handle, allocator);
+    defer bin_reply.deinit(allocator);
+    testing::expect(bin_reply.kind == ws::MessageKind::Binary);
+    print(bin_reply.data.len());
+
+    try conn.send_fragment(handle, allocator, ws::Opcode::Text, false, "split-");
+    try conn.send_ping(handle, allocator, "heartbeat");
+    try conn.send_fragment(handle, allocator, ws::Opcode::Continuation, true, "frame-ok");
+
+    let pong = try conn.read_message(handle, allocator);
+    defer pong.deinit(allocator);
+    testing::expect(pong.kind == ws::MessageKind::Pong);
+    print(pong.data.as_bytes());
+
+    let frag_reply = try conn.read_message(handle, allocator);
+    defer frag_reply.deinit(allocator);
+    testing::expect(frag_reply.kind == ws::MessageKind::Text);
+    print(frag_reply.data.as_bytes());
+
+    try conn.close(handle, allocator, ws::CLOSE_NORMAL, "bye");
+    print(conn.is_closed());
+    return;
+}
+
+fn main() -> Failure!void {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    let ch = try sync::channel<i64>(allocator, 1);
+    let rx = move ch.rx;
+    defer rx.deinit(allocator);
+    let tx = move ch.tx;
+    errdefer tx.deinit(allocator);
+
+    let spawned = thread::spawn<ServerArgs, Failure!void>(
+        handle, allocator, run_server, ServerArgs { ready: move tx }
+    );
+    match spawned {
+        Started(worker) => {
+            let client_res = run_client(handle, allocator, rx);
+            let server_res = worker.join(allocator);
+            try server_res;
+            try client_res;
+            return;
+        },
+        Failed(failure) => {
+            let unsent = failure.take_state();
+            unsent.ready.deinit(allocator);
+            return thread::Error::OutOfMemory;
+        },
+    }
+}
+
+// run
+// features: net http io thread error-union
+// output:
+// chat.v1
+// hello websocket
+// 4
+// heartbeat
+// split-frame-ok
+// true

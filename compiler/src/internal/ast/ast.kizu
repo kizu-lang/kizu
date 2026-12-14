@@ -1,3 +1,4 @@
+import compiler::internal::constrained;
 import compiler::internal::source;
 import compiler::internal::stdmeta;
 import compiler::internal::typ;
@@ -50,8 +51,23 @@ pub struct Ast {
     prim_types: array::Array<PrimTypeSlot>,
     pub locate_names: bool,
     pub uses_print: bool,
+    pub has_wide_ints: bool,
     pub type_sites: array::Array<Span>,
     pub named_references: array::Array<NamedReference>,
+    pub checked_constraints: array::Array<CheckedConstraint>,
+    const_expressions: array::Array<Expression>,
+}
+
+pub struct CheckedConstraint {
+    pub name: Text,
+    pub direct_base: typ::Type,
+    pub scalar_base: typ::Type,
+    pub domain: constrained::Domain,
+    pub intervals: constrained::IntervalSet,
+    pub has_where: bool,
+    pub admits_nan: bool,
+    pub predicate: ?Text,
+    pub has_interval: bool,
 }
 
 pub struct NamedReference {
@@ -60,7 +76,7 @@ pub struct NamedReference {
     pub declaration: Span,
 }
 
-fn (var self: Ast) record_name_reference(var r: mem::Region, selection: Span, target: []u8) -> void {
+pub fn (var self: Ast) record_name_reference(var r: mem::Region, selection: Span, target: []u8) -> void {
     if selection.is_zero() {
         return;
     }
@@ -85,7 +101,7 @@ pub fn (var self: Ast) record_link(var r: mem::Region, selection: Span, declarat
     return;
 }
 
-fn (var self: Ast) record_text_reference(var r: mem::Region, selection: Span, target: string::String) -> void {
+pub fn (var self: Ast) record_text_reference(var r: mem::Region, selection: Span, target: string::String) -> void {
     let name = target.as_bytes();
     self.record_name_reference(var r, selection, name);
     return;
@@ -134,6 +150,7 @@ pub union DeclarationNode {
     Struct(StructDecl),
     Enum(EnumDecl),
     ErrorSet(ErrorSetDecl),
+    Type(TypeDecl),
     Union(UnionDecl),
     Const(ConstDecl),
     Recovered(RecoveredNode),
@@ -147,10 +164,53 @@ pub struct ImportDecl {
     pub path: array::Array<Text>,
 }
 
-pub struct ConstDecl {
+pub struct TypeDecl {
     pub name: Text,
+    pub doc: Text,
+    pub base: typ::Type,
+    pub constraints: array::Array<ConstraintAtom>,
+    pub predicate: ?Expression,
+    pub public: bool,
+    pub span: Span,
+}
+
+pub union ConstraintAtom {
+    Interval(IntervalAtom),
+    Except(Expression),
+}
+
+pub struct IntervalAtom {
+    pub lower: ?Expression,
+    pub upper: ?Expression,
+    pub inclusive: bool,
+}
+
+pub struct ConstDecl {
+    pub declared: ?typ::Type,
+    pub public: bool,
+    pub internal: bool,
+    pub doc: Text,
+    pub name: Text,
+    pub export_abi: Text,
     pub value: Expression,
     pub span: Span,
+}
+
+pub fn (self: Ast) const_exported(declaration: ConstDecl) -> bool {
+    let abi = self.texts.at(declaration.export_abi.node);
+    return abi.len() > 0;
+}
+
+pub fn unqualified_name(qualified: []u8) -> []u8 {
+    var start = 0;
+    var index = 0;
+    while index + 1 < mem::len(qualified) {
+        if qualified[index] == ':' and qualified[index + 1] == ':' {
+            start = index + 2;
+        }
+        index = index + 1;
+    }
+    return qualified[start..mem::len(qualified)];
 }
 
 pub struct FunctionSignature {
@@ -263,6 +323,7 @@ pub struct Param {
     pub borrow: bool,
     pub mut_borrow: bool,
     pub mode: ParamMode,
+    pub region: Text,
     pub span: Span,
 }
 
@@ -498,6 +559,30 @@ pub struct IntExpr {
     pub value: Text,
 }
 
+pub fn (self: Ast) wide_integer(value: Text) -> bool {
+    if !self.has_wide_ints {
+        return false;
+    }
+    let held = self.texts.at(value.node);
+    let bytes = held.as_bytes();
+    let count = mem::len(bytes);
+    if count < 19 or bytes[0] == '-' {
+        return false;
+    }
+    if count > 19 {
+        return true;
+    }
+    let limit = "9223372036854775807";
+    var index = 0;
+    while index < 19 {
+        if bytes[index] != limit[index] {
+            return bytes[index] > limit[index];
+        }
+        index = index + 1;
+    }
+    return false;
+}
+
 pub struct FloatExpr {
     pub value: Text,
 }
@@ -568,6 +653,7 @@ pub struct TypeApplyExpr {
 }
 
 pub struct CastExpr {
+    pub contextual: bool,
     pub target_type: typ::Type,
     pub value: Expression,
     pub keyword_span: Span,
@@ -671,7 +757,7 @@ fn append_i64(var r: mem::Region, var out: string::String, value: i64) -> void {
     var n = value;
     if n < 0 {
         out.append_byte(var r, '-');
-        if n == -9223372036854775807 - 1 {
+        if (n == i64::MIN) {
             out.append_bytes(var r, "9223372036854775808");
             return;
         }
@@ -757,9 +843,27 @@ pub fn new(var r: mem::Region) -> Ast {
         prim_types: array::new<PrimTypeSlot>(var r),
         locate_names: false,
         uses_print: false,
+        has_wide_ints: false,
         type_sites: array::new<Span>(var r),
-        named_references: array::new<NamedReference>(var r)
+        named_references: array::new<NamedReference>(var r),
+        checked_constraints: array::new<CheckedConstraint>(var r),
+        const_expressions: array::new<Expression>(var r)
     };
+}
+
+pub fn (var self: Ast) record_const_expression(var r: mem::Region, expression: Expression) -> void {
+    self.const_expressions.push(var r, expression);
+}
+
+pub fn (self: Ast) is_const_expression(expression: Expression) -> bool {
+    var index = 0;
+    while self.const_expressions.get(index) |constant| {
+        if constant.node == expression.node {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
 }
 
 pub fn new_program(var r: mem::Region) -> Program {
@@ -769,7 +873,7 @@ pub fn new_program(var r: mem::Region) -> Program {
     };
 }
 
-fn (var self: Ast) add_text(var r: mem::Region, move value: string::String) -> Text {
+pub fn (var self: Ast) add_text(var r: mem::Region, move value: string::String) -> Text {
     if value.len() == 0 {
         return self.add_empty_text(var r);
     }
@@ -785,7 +889,7 @@ pub fn (self: Ast) expression_name_location(value: Expression) -> ?arena::Handle
     }
 }
 
-fn (var self: Ast) add_located_text(var r: mem::Region, move value: string::String, location: ?arena::Handle<Span>) -> Text {
+pub fn (var self: Ast) add_located_text(var r: mem::Region, move value: string::String, location: ?arena::Handle<Span>) -> Text {
     var retained = self.add_text(var r, move value);
     retained.location = location;
     return retained;
@@ -795,7 +899,7 @@ pub fn (self: Ast) text_span(value: Text) -> Span {
     return self.span_at(value.location);
 }
 
-fn (var self: Ast) add_empty_text(var r: mem::Region) -> Text {
+pub fn (var self: Ast) add_empty_text(var r: mem::Region) -> Text {
     if self.empty_text |cached| {
         return cached;
     }
@@ -808,7 +912,7 @@ fn (var self: Ast) add_empty_text(var r: mem::Region) -> Text {
     return empty;
 }
 
-fn (var self: Ast) add_text_from_bytes(
+pub fn (var self: Ast) add_text_from_bytes(
     var r: mem::Region,
     bytes: []u8
 ) -> Text {
@@ -1301,7 +1405,7 @@ pub fn (var self: Ast) add_ident_expression(var r: mem::Region, name: Text, span
     };
 }
 
-fn (var self: Ast) add_expression_list(
+pub fn (var self: Ast) add_expression_list(
     var r: mem::Region,
     move values: array::Array<Expression>
 ) -> ExpressionList {
@@ -1332,14 +1436,14 @@ fn expression_list_get_or_panic(
     return values.get_or_panic(index);
 }
 
-fn (var self: Ast) add_declaration(var r: mem::Region, move node: DeclarationNode) -> Declaration {
+pub fn (var self: Ast) add_declaration(var r: mem::Region, move node: DeclarationNode) -> Declaration {
     return Declaration {
         node: self.declarations.add(var r, move node),
         span: null
     };
 }
 
-fn (var self: Program) add_declaration(
+pub fn (var self: Program) add_declaration(
     var r: mem::Region,
     declaration: Declaration
 ) -> void {
@@ -1347,7 +1451,7 @@ fn (var self: Program) add_declaration(
     return;
 }
 
-fn (var self: Ast) add_expression(var r: mem::Region, move node: ExpressionNode) -> Expression {
+pub fn (var self: Ast) add_expression(var r: mem::Region, move node: ExpressionNode) -> Expression {
     let handle = self.expressions.add(var r, move node);
     if !self.uses_print {
         match self.expressions.at(handle) {
@@ -1371,26 +1475,26 @@ pub fn (self: Ast) expression_extent(value: Expression) -> Span {
     return self.span_at(value.location);
 }
 
-fn (var self: Ast) add_statement(var r: mem::Region, move node: StatementNode) -> Statement {
+pub fn (var self: Ast) add_statement(var r: mem::Region, move node: StatementNode) -> Statement {
     return Statement {
         node: self.statements.add(var r, move node),
         span: null
     };
 }
 
-fn (var self: Ast) add_span(var r: mem::Region, span: Span) -> arena::Handle<Span> {
+pub fn (var self: Ast) add_span(var r: mem::Region, span: Span) -> arena::Handle<Span> {
     return self.spans.add(var r, span);
 }
 
-fn (self: Ast) statement_span(statement: Statement) -> Span {
+pub fn (self: Ast) statement_span(statement: Statement) -> Span {
     return self.span_at(statement.span);
 }
 
-fn (self: Ast) declaration_span(declaration: Declaration) -> Span {
+pub fn (self: Ast) declaration_span(declaration: Declaration) -> Span {
     return self.span_at(declaration.span);
 }
 
-fn (self: Ast) span_at(handle: ?arena::Handle<Span>) -> Span {
+pub fn (self: Ast) span_at(handle: ?arena::Handle<Span>) -> Span {
     if handle |found| {
         let s = self.spans.at(found);
         return Span { source: s.source, start: s.start, end: s.end };
@@ -1398,36 +1502,36 @@ fn (self: Ast) span_at(handle: ?arena::Handle<Span>) -> Span {
     return zero_span();
 }
 
-fn (var self: Ast) add_block(var r: mem::Region, move statements: array::Array<Statement>) -> Block {
+pub fn (var self: Ast) add_block(var r: mem::Region, move statements: array::Array<Statement>) -> Block {
     let block = BlockStmt { statements: move statements, id: self.block_count };
     let node = self.statements.add(var r, StatementNode::Block(move block));
     self.block_count = self.block_count + 1;
     return Block { node: node, location: null };
 }
 
-fn (var self: Ast) add_recovered_declaration(var r: mem::Region, span: Span) -> Declaration {
+pub fn (var self: Ast) add_recovered_declaration(var r: mem::Region, span: Span) -> Declaration {
     return self.add_declaration(var r, DeclarationNode::Recovered(RecoveredNode {
         span: span
     }));
 }
 
-fn (var self: Ast) add_recovered_statement(var r: mem::Region, span: Span) -> Statement {
+pub fn (var self: Ast) add_recovered_statement(var r: mem::Region, span: Span) -> Statement {
     return self.add_statement(var r, StatementNode::Recovered(RecoveredNode {
         span: span
     }));
 }
 
-fn (var self: Ast) add_recovered_expression(var r: mem::Region, span: Span) -> Expression {
+pub fn (var self: Ast) add_recovered_expression(var r: mem::Region, span: Span) -> Expression {
     return self.add_expression(var r, ExpressionNode::Recovered(RecoveredNode {
         span: span
     }));
 }
 
-fn (self: Block) as_statement() -> Statement {
+pub fn (self: Block) as_statement() -> Statement {
     return Statement { node: self.node, span: self.location };
 }
 
-fn (self: Span) is_zero() -> bool {
+pub fn (self: Span) is_zero() -> bool {
     return self.start.line == 0 or self.start.column == 0;
 }
 
@@ -1439,7 +1543,7 @@ pub fn zero_span() -> Span {
     };
 }
 
-fn (self: StaticParam) is_type() -> bool {
+pub fn (self: StaticParam) is_type() -> bool {
     if self.type_name |_| {
         return false;
     } else {
@@ -2143,10 +2247,25 @@ fn append_declaration(
         Struct(value) => append_struct_decl(var r, var out, ast, value),
         Enum(value) => append_enum_decl(var r, var out, ast, value),
         ErrorSet(value) => append_error_set_decl(var r, var out, ast, value),
+        Type(value) => append_type_decl(var r, var out, ast, value),
         Union(value) => append_union_decl(var r, var out, ast, value),
         Const(value) => {
+            if value.public {
+                out.append_bytes(var r, "pub ");
+            }
+            if !text_is_empty(ast, value.export_abi) {
+                out.append_bytes(var r, "export ");
+                let abi = ast.texts.at(value.export_abi.node);
+                let abi_bytes = abi.as_bytes();
+                append_bytes_literal(var r, var out, abi_bytes);
+                out.append_byte(var r, ' ');
+            }
             out.append_bytes(var r, "const ");
             append_text(var r, var out, ast, value.name);
+            if value.declared |declared| {
+                out.append_bytes(var r, ": ");
+                typ::append_render(var r, var out, ast.types, declared);
+            }
             out.append_bytes(var r, " = ");
             append_expression(var r, var out, ast, value.value);
         },
@@ -2364,6 +2483,10 @@ fn append_param(
     append_text(var r, var out, ast, param.name);
     out.append_bytes(var r, ": ");
     typ::append_render(var r, var out, ast.types, param.type_name);
+    if ast.texts.at(param.region.node).len() > 0 {
+        out.append_bytes(var r, " in ");
+        append_text(var r, var out, ast, param.region);
+    }
 }
 
 fn append_test_decl(
@@ -2450,6 +2573,53 @@ fn append_enum_decl(
     append_text_list(var r, var out, ast, declaration.tags, ", ");
     out.append_bytes(var r, " }");
     return;
+}
+
+fn append_type_decl(
+    var r: mem::Region,
+    var out: string::String,
+    ast: Ast,
+    declaration: TypeDecl
+) -> void {
+    if declaration.public {
+        out.append_bytes(var r, "pub ");
+    }
+    out.append_bytes(var r, "type ");
+    append_text(var r, var out, ast, declaration.name);
+    out.append_bytes(var r, " = ");
+    typ::append_render(var r, var out, ast.types, declaration.base);
+    var index = 0;
+    while declaration.constraints.at(index) |atom| {
+        if index == 0 {
+            out.append_bytes(var r, " where ");
+        } else {
+            out.append_bytes(var r, " or ");
+        }
+        index = index + 1;
+        match atom {
+            Except(bound) => {
+                out.append_bytes(var r, "!= ");
+                append_expression(var r, var out, ast, bound);
+            },
+            Interval(interval) => {
+                if interval.lower |lower| {
+                    append_expression(var r, var out, ast, lower);
+                }
+                out.append_bytes(var r, "..");
+                if interval.inclusive {
+                    out.append_byte(var r, '=');
+                }
+                if interval.upper |upper| {
+                    append_expression(var r, var out, ast, upper);
+                }
+            },
+        }
+    }
+    if declaration.predicate |predicate| {
+        out.append_bytes(var r, if index == 0 { " where " } else { " and " });
+        append_expression(var r, var out, ast, predicate);
+    }
+    out.append_byte(var r, ';');
 }
 
 fn append_error_set_decl(
@@ -2639,6 +2809,14 @@ pub fn owner_type(
     owners: map::Map<[]u8, bool>,
     type_name: []u8
 ) -> bool {
+    if typ::optional_elem(type_name) |elem| {
+        return owner_type(owners, elem);
+    }
+    if typ::buffer_element(type_name) |elem| {
+        if typ::optional_elem(elem) |payload| {
+            return owner_type(owners, payload);
+        }
+    }
     let base = base_type_name(type_name);
     return owners.get(base) orelse false;
 }
@@ -2903,8 +3081,8 @@ fn collect_release_allocator(
     var scratch: mem::Region,
     ast: Ast,
     function: FunctionDecl,
-    var names: map::Map<[]u8, bool>,
-    var declared: map::Map<[]u8, bool>
+    var names: map::Map<[]u8, bool> in r,
+    var declared: map::Map<[]u8, bool> in scratch
 ) -> void {
     let retained = ast.texts.at(function.signature.name.node);
     let name = retained.as_bytes();
@@ -3096,12 +3274,28 @@ fn derive_struct_deinit(
     var index = 0;
     while declaration.fields.at(index) |field| {
         var kind = DerivedMemberKind::Copy;
+        var optional_depth = 0;
+        var buffer_owner: ?Text = null;
         region scratch(r) {
             let rendered = stdmeta::resolve_element_type_forms(var scratch,
                 ast.types,
                 field.type_name
             );
             kind = derived_member_kind(owners, rendered);
+            let bytes = rendered.as_bytes();
+            optional_depth = optional_depth_of(bytes);
+            if kind == DerivedMemberKind::Owner or kind == DerivedMemberKind::OptionalOwner {
+                if contains_buffer_owner(bytes) {
+                    buffer_owner = ast.add_text_from_bytes(var r, bytes);
+                }
+            }
+        }
+        if buffer_owner |subject| {
+            let read = add_derived_field_read(var r, var ast, names.receiver, field.name);
+            let cleanup = add_derived_buffer_cleanup(var r, var ast, names, read, subject);
+            statements.push(var r, cleanup);
+            index = index + 1;
+            continue;
         }
         match kind {
             OptionalOwner => {
@@ -3111,23 +3305,8 @@ fn derive_struct_deinit(
                     names.receiver,
                     field.name
                 );
-                let held = add_derived_ident(var r, var ast, names.capture);
-                let cleanup = add_derived_cleanup(var r, var ast, names, held);
-                let consequence = add_derived_block(var r,
-                    var ast,
-                    cleanup
-                );
-                let stmt = ast.add_statement(var r, StatementNode::If(
-                    IfStmt {
-                    condition: read,
-                    consequence: consequence,
-                    alternative: null,
-                    capture: names.capture,
-                    capture_mutable: false,
-                    err_capture: names.empty
-                }
-                ));
-                statements.push(var r, stmt);
+                let cleanup = add_derived_optional_cleanup(var r, var ast, names, read, optional_depth, false);
+                statements.push(var r, cleanup);
             },
             ErrorUnionOwner => {
                 let read = add_derived_field_read(
@@ -3231,6 +3410,8 @@ fn derive_union_deinit(
     var index = 0;
     while declaration.variants.at(index) |variant| {
         var payload_owned = false;
+        var optional_depth = 0;
+        var buffer_owner: ?Text = null;
         if variant.payload |payload| {
             region scratch(r) {
                 let rendered = stdmeta::resolve_element_type_forms(var scratch,
@@ -3238,12 +3419,23 @@ fn derive_union_deinit(
                     payload
                 );
                 payload_owned = rendered_owner_type(owners, rendered);
+                let bytes = rendered.as_bytes();
+                optional_depth = optional_depth_of(bytes);
+                if payload_owned and contains_buffer_owner(bytes) {
+                    buffer_owner = ast.add_text_from_bytes(var r, bytes);
+                }
             }
         }
         if payload_owned {
             owned = true;
             let held = add_derived_ident(var r, var ast, names.capture);
-            let cleanup = add_derived_cleanup(var r, var ast, names, held);
+            let cleanup = if buffer_owner |subject| {
+                add_derived_buffer_cleanup(var r, var ast, names, held, subject)
+            } else if optional_depth > 0 {
+                add_derived_optional_cleanup(var r, var ast, names, held, optional_depth, true)
+            } else {
+                add_derived_cleanup(var r, var ast, names, held)
+            };
             arms.push(var r, MatchArm {
                 tag: variant.name,
                 binding: names.capture,
@@ -3321,7 +3513,8 @@ fn derive_decl(
         type_name: receiver_type,
         borrow: false,
         mut_borrow: false,
-        mode: ParamMode::Default
+        mode: ParamMode::Default,
+        region: names.empty
     });
     let allocator_type = try ast.types.parse(var r, "Allocator");
     params.push(var r, Param {
@@ -3330,7 +3523,8 @@ fn derive_decl(
         type_name: allocator_type,
         borrow: false,
         mut_borrow: false,
-        mode: ParamMode::Default
+        mode: ParamMode::Default,
+        region: names.empty
     });
     var std_owner = false;
     var function_name = names.empty;
@@ -3454,6 +3648,59 @@ fn add_derived_field_read(
     }));
 }
 
+fn optional_depth_of(value: []u8) -> i64 {
+    if typ::optional_elem(value) |elem| {
+        return 1 + optional_depth_of(elem);
+    }
+    return 0;
+}
+
+fn contains_buffer_owner(value: []u8) -> bool {
+    if typ::optional_elem(value) |elem| {
+        return contains_buffer_owner(elem);
+    }
+    if typ::buffer_element(value) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn add_derived_buffer_cleanup(
+    var r: mem::Region, var ast: Ast, names: DerivedNames, value: Expression, subject: Text
+) -> Statement {
+    let allocator = names.allocator_args.get_or_panic(ast, 0);
+    let moved = ast.add_expression(var r, ExpressionNode::Move(MoveExpr {
+        value: value, span: zero_span()
+    }));
+    let call = add_release_owned_call(var r, var ast, subject, allocator, moved);
+    return ast.add_statement(var r, StatementNode::Expr(ExprStmt { expr: call, semicolon: true }));
+}
+
+fn add_derived_optional_cleanup(
+    var r: mem::Region, var ast: Ast, names: DerivedNames, value: Expression,
+    depth: i64, consuming: bool
+) -> Statement {
+    if depth == 0 {
+        return add_derived_cleanup(var r, var ast, names, value);
+    }
+    let condition = if consuming {
+        ast.add_expression(var r, ExpressionNode::Move(MoveExpr { value: value, span: zero_span() }))
+    } else {
+        value
+    };
+    let held = add_derived_ident(var r, var ast, names.capture);
+    let cleanup = add_derived_optional_cleanup(var r, var ast, names, held, depth - 1, true);
+    let consequence = add_derived_block(var r, var ast, cleanup);
+    return ast.add_statement(var r, StatementNode::If(IfStmt {
+        condition: condition,
+        consequence: consequence,
+        alternative: null,
+        capture: names.capture,
+        capture_mutable: false,
+        err_capture: names.empty
+    }));
+}
+
 fn add_derived_cleanup(
     var r: mem::Region,
     var ast: Ast,
@@ -3543,6 +3790,43 @@ fn add_construct_cleanup(
     }));
 }
 
+fn needs_structural_release(value: []u8) -> bool {
+    if typ::optional_elem(value) |_| {
+        return true;
+    }
+    if typ::buffer_element(value) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn add_construct_optional_cleanup(
+    var r: mem::Region, var ast: Ast, field_type: []u8,
+    value: Expression, release_args: ExpressionList
+) -> Statement {
+    let allocator = release_args.get_or_panic(ast, 0);
+    let type_arg = ast.add_text_from_bytes(var r, field_type);
+    let call = add_release_owned_call(var r, var ast, type_arg, allocator, value);
+    return ast.add_statement(var r, StatementNode::ErrDefer(ErrDeferStmt { expr: call }));
+}
+
+fn add_release_owned_call(
+    var r: mem::Region, var ast: Ast, type_arg: Text, allocator: Expression, value: Expression
+) -> Expression {
+    let release_name = ast.add_text_from_bytes(var r, "std::mem::release_owned");
+    let callee = add_derived_ident(var r, var ast, release_name);
+    let applied = ast.add_expression(var r, ExpressionNode::TypeApply(TypeApplyExpr {
+        callee: callee,
+        type_arg: type_arg,
+        resolved: true
+    }));
+    var values = array::new<Expression>(var r);
+    values.push(var r, allocator);
+    values.push(var r, value);
+    let args = ast.add_expression_list(var r, move values);
+    return ast.add_expression(var r, ExpressionNode::Call(CallExpr { callee: applied, args: args }));
+}
+
 fn add_construct_field(
     var r: mem::Region,
     var ast: Ast,
@@ -3584,17 +3868,18 @@ fn add_construct_field(
         span: zero_span()
     }));
     if owner_type(owners, field.type_name) {
-        let cleanup = add_construct_cleanup(
-            var r,
-            var ast,
-            binding,
-            cleanup_method,
-            release_args
-        );
         let moved = ast.add_expression(var r, ExpressionNode::Move(MoveExpr {
             value: field_value,
             span: zero_span()
         }));
+        var cleanup: ?Statement = null;
+        if release_args.len(ast) > 0 {
+            if needs_structural_release(field.type_name) {
+                cleanup = add_construct_optional_cleanup(var r, var ast, field.type_name, moved, release_args);
+            } else {
+                cleanup = add_construct_cleanup(var r, var ast, binding, cleanup_method, release_args);
+            }
+        }
         return ConstructBuilt {
             statement: statement,
             cleanup: cleanup,
@@ -3643,7 +3928,19 @@ fn begin_construct(
     );
     var release_values = array::new<Expression>(var r);
     if args.len(ast) > 0 {
-        release_values.push(var r, args.get_or_panic(ast, 0));
+        let first_arg = args.get_or_panic(ast, 0);
+        var is_var_arg = false;
+        match ast.expressions.at(first_arg.node) {
+            Prefix(prefix) => {
+                let op_text = ast.texts.at(prefix.operator.node);
+                let op_bytes = op_text.as_bytes();
+                is_var_arg = mem::equal_bytes(op_bytes, "var");
+            },
+            _ => {},
+        }
+        if !is_var_arg {
+            release_values.push(var r, first_arg);
+        }
     }
     let release_args = ast.add_expression_list(var r, move release_values);
     return ConstructBuilder {
@@ -3763,6 +4060,12 @@ pub fn append_static_expr_text(
         Ident(value) => {
             append_retained_text(var r, var out, tree.texts.at(value.name.node));
             return true;
+        },
+        Cast(value) => {
+            if value.contextual {
+                return append_static_expr_text(var r, tree, value.value, var out);
+            }
+            return false;
         },
         Prefix(value) => {
             if !static_text_equal(tree, value.operator, "-") {

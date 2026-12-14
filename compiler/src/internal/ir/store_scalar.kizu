@@ -4,14 +4,14 @@ import std::mem;
 import std::string;
 
 fn scalarize_slice_store_updates(
-    var r: mem::Region, var scratch: mem::Region, var pass_r: mem::Region, var module: Module,
-    function: Function, var used: LiveValues
-) -> void {
+    var r: mem::Region, var scratch: mem::Region, var pass_r: mem::Region, var module: Module in r,
+    function: Function, var used: LiveValues in pass_r
+) -> bool {
     collect_live_values(var pass_r, module, function, false, var used);
     var live_block = 0;
     while function_block_at(module, function, live_block) |block| {
         live_block = live_block + 1;
-        keep_live_instrs(var module, block, used);
+        let _ = keep_live_instrs(var module, block, used);
     }
     let defs = instr_definitions(var scratch, module, function);
     var pending = array::new<Value>(var scratch);
@@ -34,30 +34,130 @@ fn scalarize_slice_store_updates(
             }
         }
     }
+    var rewrote_graph = false;
     let graph = store_update_graph(var scratch, module, defs, var pending);
-    if graph.len() < 2 or store_update_escapes(module, function, graph) {
-        return;
-    }
-    let blocks = block_index(var scratch, module, function);
-    let preds = block_predecessors(var scratch, module, function, blocks);
-    let patches = slice_patch_plans(var scratch, module, blocks, preds, defs, graph);
-    var replacements = map::new<i64, Value>(var scratch);
-    var generated_phis = array::new<Instr>(var scratch);
-    block_index = 0;
-    while function_block_at(module, function, block_index) |block| {
-        block_index = block_index + 1;
-        region block_r(scratch) {
-            rewrite_store_updates(var r, var block_r, var scratch, var module, block, blocks, defs, graph, patches, var replacements, var generated_phis);
+    if graph.len() >= 2 and !store_update_escapes(module, function, graph) {
+        rewrote_graph = true;
+        let blocks = block_index(var scratch, module, function);
+        let preds = block_predecessors(var scratch, module, function, blocks);
+        let patches = slice_patch_plans(var scratch, module, blocks, preds, defs, graph);
+        var replacements = map::new<i64, Value>(var scratch);
+        var generated_phis = array::new<Instr>(var scratch);
+        block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            region block_r(scratch) {
+                rewrite_store_updates(var r, var block_r, var scratch, var module, block, blocks, defs, graph, patches, var replacements, var generated_phis);
+            }
+        }
+        fold_store_scalar_phis(var scratch, module, generated_phis, var replacements);
+        replace_function_values(var module, function, replacements);
+        eliminate_common_subexpressions_in(var r, var module, function, true);
+        var post_replacements = map::new<i64, Value>(var scratch);
+        fold_store_scalar_phis(var scratch, module, generated_phis, var post_replacements);
+        if post_replacements.len() > 0 {
+            replace_function_values(var module, function, post_replacements);
+        }
+        var clean_used = empty_live_values(var scratch);
+        var round = 0;
+        while round < 6 {
+            round = round + 1;
+            collect_live_values(var scratch, module, function, false, var clean_used);
+            var removed = false;
+            var clean_block = 0;
+            while function_block_at(module, function, clean_block) |block| {
+                clean_block = clean_block + 1;
+                if keep_live_instrs(var module, block, clean_used) {
+                    removed = true;
+                }
+            }
+            if !removed {
+                break;
+            }
         }
     }
-    fold_store_scalar_phis(var scratch, module, generated_phis, var replacements);
-    replace_function_values(var module, function, replacements);
-    return;
+    scalarize_struct_literal_slice_stores(var r, var scratch, var module, function, defs);
+    return rewrote_graph;
 }
 
 fn store_scalar_layout(module: Module, typ: Name) -> bool {
     let count = store_component_count(module, typ);
-    return count >= 2 and count <= 12;
+    return count >= 2 and count <= 16;
+}
+
+fn store_all_scalar_fields(module: Module, typ: Name) -> bool {
+    let spelled = name_text(module.names, typ);
+    let bytes = spelled.as_bytes();
+    if module.structs.at(bytes) |declared| {
+        let count = declared.fields.len();
+        if count < 2 or count > 16 {
+            return false;
+        }
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            if !is_forward_scalar(module, field.type_name) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn scalarize_struct_literal_slice_stores(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r,
+    function: Function, defs: map::Map<i64, Instr>
+) -> void {
+    var block_index = 0;
+    while function_block_at(module, function, block_index) |block| {
+        block_index = block_index + 1;
+        region block_r(scratch) {
+            var output = array::new<Instr>(var block_r);
+            var changed = false;
+            var index = 0;
+            while block_instr_at(module, block, index) |instr| {
+                index = index + 1;
+                if module.instr_op(instr) == Op::SliceStore {
+                    let source = index_snapshot_arg(module, instr, 2);
+                    if defs.get(name_id(source.name)) |root| {
+                        var is_literal = false;
+                        var count = 0;
+                        {
+                            let root_node = module.instrs.at(root.node);
+                            count = store_component_count(module, source.type_name);
+                            if root_node.op == Op::StructNew and count >= 2 and count <= 16 and
+                                root_node.fields.len() == count and store_all_scalar_fields(module, source.type_name) {
+                                is_literal = true;
+                            }
+                        }
+                        if is_literal {
+                            if !changed {
+                                changed = true;
+                                var prefix = 0;
+                                while prefix < index - 1 {
+                                    let block_node = module.blocks.at(block.node);
+                                    output.push(var block_r, block_node.instrs.get_or_panic(prefix));
+                                    prefix = prefix + 1;
+                                }
+                            }
+                            let result = store_pack_value(var r, var block_r, var module, block, index, source.type_name);
+                            let fields = (1 << count) - 1;
+                            emit_slice_patch(var r, var block_r, var module, defs, instr, source, result, fields, var output);
+                            continue;
+                        }
+                    }
+                }
+                if changed {
+                    output.push(var block_r, instr);
+                }
+            }
+            if changed {
+                set_block_instrs(var r, var module, block, output);
+            }
+        }
+    }
+    return;
 }
 
 fn store_component_count(module: Module, typ: Name) -> i64 {
@@ -176,10 +276,11 @@ fn literal_store_component(module: Module, instr: Instr, field: Field) -> ?Value
 }
 
 fn rewrite_store_updates(
-    var r: mem::Region, var scratch: mem::Region, var function_r: mem::Region, var module: Module,
+    var r: mem::Region, var scratch: mem::Region, var function_r: mem::Region, var module: Module in r,
     block: Block, blocks: BlockIndex, defs: map::Map<i64, Instr>, graph: map::Map<i64, bool>,
     patches: map::Map<i64, i64>,
-    var replacements: map::Map<i64, Value>, var generated_phis: array::Array<Instr>
+    var replacements: map::Map<i64, Value> in function_r,
+    var generated_phis: array::Array<Instr> in function_r
 ) -> void {
     var output = array::new<Instr>(var scratch);
     var changed = false;
@@ -223,7 +324,7 @@ fn rewrite_store_updates(
                     continue;
                 }
                 let count = store_component_count(module, source.type_name);
-                if count >= 6 {
+                if count >= 6 or store_all_scalar_fields(module, source.type_name) {
                     let fields = (1 << count) - 1;
                     emit_slice_patch(var r, var scratch, var module, defs, instr, source, result, fields, var output);
                     continue;
@@ -253,8 +354,8 @@ fn nearest_store_base(module: Module, defs: map::Map<i64, Instr>, source: Value)
 }
 
 fn materialized_store_component(
-    var r: mem::Region, var scratch: mem::Region, var module: Module, defs: map::Map<i64, Instr>,
-    source: Value, field: Field, result: Value, var output: array::Array<Instr>
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, defs: map::Map<i64, Instr>,
+    source: Value, field: Field, result: Value, var output: array::Array<Instr> in scratch
 ) -> Value {
     if store_component(var r, var module, defs, source, field) |part| {
         return part;
@@ -288,7 +389,7 @@ fn emit_store_scalar_phi(
     return Instr { node: module.instrs.add(var r, move phi) };
 }
 
-fn store_pack_value(var r: mem::Region, var scratch: mem::Region, var module: Module, block: Block, index: i64, typ: Name) -> Value {
+fn store_pack_value(var r: mem::Region, var scratch: mem::Region, var module: Module in r, block: Block, index: i64, typ: Name) -> Value {
     var spelled = string::from_bytes(var scratch, "%store.pack.");
     module.names.append_to_in(var scratch, var spelled, module.block_name(block));
     spelled.append_byte(var scratch, '.');
@@ -298,8 +399,8 @@ fn store_pack_value(var r: mem::Region, var scratch: mem::Region, var module: Mo
 }
 
 fn pack_store_components(
-    var r: mem::Region, var scratch: mem::Region, var module: Module, defs: map::Map<i64, Instr>,
-    source: Value, result: Value, var output: array::Array<Instr>
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, defs: map::Map<i64, Instr>,
+    source: Value, result: Value, var output: array::Array<Instr> in scratch
 ) -> Value {
     var packed = blank_instr_in(var r, result, Op::StructNew, empty_name(), empty_name());
     var at = 0;

@@ -1,0 +1,416 @@
+fn (var self: Engine) start_head_timer(frame: Frame, now: i64) -> void {
+    if frame.kind == headers_frame and self.head_deadline == null {
+        self.head_deadline = deadline(now, self.dos.read_head_millis);
+    }
+}
+
+fn (var self: Engine) start_head(
+    allocator: Allocator, frame: Frame, bytes: []u8, now: i64
+) -> Failure!void {
+    if frame.stream & 1 == 0 or (self.role == Role::Client and self.is_idle(frame.stream)) {
+        return Error::ProtocolError;
+    }
+    let range = try frame.content(bytes);
+    self.head_ends_stream = frame.flags & end_stream_flag != 0;
+    self.continuation = frame.stream;
+    self.continuations = 0;
+    self.start_head_timer(frame, now);
+    try self.append_head(allocator, frame, bytes[range.first..range.end]);
+    return;
+}
+
+fn (var self: Engine) continue_head(
+    allocator: Allocator, frame: Frame, bytes: []u8
+) -> Failure!void {
+    self.continuations = self.continuations + 1;
+    if self.continuations > cast<i64>(self.dos.max_continuation_frames) {
+        return Error::EnhanceYourCalm;
+    }
+    try self.append_head(allocator, frame, bytes);
+    return;
+}
+
+fn (var self: Engine) append_head(
+    allocator: Allocator, frame: Frame, bytes: []u8
+) -> Failure!void {
+    if std::mem::len(bytes) > self.dos.max_head_bytes - self.block.len() {
+        return Error::EnhanceYourCalm;
+    }
+    try self.block.append_bytes_alloc(allocator, bytes);
+    if frame.flags & end_headers_flag == 0 {
+        return;
+    }
+    self.continuation = 0;
+    self.head_deadline = null;
+    var fields = std::array::new_alloc<std::http::internal::message::HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    {
+        let block = self.block.as_bytes();
+        try self.decoder.decode(allocator, block, cast<i64>(self.local.max_header_list_size),
+            self.dos.max_headers, var fields);
+    }
+    self.block.clear();
+    let ended = self.head_ends_stream;
+    if self.accept_head(allocator, frame.stream, fields, ended) {} else |failure| {
+        if failure == Error::MalformedHead or failure == Error::LengthMismatch {
+            try self.stream_error(allocator, frame.stream, 1);
+        } else if failure == Error::StreamClosed {
+            try self.stream_error(allocator, frame.stream, 5);
+        } else {
+            return failure;
+        }
+    }
+    return;
+}
+
+fn (var self: Engine) accept_head(
+    allocator: Allocator, raw: u32, fields: std::array::Array<std::http::internal::message::HeaderField>, ended: bool
+) -> Failure!void {
+    let id = StreamId::try_from(raw) orelse return Error::ProtocolError;
+    var trailers = false;
+    if self.streams.at(raw) |stream| {
+        if !stream.state.can_receive() {
+            return Error::StreamClosed;
+        }
+        trailers = stream.remote_head;
+    } else if self.role != Role::Server or raw <= self.last_peer {
+        return Error::StreamClosed;
+    } else if self.drain == Drain::Draining {
+        return;
+    } else {
+        self.last_peer = raw;
+        if self.streams.len() >= cast<i64>(self.local.max_concurrent_streams) {
+            try self.stream_error(allocator, raw, 7);
+            return;
+        }
+        let stream = new_stream(allocator, self.effective_recv_window, self.peer);
+        errdefer stream.deinit(allocator);
+        if (try self.streams.put_alloc(allocator, raw, move stream)) |previous| {
+            previous.deinit(allocator);
+        }
+    }
+    let head = try std::http::internal::message::inspect_fields(fields, trailers);
+    if trailers {
+        if !ended {
+            return Error::MalformedHead;
+        }
+        var headers = std::http::headers_new(allocator);
+        errdefer headers.deinit(allocator);
+        try std::http::internal::message::copy_headers(allocator, fields, var headers);
+        if self.streams.at_mut(raw) |var stream| {
+            if !length_valid(stream.recv_length, stream.received, true) {
+                return Error::LengthMismatch;
+            }
+            try stream.trailers.push_alloc(allocator, move headers);
+            stream.state = stream.state.end_remote();
+        } else {
+            return Error::StreamClosed;
+        }
+        try self.emit(allocator, Event::TrailersReceived(id));
+        return;
+    }
+    if self.role == Role::Server {
+        if !length_valid(head.length, 0, ended) {
+            return Error::LengthMismatch;
+        }
+        let request = try std::http::internal::message::parsed_request(allocator, fields, head);
+        errdefer request.deinit(allocator);
+        if self.streams.at_mut(raw) |var stream| {
+            {
+                let method = request.method.as_bytes();
+                stream.head_method = std::mem::equal_bytes(method, "HEAD");
+            }
+            try stream.request.push_alloc(allocator, move request);
+            stream.recv_length = head.length;
+            stream.remote_head = true;
+            if ended {
+                stream.state = stream.state.end_remote();
+            }
+        } else {
+            return Error::StreamClosed;
+        }
+        self.last_accepted = raw;
+        try self.emit(allocator, Event::RequestReceived(StreamEnd { stream_id: id, end_stream: ended }));
+        return;
+    }
+    let status = try std::http::internal::message::parsed_status(fields, head);
+    if status.get() < 200 {
+        if ended or head.length != null {
+            return Error::MalformedHead;
+        }
+        try self.emit(allocator, Event::InformationalResponse(Informational { stream_id: id, status: status }));
+        return;
+    }
+    if status.get() == 204 and head.length != null {
+        return Error::MalformedHead;
+    }
+    let response = try std::http::internal::message::parsed_response(allocator, fields, status);
+    errdefer response.deinit(allocator);
+    if self.streams.at_mut(raw) |var stream| {
+        var length = head.length;
+        if stream.head_method or status.get() == 204 or status.get() == 304 {
+            length = 0;
+        }
+        if !length_valid(length, 0, ended) {
+            return Error::LengthMismatch;
+        }
+        try stream.response.push_alloc(allocator, move response);
+        stream.recv_length = length;
+        stream.remote_head = true;
+        if ended {
+            stream.state = stream.state.end_remote();
+        }
+    } else {
+        return Error::StreamClosed;
+    }
+    try self.emit(allocator, Event::ResponseReceived(StreamEnd { stream_id: id, end_stream: ended }));
+    return;
+}
+
+fn (var self: Engine) write_head(
+    allocator: Allocator, raw: u32, fields: std::array::Array<std::http::internal::message::HeaderField>, ended: bool
+) -> Failure!void {
+    var size: i64 = 0;
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            size = size + field.size();
+            if size > cast<i64>(self.peer.max_header_list_size) {
+                return Error::HeaderLimit;
+            }
+        }
+    }
+    let frame_size = cast<i64>(self.peer.max_frame_size.get());
+    let wire_bound = size + 12;
+    let wire_size = wire_bound + ((wire_bound + frame_size - 1) / frame_size) * frame_header_size;
+    if self.room() < wire_size + control_reserve {
+        return Error::QueueFull;
+    }
+    if self.compress_head(allocator, raw, fields, ended, frame_size) {} else |failure| {
+        self.abort(allocator, error_code(failure));
+        return failure;
+    }
+    return;
+}
+
+fn (var self: Engine) compress_head(
+    allocator: Allocator, raw: u32, fields: std::array::Array<std::http::internal::message::HeaderField>, ended: bool, frame_size: i64
+) -> Failure!void {
+    var block = std::string::new_alloc(allocator);
+    defer block.deinit(allocator);
+    try self.encoder.begin(allocator, var block);
+    for 0..fields.len() |index| {
+        if fields.at(index) |field| {
+            let name = field.name.as_bytes();
+            let value = field.value.as_bytes();
+            var mode = IndexMode::Incremental;
+            if field.never_index {
+                mode = IndexMode::Never;
+            } else if field.size() > self.encoder.table.capacity {
+                mode = IndexMode::Literal;
+            }
+            try self.encoder.encode_field(allocator, var block, name, value, mode, true);
+        }
+    }
+    let bytes = block.as_bytes();
+    var first = true;
+    var cursor = 0;
+    while first or cursor < block.len() {
+        let end = minimum(block.len(), cursor + frame_size);
+        var flag: u8 = 0;
+        var kind: u8 = continuation_frame;
+        if first {
+            kind = headers_frame;
+            if ended {
+                flag = end_stream_flag;
+            }
+        }
+        if end == block.len() {
+            flag = flag | end_headers_flag;
+        }
+        try self.queue(allocator, kind, flag, raw, bytes[cursor..end]);
+        cursor = end;
+        first = false;
+    }
+    return;
+}
+
+/// Opens a client stream and queues the request head in engine-owned storage.
+/// The inputs are borrowed for this call. Set `end_stream` for a request without
+/// a body or trailers. A full concurrent stream window yields `StreamLimit`.
+/// If the queue lacks room before encoding, drain output before retrying.
+/// A failure during encoding or frame queueing closes the engine.
+pub fn (var self: Engine) open_request(
+    allocator: Allocator, method: []u8, url: std::http::Url, headers: std::http::Headers,
+    end_stream: bool, now: std::time::Instant
+) -> Failure!StreamId {
+    if self.role != Role::Client {
+        return Error::WrongRole;
+    }
+    if self.closed or self.peer_last != null or self.drain != Drain::Active {
+        return Error::StreamClosed;
+    }
+    if cast<i64>(self.last_local) >= max_window or self.streams.len() >= cast<i64>(self.peer.max_concurrent_streams) {
+        return Error::StreamLimit;
+    }
+    try self.on_timeout(allocator, now);
+    try std::http::internal::message::require_name(method, true);
+    var fields = std::array::new_alloc<std::http::internal::message::HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    try std::http::internal::message::add_field(allocator, var fields, ":method", method);
+    var authority = std::string::new_alloc(allocator);
+    defer authority.deinit(allocator);
+    try url.authority(allocator, var authority);
+    let host = authority.as_bytes();
+    try std::http::internal::message::add_field(allocator, var fields, ":authority", host);
+    if !std::mem::equal_bytes(method, "CONNECT") {
+        let scheme = url.scheme.as_bytes();
+        let target = url.target.as_bytes();
+        try std::http::internal::message::validate_target(method, target);
+        try std::http::internal::message::add_field(allocator, var fields, ":scheme", scheme);
+        try std::http::internal::message::add_field(allocator, var fields, ":path", target);
+    }
+    try std::http::internal::message::add_outbound_headers(allocator, headers, false, var fields);
+    let head = try std::http::internal::message::inspect_fields(fields, false);
+    if fields.at(head.host) |supplied| {
+        let supplied_bytes = supplied.value.as_bytes();
+        if !std::http::internal::message::equal_fold(host, supplied_bytes) {
+            return Error::MalformedHead;
+        }
+    }
+    if !length_valid(head.length, 0, end_stream) {
+        return Error::LengthMismatch;
+    }
+    var raw: u32 = 1;
+    if self.last_local > 0 {
+        raw = self.last_local + 2;
+    }
+    let id = StreamId::try_from(raw) orelse return Error::StreamLimit;
+    var stream = new_stream(allocator, self.effective_recv_window, self.peer);
+    errdefer stream.deinit(allocator);
+    stream.local_head = true;
+    stream.send_length = head.length;
+    stream.head_method = std::mem::equal_bytes(method, "HEAD");
+    if end_stream {
+        stream.state = stream.state.end_local();
+    }
+    if (try self.streams.put_alloc(allocator, raw, move stream)) |previous| {
+        previous.deinit(allocator);
+    }
+    errdefer self.drop_stream(allocator, raw);
+    try self.write_head(allocator, raw, fields, end_stream);
+    self.last_local = raw;
+    return id;
+}
+
+/// Queues a response head without taking ownership of `headers`.
+/// Informational heads leave the stream open for a final head. For a final head,
+/// `end_stream` finishes the send side and `declared_length` must agree with any
+/// Content-Length field.
+/// If the queue lacks room before encoding, drain output before retrying.
+/// A failure during encoding or frame queueing closes the engine.
+pub fn (var self: Engine) send_response_head(
+    allocator: Allocator, stream_id: StreamId, status: std::http::StatusCode,
+    headers: std::http::Headers, declared_length: ?i64, end_stream: bool
+) -> Failure!void {
+    if self.role != Role::Server {
+        return Error::WrongRole;
+    }
+    if self.closed {
+        return Error::StreamClosed;
+    }
+    let raw = stream_id.get();
+    let code = status.get();
+    if code == 101 or (code < 200 and (end_stream or declared_length != null)) {
+        return Error::MalformedHead;
+    }
+    var suppress_body = code == 204 or code == 304;
+    if self.streams.at(raw) |stream| {
+        if !stream.state.can_send() or stream.local_head {
+            return Error::StreamClosed;
+        }
+        suppress_body = suppress_body or stream.head_method;
+    } else {
+        return Error::StreamClosed;
+    }
+    var fields = std::array::new_alloc<std::http::internal::message::HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    let digits = [3]u8{
+        cast<u8>(code / 100) + '0', cast<u8>(code / 10 % 10) + '0', cast<u8>(code % 10) + '0'
+    };
+    try std::http::internal::message::add_field(allocator, var fields, ":status", digits.as_bytes());
+    try std::http::internal::message::add_outbound_headers(allocator, headers, false, var fields);
+    let head = try std::http::internal::message::inspect_fields(fields, false);
+    var length = head.length;
+    if declared_length |declared| {
+        if declared < 0 {
+            return Error::LengthMismatch;
+        }
+        if length |known| {
+            if known != declared {
+                return Error::LengthMismatch;
+            }
+        } else {
+            var text = std::string::new_alloc(allocator);
+            defer text.deinit(allocator);
+            try std::fmt::append_i64_alloc(allocator, var text, declared);
+            let value = text.as_bytes();
+            try std::http::internal::message::add_field(allocator, var fields, "content-length", value);
+        }
+        length = declared;
+    }
+    if code < 200 or code == 204 {
+        if length != null {
+            return Error::MalformedHead;
+        }
+    }
+    if suppress_body {
+        length = 0;
+    }
+    if !length_valid(length, 0, end_stream) {
+        return Error::LengthMismatch;
+    }
+    try self.write_head(allocator, raw, fields, end_stream);
+    if code >= 200 {
+        if self.streams.at_mut(raw) |var stream| {
+            stream.local_head = true;
+            stream.send_length = length;
+            if end_stream {
+                stream.state = stream.state.end_local();
+            }
+        }
+    }
+    self.reap(allocator, raw);
+    return;
+}
+
+/// Queues trailers and finishes the send side. The caller keeps `trailers`.
+/// Send the head and the full declared body, if any, before sending trailers.
+/// If the queue lacks room before encoding, drain output before retrying.
+/// A failure during encoding or frame queueing closes the engine.
+pub fn (var self: Engine) send_trailers(
+    allocator: Allocator, stream_id: StreamId, trailers: std::http::Headers
+) -> Failure!void {
+    let raw = stream_id.get();
+    if self.closed {
+        return Error::StreamClosed;
+    }
+    if self.streams.at(raw) |stream| {
+        if !stream.state.can_send() or !stream.local_head {
+            return Error::StreamClosed;
+        }
+        if !length_valid(stream.send_length, stream.sent, true) {
+            return Error::LengthMismatch;
+        }
+    } else {
+        return Error::StreamClosed;
+    }
+    var fields = std::array::new_alloc<std::http::internal::message::HeaderField>(allocator);
+    defer fields.deinit(allocator);
+    try std::http::internal::message::add_outbound_headers(allocator, trailers, true, var fields);
+    try self.write_head(allocator, raw, fields, true);
+    if self.streams.at_mut(raw) |var stream| {
+        stream.state = stream.state.end_local();
+    }
+    self.reap(allocator, raw);
+    return;
+}

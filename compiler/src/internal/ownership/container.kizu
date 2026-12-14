@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::stdmethod;
 import std::array;
 import std::map;
 import std::mem;
@@ -53,6 +54,18 @@ fn (var self: Engine) check_release_tie(var r: mem::Region, var tree: ast::Ast, 
         }
     }
     let owner_name = self.store.binding_name(value);
+    if self.store.binding_region_data(value) and !self.store.binding_mut_borrow(value) {
+        var safe_plain_clear = false;
+        if self.names.is(label, "Array.clear") or self.names.is(label, "Array.truncate") {
+            let elem = self.container_elem_type(var r, self.store.binding_type(value));
+            if !self.value_type_needs_consume(var r, elem) {
+                safe_plain_clear = true;
+            }
+        }
+        if !safe_plain_clear {
+            return self.fail2(var r, tree, ast::zero_span(), "move error: `%s` cannot release region-allocated `%s` with an allocator; the region owns its storage", Arg::Str(label), Arg::Str(owner_name));
+        }
+    }
     if sources == 0 {
         if tied |named| {
             return self.fail3(var r, tree, ast::zero_span(), "move error: `%s` names allocator `%s`, which is tied to state `%s` was not built from", Arg::Str(label), Arg::Str(self.store.binding_name(named)), Arg::Str(owner_name));
@@ -97,8 +110,24 @@ fn (var self: Engine) check_impl_method_call(var r: mem::Region, var tree: ast::
     handled = false;
     let type_name = self.store.binding_type(value);
     let method_fn = self.impl_method(type_name, method) orelse return false;
-    self.reach_std_function(var r, method_fn);
     handled = true;
+    return self.check_bound_impl_method(var r, var tree, env, value, method, method_fn, args, var out);
+}
+
+fn (var self: Engine) check_bound_impl_method(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, value: BindingHandle, method: Name, method_fn: FunctionHandle, args: ast::ExpressionList, var out: Name) -> bool {
+    self.reach_std_function(var r, method_fn);
+    let type_name = self.store.binding_type(value);
+    if self.names.split_generic(var r, type_name) |generic| {
+        let base_text = self.names.copy(var r, generic.base);
+        let base = base_text.as_bytes();
+        let method_text = self.names.copy(var r, method);
+        let spelling = method_text.as_bytes();
+        if stdmethod::payload_view(base, spelling) |view| {
+            if view.facts.access == stdmethod::Access::View and !self.checking_call_view_producer() {
+                return self.fail1(var r, tree, ast::zero_span(), "borrow error: `%s` must be bound with `let`", Arg::Str(method));
+            }
+        }
+    }
     var method_name = empty_name();
     var param_count = 0;
     with self.functions |functions| {
@@ -118,13 +147,28 @@ fn (var self: Engine) check_impl_method_call(var r: mem::Region, var tree: ast::
     if count != param_count - 1 {
         return self.fail3(var r, tree, ast::zero_span(), "move error: `%s` expects %d args, got %d", Arg::Str(method_name), Arg::Int(param_count - 1), Arg::Int(count));
     }
-    let ret_type = self.return_type_name(method_fn);
+    if same_name(method, self.common.deinit_name) and self.check_thread_handle_deinit(var r, tree, type_name) {
+        return true;
+    }
+    let declared_return = self.return_type_name(method_fn);
+    let ret_type = self.substitute_struct_field(var r, type_name, declared_return);
     let cleanup = same_name(method, self.common.deinit_name) and same_name(ret_type, self.common.void_name);
     let consumes_self = receiver.mode == ast::ParamMode::Move;
     var cleanup_uses_allocator = false;
     if cleanup and count == 1 {
         if self.param_at(method_fn, 1) |second| {
             cleanup_uses_allocator = same_name(second.type_name, self.common.allocator_name);
+        }
+    }
+    if self.check_channel_send(var r, tree, env, type_name, method, args) {
+        return true;
+    }
+    if self.check_call_region_compatibility(var r, tree, env, method_fn, value, args) {
+        return true;
+    }
+    if self.func_has_tied_allocator {
+        if self.check_tied_allocator_var_args(var r, tree, env, method_fn, value, args) {
+            return true;
         }
     }
     if self.check_impl_method_args(var r, var tree, env, method_fn, value, args) {
@@ -174,6 +218,9 @@ fn (var self: Engine) check_impl_method_call(var r: mem::Region, var tree: ast::
             return true;
         }
         self.store.set_moved(var r, value, true);
+        if cleanup and self.is_region_param_type(var r, type_name) {
+            self.store.set_deinitialized(var r, value, true);
+        }
         self.release_consumed_borrows(var r, value);
     }
     if receiver.mut_borrow {
@@ -232,7 +279,8 @@ fn (var self: Engine) check_method_args(var r: mem::Region, var tree: ast::Ast, 
     while arg_at(tree, args, index) |arg| {
         let position = index;
         index = index + 1;
-        if self.check_method_arg(var r, var tree, env, method, position + 1, arg, lent) {
+        if self.check_atomic_order(var r, tree, method, position + 1, arg) or
+            self.check_method_arg(var r, var tree, env, method, position + 1, arg, lent) {
             if receiver_mut {
                 self.release_reservation(var r, place);
             }
@@ -252,6 +300,10 @@ fn (var self: Engine) check_method_args(var r: mem::Region, var tree: ast::Ast, 
 }
 
 fn (var self: Engine) check_method_arg(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, method: FunctionHandle, param_index: i64, arg: ast::Expression, lent: i64) -> bool {
+    if self.call_view(arg) |view| {
+        let param = self.param_at(method, param_index) orelse return false;
+        return self.check_call_view_param(var r, tree, method, param, view);
+    }
     if lent == param_index {
         var ignored = empty_name();
         return self.read_expr(var r, var tree, env, arg, var ignored);

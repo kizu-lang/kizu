@@ -1,5 +1,7 @@
 import compiler::internal::ast;
+import compiler::internal::constrained;
 import compiler::internal::diagnostic;
+import compiler::internal::stdfmt;
 import compiler::internal::stdmeta;
 import compiler::internal::typ;
 import std::array;
@@ -226,11 +228,12 @@ fn (var self: Checker) check_container_borrow_condition(var r: mem::Region, var 
         Call(call) => match tree.expressions.at(call.callee.node) {
             Field(callee) => {
                 let receiver = callee.receiver;
-                if !(capture_receiver_shape(var r, tree, receiver)) {
+                if !callee.namespace and !capture_receiver_shape(var r, tree, receiver) {
                     return null;
                 }
             },
             Ident(_) => {},
+            TypeApply(_) => {},
             _ => return null,
         },
         _ => return null,
@@ -271,13 +274,25 @@ fn (var self: Checker) check_region_stmt_ok(var r: mem::Region, var tree: ast::A
     if self.types.is_text(base, "std::mem::Backing") {
         region_type = self.types.intern(var r, "std::mem::Region");
         self.reach_std_by_name(var r, "std::mem::region");
+        if self.check_method_visibility(var r, "std::mem::Region", "deinit", expression_span(tree, statement.source)) |problem| {
+            return self.fail(var r, move problem);
+        }
         self.reach_std_by_name(var r, "std::mem::Region.deinit");
     } else if self.types.is_text(base, "std::mem::Region") {
         region_type = self.types.intern(var r, "std::mem::Region");
+        if self.check_method_visibility(var r, "std::mem::Region", "child", expression_span(tree, statement.source)) |problem| {
+            return self.fail(var r, move problem);
+        }
         self.reach_std_by_name(var r, "std::mem::Region.child");
+        if self.check_method_visibility(var r, "std::mem::Region", "deinit", expression_span(tree, statement.source)) |problem| {
+            return self.fail(var r, move problem);
+        }
         self.reach_std_by_name(var r, "std::mem::Region.deinit");
     } else if self.types.is_text(base, "std::mem::BoundedRegion") {
         region_type = self.types.intern(var r, "std::mem::BoundedRegion");
+        if self.check_method_visibility(var r, "std::mem::BoundedRegion", "deinit", expression_span(tree, statement.source)) |problem| {
+            return self.fail(var r, move problem);
+        }
         self.reach_std_by_name(var r, "std::mem::BoundedRegion.deinit");
     } else {
         var message = string::new(var r);
@@ -498,7 +513,12 @@ fn (self: Checker) tagged_type(name: []u8) -> ?EnumHandle {
     return null;
 }
 
-fn (self: Checker) match_target(value_type: Type) -> ?MatchTarget {
+fn (var self: Checker) match_target(var r: mem::Region, value_type: Type) -> ?MatchTarget {
+    if self.constraint_of(value_type) |info| {
+        if info.domain.kind != constrained::NumericKind::Float {
+            return MatchTarget::Integer(value_type);
+        }
+    }
     if self.types.is_integer_fast(value_type) {
         return MatchTarget::Integer(value_type);
     }
@@ -511,9 +531,9 @@ fn (self: Checker) match_target(value_type: Type) -> ?MatchTarget {
         if self.tagged_type(name) |tagged| {
             return MatchTarget::Enum(tagged);
         }
-        if self.metadata.unions_by_name.get(name) |union_handle| {
-            return MatchTarget::Union(union_handle);
-        }
+    }
+    if self.union_for_type(var r, value_type) |union_handle| {
+        return MatchTarget::Union(union_handle);
     }
     return null;
 }
@@ -544,7 +564,7 @@ fn (var self: Checker) check_match_stmt(var r: mem::Region, var tree: ast::Ast, 
                 return move problem;
             }
             value_type = self.types.borrowed_value_type(var r, value_type);
-            if self.match_target(value_type) |target| {
+            if self.match_target(var r, value_type) |target| {
                 return self.check_match_arms(var r, var tree, scope, arms, target, value_expr, meta_capture, meta_owner, want_return, var out);
             }
             return self.match_target_error(var r, value_type);
@@ -579,13 +599,9 @@ fn (var self: Checker) check_match_arms(var r: mem::Region, var tree: ast::Ast, 
                 wildcard = true;
             } else {
                 if match_integer_type(target) |int_type| {
-                    if self.check_integer_match_arm(var r, tree, int_type, arm) |problem| {
+                    if self.record_integer_match_arm(var r, tree, int_type, arm, var seen) |problem| {
                         return move problem;
                     }
-                    if seen.contains(tag) {
-                        return self.duplicate_match_value_error(var r, tag);
-                    }
-                    if seen.put(var r, tag, true) |_| {}
                 } else if match_error_set(target) |error_handle| {
                     if arm.pattern_kind != ast::MatchPatternKind::Tag {
                         return self.match_literal_on_tagged_error(var r, tree, target);
@@ -642,8 +658,10 @@ fn (var self: Checker) check_match_arms(var r: mem::Region, var tree: ast::Ast, 
         all_return = all_return and returns;
         index = index + 1;
     }
-    if !wildcard and seen.len() != self.match_variant_count(target) {
-        return self.match_not_exhaustive_error(var r, tree, target, seen);
+    if !wildcard {
+        if self.check_match_exhaustive(var r, tree, target, seen) |problem| {
+            return move problem;
+        }
     }
     out = all_return;
     return null;
@@ -818,14 +836,49 @@ fn (self: Checker) match_payload_type(var r: mem::Region, tree: ast::Ast, target
     }
 }
 
-fn (self: Checker) check_integer_match_arm(var r: mem::Region, tree: ast::Ast, int_type: Type, arm: ast::MatchArm) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) record_integer_match_arm(var r: mem::Region, tree: ast::Ast, int_type: Type, arm: ast::MatchArm, var seen: map::Map<[]u8, bool>) -> ?diagnostic::Diagnostic {
+    let owner = semantic_text(tree, arm.tag_set);
+    let member = semantic_text(tree, arm.tag);
+    if constrained::primitive_limit(owner, member, self.pointer_width()) |limit| {
+        let ty = self.types.intern(var r, owner);
+        if !same_type(ty, int_type) {
+            return self.checker_error_at(var r, "type error", ast::zero_span(), "integer bound in match arm must have the subject's type");
+        }
+        var rendered = string::new(var r);
+        if limit.domain.kind == constrained::NumericKind::Signed {
+            stdfmt::append_i64(var r, var rendered, constrained::signed_value(limit.key));
+        } else {
+            stdfmt::append_u64_in(var r, var rendered, limit.key);
+        }
+        let retained = self.match_value_keys.add(var r, move rendered);
+        let stored = self.match_value_keys.at(retained);
+        let tag = stored.as_bytes();
+        if mem::len(semantic_text(tree, arm.binding)) > 0 {
+            return self.checker_error_at(var r, "type error", ast::zero_span(), "integer match arm cannot bind payload");
+        }
+        return self.record_integer_match_value(var r, tag, var seen);
+    }
+    if self.check_integer_match_arm(var r, tree, int_type, arm) |problem| {
+        return move problem;
+    }
+    return self.record_integer_match_value(var r, member, var seen);
+}
+
+fn (self: Checker) record_integer_match_value(var r: mem::Region, tag: []u8, var seen: map::Map<[]u8, bool>) -> ?diagnostic::Diagnostic {
+    if seen.contains(tag) {
+        return self.duplicate_match_value_error(var r, tag);
+    }
+    if seen.put(var r, tag, true) |_| {}
+    return null;
+}
+
+fn (var self: Checker) check_integer_match_arm(var r: mem::Region, tree: ast::Ast, int_type: Type, arm: ast::MatchArm) -> ?diagnostic::Diagnostic {
     let retained_binding = tree.texts.at(arm.binding.node);
     let binding_bytes = retained_binding.as_bytes();
     if mem::len(binding_bytes) > 0 {
         return self.checker_error_at(var r, "type error", ast::zero_span(), "integer match arm cannot bind payload");
     }
-    let retained_tag = tree.texts.at(arm.tag.node);
-    let tag = retained_tag.as_bytes();
+    let tag = semantic_text(tree, arm.tag);
     if arm.pattern_kind == ast::MatchPatternKind::Tag {
         var message = string::new(var r);
         message.append_bytes(var r, "match on `");
@@ -833,6 +886,14 @@ fn (self: Checker) check_integer_match_arm(var r: mem::Region, tree: ast::Ast, i
         message.append_bytes(var r, "` expects an integer literal or `_`, got `");
         message.append_bytes(var r, tag);
         message.append_byte(var r, '`');
+        return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
+    }
+    if self.constraint_of(int_type) |info| {
+        if constraint_integer_text(tag) |value| {
+            return self.check_constraint_value(var r, tree, int_type, info, value, ast::zero_span(), "match arm is outside the constraint of ");
+        }
+        var message = string::from_bytes(var r, "match arm is outside the constraint of ");
+        self.append_checker_type(var r, var message, int_type);
         return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
     }
     if arm.pattern_kind == ast::MatchPatternKind::Byte {
@@ -844,8 +905,8 @@ fn (self: Checker) check_integer_match_arm(var r: mem::Region, tree: ast::Ast, i
         }
         return null;
     }
-    if signed_decimal_i64(tag) |value| {
-        if integer_literal_fits_type(self.types, value, int_type) {
+    if constraint_integer_text(tag) |value| {
+        if self.integer_literal_fits_type(value, int_type) {
             return null;
         }
     }
@@ -861,6 +922,9 @@ fn signed_decimal_i64(text: []u8) -> ?i64 {
     let length = mem::len(text);
     if length == 0 {
         return null;
+    }
+    if mem::equal_bytes(text, "-9223372036854775808") {
+        return i64::MIN;
     }
     if text[0] == '-' {
         if length == 1 {
@@ -954,6 +1018,9 @@ fn (self: Checker) match_variant_count(target: MatchTarget) -> i64 {
             return 0;
         },
         Integer(int_type) => {
+            if self.constraint_of(int_type) |info| {
+                return info.intervals.count_values();
+            }
             if self.types.is_text(int_type, "u8") {
                 return 256;
             }
@@ -1199,6 +1266,15 @@ fn (self: Checker) match_not_exhaustive_error(var r: mem::Region, tree: ast::Ast
         var message = string::new(var r);
         message.append_bytes(var r, "match on `");
         self.append_checker_type(var r, var message, int_type);
+        if self.constraint_of(int_type) |info| {
+            if !info.has_predicate {
+                if missing_constraint_value(var r, info, seen) |missing| {
+                    message.append_bytes(var r, "` is not exhaustive: missing ");
+                    message.append_string(var r, missing);
+                    return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
+                }
+            }
+        }
         message.append_bytes(var r, "` is not exhaustive: add a `_` arm");
         return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
     }
@@ -1473,7 +1549,7 @@ fn (var self: Checker) check_contextual_match_expr_node(var r: mem::Region, var 
                 return move problem;
             }
             value_type = self.types.borrowed_value_type(var r, value_type);
-            let target = self.match_target(value_type) orelse
+            let target = self.match_target(var r, value_type) orelse
                 return self.match_target_error(var r, value_type);
             return self.check_match_expr_arms(var r, var tree, scope, arms, target, value_expr, want, var out);
         },
@@ -1489,7 +1565,7 @@ fn (var self: Checker) check_match_expr_with_want(var r: mem::Region, var tree: 
         return move problem;
     }
     value_type = self.types.borrowed_value_type(var r, value_type);
-    let target = self.match_target(value_type) orelse
+    let target = self.match_target(var r, value_type) orelse
         return self.match_target_error(var r, value_type);
     return self.check_match_expr_arms(var r, var tree, scope, arms, target, value_expr, want, var out);
 }
@@ -1566,15 +1642,8 @@ fn (var self: Checker) check_match_expr_arms(var r: mem::Region, var tree: ast::
             }
         } else {
             if match_integer_type(target) |int_type| {
-                if self.check_integer_match_arm(var r, tree, int_type, arm) |problem| {
+                if self.record_integer_match_arm(var r, tree, int_type, arm, var seen) |problem| {
                     return move problem;
-                }
-                with tree.texts.at(arm.tag.node) |retained_tag| {
-                    let tag = retained_tag.as_bytes();
-                    if seen.contains(tag) {
-                        return self.duplicate_match_value_error(var r, tag);
-                    }
-                    if seen.put(var r, tag, true) |_| {}
                 }
                 let child = self.scopes.new_scope(var r, scope);
                 if self.check_stmt_value_with_want(var r, var tree, child, arm.body, arm_want, var got) |problem| {
@@ -1664,8 +1733,10 @@ fn (var self: Checker) check_match_expr_arms(var r: mem::Region, var tree: ast::
         }
         index = index + 1;
     }
-    if !wildcard and seen.len() != self.match_variant_count(target) {
-        return self.match_not_exhaustive_error(var r, tree, target, seen);
+    if !wildcard {
+        if self.check_match_exhaustive(var r, tree, target, seen) |problem| {
+            return move problem;
+        }
     }
     out = result;
     return null;
@@ -1694,4 +1765,44 @@ fn (var self: Checker) check_match_expr_arm(var r: mem::Region, var tree: ast::A
         }
     }
     return self.check_stmt_value_with_want(var r, var tree, arm_scope, arm.body, want, var out);
+}
+
+fn (var self: Checker) check_match_exhaustive(
+    var r: mem::Region, tree: ast::Ast, target: MatchTarget, seen: map::Map<[]u8, bool>
+) -> ?diagnostic::Diagnostic {
+    var count = self.match_variant_count(target);
+    if match_integer_type(target) |nominal| {
+        if self.constraint_of(nominal) |info| {
+            if info.has_predicate {
+                if count < 0 or count > 256 {
+                    return self.match_not_exhaustive_error(var r, tree, target, seen);
+                }
+                count = 0;
+                var index = 0;
+                while index < info.intervals.count {
+                    let interval = info.intervals.intervals[index];
+                    var key = interval.lower;
+                    while true {
+                        var rejected: ?ast::Text = null;
+                        let value = constraint_key_value(info.domain, key);
+                        if self.constraint_predicate_failure(var r, tree, info, value, var rejected) |problem| {
+                            return move problem;
+                        }
+                        if rejected |_| {} else {
+                            count = count + 1;
+                        }
+                        if key == interval.upper {
+                            break;
+                        }
+                        key = key + 1;
+                    }
+                    index = index + 1;
+                }
+            }
+        }
+    }
+    if seen.len() != count {
+        return self.match_not_exhaustive_error(var r, tree, target, seen);
+    }
+    return null;
 }

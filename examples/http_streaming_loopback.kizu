@@ -1,0 +1,402 @@
+import std::array;
+import std::crypto;
+import std::crypto::x509;
+import std::fmt;
+import std::fs;
+import std::http;
+import std::http::h2;
+import std::http::h3;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+import std::time;
+
+error Failure = h3::IoFailure or fs::Error or sync::SendError or sync::RecvError or thread::Error;
+
+const chunk_size = 16384;
+const chunks = 20;
+const total = chunk_size * chunks;
+
+resource struct Service {
+    ready: sync::Sender<i64>,
+    complete: sync::Receiver<bool>,
+    mode: i64,
+}
+
+fn piece(index: i64) -> [16384]u8 {
+    var bytes = [16384]u8{};
+    for 0..chunk_size |offset| { bytes[offset] = cast<u8>((offset * 31 + index * 17) % 251); }
+    return bytes;
+}
+
+fn payload(allocator: Allocator) -> mem::Error!string::String {
+    var bytes = string::new_alloc(allocator);
+    errdefer bytes.deinit(allocator);
+    for 0..chunks |index| {
+        let chunk = piece(index);
+        try bytes.append_bytes_alloc(allocator, chunk.as_bytes());
+    }
+    return move bytes;
+}
+
+fn verify(body: string::String, expected: string::String) -> void {
+    testing::expect_equal<[]u8>(expected.as_bytes(), body.as_bytes());
+    var actual_hash = [32]u8{};
+    var expected_hash = [32]u8{};
+    crypto::sha256(body.as_bytes(), var actual_hash.as_mut_bytes());
+    crypto::sha256(expected.as_bytes(), var expected_hash.as_mut_bytes());
+    testing::expect_equal<[]u8>(expected_hash.as_bytes(), actual_hash.as_bytes());
+    return;
+}
+
+fn verify_chunk(bytes: string::String, index: i64) -> void {
+    let expected = piece(index);
+    var actual_hash = [32]u8{};
+    var expected_hash = [32]u8{};
+    crypto::sha256(bytes.as_bytes(), var actual_hash.as_mut_bytes());
+    crypto::sha256(expected.as_bytes(), var expected_hash.as_mut_bytes());
+    testing::expect_equal<[]u8>(expected.as_bytes(), bytes.as_bytes());
+    testing::expect_equal<[]u8>(expected_hash.as_bytes(), actual_hash.as_bytes());
+    return;
+}
+
+fn pem(io: Io, allocator: Allocator, path: []u8, label: []u8) -> Failure!string::String {
+    let text = try fs::read_file_alloc(io, allocator, path, mem::Limit::Unlimited);
+    defer text.deinit(allocator);
+    return x509::decode_pem(allocator, text.as_bytes(), label);
+}
+
+fn roots(io: Io, allocator: Allocator) -> Failure!array::Array<string::String> {
+    var values = array::new_alloc<string::String>(allocator);
+    errdefer values.deinit(allocator);
+    let cert = try pem(io, allocator, "examples/fixtures/tls/localhost-p256.pem", "CERTIFICATE");
+    errdefer cert.deinit(allocator);
+    try values.push_alloc(allocator, move cert);
+    return move values;
+}
+
+fn serve(move service: Service) -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let ready = move service.ready;
+    defer ready.deinit(allocator);
+    let complete = move service.complete;
+    defer complete.deinit(allocator);
+    let body = try payload(allocator);
+    defer body.deinit(allocator);
+    var response = http::response_new(allocator);
+    defer response.deinit(allocator);
+    try response.write(allocator, body.as_bytes());
+    var trailers = http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    try trailers.add(allocator, "x-complete", "yes");
+    if service.mode <= 1 {
+        var server = try http::listen_with(io, allocator, "127.0.0.1:0", http::default_limits());
+        defer server.deinit(allocator);
+        try ready.send(try server.local_port());
+        var incoming = try server.accept(io, allocator, total);
+        defer incoming.deinit(allocator);
+        verify(incoming.body, body);
+        try incoming.response.write(allocator, body.as_bytes());
+        return incoming.respond(io, allocator);
+    }
+    if service.mode == 2 {
+        var server = try h2::listen_h2c(io, allocator, "127.0.0.1:0", h2::default_server_config());
+        defer server.deinit(allocator);
+        try ready.send(try server.local_port());
+        let incoming = try server.accept_stream(io, allocator, total);
+        let head = move incoming.request;
+        defer head.deinit(allocator);
+        let upload = move incoming.body;
+        defer upload.deinit(allocator);
+        let received_trailers = move incoming.trailers;
+        defer received_trailers.deinit(allocator);
+        let ticket = move incoming.ticket;
+        verify(upload, body);
+        try server.respond_with_trailers(io, allocator, move ticket, response, trailers);
+        let rejected = try server.accept_stream(io, allocator, 0);
+        let rejected_head = move rejected.request;
+        defer rejected_head.deinit(allocator);
+        testing::expect_equal<[]u8>("GET", rejected_head.method.as_bytes());
+        rejected.body.deinit(allocator);
+        rejected.trailers.deinit(allocator);
+        try server.reset_stream(io, allocator, move rejected.ticket, 8);
+        let resumed = try server.accept_stream(io, allocator, 1);
+        let resumed_head = move resumed.request;
+        defer resumed_head.deinit(allocator);
+        let resumed_body = move resumed.body;
+        defer resumed_body.deinit(allocator);
+        testing::expect_equal<[]u8>("x", resumed_body.as_bytes());
+        resumed.trailers.deinit(allocator);
+        let resumed_reply = http::response_new(allocator);
+        defer resumed_reply.deinit(allocator);
+        try server.respond(io, allocator, move resumed.ticket, resumed_reply);
+        let finished = try server.accept_stream(io, allocator, 0);
+        let final_head = move finished.request;
+        defer final_head.deinit(allocator);
+        let final_body = move finished.body;
+        defer final_body.deinit(allocator);
+        let final_trailers = move finished.trailers;
+        defer final_trailers.deinit(allocator);
+        let empty = http::response_new(allocator);
+        defer empty.deinit(allocator);
+        try server.respond(io, allocator, move finished.ticket, empty);
+        let _ = try complete.recv();
+        return;
+    }
+    let trust = try roots(io, allocator);
+    defer trust.deinit(allocator);
+    let key = try pem(io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", "PRIVATE KEY");
+    defer key.deinit(allocator);
+    var server = try h3::listen(io, allocator, "127.0.0.1:0", h3::default_server_config(), trust, key.as_bytes());
+    defer server.deinit(allocator);
+    try ready.send(try server.local_port(io));
+    let incoming = try server.accept_stream(io, allocator, total);
+    let head = move incoming.request;
+    defer head.deinit(allocator);
+    let upload = move incoming.body;
+    defer upload.deinit(allocator);
+    let received_trailers = move incoming.trailers;
+    defer received_trailers.deinit(allocator);
+    let ticket = move incoming.ticket;
+    verify(upload, body);
+    try server.respond_with_trailers(io, allocator, move ticket, response, trailers);
+    let rejected = try server.accept_stream(io, allocator, 0);
+    let rejected_head = move rejected.request;
+    defer rejected_head.deinit(allocator);
+    testing::expect_equal<[]u8>("GET", rejected_head.method.as_bytes());
+    rejected.body.deinit(allocator);
+    rejected.trailers.deinit(allocator);
+    try server.reset_stream(io, allocator, move rejected.ticket);
+    let resumed = try server.accept_stream(io, allocator, 1);
+    let resumed_head = move resumed.request;
+    defer resumed_head.deinit(allocator);
+    let resumed_body = move resumed.body;
+    defer resumed_body.deinit(allocator);
+    testing::expect_equal<[]u8>("x", resumed_body.as_bytes());
+    resumed.trailers.deinit(allocator);
+    let resumed_reply = http::response_new(allocator);
+    defer resumed_reply.deinit(allocator);
+    try server.respond(io, allocator, move resumed.ticket, resumed_reply);
+    let finished = try server.accept_stream(io, allocator, 0);
+    let final_head = move finished.request;
+    defer final_head.deinit(allocator);
+    let final_body = move finished.body;
+    defer final_body.deinit(allocator);
+    let final_trailers = move finished.trailers;
+    defer final_trailers.deinit(allocator);
+    let empty = http::response_new(allocator);
+    defer empty.deinit(allocator);
+    try server.respond(io, allocator, move finished.ticket, empty);
+    let _ = try complete.recv();
+    return;
+}
+
+fn exercise(io: Io, allocator: Allocator, mode: i64, port: i64) -> Failure!void {
+    var address = try string::from_bytes_alloc(allocator, "127.0.0.1:");
+    defer address.deinit(allocator);
+    try fmt::append_i64_alloc(allocator, var address, port);
+    let url = try http::parse_url(allocator, if mode == 3 { "https://localhost/stream" } else { "http://localhost/stream" });
+    defer url.deinit(allocator);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var limits = http::default_limits();
+    limits.deadline = time::after(io, time::seconds(5));
+    limits.connect_millis = 1000;
+    limits.connect_address = net::socket_addr_v4(127, 0, 0, 1, cast<u16>(port));
+    var buffer = string::new_alloc(allocator);
+    defer buffer.deinit(allocator);
+    if mode <= 1 {
+        var client = try http::connect(io, allocator, "unresolved.invalid:80", limits);
+        defer client.deinit(allocator);
+        var length: ?i64 = null;
+        if mode == 0 { length = total; }
+        try client.send_head(io, allocator, "POST", url, headers, length);
+        for 0..chunks |index| {
+            let bytes = piece(index);
+            try client.write_body_chunk(io, allocator, bytes.as_bytes());
+        }
+        try client.finish_body(io, allocator);
+        let head = try client.receive(io, allocator, "POST", limits);
+        defer head.deinit(allocator);
+        testing::expect(head.status == 200 and head.body.len() == 0);
+        for 0..chunks |index| {
+            buffer.clear();
+            while buffer.len() < chunk_size {
+                let left = chunk_size - buffer.len();
+                testing::expect(try client.read_into(io, allocator, var buffer, left) > 0);
+            }
+            verify_chunk(buffer, index);
+        }
+        testing::expect(try client.read_into(io, allocator, var buffer, 1) == 0);
+        return;
+    }
+    if mode == 2 {
+        var config = h2::default_client_config();
+        config.deadline = limits.deadline;
+        config.connect_millis = 1000;
+        config.connect_address = limits.connect_address;
+        var client = try h2::connect_h2c(io, allocator, "unresolved.invalid:80", config);
+        errdefer client.deinit(allocator);
+        let id = try client.open_stream(io, allocator, "POST", url, headers, false);
+        for 0..chunks |index| {
+            let chunk = piece(index);
+            let bytes = chunk.as_bytes();
+            var at = 0;
+            while at < chunk_size {
+                let count = try client.write_stream_body(io, allocator, id, bytes[at..chunk_size], index == chunks - 1);
+                testing::expect(count > 0 and count <= chunk_size - at);
+                at = at + count;
+            }
+        }
+        let head = try client.wait_response_head(io, allocator, id);
+        defer head.deinit(allocator);
+        testing::expect(head.response.status == 200 and head.response.body.len() == 0 and !head.end_stream);
+        var ended = false;
+        for 0..chunks |index| {
+            buffer.clear();
+            while buffer.len() < chunk_size {
+                let left = chunk_size - buffer.len();
+                let read = try client.read_stream_body(io, allocator, id, var buffer, left);
+                testing::expect(read.bytes > 0);
+                ended = read.end_stream;
+            }
+            verify_chunk(buffer, index);
+        }
+        if !ended {
+            let read = try client.read_stream_body(io, allocator, id, var buffer, 1);
+            testing::expect(read.end_stream and read.bytes == 0);
+        }
+        let trailers = client.take_stream_trailers(allocator, id) orelse return http::Error::Incomplete;
+        defer trailers.deinit(allocator);
+        testing::expect(trailers.has("x-complete"));
+        let pending = try client.open_stream(io, allocator, "POST", url, headers, false);
+        let _ = try client.start_request(io, allocator, "GET", url, headers, "");
+        if client.wait_response(io, allocator, 0) |unexpected| {
+            unexpected.response.deinit(allocator);
+            testing::fail("reset was lost while a streaming upload remained open");
+        } else |failure| { testing::expect(failure == h2::Error::StreamClosed); }
+        testing::expect(try client.write_stream_body(io, allocator, pending, "x", true) == 1);
+        let resumed = try client.wait_response_head(io, allocator, pending);
+        defer resumed.deinit(allocator);
+        testing::expect(resumed.response.status == 200);
+        if !resumed.end_stream {
+            let read = try client.read_stream_body(io, allocator, pending, var buffer, 1);
+            testing::expect(read.end_stream and read.bytes == 0);
+        }
+        if client.take_stream_trailers(allocator, pending) |fields| { fields.deinit(allocator); }
+        let _ = try client.start_request(io, allocator, "GET", url, headers, "");
+        let completed = try client.wait_response(io, allocator, 0);
+        let final_response = move completed.response;
+        defer final_response.deinit(allocator);
+        return client.close(io, allocator);
+    }
+    {
+        let trust = try roots(io, allocator);
+        defer trust.deinit(allocator);
+        var config = h3::default_client_config();
+        config.limits = limits;
+        var client = try h3::connect(io, allocator, "unresolved.invalid:443", "localhost", trust, config);
+        errdefer client.deinit(allocator);
+        let id = try client.open_stream(io, allocator, "POST", url, headers, false);
+        for 0..chunks |index| {
+            let chunk = piece(index);
+            let bytes = chunk.as_bytes();
+            var at = 0;
+            while at < chunk_size {
+                let count = try client.write_stream_body(io, allocator, id, bytes[at..chunk_size], index == chunks - 1);
+                testing::expect(count > 0 and count <= chunk_size - at);
+                at = at + count;
+            }
+        }
+        let head = try client.wait_response_head(io, allocator, id);
+        defer head.deinit(allocator);
+        testing::expect(head.response.status == 200 and head.response.body.len() == 0 and !head.end_stream);
+        var ended = false;
+        for 0..chunks |index| {
+            buffer.clear();
+            while buffer.len() < chunk_size {
+                let left = chunk_size - buffer.len();
+                let read = try client.read_stream_body(io, allocator, id, var buffer, left);
+                testing::expect(read.bytes > 0);
+                ended = read.end_stream;
+            }
+            verify_chunk(buffer, index);
+        }
+        if !ended {
+            let read = try client.read_stream_body(io, allocator, id, var buffer, 1);
+            testing::expect(read.end_stream and read.bytes == 0);
+        }
+        let trailers = client.take_stream_trailers(allocator, id) orelse return http::Error::Incomplete;
+        defer trailers.deinit(allocator);
+        testing::expect(trailers.has("x-complete"));
+        let pending = try client.open_stream(io, allocator, "POST", url, headers, false);
+        let _ = try client.start_get(io, allocator, "localhost", "/reset", headers);
+        if client.wait_response(io, allocator, 0) |unexpected| {
+            unexpected.response.deinit(allocator);
+            testing::fail("reset was lost while a streaming upload remained open");
+        } else |failure| { testing::expect(failure == h3::Error::RequestCancelled); }
+        testing::expect(try client.write_stream_body(io, allocator, pending, "x", true) == 1);
+        let resumed = try client.wait_response_head(io, allocator, pending);
+        defer resumed.deinit(allocator);
+        testing::expect(resumed.response.status == 200);
+        if !resumed.end_stream {
+            let read = try client.read_stream_body(io, allocator, pending, var buffer, 1);
+            testing::expect(read.end_stream and read.bytes == 0);
+        }
+        if client.take_stream_trailers(allocator, pending) |fields| { fields.deinit(allocator); }
+        let _ = try client.start_get(io, allocator, "localhost", "/done", headers);
+        let completed = try client.wait_response(io, allocator, 0);
+        let final_response = move completed.response;
+        defer final_response.deinit(allocator);
+        return client.close(io, allocator);
+    }
+    return;
+}
+
+fn run_case(mode: i64) -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let channel = try sync::channel<i64>(allocator, 1);
+    let rx = move channel.rx;
+    defer rx.deinit(allocator);
+    let tx = move channel.tx;
+    errdefer tx.deinit(allocator);
+    let completion = try sync::channel<bool>(allocator, 1);
+    let finished = move completion.tx;
+    defer finished.deinit(allocator);
+    let complete = move completion.rx;
+    let outcome = thread::spawn<Service, Failure!void>(io, allocator, serve, Service { ready: move tx, complete: move complete, mode: mode });
+    match outcome {
+        Started(worker) => {
+            errdefer worker.deinit(allocator);
+            let port = try rx.recv();
+            let result = exercise(io, allocator, mode, port);
+            if mode > 1 { try finished.send(true); }
+            try worker.join(allocator);
+            try result;
+        },
+        Failed(failure) => {
+            let unsent = failure.take_state();
+            unsent.ready.deinit(allocator);
+            unsent.complete.deinit(allocator);
+            return thread::Error::OutOfMemory;
+        },
+    }
+    return;
+}
+
+fn main() -> Failure!void {
+    for 0..4 |mode| { try run_case(mode); }
+    print("H1, H2 and H3 streamed 320 KiB uploads and downloads");
+    return;
+}
+
+// run
+// features: net http http2 quic tls thread ownership
+// output:
+// H1, H2 and H3 streamed 320 KiB uploads and downloads

@@ -766,6 +766,11 @@ fn (var self: Lowerer) mark_lent_args(var r: mem::Region, var tree: ast::Ast, ca
         return;
     }
     if type_apply_copy |type_apply| {
+        if ownership::field_expr(tree, type_apply.callee) |field| {
+            if !field.namespace {
+                return self.mark_lent_method_args(var r, var tree, type_apply.callee, field, call.args);
+            }
+        }
         return self.mark_lent_generic_args(var r, var tree, type_apply, call.args);
     }
     return;
@@ -875,6 +880,11 @@ fn (var self: Lowerer) mark_lent_generic_args(
     args: ast::ExpressionList
 ) -> void {
     let name = self.function_callee_name(var r, var tree, type_apply.callee) orelse return;
+    if self.name_is(name, "std::thread::scope") {
+        if ownership::arg_at(tree, args, 2) |context| {
+            self.mark_if_name(var r, tree, context);
+        }
+    }
     let type_arg = self.text_name(var r, tree, type_apply.type_arg);
     var params = no_params();
     if self.declared_instance_params(var r, var tree, name, type_arg, type_apply.resolved, var params) {
@@ -921,6 +931,9 @@ fn (var self: Lowerer) mark_if_name(var r: mem::Region, tree: ast::Ast, expressi
 }
 
 fn (var self: Lowerer) bind_local(var r: mem::Region, name: Name, value: Value) -> void {
+    if self.module.contains_atomic_cell(var r, value.type_name) {
+        self.add_slot(var r, name);
+    }
     if !self.has_any_storage and self.index_written.len() == 0 and !self.is_mutable_reference_type(value.type_name) {
         self.envs.bind(var r, self.env, name, value);
         if self.index_read.len() > 0 {
@@ -1031,6 +1044,10 @@ fn (self: Lowerer) named_storage(name: Name) -> ?Value {
 }
 
 fn (var self: Lowerer) lower_receiver_address(var r: mem::Region, var tree: ast::Ast, expression: ast::Expression, var out: Value) -> bool {
+    if self.atomic_index_storage(var r, var tree, expression) |place| {
+        out = place;
+        return false;
+    }
     if self.has_any_storage {
         if self.slot_pointer(var r, tree, expression) |slot| {
             out = slot;
@@ -1065,6 +1082,190 @@ fn (var self: Lowerer) lower_field_storage(var r: mem::Region, var tree: ast::As
         addr_type = self.module.names.prefixed(var r, "&", field_type);
     }
     return self.emit_op1(var r, Op::FieldAddr, field_name, addr_type, found);
+}
+
+fn (var self: Lowerer) can_lower_place_address(
+    var r: mem::Region, tree: ast::Ast, expression: ast::Expression, require_mutable: bool
+) -> bool {
+    if ownership::unsafe_expr(tree, expression) |marked| {
+        return self.can_lower_place_address(var r, tree, marked.value, require_mutable);
+    }
+    if self.slot_pointer(var r, tree, expression) |slot| {
+        return !require_mutable or self.is_mutable_reference_type(slot.type_name);
+    }
+    if !require_mutable {
+        if self.shared_borrow_address(var r, tree, expression) |_| {
+            return true;
+        }
+    }
+    match tree.expressions.at(expression.node) {
+        Deref(deref) => {
+            let receiver = self.assign_target_type(var r, tree, deref.receiver);
+            if self.raw_pointer_elem(var r, receiver) |elem| {
+                if !self.module.contains_atomic_cell(var r, elem) {
+                    return false;
+                }
+                let retained = name_text(self.module.names, receiver);
+                let spelling = retained.as_bytes();
+                return !require_mutable or !mem::starts_with(spelling, "ptr<const ");
+            }
+        },
+        _ => {},
+    }
+    if ownership::field_expr(tree, expression) |field| {
+        if field.namespace {
+            return false;
+        }
+        if !self.can_lower_place_address(var r, tree, field.receiver, require_mutable) {
+            return false;
+        }
+        let recv_type = self.assign_target_type(var r, tree, field.receiver);
+        if is_empty(recv_type) {
+            return false;
+        }
+        let field_name = self.text_name(var r, tree, field.name);
+        let field_type = self.field_type(recv_type, field_name);
+        return !is_empty(field_type) and !same_name(field_type, self.common.unknown);
+    }
+    if ownership::index_expr(tree, expression) |index| {
+        if index.slice {
+            return false;
+        }
+        if index.index |_| {} else {
+            return false;
+        }
+        let container = self.assign_target_type(var r, tree, index.target);
+        if is_empty(container) {
+            return false;
+        }
+        if self.module.names.is_buffer_type(container) {
+            return self.can_lower_place_address(var r, tree, index.target, require_mutable);
+        }
+        if self.module.names.is_slice_type(container) {
+            return true;
+        }
+        if self.array_element_type(var r, container) |_| {
+            return self.can_lower_place_address(var r, tree, index.target, require_mutable);
+        }
+    }
+    return false;
+}
+
+fn (var self: Lowerer) lower_place_address(
+    var r: mem::Region, var tree: ast::Ast, expression: ast::Expression, mutable: bool, var out: Value
+) -> bool {
+    if ownership::unsafe_expr(tree, expression) |marked| {
+        return self.lower_place_address(var r, var tree, marked.value, mutable, var out);
+    }
+    if self.slot_pointer(var r, tree, expression) |slot| {
+        out = slot;
+        return false;
+    }
+    if !mutable {
+        if self.shared_borrow_address(var r, tree, expression) |addr| {
+            out = addr;
+            return false;
+        }
+    }
+    match tree.expressions.at(expression.node) {
+        Deref(deref) => {
+            let copied = deref;
+            var pointer = empty_value();
+            if self.lower_expr(var r, var tree, copied.receiver, var pointer) {
+                return true;
+            }
+            let elem = self.raw_pointer_elem(var r, pointer.type_name) orelse self.deref_type(var r, pointer.type_name);
+            let reference = self.module.names.prefixed(var r, if mutable { "&var " } else { "&" }, elem);
+            out = self.emit_imm1(var r, Op::Cast, reference, reference, pointer);
+            return false;
+        },
+        _ => {},
+    }
+    if ownership::field_expr(tree, expression) |field| {
+        var recv = empty_value();
+        if self.lower_place_address(var r, var tree, field.receiver, mutable, var recv) {
+            return true;
+        }
+        let storage_type = self.deref_type(var r, recv.type_name);
+        let field_name = self.text_name(var r, tree, field.name);
+        let field_type = self.field_type(storage_type, field_name);
+        var addr_type = self.module.names.prefixed(var r, "&var ", field_type);
+        if !self.is_mutable_reference_type(recv.type_name) {
+            addr_type = self.module.names.prefixed(var r, "&", field_type);
+        }
+        out = self.emit_op1(var r, Op::FieldAddr, field_name, addr_type, recv);
+        return false;
+    }
+    if ownership::index_expr(tree, expression) |index| {
+        let container = self.assign_target_type(var r, tree, index.target);
+        if self.module.names.is_buffer_type(container) {
+            var storage = empty_value();
+            if self.lower_place_address(var r, var tree, index.target, mutable, var storage) {
+                return true;
+            }
+            return self.index_array_storage_ref(var r, var tree, index, storage, var out);
+        }
+        if self.module.names.is_slice_type(container) {
+            var slice = empty_value();
+            if self.lower_expr(var r, var tree, index.target, var slice) {
+                return true;
+            }
+            let index_expr = index.index orelse return self.fail0(var r, "ir error: slice index is missing");
+            var pos = empty_value();
+            if self.lower_expr(var r, var tree, index_expr, var pos) {
+                return true;
+            }
+            let common_i64_type = self.common.i64_type;
+            let length = self.emit1(var r, Op::SliceLen, common_i64_type, slice);
+            let common_bounds_name = self.common.bounds_name;
+            self.check_index_in_range(var r, index.span, pos, length, common_bounds_name);
+            let elem = self.module.names.view_elem(var r, slice.type_name);
+            var ptr_type = empty_name();
+            var ref_type = empty_name();
+            if mutable {
+                ptr_type = self.module.names.wrapped(var r, "ptr<", elem, ">");
+                ref_type = self.module.names.prefixed(var r, "&var ", elem);
+            } else {
+                ptr_type = self.module.names.wrapped(var r, "ptr<const ", elem, ">");
+                ref_type = self.module.names.prefixed(var r, "&", elem);
+            }
+            let base = self.emit1(var r, Op::SlicePtr, ptr_type, slice);
+            let addr = self.emit2(var r, Op::PtrOffset, ptr_type, base, pos);
+            out = self.emit_op1(var r, Op::Cast, ref_type, ref_type, addr);
+            return false;
+        }
+        if self.array_element_type(var r, container) |elem| {
+            var arr_ref = empty_value();
+            if self.lower_place_address(var r, var tree, index.target, mutable, var arr_ref) {
+                return true;
+            }
+            let index_expr = index.index orelse return self.fail0(var r, "ir error: array index is missing");
+            var pos = empty_value();
+            if self.lower_expr(var r, var tree, index_expr, var pos) {
+                return true;
+            }
+            let common_i64_type = self.common.i64_type;
+            let length = self.emit1(var r, Op::ArrayLen, common_i64_type, arr_ref);
+            let common_bounds_name = self.common.bounds_name;
+            self.check_index_in_range(var r, index.span, pos, length, common_bounds_name);
+            let slice_type = self.module.names.prefixed(var r, "[]", elem);
+            let slice = self.emit1(var r, Op::ArrayAsBytes, slice_type, arr_ref);
+            var ptr_type = empty_name();
+            var ref_type = empty_name();
+            if mutable {
+                ptr_type = self.module.names.wrapped(var r, "ptr<", elem, ">");
+                ref_type = self.module.names.prefixed(var r, "&var ", elem);
+            } else {
+                ptr_type = self.module.names.wrapped(var r, "ptr<const ", elem, ">");
+                ref_type = self.module.names.prefixed(var r, "&", elem);
+            }
+            let base = self.emit1(var r, Op::SlicePtr, ptr_type, slice);
+            let addr = self.emit2(var r, Op::PtrOffset, ptr_type, base, pos);
+            out = self.emit_op1(var r, Op::Cast, ref_type, ref_type, addr);
+            return false;
+        }
+    }
+    return self.fail0(var r, "ir error: expression has no addressable storage");
 }
 
 fn (var self: Lowerer) shared_borrow_address(var r: mem::Region, tree: ast::Ast, expression: ast::Expression) -> ?Value {
@@ -1121,12 +1322,13 @@ fn (self: Lowerer) is_string_out_arg(name: Name, index: i64) -> bool {
     return false;
 }
 
-fn (var self: Lowerer) lower_call_args_named(
+fn (var self: Lowerer in tree_r) lower_call_args_named(
     var r: mem::Region,
-    var tree_r: mem::Region, var tree: ast::Ast,
+    var tree_r: mem::Region,
+    var tree: ast::Ast in tree_r,
     types: NamedTypes,
     args: ast::ExpressionList,
-    var out: array::Array<Value>
+    var out: array::Array<Value> in r
 ) -> bool {
     var index = 0;
     while ownership::arg_at(tree, args, index) |arg| {
@@ -1158,7 +1360,7 @@ fn (var self: Lowerer) lower_call_args_as_buf(var r: mem::Region, var tree: ast:
     return false;
 }
 
-fn (var self: Lowerer) lower_call_args_as(var r: mem::Region, var tree_r: mem::Region, var tree: ast::Ast, params: ParamsView, args: ast::ExpressionList, var out: array::Array<Value>) -> bool {
+fn (var self: Lowerer in tree_r) lower_call_args_as(var r: mem::Region, var tree_r: mem::Region, var tree: ast::Ast in tree_r, params: ParamsView, args: ast::ExpressionList, var out: array::Array<Value> in r) -> bool {
     var index = 0;
     while ownership::arg_at(tree, args, index) |arg| {
         var want = empty_name();

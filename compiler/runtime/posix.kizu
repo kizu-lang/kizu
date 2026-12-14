@@ -1,11 +1,113 @@
-fn write_stream_bytes(stream: usize, data: usize, len: i64) -> bool {
-    return unsafe fwrite(data, 1, cast<usize>(len), stream) == cast<usize>(len);
+extern "c" fn flockfile(stream: usize) -> void
+extern "c" fn funlockfile(stream: usize) -> void
+fn lock_stdio(stream: usize) -> void {
+    unsafe flockfile(stream);
+}
+
+fn unlock_stdio(stream: usize) -> void {
+    unsafe funlockfile(stream);
+}
+
+fn reset_stdio_errno() -> void {
+    unsafe errno_pointer().* = 0;
+}
+
+fn stdio_write_error() -> i64 {
+    if errno_value() == errno_pipe {
+        return KIZU_ERR_STD_IO_ERROR_BROKEN_PIPE;
+    }
+    return KIZU_ERR_STD_IO_ERROR_WRITE_FAILED;
+}
+
+fn write_stream_bytes(stream: usize, data: usize, count: usize, flush: bool) -> i64 {
+    return write_stdio(stream, data, count, flush);
+}
+
+extern "c" fn gethostname(buffer: usize, room: usize) -> i32
+fn read_hostname(buffer: usize, room: i64) -> i64 {
+    fill_bytes(buffer, 255, room);
+    if unsafe gethostname(buffer, cast<usize>(room)) != 0 {
+        return if errno_value() == cast<i32>(errno_name_too_long) { room } else { 0 };
+    }
+    var length = 0;
+    while length < room and byte_at(buffer, length) != 0 {
+        length = length + 1;
+    }
+    return length;
+}
+
+fn hostname_into(allocator: usize, dst: ptr<ArrayHeader>) -> i64 {
+    var buffer = [256]u8{};
+    let view = buffer.as_mut_bytes();
+    let address = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    let length = read_hostname(address, 256);
+    if length < 255 {
+        return append_hostname(allocator, dst, address, length);
+    }
+    var larger = [1024]u8{};
+    let larger_view = larger.as_mut_bytes();
+    let retry = unsafe int_from_ptr<usize>(mut_ptr_of(larger_view));
+    let full_length = read_hostname(retry, 1024);
+    if full_length >= 1023 {
+        return KIZU_ERR_STD_PROCESS_ERROR_OPERATION_FAILED;
+    }
+    return append_hostname(allocator, dst, retry, full_length);
+}
+
+fn append_hostname(allocator: usize, dst: ptr<ArrayHeader>, buffer: usize, length: i64) -> i64 {
+    if length <= 0 {
+        return KIZU_ERR_STD_PROCESS_ERROR_OPERATION_FAILED;
+    }
+    let start = unsafe dst.*.len;
+    if start > max_size - length or !kizu_array_reserve_storage(allocator, dst, start + length, 1) {
+        return KIZU_ERR_STD_PROCESS_ERROR_OUT_OF_MEMORY;
+    }
+    copy_bytes(unsafe dst.*.data + cast<usize>(start), buffer, length);
+    unsafe dst.*.len = start + length;
+    return 0;
 }
 
 extern "c" fn signal(number: i32, action: usize) -> usize
+extern "c" fn sigaction(number: i32, action: usize, previous: usize) -> i32
 extern "c" fn getenv(name: usize) -> usize
 fn initialize_platform(_state: ptr<RuntimeState>) -> void {
     let _ = unsafe signal(13, 1);
+}
+
+export "c" fn kizu_rt_shutdown_signal(_signal: i32) -> void {
+    unsafe kizu_rt_machine_atomic_store(shutdown_flag_address(), 1);
+}
+
+fn install_shutdown_handler() -> i64 {
+    let handler = unsafe int_from_ptr<usize>(unsafe cast<ptr<u8>>(kizu_rt_shutdown_signal));
+    var action = [20]u64{};
+    let view = action.as_mut_slice();
+    view[0] = cast<u64>(handler);
+    let address = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    if unsafe sigaction(2, address, 0) != 0 or unsafe sigaction(15, address, 0) != 0 {
+        return KIZU_ERR_STD_PROCESS_ERROR_OPERATION_FAILED;
+    }
+    return 0;
+}
+
+fn temp_dir_into(allocator: usize, dst: ptr<ArrayHeader>) -> i64 {
+    let value = unsafe getenv(c_string_address(c"TMPDIR"));
+    var source = c_string_address(c"/tmp");
+    var length: i64 = 4;
+    if value != 0 {
+        let env_len = c_length(value);
+        if env_len > 0 {
+            source = value;
+            length = env_len;
+        }
+    }
+    let start = unsafe dst.*.len;
+    if start > max_size - length or !kizu_array_reserve_storage(allocator, dst, start + length, 1) {
+        return KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY;
+    }
+    copy_bytes(unsafe dst.*.data + cast<usize>(start), source, length);
+    unsafe dst.*.len = start + length;
+    return 0;
 }
 
 fn environment_value(key: usize) -> usize {
@@ -39,34 +141,26 @@ extern "c" struct PipeFds {
 
 extern "c" struct WaitStatus { value: i32, }
 
-fn run_child(argv: [9]usize, _argc: i64, var output: ChildOutput) -> i64 {
-    let captured = output.dst != 0;
-    var fds = PipeFds { read_end: cast<i32>(0 - 1), write_end: cast<i32>(0 - 1) };
-    if captured {
-        if unsafe pipe(var fds) != 0 {
-            return 127;
-        }
-        let _ = unsafe fcntl(fds.read_end, 2, cast<i32>(1));
-        let _ = unsafe fcntl(fds.write_end, 2, cast<i32>(1));
+fn run_child(argv: usize, _argc: i64, var output: ChildOutput) -> i64 {
+    var fds = PipeFds { read_end: -1, write_end: -1 };
+    if unsafe pipe(var fds) != 0 {
+        return 127;
     }
+    let _ = unsafe fcntl(fds.read_end, 2, cast<i32>(1));
+    let _ = unsafe fcntl(fds.write_end, 2, cast<i32>(1));
     let pid = unsafe fork();
     if pid == 0 {
         let _ = unsafe signal(13, 0);
-        if captured {
-            let _ = unsafe dup2(fds.write_end, 1);
-        }
-        let view = argv.as_slice();
-        let _ = unsafe execvp(argv[0], unsafe int_from_ptr<usize>(ptr_of(view)));
+        let _ = unsafe dup2(fds.write_end, 1);
+        let _ = unsafe execvp(child_table_slot(argv, 0).*, argv);
         unsafe _exit(127);
         return 127;
     }
-    if captured {
-        let _ = unsafe close(fds.write_end);
-        if pid > 0 {
-            drain_child(fds.read_end, var output);
-        }
-        let _ = unsafe close(fds.read_end);
+    let _ = unsafe close(fds.write_end);
+    if pid > 0 {
+        drain_child(fds.read_end, var output);
     }
+    let _ = unsafe close(fds.read_end);
     if pid < 0 {
         return 127;
     }
@@ -113,8 +207,42 @@ extern "c" fn fileno(stream: usize) -> i32
 extern "c" fn stat(path: usize, out: usize) -> i32
 extern "c" fn fstat(fd: i32, out: usize) -> i32
 extern "c" fn readdir(dir: usize) -> usize
+extern "c" fn fseeko(stream: usize, offset: i64, origin: i32) -> i32
+extern "c" fn ftello(stream: usize) -> i64
+extern "c" fn pread(fd: i32, dst: usize, length: usize, offset: i64) -> i64
+fn seek_file(stream: usize, offset: i64, origin: i32) -> i64 {
+    if unsafe fseeko(stream, offset, origin) != 0 {
+        return -1;
+    }
+    return unsafe ftello(stream);
+}
+
+fn read_file_at(stream: usize, offset: u64, data: usize, length: i64) -> FileResult {
+    if offset > cast<u64>(max_size) {
+        return file_error(KIZU_ERR_STD_FS_ERROR_READ_FAILED);
+    }
+    let fd = unsafe fileno(stream);
+    if fd < 0 {
+        return file_error(KIZU_ERR_STD_FS_ERROR_READ_FAILED);
+    }
+    while true {
+        let count = unsafe pread(fd, data, cast<usize>(length), cast<i64>(offset));
+        if count >= 0 {
+            return file_ok(count);
+        }
+        if errno_value() != 4 {
+            return file_error(KIZU_ERR_STD_FS_ERROR_READ_FAILED);
+        }
+    }
+    return file_error(KIZU_ERR_STD_FS_ERROR_READ_FAILED);
+}
+
 fn open_file(path: usize, write: bool) -> usize {
-    return unsafe fopen(path, if write { c"wb" } else { c"rb" });
+    return open_file_mode(path, if write { 1 } else { 0 });
+}
+
+fn open_file_mode(path: usize, write_mode: i64) -> usize {
+    return unsafe fopen(path, if write_mode == 2 { c"ab" } else if write_mode == 1 { c"wb" } else { c"rb" });
 }
 
 fn resolve_path(path: usize) -> usize {
@@ -196,9 +324,135 @@ fn read_clock(clock: i32, subdivisions: i64) -> i64 {
     if unsafe clock_gettime(clock, var time) != 0 {
         return 0;
     }
-    return time.seconds * subdivisions + time.nanos / (1000000000 / subdivisions);
+    let fraction = time.nanos / (1000000000 / subdivisions);
+    if time.seconds > (max_size - fraction) / subdivisions {
+        return max_size;
+    }
+    return time.seconds * subdivisions + fraction;
 }
 
 fn unix_time(subdivisions: i64) -> i64 {
     return read_clock(0, subdivisions);
+}
+
+extern "c" fn nanosleep(request: ptr<const Timespec>, remaining: usize) -> i32
+fn sleep_millis(millis: i64) -> void {
+    let span = if millis > max_size / 1000000 { max_size } else { millis * 1000000 };
+    let start = monotonic_nanos();
+    let deadline = if span > max_size - start { max_size } else { start + span };
+    while true {
+        let left = deadline - monotonic_nanos();
+        if left <= 0 {
+            return;
+        }
+        let request = [1]Timespec{ Timespec { seconds: left / 1000000000, nanos: left % 1000000000 } };
+        let request_view = request.as_slice();
+        if unsafe nanosleep(ptr_of(request_view), 0) != 0 and errno_value() == 4 and shutdown_pending() {
+            return;
+        }
+    }
+}
+
+extern "c" fn getcwd(buffer: usize, size: usize) -> usize
+fn current_dir_into(allocator: usize, dst: ptr<ArrayHeader>) -> i64 {
+    let start = unsafe dst.*.len;
+    var room: i64 = 256;
+    while room <= 1048576 {
+        if start > max_size - room or !kizu_array_reserve_storage(allocator, dst, start + room, 1) {
+            return KIZU_ERR_STD_PROCESS_ERROR_OUT_OF_MEMORY;
+        }
+        let buffer = unsafe dst.*.data + cast<usize>(start);
+        if unsafe getcwd(buffer, cast<usize>(room)) != 0 {
+            unsafe dst.*.len = start + c_length(buffer);
+            return 0;
+        }
+        if errno_value() != 34 {
+            return if errno_value() == 13 { KIZU_ERR_STD_PROCESS_ERROR_PERMISSION_DENIED } else { KIZU_ERR_STD_PROCESS_ERROR_OPERATION_FAILED };
+        }
+        room = room * 2;
+    }
+    return KIZU_ERR_STD_PROCESS_ERROR_OPERATION_FAILED;
+}
+
+extern "c" fn lstat(path: usize, out: usize) -> i32
+fn entry_kind_from_type(kind: u32) -> i64 {
+    if kind == 8 { return 1; }
+    if kind == 4 { return 2; }
+    if kind == 10 { return 3; }
+    if kind == 0 { return 0; }
+    return 4;
+}
+
+fn stat_identity_word(buffer: usize, bytes: usize) -> u64 {
+    if bytes == 4 {
+        return cast<u64>(unsafe ptr_from_int<ptr<const u32>>(buffer).*);
+    }
+    return unsafe ptr_from_int<ptr<const u64>>(buffer).*;
+}
+
+fn timespec_millis(seconds: i64, nanos: i64) -> i64 {
+    return seconds * 1000 + nanos / 1000000;
+}
+
+fn stat_timespec(buffer: usize) -> Timespec {
+    return unsafe ptr_from_int<ptr<const Timespec>>(buffer).*;
+}
+
+fn stat_time_millis(buffer: usize) -> i64 {
+    let time = stat_timespec(buffer);
+    return timespec_millis(time.seconds, time.nanos);
+}
+
+fn stat_metadata_into(buffer: usize, status: i32, dst: RuntimeSlice) -> i64 {
+    if status != 0 {
+        return fs_failure(errno_value());
+    }
+    let mode = stat_mode(buffer);
+    let kind = if mode == 0 { 4 } else { entry_kind_from_type(mode >> 12) };
+    store_file_metadata(
+        dst, kind,
+        unsafe ptr_from_int<ptr<const u64>>(buffer + stat_size_offset).*,
+        stat_identity_word(buffer, stat_device_bytes),
+        stat_identity_word(buffer + stat_inode_offset, stat_inode_bytes),
+        RuntimeFileTimes {
+        modified: stat_time_millis(buffer + stat_atime_offset + 16),
+        accessed: stat_time_millis(buffer + stat_atime_offset),
+        created: stat_birth_millis(buffer),
+    }
+    );
+    return 0;
+}
+
+fn posix_path_metadata_into(path: usize, follow: bool, dst: RuntimeSlice) -> i64 {
+    var storage = [18]u64{};
+    let view = storage.as_mut_slice();
+    let buffer = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    let status = if follow { unsafe stat(path, buffer) } else { unsafe lstat(path, buffer) };
+    return stat_metadata_into(buffer, status, dst);
+}
+
+fn posix_handle_metadata_into(fd: i32, dst: RuntimeSlice) -> i64 {
+    var storage = [18]u64{};
+    let view = storage.as_mut_slice();
+    let buffer = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    return stat_metadata_into(buffer, unsafe fstat(fd, buffer), dst);
+}
+
+fn next_directory_into(directory: usize, allocator: usize, dst: ptr<ArrayHeader>) -> FileResult {
+    while true {
+        let name = next_directory_entry(directory);
+        if name == 0 {
+            let code = errno_value();
+            return if code == 0 { file_ok(-1) } else { file_error(fs_failure(code)) };
+        }
+        if unsafe strcmp(name, c_string_address(c".")) == 0 or unsafe strcmp(name, c_string_address(c"..")) == 0 {
+            continue;
+        }
+        let kind = unsafe ptr_from_int<ptr<const u8>>(name - dirent_name_offset + dirent_type_offset).*;
+        if !kizu_array_append_bytes(allocator, dst, name, c_length(name)) {
+            return file_error(KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY);
+        }
+        return file_ok(entry_kind_from_type(cast<u32>(kind)));
+    }
+    return file_ok(-1);
 }

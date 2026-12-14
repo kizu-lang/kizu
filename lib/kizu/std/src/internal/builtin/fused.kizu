@@ -1,0 +1,227 @@
+pub fn software_fma_f32(x: f32, y: f32, z: f32) -> f32 {
+    let product = cast<f64>(x) * cast<f64>(y);
+    let addend = cast<f64>(z);
+    let sum = product + addend;
+    let bits = std::internal::builtin::f64_bits(sum);
+    let inf = exponent_mask();
+    if bits & inf == inf or sum == 0.0 {
+        return cast<f32>(sum);
+    }
+    let product_first = abs_f64(product) >= abs_f64(addend);
+    let large = if product_first { product } else { addend };
+    let small = if product_first { addend } else { product };
+    let error = small - (sum - large);
+    if error == 0.0 or bits & 1 != 0 {
+        return cast<f32>(sum);
+    }
+    let toward_larger_magnitude = (sum > 0.0) == (error > 0.0);
+    let odd = if toward_larger_magnitude { bits + 1 } else { bits - 1 };
+    return cast<f32>(std::internal::builtin::f64_from_bits(odd));
+}
+
+fn abs_f64(value: f64) -> f64 {
+    return std::internal::builtin::f64_abs(value);
+}
+
+fn fraction_mask() -> u64 {
+    return (cast<u64>(1) << 52) - 1;
+}
+
+fn exponent_mask() -> u64 {
+    return cast<u64>(2047) << 52;
+}
+
+pub fn software_fma_f64(x: f64, y: f64, z: f64) -> f64 {
+    let bx = std::internal::builtin::f64_bits(x);
+    let by = std::internal::builtin::f64_bits(y);
+    let bz = std::internal::builtin::f64_bits(z);
+    let inf = exponent_mask();
+    if x == 0.0 or y == 0.0 or bx & inf == inf or by & inf == inf {
+        return x * y + z;
+    }
+    if bz & inf == inf {
+        return z;
+    }
+    if z == 0.0 {
+        return x * y;
+    }
+    let xp = fma_split(bx);
+    let yp = fma_split(by);
+    let zp = fma_split(bz);
+    var ps = xp.sign ^ yp.sign;
+    var pe = xp.exponent + yp.exponent - 1023 + 1;
+    let xm = xp.mantissa << 10;
+    let ym = yp.mantissa << 11;
+    var pm1 = multiply_high(xm, ym);
+    var pm2 = xm * ym;
+    var zs = zp.sign;
+    var ze = zp.exponent;
+    var zm1 = zp.mantissa << 10;
+    var zm2: u64 = 0;
+    let is62zero = (~pm1 >> 62) & 1;
+    let shifted = shl128(pm1, pm2, is62zero);
+    pm1 = shifted.high;
+    pm2 = shifted.low;
+    pe = pe - cast<i64>(is62zero);
+    if pe < ze or (pe == ze and pm1 < zm1) {
+        let ts = ps;
+        let te = pe;
+        let t1 = pm1;
+        let t2 = pm2;
+        ps = zs;
+        pe = ze;
+        pm1 = zm1;
+        pm2 = zm2;
+        zs = ts;
+        ze = te;
+        zm1 = t1;
+        zm2 = t2;
+    }
+    if ps != zs and pe == ze and pm1 == zm1 and pm2 == zm2 {
+        return 0.0;
+    }
+    let aligned = shr128_sticky(zm1, zm2, cast<u64>(pe - ze));
+    zm1 = aligned.high;
+    zm2 = aligned.low;
+    var m: u64 = 0;
+    if ps == zs {
+        let low = pm2 + zm2;
+        var carry: u64 = 0;
+        if low < pm2 {
+            carry = 1;
+        }
+        pm2 = low;
+        pm1 = pm1 + zm1 + carry;
+        pe = pe - cast<i64>(~pm1 >> 63);
+        let compressed = shr128_sticky(pm1, pm2, 64 + (pm1 >> 63));
+        pm1 = compressed.high;
+        m = compressed.low;
+    } else {
+        let low = pm2 - zm2;
+        var borrow: u64 = 0;
+        if pm2 < zm2 {
+            borrow = 1;
+        }
+        pm2 = low;
+        pm1 = pm1 - zm1 - borrow;
+        var nz = std::internal::builtin::u64_clz(pm1);
+        if nz == 64 {
+            nz = nz + std::internal::builtin::u64_clz(pm2);
+        }
+        pe = pe - cast<i64>(nz);
+        let shifted2 = shl128(pm1, pm2, nz - 1);
+        m = shifted2.high;
+        pm2 = shifted2.low;
+        if pm2 != 0 {
+            m = m | 1;
+        }
+    }
+    if pe > 1022 + 1023 or (pe == 1022 + 1023 and ((m + (cast<u64>(1) << 9)) >> 63) == 1) {
+        return std::internal::builtin::f64_from_bits((ps << 63) | inf);
+    }
+    if pe <= -64 {
+        return std::internal::builtin::f64_from_bits(ps << 63);
+    }
+    if pe < 0 {
+        let n = cast<u64>(-pe);
+        var sticky: u64 = 0;
+        if m & ((cast<u64>(1) << n) - 1) != 0 {
+            sticky = 1;
+        }
+        m = (m >> n) | sticky;
+        pe = 0;
+    }
+    let rounded = (m + (cast<u64>(1) << 9)) >> 10;
+    if (m & ((cast<u64>(1) << 10) - 1)) == (cast<u64>(1) << 9) {
+        m = rounded & ~cast<u64>(1);
+    } else {
+        m = rounded;
+    }
+    if m == 0 {
+        pe = 0;
+    }
+    return std::internal::builtin::f64_from_bits((ps << 63) + (cast<u64>(pe) << 52) + m);
+}
+
+struct FmaPart {
+    sign: u64,
+    exponent: i64,
+    mantissa: u64,
+}
+
+fn fma_split(bits: u64) -> FmaPart {
+    let sign = bits >> 63;
+    var exponent = cast<i64>((bits >> 52) & 2047);
+    var mantissa = bits & fraction_mask();
+    if exponent == 0 {
+        let shift = std::internal::builtin::u64_clz(mantissa) - 11;
+        mantissa = mantissa << shift;
+        exponent = 1 - cast<i64>(shift);
+    } else {
+        mantissa = mantissa | (cast<u64>(1) << 52);
+    }
+    return FmaPart { sign: sign, exponent: exponent, mantissa: mantissa };
+}
+
+struct Words {
+    high: u64,
+    low: u64,
+}
+
+fn multiply_high(x: u64, y: u64) -> u64 {
+    let word_mask = cast<u64>(4294967295);
+    let x_low = x & word_mask;
+    let x_high = x >> 32;
+    let y_low = y & word_mask;
+    let y_high = y >> 32;
+    let low_product = x_low * y_low;
+    let middle = x_high * y_low + (low_product >> 32);
+    let upper_middle = x_low * y_high + (middle & word_mask);
+    return x_high * y_high + (middle >> 32) + (upper_middle >> 32);
+}
+
+fn shl128(high: u64, low: u64, n: u64) -> Words {
+    return Words {
+        high: (high << n) | (low >> (64 - n)) | (low << (n - 64)),
+        low: low << n,
+    };
+}
+
+fn shr128(high: u64, low: u64, n: u64) -> Words {
+    return Words {
+        high: high >> n,
+        low: (low >> n) | (high << (64 - n)) | (high >> (n - 64)),
+    };
+}
+
+fn shr128_sticky(high: u64, low: u64, n: u64) -> Words {
+    if n == 0 {
+        return Words { high: high, low: low };
+    }
+    if n == 64 {
+        var sticky: u64 = 0;
+        if low != 0 {
+            sticky = 1;
+        }
+        return Words { high: 0, low: high | sticky };
+    }
+    if n >= 128 {
+        var sticky: u64 = 0;
+        if high | low != 0 {
+            sticky = 1;
+        }
+        return Words { high: 0, low: sticky };
+    }
+    let shifted = shr128(high, low, n);
+    var dropped: u64 = 0;
+    if n < 64 {
+        dropped = low & ((cast<u64>(1) << n) - 1);
+    } else {
+        dropped = (high & ((cast<u64>(1) << (n - 64)) - 1)) | low;
+    }
+    var sticky: u64 = 0;
+    if dropped != 0 {
+        sticky = 1;
+    }
+    return Words { high: shifted.high, low: shifted.low | sticky };
+}

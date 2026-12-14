@@ -1,0 +1,450 @@
+import std::arena;
+import std::array;
+import std::mem;
+import std::string;
+
+enum WasmPartKind {
+    Open,
+    Close,
+    Gap,
+    Word,
+    Quoted,
+    Integer,
+    Reference,
+    Offset,
+}
+
+struct WasmPart {
+    kind: WasmPartKind,
+    span: WasmSpan,
+    value: i64,
+}
+
+struct WasmFragment {
+    parts: array::Array<WasmPart>,
+    text: string::String,
+}
+
+fn wasm_fragment(var r: mem::Region) -> WasmFragment {
+    return WasmFragment {
+        parts: array::new<WasmPart>(var r),
+        text: string::new(var r)
+    };
+}
+
+fn (fragment: WasmFragment) text_for(part: WasmPart) -> []u8 {
+    let bytes = fragment.text.as_bytes();
+    return bytes[part.span.start..part.span.end];
+}
+
+fn (var self: WasmFragment) part(var r: mem::Region, kind: WasmPartKind, value: i64, bytes: []u8) -> void {
+    let start = self.text.len();
+    let length = mem::len(bytes);
+    if length > 0 {
+        self.text.append_bytes(var r, bytes);
+    }
+    return self.parts.push(var r, WasmPart { kind: kind, span: WasmSpan { start: start, end: start + length }, value: value });
+}
+
+fn (var self: WasmFragment) marker(var r: mem::Region, kind: WasmPartKind) -> void {
+    return self.parts.push(var r, WasmPart { kind: kind, span: WasmSpan { start: 0, end: 0 }, value: 0 });
+}
+
+fn (var self: WasmFragment) word(var r: mem::Region, text: []u8) -> void {
+    if mem::len(text) != 0 {
+        self.part(var r, WasmPartKind::Word, 0, text);
+    }
+    return;
+}
+
+fn (var self: WasmFragment) quoted(var r: mem::Region, text: []u8) -> void {
+    return self.part(var r, WasmPartKind::Quoted, 0, text);
+}
+
+fn (var self: WasmFragment) integer(var r: mem::Region, value: i64) -> void {
+    return self.part(var r, WasmPartKind::Integer, value, "");
+}
+
+fn (var self: WasmFragment) reference(var r: mem::Region, sym: Sym) -> void {
+    if !is_empty_sym(sym) {
+        self.part(var r, WasmPartKind::Reference, sym.id, "");
+    }
+    return;
+}
+
+fn (var self: WasmFragment) append_range(var r: mem::Region, from: WasmFragment, start: i64, end: i64) -> void {
+    for start..end |index| {
+        let part = from.parts.get_or_panic(index);
+        let text = from.text_for(part);
+        self.part(var r, part.kind, part.value, text);
+    }
+    return;
+}
+
+fn (var self: WasmFragment) append(var r: mem::Region, from: WasmFragment) -> void {
+    return self.append_range(var r, from, 0, from.parts.len());
+}
+
+struct WasmTreeBuilder {
+    nodes: arena::Arena<WasmNode>,
+    stack: array::Array<WasmList>,
+    text: string::String,
+    word_start: i64,
+    integer_pending: bool,
+    integer: i64,
+    failed: bool,
+}
+
+fn wasm_tree_builder(var r: mem::Region) -> WasmTreeBuilder {
+    var stack = array::new<WasmList>(var r);
+    let list = WasmList { children: array::new<arena::Handle<WasmNode>>(var r) };
+    stack.push(var r, move list);
+    return WasmTreeBuilder {
+        nodes: arena::new<WasmNode>(var r),
+        stack: move stack,
+        text: string::new(var r),
+        word_start: 0,
+        integer_pending: false,
+        integer: 0,
+        failed: false
+    };
+}
+
+fn (var self: WasmTreeBuilder) push_node(var r: mem::Region, move node: WasmNode) -> void {
+    let handle = self.nodes.add(var r, move node);
+    if self.stack.at_mut(self.stack.len() - 1) |parent| {
+        parent.children.push(var r, handle);
+    }
+    return;
+}
+
+fn (var self: WasmTreeBuilder) flush_word(var r: mem::Region) -> void {
+    let end = self.text.len();
+    let start = self.word_start;
+    if start < end {
+        self.push_node(var r, WasmNode::Atom(WasmSpan { start: start, end: end }));
+    } else {
+        if self.integer_pending {
+            let value = self.integer;
+            self.push_node(var r, WasmNode::Integer(value));
+        }
+    }
+    self.word_start = end;
+    self.integer_pending = false;
+    return;
+}
+
+fn (var self: WasmTreeBuilder) push_word(var r: mem::Region, text: []u8) -> void {
+    if self.integer_pending {
+        append_i64(var r, var self.text, self.integer);
+        self.integer_pending = false;
+    }
+    return self.text.append_bytes(var r, text);
+}
+
+fn (var self: WasmTreeBuilder) push_integer(var r: mem::Region, value: i64) -> void {
+    if self.integer_pending or self.text.len() != self.word_start {
+        self.push_word(var r, "");
+        return append_i64(var r, var self.text, value);
+    }
+    self.integer_pending = true;
+    self.integer = value;
+    return;
+}
+
+fn (var self: WasmTreeBuilder) push_part(var r: mem::Region, part: WasmPart, text: []u8) -> void {
+    match part.kind {
+        Word => return self.push_word(var r, text),
+        Integer => return self.push_integer(var r, part.value),
+        _ => {},
+    }
+    self.flush_word(var r);
+    match part.kind {
+        Open => {
+            let list = WasmList { children: array::new<arena::Handle<WasmNode>>(var r) };
+            self.stack.push(var r, move list);
+        },
+        Close => {
+            if self.stack.len() < 2 {
+                self.failed = true;
+                return;
+            }
+            let closed = self.stack.pop_or_panic();
+            self.push_node(var r, WasmNode::List(move closed));
+        },
+        Offset => self.push_node(var r, WasmNode::Offset(part.value)),
+        Quoted => {
+            let start = self.text.len();
+            self.text.append_bytes(var r, text);
+            let end = self.text.len();
+            self.push_node(var r, WasmNode::Text(WasmSpan { start: start, end: end }));
+            self.word_start = end;
+        },
+        _ => {},
+    }
+    return;
+}
+
+fn (var self: WasmTreeBuilder) push_fragment(var r: mem::Region, names: NamePool, fragment: WasmFragment) -> void {
+    for 0..fragment.parts.len() |index| {
+        let part = fragment.parts.get_or_panic(index);
+        if part.kind == WasmPartKind::Reference {
+            if part.value < 0 {
+                if names.fragments.at(0 - part.value - 1) |nested| {
+                    self.push_fragment(var r, names, nested);
+                }
+            } else {
+                let atom = names.at(Sym { id: part.value });
+                let bytes = atom.as_bytes();
+                self.push_word(var r, bytes);
+            }
+        } else if part.kind == WasmPartKind::Word or part.kind == WasmPartKind::Quoted {
+            let bytes = fragment.text_for(part);
+            self.push_part(var r, part, bytes);
+        } else {
+            self.push_part(var r, part, "");
+        }
+    }
+    return;
+}
+
+fn build_wasm_module(var r: mem::Region, names: NamePool, fragment: WasmFragment) -> WasmModuleResult {
+    var builder = wasm_tree_builder(var r);
+    builder.push_fragment(var r, names, fragment);
+    builder.flush_word(var r);
+    if builder.failed or builder.stack.len() != 1 {
+        return WasmModuleResult::Error;
+    }
+    let top = builder.stack.pop_or_panic();
+    if top.children.len() != 1 {
+        return WasmModuleResult::Error;
+    }
+    let root = top.children.get_or_panic(0);
+    let module = WasmModule { nodes: move builder.nodes, text: move builder.text, root: root };
+    if !wasm_module_root_is_valid(module) {
+        return WasmModuleResult::Error;
+    }
+    return WasmModuleResult::Module(move module);
+}
+
+fn (var self: WasmFragment) template(var r: mem::Region, text: []u8) -> void {
+    var index = 0;
+    let end = mem::len(text);
+    while index < end {
+        let ch = text[index];
+        index = index + 1;
+        if ch == '(' {
+            self.marker(var r, WasmPartKind::Open);
+            continue;
+        }
+        if ch == ')' {
+            self.marker(var r, WasmPartKind::Close);
+            continue;
+        }
+        if wasm_module_space(ch) {
+            while index < end and wasm_module_space(text[index]) { index = index + 1; }
+            self.marker(var r, WasmPartKind::Gap);
+            continue;
+        }
+        if ch == '"' {
+            let first = index;
+            while index < end and text[index] != '"' {
+                index = index + 1;
+                if text[index - 1] == '\\' { index = index + 1; }
+            }
+            var decoded = string::new(var r);
+            if wasm_decode_bytes(var r, text[first..index], var decoded) {
+                let bytes = decoded.as_bytes();
+                self.quoted(var r, bytes);
+            }
+            index = index + 1;
+            continue;
+        }
+        let first = index - 1;
+        while index < end and !wasm_module_space(text[index]) and
+            text[index] != '(' and text[index] != ')' and text[index] != '"' {
+            index = index + 1;
+        }
+        let word = text[first..index];
+        if mem::starts_with(word, "offset=") {
+            let offset = wasm_parse_u32(word[7..mem::len(word)]) orelse -1;
+            self.part(var r, WasmPartKind::Offset, offset, "");
+        } else {
+            self.word(var r, word);
+        }
+    }
+    return;
+}
+
+fn wasm_template(var r: mem::Region, template: []u8) -> WasmFragment {
+    var fragment = wasm_fragment(var r);
+    fragment.template(var r, template);
+    return move fragment;
+}
+
+fn (var self: WasmFragment) punctuate(var r: mem::Region, ch: u8) -> void {
+    if ch == '(' { return self.marker(var r, WasmPartKind::Open); }
+    if ch == ')' { return self.marker(var r, WasmPartKind::Close); }
+    if wasm_module_space(ch) { return self.marker(var r, WasmPartKind::Gap); }
+    var bytes = [1]u8{ ch };
+    let view = bytes.as_bytes();
+    return self.word(var r, view);
+}
+
+fn (var self: WasmFragment) append_word_string(var r: mem::Region, value: string::String) -> void {
+    let bytes = value.as_bytes();
+    return self.word(var r, bytes);
+}
+
+fn (var self: WasmFragment) arg(var r: mem::Region, move arg: Arg) -> void {
+    match arg {
+        Str(sym) => return self.reference(var r, sym),
+        Lit(text) => return self.word(var r, text),
+        Owned(text) => return self.append_word_string(var r, text),
+        Int(value) => return self.integer(var r, value),
+        Offset(value) => return self.part(var r, WasmPartKind::Offset, value, ""),
+        Fragment(fragment) => return self.append(var r, fragment),
+        Quoted(text) => {
+            let bytes = text.as_bytes();
+            return self.quoted(var r, bytes);
+        },
+        None => return,
+    }
+}
+
+fn (var self: WasmFragment) format_arg(var r: mem::Region, format: []u8, var index: i64, move arg: Arg) -> void {
+    match arg {
+        None => return,
+        _ => {},
+    }
+    let start = index;
+    while index + 1 < mem::len(format) {
+        if format[index] == '%' {
+            var end = index;
+            var next = index + 2;
+            if index > start and format[index - 1] == '"' and next < mem::len(format) and format[next] == '"' {
+                end = index - 1;
+                next = next + 1;
+            }
+            self.template(var r, format[start..end]);
+            self.arg(var r, move arg);
+            index = next;
+            return;
+        }
+        index = index + 1;
+    }
+    index = start;
+    return;
+}
+
+fn (var self: WasmFragment) format(var r: mem::Region, template: []u8, move a: Arg, move b: Arg, move c: Arg, move d: Arg) -> void {
+    var index = 0;
+    self.format_arg(var r, template, var index, move a);
+    self.format_arg(var r, template, var index, move b);
+    self.format_arg(var r, template, var index, move c);
+    self.format_arg(var r, template, var index, move d);
+    return self.template(var r, template[index..mem::len(template)]);
+}
+
+fn (var self: NamePool) intern_fragment(var r: mem::Region, move fragment: WasmFragment) -> Sym {
+    let first = fragment.next_part(0);
+    if fragment.parts.get(first) |part| {
+        if part.kind == WasmPartKind::Reference and fragment.next_part(first + 1) == fragment.parts.len() {
+            return Sym { id: part.value };
+        }
+    }
+    self.fragments.push(var r, move fragment);
+    return Sym { id: 0 - self.fragments.len() };
+}
+
+fn (var self: NamePool) intern_template(var r: mem::Region, template: []u8) -> Sym {
+    let fragment = wasm_template(var r, template);
+    return self.intern_fragment(var r, move fragment);
+}
+
+fn (names: NamePool) same_expression(left: Sym, right: Sym) -> bool {
+    if same_sym(left, right) {
+        return true;
+    }
+    if left.id >= 0 or right.id >= 0 {
+        return false;
+    }
+    if names.fragments.at(0 - left.id - 1) |first| {
+        if names.fragments.at(0 - right.id - 1) |second| {
+            return names.same_fragment(first, second);
+        }
+    }
+    return false;
+}
+
+fn (names: NamePool) same_fragment(first: WasmFragment, second: WasmFragment) -> bool {
+    var a = 0;
+    var b = 0;
+    while a < first.parts.len() and b < second.parts.len() {
+        let left = first.parts.get_or_panic(a);
+        let right = second.parts.get_or_panic(b);
+        if left.kind != right.kind {
+            return false;
+        }
+        if left.kind == WasmPartKind::Reference {
+            if !names.same_expression(Sym { id: left.value }, Sym { id: right.value }) {
+                return false;
+            }
+        } else {
+            if left.value != right.value {
+                return false;
+            }
+            let lbytes = first.text_for(left);
+            let rbytes = second.text_for(right);
+            if !mem::equal_bytes(lbytes, rbytes) {
+                return false;
+            }
+        }
+        a = a + 1;
+        b = b + 1;
+    }
+    return a == first.parts.len() and b == second.parts.len();
+}
+
+fn (names: NamePool) expression_has_word(expr: Sym, needle: []u8) -> bool {
+    if expr.id >= 0 {
+        let atom = names.at(expr);
+        let spelling = atom.as_bytes();
+        return wasm_bytes_contain(spelling, needle);
+    }
+    if names.fragments.at(0 - expr.id - 1) |fragment| {
+        for 0..fragment.parts.len() |index| {
+            let part = fragment.parts.get_or_panic(index);
+            if part.kind == WasmPartKind::Reference {
+                if names.expression_has_word(Sym { id: part.value }, needle) {
+                    return true;
+                }
+            }
+            if part.kind == WasmPartKind::Word {
+                let text = fragment.text_for(part);
+                if wasm_bytes_contain(text, needle) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn (names: NamePool) expression_contains(expr: Sym, needle: Sym) -> bool {
+    if names.same_expression(expr, needle) {
+        return true;
+    }
+    if expr.id >= 0 {
+        return false;
+    }
+    if names.fragments.at(0 - expr.id - 1) |fragment| {
+        for 0..fragment.parts.len() |index| {
+            let part = fragment.parts.get_or_panic(index);
+            if part.kind == WasmPartKind::Reference and names.expression_contains(Sym { id: part.value }, needle) {
+                return true;
+            }
+        }
+    }
+    return false;
+}

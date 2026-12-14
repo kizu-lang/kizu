@@ -50,6 +50,18 @@ fn (var self: Emitter) type_layout_visiting(
     if wasm_primitive_layout(typ) |layout| {
         return WasmLayoutResult::Layout(layout);
     }
+    if module.has_constrained_types {
+        if module.names.lookup(typ) |nominal| {
+            let scalar = module.scalar_type(nominal);
+            if !ir::same_name(nominal, scalar) {
+                let retained = ir::name_text(module.names, scalar);
+                let name = retained.as_bytes();
+                if wasm_primitive_layout(name) |layout| {
+                    return WasmLayoutResult::Layout(layout);
+                }
+            }
+        }
+    }
     if self.buffer_size(typ) |size| {
         let elem = self.buffer_elem(var r, typ) orelse
             return WasmLayoutResult::Error(self.fail0(var r, "wasm error: `[N]T` has no element"));
@@ -80,6 +92,9 @@ fn (var self: Emitter) type_layout_visiting(
         match outcome {
             Error(failed) => return WasmLayoutResult::Error(move failed),
             Layout(payload) => {
+                if wasm_has_zero_niche(module, elem) {
+                    return WasmLayoutResult::Layout(payload);
+                }
                 return WasmLayoutResult::Layout(wasm_tagged_value_layout(payload));
             },
         }
@@ -95,7 +110,11 @@ fn (var self: Emitter) type_layout_visiting(
             },
         }
     }
-    if module.enums.contains(typ) or module.error_sets.contains(typ) {
+    if module.enums.at(typ) |declared| {
+        let size = wasm_enum_size(declared.tags.len());
+        return WasmLayoutResult::Layout(WasmLayout { size: size, align: size });
+    }
+    if module.error_sets.contains(typ) {
         return WasmLayoutResult::Layout(WasmLayout { size: 8, align: 8 });
     }
     if module.structs.at(typ) |declared| {
@@ -207,7 +226,7 @@ fn wasm_primitive_layout(typ: []u8) -> ?WasmLayout {
         return WasmLayout { size: 8, align: 4 };
     }
     if typ::is_vector(typ) {
-        return WasmLayout { size: 16, align: 16 };
+        return WasmLayout { size: typ::vector_bytes(typ), align: 16 };
     }
     if mem::equal_bytes(typ, "Allocator") or mem::equal_bytes(typ, "Io") or
         is_wasm_reference_type(typ) or is_wasm_raw_pointer_type(typ) or
@@ -217,13 +236,13 @@ fn wasm_primitive_layout(typ: []u8) -> ?WasmLayout {
     return null;
 }
 
-fn (var self: Emitter) is_memory_type(var r: mem::Region, module: ir::Module, typ_name: ir::Name) -> bool {
+fn (self: Emitter) is_memory_type(var r: mem::Region, module: ir::Module, typ_name: ir::Name) -> bool {
     let retained = ir::name_text(module.names, typ_name);
     let bytes = retained.as_bytes();
     return self.is_memory_type_bytes(var r, module, bytes);
 }
 
-fn (var self: Emitter) is_memory_type_bytes(var r: mem::Region, module: ir::Module, bytes: []u8) -> bool {
+fn (self: Emitter) is_memory_type_bytes(var r: mem::Region, module: ir::Module, bytes: []u8) -> bool {
     if mem::starts_with(bytes, "[]") {
         return true;
     }
@@ -239,13 +258,93 @@ fn (var self: Emitter) is_memory_type_bytes(var r: mem::Region, module: ir::Modu
     if is_buffer_wasm_type(bytes) {
         return true;
     }
-    if typ::optional_elem(bytes) |_| {
+    if typ::is_wide_vector(bytes) {
         return true;
+    }
+    if is_wasm_nullable_pointer_type(bytes) {
+        return false;
+    }
+    if typ::optional_elem(bytes) |elem| {
+        return !module.has_zero_niche(elem);
     }
     if self.error_union_parts(var r, bytes) |_| {
         return true;
     }
     return module.structs.contains(bytes) or module.unions.contains(bytes);
+}
+
+fn wasm_has_zero_niche(module: ir::Module, bytes: []u8) -> bool {
+    return wasm_has_zero_niche_at(module, bytes, 0);
+}
+
+fn wasm_has_zero_niche_at(module: ir::Module, bytes: []u8, depth: i64) -> bool {
+    if module.zero_niche_base(bytes) |_| {
+        return true;
+    }
+    if depth < 32 {
+        if module.structs.at(bytes) |declared| {
+            var index = 0;
+            while declared.fields.get(index) |field| {
+                index = index + 1;
+                let text = ir::name_text(module.names, field.type_name);
+                let field_bytes = text.as_bytes();
+                if wasm_has_zero_niche_at(module, field_bytes, depth + 1) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn (var self: Emitter) wasm_niche_field(
+    var r: mem::Region,
+    module: ir::Module,
+    bytes: []u8,
+    base_offset: i64
+) -> WasmFieldLayoutResult {
+    if module.structs.at(bytes) |declared| {
+        var offset = 0;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let outcome = self.type_layout(var r, module, field.type_name);
+            match outcome {
+                Error(failed) => return WasmFieldLayoutResult::Error(move failed),
+                Layout(layout) => {
+                    offset = wasm_align_up(offset, layout.align);
+                    let text = ir::name_text(module.names, field.type_name);
+                    let field_bytes = text.as_bytes();
+                    if module.zero_niche_base(field_bytes) |_| {
+                        return WasmFieldLayoutResult::Field(WasmFieldLayout {
+                            field: field, offset: base_offset + offset
+                        });
+                    }
+                    if wasm_has_zero_niche(module, field_bytes) {
+                        return self.wasm_niche_field(var r, module, field_bytes, base_offset + offset);
+                    }
+                    offset = offset + layout.size;
+                },
+            }
+        }
+    }
+    return WasmFieldLayoutResult::Error(self.fail0(var r, "wasm error: missing struct niche"));
+}
+
+fn wasm_enum_size(tag_count: i64) -> i64 {
+    if tag_count <= 256 {
+        return 1;
+    }
+    if tag_count <= 65536 {
+        return 2;
+    }
+    return 4;
+}
+
+fn is_enum_type(module: ir::Module, typ: ir::Name) -> bool {
+    let retained = ir::name_text(module.names, typ);
+    let bytes = retained.as_bytes();
+    return module.enums.contains(bytes);
 }
 
 fn is_named_i64_type(module: ir::Module, typ: ir::Name) -> bool {
@@ -255,8 +354,7 @@ fn is_named_i64_type(module: ir::Module, typ: ir::Name) -> bool {
 }
 
 fn is_named_i64_bytes(module: ir::Module, bytes: []u8) -> bool {
-    return module.enums.contains(bytes) or module.error_sets.contains(bytes) or
-        is_arena_handle_wasm_type(bytes);
+    return module.error_sets.contains(bytes) or is_arena_handle_wasm_type(bytes);
 }
 
 fn (var self: Emitter) field_layout(

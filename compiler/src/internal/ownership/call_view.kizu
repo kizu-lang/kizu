@@ -1,0 +1,133 @@
+import compiler::internal::ast;
+import std::mem;
+
+struct CallView {
+    argument: ast::Expression,
+    type_name: Name,
+    mutable: bool,
+}
+
+fn (self: Engine) call_view(argument: ast::Expression) -> ?CallView {
+    var index = self.call_views.len();
+    while index > 0 {
+        index = index - 1;
+        let view = self.call_views.get_or_panic(index);
+        if view.argument.node == argument.node {
+            return view;
+        }
+    }
+    return null;
+}
+
+fn (self: Engine) checking_call_view_producer() -> bool {
+    let callee = self.method_call orelse return false;
+    let producer = self.call_view_producer orelse return false;
+    return callee.node == producer.node;
+}
+
+fn (var self: Engine) release_call_views(var r: mem::Region, borrow_base: i64, view_base: i64) -> void {
+    self.release_temporary_borrows_from(var r, borrow_base);
+    while self.call_views.len() > view_base {
+        let _ = self.call_views.pop();
+    }
+    return;
+}
+
+fn (var self: Engine) prepare_call_views(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, args: ast::ExpressionList) -> bool {
+    var index = 0;
+    while arg_at(tree, args, index) |arg| {
+        index = index + 1;
+        if self.prepare_call_view(var r, var tree, env, arg) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: Engine) prepare_call_view(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, arg: ast::Expression) -> bool {
+    var expression = arg;
+    if borrow_prefix(tree, arg) |prefix| {
+        if text_equals(tree, prefix.operator, "var") {
+            expression = prefix.right;
+        }
+    }
+    let call = call_expr(tree, expression) orelse return false;
+    let field = field_expr(tree, call.callee) orelse return false;
+    if field.namespace or arg_count(tree, call.args) != 0 {
+        return false;
+    }
+    var target = self.scratch_binding;
+    var path = empty_name();
+    var mutable = false;
+    var type_name = empty_name();
+    var buffer = false;
+    if is_view_method_name(tree, field.name) {
+        var view = self.new_string_view();
+        if !self.string_view_initializer(var r, tree, env, expression, var view) {
+            return false;
+        }
+        target = view.target;
+        path = view.path;
+        mutable = view.mutable;
+        var source_type = self.store.binding_type(target);
+        if !is_empty(path) {
+            source_type = self.instantiated_field_path_type(var r, source_type, path) orelse return false;
+        }
+        buffer = self.names.is_buffer_type(source_type);
+        type_name = self.names.view_of_type(var r, source_type);
+    } else {
+        if !text_equals(tree, field.name, "borrow") and !text_equals(tree, field.name, "borrow_mut") {
+            return false;
+        }
+        var payload = self.new_payload_borrow();
+        var handled = false;
+        if self.payload_borrow_initializer(var r, var tree, env, expression, var payload, var handled) {
+            return true;
+        }
+        if !handled {
+            return false;
+        }
+        target = payload.target;
+        path = payload.field;
+        mutable = payload.mutable;
+        type_name = payload.elem;
+    }
+    if mutable and !self.mutable_place(target) {
+        return self.fail0(var r, field.span, "borrow error: mutable view requires a mutable receiver");
+    }
+    if self.check_borrow_conflict_for_field(var r, tree, env, target, path, mutable) {
+        return true;
+    }
+    var ignored = empty_name();
+    if buffer {
+        if self.read_expr(var r, var tree, env, field.receiver, var ignored) {
+            return true;
+        }
+    } else {
+        let saved = self.call_view_producer;
+        self.call_view_producer = call.callee;
+        let failed = self.read_expr(var r, var tree, env, expression, var ignored);
+        self.call_view_producer = saved;
+        if failed {
+            return true;
+        }
+    }
+    self.activate_borrow(var r, target, path, mutable);
+    self.temp_borrows_buf.push(var r, TemporaryBorrow { value: target, field: path, mutable: mutable });
+    self.call_views.push(var r, CallView { argument: arg, type_name: type_name, mutable: mutable });
+    return false;
+}
+
+fn (var self: Engine) check_call_view_param(var r: mem::Region, tree: ast::Ast, function: FunctionHandle, param: ParamInfo, view: CallView) -> bool {
+    let span = expression_span(tree, view.argument);
+    if param.mode == ast::ParamMode::Move or (!param.borrow and !self.names.is_view_type(param.type_name)) {
+        return self.fail0(var r, span, "borrow error: a temporary view argument requires a lending parameter");
+    }
+    if param.mut_borrow and !view.mutable {
+        return self.fail0(var r, span, "borrow error: a read-only temporary view cannot be lent as mutable");
+    }
+    if self.view_smuggling_params(var r, function) {
+        return self.fail0(var r, span, "borrow error: a temporary view cannot be passed to a call that can store borrowed views");
+    }
+    return false;
+}

@@ -56,44 +56,64 @@ def run_interop(kizu, openssl):
             check=True, env=env, timeout=TIMEOUT,
         )
         options = ["-tls1_3", "-groups", GROUP]
-        with socket.socket() as reserved:
-            reserved.bind(("127.0.0.1", 0))
-            port = reserved.getsockname()[1]
-        address = f"127.0.0.1:{port}"
-        with subprocess.Popen(
-            [openssl, "s_server", *options, "-accept", address, "-cert", CERT, "-key", KEY, "-www", "-naccept", "1"],
-            stdout=subprocess.PIPE,
-        ) as server:
-            try:
-                await_listener(server)
-                client = subprocess.check_output(
-                    [peer, "client", CERT, address], timeout=TIMEOUT, text=True,
-                )
-                if client.strip() != GROUP:
-                    raise RuntimeError(f"unexpected Kizu client output: {client!r}")
-            finally:
-                if server.poll() is None:
-                    server.kill()
-        print(f"Kizu client / OpenSSL server negotiated {GROUP} and exchanged HTTP data")
+        for protocol in ("", "h2", "http/1.1"):
+            client_to_server(peer, openssl, options, protocol)
+            server_to_client(peer, openssl, options, protocol)
+        server_to_client(peer, openssl, options, "h3")
 
-        with subprocess.Popen(
-            [peer, "server", CERT, KEY], stdout=subprocess.PIPE, text=True,
-        ) as server:
-            try:
-                port = read_port(server)
-                client = subprocess.check_output(
-                    [openssl, "s_client", *options, "-connect", f"127.0.0.1:{port}",
-                     "-servername", "localhost", "-verify_hostname", "localhost",
-                     "-verify_return_error", "-attime", "1893456000", "-CAfile", CERT, "-quiet"],
-                    input="ping", text=True, timeout=TIMEOUT,
-                )
-                group, _ = server.communicate(timeout=TIMEOUT)
-                if server.returncode or client != "pong" or group.strip() != GROUP:
-                    raise RuntimeError(f"unexpected OpenSSL / Kizu exchange: {client!r}, {group!r}")
-            finally:
-                if server.poll() is None:
-                    server.kill()
-        print(f"OpenSSL client / Kizu server negotiated {GROUP} and exchanged ping/pong")
+
+def client_to_server(peer, openssl, options, protocol):
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        port = reserved.getsockname()[1]
+    address = f"127.0.0.1:{port}"
+    alpn = ["-alpn", "h2,http/1.1"] if protocol else []
+    with subprocess.Popen(
+        [openssl, "s_server", *options, *alpn, "-accept", address, "-cert", CERT,
+         "-key", KEY, "-www", "-naccept", "1"],
+        stdout=subprocess.PIPE,
+    ) as server:
+        try:
+            await_listener(server)
+            result = subprocess.check_output(
+                [peer, protocol or "client", CERT, address], timeout=TIMEOUT, text=True,
+            )
+            expected = [GROUP, protocol] if protocol else [GROUP]
+            if result.splitlines() != expected:
+                raise RuntimeError(f"unexpected Kizu client output: {result!r}")
+        finally:
+            if server.poll() is None:
+                server.kill()
+    print(f"Kizu client / OpenSSL server negotiated {expected} and exchanged HTTP data")
+
+
+def server_to_client(peer, openssl, options, protocol):
+    alpn = ["-alpn", "http/1.1,h2" if protocol == "h2" else protocol] if protocol else []
+    with subprocess.Popen(
+        [peer, "server-alpn" if protocol else "server", CERT, KEY],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    ) as server:
+        try:
+            port = read_port(server)
+            client = subprocess.run(
+                [openssl, "s_client", *options, *alpn, "-connect", f"127.0.0.1:{port}",
+                 "-servername", "localhost", "-verify_hostname", "localhost",
+                 "-verify_return_error", "-attime", "1893456000", "-CAfile", CERT, "-quiet"],
+                input="ping", capture_output=True, text=True, timeout=TIMEOUT,
+            )
+            report, errors = server.communicate(timeout=TIMEOUT)
+            if protocol == "h3":
+                if not client.returncode or "alert number 120" not in client.stderr:
+                    raise RuntimeError(f"missing no_application_protocol: {client.stderr!r}")
+                print("OpenSSL client / Kizu server refused disjoint ALPN with alert 120")
+                return
+            expected = [GROUP, protocol] if protocol else [GROUP]
+            if client.returncode or server.returncode or client.stdout != "pong" or report.splitlines() != expected:
+                raise RuntimeError(f"unexpected exchange: {client.stdout!r}, {report!r}, {client.stderr!r}, {errors!r}")
+        finally:
+            if server.poll() is None:
+                server.kill()
+    print(f"OpenSSL client / Kizu server negotiated {expected} and exchanged ping/pong")
 
 
 def main():

@@ -20,15 +20,14 @@ WASI_UNSUPPORTED = {
     b"export `c`",
     b"extern `c`",
     b"std::coro",
+    b"std::fs::File",
+    b"std::fs::ReadDir",
+    b"std::fs::FileMetadata",
     b"std::net",
-    b"std::process::spawn_output8_alloc",
-    b"std::process::spawn_wait8",
+    b"std::process::run",
     b"std::thread",
-}
-WASI_LOWERING_GAPS = {
-    Path("examples/std_simd.kizu"): b"vector.sdot has no wasm lowering yet",
-    Path("examples/union_pointer_payload.kizu"):
-        b"type `?ptr<const u8>` cannot be loaded from linear memory",
+    b"std::time::monotonic_millis",
+    b"std::time::unix_millis",
 }
 TARGET_SPECIFIC = {
     Path("examples/else_if.kizu"): "prints the compile-time target",
@@ -58,7 +57,9 @@ def example_cases():
             metadata = metadata[:metadata.index("output:")]
         bindings = [line.removeprefix("env: ") for line in metadata if line.startswith("env: ")]
         dirs = [line.removeprefix("dir: ") for line in metadata if line.startswith("dir: ")]
-        yield package or source, args[1:], bindings, dirs, directive == "run-fails"
+        features = [line for line in metadata if line.startswith("features:")]
+        wasm_opt = any("wasm-opt" in line.split()[1:] for line in features)
+        yield package or source, args[1:], bindings, dirs, directive == "run-fails", wasm_opt
 
 
 def run(command, env, timeout=60):
@@ -67,11 +68,11 @@ def run(command, env, timeout=60):
     )
 
 
-def unsupported_reason(source, stderr):
+def unsupported_reason(stderr):
     prefix = b"error: wasm error: "
     diagnostic = stderr.strip().removeprefix(prefix)
     capability = diagnostic.removeprefix(b"target wasm32-wasi does not support ")
-    if capability in WASI_UNSUPPORTED or diagnostic == WASI_LOWERING_GAPS.get(source):
+    if capability in WASI_UNSUPPORTED:
         return diagnostic.decode()
     return None
 
@@ -90,36 +91,67 @@ def exit_status(result):
     return result.returncode
 
 
-def check_case(kizu, work, case, env, generated_cases=None):
-    source, args, bindings, dirs, must_fail = case
+def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt=False, compare_wat=False):
+    source, args, bindings, dirs, must_fail, wasm_opt = case
     if source in TARGET_SPECIFIC:
         return "SKIP", TARGET_SPECIFIC[source]
-    wat = work / "program.wat"
+    wasm = work / ("program.wasm" if binary else "program.wat")
     native = work / "program"
     work.mkdir()
     build_env = env | {"TMPDIR": str(work)}
     try:
-        result = run([kizu, "build", "--target", "wasm32-wasi", source], build_env)
+        command = [kizu, "build", "--target", "wasm32-wasi"]
+        if binary:
+            command.extend(["--emit", "wasm", "-o", wasm])
+        if opt:
+            command.append("--opt")
+        result = run([*command, source], build_env)
         if result.returncode:
-            if generated_cases is None and (reason := unsupported_reason(source, result.stderr)):
+            if generated_cases is None and (reason := unsupported_reason(result.stderr)):
                 return "SKIP", reason
             return "FAIL", f"WASI build failed\n{result.stderr.decode(errors='replace')}"
-        wat.write_bytes(result.stdout)
+        if not binary:
+            wasm.write_bytes(result.stdout)
 
         wasi_command = ["wasmtime", "run", "-C", "parallel-compilation=n"]
         for binding in bindings:
             wasi_command.extend(["--env", binding])
         for directory in dirs:
             wasi_command.extend(["--dir", directory])
-        wasi = run([*wasi_command, wat, *args], build_env)
+        wasi = run([*wasi_command, wasm, *args], build_env)
         if generated_cases is not None and len(wasi.stdout.splitlines()) != 2 * generated_cases:
             return "FAIL", f"WASI did not report {generated_cases} cases (exit {wasi.returncode})\n{wasi.stderr!r}"
+        if compare_wat:
+            wat = work / "roundtrip.wat"
+            wat_command = [kizu, "build", "--target", "wasm32-wasi", "--emit", "wat"]
+            if opt:
+                wat_command.append("--opt")
+            built = run([*wat_command, source], build_env)
+            if built.returncode:
+                return "FAIL", f"WAT build failed\n{built.stderr.decode(errors='replace')}"
+            wat.write_bytes(built.stdout)
+            text = run([*wasi_command, wat, *args], build_env)
+            if (text.returncode, text.stdout, text.stderr) != (wasi.returncode, wasi.stdout, wasi.stderr):
+                return "FAIL", "binary and WAT execution differ"
+        if wasm_opt and not opt:
+            result = run([*command, "--opt", source], build_env)
+            if result.returncode:
+                return "FAIL", f"WASI opt build failed\n{result.stderr.decode(errors='replace')}"
+            if not binary:
+                wasm.write_bytes(result.stdout)
+            optimized = run([*wasi_command, wasm, *args], build_env)
+            if (optimized.returncode, optimized.stdout, optimized.stderr) != (
+                wasi.returncode, wasi.stdout, wasi.stderr
+            ):
+                return "FAIL", (f"WASI opt result differs (default {wasi.returncode}, opt {optimized.returncode})"
+                                f"\ndefault stdout: {wasi.stdout!r}\nopt stdout: {optimized.stdout!r}"
+                                f"\ndefault stderr: {wasi.stderr!r}\nopt stderr: {optimized.stderr!r}")
         native_env = build_env | dict(binding.split("=", 1) for binding in bindings)
         for variant, flags in (
             ("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])
         ):
             build = run(
-                [kizu, "build", "--target", "native", "--backend", "direct", *flags,
+                [kizu, "build", "--target", "native", *flags,
                  "-o", native, source],
                 build_env,
             )
@@ -168,21 +200,184 @@ def first_generated_difference(source, expected, actual):
 
 def verify_wasi_stdio(kizu, work, env):
     source = ROOT / "compiler/tests/fixtures/stdio.kizu"
-    build = run([kizu, "build", "--target", "wasm32-wasi", source], env)
+    wasm = work / "stdio.wasm"
+    build = run([kizu, "build", "--target", "wasm32-wasi", "--emit", "wasm", "-o", wasm, source], env)
     if build.returncode:
         print(build.stderr.decode(errors="replace"), file=sys.stderr)
         return False
-    wat = work / "stdio.wat"
-    wat.write_bytes(build.stdout)
     check = run(
         [sys.executable, ROOT / "compiler/tests/check_stdio.py",
-         "wasmtime", "run", "-C", "parallel-compilation=n", wat],
+         "wasmtime", "run", "-C", "parallel-compilation=n", wasm],
         env,
     )
     if check.returncode:
         print(check.stderr.decode(errors="replace"), file=sys.stderr)
         return False
     print("WASI stdio: ok")
+    return True
+
+
+def verify_wasm_runtime(kizu, work, env):
+    fixtures = ROOT / "compiler/tests/fixtures"
+    compute = work / "compute.kizu"
+    compute.write_text("fn main() -> void {}\n")
+    sources = (compute, ROOT / "examples/hello.kizu",
+               fixtures / "wasm_alloc_churn.kizu", fixtures / "stdio_write_errors.kizu",
+               fixtures / "wasm_preopens.kizu")
+    binaries = []
+    for source in sources:
+        wasm = work / (source.stem + ".wasm")
+        built = run([kizu, "build", "--target", "wasm32-wasi", "--emit", "wasm", "-o", wasm, source], env)
+        if built.returncode:
+            print(built.stderr.decode(errors="replace"), file=sys.stderr)
+            return False
+        binaries.append(wasm)
+
+    root, outer, inner = (work / name for name in ("root", "outer", "inner"))
+    (root / "assets2").mkdir(parents=True)
+    (root / "assets/nested").mkdir(parents=True)
+    outer.mkdir()
+    inner.mkdir()
+    (root / "assets2/file").write_text("root")
+    (root / "assets/nested/file").write_text("shadowed")
+    (outer / "file").write_text("outer")
+    (outer / "rename-me").write_text("rename")
+    (inner / "file").write_text("inner")
+    preopens = run(["wasmtime", "run", "--dir", f"{root}::/",
+                    "--dir", f"{outer}::/assets", "--dir", f"{inner}::/assets/nested",
+                    "--dir", f"{inner}::relative", binaries[-1]], env)
+    if preopens.returncode:
+        print(preopens.stderr.decode(errors="replace"), file=sys.stderr)
+        return False
+    runtime = run(["node", ROOT / "compiler/tests/check_wasm_runtime.mjs", *binaries[:-1]], env)
+    if runtime.returncode:
+        print(runtime.stderr.decode(errors="replace"), file=sys.stderr)
+        return False
+    print("WASI runtime: memory and imports, short writes, allocation reuse, and preopens")
+    return True
+
+
+def verify_integer_traps(kizu, work, env):
+    source = work / "integer-traps.kizu"
+    cases = [
+        (kind, op, divisor)
+        for kind in ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64")
+        for op in ("/", "%")
+        for divisor in ("0", "zero")
+    ]
+    arms = [
+        f"{index} => {{ let _ = cast<{kind}>(17) {op} cast<{kind}>({divisor}); }},"
+        for index, (kind, op, divisor) in enumerate(cases)
+    ]
+    source.write_text(
+        "import std::process;\n"
+        "fn main() {\n"
+        "    let mode = process::arg_count();\n"
+        "    let zero = process::arg_count() - mode;\n"
+        "    match mode {\n        " + "\n        ".join(arms) + "\n        _ => {},\n    }\n}\n"
+    )
+    for variant, flags in (("default", []), ("opt", ["--opt"]), ("debug", ["-g"])):
+        native = work / f"integer-traps-{variant}"
+        built = run([kizu, "build", "--target", "native", *flags, "-o", native, source], env)
+        if built.returncode:
+            print(built.stderr.decode(errors="replace"), file=sys.stderr)
+            return False
+        for index, case in enumerate(cases):
+            result = run([native, *(["x"] * index)], env)
+            if result.returncode not in (-signal.SIGFPE, -signal.SIGTRAP, -signal.SIGILL):
+                print(f"Native {variant} {case} did not trap: {result.returncode} {result.stderr!r}", file=sys.stderr)
+                return False
+    for variant, flags in (("default", []), ("opt", ["--opt"])):
+        wasm = work / f"integer-traps-{variant}.wasm"
+        built = run([kizu, "build", "--target", "wasm32-wasi", "--emit", "wasm", *flags, "-o", wasm, source], env)
+        if built.returncode:
+            print(built.stderr.decode(errors="replace"), file=sys.stderr)
+            return False
+        for index, case in enumerate(cases):
+            result = run(["wasmtime", "run", "-C", "parallel-compilation=n", wasm, *(["x"] * index)], env)
+            if result.returncode == 0 or b"integer divide by zero" not in result.stderr:
+                print(f"WASI {variant} {case} did not trap: {result.returncode} {result.stderr!r}", file=sys.stderr)
+                return False
+    print("Integer zero-divisor traps: 32 cases each in native default, --opt, -g and WASI default, --opt")
+    return True
+
+
+def verify_pointer_ranges(kizu, work, env):
+    cases = {
+        "literal-usize": ("fn main() { let n: usize = 5000000000; print(n); }", b"does not fit usize"),
+        "literal-isize": ("fn main() { let n: isize = -2147483649; print(n); }", b"does not fit isize"),
+        "comptime-usize": ("fn main() { let n: usize = comptime (4294967295 + 1); print(n); }", b"does not fit usize"),
+        "comptime-isize": ("fn main() { let n: isize = comptime (2147483647 + 1); print(n); }", b"does not fit isize"),
+        "match-usize": ("fn f(x: usize) { match x { 4294967296 => {}, _ => {} } } fn main() {}", b"does not fit usize"),
+        "match-isize": ("fn f(x: isize) { match x { -2147483649 => {}, _ => {} } } fn main() {}", b"does not fit isize"),
+        "interval-usize": ("type Wide = usize where 1..=4294967296; fn main() {}", b"bound does not fit"),
+        "interval-isize": ("type Wide = isize where -2147483649..=1; fn main() {}", b"bound does not fit"),
+        "const-usize": (
+            "const N = comptime (4294967295 + 1); fn main() { let n: usize = N; print(n); }",
+            b"does not fit usize",
+        ),
+        "const-isize": (
+            "const N = comptime (-2147483648 - 1); fn main() { let n: isize = N; print(n); }",
+            b"does not fit isize",
+        ),
+    }
+    for name, (program, diagnostic) in cases.items():
+        source = work / f"pointer-{name}.kizu"
+        source.write_text(program + "\n")
+        native = run([kizu, "check", source], env)
+        if native.returncode:
+            print(f"Native check rejected {name}: {native.stderr!r}", file=sys.stderr)
+            return False
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            result = run([kizu, "build", "--target", target, source], env)
+            if result.returncode == 0 or diagnostic not in result.stderr:
+                print(f"{target} {name} did not report a range error: {result.stderr!r}", file=sys.stderr)
+                return False
+    boundaries = work / "pointer-boundaries.kizu"
+    boundaries.write_text(
+        "fn main() {\n"
+        "    let maximum: usize = 0xFFFFFFFF;\n"
+        "    let minimum: isize = comptime (-2147483648);\n"
+        "    let signed_maximum: isize = 2147483647;\n"
+        "    if maximum != 4294967295 or minimum != -2147483648 or signed_maximum != 2147483647 {\n"
+        "        let _ = 1 / 0;\n"
+        "    }\n"
+        "}\n"
+    )
+    for target in ("wasm32-wasi", "wasm32-browser"):
+        binary = work / f"pointer-boundaries-{target}.wasm"
+        result = run([kizu, "build", "--target", target, "--emit", "wasm", "-o", binary, boundaries], env)
+        if result.returncode:
+            print(f"{target} rejected valid pointer boundaries: {result.stderr!r}", file=sys.stderr)
+            return False
+        if target == "wasm32-wasi":
+            result = run(["wasmtime", "run", binary], env)
+            if result.returncode:
+                print(f"{target} pointer boundaries failed: {result.stderr!r}", file=sys.stderr)
+                return False
+    print("Pointer ranges: 10 sources accepted by native check and rejected by both Wasm targets")
+    return True
+
+
+def verify_udp_capability(kizu, work, env):
+    source = work / "udp_bind.kizu"
+    source.write_text(
+        'import std::io;\n'
+        'import std::net;\n'
+        'fn main() -> net::Error!void {\n'
+        '    let handle = io::blocking();\n'
+        '    let socket = try net::udp_bind(handle, "127.0.0.1:0");\n'
+        '    try socket.close(handle);\n'
+        '    return;\n'
+        '}\n'
+    )
+    for target in ("wasm32-wasi", "wasm32-browser"):
+        result = run([kizu, "build", "--target", target, "-o", work / "udp.wasm", source], env)
+        diagnostic = f"target {target} does not support std::net".encode()
+        if result.returncode == 0 or diagnostic not in result.stderr:
+            print(f"{target} did not reject UDP sockets: {result.stderr!r}", file=sys.stderr)
+            return False
+    print("UDP sockets: both Wasm targets reject the std::net capability")
     return True
 
 
@@ -198,6 +393,9 @@ def main():
         parser.error("--jobs and --cases must be positive")
     if not shutil.which("wasmtime"):
         parser.error("wasmtime is required; run inside nix develop")
+
+    if not args.generated and not shutil.which("node"):
+        parser.error("node is required for the mocked WASI runtime test")
 
     if not args.generated and sys.platform == "linux" and not shutil.which("stdbuf"):
         parser.error("stdbuf is required for comparing Linux panic output")
@@ -218,7 +416,7 @@ def main():
                 env=env, check=True, timeout=60,
             )
             result, detail = check_case(
-                kizu, work / "run", (program, [], [], [], False), env, args.cases
+                kizu, work / "run", (program, [], [], [], False, False), env, args.cases, binary=True, compare_wat=True
             )
             label = f"generated seed {args.seed}, {args.cases} cases"
             if result != "MATCH":
@@ -227,8 +425,45 @@ def main():
             print(f"WASI difftest: {label} match (native default, --opt, and -g)")
             return 0
 
-        if not verify_wasi_stdio(kizu, work, env):
-            return 1
+        for verify in (verify_wasi_stdio, verify_wasm_runtime, verify_integer_traps, verify_pointer_ranges, verify_udp_capability):
+            if not verify(kizu, work, env):
+                return 1
+
+        binary_sources = (
+            Path("compiler/tests/fixtures/wasm_numeric_loops.kizu"),
+            Path("compiler/tests/fixtures/wasm_codegen_w2b.kizu"),
+            Path("compiler/tests/fixtures/wasm_simd128_w3a.kizu"),
+            Path("compiler/tests/fixtures/byte_simd_abi.kizu"),
+            Path("compiler/tests/fixtures/wasm_codegen_w3b.kizu"),
+            Path("examples/nullable_pointer_memory.kizu"),
+            Path("examples/std_crypto_sha3.kizu"),
+            Path("lib/kizu/std/src/crypto/quic_test.kizu"),
+            Path("examples/std_simd_lanes.kizu"),
+            Path("examples/std_simd_bytes.kizu"),
+            Path("examples/std_simd_bytes256.kizu"),
+            Path("examples/std_simd_float256_quant.kizu"),
+            Path("examples/std_simd_float512.kizu"),
+            Path("examples/std_sync_atomics.kizu"),
+        )
+        for source in binary_sources:
+            case = (source, [], [], [], False, False)
+            for variant, opt in (("default", False), ("opt", True)):
+                result, detail = check_case(
+                    kizu, work / f"binary-{source.stem}-{variant}", case, env, binary=True, opt=opt, compare_wat=True
+                )
+                if result != "MATCH":
+                    print(f"{result} WASI binary {source} ({variant}): {detail}", file=sys.stderr)
+                    return 1
+        oob_source = Path("compiler/tests/fixtures/wasm_simd128_oob_w3a.kizu")
+        oob_case = (oob_source, [], [], [], True, False)
+        for variant, opt in (("default", False), ("opt", True)):
+            result, detail = check_case(
+                kizu, work / f"binary-{oob_source.stem}-{variant}", oob_case, env, binary=True, opt=opt
+            )
+            if result != "MATCH":
+                print(f"{result} WASI binary {oob_source} ({variant}): {detail}", file=sys.stderr)
+                return 1
+        print("WASI binary: numeric, loop, nullable pointer, crypto, SIMD, and atomics regressions match (default and --opt)")
 
         cases = list(example_cases())
         if not cases:
@@ -236,7 +471,7 @@ def main():
 
         def check(job):
             index, case = job
-            return check_case(kizu, work / str(index), case, env)
+            return check_case(kizu, work / str(index), case, env, binary=True)
 
         counts = {"MATCH": 0, "SKIP": 0, "FAIL": 0}
         with ThreadPoolExecutor(max_workers=args.jobs) as pool:

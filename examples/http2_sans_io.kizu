@@ -1,0 +1,116 @@
+import std::http;
+import std::http::h2;
+import std::mem;
+import std::string;
+import std::testing;
+import std::time;
+
+fn transfer(
+    allocator: Allocator, var from: h2::Engine, var to: h2::Engine, now: time::Instant
+) -> h2::Failure!i64 {
+    var wire = string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    var total = 0;
+    var sent = try from.poll_transmit(allocator, var wire, 7);
+    while sent > 0 {
+        {
+            let bytes = wire.as_bytes();
+            try to.feed_bytes(allocator, bytes, now);
+        }
+        total = total + sent;
+        wire.clear();
+        sent = try from.poll_transmit(allocator, var wire, 7);
+    }
+    return total;
+}
+
+fn exchange(alloc: Allocator) -> h2::Failure!void {
+    let now = time::instant(0);
+    var client = try h2::client_engine_new(alloc, h2::default_settings(), h2::default_dos_limits(), now);
+    defer client.deinit(alloc);
+    var settings = h2::default_settings();
+    settings.initial_window_size = 4;
+    var server = try h2::server_engine_new(alloc, settings, h2::default_dos_limits(), now);
+    defer server.deinit(alloc);
+    testing::expect(mem::size_of<?h2::StreamId>() == 4);
+    let _ = try transfer(alloc, var client, var server, now);
+    let _ = try transfer(alloc, var server, var client, now);
+    let _ = try transfer(alloc, var client, var server, now);
+    let url = try http::parse_url(alloc, "https://example.com/path");
+    defer url.deinit(alloc);
+    let headers = http::headers_new(alloc);
+    defer headers.deinit(alloc);
+    let id = try client.open_request(alloc, "POST", url, headers, false, now);
+    let other = try client.open_request(alloc, "GET", url, headers, true, now);
+    let first = try client.write_data(alloc, id, "hello", true);
+    testing::expect(first == 4);
+    let _ = try transfer(alloc, var client, var server, now);
+    let request = try server.take_request(alloc, id);
+    defer request.deinit(alloc);
+    let second_request = try server.take_request(alloc, other);
+    defer second_request.deinit(alloc);
+    let no_credit = try transfer(alloc, var server, var client, now);
+    testing::expect(no_credit == 0);
+    testing::expect((try client.write_data(alloc, id, "o", true)) == 0);
+    var uploaded = string::new_alloc(alloc);
+    defer uploaded.deinit(alloc);
+    let consumed = try server.read_data(alloc, id, var uploaded, 4);
+    testing::expect(consumed.bytes == 4 and !consumed.end_stream);
+    testing::expect((try transfer(alloc, var server, var client, now)) == 26);
+    testing::expect((try client.write_data(alloc, id, "o", true)) == 1);
+    let _ = try transfer(alloc, var client, var server, now);
+    let final = try server.read_data(alloc, id, var uploaded, 4);
+    testing::expect(final.bytes == 1 and final.end_stream);
+    testing::expect(mem::equal_bytes(uploaded.as_bytes(), "hello"));
+    try server.send_response_head(alloc, other, 204, headers, null, true);
+    try server.send_response_head(alloc, id, 200, headers, 5, false);
+    let _ = try server.write_data(alloc, id, "hello", false);
+    try server.send_trailers(alloc, id, headers);
+    let _ = try transfer(alloc, var server, var client, now);
+    let second = try client.take_response(alloc, other);
+    defer second.deinit(alloc);
+    testing::expect(second.status == 204);
+    let response = try client.take_response(alloc, id);
+    defer response.deinit(alloc);
+    var body = string::new_alloc(alloc);
+    defer body.deinit(alloc);
+    let read = try client.read_data(alloc, id, var body, 100);
+    testing::expect(read.bytes == 5 and read.end_stream);
+    testing::expect(mem::equal_bytes(body.as_bytes(), "hello"));
+    if client.take_trailers(alloc, id) |trailers| {
+        trailers.deinit(alloc);
+    } else {
+        testing::expect(false);
+    }
+    try server.initiate_goaway(alloc, true, 0);
+    let _ = try transfer(alloc, var server, var client, now);
+    let _ = try transfer(alloc, var client, var server, now);
+    let _ = try transfer(alloc, var server, var client, now);
+    var stages = 0;
+    while client.poll_event() |event| {
+        match event {
+            PeerGoAway(goaway) => {
+                if stages == 0 {
+                    testing::expect(goaway.last_stream_id == 0x7fff_ffff);
+                } else {
+                    testing::expect(goaway.last_stream_id == other.get());
+                }
+                stages = stages + 1;
+            },
+            _ => {},
+        }
+    }
+    testing::expect(stages == 2);
+    return;
+}
+
+fn main() -> h2::Failure!void {
+    try exchange(mem::page_allocator());
+    print("HTTP/2 streams, trailers, and graceful shutdown");
+    return;
+}
+
+// run
+// features: http error-union wasm-opt
+// output:
+// HTTP/2 streams, trailers, and graceful shutdown

@@ -1,6 +1,6 @@
 // Records the TLS fixtures under examples/fixtures/tls/: one connection
 // between a Kizu program and node's TLS, each record either side sent, in the
-// order they reached the relay between them. tests/behavior/src/tls_replay/
+// order they reached the relay between them. lib/kizu/std/src/tls/internal/tls_replay/
 // replays them with node out of the loop: the Kizu end must send the same
 // bytes, and must accept the bytes node sent.
 //

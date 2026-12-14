@@ -1,0 +1,491 @@
+/// A stable endpoint-local handle for one connection.
+pub type ConnectionHandle = u64;
+
+/// Local QUIC parameters and bounds on endpoint admission.
+pub struct EndpointConfig {
+    /// The initial flow-control, datagram size, and idle-time limits.
+    pub params: TransportParameters,
+    /// TLS group preference. The default offers X25519MLKEM768.
+    pub group: std::tls::NamedGroup,
+    /// Require server-issued address validation tokens for all new clients.
+    pub require_retry: bool,
+    /// Require Retry when this many unvalidated connections are live.
+    pub unvalidated_limit: i64,
+    /// Total number of live connections, including closing and draining connections.
+    pub connection_limit: i64,
+}
+
+/// Defaults for an endpoint using hybrid TLS and bounded stream multiplexing.
+pub fn endpoint_config() -> EndpointConfig {
+    return EndpointConfig { params: connection_parameters(), group: default_group(), require_retry: false, unvalidated_limit: 8, connection_limit: 128 };
+}
+
+struct Route {
+    handle: ConnectionHandle,
+    initial: ConnectionId,
+    has_initial: bool,
+    deadline: ?std::time::Instant,
+    unvalidated: bool,
+}
+
+struct StatelessReply {
+    bytes: [128]u8,
+    transmit: Transmit,
+}
+
+/// Owns a set of QUIC connections and demultiplexes caller-supplied UDP datagrams.
+pub resource struct Endpoint {
+    role: std::tls::Role,
+    config: EndpointConfig,
+    tls: ConnectionTls,
+    entropy: std::tls::Entropy,
+    certificate_epoch: std::time::UnixTime,
+    monotonic_epoch: std::time::Instant,
+    routes: std::array::Array<Route>,
+    connections: std::array::ResourceArray<Connection>,
+    locals: std::map::Map<ConnectionHandle, i64>,
+    cid_routes: std::map::Map<ConnectionHandle, i64>,
+    initials: std::map::Map<[]u8, i64>,
+    accepted: std::array::Array<ConnectionHandle>,
+    leased: ?i64,
+    tx_index: i64,
+    cid_key: [32]u8,
+    retry_key: [16]u8,
+    reset_key: [32]u8,
+    counter: u64,
+    reply: StatelessReply,
+    last_reset: ?std::time::Instant,
+}
+
+/// Creates an endpoint with its TLS configuration, entropy source, and clock reference.
+pub fn endpoint(
+    io: Io, allocator: Allocator, role: std::tls::Role, config: EndpointConfig, move tls: ConnectionTls,
+    move entropy: std::tls::Entropy, now: std::time::Instant, certificate_time: std::time::UnixTime
+) -> HandshakeFailure!Endpoint {
+    errdefer tls.deinit(allocator);
+    errdefer entropy.close();
+    try check_local_limits(config.params);
+    if config.connection_limit <= 0 or config.unvalidated_limit < 0 { return Error::TransportParameter; }
+    var source = move entropy;
+    errdefer source.close();
+    var keys = try source.draw(io, allocator, 80);
+    defer keys.deinit(allocator);
+    defer wipe_string(var keys);
+    let key_bytes = keys.as_bytes();
+    var cid_key = [32]u8{};
+    var retry_key = [16]u8{};
+    var reset_key = [32]u8{};
+    copy_bytes(key_bytes[0..32], var cid_key.as_mut_bytes());
+    copy_bytes(key_bytes[32..48], var retry_key.as_mut_bytes());
+    copy_bytes(key_bytes[48..80], var reset_key.as_mut_bytes());
+    var heap = std::mem::heap_from_allocator(allocator);
+    return Endpoint {
+        role: role, config: config, tls: move tls, entropy: move source,
+        certificate_epoch: certificate_time, monotonic_epoch: now,
+        routes: std::array::new_alloc<Route>(allocator),
+        connections: std::array::new_resources<Connection>(var heap),
+        locals: std::map::new_alloc<ConnectionHandle, i64>(allocator),
+        cid_routes: std::map::new_alloc<ConnectionHandle, i64>(allocator), initials: std::map::new_alloc<[]u8, i64>(allocator),
+        accepted: std::array::new_alloc<ConnectionHandle>(allocator),
+        leased: null, tx_index: 0, cid_key: cid_key, retry_key: retry_key, reset_key: reset_key, counter: 0,
+        reply: StatelessReply { bytes: [128]u8{}, transmit: Transmit { peer: std::net::socket_addr_v4(0, 0, 0, 0, 0), len: 0 } },
+        last_reset: null,
+    };
+}
+
+/// Releases all endpoint-owned connections and wipes the endpoint secrets.
+pub fn (move self: Endpoint) deinit(allocator: Allocator) -> void {
+    while (self.connections.pop()) |conn| { conn.deinit(allocator); }
+    var heap = std::mem::heap_from_allocator(allocator);
+    self.connections.close(var heap);
+    self.routes.deinit(allocator);
+    self.locals.deinit(allocator);
+    self.cid_routes.deinit(allocator);
+    self.initials.deinit(allocator);
+    self.accepted.deinit(allocator);
+    self.tls.deinit(allocator);
+    self.entropy.close();
+    var cid = self.cid_key;
+    var retry = self.retry_key;
+    var reset = self.reset_key;
+    std::crypto::wipe(var cid.as_mut_bytes());
+    std::crypto::wipe(var retry.as_mut_bytes());
+    std::crypto::wipe(var reset.as_mut_bytes());
+    return;
+}
+
+fn cid_handle(cid: ConnectionId) -> ConnectionHandle {
+    return ConnectionHandle::from(read_be(cid.as_slice()));
+}
+
+fn (var self: Endpoint) new_cid() -> Error!ConnectionId {
+    while self.counter < 0xffff_ffff_ffff_ffff {
+        var counter = [8]u8{};
+        write_be(self.counter, var counter.as_mut_bytes());
+        self.counter = self.counter + 1;
+        var hash = [32]u8{};
+        std::crypto::hmac_sha256(self.cid_key.as_bytes(), counter.as_bytes(), var hash.as_mut_bytes());
+        let bytes = hash.as_bytes();
+        let cid = try connection_id(bytes[0..8]);
+        if !self.locals.contains(cid_handle(cid)) and !self.cid_routes.contains(cid_handle(cid)) { return cid; }
+    }
+    return Error::ConnectionIdLimit;
+}
+
+fn (self: Endpoint) reset_token(cid: ConnectionId) -> [16]u8 {
+    var hash = [32]u8{};
+    std::crypto::hmac_sha256(self.reset_key.as_bytes(), cid.as_slice(), var hash.as_mut_bytes());
+    let bytes = hash.as_bytes();
+    var token = [16]u8{};
+    copy_bytes(bytes[0..16], var token.as_mut_bytes());
+    return token;
+}
+
+fn (var self: Endpoint) undo_local(allocator: Allocator, handle: ConnectionHandle) -> void {
+    let _ = self.locals.remove_alloc(allocator, handle);
+    let _ = self.cid_routes.remove_alloc(allocator, handle);
+    return;
+}
+
+fn (var self: Endpoint) undo_initial(allocator: Allocator, alias: bool, cid: ConnectionId) -> void {
+    if alias { let _ = self.initials.remove_alloc(allocator, cid.as_slice()); }
+    return;
+}
+
+fn (var self: Endpoint) undo_route() -> void {
+    let _ = self.routes.pop();
+    return;
+}
+
+fn (var self: Endpoint) undo_accept(accepted: bool) -> void {
+    if accepted { let _ = self.accepted.pop(); }
+    return;
+}
+
+fn (var self: Endpoint) insert(allocator: Allocator, move conn: Connection, accept: bool) -> HandshakeFailure!ConnectionHandle {
+    errdefer conn.deinit(allocator);
+    let slot = self.routes.len();
+    let handle = cid_handle(conn.core.local);
+    let initial = conn.core.initial_dcid;
+    let alias = accept and !initial.equals(conn.core.local);
+    let route = Route {
+        handle: handle, initial: initial, has_initial: alias,
+        deadline: conn.next_deadline(), unvalidated: accept and !conn.core.address_validated(),
+    };
+    let _ = try self.locals.put_alloc(allocator, handle, slot);
+    errdefer self.undo_local(allocator, handle);
+    let _ = try self.cid_routes.put_alloc(allocator, handle, slot);
+    if alias {
+        let _ = try self.initials.put_alloc(allocator, initial.as_slice(), slot);
+    }
+    errdefer self.undo_initial(allocator, alias, initial);
+    try self.routes.push_alloc(allocator, route);
+    errdefer self.undo_route();
+    if accept {
+        try self.accepted.push_alloc(allocator, handle);
+    }
+    errdefer self.undo_accept(accept);
+    var heap = std::mem::heap_from_allocator(allocator);
+    try self.connections.push(var heap, move conn);
+    return handle;
+}
+
+/// Opens an outbound connection and returns its endpoint-local handle.
+pub fn (var self: Endpoint) connect(io: Io, allocator: Allocator, peer: std::net::SocketAddr, now: std::time::Instant) -> HandshakeFailure!ConnectionHandle {
+    if self.role != std::tls::Role::Client or self.leased != null or self.routes.len() >= self.config.connection_limit {
+        return Error::ConnectionIdLimit;
+    }
+    let local = try self.new_cid();
+    let original = try self.new_cid();
+    let conn = try connect_connection(
+        io, allocator, self.config.group, self.entropy.split(), local, original, self.config.params, peer, self.tls, now
+    );
+    return self.insert(allocator, move conn, false);
+}
+
+/// Returns the oldest incoming connection handle awaiting acceptance.
+pub fn (var self: Endpoint) accept() -> ?ConnectionHandle {
+    while self.accepted.len() > 0 {
+        let handle = self.accepted.remove(0) catch return null;
+        if self.locals.contains(handle) { return handle; }
+    }
+    return null;
+}
+
+fn (var self: Endpoint) update_route(index: i64, conn: Connection) -> void {
+    if self.routes.at_mut(index) |var route| {
+        route.deadline = conn.next_deadline();
+        if conn.core.address_validated() { route.unvalidated = false; }
+    }
+    return;
+}
+
+fn (var self: Endpoint) restore_connection(index: i64, move conn: Connection) -> void {
+    self.update_route(index, conn);
+    self.connections.restore_swap(index, move conn);
+    return;
+}
+
+/// Temporarily lends one connection to the caller for stream and event operations.
+pub fn (var self: Endpoint) take_connection(handle: ConnectionHandle) -> ?Connection {
+    if self.leased != null { return null; }
+    let index = self.locals.get(handle) orelse return null;
+    let conn = self.connections.take_swap(index) catch return null;
+    self.leased = index;
+    return move conn;
+}
+
+/// Restores a connection lent by this endpoint before driving datagrams or timers.
+pub fn (var self: Endpoint) return_connection(move conn: Connection) -> void {
+    let index = self.leased orelse -1;
+    let route = self.routes.get_or_panic(index);
+    std::testing::expect(route.handle == cid_handle(conn.core.local));
+    self.update_route(index, conn);
+    self.connections.restore_swap(index, move conn);
+    self.leased = null;
+    return;
+}
+
+/// Releases one closed connection and its routing entries.
+pub fn (var self: Endpoint) remove_closed(allocator: Allocator, handle: ConnectionHandle) -> HandshakeFailure!bool {
+    if self.leased != null { return false; }
+    let index = self.locals.get(handle) orelse return false;
+    let conn = self.connections.take_swap(index) catch return false;
+    if conn.core.status != HandshakeStatus::Closed or conn.core.transport.close_until != null {
+        self.connections.restore_swap(index, move conn);
+        return false;
+    }
+    for 0..conn.core.transport.local_ids.len() |slot| {
+        let cid = conn.core.transport.local_ids.get_or_panic(slot);
+        let _ = self.cid_routes.remove_alloc(allocator, cid_handle(cid.id));
+    }
+    conn.deinit(allocator);
+    let route = self.routes.get_or_panic(index);
+    let last = self.routes.pop_or_panic();
+    let _ = self.locals.remove_alloc(allocator, handle);
+    if route.has_initial { let _ = self.initials.remove_alloc(allocator, route.initial.as_slice()); }
+    if index < self.routes.len() {
+        let _ = self.routes.replace(index, last);
+        if self.locals.at_mut(last.handle) |var mapped| { mapped = index; }
+        if last.has_initial {
+            if self.initials.at_mut(last.initial.as_slice()) |var mapped| { mapped = index; }
+        }
+        let swapped = self.connections.take_swap(index) catch return Error::InvalidConnectionId;
+        defer self.restore_connection(index, move swapped);
+        for 0..swapped.core.transport.local_ids.len() |slot| {
+            let cid = swapped.core.transport.local_ids.get_or_panic(slot);
+            if self.cid_routes.at_mut(cid_handle(cid.id)) |var mapped| { mapped = index; }
+        }
+    }
+    return true;
+}
+
+fn (self: Endpoint) routing_index(header: PacketHeader) -> ?i64 {
+    if header.dcid.len == 8 {
+        if self.cid_routes.get(cid_handle(header.dcid)) |index| { return index; }
+    }
+    if header.kind == PacketKind::Initial {
+        return self.initials.get(header.dcid.as_slice());
+    }
+    return null;
+}
+
+fn (var self: Endpoint) receive_on(
+    io: Io, allocator: Allocator, index: i64, data: []u8, peer: std::net::SocketAddr, now: std::time::Instant
+) -> HandshakeFailure!void {
+    var conn = self.connections.take_swap(index) catch return Error::InvalidConnectionId;
+    defer self.restore_connection(index, move conn);
+    let wall = self.certificate_epoch.add(now.since(self.monotonic_epoch));
+    try conn.handle_datagram(io, allocator, data, peer, self.tls, now, wall);
+    try self.refresh_cids(allocator, index, var conn);
+    return;
+}
+
+fn (var self: Endpoint) refresh_cids(allocator: Allocator, index: i64, var conn: Connection) -> HandshakeFailure!void {
+    var slot = conn.core.transport.local_ids.len();
+    while slot > 0 {
+        slot = slot - 1;
+        let entry = conn.core.transport.local_ids.get_or_panic(slot);
+        if entry.retired {
+            let _ = self.cid_routes.remove_alloc(allocator, cid_handle(entry.id));
+            let _ = conn.core.transport.local_ids.remove(slot) catch return Error::InvalidConnectionId;
+        }
+    }
+    if !conn.confirmed() or conn.core.transport.local_ids.len() >= 2 { return; }
+    let next = VarInt::try_from(cast<u64>(conn.core.transport.local_sequence) + 1) orelse return Error::ConnectionIdLimit;
+    let cid = try self.new_cid();
+    let handle = cid_handle(cid);
+    let _ = try self.cid_routes.put_alloc(allocator, handle, index);
+    errdefer self.undo_local(allocator, handle);
+    try conn.core.transport.local_ids.reserve_alloc(allocator, 1);
+    let frame = NewConnectionIdFrame { sequence: next, retire_prior_to: 0, cid: cid, token: self.reset_token(cid) };
+    try conn.core.queue_control(allocator, Frame::NewConnectionId(frame));
+    try conn.core.transport.local_ids.push_alloc(allocator, LocalCid { sequence: next, id: cid, retired: false });
+    conn.core.transport.local_sequence = next;
+    return;
+}
+
+fn retry_peer(peer: std::net::SocketAddr) -> PeerAddress {
+    var ip = peer.ip;
+    if peer.family == std::net::IpFamily::Ipv4 {
+        ip = [16]u8{};
+        ip[10] = 255;
+        ip[11] = 255;
+        for 0..4 |index| { ip[12 + index] = peer.ip[index]; }
+    }
+    return PeerAddress { ip: ip, port: peer.port };
+}
+
+fn (var self: Endpoint) send_retry(peer: std::net::SocketAddr, data: []u8, now: std::time::Instant) -> Failure!void {
+    if self.reply.transmit.len != 0 { return; }
+    let cid = try self.new_cid();
+    var nonce = [12]u8{};
+    {
+        let bytes = nonce.as_mut_bytes();
+        write_be(self.counter, var bytes[4..12]);
+    }
+    let when = cast<u64>(std::math::max<i64>(0, now.as_millis()));
+    let written = try stateless_retry(self.retry_key, nonce, retry_peer(peer), when, cid, data, var self.reply.bytes.as_mut_bytes());
+    self.reply.transmit = Transmit { peer: peer, len: written };
+    return;
+}
+
+fn (var self: Endpoint) send_reset(header: PacketHeader, data: []u8, peer: std::net::SocketAddr, now: std::time::Instant) -> void {
+    if std::mem::len(data) <= 21 or self.reply.transmit.len != 0 { return; }
+    if self.last_reset |last| {
+        if now.since(last).as_millis() < 10 { return; }
+    }
+    let token = self.reset_token(header.dcid);
+    var hash = [32]u8{};
+    std::crypto::hmac_sha256(self.reset_key.as_bytes(), data, var hash.as_mut_bytes());
+    let jitter = hash.as_bytes();
+    let out = self.reply.bytes.as_mut_bytes();
+    copy_bytes(jitter[0..5], var out[0..5]);
+    out[0] = (out[0] & 63) | 64;
+    copy_bytes(token.as_bytes(), var out[5..21]);
+    self.reply.transmit = Transmit { peer: peer, len: 21 };
+    self.last_reset = now;
+    return;
+}
+
+fn (self: Endpoint) retry_needed() -> bool {
+    if self.config.require_retry { return true; }
+    var unverified: i64 = 0;
+    for 0..self.routes.len() |index| {
+        if self.routes.get_or_panic(index).unvalidated { unverified = unverified + 1; }
+    }
+    return unverified >= self.config.unvalidated_limit;
+}
+
+fn (var self: Endpoint) receive_initial(
+    io: Io, allocator: Allocator, header: PacketHeader, data: []u8, peer: std::net::SocketAddr, now: std::time::Instant
+) -> HandshakeFailure!void {
+    if std::mem::len(data) < 1200 or std::mem::len(data) > 1500 or header.dcid.len < 8 or self.routes.len() >= self.config.connection_limit { return; }
+    let needs_token = self.retry_needed();
+    var original = header.dcid;
+    var retry: ?std::quic::ConnectionId = null;
+    if header.token_end > header.token_start {
+        let epoch = cast<u64>(std::math::max<i64>(0, now.as_millis()));
+        let token = data[header.token_start..header.token_end];
+        if open_retry_token(self.retry_key, retry_peer(peer), token, epoch, 10000) |claims| {
+            if claims.retry_dcid.len != 8 or !claims.retry_dcid.equals(header.dcid) { return; }
+            original = claims.original_dcid;
+            retry = claims.retry_dcid;
+        } else |_| {
+            if needs_token { return; }
+        }
+    }
+    if needs_token and retry == null {
+        try self.send_retry(peer, data, now);
+        return;
+    }
+    let local = if retry |cid| { cid } else { try self.new_cid() };
+    var params = self.config.params;
+    params.stateless_reset_token = self.reset_token(local);
+    let group = self.config.group;
+    var core = try new_handshake(allocator, self.role, group, self.entropy.split(), local, header.scid, header.dcid, original, retry, params);
+    core.transport.last_activity = now;
+    let index = self.routes.len();
+    let _ = try self.insert(allocator, Connection { core: move core, peer: peer, path: candidate_path(peer) }, true);
+    return self.receive_on(io, allocator, index, data, peer, now);
+}
+
+/// Routes a caller-received datagram or prepares a stateless response.
+pub fn (var self: Endpoint) handle_datagram(
+    io: Io, allocator: Allocator, datagram: []u8, peer: std::net::SocketAddr, now: std::time::Instant
+) -> HandshakeFailure!void {
+    if self.leased != null { return Error::InvalidConnectionId; }
+    let header = inspected_header(datagram) orelse return;
+    if self.routing_index(header) |index| { return self.receive_on(io, allocator, index, datagram, peer, now); }
+    if header.kind == PacketKind::OneRtt {
+        self.send_reset(header, datagram, peer, now);
+    } else if self.role == std::tls::Role::Server {
+        if header.kind == PacketKind::UnsupportedVersion and std::mem::len(datagram) >= 1200 and self.reply.transmit.len == 0 {
+            let count = try encode_version_negotiation(header.scid, header.dcid, 0, var self.reply.bytes.as_mut_bytes());
+            self.reply.transmit = Transmit { peer: peer, len: count };
+        } else if header.kind == PacketKind::Initial {
+            try self.receive_initial(io, allocator, header, datagram, peer, now);
+        }
+    }
+    return;
+}
+
+fn (var self: Endpoint) poll_connection(
+    allocator: Allocator, index: i64, var packet_buf: []u8, now: std::time::Instant
+) -> HandshakeFailure!?Transmit {
+    var conn = self.connections.take_swap(index) catch return Error::InvalidConnectionId;
+    defer self.restore_connection(index, move conn);
+    return conn.poll_transmit(allocator, var packet_buf, now);
+}
+
+/// Writes the next outbound datagram, selecting connections in round-robin order.
+pub fn (var self: Endpoint) poll_transmit(
+    allocator: Allocator, var packet_buf: []u8, now: std::time::Instant
+) -> HandshakeFailure!?Transmit {
+    if self.leased != null { return Error::InvalidConnectionId; }
+    let reply = self.reply.transmit;
+    if reply.len > 0 {
+        if std::mem::len(packet_buf) < reply.len { return Error::BufferTooSmall; }
+        let bytes = self.reply.bytes.as_bytes();
+        copy_bytes(bytes[0..reply.len], var packet_buf[0..reply.len]);
+        self.reply.transmit.len = 0;
+        return reply;
+    }
+    let count = self.routes.len();
+    for 0..count |offset| {
+        let index = (self.tx_index + offset) % count;
+        if (try self.poll_connection(allocator, index, var packet_buf, now)) |transmit| {
+            self.tx_index = index + 1;
+            return transmit;
+        }
+    }
+    return null;
+}
+
+fn (var self: Endpoint) timeout_connection(allocator: Allocator, index: i64, now: std::time::Instant) -> HandshakeFailure!void {
+    var conn = self.connections.take_swap(index) catch return Error::InvalidConnectionId;
+    defer self.restore_connection(index, move conn);
+    return conn.on_timeout(allocator, now);
+}
+
+/// Advances any connections whose timer has expired.
+pub fn (var self: Endpoint) on_timeout(allocator: Allocator, now: std::time::Instant) -> HandshakeFailure!void {
+    if self.leased != null { return Error::InvalidConnectionId; }
+    for 0..self.routes.len() |index| {
+        let route = self.routes.get_or_panic(index);
+        if route.deadline |when| {
+            if !now.before(when) { try self.timeout_connection(allocator, index, now); }
+        }
+    }
+    return;
+}
+
+/// Returns the earliest pending connection deadline.
+pub fn (self: Endpoint) next_deadline() -> ?std::time::Instant {
+    var result: ?std::time::Instant = null;
+    for 0..self.routes.len() |index| {
+        let route = self.routes.get_or_panic(index);
+        if route.deadline |when| { result = earlier(result, when); }
+    }
+    return result;
+}

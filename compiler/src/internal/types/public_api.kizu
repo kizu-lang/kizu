@@ -1,18 +1,21 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::project;
 import compiler::internal::typ;
 import std::array;
 import std::mem;
 import std::string;
 
-struct PrivateTypeNames {
+pub struct PrivateTypeNames {
     values: array::Array<string::String>, found: ?i64,
     skip: array::Array<string::String>,
 }
 
 union PublicAPIContext {
+    Constant(ast::Text),
     FunctionParameter(ast::Text),
     FunctionReturn(ast::Text),
+    TypeBase(ast::Text),
     Field(CollectionMemberIssue),
     UnionVariant(CollectionMemberIssue),
 }
@@ -27,22 +30,33 @@ union PublicAPIIssue {
 }
 
 fn (self: Checker) check_public_api(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
-    var private_names = collect_private_type_names(var r, tree, program);
+    var private_names = collect_private_type_names(var r, tree, program, false);
+    var method_private_names = collect_private_type_names(var r, tree, program, true);
     var index = 0;
     while program.declarations.get(index) |declaration| {
         let issue = match tree.declarations.at(declaration.node) {
-            Function(value) => if value.signature.public {
-                check_public_signature(var r, tree, value.signature, var private_names)
+            Function(value) => check_public_function(var r, tree, value, var private_names, var method_private_names),
+            Struct(value) => check_public_struct_fields(tree, value, var private_names),
+            Union(value) => check_public_union_variants(tree, value, var private_names),
+            Type(value) => if value.public {
+                reject_private_type(tree.types, value.base, var private_names, PublicAPIContext::TypeBase(value.name))
             } else {
                 no_public_api_issue()
             },
-            Struct(value) => check_public_struct_fields(tree, value, var private_names),
-            Union(value) => check_public_union_variants(tree, value, var private_names),
             _ => no_public_api_issue(),
         };
         if issue |failure| {
-            let value = self.public_api_diagnostic(var r, tree, private_names, failure);
-            return locate_decl(tree, move value, declaration);
+            match tree.declarations.at(declaration.node) {
+                Function(value) => {
+                    if value.signature.receiver {
+                        let problem = self.public_api_diagnostic(var r, tree, method_private_names, failure);
+                        return locate_decl(tree, move problem, declaration);
+                    }
+                },
+                _ => {},
+            }
+            let problem = self.public_api_diagnostic(var r, tree, private_names, failure);
+            return locate_decl(tree, move problem, declaration);
         }
         index = index + 1;
     }
@@ -53,9 +67,24 @@ fn no_public_api_issue() -> ?PublicAPIIssue {
     return null;
 }
 
+fn check_public_function(var r: mem::Region, tree: ast::Ast, declaration: ast::FunctionDecl, var private_names: PrivateTypeNames, var method_private_names: PrivateTypeNames) -> ?PublicAPIIssue {
+    if !declaration.signature.public {
+        return null;
+    }
+    if declaration.signature.receiver {
+        let module = tree.texts.at(declaration.module.node);
+        let path = module.as_bytes();
+        if project::internal_module(path).internal {
+            return null;
+        }
+        return check_public_signature(var r, tree, declaration.signature, var method_private_names);
+    }
+    return check_public_signature(var r, tree, declaration.signature, var private_names);
+}
+
 fn check_public_signature(var r: mem::Region, tree: ast::Ast, signature: ast::FunctionSignature, var private_names: PrivateTypeNames) -> ?PublicAPIIssue {
     private_names.set_type_params(var r, tree, signature);
-    var index = 0;
+    var index = if signature.receiver { 1 } else { 0 };
     while signature.params.at(index) |parameter| {
         if reject_private_type(tree.types, parameter.type_name, var private_names, PublicAPIContext::FunctionParameter(signature.name)) |issue| {
             return issue;
@@ -115,11 +144,8 @@ fn reject_private_type(table: typ::Table, type_name: typ::Type, var private_name
     return null;
 }
 
-fn collect_private_type_names(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> PrivateTypeNames {
-    var names = PrivateTypeNames {
-        values: array::new<string::String>(var r), found: null,
-        skip: array::new<string::String>(var r)
-    };
+fn collect_private_type_names(var r: mem::Region, tree: ast::Ast, program: ast::Program, include_internal: bool) -> PrivateTypeNames {
+    var names = empty_private_type_names(var r);
     var index = 0;
     while program.declarations.get(index) |declaration| {
         let node = tree.declarations.at(declaration.node);
@@ -127,12 +153,14 @@ fn collect_private_type_names(var r: mem::Region, tree: ast::Ast, program: ast::
             Struct(value) => !value.public,
             Enum(value) => !value.public,
             ErrorSet(value) => !value.public,
+            Type(value) => !value.public,
             Union(value) => !value.public,
             _ => false,
         };
-        if private {
-            if declared_type_name(node) |name| {
-                let copied = copy_tree_text_in(var r, tree, name);
+        if declared_type_name(node) |name| {
+            let bytes = semantic_text(tree, name);
+            if private or (include_internal and internal_type_path(bytes)) {
+                let copied = string::from_bytes(var r, bytes);
                 names.values.push(var r, move copied);
             }
         }
@@ -176,7 +204,7 @@ fn (var self: PrivateTypeNames) find(table: typ::Table, value: typ::Type) -> ?i6
     return self.found;
 }
 
-fn (var self: PrivateTypeNames) visit(value: typ::Node) -> void {
+pub fn (var self: PrivateTypeNames) visit(value: typ::Node) -> void {
     if self.found |_| {
         return;
     }
@@ -255,6 +283,11 @@ fn (self: Checker) public_api_diagnostic(var r: mem::Region, tree: ast::Ast, pri
         PrivateExposure(exposure) => {
             message.append_bytes(var r, "public ");
             match exposure.context {
+                Constant(name) => {
+                    message.append_bytes(var r, "const `");
+                    append_collection_text(var r, var message, tree, name);
+                    message.append_byte(var r, '`');
+                },
                 FunctionParameter(name) => {
                     append_function_name(var r, var message, tree, name);
                     message.append_bytes(var r, " parameter");
@@ -262,6 +295,11 @@ fn (self: Checker) public_api_diagnostic(var r: mem::Region, tree: ast::Ast, pri
                 FunctionReturn(name) => {
                     append_function_name(var r, var message, tree, name);
                     message.append_bytes(var r, " return type");
+                },
+                TypeBase(name) => {
+                    message.append_bytes(var r, "type `");
+                    append_collection_text(var r, var message, tree, name);
+                    message.append_bytes(var r, "` base");
                 },
                 Field(member) => {
                     message.append_bytes(var r, "field `");
@@ -304,4 +342,106 @@ fn (self: Checker) public_api_diagnostic(var r: mem::Region, tree: ast::Ast, pri
         },
     }
     return move value;
+}
+
+fn internal_type_path(name: []u8) -> bool {
+    let end = user_module_end(name) orelse return false;
+    return project::internal_module(name[0..end]).internal;
+}
+
+fn (var self: Checker) check_const_declarations(var r: mem::Region, var tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
+    var private_names = empty_private_type_names(var r);
+    var collected = false;
+    var index = 0;
+    while program.declarations.get(index) |declaration| {
+        index = index + 1;
+        match tree.declarations.at(declaration.node) {
+            Const(value) => {
+                if self.check_exported_const(var r, tree, value) |problem| {
+                    return locate_decl(tree, move problem, declaration);
+                }
+                if !value.public {
+                    if value.declared |_| {} else {
+                        continue;
+                    }
+                }
+                let scope = self.scopes.new_scope(var r, null);
+                let name = value.name;
+                let public_api = value.public and !value.internal;
+                let initializer = value.value;
+                var got = empty_type();
+                if self.check_expr(var r, var tree, scope, initializer, var got) |problem| {
+                    return locate_decl(tree, move problem, declaration);
+                }
+                if public_api {
+                    if !collected {
+                        private_names = collect_private_type_names(var r, tree, program, true);
+                        collected = true;
+                    }
+                    let parsed = self.types.lookup(got) orelse continue;
+                    if reject_private_type(self.types.parsed, parsed, var private_names, PublicAPIContext::Constant(name)) |issue| {
+                        return locate_decl(tree, self.public_api_diagnostic(var r, tree, private_names, issue), declaration);
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    return null;
+}
+
+fn (self: Checker) check_exported_const(var r: mem::Region, tree: ast::Ast, value: ast::ConstDecl) -> ?diagnostic::Diagnostic {
+    let abi_text = tree.texts.at(value.export_abi.node);
+    let abi = abi_text.as_bytes();
+    if mem::len(abi) == 0 {
+        return null;
+    }
+    let qualified = tree.texts.at(value.name.node);
+    let qualified_bytes = qualified.as_bytes();
+    let name = ast::unqualified_name(qualified_bytes);
+    var message = string::new(var r);
+    if !mem::equal_bytes(abi, "c") {
+        message.append_bytes(var r, "export const `");
+        message.append_bytes(var r, name);
+        message.append_bytes(var r, "` names ABI \"");
+        message.append_bytes(var r, abi);
+        message.append_bytes(var r, "\"; a data export uses the \"c\" ABI");
+        return self.checker_message_at(var r, "type error", value.span, move message);
+    }
+    if value.declared |declared| {
+        var spelled = string::new(var r);
+        typ::append_render(var r, var spelled, tree.types, declared);
+        let spelled_bytes = spelled.as_bytes();
+        if c_data_scalar(spelled_bytes) {
+            return null;
+        }
+        message.append_bytes(var r, "export \"c\" const `");
+        message.append_bytes(var r, name);
+        message.append_bytes(var r, "` has type `");
+        message.append_bytes(var r, spelled_bytes);
+        message.append_bytes(var r, "`; a C data export holds a bool, an integer, or a float");
+        return self.checker_message_at(var r, "type error", value.span, move message);
+    }
+    message.append_bytes(var r, "export \"c\" const `");
+    message.append_bytes(var r, name);
+    message.append_bytes(var r, "` needs a declared type, such as `export \"c\" const ");
+    message.append_bytes(var r, name);
+    message.append_bytes(var r, ": u32 = 1;`");
+    return self.checker_message_at(var r, "type error", value.span, move message);
+}
+
+fn c_data_scalar(name: []u8) -> bool {
+    return mem::equal_bytes(name, "bool") or mem::equal_bytes(name, "i8") or mem::equal_bytes(name, "i16") or
+        mem::equal_bytes(name, "i32") or mem::equal_bytes(name, "i64") or mem::equal_bytes(name, "isize") or
+        mem::equal_bytes(name, "u8") or mem::equal_bytes(name, "u16") or mem::equal_bytes(name, "u32") or
+        mem::equal_bytes(name, "u64") or mem::equal_bytes(name, "usize") or mem::equal_bytes(name, "f32") or
+        mem::equal_bytes(name, "f64");
+}
+
+fn empty_private_type_names(var r: mem::Region) -> PrivateTypeNames {
+    return PrivateTypeNames {
+        values: array::new<string::String>(var r),
+        found: null,
+        skip: array::new<string::String>(var r)
+    };
 }

@@ -1,0 +1,470 @@
+import std::compress;
+import std::fmt;
+import std::mem;
+import std::rand;
+import std::string;
+import std::testing;
+
+fn expect_zstd_plain(allocator: Allocator, stream_name: []u8, plain_name: []u8) -> RunError!void {
+    let stream = try fixture(allocator, stream_name);
+    defer stream.deinit(allocator);
+    let plain = try fixture(allocator, plain_name);
+    defer plain.deinit(allocator);
+    let decoded = try compress::zstd_decompress_alloc(allocator, stream.as_bytes(), mem::Limit::Unlimited);
+    defer decoded.deinit(allocator);
+    testing::expect_equal<[]u8>(plain.as_bytes(), decoded.as_bytes());
+    return;
+}
+
+fn expect_zstd_refused(allocator: Allocator, bytes: []u8, limit: mem::Limit, want: compress::Error) -> void {
+    if compress::zstd_decompress_alloc(allocator, bytes, limit) |text| {
+        text.deinit(allocator);
+        testing::fail("invalid zstd stream was accepted");
+    } else |err| {
+        testing::expect(err == want);
+    }
+    return;
+}
+
+fn expect_zstd_roundtrip(allocator: Allocator, bytes: []u8) -> RunError!i64 {
+    let packed = try compress::zstd_compress_alloc(allocator, bytes);
+    defer packed.deinit(allocator);
+    let back = try compress::zstd_decompress_alloc(allocator, packed.as_bytes(), mem::Limit::Unlimited);
+    defer back.deinit(allocator);
+    testing::expect_equal<[]u8>(bytes, back.as_bytes());
+    return packed.len();
+}
+
+fn zstd_append_le32(allocator: Allocator, var out: string::String, val: u64) -> mem::Error!void {
+    try out.append_byte_alloc(allocator, cast<u8>(val & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((val >> 8) & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((val >> 16) & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((val >> 24) & 0xFF));
+    return;
+}
+
+fn zstd_append_bh(allocator: Allocator, var out: string::String, is_last: bool, btype: i64, bsize: i64) -> mem::Error!void {
+    var last_bit = 0;
+    if is_last {
+        last_bit = 1;
+    }
+    let bh = last_bit | (btype << 1) | (bsize << 3);
+    try out.append_byte_alloc(allocator, cast<u8>(bh & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((bh >> 8) & 0xFF));
+    try out.append_byte_alloc(allocator, cast<u8>((bh >> 16) & 0xFF));
+    return;
+}
+
+test "zstd reference streams from zstd CLI decompress byte-for-byte" {
+    let allocator = mem::page_allocator();
+    try expect_zstd_plain(allocator, "empty.zst", "empty.txt");
+    try expect_zstd_plain(allocator, "hello.zst", "hello.txt");
+    try expect_zstd_plain(allocator, "runs.zst", "runs.txt");
+    try expect_zstd_plain(allocator, "text.zst", "text.txt");
+    try expect_zstd_plain(allocator, "text.level1.zst", "text.txt");
+    try expect_zstd_plain(allocator, "text.level9.zst", "text.txt");
+    try expect_zstd_plain(allocator, "text.nocheck.zst", "text.txt");
+    try expect_zstd_plain(allocator, "text.stream.zst", "text.txt");
+    try expect_zstd_plain(allocator, "binary.zst", "binary.bin");
+    try expect_zstd_plain(allocator, "far.zst", "far.bin");
+}
+
+test "zstd multi-frame with skippable frame and RLE fixture decompress cleanly" {
+    let allocator = mem::page_allocator();
+    let multi = try fixture(allocator, "multi.zst");
+    defer multi.deinit(allocator);
+    let hello = try fixture(allocator, "hello.txt");
+    defer hello.deinit(allocator);
+    let text = try fixture(allocator, "text.txt");
+    defer text.deinit(allocator);
+    var want = string::new_alloc(allocator);
+    defer want.deinit(allocator);
+    try want.append_string_alloc(allocator, hello);
+    try want.append_string_alloc(allocator, text);
+    let got = try compress::zstd_decompress_alloc(allocator, multi.as_bytes(), mem::Limit::Unlimited);
+    defer got.deinit(allocator);
+    testing::expect_equal<[]u8>(want.as_bytes(), got.as_bytes());
+
+    let rle = try fixture(allocator, "rle.zst");
+    defer rle.deinit(allocator);
+    let rle_got = try compress::zstd_decompress_alloc(allocator, rle.as_bytes(), mem::Limit::Unlimited);
+    defer rle_got.deinit(allocator);
+    testing::expect_equal<i64>(4096, rle_got.len());
+    let rle_view = rle_got.as_bytes();
+    for 0..4096 |i| {
+        testing::expect_equal<u8>(65, rle_view[i]);
+    }
+}
+
+test "zstd multi-block 4-stream Huffman and treeless literals fixture decodes cleanly" {
+    let allocator = mem::page_allocator();
+    let stream = try fixture(allocator, "huf4_treeless.zst");
+    defer stream.deinit(allocator);
+    var want = string::new_alloc(allocator);
+    defer want.deinit(allocator);
+    for 0..4500 |i| {
+        try want.append_bytes_alloc(allocator, "entry=");
+        try fmt::append_i64_alloc(allocator, var want, i % 1000);
+        try want.append_bytes_alloc(allocator, " key=");
+        try want.append_byte_alloc(allocator, cast<u8>(97 + (i % 26)));
+        try want.append_byte_alloc(allocator, cast<u8>(65 + ((i * 7) % 26)));
+        try want.append_bytes_alloc(allocator, " val=");
+        try fmt::append_i64_alloc(allocator, var want, (i * 37) % 997);
+        try want.append_bytes_alloc(allocator, " tag=ok\n");
+    }
+    let got = try compress::zstd_decompress_alloc(allocator, stream.as_bytes(), mem::Limit::Unlimited);
+    defer got.deinit(allocator);
+    testing::expect_equal<[]u8>(want.as_bytes(), got.as_bytes());
+}
+
+test "zstd skippable frames and hand-crafted RLE block decode cleanly" {
+    let allocator = mem::page_allocator();
+    var skip_only = string::new_alloc(allocator);
+    defer skip_only.deinit(allocator);
+    try zstd_append_le32(allocator, var skip_only, cast<u64>(0x184D2A50));
+    try zstd_append_le32(allocator, var skip_only, 4);
+    try skip_only.append_bytes_alloc(allocator, "meta");
+    try zstd_append_le32(allocator, var skip_only, cast<u64>(0x184D2A5F));
+    try zstd_append_le32(allocator, var skip_only, 0);
+    let empty = try compress::zstd_decompress_alloc(allocator, skip_only.as_bytes(), mem::Limit::Bytes(16));
+    defer empty.deinit(allocator);
+    testing::expect_equal<i64>(0, empty.len());
+
+    var rle_frame = string::new_alloc(allocator);
+    defer rle_frame.deinit(allocator);
+    try zstd_append_le32(allocator, var rle_frame, cast<u64>(0xFD2FB528));
+    try rle_frame.append_byte_alloc(allocator, 0x20);
+    try rle_frame.append_byte_alloc(allocator, 50);
+    try zstd_append_bh(allocator, var rle_frame, true, 1, 50);
+    try rle_frame.append_byte_alloc(allocator, 88);
+    let rle_out = try compress::zstd_decompress_alloc(allocator, rle_frame.as_bytes(), mem::Limit::Bytes(50));
+    defer rle_out.deinit(allocator);
+    testing::expect_equal<i64>(50, rle_out.len());
+    let view = rle_out.as_bytes();
+    for 0..50 |i| {
+        testing::expect_equal<u8>(88, view[i]);
+    }
+}
+
+test "zstd Region API and _into API work and respect existing buffer" {
+    region r(mem::page_backing()) {
+        let plain = "region zstd roundtrip: repeat repeat repeat repeat repeat!";
+        let packed = compress::zstd_compress(var r, plain);
+        let unpacked = try compress::zstd_decompress(var r, packed.as_bytes(), mem::Limit::Bytes(256));
+        testing::expect_equal<[]u8>(plain, unpacked.as_bytes());
+    }
+
+    let allocator = mem::page_allocator();
+    var out = string::new_alloc(allocator);
+    defer out.deinit(allocator);
+    try out.append_bytes_alloc(allocator, "prefix:");
+    try compress::zstd_compress_into(allocator, "hello, zstd", var out);
+    let whole = out.as_bytes();
+    testing::expect_equal<[]u8>("prefix:", whole[0..7]);
+
+    var dst = string::new_alloc(allocator);
+    defer dst.deinit(allocator);
+    try dst.append_bytes_alloc(allocator, "head:");
+    try compress::zstd_decompress_into(allocator, whole[7..out.len()], var dst, mem::Limit::Bytes(11));
+    testing::expect_equal<[]u8>("head:hello, zstd", dst.as_bytes());
+}
+
+test "zstd round-trip compresses fixtures, multi-block data, and incompressible data" {
+    let allocator = mem::page_allocator();
+    let empty_plain = try fixture(allocator, "empty.txt");
+    defer empty_plain.deinit(allocator);
+    let empty_sz = try expect_zstd_roundtrip(allocator, empty_plain.as_bytes());
+    testing::expect_equal<i64>(13, empty_sz);
+
+    let _ = try expect_zstd_roundtrip(allocator, "x");
+
+    let hello_plain = try fixture(allocator, "hello.txt");
+    defer hello_plain.deinit(allocator);
+    let _ = try expect_zstd_roundtrip(allocator, hello_plain.as_bytes());
+
+    let runs_plain = try fixture(allocator, "runs.txt");
+    defer runs_plain.deinit(allocator);
+    let runs_sz = try expect_zstd_roundtrip(allocator, runs_plain.as_bytes());
+    testing::expect(runs_sz < 40);
+
+    let text_plain = try fixture(allocator, "text.txt");
+    defer text_plain.deinit(allocator);
+    let text_sz = try expect_zstd_roundtrip(allocator, text_plain.as_bytes());
+    testing::expect(text_sz < 260);
+
+    let bin_plain = try fixture(allocator, "binary.bin");
+    defer bin_plain.deinit(allocator);
+    let bin_sz = try expect_zstd_roundtrip(allocator, bin_plain.as_bytes());
+    testing::expect(bin_sz <= bin_plain.len() + 20);
+
+    let far_plain = try fixture(allocator, "far.bin");
+    defer far_plain.deinit(allocator);
+    let _ = try expect_zstd_roundtrip(allocator, far_plain.as_bytes());
+
+    var rng = rand::new(testing::seed());
+    var multi = string::new_alloc(allocator);
+    defer multi.deinit(allocator);
+    try structured(allocator, var rng, var multi, 150000);
+    let multi_sz = try expect_zstd_roundtrip(allocator, multi.as_bytes());
+    testing::expect(multi_sz < multi.len() / 2);
+
+    var noise = string::new_alloc(allocator);
+    defer noise.deinit(allocator);
+    for 0..140000 |_| {
+        try noise.append_byte_alloc(allocator, cast<u8>(rng.below(256)));
+    }
+    let noise_sz = try expect_zstd_roundtrip(allocator, noise.as_bytes());
+    testing::expect(noise_sz <= noise.len() + 32);
+
+    for 0..40 |_| {
+        var sample = string::new_alloc(allocator);
+        defer sample.deinit(allocator);
+        let length = rng.below(4000);
+        try structured(allocator, var rng, var sample, length);
+        let _ = try expect_zstd_roundtrip(allocator, sample.as_bytes());
+    }
+}
+
+test "zstd encoder emits valid RFC 8878 header and checksum flag" {
+    let allocator = mem::page_allocator();
+    let frame = try compress::zstd_compress_alloc(allocator, "hello, zstd");
+    defer frame.deinit(allocator);
+    let bytes = frame.as_bytes();
+    testing::expect_equal<u8>(0x28, bytes[0]);
+    testing::expect_equal<u8>(0xB5, bytes[1]);
+    testing::expect_equal<u8>(0x2F, bytes[2]);
+    testing::expect_equal<u8>(0xFD, bytes[3]);
+    testing::expect_equal<u8>(0x24, bytes[4]);
+    testing::expect_equal<u8>(11, bytes[5]);
+}
+
+test "zstd rejects bad headers, unknown dict IDs, truncation, and checksum mismatch" {
+    let allocator = mem::page_allocator();
+    expect_zstd_refused(allocator, "", mem::Limit::Unlimited, compress::Error::Truncated);
+    expect_zstd_refused(allocator, "\x28\xB5\x2F", mem::Limit::Unlimited, compress::Error::Truncated);
+    expect_zstd_refused(allocator, "\x00\x00\x00\x00", mem::Limit::Unlimited, compress::Error::Malformed);
+
+    let hello = try fixture(allocator, "hello.zst");
+    defer hello.deinit(allocator);
+    let hb = hello.as_bytes();
+    expect_zstd_refused(allocator, hb[0..4], mem::Limit::Unlimited, compress::Error::Truncated);
+    expect_zstd_refused(allocator, hb[0..8], mem::Limit::Unlimited, compress::Error::Truncated);
+    expect_zstd_refused(allocator, hb[0..hello.len() - 1], mem::Limit::Unlimited, compress::Error::Truncated);
+
+    let bad_sum = try with_byte(allocator, hello, hello.len() - 1, hb[hello.len() - 1] ^ 0xFF);
+    defer bad_sum.deinit(allocator);
+    expect_zstd_refused(allocator, bad_sum.as_bytes(), mem::Limit::Unlimited, compress::Error::ChecksumMismatch);
+
+    let bad_reserved = try with_byte(allocator, hello, 4, hb[4] | 0x08);
+    defer bad_reserved.deinit(allocator);
+    expect_zstd_refused(allocator, bad_reserved.as_bytes(), mem::Limit::Unlimited, compress::Error::Malformed);
+
+    var bad_dict = string::new_alloc(allocator);
+    defer bad_dict.deinit(allocator);
+    try zstd_append_le32(allocator, var bad_dict, cast<u64>(0xFD2FB528));
+    try bad_dict.append_byte_alloc(allocator, 0x21);
+    try bad_dict.append_byte_alloc(allocator, 7);
+    try bad_dict.append_byte_alloc(allocator, 0);
+    try zstd_append_bh(allocator, var bad_dict, true, 0, 0);
+    expect_zstd_refused(allocator, bad_dict.as_bytes(), mem::Limit::Unlimited, compress::Error::Malformed);
+
+    var zero_dict = string::new_alloc(allocator);
+    defer zero_dict.deinit(allocator);
+    try zstd_append_le32(allocator, var zero_dict, cast<u64>(0xFD2FB528));
+    try zero_dict.append_byte_alloc(allocator, 0x21);
+    try zero_dict.append_byte_alloc(allocator, 0);
+    try zero_dict.append_byte_alloc(allocator, 0);
+    try zstd_append_bh(allocator, var zero_dict, true, 0, 0);
+    let ok_zero_dict = try compress::zstd_decompress_alloc(allocator, zero_dict.as_bytes(), mem::Limit::Bytes(16));
+    defer ok_zero_dict.deinit(allocator);
+    testing::expect_equal<i64>(0, ok_zero_dict.len());
+
+    var reserved_blk = string::new_alloc(allocator);
+    defer reserved_blk.deinit(allocator);
+    try zstd_append_le32(allocator, var reserved_blk, cast<u64>(0xFD2FB528));
+    try reserved_blk.append_byte_alloc(allocator, 0x20);
+    try reserved_blk.append_byte_alloc(allocator, 0);
+    try zstd_append_bh(allocator, var reserved_blk, true, 3, 0);
+    expect_zstd_refused(allocator, reserved_blk.as_bytes(), mem::Limit::Unlimited, compress::Error::Malformed);
+
+    var huge_win = string::new_alloc(allocator);
+    defer huge_win.deinit(allocator);
+    try zstd_append_le32(allocator, var huge_win, cast<u64>(0xFD2FB528));
+    try huge_win.append_byte_alloc(allocator, 0x00);
+    try huge_win.append_byte_alloc(allocator, 0xF8);
+    try zstd_append_bh(allocator, var huge_win, true, 0, 0);
+    expect_zstd_refused(allocator, huge_win.as_bytes(), mem::Limit::Unlimited, compress::Error::Malformed);
+
+    var trunc_skip = string::new_alloc(allocator);
+    defer trunc_skip.deinit(allocator);
+    try zstd_append_le32(allocator, var trunc_skip, cast<u64>(0x184D2A51));
+    try zstd_append_le32(allocator, var trunc_skip, 100);
+    try trunc_skip.append_bytes_alloc(allocator, "short");
+    expect_zstd_refused(allocator, trunc_skip.as_bytes(), mem::Limit::Unlimited, compress::Error::Truncated);
+}
+
+test "zstd enforces output limit before expanding zip bombs" {
+    let allocator = mem::page_allocator();
+    let hello = try fixture(allocator, "hello.zst");
+    defer hello.deinit(allocator);
+    let exact = try compress::zstd_decompress_alloc(allocator, hello.as_bytes(), mem::Limit::Bytes(12));
+    defer exact.deinit(allocator);
+    testing::expect_equal<i64>(12, exact.len());
+    expect_zstd_refused(allocator, hello.as_bytes(), mem::Limit::Bytes(11), compress::Error::LimitExceeded);
+
+    var fcs_bomb = string::new_alloc(allocator);
+    defer fcs_bomb.deinit(allocator);
+    try zstd_append_le32(allocator, var fcs_bomb, cast<u64>(0xFD2FB528));
+    try fcs_bomb.append_byte_alloc(allocator, 0xA0);
+    try zstd_append_le32(allocator, var fcs_bomb, cast<u64>(1073741824));
+    expect_zstd_refused(allocator, fcs_bomb.as_bytes(), mem::Limit::Bytes(1024), compress::Error::LimitExceeded);
+
+    var rle_bomb = string::new_alloc(allocator);
+    defer rle_bomb.deinit(allocator);
+    try zstd_append_le32(allocator, var rle_bomb, cast<u64>(0xFD2FB528));
+    try rle_bomb.append_byte_alloc(allocator, 0x00);
+    try rle_bomb.append_byte_alloc(allocator, 0x38);
+    for 0..100 |i| {
+        try zstd_append_bh(allocator, var rle_bomb, i == 99, 1, 131072);
+        try rle_bomb.append_byte_alloc(allocator, 65);
+    }
+    expect_zstd_refused(allocator, rle_bomb.as_bytes(), mem::Limit::Bytes(4096), compress::Error::LimitExceeded);
+}
+
+test "zstd rejects back-references before frame start and caller prefix" {
+    let allocator = mem::page_allocator();
+    var bad_ref = string::new_alloc(allocator);
+    defer bad_ref.deinit(allocator);
+    try zstd_append_le32(allocator, var bad_ref, cast<u64>(0xFD2FB528));
+    try bad_ref.append_byte_alloc(allocator, 0x20);
+    try bad_ref.append_byte_alloc(allocator, 4);
+    try zstd_append_bh(allocator, var bad_ref, true, 2, 8);
+    try bad_ref.append_byte_alloc(allocator, 0x08);
+    try bad_ref.append_byte_alloc(allocator, 65);
+    try bad_ref.append_byte_alloc(allocator, 1);
+    try bad_ref.append_byte_alloc(allocator, 0x54);
+    try bad_ref.append_byte_alloc(allocator, 1);
+    try bad_ref.append_byte_alloc(allocator, 1);
+    try bad_ref.append_byte_alloc(allocator, 0);
+    try bad_ref.append_byte_alloc(allocator, 0x02);
+    expect_zstd_refused(allocator, bad_ref.as_bytes(), mem::Limit::Bytes(64), compress::Error::Malformed);
+
+    var out = string::new_alloc(allocator);
+    defer out.deinit(allocator);
+    try out.append_bytes_alloc(allocator, "existing caller bytes");
+    if compress::zstd_decompress_into(allocator, bad_ref.as_bytes(), var out, mem::Limit::Bytes(64)) {
+        testing::fail("back-reference reached caller bytes");
+    } else |err| {
+        testing::expect(err == compress::Error::Malformed);
+    }
+
+    let hello = try fixture(allocator, "hello.zst");
+    defer hello.deinit(allocator);
+    var two_frames = string::new_alloc(allocator);
+    defer two_frames.deinit(allocator);
+    try two_frames.append_string_alloc(allocator, hello);
+    try two_frames.append_string_alloc(allocator, bad_ref);
+    expect_zstd_refused(allocator, two_frames.as_bytes(), mem::Limit::Bytes(128), compress::Error::Malformed);
+}
+
+test "zstd rejects corrupted FSE and Huffman tables and invalid repeat modes" {
+    let allocator = mem::page_allocator();
+
+    // Treeless literals block without a previous Huffman table in the frame.
+    var treeless_first = string::new_alloc(allocator);
+    defer treeless_first.deinit(allocator);
+    try zstd_append_le32(allocator, var treeless_first, cast<u64>(0xFD2FB528));
+    try treeless_first.append_byte_alloc(allocator, 0x20);
+    try treeless_first.append_byte_alloc(allocator, 4);
+    try zstd_append_bh(allocator, var treeless_first, true, 2, 5);
+    // lit_type=3 (treeless), size_fmt=0 (1-stream), regen=4, comp=1
+    try treeless_first.append_byte_alloc(allocator, 0x43);
+    try treeless_first.append_byte_alloc(allocator, 0x40);
+    try treeless_first.append_byte_alloc(allocator, 0x00);
+    try treeless_first.append_byte_alloc(allocator, 0x01);
+    try treeless_first.append_byte_alloc(allocator, 0x00);
+    expect_zstd_refused(allocator, treeless_first.as_bytes(), mem::Limit::Bytes(64), compress::Error::Malformed);
+
+    // Direct Huffman weights that cannot form a valid Kraft power-of-2 tree.
+    var bad_huf = string::new_alloc(allocator);
+    defer bad_huf.deinit(allocator);
+    try zstd_append_le32(allocator, var bad_huf, cast<u64>(0xFD2FB528));
+    try bad_huf.append_byte_alloc(allocator, 0x20);
+    try bad_huf.append_byte_alloc(allocator, 4);
+    try zstd_append_bh(allocator, var bad_huf, true, 2, 7);
+    // lit_type=2 (huf), size_fmt=0, regen=4, comp=3: hb=129 (2 weights), w0=12 (invalid > 11), w1=1
+    try bad_huf.append_byte_alloc(allocator, 0x42);
+    try bad_huf.append_byte_alloc(allocator, 0xC0);
+    try bad_huf.append_byte_alloc(allocator, 0x00);
+    try bad_huf.append_byte_alloc(allocator, 129);
+    try bad_huf.append_byte_alloc(allocator, 0xC1);
+    try bad_huf.append_byte_alloc(allocator, 0x01);
+    try bad_huf.append_byte_alloc(allocator, 0x00);
+    expect_zstd_refused(allocator, bad_huf.as_bytes(), mem::Limit::Bytes(64), compress::Error::Malformed);
+
+    // Repeat FSE mode without a prior sequence table in the frame.
+    var bad_repeat = string::new_alloc(allocator);
+    defer bad_repeat.deinit(allocator);
+    try zstd_append_le32(allocator, var bad_repeat, cast<u64>(0xFD2FB528));
+    try bad_repeat.append_byte_alloc(allocator, 0x20);
+    try bad_repeat.append_byte_alloc(allocator, 4);
+    try zstd_append_bh(allocator, var bad_repeat, true, 2, 5);
+    try bad_repeat.append_byte_alloc(allocator, 0x08);
+    try bad_repeat.append_byte_alloc(allocator, 65);
+    try bad_repeat.append_byte_alloc(allocator, 1);
+    try bad_repeat.append_byte_alloc(allocator, 0xFC);
+    try bad_repeat.append_byte_alloc(allocator, 0x01);
+    expect_zstd_refused(allocator, bad_repeat.as_bytes(), mem::Limit::Bytes(64), compress::Error::Malformed);
+
+    // FSE table header declaring accuracy_log = 15 (> max 9 for LL).
+    var bad_fse_al = string::new_alloc(allocator);
+    defer bad_fse_al.deinit(allocator);
+    try zstd_append_le32(allocator, var bad_fse_al, cast<u64>(0xFD2FB528));
+    try bad_fse_al.append_byte_alloc(allocator, 0x20);
+    try bad_fse_al.append_byte_alloc(allocator, 4);
+    try zstd_append_bh(allocator, var bad_fse_al, true, 2, 6);
+    try bad_fse_al.append_byte_alloc(allocator, 0x08);
+    try bad_fse_al.append_byte_alloc(allocator, 65);
+    try bad_fse_al.append_byte_alloc(allocator, 1);
+    try bad_fse_al.append_byte_alloc(allocator, 0x80);
+    try bad_fse_al.append_byte_alloc(allocator, 0x0A);
+    try bad_fse_al.append_byte_alloc(allocator, 0x01);
+    expect_zstd_refused(allocator, bad_fse_al.as_bytes(), mem::Limit::Bytes(64), compress::Error::Malformed);
+}
+
+test "zstd damaged streams and random noise are refused, never trapped" {
+    let allocator = mem::page_allocator();
+    let sample = try fixture(allocator, "text.zst");
+    defer sample.deinit(allocator);
+    var rng = rand::new(testing::seed());
+    var refused = 0;
+    for 0..200 |_| {
+        var damaged = string::new_alloc(allocator);
+        defer damaged.deinit(allocator);
+        try damaged.append_string_alloc(allocator, sample);
+        if rand::Bound::try_from(damaged.len()) |bound| {
+            let at = rng.below(bound);
+            let old = byte_at(damaged, at);
+            let view = damaged.as_mut_bytes();
+            view[at] = old ^ cast<u8>(1 + rng.below(255));
+        }
+        if compress::zstd_decompress_alloc(allocator, damaged.as_bytes(), mem::Limit::Bytes(65536)) |text| {
+            text.deinit(allocator);
+        } else |_| {
+            refused = refused + 1;
+        }
+    }
+    testing::expect(refused >= 190);
+
+    for 0..200 |_| {
+        var noise = string::new_alloc(allocator);
+        defer noise.deinit(allocator);
+        let length = rng.below(128);
+        for 0..length |_| {
+            try noise.append_byte_alloc(allocator, cast<u8>(rng.below(256)));
+        }
+        if compress::zstd_decompress_alloc(allocator, noise.as_bytes(), mem::Limit::Bytes(65536)) |text| {
+            text.deinit(allocator);
+        } else |_| {}
+    }
+}

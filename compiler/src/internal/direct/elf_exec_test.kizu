@@ -1,0 +1,239 @@
+import std::mem;
+import std::string;
+import std::testing;
+
+fn exec_read_le(bytes: []u8, at: i64, width: i64) -> i64 {
+    var value = 0;
+    for 0..width |index| {
+        value = value | (cast<i64>(bytes[at + index]) << (8 * index));
+    }
+    return value;
+}
+
+fn decode_adrp_add(adrp_word: i64, add_word: i64, pc_va: i64) -> i64 {
+    let immlo = (adrp_word >> 29) & 3;
+    let immhi = (adrp_word >> 5) & 0x7FFFF;
+    var imm21 = (immhi << 2) | immlo;
+    if (imm21 & 0x100000) != 0 {
+        imm21 = imm21 | (~0x1FFFFF);
+    }
+    let page = (pc_va & (~4095)) + (imm21 << 12);
+    let imm12 = (add_word >> 10) & 4095;
+    return page + imm12;
+}
+
+fn decode_bl_target(bl_word: i64, pc_va: i64) -> i64 {
+    var imm26 = bl_word & 0x3FFFFFF;
+    if (imm26 & 0x2000000) != 0 {
+        imm26 = imm26 | (~0x3FFFFFF);
+    }
+    return pc_va + imm26 * 4;
+}
+
+test "encode aarch64 bare-metal sync, sysreg, and exception call instructions" {
+    testing::expect_equal<i64>(0xD503201F, enc_nop());
+    testing::expect_equal<i64>(0xD5033F9F, enc_dsb_sy());
+    testing::expect_equal<i64>(0xD5033B9F, enc_dsb_ish());
+    testing::expect_equal<i64>(0xD5033FDF, enc_isb());
+    testing::expect_equal<i64>(0xD503207F, enc_wfi());
+    testing::expect_equal<i64>(0xD503205F, enc_wfe());
+    testing::expect_equal<i64>(0xD503209F, enc_sev());
+    testing::expect_equal<i64>(0xD5384240, enc_mrs(0, 0xC212));
+    testing::expect_equal<i64>(0xD53800A5, enc_mrs(5, 0xC005));
+    testing::expect_equal<i64>(0xD518C003, enc_msr(0xC600, 3));
+    testing::expect_equal<i64>(0xD53BE022, enc_mrs(2, 0xDF01));
+    testing::expect_equal<i64>(0xD53BE004, enc_mrs(4, 0xDF00));
+    testing::expect_equal<i64>(0xD4000002, enc_hvc(0));
+    testing::expect_equal<i64>(0xD4000003, enc_smc(0));
+}
+
+test "write static ELF64 executable with boot stub and resolved AArch64 relocations" {
+    region r(mem::page_backing()) {
+        let load_addr: i64 = 0x40080000;
+        var syms = new_sym_table(var r);
+        var obj = new_obj(var r, Format::Elf);
+        let entry = syms.intern(var r, "_main");
+        let msg = syms.intern(var r, "Lkz_str.0");
+        let ptr_table = syms.intern(var r, "Lkz_ptrs");
+        obj.enter(var r, var syms, SectionKind::Text);
+        emit_aarch64_boot_stub(var r, var obj, var syms, entry, false);
+        obj.align(var r, 4);
+        let main_off = obj.here();
+        obj.define(var r, syms, entry);
+        obj.relocate(var r, syms, msg, reloc_page21());
+        obj.word(var r, 0x90000000, "adrp");
+        obj.relocate(var r, syms, msg, reloc_pageoff12());
+        obj.word(var r, 0x91000000, "add");
+        obj.word(var r, enc_ret(), "ret");
+        obj.enter(var r, var syms, SectionKind::Cstring);
+        obj.define_object(var r, syms, msg, 7);
+        obj.bytes(var r, "hello\n");
+        obj.datum(var r, 0, 1);
+        obj.enter(var r, var syms, SectionKind::Data);
+        obj.align(var r, 3);
+        obj.define_object(var r, syms, ptr_table, 8);
+        obj.relocate(var r, syms, msg, reloc_unsigned());
+        obj.datum(var r, 0, 8);
+        var elf = string::new(var r);
+        obj.write_elf_exec(var r, var syms, load_addr, var elf);
+        testing::expect_equal<i64>(0, obj.failure.len());
+        let bytes = elf.as_bytes();
+        testing::expect_equal<i64>(0x464C457F, exec_read_le(bytes, 0, 4));
+        testing::expect_equal<i64>(2, exec_read_le(bytes, 16, 2));
+        testing::expect_equal<i64>(183, exec_read_le(bytes, 18, 2));
+        testing::expect_equal<i64>(load_addr, exec_read_le(bytes, 24, 8));
+        testing::expect_equal<i64>(64, exec_read_le(bytes, 32, 8));
+        testing::expect_equal<i64>(56, exec_read_le(bytes, 54, 2));
+        testing::expect_equal<i64>(2, exec_read_le(bytes, 56, 2));
+        let rx_type = exec_read_le(bytes, 64, 4);
+        let rx_flags = exec_read_le(bytes, 68, 4);
+        let rx_off = exec_read_le(bytes, 72, 8);
+        let rx_vaddr = exec_read_le(bytes, 80, 8);
+        let rx_filesz = exec_read_le(bytes, 96, 8);
+        testing::expect_equal<i64>(1, rx_type);
+        testing::expect_equal<i64>(5, rx_flags);
+        testing::expect_equal<i64>(4096, rx_off);
+        testing::expect_equal<i64>(load_addr, rx_vaddr);
+        testing::expect(rx_filesz > main_off);
+        let rw_type = exec_read_le(bytes, 120, 4);
+        let rw_flags = exec_read_le(bytes, 124, 4);
+        let rw_off = exec_read_le(bytes, 128, 8);
+        let rw_vaddr = exec_read_le(bytes, 136, 8);
+        let rw_filesz = exec_read_le(bytes, 152, 8);
+        let rw_memsz = exec_read_le(bytes, 160, 8);
+        testing::expect_equal<i64>(1, rw_type);
+        testing::expect_equal<i64>(6, rw_flags);
+        testing::expect_equal<i64>(8, rw_filesz);
+        testing::expect(rw_memsz >= 65536 + 8);
+        testing::expect_equal<i64>(rw_vaddr & 4095, rw_off & 4095);
+        let bl_off = rx_off + 60;
+        let bl_word = exec_read_le(bytes, bl_off, 4);
+        testing::expect_equal<i64>(load_addr + main_off, decode_bl_target(bl_word, load_addr + 60));
+        let main_adrp = exec_read_le(bytes, rx_off + main_off, 4);
+        let main_add = exec_read_le(bytes, rx_off + main_off + 4, 4);
+        let msg_va = decode_adrp_add(main_adrp, main_add, load_addr + main_off);
+        let msg_file_off = rx_off + (msg_va - load_addr);
+        testing::expect(mem::equal_bytes(bytes[msg_file_off..msg_file_off + 6], "hello\n"));
+        let stored_ptr = exec_read_le(bytes, rw_off, 8);
+        testing::expect_equal<i64>(msg_va, stored_ptr);
+        let sp_adrp = exec_read_le(bytes, rx_off + 16, 4);
+        let sp_add = exec_read_le(bytes, rx_off + 20, 4);
+        let stack_top = decode_adrp_add(sp_adrp, sp_add, load_addr + 16);
+        testing::expect_equal<i64>(rw_vaddr + rw_memsz, stack_top);
+        testing::expect_equal<i64>(0, stack_top & 15);
+    }
+}
+
+test "write_elf_exec handles high-half kernel load address" {
+    region r(mem::page_backing()) {
+        let high_addr: i64 = cast<i64>(cast<u64>(0xFFFF000040080000));
+        var syms = new_sym_table(var r);
+        var obj = new_obj(var r, Format::Elf);
+        let entry = syms.intern(var r, "_kmain");
+        let msg = syms.intern(var r, "Lkz_str.0");
+        obj.enter(var r, var syms, SectionKind::Text);
+        emit_aarch64_boot_stub(var r, var obj, var syms, entry, false);
+        obj.align(var r, 4);
+        let main_off = obj.here();
+        obj.define(var r, syms, entry);
+        obj.relocate(var r, syms, msg, reloc_page21());
+        obj.word(var r, 0x90000000, "adrp");
+        obj.relocate(var r, syms, msg, reloc_pageoff12());
+        obj.word(var r, 0x91000000, "add");
+        obj.word(var r, enc_ret(), "ret");
+        obj.enter(var r, var syms, SectionKind::Cstring);
+        obj.define_object(var r, syms, msg, 3);
+        obj.bytes(var r, "hi");
+        obj.datum(var r, 0, 1);
+        var elf = string::new(var r);
+        obj.write_elf_exec(var r, var syms, high_addr, var elf);
+        testing::expect_equal<i64>(0, obj.failure.len());
+        let bytes = elf.as_bytes();
+        testing::expect_equal<i64>(high_addr, exec_read_le(bytes, 24, 8));
+        let rx_off = exec_read_le(bytes, 72, 8);
+        let main_adrp = exec_read_le(bytes, rx_off + main_off, 4);
+        let main_add = exec_read_le(bytes, rx_off + main_off + 4, 4);
+        let msg_va = decode_adrp_add(main_adrp, main_add, high_addr + main_off);
+        let msg_file_off = rx_off + (msg_va - high_addr);
+        testing::expect(mem::equal_bytes(bytes[msg_file_off..msg_file_off + 2], "hi"));
+    }
+}
+
+test "write_elf_exec rejects undefined symbols with clear diagnostic" {
+    region r(mem::page_backing()) {
+        var syms = new_sym_table(var r);
+        var obj = new_obj(var r, Format::Elf);
+        let entry = syms.intern(var r, "_main");
+        let missing = syms.intern(var r, "_kizu_print_string");
+        obj.enter(var r, var syms, SectionKind::Text);
+        emit_aarch64_boot_stub(var r, var obj, var syms, entry, false);
+        obj.align(var r, 4);
+        obj.define(var r, syms, entry);
+        obj.call(var r, syms, missing);
+        obj.word(var r, enc_ret(), "ret");
+        var elf = string::new(var r);
+        obj.write_elf_exec(var r, var syms, 0x40080000, var elf);
+        let failure = obj.failure.as_bytes();
+        testing::expect(mem::contains(failure, "undefined symbol `kizu_print_string`"));
+    }
+}
+
+test "forward_local_mem preserves volatile MMIO stores and loads" {
+    region r(mem::page_backing()) {
+        var func = new_function(var r);
+        let entry = func.add_block(var r);
+        let addr = func.new_vreg();
+        let v1 = func.new_vreg();
+        let v2 = func.new_vreg();
+        let loaded = func.new_vreg();
+        var m0 = blank(MOp::MovImm);
+        m0.rd = addr;
+        m0.imm = 0x09000000;
+        func.emit(var r, entry, m0);
+        var m1 = blank(MOp::MovImm);
+        m1.rd = v1;
+        m1.imm = 72;
+        func.emit(var r, entry, m1);
+        var m2 = blank(MOp::MovImm);
+        m2.rd = v2;
+        m2.imm = 73;
+        func.emit(var r, entry, m2);
+        var s1 = blank(MOp::Store);
+        s1.rd = v1;
+        s1.rn = addr;
+        s1.width = 8;
+        s1.volatile = true;
+        func.emit(var r, entry, s1);
+        var s2 = blank(MOp::Store);
+        s2.rd = v2;
+        s2.rn = addr;
+        s2.width = 8;
+        s2.volatile = true;
+        func.emit(var r, entry, s2);
+        var l1 = blank(MOp::Load);
+        l1.rd = loaded;
+        l1.rn = addr;
+        l1.width = 8;
+        l1.volatile = true;
+        func.emit(var r, entry, l1);
+        func.end(entry, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+        let changed = forward_local_mem(var r, var func, Arch::Arm64);
+        testing::expect(!changed);
+        if func.blocks.at(entry) |block| {
+            var stores = 0;
+            var loads = 0;
+            var index = 0;
+            while block.insts.at(index) |inst| {
+                index = index + 1;
+                if inst.op == MOp::Store and inst.volatile {
+                    stores = stores + 1;
+                }
+                if inst.op == MOp::Load and inst.volatile {
+                    loads = loads + 1;
+                }
+            }
+            testing::expect_equal<i64>(2, stores);
+            testing::expect_equal<i64>(1, loads);
+        }
+    }
+}

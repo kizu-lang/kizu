@@ -7,6 +7,7 @@ struct Range {
     kind: RangeKind,
     lo: i64,
     hi: i64,
+    excludes_zero: bool,
 }
 
 enum RangeKind {
@@ -24,6 +25,7 @@ struct ValueRanges {
     gen: i64,
     values: array::Array<Range>,
     dividends: array::Array<Range>,
+    divisors: array::Array<Range>,
     compare_gen: array::Array<i64>,
     compare_at: array::Array<i64>,
     compares: array::Array<ir::Instr>,
@@ -42,6 +44,7 @@ fn new_ranges(var mem_r: mem::Region) -> ValueRanges {
         gen: 0,
         values: array::new<Range>(var mem_r),
         dividends: array::new<Range>(var mem_r),
+        divisors: array::new<Range>(var mem_r),
         compare_gen: array::new<i64>(var mem_r),
         compare_at: array::new<i64>(var mem_r),
         compares: array::new<ir::Instr>(var mem_r),
@@ -65,7 +68,7 @@ fn fact_reads() -> i64 {
 }
 
 fn i64_min() -> i64 {
-    return 0 - 9223372036854775807 - 1;
+    return i64::MIN;
 }
 
 fn i64_max() -> i64 {
@@ -73,18 +76,19 @@ fn i64_max() -> i64 {
 }
 
 fn bottom() -> Range {
-    return Range { gen: 0, kind: RangeKind::Bottom, lo: 0, hi: 0 };
+    return Range { gen: 0, kind: RangeKind::Bottom, lo: 0, hi: 0, excludes_zero: false };
 }
 
 fn unknown() -> Range {
-    return Range { gen: 0, kind: RangeKind::Unknown, lo: 0, hi: 0 };
+    return Range { gen: 0, kind: RangeKind::Unknown, lo: 0, hi: 0, excludes_zero: false };
 }
 
 fn interval(lo: i64, hi: i64) -> Range {
-    return Range { gen: 0, kind: RangeKind::Known, lo: lo, hi: hi };
+    return Range { gen: 0, kind: RangeKind::Known, lo: lo, hi: hi, excludes_zero: lo > 0 or hi < 0 };
 }
 
-fn int_type(module: ir::Module, name: ir::Name) -> IntType {
+fn int_type(module: ir::Module, nominal: ir::Name) -> IntType {
+    let name = module.scalar_type(nominal);
     if module.names.is(name, "i64") or module.names.is(name, "isize") {
         return IntType { bits: 64, signed: true };
     }
@@ -221,14 +225,16 @@ fn join(a: Range, b: Range) -> Range {
     if b.kind == RangeKind::Bottom {
         return a;
     }
-    if a.kind == RangeKind::Unknown or b.kind == RangeKind::Unknown {
-        return unknown();
+    var joined = unknown();
+    if a.kind == RangeKind::Known and b.kind == RangeKind::Known {
+        joined = interval(min(a.lo, b.lo), max(a.hi, b.hi));
     }
-    return interval(min(a.lo, b.lo), max(a.hi, b.hi));
+    joined.excludes_zero = a.excludes_zero and b.excludes_zero;
+    return joined;
 }
 
 fn same_range(a: Range, b: Range) -> bool {
-    if a.kind != b.kind {
+    if a.kind != b.kind or a.excludes_zero != b.excludes_zero {
         return false;
     }
     if a.kind != RangeKind::Known {
@@ -267,6 +273,38 @@ fn (self: ValueRanges) dividend(result: ir::Name) -> ?Range {
 fn (self: ValueRanges) dividend_non_negative(result: ir::Name) -> bool {
     let held = self.dividend(result) orelse return false;
     return held.lo >= 0;
+}
+
+fn (self: ValueRanges) divisor_nonzero(result: ir::Name) -> bool {
+    let right = self.stored(self.divisors, result) orelse return false;
+    return right.excludes_zero;
+}
+
+fn (self: ValueRanges) division_width(result: ir::Name) -> i64 {
+    let left = self.dividend(result) orelse return 8;
+    let right = self.stored(self.divisors, result) orelse return 8;
+    if right.kind == RangeKind::Known and left.lo >= 0 and left.hi <= 4294967295 and
+        right.lo > 0 and right.hi <= 4294967295 {
+        return 4;
+    }
+    return 8;
+}
+
+fn (self: ValueRanges) division_cannot_overflow(result: ir::Name) -> bool {
+    if self.dividend(result) |left| {
+        if left.lo > i64_min() {
+            return true;
+        }
+    }
+    if self.stored(self.divisors, result) |right| {
+        return right.kind == RangeKind::Known and (right.lo >= 0 or right.hi <= -2);
+    }
+    return false;
+}
+
+fn (self: ValueRanges) shift_in_bounds(result: ir::Name, bits: i64) -> bool {
+    let held = self.dividend(result) orelse return false;
+    return held.lo >= 0 and held.hi < bits;
 }
 
 fn (self: ValueRanges) compare_of(name: ir::Name) -> ?ir::Instr {
@@ -348,7 +386,9 @@ fn widened(ty: IntType, old: Range, next: Range) -> Range {
     let all = whole(ty);
     if all.kind == RangeKind::Unknown {
         if next.hi > old.hi {
-            return unknown();
+            var result = unknown();
+            result.excludes_zero = next.excludes_zero;
+            return result;
         }
         return next;
     }
@@ -360,7 +400,9 @@ fn widened(ty: IntType, old: Range, next: Range) -> Range {
     if hi > old.hi {
         hi = all.hi;
     }
-    return interval(lo, hi);
+    var result = interval(lo, hi);
+    result.excludes_zero = next.excludes_zero;
+    return result;
 }
 
 fn (var self: ValueRanges) note_compare(var mem_r: mem::Region, name: ir::Name, instr: ir::Instr) -> void {
@@ -519,9 +561,27 @@ fn (self: ValueRanges) meet(left: i64, right: i64) -> i64 {
     return a;
 }
 
-fn (self: Selector) plain_range(value: ir::Value, ty: IntType) -> Range {
-    if self.ranges.stored(self.ranges.values, value.name) |held| {
-        return held;
+fn (self: Selector) plain_range(module: ir::Module, value: ir::Value, ty: IntType) -> Range {
+    let stored = self.ranges.stored(self.ranges.values, value.name);
+    var range = stored orelse whole(ty);
+    if module.constraint_hull(value.type_name) |hull| {
+        let lo = if range.kind == RangeKind::Known { max(range.lo, hull.lower) } else { hull.lower };
+        let hi = if range.kind == RangeKind::Known { min(range.hi, hull.upper) } else { hull.upper };
+        if lo > hi {
+            return bottom();
+        }
+        var constrained = fitted(ty, lo, hi);
+        constrained.excludes_zero = constrained.excludes_zero or range.excludes_zero;
+        range = constrained;
+    }
+    if module.constraint_of(value.type_name) |info| {
+        if info.has_interval and !info.intervals.contains(info.domain.zero_key()) {
+            range.excludes_zero = true;
+        }
+        return range;
+    }
+    if stored |_| {
+        return range;
     }
     let held = self.val(value.name);
     if held.kind == ValKind::Const {
@@ -535,7 +595,7 @@ fn (self: Selector) range_under(module: ir::Module, value: ir::Value, head: i64)
     if ty.bits == 0 {
         return unknown();
     }
-    var range = self.plain_range(value, ty);
+    var range = self.plain_range(module, value, ty);
     if range.kind == RangeKind::Bottom {
         return range;
     }
@@ -571,7 +631,7 @@ fn (self: Selector) narrowed_by(module: ir::Module, value: ir::Value, ty: IntTyp
         if relation == Relation::None or ir::same_name(other.name, value.name) {
             return range;
         }
-        return narrowed(range, relation, self.plain_range(other, ty));
+        return narrowed(range, relation, self.plain_range(module, other, ty));
     }
     return range;
 }
@@ -634,6 +694,10 @@ fn narrowed(range: Range, relation: Relation, bound: Range) -> Range {
     if bound.kind != RangeKind::Known {
         return range;
     }
+    var inherited = range;
+    if relation == Relation::NotEqual and bound.lo == 0 and bound.hi == 0 {
+        inherited.excludes_zero = true;
+    }
     var lo = range.lo;
     var hi = range.hi;
     if range.kind == RangeKind::Unknown {
@@ -678,13 +742,12 @@ fn narrowed(range: Range, relation: Relation, bound: Range) -> Range {
         },
         None => {},
     }
-    if range.kind == RangeKind::Unknown and !upper {
-        return range;
+    if (range.kind == RangeKind::Unknown and !upper) or lo > hi {
+        return inherited;
     }
-    if lo > hi {
-        return range;
-    }
-    return interval(lo, hi);
+    var result = interval(lo, hi);
+    result.excludes_zero = result.excludes_zero or inherited.excludes_zero;
+    return result;
 }
 
 fn (self: Selector) phi_range(module: ir::Module, node: ir::InstrNode, mir: i64, ty: IntType) -> Range {
@@ -738,10 +801,14 @@ fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, 
             if from.kind == RangeKind::Bottom {
                 return from;
             }
-            if from.kind != RangeKind::Known {
-                return whole(ty);
+            var range = whole(ty);
+            if from.kind == RangeKind::Known {
+                range = fitted(ty, from.lo, from.hi);
             }
-            return fitted(ty, from.lo, from.hi);
+            if from.excludes_zero and ty.bits >= int_type(module, source.type_name).bits {
+                range.excludes_zero = true;
+            }
+            return range;
         },
         Unary => {
             let source = node.args.get(0) orelse return whole(ty);
@@ -771,6 +838,9 @@ fn (var self: Selector) instr_range(var mem_r: mem::Region, module: ir::Module, 
             let divides = module.names.is(node.operand, "/") or module.names.is(node.operand, "%");
             if divides {
                 self.ranges.store(var mem_r, var self.ranges.dividends, node.result.name, left);
+                self.ranges.store(var mem_r, var self.ranges.divisors, node.result.name, right);
+            } else if module.optimized and (module.names.is(node.operand, "<<") or module.names.is(node.operand, ">>")) {
+                self.ranges.store(var mem_r, var self.ranges.dividends, node.result.name, right);
             }
             return binary_range(module, node.operand, ty, left, right);
         },
@@ -858,7 +928,7 @@ fn quotient_range(ty: IntType, left: Range, right: Range) -> Range {
                 return interval(left.lo / right.lo, left.hi / right.lo);
             }
             if right.lo >= 2 {
-                let top = ~cast<u64>(0) / cast<u64>(right.lo);
+                let top = u64::MAX / cast<u64>(right.lo);
                 return interval(0, cast<i64>(top));
             }
             return whole(ty);
@@ -927,8 +997,11 @@ fn remainder_range(ty: IntType, left: Range, right: Range) -> Range {
 
 fn shift_right_range(ty: IntType, left: Range, right: Range, constant: bool) -> Range {
     if constant and right.kind == RangeKind::Known {
+        if right.lo < 0 {
+            return interval(0, 0);
+        }
         var amount = right.lo;
-        if amount < 0 or amount > 63 {
+        if amount > 63 {
             amount = 63;
         }
         if left.kind == RangeKind::Known {

@@ -22,16 +22,20 @@ pub struct Options {
     pub output: string::String,
     pub target: stdtarget::Target,
     pub triple: string::String,
-    pub abi: string::String,
-    pub libc: string::String,
-    pub runtime: string::String,
+    pub cpu: string::String,
+    pub resolved_cpu: stdtarget::Cpu,
     pub emit: string::String,
     pub opt: bool,
     pub debug_info: bool,
+    pub test_filter: string::String,
+    pub test_filter_set: bool,
     pub libraries: array::Array<string::String>,
     pub frameworks: array::Array<string::String>,
     pub library_search: array::Array<string::String>,
     pub framework_search: array::Array<string::String>,
+    pub subsystem: string::String,
+    pub stack_size: i64,
+    pub link_objects: array::Array<string::String>,
     pub compiler: string::String,
 }
 
@@ -121,6 +125,9 @@ pub fn executable_with_key(
     with direct_runtime.as_bytes() |bytes| {
         cache.append_content_hash(var r, bytes, var digests);
     }
+    if try append_link_object_digests(io, var r, cache, options, var digests) |failed| {
+        return move failed;
+    }
     let digest_bytes = digests.as_bytes();
     let plan = try cache.get_or_build_artifact_key(
         io,
@@ -155,10 +162,34 @@ pub fn executable_with_key(
     }
 }
 
+pub fn append_link_object_digests(
+    io: Io,
+    var r: mem::Region,
+    cache: buildcache::Cache,
+    options: Options,
+    var out: string::String
+) -> Error!?diagnostic::Diagnostic {
+    var index = 0;
+    while options.link_objects.at(index) |object| {
+        index = index + 1;
+        let file = object.as_bytes();
+        if !try fs::exists(io, file) {
+            return fail_parts(var r, "native error: link object not found: ", file, "");
+        }
+        region scratch(r) {
+            let contents = try fsutil::read_file(io, var scratch, file, mem::Limit::Unlimited);
+            let contents_bytes = contents.as_bytes();
+            out.append_byte(var r, '/');
+            cache.append_content_hash(var r, contents_bytes, var out);
+        }
+    }
+    return null;
+}
+
 fn claim_build_dir(io: Io, var r: mem::Region, cache: buildcache::Cache) -> Error!string::String {
     let base = cache.dir.as_bytes();
     try fsutil::create_dir_all(io, base);
-    var temps = fsutil::temp_dirs_in(var r, base, "kizu-native");
+    var temps = fsutil::temp_dirs_in(io, var r, base, "kizu-native");
     return temps.claim_dir(var r);
 }
 
@@ -267,13 +298,14 @@ pub fn target_for(
         out = stdtarget::host();
         return null;
     }
+    let arm64 = contains_ascii_fold(triple, "aarch64") or contains_ascii_fold(triple, "arm64");
     if contains_ascii_fold(triple, "darwin") or contains_ascii_fold(triple, "macos")
         or contains_ascii_fold(triple, "-ios") {
-        out = stdtarget::Target::NativeDarwin;
+        out = stdtarget::with_native_arch(stdtarget::Target::NativeDarwin, arm64);
         return null;
     }
     if contains_ascii_fold(triple, "linux") {
-        out = stdtarget::Target::NativeLinux;
+        out = stdtarget::with_native_arch(stdtarget::Target::NativeLinux, arm64);
         return null;
     }
     let windows = contains_ascii_fold(triple, "windows");
@@ -420,12 +452,9 @@ fn append_common_identity(
     }
     let triple = options.triple.as_bytes();
     append_field(var r, var out, triple);
-    let abi = options.abi.as_bytes();
-    append_field(var r, var out, abi);
-    let libc = options.libc.as_bytes();
-    append_field(var r, var out, libc);
-    let runtime = options.runtime.as_bytes();
-    append_field(var r, var out, runtime);
+    if options.resolved_cpu != stdtarget::Cpu::Baseline {
+        append_field(var r, var out, stdtarget::cpu_name(options.resolved_cpu));
+    }
     let emit = options.emit.as_bytes();
     append_field(var r, var out, emit);
     append_field(var r, var out, optimization_mode_name(options));
@@ -436,12 +465,31 @@ fn append_common_identity(
     if options.debug_info {
         append_field(var r, var out, "-g");
     }
+    if options.subsystem.len() > 0 {
+        append_field(var r, var out, "subsystem");
+        let subsystem = options.subsystem.as_bytes();
+        append_field(var r, var out, subsystem);
+    }
+    if options.stack_size > 0 {
+        append_field(var r, var out, "stack-size");
+        region scratch(r) {
+            var size = string::new(var scratch);
+            stdfmt::append_i64(var scratch, var size, options.stack_size);
+            let size_bytes = size.as_bytes();
+            append_field(var r, var out, size_bytes);
+        }
+    }
+    if options.link_objects.len() > 0 {
+        append_field(var r, var out, "link-obj");
+        append_fields(var r, var out, options.link_objects);
+    }
     return;
 }
 
 pub fn links_only_system(options: Options) -> bool {
     return options.libraries.len() == 0 and options.frameworks.len() == 0 and
-        options.library_search.len() == 0 and options.framework_search.len() == 0;
+        options.library_search.len() == 0 and options.framework_search.len() == 0 and
+        options.link_objects.len() == 0;
 }
 
 fn executable_cache_target(
@@ -455,7 +503,7 @@ fn executable_cache_target(
         out.append_bytes(var r, "/-g");
         if options.target == stdtarget::Target::NativeWindows {
             out.append_bytes(var r, "/pdb");
-        } else if options.target == stdtarget::Target::NativeDarwin {
+        } else if stdtarget::evaluate(options.target, options.resolved_cpu, stdtarget::Predicate::IsDarwin) {
             out.append_bytes(var r, "/dwarf");
         }
     }
@@ -517,30 +565,18 @@ fn link(
     if try link_with_tools(io, var r, dir, direct_path, output, pdb_name, options, arm64, object, var command) |failed| {
         return move failed;
     }
-    return link_debug_sidecar(var r, options, output);
+    return link_debug_sidecar(io, var r, options, output, dir);
 }
 
 fn validate_options(
     var r: mem::Region,
     options: Options
 ) -> ?diagnostic::Diagnostic {
-    let libc = options.libc.as_bytes();
-    if !mem::equal_bytes(libc, "on") {
-        return fail_parts(var r, "native error: --libc ", libc, " is not implemented yet");
-    }
-    let runtime_mode = options.runtime.as_bytes();
-    if !mem::equal_bytes(runtime_mode, "hosted") {
-        return fail_parts(var r, "native error: --runtime ", runtime_mode, " is not implemented yet");
-    }
-    let emit = options.emit.as_bytes();
-    if !mem::equal_bytes(emit, "unit-obj") and !mem::equal_bytes(emit, "exe") and !mem::equal_bytes(emit, "obj") {
-        return fail_parts(var r, "native error: --emit ", emit, " is not implemented yet");
-    }
-    if options.abi.len() != 0 {
-        return fail_parts(var r, "native error: --abi is not implemented yet", "", "");
+    if validate_windows_link(var r, options) |failed| {
+        return move failed;
     }
     if options.frameworks.at(0) |framework| {
-        if options.target != stdtarget::Target::NativeDarwin {
+        if !stdtarget::evaluate(options.target, options.resolved_cpu, stdtarget::Predicate::IsDarwin) {
             region scratch(r) {
                 var message = string::from_bytes(var scratch, "native error: @link_framework(");
                 let framework_bytes = framework.as_bytes();
@@ -550,6 +586,30 @@ fn validate_options(
                 return fail_parts(var r, message_bytes, "", "");
             }
         }
+    }
+    return null;
+}
+
+pub fn validate_windows_link(var r: mem::Region, options: Options) -> ?diagnostic::Diagnostic {
+    let subsystem = options.subsystem.as_bytes();
+    if mem::len(subsystem) > 0 and !mem::equal_bytes(subsystem, "console") and !mem::equal_bytes(subsystem, "windows") {
+        return fail_parts(var r, "native error: subsystem `", subsystem, "` is not one of console, windows");
+    }
+    if options.stack_size < 0 {
+        return fail_parts(var r, "native error: stack size must be a positive byte count", "", "");
+    }
+    if options.target == stdtarget::Target::NativeWindows {
+        return null;
+    }
+    if mem::len(subsystem) > 0 {
+        return fail_parts(var r, "native error: a PE subsystem needs a Windows target (--triple x86_64-w64-windows-gnu)", "", "");
+    }
+    if options.stack_size > 0 {
+        return fail_parts(var r, "native error: a stack size needs a Windows target (--triple x86_64-w64-windows-gnu)", "", "");
+    }
+    if options.link_objects.at(0) |object| {
+        let object_bytes = object.as_bytes();
+        return fail_parts(var r, "native error: link object ", object_bytes, " needs a Windows target (--triple x86_64-w64-windows-gnu)");
     }
     return null;
 }
@@ -570,11 +630,17 @@ fn spawn_linker(
         let response_bytes = response.as_bytes();
         if command.at(0) |toolchain| {
             let linker = toolchain.as_bytes();
-            let code = if coff_flavor {
-                try process::spawn_wait8(4, linker, "-flavor", "link", response_bytes, "", "", "", "")
-            } else {
-                try process::spawn_wait8(2, linker, response_bytes, "", "", "", "", "", "")
-            };
+            let allocator = mem::region_allocator(var scratch);
+            var invocation = try process::command(allocator, linker);
+            defer invocation.deinit(allocator);
+            if coff_flavor {
+                try invocation.arg(allocator, "-flavor");
+                try invocation.arg(allocator, "link");
+            }
+            try invocation.arg(allocator, response_bytes);
+            var child = try invocation.spawn(io);
+            defer child.deinit();
+            let code = try child.wait(io);
             if code != 0 {
                 return fail_linker(var r, linker, code);
             }
@@ -627,9 +693,13 @@ fn append_quoted_word(var r: mem::Region, var out: string::String, bytes: []u8) 
         let byte = bytes[index];
         index = index + 1;
         if byte == '\'' {
-            out.append_bytes(var r, "'\''");
+            out.append_bytes(var r,
+                \\'\''
+            );
         } else if byte == '\\' {
-            out.append_bytes(var r, "\\");
+            out.append_bytes(var r,
+                \\\\
+            );
         } else {
             out.append_byte(var r, byte);
         }
@@ -876,18 +946,20 @@ fn write_metadata(
             try encoder.begin_object();
             try encoder.write_bytes_field("target", "native");
             try write_field(var encoder, "triple", options.triple);
-            try write_field(var encoder, "abi", options.abi);
-            try write_field(var encoder, "libc", options.libc);
-            try write_field(var encoder, "runtime", options.runtime);
+            if options.resolved_cpu != stdtarget::Cpu::Baseline {
+                try encoder.write_bytes_field("cpu", stdtarget::cpu_name(options.resolved_cpu));
+            }
             try write_field(var encoder, "emit", options.emit);
             let mode = optimization_mode_name(options);
             try encoder.write_bytes_field("optimization_mode", mode);
+            try encoder.write_bool_field("debug_info", options.debug_info);
             try write_field(var encoder, "output", options.output);
             try write_list_field(var encoder, "command", command);
             try write_list_field(var encoder, "libraries", options.libraries);
             try write_list_field(var encoder, "frameworks", options.frameworks);
             try write_list_field(var encoder, "library_search", options.library_search);
             try write_list_field(var encoder, "framework_search", options.framework_search);
+            try write_list_field(var encoder, "link_objects", options.link_objects);
             try encoder.end_object();
             out = encoder.finish(var scratch);
         }

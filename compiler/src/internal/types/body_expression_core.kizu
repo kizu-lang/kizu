@@ -143,6 +143,13 @@ fn (var self: Checker) check_expr_form_ok(var r: mem::Region, var tree: ast::Ast
             return self.check_binary_expr_ok(var r, var tree, scope, copied, var out);
         },
         Call(value) => {
+            var view = false;
+            if self.check_call_argument_view(var r, var tree, scope, expression, var out, var view) |problem| {
+                return self.fail(var r, move problem);
+            }
+            if view {
+                return false;
+            }
             let copied = ast::CallExpr {
                 callee: value.callee, args: value.args
             };
@@ -154,6 +161,7 @@ fn (var self: Checker) check_expr_form_ok(var r: mem::Region, var tree: ast::Ast
         },
         Cast(value) => {
             let copied = ast::CastExpr {
+                contextual: value.contextual,
                 target_type: value.target_type,
                 value: value.value,
                 keyword_span: value.keyword_span
@@ -273,12 +281,12 @@ fn (var self: Checker) check_comptime_expr(var r: mem::Region, var tree: ast::As
     if self.check_expr(var r, var tree, scope, expression.expr, var runtime_type) |problem| {
         return move problem;
     }
-    var value = ComptimeValue::Integer(0);
-    if self.eval_comptime(var r, tree, expression.expr, var value) |problem| {
+    var value = predicate_value(ComptimeValue::Integer(0));
+    if self.eval_comptime_typed(var r, tree, expression.expr, var value) |problem| {
         return move problem;
     }
-    let evaluated_type = self.comptime_value_type(var r, value);
-    if !same_type(evaluated_type, runtime_type) {
+    let evaluated_type = self.comptime_value_type(var r, value.value);
+    if !predicate_has_domain(value) and !same_type(evaluated_type, runtime_type) {
         var message = string::new(var r);
         message.append_bytes(var r, "expected ");
         self.append_checker_type(var r, var message, runtime_type);
@@ -293,6 +301,7 @@ fn (var self: Checker) check_comptime_expr(var r: mem::Region, var tree: ast::As
 fn (var self: Checker) comptime_value_type(var r: mem::Region, value: ComptimeValue) -> Type {
     return match value {
         Integer(_) => self.types.i64_type(var r),
+        Unsigned(_) => self.types.intern(var r, "u64"),
         Byte(_) => self.types.intern(var r, "u8"),
         Float(_) => self.types.intern(var r, "f64"),
         Boolean(_) => self.types.bool_type(var r),
@@ -390,6 +399,23 @@ fn (var self: Checker) check_binary_expr_ok(var r: mem::Region, var tree: ast::A
         }
         return false;
     }
+    if op == BinaryOp::Eq or op == BinaryOp::Ne {
+        let left_null = expression_is_null(tree, expression.left);
+        let right_null = expression_is_null(tree, expression.right);
+        if left_null != right_null {
+            let operand = if left_null { expression.right } else { expression.left };
+            var value = empty_type();
+            if self.check_expr_ok(var r, var tree, scope, operand, var value) {
+                return true;
+            }
+            if self.types.takes_null(value) {
+                out = self.types.bool_type(var r);
+                return false;
+            }
+            let problem = self.checker_error_at(var r, "type error", expression.operator_span, "null comparison requires an optional operand");
+            return self.fail(var r, move problem);
+        }
+    }
     var left = empty_type();
     if self.check_expr_ok(var r, var tree, scope, expression.left, var left) {
         return true;
@@ -428,6 +454,10 @@ fn (var self: Checker) check_binary_expr_ok(var r: mem::Region, var tree: ast::A
         };
         let problem = self.operator_type_mismatch(var r, operator, left, right, expression.operator_span);
         return self.fail(var r, move problem);
+    }
+    if self.is_constrained_type(left) and is_comparison(binary_op_text(op)) {
+        out = self.types.bool_type(var r);
+        return false;
     }
     if !self.types.is_numeric_fast(left) {
         let operator = if op == BinaryOp::Other {
@@ -539,16 +569,25 @@ fn (var self: Checker) check_array_literal_expr(var r: mem::Region, var tree: as
     let size = self.types.buffer_size(array_type) orelse 0;
     let elem = self.types.buffer_elem(var r, array_type) orelse array_type;
     var seen = array::new<Type>(var r);
-    if !self.is_plain_data_type(var r, tree, elem, var seen) {
+    let owner_element = self.types.takes_null(elem) and self.type_is_owner_from_current_map(elem);
+    if !owner_element and !self.is_plain_data_type(var r, tree, elem, var seen) {
         var message = string::from_bytes(var r, "an array holds copy data (numbers, bool, enums, copy structs, arrays of them), got ");
         self.append_checker_type(var r, var message, elem);
         return self.checker_message_at(var r, "type error", expression.span, move message);
     }
     if expression.elements.len() == 0 {
-        if !self.zero_fillable(var r, elem) {
+        var fillable = false;
+        if self.zero_fillable(var r, tree, elem, var fillable) |problem| {
+            return move problem;
+        }
+        if !fillable {
             var message = string::from_bytes(var r, "`");
             self.append_checker_type(var r, var message, array_type);
-            message.append_bytes(var r, "{}` fills with zero, which only numbers and bool have; list the ");
+            if self.is_constrained_type(elem) {
+                message.append_bytes(var r, "{}` fills with zero, which violates the element constraint; list the ");
+            } else {
+                message.append_bytes(var r, "{}` fills with zero, which only numbers and bool have; list the ");
+            }
             append_i64(var r, var message, size);
             message.append_bytes(var r, " elements");
             return self.checker_message_at(var r, "type error", expression.span, move message);
@@ -589,16 +628,37 @@ fn (var self: Checker) check_array_literal_expr(var r: mem::Region, var tree: as
     return null;
 }
 
-fn (var self: Checker) zero_fillable(var r: mem::Region, elem: Type) -> bool {
+fn (var self: Checker) zero_fillable(var r: mem::Region, tree: ast::Ast, elem: Type, var fillable: bool) -> ?diagnostic::Diagnostic {
+    if self.types.takes_null(elem) {
+        fillable = true;
+        return null;
+    }
+    if self.constraint_of(elem) |info| {
+        let key = info.domain.zero_key();
+        if !info.intervals.contains(key) {
+            return null;
+        }
+        let value = constraint_key_value(info.domain, key);
+        var rejected: ?ast::Text = null;
+        if self.constraint_predicate_failure(var r, tree, info, value, var rejected) |problem| {
+            return move problem;
+        }
+        if rejected |_| {
+            return null;
+        }
+        fillable = true;
+        return null;
+    }
     let text = self.types.copy_text(var r, elem);
     let bytes = text.as_bytes();
     if is_numeric_type(bytes) or self.types.is_text(elem, "bool") {
-        return true;
+        fillable = true;
+        return null;
     }
     if self.types.buffer_elem(var r, elem) |inner| {
-        return self.zero_fillable(var r, inner);
+        return self.zero_fillable(var r, tree, inner, var fillable);
     }
-    return false;
+    return null;
 }
 
 fn (var self: Checker) check_vector_literal_expr(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::VectorLiteralExpr, var out: Type) -> ?diagnostic::Diagnostic {
@@ -797,6 +857,13 @@ fn (var self: Checker) check_contextual_expr(var r: mem::Region, var tree: ast::
 }
 
 fn (var self: Checker) check_contextual_expr_ok(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::Expression, want: Type, var out: Type) -> bool {
+    var handled = false;
+    if self.check_contextual_union_constructor(var r, var tree, scope, expression, want, var handled, var out) |problem| {
+        return self.fail(var r, move problem);
+    }
+    if handled {
+        return false;
+    }
     match tree.expressions.at(expression.node) {
         Null(_) => {
             if self.types.takes_null(want) {
@@ -814,7 +881,7 @@ fn (var self: Checker) check_contextual_expr_ok(var r: mem::Region, var tree: as
             if self.types.optional_elem(var r, want) |elem| {
                 branch_want = elem;
             }
-            if self.types.is_numeric_fast(branch_want) {
+            if self.types.is_numeric_fast(branch_want) or self.is_constrained_type(branch_want) {
                 let copied = ast::IfStmt {
                     condition: value.condition,
                     consequence: value.consequence,
@@ -846,7 +913,7 @@ fn (var self: Checker) check_contextual_expr_ok(var r: mem::Region, var tree: as
             if self.types.optional_elem(var r, want) |elem| {
                 branch_want = elem;
             }
-            if self.types.is_numeric_fast(branch_want) {
+            if self.types.is_numeric_fast(branch_want) or self.is_constrained_type(branch_want) {
                 var got = empty_type();
                 if self.check_contextual_match_expr_node(var r, var tree, scope, expression, branch_want, var got) |problem| {
                     return self.fail(var r, move problem);
@@ -973,7 +1040,11 @@ fn (var self: Checker) check_array_index(var r: mem::Region, var tree: ast::Ast,
             }
         }
     }
-    out = self.types.buffer_elem(var r, array) orelse array;
+    let elem = self.types.buffer_elem(var r, array) orelse array;
+    if self.type_is_owner_from_current_map(elem) {
+        return self.checker_error_at(var r, "type error", expression.span, "a fixed array of owners can only be consumed as a whole");
+    }
+    out = elem;
     return null;
 }
 
@@ -1046,11 +1117,39 @@ fn (var self: Checker) check_cast_expr(var r: mem::Region, var tree: ast::Ast, s
         },
         Issue(issue) => return self.type_resolution_diagnostic(var r, issue),
     }
+    target = self.type_args.substitute(var r, var self.types, target);
+    if expression.contextual {
+        if self.check_contextual_expr(var r, var tree, scope, expression.value, target, var out) |problem| {
+            return move problem;
+        }
+        if !same_type(out, target) {
+            var message = string::from_bytes(var r, "const initializer expects ");
+            self.append_checker_type(var r, var message, target);
+            message.append_bytes(var r, ", got ");
+            self.append_checker_type(var r, var message, out);
+            return self.checker_message_at(var r, "type error", expression.keyword_span, move message);
+        }
+        return null;
+    }
     var source = empty_type();
     if self.check_expr(var r, var tree, scope, expression.value, var source) |problem| {
         return move problem;
     }
-    if self.checker_numeric_type(source) and
+    if self.types.optional_elem(var r, target) |elem| {
+        if same_type(source, elem) {
+            out = target;
+            return null;
+        }
+    }
+    if self.constraint_of(target) |info| {
+        var message = string::from_bytes(var r, "cannot cast to ");
+        self.append_checker_type(var r, var message, target);
+        message.append_bytes(var r, "; use ");
+        self.append_checker_type(var r, var message, target);
+        message.append_bytes(var r, if info.has_where { "::try_from" } else { "::from" });
+        return self.checker_message_at(var r, "type error", expression.keyword_span, move message);
+    }
+    if (self.checker_numeric_type(source) or self.is_constrained_type(source)) and
         self.checker_numeric_type(target) {
         out = target;
         return null;

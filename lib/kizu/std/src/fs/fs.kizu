@@ -22,7 +22,7 @@ pub struct DirEntry {
     pub is_dir: bool,
 }
 
-fn (move self: DirEntry) deinit(allocator: Allocator) -> void {
+pub fn (move self: DirEntry) deinit(allocator: Allocator) -> void {
     self.name.deinit(allocator);
     self.path.deinit(allocator);
     return;
@@ -50,9 +50,8 @@ pub fn read_file_alloc(
     return move out;
 }
 
-/// read_file_into appends a whole file to a caller buffer. The buffer is the
-/// caller's, so the allocator that grows it is named the same way every other
-/// growth is (ADR-0132); fs keeps nothing of its own.
+/// Appends the entire file to the caller's buffer, growing it with the
+/// supplied allocator.
 pub fn read_file_into_alloc(
     io: Io,
     allocator: Allocator,
@@ -123,8 +122,8 @@ pub fn remove_file(io: Io, path: []u8) -> std::fs::Error!void {
 
 /// Reads a whole file into a String allocated in Region r, enforcing limit.
 pub fn read_file(
-    var r: std::mem::Region,
     io: Io,
+    var r: std::mem::Region,
     path: []u8,
     limit: std::mem::Limit
 ) -> std::fs::Error!std::string::String {
@@ -138,8 +137,8 @@ pub fn read_file(
 
 /// Appends a whole file into out using Region r.
 pub fn read_file_into(
-    var r: std::mem::Region,
     io: Io,
+    var r: std::mem::Region,
     path: []u8,
     var out: std::string::String
 ) -> std::fs::Error!void {
@@ -152,8 +151,8 @@ pub fn read_file_into(
 
 /// Resolves symlinks and relative segments of an existing path into Region r.
 pub fn real_path(
-    var r: std::mem::Region,
     io: Io,
+    var r: std::mem::Region,
     path: []u8
 ) -> std::fs::Error!std::string::String {
     var out = std::string::new(var r);
@@ -164,9 +163,9 @@ pub fn real_path(
 
 /// Lists directory entries at path into an Array of DirEntry allocated in
 /// Region r.
-pub fn list_dir(
-    var r: std::mem::Region,
+pub fn read_dir(
     io: Io,
+    var r: std::mem::Region,
     path: []u8
 ) -> std::fs::Error!std::array::Array<std::fs::DirEntry> {
     var out = std::array::new<std::fs::DirEntry>(var r);
@@ -188,4 +187,119 @@ pub fn list_dir(
         }
     }
     return move out;
+}
+
+/// The kind reported by directory enumeration or metadata lookup.
+pub enum EntryKind {
+    File,
+    Directory,
+    Symlink,
+    Other,
+    Unknown,
+}
+
+/// A filesystem identity, stable while the file exists. IDs may be reused after deletion.
+pub struct FileId {
+    /// The filesystem device or volume identifier.
+    pub device: u64,
+    /// The inode or volume-local file identifier.
+    pub inode: u64,
+}
+
+/// Filesystem timestamps in signed Unix milliseconds, rounded down when the
+/// filesystem provides finer precision. Negative values precede the Unix epoch.
+/// Each field is null when its timestamp is unavailable.
+pub struct FileTimes {
+    /// The last data modification time.
+    pub modified: ?std::time::UnixTime,
+    /// The last access time recorded by the filesystem.
+    pub accessed: ?std::time::UnixTime,
+    /// The creation time, or null when the filesystem or target cannot report it.
+    pub created: ?std::time::UnixTime,
+}
+
+/// File kind, byte size, identity, and timestamps from one metadata lookup.
+pub struct FileMetadata {
+    /// The file kind observed by the lookup.
+    pub kind: EntryKind,
+    /// The size in bytes reported by the filesystem.
+    pub size: u64,
+    /// The identity of the object observed by the lookup.
+    pub id: FileId,
+    /// The timestamps of the same object.
+    pub times: FileTimes,
+}
+
+/// Looks up kind, size, identity, and timestamps, following symbolic links.
+pub fn file_metadata(io: Io, path: []u8) -> Error!FileMetadata {
+    var words = [64]u8{};
+    try std::internal::builtin::fs_path_metadata(io, path, 1, words.as_mut_bytes());
+    return decode_file_metadata(words.as_bytes());
+}
+
+/// Looks up kind, size, identity, and timestamps without following the final symbolic link.
+/// On Windows, reparse points are reported as Symlink.
+pub fn symlink_metadata(io: Io, path: []u8) -> Error!FileMetadata {
+    var words = [64]u8{};
+    try std::internal::builtin::fs_path_metadata(io, path, 0, words.as_mut_bytes());
+    return decode_file_metadata(words.as_bytes());
+}
+
+/// Reads FileTimes for the target, following symbolic links.
+/// On WASI, timestamps use the host's unsigned Unix clock and created is null.
+pub fn file_times(io: Io, path: []u8) -> Error!FileTimes {
+    return path_times(io, path, 1);
+}
+
+/// Reads FileTimes without following the final symbolic link.
+/// On WASI, timestamps use the host's unsigned Unix clock and created is null.
+pub fn symlink_times(io: Io, path: []u8) -> Error!FileTimes {
+    return path_times(io, path, 0);
+}
+
+fn path_times(io: Io, path: []u8, follow: i64) -> Error!FileTimes {
+    var words = [64]u8{};
+    try std::internal::builtin::fs_path_times(io, path, follow, words.as_mut_bytes());
+    return decode_file_times(words.as_bytes());
+}
+
+fn decode_entry_kind(kind: i64) -> EntryKind {
+    if kind == 1 { return EntryKind::File; }
+    if kind == 2 { return EntryKind::Directory; }
+    if kind == 3 { return EntryKind::Symlink; }
+    if kind == 4 { return EntryKind::Other; }
+    return EntryKind::Unknown;
+}
+
+fn metadata_word(bytes: []u8, word: i64) -> u64 {
+    var value: u64 = 0;
+    for 0..8 |byte| {
+        value = value | (cast<u64>(bytes[word * 8 + byte]) << cast<u64>(byte * 8));
+    }
+    return value;
+}
+
+fn decode_file_time(bytes: []u8, mask: u64, index: i64) -> ?std::time::UnixTime {
+    if (mask & (cast<u64>(1) << cast<u64>(index))) == 0 {
+        return null;
+    }
+    return std::time::unix(cast<i64>(metadata_word(bytes, 5 + index)));
+}
+
+fn decode_file_times(bytes: []u8) -> FileTimes {
+    let mask = metadata_word(bytes, 4);
+    return FileTimes {
+        modified: decode_file_time(bytes, mask, 0),
+        accessed: decode_file_time(bytes, mask, 1),
+        created: decode_file_time(bytes, mask, 2),
+    };
+}
+
+fn decode_file_metadata(bytes: []u8) -> FileMetadata {
+    return FileMetadata {
+        kind: decode_entry_kind(cast<i64>(metadata_word(bytes, 0))),
+        size: metadata_word(bytes, 1),
+        id: FileId { device: metadata_word(bytes, 2), inode: metadata_word(bytes, 3) },
+        times: decode_file_times(bytes),
+    };
 }

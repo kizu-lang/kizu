@@ -1,6 +1,7 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::staticexpr;
+import compiler::internal::stdfmt;
 import compiler::internal::stdprim;
 import compiler::internal::typ;
 import std::array;
@@ -79,12 +80,6 @@ union CheckedFieldStaticArgResult {
 }
 
 fn (var self: Checker) check_type_apply_call_expr(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::TypeApplyExpr, args: ast::ExpressionList, var out: Type) -> ?diagnostic::Diagnostic {
-    let name = qualified_name(var r, tree, expression.callee) orelse
-        return self.unsupported_type_application_error(var r, tree, expression);
-    let name_bytes = name.as_bytes();
-    if self.reject_unknown_builtin(var r, name_bytes) |problem| {
-        return move problem;
-    }
     var instantiated = string::new(var r);
     if expression.resolved {
         let retained = tree.texts.at(expression.type_arg.node);
@@ -96,10 +91,28 @@ fn (var self: Checker) check_type_apply_call_expr(var r: mem::Region, var tree: 
         instantiated.append_bytes(var r, bound);
     }
     let type_arg = instantiated.as_bytes();
-    if self.reject_optional_static_args(var r, type_arg) |problem| {
+    match tree.expressions.at(expression.callee.node) {
+        Field(field) => {
+            if !field.namespace {
+                let copied = field;
+                return self.check_method_static_args(var r, var tree, scope, copied, type_arg, args, var out);
+            }
+        },
+        _ => {},
+    }
+    let name = qualified_name(var r, tree, expression.callee) orelse
+        return self.unsupported_type_application_error(var r, tree, expression);
+    let name_bytes = name.as_bytes();
+    if self.reject_unknown_builtin(var r, name_bytes) |problem| {
         return move problem;
     }
     var handled = false;
+    if self.check_typed_union_constructor(var r, var tree, scope, expression.callee, type_arg, args, var handled, var out) |problem| {
+        return move problem;
+    }
+    if handled {
+        return null;
+    }
     if self.check_meta_apply(var r, var tree, scope, name_bytes, type_arg, args, var handled, var out) |problem| {
         return move problem;
     }
@@ -157,21 +170,6 @@ fn (self: Checker) unsupported_type_application_error(var r: mem::Region, tree: 
     message.append_bytes(var r, type_arg);
     message.append_bytes(var r, ">`");
     return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
-}
-
-fn (var self: Checker) reject_optional_static_args(var r: mem::Region, text: []u8) -> ?diagnostic::Diagnostic {
-    if split_args_optional_in(var r, text) |arguments| {
-        var index = 0;
-        while arguments.at(index) |argument| {
-            let bytes = argument.as_bytes();
-            if typ::optional_elem(bytes) |_| {
-                let subject = self.types.intern(var r, bytes);
-                return self.type_resolution_diagnostic(var r, TypeResolutionIssue::OptionalStaticArg(subject));
-            }
-            index = index + 1;
-        }
-    }
-    return null;
 }
 
 fn (var self: Checker) check_ptr_from_int(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, type_arg: []u8, span: ast::Span, args: ast::ExpressionList, var out: Type) -> ?diagnostic::Diagnostic {
@@ -310,6 +308,20 @@ fn (var self: Checker) check_generic_user_type_apply_checked(var r: mem::Region,
     }
     let facts = self.callable_facts(handle) orelse
         return self.undefined_function_error(var r, name);
+    if facts.extern_call or facts.requires_unsafe {
+        let operation = call_operation(var r, name);
+        let operation_bytes = operation.as_bytes();
+        if facts.extern_call {
+            if self.require_unsafe_capability_at(var r, UnsafeCapability::ExternCall, operation_bytes, span) |problem| {
+                return move problem;
+            }
+        }
+        if facts.requires_unsafe {
+            if self.require_unsafe_capability_at(var r, UnsafeCapability::UnsafeCall, operation_bytes, span) |problem| {
+                return move problem;
+            }
+        }
+    }
     if args.len(tree) != facts.parameter_count {
         return self.user_call_arity_error(var r, handle, name, args.len(tree));
     }
@@ -443,7 +455,7 @@ fn (var self: Checker) check_static_arg(var r: mem::Region, tree: ast::Ast, func
                     }
                     if checked.bindings.functions.put(var r, parameter_name, move target) |_| {}
                 }
-                if self.check_static_value_arg(var r, function_name, parameter_name, parameter_type, argument_bytes) |problem| {
+                if self.check_static_value_arg(var r, tree, function_name, parameter_name, parameter_type, argument_bytes) |problem| {
                     return move problem;
                 }
                 if !self.types.is_text(parameter_type, "Function") {
@@ -476,8 +488,7 @@ fn (self: Checker) static_value_of(var r: mem::Region, argument: []u8) -> ?Compt
     if mem::equal_bytes(argument, "false") {
         return ComptimeValue::Boolean(false);
     }
-    let integer = decimal_i64(argument) orelse return null;
-    return ComptimeValue::Integer(integer);
+    return constraint_integer_text(argument);
 }
 
 fn (self: Checker) copy_static_param(var r: mem::Region, function: FunctionHandle, index: i64) -> ?StaticParamCheck {
@@ -637,11 +648,21 @@ fn (self: Checker) preceding_type_arg(var r: mem::Region, function: FunctionHand
     return;
 }
 
-fn (self: Checker) check_static_value_arg(var r: mem::Region, function_name: []u8, parameter_name: []u8, parameter_type: Type, argument: []u8) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) check_static_value_arg(var r: mem::Region, tree: ast::Ast, function_name: []u8, parameter_name: []u8, parameter_type: Type, argument: []u8) -> ?diagnostic::Diagnostic {
     if self.static_values.get(argument) |forwarded| {
         if same_type(forwarded, parameter_type) {
             return null;
         }
+    }
+    if self.constraint_of(parameter_type) |info| {
+        if self.static_value_of(var r, argument) |value| {
+            if constraint_value_key(info.domain, value) |key| {
+                if info.intervals.contains(key) {
+                    return self.check_constraint_value(var r, tree, parameter_type, info, value, ast::zero_span(), "static value violates the parameter type's constraint");
+                }
+            }
+        }
+        return self.constraint_error(var r, ast::zero_span(), "static value violates the parameter type's constraint");
     }
     if self.comptime_values.get(argument) |bound| {
         if self.accepts_comptime_value(parameter_type, bound) {
@@ -782,6 +803,15 @@ fn (var self: Checker) check_instance_lengths(var r: mem::Region, handle: Functi
 fn (self: Checker) accepts_comptime_value(want: Type, bound: ComptimeValue) -> bool {
     if self.types.is_text(want, "Function") or self.types.is_text(want, "Field") {
         return false;
+    }
+    if self.constraint_of(want) |info| {
+        if constraint_value_key(info.domain, bound) |key| {
+            return info.intervals.contains(key);
+        }
+        return false;
+    }
+    if self.types.is_text(want, "usize") or self.types.is_text(want, "isize") {
+        return self.integer_literal_fits_type(bound, want);
     }
     var bound_bool = false;
     match bound {
@@ -927,7 +957,7 @@ fn (var self: Checker) check_map_type_arg_contract(var r: mem::Region, arguments
 }
 
 fn (var self: Checker) check_map_type_arg_contract_values(var r: mem::Region, key: Type, value: Type) -> ?diagnostic::Diagnostic {
-    if !self.types.is_map_key_type(key) and
+    if !self.is_map_key_type(key) and
         !self.type_is_generic_param(key) {
         return self.map_key_type_error(var r);
     }
@@ -1034,7 +1064,7 @@ fn (var self: Checker) check_generic_map_primitive_method(var r: mem::Region, va
         return null;
     }
     if mem::equal_bytes(name, "replace") {
-        return self.check_map_replace(var r, var tree, scope, key, value, args, offset, var out);
+        return self.check_map_replace(var r, var tree, scope, key, value, name, args, offset, var out);
     }
     if mem::equal_bytes(name, "remove") {
         if count != 2 {
@@ -1184,6 +1214,31 @@ fn (var self: Checker) check_builtin_type_apply(var r: mem::Region, var tree: as
         out = self.types.intern(var r, "usize");
         return null;
     }
+    if stdprim::sync_place(name) |form| {
+        handled = true;
+        if args.len(tree) != 1 {
+            return self.named_arity_error(var r, name, 1, args.len(tree));
+        }
+        var place = empty_type();
+        let argument = args.get_or_panic(tree, 0);
+        if self.check_expr(var r, var tree, scope, argument, var place) |problem| {
+            return move problem;
+        }
+        if form == stdprim::SyncPlace::Address {
+            out = self.types.intern(var r, "usize");
+        } else {
+            var text = string::new(var r);
+            text.append_bytes(var r, if form == stdprim::SyncPlace::Write { "&var " } else { "&" });
+            text.append_bytes(var r, type_arg);
+            let spelling = text.as_bytes();
+            out = self.types.intern(var r, spelling);
+        }
+        return null;
+    }
+    if stdprim::typed_thread_builtin(name) |form| {
+        handled = true;
+        return self.check_thread_builtin(var r, var tree, scope, form, type_arg, args, var out);
+    }
     if mem::equal_bytes(name, "std::internal::builtin::task_new") {
         handled = true;
         return self.check_task_new(var r, var tree, scope, type_arg, args, var out);
@@ -1300,6 +1355,9 @@ fn (var self: Checker) check_task_set_spawn(var r: mem::Region, var tree: ast::A
     }
     let stack_arg = args.get_or_panic(tree, 5);
     if self.check_core_arg(var r, var tree, scope, "std::io::spawn", 5, stdprim::ArgKind::I64, stack_arg) |problem| {
+        return move problem;
+    }
+    if self.check_failure_cleanup_visibility(var r, state_type, expression_span(tree, state_arg)) |problem| {
         return move problem;
     }
     out = self.types.intern(var r, "std::io::Error!void");
@@ -1797,7 +1855,12 @@ fn (var self: Checker) check_builtin_testing_type_apply(var r: mem::Region, var 
         message.append_bytes(var r, ">` expects 2 args");
         return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
     }
-    if !self.compares_as_one_value(expected) and !self.types.is_text(expected, "[]u8") {
+    var comparable = expected;
+    while self.types.optional_elem(var r, comparable) |elem| {
+        comparable = elem;
+    }
+    if !self.compares_as_one_value(comparable) and !self.is_constrained_type(comparable) and
+        !self.types.is_text(comparable, "[]u8") {
         var message = string::new(var r);
         message.append_bytes(var r, "`std::testing::expect_equal<");
         self.append_checker_type(var r, var message, expected);
@@ -1921,6 +1984,9 @@ fn (var self: Checker) check_box_constructor(var r: mem::Region, var tree: ast::
         self.append_checker_type(var r, var message, coerced);
         return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
     }
+    if self.check_failure_cleanup_visibility(var r, element, expression_span(tree, value_expression)) |problem| {
+        return move problem;
+    }
     let box_type = self.intern_box_type(var r, element);
     out = self.intern_declared_error_type(var r, "std::mem::Error", box_type);
     return null;
@@ -1952,6 +2018,12 @@ fn (var self: Checker) check_builtin_array_method_type_apply(var r: mem::Region,
         return self.checker_error_at(var r, "type error", ast::zero_span(), "invalid Array primitive name");
     }
     let method = name[mem::len(prefix)..mem::len(name)];
+    if mem::equal_bytes(method, "append") and args.len(tree) == 3 {
+        let item = args.get_or_panic(tree, 2);
+        if self.check_failure_cleanup_visibility(var r, element, expression_span(tree, item)) |problem| {
+            return move problem;
+        }
+    }
     return self.check_array_primitive_method(var r, var tree, scope, element, method, args, 1, var out);
 }
 
@@ -2191,7 +2263,11 @@ fn (var self: Checker) check_generic_instantiation_bound(var r: mem::Region, var
             return move problem;
         }
         let parameter_name = parameter.name.as_bytes();
-        let defined = self.scopes.define_param(var r, root, parameter_name, parameter_type, parameter.borrow, parameter.mutable, true);
+        let defined = if parameter.mode == ast::ParamMode::Move {
+            self.scopes.define_move_param(var r, root, parameter_name, parameter_type)
+        } else {
+            self.scopes.define_param(var r, root, parameter_name, parameter_type, parameter.borrow, parameter.mutable, true)
+        };
         if self.require_scope_definition(var r, parameter_name, defined) |problem| {
             return move problem;
         }
@@ -2343,6 +2419,8 @@ fn (self: Checker) instance_key(var r: mem::Region, function: FunctionHandle, su
 fn append_comptime_value_text(var r: mem::Region, var out: string::String, value: ComptimeValue) -> void {
     match value {
         Integer(integer) => return append_i64(var r, var out, integer),
+        Unsigned(integer) => return stdfmt::append_u64_in(var r, var out, integer),
+        Byte(integer) => return append_i64(var r, var out, cast<i64>(integer)),
         Boolean(flag) => {
             if flag {
                 return out.append_bytes(var r, "true");

@@ -16,13 +16,38 @@ fn version_loops_for_bounds_in_region(var r: mem::Region, var module: Module, ca
     return;
 }
 
+fn next_version_site(module: Module, function: Function) -> i64 {
+    var next = 1;
+    var index = 0;
+    while function_block_at(module, function, index) |block| {
+        index = index + 1;
+        let text = name_text(module.names, module.block_name(block));
+        let bytes = text.as_bytes();
+        if mem::starts_with(bytes, "ver") {
+            var pos = 3;
+            while pos < mem::len(bytes) and bytes[pos] >= '0' and bytes[pos] <= '9' {
+                pos = pos + 1;
+            }
+            if pos > 3 and pos < mem::len(bytes) and bytes[pos] == '.' {
+                if parse_i64(bytes[3..pos]) |site| {
+                    if site >= next {
+                        next = site + 1;
+                    }
+                }
+            }
+        }
+    }
+    return next;
+}
+
 fn version_loops_in(var r: mem::Region, var module: Module, function: Function, compare_bytes: bool) -> void {
     if function_block_count(module, function) < 4 or !has_bounds_work(module, function) {
         return;
     }
     let guard_return = compare_bytes and module.names.is(module.function_nodes.at(function.node).return_type, "void");
     var seen = map::new<i64, bool>(var r);
-    var site = 1;
+    var site = next_version_site(module, function);
+    var rerun_bce = false;
     while function_block_count(module, function) > 0 {
         var versioned = false;
         region round_r(r) {
@@ -47,7 +72,23 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
                     let copy_header = module.names.joined(var r, prefix, "", name);
                     let _ = seen.put(var r, name_id(copy_header), true);
                     loop.version(var r, var module, blocks, prefix, copy_header, compare_bytes);
+                    if loop.has_vector_panic(module, blocks) {
+                        rerun_bce = true;
+                    }
                     versioned = true;
+                    break;
+                }
+                if overflow_versionable_loop(var round_r, module, function, blocks, preds, tree, at) |loop| {
+                    var spelled = string::from_bytes(var round_r, "ver");
+                    append_i64(var round_r, var spelled, site);
+                    spelled.append_byte(var round_r, '.');
+                    let spelled_bytes = spelled.as_bytes();
+                    let prefix = module.names.intern(var r, spelled_bytes);
+                    let copy_header = module.names.joined(var r, prefix, "", name);
+                    let _ = seen.put(var r, name_id(copy_header), true);
+                    loop.version(var r, var module, blocks, prefix, copy_header, false);
+                    versioned = true;
+                    rerun_bce = true;
                     break;
                 }
                 if guard_return {
@@ -66,9 +107,14 @@ fn version_loops_in(var r: mem::Region, var module: Module, function: Function, 
             }
         }
         if !versioned {
-            return;
+            break;
         }
         site = site + 1;
+    }
+    if rerun_bce {
+        eliminate_bounds_checks_in(var r, var module, function);
+        let _ = simplify_branches_in(var r, var module, function);
+        remove_unreachable_blocks(var r, var module, function);
     }
     return;
 }
@@ -90,11 +136,24 @@ struct AffineParts {
     base_count: i64,
     const_scale: i64,
     dyn_scale: Value,
+    const_offset: i64,
     has_counter: bool,
 }
 
 struct StepInfo {
     from: Name,
+    stride: i64,
+}
+
+struct OverflowGuard {
+    start: Value,
+    limit: Value,
+    pad: i64,
+}
+
+struct InductionPhi {
+    name: Name,
+    start: Value,
     stride: i64,
 }
 
@@ -104,11 +163,15 @@ struct VersionedLoop {
     pre: i64,
     latch: i64,
     exit: Name,
+    exit_src: i64,
     side_exits: bool,
     inside: map::Map<i64, bool>,
     defined: map::Map<i64, bool>,
     defs: map::Map<i64, Instr>,
     counter: Name,
+    alt_counter: Name,
+    non_affine_counter: bool,
+    inclusive_limit: bool,
     start: Value,
     limit: Value,
     limit_constant: ?i64,
@@ -116,6 +179,7 @@ struct VersionedLoop {
     equality_stop: bool,
     checks: array::Array<BoundedCheck>,
     answered: map::Map<i64, bool>,
+    overflow_guards: array::Array<OverflowGuard>,
 }
 
 fn versionable_loop(
@@ -145,23 +209,457 @@ fn versionable_loop(
         pre: -1,
         latch: -1,
         exit: term.else_target,
+        exit_src: position,
         side_exits: false,
         inside: map::new<i64, bool>(var r),
         defined: map::new<i64, bool>(var r),
         defs: map::new<i64, Instr>(var r),
         counter: empty_name(),
+        alt_counter: empty_name(),
+        non_affine_counter: false,
+        inclusive_limit: false,
         start: empty_value(),
         limit: empty_value(),
         limit_constant: null,
         step: 1,
         equality_stop: false,
         checks: array::new<BoundedCheck>(var r),
-        answered: map::new<i64, bool>(var r)
+        answered: map::new<i64, bool>(var r),
+        overflow_guards: array::new<OverflowGuard>(var r)
     };
     if !loop.qualifies(var r, module, blocks, preds, tree, term) {
         return null;
     }
     return move loop;
+}
+
+fn overflow_versionable_loop(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree,
+    position: i64
+) -> ?VersionedLoop {
+    let header = blocks.block_at(position);
+    if position == 0 or !has_phi(module, header) {
+        return null;
+    }
+    let h_text = name_text(module.names, blocks.name_at(position));
+    if mem::starts_with(h_text.as_bytes(), "ver") {
+        return null;
+    }
+    var pre = -1;
+    var latch = -1;
+    if preds.at(position) |into| {
+        if into.len() != 2 {
+            return null;
+        }
+        var pi = 0;
+        while into.get(pi) |pred| {
+            pi = pi + 1;
+            let pred_term = module.block_terminator(blocks.block_at(pred));
+            if pred_term.op != TermOp::Jump {
+                return null;
+            }
+            if tree.dominates(position, pred) {
+                latch = pred;
+            } else {
+                pre = pred;
+            }
+        }
+    }
+    if pre < 0 or latch < 0 {
+        return null;
+    }
+    var loop = VersionedLoop {
+        function: function,
+        header: position,
+        pre: pre,
+        latch: latch,
+        exit: empty_name(),
+        exit_src: position,
+        side_exits: false,
+        inside: map::new<i64, bool>(var r),
+        defined: map::new<i64, bool>(var r),
+        defs: map::new<i64, Instr>(var r),
+        counter: empty_name(),
+        alt_counter: empty_name(),
+        non_affine_counter: false,
+        inclusive_limit: false,
+        start: empty_value(),
+        limit: empty_value(),
+        limit_constant: null,
+        step: 1,
+        equality_stop: false,
+        checks: array::new<BoundedCheck>(var r),
+        answered: map::new<i64, bool>(var r),
+        overflow_guards: array::new<OverflowGuard>(var r)
+    };
+    if !loop.collect_natural_loop(var r, module, blocks, preds, tree) or
+        !loop.check_overflow_edges(module, blocks, preds, tree) or
+        !loop.read_definitions(var r, module, blocks) or
+        !loop.find_overflow_guards(var r, module, blocks) {
+        return null;
+    }
+    if loop.side_exits and !loop.exports_only_on_edges(module, blocks) {
+        return null;
+    }
+    return move loop;
+}
+
+fn (var self: VersionedLoop) collect_natural_loop(
+    var r: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree
+) -> bool {
+    let header_name = blocks.name_at(self.header);
+    let _ = self.inside.put(var r, name_id(header_name), true);
+    var count = block_instr_count(module, blocks.block_at(self.header));
+    region scratch(r) {
+        var stack = array::new<i64>(var scratch);
+        if self.latch != self.header {
+            stack.push(var scratch, self.latch);
+        }
+        while stack.pop() |at| {
+            let bname = blocks.name_at(at);
+            if self.is_inside(bname) {
+                continue;
+            }
+            if !tree.dominates(self.header, at) {
+                return false;
+            }
+            let _ = self.inside.put(var r, name_id(bname), true);
+            count = count + block_instr_count(module, blocks.block_at(at));
+            if count > version_limit() * 2 {
+                return false;
+            }
+            if preds.at(at) |into| {
+                var pi = 0;
+                while into.get(pi) |pred| {
+                    pi = pi + 1;
+                    if !self.is_inside(blocks.name_at(pred)) {
+                        stack.push(var scratch, pred);
+                    }
+                }
+            }
+        }
+    }
+    var grew = true;
+    while grew {
+        grew = false;
+        var pos = 0;
+        while pos < blocks.len() {
+            let at = pos;
+            pos = pos + 1;
+            let bname = blocks.name_at(at);
+            if self.is_inside(bname) {
+                continue;
+            }
+            let block = blocks.block_at(at);
+            let term = module.block_terminator(block);
+            if term.op != TermOp::Jump or same_name(term.target, header_name) or block_instr_count(module, block) > 4 {
+                continue;
+            }
+            var bridge_ok = true;
+            var bi = 0;
+            while block_instr_at(module, block, bi) |binstr| {
+                bi = bi + 1;
+                let bop = module.instr_op(binstr);
+                if bop != Op::Const and bop != Op::Id and bop != Op::Phi {
+                    bridge_ok = false;
+                    break;
+                }
+            }
+            if !bridge_ok {
+                continue;
+            }
+            var all_inside = false;
+            if preds.at(at) |into| {
+                if into.len() > 0 {
+                    all_inside = true;
+                    var pi = 0;
+                    while into.get(pi) |pred| {
+                        pi = pi + 1;
+                        if !self.is_inside(blocks.name_at(pred)) {
+                            all_inside = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if all_inside and tree.dominates(self.header, at) {
+                let _ = self.inside.put(var r, name_id(bname), true);
+                grew = true;
+            }
+        }
+    }
+    return count <= version_limit() * 2;
+}
+
+fn (var self: VersionedLoop) check_overflow_edges(
+    module: Module,
+    blocks: BlockIndex,
+    preds: array::Array<array::Array<i64>>,
+    tree: DominatorTree
+) -> bool {
+    let header_name = blocks.name_at(self.header);
+    var exit_src = -1;
+    var exit_dst = empty_name();
+    var exit_count = 0;
+    var multiple_dsts = false;
+    var pos = 0;
+    while pos < blocks.len() {
+        let at = pos;
+        pos = pos + 1;
+        let bname = blocks.name_at(at);
+        if !self.is_inside(bname) {
+            continue;
+        }
+        if at != self.header {
+            if preds.at(at) |into| {
+                var pi = 0;
+                while into.get(pi) |pred| {
+                    pi = pi + 1;
+                    if !self.is_inside(blocks.name_at(pred)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        let term = module.block_terminator(blocks.block_at(at));
+        var succ = 0;
+        while term.successor(succ) |target| {
+            succ = succ + 1;
+            if same_name(target, header_name) {
+                if at != self.latch {
+                    return false;
+                }
+                continue;
+            }
+            if self.is_inside(target) {
+                if blocks.position_of(target) |tpos| {
+                    if tree.dominates(tpos, at) {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            exit_count = exit_count + 1;
+            if exit_count == 1 {
+                exit_src = at;
+                exit_dst = target;
+            } else if !same_name(target, exit_dst) {
+                multiple_dsts = true;
+            }
+        }
+    }
+    if exit_count == 0 {
+        return false;
+    }
+    if !multiple_dsts {
+        if blocks.position_of(exit_dst) |dst_pos| {
+            var all_from_inside = false;
+            if preds.at(dst_pos) |into| {
+                if into.len() > 0 {
+                    all_from_inside = true;
+                    var pi = 0;
+                    while into.get(pi) |pred| {
+                        pi = pi + 1;
+                        if !self.is_inside(blocks.name_at(pred)) {
+                            all_from_inside = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if all_from_inside {
+                self.exit = exit_dst;
+                self.exit_src = exit_src;
+                self.side_exits = false;
+                return true;
+            }
+        }
+    }
+    self.side_exits = true;
+    return true;
+}
+
+fn (var self: VersionedLoop) add_overflow_guard(var r: mem::Region, start: Value, limit: Value, pad: i64) -> void {
+    var i = 0;
+    while self.overflow_guards.at_mut(i) |existing| {
+        i = i + 1;
+        if same_name(existing.start.name, start.name) and same_name(existing.limit.name, limit.name) {
+            if pad > existing.pad {
+                existing.pad = pad;
+            }
+            return;
+        }
+    }
+    if self.overflow_guards.len() < 4 {
+        self.overflow_guards.push(var r, OverflowGuard { start: start, limit: limit, pad: pad });
+    }
+    return;
+}
+
+fn (self: VersionedLoop) has_vector_panic(module: Module, blocks: BlockIndex) -> bool {
+    var has_panic = false;
+    var has_vec = false;
+    var pos = 0;
+    while pos < blocks.len() {
+        let block = blocks.block_at(pos);
+        let inside = self.is_inside(blocks.name_at(pos));
+        pos = pos + 1;
+        if !inside {
+            continue;
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let op = module.instr_op(instr);
+            if op == Op::PanicFail {
+                has_panic = true;
+            } else if op == Op::VectorLoad or op == Op::VectorStore {
+                has_vec = true;
+            }
+            if has_panic and has_vec {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn (self: VersionedLoop) limit_already_has_headroom(module: Module, limit: Value) -> bool {
+    if constant_value(module, limit, self.defs) |_| {
+        return true;
+    }
+    if self.defs.get(name_id(limit.name)) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::SliceLen and node.args.len() == 1 {
+            let elem_size = slice_elem_size(module, node.args.get_or_panic(0).type_name);
+            if elem_size >= 2 {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn (var self: VersionedLoop) find_overflow_guards(var r: mem::Region, module: Module, blocks: BlockIndex) -> bool {
+    var has_cond_fail = false;
+    var has_panic_fail = false;
+    var has_vector_mem = false;
+    var pos = 0;
+    while pos < blocks.len() {
+        let block = blocks.block_at(pos);
+        let inside = self.is_inside(blocks.name_at(pos));
+        pos = pos + 1;
+        if !inside {
+            continue;
+        }
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let op = module.instr_op(instr);
+            if op == Op::CondFail {
+                has_cond_fail = true;
+            } else if op == Op::PanicFail {
+                has_panic_fail = true;
+            } else if op == Op::VectorLoad or op == Op::VectorStore {
+                has_vector_mem = true;
+            }
+        }
+    }
+    if !has_cond_fail and !(has_panic_fail and has_vector_mem) {
+        return false;
+    }
+    let pre_name = blocks.name_at(self.pre);
+    let latch_name = blocks.name_at(self.latch);
+    region scratch(r) {
+        var phis = array::new<InductionPhi>(var scratch);
+        let header = blocks.block_at(self.header);
+        var ii = 0;
+        while block_instr_at(module, header, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op != Op::Phi or !module.names.is(node.result.type_name, "i64") or node.incoming.len() != 2 {
+                continue;
+            }
+            let pair = self.phi_edge_values(module, instr, pre_name, latch_name) orelse continue;
+            let info = step_stride(module, self.defs, pair.latch) orelse continue;
+            if !same_name(info.from, node.result.name) or info.stride < 1 or info.stride > 1048576 {
+                continue;
+            }
+            if phis.len() < 8 {
+                phis.push(var scratch, InductionPhi {
+                    name: node.result.name, start: pair.pre, stride: info.stride
+                });
+            }
+        }
+        if phis.len() == 0 {
+            return false;
+        }
+        pos = 0;
+        while pos < blocks.len() {
+            let block = blocks.block_at(pos);
+            let inside = self.is_inside(blocks.name_at(pos));
+            pos = pos + 1;
+            if !inside {
+                continue;
+            }
+            var bi = 0;
+            while block_instr_at(module, block, bi) |instr| {
+                bi = bi + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op != Op::Binary or node.args.len() != 2 {
+                    continue;
+                }
+                let lhs = node.args.get_or_panic(0);
+                let rhs = node.args.get_or_panic(1);
+                if !module.names.is(lhs.type_name, "i64") {
+                    continue;
+                }
+                let ord = ordering_of(module, node.op, node.operand);
+                if ord == Ordering::None {
+                    continue;
+                }
+                var low = lhs;
+                var high = rhs;
+                if ord == Ordering::Greater or ord == Ordering::GreaterEqual {
+                    low = rhs;
+                    high = lhs;
+                }
+                if !self.invariant(module, high) or self.limit_already_has_headroom(module, high) {
+                    continue;
+                }
+                if positive_constant_offset(module, self.defs, low) |sum| {
+                    if sum.offset >= 1 and sum.offset <= 1048576 {
+                        var pi = 0;
+                        while phis.get(pi) |phi| {
+                            pi = pi + 1;
+                            if same_name(sum.base.name, phi.name) {
+                                let pad = if sum.offset >= phi.stride { sum.offset } else { sum.offset + phi.stride };
+                                self.add_overflow_guard(var r, phi.start, high, pad);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                var pi = 0;
+                while phis.get(pi) |phi| {
+                    pi = pi + 1;
+                    if same_name(low.name, phi.name) and phi.stride > 1 {
+                        self.add_overflow_guard(var r, phi.start, high, phi.stride);
+                    }
+                }
+            }
+        }
+    }
+    return self.overflow_guards.len() > 0;
 }
 
 fn (var self: VersionedLoop) qualifies(
@@ -183,7 +681,8 @@ fn (var self: VersionedLoop) qualifies(
     self.exit = arms.else_target;
     let body = self.split_entries(module, blocks, preds, tree, arms) orelse return false;
     if !self.collect_blocks(var r, module, blocks, tree, body) or !self.check_edges(module, blocks, tree) or
-        !self.read_definitions(var r, module, blocks) or !self.find_counter(module, blocks) {
+        !self.read_definitions(var r, module, blocks) or
+        (!self.find_counter(module, blocks) and !self.find_narrowing_counter(module, blocks) and !self.find_halving_counter(module, blocks)) {
         return false;
     }
     self.find_checks(var r, module, blocks);
@@ -503,6 +1002,221 @@ fn (var self: VersionedLoop) find_counter(module: Module, blocks: BlockIndex) ->
     return !is_empty(self.start.name) and !self.defines(self.start.name);
 }
 
+struct StepPair {
+    pre: Value,
+    latch: Value,
+}
+
+fn (self: VersionedLoop) phi_edge_values(module: Module, phi: Instr, pre: Name, latch: Name) -> ?StepPair {
+    let node = module.instrs.at(phi.node);
+    if node.op != Op::Phi or node.incoming.len() != 2 {
+        return null;
+    }
+    var pre_val = empty_value();
+    var latch_val = empty_value();
+    var i = 0;
+    while node.incoming.get(i) |inc| {
+        i = i + 1;
+        if same_name(inc.block, pre) {
+            pre_val = inc.value;
+        } else if same_name(inc.block, latch) {
+            latch_val = inc.value;
+        } else {
+            return null;
+        }
+    }
+    if is_empty(pre_val.name) or is_empty(latch_val.name) or self.defines(pre_val.name) {
+        return null;
+    }
+    return StepPair { pre: pre_val, latch: latch_val };
+}
+
+fn (self: VersionedLoop) value_in_narrowing_set(module: Module, val: Value, self_name: Name, mid_name: Name, allow_mid_plus1: bool, depth: i64) -> bool {
+    if depth > 3 {
+        return false;
+    }
+    if same_name(val.name, self_name) or same_name(val.name, mid_name) {
+        return true;
+    }
+    let instr = self.defs.get(name_id(val.name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return self.value_in_narrowing_set(module, node.args.get_or_panic(0), self_name, mid_name, allow_mid_plus1, depth + 1);
+    }
+    if allow_mid_plus1 and node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "+") {
+        let a = node.args.get_or_panic(0);
+        let b = node.args.get_or_panic(1);
+        if same_name(a.name, mid_name) {
+            if constant_value(module, b, self.defs) |c| {
+                return c == 1;
+            }
+        }
+        if same_name(b.name, mid_name) {
+            if constant_value(module, a, self.defs) |c| {
+                return c == 1;
+            }
+        }
+    }
+    if node.op == Op::Phi and node.incoming.len() >= 1 {
+        var i = 0;
+        while node.incoming.get(i) |inc| {
+            i = i + 1;
+            if !self.value_in_narrowing_set(module, inc.value, self_name, mid_name, allow_mid_plus1, depth + 1) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn (var self: VersionedLoop) find_narrowing_counter(module: Module, blocks: BlockIndex) -> bool {
+    let header_term = module.block_terminator(blocks.block_at(self.header));
+    let cond = self.defs.get(name_id(header_term.cond.name)) orelse return false;
+    let cond_node = module.instrs.at(cond.node);
+    if cond_node.op != Op::Binary or !module.names.is(cond_node.operand, "<") or cond_node.args.len() != 2 {
+        return false;
+    }
+    let lo_val = cond_node.args.get_or_panic(0);
+    let hi_val = cond_node.args.get_or_panic(1);
+    if !module.names.is(lo_val.type_name, "i64") or !module.names.is(hi_val.type_name, "i64") {
+        return false;
+    }
+    let lo_instr = self.defs.get(name_id(lo_val.name)) orelse return false;
+    let hi_instr = self.defs.get(name_id(hi_val.name)) orelse return false;
+    let pre = blocks.name_at(self.pre);
+    let latch = blocks.name_at(self.latch);
+    let lo_pair = self.phi_edge_values(module, lo_instr, pre, latch) orelse return false;
+    let hi_pair = self.phi_edge_values(module, hi_instr, pre, latch) orelse return false;
+    var mid_name = empty_name();
+    var pos = 0;
+    while pos < blocks.len() {
+        let at = pos;
+        pos = pos + 1;
+        if !self.is_inside(blocks.name_at(at)) {
+            continue;
+        }
+        var ii = 0;
+        while block_instr_at(module, blocks.block_at(at), ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op != Op::Binary or !module.names.is(node.operand, "+") or node.args.len() != 2 or !module.names.is(node.result.type_name, "i64") {
+                continue;
+            }
+            for 0..2 |side| {
+                let base_v = if side == 0 { node.args.get_or_panic(0) } else { node.args.get_or_panic(1) };
+                let off_v = if side == 0 { node.args.get_or_panic(1) } else { node.args.get_or_panic(0) };
+                if !same_name(base_v.name, lo_val.name) {
+                    continue;
+                }
+                let off_instr = self.defs.get(name_id(off_v.name)) orelse continue;
+                let off_node = module.instrs.at(off_instr.node);
+                if off_node.op != Op::Binary or !module.names.is(off_node.operand, ">>") or off_node.args.len() != 2 {
+                    continue;
+                }
+                let shift = constant_value(module, off_node.args.get_or_panic(1), self.defs) orelse continue;
+                if shift < 1 or shift >= 63 {
+                    continue;
+                }
+                let diff_instr = self.defs.get(name_id(off_node.args.get_or_panic(0).name)) orelse continue;
+                let diff_node = module.instrs.at(diff_instr.node);
+                if diff_node.op == Op::Binary and module.names.is(diff_node.operand, "-") and diff_node.args.len() == 2 and
+                    same_name(diff_node.args.get_or_panic(0).name, hi_val.name) and
+                    same_name(diff_node.args.get_or_panic(1).name, lo_val.name) {
+                    mid_name = node.result.name;
+                    break;
+                }
+            }
+            if !is_empty(mid_name) {
+                break;
+            }
+        }
+        if !is_empty(mid_name) {
+            break;
+        }
+    }
+    if is_empty(mid_name) {
+        return false;
+    }
+    if !self.value_in_narrowing_set(module, lo_pair.latch, lo_val.name, mid_name, true, 0) or
+        !self.value_in_narrowing_set(module, hi_pair.latch, hi_val.name, mid_name, false, 0) {
+        return false;
+    }
+    self.counter = mid_name;
+    self.alt_counter = empty_name();
+    self.non_affine_counter = true;
+    self.inclusive_limit = false;
+    self.start = lo_pair.pre;
+    self.limit = hi_pair.pre;
+    self.step = 1;
+    self.equality_stop = false;
+    return true;
+}
+
+fn (var self: VersionedLoop) find_halving_counter(module: Module, blocks: BlockIndex) -> bool {
+    let header_term = module.block_terminator(blocks.block_at(self.header));
+    let cond = self.defs.get(name_id(header_term.cond.name)) orelse return false;
+    let cond_node = module.instrs.at(cond.node);
+    if cond_node.op != Op::Binary or cond_node.args.len() != 2 {
+        return false;
+    }
+    var idx_val = empty_value();
+    if module.names.is(cond_node.operand, ">") {
+        if constant_value(module, cond_node.args.get_or_panic(1), self.defs) |z| {
+            if z == 0 {
+                idx_val = cond_node.args.get_or_panic(0);
+            }
+        }
+    } else if module.names.is(cond_node.operand, "<") {
+        if constant_value(module, cond_node.args.get_or_panic(0), self.defs) |z| {
+            if z == 0 {
+                idx_val = cond_node.args.get_or_panic(1);
+            }
+        }
+    }
+    if is_empty(idx_val.name) or !module.names.is(idx_val.type_name, "i64") {
+        return false;
+    }
+    let idx_instr = self.defs.get(name_id(idx_val.name)) orelse return false;
+    let pre = blocks.name_at(self.pre);
+    let latch = blocks.name_at(self.latch);
+    let pair = self.phi_edge_values(module, idx_instr, pre, latch) orelse return false;
+    let p_instr = self.defs.get(name_id(pair.latch.name)) orelse return false;
+    let p_node = module.instrs.at(p_instr.node);
+    if p_node.op != Op::Binary or !module.names.is(p_node.operand, ">>") or p_node.args.len() != 2 {
+        return false;
+    }
+    let shift = constant_value(module, p_node.args.get_or_panic(1), self.defs) orelse return false;
+    if shift < 1 or shift >= 63 {
+        return false;
+    }
+    let shifted_arg = p_node.args.get_or_panic(0);
+    var ok = same_name(shifted_arg.name, idx_val.name);
+    if !ok {
+        if self.defs.get(name_id(shifted_arg.name)) |sub_instr| {
+            let sub_node = module.instrs.at(sub_instr.node);
+            if sub_node.op == Op::Binary and module.names.is(sub_node.operand, "-") and sub_node.args.len() == 2 and
+                same_name(sub_node.args.get_or_panic(0).name, idx_val.name) {
+                if constant_value(module, sub_node.args.get_or_panic(1), self.defs) |c| {
+                    ok = c == 1;
+                }
+            }
+        }
+    }
+    if !ok {
+        return false;
+    }
+    self.counter = idx_val.name;
+    self.alt_counter = pair.latch.name;
+    self.non_affine_counter = true;
+    self.inclusive_limit = true;
+    self.start = pair.pre;
+    self.limit = pair.pre;
+    self.step = 1;
+    self.equality_stop = false;
+    return true;
+}
+
 fn (self: VersionedLoop) invariant(module: Module, value: Value) -> bool {
     if !self.defines(value.name) {
         return true;
@@ -555,7 +1269,7 @@ fn (self: VersionedLoop) collect_affine(module: Module, value: Value, depth: i64
     if depth > 8 or !module.names.is(value.type_name, "i64") {
         return false;
     }
-    if same_name(value.name, self.counter) {
+    if same_name(value.name, self.counter) or (!is_empty(self.alt_counter) and same_name(value.name, self.alt_counter)) {
         if out.has_counter {
             return false;
         }
@@ -564,9 +1278,16 @@ fn (self: VersionedLoop) collect_affine(module: Module, value: Value, depth: i64
         out.dyn_scale = empty_value();
         return true;
     }
+    if self.non_affine_counter {
+        return false;
+    }
     if self.invariant(module, value) {
-        if constant_value(module, value, self.defs) |zero| {
-            if zero == 0 {
+        if constant_value(module, value, self.defs) |offset| {
+            if offset == 0 {
+                return true;
+            }
+            if offset > 0 and offset <= 1048576 and out.const_offset <= 1048576 - offset {
+                out.const_offset = out.const_offset + offset;
                 return true;
             }
         }
@@ -626,6 +1347,7 @@ fn (self: VersionedLoop) parse_affine(module: Module, index: Value) -> ?AffinePa
         base_count: 0,
         const_scale: 0,
         dyn_scale: empty_value(),
+        const_offset: 0,
         has_counter: false
     };
     if !self.collect_affine(module, index, 0, var parts) or !parts.has_counter {
@@ -642,6 +1364,10 @@ fn check_from_affine(
     span: i64,
     view: bool
 ) -> BoundedCheck {
+    var total_span = span;
+    if affine.const_offset > 0 and total_span <= 9223372036854775807 - affine.const_offset {
+        total_span = total_span + affine.const_offset;
+    }
     return BoundedCheck {
         container: container,
         const_len: const_len,
@@ -650,7 +1376,7 @@ fn check_from_affine(
         base_count: affine.base_count,
         const_scale: affine.const_scale,
         dyn_scale: affine.dyn_scale,
-        span: span,
+        span: total_span,
         view: view
     };
 }
@@ -688,6 +1414,44 @@ fn (var self: VersionedLoop) add_check(var r: mem::Region, check: BoundedCheck, 
     return;
 }
 
+fn bounded_nonneg_span(module: Module, defs: map::Map<i64, Instr>, index: Value) -> ?i64 {
+    let instr = defs.get(name_id(index.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Cast and node.args.len() == 1 {
+        let src = node.args.get_or_panic(0);
+        if module.names.is(src.type_name, "u8") {
+            return 256;
+        }
+        if module.names.is(src.type_name, "u16") {
+            return 65536;
+        }
+    }
+    if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.operand, "&") {
+        if constant_value(module, node.args.get_or_panic(1), defs) |mask| {
+            if mask >= 0 and mask <= 65535 {
+                return mask + 1;
+            }
+        }
+        if constant_value(module, node.args.get_or_panic(0), defs) |mask| {
+            if mask >= 0 and mask <= 65535 {
+                return mask + 1;
+            }
+        }
+    }
+    return null;
+}
+
+fn zero_affine() -> AffineParts {
+    return AffineParts {
+        bases: empty_bases(),
+        base_count: 0,
+        const_scale: 0,
+        dyn_scale: empty_value(),
+        const_offset: 0,
+        has_counter: false
+    };
+}
+
 fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blocks: BlockIndex) -> void {
     var position = 0;
     while position < blocks.len() {
@@ -711,6 +1475,9 @@ fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blo
                 if self.parse_affine(module, index) |affine| {
                     let check = check_from_affine(container, 0, false, affine, 1, false);
                     self.add_check(var r, check, key);
+                } else if bounded_nonneg_span(module, self.defs, index) |span| {
+                    let check = check_from_affine(container, 0, false, zero_affine(), span, false);
+                    self.add_check(var r, check, key);
                 }
                 continue;
             }
@@ -719,11 +1486,9 @@ fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blo
             }
         }
     }
-    if self.checks.len() != 0 {
-        let start = constant_value(module, self.start, self.defs) orelse return;
-        if start > 0 {
-            self.find_covered_offset_checks(var r, module, blocks, start);
-        }
+    let start = constant_value(module, self.start, self.defs) orelse return;
+    if !self.non_affine_counter and start > 0 {
+        self.find_covered_offset_checks(var r, module, blocks, start);
     }
     return;
 }
@@ -731,13 +1496,6 @@ fn (var self: VersionedLoop) find_checks(var r: mem::Region, module: Module, blo
 fn (var self: VersionedLoop) find_covered_offset_checks(
     var r: mem::Region, module: Module, blocks: BlockIndex, start: i64
 ) -> void {
-    let counter = AffineParts {
-        bases: empty_bases(),
-        base_count: 0,
-        const_scale: 1,
-        dyn_scale: empty_value(),
-        has_counter: true
-    };
     var position = 0;
     while position < blocks.len() {
         let at = position;
@@ -763,23 +1521,23 @@ fn (var self: VersionedLoop) find_covered_offset_checks(
             let length = unsigned_of(module, self.defs, test.args.get_or_panic(1)) orelse continue;
             let index_def = self.defs.get(name_id(offset_index.name)) orelse continue;
             let expression = module.instrs.at(index_def.node);
-            if expression.op != Op::Binary or expression.args.len() != 2 or !module.names.is(expression.operand, "-") or
-                !same_name(expression.args.get_or_panic(0).name, self.counter) {
+            if expression.op != Op::Binary or expression.args.len() != 2 or !module.names.is(expression.operand, "-") {
                 continue;
             }
             let distance = constant_value(module, expression.args.get_or_panic(1), self.defs) orelse continue;
-            if distance <= 0 or distance > start {
+            if distance <= 0 {
                 continue;
             }
-            let needed = self.length_check(module, counter, length, 1) orelse continue;
-            var check_index = 0;
-            while self.checks.get(check_index) |check| {
-                check_index = check_index + 1;
-                if same_check_key(check, needed) {
-                    let _ = self.answered.put(var r, key, true);
-                    break;
-                }
+            let affine = self.parse_affine(module, expression.args.get_or_panic(0)) orelse continue;
+            if affine.const_scale < 1 or !is_empty(affine.dyn_scale.name) {
+                continue;
             }
+            let need_start = (distance - 1) / affine.const_scale + 1;
+            if need_start > start {
+                continue;
+            }
+            let needed = self.length_check(module, affine, length, 1) orelse continue;
+            self.add_check(var r, needed, key);
         }
     }
     return;
@@ -891,8 +1649,11 @@ fn (var self: VersionedLoop) find_view_check(var r: mem::Region, module: Module,
     if module.names.is(cond_node.operand, ">=") {
         if unsigned_of(module, self.defs, left) |index| {
             if unsigned_of(module, self.defs, right) |length| {
-                let affine = self.parse_affine(module, index) orelse return;
-                self.add_length_check(var r, module, affine, length, 1, key);
+                if self.parse_affine(module, index) |affine| {
+                    self.add_length_check(var r, module, affine, length, 1, key);
+                } else if bounded_nonneg_span(module, self.defs, index) |span| {
+                    self.add_length_check(var r, module, zero_affine(), length, span, key);
+                }
                 return;
             }
         }
@@ -1018,50 +1779,74 @@ fn (self: VersionedLoop) version(
         prefix: prefix, hoisted: map::new<i64, Value>(var r), shifted: map::new<i64, Value>(var r), next: 0
     };
     var checks = array::new<Block>(var r);
-    w.write_checks(var r, var module, self, header_name, copy_header, var checks);
+    var fast_pre: ?Block = null;
+    if self.overflow_guards.len() > 0 {
+        let pre_tag = module.names.intern(var r, "pre");
+        let pre_block_name = module.names.joined(var r, prefix, "", pre_tag);
+        let pre_block = new_detached_block(var r, var module, pre_block_name);
+        module.set_terminator(pre_block, jump_terminator(copy_header));
+        fast_pre = pre_block;
+        w.write_overflow_checks(var r, var module, self, header_name, pre_block_name, var checks);
+    } else {
+        w.write_checks(var r, var module, self, header_name, copy_header, var checks);
+    }
     var pre_term = module.block_terminator(pre);
     pre_term.target = module.block_name(checks.get_or_panic(0));
     module.set_terminator(pre, pre_term);
     var copies = array::new<Block>(var r);
     var entry = module.block_name(checks.get_or_panic(checks.len() - 1));
-    if self.side_exits {
-        if w.prepare_shifted_views(var r, var module, self, blocks, checks, copy_header) |fast| {
-            copies.push(var r, fast);
-            entry = module.block_name(fast);
+    if self.overflow_guards.len() > 0 {
+        if fast_pre |pre_block| {
+            copies.push(var r, pre_block);
+            entry = module.block_name(pre_block);
         }
-    }
-    if self.fixed_version_extent(module, blocks) |extent| {
-        var compared = false;
-        if compare_bytes and extent >= 2 and w.shifted.len() > 0 {
-            if self.byte_comparison(module, blocks, w.shifted) |comparison| {
-                let fast = copies.get_or_panic(0);
-                w.compare_fixed_bytes(var r, var module, self, blocks, fast, comparison, extent, var copies);
-                compared = true;
+        w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
+        self.redirect_header_phis(var r, var module, header, pre_name, checks);
+        if self.side_exits {
+            self.extend_side_exit_phis(var r, var module, blocks, w, true);
+        } else {
+            self.join_exit(var r, var module, blocks, w, copy_header);
+        }
+    } else {
+        if self.side_exits {
+            if w.prepare_shifted_views(var r, var module, self, blocks, checks, copy_header) |fast| {
+                copies.push(var r, fast);
+                entry = module.block_name(fast);
             }
         }
-        if !compared {
-            let constants = checks.get_or_panic(checks.len() - 1);
-            w.copy_fixed_loop(var r, var module, self, blocks, constants, entry, pre_name, extent, var copies);
-        }
-        self.redirect_header_phis(var r, var module, header, pre_name, checks);
-    } else {
-        if self.constant_slice_fill(module, blocks) |fill| {
-            w.emit_slice_fill(var r, var module, self, copy_header, fill, var copies);
+        if self.fixed_version_extent(module, blocks) |extent| {
+            var compared = false;
+            if compare_bytes and extent >= 2 and w.shifted.len() > 0 {
+                if self.byte_comparison(module, blocks, w.shifted) |comparison| {
+                    let fast = copies.get_or_panic(0);
+                    w.compare_fixed_bytes(var r, var module, self, blocks, fast, comparison, extent, var copies);
+                    compared = true;
+                }
+            }
+            if !compared {
+                let constants = checks.get_or_panic(checks.len() - 1);
+                w.copy_fixed_loop(var r, var module, self, blocks, constants, entry, pre_name, extent, var copies);
+            }
             self.redirect_header_phis(var r, var module, header, pre_name, checks);
         } else {
-            w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
-            self.redirect_header_phis(var r, var module, header, pre_name, checks);
-            if self.side_exits {
-                self.extend_side_exit_phis(var r, var module, blocks, w, true);
-                if compare_bytes and w.shifted.len() == 2 {
-                    if self.byte_comparison(module, blocks, w.shifted) |comparison| {
-                        let fast = copies.get_or_panic(0);
-                        let wide = w.compare_short_bytes(var r, var module, self, blocks, fast, copy_header, comparison);
-                        copies.push(var r, wide);
-                    }
-                }
+            if self.constant_slice_fill(module, blocks) |fill| {
+                w.emit_slice_fill(var r, var module, self, copy_header, fill, var copies);
+                self.redirect_header_phis(var r, var module, header, pre_name, checks);
             } else {
-                self.join_exit(var r, var module, blocks, w, copy_header);
+                w.copy_loop(var r, var module, self, blocks, entry, pre_name, var copies);
+                self.redirect_header_phis(var r, var module, header, pre_name, checks);
+                if self.side_exits {
+                    self.extend_side_exit_phis(var r, var module, blocks, w, true);
+                    if compare_bytes and w.shifted.len() == 2 {
+                        if self.byte_comparison(module, blocks, w.shifted) |comparison| {
+                            let fast = copies.get_or_panic(0);
+                            let wide = w.compare_short_bytes(var r, var module, self, blocks, fast, copy_header, comparison);
+                            copies.push(var r, wide);
+                        }
+                    }
+                } else {
+                    self.join_exit(var r, var module, blocks, w, copy_header);
+                }
             }
         }
     }
@@ -1093,7 +1878,7 @@ struct SliceFillPlan {
 }
 
 fn (self: VersionedLoop) constant_slice_fill(module: Module, blocks: BlockIndex) -> ?SliceFillPlan {
-    if self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
+    if self.non_affine_counter or self.side_exits or self.equality_stop or self.step != 1 or self.checks.len() != 1 {
         return null;
     }
     let check = self.checks.get_or_panic(0);
@@ -1281,6 +2066,9 @@ fn (var self: VersionWriter) emit_slice_fill(
 }
 
 fn (self: VersionedLoop) fixed_version_extent(module: Module, blocks: BlockIndex) -> ?i64 {
+    if self.non_affine_counter {
+        return null;
+    }
     let limit = self.limit_constant orelse return null;
     if !self.side_exits or self.equality_stop or self.step != 1 or limit < 1 or limit > 8 {
         return null;
@@ -1487,14 +2275,14 @@ fn (var self: VersionWriter) emit_cast_u64(var r: mem::Region, var module: Modul
     return dest;
 }
 
-fn (var self: VersionWriter) check_non_negative_in(
+fn (var self: VersionWriter in r) check_non_negative_in(
     var r: mem::Region,
     var scratch: mem::Region,
-    var module: Module,
+    var module: Module in r,
     loop: VersionedLoop,
     block: Block,
     value: Value,
-    var checked: map::Map<i64, bool>,
+    var checked: map::Map<i64, bool> in scratch,
     var ok: Value
 ) -> void {
     if known_non_negative(module, value, loop.defs) or checked.contains(name_id(value.name)) {
@@ -1507,6 +2295,72 @@ fn (var self: VersionWriter) check_non_negative_in(
     let at_least = module.names.intern(var r, ">=");
     add_new_instr(var r, var module, block, test, Op::Binary, at_least, empty_name(), 2, hoisted, zero);
     return self.and_ok(var r, var module, block, var ok, test);
+}
+
+fn (var self: VersionWriter) write_overflow_checks(
+    var r: mem::Region,
+    var module: Module,
+    loop: VersionedLoop,
+    slow: Name,
+    fast: Name,
+    var checks: array::Array<Block>
+) -> void {
+    var current = self.begin_check(var r, var module, var checks);
+    var pending = empty_value();
+    let at_least = module.names.intern(var r, ">=");
+    let at_most = module.names.intern(var r, "<=");
+    region scratch(r) {
+        var checked_nonneg = map::new<i64, bool>(var scratch);
+        var gi = 0;
+        while loop.overflow_guards.get(gi) |guard| {
+            gi = gi + 1;
+            let hoisted_start = self.hoist(var r, var module, loop, current, guard.start);
+            let hoisted_limit = self.hoist(var r, var module, loop, current, guard.limit);
+            if !known_non_negative(module, guard.start, loop.defs) and !checked_nonneg.contains(name_id(guard.start.name)) {
+                let _ = checked_nonneg.put(var scratch, name_id(guard.start.name), true);
+                if !is_empty(pending.name) {
+                    let next = self.begin_check(var r, var module, var checks);
+                    module.set_terminator(current, branch_terminator(pending, module.block_name(next), slow));
+                    current = next;
+                }
+                let zero = self.emit_const_i64(var r, var module, current, "zero", 0);
+                let test = self.fresh(var r, var module, "nonneg", "bool");
+                add_new_instr(var r, var module, current, test, Op::Binary, at_least, empty_name(), 2, hoisted_start, zero);
+                pending = test;
+            }
+            var start_zero_nonneg_limit = false;
+            if constant_value(module, guard.start, loop.defs) |sv| {
+                if sv == 0 and known_non_negative(module, guard.limit, loop.defs) {
+                    start_zero_nonneg_limit = true;
+                }
+            }
+            if !start_zero_nonneg_limit {
+                if !is_empty(pending.name) {
+                    let next = self.begin_check(var r, var module, var checks);
+                    module.set_terminator(current, branch_terminator(pending, module.block_name(next), slow));
+                    current = next;
+                }
+                let ord = self.fresh(var r, var module, "ordered", "bool");
+                add_new_instr(var r, var module, current, ord, Op::Binary, at_most, empty_name(), 2, hoisted_start, hoisted_limit);
+                pending = ord;
+            }
+            if !is_empty(pending.name) {
+                let next = self.begin_check(var r, var module, var checks);
+                module.set_terminator(current, branch_terminator(pending, module.block_name(next), slow));
+                current = next;
+            }
+            let max_limit = self.emit_const_i64(var r, var module, current, "omax", 9223372036854775807 - guard.pad);
+            let fits = self.fresh(var r, var module, "ofit", "bool");
+            add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, hoisted_limit, max_limit);
+            pending = fits;
+        }
+    }
+    if is_empty(pending.name) {
+        module.set_terminator(current, jump_terminator(fast));
+        return;
+    }
+    module.set_terminator(current, branch_terminator(pending, fast, slow));
+    return;
 }
 
 fn (var self: VersionWriter) write_checks(
@@ -1581,21 +2435,24 @@ fn (var self: VersionWriter) write_checks(
                 }
             }
             if check.base_count == 0 and check.const_scale == 1 and is_empty(check.dyn_scale.name) and check.span == 1 {
-                if loop.limit_constant |bound| {
-                    if check.has_const_len and bound <= check.const_len {
-                        continue;
-                    }
-                    if check.view {
-                        let count = fixed_view_length(module, loop.function, loop.defs, check.container, 0);
-                        if count |known| {
-                            if bound <= known {
-                                continue;
+                if !loop.inclusive_limit {
+                    if loop.limit_constant |bound| {
+                        if check.has_const_len and bound <= check.const_len {
+                            continue;
+                        }
+                        if check.view {
+                            let count = fixed_view_length(module, loop.function, loop.defs, check.container, 0);
+                            if count |known| {
+                                if bound <= known {
+                                    continue;
+                                }
                             }
                         }
                     }
                 }
+                let cmp_op = if loop.inclusive_limit { module.names.intern(var r, "<") } else { at_most };
                 let fits = self.fresh(var r, var module, "fits", "bool");
-                add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, limit, length);
+                add_new_instr(var r, var module, current, fits, Op::Binary, cmp_op, empty_name(), 2, limit, length);
                 self.and_ok(var r, var module, current, var ok, fits);
                 continue;
             }
@@ -1633,6 +2490,16 @@ fn (var self: VersionWriter) write_checks(
                 u_rem = next_rem;
                 base_index = base_index + 1;
             }
+            if check.const_scale == 0 and is_empty(check.dyn_scale.name) {
+                if check.base_count == 0 and check.has_const_len and check.span <= check.const_len {
+                    continue;
+                }
+                let u_span = self.emit_const_u64(var r, var module, current, "uspan", check.span);
+                let span_ok = self.fresh(var r, var module, "sfit", "bool");
+                add_new_instr(var r, var module, current, span_ok, Op::Binary, at_least, empty_name(), 2, u_rem, u_span);
+                self.and_ok(var r, var module, current, var ok, span_ok);
+                continue;
+            }
             if check.const_scale == 1 and check.span == 1 {
                 if is_empty(u_limit.name) {
                     u_limit = self.emit_cast_u64(var r, var module, current, "ulim", limit);
@@ -1648,13 +2515,22 @@ fn (var self: VersionWriter) write_checks(
             self.and_ok(var r, var module, current, var ok, span_ok);
             let u_avail = self.fresh(var r, var module, "uavail", "u64");
             add_new_instr(var r, var module, current, u_avail, Op::Binary, minus, empty_name(), 2, u_rem, u_span);
-            if is_empty(u_lim_m1.name) {
+            var u_max_iter = u_lim_m1;
+            if loop.inclusive_limit {
                 if is_empty(u_limit.name) {
                     u_limit = self.emit_cast_u64(var r, var module, current, "ulim", limit);
                 }
-                let u_one = self.emit_const_u64(var r, var module, current, "uone", 1);
-                u_lim_m1 = self.fresh(var r, var module, "ulimm", "u64");
-                add_new_instr(var r, var module, current, u_lim_m1, Op::Binary, minus, empty_name(), 2, u_limit, u_one);
+                u_max_iter = u_limit;
+            } else {
+                if is_empty(u_lim_m1.name) {
+                    if is_empty(u_limit.name) {
+                        u_limit = self.emit_cast_u64(var r, var module, current, "ulim", limit);
+                    }
+                    let u_one = self.emit_const_u64(var r, var module, current, "uone", 1);
+                    u_lim_m1 = self.fresh(var r, var module, "ulimm", "u64");
+                    add_new_instr(var r, var module, current, u_lim_m1, Op::Binary, minus, empty_name(), 2, u_limit, u_one);
+                }
+                u_max_iter = u_lim_m1;
             }
             if check.const_scale >= 1 {
                 var u_bound = u_avail;
@@ -1664,7 +2540,7 @@ fn (var self: VersionWriter) write_checks(
                     add_new_instr(var r, var module, current, u_bound, Op::Binary, divide, empty_name(), 2, u_avail, u_scale);
                 }
                 let fits = self.fresh(var r, var module, "fits", "bool");
-                add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, u_lim_m1, u_bound);
+                add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, u_max_iter, u_bound);
                 self.and_ok(var r, var module, current, var ok, fits);
             } else {
                 let hoisted_scale = self.hoist(var r, var module, loop, current, check.dyn_scale);
@@ -1674,10 +2550,10 @@ fn (var self: VersionWriter) write_checks(
                 add_new_instr(var r, var module, current, scale_ok, Op::Binary, at_most, empty_name(), 2, u_scale, u_cap);
                 self.and_ok(var r, var module, current, var ok, scale_ok);
                 let lim_ok = self.fresh(var r, var module, "lok", "bool");
-                add_new_instr(var r, var module, current, lim_ok, Op::Binary, at_most, empty_name(), 2, u_lim_m1, u_cap);
+                add_new_instr(var r, var module, current, lim_ok, Op::Binary, at_most, empty_name(), 2, u_max_iter, u_cap);
                 self.and_ok(var r, var module, current, var ok, lim_ok);
                 let u_prod = self.fresh(var r, var module, "uprod", "u64");
-                add_new_instr(var r, var module, current, u_prod, Op::Binary, times, empty_name(), 2, u_scale, u_lim_m1);
+                add_new_instr(var r, var module, current, u_prod, Op::Binary, times, empty_name(), 2, u_scale, u_max_iter);
                 let fits = self.fresh(var r, var module, "fits", "bool");
                 add_new_instr(var r, var module, current, fits, Op::Binary, at_most, empty_name(), 2, u_prod, u_avail);
                 self.and_ok(var r, var module, current, var ok, fits);
@@ -1892,7 +2768,7 @@ fn (self: VersionWriter) copy_loop(
                 if answered {
                     site = site + 1;
                     region acc_r(scratch) {
-                        var present = map::new<i64, bool>(var acc_r);
+                        var present = map::new<i64, bool>(var r);
                         var spelled = string::from_bytes(var acc_r, "%");
                         module.names.append_to_in(var acc_r, var spelled, self.prefix);
                         spelled.append_bytes(var acc_r, "unchecked");
@@ -2057,7 +2933,6 @@ fn (self: VersionedLoop) join_exit(
     w: VersionWriter,
     copy_header: Name
 ) -> void {
-    let header = blocks.name_at(self.header);
     var exit_position = -1;
     var position = 0;
     while position < blocks.len() {
@@ -2067,8 +2942,40 @@ fn (self: VersionedLoop) join_exit(
         position = position + 1;
     }
     let exit = blocks.block_at(exit_position);
-    w.extend_exit_phis(var r, var module, self, exit, header, copy_header);
     region scratch(r) {
+        var orig_srcs = array::new<Name>(var scratch);
+        var copy_srcs = array::new<Name>(var scratch);
+        var copy_set = map::new<i64, bool>(var scratch);
+        position = 0;
+        while position < blocks.len() {
+            let at = position;
+            position = position + 1;
+            let bname = blocks.name_at(at);
+            if !self.is_inside(bname) {
+                continue;
+            }
+            let term = module.block_terminator(blocks.block_at(at));
+            var reaches_exit = false;
+            var e = 0;
+            while term.successor(e) |target| {
+                e = e + 1;
+                if same_name(target, self.exit) {
+                    reaches_exit = true;
+                    break;
+                }
+            }
+            if reaches_exit {
+                let copy_src = if at == self.header {
+                    copy_header
+                } else {
+                    w.copied_block(var r, var module, self, bname)
+                };
+                orig_srcs.push(var scratch, bname);
+                copy_srcs.push(var scratch, copy_src);
+                let _ = copy_set.put(var scratch, name_id(copy_src), true);
+                w.extend_exit_phis(var r, var module, self, exit, bname, copy_src);
+            }
+        }
         var joins = map::new<i64, Value>(var scratch);
         var added = array::new<Instr>(var scratch);
         position = 0;
@@ -2084,8 +2991,8 @@ fn (self: VersionedLoop) join_exit(
                 if module.instr_op(instr) == Op::Phi {
                     var index = 0;
                     while phi_incoming_at(module, instr, index) |incoming| {
-                        if !self.is_inside(incoming.block) and !same_name(incoming.block, copy_header) {
-                            let joined = self.join(var r, var scratch, var module, w, header, copy_header, var joins, var added, incoming.value);
+                        if !self.is_inside(incoming.block) and !copy_set.contains(name_id(incoming.block)) {
+                            let joined = self.join_many(var r, var scratch, var module, w, orig_srcs, copy_srcs, var joins, var added, incoming.value);
                             set_incoming_value(var module, instr, index, joined);
                         }
                         index = index + 1;
@@ -2094,29 +3001,29 @@ fn (self: VersionedLoop) join_exit(
                 }
                 var slot = 0;
                 while instr_read_at(module, instr, slot) |read| {
-                    let joined = self.join(var r, var scratch, var module, w, header, copy_header, var joins, var added, read);
+                    let joined = self.join_many(var r, var scratch, var module, w, orig_srcs, copy_srcs, var joins, var added, read);
                     set_instr_read(var module, instr, slot, joined);
                     slot = slot + 1;
                 }
             }
             var term = module.block_terminator(block);
-            term.value = self.join(var r, var scratch, var module, w, header, copy_header, var joins, var added, term.value);
-            term.cond = self.join(var r, var scratch, var module, w, header, copy_header, var joins, var added, term.cond);
+            term.value = self.join_many(var r, var scratch, var module, w, orig_srcs, copy_srcs, var joins, var added, term.value);
+            term.cond = self.join_many(var r, var scratch, var module, w, orig_srcs, copy_srcs, var joins, var added, term.cond);
             module.set_terminator(block, term);
         }
         return prepend_instrs(var r, var module, exit, added);
     }
 }
 
-fn (self: VersionedLoop) join(
+fn (self: VersionedLoop) join_many(
     var r: mem::Region,
     var scratch: mem::Region,
-    var module: Module,
+    var module: Module in r,
     w: VersionWriter,
-    header: Name,
-    copy_header: Name,
-    var joins: map::Map<i64, Value>,
-    var added: array::Array<Instr>,
+    orig_srcs: array::Array<Name>,
+    copy_srcs: array::Array<Name>,
+    var joins: map::Map<i64, Value> in scratch,
+    var added: array::Array<Instr> in scratch,
     value: Value
 ) -> Value {
     if !self.defines(value.name) {
@@ -2129,8 +3036,12 @@ fn (self: VersionedLoop) join(
     let result = Value { name: name, type_name: value.type_name };
     let copied = w.renamed(var r, var module, self, value);
     var node = blank_instr_in(var r, result, Op::Phi, empty_name(), empty_name());
-    node.incoming.push(var r, Incoming { block: header, value: value });
-    node.incoming.push(var r, Incoming { block: copy_header, value: copied });
+    var i = 0;
+    while orig_srcs.get(i) |src| {
+        node.incoming.push(var r, Incoming { block: src, value: value });
+        node.incoming.push(var r, Incoming { block: copy_srcs.get_or_panic(i), value: copied });
+        i = i + 1;
+    }
     let phi = Instr { node: module.instrs.add(var r, move node) };
     let _ = joins.put(var scratch, name_id(value.name), result);
     added.push(var scratch, phi);

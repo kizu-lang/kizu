@@ -13,6 +13,13 @@ pub struct Manifest {
     pub native_darwin: SearchPaths,
     pub native_linux: SearchPaths,
     pub native_windows: SearchPaths,
+    pub windows_link: WindowsLink,
+}
+
+pub struct WindowsLink {
+    pub subsystem: string::String,
+    pub stack_size: i64,
+    pub link_objects: array::Array<string::String>,
 }
 
 pub struct Dependency {
@@ -44,7 +51,7 @@ pub fn (self: Manifest) native_search_in(var r: mem::Region, os: []u8) -> Search
     append_cloned_in(var r, self.native.frameworks, var out.frameworks);
     append_cloned_in(var r, self.native.link_frameworks, var out.link_frameworks);
     if stdtarget::native_for(os) |target| {
-        if target == stdtarget::Target::NativeDarwin {
+        if stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsDarwin) {
             append_cloned_in(var r, self.native_darwin.libraries, var out.libraries);
             append_cloned_in(var r, self.native_darwin.frameworks, var out.frameworks);
             append_cloned_in(var r, self.native_darwin.link_frameworks, var out.link_frameworks);
@@ -115,7 +122,12 @@ fn parse_in(var r: mem::Region, source: []u8, allow_reserved_name: bool) -> Pars
         native: search_paths_in_region(var r),
         native_darwin: search_paths_in_region(var r),
         native_linux: search_paths_in_region(var r),
-        native_windows: search_paths_in_region(var r)
+        native_windows: search_paths_in_region(var r),
+        windows_link: WindowsLink {
+            subsystem: string::new(var r),
+            stack_size: 0,
+            link_objects: array::new<string::String>(var r)
+        }
     };
     if parse_into(var r, source, allow_reserved_name, var manifest) |failure| {
         return ParseResult::Error(move failure);
@@ -176,6 +188,76 @@ fn (var self: LineCursor) next(source: []u8) -> bool {
     return true;
 }
 
+pub fn append_dependency_pin(
+    var r: mem::Region, source: []u8, expected: Dependency, digest: []u8, var out: string::String
+) -> bool {
+    let name = expected.name.as_bytes();
+    match parse_manifest_in(var r, source) {
+        Error(_) => return false,
+        Manifest(parsed) => {
+            var found = false;
+            var index = 0;
+            while parsed.dependencies.at(index) |dependency| {
+                index = index + 1;
+                let name_bytes = dependency.name.as_bytes();
+                if !mem::equal_bytes(name_bytes, name) {
+                    continue;
+                }
+                let url_bytes = dependency.url.as_bytes();
+                let github_bytes = dependency.github.as_bytes();
+                let rev_bytes = dependency.rev.as_bytes();
+                let expected_url = expected.url.as_bytes();
+                let expected_github = expected.github.as_bytes();
+                let expected_rev = expected.rev.as_bytes();
+                if dependency.path.len() != 0 or
+                    !mem::equal_bytes(url_bytes, expected_url) or
+                    !mem::equal_bytes(github_bytes, expected_github) or
+                    !mem::equal_bytes(rev_bytes, expected_rev) {
+                    return false;
+                }
+                if dependency.sha256.len() != 0 {
+                    let sha256_bytes = dependency.sha256.as_bytes();
+                    return mem::equal_bytes(sha256_bytes, digest);
+                }
+                found = true;
+                break;
+            }
+            if !found {
+                return false;
+            }
+        },
+    }
+    var cursor = LineCursor { start: 0, end: -1, number: 0 };
+    while cursor.next(source) {
+        let line = mem::trim_ascii(strip_comment(source[cursor.start..cursor.end]));
+        if !mem::starts_with(line, "[") or !ends_with(line, "]") {
+            continue;
+        }
+        let section = mem::trim_ascii(line[1..mem::len(line) - 1]);
+        if !mem::starts_with(section, "dependencies.") or
+            !mem::equal_bytes(section[13..mem::len(section)], name) {
+            continue;
+        }
+        let crlf = cursor.end > cursor.start and source[cursor.end - 1] == '\r';
+        if cursor.end >= mem::len(source) {
+            return false;
+        }
+        let insertion = cursor.end + 1;
+        out.append_bytes(var r, source[0..insertion]);
+        out.append_bytes(var r, "sha256 = ");
+        out.append_byte(var r, '\x22');
+        out.append_bytes(var r, digest);
+        out.append_byte(var r, '\x22');
+        if crlf {
+            out.append_byte(var r, '\r');
+        }
+        out.append_byte(var r, '\n');
+        out.append_bytes(var r, source[insertion..mem::len(source)]);
+        return true;
+    }
+    return false;
+}
+
 fn starts_multiline_array(value: []u8) -> bool {
     return mem::starts_with(value, "[") and !ends_with(value, "]");
 }
@@ -198,17 +280,33 @@ fn collect_multiline_array(
 }
 
 fn strip_comment(line: []u8) -> []u8 {
-    var quoted = false;
-    var index = 0;
-    while index < mem::len(line) {
-        if line[index] == '"' {
-            quoted = !quoted;
-        } else if line[index] == '#' and !quoted {
-            return line[0..index];
+    return line[0..find_unquoted_byte(line, 0, '#')];
+}
+
+fn is_quote(byte: u8) -> bool {
+    return byte == '"' or byte == '\'';
+}
+
+fn find_unquoted_byte(bytes: []u8, start: i64, delimiter: u8) -> i64 {
+    var quote: u8 = 0;
+    var index = start;
+    while index < mem::len(bytes) {
+        let byte = bytes[index];
+        if quote == 0 {
+            if byte == delimiter {
+                return index;
+            }
+            if is_quote(byte) {
+                quote = byte;
+            }
+        } else if quote == '"' and byte == '\\' {
+            index = index + 1;
+        } else if byte == quote {
+            quote = 0;
         }
         index = index + 1;
     }
-    return line;
+    return mem::len(bytes);
 }
 
 fn parse_section(
@@ -289,7 +387,7 @@ fn add_dependency(
 }
 
 fn native_section(target: stdtarget::Target) -> Section {
-    if target == stdtarget::Target::NativeDarwin {
+    if stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsDarwin) {
         return Section::NativeDarwin;
     }
     if target == stdtarget::Target::NativeWindows {
@@ -317,7 +415,14 @@ fn assign_manifest_value(
     }
     if section == Section::Package and mem::equal_bytes(key, "version") {
         manifest.version.clear();
-        return parse_string_value(var r, value, line_no, var manifest.version);
+        if parse_string_value(var r, value, line_no, var manifest.version) |failure| {
+            return move failure;
+        }
+        let version = manifest.version.as_bytes();
+        if !valid_version(version) {
+            return line_error(var r, line_no, "invalid [package].version: expected SemVer");
+        }
+        return null;
     }
     if section == Section::Modules and mem::equal_bytes(key, "paths") {
         manifest.paths = array::new<string::String>(var r);
@@ -376,6 +481,38 @@ fn assign_native_value(
     value: []u8,
     line_no: i64
 ) -> ?string::String {
+    if section == Section::NativeWindows {
+        if mem::equal_bytes(key, "subsystem") {
+            manifest.windows_link.subsystem.clear();
+            if parse_string_value(var r, value, line_no, var manifest.windows_link.subsystem) |failure| {
+                return move failure;
+            }
+            let subsystem = manifest.windows_link.subsystem.as_bytes();
+            if !mem::equal_bytes(subsystem, "console") and !mem::equal_bytes(subsystem, "windows") {
+                return line_error(var r, line_no, "invalid [native.windows].subsystem: expected \"console\" or \"windows\"");
+            }
+            return null;
+        }
+        if mem::equal_bytes(key, "stack_size") {
+            let size = positive_integer(value) orelse
+                return line_error(var r, line_no, "invalid [native.windows].stack_size: expected a positive byte count");
+            manifest.windows_link.stack_size = size;
+            return null;
+        }
+        if mem::equal_bytes(key, "link_objects") {
+            manifest.windows_link.link_objects = array::new<string::String>(var r);
+            return parse_string_list(var r, value, line_no, var manifest.windows_link.link_objects);
+        }
+    }
+    if !mem::equal_bytes(key, "library_search") and !mem::equal_bytes(key, "framework_search") and
+        !mem::equal_bytes(key, "frameworks") {
+        var failure = line_error(var r, line_no, "unsupported key `");
+        failure.append_bytes(var r, section_spelling(section));
+        failure.append_bytes(var r, ".");
+        failure.append_bytes(var r, key);
+        failure.append_bytes(var r, "`");
+        return move failure;
+    }
     var parsed = array::new<string::String>(var r);
     if parse_string_list(var r, value, line_no, var parsed) |failure| {
         return move failure;
@@ -396,22 +533,6 @@ fn assign_native_value(
         manifest.native_linux.libraries = move parsed;
         return null;
     }
-    if mem::equal_bytes(key, "framework_search") {
-        if section == Section::Native {
-            manifest.native.frameworks = move parsed;
-            return null;
-        }
-        if section == Section::NativeDarwin {
-            manifest.native_darwin.frameworks = move parsed;
-            return null;
-        }
-        if section == Section::NativeWindows {
-            manifest.native_windows.frameworks = move parsed;
-            return null;
-        }
-        manifest.native_linux.frameworks = move parsed;
-        return null;
-    }
     if mem::equal_bytes(key, "frameworks") {
         if section == Section::Native {
             manifest.native.link_frameworks = move parsed;
@@ -428,12 +549,42 @@ fn assign_native_value(
         manifest.native_linux.link_frameworks = move parsed;
         return null;
     }
-    var failure = line_error(var r, line_no, "unsupported key `");
-    failure.append_bytes(var r, section_spelling(section));
-    failure.append_bytes(var r, ".");
-    failure.append_bytes(var r, key);
-    failure.append_bytes(var r, "`");
-    return move failure;
+    if section == Section::Native {
+        manifest.native.frameworks = move parsed;
+        return null;
+    }
+    if section == Section::NativeDarwin {
+        manifest.native_darwin.frameworks = move parsed;
+        return null;
+    }
+    if section == Section::NativeWindows {
+        manifest.native_windows.frameworks = move parsed;
+        return null;
+    }
+    manifest.native_linux.frameworks = move parsed;
+    return null;
+}
+
+pub fn positive_integer(value: []u8) -> ?i64 {
+    if mem::len(value) == 0 {
+        return null;
+    }
+    var total = 0;
+    for 0..mem::len(value) |index| {
+        let byte = value[index];
+        if byte < '0' or byte > '9' {
+            return null;
+        }
+        let digit = cast<i64>(byte - '0');
+        if total > (9223372036854775807 - digit) / 10 {
+            return null;
+        }
+        total = total * 10 + digit;
+    }
+    if total == 0 {
+        return null;
+    }
+    return total;
 }
 
 fn section_spelling(section: Section) -> []u8 {
@@ -453,12 +604,118 @@ fn parse_string_value(
     var r: mem::Region, value: []u8, line_no: i64, var out: string::String
 ) -> ?string::String {
     let length = mem::len(value);
-    let quote = '"';
-    if length >= 2 and value[0] == quote and find_byte(value, 1, quote) == length - 1 {
-        out.append_bytes(var r, value[1..length - 1]);
-        return null;
+    if length < 2 or !is_quote(value[0]) {
+        return line_error(var r, line_no, "expected quoted string");
+    }
+    let quote = value[0];
+    var index = 1;
+    while index < length {
+        let byte = value[index];
+        if byte == quote {
+            if index == length - 1 {
+                return null;
+            }
+            break;
+        }
+        if quote == '"' and byte == '\\' {
+            index = index + 1;
+            if index == length {
+                break;
+            }
+            let decoded = basic_escape(value[index]) orelse
+                return line_error(var r, line_no, "invalid basic string escape");
+            out.append_byte(var r, decoded);
+        } else {
+            if (byte < 32 and byte != '\t') or byte == 127 {
+                return line_error(var r, line_no, "invalid control character in string");
+            }
+            out.append_byte(var r, byte);
+        }
+        index = index + 1;
     }
     return line_error(var r, line_no, "expected quoted string");
+}
+
+fn basic_escape(byte: u8) -> ?u8 {
+    if byte == '"' or byte == '\\' {
+        return byte;
+    }
+    match byte {
+        'b' => return 8,
+        'f' => return 12,
+        'n' => return '\n',
+        't' => return '\t',
+        'r' => return '\r',
+        _ => return null,
+    }
+}
+
+fn version_digit(byte: u8) -> bool {
+    return byte >= '0' and byte <= '9';
+}
+
+fn valid_version(value: []u8) -> bool {
+    let length = mem::len(value);
+    var index = 0;
+    var component = 0;
+    while component < 3 {
+        let start = index;
+        while index < length and version_digit(value[index]) {
+            index = index + 1;
+        }
+        if index == start or (index - start > 1 and value[start] == '0') {
+            return false;
+        }
+        component = component + 1;
+        if component < 3 {
+            if index == length or value[index] != '.' {
+                return false;
+            }
+            index = index + 1;
+        }
+    }
+    if index < length and value[index] == '-' {
+        index = index + 1;
+        if !version_identifiers(value, var index, true) {
+            return false;
+        }
+    }
+    if index < length and value[index] == '+' {
+        index = index + 1;
+        if !version_identifiers(value, var index, false) {
+            return false;
+        }
+    }
+    return index == length;
+}
+
+fn version_identifiers(value: []u8, var index: i64, prerelease: bool) -> bool {
+    let length = mem::len(value);
+    while true {
+        let start = index;
+        var numeric = true;
+        while index < length {
+            let byte = value[index];
+            if version_digit(byte) {
+                index = index + 1;
+                continue;
+            }
+            if (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or byte == '-' {
+                numeric = false;
+                index = index + 1;
+                continue;
+            }
+            break;
+        }
+        if index == start or (prerelease and numeric and index - start > 1 and value[start] == '0') {
+            return false;
+        }
+        if index == length or value[index] != '.' {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
 }
 
 fn parse_string_list(
@@ -473,7 +730,7 @@ fn parse_string_list(
     }
     var start = 0;
     while start <= mem::len(body) {
-        let end = find_byte(body, start, ',');
+        let end = find_unquoted_byte(body, start, ',');
         let part = mem::trim_ascii(body[start..end]);
         if mem::len(part) > 0 or end < mem::len(body) {
             var parsed = string::new(var r);

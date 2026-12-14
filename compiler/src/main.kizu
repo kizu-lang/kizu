@@ -45,17 +45,17 @@ fn main() -> CliError!process::ExitStatus {
         }
         let count = args.len();
         let next = 0;
-        if lib_dir.len() == 0 {
-            try resolve_lib_dir(io, var r, var lib_dir);
-        }
         if count - next < 1 {
             try usage(io);
             return process::ExitStatus::Specific(2);
         }
         let command = args.get_or_panic(next);
-        if mem::equal_bytes(command, "--help") {
+        if wants_help(args) {
             try usage(io);
             return exit_of(0);
+        }
+        if lib_dir.len() == 0 {
+            try resolve_lib_dir(io, var r, var lib_dir);
         }
         let lib_dir_bytes = lib_dir.as_bytes();
         let libraries = project::Libraries { dir: lib_dir_bytes, packages: move packages };
@@ -108,12 +108,7 @@ fn main() -> CliError!process::ExitStatus {
             return exit_of(code);
         }
         if mem::equal_bytes(command, "check") {
-            if count - next != 2 {
-                try usage(io);
-                try io::write_stderr_line(io, "error: check takes one target");
-                return process::ExitStatus::Specific(1);
-            }
-            let code = try lower_target(io, var r, libraries, target, false, false, Output::Check, "", "");
+            let code = try check_command(io, var r, libraries, next + 1, args);
             return exit_of(code);
         }
         if mem::equal_bytes(command, "fmt") {
@@ -147,6 +142,10 @@ fn main() -> CliError!process::ExitStatus {
             return exit_of(code);
         }
         if mem::equal_bytes(command, "import-c-header") {
+            if count - next != 2 {
+                try io::write_stderr_line(io, "error: import-c-header takes one file");
+                return exit_of(1);
+            }
             let code = try import_c_header_command(io, var r, target);
             return exit_of(code);
         }
@@ -198,6 +197,20 @@ fn collect_cli_args(
         }
     }
     return true;
+}
+
+fn wants_help(args: array::Array<[]u8>) -> bool {
+    var index = 0;
+    while args.get(index) |argument| {
+        if mem::equal_bytes(argument, "--") {
+            return false;
+        }
+        if mem::equal_bytes(argument, "-h") or mem::equal_bytes(argument, "--help") {
+            return true;
+        }
+        index = index + 1;
+    }
+    return false;
 }
 
 fn supports_packages(command: []u8) -> bool {
@@ -344,7 +357,10 @@ enum Output {
 }
 
 fn output_target(output: Output) -> stdtarget::Target {
-    if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
+    if output == Output::Spirv {
+        return stdtarget::Target::GpuSpirv;
+    }
+    if output == Output::Metal or output == Output::Ptx {
         return stdtarget::Target::GpuMetal;
     }
     if output == Output::WasmBrowser or output == Output::WasmBrowserBinary or
@@ -421,22 +437,145 @@ fn ir_command(
     start: i64,
     args: array::Array<[]u8>
 ) -> CliError!i64 {
-    if args.len() - start == 1 {
-        let only = args.get_or_panic(start);
-        if !mem::equal_bytes(only, "--opt") {
-            return lower_target(io, var r, libraries, only, false, false, Output::Ir, "", "");
+    var opt = false;
+    var cpu = string::new(var r);
+    var source = "";
+    var index = start;
+    while index < args.len() {
+        let argument = args.get_or_panic(index);
+        index = index + 1;
+        if mem::equal_bytes(argument, "--opt") and !opt {
+            opt = true;
+            continue;
+        }
+        if cpu_equals_value(argument) |val| {
+            if mem::len(val) == 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: missing value after --cpu");
+                return 1;
+            }
+            cpu.clear();
+            cpu.append_bytes(var r, val);
+            continue;
+        }
+        if mem::equal_bytes(argument, "--cpu") {
+            index = try take_flag_value(io, var r, index, args, "--cpu", var cpu);
+            if index < 0 {
+                return 1;
+            }
+            continue;
+        }
+        if mem::len(source) == 0 and index == args.len() {
+            source = argument;
+            continue;
+        }
+        try usage(io);
+        try io::write_stderr_line(io, "error: invalid command arguments");
+        return 1;
+    }
+    if mem::len(source) == 0 {
+        try usage(io);
+        try io::write_stderr_line(io, "error: invalid command arguments");
+        return 1;
+    }
+    let target = stdtarget::host();
+    var resolved = stdtarget::Cpu::Baseline;
+    if !try resolve_lower_cpu(io, var r, cpu, target, var resolved) {
+        return 1;
+    }
+    return lower_target(io, var r, libraries, source, opt, false, Output::Ir, "", "", target, resolved);
+}
+
+fn resolve_lower_cpu(
+    io: Io, var r: mem::Region, spec: string::String, target: stdtarget::Target, var out: stdtarget::Cpu
+) -> CliError!bool {
+    if spec.len() == 0 {
+        return true;
+    }
+    var host = string::new(var r);
+    if native::host_key(var r, var host) |failed| {
+        let sources = source::new(var r);
+        try report(io, var r, sources, failed);
+        return false;
+    }
+    let host_bytes = host.as_bytes();
+    let target_x86 = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsX86_64);
+    let target_arm64 = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsArm64);
+    with spec.as_bytes() |spec_bytes| {
+        if native::resolve_cpu(var r, spec_bytes, target_x86, target_arm64, host_bytes, var out) |failed| {
+            let sources = source::new(var r);
+            try report(io, var r, sources, failed);
+            return false;
         }
     }
-    if args.len() - start == 2 {
-        let flag = args.get_or_panic(start);
-        if mem::equal_bytes(flag, "--opt") {
-            let target = args.get_or_panic(start + 1);
-            return lower_target(io, var r, libraries, target, true, false, Output::Ir, "", "");
+    return true;
+}
+
+fn check_command(
+    io: Io, var r: mem::Region, libraries: project::Libraries, start: i64, args: array::Array<[]u8>
+) -> CliError!i64 {
+    var index = start;
+    var file = "";
+    var explicit = false;
+    var target = stdtarget::host();
+    var cpu = string::new(var r);
+    while index < args.len() {
+        let arg = args.get_or_panic(index);
+        index = index + 1;
+        if cpu_equals_value(arg) |val| {
+            if mem::len(val) == 0 {
+                try io::write_stderr_line(io, "error: missing value after --cpu");
+                return 1;
+            }
+            cpu.clear();
+            cpu.append_bytes(var r, val);
+            continue;
         }
+        if mem::equal_bytes(arg, "--cpu") {
+            index = try take_flag_value(io, var r, index, args, "--cpu", var cpu);
+            if index < 0 {
+                return 1;
+            }
+            continue;
+        }
+        if mem::equal_bytes(arg, "--target") and !explicit and index < args.len() {
+            let kind = args.get_or_panic(index);
+            index = index + 1;
+            explicit = true;
+            if mem::equal_bytes(kind, "native") {
+                continue;
+            }
+            if mem::equal_bytes(kind, "wasm32-wasi") {
+                target = stdtarget::Target::WasmWasi;
+            } else if mem::equal_bytes(kind, "wasm32-browser") {
+                target = stdtarget::Target::WasmBrowser;
+            } else if mem::equal_bytes(kind, "metal") or mem::equal_bytes(kind, "ptx") {
+                target = stdtarget::Target::GpuMetal;
+            } else if mem::equal_bytes(kind, "spirv") {
+                target = stdtarget::Target::GpuSpirv;
+            } else if mem::equal_bytes(kind, "aarch64-freestanding") {
+                target = stdtarget::Target::FreestandingArm64;
+            } else {
+                try io::write_stderr_line(io, "error: invalid check target");
+                return 1;
+            }
+            continue;
+        }
+        if starts_with_dash(arg) or mem::len(file) != 0 {
+            try io::write_stderr_line(io, "error: invalid check arguments");
+            return 1;
+        }
+        file = arg;
     }
-    try usage(io);
-    try io::write_stderr_line(io, "error: invalid command arguments");
-    return 1;
+    if mem::len(file) == 0 {
+        try io::write_stderr_line(io, "error: missing source file");
+        return 1;
+    }
+    var resolved = stdtarget::Cpu::Baseline;
+    if !try resolve_lower_cpu(io, var r, cpu, target, var resolved) {
+        return 1;
+    }
+    return lower_target(io, var r, libraries, file, false, false, Output::Check, "", "", target, resolved);
 }
 
 fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: i64, args: array::Array<[]u8>) -> CliError!i64 {
@@ -446,9 +585,6 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
         return 1;
     }
     let kind = args.get_or_panic(next + 1);
-    if mem::equal_bytes(kind, "--emit-llvm") or mem::equal_bytes(kind, "--thinlto") {
-        return removed_llvm_backend(io);
-    }
     if args.len() - next < 3 or !mem::equal_bytes(kind, "--target") {
         try usage(io);
         try io::write_stderr_line(io, "error: invalid build command");
@@ -473,6 +609,9 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
     if mem::equal_bytes(target_kind, "ptx") {
         return gpu_build_command(io, var r, libraries, next + 3, args, Output::Ptx);
     }
+    if mem::equal_bytes(target_kind, "aarch64-freestanding") {
+        return build_freestanding_command(io, var r, libraries, next + 3, args);
+    }
     try usage(io);
     var message = string::from_bytes(var r, "error: invalid build target `");
     message.append_bytes(var r, target_kind);
@@ -487,6 +626,8 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
     var gpu_unchecked = false;
     var gpu_arch = "sm_89";
     var gpu_arch_set = false;
+    var emit_seen = false;
+    var cpu = string::new(var r);
     var output_file = "";
     var source = "";
     var index = start;
@@ -507,18 +648,56 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
             index = index + 1;
             continue;
         }
+        if cpu_equals_value(argument) |val| {
+            if mem::len(val) == 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: missing value after --cpu");
+                return 1;
+            }
+            cpu.clear();
+            cpu.append_bytes(var r, val);
+            continue;
+        }
+        if mem::equal_bytes(argument, "--cpu") {
+            index = try take_flag_value(io, var r, index, args, "--cpu", var cpu);
+            if index < 0 {
+                return 1;
+            }
+            continue;
+        }
+        if mem::equal_bytes(argument, "--emit") and !emit_seen and index < args.len() {
+            let emit = args.get_or_panic(index);
+            let supported = if output == Output::Spirv { "spirv" } else if output == Output::Ptx { "ptx" } else { "msl" };
+            if !mem::equal_bytes(emit, supported) {
+                try io::write_stderr_line(io, "error: invalid GPU --emit value");
+                return 1;
+            }
+            emit_seen = true;
+            index = index + 1;
+            continue;
+        }
         if mem::equal_bytes(argument, "-o") and index < args.len() and mem::len(output_file) == 0 {
             output_file = args.get_or_panic(index);
             index = index + 1;
             continue;
         }
-        if mem::len(source) == 0 and index == args.len() {
+        if mem::len(source) == 0 and !starts_with_dash(argument) {
             source = argument;
             continue;
         }
         try usage(io);
         try io::write_stderr_line(io, "error: invalid build command");
         return 1;
+    }
+    if cpu.len() > 0 {
+        var resolved = stdtarget::Cpu::Baseline;
+        with cpu.as_bytes() |cpu_bytes| {
+            if native::resolve_cpu(var r, cpu_bytes, false, false, "", var resolved) |failed| {
+                let sources = source::new(var r);
+                try report(io, var r, sources, failed);
+                return 1;
+            }
+        }
     }
     if mem::len(source) == 0 {
         try usage(io);
@@ -530,12 +709,13 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
         try io::write_stderr_line(io, "error: --target spirv writes a binary module; name it with -o");
         return 1;
     }
-    return lower_target(io, var r, libraries, source, opt, gpu_unchecked, output, output_file, gpu_arch);
+    return lower_target(io, var r, libraries, source, opt, gpu_unchecked, output, output_file, gpu_arch, output_target(output), stdtarget::Cpu::Baseline);
 }
 
 struct WasmBuildOptions {
     path: string::String,
     output: string::String,
+    cpu: string::String,
     issue_detail: string::String,
     opt: bool,
     binary: bool,
@@ -546,6 +726,7 @@ fn wasm_build_options_new(var r: mem::Region) -> WasmBuildOptions {
     return WasmBuildOptions {
         path: string::new(var r),
         output: string::new(var r),
+        cpu: string::new(var r),
         issue_detail: string::new(var r),
         opt: false,
         binary: false,
@@ -576,6 +757,16 @@ fn wasm_build_command(
     ) |issue| {
         try report_wasm_build_parse_issue(io, issue, browser, options.issue_detail);
         return 1;
+    }
+    if options.cpu.len() > 0 {
+        var resolved = stdtarget::Cpu::Baseline;
+        with options.cpu.as_bytes() |cpu_bytes| {
+            if native::resolve_cpu(var r, cpu_bytes, false, false, "", var resolved) |failed| {
+                let sources = source::new(var r);
+                try report(io, var r, sources, failed);
+                return 1;
+            }
+        }
     }
     if options.binary and options.output.len() == 0 {
         try io::write_stderr_line(io, "error: binary wasm output requires -o <path>");
@@ -612,7 +803,9 @@ fn wasm_build_command(
         false,
         output,
         output_file,
-        ""
+        "",
+        output_target(output),
+        stdtarget::Cpu::Baseline
     );
 }
 
@@ -635,6 +828,24 @@ fn parse_wasm_build_options(
             }
             opt_seen = true;
             out.opt = true;
+            continue;
+        }
+        if cpu_equals_value(argument) |val| {
+            if mem::len(val) == 0 {
+                return WasmBuildParseIssue::InvalidArguments;
+            }
+            out.cpu.clear();
+            out.cpu.append_bytes(var r, val);
+            continue;
+        }
+        if mem::equal_bytes(argument, "--cpu") {
+            if index >= args.len() {
+                return WasmBuildParseIssue::InvalidArguments;
+            }
+            let val = args.get_or_panic(index);
+            index = index + 1;
+            out.cpu.clear();
+            out.cpu.append_bytes(var r, val);
             continue;
         }
         if mem::equal_bytes(argument, "--emit") {
@@ -724,25 +935,31 @@ fn version_command(io: Io, next: i64, count: i64) -> CliError!i64 {
 }
 
 fn usage(io: Io) -> CliError!void {
-    try io::write_stderr_line(io, "usage: kizu <parse|run|check|test> <file> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu run [-g] [--backend direct] <file|package> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct] <file|package> [-- args...]");
-    try io::write_stderr_line(io, "usage: kizu test [-g] [--seed N] [--backend direct] [--triple T] -o file <file|package>");
+    try io::write_stderr_line(io, "usage: kizu parse <file>");
+    try io::write_stderr_line(io, "usage: kizu check [--target target] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] <file|package>");
+    try io::write_stderr_line(io, "       Checks syntax, types, ownership and borrowing, including target scalar widths");
+    try io::write_stderr_line(io, "       (e.g. 32-bit usize/isize on wasm32-*).");
+    try io::write_stderr_line(io, "       kizu build checks target capability availability after reachability pruning.");
+    try io::write_stderr_line(io, "usage: kizu run [-g] [--opt] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] <file|package> [-- args...]");
+    try io::write_stderr_line(io, "usage: kizu test [-g] [--opt] [--filter pattern] [--seed N] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] <file|package> [-- args...]");
+    try io::write_stderr_line(io, "usage: kizu test [-g] [--opt] [--filter pattern] [--seed N] [--triple T] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] -o file <file|package>");
     try io::write_stderr_line(io, "       --package <path> adds a local library package (repeatable)");
     try io::write_stderr_line(io, "usage: kizu init [path]");
     try io::write_stderr_line(io, "usage: kizu fetch [project-dir]");
     try io::write_stderr_line(io, "usage: kizu lsp");
-    try io::write_stderr_line(io, "usage: kizu fmt [--write|--check] <file>...");
-    try io::write_stderr_line(io, "usage: kizu lint [--fix] <file|dir|package>...");
-    try io::write_stderr_line(io, "usage: kizu ir [--opt] <file>");
-    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--backend direct] [native-options] <file>");
+    try io::write_stderr_line(io, "usage: kizu fmt [--write|--check] <file|dir|package>...");
+    try io::write_stderr_line(io, "usage: kizu lint [--fix|--comments-only] <file|dir|package>...");
+    try io::write_stderr_line(io, "usage: kizu ir [--opt] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] <file>");
+    try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--opt] [--triple T] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] [--emit exe|obj|unit-obj] [-o file] <file|package>");
     try io::write_stderr_line(io, "       -g emits source lines and function names (DWARF on Linux and macOS, CodeView and PDB on Windows)");
+    try io::write_stderr_line(io, "       Windows targets also take [--subsystem console|windows] [--stack-size bytes] [--link-obj file.obj|file.res]...");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi [--emit wat] [--opt] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-wasi --emit wasm -o file [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser [--emit wat] [--opt] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit wasm -o file [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit esm -o directory [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target metal|spirv|ptx [--opt] [--gpu-arch sm_89|sm_120] [-o file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target aarch64-freestanding [--opt] [--load-addr hex] [--entry fn] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu cache <status|prune>");
     try io::write_stderr_line(io, "usage: kizu import-c-header <file>");
     return io::write_stderr_line(io, "usage: kizu version");
@@ -896,12 +1113,18 @@ fn lint_command(
     args: array::Array<[]u8>
 ) -> CliError!i64 {
     var fix = false;
+    var comments_only = false;
     var targets = array::new<string::String>(var r);
     var index = command_index + 1;
     while index < args.len() {
         let argument = args.get_or_panic(index);
-        if mem::equal_bytes(argument, "--fix") and !fix and targets.len() == 0 {
+        if mem::equal_bytes(argument, "--fix") and !fix {
             fix = true;
+            index = index + 1;
+            continue;
+        }
+        if mem::equal_bytes(argument, "--comments-only") and !comments_only {
+            comments_only = true;
             index = index + 1;
             continue;
         }
@@ -909,7 +1132,7 @@ fn lint_command(
             try usage(io);
             try io::write_stderr_line(
                 io,
-                "error: lint takes an optional --fix and one or more file, directory, or package targets"
+                "error: lint takes an optional --fix or --comments-only and one or more file, directory, or package targets"
             );
             return 1;
         }
@@ -917,18 +1140,18 @@ fn lint_command(
         targets.push(var r, move item);
         index = index + 1;
     }
-    if targets.len() == 0 {
+    if targets.len() == 0 or (fix and comments_only) {
         try usage(io);
         try io::write_stderr_line(
             io,
-            "error: lint takes an optional --fix and one or more file, directory, or package targets"
+            "error: lint takes an optional --fix or --comments-only and one or more file, directory, or package targets"
         );
         return 1;
     }
     var sources = source::new(var r);
     var diagnostics = array::new<diagnostic::Diagnostic>(var r);
     if try lint::lint_targets_with_libraries(
-        io, var r, libraries, targets, fix, var sources, var diagnostics
+        io, var r, libraries, targets, fix, comments_only, var sources, var diagnostics
     ) |message| {
         let message_bytes = message.as_bytes();
         try write_error_line(io, var r, message_bytes);
@@ -973,6 +1196,7 @@ fn fmt_command(
 ) -> CliError!i64 {
     var write = false;
     var check = false;
+    var files = array::new<[]u8>(var r);
     var index = command_index + 1;
     while index < args.len() {
         let arg = args.get_or_panic(index);
@@ -994,14 +1218,15 @@ fn fmt_command(
             );
             return 1;
         }
-        break;
+        files.push(var r, arg);
+        index = index + 1;
     }
     if write and check {
         try usage(io);
         try io::write_stderr_line(io, "error: fmt cannot combine --write and --check");
         return 1;
     }
-    let file_count = args.len() - index;
+    let file_count = files.len();
     if file_count < 1 {
         try usage(io);
         try io::write_stderr_line(
@@ -1029,9 +1254,23 @@ fn fmt_command(
         items: array::new<project::StdCache>(var r)
     };
     var status = 0;
-    while index < args.len() {
-        let file = args.get_or_panic(index);
-        index = index + 1;
+    var sources = array::new<string::String>(var r);
+    for 0..file_count |file_index| {
+        let target = files.get_or_panic(file_index);
+        if try lint::collect_target_files(io, var r, target, var sources) |failed| {
+            let message = failed.as_bytes();
+            try write_error_line(io, var r, message);
+            status = 1;
+        }
+    }
+    if sources.len() > 1 and mode == FmtMode::Stdout {
+        try io::write_stderr_line(io, "error: fmt takes one source file without --write or --check");
+        return 1;
+    }
+    var file_index = 0;
+    while sources.at(file_index) |source_path| {
+        file_index = file_index + 1;
+        let file = source_path.as_bytes();
         let read = read_source_file(io, var r, file);
         match read {
             Failed(message) => {
@@ -1748,9 +1987,10 @@ fn lower_target(
     gpu_unchecked: bool,
     output: Output,
     output_file: []u8,
-    gpu_arch: []u8
+    gpu_arch: []u8,
+    build_target: stdtarget::Target,
+    cpu: stdtarget::Cpu
 ) -> CliError!i64 {
-    let build_target = output_target(output);
     var tree = ast::new(var r);
     var loader = project::loader_with_libraries(io, var r, libraries);
     var package_name = string::new(var r);
@@ -1770,13 +2010,13 @@ fn lower_target(
         },
         Program(program) => {
             if types::check_for_target_in_region(
-                var r, var tree, program, build_target
+                var r, var tree, program, build_target, cpu
             ) |failed| {
                 try report(io, var r, loader.sources, failed);
                 return 1;
             }
             var checker = ownership::new_checker_for_target(
-                var r, tree, program, build_target
+                var r, tree, program, build_target, cpu
             );
             if checker.check_program(var r, var tree, program) |failed| {
                 try report(io, var r, loader.sources, failed);
@@ -1790,7 +2030,7 @@ fn lower_target(
                 },
                 Codes(std_errors) => {
                     var lowerer = ir::new_lowerer_for_target(
-                        var r, tree, program, checker, build_target
+                        var r, tree, program, checker, build_target, cpu
                     );
                     if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
                         try report(io, var r, loader.sources, failed);
@@ -2034,6 +2274,13 @@ fn load_target(
         manifest_path.clear();
         manifest_path.append_bytes(var r, target);
     }
+    if include_tests {
+        let root_bytes = root.as_bytes();
+        if loader.is_std_root(var r, root_bytes) {
+            package_name.append_bytes(var r, project::std_root());
+            return loader.load_std_tests(var r, var tree);
+        }
+    }
     let manifest_bytes = manifest_path.as_bytes();
     let manifest_read = read_source_file(io, var r, manifest_bytes);
     match manifest_read {
@@ -2108,16 +2355,20 @@ fn default_native_options(var r: mem::Region) -> native::Options {
         output: string::new(var r),
         target: stdtarget::host(),
         triple: string::new(var r),
-        abi: string::new(var r),
-        libc: string::from_bytes(var r, "on"),
-        runtime: string::from_bytes(var r, "hosted"),
+        cpu: string::new(var r),
+        resolved_cpu: stdtarget::Cpu::Baseline,
         emit: string::from_bytes(var r, "exe"),
         opt: false,
         debug_info: false,
+        test_filter: string::new(var r),
+        test_filter_set: false,
         libraries: array::new<string::String>(var r),
         frameworks: array::new<string::String>(var r),
         library_search: array::new<string::String>(var r),
         framework_search: array::new<string::String>(var r),
+        subsystem: string::new(var r),
+        stack_size: 0,
+        link_objects: array::new<string::String>(var r),
         compiler: string::new(var r),
     };
 }
@@ -2151,7 +2402,7 @@ fn set_link_inputs(
         },
         Text(text) => {
             let text_bytes = text.as_bytes();
-            let parsed = manifest::parse_manifest_in(var r, text_bytes);
+            let parsed = manifest::parse_std_manifest_in(var r, text_bytes);
             match parsed {
                 Manifest(found) => {
                     let root_bytes = root.as_bytes();
@@ -2160,6 +2411,9 @@ fn set_link_inputs(
                     append_search_paths(var r, root_bytes, search.libraries, var options.library_search);
                     append_search_paths(var r, root_bytes, search.frameworks, var options.framework_search);
                     append_unique_names(var r, search.link_frameworks, var options.frameworks);
+                    if options.target == stdtarget::Target::NativeWindows {
+                        apply_windows_link(var r, root_bytes, found.windows_link, var options);
+                    }
                     return null;
                 },
                 Error(message) => {
@@ -2169,6 +2423,22 @@ fn set_link_inputs(
             }
         },
     }
+}
+
+fn apply_windows_link(
+    var r: mem::Region,
+    root: []u8,
+    windows: manifest::WindowsLink,
+    var options: native::Options
+) -> void {
+    if options.subsystem.len() == 0 {
+        options.subsystem.append_string(var r, windows.subsystem);
+    }
+    if options.stack_size == 0 {
+        options.stack_size = windows.stack_size;
+    }
+    append_search_paths(var r, root, windows.link_objects, var options.link_objects);
+    return;
 }
 
 fn append_search_paths(
@@ -2224,22 +2494,30 @@ fn run_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: 
     var path_index = next + 1;
     while path_index < args.len() {
         let flag = args.get_or_panic(path_index);
+        if mem::equal_bytes(flag, "--opt") {
+            options.opt = true;
+            path_index = path_index + 1;
+            continue;
+        }
         if mem::equal_bytes(flag, "-g") {
             options.debug_info = true;
             path_index = path_index + 1;
             continue;
         }
-        if mem::equal_bytes(flag, "--thinlto") {
-            return removed_llvm_backend(io);
-        }
-        if mem::equal_bytes(flag, "--backend") {
-            var backend = string::new(var r);
-            path_index = try take_flag_value(io, var r, path_index + 1, args, "--backend", var backend);
-            if path_index < 0 {
+        if cpu_equals_value(flag) |val| {
+            if mem::len(val) == 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: missing value after --cpu");
                 return 1;
             }
-            let backend_bytes = backend.as_bytes();
-            if !try accept_backend(io, var r, backend_bytes) {
+            options.cpu.clear();
+            options.cpu.append_bytes(var r, val);
+            path_index = path_index + 1;
+            continue;
+        }
+        if mem::equal_bytes(flag, "--cpu") {
+            path_index = try take_flag_value(io, var r, path_index + 1, args, "--cpu", var options.cpu);
+            if path_index < 0 {
                 return 1;
             }
             continue;
@@ -2252,6 +2530,11 @@ fn run_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: 
         return 1;
     }
     let path = args.get_or_panic(path_index);
+    if starts_with_dash(path) or
+        (path_index + 1 < args.len() and !mem::equal_bytes(args.get_or_panic(path_index + 1), "--")) {
+        try io::write_stderr_line(io, "error: invalid command arguments");
+        return 1;
+    }
     let child_start = path_index + 2 + process::arg_count() - args.len();
     var child_count = 0;
     if args.len() - path_index >= 2 {
@@ -2269,9 +2552,22 @@ fn test_command(io: Io, var r: mem::Region, libraries: project::Libraries, next:
     var path_index = next + 1;
     while path_index < args.len() {
         let flag = args.get_or_panic(path_index);
+        if mem::equal_bytes(flag, "--opt") {
+            options.opt = true;
+            path_index = path_index + 1;
+            continue;
+        }
         if mem::equal_bytes(flag, "-g") {
             options.debug_info = true;
             path_index = path_index + 1;
+            continue;
+        }
+        if mem::equal_bytes(flag, "--filter") {
+            path_index = try take_flag_value(io, var r, path_index + 1, args, "--filter", var options.test_filter);
+            if path_index < 0 {
+                return 1;
+            }
+            options.test_filter_set = true;
             continue;
         }
         if mem::equal_bytes(flag, "--seed") {
@@ -2293,23 +2589,26 @@ fn test_command(io: Io, var r: mem::Region, libraries: project::Libraries, next:
             try io::write_stderr_line(io, text);
             return 1;
         }
-        if mem::equal_bytes(flag, "--thinlto") {
-            return removed_llvm_backend(io);
-        }
-        if mem::equal_bytes(flag, "--backend") {
-            var backend = string::new(var r);
-            path_index = try take_flag_value(io, var r, path_index + 1, args, "--backend", var backend);
+        if mem::equal_bytes(flag, "--triple") {
+            path_index = try take_flag_value(io, var r, path_index + 1, args, "--triple", var options.triple);
             if path_index < 0 {
-                return 1;
-            }
-            let backend_bytes = backend.as_bytes();
-            if !try accept_backend(io, var r, backend_bytes) {
                 return 1;
             }
             continue;
         }
-        if mem::equal_bytes(flag, "--triple") {
-            path_index = try take_flag_value(io, var r, path_index + 1, args, "--triple", var options.triple);
+        if cpu_equals_value(flag) |val| {
+            if mem::len(val) == 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: missing value after --cpu");
+                return 1;
+            }
+            options.cpu.clear();
+            options.cpu.append_bytes(var r, val);
+            path_index = path_index + 1;
+            continue;
+        }
+        if mem::equal_bytes(flag, "--cpu") {
+            path_index = try take_flag_value(io, var r, path_index + 1, args, "--cpu", var options.cpu);
             if path_index < 0 {
                 return 1;
             }
@@ -2330,6 +2629,11 @@ fn test_command(io: Io, var r: mem::Region, libraries: project::Libraries, next:
         return 1;
     }
     let path = args.get_or_panic(path_index);
+    if starts_with_dash(path) or
+        (path_index + 1 < args.len() and !mem::equal_bytes(args.get_or_panic(path_index + 1), "--")) {
+        try io::write_stderr_line(io, "error: invalid command arguments");
+        return 1;
+    }
     let child_start = path_index + 2 + process::arg_count() - args.len();
     var child_count = 0;
     if args.len() - path_index >= 2 {
@@ -2391,6 +2695,280 @@ fn build_native_command(io: Io, var r: mem::Region, libraries: project::Librarie
     return planned_native_build(io, var r, libraries, target_bytes, NativeCommand::Build, var options, null);
 }
 
+fn parse_hex_u64(text: []u8) -> ?i64 {
+    let length = mem::len(text);
+    if length < 3 or text[0] != '0' or (text[1] != 'x' and text[1] != 'X') {
+        return null;
+    }
+    if length - 2 > 16 {
+        return null;
+    }
+    var value: u64 = 0;
+    var index = 2;
+    while index < length {
+        let byte = text[index];
+        index = index + 1;
+        var digit: u64 = 0;
+        if byte >= '0' and byte <= '9' {
+            digit = cast<u64>(byte - '0');
+        } else if byte >= 'a' and byte <= 'f' {
+            digit = cast<u64>(byte - 'a') + 10;
+        } else if byte >= 'A' and byte <= 'F' {
+            digit = cast<u64>(byte - 'A') + 10;
+        } else {
+            return null;
+        }
+        value = (value << 4) | digit;
+    }
+    return cast<i64>(value);
+}
+
+fn default_freestanding_output(var r: mem::Region, path: []u8, var out: string::String) -> void {
+    comptime if std::target::is_windows() {
+        let normalized = fsutil::windows_slashes(var r, path);
+        let bytes = normalized.as_bytes();
+        append_freestanding_output(var r, bytes, var out);
+    } else {
+        append_freestanding_output(var r, path, var out);
+    }
+    return;
+}
+
+fn append_freestanding_output(var r: mem::Region, path: []u8, var out: string::String) -> void {
+    let base = path::basename(path);
+    let ext = path::extension(base);
+    let stem_end = mem::len(base) - mem::len(ext);
+    let name = base[0..stem_end];
+    out.append_bytes(var r, "target/aarch64-freestanding/");
+    out.append_bytes(var r, name);
+    out.append_bytes(var r, ".elf");
+    return;
+}
+
+fn build_freestanding_command(
+    io: Io,
+    var r: mem::Region,
+    libraries: project::Libraries,
+    first: i64,
+    args: array::Array<[]u8>
+) -> CliError!i64 {
+    var opt = false;
+    var load_addr: i64 = 0x40080000;
+    var load_addr_seen = false;
+    var entry = string::new(var r);
+    var entry_seen = false;
+    var output = string::new(var r);
+    var target_path = string::new(var r);
+    var index = first;
+    while index < args.len() {
+        let arg = args.get_or_panic(index);
+        index = index + 1;
+        if mem::equal_bytes(arg, "--opt") {
+            if opt {
+                try io::write_stderr_line(io, "error: duplicate --opt");
+                return 1;
+            }
+            opt = true;
+            continue;
+        }
+        if mem::equal_bytes(arg, "-o") or mem::equal_bytes(arg, "--output") {
+            if output.len() > 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: duplicate -o");
+                return 1;
+            }
+            index = try take_flag_value(io, var r, index, args, "-o", var output);
+            if index < 0 {
+                return 1;
+            }
+            continue;
+        }
+        if mem::equal_bytes(arg, "--load-addr") {
+            if load_addr_seen {
+                try io::write_stderr_line(io, "error: duplicate --load-addr");
+                return 1;
+            }
+            var raw = string::new(var r);
+            index = try take_flag_value(io, var r, index, args, "--load-addr", var raw);
+            if index < 0 {
+                return 1;
+            }
+            let raw_bytes = raw.as_bytes();
+            if parse_hex_u64(raw_bytes) |parsed| {
+                if (parsed & 15) != 0 {
+                    try io::write_stderr_line(io, "error: --load-addr must be 16-byte aligned");
+                    return 1;
+                }
+                load_addr = parsed;
+                load_addr_seen = true;
+            } else {
+                try io::write_stderr_line(io, "error: --load-addr expects a 64-bit hex address like 0x40080000");
+                return 1;
+            }
+            continue;
+        }
+        if mem::starts_with(arg, "--load-addr=") {
+            if load_addr_seen {
+                try io::write_stderr_line(io, "error: duplicate --load-addr");
+                return 1;
+            }
+            let raw_bytes = arg[12..mem::len(arg)];
+            if parse_hex_u64(raw_bytes) |parsed| {
+                if (parsed & 15) != 0 {
+                    try io::write_stderr_line(io, "error: --load-addr must be 16-byte aligned");
+                    return 1;
+                }
+                load_addr = parsed;
+                load_addr_seen = true;
+            } else {
+                try io::write_stderr_line(io, "error: --load-addr expects a 64-bit hex address like 0x40080000");
+                return 1;
+            }
+            continue;
+        }
+        if mem::equal_bytes(arg, "--entry") {
+            if entry_seen {
+                try io::write_stderr_line(io, "error: duplicate --entry");
+                return 1;
+            }
+            index = try take_flag_value(io, var r, index, args, "--entry", var entry);
+            if index < 0 {
+                return 1;
+            }
+            entry_seen = true;
+            continue;
+        }
+        if mem::starts_with(arg, "--entry=") {
+            if entry_seen {
+                try io::write_stderr_line(io, "error: duplicate --entry");
+                return 1;
+            }
+            let val = arg[8..mem::len(arg)];
+            if mem::len(val) == 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: missing value after --entry");
+                return 1;
+            }
+            entry.clear();
+            entry.append_bytes(var r, val);
+            entry_seen = true;
+            continue;
+        }
+        if target_path.len() > 0 or starts_with_dash(arg) {
+            try usage(io);
+            try io::write_stderr_line(io, "error: invalid command arguments");
+            return 1;
+        }
+        target_path.append_bytes(var r, arg);
+    }
+    if target_path.len() == 0 {
+        try usage(io);
+        try io::write_stderr_line(io, "error: missing source file");
+        return 1;
+    }
+    let target_bytes = target_path.as_bytes();
+    if output.len() == 0 {
+        default_freestanding_output(var r, target_bytes, var output);
+    }
+    var tree = ast::new(var r);
+    var loader = project::loader_with_libraries(io, var r, libraries);
+    var package_name = string::new(var r);
+    let loaded = try load_target(io, var r, var loader, var tree, target_bytes, var package_name, false);
+    match loaded {
+        Error(failed) => {
+            try report(io, var r, loader.sources, failed);
+            return 1;
+        },
+        Program(program) => {
+            let build_target = stdtarget::Target::FreestandingArm64;
+            let cpu = stdtarget::Cpu::Baseline;
+            if types::check_for_target_in_region(var r, var tree, program, build_target, cpu) |failed| {
+                try report(io, var r, loader.sources, failed);
+                return 1;
+            }
+            var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
+            if checker.check_program(var r, var tree, program) |failed| {
+                try report(io, var r, loader.sources, failed);
+                return 1;
+            }
+            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target, cpu);
+            let codes = try loader.std_error_codes(var r);
+            match codes {
+                Error(failed) => {
+                    try report(io, var r, loader.sources, failed);
+                    return 1;
+                },
+                Codes(std_errors) => {
+                    if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
+                        try report(io, var r, loader.sources, failed);
+                        return 1;
+                    }
+                    if opt {
+                        if ir::optimize_for_native_registers(var r, var lowerer.module, build_target, true) |failed| {
+                            try report(io, var r, loader.sources, failed);
+                            return 1;
+                        }
+                    }
+                    var resolved_entry = string::new(var r);
+                    if entry.len() == 0 {
+                        if lowerer.module.function_named("main") |_| {
+                            resolved_entry.append_bytes(var r, "main");
+                        } else if package_name.len() > 0 {
+                            resolved_entry.append_string(var r, package_name);
+                            resolved_entry.append_bytes(var r, "::main");
+                        } else {
+                            resolved_entry.append_bytes(var r, "main");
+                        }
+                    } else {
+                        let given = entry.as_bytes();
+                        if lowerer.module.function_named(given) |_| {
+                            resolved_entry.append_bytes(var r, given);
+                        } else if package_name.len() > 0 {
+                            var qualified = string::new(var r);
+                            qualified.append_string(var r, package_name);
+                            qualified.append_bytes(var r, "::");
+                            qualified.append_bytes(var r, given);
+                            let q_bytes = qualified.as_bytes();
+                            if lowerer.module.function_named(q_bytes) |_| {
+                                resolved_entry.append_bytes(var r, q_bytes);
+                            } else {
+                                resolved_entry.append_bytes(var r, given);
+                            }
+                        } else {
+                            resolved_entry.append_bytes(var r, given);
+                        }
+                    }
+                    let entry_bytes = resolved_entry.as_bytes();
+                    var roots = array::new<string::String>(var r);
+                    let root_item = string::from_bytes(var r, entry_bytes);
+                    roots.push(var r, move root_item);
+                    let exc_root = string::from_bytes(var r, "aarch64_exception_handler");
+                    roots.push(var r, move exc_root);
+                    if package_name.len() > 0 {
+                        var qual_exc = string::new(var r);
+                        qual_exc.append_string(var r, package_name);
+                        qual_exc.append_bytes(var r, "::aarch64_exception_handler");
+                        roots.push(var r, move qual_exc);
+                    }
+                    ir::keep_target_reachable_functions_in_region(var r, var lowerer.module, roots, "c");
+                    var elf = string::new(var r);
+                    if direct::emit_freestanding_elf(var r, lowerer.module, entry_bytes, load_addr, var elf) |failed| {
+                        try report(io, var r, loader.sources, failed);
+                        return 1;
+                    }
+                    let output_bytes = output.as_bytes();
+                    let parent = path::dirname(output_bytes);
+                    try fsutil::create_dir_all(io, parent);
+                    let elf_bytes = elf.as_bytes();
+                    try fs::write_file(io, output_bytes, elf_bytes);
+                    try io::write_stdout_line(io, output_bytes);
+                    return 0;
+                },
+            }
+        },
+    }
+}
+
 fn planned_native_build(
     io: Io,
     var r: mem::Region,
@@ -2443,7 +3021,7 @@ fn planned_native_exec(
     var cached_exe = string::new(var r);
     if try buildplan::restore_exec_with_log(io, var r, var cache, request_bytes, var cached_exe, var loader.inputs) {
         let exe_bytes = cached_exe.as_bytes();
-        let code = try execute_built(var r, exe_bytes, child_start, child_count);
+        let code = try execute_built(io, var r, exe_bytes, child_start, child_count);
         if code != 0 {
             return code;
         }
@@ -2510,7 +3088,7 @@ fn native_build_request(
     var out: string::String
 ) -> CliError!bool {
     with options.emit.as_bytes() |emit| {
-        if !mem::equal_bytes(emit, "exe") or !native::links_only_system(options) {
+        if options.test_filter_set or !mem::equal_bytes(emit, "exe") or !native::links_only_system(options) {
             return false;
         }
     }
@@ -2519,12 +3097,22 @@ fn native_build_request(
             return false;
         }
     }
-    if options.debug_info and options.target != stdtarget::Target::NativeLinux {
+    if options.debug_info and !stdtarget::evaluate(options.target, options.resolved_cpu, stdtarget::Predicate::IsLinux) {
         return false;
     }
     var host = string::new(var r);
     if native::host_key(var r, var host) |_| {
         return false;
+    }
+    if options.cpu.len() > 0 {
+        let host_bytes = host.as_bytes();
+        let target_x86 = native::target_is_x86_64(options, host);
+        let target_arm64 = native::target_is_arm64(options, host);
+        with options.cpu.as_bytes() |cpu_bytes| {
+            if native::resolve_cpu(var r, cpu_bytes, target_x86, target_arm64, host_bytes, var options.resolved_cpu) |_| {
+                return false;
+            }
+        }
     }
     if !try compiler_digest(io, var r, var options, var out) {
         return false;
@@ -2550,7 +3138,7 @@ fn native_exec_request(
     seed: ?i64,
     var out: string::String
 ) -> CliError!bool {
-    if !native::links_only_system(options) {
+    if options.test_filter_set or !native::links_only_system(options) {
         return false;
     }
     with options.triple.as_bytes() |triple| {
@@ -2561,6 +3149,16 @@ fn native_exec_request(
     var host = string::new(var r);
     if native::host_key(var r, var host) |_| {
         return false;
+    }
+    if options.cpu.len() > 0 {
+        let host_bytes = host.as_bytes();
+        let target_x86 = native::target_is_x86_64(options, host);
+        let target_arm64 = native::target_is_arm64(options, host);
+        with options.cpu.as_bytes() |cpu_bytes| {
+            if native::resolve_cpu(var r, cpu_bytes, target_x86, target_arm64, host_bytes, var options.resolved_cpu) |_| {
+                return false;
+            }
+        }
     }
     if !try compiler_digest(io, var r, var options, var out) {
         return false;
@@ -2589,26 +3187,15 @@ fn parse_native_build_args(
         let arg = args.get_or_panic(index);
         index = index + 1;
         if mem::equal_bytes(arg, "--opt") {
+            if options.opt {
+                try io::write_stderr_line(io, "error: duplicate --opt");
+                return 1;
+            }
             options.opt = true;
             continue;
         }
         if mem::equal_bytes(arg, "-g") {
             options.debug_info = true;
-            continue;
-        }
-        if mem::equal_bytes(arg, "--thinlto") {
-            return removed_llvm_backend(io);
-        }
-        if mem::equal_bytes(arg, "--backend") {
-            var backend = string::new(var r);
-            index = try take_flag_value(io, var r, index, args, "--backend", var backend);
-            if index < 0 {
-                return 1;
-            }
-            let backend_bytes = backend.as_bytes();
-            if !try accept_backend(io, var r, backend_bytes) {
-                return 1;
-            }
             continue;
         }
         if mem::equal_bytes(arg, "-o") {
@@ -2625,22 +3212,18 @@ fn parse_native_build_args(
             }
             continue;
         }
-        if mem::equal_bytes(arg, "--abi") {
-            index = try take_flag_value(io, var r, index, args, "--abi", var options.abi);
-            if index < 0 {
+        if cpu_equals_value(arg) |val| {
+            if mem::len(val) == 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: missing value after --cpu");
                 return 1;
             }
+            options.cpu.clear();
+            options.cpu.append_bytes(var r, val);
             continue;
         }
-        if mem::equal_bytes(arg, "--libc") {
-            index = try take_flag_value(io, var r, index, args, "--libc", var options.libc);
-            if index < 0 {
-                return 1;
-            }
-            continue;
-        }
-        if mem::equal_bytes(arg, "--runtime") {
-            index = try take_flag_value(io, var r, index, args, "--runtime", var options.runtime);
+        if mem::equal_bytes(arg, "--cpu") {
+            index = try take_flag_value(io, var r, index, args, "--cpu", var options.cpu);
             if index < 0 {
                 return 1;
             }
@@ -2653,7 +3236,41 @@ fn parse_native_build_args(
             }
             continue;
         }
-        if path.len() > 0 {
+        if mem::equal_bytes(arg, "--subsystem") {
+            index = try take_flag_value(io, var r, index, args, "--subsystem", var options.subsystem);
+            if index < 0 {
+                return 1;
+            }
+            continue;
+        }
+        if mem::equal_bytes(arg, "--stack-size") {
+            var size = string::new(var r);
+            index = try take_flag_value(io, var r, index, args, "--stack-size", var size);
+            if index < 0 {
+                return 1;
+            }
+            let size_bytes = size.as_bytes();
+            if manifest::positive_integer(size_bytes) |bytes| {
+                options.stack_size = bytes;
+                continue;
+            }
+            var message = string::from_bytes(var r, "error: invalid --stack-size value: ");
+            message.append_bytes(var r, size_bytes);
+            message.append_bytes(var r, " (expected a positive byte count)");
+            let message_bytes = message.as_bytes();
+            try io::write_stderr_line(io, message_bytes);
+            return 1;
+        }
+        if mem::equal_bytes(arg, "--link-obj") {
+            var object = string::new(var r);
+            index = try take_flag_value(io, var r, index, args, "--link-obj", var object);
+            if index < 0 {
+                return 1;
+            }
+            options.link_objects.push(var r, move object);
+            continue;
+        }
+        if path.len() > 0 or starts_with_dash(arg) {
             try usage(io);
             try io::write_stderr_line(io, "error: invalid command arguments");
             return 1;
@@ -2665,38 +3282,33 @@ fn parse_native_build_args(
         try io::write_stderr_line(io, "error: missing source file");
         return 1;
     }
+    let emit = options.emit.as_bytes();
+    if !mem::equal_bytes(emit, "exe") and !mem::equal_bytes(emit, "obj") and !mem::equal_bytes(emit, "unit-obj") {
+        var message = string::from_bytes(var r, "error: invalid native --emit value: ");
+        message.append_bytes(var r, emit);
+        let bytes = message.as_bytes();
+        try io::write_stderr_line(io, bytes);
+        return 1;
+    }
+    with options.triple.as_bytes() |triple| {
+        if native::target_for(var r, triple, var options.target) |failed| {
+            let sources = source::new(var r);
+            try report(io, var r, sources, failed);
+            return 1;
+        }
+    }
     if options.output.len() == 0 {
         let path_bytes = path.as_bytes();
-        let emit_bytes = options.emit.as_bytes();
-        default_native_output(var r, path_bytes, emit_bytes, var options.output);
+        default_native_output(var r, path_bytes, emit, options.target, var options.output);
     }
     return 0;
 }
 
-fn removed_llvm_backend(io: Io) -> CliError!i64 {
-    try io::write_stderr_line(io, "error: the LLVM backend was removed; Kizu uses the native direct backend");
-    return 1;
-}
-
-fn accept_backend(io: Io, var r: mem::Region, name: []u8) -> CliError!bool {
-    if mem::equal_bytes(name, "direct") {
-        return true;
+fn cpu_equals_value(arg: []u8) -> ?[]u8 {
+    if mem::starts_with(arg, "--cpu=") {
+        return arg[6..mem::len(arg)];
     }
-    if mem::equal_bytes(name, "llvm") {
-        let _ = try removed_llvm_backend(io);
-        return false;
-    }
-    if mem::equal_bytes(name, "asm") {
-        try io::write_stderr_line(io, "error: --backend asm (assembly text) was removed; use --backend direct");
-        return false;
-    }
-    try usage(io);
-    var message = string::from_bytes(var r, "error: unknown backend `");
-    message.append_bytes(var r, name);
-    message.append_bytes(var r, "`");
-    let message_bytes = message.as_bytes();
-    try io::write_stderr_line(io, message_bytes);
-    return false;
+    return null;
 }
 
 fn take_flag_value(
@@ -2721,17 +3333,31 @@ fn take_flag_value(
     return index + 1;
 }
 
-fn default_native_output(var r: mem::Region, path: []u8, emit: []u8, var out: string::String) -> void {
+fn default_native_output(var r: mem::Region, path: []u8, emit: []u8, target: stdtarget::Target, var out: string::String) -> void {
+    comptime if std::target::is_windows() {
+        let normalized = fsutil::windows_slashes(var r, path);
+        let bytes = normalized.as_bytes();
+        append_native_output(var r, bytes, emit, target, var out);
+    } else {
+        append_native_output(var r, path, emit, target, var out);
+    }
+    return;
+}
+
+fn append_native_output(
+    var r: mem::Region, path: []u8, emit: []u8, target: stdtarget::Target, var out: string::String
+) -> void {
     let base = path::basename(path);
     let ext = path::extension(base);
     let stem_end = mem::len(base) - mem::len(ext);
     let name = base[0..stem_end];
     out.append_bytes(var r, "target/native/");
     out.append_bytes(var r, name);
-    if mem::equal_bytes(emit, "obj") {
-        out.append_bytes(var r, ".o");
-    }
-    if mem::equal_bytes(emit, "unit-obj") {
+    if mem::equal_bytes(emit, "exe") {
+        if target == stdtarget::Target::NativeWindows {
+            out.append_bytes(var r, ".exe");
+        }
+    } else {
         out.append_bytes(var r, ".o");
     }
     return;
@@ -2756,7 +3382,7 @@ fn prepare_native_module(
         try report(io, var r, loader.sources, failed);
         return false;
     }
-    if command == NativeCommand::Build and options.opt {
+    if options.opt {
         if ir::optimize_for_native_registers(var r, var lowerer.module, build_target, arm64) |failed| {
             try report(io, var r, loader.sources, failed);
             return false;
@@ -2773,7 +3399,8 @@ fn prepare_native_module(
         }
     }
     if command == NativeCommand::Test {
-        if add_test_main(var r, var lowerer.module, seed) |failed| {
+        let pattern = options.test_filter.as_bytes();
+        if try add_test_main(io, var r, tree, program, var lowerer.module, seed, pattern, options.test_filter_set) |failed| {
             try report(io, var r, loader.sources, failed);
             return false;
         }
@@ -2817,16 +3444,16 @@ fn lower_native(
             return NativeLowering::Failed(1);
         },
         Program(program) => {
-            if types::check_for_target_in_region(var r, var tree, program, build_target) |failed| {
+            if types::check_for_target_in_region(var r, var tree, program, build_target, options.resolved_cpu) |failed| {
                 try report(io, var r, loader.sources, failed);
                 return NativeLowering::Failed(1);
             }
-            var checker = ownership::new_checker_for_target(var r, tree, program, build_target);
+            var checker = ownership::new_checker_for_target(var r, tree, program, build_target, options.resolved_cpu);
             if checker.check_program(var r, var tree, program) |failed| {
                 try report(io, var r, loader.sources, failed);
                 return NativeLowering::Failed(1);
             }
-            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target);
+            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target, options.resolved_cpu);
             lowerer.module.debug_info = options.debug_info;
             let codes = try loader.std_error_codes(var r);
             match codes {
@@ -2874,6 +3501,16 @@ fn native_target_with(
         return 1;
     }
     let arm64 = native::target_is_arm64(options, host);
+    let x86_64 = native::target_is_x86_64(options, host);
+    if options.cpu.len() > 0 {
+        let host_bytes = host.as_bytes();
+        with options.cpu.as_bytes() |cpu_bytes| {
+            if native::resolve_cpu(var r, cpu_bytes, x86_64, arm64, host_bytes, var options.resolved_cpu) |failed| {
+                try report(io, var r, loader.sources, failed);
+                return 1;
+            }
+        }
+    }
     let lowering = try lower_native(io, var r, var loader, target, command, options, seed, build_target, arm64);
     match lowering {
         Failed(code) => return code,
@@ -2885,8 +3522,8 @@ fn native_target_with(
             }
             let os = stdtarget::os_name(options.target);
             loader.append_package_search(var r, os, var options.library_search, var options.framework_search);
-            let darwin = build_target == stdtarget::Target::NativeDarwin;
-            let linux = build_target == stdtarget::Target::NativeLinux;
+            let darwin = stdtarget::evaluate(build_target, options.resolved_cpu, stdtarget::Predicate::IsDarwin);
+            let linux = stdtarget::evaluate(build_target, options.resolved_cpu, stdtarget::Predicate::IsLinux);
             let windows = build_target == stdtarget::Target::NativeWindows;
             var arch = direct::Arch::Arm64;
             if native::target_is_x86_64(options, host) and (windows or linux or darwin) {
@@ -2911,12 +3548,10 @@ fn native_target_with(
                 return 1;
             }
             if options.compiler.len() == 0 {
-                region scratch(r) {
-                    var digest = string::new(var scratch);
-                    let _ = try compiler_digest(io, var r, var options, var digest);
-                }
+                var digest = string::new(var r);
+                let _ = try compiler_digest(io, var r, var options, var digest);
             }
-            let machine = native::Machine { arch: arch, format: format };
+            let machine = native::Machine { arch: arch, format: format, cpu: options.resolved_cpu };
             if options.output.len() > 0 {
                 if try native::build(io, var r, options, machine, host, object, lowered.std_errors.sets) |failed| {
                     try report(io, var r, loader.sources, failed);
@@ -2938,7 +3573,7 @@ fn native_target_with(
                 try buildplan::store_exec(io, var r, var plan_cache, exec_plan_request, loader.inputs, exe_key_bytes);
             }
             let exe_bytes = exe.as_bytes();
-            let code = try execute_built(var r, exe_bytes, child_start, child_count);
+            let code = try execute_built(io, var r, exe_bytes, child_start, child_count);
             if code != 0 {
                 return code;
             }
@@ -2963,12 +3598,16 @@ fn emit_direct_object(
     var reuse = direct::new_reuse(var r);
     if options.debug_info {
         let comp_dir = process::env("PWD") orelse "";
-        return direct::emit_object(var r, module, sources, comp_dir, arch, format, var reuse, "", var object);
+        return direct::emit_object(var r, module, sources, comp_dir, arch, format, options.resolved_cpu, var reuse, "", var object);
     }
     var known = string::new(var r);
     var cache = try buildcache::new(io, var r);
     var target_spelling = string::from_bytes(var r, "native-fn/");
     target_spelling.append_bytes(var r, direct::object_target(arch, format));
+    if options.resolved_cpu != stdtarget::Cpu::Baseline {
+        target_spelling.append_byte(var r, '/');
+        target_spelling.append_bytes(var r, stdtarget::cpu_name(options.resolved_cpu));
+    }
     let target = target_spelling.as_bytes();
     if try compiler_digest(io, var r, var options, var reuse.salt) {
         reuse.enabled = true;
@@ -2983,7 +3622,7 @@ fn emit_direct_object(
     }
     let known_bytes = known.as_bytes();
     reuse.index_known(var r, known_bytes);
-    if direct::emit_object(var r, module, sources, "", arch, format, var reuse, known_bytes, var object) |failed| {
+    if direct::emit_object(var r, module, sources, "", arch, format, options.resolved_cpu, var reuse, known_bytes, var object) |failed| {
         return move failed;
     }
     if !reuse.enabled or !reuse.changed(known_bytes) {
@@ -3001,15 +3640,64 @@ fn emit_direct_object(
     return null;
 }
 
-fn add_test_main(var r: mem::Region, var module: ir::Module, seed: ?i64) -> ?diagnostic::Diagnostic {
+fn matches_test_filter(name: []u8, pattern: []u8) -> bool {
+    let length = mem::len(name);
+    if mem::len(pattern) > length {
+        return false;
+    }
+    for 0..length - mem::len(pattern) + 1 |index| {
+        if mem::starts_with(name[index..length], pattern) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn add_test_main(
+    io: Io, var r: mem::Region, tree: ast::Ast, program: ast::Program, var module: ir::Module,
+    seed: ?i64, pattern: []u8, filter_set: bool
+) -> CliError!?diagnostic::Diagnostic {
     var test_names = array::new<ir::Name>(var r);
-    ir::test_function_names(var r, module, var test_names);
+    var total = 0;
+    if filter_set {
+        var index = 0;
+        while program.declarations.get(index) |declaration| {
+            index = index + 1;
+            match tree.declarations.at(declaration.node) {
+                Test(test) => {
+                    let retained = tree.texts.at(test.name.node);
+                    let name = retained.as_bytes();
+                    if matches_test_filter(name, pattern) {
+                        let symbol = ir::test_function_name(var r, total, name);
+                        let bytes = symbol.as_bytes();
+                        if module.names.lookup(bytes) |selected| {
+                            test_names.push(var r, selected);
+                        }
+                    }
+                    total = total + 1;
+                },
+                _ => {},
+            }
+        }
+    } else {
+        ir::test_function_names(var r, module, var test_names);
+        total = test_names.len();
+    }
+    if filter_set {
+        var message = string::from_bytes(var r, "test: ");
+        stdfmt::append_i64(var r, var message, test_names.len());
+        message.append_bytes(var r, " matched, ");
+        stdfmt::append_i64(var r, var message, total - test_names.len());
+        message.append_bytes(var r, " filtered out");
+        let bytes = message.as_bytes();
+        try io::write_stdout_line(io, bytes);
+    }
     if test_names.len() == 0 {
         return diagnostic::from_text_in(
             var r,
             diagnostic::Severity::Error,
             ast::zero_span(),
-            "test error: no tests found"
+            if filter_set and total > 0 { "test error: no tests matched the filter" } else { "test error: no tests found" }
         );
     }
     var reversed = array::new<ir::Function>(var r);
@@ -3089,51 +3777,15 @@ fn add_test_main(var r: mem::Region, var module: ir::Module, seed: ?i64) -> ?dia
     return ir::verify_appended_in_region(var r, module, main_function);
 }
 
-fn execute_built(var r: mem::Region, exe: []u8, arg_start: i64, arg_count: i64) -> CliError!i64 {
-    let a0 = string::from_bytes(var r, exe);
-    var a1 = string::new(var r);
-    var a2 = string::new(var r);
-    var a3 = string::new(var r);
-    var a4 = string::new(var r);
-    var a5 = string::new(var r);
-    var a6 = string::new(var r);
-    var a7 = string::new(var r);
-    if arg_count >= 1 {
-        let value = try process::arg(arg_start);
-        a1.append_bytes(var r, value);
+fn execute_built(io: Io, var r: mem::Region, exe: []u8, arg_start: i64, arg_count: i64) -> CliError!i64 {
+    let allocator = mem::region_allocator(var r);
+    var command = try process::command(allocator, exe);
+    defer command.deinit(allocator);
+    for 0..arg_count |index| {
+        let arg = try process::arg(arg_start + index);
+        try command.arg(allocator, arg);
     }
-    if arg_count >= 2 {
-        let value = try process::arg(arg_start + 1);
-        a2.append_bytes(var r, value);
-    }
-    if arg_count >= 3 {
-        let value = try process::arg(arg_start + 2);
-        a3.append_bytes(var r, value);
-    }
-    if arg_count >= 4 {
-        let value = try process::arg(arg_start + 3);
-        a4.append_bytes(var r, value);
-    }
-    if arg_count >= 5 {
-        let value = try process::arg(arg_start + 4);
-        a5.append_bytes(var r, value);
-    }
-    if arg_count >= 6 {
-        let value = try process::arg(arg_start + 5);
-        a6.append_bytes(var r, value);
-    }
-    if arg_count >= 7 {
-        let value = try process::arg(arg_start + 6);
-        a7.append_bytes(var r, value);
-    }
-    let b0 = a0.as_bytes();
-    let b1 = a1.as_bytes();
-    let b2 = a2.as_bytes();
-    let b3 = a3.as_bytes();
-    let b4 = a4.as_bytes();
-    let b5 = a5.as_bytes();
-    let b6 = a6.as_bytes();
-    let b7 = a7.as_bytes();
-    let argc = 1 + arg_count;
-    return process::spawn_wait8(argc, b0, b1, b2, b3, b4, b5, b6, b7);
+    var child = try command.spawn(io);
+    defer child.deinit();
+    return child.wait(io);
 }

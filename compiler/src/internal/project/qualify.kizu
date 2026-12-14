@@ -149,6 +149,7 @@ fn (var self: Loader) qualify_decl_form(
             )));
         },
         ErrorSet(value) => return self.qualify_error_set(var r, var tree, file, value),
+        Type(value) => return self.qualify_type_decl(var r, var tree, file, value),
         Union(value) => return self.qualify_union(var r, var tree, file, value),
         Function(value) => {
             let outcome = try self.declared_function_name(var r, var tree, file, value);
@@ -173,12 +174,21 @@ fn (var self: Loader) qualify_decl_form(
             return self.qualify_test_decl(var r, var tree, file, value);
         },
         Const(value) => {
-            if tree.locate_names {
-                var node = value;
-                node.name = try self.qualify_text(var r, var tree, file, value.name);
-                return DeclarationResult::Declaration(tree.add_declaration(var r, ast::DeclarationNode::Const(node)));
+            if !value.public and !tree.locate_names and !const_has_annotation(value) and !tree.const_exported(value) {
+                return DeclarationResult::Skipped;
             }
-            return DeclarationResult::Skipped;
+            var node = value;
+            node.name = try self.qualify_text(var r, var tree, file, value.name);
+            let module = self.module_path_copy(var r, file);
+            let module_bytes = module.as_bytes();
+            node.internal = internal_module(module_bytes).internal;
+            if value.public or const_has_annotation(value) or tree.const_exported(value) {
+                let key = self.const_key(var r, tree, file, value.name);
+                let key_bytes = key.as_bytes();
+                node.value = try self.const_value(var r, var tree, key_bytes, value.name, value.span, false) orelse
+                    return DeclarationResult::Failed(self.take_failure_or_empty(var r));
+            }
+            return DeclarationResult::Declaration(tree.add_declaration(var r, ast::DeclarationNode::Const(node)));
         },
         Recovered(_) => return DeclarationResult::Declaration(declaration),
     }
@@ -299,6 +309,65 @@ fn (var self: Loader) qualify_struct(
         }
     }
     return DeclarationResult::Declaration(tree.add_declaration(var r, ast::DeclarationNode::Struct(move node)));
+}
+
+fn (var self: Loader) qualify_type_decl(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    file: arena::Handle<ModuleFile>,
+    decl: ast::TypeDecl
+) -> Error!DeclarationResult {
+    let name = try self.qualify_text(var r, var tree, file, decl.name);
+    let base = try self.resolve_type_node_fast(var r, var tree, file, decl.base) orelse
+        return DeclarationResult::Failed(self.take_failure_or_empty(var r));
+    var constraints = array::new<ast::ConstraintAtom>(var r);
+    var index = 0;
+    while decl.constraints.at(index) |atom| {
+        index = index + 1;
+        let qualified = try self.qualify_constraint(var r, var tree, file, atom) orelse
+            return DeclarationResult::Failed(self.take_failure_or_empty(var r));
+        constraints.push(var r, qualified);
+    }
+    var predicate: ?ast::Expression = null;
+    if decl.predicate |written| {
+        predicate = try self.qualify_callee(var r, var tree, file, written) orelse
+            return DeclarationResult::Failed(self.take_failure_or_empty(var r));
+    }
+    return DeclarationResult::Declaration(tree.add_declaration(var r, ast::DeclarationNode::Type(ast::TypeDecl {
+        name: name,
+        doc: decl.doc,
+        base: base.value,
+        constraints: move constraints,
+        predicate: predicate,
+        public: decl.public,
+        span: decl.span
+    })));
+}
+
+fn (var self: Loader) qualify_constraint(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    file: arena::Handle<ModuleFile>,
+    atom: ast::ConstraintAtom
+) -> Error!?ast::ConstraintAtom {
+    return match atom {
+        Except(bound) => {
+            let value = try self.qualify_expr(var r, var tree, file, bound) orelse return null;
+            ast::ConstraintAtom::Except(value)
+        },
+        Interval(interval) => {
+            var qualified = interval;
+            if interval.lower |lower| {
+                let value = try self.qualify_expr(var r, var tree, file, lower) orelse return null;
+                qualified.lower = value;
+            }
+            if interval.upper |upper| {
+                let value = try self.qualify_expr(var r, var tree, file, upper) orelse return null;
+                qualified.upper = value;
+            }
+            ast::ConstraintAtom::Interval(qualified)
+        },
+    };
 }
 
 fn (var self: Loader) qualify_error_set(
@@ -442,13 +511,18 @@ fn (var self: Loader) qualify_function(
         }
     }
     let group_has_consts = self.groups.at(self.files.at(file).group).has_consts;
-    if group_has_consts {
-        var static_index = 0;
-        while signature.static_params.get(static_index) |static_param| {
-            static_index = static_index + 1;
+    var static_index = 0;
+    while signature.static_params.at_mut(static_index) |var static_param| {
+        static_index = static_index + 1;
+        if group_has_consts {
             if self.reject_const_shadow(var r, tree, file, static_param.name, decl.signature.span) |failed| {
                 return FunctionResult::Failed(move failed);
             }
+        }
+        if static_param.type_name |declared| {
+            let resolved = try self.resolve_type_node_fast(var r, var tree, file, declared) orelse
+                return FunctionResult::Failed(self.take_failure_or_empty(var r));
+            static_param.type_name = resolved.value;
         }
     }
     if decl.signature.params.len() > 0 {
@@ -1714,6 +1788,9 @@ fn (var self: Loader) qualify_type_apply_expr(
     var node = expr;
     if try self.qualify_callee(var r, var tree, file, expr.callee) |callee| {
         node.callee = callee;
+        if tree.locate_names {
+            record_meta_call(var r, var tree, callee);
+        }
         let type_arg = text_copy(var r, tree, expr.type_arg);
         let type_arg_bytes = type_arg.as_bytes();
         region split_r(r) {
@@ -1766,6 +1843,18 @@ fn (var self: Loader) qualify_type_apply_expr(
         return null;
     }
     return null;
+}
+
+fn record_meta_call(var r: mem::Region, var tree: ast::Ast, callee: ast::Expression) -> void {
+    let rendered = ast::render_expression(var r, tree, callee);
+    let name = rendered.as_bytes();
+    if stdmeta::lookup(name) |_| {
+        match tree.expressions.at(callee.node) {
+            Ident(node) => tree.record_name_reference(var r, tree.text_span(node.name), name),
+            Field(node) => tree.record_name_reference(var r, tree.text_span(node.name), name),
+            _ => {},
+        }
+    }
 }
 
 fn worker_arg_index(var r: mem::Region, tree: ast::Ast, callee: ast::Expression) -> Error!i64 {
@@ -1881,31 +1970,6 @@ fn (var self: Loader) qualify_callee(
             }
             return self.qualify_const_ident(var r, var tree, file, expr, value);
         },
-        Field(value) => {
-            if value.namespace {
-                if self.resolve_type_namespace_receiver(var r, tree, file, value.receiver) |_| {
-                    return self.qualify_field_expr(var r, var tree, file, expr, value);
-                }
-                let outcome = self.resolve_namespace_path(var r, tree, file, expr);
-                match outcome {
-                    Name(name) => {
-                        if tree.locate_names {
-                            self.record_namespace_use(var r, var tree, file, expr);
-                        }
-                        let retained = tree.add_located_text(var r, move name, value.name.location);
-                        var result = tree.add_ident_expression(var r, retained, value.span);
-                        result.location = expr.location;
-                        return result;
-                    },
-                    Missing => {},
-                    Failed(failed) => {
-                        self.set_failure(var r, move failed);
-                        return null;
-                    },
-                }
-            }
-            return self.qualify_field_expr(var r, var tree, file, expr, value);
-        },
         _ => return self.qualify_expr(var r, var tree, file, expr),
     }
 }
@@ -1929,11 +1993,39 @@ fn (var self: Loader) qualify_field_value(
     if !node.namespace {
         return self.qualify_field_expr(var r, var tree, file, expr, node);
     }
-    if self.resolve_type_namespace_receiver(var r, tree, file, node.receiver) |_| {
-        return self.qualify_field_expr(var r, var tree, file, expr, node);
+    if self.resolve_type_namespace_receiver(var r, tree, file, node.receiver) |outcome| {
+        match outcome {
+            Name(resolved) => {
+                let location = tree.expression_name_location(node.receiver);
+                if tree.locate_names {
+                    match tree.expressions.at(node.receiver.node) {
+                        Field(_) => self.record_namespace_use(var r, var tree, file, node.receiver),
+                        _ => {},
+                    }
+                    let selection = tree.span_at(location);
+                    tree.record_text_reference(var r, selection, resolved);
+                }
+                let name = tree.add_located_text(var r, move resolved, location);
+                var qualified = node;
+                qualified.receiver = tree.add_ident_expression(var r, name, ast::zero_span());
+                return tree.add_non_ident_expression(var r, ast::ExpressionNode::Field(qualified));
+            },
+            Failed(failed) => {
+                self.set_failure(var r, move failed);
+                return null;
+            },
+        }
     }
     let outcome = self.resolve_namespace_path(var r, tree, file, expr);
     match outcome {
+        Constant(name) => {
+            let key = name.as_bytes();
+            if tree.locate_names {
+                self.record_namespace_use(var r, var tree, file, expr);
+                tree.record_name_reference(var r, tree.text_span(node.name), key);
+            }
+            return self.const_value(var r, var tree, key, node.name, node.span, true);
+        },
         Name(name) => {
             if tree.locate_names {
                 self.record_namespace_use(var r, var tree, file, expr);
@@ -1957,23 +2049,6 @@ fn (var self: Loader) qualify_field_expr(
     expr_handle: ast::Expression,
     expr: ast::FieldExpr
 ) -> Error!?ast::Expression {
-    if expr.namespace {
-        if self.resolve_type_namespace_receiver(var r, tree, file, expr.receiver) |resolved| {
-            let location = tree.expression_name_location(expr.receiver);
-            if tree.locate_names {
-                match tree.expressions.at(expr.receiver.node) {
-                    Field(_) => self.record_namespace_use(var r, var tree, file, expr.receiver),
-                    _ => {},
-                }
-                let selection = tree.span_at(location);
-                tree.record_text_reference(var r, selection, resolved);
-            }
-            let name = tree.add_located_text(var r, move resolved, location);
-            var node = expr;
-            node.receiver = tree.add_ident_expression(var r, name, ast::zero_span());
-            return tree.add_non_ident_expression(var r, ast::ExpressionNode::Field(node));
-        }
-    }
     if try self.qualify_expr(var r, var tree, file, expr.receiver) |receiver| {
         if same_expr(receiver, expr.receiver) {
             return expr_handle;
@@ -2245,4 +2320,11 @@ fn (var self: Loader) qualify_struct_literal(
             return null;
         },
     }
+}
+
+fn const_has_annotation(value: ast::ConstDecl) -> bool {
+    if value.declared |_| {
+        return true;
+    }
+    return false;
 }

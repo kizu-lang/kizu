@@ -1,0 +1,218 @@
+import std::array;
+import std::crypto::x509;
+import std::fmt;
+import std::fs;
+import std::http;
+import std::http::h3;
+import std::io;
+import std::mem;
+import std::string;
+import std::sync;
+import std::testing;
+import std::thread;
+
+error Failure = h3::IoFailure or fs::Error or sync::SendError or sync::RecvError or thread::Error;
+
+fn pem_file(io: Io, allocator: Allocator, path: []u8, label: []u8) -> Failure!string::String {
+    let source = try fs::read_file_alloc(io, allocator, path, mem::Limit::Unlimited);
+    defer source.deinit(allocator);
+    let pem = source.as_bytes();
+    return x509::decode_pem(allocator, pem, label);
+}
+
+fn read_roots(io: Io, allocator: Allocator) -> Failure!array::Array<string::String> {
+    var roots = array::new_alloc<string::String>(allocator);
+    errdefer roots.deinit(allocator);
+    let certificate = try pem_file(io, allocator, "examples/fixtures/tls/localhost-p256.pem", "CERTIFICATE");
+    errdefer certificate.deinit(allocator);
+    try roots.push_alloc(allocator, move certificate);
+    return move roots;
+}
+
+struct Ports { tcp: i64, udp: i64 }
+
+fn serve(move ready: sync::Sender<Ports>) -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    defer ready.deinit(allocator);
+    let roots = try read_roots(io, allocator);
+    defer roots.deinit(allocator);
+    let key = try pem_file(io, allocator, "examples/fixtures/tls/localhost-p256.key.pem", "PRIVATE KEY");
+    defer key.deinit(allocator);
+    var config = http::default_multiplex_config();
+    config.http3.transport.require_retry = true;
+    config.advertise_http3 = true;
+    var server = try http::listen_multiplexed(io, allocator, "localhost:0", "localhost:0", roots, key.as_bytes(), config);
+    defer server.deinit(allocator);
+    let tcp = (try server.tcp_port()) orelse return http::Error::Incomplete;
+    let udp = (try server.udp_port(io)) orelse return http::Error::Incomplete;
+    try ready.send(Ports { tcp: tcp, udp: udp });
+    for 0..3 |_| {
+        try handle(io, allocator, var server);
+    }
+    try serve_multiplexed(io, allocator, var server);
+    try handle(io, allocator, var server);
+    try server.initiate_goaway(io, allocator);
+    return;
+}
+
+fn receive(io: Io, allocator: Allocator, var server: http::MultiplexServer) -> Failure!http::StreamTicket {
+    let incoming = try server.accept_stream(io, allocator, 160000);
+    let request = move incoming.request;
+    defer request.deinit(allocator);
+    let body = move incoming.body;
+    defer body.deinit(allocator);
+    let trailers = move incoming.trailers;
+    defer trailers.deinit(allocator);
+    if mem::equal_bytes(request.target.as_bytes(), "/upload") {
+        testing::expect(body.len() == 131072);
+        testing::expect(trailers.has("x-upload-end"));
+    } else {
+        testing::expect(body.len() == 0);
+    }
+    return move incoming.ticket;
+}
+
+fn cancel(io: Io, allocator: Allocator, var server: http::MultiplexServer, move ticket: http::StreamTicket) -> void {
+    if server.reset_stream(io, allocator, move ticket) {} else |_| {}
+}
+
+fn reply(
+    io: Io, allocator: Allocator, var server: http::MultiplexServer, move ticket: http::StreamTicket, large: bool
+) -> Failure!void {
+    let stream = move ticket;
+    errdefer cancel(io, allocator, var server, move stream);
+    var response = http::response_new(allocator);
+    defer response.deinit(allocator);
+    if !large {
+        try response.write(allocator, "hello across HTTP versions");
+        return server.respond(io, allocator, move stream, response);
+    }
+    for 0..8192 |_| {
+        try response.write(allocator, "0123456789abcdef");
+    }
+    var trailers = http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    try trailers.add(allocator, "x-end", "yes");
+    return server.respond_with_trailers(io, allocator, move stream, response, trailers);
+}
+
+fn handle(io: Io, allocator: Allocator, var server: http::MultiplexServer) -> Failure!void {
+    let ticket = try receive(io, allocator, var server);
+    return reply(io, allocator, var server, move ticket, false);
+}
+
+fn serve_multiplexed(io: Io, allocator: Allocator, var server: http::MultiplexServer) -> Failure!void {
+    let download = try receive(io, allocator, var server);
+    errdefer cancel(io, allocator, var server, move download);
+    let upload = try receive(io, allocator, var server);
+    try reply(io, allocator, var server, move upload, false);
+    return reply(io, allocator, var server, move download, true);
+}
+
+fn exercise_h3(io: Io, allocator: Allocator, port: i64) -> Failure!void {
+    var address = string::new_alloc(allocator);
+    defer address.deinit(allocator);
+    try address.append_bytes_alloc(allocator, "localhost:");
+    try fmt::append_i64_alloc(allocator, var address, port);
+    let roots = try read_roots(io, allocator);
+    defer roots.deinit(allocator);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    let config = h3::default_client_config();
+    var client = try h3::connect(io, allocator, address.as_bytes(), "localhost", roots, config);
+    errdefer client.deinit(allocator);
+    let slow = try client.start_get(io, allocator, address.as_bytes(), "/download", headers);
+    var upload = string::new_alloc(allocator);
+    defer upload.deinit(allocator);
+    for 0..8192 |_| { try upload.append_bytes_alloc(allocator, "0123456789abcdef"); }
+    var trailers = http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    try trailers.add(allocator, "x-upload-end", "yes");
+    let fast = try client.start_request_with_trailers(
+        io, allocator, "POST", address.as_bytes(), "/upload", headers, upload.as_bytes(), trailers
+    );
+    let first = try client.wait_response(io, allocator, 160000);
+    let first_response = move first.response;
+    defer first_response.deinit(allocator);
+    testing::expect(first.stream_id == fast);
+    let second = try client.wait_response(io, allocator, 160000);
+    let second_response = move second.response;
+    defer second_response.deinit(allocator);
+    testing::expect(second.stream_id == slow);
+    testing::expect_equal<[]u8>(upload.as_bytes(), second_response.body.as_bytes());
+    testing::expect(second_response.trailers.has("x-end"));
+    try client.goaway(io, allocator);
+    return client.close(io, allocator);
+}
+
+fn exchange(
+    io: Io, allocator: Allocator, ports: Ports, protocol: http::ProtocolPreference, expected: http::Version
+) -> Failure!void {
+    let port = if protocol == http::ProtocolPreference::Http3 { ports.udp } else { ports.tcp };
+    var url = string::new_alloc(allocator);
+    defer url.deinit(allocator);
+    try url.append_bytes_alloc(allocator, "https://localhost:");
+    try fmt::append_i64_alloc(allocator, var url, port);
+    let roots = try read_roots(io, allocator);
+    defer roots.deinit(allocator);
+    let headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var options = http::default_fetch_options();
+    options.protocol = protocol;
+    let response = if protocol == http::ProtocolPreference::Auto {
+        try http::fetch_with(io, allocator, "GET", url.as_bytes(), headers, "", roots, options.limits, 1024)
+    } else {
+        try http::fetch_with_options(io, allocator, "GET", url.as_bytes(), headers, "", roots, options, 1024)
+    };
+    defer response.deinit(allocator);
+    testing::expect(response.version == expected);
+    testing::expect_equal<[]u8>("hello across HTTP versions", response.body.as_bytes());
+    if expected != http::Version::Http3 {
+        var value = string::new_alloc(allocator);
+        defer value.deinit(allocator);
+        try value.append_bytes_alloc(allocator, "h3=\":");
+        try fmt::append_i64_alloc(allocator, var value, ports.udp);
+        try value.append_byte_alloc(allocator, '"');
+        if response.headers.find("alt-svc") |header| {
+            testing::expect_equal<[]u8>(value.as_bytes(), header.value.as_bytes());
+        } else {
+            testing::expect(false);
+        }
+    }
+    return;
+}
+
+fn main() -> Failure!void {
+    let io = io::blocking();
+    let allocator = mem::page_allocator();
+    let channel = try sync::channel<Ports>(allocator, 1);
+    let rx = move channel.rx;
+    defer rx.deinit(allocator);
+    let tx = move channel.tx;
+    let outcome = thread::spawn<sync::Sender<Ports>, Failure!void>(io, allocator, serve, move tx);
+    match outcome {
+        Started(worker) => {
+            errdefer worker.deinit(allocator);
+            let ports = try rx.recv();
+            try exchange(io, allocator, ports, http::ProtocolPreference::Http11, http::Version::Http11);
+            try exchange(io, allocator, ports, http::ProtocolPreference::Http2, http::Version::Http2);
+            try exchange(io, allocator, ports, http::ProtocolPreference::Auto, http::Version::Http2);
+            try exercise_h3(io, allocator, ports.udp);
+            try exchange(io, allocator, ports, http::ProtocolPreference::Http3, http::Version::Http3);
+            try worker.join(allocator);
+        },
+        Failed(failure) => {
+            let unsent = failure.take_state();
+            unsent.deinit(allocator);
+            return thread::Error::OutOfMemory;
+        },
+    }
+    print("HTTP/1.1, HTTP/2, and HTTP/3 shared one server");
+    return;
+}
+
+// run
+// features: http quic tls thread
+// output:
+// HTTP/1.1, HTTP/2, and HTTP/3 shared one server

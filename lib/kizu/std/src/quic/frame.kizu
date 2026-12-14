@@ -1,0 +1,504 @@
+struct FrameBytes {
+    start: i64,
+    end: i64,
+}
+
+fn (self: FrameBytes) slice(payload: []u8) -> []u8 {
+    return payload[self.start..self.end];
+}
+
+struct ResetStreamFrame {
+    stream_id: VarInt,
+    error_code: VarInt,
+    final_size: VarInt,
+}
+
+struct StopSendingFrame {
+    stream_id: VarInt,
+    error_code: VarInt,
+}
+
+struct CryptoFrame {
+    offset: VarInt,
+    bytes: FrameBytes,
+}
+
+struct StreamFrame {
+    stream_id: VarInt,
+    offset: VarInt,
+    bytes: FrameBytes,
+    fin: bool,
+}
+
+struct MaxStreamDataFrame {
+    stream_id: VarInt,
+    maximum: VarInt,
+}
+
+struct MaxStreamsFrame {
+    maximum: VarInt,
+    uni: bool,
+}
+
+struct StreamDataBlockedFrame {
+    stream_id: VarInt,
+    limit: VarInt,
+}
+
+struct StreamsBlockedFrame {
+    limit: VarInt,
+    uni: bool,
+}
+
+struct NewConnectionIdFrame {
+    sequence: VarInt,
+    retire_prior_to: VarInt,
+    cid: ConnectionId,
+    token: [16]u8,
+}
+
+struct TransportCloseFrame {
+    error_code: VarInt,
+    frame_type: VarInt,
+    bytes: FrameBytes,
+}
+
+struct ApplicationCloseFrame {
+    error_code: VarInt,
+    bytes: FrameBytes,
+}
+
+union Frame {
+    Padding,
+    Ping,
+    Ack(AckFrame),
+    ResetStream(ResetStreamFrame),
+    StopSending(StopSendingFrame),
+    Crypto(CryptoFrame),
+    NewToken(FrameBytes),
+    Stream(StreamFrame),
+    MaxData(VarInt),
+    MaxStreamData(MaxStreamDataFrame),
+    MaxStreams(MaxStreamsFrame),
+    DataBlocked(VarInt),
+    StreamDataBlocked(StreamDataBlockedFrame),
+    StreamsBlocked(StreamsBlockedFrame),
+    NewConnectionId(NewConnectionIdFrame),
+    RetireConnectionId(VarInt),
+    PathChallenge([8]u8),
+    PathResponse([8]u8),
+    TransportClose(TransportCloseFrame),
+    ApplicationClose(ApplicationCloseFrame),
+    HandshakeDone,
+}
+
+fn (self: Frame) ack_eliciting() -> bool {
+    match self {
+        Padding => return false,
+        Ack(_) => return false,
+        TransportClose(_) => return false,
+        ApplicationClose(_) => return false,
+        _ => return true,
+    }
+}
+
+fn frame_permitted(kind: u8, packet: PacketKind, sender: std::tls::Role) -> bool {
+    if kind == 7 or kind == 30 {
+        return packet == PacketKind::OneRtt and sender == std::tls::Role::Server;
+    }
+    if packet == PacketKind::OneRtt { return true; }
+    if kind <= 1 or kind == 28 { return true; }
+    if packet == PacketKind::Initial or packet == PacketKind::Handshake {
+        return kind <= 3 or kind == 6;
+    }
+    return packet == PacketKind::ZeroRtt and
+        (kind == 4 or kind == 5 or (kind >= 8 and kind <= 15) or kind == 26 or kind == 29);
+}
+
+fn take_int(payload: []u8, var cursor: i64) -> Error!VarInt {
+    let value = try decode_varint(payload[cursor..std::mem::len(payload)]);
+    cursor = cursor + value.length;
+    return value.value;
+}
+
+fn frame_bytes(payload: []u8, start: i64, length: i64) -> Error!FrameBytes {
+    if length > std::mem::len(payload) - start { return Error::Truncated; }
+    return FrameBytes { start: start, end: start + length };
+}
+
+fn decode_frame(packet: PacketKind, sender: std::tls::Role, payload: []u8, var cursor: i64) -> Error!Frame {
+    if cursor == std::mem::len(payload) { return Error::Truncated; }
+    let kind = payload[cursor];
+    cursor = cursor + 1;
+    if kind > 30 { return Error::InvalidPacket; }
+    if !frame_permitted(kind, packet, sender) { return Error::ProtocolViolation; }
+    if kind >= 2 and kind <= 3 {
+        return Frame::Ack(try decode_ack(payload, var cursor, kind == 3));
+    }
+    if kind >= 8 and kind <= 15 {
+        let stream_id = try take_int(payload, var cursor);
+        let offset: VarInt = if (kind & 4) != 0 { try take_int(payload, var cursor) } else { 0 };
+        let length = if (kind & 2) != 0 { cast<i64>(try take_int(payload, var cursor)) } else { std::mem::len(payload) - cursor };
+        let bytes = try frame_bytes(payload, cursor, length);
+        cursor = cursor + length;
+        let fin = (kind & 1) != 0;
+        if cast<u64>(offset) + cast<u64>(length) > cast<u64>(VarInt::MAX) { return Error::InvalidPacket; }
+        return Frame::Stream(StreamFrame { stream_id: stream_id, offset: offset, bytes: bytes, fin: fin });
+    }
+    if kind >= 18 and kind <= 19 {
+        let maximum = try take_int(payload, var cursor);
+        let uni = (kind & 1) != 0;
+        if cast<u64>(maximum) > 0x1000000000000000 { return Error::InvalidPacket; }
+        return Frame::MaxStreams(MaxStreamsFrame { maximum: maximum, uni: uni });
+    }
+    if kind >= 22 and kind <= 23 {
+        let limit = try take_int(payload, var cursor);
+        let uni = (kind & 1) != 0;
+        if cast<u64>(limit) > 0x1000000000000000 { return Error::InvalidPacket; }
+        return Frame::StreamsBlocked(StreamsBlockedFrame { limit: limit, uni: uni });
+    }
+    match kind {
+        0 => return Frame::Padding,
+        1 => return Frame::Ping,
+        4 => {
+            let stream_id = try take_int(payload, var cursor);
+            let error_code = try take_int(payload, var cursor);
+            let final_size = try take_int(payload, var cursor);
+            return Frame::ResetStream(ResetStreamFrame { stream_id: stream_id, error_code: error_code, final_size: final_size });
+        },
+        5 => {
+            let stream_id = try take_int(payload, var cursor);
+            let error_code = try take_int(payload, var cursor);
+            return Frame::StopSending(StopSendingFrame { stream_id: stream_id, error_code: error_code });
+        },
+        6 => {
+            let offset = try take_int(payload, var cursor);
+            let length = cast<i64>(try take_int(payload, var cursor));
+            let bytes = try frame_bytes(payload, cursor, length);
+            cursor = cursor + length;
+            if cast<u64>(offset) + cast<u64>(length) > cast<u64>(VarInt::MAX) { return Error::InvalidPacket; }
+            return Frame::Crypto(CryptoFrame { offset: offset, bytes: bytes });
+        },
+        7 => {
+            let length = cast<i64>(try take_int(payload, var cursor));
+            let bytes = try frame_bytes(payload, cursor, length);
+            cursor = cursor + length;
+            if length == 0 { return Error::ProtocolViolation; }
+            return Frame::NewToken(bytes);
+        },
+        16 => {
+            let maximum = try take_int(payload, var cursor);
+            return Frame::MaxData(maximum);
+        },
+        17 => {
+            let stream_id = try take_int(payload, var cursor);
+            let maximum = try take_int(payload, var cursor);
+            return Frame::MaxStreamData(MaxStreamDataFrame { stream_id: stream_id, maximum: maximum });
+        },
+        20 => {
+            let limit = try take_int(payload, var cursor);
+            return Frame::DataBlocked(limit);
+        },
+        21 => {
+            let stream_id = try take_int(payload, var cursor);
+            let limit = try take_int(payload, var cursor);
+            return Frame::StreamDataBlocked(StreamDataBlockedFrame { stream_id: stream_id, limit: limit });
+        },
+        24 => {
+            let sequence = try take_int(payload, var cursor);
+            let retire_prior_to = try take_int(payload, var cursor);
+            if retire_prior_to > sequence { return Error::InvalidPacket; }
+            if cursor == std::mem::len(payload) { return Error::Truncated; }
+            let length = cast<i64>(payload[cursor]);
+            if length == 0 or length > 20 { return Error::InvalidPacket; }
+            cursor = cursor + 1;
+            let _ = try frame_bytes(payload, cursor, length);
+            let cid = try connection_id(payload[cursor..cursor + length]);
+            cursor = cursor + length;
+            var token = [16]u8{};
+            let _ = try frame_bytes(payload, cursor, 16);
+            copy_bytes(payload[cursor..cursor + 16], var token.as_mut_bytes());
+            cursor = cursor + 16;
+            return Frame::NewConnectionId(NewConnectionIdFrame { sequence: sequence, retire_prior_to: retire_prior_to, cid: cid, token: token });
+        },
+        25 => {
+            let sequence = try take_int(payload, var cursor);
+            return Frame::RetireConnectionId(sequence);
+        },
+        26 => {
+            var data = [8]u8{};
+            let _ = try frame_bytes(payload, cursor, 8);
+            copy_bytes(payload[cursor..cursor + 8], var data.as_mut_bytes());
+            cursor = cursor + 8;
+            return Frame::PathChallenge(data);
+        },
+        27 => {
+            var data = [8]u8{};
+            let _ = try frame_bytes(payload, cursor, 8);
+            copy_bytes(payload[cursor..cursor + 8], var data.as_mut_bytes());
+            cursor = cursor + 8;
+            return Frame::PathResponse(data);
+        },
+        28 => {
+            let error_code = try take_int(payload, var cursor);
+            let frame_type = try take_int(payload, var cursor);
+            let length = cast<i64>(try take_int(payload, var cursor));
+            let bytes = try frame_bytes(payload, cursor, length);
+            cursor = cursor + length;
+            return Frame::TransportClose(TransportCloseFrame { error_code: error_code, frame_type: frame_type, bytes: bytes });
+        },
+        29 => {
+            let error_code = try take_int(payload, var cursor);
+            let length = cast<i64>(try take_int(payload, var cursor));
+            let bytes = try frame_bytes(payload, cursor, length);
+            cursor = cursor + length;
+            return Frame::ApplicationClose(ApplicationCloseFrame { error_code: error_code, bytes: bytes });
+        },
+        30 => return Frame::HandshakeDone,
+        _ => return Error::InvalidPacket,
+    }
+}
+
+fn put_int(value: VarInt, var out: []u8, var cursor: i64) -> Error!void {
+    cursor = cursor + try encode_varint(value, var out[cursor..std::mem::len(out)]);
+    return;
+}
+
+fn put_bytes(bytes: []u8, var out: []u8, var cursor: i64) -> Error!void {
+    let length = std::mem::len(bytes);
+    if length > std::mem::len(out) - cursor { return Error::BufferTooSmall; }
+    copy_bytes(bytes, var out[cursor..cursor + length]);
+    cursor = cursor + length;
+    return;
+}
+
+fn put_sized_bytes(bytes: []u8, var out: []u8, var cursor: i64) -> Error!void {
+    let length = VarInt::try_from(cast<u64>(std::mem::len(bytes))) orelse return Error::InvalidPacket;
+    try put_int(length, var out, var cursor);
+    return put_bytes(bytes, var out, var cursor);
+}
+
+fn encode_frame(frame: Frame, payload: []u8, var out: []u8) -> Error!i64 {
+    if std::mem::len(out) == 0 { return Error::BufferTooSmall; }
+    var cursor: i64 = 1;
+    match frame {
+        Padding => {
+            out[0] = 0;
+        },
+        Ping => {
+            out[0] = 1;
+        },
+        Ack(value) => {
+            out[0] = if value.ecn { 3 } else { 2 };
+            try put_bytes(value.wire.slice(payload), var out, var cursor);
+        },
+        ResetStream(value) => {
+            out[0] = 4;
+            try put_int(value.stream_id, var out, var cursor);
+            try put_int(value.error_code, var out, var cursor);
+            try put_int(value.final_size, var out, var cursor);
+        },
+        StopSending(value) => {
+            out[0] = 5;
+            try put_int(value.stream_id, var out, var cursor);
+            try put_int(value.error_code, var out, var cursor);
+        },
+        Crypto(value) => {
+            out[0] = 6;
+            try put_int(value.offset, var out, var cursor);
+            try put_sized_bytes(value.bytes.slice(payload), var out, var cursor);
+        },
+        NewToken(value) => {
+            out[0] = 7;
+            try put_sized_bytes(value.slice(payload), var out, var cursor);
+        },
+        Stream(value) => {
+            out[0] = if value.fin { 15 } else { 14 };
+            try put_int(value.stream_id, var out, var cursor);
+            try put_int(value.offset, var out, var cursor);
+            try put_sized_bytes(value.bytes.slice(payload), var out, var cursor);
+        },
+        MaxData(value) => {
+            out[0] = 16;
+            try put_int(value, var out, var cursor);
+        },
+        MaxStreamData(value) => {
+            out[0] = 17;
+            try put_int(value.stream_id, var out, var cursor);
+            try put_int(value.maximum, var out, var cursor);
+        },
+        MaxStreams(value) => {
+            out[0] = if value.uni { 19 } else { 18 };
+            try put_int(value.maximum, var out, var cursor);
+        },
+        DataBlocked(value) => {
+            out[0] = 20;
+            try put_int(value, var out, var cursor);
+        },
+        StreamDataBlocked(value) => {
+            out[0] = 21;
+            try put_int(value.stream_id, var out, var cursor);
+            try put_int(value.limit, var out, var cursor);
+        },
+        StreamsBlocked(value) => {
+            out[0] = if value.uni { 23 } else { 22 };
+            try put_int(value.limit, var out, var cursor);
+        },
+        NewConnectionId(value) => {
+            out[0] = 24;
+            try put_int(value.sequence, var out, var cursor);
+            try put_int(value.retire_prior_to, var out, var cursor);
+            try put_int(VarInt::try_from(cast<u64>(value.cid.len)) orelse return Error::InvalidPacket, var out, var cursor);
+            try put_bytes(value.cid.as_slice(), var out, var cursor);
+            try put_bytes(value.token.as_bytes(), var out, var cursor);
+        },
+        RetireConnectionId(value) => {
+            out[0] = 25;
+            try put_int(value, var out, var cursor);
+        },
+        PathChallenge(value) => {
+            out[0] = 26;
+            try put_bytes(value.as_bytes(), var out, var cursor);
+        },
+        PathResponse(value) => {
+            out[0] = 27;
+            try put_bytes(value.as_bytes(), var out, var cursor);
+        },
+        TransportClose(value) => {
+            out[0] = 28;
+            try put_int(value.error_code, var out, var cursor);
+            try put_int(value.frame_type, var out, var cursor);
+            try put_sized_bytes(value.bytes.slice(payload), var out, var cursor);
+        },
+        ApplicationClose(value) => {
+            out[0] = 29;
+            try put_int(value.error_code, var out, var cursor);
+            try put_sized_bytes(value.bytes.slice(payload), var out, var cursor);
+        },
+        HandshakeDone => {
+            out[0] = 30;
+        },
+    }
+    return cursor;
+}
+
+struct AckFrame {
+    largest: VarInt,
+    delay: VarInt,
+    ranges: FrameBytes,
+    first: VarInt,
+    wire: FrameBytes,
+    ecn: bool,
+}
+
+struct AckRange {
+    smallest: u64,
+    largest: u64,
+}
+
+struct AckRanges {
+    ranges: []u8,
+    cursor: i64,
+    previous: AckRange,
+    first: bool,
+}
+
+fn (self: AckFrame) iterator(payload: []u8) -> AckRanges {
+    let largest = cast<u64>(self.largest);
+    return AckRanges {
+        ranges: self.ranges.slice(payload), cursor: 0, first: true,
+        previous: AckRange { smallest: largest - cast<u64>(self.first), largest: largest },
+    };
+}
+
+fn (var self: AckRanges) next() -> Error!?AckRange {
+    if self.first {
+        self.first = false;
+        return self.previous;
+    }
+    if self.cursor == std::mem::len(self.ranges) { return null; }
+    let gap = cast<u64>(try take_int(self.ranges, var self.cursor));
+    let width = cast<u64>(try take_int(self.ranges, var self.cursor));
+    if gap + 2 > self.previous.smallest { return Error::InvalidPacket; }
+    let largest = self.previous.smallest - gap - 2;
+    if width > largest { return Error::InvalidPacket; }
+    self.previous = AckRange { smallest: largest - width, largest: largest };
+    return self.previous;
+}
+
+fn decode_ack(payload: []u8, var cursor: i64, ecn: bool) -> Error!AckFrame {
+    let start = cursor;
+    let largest = try take_int(payload, var cursor);
+    let delay = try take_int(payload, var cursor);
+    let count = cast<i64>(try take_int(payload, var cursor));
+    let first = try take_int(payload, var cursor);
+    if first > largest or count > (std::mem::len(payload) - cursor) / 2 { return Error::InvalidPacket; }
+    let start_ranges = cursor;
+    let length = std::mem::len(payload);
+    var ranges = AckRanges {
+        ranges: payload[start_ranges..length], cursor: 0, first: false,
+        previous: AckRange { smallest: cast<u64>(largest) - cast<u64>(first), largest: cast<u64>(largest) },
+    };
+    for 0..count |_| {
+        let _ = try ranges.next();
+    }
+    cursor = cursor + ranges.cursor;
+    let end_ranges = cursor;
+    if ecn {
+        for 0..3 |_| { let _ = try take_int(payload, var cursor); }
+    }
+    return AckFrame {
+        largest: largest, delay: delay, first: first, ranges: FrameBytes { start: start_ranges, end: end_ranges },
+        wire: FrameBytes { start: start, end: cursor }, ecn: ecn,
+    };
+}
+
+test "QUIC frame families round-trip including multiple ACK ranges and ECN" {
+    let frames = "\x00\x01\x03\x07\x02\x01\x01\x01\x00\x01\x02\x03\x04\x00\x01\x02\x05\x00\x01\x06\x00\x01c\x07\x01t\x0f\x00\x2a\x01s\x10\x20\x11\x00\x20\x12\x05\x13\x06\x14\x08\x15\x00\x09\x16\x08\x17\x09\x18\x02\x01\x04cid!0123456789abcdef\x19\x01\x1a01234567\x1b01234567\x1c\x04\x05\x01r\x1d\x10\x01r\x1e";
+    let size = std::mem::len(frames);
+    var cursor: i64 = 0;
+    var count: i64 = 0;
+    while cursor < size {
+        let start = cursor;
+        let frame = try decode_frame(PacketKind::OneRtt, std::tls::Role::Server, frames, var cursor);
+        var output = [64]u8{};
+        let end = try encode_frame(frame, frames, var output.as_mut_bytes());
+        let bytes = output.as_bytes();
+        std::testing::expect_equal<[]u8>(frames[start..cursor], bytes[0..end]);
+        count = count + 1;
+    }
+    std::testing::expect_equal<i64>(23, count);
+}
+
+test "QUIC disallowed encryption levels and client-only restrictions fail before payload parsing" {
+    var cursor: i64 = 0;
+    if decode_frame(PacketKind::Initial, std::tls::Role::Client, "\x08", var cursor) |_| {
+        return Error::InvalidPacket;
+    } else |err| { std::testing::expect(err == Error::ProtocolViolation); }
+    cursor = 0;
+    if decode_frame(PacketKind::Handshake, std::tls::Role::Server, "\x1d", var cursor) |_| {
+        return Error::InvalidPacket;
+    } else |err| { std::testing::expect(err == Error::ProtocolViolation); }
+    cursor = 0;
+    if decode_frame(PacketKind::OneRtt, std::tls::Role::Client, "\x1e", var cursor) |_| {
+        return Error::InvalidPacket;
+    } else |err| { std::testing::expect(err == Error::ProtocolViolation); }
+    cursor = 0;
+    if decode_frame(PacketKind::OneRtt, std::tls::Role::Server, "\x07\x00", var cursor) |_| {
+        return Error::InvalidPacket;
+    } else |err| { std::testing::expect(err == Error::ProtocolViolation); }
+}
+
+test "QUIC STREAM without LEN consumes the rest of its packet" {
+    let payload = "\x09\x02abc";
+    var cursor: i64 = 0;
+    let frame = try decode_frame(PacketKind::OneRtt, std::tls::Role::Client, payload, var cursor);
+    match frame {
+        Stream(stream) => {
+            std::testing::expect(stream.fin and stream.stream_id == 2 and stream.offset == 0);
+            std::testing::expect_equal<[]u8>("abc", stream.bytes.slice(payload));
+        },
+        _ => return Error::InvalidPacket,
+    }
+    std::testing::expect_equal<i64>(5, cursor);
+}

@@ -1,0 +1,541 @@
+import std::http;
+import std::net;
+import std::quic;
+import std::time;
+import std::tls;
+
+/// HTTP/3 UDP server configuration.
+pub struct ServerConfig {
+    /// QUIC transport, key exchange, connection limits, and Retry policy.
+    pub transport: quic::EndpointConfig,
+    /// Request field and timeout policy.
+    pub limits: http::Limits,
+    /// Maximum buffered response bytes per connection.
+    pub max_queued_response: i64,
+}
+
+/// Returns bounded server defaults with hybrid key exchange.
+pub fn default_server_config() -> ServerConfig {
+    return ServerConfig {
+        transport: quic::endpoint_config(), limits: http::default_limits(), max_queued_response: 1048576
+    };
+}
+
+/// A complete HTTP/3 request and the obligation to answer it.
+pub resource struct IncomingRequest {
+    /// The obligation consumed by respond or reset_stream.
+    pub ticket: http::StreamTicket,
+    /// The HTTP request head.
+    pub request: http::Request,
+    /// The complete body.
+    pub body: std::string::String,
+    /// The trailing fields.
+    pub trailers: http::Headers,
+}
+
+struct PendingResponse {
+    body: std::string::String,
+    sent: i64,
+    trailers: http::Headers,
+}
+
+pub fn (move self: PendingResponse) deinit(allocator: Allocator) -> void {
+    self.body.deinit(allocator);
+    self.trailers.deinit(allocator);
+}
+
+resource struct Peer {
+    handle: quic::ConnectionHandle,
+    engine: Engine,
+    bodies: std::map::Map<quic::QuicStreamId, std::string::String>,
+    outgoing: std::map::Map<quic::QuicStreamId, PendingResponse>,
+    ready: std::array::Array<quic::QuicStreamId>,
+    queued: i64,
+    highest: ?quic::QuicStreamId,
+}
+
+fn (move self: Peer) deinit(allocator: Allocator) -> void {
+    self.engine.deinit(allocator);
+    self.bodies.deinit(allocator);
+    self.outgoing.deinit(allocator);
+    self.ready.deinit(allocator);
+}
+
+/// An HTTP/3 listener driven by a caller-owned poll loop.
+pub resource struct Listener {
+    socket: net::UdpSocket,
+    endpoint: quic::Endpoint,
+    peers: std::array::ResourceArray<Peer>,
+    config: ServerConfig,
+    draining: bool,
+}
+
+/// Binds the HTTP/3 driver to an explicit UDP address.
+pub fn bind(
+    io: Io, allocator: Allocator, address: []u8, config: ServerConfig,
+    chain: std::array::Array<std::string::String>, key: []u8
+) -> IoFailure!Listener {
+    let socket = try net::udp_bind(io, address);
+    errdefer socket.deinit();
+    var owned = std::array::new_alloc<std::string::String>(allocator);
+    errdefer owned.deinit(allocator);
+    for 0..chain.len() |index| {
+        if chain.at(index) |cert| {
+            let copy = try cert.clone_alloc(allocator);
+            errdefer copy.deinit(allocator);
+            try owned.push_alloc(allocator, move copy);
+        }
+    }
+    let private_key = try std::string::from_bytes_alloc(allocator, key);
+    errdefer private_key.deinit(allocator);
+    let alpn = try protocols(allocator);
+    let credentials = quic::server_tls(allocator, move owned, move private_key, move alpn);
+    let endpoint = try quic::endpoint(
+        io, allocator, tls::Role::Server, config.transport, move credentials,
+        tls::system_entropy(), time::now(io), time::unix(time::unix_millis(io))
+    );
+    var heap = std::mem::heap_from_allocator(allocator);
+    return Listener {
+        socket: move socket, endpoint: move endpoint, peers: std::array::new_resources<Peer>(var heap),
+        config: config, draining: false
+    };
+}
+
+/// Returns the port chosen at bind time.
+pub fn (self: Listener) local_port(io: Io) -> net::Error!i64 {
+    let address = try self.socket.local_addr(io);
+    return cast<i64>(address.port);
+}
+
+/// Releases the listener and its QUIC connections.
+pub fn (move self: Listener) deinit(allocator: Allocator) -> void {
+    while self.peers.pop() |peer| { peer.deinit(allocator); }
+    var heap = std::mem::heap_from_allocator(allocator);
+    self.peers.close(var heap);
+    self.endpoint.deinit(allocator);
+    self.socket.deinit();
+}
+
+fn (var self: Listener) accept_peers(allocator: Allocator) -> IoFailure!void {
+    var heap = std::mem::heap_from_allocator(allocator);
+    while self.endpoint.accept() |handle| {
+        var peer = Peer {
+            handle: handle, engine: engine(allocator, tls::Role::Server, self.config.limits),
+            bodies: std::map::new_alloc<quic::QuicStreamId, std::string::String>(allocator),
+            outgoing: std::map::new_alloc<quic::QuicStreamId, PendingResponse>(allocator),
+            ready: std::array::new_alloc<quic::QuicStreamId>(allocator), queued: 0, highest: null
+        };
+        errdefer peer.deinit(allocator);
+        if self.draining {
+            let loan = self.endpoint.take_connection(handle);
+            var conn = (move loan) orelse return Error::RequestIncomplete;
+            let closed = conn.close(allocator, 0x0100, "", true);
+            self.endpoint.return_connection(move conn);
+            try closed;
+        }
+        try self.peers.push(var heap, move peer);
+    }
+    return;
+}
+
+fn (var self: Peer) collect_body(allocator: Allocator, id: quic::QuicStreamId, max: i64) -> IoFailure!bool {
+    if self.bodies.at_mut(id) |var body| {
+        var buffer = [4096]u8{};
+        let count = self.engine.read_data(id, var buffer.as_mut_bytes());
+        if count > max - body.len() { return false; }
+        let bytes = buffer.as_bytes();
+        try body.append_bytes_alloc(allocator, bytes[0..count]);
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Peer) pump_responses(allocator: Allocator) -> IoFailure!bool {
+    var progress = false;
+    var slot = 0;
+    while slot < self.outgoing.len() {
+        let id = self.outgoing.key_at(slot) orelse return Error::RequestIncomplete;
+        var done = false;
+        if self.engine.writable(id) {
+            if self.outgoing.at_mut(id) |var response| {
+                let size = response.body.len();
+                let trailing = response.trailers.count() != 0;
+                if response.sent < size {
+                    let bytes = response.body.as_bytes();
+                    let count = try self.engine.write_data(allocator, id, bytes[response.sent..size], !trailing);
+                    response.sent = response.sent + count;
+                    progress = progress or count > 0;
+                    done = response.sent == size and !trailing;
+                } else {
+                    try self.engine.send_trailers(allocator, id, response.trailers);
+                    progress = true;
+                    done = true;
+                }
+            }
+        }
+        if done {
+            self.discard_output(allocator, id);
+        } else {
+            slot = slot + 1;
+        }
+    }
+    return progress;
+}
+
+fn (var self: Peer) discard_output(allocator: Allocator, id: quic::QuicStreamId) -> void {
+    if self.outgoing.remove_alloc(allocator, id) |pending| {
+        self.queued = self.queued - pending.body.len();
+        pending.deinit(allocator);
+    }
+}
+
+fn (var self: Peer) drive(allocator: Allocator, var conn: quic::Connection, max_body: i64) -> IoFailure!bool {
+    try self.engine.step(allocator, var conn);
+    var progress = false;
+    while self.engine.poll_event() |event| {
+        match event {
+            RequestReceived(id) => {
+                let body = std::string::new_alloc(allocator);
+                errdefer body.deinit(allocator);
+                if (try self.bodies.put_alloc(allocator, id, move body)) |old| { old.deinit(allocator); }
+            },
+            DataAvailable(id) => {
+                if !try self.collect_body(allocator, id, max_body) {
+                    try self.engine.cancel_stream(allocator, var conn, id);
+                }
+                progress = true;
+            },
+            StreamFinished(id) => {
+                if self.bodies.contains(id) { try self.ready.push_alloc(allocator, id); }
+            },
+            StreamReset(reset) => {
+                if self.bodies.remove_alloc(allocator, reset.stream_id) |body| { body.deinit(allocator); }
+                if self.engine.take_request(reset.stream_id) |request| { request.deinit(allocator); }
+                if self.engine.take_trailers(reset.stream_id) |trailers| { trailers.deinit(allocator); }
+                self.discard_output(allocator, reset.stream_id);
+            },
+            WriteStopped(stopped) => self.discard_output(allocator, stopped.stream_id),
+            ConnectionClosed(_) => return false,
+            _ => {},
+        }
+    }
+    let sent = try self.pump_responses(allocator);
+    return progress or sent;
+}
+
+fn (var self: Listener) drive_peer(
+    allocator: Allocator, var peer: Peer, max_body: i64
+) -> IoFailure!bool {
+    let loan = self.endpoint.take_connection(peer.handle);
+    var conn = (move loan) orelse return false;
+    let result = peer.drive(allocator, var conn, max_body);
+    self.endpoint.return_connection(move conn);
+    return move result;
+}
+
+/// Advances QUIC timers, socket input, and all active HTTP/3 streams.
+pub fn (var self: Listener) service(io: Io, allocator: Allocator, max_body: i64) -> IoFailure!bool {
+    let now = time::now(io);
+    try receive_datagrams(io, allocator, var self.socket, var self.endpoint, now);
+    try self.accept_peers(allocator);
+    var progress = false;
+    var index = 0;
+    while index < self.peers.len() {
+        var peer = try self.peers.take_swap(index);
+        if self.drive_peer(allocator, var peer, max_body) |worked| {
+            progress = progress or worked;
+        } else |error| {
+            self.peers.restore_swap(index, move peer);
+            return error;
+        }
+        if self.endpoint.remove_closed(allocator, peer.handle) |removed| {
+            if removed {
+                peer.deinit(allocator);
+            } else {
+                self.peers.restore_swap(index, move peer);
+                index = index + 1;
+            }
+        } else |error| {
+            self.peers.restore_swap(index, move peer);
+            return error;
+        }
+    }
+    try transmit_datagrams(io, allocator, var self.socket, var self.endpoint, now);
+    return progress;
+}
+
+fn (var self: Peer) complete_request(allocator: Allocator, id: quic::QuicStreamId) -> ?IncomingRequest {
+    let request = self.engine.take_request(id) orelse return null;
+    if self.bodies.remove_alloc(allocator, id) |body| {
+        let trailers = self.engine.take_trailers(id) orelse http::headers_new(allocator);
+        if id > (self.highest orelse 0) or self.highest == null { self.highest = id; }
+        let ready = IncomingRequest {
+            ticket: unsafe http::stream_ticket(cast<u64>(self.handle), cast<u64>(id), http::Version::Http3),
+            request: move request, body: move body, trailers: move trailers
+        };
+        return move ready;
+    } else {
+        request.deinit(allocator);
+        return null;
+    }
+}
+
+fn (var self: Peer) take_request(allocator: Allocator) -> ?IncomingRequest {
+    while self.ready.len() != 0 {
+        let id = self.ready.remove(0) catch return null;
+        let request = self.complete_request(allocator, id);
+        if (move request) |incoming| { return move incoming; }
+    }
+    return null;
+}
+
+/// Returns a fully buffered request when one is ready.
+pub fn (var self: Listener) take_request(allocator: Allocator) -> IoFailure!?IncomingRequest {
+    for 0..self.peers.len() |index| {
+        var peer = try self.peers.take_swap(index);
+        let request = peer.take_request(allocator);
+        self.peers.restore_swap(index, move peer);
+        if (move request) |incoming| { return move incoming; }
+    }
+    return null;
+}
+
+/// Registers this listener on a poller.
+pub fn (self: Listener) watch(io: Io, var poller: net::Poller, token: i64) -> IoFailure!void {
+    return poller.watch_udp(io, self.socket, token, net::Interest::Read);
+}
+
+/// Registers this listener on the shared TCP poller.
+pub fn (self: Listener) watch_multiplexed(io: Io, var server: http::h2::Server) -> IoFailure!void {
+    return server.watch_udp(io, self.socket);
+}
+
+/// Returns the next QUIC endpoint deadline.
+pub fn (self: Listener) next_deadline() -> ?time::Instant {
+    return self.endpoint.next_deadline();
+}
+
+fn copy_headers(allocator: Allocator, headers: http::Headers) -> IoFailure!http::Headers {
+    var copied = http::headers_new(allocator);
+    errdefer copied.deinit(allocator);
+    for 0..headers.count() |index| {
+        if headers.at(index) |field| {
+            try copied.add(allocator, field.name.as_bytes(), field.value.as_bytes());
+        }
+    }
+    return move copied;
+}
+
+fn (var self: Peer) queue_response(
+    allocator: Allocator, id: quic::QuicStreamId, response: http::Response, trailers: http::Headers, limit: i64
+) -> IoFailure!void {
+    let status = response.status();
+    if status.get() < 200 { return Error::MessageError; }
+    var suppress = status.get() == 204 or status.get() == 304;
+    if self.engine.streams.at(id) |stream| { suppress = suppress or stream.head_method; }
+    let size = if suppress { 0 } else { response.body_len() };
+    if size > limit - self.queued { return http::Error::BodyTooLarge; }
+    var headers = try copy_headers(allocator, response.headers);
+    defer headers.deinit(allocator);
+    if status.get() == 204 {
+        headers.remove(allocator, "content-length");
+    } else {
+        var length = std::string::new_alloc(allocator);
+        defer length.deinit(allocator);
+        try std::fmt::append_i64_alloc(allocator, var length, response.body_len());
+        try headers.set(allocator, "content-length", length.as_bytes());
+    }
+    let fin = size == 0 and trailers.count() == 0;
+    if !fin {
+        let bytes = response.body_bytes();
+        let body = try std::string::from_bytes_alloc(allocator, bytes[0..size]);
+        errdefer body.deinit(allocator);
+        let trailing = try copy_headers(allocator, trailers);
+        let pending = PendingResponse { body: move body, sent: 0, trailers: move trailing };
+        errdefer pending.deinit(allocator);
+        if (try self.outgoing.put_alloc(allocator, id, move pending)) |old| { old.deinit(allocator); }
+        self.queued = self.queued + size;
+    }
+    try self.engine.send_response_head(allocator, id, status, headers, fin);
+    return;
+}
+
+fn (var self: Listener) peer_for(route: http::StreamRoute, var index: i64) -> IoFailure!Peer {
+    if route.protocol != http::Version::Http3 { return Error::RequestCancelled; }
+    index = 0;
+    while index < self.peers.len() {
+        let peer = try self.peers.take_swap(index);
+        if cast<u64>(peer.handle) == route.connection { return move peer; }
+        self.peers.restore_swap(index, move peer);
+        index = index + 1;
+    }
+    return Error::RequestCancelled;
+}
+
+fn flush_response(allocator: Allocator, var peer: Peer, var conn: quic::Connection) -> IoFailure!void {
+    try peer.engine.step(allocator, var conn);
+    if try peer.pump_responses(allocator) {
+        try peer.engine.step(allocator, var conn);
+    }
+    return;
+}
+
+fn (var self: Listener) flush_peer(allocator: Allocator, var peer: Peer) -> IoFailure!void {
+    let loan = self.endpoint.take_connection(peer.handle);
+    var conn = (move loan) orelse return Error::RequestIncomplete;
+    let result = flush_response(allocator, var peer, var conn);
+    self.endpoint.return_connection(move conn);
+    return move result;
+}
+
+fn (var self: Listener) cancel_peer(allocator: Allocator, var peer: Peer, id: quic::QuicStreamId) -> IoFailure!void {
+    let loan = self.endpoint.take_connection(peer.handle);
+    var conn = (move loan) orelse return Error::RequestIncomplete;
+    let result = peer.engine.cancel_stream(allocator, var conn, id);
+    self.endpoint.return_connection(move conn);
+    return move result;
+}
+
+/// Consumes the ticket and queues a response on its request stream.
+pub fn (var self: Listener) respond(
+    io: Io, allocator: Allocator, move ticket: http::StreamTicket, response: http::Response
+) -> IoFailure!void {
+    let trailers = http::headers_new(allocator);
+    defer trailers.deinit(allocator);
+    return self.respond_with_trailers(io, allocator, move ticket, response, trailers);
+}
+
+/// Consumes the ticket and queues a response with trailers.
+pub fn (var self: Listener) respond_with_trailers(
+    io: Io, allocator: Allocator, move ticket: http::StreamTicket, response: http::Response, trailers: http::Headers
+) -> IoFailure!void {
+    let route = ticket.route();
+    unsafe ticket.retire();
+    let id = quic::QuicStreamId::try_from(route.stream) orelse return Error::RequestCancelled;
+    var index = 0;
+    var peer = try self.peer_for(route, var index);
+    if peer.queue_response(allocator, id, response, trailers, self.config.max_queued_response) {} else |error| {
+        peer.discard_output(allocator, id);
+        if self.cancel_peer(allocator, var peer, id) {} else |_| {}
+        self.peers.restore_swap(index, move peer);
+        return error;
+    }
+    let driven = self.flush_peer(allocator, var peer);
+    self.peers.restore_swap(index, move peer);
+    if driven {} else |error| { return error; }
+    return transmit_datagrams(io, allocator, var self.socket, var self.endpoint, time::now(io));
+}
+
+/// Consumes the ticket and cancels only its request stream.
+pub fn (var self: Listener) reset_stream(io: Io, allocator: Allocator, move ticket: http::StreamTicket) -> IoFailure!void {
+    let route = ticket.route();
+    unsafe ticket.retire();
+    let id = quic::QuicStreamId::try_from(route.stream) orelse return Error::RequestCancelled;
+    var index = 0;
+    var peer = try self.peer_for(route, var index);
+    let cancelled = self.cancel_peer(allocator, var peer, id);
+    self.peers.restore_swap(index, move peer);
+    try cancelled;
+    return transmit_datagrams(io, allocator, var self.socket, var self.endpoint, time::now(io));
+}
+
+fn (var self: Listener) close_peer(allocator: Allocator, handle: quic::ConnectionHandle) -> IoFailure!void {
+    let loan = self.endpoint.take_connection(handle);
+    var conn = (move loan) orelse return Error::RequestIncomplete;
+    let result = conn.close(allocator, 0x0100, "", true);
+    self.endpoint.return_connection(move conn);
+    try result;
+    return;
+}
+
+fn (var self: Listener) drain_peer(allocator: Allocator, var peer: Peer, cutoff: quic::VarInt) -> IoFailure!void {
+    if peer.engine.control_tx == null {
+        return self.close_peer(allocator, peer.handle);
+    }
+    try peer.engine.initiate_goaway(allocator, cutoff);
+    return self.flush_peer(allocator, var peer);
+}
+
+/// Refuses new connections and request streams, while preserving accepted requests.
+pub fn (var self: Listener) initiate_goaway(io: Io, allocator: Allocator) -> IoFailure!void {
+    self.draining = true;
+    for 0..self.peers.len() |index| {
+        var peer = try self.peers.take_swap(index);
+        var cutoff: quic::VarInt = 0;
+        if peer.highest |id| {
+            cutoff = quic::VarInt::try_from(cast<u64>(id) + 4) orelse 0x3fff_ffff_ffff_fffc;
+        }
+        let driven = self.drain_peer(allocator, var peer, cutoff);
+        self.peers.restore_swap(index, move peer);
+        try driven;
+    }
+    return transmit_datagrams(io, allocator, var self.socket, var self.endpoint, time::now(io));
+}
+
+/// An explicit-I/O HTTP/3 server with one UDP poller.
+pub resource struct Server {
+    listener: Listener,
+    poller: net::Poller,
+}
+
+/// Binds an HTTP/3 server and registers its datagram socket.
+pub fn listen(
+    io: Io, allocator: Allocator, address: []u8, config: ServerConfig,
+    chain: std::array::Array<std::string::String>, key: []u8
+) -> IoFailure!Server {
+    let listener = try bind(io, allocator, address, config, chain, key);
+    errdefer listener.deinit(allocator);
+    var poller = try net::poller_new(io, 1);
+    errdefer poller.deinit();
+    try listener.watch(io, var poller, 0);
+    return Server { listener: move listener, poller: move poller };
+}
+
+/// Returns the actual UDP port.
+pub fn (self: Server) local_port(io: Io) -> net::Error!i64 {
+    return self.listener.local_port(io);
+}
+
+/// Releases all server-owned resources.
+pub fn (move self: Server) deinit(allocator: Allocator) -> void {
+    self.listener.deinit(allocator);
+    self.poller.deinit();
+}
+
+/// Drives UDP and timers until a complete request is ready.
+pub fn (var self: Server) accept_stream(io: Io, allocator: Allocator, max_body: i64) -> IoFailure!IncomingRequest {
+    if max_body < 0 { return http::Error::BodyTooLarge; }
+    while true {
+        let progress = try self.listener.service(io, allocator, max_body);
+        let waiting = try self.listener.take_request(allocator);
+        if (move waiting) |incoming| { return move incoming; }
+        if !progress {
+            let _ = try self.poller.wait(io, self.listener.next_deadline());
+        }
+    }
+    return Error::RequestIncomplete;
+}
+
+/// Consumes the ticket and queues its response.
+pub fn (var self: Server) respond(
+    io: Io, allocator: Allocator, move ticket: http::StreamTicket, response: http::Response
+) -> IoFailure!void {
+    return self.listener.respond(io, allocator, move ticket, response);
+}
+
+/// Consumes the ticket and queues a response with trailers.
+pub fn (var self: Server) respond_with_trailers(
+    io: Io, allocator: Allocator, move ticket: http::StreamTicket, response: http::Response, trailers: http::Headers
+) -> IoFailure!void {
+    return self.listener.respond_with_trailers(io, allocator, move ticket, response, trailers);
+}
+
+/// Consumes the ticket by cancelling its request stream.
+pub fn (var self: Server) reset_stream(io: Io, allocator: Allocator, move ticket: http::StreamTicket) -> IoFailure!void {
+    return self.listener.reset_stream(io, allocator, move ticket);
+}
+
+/// Starts graceful shutdown while existing request streams finish.
+pub fn (var self: Server) initiate_goaway(io: Io, allocator: Allocator) -> IoFailure!void {
+    return self.listener.initiate_goaway(io, allocator);
+}

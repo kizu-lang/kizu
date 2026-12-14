@@ -291,6 +291,11 @@ fn (var self: Engine) read_ident_aliasing(var r: mem::Region, tree: ast::Ast, en
         return self.fail0(var r, ident.span, "move error: void is not a value");
     }
     let candidate = self.names.intern_text(var r, tree, ident.name);
+    if self.function_by_value_name(var r, candidate) |fn_handle| {
+        if self.check_function_pointer_regions(var r, tree, ident.span, fn_handle) {
+            return true;
+        }
+    }
     if self.function_pointer_name(var r, candidate) |pointer| {
         out = pointer;
         return false;
@@ -396,6 +401,9 @@ fn (var self: Engine) check_deinitialized_use(var r: mem::Region, tree: ast::Ast
     if self.store.binding_deinitialized(value) {
         return self.fail1(var r, tree, span, "arena error: arena `%s` was deinitialized", Arg::Text(name));
     }
+    if self.check_dead_region_use(var r, tree, env, name, value, span) {
+        return true;
+    }
     let handle_arena_id = self.store.binding_handle_arena_id(value);
     if handle_arena_id == 0 {
         return false;
@@ -407,15 +415,15 @@ fn (var self: Engine) check_deinitialized_use(var r: mem::Region, tree: ast::Ast
     return false;
 }
 
-fn (var self: Engine) check_deinitialized_borrow(var r: mem::Region, tree: ast::Ast, name: ast::Text, value: BindingHandle, span: ast::Span) -> bool {
+fn (var self: Engine) check_deinitialized_borrow(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, name: ast::Text, value: BindingHandle, span: ast::Span) -> bool {
     if self.store.binding_deinitialized(value) {
         return self.fail1(var r, tree, span, "arena error: arena `%s` was deinitialized", Arg::Text(name));
     }
-    return false;
+    return self.check_dead_region_use(var r, tree, env, name, value, span);
 }
 
 fn (var self: Engine) is_copy_type(var r: mem::Region, type_name: Name) -> bool {
-    if self.names.is_trivial_copy(type_name) {
+    if self.names.is_trivial_copy(type_name) or self.names.has_flag(type_name, flag_nullable_ptr()) {
         return true;
     }
     let bits = self.type_prop_bits(type_name);
@@ -429,7 +437,7 @@ fn (var self: Engine) is_copy_type(var r: mem::Region, type_name: Name) -> bool 
     if self.names.is(type_name, "std::fs::Metadata") {
         copy = true;
     } else {
-        copy = self.is_plain_data_type(var r, type_name);
+        copy = self.is_plain_data_type(var r, type_name) and !self.contains_atomic_cell(var r, type_name);
     }
     if self.plain_data_ready {
         var mask = tp_copy_known();
@@ -644,9 +652,7 @@ fn qualified_name_shape(tree: ast::Ast, expression: ast::Expression) -> bool {
 }
 
 fn (self: Engine) name_is_map_key(value: Name) -> bool {
-    let retained = name_text(self.names, value);
-    let bytes = retained.as_bytes();
-    return typ::is_map_key(bytes);
+    return self.names.is_integer_type(value) or self.names.is(value, "[]u8");
 }
 
 fn (var self: Engine) fail_map_key_type(var r: mem::Region) -> bool {
@@ -720,4 +726,27 @@ fn (var self: Engine) instantiate_type_arg_text(var r: mem::Region, type_arg: Na
 fn (var self: Engine) instantiate_one_type_arg(var r: mem::Region, arg: Name) -> Name {
     let substituted = self.substitute_ownership_type(var r, arg);
     return self.resolve_meta_type_text(var r, substituted);
+}
+
+fn (var self: Engine) owner_path_deinit(var r: mem::Region, root: BindingHandle, path: Name, allow_self: bool) -> ?Name {
+    var enclosing = self.store.binding_type(root);
+    if self.declares_deinit(var r, enclosing) and !(allow_self and self.inside_deinit_of(root)) {
+        return enclosing;
+    }
+    var remaining = path;
+    while true {
+        let dot = self.names.index_of(remaining, '.');
+        if dot < 0 {
+            return null;
+        }
+        let field = self.names.intern_slice(var r, remaining, 0, dot);
+        let declared = self.struct_field_type(enclosing, field) orelse return null;
+        enclosing = self.substitute_struct_field(var r, enclosing, declared);
+        if self.declares_deinit(var r, enclosing) {
+            return enclosing;
+        }
+        let length = self.names.len(remaining);
+        remaining = self.names.intern_slice(var r, remaining, dot + 1, length);
+    }
+    return null;
 }

@@ -1,7 +1,6 @@
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
 import std::mem;
-import std::string;
 
 fn (var self: Emitter) write_slice_instr(
     var r: mem::Region,
@@ -48,26 +47,72 @@ union WasmCellResult {
     Error(diagnostic::Diagnostic),
 }
 
+fn power_of_two_shift(value: i64) -> ?i64 {
+    if value <= 0 or (value & (value - 1)) != 0 {
+        return null;
+    }
+    var shift = 0;
+    var current = value;
+    while current > 1 {
+        current = current / 2;
+        shift = shift + 1;
+    }
+    return shift;
+}
+
+fn (var self: Emitter) scaled_i32_expr(var r: mem::Region, count: Sym, cell: i64) -> Sym {
+    if cell == 0 {
+        return self.names.intern_template(var r, "(i32.const 0)");
+    }
+    if self.const_i64_sym(var r, count) |k| {
+        if k >= 0 and k <= 2147483647 / cell {
+            return self.offset_expr(var r, k * cell);
+        }
+    }
+    var out = wasm_fragment(var r);
+    if cell == 1 {
+        out.template(var r, "(i32.wrap_i64 ");
+        out.reference(var r, count);
+        out.punctuate(var r, ')');
+        return self.names.intern_fragment(var r, move out);
+    }
+    if power_of_two_shift(cell) |shift| {
+        out.template(var r, "(i32.shl (i32.wrap_i64 ");
+        out.reference(var r, count);
+        out.template(var r, ") (i32.const ");
+        out.integer(var r, shift);
+        out.template(var r, "))");
+        return self.names.intern_fragment(var r, move out);
+    }
+    out.template(var r, "(i32.mul (i32.wrap_i64 ");
+    out.reference(var r, count);
+    out.template(var r, ") (i32.const ");
+    out.integer(var r, cell);
+    out.template(var r, "))");
+    return self.names.intern_fragment(var r, move out);
+}
+
 fn (var self: Emitter) element_address(
     var r: mem::Region,
     pointer: Sym,
     index: Sym,
     cell: i64
 ) -> Sym {
-    var address = string::from_bytes(var r, "(i32.add ");
-    self.names.append_to(var r, var address, pointer);
-    if cell == 1 {
-        address.append_bytes(var r, " (i32.wrap_i64 ");
-        self.names.append_to(var r, var address, index);
-        address.append_bytes(var r, "))");
-    } else {
-        address.append_bytes(var r, " (i32.mul (i32.wrap_i64 ");
-        self.names.append_to(var r, var address, index);
-        address.append_bytes(var r, ") (i32.const ");
-        append_i64(var r, var address, cell);
-        address.append_bytes(var r, ")))");
+    if cell == 0 {
+        return pointer;
     }
-    return self.names.intern_owned(var r, move address);
+    if self.const_i64_sym(var r, index) |k| {
+        if k >= 0 and k <= 2147483647 / cell {
+            return self.address_at(var r, pointer, k * cell);
+        }
+    }
+    let scaled = self.scaled_i32_expr(var r, index, cell);
+    var address = wasm_template(var r, "(i32.add ");
+    address.reference(var r, pointer);
+    address.punctuate(var r, ' ');
+    address.reference(var r, scaled);
+    address.punctuate(var r, ')');
+    return self.names.intern_fragment(var r, move address);
 }
 
 fn (var self: Emitter) write_slice_len(
@@ -81,10 +126,10 @@ fn (var self: Emitter) write_slice_len(
         return self.fail0(var r, "wasm error: slice.len expects []T -> i64");
     }
     let length = self.view_length(var r, module, arg);
-    var out = string::from_bytes(var r, "(i64.extend_i32_u ");
-    self.names.append_to(var r, var out, length);
-    out.append_bytes(var r, ")");
-    let expr = self.names.intern_owned(var r, move out);
+    var out = wasm_template(var r, "(i64.extend_i32_u ");
+    out.reference(var r, length);
+    out.template(var r, ")");
+    let expr = self.names.intern_fragment(var r, move out);
     return self.write_scalar_result(var r, module, node.result, expr);
 }
 
@@ -113,15 +158,23 @@ fn (var self: Emitter) write_slice_from_ptr(
         !module.names.is(count.type_name, "i64") {
         return self.fail0(var r, "wasm error: slice.from_ptr expects ptr<T>, i64 -> []T");
     }
-    let slot = self.result_slot(var r, module, node.result) orelse
-        return self.fail0(var r, "wasm error: no frame slot for slice result");
     let address = self.value_of(var r, module, pointer);
     let length = self.value_of(var r, module, count);
-    self.line2(var r, "            (i32.store %s %s)", Arg::Str(slot), Arg::Str(address.expr));
     let length_expr = self.names.wrapped(var r, "(i32.wrap_i64 ", length.expr, ")");
-    let length_address = self.address_at(var r, slot, 4);
-    self.line2(var r, "            (i32.store %s %s)",
-        Arg::Str(length_address), Arg::Str(length_expr));
+    if self.is_mv_local(node.result.name) {
+        let retained = ir::name_text(module.names, node.result.name);
+        let bytes = retained.as_bytes();
+        let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+        let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+        self.line2(var r, "            (local.set %s %s)", Arg::Str(mv0), Arg::Str(address.expr));
+        self.line2(var r, "            (local.set %s %s)", Arg::Str(mv1), Arg::Str(length_expr));
+        self.set_mv_value(var r, module, node.result, mv0, mv1);
+        return null;
+    }
+    let slot = self.result_slot(var r, module, node.result) orelse
+        return self.fail0(var r, "wasm error: no frame slot for slice result");
+    self.write_mem_store(var r, "            ", "i32.store", slot, 0, address.expr);
+    self.write_mem_store(var r, "            ", "i32.store", slot, 4, length_expr);
     self.set_value(var r, module, node.result, slot);
     return null;
 }
@@ -174,10 +227,10 @@ fn (var self: Emitter) write_ptr_has(
         return self.fail0(var r, "wasm error: ptr.has expects ?ptr<T> -> bool");
     }
     let base = self.value_of(var r, module, pointer);
-    var test = string::from_bytes(var r, "(i32.ne ");
-    self.names.append_to(var r, var test, base.expr);
-    test.append_bytes(var r, " (i32.const 0))");
-    let expr = self.names.intern_owned(var r, move test);
+    var test = wasm_template(var r, "(i32.ne ");
+    test.reference(var r, base.expr);
+    test.template(var r, " (i32.const 0))");
+    let expr = self.names.intern_fragment(var r, move test);
     return self.write_scalar_result(var r, module, node.result, expr);
 }
 
@@ -298,25 +351,15 @@ fn (var self: Emitter) write_slice_fill(
     let byte_val = self.value_of(var r, module, byte);
     let pointer = self.view_pointer(var r, module, slice);
     let address_name = self.element_address(var r, pointer, start_val.expr, cell);
-    var fill_line = string::from_bytes(var r, "            (memory.fill ");
-    self.names.append_to(var r, var fill_line, address_name);
-    fill_line.append_byte(var r, ' ');
-    self.names.append_to(var r, var fill_line, byte_val.expr);
-    fill_line.append_byte(var r, ' ');
-    if cell == 1 {
-        fill_line.append_bytes(var r, "(i32.wrap_i64 ");
-        self.names.append_to(var r, var fill_line, count_val.expr);
-        fill_line.append_byte(var r, ')');
-    } else {
-        fill_line.append_bytes(var r, "(i32.mul (i32.wrap_i64 ");
-        self.names.append_to(var r, var fill_line, count_val.expr);
-        fill_line.append_bytes(var r, ") (i32.const ");
-        append_i64(var r, var fill_line, cell);
-        fill_line.append_bytes(var r, "))");
-    }
-    fill_line.append_byte(var r, ')');
-    let line_bytes = fill_line.as_bytes();
-    self.line(var r, line_bytes);
+    let byte_length = self.scaled_i32_expr(var r, count_val.expr, cell);
+    var fill_line = wasm_template(var r, "            (memory.fill ");
+    fill_line.reference(var r, address_name);
+    fill_line.punctuate(var r, ' ');
+    fill_line.reference(var r, byte_val.expr);
+    fill_line.punctuate(var r, ' ');
+    fill_line.reference(var r, byte_length);
+    fill_line.punctuate(var r, ')');
+    self.out.append(var r, fill_line);
     return null;
 }
 
@@ -349,20 +392,28 @@ fn (var self: Emitter) write_slice_slice(
     }
     let start = self.value_of(var r, module, from);
     let end = self.value_of(var r, module, to);
-    let slot = self.result_slot(var r, module, node.result) orelse
-        return self.fail0(var r, "wasm error: no frame slot for slice result");
     let pointer = self.view_pointer(var r, module, slice);
     let pointer_expr = self.element_address(var r, pointer, start.expr, cell);
-    self.line2(var r, "            (i32.store %s %s)", Arg::Str(slot), Arg::Str(pointer_expr));
-    var length = string::from_bytes(var r, "(i32.wrap_i64 (i64.sub ");
-    self.names.append_to(var r, var length, end.expr);
-    length.append_byte(var r, ' ');
-    self.names.append_to(var r, var length, start.expr);
-    length.append_bytes(var r, "))");
-    let length_expr = self.names.intern_owned(var r, move length);
-    let length_address = self.address_at(var r, slot, 4);
-    self.line2(var r, "            (i32.store %s %s)",
-        Arg::Str(length_address), Arg::Str(length_expr));
+    var length = wasm_template(var r, "(i32.wrap_i64 (i64.sub ");
+    length.reference(var r, end.expr);
+    length.punctuate(var r, ' ');
+    length.reference(var r, start.expr);
+    length.template(var r, "))");
+    let length_expr = self.names.intern_fragment(var r, move length);
+    if self.is_mv_local(node.result.name) {
+        let retained = ir::name_text(module.names, node.result.name);
+        let bytes = retained.as_bytes();
+        let mv0 = self.mv_local_name(var r, bytes, ".mv0");
+        let mv1 = self.mv_local_name(var r, bytes, ".mv1");
+        self.line2(var r, "            (local.set %s %s)", Arg::Str(mv0), Arg::Str(pointer_expr));
+        self.line2(var r, "            (local.set %s %s)", Arg::Str(mv1), Arg::Str(length_expr));
+        self.set_mv_value(var r, module, node.result, mv0, mv1);
+        return null;
+    }
+    let slot = self.result_slot(var r, module, node.result) orelse
+        return self.fail0(var r, "wasm error: no frame slot for slice result");
+    self.write_mem_store(var r, "            ", "i32.store", slot, 0, pointer_expr);
+    self.write_mem_store(var r, "            ", "i32.store", slot, 4, length_expr);
     self.set_value(var r, module, node.result, slot);
     return null;
 }
@@ -377,11 +428,23 @@ fn (var self: Emitter) write_scalar_result(
         let type_name = self.own(var r, module, result.type_name);
         return self.fail(var r, "wasm error: scalar result helper got aggregate `%s`", Arg::Str(type_name));
     }
-    let retained = ir::name_text(module.names, result.name);
-    let bytes = retained.as_bytes();
-    let symbol = self.symbol_name_of(var r, bytes);
+    let mode = self.expr_plan_of(result.name);
+    if mode == expr_mode_inline() {
+        self.set_value(var r, module, result, expr);
+        return null;
+    }
+    let symbol = self.scalar_local_symbol(var r, module, result);
+    let local = self.local_get_expr(var r, symbol);
+    if mode == expr_mode_tee() {
+        let _ = self.pending_tees.put(var r, ir::name_id(result.name), PendingTee {
+            generation: self.generation,
+            local: symbol,
+            expr: expr
+        });
+        self.set_value(var r, module, result, local);
+        return null;
+    }
     self.line2(var r, "            (local.set %s %s)", Arg::Str(symbol), Arg::Str(expr));
-    let local = self.local_expr(var r, bytes);
     self.set_value(var r, module, result, local);
     return null;
 }

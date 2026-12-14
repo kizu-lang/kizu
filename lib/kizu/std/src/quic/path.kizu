@@ -1,0 +1,147 @@
+struct CandidatePath {
+    active: bool,
+    peer: std::net::SocketAddr,
+    address: AmplificationLimit,
+    challenge: [8]u8,
+    response: ?[8]u8,
+    probe_at: ?std::time::Instant,
+    expires: ?std::time::Instant,
+    attempts: u64,
+    minimum_number: VarInt,
+}
+
+fn candidate_path(peer: std::net::SocketAddr) -> CandidatePath {
+    return CandidatePath {
+        active: false, peer: peer, address: amplification_limit(false), challenge: [8]u8{},
+        response: null, probe_at: null, expires: null, attempts: 0, minimum_number: 0,
+    };
+}
+
+fn (var self: Connection) start_path(peer: std::net::SocketAddr, now: std::time::Instant) -> void {
+    let attempts = self.path.attempts + 1;
+    let minimum = self.path.minimum_number;
+    self.path = candidate_path(peer);
+    self.path.active = true;
+    self.path.attempts = attempts;
+    self.path.minimum_number = minimum;
+    var message = [35]u8{};
+    {
+        let bytes = message.as_mut_bytes();
+        copy_bytes("quic path", var bytes[0..9]);
+        let address = retry_peer(peer);
+        copy_bytes(address.ip.as_bytes(), var bytes[9..25]);
+        write_be(cast<u64>(address.port), var bytes[25..27]);
+        write_be(attempts, var bytes[27..35]);
+    }
+    var hash = [32]u8{};
+    std::crypto::hmac_sha256(self.core.application.write.secret.as_bytes(), message.as_bytes(), var hash.as_mut_bytes());
+    let bytes = hash.as_bytes();
+    copy_bytes(bytes[0..8], var self.path.challenge.as_mut_bytes());
+    self.path.probe_at = now;
+    self.path.expires = now.add(self.core.transport.rtt.pto(self.core.ack_delay(), 0).times(3));
+    return;
+}
+
+fn (var self: Connection) accept_path(number: VarInt, now: std::time::Instant) -> void {
+    let peer = self.path.peer;
+    var only_port = self.peer;
+    only_port.port = peer.port;
+    if !only_port.equals(peer) {
+        let previous = self.core.transport.cc;
+        self.core.transport.cc = congestion(previous.datagram_size);
+        self.core.transport.cc.in_flight = previous.in_flight;
+        self.core.transport.cc.recovery_start = now;
+        self.core.transport.rtt = rtt_estimator();
+    }
+    self.peer = peer;
+    self.path.active = false;
+    self.path.probe_at = null;
+    self.path.expires = null;
+    self.path.minimum_number = number;
+    self.core.transport.path_confirmed = true;
+    return;
+}
+
+fn (var self: Connection) check_path_frames(payload: []u8, authenticated: VarInt, now: std::time::Instant) -> Error!bool {
+    var cursor: i64 = 0;
+    let sender = if self.core.role == std::tls::Role::Client { std::tls::Role::Server } else { std::tls::Role::Client };
+    while cursor < std::mem::len(payload) {
+        let frame = try decode_frame(PacketKind::OneRtt, sender, payload, var cursor);
+        match frame {
+            PathResponse(value) => {
+                if std::crypto::equal_constant_time(value.as_bytes(), self.path.challenge.as_bytes()) {
+                    self.accept_path(authenticated, now);
+                    return true;
+                }
+            },
+            PathChallenge(value) => {
+                var response = [8]u8{};
+                copy_bytes(value.as_bytes(), var response.as_mut_bytes());
+                self.path.response = response;
+                self.path.probe_at = now;
+            },
+            _ => {},
+        }
+    }
+    return false;
+}
+
+fn (var self: Connection) try_new_path(datagram: []u8, peer: std::net::SocketAddr, now: std::time::Instant) -> Failure!bool {
+    if !self.confirmed() { return false; }
+    let header = inspected_header(datagram) orelse return false;
+    if header.kind != PacketKind::OneRtt or !self.core.listens_on(header.dcid) { return false; }
+    let size = std::mem::len(datagram);
+    var wire = [1500]u8{};
+    let bytes = wire.as_mut_bytes();
+    copy_bytes(datagram, var bytes[0..size]);
+    var plaintext = [1500]u8{};
+    let payload = plaintext.as_mut_bytes();
+    var keys = self.core.application_read;
+    defer keys.wipe();
+    var numbers = self.core.application.numbers;
+    let opened = try keys.open(true, self.core.local.len, var numbers, var bytes[0..size], var payload);
+    self.core.application.numbers.failures = numbers.failures;
+    let packet = opened orelse return false;
+    if packet.number < self.path.minimum_number { return false; }
+    if !self.path.active or !self.path.peer.equals(peer) {
+        if packet.number < (self.core.application.numbers.largest orelse VarInt::MIN) { return false; }
+        self.start_path(peer, now);
+    }
+    self.path.address.receive(cast<u16>(size));
+    if self.path.probe_at == null { self.path.probe_at = now; }
+    return self.check_path_frames(payload[0..packet.length], packet.number, now);
+}
+
+fn (var self: Connection) transmit_path(var out: []u8, now: std::time::Instant) -> Failure!?Transmit {
+    if !self.path.active or !self.confirmed() { return null; }
+    let at = self.path.probe_at orelse return null;
+    if now.before(at) { return null; }
+    let limit = std::math::min<i64>(self.core.transport.cc.datagram_size, std::mem::len(out));
+    let overhead = try self.core.application.overhead(PacketKind::OneRtt, self.core.local, self.core.peer, 0);
+    if limit < overhead + 18 { return null; }
+    var storage = [1452]u8{};
+    let payload = storage.as_mut_bytes();
+    let challenge = Frame::PathChallenge(self.path.challenge);
+    var length = try encode_frame(challenge, "", var payload);
+    if self.path.response |response| {
+        length = length + try encode_frame(Frame::PathResponse(response), "", var payload[length..1452]);
+    }
+    if !self.path.address.permits(overhead + length) {
+        self.path.probe_at = null;
+        return null;
+    }
+    let pad_to: i64 = if limit >= 1200 and self.path.address.permits(1200) { 1200 } else { 0 };
+    let ack = self.core.application.ack;
+    let written = try self.core.application.send_packet(
+        PacketKind::OneRtt, self.core.local, self.core.peer, "", var payload, length, pad_to, Transmission::None,
+        true, false, now, var self.path.address, var self.core.transport.cc, self.core.transport.rtt, var out[0..limit]
+    );
+    self.core.application.ack = ack;
+    if written == 0 {
+        self.path.probe_at = self.core.transport.cc.pacing_deadline;
+        return null;
+    }
+    self.path.response = null;
+    self.path.probe_at = now.add(self.core.transport.rtt.pto(self.core.ack_delay(), 0));
+    return Transmit { peer: self.path.peer, len: written };
+}

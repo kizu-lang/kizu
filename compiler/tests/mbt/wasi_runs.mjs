@@ -1,7 +1,7 @@
 // Runs a batch of cases through one WASI module, for the replay test in
 // compiler/src/ir_runtime_mbt_test.kizu. It reads
 //   {"wasm": "<path>", "runs": [["arg", ...], ...]}
-// on stdin and writes one JSON array: for each run its exit code (or
+// from a file and writes one JSON array: for each run its exit code (or
 // "trap"), stdout and stderr.
 //
 // The module's main runs the cases its arguments name one after another and
@@ -15,7 +15,7 @@ import { join } from "node:path";
 
 const SEPARATOR = "=\n";
 
-const request = JSON.parse(readFileSync(0, "utf8"));
+const request = JSON.parse(readFileSync(process.argv[2], "utf8"));
 const module = await WebAssembly.compile(readFileSync(request.wasm));
 const dir = mkdtempSync(join(tmpdir(), "kizu-wasi-"));
 const outPath = join(dir, "out");

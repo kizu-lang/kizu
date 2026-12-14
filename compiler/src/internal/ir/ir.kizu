@@ -1,4 +1,5 @@
 import compiler::internal::ast;
+import compiler::internal::constrained;
 import compiler::internal::typ;
 import std::arena;
 import std::array;
@@ -9,7 +10,11 @@ import std::string;
 
 pub struct Module {
     pub names: NameTable,
+    pub has_constrained_types: bool,
+    constraints: array::Array<ConstrainedType>,
+    constraint_by_id: array::Array<i64>,
     pub structs: map::Map<[]u8, Struct>,
+    has_atomic_cells: bool,
     pub enums: map::Map<[]u8, Enum>,
     pub error_sets: map::Map<[]u8, Enum>,
     pub unions: map::Map<[]u8, Union>,
@@ -18,6 +23,7 @@ pub struct Module {
     pub blocks: arena::Arena<BlockNode>,
     pub instrs: arena::Arena<InstrNode>,
     pub externs: array::Array<Extern>,
+    pub data_exports: array::Array<DataExport>,
     pub cleanup_args: array::Array<Value>,
     pub cleanup_params: array::Array<Param>,
     pub modules: array::Array<Name>,
@@ -27,6 +33,72 @@ pub struct Module {
     pub function_spans: map::Map<i64, ast::Span>,
 }
 
+pub struct ConstrainedType {
+    pub name: Name,
+    pub direct_base: Name,
+    pub scalar_base: Name,
+    pub domain: constrained::Domain,
+    pub intervals: constrained::IntervalSet,
+    pub has_where: bool,
+    pub admits_nan: bool,
+    pub predicate: Name,
+    pub has_interval: bool,
+    pub has_zero_niche: bool,
+}
+
+pub fn (self: Module) constraint_of(name: Name) -> ?ConstrainedType {
+    if !self.has_constrained_types {
+        return null;
+    }
+    let index = self.constraint_by_id.get(name_id(name)) orelse return null;
+    return self.constraints.get(index);
+}
+
+pub fn (self: Module) zero_niche_base(bytes: []u8) -> ?Name {
+    if typ::is_func_spelling(bytes) and !mem::starts_with(bytes, typ::c_func_head()) {
+        return self.names.lookup("usize");
+    }
+    if self.has_constrained_types {
+        if self.names.lookup(bytes) |name| {
+            if self.constraint_of(name) |info| {
+                if info.has_zero_niche {
+                    return info.scalar_base;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+pub fn (self: Module) optional_zero_niche_base(bytes: []u8) -> ?Name {
+    if typ::optional_elem(bytes) |elem| {
+        return self.zero_niche_base(elem);
+    }
+    return null;
+}
+
+pub fn (self: Module) has_zero_niche(bytes: []u8) -> bool {
+    if self.zero_niche_base(bytes) |_| {
+        return true;
+    }
+    return false;
+}
+
+pub fn (self: Module) scalar_type(name: Name) -> Name {
+    return self.names.scalar_type(name);
+}
+
+fn (var self: Module) register_constraint(var r: mem::Region, value: ConstrainedType) -> void {
+    let id = name_id(value.name);
+    while self.constraint_by_id.len() <= id {
+        self.constraint_by_id.push(var r, -1);
+    }
+    self.constraint_by_id[id] = self.constraints.len();
+    self.constraints.push(var r, value);
+    self.names.register_scalar(var r, value.name, value.scalar_base);
+    self.has_constrained_types = true;
+}
+
 pub struct Extern {
     pub abi: Name,
     pub library: Name,
@@ -34,9 +106,15 @@ pub struct Extern {
 }
 
 pub fn new_module(var r: mem::Region) -> Module {
+    var names = new_name_table(var r);
+    let _ = names.intern(var r, "usize");
     return Module {
-        names: new_name_table(var r),
+        names: move names,
+        has_constrained_types: false,
+        constraints: array::new<ConstrainedType>(var r),
+        constraint_by_id: array::new<i64>(var r),
         structs: map::new<[]u8, Struct>(var r),
+        has_atomic_cells: false,
         enums: map::new<[]u8, Enum>(var r),
         error_sets: map::new<[]u8, Enum>(var r),
         unions: map::new<[]u8, Union>(var r),
@@ -45,6 +123,7 @@ pub fn new_module(var r: mem::Region) -> Module {
         blocks: arena::new<BlockNode>(var r),
         instrs: arena::new<InstrNode>(var r),
         externs: array::new<Extern>(var r),
+        data_exports: array::new<DataExport>(var r),
         cleanup_args: array::new<Value>(var r),
         cleanup_params: array::new<Param>(var r),
         modules: array::new<Name>(var r),
@@ -151,10 +230,10 @@ fn visit_extern(
     var r: mem::Region,
     module: Module,
     symbol: Name,
-    var seen_libraries: map::Map<[]u8, bool>,
-    var seen_frameworks: map::Map<[]u8, bool>,
-    var libraries: array::Array<string::String>,
-    var frameworks: array::Array<string::String>
+    var seen_libraries: map::Map<[]u8, bool> in scratch,
+    var seen_frameworks: map::Map<[]u8, bool> in scratch,
+    var libraries: array::Array<string::String> in r,
+    var frameworks: array::Array<string::String> in r
 ) -> void {
     if is_empty(symbol) {
         return;
@@ -171,8 +250,8 @@ fn add_link_input(
     var r: mem::Region,
     module: Module,
     value: Name,
-    var seen: map::Map<[]u8, bool>,
-    var out: array::Array<string::String>
+    var seen: map::Map<[]u8, bool> in scratch,
+    var out: array::Array<string::String> in r
 ) -> void {
     if is_empty(value) {
         return;
@@ -196,7 +275,7 @@ fn append_i64(var r: mem::Region, var out: string::String, value: i64) -> void {
     var n = value;
     if n < 0 {
         out.append_byte(var r, '-');
-        if n == -9223372036854775807 - 1 {
+        if (n == i64::MIN) {
             out.append_bytes(var r, "9223372036854775808");
             return;
         }
@@ -475,6 +554,11 @@ pub enum Op {
     RefStore,
     VolatileLoad,
     VolatileStore,
+    AtomicLoad,
+    AtomicStore,
+    AtomicRmw,
+    AtomicCas,
+    AtomicFence,
     LocalSlot,
     SliceLen,
     SlicePtr,
@@ -486,6 +570,7 @@ pub enum Op {
     FloatBits,
     FloatFromBits,
     FloatSqrt,
+    FloatAbs,
     FloatFloor,
     FloatCeil,
     FloatTrunc,
@@ -514,6 +599,8 @@ pub enum Op {
     VectorLoad,
     VectorStore,
     VectorTbl16,
+    VectorLookupNibble,
+    VectorShr4,
     VectorSdot,
     VectorCompare,
     VectorSelect,
@@ -521,6 +608,12 @@ pub enum Op {
     VectorAll,
     VectorConvert,
     IntPopcount,
+    IntCtz,
+    IntClz,
+    IntBswap,
+    IntMulWide,
+    IntAddCarry,
+    IntSubBorrow,
     GpuIndex,
     GpuBarrier,
     GpuShuffleXor,
@@ -536,6 +629,10 @@ pub enum Op {
     GpuGroupArray,
     GpuLoadPacked,
     GpuStorePacked,
+    Aarch64Sys,
+    Aarch64Mrs,
+    Aarch64Msr,
+    Aarch64Call,
     TestFail,
     PanicFail,
     PrintLine,
@@ -591,6 +688,8 @@ pub enum Op {
     UnionPayload,
     UnionPayloadRef,
     VectorPair,
+    VectorBitmask,
+    VectorReduceAdd,
 }
 
 pub fn op_spelling(op: Op) -> []u8 {
@@ -614,6 +713,11 @@ pub fn op_spelling(op: Op) -> []u8 {
         RefStore => "ref.store",
         VolatileLoad => "volatile.load",
         VolatileStore => "volatile.store",
+        AtomicLoad => "atomic.load",
+        AtomicStore => "atomic.store",
+        AtomicRmw => "atomic.rmw",
+        AtomicCas => "atomic.cas",
+        AtomicFence => "atomic.fence",
         LocalSlot => "local.slot",
         SliceLen => "slice.len",
         SlicePtr => "slice.ptr",
@@ -624,6 +728,7 @@ pub fn op_spelling(op: Op) -> []u8 {
         FloatBits => "float.bits",
         FloatFromBits => "float.from_bits",
         FloatSqrt => "float.sqrt",
+        FloatAbs => "float.abs",
         FloatFloor => "float.floor",
         FloatCeil => "float.ceil",
         FloatTrunc => "float.trunc",
@@ -651,9 +756,13 @@ pub fn op_spelling(op: Op) -> []u8 {
         VectorNew => "vector.new",
         VectorLane => "vector.lane",
         VectorPair => "vector.pair",
+        VectorBitmask => "vector.bitmask",
+        VectorReduceAdd => "vector.reduce_add",
         VectorLoad => "vector.load",
         VectorStore => "vector.store",
         VectorTbl16 => "vector.tbl16",
+        VectorLookupNibble => "vector.lookup_nibble",
+        VectorShr4 => "vector.shr4",
         VectorSdot => "vector.sdot",
         VectorCompare => "vector.compare",
         VectorSelect => "vector.select",
@@ -661,6 +770,12 @@ pub fn op_spelling(op: Op) -> []u8 {
         VectorAll => "vector.all",
         VectorConvert => "vector.convert",
         IntPopcount => "int.popcount",
+        IntCtz => "int.ctz",
+        IntClz => "int.clz",
+        IntBswap => "int.bswap",
+        IntMulWide => "int.mul_wide",
+        IntAddCarry => "int.add_carry",
+        IntSubBorrow => "int.sub_borrow",
         GpuIndex => "gpu.index",
         GpuBarrier => "gpu.barrier",
         GpuShuffleXor => "gpu.shuffle_xor",
@@ -676,6 +791,10 @@ pub fn op_spelling(op: Op) -> []u8 {
         GpuGroupArray => "gpu.group_array",
         GpuLoadPacked => "gpu.load_packed",
         GpuStorePacked => "gpu.store_packed",
+        Aarch64Sys => "aarch64.sys",
+        Aarch64Mrs => "aarch64.mrs",
+        Aarch64Msr => "aarch64.msr",
+        Aarch64Call => "aarch64.call",
         TestFail => "test.fail",
         PanicFail => "panic.fail",
         PrintLine => "print.line",

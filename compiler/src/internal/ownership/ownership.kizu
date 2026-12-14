@@ -60,10 +60,12 @@ pub struct ParamInfo {
     pub borrow: bool,
     pub mut_borrow: bool,
     pub mode: ast::ParamMode,
+    pub region: Name,
 }
 
 pub struct FunctionInfo {
     pub name: Name,
+    pub decl_span: ast::Span,
     pub receiver: bool,
     pub has_extern_abi: bool,
     pub c_abi: bool,
@@ -92,6 +94,7 @@ struct NamedTypeEntry {
 }
 
 pub struct StructInfo {
+    type_params: array::Array<Name>,
     pub fields: map::Map<[]u8, Name>,
     entries: array::Array<NamedTypeEntry>,
     pub order: array::Array<Name>,
@@ -104,6 +107,7 @@ pub struct EnumInfo {
 }
 
 pub struct UnionInfo {
+    type_params: array::Array<Name>,
     pub variants: map::Map<[]u8, Name>,
     entries: array::Array<NamedTypeEntry>,
     pub order: array::Array<Name>,
@@ -129,10 +133,17 @@ pub struct AllocTaint {
     pub span: ast::Span,
 }
 
+pub struct ErrDeferRead {
+    pub name: Name,
+    pub id: i64,
+}
+
 pub struct ErrDeferEntry {
     pub receiver: ast::Expression,
     pub name: Name,
     pub id: i64,
+    pub reads_start: i64,
+    pub reads_len: i64,
 }
 
 pub struct LoopStart {
@@ -449,12 +460,14 @@ fn append_bytes_literal(var r: mem::Region, var out: string::String, value: []u8
 
 pub struct Checker {
     target: stdtarget::Target,
+    cpu: stdtarget::Cpu,
     result: Result,
     method_callee_names: array::Array<string::String>,
 }
 
 struct Engine {
     target: stdtarget::Target,
+    cpu: stdtarget::Cpu,
     names: NameTable,
     common: CommonNames,
     store: ScopeStore,
@@ -475,9 +488,14 @@ struct Engine {
     error_set_by_name_id: array::Array<i64>,
     error_set_by_text: map::Map<[]u8, i64>,
     union_list: array::Array<UnionInfo>,
+    has_generic_unions: bool,
     union_by_name_id: array::Array<i64>,
     namespace_kind_by_text: map::Map<[]u8, i64>,
     type_props_by_id: array::Array<i64>,
+    scalar_direct_bases: array::Array<Name>,
+    scalar_has_where: array::Array<bool>,
+    unknown_thread_storage: map::Map<i64, bool>,
+    checks_thread_storage: bool,
     plain_data_ready: bool,
     plain_data_depth: i64,
     deinit_owners: map::Map<[]u8, bool>,
@@ -502,6 +520,8 @@ struct Engine {
     current_std: bool,
     type_arg_values: SubstStore,
     live_err_defers: array::Array<ErrDeferEntry>,
+    err_defer_reads: array::Array<ErrDeferRead>,
+    local_region_entries: array::Array<LocalRegionEntry>,
     pending_alloc_taints: array::Array<AllocTaint>,
     capture_condition: bool,
     view_capture_call: ?ast::Expression,
@@ -513,6 +533,8 @@ struct Engine {
     lazy_std: bool,
     reached_std_by_fn: array::Array<bool>,
     pending_std: array::Array<FunctionHandle>,
+    call_views: array::Array<CallView>,
+    call_view_producer: ?ast::Expression,
     temp_borrows_buf: array::Array<TemporaryBorrow>,
     borrow_sources_buf: array::Array<BorrowSource>,
     view_roots_buf: array::Array<BindingHandle>,
@@ -534,7 +556,8 @@ fn new_engine(
     var r: mem::Region,
     tree: ast::Ast,
     program: ast::Program,
-    target: stdtarget::Target
+    target: stdtarget::Target,
+    cpu: stdtarget::Cpu
 ) -> Engine {
     let deinit_owners = ast::deinit_owners(var r, tree, program);
     let resource_types = ast::resource_types(var r, tree, program);
@@ -547,6 +570,7 @@ fn new_engine(
     let scratch_binding = store.retain(var r, scratch);
     return Engine {
         target: target,
+        cpu: cpu,
         names: move names,
         common: common,
         store: move store,
@@ -567,9 +591,14 @@ fn new_engine(
         error_set_by_name_id: array::new<i64>(var r),
         error_set_by_text: map::new<[]u8, i64>(var r),
         union_list: array::new<UnionInfo>(var r),
+        has_generic_unions: false,
         union_by_name_id: array::new<i64>(var r),
         namespace_kind_by_text: map::new<[]u8, i64>(var r),
         type_props_by_id: array::new<i64>(var r),
+        scalar_direct_bases: array::new<Name>(var r),
+        scalar_has_where: array::new<bool>(var r),
+        unknown_thread_storage: map::new<i64, bool>(var r),
+        checks_thread_storage: false,
         plain_data_ready: false,
         plain_data_depth: 0,
         deinit_owners: move deinit_owners,
@@ -594,6 +623,8 @@ fn new_engine(
         current_std: false,
         type_arg_values: new_subst_store(var r),
         live_err_defers: array::new<ErrDeferEntry>(var r),
+        err_defer_reads: array::new<ErrDeferRead>(var r),
+        local_region_entries: array::new<LocalRegionEntry>(var r),
         pending_alloc_taints: array::new<AllocTaint>(var r),
         capture_condition: false,
         view_capture_call: null,
@@ -605,6 +636,8 @@ fn new_engine(
         lazy_std: false,
         reached_std_by_fn: array::new<bool>(var r),
         pending_std: array::new<FunctionHandle>(var r),
+        call_views: array::new<CallView>(var r),
+        call_view_producer: null,
         temp_borrows_buf: array::new<TemporaryBorrow>(var r),
         borrow_sources_buf: array::new<BorrowSource>(var r),
         view_roots_buf: array::new<BindingHandle>(var r),
@@ -625,7 +658,7 @@ fn new_engine(
 
 pub fn new_checker(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> Checker {
     return new_checker_for_target(
-        var r, tree, program, stdtarget::host()
+        var r, tree, program, stdtarget::host(), stdtarget::Cpu::Baseline
     );
 }
 
@@ -633,10 +666,12 @@ pub fn new_checker_for_target(
     var r: mem::Region,
     _tree: ast::Ast,
     _program: ast::Program,
-    target: stdtarget::Target
+    target: stdtarget::Target,
+    cpu: stdtarget::Cpu
 ) -> Checker {
     return Checker {
         target: target,
+        cpu: cpu,
         result: new_result_in(var r),
         method_callee_names: array::new<string::String>(var r)
     };
@@ -684,7 +719,7 @@ fn is_std_module_name(name: []u8) -> bool {
     return mem::equal_bytes(name, "std") or mem::starts_with(name, "std::");
 }
 
-fn program_has_non_std_decl(tree: ast::Ast, program: ast::Program) -> bool {
+fn program_needs_lazy_std(tree: ast::Ast, program: ast::Program, run_std_tests: bool) -> bool {
     var index = 0;
     while program.declarations.get(index) |declaration| {
         index = index + 1;
@@ -701,7 +736,7 @@ fn program_has_non_std_decl(tree: ast::Ast, program: ast::Program) -> bool {
             Test(test) => {
                 let retained = tree.texts.at(test.module.node);
                 let module_name = retained.as_bytes();
-                if !is_std_module_name(module_name) {
+                if run_std_tests or !is_std_module_name(module_name) {
                     return true;
                 }
             },
@@ -745,8 +780,8 @@ pub fn check_all_in_region(
     var tree: ast::Ast,
     program: ast::Program
 ) -> array::Array<diagnostic::Diagnostic> {
-    var engine = new_engine(var r, tree, program, stdtarget::host());
-    engine.lazy_std = program_has_non_std_decl(tree, program);
+    var engine = new_engine(var r, tree, program, stdtarget::host(), stdtarget::Cpu::Baseline);
+    engine.lazy_std = program_needs_lazy_std(tree, program, false);
     var out = array::new<diagnostic::Diagnostic>(var r);
     if engine.check_setup(var r, tree, program) {
         if engine.take_failure() |failed| {
@@ -784,7 +819,7 @@ pub fn missing_move_markers_in_region(
     program: ast::Program,
     var markers: array::Array<ast::Span>
 ) -> ?diagnostic::Diagnostic {
-    var engine = new_engine(var r, tree, program, stdtarget::host());
+    var engine = new_engine(var r, tree, program, stdtarget::host(), stdtarget::Cpu::Baseline);
     engine.collect_missing_markers = true;
     if engine.check_program_inner(var r, var tree, program) |failed| {
         var index = 0;
@@ -903,7 +938,7 @@ fn (self: Engine) is_std_declaration(tree: ast::Ast, declaration: ast::Declarati
 }
 
 fn (var self: Engine) check_program_inner(var r: mem::Region, var tree: ast::Ast, program: ast::Program) -> ?diagnostic::Diagnostic {
-    self.lazy_std = program_has_non_std_decl(tree, program);
+    self.lazy_std = program_needs_lazy_std(tree, program, true);
     if self.check_setup(var r, tree, program) {
         return self.take_failure();
     }
@@ -962,7 +997,7 @@ pub fn check_changed_in_region(
     program: ast::Program,
     unchanged: map::Map<i64, bool>
 ) -> ?diagnostic::Diagnostic {
-    var engine = new_engine(var r, tree, program, target);
+    var engine = new_engine(var r, tree, program, target, stdtarget::Cpu::Baseline);
     return engine.check_changed_inner(var r, var tree, program, unchanged);
 }
 
@@ -971,7 +1006,7 @@ pub fn (var self: Checker) check_program(
     var tree: ast::Ast,
     program: ast::Program
 ) -> ?diagnostic::Diagnostic {
-    var engine = new_engine(var r, tree, program, self.target);
+    var engine = new_engine(var r, tree, program, self.target, self.cpu);
     if engine.check_program_inner(var r, var tree, program) |failed| {
         return move failed;
     }
@@ -985,7 +1020,7 @@ pub fn (var self: Checker) check_changed(
     program: ast::Program,
     unchanged: map::Map<i64, bool>
 ) -> ?diagnostic::Diagnostic {
-    var engine = new_engine(var r, tree, program, self.target);
+    var engine = new_engine(var r, tree, program, self.target, self.cpu);
     if engine.check_changed_inner(var r, var tree, program, unchanged) |failed| {
         return move failed;
     }
@@ -994,6 +1029,23 @@ pub fn (var self: Checker) check_changed(
 }
 
 fn (var self: Engine) check_setup(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> bool {
+    var constraint_index = 0;
+    while tree.checked_constraints.get(constraint_index) |declared| {
+        constraint_index = constraint_index + 1;
+        let name = self.names.intern_text(var r, tree, declared.name);
+        let base = self.names.intern_type(var r, tree, declared.direct_base);
+        let scalar = self.names.intern_type(var r, tree, declared.scalar_base);
+        self.names.register_nominal_scalar(name, scalar);
+        let id = name_id(name);
+        while self.scalar_direct_bases.len() <= id {
+            self.scalar_direct_bases.push(var r, empty_name());
+            self.scalar_has_where.push(var r, false);
+        }
+        self.scalar_direct_bases[id] = base;
+        self.scalar_has_where[id] = declared.has_where;
+        self.set_type_prop_bit(var r, name, tp_plain_known() | tp_plain_yes() | tp_copy_known() | tp_copy_yes() |
+            tp_thread_known() | tp_transferable() | tp_shareable());
+    }
     if self.check_structs(var r, tree, program) {
         return true;
     }
@@ -1006,6 +1058,11 @@ fn (var self: Engine) check_setup(var r: mem::Region, tree: ast::Ast, program: a
     if self.collect_functions(var r, tree, program) {
         return true;
     }
+    self.checks_thread_storage = self.functions_by_name.contains("std::sync::mutex") or
+        self.functions_by_name.contains("std::sync::rwlock") or
+        self.functions_by_name.contains("std::sync::channel") or
+        self.functions_by_name.contains("std::thread::spawn") or
+        self.functions_by_name.contains("std::thread::scope");
     self.plain_data_ready = true;
     return false;
 }
@@ -1061,6 +1118,17 @@ fn (self: Engine) type_prop_bits(name: Name) -> i64 {
         return 0;
     }
     return self.type_props_by_id.get_or_panic(id);
+}
+
+fn (self: Engine) scalar_direct_base(name: Name) -> ?Name {
+    if self.scalar_direct_bases.len() == 0 {
+        return null;
+    }
+    let base = self.scalar_direct_bases.get(name_id(name)) orelse return null;
+    if is_empty(base) {
+        return null;
+    }
+    return base;
 }
 
 fn (var self: Engine) collect_enums(var r: mem::Region, tree: ast::Ast, program: ast::Program) -> void {
@@ -1269,11 +1337,19 @@ fn (var self: Engine) collect_union(var r: mem::Region, tree: ast::Ast, declarat
     if union_id < self.union_by_name_id.len() and self.union_by_name_id.get_or_panic(union_id) >= 0 {
         return;
     }
+    self.has_generic_unions = self.has_generic_unions or declaration.type_params.len() > 0;
     var info = UnionInfo {
+        type_params: array::new<Name>(var r),
         variants: map::new<[]u8, Name>(var r),
         entries: array::new<NamedTypeEntry>(var r),
         order: array::new<Name>(var r)
     };
+    var param_index = 0;
+    while declaration.type_params.get(param_index) |param| {
+        let name = self.names.intern_text(var r, tree, param);
+        info.type_params.push(var r, name);
+        param_index = param_index + 1;
+    }
     let variant_count = declaration.variants.len();
     var variant_index = 0;
     while declaration.variants.at(variant_index) |variant| {
@@ -1382,11 +1458,18 @@ fn (var self: Engine) check_struct(var r: mem::Region, tree: ast::Ast, declarati
     let struct_name = self.names.intern_text(var r, tree, declaration.name);
     let struct_id = name_id(struct_name);
     var info = StructInfo {
+        type_params: array::new<Name>(var r),
         fields: map::new<[]u8, Name>(var r),
         entries: array::new<NamedTypeEntry>(var r),
         order: array::new<Name>(var r),
         public_order: array::new<Name>(var r)
     };
+    var param_index = 0;
+    while declaration.type_params.get(param_index) |param| {
+        let name = self.names.intern_text(var r, tree, param);
+        info.type_params.push(var r, name);
+        param_index = param_index + 1;
+    }
     let field_count = declaration.fields.len();
     var field_index = 0;
     while declaration.fields.at(field_index) |field| {
@@ -1608,6 +1691,7 @@ fn (var self: Engine) compute_function_info(var r: mem::Region, name: Name, rece
     }
     return FunctionInfo {
         name: name,
+        decl_span: ast::zero_span(),
         receiver: receiver,
         has_extern_abi: has_extern_abi,
         c_abi: c_abi,
@@ -1649,12 +1733,14 @@ fn (var self: Engine) function_info_from_decl(var r: mem::Region, tree: ast::Ast
     while function.signature.params.at(index) |param| {
         let p_name = self.names.intern_text(var r, tree, param.name);
         let p_type = self.names.intern_type(var r, tree, param.type_name);
+        let p_region = self.names.intern_text(var r, tree, param.region);
         params.push(var r, ParamInfo {
             name: p_name,
             type_name: p_type,
             borrow: param.borrow,
             mut_borrow: param.mut_borrow,
-            mode: param.mode
+            mode: param.mode,
+            region: p_region
         });
         index = index + 1;
     }
@@ -1666,6 +1752,7 @@ fn (var self: Engine) function_info_from_decl(var r: mem::Region, tree: ast::Ast
     let return_region = self.names.intern_text(var r, tree, function.signature.return_region);
     var info = self.compute_function_info(var r, name, function.signature.receiver, extern_abi.len() > 0, mem::equal_bytes(extern_bytes, "c") or mem::equal_bytes(export_bytes, "c"), function.signature.variadic, function.signature.requires_unsafe, function.signature.std, move static_params, move params, return_type, function.body);
     info.return_region = return_region;
+    info.decl_span = function.signature.span;
     return move info;
 }
 
@@ -1797,10 +1884,11 @@ fn (var self: Engine) check_function_body(var r: mem::Region, var tree: ast::Ast
     if self.check_block(var r, var tree, env, body) {
         return true;
     }
-    return self.check_deinit_completeness(var r, tree, handle, env);
+    let decl_span = self.functions.at(handle.index).decl_span;
+    return self.check_deinit_completeness(var r, tree, handle, env, decl_span);
 }
 
-fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::Ast, handle: FunctionHandle, env: ScopeHandle) -> bool {
+fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::Ast, handle: FunctionHandle, env: ScopeHandle, span: ast::Span) -> bool {
     var receiver = empty_name();
     var is_deinit_method = false;
     var is_recv = false;
@@ -1816,6 +1904,14 @@ fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::A
     }
     var check_resource_close = false;
     let first = first_opt orelse return false;
+    if is_recv and consumes_recv and self.is_union(first.type_name) {
+        let owner = self.lookup_name(env, first.name) orelse return false;
+        if self.binding_needs_consume(var r, owner) {
+            let _ = self.fail_leak_error(var r, tree, owner, plain_exit());
+            return self.locate_failure(var r, span);
+        }
+        return false;
+    }
     if !is_deinit_method {
         if !is_recv or !consumes_recv {
             return false;
@@ -1835,7 +1931,7 @@ fn (var self: Engine) check_deinit_completeness(var r: mem::Region, tree: ast::A
     while self.struct_field_at(receiver, index) |field| {
         index = index + 1;
         let field_type = self.struct_field_type(receiver, field) orelse continue;
-        if !self.field_type_needs_consume(var r, field_type) or self.field_deinit_name(self_binding, field) {
+        if !self.field_type_needs_consume(var r, field_type) or self.owner_field_consumed(var r, self_binding, field_type, field) {
             continue;
         }
         if check_resource_close {
@@ -1884,7 +1980,10 @@ fn (var self: Engine) define_params(var r: mem::Region, tree: ast::Ast, handle: 
         if receiver_param and !value.borrowed_param and !value.mut_borrow and !consumes_recv {
             value.borrowed_param = !self.is_plain_data_type(var r, type_name);
         }
-        value.consume_exempt = receiver_param or consume_primitive;
+        value.consume_exempt = (receiver_param and !self.is_union(type_name)) or consume_primitive;
+        if self.checks_thread_storage and self.thread_storage_needs_origin(var r, type_name) {
+            let _ = self.unknown_thread_storage.put(var r, value.id, true);
+        }
         let _ = self.define(var r, env, value);
         index = index + 1;
     }

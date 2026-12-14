@@ -1,0 +1,158 @@
+/// Incrementally decodes one HTTP/1 request from plaintext transport bytes.
+pub struct Http1Decoder {
+    pending: std::string::String,
+    body: std::string::String,
+    requests: std::array::Array<Request>,
+    chunks: ChunkState,
+    chunked: bool,
+    remaining: i64,
+    complete: bool,
+}
+
+/// Creates an empty decoder for a single HTTP/1 exchange.
+pub fn http1_decoder(allocator: Allocator) -> Http1Decoder {
+    return Http1Decoder {
+        pending: std::string::new_alloc(allocator),
+        body: std::string::new_alloc(allocator),
+        requests: std::array::new_alloc<Request>(allocator),
+        chunks: chunk_state_new(std::mem::Limit::Unlimited), chunked: false,
+        remaining: 0, complete: false
+    };
+}
+
+/// Frees bytes and the request currently held by the decoder.
+pub fn (move self: Http1Decoder) deinit(allocator: Allocator) -> void {
+    self.pending.deinit(allocator);
+    self.body.deinit(allocator);
+    self.requests.deinit(allocator);
+}
+
+fn (var self: Http1Decoder) consume(count: i64) -> void {
+    let length = self.pending.len() - count;
+    {
+        var bytes = self.pending.as_mut_bytes();
+        for 0..length |i| { bytes[i] = bytes[i + count]; }
+    }
+    if self.pending.truncate(length) {} else |_| {}
+}
+
+fn (var self: Http1Decoder) decode_head(allocator: Allocator, limits: Limits, max: i64) -> Failure!bool {
+    var consumed = 0;
+    {
+        let bytes = self.pending.as_bytes();
+        let found = head_end(bytes, 0);
+        if found == null and self.pending.len() > limits.max_head_bytes { return Error::HeadTooLarge; }
+        let end = found orelse return false;
+        if end > limits.max_head_bytes { return Error::HeadTooLarge; }
+        let request = try parse_request_head(allocator, bytes[0..end], limits);
+        errdefer request.deinit(allocator);
+        self.remaining = (try request.content_length()) orelse 0;
+        self.chunked = try chunked_framing(request.headers);
+        if self.chunked and request.headers.has("content-length") { return Error::ConflictingFraming; }
+        if self.remaining > max { return Error::BodyTooLarge; }
+        try self.requests.push_alloc(allocator, move request);
+        consumed = end;
+    }
+    self.consume(consumed);
+    return true;
+}
+
+fn (var self: Http1Decoder) decode_chunked(allocator: Allocator, limits: Limits, max: i64) -> Failure!void {
+    let room = max - self.body.len();
+    var consumed = 0;
+    {
+        let bytes = self.pending.as_bytes();
+        let chunk = try self.chunks.take(allocator, bytes, 0, limits, var self.body, room);
+        consumed = chunk.consumed;
+    }
+    self.consume(consumed);
+    if self.chunks.at_trailers() {
+        let bytes = self.pending.as_bytes();
+        if self.pending.len() >= 2 and bytes[0] == '\r' and bytes[1] == '\n' {
+            self.complete = true;
+            return;
+        }
+        if head_end(bytes, 0) |end| {
+            if end > limits.max_head_bytes { return Error::HeadTooLarge; }
+            if self.requests.at_mut(0) |var request| {
+                try parse_header_fields(allocator, var request.trailers, bytes[0..end], 0, limits);
+            }
+            self.complete = true;
+            return;
+        }
+    } else if self.body.len() == max and self.chunks.left > 0 {
+        return Error::BodyTooLarge;
+    }
+    if self.pending.len() > limits.max_head_bytes { return Error::HeadTooLarge; }
+    return;
+}
+
+/// Supplies a plaintext chunk and returns whether the complete request is ready.
+pub fn (var self: Http1Decoder) feed(
+    allocator: Allocator, input: []u8, limits: Limits, max: i64
+) -> Failure!bool {
+    if self.complete { return true; }
+    try self.pending.append_bytes_alloc(allocator, input);
+    if self.requests.len() == 0 and !try self.decode_head(allocator, limits, max) { return false; }
+    if self.chunked {
+        try self.decode_chunked(allocator, limits, max);
+    } else {
+        let count = std::math::min<i64>(self.remaining, self.pending.len());
+        {
+            let bytes = self.pending.as_bytes();
+            try self.body.append_bytes_alloc(allocator, bytes[0..count]);
+        }
+        self.consume(count);
+        self.remaining = self.remaining - count;
+        self.complete = self.remaining == 0;
+    }
+    return self.complete;
+}
+
+/// Transfers the parsed request head and its trailers.
+pub fn (var self: Http1Decoder) take_request() -> ?Request {
+    if !self.complete { return null; }
+    return self.requests.pop();
+}
+
+/// Transfers the decoded body to an initially empty destination.
+pub fn (var self: Http1Decoder) take_body(allocator: Allocator, var body: std::string::String) -> Failure!void {
+    try body.append_bytes_alloc(allocator, self.body.as_bytes());
+    self.body.clear();
+    return;
+}
+
+/// Encodes a connection-closing HTTP/1 response with optional trailers.
+pub fn encode_http1_response(
+    allocator: Allocator, response: Response, version: Version, head_only: bool,
+    trailers: Headers, var out: std::string::String
+) -> Failure!void {
+    let status = response.status();
+    if trailers.count() == 0 or head_only or !status_carries_body(status.get()) {
+        return response.encode(allocator, version, Framing::Buffered, false, head_only, var out);
+    }
+    if version != Version::Http11 { return Error::UnsupportedVersion; }
+    try response.encode(allocator, version, Framing::Chunked, false, false, var out);
+    let body = response.body_bytes();
+    if response.body_len() != 0 {
+        try append_hex(allocator, var out, response.body_len());
+        try out.append_bytes_alloc(allocator, "\r\n");
+        try out.append_bytes_alloc(allocator, body);
+        try out.append_bytes_alloc(allocator, "\r\n");
+    }
+    try out.append_bytes_alloc(allocator, "0\r\n");
+    for 0..trailers.count() |index| {
+        if trailers.at(index) |field| {
+            let name = field.name.as_bytes();
+            if equal_ascii_fold(name, "content-length") or equal_ascii_fold(name, "transfer-encoding") {
+                return Error::InvalidHeader;
+            }
+            try out.append_bytes_alloc(allocator, name);
+            try out.append_bytes_alloc(allocator, ": ");
+            try out.append_bytes_alloc(allocator, field.value.as_bytes());
+            try out.append_bytes_alloc(allocator, "\r\n");
+        }
+    }
+    try out.append_bytes_alloc(allocator, "\r\n");
+    return;
+}

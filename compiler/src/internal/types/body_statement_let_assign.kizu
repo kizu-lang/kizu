@@ -1,5 +1,6 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
+import compiler::internal::stdmethod;
 import compiler::internal::typ;
 import std::array;
 import std::map;
@@ -171,11 +172,11 @@ fn (var self: Checker) define_special_let_initializer(var r: mem::Region, var tr
     var value_type = empty_type();
     var mutable = false;
     var box_handled = false;
-    if self.check_box_borrow_initializer(var r, var tree, scope, statement.value, var value_type, var mutable, var box_handled) |problem| {
+    if self.check_payload_view_initializer(var r, var tree, scope, statement.value, var value_type, var mutable, var box_handled) |problem| {
         return move problem;
     }
     if box_handled {
-        let defined = self.scopes.define_param(var r, scope, name, value_type, true, mutable, false);
+        let defined = self.scopes.define_payload_view(var r, scope, name, value_type, mutable);
         return self.require_scope_definition(var r, name, defined);
     }
     var sources = array::new<string::String>(var r);
@@ -203,37 +204,28 @@ fn (var self: Checker) define_special_let_initializer(var r: mem::Region, var tr
 
 fn (var self: Checker) check_marked_raw_view_initializer(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::Expression, var view_out: Type, var mutable_out: bool, var handled: bool) -> ?diagnostic::Diagnostic {
     handled = false;
-    var inner = expression;
-    var marker: ?ast::UnsafeExpr = null;
     match tree.expressions.at(expression.node) {
-        Unsafe(value) => {
-            inner = value.value;
-            marker = ast::UnsafeExpr { value: value.value, span: value.span };
-        },
-        _ => {},
-    }
-    var call_parts: ?ast::CallExpr = null;
-    match tree.expressions.at(inner.node) {
         Call(value) => {
-            call_parts = ast::CallExpr { callee: value.callee, args: value.args };
+            let call = ast::CallExpr { callee: value.callee, args: value.args };
+            return self.check_raw_view_initializer(var r, var tree, scope, call, var view_out, var mutable_out, var handled);
+        },
+        Unsafe(value) => {
+            let marker = ast::UnsafeExpr { value: value.value, span: value.span };
+            let saved = self.mark;
+            self.mark = UnsafeMark { used: false };
+            if self.check_marked_raw_view_initializer(var r, var tree, scope, marker.value, var view_out, var mutable_out, var handled) |problem| {
+                self.mark = saved;
+                return move problem;
+            }
+            let inner = self.mark;
+            self.mark = saved;
+            if handled {
+                return self.check_under_mark(var r, marker, inner);
+            }
         },
         _ => {},
     }
-    let call = call_parts orelse return null;
-    let unsafe_marker = marker orelse
-        return self.check_raw_view_initializer(var r, var tree, scope, call, var view_out, var mutable_out, var handled);
-    let saved_mark = self.mark;
-    self.mark = UnsafeMark { used: false };
-    if self.check_raw_view_initializer(var r, var tree, scope, call, var view_out, var mutable_out, var handled) |problem| {
-        self.mark = saved_mark;
-        return move problem;
-    }
-    let inner_mark = self.mark;
-    self.mark = saved_mark;
-    if !handled {
-        return null;
-    }
-    return self.check_under_mark(var r, unsafe_marker, inner_mark);
+    return null;
 }
 
 struct FieldCallParts {
@@ -263,16 +255,15 @@ fn field_call_parts(tree: ast::Ast, expression: ast::Expression) -> ?FieldCallPa
     }
 }
 
-fn (var self: Checker) check_box_borrow_initializer(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::Expression, var out: Type, var mutable_out: bool, var handled: bool) -> ?diagnostic::Diagnostic {
+fn (var self: Checker) check_payload_view_initializer(var r: mem::Region, var tree: ast::Ast, scope: ScopeHandle, expression: ast::Expression, var out: Type, var mutable_out: bool, var handled: bool) -> ?diagnostic::Diagnostic {
     handled = false;
     let parts = field_call_parts(tree, expression) orelse return null;
     let owned_name = copy_tree_text_in(var r, tree, parts.field.name);
     let name = owned_name.as_bytes();
     if !mem::equal_bytes(name, "borrow") and
-        !mem::equal_bytes(name, "borrow_mut") {
+        !mem::equal_bytes(name, "borrow_mut") and !mem::equal_bytes(name, "get_mut") {
         return null;
     }
-    handled = true;
     var receiver = empty_type();
     if self.check_expr(var r, var tree, scope, parts.field.receiver, var receiver) |problem| {
         return move problem;
@@ -280,32 +271,28 @@ fn (var self: Checker) check_box_borrow_initializer(var r: mem::Region, var tree
     let receiver_text = self.types.copy_text(var r, receiver);
     let receiver_name = receiver_text.as_bytes();
     var elem = empty_type();
-    var is_box = false;
+    var mutable = false;
     if split_generic_type(receiver_name) |generic| {
-        if mem::equal_bytes(generic.base, "std::mem::Box") {
-            is_box = true;
+        if stdmethod::payload_view(generic.base, name) |view| {
+            handled = true;
+            mutable = view.mutable;
             elem = self.types.intern(var r, generic.args);
         }
     }
-    var method = string::new(var r);
-    method.append_bytes(var r, "Box.");
-    method.append_bytes(var r, name);
-    let method_name = method.as_bytes();
-    if !is_box {
-        var message = string::new(var r);
-        message.append_byte(var r, '`');
-        message.append_bytes(var r, method_name);
-        message.append_bytes(var r, "` expects Box receiver");
-        return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
+    if !handled {
+        return null;
     }
+    if self.check_receiver_method_visibility(var r, receiver, name, parts.field.span) |problem| {
+        return move problem;
+    }
+    let method_name = name;
     if parts.args.len(tree) != 0 {
         return self.named_arity_error(var r, method_name, 0, parts.args.len(tree));
     }
-    let mutable = mem::equal_bytes(name, "borrow_mut");
     if mutable {
-        let writable = self.box_borrow_mut_receiver_is_mutable(var r, tree, scope, parts.field.receiver);
+        let writable = self.payload_view_receiver_is_mutable(var r, tree, scope, parts.field.receiver);
         if !writable {
-            return self.checker_error_at(var r, "type error", ast::zero_span(), "`Box.borrow_mut` requires mutable Box receiver");
+            return self.checker_error_at(var r, "type error", ast::zero_span(), "mutable payload view requires a mutable receiver");
         }
     }
     out = elem;
@@ -313,11 +300,11 @@ fn (var self: Checker) check_box_borrow_initializer(var r: mem::Region, var tree
     return null;
 }
 
-fn (self: Checker) box_borrow_mut_receiver_is_mutable(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, expression: ast::Expression) -> bool {
+fn (self: Checker) payload_view_receiver_is_mutable(var r: mem::Region, tree: ast::Ast, scope: ScopeHandle, expression: ast::Expression) -> bool {
     if mutable_place_base(var r, tree, expression) |base| {
         let retained = tree.texts.at(base.name.node);
         let name = retained.as_bytes();
-        return self.scopes.is_mutable(scope, name);
+        return self.scopes.is_mutable(scope, name) or self.scopes.is_mut_borrowed(scope, name);
     }
     return false;
 }
@@ -335,6 +322,9 @@ fn (var self: Checker) check_string_view_initializer(var r: mem::Region, var tre
     mutable_out = mutable;
     var receiver = empty_type();
     if self.check_expr(var r, var tree, scope, parts.field.receiver, var receiver) |problem| {
+        return move problem;
+    }
+    if self.check_receiver_method_visibility(var r, receiver, name, parts.field.span) |problem| {
         return move problem;
     }
     let is_buffer = self.types.is_buffer_type(receiver);
@@ -401,23 +391,12 @@ fn (var self: Checker) view_of_receiver(var r: mem::Region, tree: ast::Ast, rece
     let receiver_bytes = receiver_text.as_bytes();
     if split_generic_type(receiver_bytes) |parts| {
         if mem::equal_bytes(parts.base, "std::array::Array") {
-            var message = string::new(var r);
             let elem = self.types.intern(var r, parts.args);
-            let view_elem = self.is_view_elem(var r, tree, elem);
-            let byte_elem = mem::equal_bytes(parts.args, "u8");
-            if bytes or byte_elem or !view_elem {
-                message.append_byte(var r, '`');
-                self.append_checker_type(var r, var message, receiver);
-                message.append_bytes(var r, "` has no `");
-                message.append_bytes(var r, method);
-                if byte_elem {
-                    message.append_bytes(var r, "`; bytes are owned by `std::string::String`, whose view is `as_bytes`");
-                } else if view_elem {
-                    message.append_bytes(var r, "`; an Array of copy data is viewed with `as_slice`");
-                } else {
-                    message.append_bytes(var r, "`; `as_slice` views an Array of copy data other than u8");
-                }
-                return self.checker_message_at(var r, "type error", ast::zero_span(), move message);
+            if bytes and !self.types.is_text(elem, "u8") {
+                return self.checker_error_at(var r, "type error", ast::zero_span(), "Array byte views require u8 elements");
+            }
+            if !self.is_view_elem(var r, tree, elem) {
+                return self.checker_error_at(var r, "type error", ast::zero_span(), "Array slice views require copy elements");
             }
             view_out = self.types.slice_of(var r, elem);
             return null;
@@ -425,6 +404,9 @@ fn (var self: Checker) view_of_receiver(var r: mem::Region, tree: ast::Ast, rece
     }
     let elem = self.types.buffer_elem(var r, receiver) orelse
         return self.view_receiver_error(var r, method);
+    if self.type_is_owner_from_current_map(elem) {
+        return self.checker_error_at(var r, "type error", ast::zero_span(), "a fixed array of owners cannot lend a slice");
+    }
     let elem_is_bytes = self.types.is_text(elem, "u8");
     if bytes != elem_is_bytes {
         var message = string::new(var r);

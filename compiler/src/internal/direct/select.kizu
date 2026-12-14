@@ -2,6 +2,7 @@ import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::hostabi;
 import compiler::internal::ir;
+import compiler::internal::stdtarget;
 import compiler::internal::typ;
 import std::array;
 import std::mem;
@@ -12,15 +13,21 @@ pub enum ValKind {
     Reg,
     Const,
     Pair,
+    Triple,
     Agg,
     Flags,
     PackedConst,
+    Vector,
+    VectorPair,
+    VectorQuad,
 }
 
 pub struct Val {
     pub kind: ValKind,
     pub reg: i64,
     pub reg2: i64,
+    pub reg3: i64,
+    pub reg4: i64,
     pub imm: i64,
     pub cond: Cond,
     pub lhs: ir::Value,
@@ -30,6 +37,7 @@ pub struct Val {
     pub masked: i64,
     pub mask: i64,
     pub test: bool,
+    pub nibble: bool,
     pub float: i64,
     gen: i64,
 }
@@ -39,6 +47,8 @@ fn no_val() -> Val {
         kind: ValKind::None,
         reg: reg_none(),
         reg2: reg_none(),
+        reg3: reg_none(),
+        reg4: reg_none(),
         imm: 0,
         cond: Cond::Eq,
         lhs: ir::empty_value(),
@@ -48,6 +58,7 @@ fn no_val() -> Val {
         masked: reg_none(),
         mask: 0,
         test: false,
+        nibble: false,
         float: 0,
         gen: 0
     };
@@ -57,6 +68,30 @@ fn reg_val(reg: i64) -> Val {
     var val = no_val();
     val.kind = ValKind::Reg;
     val.reg = reg;
+    return val;
+}
+
+fn vector_val(reg: i64) -> Val {
+    var val = reg_val(reg);
+    val.kind = ValKind::Vector;
+    return val;
+}
+
+fn vector_pair_val(lo: i64, hi: i64) -> Val {
+    var val = no_val();
+    val.kind = ValKind::VectorPair;
+    val.reg = lo;
+    val.reg2 = hi;
+    return val;
+}
+
+fn vector_quad_val(q0: i64, q1: i64, q2: i64, q3: i64) -> Val {
+    var val = no_val();
+    val.kind = ValKind::VectorQuad;
+    val.reg = q0;
+    val.reg2 = q1;
+    val.reg3 = q2;
+    val.reg4 = q3;
     return val;
 }
 
@@ -78,6 +113,15 @@ fn pair_val(ptr: i64, len: i64) -> Val {
     val.kind = ValKind::Pair;
     val.reg = ptr;
     val.reg2 = len;
+    return val;
+}
+
+fn triple_val(w0: i64, w1: i64, w2: i64) -> Val {
+    var val = no_val();
+    val.kind = ValKind::Triple;
+    val.reg = w0;
+    val.reg2 = w1;
+    val.reg3 = w2;
     return val;
 }
 
@@ -149,6 +193,8 @@ pub struct Selector {
     values: array::Array<Val>,
     use_gen: array::Array<i64>,
     use_count: array::Array<i64>,
+    def_gen: array::Array<i64>,
+    def_node: array::Array<ir::Instr>,
     cleanup_count: array::Array<i64>,
     builds: array::Array<Build>,
     block_gen: array::Array<i64>,
@@ -161,6 +207,9 @@ pub struct Selector {
     cache_reg: array::Array<i64>,
     entry_imm: array::Array<i64>,
     entry_reg: array::Array<i64>,
+    entry_splat_key: array::Array<i64>,
+    entry_splat_inst: array::Array<MInst>,
+    entry_after_params: i64,
     fact_reg: array::Array<i64>,
     fact_mask: array::Array<i64>,
     ranges: ValueRanges,
@@ -170,6 +219,7 @@ pub struct Selector {
     pub oom: i64,
     pub oob: i64,
     pub main_wraps: bool,
+    pub freestanding: bool,
     ret: Shape,
     sret: i64,
     is_main: bool,
@@ -177,14 +227,21 @@ pub struct Selector {
     pub state_invokes: bool,
     pub shared_invoke_mask: i64,
     pub task_invokes: array::Array<ir::Name>,
+    pub spawn_invokes: array::Array<SpawnInvoke>,
     exports_c: bool,
     pub stacks_variadics: bool,
     fn_name: ir::Name,
+    deferred_alloc_name: ir::Name,
     callees: array::Array<i64>,
     address_taken: array::Array<bool>,
     internal_calls: array::Array<bool>,
     shapes: Shapes,
     pub arch: Arch,
+    bit_val_reg: i64,
+    bit_base: i64,
+    bit_index: i64,
+    pub cpu: stdtarget::Cpu,
+    pub dotprod: bool,
 }
 
 pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
@@ -202,6 +259,8 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         values: array::new<Val>(var mem_r),
         use_gen: array::new<i64>(var mem_r),
         use_count: array::new<i64>(var mem_r),
+        def_gen: array::new<i64>(var mem_r),
+        def_node: array::new<ir::Instr>(var mem_r),
         cleanup_count: array::new<i64>(var mem_r),
         builds: array::new<Build>(var mem_r),
         block_gen: array::new<i64>(var mem_r),
@@ -214,6 +273,9 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         cache_reg: array::new<i64>(var mem_r),
         entry_imm: array::new<i64>(var mem_r),
         entry_reg: array::new<i64>(var mem_r),
+        entry_splat_key: array::new<i64>(var mem_r),
+        entry_splat_inst: array::new<MInst>(var mem_r),
+        entry_after_params: 0,
         fact_reg: array::new<i64>(var mem_r),
         fact_mask: array::new<i64>(var mem_r),
         ranges: new_ranges(var mem_r),
@@ -223,6 +285,7 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         oom: 0 - 1,
         oob: 0 - 1,
         main_wraps: false,
+        freestanding: false,
         ret: Shape { class: Class::Void, size: 0, align: 1, signed: false },
         sret: reg_none(),
         is_main: false,
@@ -230,14 +293,21 @@ pub fn new_selector(var mem_r: mem::Region, arch: Arch) -> Selector {
         state_invokes: false,
         shared_invoke_mask: 0,
         task_invokes: array::new<ir::Name>(var mem_r),
+        spawn_invokes: array::new<SpawnInvoke>(var mem_r),
         exports_c: false,
         stacks_variadics: true,
         fn_name: ir::empty_name(),
+        deferred_alloc_name: ir::empty_name(),
         callees: array::new<i64>(var mem_r),
         address_taken: array::new<bool>(var mem_r),
         internal_calls: array::new<bool>(var mem_r),
         shapes: new_shapes(var mem_r),
-        arch: arch
+        arch: arch,
+        bit_val_reg: reg_none(),
+        bit_base: reg_none(),
+        bit_index: reg_none(),
+        cpu: stdtarget::Cpu::Baseline,
+        dotprod: false
     };
 }
 
@@ -378,6 +448,29 @@ fn (self: Selector) uses(name: ir::Name) -> i64 {
         return 0;
     }
     return self.use_count.get(id) orelse 0;
+}
+
+fn (var self: Selector) set_def(var mem_r: mem::Region, name: ir::Name, instr: ir::Instr) -> void {
+    if ir::is_empty(name) {
+        return;
+    }
+    let id = ir::name_id(name);
+    grow_to(var mem_r, var self.def_gen, id);
+    while self.def_node.len() <= id {
+        self.def_node.push(var mem_r, instr);
+    }
+    self.def_gen[id] = self.gen;
+    self.def_node[id] = instr;
+    return;
+}
+
+fn (self: Selector) def_of(name: ir::Name) -> ?ir::Instr {
+    let id = ir::name_id(name);
+    let stamp = self.def_gen.get(id) orelse return null;
+    if stamp != self.gen {
+        return null;
+    }
+    return self.def_node.get(id);
 }
 
 fn (var self: Selector) count_use(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> void {
@@ -529,6 +622,7 @@ fn (var self: Selector) add_offset(var mem_r: mem::Region, base: i64, offset: i6
 
 fn (var self: Selector) start_block(mir: i64) -> void {
     self.current = mir;
+    self.bit_val_reg = reg_none();
     self.fact_reg.clear(mem::page_allocator());
     self.fact_mask.clear(mem::page_allocator());
     self.cache_imm.clear(mem::page_allocator());
@@ -545,6 +639,49 @@ fn (self: Selector) entry_constant(imm: i64) -> ?i64 {
         index = index + 1;
     }
     return null;
+}
+
+fn (var self: Selector) entry_imm_reg(var mem_r: mem::Region, imm: i64) -> i64 {
+    if imm == 0 {
+        return reg_zr();
+    }
+    if self.entry_constant(imm) |reg| {
+        return reg;
+    }
+    let reg = self.func.new_vreg();
+    self.entry_imm.push(var mem_r, imm);
+    self.entry_reg.push(var mem_r, reg);
+    return reg;
+}
+
+fn (var self: Selector) entry_packed_splat(var mem_r: mem::Region, imm: i64, width: i64, vbytes: i64) -> i64 {
+    if self.is_main_wrapper() {
+        let src = self.imm_reg(var mem_r, imm);
+        return self.emit_packed_splat(var mem_r, src, width, vbytes);
+    }
+    let key = (imm * 257) ^ (width * 17) ^ (vbytes * 3);
+    var index = 0;
+    while self.entry_splat_key.get(index) |known| {
+        if known == key {
+            let inst = self.entry_splat_inst.get_or_panic(index);
+            if inst.width == width and (if inst.vec >= 32 { inst.vec } else { 16 }) == vbytes {
+                return inst.rd;
+            }
+        }
+        index = index + 1;
+    }
+    let src = self.entry_imm_reg(var mem_r, imm);
+    let rd = self.new_ivec_reg(var mem_r, vbytes);
+    var inst = blank(MOp::PackedSplat);
+    inst.rd = rd;
+    inst.rn = src;
+    inst.width = width;
+    if vbytes >= 32 {
+        inst.vec = vbytes;
+    }
+    self.entry_splat_key.push(var mem_r, key);
+    self.entry_splat_inst.push(var mem_r, inst);
+    return rd;
 }
 
 fn (var self: Selector) imm_reg(var mem_r: mem::Region, imm: i64) -> i64 {
@@ -587,6 +724,7 @@ fn (var self: Selector) reg(var mem_r: mem::Region, module: ir::Module, value: i
     let held = self.val(value.name);
     match held.kind {
         Reg => return held.reg,
+        Vector => return held.reg,
         Const => return self.imm_reg(var mem_r, held.imm),
         Flags => {
             let cond = self.flags_compare(var mem_r, module, held) orelse return null;
@@ -662,6 +800,9 @@ fn (var self: Selector) new_slot(var mem_r: mem::Region, shape: Shape) -> i64 {
 
 fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: ir::Value) -> ?i64 {
     let held = self.val(value.name);
+    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
+        return self.vector_slot(var mem_r, held);
+    }
     if held.kind == ValKind::Agg {
         return held.reg;
     }
@@ -672,6 +813,14 @@ fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: 
         self.store(var mem_r, held.reg2, reg, 8, 8);
         return reg;
     }
+    if held.kind == ValKind::Triple {
+        let slot = self.func.add_slot(var mem_r, 24, 8);
+        let reg = self.frame_addr(var mem_r, slot, 0);
+        self.store(var mem_r, held.reg, reg, 0, 8);
+        self.store(var mem_r, held.reg2, reg, 8, 8);
+        self.store(var mem_r, held.reg3, reg, 16, 8);
+        return reg;
+    }
     if held.kind == ValKind::Reg or held.kind == ValKind::Const {
         let shape = self.shapes.of(module, value.type_name);
         if shape.class != Class::Aggregate {
@@ -680,6 +829,30 @@ fn (var self: Selector) addr(var mem_r: mem::Region, module: ir::Module, value: 
         return self.code_slot(var mem_r, held);
     }
     return null;
+}
+
+fn (var self: Selector) vector_slot(var mem_r: mem::Region, held: Val) -> i64 {
+    if held.kind == ValKind::VectorQuad {
+        let address = self.new_slot(var mem_r, aggregate(64, 16));
+        self.emit_packed_store(var mem_r, held.reg, address, 0, 16);
+        self.emit_packed_store(var mem_r, held.reg2, address, 16, 16);
+        self.emit_packed_store(var mem_r, held.reg3, address, 32, 16);
+        self.emit_packed_store(var mem_r, held.reg4, address, 48, 16);
+        return address;
+    }
+    if held.kind == ValKind::VectorPair {
+        let part = wide_bytes(self.func.wide_regs, held.reg);
+        let psize = if part == 32 { 32 } else { 16 };
+        let address = self.new_slot(var mem_r, aggregate(psize * 2, 16));
+        self.emit_packed_store(var mem_r, held.reg, address, 0, psize);
+        self.emit_packed_store(var mem_r, held.reg2, address, psize, psize);
+        return address;
+    }
+    let vbytes = wide_bytes(self.func.wide_regs, held.reg);
+    let size = if vbytes == 64 { 64 } else if vbytes == 32 { 32 } else { 16 };
+    let address = self.new_slot(var mem_r, aggregate(size, 16));
+    self.emit_packed_store(var mem_r, held.reg, address, 0, size);
+    return address;
 }
 
 fn (var self: Selector) code_slot(var mem_r: mem::Region, held: Val) -> i64 {
@@ -723,7 +896,7 @@ fn (var self: Selector) copy_bytes_at(var mem_r: mem::Region, dst: i64, dst_off:
 }
 
 fn (var self: Selector) copy_bytes_with_limit(var mem_r: mem::Region, dst: i64, dst_off: i64, src: i64, src_off: i64, size: i64, limit: i64) -> void {
-    if size > limit {
+    if size > limit or (self.freestanding and size > 1) {
         let dst_ptr = self.add_offset(var mem_r, dst, dst_off);
         let src_ptr = self.add_offset(var mem_r, src, src_off);
         self.mov(var mem_r, 0, dst_ptr);
@@ -760,7 +933,7 @@ fn (var self: Selector) zero_bytes_at(var mem_r: mem::Region, dst: i64, dst_off:
 }
 
 fn (var self: Selector) zero_bytes_with_limit(var mem_r: mem::Region, dst: i64, dst_off: i64, size: i64, limit: i64) -> void {
-    if size > limit {
+    if size > limit or (self.freestanding and size > 1) {
         let dst_ptr = self.add_offset(var mem_r, dst, dst_off);
         self.mov(var mem_r, 0, dst_ptr);
         self.mov(var mem_r, 1, reg_zr());
@@ -788,6 +961,31 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
         return true;
     }
     let held = self.val(value.name);
+    if shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32 or shape.size == 64) and is_vector_type(module, value.type_name) {
+        if shape.size == 64 and !self.has_zmm() {
+            if self.has_ymm() {
+                let pair = self.vector_pair(var mem_r, module, value, 32) orelse return false;
+                self.emit_packed_store(var mem_r, pair.lo, base, offset, 32);
+                self.emit_packed_store(var mem_r, pair.hi, base, offset + 32, 32);
+                return true;
+            }
+            let quad = self.vector_quad(var mem_r, module, value) orelse return false;
+            self.emit_packed_store(var mem_r, quad.q0, base, offset, 16);
+            self.emit_packed_store(var mem_r, quad.q1, base, offset + 16, 16);
+            self.emit_packed_store(var mem_r, quad.q2, base, offset + 32, 16);
+            self.emit_packed_store(var mem_r, quad.q3, base, offset + 48, 16);
+            return true;
+        }
+        if shape.size == 32 and !self.has_ymm() {
+            let pair = self.vector_pair(var mem_r, module, value, 16) orelse return false;
+            self.emit_packed_store(var mem_r, pair.lo, base, offset, 16);
+            self.emit_packed_store(var mem_r, pair.hi, base, offset + 16, 16);
+            return true;
+        }
+        let reg = self.vector_reg(var mem_r, module, value, shape.size) orelse return false;
+        self.emit_packed_store(var mem_r, reg, base, offset, shape.size);
+        return true;
+    }
     if is_word(shape) {
         let reg = self.reg(var mem_r, module, value) orelse return false;
         self.store(var mem_r, reg, base, offset, shape.size);
@@ -796,6 +994,12 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
     if held.kind == ValKind::Pair {
         self.store(var mem_r, held.reg, base, offset, 8);
         self.store(var mem_r, held.reg2, base, offset + 8, 8);
+        return true;
+    }
+    if held.kind == ValKind::Triple {
+        self.store(var mem_r, held.reg, base, offset, 8);
+        self.store(var mem_r, held.reg2, base, offset + 8, 8);
+        self.store(var mem_r, held.reg3, base, offset + 16, 8);
         return true;
     }
     if held.kind == ValKind::Reg or held.kind == ValKind::Const {
@@ -817,6 +1021,26 @@ fn (var self: Selector) store_value(var mem_r: mem::Region, module: ir::Module, 
 
 fn (var self: Selector) load_value(var mem_r: mem::Region, module: ir::Module, type_name: ir::Name, base: i64, offset: i64, copy: bool) -> ?Val {
     let shape = self.shapes.of(module, type_name);
+    if copy and shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32 or shape.size == 64) and is_vector_type(module, type_name) {
+        if shape.size == 64 and !self.has_zmm() {
+            if self.has_ymm() {
+                let lo = self.emit_packed_load(var mem_r, base, offset, 32);
+                let hi = self.emit_packed_load(var mem_r, base, offset + 32, 32);
+                return vector_pair_val(lo, hi);
+            }
+            let q0 = self.emit_packed_load(var mem_r, base, offset, 16);
+            let q1 = self.emit_packed_load(var mem_r, base, offset + 16, 16);
+            let q2 = self.emit_packed_load(var mem_r, base, offset + 32, 16);
+            let q3 = self.emit_packed_load(var mem_r, base, offset + 48, 16);
+            return vector_quad_val(q0, q1, q2, q3);
+        }
+        if shape.size == 32 and !self.has_ymm() {
+            let lo = self.emit_packed_load(var mem_r, base, offset, 16);
+            let hi = self.emit_packed_load(var mem_r, base, offset + 16, 16);
+            return vector_pair_val(lo, hi);
+        }
+        return vector_val(self.emit_packed_load(var mem_r, base, offset, shape.size));
+    }
     match shape.class {
         Void => return no_val(),
         Scalar => {
@@ -890,7 +1114,11 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
     self.absorbed.clear(mem::page_allocator());
     self.entry_imm.clear(mem::page_allocator());
     self.entry_reg.clear(mem::page_allocator());
+    self.entry_splat_key.clear(mem::page_allocator());
+    self.entry_splat_inst.clear(mem::page_allocator());
+    self.entry_after_params = 0;
     self.sret = reg_none();
+    self.deferred_alloc_name = ir::empty_name();
     self.ranges.gen = self.ranges.gen + 1;
     self.divides = false;
     self.vector_candidate = false;
@@ -898,7 +1126,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
     self.fn_name = node.name;
     self.ret_type = node.return_type;
     self.ret = self.shapes.of(module, node.return_type);
-    self.is_main = module.names.is(node.name, "main") and !self.main_wraps;
+    self.is_main = module.names.is(node.name, "main") and !self.main_wraps and !self.freestanding;
     self.func.is_main = self.is_main;
     if self.is_main and self.ret.class != Class::Void {
         return self.fail(var mem_r, module, "main returning", node.return_type);
@@ -944,6 +1172,7 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         let _ = self.func.add_block(var mem_r);
         self.cold.push(var mem_r, false);
     }
+    let try_vector = module.optimized;
     block_index = 0;
     while node.blocks.get(block_index) |block| {
         let mir = block_index;
@@ -953,8 +1182,11 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         while block_node.instrs.get(instr_index) |instr| {
             instr_index = instr_index + 1;
             let instr_node = module.instrs.at(instr.node);
-            if instr_node.op == ir::Op::SliceIndex or instr_node.op == ir::Op::ArrayGetOrPanic or
-                instr_node.op == ir::Op::BufferAddr {
+            if module.optimized {
+                self.set_def(var mem_r, instr_node.result.name, instr);
+            }
+            if try_vector and (instr_node.op == ir::Op::SliceIndex or instr_node.op == ir::Op::SliceStore or
+                instr_node.op == ir::Op::ArrayGetOrPanic or instr_node.op == ir::Op::BufferAddr) {
                 self.vector_candidate = true;
             }
             if instr_node.op == ir::Op::StructNew or instr_node.op == ir::Op::BufferNew or
@@ -991,7 +1223,9 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
                     self.count_cleanup_use(var mem_r, arg);
                 }
             }
-            if instr_node.op == ir::Op::Binary and (module.names.is(instr_node.operand, "/") or module.names.is(instr_node.operand, "%")) {
+            if !self.divides and instr_node.op == ir::Op::Binary and (module.names.is(instr_node.operand, "/") or
+                module.names.is(instr_node.operand, "%") or
+                (module.optimized and (module.names.is(instr_node.operand, "<<") or module.names.is(instr_node.operand, ">>")))) {
                 self.divides = true;
             }
             if instr_node.op == ir::Op::Phi {
@@ -1022,6 +1256,9 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
     if self.select_params(var mem_r, module, node) |failed| {
         return move failed;
     }
+    if self.func.blocks.at(0) |entry| {
+        self.entry_after_params = entry.insts.len();
+    }
     var order_index = 0;
     while order.get(order_index) |mir| {
         order_index = order_index + 1;
@@ -1038,7 +1275,10 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
         while block_node.instrs.get(instr_index) |instr| {
             instr_index = instr_index + 1;
             let instr_node = module.instrs.at(instr.node);
-            if module.optimized and !module.debug_info and instr_node.op == ir::Op::SliceIndex {
+            if module.optimized {
+                self.set_def(var mem_r, instr_node.result.name, instr);
+            }
+            if module.optimized and instr_node.op == ir::Op::SliceIndex {
                 if self.slice_update(module, block_node.instrs, instr_index, instr_node) |update| {
                     let source = instr_node.args.get_or_panic(0);
                     let index = instr_node.args.get_or_panic(1);
@@ -1069,6 +1309,8 @@ pub fn (var self: Selector) select_function(var mem_r: mem::Region, module: ir::
                 }
                 if following_node.op == ir::Op::CondFail {
                     next = following_node.args.get(0) orelse ir::empty_value();
+                } else if following_node.op == ir::Op::ArrayAppend {
+                    next = following_node.args.get(1) orelse ir::empty_value();
                 }
             } else {
                 if self.returned_call(module, instr_node, block_node.terminator) |callee| {
@@ -1124,20 +1366,38 @@ fn (self: Selector) is_main_wrapper() -> bool {
 }
 
 fn (var self: Selector) place_entry_constants(var mem_r: mem::Region) -> void {
-    if self.entry_imm.len() == 0 {
+    if self.entry_imm.len() == 0 and self.entry_splat_inst.len() == 0 {
         return;
     }
-    var moved = array::new<MInst>(var mem_r);
-    var index = 0;
-    while self.entry_imm.get(index) |imm| {
-        var inst = blank(MOp::MovImm);
-        inst.rd = self.entry_reg.get_or_panic(index);
-        inst.imm = imm;
-        moved.push(var mem_r, inst);
-        index = index + 1;
-    }
     if self.func.blocks.at_mut(0) |entry| {
+        var moved = array::new<MInst>(var mem_r);
+        var split = self.entry_after_params;
+        if split < 0 {
+            split = 0;
+        }
+        if split > entry.insts.len() {
+            split = entry.insts.len();
+        }
         var rest = 0;
+        while rest < split {
+            if entry.insts.get(rest) |inst| {
+                moved.push(var mem_r, inst);
+            }
+            rest = rest + 1;
+        }
+        var index = 0;
+        while self.entry_imm.get(index) |imm| {
+            var inst = blank(MOp::MovImm);
+            inst.rd = self.entry_reg.get_or_panic(index);
+            inst.imm = imm;
+            moved.push(var mem_r, inst);
+            index = index + 1;
+        }
+        index = 0;
+        while self.entry_splat_inst.get(index) |splat| {
+            moved.push(var mem_r, splat);
+            index = index + 1;
+        }
         while entry.insts.get(rest) |inst| {
             rest = rest + 1;
             moved.push(var mem_r, inst);
@@ -1194,6 +1454,31 @@ fn (var self: Selector) reverse_postorder(var mem_r: mem::Region, module: ir::Mo
 
 fn (var self: Selector) bind_phi(var mem_r: mem::Region, module: ir::Module, node: ir::InstrNode, mir: i64) -> ?diagnostic::Diagnostic {
     let shape = self.shapes.of(module, node.result.type_name);
+    if shape.class == Class::Aggregate and (shape.size == 16 or shape.size == 32 or shape.size == 64) and is_vector_type(module, node.result.type_name) {
+        if shape.size == 64 and !self.has_zmm() {
+            if self.has_ymm() {
+                let lo = self.func.new_ymm(var mem_r);
+                let hi = self.func.new_ymm(var mem_r);
+                self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
+                return null;
+            }
+            let q0 = self.func.new_vector(var mem_r);
+            let q1 = self.func.new_vector(var mem_r);
+            let q2 = self.func.new_vector(var mem_r);
+            let q3 = self.func.new_vector(var mem_r);
+            self.set_val(var mem_r, node.result.name, vector_quad_val(q0, q1, q2, q3));
+            return null;
+        }
+        if shape.size == 32 and !self.has_ymm() {
+            let lo = self.func.new_vector(var mem_r);
+            let hi = self.func.new_vector(var mem_r);
+            self.set_val(var mem_r, node.result.name, vector_pair_val(lo, hi));
+            return null;
+        }
+        let reg = self.new_ivec_reg(var mem_r, shape.size);
+        self.set_val(var mem_r, node.result.name, vector_val(reg));
+        return null;
+    }
     match shape.class {
         Void => {
             self.set_val(var mem_r, node.result.name, no_val());
@@ -1230,7 +1515,7 @@ fn (var self: Selector) bind_phi(var mem_r: mem::Region, module: ir::Module, nod
 
 fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::FunctionNode) -> i64 {
     let standard = arg_regs(self.arch);
-    if self.arch != Arch::Amd64 or node.params.len() < 4 or !module.optimized or module.debug_info or
+    if self.arch != Arch::Amd64 or node.params.len() < 4 or !module.optimized or
         !ir::is_empty(node.export_abi) or self.is_address_taken(node.name) or module.names.is(node.name, "main") {
         return standard;
     }
@@ -1263,12 +1548,6 @@ fn (var self: Selector) internal_arg_regs(module: ir::Module, node: ir::Function
     return if words == 9 { 9 } else { 8 };
 }
 
-fn is_primitive_scalar_field(module: ir::Module, name: ir::Name) -> bool {
-    return module.names.is(name, "i64") or module.names.is(name, "u64") or
-        module.names.is(name, "f64") or module.names.is(name, "isize") or
-        module.names.is(name, "usize") or module.names.is(name, "bool");
-}
-
 fn aggregate_param_words(module: ir::Module, param: ir::Param, shape: Shape) -> i64 {
     if param.passing != ir::Passing::Value or shape.class != Class::Aggregate or
         (shape.size != 8 and shape.size != 16) {
@@ -1284,7 +1563,7 @@ fn aggregate_param_words(module: ir::Module, param: ir::Param, shape: Shape) -> 
         while declared.fields.get(index) |field| {
             index = index + 1;
             let layout = shape_of(module, field.type_name);
-            if !is_word(layout) or layout.size != 8 or !is_primitive_scalar_field(module, field.type_name) {
+            if !is_word(layout) or layout.size != 8 {
                 return 0;
             }
         }
@@ -1294,7 +1573,7 @@ fn aggregate_param_words(module: ir::Module, param: ir::Param, shape: Shape) -> 
 }
 
 fn (var self: Selector) uses_register_params(module: ir::Module, node: ir::FunctionNode) -> bool {
-    if !module.optimized or module.debug_info or !ir::is_empty(node.export_abi) or
+    if !module.optimized or !ir::is_empty(node.export_abi) or
         self.is_address_taken(node.name) or module.names.is(node.name, "main") {
         return false;
     }
@@ -1335,8 +1614,9 @@ fn projects_aggregate_param(module: ir::Module, node: ir::FunctionNode) -> bool 
         while block_node.instrs.get(i) |instr| {
             i = i + 1;
             let instr_node = module.instrs.at(instr.node);
-            if instr_node.op == ir::Op::Field {
-                if instr_node.args.get(0) |arg| {
+            if instr_node.op == ir::Op::Field or instr_node.op == ir::Op::BoxNew {
+                let target_idx = if instr_node.op == ir::Op::BoxNew { 1 } else { 0 };
+                if instr_node.args.get(target_idx) |arg| {
                     var p = 0;
                     while node.params.get(p) |param| {
                         p = p + 1;
@@ -1356,7 +1636,9 @@ fn projects_aggregate_param(module: ir::Module, node: ir::FunctionNode) -> bool 
 
 fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> ?diagnostic::Diagnostic {
     if self.is_main {
-        self.call_c(var mem_r, "kizu_runtime_init_args", 2);
+        if !self.freestanding {
+            self.call_c(var mem_r, "kizu_runtime_init_args", 2);
+        }
         return null;
     }
     if self.ret.class == Class::Aggregate and self.func.ret_words == 0 {
@@ -1389,6 +1671,17 @@ fn (var self: Selector) select_params(var mem_r: mem::Region, module: ir::Module
         if reg_params {
             let agg_words = aggregate_param_words(module, param, shape);
             if agg_words > 0 {
+                if agg_words == 2 {
+                    let param_text = ir::name_text(module.names, param.type_name);
+                    let param_bytes = param_text.as_bytes();
+                    if two_word_int_payload(module, param_bytes) {
+                        let w0 = self.param_word_at(var mem_r, word, count);
+                        let w1 = self.param_word_at(var mem_r, word + 1, count);
+                        word = word + 2;
+                        self.set_val(var mem_r, param.name, pair_val(w0, w1));
+                        continue;
+                    }
+                }
                 let slot = self.new_slot(var mem_r, shape);
                 for 0..agg_words |w| {
                     let reg = self.param_word_at(var mem_r, word + w, count);
@@ -1487,18 +1780,23 @@ fn (var self: Selector) push_words(var mem_r: mem::Region, module: ir::Module, v
 }
 
 fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Module, held: Val, type_name: ir::Name, var words: array::Array<i64>) -> bool {
+    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
+        let address = self.vector_slot(var mem_r, held);
+        words.push(var mem_r, address);
+        return true;
+    }
     let shape = self.shapes.of(module, type_name);
     match shape.class {
         Void => return true,
         Unsupported => return false,
         _ => {},
     }
-    if held.kind == ValKind::Pair {
-        words.push(var mem_r, held.reg);
-        words.push(var mem_r, held.reg2);
-        return true;
-    }
     if is_slice(module, type_name) {
+        if held.kind == ValKind::Pair {
+            words.push(var mem_r, held.reg);
+            words.push(var mem_r, held.reg2);
+            return true;
+        }
         if held.kind != ValKind::Agg {
             return false;
         }
@@ -1511,6 +1809,23 @@ fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Modul
         return true;
     }
     if shape.class == Class::Aggregate {
+        if held.kind == ValKind::Pair {
+            let slot = self.func.add_slot(var mem_r, 16, 8);
+            let reg = self.frame_addr(var mem_r, slot, 0);
+            self.store(var mem_r, held.reg, reg, 0, 8);
+            self.store(var mem_r, held.reg2, reg, 8, 8);
+            words.push(var mem_r, reg);
+            return true;
+        }
+        if held.kind == ValKind::Triple {
+            let slot = self.func.add_slot(var mem_r, 24, 8);
+            let reg = self.frame_addr(var mem_r, slot, 0);
+            self.store(var mem_r, held.reg, reg, 0, 8);
+            self.store(var mem_r, held.reg2, reg, 8, 8);
+            self.store(var mem_r, held.reg3, reg, 16, 8);
+            words.push(var mem_r, reg);
+            return true;
+        }
         if held.kind == ValKind::Reg or held.kind == ValKind::Const {
             let item_1 = self.code_slot(var mem_r, held);
             words.push(var mem_r, item_1);
@@ -1534,8 +1849,37 @@ fn (var self: Selector) push_val_words(var mem_r: mem::Region, module: ir::Modul
     return true;
 }
 
+fn two_word_aggregate_payload(module: ir::Module, payload: []u8) -> bool {
+    let layout = shape_of_bytes(module, payload, 1);
+    if layout.class != Class::Aggregate or layout.size != 16 or layout.align != 8 {
+        return false;
+    }
+    if mem::len(payload) >= 2 and payload[0] == '[' and payload[1] == ']' {
+        return true;
+    }
+    if module.structs.at(payload) |declared| {
+        if declared.fields.len() != 2 {
+            return false;
+        }
+        var floats = 0;
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let field_layout = shape_of(module, field.type_name);
+            if !is_word(field_layout) or field_layout.size != 8 {
+                return false;
+            }
+            if field_layout.class == Class::Float {
+                floats = floats + 1;
+            }
+        }
+        return floats <= 1;
+    }
+    return false;
+}
+
 fn aggregate_result_words(module: ir::Module, name: ir::Name, shape: Shape) -> i64 {
-    if !module.optimized or module.debug_info or shape.class != Class::Aggregate or
+    if !module.optimized or shape.class != Class::Aggregate or
         (shape.size != 8 and shape.size != 16 and shape.size != 24) {
         return 0;
     }
@@ -1550,6 +1894,18 @@ fn aggregate_result_words(module: ir::Module, name: ir::Name, shape: Shape) -> i
         if typ::optional_elem(bytes) |element| {
             if is_word(shape_of_bytes(module, element, 1)) {
                 return 2;
+            }
+        }
+    }
+    if shape.size == 24 and shape.align == 8 {
+        if typ::error_union_success(bytes) |success| {
+            if two_word_aggregate_payload(module, success) {
+                return 3;
+            }
+        }
+        if typ::optional_elem(bytes) |element| {
+            if two_word_aggregate_payload(module, element) {
+                return 3;
             }
         }
     }
@@ -1577,10 +1933,53 @@ fn aggregate_result_words(module: ir::Module, name: ir::Name, shape: Shape) -> i
     return 0;
 }
 
+fn two_word_int_payload(module: ir::Module, payload: []u8) -> bool {
+    let layout = shape_of_bytes(module, payload, 1);
+    if layout.class != Class::Aggregate or layout.size != 16 or layout.align != 8 {
+        return false;
+    }
+    if mem::len(payload) >= 2 and payload[0] == '[' and payload[1] == ']' {
+        return true;
+    }
+    if module.structs.at(payload) |declared| {
+        if declared.fields.len() != 2 {
+            return false;
+        }
+        var index = 0;
+        while declared.fields.get(index) |field| {
+            index = index + 1;
+            let field_layout = shape_of(module, field.type_name);
+            if field_layout.class != Class::Scalar or field_layout.size != 8 {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
 fn (var self: Selector) bind_internal_result(var mem_r: mem::Region, module: ir::Module, result: ir::Value, slot: i64, words: i64) -> void {
+    if words == 2 and slot == reg_none() {
+        let r0 = self.func.new_vreg();
+        let r1 = self.func.new_vreg();
+        self.mov(var mem_r, r0, 0);
+        self.mov(var mem_r, r1, 1);
+        return self.set_val(var mem_r, result.name, pair_val(r0, r1));
+    }
+    if words == 3 and slot == reg_none() {
+        let r0 = self.func.new_vreg();
+        let r1 = self.func.new_vreg();
+        let r2 = self.func.new_vreg();
+        self.mov(var mem_r, r0, 0);
+        self.mov(var mem_r, r1, 1);
+        self.mov(var mem_r, r2, 2);
+        return self.set_val(var mem_r, result.name, triple_val(r0, r1, r2));
+    }
     if words > 0 {
         for 0..words |word| {
-            self.store(var mem_r, word, slot, 8 * word, 8);
+            let tmp = self.func.new_vreg();
+            self.mov(var mem_r, tmp, word);
+            self.store(var mem_r, tmp, slot, 8 * word, 8);
         }
     }
     self.bind_result(var mem_r, module, result, slot, false);
@@ -1620,8 +2019,28 @@ fn (var self: Selector) select_internal_call(var mem_r: mem::Region, module: ir:
     return self.select_internal_call_to(var mem_r, module, node, callee, reg_none());
 }
 
-fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, held: Val, agg_words: i64, var words: array::Array<i64>) -> bool {
-    if held.kind != ValKind::Agg {
+fn (var self: Selector) push_agg_param_words(var mem_r: mem::Region, module: ir::Module, held: Val, arg_type: ir::Name, agg_words: i64, var words: array::Array<i64>) -> bool {
+    if held.kind == ValKind::Pair and agg_words == 2 {
+        words.push(var mem_r, held.reg);
+        words.push(var mem_r, held.reg2);
+        return true;
+    }
+    if held.kind == ValKind::Triple and agg_words == 3 {
+        words.push(var mem_r, held.reg);
+        words.push(var mem_r, held.reg2);
+        words.push(var mem_r, held.reg3);
+        return true;
+    }
+    if held.kind == ValKind::Vector or held.kind == ValKind::VectorPair or held.kind == ValKind::VectorQuad {
+        let address = self.vector_slot(var mem_r, held);
+        for 0..agg_words |w| {
+            let reg = self.func.new_vreg();
+            self.load(var mem_r, reg, address, w * 8, 8, false);
+            words.push(var mem_r, reg);
+        }
+        return true;
+    }
+    if held.kind != ValKind::Agg and !(held.kind == ValKind::Reg and module.names.starts_with(arg_type, "&")) {
         return false;
     }
     for 0..agg_words |w| {
@@ -1663,7 +2082,7 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
             continue;
         }
         if agg_words > 0 {
-            if !self.push_agg_param_words(var mem_r, self.val(arg.name), agg_words, var words) {
+            if !self.push_agg_param_words(var mem_r, module, self.val(arg.name), arg.type_name, agg_words, var words) {
                 return self.fail(var mem_r, module, "argument type", arg.type_name);
             }
             continue;
@@ -1678,7 +2097,8 @@ fn (var self: Selector) select_internal_call_to(var mem_r: mem::Region, module: 
     }
     let result_words = aggregate_result_words(module, node.result.type_name, shape);
     var slot = dest;
-    if slot == reg_none() and shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) {
+    if slot == reg_none() and shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) and
+        result_words != 2 and result_words != 3 {
         slot = self.new_slot(var mem_r, shape);
     }
     let sret = if result_words == 0 { slot } else { reg_none() };
@@ -1761,7 +2181,8 @@ fn (var self: Selector) select_hosted_call(var mem_r: mem::Region, module: ir::M
     if size < 8 {
         size = 8;
     }
-    let slot = self.func.add_slot(var mem_r, size, 8);
+    let align = if shape.align > 8 { shape.align } else { 8 };
+    let slot = self.func.add_slot(var mem_r, size, align);
     let result = self.frame_addr(var mem_r, slot, 0);
     var words = array::new<i64>(var mem_r);
     var index = 0;
@@ -1786,23 +2207,27 @@ fn (var self: Selector) select_hosted_call(var mem_r: mem::Region, module: ir::M
                 words.push(var mem_r, address);
             },
             Context => {
-                if module.names.starts_with(arg.type_name, "&") {
-                    let reg = self.reg(var mem_r, module, arg) orelse return self.fail_op(var mem_r, module, node);
-                    words.push(var mem_r, reg);
-                } else if arg_shape.class == Class::Void {
-                    words.push(var mem_r, reg_zr());
-                } else if arg_shape.class == Class::Aggregate {
-                    let address = self.addr(var mem_r, module, arg) orelse return self.fail_op(var mem_r, module, node);
-                    words.push(var mem_r, address);
-                } else if arg_shape.class == Class::Scalar or arg_shape.class == Class::Float {
-                    let address = self.new_slot(var mem_r, arg_shape);
-                    if !self.store_value(var mem_r, module, arg, arg_shape, address, 0) {
-                        return self.fail_op(var mem_r, module, node);
-                    }
-                    words.push(var mem_r, address);
-                } else {
+                let address = self.host_context_address(var mem_r, module, arg, arg_shape) orelse
+                    return self.fail_op(var mem_r, module, node);
+                words.push(var mem_r, address);
+            },
+            ThreadResultSize => {
+                let shape = self.shapes.of(module, node.immediate);
+                if shape.class == Class::Unsupported {
                     return self.fail_op(var mem_r, module, node);
                 }
+                let width = self.imm_reg(var mem_r, shape.size);
+                words.push(var mem_r, width);
+            },
+            ThreadSpawnInvoke => {
+                let spec = SpawnInvoke { state: arg.type_name, result: node.immediate, context: ir::empty_name() };
+                let address = self.spawn_invoke_address(var mem_r, module, spec);
+                words.push(var mem_r, address);
+            },
+            ThreadScopeInvoke => {
+                let spec = SpawnInvoke { state: arg.type_name, result: ir::empty_name(), context: node.immediate };
+                let address = self.spawn_invoke_address(var mem_r, module, spec);
+                words.push(var mem_r, address);
             },
             TaskInvoke => {
                 if arg_shape.class != Class::Aggregate or is_slice(module, arg.type_name) {
@@ -1921,6 +2346,10 @@ fn (var self: Selector) select_call(var mem_r: mem::Region, module: ir::Module, 
         self.set_val(var mem_r, node.result.name, const_val(shape.size));
         return null;
     }
+    if module.names.is(node.operand, "std::internal::builtin::mem_page_allocator") {
+        self.set_val(var mem_r, node.result.name, const_val(0));
+        return null;
+    }
     if hostabi::is_builtin(module, node.operand) {
         return self.select_builtin_call(var mem_r, module, node);
     }
@@ -1983,6 +2412,9 @@ pub fn (var self: Selector) select_export_thunk(var mem_r: mem::Region, module: 
     self.ir_blocks.clear(mem::page_allocator());
     self.entry_imm.clear(mem::page_allocator());
     self.entry_reg.clear(mem::page_allocator());
+    self.entry_splat_key.clear(mem::page_allocator());
+    self.entry_splat_inst.clear(mem::page_allocator());
+    self.entry_after_params = 0;
     self.is_main = false;
     self.func.is_main = false;
     self.fn_name = node.name;
@@ -2134,7 +2566,8 @@ fn (var self: Selector) select_indirect_call(var mem_r: mem::Region, module: ir:
     }
     let result_words = aggregate_result_words(module, node.result.type_name, shape);
     var slot = reg_none();
-    if shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) {
+    if shape.class == Class::Aggregate and !is_slice(module, node.result.type_name) and
+        result_words != 2 and result_words != 3 {
         slot = self.new_slot(var mem_r, shape);
     }
     let sret = if result_words == 0 { slot } else { reg_none() };
@@ -2256,6 +2689,9 @@ pub fn (var self: Selector) select_thread_invoke(var mem_r: mem::Region, shared:
     self.ir_blocks.clear(mem::page_allocator());
     self.entry_imm.clear(mem::page_allocator());
     self.entry_reg.clear(mem::page_allocator());
+    self.entry_splat_key.clear(mem::page_allocator());
+    self.entry_splat_inst.clear(mem::page_allocator());
+    self.entry_after_params = 0;
     self.is_main = false;
     self.func.is_main = false;
     self.func.ret_words = 1;
@@ -2351,6 +2787,9 @@ pub fn (var self: Selector) select_task_invoke(var mem_r: mem::Region, module: i
     self.ir_blocks.clear(mem::page_allocator());
     self.entry_imm.clear(mem::page_allocator());
     self.entry_reg.clear(mem::page_allocator());
+    self.entry_splat_key.clear(mem::page_allocator());
+    self.entry_splat_inst.clear(mem::page_allocator());
+    self.entry_after_params = 0;
     self.is_main = false;
     self.func.is_main = false;
     self.func.ret_words = 0;

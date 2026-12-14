@@ -36,17 +36,25 @@ def verify_stdio(command, env):
                 if child.poll() is None:
                     child.kill()
 
-    region = subprocess.run(
-        [*command, "whole"], input=b"0123456789abcdef", capture_output=True, env=env, timeout=10,
-    )
-    if region.returncode != 0 or region.stdout != b"0123456789abcdef\n":
-        raise RuntimeError(f"Region stdin read failed: {region.stderr!r}")
+    for params in (["whole"], ["whole", "allocator"]):
+        whole = subprocess.run(
+            [*command, *params], input=b"0123456789abcdef", capture_output=True, env=env, timeout=10,
+        )
+        if whole.returncode != 0 or whole.stdout != b"0123456789abcdef\n":
+            raise RuntimeError(f"Whole stdin read failed for {params}: {whole.stderr!r}")
 
-    capped = subprocess.run(
-        [*command, "whole"], input=b"0123456789abcdefX", capture_output=True, env=env, timeout=10,
+        capped = subprocess.run(
+            [*command, *params], input=b"0123456789abcdefX", capture_output=True, env=env, timeout=10,
+        )
+        if capped.returncode == 0 or b"LimitExceeded" not in capped.stderr:
+            raise RuntimeError(f"Whole stdin read accepted input past the limit for {params}")
+
+    into = subprocess.run(
+        [*command, "whole", "allocator", "into"],
+        input=long_line, capture_output=True, env=env, timeout=10,
     )
-    if capped.returncode == 0 or b"LimitExceeded" not in capped.stderr:
-        raise RuntimeError(f"Region stdin read accepted input past the limit: {capped.stderr!r}")
+    if into.returncode != 0 or into.stdout != long_line + b"\n":
+        raise RuntimeError(f"Reading stdin into a caller buffer failed: {into.stderr!r}")
 
 
 if __name__ == "__main__":

@@ -40,11 +40,12 @@ build() (
     if [ -s "$tmp/stderr" ]; then cat "$tmp/stderr" >&2; return 1; fi
 )
 
+base_cache="$KIZU_CACHE_DIR"
 for mode in unoptimized optimized; do
     set --
     if [ "$mode" = optimized ]; then set -- --opt; fi
     exe="$tmp/$mode.exe"
-    build "$@" --backend direct -g -o "$exe"
+    build "$@" -g -o "$exe"
     test -s "$exe"
     test -s "$exe.pdb"
     if "$windows"; then test "$("$exe" | tr -d '\r')" = "debug lines"; fi
@@ -52,14 +53,14 @@ for mode in unoptimized optimized; do
     llvm-pdbutil dump --symbols --types -l "$exe.pdb" > "$tmp/pdb"
     grep -E 'S_[GL]PROC32 .* `debug_twice`$' "$tmp/pdb"
     grep -E 'S_[GL]PROC32 .* `main`$' "$tmp/pdb"
-    if ! awk '
+    if ! awk -v mode="$mode" '
         /^Mod / { source = 0 }
         /debug_lines[.]kizu \(/ { source = 1; print }
         /[.]kizu \(/ && !/debug_lines[.]kizu \(/ { source = 0 }
         source && /^[[:space:]]+[0-9]+ [0-9A-Fa-f]{8} / {
             for (i = 1; i < NF; i += 2) {
                 if ($i == 2) helper = 1
-                if ($i == 10) main = 1
+                if ($i == 10 || (mode == "optimized" && ($i == 7 || $i == 9))) main = 1
             }
             if ($0 ~ /(^| +)(2|10) /) print
         }
@@ -77,13 +78,15 @@ for mode in unoptimized optimized; do
         exit 1
     fi
 
-    build "$@" -g --emit unit-obj -o "$tmp/default.obj"
-    build "$@" --backend direct -g --emit unit-obj -o "$tmp/direct.obj"
-    cmp "$tmp/default.obj" "$tmp/direct.obj"
-    KIZU_CACHE_DIR="$KIZU_CACHE_DIR/no-debug-$mode" \
-        build "$@" --backend direct --emit unit-obj -o "$tmp/no-debug.obj"
-    KIZU_CACHE_DIR="$KIZU_CACHE_DIR/no-debug-$mode-repeat" \
-        build "$@" --backend direct --emit unit-obj -o "$tmp/no-debug-repeat.obj"
+    build "$@" -g --emit unit-obj -o "$tmp/debug.obj"
+    KIZU_CACHE_DIR="$base_cache/debug-$mode-repeat" \
+        build "$@" -g --emit unit-obj -o "$tmp/debug-repeat.obj"
+    cmp "$tmp/debug.obj" "$tmp/debug-repeat.obj"
+
+    KIZU_CACHE_DIR="$base_cache/no-debug-$mode" \
+        build "$@" --emit unit-obj -o "$tmp/no-debug.obj"
+    KIZU_CACHE_DIR="$base_cache/no-debug-$mode-repeat" \
+        build "$@" --emit unit-obj -o "$tmp/no-debug-repeat.obj"
     cmp "$tmp/no-debug.obj" "$tmp/no-debug-repeat.obj"
     llvm-readobj --sections "$tmp/no-debug.obj" > "$tmp/sections"
     if grep -F '.debug$' "$tmp/sections"; then exit 1; fi

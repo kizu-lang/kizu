@@ -1,0 +1,146 @@
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import std::array;
+import std::mem;
+import std::string;
+
+pub struct SpawnInvoke {
+    pub state: ir::Name,
+    pub result: ir::Name,
+    pub context: ir::Name,
+}
+
+fn (var self: Selector) host_context_address(var r: mem::Region, module: ir::Module, arg: ir::Value, shape: Shape) -> ?i64 {
+    if module.names.starts_with(arg.type_name, "&") {
+        return self.reg(var r, module, arg);
+    }
+    if shape.class == Class::Void {
+        return reg_zr();
+    }
+    if shape.class == Class::Unsupported {
+        return null;
+    }
+    if shape.class == Class::Aggregate {
+        if self.addr(var r, module, arg) |address| {
+            return address;
+        }
+    }
+    let address = self.new_slot(var r, shape);
+    if !self.store_value(var r, module, arg, shape, address, 0) {
+        return null;
+    }
+    return address;
+}
+
+fn (var self: Selector) spawn_invoke_address(var r: mem::Region, module: ir::Module, spec: SpawnInvoke) -> i64 {
+    var seen = false;
+    var index = 0;
+    while self.spawn_invokes.get(index) |item| {
+        index = index + 1;
+        if ir::same_name(item.state, spec.state) and ir::same_name(item.result, spec.result) and
+            ir::same_name(item.context, spec.context) {
+            seen = true;
+            break;
+        }
+    }
+    if !seen {
+        self.spawn_invokes.push(var r, spec);
+    }
+    let address = self.func.new_vreg();
+    var inst = blank(MOp::SymAddr);
+    inst.rd = address;
+    inst.sym = self.spawn_invoke_symbol(var r, module, spec);
+    self.inst(var r, inst);
+    return address;
+}
+
+fn append_invoke_type(var r: mem::Region, var name: string::String, module: ir::Module, part: ir::Name) -> void {
+    name.append_byte(var r, '.');
+    let text = ir::name_text(module.names, part);
+    let bytes = text.as_bytes();
+    append_mangled(var r, var name, bytes);
+}
+
+pub fn (var self: Selector) spawn_invoke_symbol(var r: mem::Region, module: ir::Module, spec: SpawnInvoke) -> Sym {
+    var name = string::from_bytes(var r, "_kz$spawn_invoke");
+    append_invoke_type(var r, var name, module, spec.state);
+    append_invoke_type(var r, var name, module, spec.result);
+    append_invoke_type(var r, var name, module, spec.context);
+    let bytes = name.as_bytes();
+    return self.syms.intern(var r, bytes);
+}
+
+pub fn (var self: Selector) select_spawn_invoke(var r: mem::Region, module: ir::Module, spec: SpawnInvoke) -> ?diagnostic::Diagnostic {
+    self.gen = self.gen + 1;
+    self.func.reset(var r);
+    self.cold.clear(mem::page_allocator());
+    self.ir_blocks.clear(mem::page_allocator());
+    self.entry_imm.clear(mem::page_allocator());
+    self.entry_reg.clear(mem::page_allocator());
+    self.is_main = false;
+    self.func.is_main = false;
+    self.func.ret_words = 0;
+    self.func.c_return = true;
+    self.fn_name = ir::empty_name();
+    let block = self.func.add_block(var r);
+    self.cold.push(var r, false);
+    self.start_block(block);
+
+    let worker = self.param_word(var r, 0);
+    let context = self.param_word(var r, 1);
+    let state = self.param_word(var r, 2);
+    let result = self.param_word(var r, 3);
+    var words = array::new<i64>(var r);
+    if !ir::is_empty(spec.context) {
+        if module.names.starts_with(spec.context, "&") {
+            words.push(var r, context);
+        } else {
+            let shared = self.load_value(var r, module, spec.context, context, 0, false) orelse
+                return self.fail(var r, module, "thread context", spec.context);
+            if !self.push_val_words(var r, module, shared, spec.context, var words) {
+                return self.fail(var r, module, "thread context", spec.context);
+            }
+        }
+    }
+    let owned = self.load_value(var r, module, spec.state, state, 0, false) orelse
+        return self.fail(var r, module, "thread state", spec.state);
+    if !self.push_val_words(var r, module, owned, spec.state, var words) {
+        return self.fail(var r, module, "thread state", spec.state);
+    }
+    let count = self.place_words(var r, words);
+    var sret = reg_none();
+    var result_shape = Shape { class: Class::Void, size: 0, align: 1, signed: false };
+    var result_words = 0;
+    if !ir::is_empty(spec.result) {
+        result_shape = self.shapes.of(module, spec.result);
+        if result_shape.class == Class::Unsupported {
+            return self.fail(var r, module, "thread result", spec.result);
+        }
+        if result_shape.class == Class::Aggregate {
+            result_words = aggregate_result_words(module, spec.result, result_shape);
+            if result_words == 0 {
+                sret = result;
+                self.mov(var r, 8, sret);
+            }
+        }
+    }
+    var call = blank(MOp::CallReg);
+    call.rn = worker;
+    call.imm = count;
+    call.ra = sret;
+    self.func.calls = true;
+    self.inst(var r, call);
+    if result_words > 0 {
+        for 0..result_words |index| {
+            let reg = self.func.new_vreg();
+            self.mov(var r, reg, index);
+            self.store(var r, reg, result, index * 8, 8);
+        }
+    } else if is_word(result_shape) {
+        let reg = self.func.new_vreg();
+        self.mov(var r, reg, 0);
+        self.store(var r, reg, result, 0, result_shape.size);
+    }
+    self.func.end(self.current, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    return null;
+}

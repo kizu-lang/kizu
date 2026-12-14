@@ -1,0 +1,647 @@
+import std::http;
+import std::http::ws;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn make_request(allocator: Allocator, head: []u8) -> http::Failure!http::Request {
+    return http::parse_request_head(allocator, head, http::default_limits());
+}
+
+fn make_response(allocator: Allocator, head: []u8) -> http::Failure!http::ClientResponse {
+    return http::parse_response_head(allocator, head, http::default_limits());
+}
+
+fn expect_ws_err(failure: ws::Failure, expected: ws::Error) -> void {
+    let matched = match failure {
+        ws::Error::BadHandshake => expected == ws::Error::BadHandshake,
+        ws::Error::MethodNotAllowed => expected == ws::Error::MethodNotAllowed,
+        ws::Error::UnsupportedVersion => expected == ws::Error::UnsupportedVersion,
+        ws::Error::OriginRejected => expected == ws::Error::OriginRejected,
+        ws::Error::HandshakeRejected => expected == ws::Error::HandshakeRejected,
+        ws::Error::UnsupportedScheme => expected == ws::Error::UnsupportedScheme,
+        ws::Error::InvalidUrl => expected == ws::Error::InvalidUrl,
+        ws::Error::NoTrustedRoots => expected == ws::Error::NoTrustedRoots,
+        ws::Error::ProtocolError => expected == ws::Error::ProtocolError,
+        ws::Error::UnmaskedFrame => expected == ws::Error::UnmaskedFrame,
+        ws::Error::MaskedFrame => expected == ws::Error::MaskedFrame,
+        ws::Error::FrameTooLarge => expected == ws::Error::FrameTooLarge,
+        ws::Error::MessageTooLarge => expected == ws::Error::MessageTooLarge,
+        ws::Error::TooManyFragments => expected == ws::Error::TooManyFragments,
+        ws::Error::InvalidUtf8 => expected == ws::Error::InvalidUtf8,
+        ws::Error::InvalidCloseCode => expected == ws::Error::InvalidCloseCode,
+        ws::Error::Closed => expected == ws::Error::Closed,
+        ws::Error::BufferTooSmall => expected == ws::Error::BufferTooSmall,
+        _ => false,
+    };
+    testing::expect(matched);
+}
+
+fn allow_custom_origin(origin: []u8) -> bool {
+    return mem::equal_bytes(origin, "https://trusted.example");
+}
+
+fn expect_decode_frame_err(
+    allocator: Allocator,
+    bytes: []u8,
+    role: ws::Role,
+    limits: ws::Limits,
+    expected: ws::Error
+) -> void {
+    if decode_frame_probe(allocator, bytes, role, limits) {
+        testing::fail("decode_frame unexpectedly succeeded");
+    } else |err| {
+        expect_ws_err(err, expected);
+    }
+}
+
+fn decode_frame_probe(
+    allocator: Allocator,
+    bytes: []u8,
+    role: ws::Role,
+    limits: ws::Limits
+) -> ws::Failure!void {
+    if try ws::decode_frame(allocator, bytes, role, limits) |df| {
+        df.deinit(allocator);
+    }
+    return;
+}
+
+fn expect_next_message_err(
+    allocator: Allocator,
+    var dec: ws::Decoder,
+    expected: ws::Error
+) -> void {
+    if next_message_probe(allocator, var dec) {
+        testing::fail("next_message unexpectedly succeeded");
+    } else |err| {
+        expect_ws_err(err, expected);
+    }
+}
+
+fn next_message_probe(allocator: Allocator, var dec: ws::Decoder) -> ws::Failure!void {
+    if try dec.next_message(allocator) |msg| {
+        msg.deinit(allocator);
+    }
+    return;
+}
+
+fn roundtrip_payload(
+    allocator: Allocator,
+    size: i64,
+    step: i64,
+    mask: [4]u8,
+    limits: ws::Limits
+) -> ws::Failure!void {
+    var payload = string::new_alloc(allocator);
+    defer payload.deinit(allocator);
+    for 0..size |i| {
+        try payload.append_byte_alloc(allocator, cast<u8>((i * step) & 0xff));
+    }
+    var wire = string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    try ws::encode_frame(allocator, true, ws::Opcode::Binary, payload.as_bytes(), mask, var wire);
+    if try ws::decode_frame(allocator, wire.as_bytes(), ws::Role::Server, limits) |decoded| {
+        defer decoded.deinit(allocator);
+        testing::expect_equal<i64>(wire.len(), decoded.consumed);
+        testing::expect_equal<[]u8>(payload.as_bytes(), decoded.frame.payload.as_bytes());
+    } else {
+        testing::fail("expected complete frame");
+    }
+    return;
+}
+
+fn run_fragment_trickle(allocator: Allocator) -> ws::Failure!void {
+    let limits = ws::default_limits();
+    let mask = test_mask();
+    var dec = ws::decoder_new(allocator, ws::Role::Server, limits);
+    defer dec.deinit(allocator);
+
+    var stream = string::new_alloc(allocator);
+    defer stream.deinit(allocator);
+    let part1 = [3]u8{ 'h', 'i', 0xf0 };
+    let part2 = [2]u8{ 0x9f, 0x8e };
+    let part3 = [2]u8{ 0x89, '!' };
+    try ws::encode_frame(allocator, false, ws::Opcode::Text, part1.as_bytes(), mask, var stream);
+    try ws::encode_frame(allocator, true, ws::Opcode::Ping, "p1", mask, var stream);
+    try ws::encode_frame(allocator, false, ws::Opcode::Continuation, part2.as_bytes(), mask, var stream);
+    try ws::encode_frame(allocator, true, ws::Opcode::Pong, "p2", mask, var stream);
+    try ws::encode_frame(allocator, true, ws::Opcode::Continuation, part3.as_bytes(), mask, var stream);
+
+    var seen_ping = false;
+    var seen_pong = false;
+    var seen_text = false;
+    let bytes = stream.as_bytes();
+    for 0..mem::len(bytes) |idx| {
+        try dec.feed(allocator, bytes[idx..idx + 1]);
+        while true {
+            if try dec.next_message(allocator) |msg| {
+                defer msg.deinit(allocator);
+                if msg.kind == ws::MessageKind::Ping {
+                    testing::expect(dec.is_in_fragment());
+                    testing::expect_equal<[]u8>("p1", msg.data.as_bytes());
+                    seen_ping = true;
+                } else if msg.kind == ws::MessageKind::Pong {
+                    testing::expect(dec.is_in_fragment());
+                    testing::expect_equal<[]u8>("p2", msg.data.as_bytes());
+                    seen_pong = true;
+                } else if msg.kind == ws::MessageKind::Text {
+                    testing::expect(!dec.is_in_fragment());
+                    let want = [7]u8{ 'h', 'i', 0xf0, 0x9f, 0x8e, 0x89, '!' };
+                    testing::expect_equal<[]u8>(want.as_bytes(), msg.data.as_bytes());
+                    seen_text = true;
+                } else {
+                    testing::fail("unexpected message kind");
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    testing::expect(seen_ping and seen_pong and seen_text);
+    testing::expect_equal<i64>(0, dec.pending_bytes());
+    return;
+}
+
+fn expect_next_message_none(allocator: Allocator, var dec: ws::Decoder) -> ws::Failure!void {
+    if try dec.next_message(allocator) |msg| {
+        msg.deinit(allocator);
+        testing::fail("expected no message yet");
+    }
+    return;
+}
+
+fn test_mask() -> [4]u8 {
+    var mask = [4]u8{};
+    mask[0] = 0x37;
+    mask[1] = 0xfa;
+    mask[2] = 0x21;
+    mask[3] = 0x3d;
+    return mask;
+}
+
+test "RFC 6455 section 1.3 Sec-WebSocket-Accept exact vector and key validation" {
+    let allocator = mem::page_allocator();
+    let key = "dGhlIHNhbXBsZSBub25jZQ==";
+    let want = "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=";
+
+    if ws::accept_key(allocator, key) |accept| {
+        defer accept.deinit(allocator);
+        testing::expect_equal<[]u8>(want, accept.as_bytes());
+    } else |_| {
+        testing::fail("accept_key failed");
+    }
+
+    var buf = [28]u8{};
+    var dst = buf.as_mut_bytes();
+    if ws::accept_key_into(key, var dst) |written| {
+        testing::expect_equal<i64>(28, written);
+        testing::expect_equal<[]u8>(want, dst[0..written]);
+    } else |_| {
+        testing::fail("accept_key_into failed");
+    }
+
+    var small = [27]u8{};
+    var small_dst = small.as_mut_bytes();
+    if ws::accept_key_into(key, var small_dst) |_| {
+        testing::fail("expected BufferTooSmall");
+    } else |err| {
+        testing::expect(err == ws::Error::BufferTooSmall);
+    }
+
+    testing::expect(ws::is_valid_key(key));
+    testing::expect(ws::is_valid_key("AAAAAAAAAAAAAAAAAAAAAA=="));
+    testing::expect(!ws::is_valid_key(""));
+    testing::expect(!ws::is_valid_key("short=="));
+    testing::expect(!ws::is_valid_key("dGhlIHNhbXBsZSBub25jZQ="));
+    testing::expect(!ws::is_valid_key("dGhlIHNhbXBsZSBub25jZR=="));
+    testing::expect(!ws::is_valid_key("dGhlIHNhbXBsZSBub25jZQ!=="));
+}
+
+test "WebSocket URL parsing enforces ws/wss schemes and rejects fragments" {
+    let allocator = mem::page_allocator();
+    if ws::parse_url(allocator, "ws://example.com/chat?room=1") |u| {
+        defer u.deinit(allocator);
+        testing::expect_equal<[]u8>("ws", u.scheme.as_bytes());
+        testing::expect(!u.secure);
+        testing::expect_equal<[]u8>("example.com", u.host.as_bytes());
+        testing::expect_equal<i64>(80, u.port.get());
+        testing::expect_equal<[]u8>("/chat?room=1", u.target.as_bytes());
+    } else |_| {
+        testing::fail("ws:// parse failed");
+    }
+
+    if ws::parse_url(allocator, "WSS://[::1]:8443") |u| {
+        defer u.deinit(allocator);
+        testing::expect_equal<[]u8>("wss", u.scheme.as_bytes());
+        testing::expect(u.secure);
+        testing::expect_equal<[]u8>("::1", u.host.as_bytes());
+        testing::expect_equal<i64>(8443, u.port.get());
+        testing::expect_equal<[]u8>("/", u.target.as_bytes());
+    } else |_| {
+        testing::fail("wss:// IPv6 parse failed");
+    }
+
+    if ws::parse_url(allocator, "http://example.com/chat") |u| {
+        u.deinit(allocator);
+        testing::fail("expected UnsupportedScheme");
+    } else |err| {
+        expect_ws_err(err, ws::Error::UnsupportedScheme);
+    }
+
+    if ws::parse_url(allocator, "ws://example.com/chat#frag") |u| {
+        u.deinit(allocator);
+        testing::fail("expected InvalidUrl on fragment");
+    } else |err| {
+        expect_ws_err(err, ws::Error::InvalidUrl);
+    }
+}
+
+test "server upgrade validation checks headers, repeated Connection, Origin policy, and subprotocol" {
+    let allocator = mem::page_allocator();
+    var cfg = ws::default_server_config(allocator);
+    defer cfg.deinit(allocator);
+    if string::from_bytes_alloc(allocator, "chat.v2") |p| {
+        if cfg.subprotocols.push_alloc(allocator, move p) {} else |_| { testing::fail("push"); }
+    } else |_| { testing::fail("alloc"); }
+
+    // Repeated Connection headers and mixed-case Upgrade token
+    let repeated_head = "GET /ws HTTP/1.1\r\nHost: example.com:8080\r\nUpgrade: WebSocket\r\nConnection: keep-alive\r\nConnection: foo, UPGRADE\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://example.com:8080\r\nSec-WebSocket-Protocol: chat.v1, chat.v2\r\n\r\n";
+    if make_request(allocator, repeated_head) |req| {
+        defer req.deinit(allocator);
+        if ws::validate_upgrade_request(allocator, req, cfg) |proto| {
+            defer proto.deinit(allocator);
+            testing::expect_equal<[]u8>("chat.v2", proto.as_bytes());
+        } else |_| {
+            testing::fail("expected valid upgrade with repeated Connection headers");
+        }
+    } else |_| {
+        testing::fail("parse_request_head failed");
+    }
+
+    // Wrong method -> MethodNotAllowed
+    let post_head = "POST /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    if make_request(allocator, post_head) |req| {
+        defer req.deinit(allocator);
+        if ws::validate_upgrade_request(allocator, req, cfg) |p| {
+            p.deinit(allocator);
+            testing::fail("expected MethodNotAllowed");
+        } else |err| {
+            expect_ws_err(err, ws::Error::MethodNotAllowed);
+        }
+    } else |_| { testing::fail("parse"); }
+
+    // Wrong version -> UnsupportedVersion
+    let bad_ver = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n";
+    if make_request(allocator, bad_ver) |req| {
+        defer req.deinit(allocator);
+        if ws::validate_upgrade_request(allocator, req, cfg) |p| {
+            p.deinit(allocator);
+            testing::fail("expected UnsupportedVersion");
+        } else |err| {
+            expect_ws_err(err, ws::Error::UnsupportedVersion);
+        }
+    } else |_| { testing::fail("parse"); }
+
+    // SameHost rejects mismatched Origin
+    let evil_origin = "GET /ws HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://evil.test\r\n\r\n";
+    if make_request(allocator, evil_origin) |req| {
+        defer req.deinit(allocator);
+        if ws::validate_upgrade_request(allocator, req, cfg) |p| {
+            p.deinit(allocator);
+            testing::fail("expected OriginRejected under SameHost");
+        } else |err| {
+            expect_ws_err(err, ws::Error::OriginRejected);
+        }
+
+        // DangerAllowAnyOrigin explicitly allows it
+        cfg.origin_policy = ws::OriginPolicy::DangerAllowAnyOrigin;
+        if ws::validate_upgrade_request(allocator, req, cfg) |p| {
+            p.deinit(allocator);
+        } else |_| {
+            testing::fail("expected DangerAllowAnyOrigin to allow");
+        }
+
+        // Custom origin predicate
+        if ws::validate_upgrade_request_with_origin(allocator, req, cfg, allow_custom_origin) |p| {
+            p.deinit(allocator);
+            testing::fail("expected Custom predicate to reject evil.test");
+        } else |err| {
+            expect_ws_err(err, ws::Error::OriginRejected);
+        }
+
+        // AllowedList policy
+        cfg.origin_policy = ws::OriginPolicy::AllowedList;
+        if string::from_bytes_alloc(allocator, "https://evil.test") |o| {
+            if cfg.allowed_origins.push_alloc(allocator, move o) {} else |_| { testing::fail("push"); }
+        } else |_| { testing::fail("alloc"); }
+        if ws::validate_upgrade_request(allocator, req, cfg) |p| {
+            p.deinit(allocator);
+        } else |_| {
+            testing::fail("expected AllowedList to accept listed origin");
+        }
+    } else |_| { testing::fail("parse"); }
+}
+
+test "client upgrade request builder and 101 response validation" {
+    let allocator = mem::page_allocator();
+    var ccfg = ws::default_client_config(allocator);
+    defer ccfg.deinit(allocator);
+    if ccfg.origin.append_bytes_alloc(allocator, "https://app.example") {} else |_| { testing::fail("alloc"); }
+    if string::from_bytes_alloc(allocator, "graphql-ws") |p| {
+        if ccfg.subprotocols.push_alloc(allocator, move p) {} else |_| { testing::fail("push"); }
+    } else |_| { testing::fail("alloc"); }
+
+    if ws::parse_url(allocator, "wss://api.example/socket") |url| {
+        defer url.deinit(allocator);
+        var req_wire = string::new_alloc(allocator);
+        defer req_wire.deinit(allocator);
+        if ws::build_client_upgrade_request(allocator, url, "dGhlIHNhbXBsZSBub25jZQ==", ccfg, var req_wire) {} else |_| {
+            testing::fail("build_client_upgrade_request failed");
+        }
+
+        // Parse back using std::http::parse_request_head and verify server validation accepts it
+        if make_request(allocator, req_wire.as_bytes()) |parsed_req| {
+            defer parsed_req.deinit(allocator);
+            var scfg = ws::default_server_config(allocator);
+            defer scfg.deinit(allocator);
+            scfg.origin_policy = ws::OriginPolicy::AllowedList;
+            if string::from_bytes_alloc(allocator, "https://app.example") |o| {
+                if scfg.allowed_origins.push_alloc(allocator, move o) {} else |_| { testing::fail("push"); }
+            } else |_| { testing::fail("alloc"); }
+            if string::from_bytes_alloc(allocator, "graphql-ws") |p| {
+                if scfg.subprotocols.push_alloc(allocator, move p) {} else |_| { testing::fail("push"); }
+            } else |_| { testing::fail("alloc"); }
+            if ws::validate_upgrade_request(allocator, parsed_req, scfg) |selected| {
+                defer selected.deinit(allocator);
+                testing::expect_equal<[]u8>("graphql-ws", selected.as_bytes());
+            } else |_| {
+                testing::fail("server rejected client upgrade request");
+            }
+        } else |_| {
+            testing::fail("parse_request_head on built request failed");
+        }
+    } else |_| {
+        testing::fail("parse_url");
+    }
+
+    let ok_resp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: graphql-ws\r\n\r\n";
+    if make_response(allocator, ok_resp) |resp| {
+        defer resp.deinit(allocator);
+        if ws::validate_upgrade_response(allocator, resp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", ccfg) |p| {
+            defer p.deinit(allocator);
+            testing::expect_equal<[]u8>("graphql-ws", p.as_bytes());
+        } else |_| {
+            testing::fail("expected valid 101 response");
+        }
+    } else |_| { testing::fail("parse_response_head"); }
+
+    let bad_accept = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: AAAAAAAAAAAAAAAAAAAAAAAAAAA=\r\n\r\n";
+    if make_response(allocator, bad_accept) |resp| {
+        defer resp.deinit(allocator);
+        if ws::validate_upgrade_response(allocator, resp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", ccfg) |p| {
+            p.deinit(allocator);
+            testing::fail("expected BadHandshake on wrong accept");
+        } else |err| {
+            expect_ws_err(err, ws::Error::BadHandshake);
+        }
+    } else |_| { testing::fail("parse_response_head"); }
+
+    let bad_proto = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: unsolicited\r\n\r\n";
+    if make_response(allocator, bad_proto) |resp| {
+        defer resp.deinit(allocator);
+        if ws::validate_upgrade_response(allocator, resp, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", ccfg) |p| {
+            p.deinit(allocator);
+            testing::fail("expected BadHandshake on unsolicited subprotocol");
+        } else |err| {
+            expect_ws_err(err, ws::Error::BadHandshake);
+        }
+    } else |_| { testing::fail("parse_response_head"); }
+}
+
+test "frame codec masking, RSV bits, reserved opcodes, control frame rules, and length encodings" {
+    let allocator = mem::page_allocator();
+    let limits = ws::default_limits();
+    let mask = test_mask();
+
+    // Server rejects unmasked client frame
+    var unmasked_text = string::new_alloc(allocator);
+    defer unmasked_text.deinit(allocator);
+    if ws::encode_frame(allocator, true, ws::Opcode::Text, "hi", null, var unmasked_text) {} else |_| {
+        testing::fail("encode_frame");
+    }
+    expect_decode_frame_err(allocator, unmasked_text.as_bytes(), ws::Role::Server, limits, ws::Error::UnmaskedFrame);
+
+    // Client rejects masked server frame
+    var masked_text = string::new_alloc(allocator);
+    defer masked_text.deinit(allocator);
+    if ws::encode_frame(allocator, true, ws::Opcode::Text, "hi", mask, var masked_text) {} else |_| {
+        testing::fail("encode_frame");
+    }
+    expect_decode_frame_err(allocator, masked_text.as_bytes(), ws::Role::Client, limits, ws::Error::MaskedFrame);
+
+    // Non-zero RSV1, RSV2, RSV3 rejected
+    let rsv_cases = [3]u8{ 0xc1, 0xa1, 0x91 };
+    for 0..3 |idx| {
+        let raw = [6]u8{ rsv_cases[idx], 0x80, 1, 2, 3, 4 };
+        expect_decode_frame_err(allocator, raw.as_bytes(), ws::Role::Server, limits, ws::Error::ProtocolError);
+    }
+
+    // Reserved opcodes 0x3..0x7 and 0xB..0xF rejected
+    let bad_ops = [10]u8{ 0x83, 0x84, 0x85, 0x86, 0x87, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f };
+    for 0..10 |idx| {
+        let raw = [6]u8{ bad_ops[idx], 0x80, 1, 2, 3, 4 };
+        expect_decode_frame_err(allocator, raw.as_bytes(), ws::Role::Server, limits, ws::Error::ProtocolError);
+    }
+
+    // Fragmented control frame (FIN=0 on Ping) rejected
+    let frag_ping = [6]u8{ 0x09, 0x80, 1, 2, 3, 4 };
+    expect_decode_frame_err(allocator, frag_ping.as_bytes(), ws::Role::Server, limits, ws::Error::ProtocolError);
+
+    // Control frame payload > 125 bytes (len7 == 126 on Ping) rejected immediately
+    let big_ping = [8]u8{ 0x89, 0xfe, 0x00, 0x7e, 1, 2, 3, 4 };
+    expect_decode_frame_err(allocator, big_ping.as_bytes(), ws::Role::Server, limits, ws::Error::ProtocolError);
+
+    // Non-minimal 16-bit length (125 encoded via 126) rejected
+    let non_min_16 = [8]u8{ 0x82, 0xfe, 0x00, 0x7d, 1, 2, 3, 4 };
+    expect_decode_frame_err(allocator, non_min_16.as_bytes(), ws::Role::Server, limits, ws::Error::ProtocolError);
+
+    // Non-minimal 64-bit length (65535 encoded via 127) rejected
+    let non_min_64 = [14]u8{ 0x82, 0xff, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 1, 2, 3, 4 };
+    expect_decode_frame_err(allocator, non_min_64.as_bytes(), ws::Role::Server, limits, ws::Error::ProtocolError);
+
+    // 64-bit length with MSB=1 rejected
+    let msb_set = [14]u8{ 0x82, 0xff, 0x80, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4 };
+    expect_decode_frame_err(allocator, msb_set.as_bytes(), ws::Role::Server, limits, ws::Error::ProtocolError);
+
+    // 16-bit extended payload round-trip (300 bytes)
+    if roundtrip_payload(allocator, 300, 1, mask, limits) {} else |_| {
+        testing::fail("300-byte roundtrip failed");
+    }
+
+    // 64-bit extended payload round-trip (70000 bytes)
+    if roundtrip_payload(allocator, 70000, 7, mask, limits) {} else |_| {
+        testing::fail("70000-byte roundtrip failed");
+    }
+}
+
+test "close codes validation and UTF-8 validation on text and close reason" {
+    let allocator = mem::page_allocator();
+    let limits = ws::default_limits();
+    let mask = test_mask();
+
+    testing::expect(ws::is_valid_close_code(1000));
+    testing::expect(ws::is_valid_close_code(1001));
+    testing::expect(ws::is_valid_close_code(1002));
+    testing::expect(ws::is_valid_close_code(1003));
+    testing::expect(ws::is_valid_close_code(1007));
+    testing::expect(ws::is_valid_close_code(1008));
+    testing::expect(ws::is_valid_close_code(1009));
+    testing::expect(ws::is_valid_close_code(1010));
+    testing::expect(ws::is_valid_close_code(1011));
+    testing::expect(ws::is_valid_close_code(3000));
+    testing::expect(ws::is_valid_close_code(4999));
+
+    testing::expect(!ws::is_valid_close_code(0));
+    testing::expect(!ws::is_valid_close_code(999));
+    testing::expect(!ws::is_valid_close_code(1004));
+    testing::expect(!ws::is_valid_close_code(1005));
+    testing::expect(!ws::is_valid_close_code(1006));
+    testing::expect(!ws::is_valid_close_code(1015));
+    testing::expect(!ws::is_valid_close_code(1016));
+    testing::expect(!ws::is_valid_close_code(2999));
+    testing::expect(!ws::is_valid_close_code(5000));
+    testing::expect(!ws::is_valid_close_code(65535));
+
+    // Empty close payload is valid
+    if ws::decode_close_payload(allocator, "") |cf| {
+        defer cf.deinit(allocator);
+        testing::expect(cf.code == null);
+        testing::expect_equal<i64>(0, cf.reason.len());
+    } else |_| { testing::fail("empty close payload failed"); }
+
+    // 1-byte close payload is ProtocolError
+    let one_byte = [1]u8{ 0x03 };
+    if ws::decode_close_payload(allocator, one_byte.as_bytes()) |cf| {
+        cf.deinit(allocator);
+        testing::fail("1-byte close payload accepted");
+    } else |err| {
+        expect_ws_err(err, ws::Error::ProtocolError);
+    }
+
+    // Reserved close codes rejected in decode_close_payload
+    let bad_codes = [6]u16{ 999, 1004, 1005, 1006, 1015, 5000 };
+    for 0..6 |idx| {
+        let code = bad_codes[idx];
+        let payload = [2]u8{ cast<u8>(code >> 8), cast<u8>(code & 0xff) };
+        if ws::decode_close_payload(allocator, payload.as_bytes()) |cf| {
+            cf.deinit(allocator);
+            testing::fail("accepted invalid close code");
+        } else |err| {
+            expect_ws_err(err, ws::Error::InvalidCloseCode);
+        }
+    }
+
+    // Invalid UTF-8 in Close reason -> InvalidUtf8 (1007)
+    let bad_close_utf8 = [4]u8{ 0x03, 0xe8, 0xff, 0xfe };
+    if ws::decode_close_payload(allocator, bad_close_utf8.as_bytes()) |cf| {
+        cf.deinit(allocator);
+        testing::fail("accepted invalid UTF-8 close reason");
+    } else |err| {
+        expect_ws_err(err, ws::Error::InvalidUtf8);
+    }
+
+    // Invalid UTF-8 in Text message -> InvalidUtf8 (1007)
+    var dec = ws::decoder_new(allocator, ws::Role::Server, limits);
+    defer dec.deinit(allocator);
+    var wire = string::new_alloc(allocator);
+    defer wire.deinit(allocator);
+    let bad_utf8 = [3]u8{ 0xe2, 0x28, 0xa1 };
+    if ws::encode_frame(allocator, true, ws::Opcode::Text, bad_utf8.as_bytes(), mask, var wire) {} else |_| {
+        testing::fail("encode bad utf8");
+    }
+    if dec.feed(allocator, wire.as_bytes()) {} else |_| { testing::fail("feed"); }
+    expect_next_message_err(allocator, var dec, ws::Error::InvalidUtf8);
+    testing::expect_equal<u16>(1007, ws::close_code_for_error(ws::Error::InvalidUtf8));
+    testing::expect_equal<u16>(1002, ws::close_code_for_error(ws::Error::ProtocolError));
+    testing::expect_equal<u16>(1009, ws::close_code_for_error(ws::Error::FrameTooLarge));
+}
+
+test "multi-fragment UTF-8 reassembly with interleaved Ping/Pong and byte-by-byte trickle" {
+    let allocator = mem::page_allocator();
+    if run_fragment_trickle(allocator) {} else |_| {
+        testing::fail("run_fragment_trickle failed");
+    }
+}
+
+test "DoS limits reject oversized frame header, oversized message, and excess fragments before buffering" {
+    let allocator = mem::page_allocator();
+    let mask = test_mask();
+    var limits = ws::default_limits();
+    limits.max_frame_size = 64;
+    limits.max_message_size = 100;
+    limits.max_fragments = 3;
+
+    // 10-byte header declaring 1 GiB payload rejected immediately with ZERO payload bytes present
+    var dec1 = ws::decoder_new(allocator, ws::Role::Server, limits);
+    defer dec1.deinit(allocator);
+    let giant_header = [10]u8{ 0x82, 0xff, 0, 0, 0, 0, 0x40, 0, 0, 0 };
+    if dec1.feed(allocator, giant_header.as_bytes()) {} else |_| { testing::fail("feed"); }
+    expect_next_message_err(allocator, var dec1, ws::Error::FrameTooLarge);
+
+    // Multi-fragment message exceeding max_message_size (60 + 60 > 100) rejected at second frame header
+    var dec2 = ws::decoder_new(allocator, ws::Role::Server, limits);
+    defer dec2.deinit(allocator);
+    var p60 = string::new_alloc(allocator);
+    defer p60.deinit(allocator);
+    for 0..60 |_| {
+        if p60.append_byte_alloc(allocator, 'a') {} else |_| { testing::fail("alloc"); }
+    }
+    var f1 = string::new_alloc(allocator);
+    defer f1.deinit(allocator);
+    if ws::encode_frame(allocator, false, ws::Opcode::Text, p60.as_bytes(), mask, var f1) {} else |_| { testing::fail("e1"); }
+    if dec2.feed(allocator, f1.as_bytes()) {} else |_| { testing::fail("feed1"); }
+    if expect_next_message_none(allocator, var dec2) {} else |_| {
+        testing::fail("first fragment should buffer cleanly");
+    }
+
+    // Feed only the 6-byte header of fragment 2 claiming 60 bytes -> immediate MessageTooLarge
+    let f2_header = [6]u8{ 0x80, 0xbc, 1, 2, 3, 4 };
+    if dec2.feed(allocator, f2_header.as_bytes()) {} else |_| { testing::fail("feed2"); }
+    expect_next_message_err(allocator, var dec2, ws::Error::MessageTooLarge);
+
+    // Exceeding max_fragments (4 fragments when max_fragments == 3) -> TooManyFragments
+    var dec3 = ws::decoder_new(allocator, ws::Role::Server, limits);
+    defer dec3.deinit(allocator);
+    var frags = string::new_alloc(allocator);
+    defer frags.deinit(allocator);
+    if ws::encode_frame(allocator, false, ws::Opcode::Binary, "a", mask, var frags) {} else |_| { testing::fail("f1"); }
+    if ws::encode_frame(allocator, false, ws::Opcode::Continuation, "b", mask, var frags) {} else |_| { testing::fail("f2"); }
+    if ws::encode_frame(allocator, false, ws::Opcode::Continuation, "c", mask, var frags) {} else |_| { testing::fail("f3"); }
+    if ws::encode_frame(allocator, true, ws::Opcode::Continuation, "d", mask, var frags) {} else |_| { testing::fail("f4"); }
+    if dec3.feed(allocator, frags.as_bytes()) {} else |_| { testing::fail("feed frags"); }
+    expect_next_message_err(allocator, var dec3, ws::Error::TooManyFragments);
+
+    // Unexpected continuation without active fragment -> ProtocolError
+    var dec4 = ws::decoder_new(allocator, ws::Role::Server, limits);
+    defer dec4.deinit(allocator);
+    var stray_cont = string::new_alloc(allocator);
+    defer stray_cont.deinit(allocator);
+    if ws::encode_frame(allocator, true, ws::Opcode::Continuation, "x", mask, var stray_cont) {} else |_| { testing::fail("cont"); }
+    if dec4.feed(allocator, stray_cont.as_bytes()) {} else |_| { testing::fail("feed"); }
+    expect_next_message_err(allocator, var dec4, ws::Error::ProtocolError);
+
+    // Interleaved data frame inside active fragment -> ProtocolError
+    var dec5 = ws::decoder_new(allocator, ws::Role::Server, limits);
+    defer dec5.deinit(allocator);
+    var bad_interleave = string::new_alloc(allocator);
+    defer bad_interleave.deinit(allocator);
+    if ws::encode_frame(allocator, false, ws::Opcode::Text, "a", mask, var bad_interleave) {} else |_| { testing::fail("t1"); }
+    if ws::encode_frame(allocator, true, ws::Opcode::Binary, "b", mask, var bad_interleave) {} else |_| { testing::fail("b2"); }
+    if dec5.feed(allocator, bad_interleave.as_bytes()) {} else |_| { testing::fail("feed"); }
+    expect_next_message_err(allocator, var dec5, ws::Error::ProtocolError);
+}
+
+// Promises RFC 6455 WebSocket handshake validation, SHA-1 Sec-WebSocket-Accept,
+// framing, masking, fragmentation with interleaved control frames, UTF-8, close
+// status validation, and DoS limits across native and wasm32-wasi.
