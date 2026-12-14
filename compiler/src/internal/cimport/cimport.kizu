@@ -16,21 +16,71 @@ struct FunctionMatch {
     params_end: i64,
 }
 
-struct StatementCursor {
-    start: i64,
-    end: i64,
-}
-
 struct FieldCursor {
     start: i64,
     end: i64,
 }
 
+struct CType {
+    base: string::String,
+    tag: string::String,
+    consts: array::Array<bool>,
+    top_const: bool,
+    top_volatile: bool,
+    volatile_pointee: bool,
+}
+
+struct Alias {
+    name: string::String,
+    ty: CType,
+}
+
+struct StructTag {
+    tag: string::String,
+    defined: bool,
+    referenced: bool,
+}
+
+struct IntValue {
+    bits: u64,
+    kind: i64,
+}
+
+struct Constant {
+    name: string::String,
+    value: IntValue,
+}
+
+struct Env {
+    aliases: array::Array<Alias>,
+    structs: array::Array<StructTag>,
+    enums: array::Array<string::String>,
+    constants: array::Array<Constant>,
+    guard: i64,
+    items: i64,
+}
+
+struct ExprCursor {
+    pos: i64,
+    failed: bool,
+}
+
 pub fn import_header_in(var r: mem::Region, header: []u8) -> ImportResult {
     var clean = strip_comments(var r, header);
+    var env = Env {
+        aliases: array::new<Alias>(var r),
+        structs: array::new<StructTag>(var r),
+        enums: array::new<string::String>(var r),
+        constants: array::new<Constant>(var r),
+        guard: 0,
+        items: 0,
+    };
     var decls = array::new<string::String>(var r);
     let clean_bytes = clean.as_bytes();
-    if import_statements(var r, clean_bytes, var decls) |failure| {
+    if import_text(var r, var env, clean_bytes, var decls) |failure| {
+        return ImportResult::Error(move failure);
+    }
+    if unfinished(var r, env) |failure| {
         return ImportResult::Error(move failure);
     }
     if sort::strings(var decls) {} else |_| {}
@@ -38,18 +88,206 @@ pub fn import_header_in(var r: mem::Region, header: []u8) -> ImportResult {
     return ImportResult::Declarations(move joined);
 }
 
-fn import_statements(
+fn import_text(
     var r: mem::Region,
-    clean: []u8,
+    var env: Env,
+    text: []u8,
     var decls: array::Array<string::String>
 ) -> ?string::String {
-    var cursor = StatementCursor { start: 0, end: -1 };
-    while cursor.next(clean) {
-        let stmt = trim_space(clean[cursor.start..cursor.end]);
+    let length = mem::len(text);
+    var pos = 0;
+    var line_start = true;
+    while pos < length {
+        if text[pos] == '\n' {
+            line_start = true;
+            pos = pos + 1;
+            continue;
+        }
+        let width = space_width(text, pos);
+        if width > 0 {
+            pos = pos + width;
+            continue;
+        }
+        if text[pos] == '#' and line_start {
+            var directive = string::new(var r);
+            pos = read_directive(var r, text, pos + 1, var directive);
+            let directive_bytes = directive.as_bytes();
+            if import_item(var r, var env, directive_bytes, true, var decls) |failure| {
+                return move failure;
+            }
+            continue;
+        }
+        let start = pos;
+        var depth = 0;
+        var at_line_start = false;
+        while pos < length {
+            let byte = text[pos];
+            if byte == '\n' {
+                at_line_start = true;
+            } else if space_width(text, pos) == 0 {
+                if byte == '#' and at_line_start {
+                    return import_error(var r, "preprocessor directives are unsupported inside a declaration");
+                }
+                at_line_start = false;
+                if byte == '{' {
+                    depth = depth + 1;
+                } else if byte == '}' {
+                    depth = depth - 1;
+                } else if byte == ';' and depth == 0 {
+                    break;
+                }
+            }
+            pos = pos + 1;
+        }
+        let stmt = trim_space(text[start..pos]);
+        pos = pos + 1;
+        line_start = false;
         if mem::len(stmt) == 0 {
             continue;
         }
-        if import_statement(var r, stmt, var decls) |failure| {
+        if import_item(var r, var env, stmt, false, var decls) |failure| {
+            return move failure;
+        }
+    }
+    return null;
+}
+
+fn read_directive(var r: mem::Region, text: []u8, from: i64, var out: string::String) -> i64 {
+    let length = mem::len(text);
+    var pos = from;
+    while pos < length {
+        let byte = text[pos];
+        if byte == '\n' {
+            break;
+        }
+        if byte == '\\' and starts_at(text, pos + 1, "\n") {
+            out.append_byte(var r, ' ');
+            pos = pos + 2;
+            continue;
+        }
+        if byte == '\\' and starts_at(text, pos + 1, "\r\n") {
+            out.append_byte(var r, ' ');
+            pos = pos + 3;
+            continue;
+        }
+        out.append_byte(var r, byte);
+        pos = pos + 1;
+    }
+    return pos;
+}
+
+fn import_item(
+    var r: mem::Region,
+    var env: Env,
+    item: []u8,
+    directive: bool,
+    var decls: array::Array<string::String>
+) -> ?string::String {
+    if env.guard == 2 {
+        return import_error(var r, "declarations after the include guard's #endif are unsupported");
+    }
+    let first = env.items == 0;
+    env.items = env.items + 1;
+    if directive {
+        return import_directive(var r, var env, trim_space(item), first, var decls);
+    }
+    return import_statement(var r, var env, item, var decls);
+}
+
+fn import_directive(
+    var r: mem::Region,
+    var env: Env,
+    text: []u8,
+    first: bool,
+    var decls: array::Array<string::String>
+) -> ?string::String {
+    let keyword_end = name_end(text, 0);
+    let keyword = text[0..keyword_end];
+    let rest = trim_space(text[keyword_end..mem::len(text)]);
+    if mem::len(text) == 0 or mem::equal_bytes(keyword, "include") {
+        return null;
+    }
+    if mem::equal_bytes(keyword, "define") {
+        import_define(var r, var env, rest, var decls);
+        return null;
+    }
+    if mem::equal_bytes(keyword, "pragma") and mem::equal_bytes(rest, "once") {
+        return null;
+    }
+    if mem::equal_bytes(keyword, "ifndef") and first and env.guard == 0 {
+        env.guard = 1;
+        return null;
+    }
+    if mem::equal_bytes(keyword, "endif") and env.guard == 1 {
+        env.guard = 2;
+        return null;
+    }
+    var failure = import_error(var r, "preprocessor directives are unsupported beyond #define, #include, #pragma once and an include guard: `#");
+    failure.append_bytes(var r, text);
+    failure.append_bytes(var r, "`");
+    return move failure;
+}
+
+fn import_define(
+    var r: mem::Region,
+    var env: Env,
+    rest: []u8,
+    var decls: array::Array<string::String>
+) -> void {
+    let end = name_end(rest, 0);
+    if end == 0 or starts_at(rest, end, "(") {
+        return;
+    }
+    let body = trim_space(rest[end..mem::len(rest)]);
+    if mem::len(body) == 0 {
+        return;
+    }
+    if eval_constant(env, body) |value| {
+        let name = rest[0..end];
+        add_constant(var r, var env, var decls, name, value);
+    }
+    return;
+}
+
+fn add_constant(
+    var r: mem::Region,
+    var env: Env,
+    var decls: array::Array<string::String>,
+    name: []u8,
+    value: IntValue
+) -> void {
+    var decl = string::from_bytes(var r, "pub const ");
+    decl.append_bytes(var r, name);
+    decl.append_bytes(var r, ": ");
+    decl.append_bytes(var r, kind_spelling(value.kind));
+    decl.append_bytes(var r, " = ");
+    if is_unsigned(value.kind) {
+        append_u64(var r, var decl, value.bits);
+    } else {
+        append_i64(var r, var decl, cast<i64>(value.bits));
+    }
+    decl.append_bytes(var r, ";");
+    decls.push(var r, move decl);
+    let owned = string::from_bytes(var r, name);
+    env.constants.push(var r, Constant {
+        name: move owned,
+        value: IntValue { bits: value.bits, kind: value.kind }
+    });
+    return;
+}
+
+fn unfinished(var r: mem::Region, env: Env) -> ?string::String {
+    if env.guard == 1 {
+        return import_error(var r, "the include guard's #ifndef has no #endif");
+    }
+    var index = 0;
+    while env.structs.at(index) |entry| {
+        index = index + 1;
+        if entry.referenced and !entry.defined {
+            var failure = import_error(var r, "struct `");
+            let tag = entry.tag.as_bytes();
+            failure.append_bytes(var r, tag);
+            failure.append_bytes(var r, "` is never defined; opaque structs are unsupported");
             return move failure;
         }
     }
@@ -62,12 +300,18 @@ fn join_lines(
 ) -> string::String {
     var out = string::new(var r);
     var index = 0;
+    var spaced = false;
     while decls.at(index) |decl| {
         if index > 0 {
             out.append_byte(var r, '\n');
+            if spaced {
+                out.append_byte(var r, '\n');
+            }
         }
         let bytes = decl.as_bytes();
         out.append_bytes(var r, bytes);
+        let length = mem::len(bytes);
+        spaced = length > 0 and (bytes[length - 1] == '}' or bytes[length - 1] == ';');
         index = index + 1;
     }
     return move out;
@@ -75,6 +319,7 @@ fn join_lines(
 
 fn import_statement(
     var r: mem::Region,
+    var env: Env,
     stmt: []u8,
     var decls: array::Array<string::String>
 ) -> ?string::String {
@@ -83,39 +328,282 @@ fn import_statement(
     }
     let normalized = normalize_spaces(var r, stmt);
     let bytes = normalized.as_bytes();
+    let length = mem::len(bytes);
+    if mem::starts_with(bytes, "typedef ") {
+        return import_typedef(var r, var env, bytes[8..length], stmt, var decls);
+    }
+    if find_byte(bytes, 0, '{') < length {
+        return import_definition(var r, var env, bytes, false, stmt, var decls);
+    }
     if match_function(bytes) |found| {
-        var return_type = string::new(var r);
-        let return_bytes = bytes[0..found.return_end];
-        if c_type_to_kizu(var r, return_bytes, true, var return_type) |failure| {
-            return move failure;
-        }
-        var params = string::new(var r);
-        let params_bytes = bytes[found.params_start..found.params_end];
-        if import_params(var r, params_bytes, var params) |failure| {
-            return move failure;
-        }
-        var decl = string::new(var r);
-        decl.append_bytes(var r, "extern ");
-        decl.append_byte(var r, '"');
-        decl.append_bytes(var r, "c");
-        decl.append_byte(var r, '"');
-        decl.append_bytes(var r, " fn ");
-        decl.append_bytes(var r, bytes[found.name_start..found.name_end]);
-        decl.append_bytes(var r, "(");
-        decl.append_string(var r, params);
-        decl.append_bytes(var r, ") -> ");
-        decl.append_string(var r, return_type);
-        decls.push(var r, move decl);
+        return import_function(var r, var env, bytes, found, var decls);
+    }
+    if mem::starts_with(bytes, "struct ") and is_name(bytes[7..length]) {
+        note_struct(var r, var env, bytes[7..length]);
         return null;
     }
-    var failure = import_error(var r, "unsupported declaration `");
-    failure.append_bytes(var r, stmt);
-    failure.append_bytes(var r, "`");
-    return move failure;
+    return unsupported_declaration(var r, stmt);
+}
+
+fn import_function(
+    var r: mem::Region,
+    var env: Env,
+    bytes: []u8,
+    found: FunctionMatch,
+    var decls: array::Array<string::String>
+) -> ?string::String {
+    var return_type = string::new(var r);
+    let return_bytes = bytes[0..found.return_end];
+    if c_type_to_kizu(var r, var env, return_bytes, true, var return_type) |failure| {
+        return move failure;
+    }
+    var params = string::new(var r);
+    let params_bytes = bytes[found.params_start..found.params_end];
+    if import_params(var r, var env, params_bytes, var params) |failure| {
+        return move failure;
+    }
+    var decl = string::new(var r);
+    decl.append_bytes(var r, "extern ");
+    decl.append_byte(var r, '"');
+    decl.append_bytes(var r, "c");
+    decl.append_byte(var r, '"');
+    decl.append_bytes(var r, " fn ");
+    decl.append_bytes(var r, bytes[found.name_start..found.name_end]);
+    decl.append_bytes(var r, "(");
+    decl.append_string(var r, params);
+    decl.append_bytes(var r, ") -> ");
+    decl.append_string(var r, return_type);
+    decls.push(var r, move decl);
+    return null;
+}
+
+fn import_typedef(
+    var r: mem::Region,
+    var env: Env,
+    rest: []u8,
+    stmt: []u8,
+    var decls: array::Array<string::String>
+) -> ?string::String {
+    if find_byte(rest, 0, '{') < mem::len(rest) {
+        return import_definition(var r, var env, rest, true, stmt, var decls);
+    }
+    if contains(rest, "[") or contains(rest, "]") {
+        var failure = import_error(var r, "arrays are unsupported in `");
+        failure.append_bytes(var r, stmt);
+        failure.append_bytes(var r, "`");
+        return move failure;
+    }
+    let starred = normalize_pointer_stars(var r, rest);
+    let bytes = starred.as_bytes();
+    let last = last_field_start(bytes);
+    let name = bytes[last..mem::len(bytes)];
+    if last == 0 or !is_name(name) {
+        return unsupported_declaration(var r, stmt);
+    }
+    var ty = new_type(var r);
+    if resolve_type(var r, var env, bytes[0..last - 1], var ty) |failure| {
+        return move failure;
+    }
+    let owned = string::from_bytes(var r, name);
+    env.aliases.push(var r, Alias { name: move owned, ty: move ty });
+    return null;
+}
+
+fn import_definition(
+    var r: mem::Region,
+    var env: Env,
+    bytes: []u8,
+    typedef: bool,
+    stmt: []u8,
+    var decls: array::Array<string::String>
+) -> ?string::String {
+    let length = mem::len(bytes);
+    let open = find_byte(bytes, 0, '{');
+    let close = last_byte(bytes, '}');
+    if close < open {
+        return unsupported_declaration(var r, stmt);
+    }
+    let head = trim_space(bytes[0..open]);
+    let body = bytes[open + 1..close];
+    let name = trim_space(bytes[close + 1..length]);
+    let keyword_end = name_end(head, 0);
+    let keyword = head[0..keyword_end];
+    let tag = trim_space(head[keyword_end..mem::len(head)]);
+    let tag_ok = mem::len(tag) == 0 or is_name(tag);
+    let name_ok = if typedef { is_name(name) } else { mem::len(name) == 0 };
+    if !tag_ok or !name_ok {
+        return unsupported_declaration(var r, stmt);
+    }
+    if mem::equal_bytes(keyword, "struct") {
+        return import_struct(var r, var env, tag, name, body, stmt, var decls);
+    }
+    if mem::equal_bytes(keyword, "enum") {
+        return import_enum(var r, var env, tag, name, body, var decls);
+    }
+    return unsupported_declaration(var r, stmt);
+}
+
+fn import_struct(
+    var r: mem::Region,
+    var env: Env,
+    tag: []u8,
+    name: []u8,
+    body: []u8,
+    stmt: []u8,
+    var decls: array::Array<string::String>
+) -> ?string::String {
+    let kizu_name = if mem::len(tag) > 0 { tag } else { name };
+    if mem::len(kizu_name) == 0 {
+        return unsupported_declaration(var r, stmt);
+    }
+    if mem::len(tag) > 0 {
+        note_struct(var r, var env, tag);
+        define_struct(var env, tag);
+    }
+    var decl = string::new(var r);
+    decl.append_bytes(var r, "extern ");
+    decl.append_byte(var r, '"');
+    decl.append_bytes(var r, "c");
+    decl.append_byte(var r, '"');
+    decl.append_bytes(var r, " struct ");
+    decl.append_bytes(var r, kizu_name);
+    decl.append_bytes(var r, " {");
+    decl.append_byte(var r, '\n');
+    let length = mem::len(body);
+    var start = 0;
+    while start < length {
+        let end = find_byte(body, start, ';');
+        let field = trim_space(body[start..end]);
+        start = end + 1;
+        if mem::len(field) == 0 {
+            continue;
+        }
+        if import_field(var r, var env, field, var decl) |failure| {
+            return move failure;
+        }
+    }
+    decl.append_byte(var r, '}');
+    decls.push(var r, move decl);
+    if mem::len(name) > 0 {
+        var ty = new_type(var r);
+        ty.base.append_bytes(var r, kizu_name);
+        ty.tag.append_bytes(var r, tag);
+        let owned = string::from_bytes(var r, name);
+        env.aliases.push(var r, Alias { name: move owned, ty: move ty });
+    }
+    return null;
+}
+
+fn import_field(
+    var r: mem::Region,
+    var env: Env,
+    raw: []u8,
+    var out: string::String
+) -> ?string::String {
+    var problem = "";
+    if contains(raw, "[") or contains(raw, "]") {
+        problem = "arrays are unsupported in `";
+    } else if contains(raw, ":") {
+        problem = "bit-fields are unsupported in `";
+    } else if contains(raw, ",") {
+        problem = "several declarators in one field are unsupported in `";
+    } else if contains(raw, "{") or contains(raw, "}") {
+        problem = "nested definitions are unsupported in `";
+    }
+    if mem::len(problem) > 0 {
+        var failure = import_error(var r, problem);
+        failure.append_bytes(var r, raw);
+        failure.append_bytes(var r, "`");
+        return move failure;
+    }
+    let normalized = normalize_pointer_stars(var r, raw);
+    let bytes = normalized.as_bytes();
+    let last = last_field_start(bytes);
+    let name = bytes[last..mem::len(bytes)];
+    if last == 0 or !is_name(name) {
+        var failure = import_error(var r, "unsupported struct field `");
+        failure.append_bytes(var r, raw);
+        failure.append_bytes(var r, "`");
+        return move failure;
+    }
+    var type_text = string::new(var r);
+    if c_type_to_kizu(var r, var env, bytes[0..last - 1], true, var type_text) |failure| {
+        return move failure;
+    }
+    out.append_bytes(var r, "    ");
+    out.append_bytes(var r, name);
+    out.append_bytes(var r, ": ");
+    out.append_string(var r, type_text);
+    out.append_byte(var r, ',');
+    out.append_byte(var r, '\n');
+    return null;
+}
+
+fn import_enum(
+    var r: mem::Region,
+    var env: Env,
+    tag: []u8,
+    name: []u8,
+    body: []u8,
+    var decls: array::Array<string::String>
+) -> ?string::String {
+    if mem::len(tag) > 0 {
+        let owned = string::from_bytes(var r, tag);
+        env.enums.push(var r, move owned);
+    }
+    let length = mem::len(body);
+    var next = 0;
+    var start = 0;
+    while start < length {
+        let end = find_byte(body, start, ',');
+        let item = trim_space(body[start..end]);
+        start = end + 1;
+        if mem::len(item) == 0 {
+            continue;
+        }
+        let equals = find_byte(item, 0, '=');
+        let enumerator = trim_space(item[0..equals]);
+        if !is_name(enumerator) {
+            var failure = import_error(var r, "unsupported enumerator `");
+            failure.append_bytes(var r, item);
+            failure.append_bytes(var r, "`");
+            return move failure;
+        }
+        var value = next;
+        var valid = next <= 2147483647;
+        if equals < mem::len(item) {
+            valid = false;
+            if eval_constant(env, trim_space(item[equals + 1..mem::len(item)])) |found| {
+                let signed = cast<i64>(found.bits);
+                if is_unsigned(found.kind) {
+                    valid = found.bits <= 2147483647;
+                } else {
+                    valid = signed >= -2147483648 and signed <= 2147483647;
+                }
+                value = signed;
+            }
+        }
+        if !valid {
+            var failure = import_error(var r, "enumerator value is not a C int constant in `");
+            failure.append_bytes(var r, item);
+            failure.append_bytes(var r, "`");
+            return move failure;
+        }
+        add_constant(var r, var env, var decls, enumerator, IntValue { bits: cast<u64>(value), kind: 0 });
+        next = value + 1;
+    }
+    if mem::len(name) > 0 {
+        var ty = new_type(var r);
+        ty.base.append_bytes(var r, "i32");
+        let owned = string::from_bytes(var r, name);
+        env.aliases.push(var r, Alias { name: move owned, ty: move ty });
+    }
+    return null;
 }
 
 fn import_params(
     var r: mem::Region,
+    var env: Env,
     raw: []u8,
     var out: string::String
 ) -> ?string::String {
@@ -131,7 +619,7 @@ fn import_params(
         if number > 1 {
             out.append_bytes(var r, ", ");
         }
-        if import_param(var r, trimmed[start..end], number, var out) |failure| {
+        if import_param(var r, var env, trimmed[start..end], number, var out) |failure| {
             return move failure;
         }
         number = number + 1;
@@ -142,6 +630,7 @@ fn import_params(
 
 fn import_param(
     var r: mem::Region,
+    var env: Env,
     raw: []u8,
     number: i64,
     var out: string::String
@@ -163,7 +652,7 @@ fn import_param(
     var type_text = string::new(var r);
     let type_end = if last > 0 { last - 1 } else { 0 };
     let type_bytes = if unnamed { bytes[0..length] } else { bytes[0..type_end] };
-    if c_type_to_kizu(var r, type_bytes, false, var type_text) |failure| {
+    if c_type_to_kizu(var r, var env, type_bytes, false, var type_text) |failure| {
         return move failure;
     }
     if unnamed {
@@ -177,71 +666,48 @@ fn import_param(
     return null;
 }
 
+fn new_type(var r: mem::Region) -> CType {
+    return CType {
+        base: string::new(var r),
+        tag: string::new(var r),
+        consts: array::new<bool>(var r),
+        top_const: false,
+        top_volatile: false,
+        volatile_pointee: false,
+    };
+}
+
 fn c_type_to_kizu(
     var r: mem::Region,
+    var env: Env,
     raw: []u8,
-    is_return: bool,
+    nullable: bool,
     var out: string::String
 ) -> ?string::String {
-    let starred = normalize_pointer_stars(var r, raw);
-    let starred_bytes = starred.as_bytes();
-    var pointee_consts = array::new<bool>(var r);
-    var element = string::new(var r);
-    var segment_const = false;
-    var segment_volatile = false;
-    var volatile_pointee = false;
-    var cursor = FieldCursor { start: 0, end: 0 };
-    while cursor.next(starred_bytes) {
-        let field = starred_bytes[cursor.start..cursor.end];
-        if mem::equal_bytes(field, "*") {
-            pointee_consts.push(var r, segment_const);
-            if segment_volatile {
-                volatile_pointee = true;
-            }
-            segment_const = false;
-            segment_volatile = false;
-            continue;
-        }
-        if mem::equal_bytes(field, "const") {
-            segment_const = true;
-            continue;
-        }
-        if mem::equal_bytes(field, "volatile") {
-            segment_volatile = true;
-            continue;
-        }
-        if mem::equal_bytes(field, "restrict") {
-            continue;
-        }
-        if element.len() > 0 {
-            element.append_bytes(var r, " ");
-        }
-        element.append_bytes(var r, field);
-    }
-    let element_bytes = element.as_bytes();
-    let base = primitive_spelling(element_bytes);
-    if mem::len(base) == 0 {
-        var failure = import_error(var r, "unsupported C type `");
-        failure.append_bytes(var r, element_bytes);
-        failure.append_bytes(var r, "`");
+    var ty = new_type(var r);
+    if resolve_type(var r, var env, raw, var ty) |failure| {
         return move failure;
     }
-    if volatile_pointee {
+    if ty.volatile_pointee {
         return import_error(var r, "volatile pointees are unsupported");
     }
-    let depth = pointee_consts.len();
-    if is_return and depth > 0 {
+    if ty.tag.len() > 0 {
+        let tag = ty.tag.as_bytes();
+        mark_struct(var env, tag);
+    }
+    let depth = ty.consts.len();
+    if nullable and depth > 0 {
         out.append_bytes(var r, "?");
     }
     var level = depth - 1;
     while level >= 0 {
         out.append_bytes(var r, "ptr<");
-        if pointee_consts.get_or_panic(level) {
+        if ty.consts.get_or_panic(level) {
             out.append_bytes(var r, "const ");
         }
         level = level - 1;
     }
-    out.append_bytes(var r, base);
+    out.append_string(var r, ty.base);
     var close = 0;
     while close < depth {
         out.append_bytes(var r, ">");
@@ -250,20 +716,158 @@ fn c_type_to_kizu(
     return null;
 }
 
+fn resolve_type(
+    var r: mem::Region,
+    var env: Env,
+    raw: []u8,
+    var ty: CType
+) -> ?string::String {
+    let starred = normalize_pointer_stars(var r, raw);
+    let bytes = starred.as_bytes();
+    var element = string::new(var r);
+    var cursor = FieldCursor { start: 0, end: 0 };
+    while cursor.next(bytes) {
+        let field = bytes[cursor.start..cursor.end];
+        if is_qualifier(field) or mem::equal_bytes(field, "*") {
+            continue;
+        }
+        if element.len() > 0 {
+            element.append_bytes(var r, " ");
+        }
+        element.append_bytes(var r, field);
+    }
+    let element_bytes = element.as_bytes();
+    if !resolve_element(var r, var env, element_bytes, var ty) {
+        var failure = import_error(var r, "unsupported C type `");
+        failure.append_bytes(var r, element_bytes);
+        failure.append_bytes(var r, "`");
+        return move failure;
+    }
+    var segment_const = ty.top_const;
+    var segment_volatile = ty.top_volatile;
+    cursor = FieldCursor { start: 0, end: 0 };
+    while cursor.next(bytes) {
+        let field = bytes[cursor.start..cursor.end];
+        if mem::equal_bytes(field, "*") {
+            ty.consts.push(var r, segment_const);
+            if segment_volatile {
+                ty.volatile_pointee = true;
+            }
+            segment_const = false;
+            segment_volatile = false;
+        } else if mem::equal_bytes(field, "const") {
+            segment_const = true;
+        } else if mem::equal_bytes(field, "volatile") {
+            segment_volatile = true;
+        }
+    }
+    ty.top_const = segment_const;
+    ty.top_volatile = segment_volatile;
+    return null;
+}
+
+fn resolve_element(
+    var r: mem::Region,
+    var env: Env,
+    element: []u8,
+    var ty: CType
+) -> bool {
+    let length = mem::len(element);
+    let base = primitive_spelling(element);
+    if mem::len(base) > 0 {
+        ty.base.append_bytes(var r, base);
+        return true;
+    }
+    if mem::starts_with(element, "struct ") and is_name(element[7..length]) {
+        let tag = element[7..length];
+        note_struct(var r, var env, tag);
+        ty.base.append_bytes(var r, tag);
+        ty.tag.append_bytes(var r, tag);
+        return true;
+    }
+    if mem::starts_with(element, "enum ") {
+        let tag = element[5..length];
+        var index = 0;
+        while env.enums.at(index) |known| {
+            index = index + 1;
+            let known_bytes = known.as_bytes();
+            if mem::equal_bytes(known_bytes, tag) {
+                ty.base.append_bytes(var r, "i32");
+                return true;
+            }
+        }
+        return false;
+    }
+    var index = env.aliases.len();
+    while index > 0 {
+        index = index - 1;
+        if env.aliases.at(index) |alias| {
+            let alias_name = alias.name.as_bytes();
+            if mem::equal_bytes(alias_name, element) {
+                let alias_base = alias.ty.base.as_bytes();
+                ty.base.append_bytes(var r, alias_base);
+                let alias_tag = alias.ty.tag.as_bytes();
+                ty.tag.append_bytes(var r, alias_tag);
+                var level = 0;
+                while alias.ty.consts.get(level) |flag| {
+                    ty.consts.push(var r, flag);
+                    level = level + 1;
+                }
+                ty.top_const = alias.ty.top_const;
+                ty.top_volatile = alias.ty.top_volatile;
+                ty.volatile_pointee = alias.ty.volatile_pointee;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn note_struct(var r: mem::Region, var env: Env, tag: []u8) -> void {
+    var index = 0;
+    while env.structs.at(index) |entry| {
+        index = index + 1;
+        let known = entry.tag.as_bytes();
+        if mem::equal_bytes(known, tag) {
+            return;
+        }
+    }
+    let owned = string::from_bytes(var r, tag);
+    env.structs.push(var r, StructTag { tag: move owned, defined: false, referenced: false });
+    return;
+}
+
+fn define_struct(var env: Env, tag: []u8) -> void {
+    var index = 0;
+    while env.structs.at_mut(index) |entry| {
+        index = index + 1;
+        let known = entry.tag.as_bytes();
+        if mem::equal_bytes(known, tag) {
+            entry.defined = true;
+        }
+    }
+    return;
+}
+
+fn mark_struct(var env: Env, tag: []u8) -> void {
+    var index = 0;
+    while env.structs.at_mut(index) |entry| {
+        index = index + 1;
+        let known = entry.tag.as_bytes();
+        if mem::equal_bytes(known, tag) {
+            entry.referenced = true;
+        }
+    }
+    return;
+}
+
+fn is_qualifier(word: []u8) -> bool {
+    return mem::equal_bytes(word, "const") or mem::equal_bytes(word, "volatile") or
+        mem::equal_bytes(word, "restrict");
+}
+
 fn reject_unsupported(var r: mem::Region, stmt: []u8) -> ?string::String {
     let trimmed = trim_space(stmt);
-    if mem::starts_with(trimmed, "#") {
-        return import_error(var r, "preprocessor directives are unsupported");
-    }
-    if mem::starts_with(trimmed, "typedef") {
-        return import_error(var r, "typedef is unsupported");
-    }
-    if mem::starts_with(trimmed, "struct ") {
-        return import_error(var r, "struct declarations are unsupported");
-    }
-    if mem::starts_with(trimmed, "enum ") {
-        return import_error(var r, "enum declarations are unsupported");
-    }
     if contains(trimmed, "...") {
         return import_error(var r, "variadic functions are unsupported");
     }
@@ -273,10 +877,456 @@ fn reject_unsupported(var r: mem::Region, stmt: []u8) -> ?string::String {
     return null;
 }
 
+fn unsupported_declaration(var r: mem::Region, stmt: []u8) -> string::String {
+    var failure = import_error(var r, "unsupported declaration `");
+    failure.append_bytes(var r, stmt);
+    failure.append_bytes(var r, "`");
+    return move failure;
+}
+
 fn import_error(var r: mem::Region, text: []u8) -> string::String {
     var out = string::from_bytes(var r, "c import error: ");
     out.append_bytes(var r, text);
     return move out;
+}
+
+fn eval_constant(env: Env, text: []u8) -> ?IntValue {
+    var cursor = ExprCursor { pos: 0, failed: false };
+    let value = parse_or(env, text, var cursor);
+    skip_blank(text, var cursor);
+    if cursor.failed or cursor.pos < mem::len(text) {
+        return null;
+    }
+    return value;
+}
+
+fn parse_or(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_xor(env, text, var c);
+    while !c.failed and at_operator(text, var c, "|", "|=") {
+        let right = parse_xor(env, text, var c);
+        left = apply_binary(var c, '|', left, right);
+    }
+    return left;
+}
+
+fn parse_xor(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_and(env, text, var c);
+    while !c.failed and at_operator(text, var c, "^", "=") {
+        let right = parse_and(env, text, var c);
+        left = apply_binary(var c, '^', left, right);
+    }
+    return left;
+}
+
+fn parse_and(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_shift(env, text, var c);
+    while !c.failed and at_operator(text, var c, "&", "&=") {
+        let right = parse_shift(env, text, var c);
+        left = apply_binary(var c, '&', left, right);
+    }
+    return left;
+}
+
+fn parse_shift(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_additive(env, text, var c);
+    while !c.failed {
+        if at_operator(text, var c, "<<", "=") {
+            let right = parse_additive(env, text, var c);
+            left = apply_shift(var c, true, left, right);
+        } else if at_operator(text, var c, ">>", "=") {
+            let right = parse_additive(env, text, var c);
+            left = apply_shift(var c, false, left, right);
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+fn parse_additive(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_multiplicative(env, text, var c);
+    while !c.failed {
+        if at_operator(text, var c, "+", "+=") {
+            let right = parse_multiplicative(env, text, var c);
+            left = apply_binary(var c, '+', left, right);
+        } else if at_operator(text, var c, "-", "-=") {
+            let right = parse_multiplicative(env, text, var c);
+            left = apply_binary(var c, '-', left, right);
+        } else {
+            break;
+        }
+    }
+    return left;
+}
+
+fn parse_multiplicative(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    var left = parse_unary(env, text, var c);
+    while !c.failed {
+        var op: u8 = 0;
+        if at_operator(text, var c, "*", "=") {
+            op = '*';
+        } else if at_operator(text, var c, "/", "=") {
+            op = '/';
+        } else if at_operator(text, var c, "%", "=") {
+            op = '%';
+        } else {
+            break;
+        }
+        let right = parse_unary(env, text, var c);
+        left = apply_binary(var c, op, left, right);
+    }
+    return left;
+}
+
+fn parse_unary(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    if at_operator(text, var c, "-", "-=") {
+        let operand = parse_unary(env, text, var c);
+        return apply_binary(var c, '-', IntValue { bits: 0, kind: operand.kind }, operand);
+    }
+    if at_operator(text, var c, "+", "+=") {
+        return parse_unary(env, text, var c);
+    }
+    if at_operator(text, var c, "~", "=") {
+        let operand = parse_unary(env, text, var c);
+        let all: u64 = 18446744073709551615;
+        return IntValue { bits: normalize(operand.bits ^ all, operand.kind), kind: operand.kind };
+    }
+    return parse_primary(env, text, var c);
+}
+
+fn parse_primary(env: Env, text: []u8, var c: ExprCursor) -> IntValue {
+    skip_blank(text, var c);
+    let length = mem::len(text);
+    if c.failed or c.pos >= length {
+        return expr_failure(var c);
+    }
+    let byte = text[c.pos];
+    if byte == '(' {
+        c.pos = c.pos + 1;
+        let inner = parse_or(env, text, var c);
+        if !at_operator(text, var c, ")", "") {
+            return expr_failure(var c);
+        }
+        return inner;
+    }
+    if byte >= '0' and byte <= '9' {
+        return parse_literal(text, var c);
+    }
+    let end = name_end(text, c.pos);
+    if end == c.pos {
+        return expr_failure(var c);
+    }
+    let name = text[c.pos..end];
+    c.pos = end;
+    var index = env.constants.len();
+    while index > 0 {
+        index = index - 1;
+        if env.constants.at(index) |constant| {
+            let known = constant.name.as_bytes();
+            if mem::equal_bytes(known, name) {
+                return IntValue { bits: constant.value.bits, kind: constant.value.kind };
+            }
+        }
+    }
+    return expr_failure(var c);
+}
+
+fn parse_literal(text: []u8, var c: ExprCursor) -> IntValue {
+    let length = mem::len(text);
+    var pos = c.pos;
+    var base: u64 = 10;
+    if starts_at(text, pos, "0x") or starts_at(text, pos, "0X") {
+        base = 16;
+        pos = pos + 2;
+    } else if text[pos] == '0' {
+        base = 8;
+    }
+    let max: u64 = 18446744073709551615;
+    var value: u64 = 0;
+    var digits = 0;
+    while pos < length {
+        let digit = digit_value(text[pos]);
+        if digit >= base {
+            break;
+        }
+        if value > (max - digit) / base {
+            return expr_failure(var c);
+        }
+        value = value * base + digit;
+        digits = digits + 1;
+        pos = pos + 1;
+    }
+    var unsigned_suffix = false;
+    var long_suffix = 0;
+    while pos < length {
+        let byte = text[pos];
+        if (byte == 'u' or byte == 'U') and !unsigned_suffix {
+            unsigned_suffix = true;
+        } else if (byte == 'l' or byte == 'L') and long_suffix < 2 {
+            long_suffix = long_suffix + 1;
+        } else {
+            break;
+        }
+        pos = pos + 1;
+    }
+    if digits == 0 or (pos < length and (is_name_byte(text[pos]) or text[pos] == '.')) {
+        return expr_failure(var c);
+    }
+    c.pos = pos;
+    let decimal = base == 10;
+    let int_max: u64 = 2147483647;
+    let uint_max: u64 = 4294967295;
+    let long_max: u64 = 9223372036854775807;
+    var kind = -1;
+    if unsigned_suffix {
+        kind = if long_suffix == 0 and value <= uint_max { 1 } else { 3 };
+    } else if long_suffix == 0 and value <= int_max {
+        kind = 0;
+    } else if long_suffix == 0 and !decimal and value <= uint_max {
+        kind = 1;
+    } else if value <= long_max {
+        kind = 2;
+    } else if !decimal {
+        kind = 3;
+    }
+    if kind < 0 {
+        return expr_failure(var c);
+    }
+    return IntValue { bits: value, kind: kind };
+}
+
+fn digit_value(byte: u8) -> u64 {
+    if byte >= '0' and byte <= '9' {
+        return cast<u64>(byte - '0');
+    }
+    if byte >= 'a' and byte <= 'f' {
+        return cast<u64>(byte - 'a') + 10;
+    }
+    if byte >= 'A' and byte <= 'F' {
+        return cast<u64>(byte - 'A') + 10;
+    }
+    return 16;
+}
+
+fn apply_binary(var c: ExprCursor, op: u8, a: IntValue, b: IntValue) -> IntValue {
+    if c.failed {
+        return expr_failure(var c);
+    }
+    let kind = common_kind(a.kind, b.kind);
+    let x = normalize(a.bits, kind);
+    let y = normalize(b.bits, kind);
+    if op == '&' {
+        return IntValue { bits: x & y, kind: kind };
+    }
+    if op == '|' {
+        return IntValue { bits: x | y, kind: kind };
+    }
+    if op == '^' {
+        return IntValue { bits: x ^ y, kind: kind };
+    }
+    if is_unsigned(kind) {
+        let zero: u64 = 0;
+        if (op == '/' or op == '%') and y == zero {
+            return expr_failure(var c);
+        }
+        var bits = zero;
+        if op == '+' {
+            bits = x + y;
+        } else if op == '-' {
+            bits = x - y;
+        } else if op == '*' {
+            bits = x * y;
+        } else if op == '/' {
+            bits = x / y;
+        } else {
+            bits = x % y;
+        }
+        return IntValue { bits: normalize(bits, kind), kind: kind };
+    }
+    let sx = cast<i64>(x);
+    let sy = cast<i64>(y);
+    let low = kind_min(kind);
+    let high = kind_max(kind);
+    var result = 0;
+    if op == '+' {
+        if (sy > 0 and sx > high - sy) or (sy < 0 and sx < low - sy) {
+            return expr_failure(var c);
+        }
+        result = sx + sy;
+    } else if op == '-' {
+        if (sy < 0 and sx > high + sy) or (sy > 0 and sx < low + sy) {
+            return expr_failure(var c);
+        }
+        result = sx - sy;
+    } else if op == '*' {
+        let wide_min = kind_min(2);
+        if sx != 0 and sy != 0 {
+            if (sx == -1 and sy == wide_min) or (sy == -1 and sx == wide_min) {
+                return expr_failure(var c);
+            }
+            result = sx * sy;
+            if result / sy != sx or result < low or result > high {
+                return expr_failure(var c);
+            }
+        }
+    } else {
+        if sy == 0 or (sx == low and sy == -1) {
+            return expr_failure(var c);
+        }
+        result = if op == '/' { sx / sy } else { sx % sy };
+    }
+    return IntValue { bits: cast<u64>(result), kind: kind };
+}
+
+fn apply_shift(var c: ExprCursor, left: bool, a: IntValue, b: IntValue) -> IntValue {
+    if c.failed {
+        return expr_failure(var c);
+    }
+    let kind = a.kind;
+    let width: u64 = if kind < 2 { 32 } else { 64 };
+    if !is_unsigned(b.kind) and cast<i64>(b.bits) < 0 {
+        return expr_failure(var c);
+    }
+    if b.bits >= width {
+        return expr_failure(var c);
+    }
+    if is_unsigned(kind) {
+        let bits = if left { a.bits << b.bits } else { a.bits >> b.bits };
+        return IntValue { bits: normalize(bits, kind), kind: kind };
+    }
+    let value = cast<i64>(a.bits);
+    let count = cast<i64>(b.bits);
+    if value < 0 or (left and value > (kind_max(kind) >> count)) {
+        return expr_failure(var c);
+    }
+    let result = if left { value << count } else { value >> count };
+    return IntValue { bits: cast<u64>(result), kind: kind };
+}
+
+fn expr_failure(var c: ExprCursor) -> IntValue {
+    c.failed = true;
+    return IntValue { bits: 0, kind: 0 };
+}
+
+fn at_operator(text: []u8, var c: ExprCursor, op: []u8, not_after: []u8) -> bool {
+    skip_blank(text, var c);
+    if c.failed or !starts_at(text, c.pos, op) {
+        return false;
+    }
+    let after = c.pos + mem::len(op);
+    if mem::byte_at(text, after) |next| {
+        if find_byte(not_after, 0, next) < mem::len(not_after) {
+            return false;
+        }
+    }
+    c.pos = after;
+    return true;
+}
+
+fn skip_blank(text: []u8, var c: ExprCursor) -> void {
+    let length = mem::len(text);
+    while c.pos < length {
+        let width = space_width(text, c.pos);
+        if width == 0 {
+            return;
+        }
+        c.pos = c.pos + width;
+    }
+    return;
+}
+
+fn common_kind(a: i64, b: i64) -> i64 {
+    if a == b {
+        return a;
+    }
+    if is_unsigned(a) == is_unsigned(b) {
+        return if a > b { a } else { b };
+    }
+    let unsigned_kind = if is_unsigned(a) { a } else { b };
+    let signed_kind = if is_unsigned(a) { b } else { a };
+    if unsigned_kind / 2 >= signed_kind / 2 {
+        return unsigned_kind;
+    }
+    return signed_kind;
+}
+
+fn normalize(bits: u64, kind: i64) -> u64 {
+    let low_mask: u64 = 4294967295;
+    let low = bits & low_mask;
+    if kind == 1 {
+        return low;
+    }
+    if kind == 0 {
+        let sign: u64 = 2147483648;
+        let high: u64 = 18446744069414584320;
+        if low >= sign {
+            return low | high;
+        }
+        return low;
+    }
+    return bits;
+}
+
+fn is_unsigned(kind: i64) -> bool {
+    return kind == 1 or kind == 3;
+}
+
+fn kind_min(kind: i64) -> i64 {
+    if kind == 0 {
+        return -2147483648;
+    }
+    return -9223372036854775807 - 1;
+}
+
+fn kind_max(kind: i64) -> i64 {
+    if kind == 0 {
+        return 2147483647;
+    }
+    return 9223372036854775807;
+}
+
+fn kind_spelling(kind: i64) -> []u8 {
+    if kind == 0 { return "i32"; }
+    if kind == 1 { return "u32"; }
+    if kind == 2 { return "i64"; }
+    return "u64";
+}
+
+fn append_u64(var r: mem::Region, var out: string::String, value: u64) -> void {
+    let ten: u64 = 10;
+    if value >= ten {
+        append_u64(var r, var out, value / ten);
+    }
+    out.append_byte(var r, cast<u8>(48 + cast<i64>(value % ten)));
+    return;
+}
+
+fn name_end(bytes: []u8, from: i64) -> i64 {
+    let length = mem::len(bytes);
+    if from >= length or !is_name_start(bytes[from]) {
+        return from;
+    }
+    var end = from + 1;
+    while end < length and is_name_byte(bytes[end]) {
+        end = end + 1;
+    }
+    return end;
+}
+
+fn is_name(bytes: []u8) -> bool {
+    let length = mem::len(bytes);
+    return length > 0 and name_end(bytes, 0) == length;
+}
+
+fn last_byte(bytes: []u8, byte: u8) -> i64 {
+    var index = mem::len(bytes);
+    while index > 0 {
+        index = index - 1;
+        if bytes[index] == byte {
+            return index;
+        }
+    }
+    return -1;
 }
 
 fn append_i64(var r: mem::Region, var out: string::String, value: i64) -> void {
@@ -449,15 +1499,6 @@ fn trim_space(input: []u8) -> []u8 {
         end = cursor.end;
     }
     return input[start..end];
-}
-
-fn (var self: StatementCursor) next(source: []u8) -> bool {
-    if self.end >= mem::len(source) {
-        return false;
-    }
-    self.start = self.end + 1;
-    self.end = find_byte(source, self.start, ';');
-    return true;
 }
 
 fn (var self: FieldCursor) next(source: []u8) -> bool {

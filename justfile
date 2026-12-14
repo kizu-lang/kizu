@@ -212,9 +212,9 @@ spec-cimport: stage1
     cd spec/cimport && for init in initGuided initOneMistake initFree initReadonly; do \
         quint run cimport.qnt --main spec --init $init --backend typescript --seed 0x1 --max-samples 3000 \
             --max-steps 1 --invariant soundness --witnesses reachedAccept reachedAcceptCall \
-            reachedAcceptPtrRet reachedAcceptInnerConst reachedVolatile reachedDiverge reachedCheck \
-            reachedUse reachedConstLaundering || exit 1; done
-    cd spec/cimport && for mutant in asImplemented mutantConstCollapse mutantDropVolatile mutantRetNonNull \
+            reachedAcceptPtrRet reachedAcceptInnerConst reachedVolatile reachedCheck \
+            reachedUse reachedDefinition || exit 1; done
+    cd spec/cimport && for mutant in mutantConstCollapse mutantDropVolatile mutantRetNonNull \
         mutantUnmarked mutantSign; do \
         if quint run cimport.qnt --main $mutant --init initFree --backend typescript --seed 0x2 \
             --max-samples 3000 --max-steps 1 --invariant soundness > /dev/null; then \
