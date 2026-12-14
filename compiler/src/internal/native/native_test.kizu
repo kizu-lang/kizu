@@ -1,5 +1,11 @@
+import compiler::internal::buildcache;
+import compiler::internal::fsutil;
 import compiler::internal::stdtarget;
+import std::array;
+import std::fs;
+import std::io;
 import std::mem;
+import std::string;
 import std::testing;
 
 fn expect_target(triple: []u8, want: stdtarget::Target) -> void {
@@ -123,5 +129,181 @@ test "resolve_cpu validates cpu names and target compatibility" {
         expect_cpu_ok(var r, "native", false, "darwin-arm64", stdtarget::Cpu::Baseline);
         expect_cpu_ok(var r, "native", true, "darwin-arm64", stdtarget::Cpu::Baseline);
         expect_cpu_err(var r, "avx512", true, "linux-amd64");
+    }
+}
+
+fn windows_options(var r: mem::Region) -> Options {
+    return Options {
+        output: string::from_bytes(var r, "app.exe"),
+        target: stdtarget::Target::NativeWindows,
+        triple: string::from_bytes(var r, "x86_64-w64-windows-gnu"),
+        cpu: string::new(var r),
+        resolved_cpu: stdtarget::Cpu::Baseline,
+        emit: string::from_bytes(var r, "exe"),
+        opt: false,
+        debug_info: false,
+        test_filter: string::new(var r),
+        test_filter_set: false,
+        libraries: array::new<string::String>(var r),
+        frameworks: array::new<string::String>(var r),
+        library_search: array::new<string::String>(var r),
+        framework_search: array::new<string::String>(var r),
+        subsystem: string::new(var r),
+        stack_size: 0,
+        link_objects: array::new<string::String>(var r),
+        compiler: string::new(var r),
+    };
+}
+
+fn expect_args(command: array::Array<string::String>, expected: []u8) -> void {
+    region r(mem::page_backing()) {
+        var joined = string::new(var r);
+        var index = 0;
+        while command.at(index) |arg| {
+            index = index + 1;
+            if joined.len() > 0 {
+                joined.append_byte(var r, ' ');
+            }
+            joined.append_string(var r, arg);
+        }
+        let joined_bytes = joined.as_bytes();
+        testing::expect_equal<[]u8>(expected, joined_bytes);
+    }
+    return;
+}
+
+test "lld-link flags keep a console PE with an 8 MiB stack, a checksum, and no import library by default" {
+    region r(mem::page_backing()) {
+        let options = windows_options(var r);
+        var command = array::new<string::String>(var r);
+        append_windows_link_flags(var r, options, var command);
+        expect_args(command, "/lldmingw /machine:x64 /subsystem:console /entry:mainCRTStartup /stack:8388608 /timestamp:0 /brepro /release /noimplib");
+    }
+}
+
+test "lld-link flags carry the configured subsystem and stack size" {
+    region r(mem::page_backing()) {
+        var options = windows_options(var r);
+        options.subsystem.append_bytes(var r, "windows");
+        options.stack_size = 16777216;
+        var command = array::new<string::String>(var r);
+        append_windows_link_flags(var r, options, var command);
+        expect_args(command, "/lldmingw /machine:x64 /subsystem:windows /entry:mainCRTStartup /stack:16777216 /timestamp:0 /brepro /release /noimplib");
+    }
+}
+
+fn expect_windows_link_refused(options: Options, expected: []u8) -> void {
+    region r(mem::page_backing()) {
+        if validate_windows_link(var r, options) |failed| {
+            let text = failed.message.as_bytes();
+            testing::expect_equal<[]u8>(expected, text);
+            return;
+        }
+        testing::fail("invalid Windows link options were accepted");
+    }
+    return;
+}
+
+test "validate_windows_link accepts the options on Windows and refuses them elsewhere" {
+    region r(mem::page_backing()) {
+        var options = windows_options(var r);
+        options.subsystem.append_bytes(var r, "windows");
+        options.stack_size = 1048576;
+        let object = string::from_bytes(var r, "app.res");
+        options.link_objects.push(var r, move object);
+        if validate_windows_link(var r, options) |_| {
+            testing::fail("valid Windows link options were refused");
+        }
+        var gui = windows_options(var r);
+        gui.subsystem.append_bytes(var r, "gui");
+        expect_windows_link_refused(gui, "subsystem `gui` is not one of console, windows");
+        var linux = windows_options(var r);
+        linux.target = stdtarget::Target::NativeLinux;
+        if validate_windows_link(var r, linux) |_| {
+            testing::fail("a Linux build without Windows link options was refused");
+        }
+        linux.subsystem.append_bytes(var r, "windows");
+        expect_windows_link_refused(linux, "a PE subsystem needs a Windows target (--triple x86_64-w64-windows-gnu)");
+        var stack = windows_options(var r);
+        stack.target = stdtarget::Target::NativeDarwinArm64;
+        stack.stack_size = 4096;
+        expect_windows_link_refused(stack, "a stack size needs a Windows target (--triple x86_64-w64-windows-gnu)");
+        var objects = windows_options(var r);
+        objects.target = stdtarget::Target::NativeLinux;
+        let extra = string::from_bytes(var r, "extra.obj");
+        objects.link_objects.push(var r, move extra);
+        expect_windows_link_refused(objects, "link object extra.obj needs a Windows target (--triple x86_64-w64-windows-gnu)");
+    }
+}
+
+test "Windows link options enter the build identity and keep link objects out of the system-only plan" {
+    region r(mem::page_backing()) {
+        let host = string::from_bytes(var r, "linux-amd64");
+        let base = windows_options(var r);
+        var base_identity = string::new(var r);
+        append_build_identity(var r, base, host, var base_identity);
+        testing::expect(links_only_system(base));
+        var configured = windows_options(var r);
+        configured.subsystem.append_bytes(var r, "windows");
+        var subsystem_identity = string::new(var r);
+        append_build_identity(var r, configured, host, var subsystem_identity);
+        configured.stack_size = 16777216;
+        var stack_identity = string::new(var r);
+        append_build_identity(var r, configured, host, var stack_identity);
+        let object = string::from_bytes(var r, "app.res");
+        configured.link_objects.push(var r, move object);
+        var object_identity = string::new(var r);
+        append_exec_identity(var r, configured, host, var object_identity);
+        testing::expect(!links_only_system(configured));
+        let base_bytes = base_identity.as_bytes();
+        let subsystem_bytes = subsystem_identity.as_bytes();
+        let stack_bytes = stack_identity.as_bytes();
+        let object_bytes = object_identity.as_bytes();
+        testing::expect(!mem::equal_bytes(base_bytes, subsystem_bytes));
+        testing::expect(!mem::equal_bytes(subsystem_bytes, stack_bytes));
+        testing::expect(!mem::equal_bytes(stack_bytes, object_bytes));
+    }
+}
+
+test "the executable cache key follows the contents of every link object" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let root = try fsutil::create_temp_dir(io, var r, "kizu-native-link-object");
+        let root_bytes = root.as_bytes();
+        let file = fsutil::path_join(var r, root_bytes, "app.res");
+        let file_bytes = file.as_bytes();
+        let cache = try buildcache::new(io, var r);
+        var options = windows_options(var r);
+        let object = string::from_bytes(var r, file_bytes);
+        options.link_objects.push(var r, move object);
+        var missing = string::new(var r);
+        if try append_link_object_digests(io, var r, cache, options, var missing) |failed| {
+            let text = failed.message.as_bytes();
+            testing::expect(mem::starts_with(text, "link object not found: "));
+        } else {
+            testing::fail("a missing link object was hashed");
+        }
+        try fs::write_file(io, file_bytes, "first resource");
+        var first = string::new(var r);
+        if try append_link_object_digests(io, var r, cache, options, var first) |_| {
+            testing::fail("an existing link object was refused");
+        }
+        var again = string::new(var r);
+        if try append_link_object_digests(io, var r, cache, options, var again) |_| {
+            testing::fail("an existing link object was refused");
+        }
+        try fs::write_file(io, file_bytes, "second resource");
+        var second = string::new(var r);
+        if try append_link_object_digests(io, var r, cache, options, var second) |_| {
+            testing::fail("an existing link object was refused");
+        }
+        try fs::remove_file(io, file_bytes);
+        try fs::remove_dir(io, root_bytes);
+        let first_bytes = first.as_bytes();
+        let again_bytes = again.as_bytes();
+        let second_bytes = second.as_bytes();
+        testing::expect(first.len() > 0);
+        testing::expect_equal<[]u8>(first_bytes, again_bytes);
+        testing::expect(!mem::equal_bytes(first_bytes, second_bytes));
     }
 }

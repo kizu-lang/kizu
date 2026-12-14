@@ -12,6 +12,7 @@ import tempfile
 from zipfile import ZipFile
 
 from check_stdio import verify_stdio
+from check_windows_link import verify_windows_link
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -164,6 +165,23 @@ C_COMPILERS = (
 def defined_symbols(nm, file):
     listing = subprocess.check_output([nm, "-g", "--defined-only", str(file)], text=True)
     return {line.split()[-1].lstrip("_") for line in listing.splitlines() if len(line.split()) >= 3}
+
+
+def verify_data_exports(kizu, root, env):
+    nm = shutil.which("llvm-nm") or shutil.which("nm")
+    if nm is None:
+        raise RuntimeError("llvm-nm or nm is required to inspect data exports")
+    program = root / "data exports"
+    subprocess.run(
+        [kizu, "build", "--target", "native", "-o", str(program), str(REPO / "examples/c_export_const.kizu")],
+        env=env, check=True,
+    )
+    listing = subprocess.check_output([nm, "-g", "--defined-only", str(program)], text=True)
+    kinds = {line.split()[-1].lstrip("_"): line.split()[-2] for line in listing.splitlines() if len(line.split()) >= 3}
+    for name in ("NvOptimusEnablement", "AmdPowerXpressRequestHighPerformance", "kizu_example_ratio"):
+        if kinds.get(name) not in {"R", "S"}:
+            raise RuntimeError(f"data export {name} is {kinds.get(name)!r} in {program}")
+    print("data exports: ok")
 
 
 def verify_runtime_objects(cache, windows, modes):
@@ -391,6 +409,10 @@ def verify(kizu, cross_windows):
             verify_direct_fixture(
                 kizu, env, root, windows, "direct_packed_aggregate", "packed aggregate ok\n", (),
             )
+        if windows:
+            verify_windows_link(kizu, root, env, target, not cross_windows)
+        else:
+            verify_data_exports(kizu, root, env)
         if attempted.exists():
             raise RuntimeError("Kizu must not invoke any C compiler")
         if not cross_windows:

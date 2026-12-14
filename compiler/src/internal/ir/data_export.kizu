@@ -1,0 +1,149 @@
+import compiler::internal::ast;
+import compiler::internal::ownership;
+import compiler::internal::stdfmt;
+import compiler::internal::stdmath;
+import std::mem;
+import std::string;
+
+pub struct DataExport {
+    pub name: Name,
+    pub type_name: Name,
+    pub size: i64,
+    pub integer: i64,
+    pub float: f64,
+    pub is_float: bool,
+}
+
+fn (var self: Lowerer) lower_data_exports(var r: mem::Region, var tree: ast::Ast, program: ast::Program) -> bool {
+    var index = 0;
+    while program.declarations.get(index) |declaration| {
+        index = index + 1;
+        match tree.declarations.at(declaration.node) {
+            Const(value) => {
+                if !tree.const_exported(value) {
+                    continue;
+                }
+                if self.lower_data_export(var r, var tree, value) {
+                    return true;
+                }
+            },
+            _ => {},
+        }
+    }
+    return self.reject_duplicate_exports(var r, tree);
+}
+
+fn (var self: Lowerer) lower_data_export(var r: mem::Region, var tree: ast::Ast, value: ast::ConstDecl) -> bool {
+    let name = self.data_export_name(var r, tree, value);
+    let declared = value.declared orelse return self.fail1(var r, tree, "ir error: export \"c\" const `%s` needs a declared type", Arg::Str(name));
+    let type_name = self.intern_type(var r, tree, declared);
+    var data = DataExport { name: name, type_name: type_name, size: 0, integer: 0, float: 0.0, is_float: false };
+    if self.name_is(type_name, "bool") {
+        var truth = false;
+        let bare = data_export_uncast(tree, value.value);
+        if !self.const_bool(var r, var tree, bare, var truth) {
+            return self.fail1(var r, tree, "ir error: export \"c\" const `%s` needs a value known at compile time", Arg::Str(name));
+        }
+        data.size = 1;
+        data.integer = if truth { 1 } else { 0 };
+        self.module.data_exports.push(var r, data);
+        return false;
+    }
+    if self.name_is(type_name, "f32") or self.name_is(type_name, "f64") {
+        let number = self.const_float(var r, tree, value.value) orelse
+            return self.fail1(var r, tree, "ir error: export \"c\" const `%s` needs a value known at compile time", Arg::Str(name));
+        data.size = if self.name_is(type_name, "f32") { 4 } else { 8 };
+        data.float = number;
+        data.is_float = true;
+        self.module.data_exports.push(var r, data);
+        return false;
+    }
+    let domain = self.const_integer_domain(type_name) orelse
+        return self.fail1(var r, tree, "ir error: export \"c\" const `%s` needs a bool, integer, or float type", Arg::Str(name));
+    let integer = self.const_typed_int(var r, tree, value.value) orelse
+        return self.fail1(var r, tree, "ir error: export \"c\" const `%s` needs a value known at compile time", Arg::Str(name));
+    data.size = domain.width / 8;
+    data.integer = integer.value;
+    self.module.data_exports.push(var r, data);
+    return false;
+}
+
+fn (var self: Lowerer) data_export_name(var r: mem::Region, tree: ast::Ast, value: ast::ConstDecl) -> Name {
+    let qualified = tree.texts.at(value.name.node);
+    let qualified_bytes = qualified.as_bytes();
+    let short = ast::unqualified_name(qualified_bytes);
+    return self.module.names.intern(var r, short);
+}
+
+fn data_export_uncast(tree: ast::Ast, value: ast::Expression) -> ast::Expression {
+    var current = value;
+    while ownership::cast_expr(tree, current) |converted| {
+        current = converted.value;
+    }
+    return current;
+}
+
+fn (var self: Lowerer) reject_duplicate_exports(var r: mem::Region, tree: ast::Ast) -> bool {
+    if duplicate_data_export(self.module) |name| {
+        return self.fail1(var r, tree, "ir error: export \"c\" const `%s` is exported twice", Arg::Str(name));
+    }
+    if data_export_named_like_fn(self.module) |name| {
+        return self.fail1(var r, tree, "ir error: export \"c\" const `%s` has the name of an exported fn", Arg::Str(name));
+    }
+    return false;
+}
+
+fn duplicate_data_export(module: Module) -> ?Name {
+    var index = 0;
+    while module.data_exports.get(index) |data| {
+        index = index + 1;
+        var later = index;
+        while module.data_exports.get(later) |other| {
+            later = later + 1;
+            if same_name(data.name, other.name) {
+                return data.name;
+            }
+        }
+    }
+    return null;
+}
+
+fn data_export_named_like_fn(module: Module) -> ?Name {
+    var index = 0;
+    while module.data_exports.get(index) |data| {
+        index = index + 1;
+        var function_index = 0;
+        while module.functions.get(function_index) |function| {
+            function_index = function_index + 1;
+            let node = module.function_nodes.at(function.node);
+            if !is_empty(node.export_abi) and same_name(node.export_name, data.name) {
+                return data.name;
+            }
+        }
+    }
+    return null;
+}
+
+fn append_data_exports(var r: mem::Region, var out: string::String, module: Module) -> void {
+    var index = 0;
+    while module.data_exports.get(index) |data| {
+        index = index + 1;
+        out.append_bytes(var r, "export \"c\" const ");
+        module.names.append_to_in(var r, var out, data.name);
+        out.append_bytes(var r, ": ");
+        module.names.append_to_in(var r, var out, data.type_name);
+        out.append_bytes(var r, " = ");
+        if data.is_float {
+            let text = stdmath::literal(var r, data.float);
+            out.append_string(var r, text);
+        } else if module.names.is(data.type_name, "bool") {
+            out.append_bytes(var r, if data.integer != 0 { "true" } else { "false" });
+        } else if data.integer < 0 and (module.names.is(data.type_name, "u64") or module.names.is(data.type_name, "usize")) {
+            stdfmt::append_u64_in(var r, var out, cast<u64>(data.integer));
+        } else {
+            stdfmt::append_i64(var r, var out, data.integer);
+        }
+        out.append_byte(var r, '\n');
+    }
+    return;
+}
