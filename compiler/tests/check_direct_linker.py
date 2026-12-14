@@ -85,6 +85,7 @@ OS_RUNTIME_SYMBOLS = {
     "std__internal__builtin__process_clear_shutdown_request",
     "std__internal__builtin__process_env",
     "std__internal__builtin__process_executable_path_into",
+    "std__internal__builtin__process_current_dir_into",
     "std__internal__builtin__process_hostname_into",
     "std__internal__builtin__process_install_shutdown_handler",
     "std__internal__builtin__process_monotonic_millis",
@@ -94,6 +95,7 @@ OS_RUNTIME_SYMBOLS = {
     "std__internal__builtin__process_pipe_write_all",
     "std__internal__builtin__process_pipe_write_some",
     "std__internal__builtin__process_unix_millis",
+    "std__internal__builtin__time_sleep_millis",
     "std__internal__builtin__test_seed",
     "std__internal__builtin__test_seed_set",
 }
@@ -120,6 +122,7 @@ NET_RUNTIME_SYMBOLS = {
     "std__internal__builtin__net_child_fd",
     "std__internal__builtin__net_child_close_fd",
     "std__internal__builtin__net_child_wait",
+    "std__internal__builtin__net_child_wait_readable",
     "std__internal__builtin__net_child_kill",
     "std__internal__builtin__net_child_close",
 }
