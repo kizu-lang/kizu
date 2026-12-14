@@ -560,3 +560,208 @@ test "gpu optimizer lowers vector fma_f32x4 and promotes constant-indexed local 
         testing::expect_equal<i64>(1, spirv_count_local_vars(dyn_spv_out.as_bytes()));
     }
 }
+
+test "gpu optimizer eliminates proven cp.async bounds/alignment traps while preserving unproven traps" {
+    region r(mem::page_backing()) {
+        let proven_source =
+            \\import std::gpu;
+            \\import std::mem;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn double_buffered_tile_copy(src: []u8, var out: []u8) -> void {
+            \\    var sh = gpu::group_array<[1024]u8>();
+            \\    let lane = gpu::local_index();
+            \\    let off = lane * 16;
+            \\    if off + 528 <= mem::len(src) and off + 528 <= mem::len(out) {
+            \\        gpu::cp_async_cg_shared_global_16(var sh.as_mut_bytes(), off, src, off);
+            \\        gpu::cp_async_commit_group();
+            \\        gpu::cp_async_cg_shared_global_16(var sh.as_mut_bytes(), off + 512, src, off + 512);
+            \\        gpu::cp_async_commit_group();
+            \\        gpu::cp_async_wait_group(1);
+            \\        gpu::barrier();
+            \\        let v0 = gpu::load_u32x4_u8(sh.as_bytes(), off);
+            \\        gpu::store_u32x4_u8(var out, off, v0);
+            \\        gpu::cp_async_wait_all();
+            \\        gpu::barrier();
+            \\        let v1 = gpu::load_u32x4_u8(sh.as_bytes(), off + 512);
+            \\        gpu::store_u32x4_u8(var out, off + 512, v1);
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let oob_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn oob_cp_async(src: []u8, var out: []u8) -> void {
+            \\    var sh = gpu::group_array<[256]u8>();
+            \\    let lane = gpu::local_index();
+            \\    let off = lane * 16;
+            \\    gpu::cp_async_ca_shared_global_16(var sh.as_mut_bytes(), off, src, off);
+            \\    gpu::cp_async_commit_group();
+            \\    gpu::cp_async_wait_group(0);
+            \\    gpu::barrier();
+            \\    let v = gpu::load_u32x4_u8(sh.as_bytes(), 0);
+            \\    gpu::store_u32x4_u8(var out, 0, v);
+            \\    return;
+            \\}
+            \\
+        ;
+        let misaligned_source =
+            \\import std::gpu;
+            \\import std::mem;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn misaligned_cp_async(src: []u8, var out: []u8) -> void {
+            \\    var sh = gpu::group_array<[1024]u8>();
+            \\    let lane = gpu::local_index();
+            \\    let off = lane * 16 + 4;
+            \\    if off + 16 <= mem::len(src) and off + 16 <= mem::len(out) {
+            \\        gpu::cp_async_ca_shared_global_16(var sh.as_mut_bytes(), off, src, off);
+            \\        gpu::cp_async_commit_group();
+            \\        gpu::cp_async_wait_all();
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let proven_mod = try compile_gpu_ir(io::blocking(), var r, proven_source, stdtarget::Target::GpuPtx);
+        var proven_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, proven_mod, var proven_ptx, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for double_buffered_tile_copy");
+        }
+        let proven_bytes = proven_ptx.as_bytes();
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, "cp.async.cg.shared.global ["));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, "cp.async.commit_group;"));
+        testing::expect(gpu_opt_contains_bytes(proven_bytes, "cp.async.wait_group 1;"));
+        testing::expect(gpu_opt_contains_bytes(proven_bytes, "cp.async.wait_all;"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, "st.global.wt.u32"));
+
+        let oob_mod = try compile_gpu_ir(io::blocking(), var r, oob_source, stdtarget::Target::GpuPtx);
+        var oob_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, oob_mod, var oob_ptx, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for oob_cp_async");
+        }
+        let oob_bytes = oob_ptx.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(oob_bytes, "cp.async.ca.shared.global ["));
+        testing::expect(gpu_opt_contains_bytes(oob_bytes, "cp.async.wait_group 0;"));
+        testing::expect(gpu_opt_count_bytes(oob_bytes, "st.global.wt.u32") > 0);
+
+        let misaligned_mod = try compile_gpu_ir(io::blocking(), var r, misaligned_source, stdtarget::Target::GpuPtx);
+        var misaligned_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, misaligned_mod, var misaligned_ptx, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for misaligned_cp_async");
+        }
+        let misaligned_bytes = misaligned_ptx.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(misaligned_bytes, "and.b64 "));
+        testing::expect(gpu_opt_contains_bytes(misaligned_bytes, ", 15;"));
+        testing::expect(gpu_opt_count_bytes(misaligned_bytes, "st.global.wt.u32") > 0);
+
+        var msl_out = string::new(var r);
+        var msl_rejected = false;
+        if msl::emit_in_region(var r, proven_mod, var msl_out) |_| {
+            msl_rejected = true;
+        }
+        testing::expect(msl_rejected);
+
+        var spv_out = string::new(var r);
+        var spv_rejected = false;
+        if spirv::emit_in_region(var r, proven_mod, var spv_out) |_| {
+            spv_rejected = true;
+        }
+        testing::expect(spv_rejected);
+    }
+}
+
+test "gpu ptx emits L2 cache hints and sm_120a griddepcontrol while portable hints work across backends" {
+    region r(mem::page_backing()) {
+        let l2_source =
+            \\import std::gpu;
+            \\import std::mem;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn streaming_gemv_l2_hint(weights: []u8, var out: []u8) -> void {
+            \\    let lane = gpu::local_index();
+            \\    let off = lane * 16;
+            \\    if off + 16 <= mem::len(weights) and off + 16 <= mem::len(out) {
+            \\        gpu::prefetch_global_l2(weights, off);
+            \\        gpu::prefetch_global_l2(weights, off + 512);
+            \\        let v0 = gpu::load_u32x4_u8_l1_no_alloc(weights, off);
+            \\        let v1 = gpu::load_u32x4_u8_l2_evict_first(weights, off);
+            \\        let combined = u32x4{ v0[0] ^ v1[0], v0[1] ^ v1[1], v0[2] ^ v1[2], v0[3] ^ v1[3] };
+            \\        gpu::store_u32x4_u8(var out, off, combined);
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let pdl_source =
+            \\import std::gpu;
+            \\import std::mem;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn chained_kernel_pdl(src: []f32, var out: []f32) -> void {
+            \\    gpu::griddepcontrol_wait();
+            \\    let tid = gpu::thread_index();
+            \\    if tid < mem::count<f32>(src) and tid < mem::count<f32>(out) {
+            \\        out[tid] = src[tid] * 2.0;
+            \\    }
+            \\    gpu::griddepcontrol_launch_dependents();
+            \\    return;
+            \\}
+            \\
+        ;
+        let l2_ptx_mod = try compile_gpu_ir(io::blocking(), var r, l2_source, stdtarget::Target::GpuPtx);
+        var l2_ptx = string::new(var r);
+        if ptx::emit_in_region_opt(var r, l2_ptx_mod, var l2_ptx, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for streaming_gemv_l2_hint");
+        }
+        let l2_bytes = l2_ptx.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(l2_bytes, "    prefetch.global.L2 ["));
+        testing::expect(gpu_opt_contains_bytes(l2_bytes, " prefetch.global.L2 ["));
+        testing::expect(gpu_opt_contains_bytes(l2_bytes, "ld.global.L1::no_allocate.v4.u32"));
+        testing::expect(gpu_opt_contains_bytes(l2_bytes, "createpolicy.fractional.L2::evict_first.b64"));
+        testing::expect(gpu_opt_contains_bytes(l2_bytes, "ld.global.L2::cache_hint.v4.u32"));
+
+        let l2_msl_mod = try compile_gpu_ir(io::blocking(), var r, l2_source, stdtarget::Target::GpuMetal);
+        var l2_msl = string::new(var r);
+        if msl::emit_in_region(var r, l2_msl_mod, var l2_msl) |_| {
+            testing::fail("msl emit failed for streaming_gemv_l2_hint");
+        }
+        let l2_spv_mod = try compile_gpu_ir(io::blocking(), var r, l2_source, stdtarget::Target::GpuSpirv);
+        var l2_spv = string::new(var r);
+        if spirv::emit_in_region(var r, l2_spv_mod, var l2_spv) |_| {
+            testing::fail("spirv emit failed for streaming_gemv_l2_hint");
+        }
+
+        let pdl_mod = try compile_gpu_ir(io::blocking(), var r, pdl_source, stdtarget::Target::GpuPtx);
+        var pdl_sm89 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, pdl_mod, var pdl_sm89, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for chained_kernel_pdl on sm_89");
+        }
+        testing::expect(!gpu_opt_contains_bytes(pdl_sm89.as_bytes(), "griddepcontrol."));
+
+        var pdl_sm120 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, pdl_mod, var pdl_sm120, false, "sm_120") |_| {
+            testing::fail("ptx emit failed for chained_kernel_pdl on sm_120");
+        }
+        let pdl_120_bytes = pdl_sm120.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(pdl_120_bytes, "griddepcontrol.wait;"));
+        testing::expect(gpu_opt_contains_bytes(pdl_120_bytes, "griddepcontrol.launch_dependents;"));
+
+        var pdl_msl = string::new(var r);
+        var pdl_msl_rejected = false;
+        if msl::emit_in_region(var r, pdl_mod, var pdl_msl) |_| {
+            pdl_msl_rejected = true;
+        }
+        testing::expect(pdl_msl_rejected);
+
+        var pdl_spv = string::new(var r);
+        var pdl_spv_rejected = false;
+        if spirv::emit_in_region(var r, pdl_mod, var pdl_spv) |_| {
+            pdl_spv_rejected = true;
+        }
+        testing::expect(pdl_spv_rejected);
+    }
+}
