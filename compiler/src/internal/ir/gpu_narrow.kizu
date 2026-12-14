@@ -1,0 +1,1247 @@
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+struct GpuInterval {
+    lo: i64,
+    hi: i64,
+    known: bool,
+}
+
+fn unknown_gpu_interval() -> GpuInterval {
+    return GpuInterval { lo: 0, hi: 0, known: false };
+}
+
+fn exact_gpu_interval(v: i64) -> GpuInterval {
+    return GpuInterval { lo: v, hi: v, known: true };
+}
+
+fn i32_min_val() -> i64 {
+    return -2147483648;
+}
+
+fn i32_max_val() -> i64 {
+    return 2147483647;
+}
+
+fn i64_max_val() -> i64 {
+    return 9223372036854775807;
+}
+
+fn fits_i32_interval(iv: GpuInterval) -> bool {
+    return iv.known and iv.lo >= i32_min_val() and iv.hi <= i32_max_val();
+}
+
+fn fits_i32_const(v: i64) -> bool {
+    return v >= i32_min_val() and v <= i32_max_val();
+}
+
+fn same_gpu_interval(a: GpuInterval, b: GpuInterval) -> bool {
+    return a.known == b.known and a.lo == b.lo and a.hi == b.hi;
+}
+
+fn checked_add_i64(a: i64, b: i64) -> ?i64 {
+    if b > 0 and a > i64_max_val() - b {
+        return null;
+    }
+    if b < 0 and a < (-9223372036854775807) - b {
+        return null;
+    }
+    return a + b;
+}
+
+fn checked_sub_i64(a: i64, b: i64) -> ?i64 {
+    if b < 0 and a > i64_max_val() + b {
+        return null;
+    }
+    if b > 0 and a < (-9223372036854775807) + b {
+        return null;
+    }
+    return a - b;
+}
+
+fn checked_mul_i64(a: i64, b: i64) -> ?i64 {
+    if a == 0 or b == 0 {
+        return 0;
+    }
+    if a == -9223372036854775807 - 1 or b == -9223372036854775807 - 1 {
+        return null;
+    }
+    let aa = if a < 0 { 0 - a } else { a };
+    let bb = if b < 0 { 0 - b } else { b };
+    if aa > i64_max_val() / bb {
+        return null;
+    }
+    return a * b;
+}
+
+fn bit_mask_cover(v: i64) -> i64 {
+    if v <= 0 {
+        return 0;
+    }
+    if v >= 4611686018427387904 {
+        return i64_max_val();
+    }
+    var filled: i64 = 0;
+    while filled < v {
+        filled = filled * 2 + 1;
+    }
+    return filled;
+}
+
+fn narrow_gpu_indices_in_region(var r: mem::Region, var module: Module) -> void {
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        region scratch(r) {
+            narrow_gpu_indices_in(var r, var scratch, var module, function);
+        }
+    }
+    return;
+}
+
+fn gpu_index_interval(module: Module, wg_x: i64, wg_y: i64, wg_z: i64, immediate: Name) -> GpuInterval {
+    if module.names.is(immediate, "lane") {
+        return GpuInterval { lo: 0, hi: 31, known: true };
+    }
+    if wg_x > 0 {
+        if module.names.is(immediate, "local") {
+            let total = wg_x * wg_y * wg_z;
+            if total > 0 {
+                return GpuInterval { lo: 0, hi: total - 1, known: true };
+            }
+        }
+        if module.names.is(immediate, "local_x") {
+            return GpuInterval { lo: 0, hi: wg_x - 1, known: true };
+        }
+        if module.names.is(immediate, "local_y") and wg_y > 0 {
+            return GpuInterval { lo: 0, hi: wg_y - 1, known: true };
+        }
+        if module.names.is(immediate, "local_z") and wg_z > 0 {
+            return GpuInterval { lo: 0, hi: wg_z - 1, known: true };
+        }
+        if module.names.is(immediate, "simdgroup") {
+            let total = wg_x * wg_y * wg_z;
+            if total > 0 {
+                return GpuInterval { lo: 0, hi: (total + 31) / 32 - 1, known: true };
+            }
+        }
+    }
+    return GpuInterval { lo: 0, hi: 4294967295, known: true };
+}
+
+fn cast_source_interval(module: Module, src_type: Name) -> GpuInterval {
+    let ty = module.scalar_type(src_type);
+    if module.names.is(ty, "bool") {
+        return GpuInterval { lo: 0, hi: 1, known: true };
+    }
+    if module.names.is(ty, "u8") {
+        return GpuInterval { lo: 0, hi: 255, known: true };
+    }
+    if module.names.is(ty, "i8") {
+        return GpuInterval { lo: -128, hi: 127, known: true };
+    }
+    if module.names.is(ty, "u16") {
+        return GpuInterval { lo: 0, hi: 65535, known: true };
+    }
+    if module.names.is(ty, "i16") {
+        return GpuInterval { lo: -32768, hi: 32767, known: true };
+    }
+    if module.names.is(ty, "i32") {
+        return GpuInterval { lo: i32_min_val(), hi: i32_max_val(), known: true };
+    }
+    if module.names.is(ty, "u32") {
+        return GpuInterval { lo: 0, hi: 4294967295, known: true };
+    }
+    return unknown_gpu_interval();
+}
+
+fn eval_binary_gpu_interval(module: Module, node: InstrNode, left: GpuInterval, right: GpuInterval) -> GpuInterval {
+    if module.names.is(node.operand, "&") {
+        if right.known and right.lo == right.hi and right.lo >= 0 {
+            var hi = right.lo;
+            if left.known and left.lo >= 0 and left.hi < hi {
+                hi = left.hi;
+            }
+            return GpuInterval { lo: 0, hi: hi, known: true };
+        }
+        if left.known and left.lo == left.hi and left.lo >= 0 {
+            var hi = left.lo;
+            if right.known and right.lo >= 0 and right.hi < hi {
+                hi = right.hi;
+            }
+            return GpuInterval { lo: 0, hi: hi, known: true };
+        }
+        if left.known and right.known and left.lo >= 0 and right.lo >= 0 {
+            let hi = if left.hi < right.hi { left.hi } else { right.hi };
+            return GpuInterval { lo: 0, hi: hi, known: true };
+        }
+        return unknown_gpu_interval();
+    }
+    if module.names.is(node.operand, "%") {
+        if right.known and right.lo == right.hi and right.lo > 0 {
+            let d = right.lo;
+            if left.known and left.lo >= 0 {
+                let hi = if left.hi < d - 1 { left.hi } else { d - 1 };
+                return GpuInterval { lo: 0, hi: hi, known: true };
+            }
+            return GpuInterval { lo: 1 - d, hi: d - 1, known: true };
+        }
+        return unknown_gpu_interval();
+    }
+    if !left.known or !right.known {
+        return unknown_gpu_interval();
+    }
+    if module.names.is(node.operand, "+") {
+        let lo = checked_add_i64(left.lo, right.lo) orelse return unknown_gpu_interval();
+        let hi = checked_add_i64(left.hi, right.hi) orelse return unknown_gpu_interval();
+        return GpuInterval { lo: lo, hi: hi, known: true };
+    }
+    if module.names.is(node.operand, "-") {
+        let lo = checked_sub_i64(left.lo, right.hi) orelse return unknown_gpu_interval();
+        let hi = checked_sub_i64(left.hi, right.lo) orelse return unknown_gpu_interval();
+        return GpuInterval { lo: lo, hi: hi, known: true };
+    }
+    if module.names.is(node.operand, "*") {
+        let p0 = checked_mul_i64(left.lo, right.lo) orelse return unknown_gpu_interval();
+        let p1 = checked_mul_i64(left.lo, right.hi) orelse return unknown_gpu_interval();
+        let p2 = checked_mul_i64(left.hi, right.lo) orelse return unknown_gpu_interval();
+        let p3 = checked_mul_i64(left.hi, right.hi) orelse return unknown_gpu_interval();
+        var lo = p0;
+        var hi = p0;
+        if p1 < lo { lo = p1; }
+        if p1 > hi { hi = p1; }
+        if p2 < lo { lo = p2; }
+        if p2 > hi { hi = p2; }
+        if p3 < lo { lo = p3; }
+        if p3 > hi { hi = p3; }
+        return GpuInterval { lo: lo, hi: hi, known: true };
+    }
+    if module.names.is(node.operand, ">>") {
+        if right.lo == right.hi and right.lo >= 0 and right.lo < 63 {
+            let s = right.lo;
+            return GpuInterval { lo: left.lo >> s, hi: left.hi >> s, known: true };
+        }
+        return unknown_gpu_interval();
+    }
+    if module.names.is(node.operand, "<<") {
+        if right.lo == right.hi and right.lo >= 0 and right.lo < 62 and left.lo >= 0 {
+            let s = right.lo;
+            if left.hi <= (i64_max_val() >> s) {
+                return GpuInterval { lo: left.lo << s, hi: left.hi << s, known: true };
+            }
+        }
+        return unknown_gpu_interval();
+    }
+    if module.names.is(node.operand, "/") {
+        if right.lo == right.hi and right.lo > 0 {
+            let d = right.lo;
+            return GpuInterval { lo: left.lo / d, hi: left.hi / d, known: true };
+        }
+        return unknown_gpu_interval();
+    }
+    if module.names.is(node.operand, "|") {
+        if left.lo >= 0 and right.lo >= 0 {
+            let lo = if left.lo > right.lo { left.lo } else { right.lo };
+            let mx = if left.hi > right.hi { left.hi } else { right.hi };
+            return GpuInterval { lo: lo, hi: bit_mask_cover(mx), known: true };
+        }
+        return unknown_gpu_interval();
+    }
+    if module.names.is(node.operand, "^") {
+        if left.lo >= 0 and right.lo >= 0 {
+            let mx = if left.hi > right.hi { left.hi } else { right.hi };
+            return GpuInterval { lo: 0, hi: bit_mask_cover(mx), known: true };
+        }
+        return unknown_gpu_interval();
+    }
+    return unknown_gpu_interval();
+}
+
+fn step_add_const(module: Module, defs: map::Map<i64, Instr>, next_val: Value, phi_name: Name) -> ?i64 {
+    let instr = defs.get(name_id(next_val.name)) orelse return null;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Binary or node.args.len() != 2 {
+        return null;
+    }
+    let left = node.args.get_or_panic(0);
+    let right = node.args.get_or_panic(1);
+    if module.names.is(node.operand, "+") {
+        if same_name(left.name, phi_name) {
+            return constant_value(module, right, defs);
+        }
+        if same_name(right.name, phi_name) {
+            return constant_value(module, left, defs);
+        }
+    }
+    if module.names.is(node.operand, "-") and same_name(left.name, phi_name) {
+        if constant_value(module, right, defs) |c| {
+            if c > -9223372036854775807 {
+                return 0 - c;
+            }
+        }
+    }
+    return null;
+}
+
+fn branch_upper_bound_on(
+    module: Module,
+    defs: map::Map<i64, Instr>,
+    branch_block: Block,
+    tested_name: Name,
+    want_target: Name
+) -> ?i64 {
+    let term = module.block_terminator(branch_block);
+    if term.op != TermOp::Branch or same_name(term.target, term.else_target) {
+        return null;
+    }
+    let taken_true = same_name(term.target, want_target);
+    let taken_false = same_name(term.else_target, want_target);
+    if !taken_true and !taken_false {
+        return null;
+    }
+    let cmp_instr = defs.get(name_id(term.cond.name)) orelse return null;
+    let cmp = module.instrs.at(cmp_instr.node);
+    if cmp.op != Op::Binary or cmp.args.len() != 2 {
+        return null;
+    }
+    let left = cmp.args.get_or_panic(0);
+    let right = cmp.args.get_or_panic(1);
+    if same_name(left.name, tested_name) {
+        let bound = constant_value(module, right, defs) orelse return null;
+        if taken_true {
+            if module.names.is(cmp.operand, "<") {
+                return checked_sub_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, "<=") {
+                return bound;
+            }
+        } else {
+            if module.names.is(cmp.operand, ">=") {
+                return checked_sub_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, ">") {
+                return bound;
+            }
+        }
+    }
+    if same_name(right.name, tested_name) {
+        let bound = constant_value(module, left, defs) orelse return null;
+        if taken_true {
+            if module.names.is(cmp.operand, ">") {
+                return checked_sub_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, ">=") {
+                return bound;
+            }
+        } else {
+            if module.names.is(cmp.operand, "<=") {
+                return checked_sub_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, "<") {
+                return bound;
+            }
+        }
+    }
+    return null;
+}
+
+fn branch_lower_bound_on(
+    module: Module,
+    defs: map::Map<i64, Instr>,
+    branch_block: Block,
+    tested_name: Name,
+    want_target: Name
+) -> ?i64 {
+    let term = module.block_terminator(branch_block);
+    if term.op != TermOp::Branch or same_name(term.target, term.else_target) {
+        return null;
+    }
+    let taken_true = same_name(term.target, want_target);
+    let taken_false = same_name(term.else_target, want_target);
+    if !taken_true and !taken_false {
+        return null;
+    }
+    let cmp_instr = defs.get(name_id(term.cond.name)) orelse return null;
+    let cmp = module.instrs.at(cmp_instr.node);
+    if cmp.op != Op::Binary or cmp.args.len() != 2 {
+        return null;
+    }
+    let left = cmp.args.get_or_panic(0);
+    let right = cmp.args.get_or_panic(1);
+    if same_name(left.name, tested_name) {
+        let bound = constant_value(module, right, defs) orelse return null;
+        if taken_true {
+            if module.names.is(cmp.operand, ">") {
+                return checked_add_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, ">=") {
+                return bound;
+            }
+        } else {
+            if module.names.is(cmp.operand, "<=") {
+                return checked_add_i64(bound, 1);
+            }
+            if module.names.is(cmp.operand, "<") {
+                return bound;
+            }
+        }
+    }
+    return null;
+}
+
+fn counted_loop_phi_interval(
+    module: Module,
+    blocks: BlockIndex,
+    defs: map::Map<i64, Instr>,
+    intervals: map::Map<i64, GpuInterval>,
+    phi_block_pos: i64,
+    node: InstrNode
+) -> GpuInterval {
+    if node.incoming.len() != 2 {
+        return unknown_gpu_interval();
+    }
+    let phi_block = blocks.block_at(phi_block_pos);
+    let phi_block_name = blocks.name_at(phi_block_pos);
+    let inc0 = node.incoming.get_or_panic(0);
+    let inc1 = node.incoming.get_or_panic(1);
+    for 0..2 |side| {
+        let init_inc = if side == 0 { inc0 } else { inc1 };
+        let next_inc = if side == 0 { inc1 } else { inc0 };
+        let init_iv = intervals.get(name_id(init_inc.value.name)) orelse continue;
+        if !init_iv.known {
+            continue;
+        }
+        let step = step_add_const(module, defs, next_inc.value, node.result.name) orelse continue;
+        if step > 0 {
+            let latch_pos = blocks.position_of(next_inc.block) orelse continue;
+            let latch_block = blocks.block_at(latch_pos);
+            if branch_upper_bound_on(module, defs, latch_block, next_inc.value.name, phi_block_name) |max_back| {
+                let hi = if init_iv.hi > max_back { init_iv.hi } else { max_back };
+                return GpuInterval { lo: init_iv.lo, hi: hi, known: true };
+            }
+            let term = module.block_terminator(phi_block);
+            if term.op == TermOp::Branch and !same_name(term.target, term.else_target) {
+                for 0..2 |arm| {
+                    let target = if arm == 0 { term.target } else { term.else_target };
+                    if branch_upper_bound_on(module, defs, phi_block, node.result.name, target) |max_body| {
+                        let target_pos = blocks.position_of(target) orelse continue;
+                        if target_pos != phi_block_pos {
+                            let max_after = checked_add_i64(max_body, step) orelse continue;
+                            let hi = if init_iv.hi > max_after { init_iv.hi } else { max_after };
+                            return GpuInterval { lo: init_iv.lo, hi: hi, known: true };
+                        }
+                    }
+                }
+            }
+        } else if step < 0 {
+            let latch_pos = blocks.position_of(next_inc.block) orelse continue;
+            let latch_block = blocks.block_at(latch_pos);
+            if branch_lower_bound_on(module, defs, latch_block, next_inc.value.name, phi_block_name) |min_back| {
+                let lo = if init_iv.lo < min_back { init_iv.lo } else { min_back };
+                return GpuInterval { lo: lo, hi: init_iv.hi, known: true };
+            }
+            let term = module.block_terminator(phi_block);
+            if term.op == TermOp::Branch and !same_name(term.target, term.else_target) {
+                for 0..2 |arm| {
+                    let target = if arm == 0 { term.target } else { term.else_target };
+                    if branch_lower_bound_on(module, defs, phi_block, node.result.name, target) |min_body| {
+                        let min_after = checked_add_i64(min_body, step) orelse continue;
+                        let lo = if init_iv.lo < min_after { init_iv.lo } else { min_after };
+                        return GpuInterval { lo: lo, hi: init_iv.hi, known: true };
+                    }
+                }
+            }
+        }
+    }
+    return unknown_gpu_interval();
+}
+
+fn is_narrowable_binary_op(module: Module, node: InstrNode, left_iv: GpuInterval, right_iv: GpuInterval) -> bool {
+    if module.names.is(node.operand, "+") or module.names.is(node.operand, "-") or
+        module.names.is(node.operand, "*") or module.names.is(node.operand, "&") or
+        module.names.is(node.operand, "|") or module.names.is(node.operand, "^") {
+        return true;
+    }
+    if module.names.is(node.operand, "/") or module.names.is(node.operand, "%") {
+        return right_iv.known and right_iv.lo == right_iv.hi and right_iv.lo > 0 and right_iv.lo <= i32_max_val();
+    }
+    if module.names.is(node.operand, ">>") {
+        return right_iv.known and right_iv.lo == right_iv.hi and right_iv.lo >= 0 and right_iv.lo <= 31;
+    }
+    if module.names.is(node.operand, "<<") {
+        if right_iv.known and right_iv.lo == right_iv.hi and right_iv.lo >= 0 and right_iv.lo <= 30 {
+            return left_iv.known and left_iv.lo >= 0 and left_iv.hi <= (i32_max_val() >> right_iv.lo);
+        }
+    }
+    return false;
+}
+
+fn is_narrow_cmp_op(module: Module, operand: Name) -> bool {
+    return module.names.is(operand, "<") or module.names.is(operand, "<=") or
+        module.names.is(operand, ">") or module.names.is(operand, ">=") or
+        module.names.is(operand, "==") or module.names.is(operand, "!=");
+}
+
+fn is_narrow_cast_target(module: Module, target: Name) -> bool {
+    let ty = module.scalar_type(target);
+    return module.names.is(ty, "i8") or module.names.is(ty, "u8") or
+        module.names.is(ty, "i16") or module.names.is(ty, "u16") or
+        module.names.is(ty, "i32") or module.names.is(ty, "u32") or
+        module.names.is(ty, "f32") or module.names.is(ty, "bool");
+}
+
+fn is_narrow_cast_source(module: Module, source: Name) -> bool {
+    let ty = module.scalar_type(source);
+    return module.names.is(ty, "i8") or module.names.is(ty, "u8") or
+        module.names.is(ty, "i16") or module.names.is(ty, "u16") or
+        module.names.is(ty, "i32") or module.names.is(ty, "bool");
+}
+
+fn is_fitting_i64_const(module: Module, defs: map::Map<i64, Instr>, value: Value) -> bool {
+    if !module.names.is(value.type_name, "i64") {
+        return false;
+    }
+    let instr = defs.get(name_id(value.name)) orelse return false;
+    let node = module.instrs.at(instr.node);
+    if node.op != Op::Const {
+        return false;
+    }
+    let text = name_text(module.names, node.immediate);
+    let bytes = text.as_bytes();
+    let v = parse_i64(bytes) orelse return false;
+    return fits_i32_const(v);
+}
+
+fn operand_narrow_ready(
+    module: Module,
+    defs: map::Map<i64, Instr>,
+    narrow: map::Map<i64, bool>,
+    value: Value
+) -> bool {
+    return narrow.contains(name_id(value.name)) or is_fitting_i64_const(module, defs, value);
+}
+
+fn native_i32_arg_slot(op: Op, arg_index: i64, cast_target_narrow: bool) -> bool {
+    return match op {
+        BufferAddr => arg_index == 1,
+        SliceIndex => arg_index == 1,
+        SliceStore => arg_index == 1,
+        GpuLoadPacked => arg_index == 1,
+        GpuStorePacked => arg_index == 1,
+        GpuSimdMatrixLoadF16 => arg_index == 1 or arg_index == 2,
+        GpuSimdMatrixStoreF32 => arg_index == 2 or arg_index == 3,
+        GpuShuffle => arg_index == 1,
+        GpuShuffleXor => arg_index == 1,
+        Cast => arg_index == 0 and cast_target_narrow,
+        _ => false,
+    };
+}
+
+fn native_i32_const_slot(op: Op, arg_index: i64) -> bool {
+    return match op {
+        GpuSimdMatrixLoadF16 => arg_index == 2,
+        GpuSimdMatrixStoreF32 => arg_index == 3,
+        GpuShuffle => arg_index == 1,
+        GpuShuffleXor => arg_index == 1,
+        _ => false,
+    };
+}
+
+fn gpu_narrow_block_name(var r: mem::Region, var module: Module, base: Name, bi: i64) -> Name {
+    region tmp(r) {
+        var text = string::new(var tmp);
+        module.names.append_to_in(var tmp, var text, base);
+        text.append_bytes(var tmp, ".w");
+        append_i64(var tmp, var text, bi);
+        let bytes = text.as_bytes();
+        return module.names.intern(var r, bytes);
+    }
+}
+
+fn gpu_narrow_name(var r: mem::Region, var module: Module, base: Name, suffix: []u8) -> Name {
+    region tmp(r) {
+        var text = string::new(var tmp);
+        module.names.append_to_in(var tmp, var text, base);
+        text.append_bytes(var tmp, suffix);
+        let bytes = text.as_bytes();
+        return module.names.intern(var r, bytes);
+    }
+}
+
+struct PhiEdgeWiden {
+    pred_bi: i64,
+    val_name: Name,
+}
+
+struct GpuNarrowPlan {
+    narrow: map::Map<i64, bool>,
+    narrow_cmps: map::Map<i64, bool>,
+    consts_needed: map::Map<i64, bool>,
+    phi_edges: array::Array<PhiEdgeWiden>,
+}
+
+fn compute_gpu_intervals(
+    var scratch: mem::Region,
+    module: Module,
+    function: Function,
+    blocks: BlockIndex,
+    order: array::Array<i64>,
+    rpo_rank: array::Array<i64>,
+    defs: map::Map<i64, Instr>
+) -> map::Map<i64, GpuInterval> {
+    let fn_node = module.function_nodes.at(function.node);
+    let wg_x = fn_node.workgroup_x;
+    let wg_y = fn_node.workgroup_y;
+    let wg_z = fn_node.workgroup_z;
+    var intervals = map::new<i64, GpuInterval>(var scratch);
+    var round = 0;
+    while round < 6 {
+        round = round + 1;
+        var changed = false;
+        var oi = 0;
+        while order.get(oi) |bpos| {
+            oi = oi + 1;
+            let block = blocks.block_at(bpos);
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if !module.names.is(node.result.type_name, "i64") {
+                    continue;
+                }
+                let id = name_id(node.result.name);
+                var iv = unknown_gpu_interval();
+                match node.op {
+                    Const => {
+                        let text = name_text(module.names, node.immediate);
+                        let bytes = text.as_bytes();
+                        if parse_i64(bytes) |c| {
+                            iv = exact_gpu_interval(c);
+                        }
+                    },
+                    GpuIndex => {
+                        iv = gpu_index_interval(module, wg_x, wg_y, wg_z, node.immediate);
+                    },
+                    Cast => {
+                        if node.args.len() == 1 {
+                            iv = cast_source_interval(module, node.args.get_or_panic(0).type_name);
+                        }
+                    },
+                    SliceLen => {
+                        if node.args.len() == 1 {
+                            if fixed_view_length(module, function, defs, node.args.get_or_panic(0), 0) |count| {
+                                iv = exact_gpu_interval(count);
+                            }
+                        }
+                    },
+                    Id => {
+                        if node.args.len() == 1 {
+                            iv = intervals.get(name_id(node.args.get_or_panic(0).name)) orelse unknown_gpu_interval();
+                        }
+                    },
+                    Unary => {
+                        if module.names.is(node.operand, "-") and node.args.len() == 1 {
+                            let sub = intervals.get(name_id(node.args.get_or_panic(0).name)) orelse unknown_gpu_interval();
+                            if sub.known and sub.lo > -9223372036854775807 {
+                                iv = GpuInterval { lo: 0 - sub.hi, hi: 0 - sub.lo, known: true };
+                            }
+                        }
+                    },
+                    Binary => {
+                        if node.args.len() == 2 {
+                            let l = intervals.get(name_id(node.args.get_or_panic(0).name)) orelse unknown_gpu_interval();
+                            let rr = intervals.get(name_id(node.args.get_or_panic(1).name)) orelse unknown_gpu_interval();
+                            iv = eval_binary_gpu_interval(module, node, l, rr);
+                        }
+                    },
+                    Phi => {
+                        iv = counted_loop_phi_interval(module, blocks, defs, intervals, bpos, node);
+                        if !iv.known and node.incoming.len() > 0 {
+                            var all_earlier = true;
+                            var all_known = true;
+                            var lo = i64_max_val();
+                            var hi = -9223372036854775807;
+                            var ki = 0;
+                            while node.incoming.get(ki) |inc| {
+                                ki = ki + 1;
+                                if blocks.position_of(inc.block) |ppos| {
+                                    if rpo_rank.get_or_panic(ppos) >= rpo_rank.get_or_panic(bpos) {
+                                        all_earlier = false;
+                                        break;
+                                    }
+                                    let inc_iv = intervals.get(name_id(inc.value.name)) orelse unknown_gpu_interval();
+                                    if !inc_iv.known {
+                                        all_known = false;
+                                        break;
+                                    }
+                                    if inc_iv.lo < lo { lo = inc_iv.lo; }
+                                    if inc_iv.hi > hi { hi = inc_iv.hi; }
+                                } else {
+                                    all_earlier = false;
+                                    break;
+                                }
+                            }
+                            if all_earlier and all_known and lo <= hi {
+                                iv = GpuInterval { lo: lo, hi: hi, known: true };
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                let prev = intervals.get(id) orelse unknown_gpu_interval();
+                if iv.known and !same_gpu_interval(prev, iv) {
+                    let _ = intervals.put(var scratch, id, iv);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    return move intervals;
+}
+
+fn collect_narrow_candidates(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    order: array::Array<i64>,
+    intervals: map::Map<i64, GpuInterval>
+) -> map::Map<i64, bool> {
+    var narrow = map::new<i64, bool>(var scratch);
+    var oi = 0;
+    while order.get(oi) |bpos| {
+        oi = oi + 1;
+        let block = blocks.block_at(bpos);
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if !module.names.is(node.result.type_name, "i64") {
+                continue;
+            }
+            let id = name_id(node.result.name);
+            let iv = intervals.get(id) orelse continue;
+            if !fits_i32_interval(iv) {
+                continue;
+            }
+            var can = false;
+            match node.op {
+                GpuIndex => { can = true; },
+                Cast => {
+                    if node.args.len() == 1 and is_narrow_cast_source(module, node.args.get_or_panic(0).type_name) {
+                        can = true;
+                    }
+                },
+                Id => { can = node.args.len() == 1; },
+                Unary => {
+                    if module.names.is(node.operand, "-") and node.args.len() == 1 {
+                        let sub = intervals.get(name_id(node.args.get_or_panic(0).name)) orelse unknown_gpu_interval();
+                        can = sub.known and sub.lo > i32_min_val() and sub.hi <= i32_max_val();
+                    }
+                },
+                Binary => {
+                    if node.args.len() == 2 {
+                        let l = intervals.get(name_id(node.args.get_or_panic(0).name)) orelse unknown_gpu_interval();
+                        let rr = intervals.get(name_id(node.args.get_or_panic(1).name)) orelse unknown_gpu_interval();
+                        can = is_narrowable_binary_op(module, node, l, rr);
+                    }
+                },
+                Phi => { can = node.incoming.len() > 0; },
+                _ => {},
+            }
+            if can {
+                let _ = narrow.put(var scratch, id, true);
+            }
+        }
+    }
+    return move narrow;
+}
+
+fn prune_narrow_candidates(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    defs: map::Map<i64, Instr>,
+    var narrow: map::Map<i64, bool> in scratch
+) -> void {
+    var pruning = true;
+    while pruning {
+        pruning = false;
+        var bi = 0;
+        while bi < blocks.len() {
+            let block = blocks.block_at(bi);
+            bi = bi + 1;
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                let id = name_id(node.result.name);
+                if !narrow.contains(id) {
+                    continue;
+                }
+                var ok = true;
+                match node.op {
+                    GpuIndex => {},
+                    Cast => {},
+                    Id => {
+                        ok = operand_narrow_ready(module, defs, narrow, node.args.get_or_panic(0));
+                    },
+                    Unary => {
+                        ok = operand_narrow_ready(module, defs, narrow, node.args.get_or_panic(0));
+                    },
+                    Binary => {
+                        ok = operand_narrow_ready(module, defs, narrow, node.args.get_or_panic(0)) and
+                            operand_narrow_ready(module, defs, narrow, node.args.get_or_panic(1));
+                    },
+                    Phi => {
+                        var ki = 0;
+                        while node.incoming.get(ki) |inc| {
+                            ki = ki + 1;
+                            if !operand_narrow_ready(module, defs, narrow, inc.value) {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    },
+                    _ => { ok = false; },
+                }
+                if !ok {
+                    let _ = narrow.remove(var scratch, id);
+                    pruning = true;
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn collect_narrow_cmps(
+    var scratch: mem::Region,
+    module: Module,
+    blocks: BlockIndex,
+    defs: map::Map<i64, Instr>,
+    narrow: map::Map<i64, bool>
+) -> map::Map<i64, bool> {
+    var narrow_cmps = map::new<i64, bool>(var scratch);
+    var bi = 0;
+    while bi < blocks.len() {
+        let block = blocks.block_at(bi);
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            let key = instr_key(bi, ii);
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op == Op::Binary and node.args.len() == 2 and module.names.is(node.result.type_name, "bool") and
+                is_narrow_cmp_op(module, node.operand) {
+                let left = node.args.get_or_panic(0);
+                let right = node.args.get_or_panic(1);
+                if module.names.is(left.type_name, "i64") and module.names.is(right.type_name, "i64") {
+                    let ln = narrow.contains(name_id(left.name));
+                    let rn = narrow.contains(name_id(right.name));
+                    if (ln or rn) and operand_narrow_ready(module, defs, narrow, left) and
+                        operand_narrow_ready(module, defs, narrow, right) {
+                        let _ = narrow_cmps.put(var scratch, key, true);
+                    }
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    return move narrow_cmps;
+}
+
+fn analyze_gpu_narrow(
+    var scratch: mem::Region,
+    module: Module,
+    function: Function,
+    blocks: BlockIndex
+) -> GpuNarrowPlan {
+    var empty = GpuNarrowPlan {
+        narrow: map::new<i64, bool>(var scratch),
+        narrow_cmps: map::new<i64, bool>(var scratch),
+        consts_needed: map::new<i64, bool>(var scratch),
+        phi_edges: array::new<PhiEdgeWiden>(var scratch)
+    };
+    let fn_node = module.function_nodes.at(function.node);
+    if fn_node.blocks.len() == 0 {
+        return move empty;
+    }
+    let order = reverse_postorder(var scratch, module, function, blocks);
+    if order.len() != blocks.len() {
+        return move empty;
+    }
+    var rpo_rank = array::with_capacity<i64>(var scratch, blocks.len());
+    var pos = 0;
+    while pos < blocks.len() {
+        rpo_rank.push(var scratch, blocks.len());
+        pos = pos + 1;
+    }
+    var oi = 0;
+    while order.get(oi) |bpos| {
+        rpo_rank[bpos] = oi;
+        oi = oi + 1;
+    }
+    let defs = instr_definitions(var scratch, module, function);
+    let intervals = compute_gpu_intervals(var scratch, module, function, blocks, order, rpo_rank, defs);
+    var narrow = collect_narrow_candidates(var scratch, module, blocks, order, intervals);
+    if narrow.len() == 0 {
+        return move empty;
+    }
+    prune_narrow_candidates(var scratch, module, blocks, defs, var narrow);
+    if narrow.len() == 0 {
+        return move empty;
+    }
+    let narrow_cmps = collect_narrow_cmps(var scratch, module, blocks, defs, narrow);
+    var consts_needed = map::new<i64, bool>(var scratch);
+    var phi_edges = array::new<PhiEdgeWiden>(var scratch);
+    var bi = 0;
+    while bi < blocks.len() {
+        let block = blocks.block_at(bi);
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            let key = instr_key(bi, ii);
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            let res_narrow = narrow.contains(name_id(node.result.name));
+            let cmp_narrow = narrow_cmps.contains(key);
+            if res_narrow and node.op != Op::Cast and node.op != Op::GpuIndex {
+                var ai = 0;
+                while node.args.get(ai) |arg| {
+                    ai = ai + 1;
+                    let aid = name_id(arg.name);
+                    if !narrow.contains(aid) {
+                        let _ = consts_needed.put(var scratch, aid, true);
+                    }
+                }
+                var ki = 0;
+                while node.incoming.get(ki) |inc| {
+                    ki = ki + 1;
+                    let vid = name_id(inc.value.name);
+                    if !narrow.contains(vid) {
+                        let _ = consts_needed.put(var scratch, vid, true);
+                    }
+                }
+                continue;
+            }
+            if cmp_narrow {
+                var ai = 0;
+                while node.args.get(ai) |arg| {
+                    ai = ai + 1;
+                    let aid = name_id(arg.name);
+                    if !narrow.contains(aid) {
+                        let _ = consts_needed.put(var scratch, aid, true);
+                    }
+                }
+                continue;
+            }
+            var ai = 0;
+            while node.args.get(ai) |arg| {
+                let aid = name_id(arg.name);
+                if !narrow.contains(aid) and native_i32_const_slot(node.op, ai) and is_fitting_i64_const(module, defs, arg) {
+                    let _ = consts_needed.put(var scratch, aid, true);
+                }
+                ai = ai + 1;
+            }
+            var ki = 0;
+            while node.incoming.get(ki) |inc| {
+                ki = ki + 1;
+                let vid = name_id(inc.value.name);
+                if narrow.contains(vid) {
+                    if blocks.position_of(inc.block) |ppos| {
+                        phi_edges.push(var scratch, PhiEdgeWiden { pred_bi: ppos, val_name: inc.value.name });
+                    }
+                }
+            }
+        }
+        bi = bi + 1;
+    }
+    return GpuNarrowPlan {
+        narrow: move narrow,
+        narrow_cmps: move narrow_cmps,
+        consts_needed: move consts_needed,
+        phi_edges: move phi_edges
+    };
+}
+
+fn ensure_block_wide(
+    var r: mem::Region,
+    var block_r: mem::Region,
+    var module: Module in r,
+    var rebuilt: array::Array<Instr> in block_r,
+    var block_wide: map::Map<i64, Value> in block_r,
+    bi: i64,
+    src_name: Name,
+    i32_type: Name,
+    i64_type: Name
+) -> Value {
+    let id = name_id(src_name);
+    if block_wide.get(id) |existing| {
+        return existing;
+    }
+    let wname = gpu_narrow_block_name(var r, var module, src_name, bi);
+    let wv = Value { name: wname, type_name: i64_type };
+    var cast_node = blank_instr_in(var r, wv, Op::Cast, empty_name(), empty_name());
+    cast_node.args.push(var r, Value { name: src_name, type_name: i32_type });
+    rebuilt.push(var block_r, Instr { node: module.instrs.add(var r, move cast_node) });
+    let _ = block_wide.put(var block_r, id, wv);
+    return wv;
+}
+
+fn narrow_gpu_indices_in(
+    var r: mem::Region,
+    var scratch: mem::Region,
+    var module: Module in r,
+    function: Function
+) -> void {
+    let blocks = block_index(var scratch, module, function);
+    if blocks.len() == 0 {
+        return;
+    }
+    let plan = analyze_gpu_narrow(var scratch, module, function, blocks);
+    if plan.narrow.len() == 0 {
+        return;
+    }
+
+    let i32_type = module.names.intern(var r, "i32");
+    let i64_type = module.names.intern(var r, "i64");
+    var const_i32 = map::new<i64, Value>(var scratch);
+
+    var bi = 0;
+    while bi < blocks.len() {
+        let block = blocks.block_at(bi);
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let res_name = module.instr_result(instr).name;
+            let id = name_id(res_name);
+            if plan.consts_needed.contains(id) {
+                let cname = gpu_narrow_name(var r, var module, res_name, ".i32");
+                let _ = const_i32.put(var scratch, id, Value { name: cname, type_name: i32_type });
+            }
+        }
+        bi = bi + 1;
+    }
+
+    bi = 0;
+    while bi < blocks.len() {
+        let block = blocks.block_at(bi);
+        region block_r(scratch) {
+            var rebuilt = array::new<Instr>(var block_r);
+            var block_wide = map::new<i64, Value>(var block_r);
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                let key = instr_key(bi, ii);
+                ii = ii + 1;
+                var op = Op::Id;
+                var res_name = empty_name();
+                var res_type = empty_name();
+                var imm = empty_name();
+                var src_type = empty_name();
+                with module.instrs |instrs| {
+                    let rnode = instrs.at(instr.node);
+                    op = rnode.op;
+                    res_name = rnode.result.name;
+                    res_type = rnode.result.type_name;
+                    imm = rnode.immediate;
+                    if rnode.args.len() > 0 {
+                        src_type = rnode.args.get_or_panic(0).type_name;
+                    }
+                }
+                let cast_to_id = op == Op::Cast and same_name(module.scalar_type(src_type), i32_type);
+                let cast_target_narrow = op == Op::Cast and is_narrow_cast_target(module, res_type);
+                let id = name_id(res_name);
+                let is_narrow = plan.narrow.contains(id);
+                let is_ncmp = plan.narrow_cmps.contains(key);
+                if is_narrow {
+                    if module.instrs.at_mut(instr.node) |nnode| {
+                        nnode.result.type_name = i32_type;
+                        if cast_to_id {
+                            nnode.op = Op::Id;
+                        } else if op != Op::Cast and op != Op::GpuIndex {
+                            var ai = 0;
+                            while nnode.args.get(ai) |arg| {
+                                let aid = name_id(arg.name);
+                                if plan.narrow.contains(aid) {
+                                    nnode.args[ai] = Value { name: arg.name, type_name: i32_type };
+                                } else if const_i32.get(aid) |cv| {
+                                    nnode.args[ai] = cv;
+                                }
+                                ai = ai + 1;
+                            }
+                            var ki = 0;
+                            while nnode.incoming.at_mut(ki) |inc1| {
+                                ki = ki + 1;
+                                let vid = name_id(inc1.value.name);
+                                if plan.narrow.contains(vid) {
+                                    inc1.value = Value { name: inc1.value.name, type_name: i32_type };
+                                } else if const_i32.get(vid) |cv| {
+                                    inc1.value = cv;
+                                }
+                            }
+                        }
+                    }
+                    rebuilt.push(var block_r, instr);
+                    continue;
+                }
+                if is_ncmp {
+                    if module.instrs.at_mut(instr.node) |cmp_mut| {
+                        var ai = 0;
+                        while cmp_mut.args.get(ai) |arg| {
+                            let aid = name_id(arg.name);
+                            if plan.narrow.contains(aid) {
+                                cmp_mut.args[ai] = Value { name: arg.name, type_name: i32_type };
+                            } else if const_i32.get(aid) |cv| {
+                                cmp_mut.args[ai] = cv;
+                            }
+                            ai = ai + 1;
+                        }
+                    }
+                    rebuilt.push(var block_r, instr);
+                    continue;
+                }
+                var wide_args = array::new<Name>(var block_r);
+                with module.instrs |instrs| {
+                    let snode = instrs.at(instr.node);
+                    var ai = 0;
+                    while snode.args.get(ai) |arg| {
+                        let aid = name_id(arg.name);
+                        if plan.narrow.contains(aid) and !native_i32_arg_slot(op, ai, cast_target_narrow) {
+                            wide_args.push(var block_r, arg.name);
+                        }
+                        ai = ai + 1;
+                    }
+                    var fi = 0;
+                    while snode.fields.get(fi) |field| {
+                        fi = fi + 1;
+                        if plan.narrow.contains(name_id(field.value.name)) {
+                            wide_args.push(var block_r, field.value.name);
+                        }
+                    }
+                }
+                var wi = 0;
+                while wide_args.get(wi) |wsrc| {
+                    wi = wi + 1;
+                    let _ = ensure_block_wide(
+                        var r, var block_r, var module, var rebuilt, var block_wide, bi, wsrc, i32_type, i64_type
+                    );
+                }
+                var phi_inc_names = array::new<Name>(var block_r);
+                if op == Op::Phi {
+                    with module.instrs |instrs| {
+                        let pnode = instrs.at(instr.node);
+                        var ki = 0;
+                        while pnode.incoming.get(ki) |inc0| {
+                            ki = ki + 1;
+                            if plan.narrow.contains(name_id(inc0.value.name)) {
+                                if blocks.position_of(inc0.block) |ppos| {
+                                    phi_inc_names.push(var block_r, inc0.value.name);
+                                } else {
+                                    phi_inc_names.push(var block_r, empty_name());
+                                }
+                            } else {
+                                phi_inc_names.push(var block_r, empty_name());
+                            }
+                        }
+                    }
+                    var phi_rewrites = array::new<Name>(var block_r);
+                    var ki0 = 0;
+                    while phi_inc_names.get(ki0) |pname| {
+                        var ppos_val: i64 = -1;
+                        with module.instrs |instrs| {
+                            let pnode2 = instrs.at(instr.node);
+                            let inc_b = pnode2.incoming.get_or_panic(ki0).block;
+                            if blocks.position_of(inc_b) |ppos| {
+                                ppos_val = ppos;
+                            }
+                        }
+                        if !is_empty(pname) and ppos_val >= 0 {
+                            phi_rewrites.push(var block_r, gpu_narrow_block_name(var r, var module, pname, ppos_val));
+                        } else {
+                            phi_rewrites.push(var block_r, empty_name());
+                        }
+                        ki0 = ki0 + 1;
+                    }
+                    if module.instrs.at_mut(instr.node) |pnode_mut| {
+                        var ki = 0;
+                        while pnode_mut.incoming.at_mut(ki) |inc2| {
+                            let rname = phi_rewrites.get_or_panic(ki);
+                            if !is_empty(rname) {
+                                inc2.value = Value { name: rname, type_name: i64_type };
+                            }
+                            ki = ki + 1;
+                        }
+                    }
+                } else {
+                    if module.instrs.at_mut(instr.node) |unode| {
+                        var ai = 0;
+                        while unode.args.get(ai) |arg| {
+                            let aid = name_id(arg.name);
+                            if plan.narrow.contains(aid) {
+                                if native_i32_arg_slot(op, ai, cast_target_narrow) {
+                                    unode.args[ai] = Value { name: arg.name, type_name: i32_type };
+                                } else if block_wide.get(aid) |wv| {
+                                    unode.args[ai] = wv;
+                                }
+                            } else if native_i32_const_slot(op, ai) {
+                                if const_i32.get(aid) |cv| {
+                                    unode.args[ai] = cv;
+                                }
+                            }
+                            ai = ai + 1;
+                        }
+                        var fi = 0;
+                        while unode.fields.at_mut(fi) |field| {
+                            fi = fi + 1;
+                            let vid = name_id(field.value.name);
+                            if plan.narrow.contains(vid) {
+                                if block_wide.get(vid) |wv| {
+                                    field.value = wv;
+                                }
+                            }
+                        }
+                    }
+                }
+                rebuilt.push(var block_r, instr);
+                if op == Op::Const {
+                    if const_i32.get(id) |cv| {
+                        let cnode = blank_instr_in(var r, cv, Op::Const, empty_name(), imm);
+                        rebuilt.push(var block_r, Instr { node: module.instrs.add(var r, move cnode) });
+                    }
+                }
+            }
+            var ei = 0;
+            while plan.phi_edges.get(ei) |edge| {
+                ei = ei + 1;
+                if edge.pred_bi == bi {
+                    let _ = ensure_block_wide(
+                        var r, var block_r, var module, var rebuilt, var block_wide, bi, edge.val_name, i32_type, i64_type
+                    );
+                }
+            }
+            var term = module.block_terminator(block);
+            var term_changed = false;
+            if plan.narrow.contains(name_id(term.value.name)) {
+                term.value = ensure_block_wide(
+                    var r, var block_r, var module, var rebuilt, var block_wide, bi, term.value.name, i32_type, i64_type
+                );
+                term_changed = true;
+            }
+            if plan.narrow.contains(name_id(term.cond.name)) {
+                term.cond = ensure_block_wide(
+                    var r, var block_r, var module, var rebuilt, var block_wide, bi, term.cond.name, i32_type, i64_type
+                );
+                term_changed = true;
+            }
+            if term_changed {
+                module.set_terminator(block, term);
+            }
+            set_block_instrs(var r, var module, block, rebuilt);
+        }
+        bi = bi + 1;
+    }
+    return;
+}

@@ -528,6 +528,7 @@ struct BoundsPlan {
     aliases: map::Map<i64, Value>,
     unsafe_steps: map::Map<i64, bool>,
     new_uppers: map::Map<i64, UpperList>,
+    check_updates: map::Map<i64, u8>,
 }
 
 fn new_bounds_plan(var r: mem::Region) -> BoundsPlan {
@@ -537,7 +538,8 @@ fn new_bounds_plan(var r: mem::Region) -> BoundsPlan {
         comparisons: map::new<i64, bool>(var r),
         aliases: map::new<i64, Value>(var r),
         unsafe_steps: map::new<i64, bool>(var r),
-        new_uppers: map::new<i64, UpperList>(var r)
+        new_uppers: map::new<i64, UpperList>(var r),
+        check_updates: map::new<i64, u8>(var r)
     };
 }
 
@@ -576,6 +578,8 @@ struct BoundsWalker {
 fn is_bounds_work(op: Op) -> bool {
     return op == Op::CondFail or op == Op::ArrayLen or op == Op::SliceLen or
         op == Op::VectorLoad or op == Op::VectorStore or
+        op == Op::GpuLoadPacked or op == Op::GpuStorePacked or
+        op == Op::GpuSimdMatrixLoadF16 or op == Op::GpuSimdMatrixStoreF32 or
         op == Op::ArrayGetOrPanic or op == Op::ArraySet or op == Op::ArrayAt or op == Op::ArrayAtMut;
 }
 
@@ -638,7 +642,8 @@ fn eliminate_bounds_checks_in(var r: mem::Region, var module: Module, function: 
                 }
                 upper_rounds = upper_rounds + 1;
             } else if plan.unsafe_steps.len() == 0 {
-                if plan.drops.len() == 0 and plan.answered.len() == 0 and plan.comparisons.len() == 0 and plan.aliases.len() == 0 {
+                if plan.drops.len() == 0 and plan.answered.len() == 0 and plan.comparisons.len() == 0 and
+                    plan.aliases.len() == 0 and plan.check_updates.len() == 0 {
                     return;
                 }
                 return apply_bounds_plan(var r, var module, function, plan);
@@ -2109,6 +2114,22 @@ fn (self: BoundsWalker) visit(
             self.visit_array_check(var plan_r, var facts_r, module, counters, var plan, var facts, instr, key);
             return;
         },
+        GpuLoadPacked => {
+            self.visit_gpu_packed(var plan_r, module, counters, var plan, facts, instr, key, false);
+            return;
+        },
+        GpuStorePacked => {
+            self.visit_gpu_packed(var plan_r, module, counters, var plan, facts, instr, key, true);
+            return;
+        },
+        GpuSimdMatrixLoadF16 => {
+            self.visit_gpu_matrix(var plan_r, module, counters, var plan, facts, instr, key, false);
+            return;
+        },
+        GpuSimdMatrixStoreF32 => {
+            self.visit_gpu_matrix(var plan_r, module, counters, var plan, facts, instr, key, true);
+            return;
+        },
         Binary => {
             if self.proven_comparison(module, counters, plan, facts, instr) |answer| {
                 let _ = plan.comparisons.put(var plan_r, key, answer);
@@ -3173,6 +3194,11 @@ fn apply_bounds_plan(var r: mem::Region, var module: Module, function: Function,
                         while node.args.pop() |_| {}
                     }
                 }
+                if plan.check_updates.get(key) |flags| {
+                    if module.instrs.at_mut(instr.node) |node| {
+                        node.check_flags = node.check_flags | flags;
+                    }
+                }
                 if !plan.answered.contains(key) {
                     out.push(var block_r, instr);
                     continue;
@@ -3614,14 +3640,38 @@ fn fixed_view_length(module: Module, function: Function, defs: map::Map<i64, Ins
     if node.op == Op::Id and node.args.len() == 1 {
         return fixed_view_length(module, function, defs, node.args.get_or_panic(0), depth + 1);
     }
+    if node.op == Op::Phi and node.incoming.len() > 0 {
+        var common: i64 = -1;
+        var ii = 0;
+        while node.incoming.get(ii) |inc| {
+            ii = ii + 1;
+            let len = fixed_view_length(module, function, defs, inc.value, depth + 1) orelse return null;
+            if common < 0 {
+                common = len;
+            } else if common != len {
+                return null;
+            }
+        }
+        if common >= 0 {
+            return common;
+        }
+        return null;
+    }
     if node.op == Op::RefLoad and node.args.len() == 1 {
         let slot = node.args.get_or_panic(0);
         let slot_instr = defs.get(name_id(slot.name)) orelse return null;
         let slot_node = module.instrs.at(slot_instr.node);
-        if slot_node.op != Op::LocalSlot or slot_node.args.len() != 1 or !only_loaded(module, function, slot.name) {
+        if slot_node.op != Op::LocalSlot or slot_node.args.len() != 1 {
             return null;
         }
-        return fixed_view_length(module, function, defs, slot_node.args.get_or_panic(0), depth + 1);
+        let init_len = fixed_view_length(module, function, defs, slot_node.args.get_or_panic(0), depth + 1) orelse return null;
+        if only_loaded(module, function, slot.name) {
+            return init_len;
+        }
+        if slot_stores_fixed_length(module, function, defs, slot.name, init_len, depth + 1) {
+            return init_len;
+        }
+        return null;
     }
     if node.op == Op::SliceSlice and node.args.len() == 3 {
         let start = node.args.get_or_panic(1);
@@ -3640,6 +3690,10 @@ fn fixed_view_length(module: Module, function: Function, defs: map::Map<i64, Ins
         }
         return null;
     }
+    return buffer_as_bytes_length(module, node);
+}
+
+fn buffer_as_bytes_length(module: Module, node: InstrNode) -> ?i64 {
     if node.op != Op::BufferAsBytes or node.args.len() != 1 {
         return null;
     }
@@ -3665,6 +3719,363 @@ fn fixed_view_length(module: Module, function: Function, defs: map::Map<i64, Ins
         return null;
     }
     return parse_i64(storage[start + 1..close]);
+}
+
+fn propagate_fixed_slice_lens(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    var slice_lens: map::Map<i64, i64>
+) -> void {
+    var slot_lens = map::new<i64, i64>(var r);
+    var changed = true;
+    var rounds = 0;
+    while changed and rounds < 8 {
+        changed = false;
+        rounds = rounds + 1;
+        var bi = 0;
+        while function_block_at(module, function, bi) |block| {
+            bi = bi + 1;
+            var ii = 0;
+            while block_instr_at(module, block, ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                let res_id = name_id(node.result.name);
+                if node.op == Op::Id and node.args.len() == 1 and !slice_lens.contains(res_id) {
+                    if slice_lens.get(name_id(node.args.get_or_panic(0).name)) |count| {
+                        let _ = slice_lens.put(var r, res_id, count);
+                        changed = true;
+                    }
+                } else if node.op == Op::Phi and node.incoming.len() > 0 and !slice_lens.contains(res_id) {
+                    var common: i64 = -1;
+                    var ok = true;
+                    var k = 0;
+                    while node.incoming.get(k) |inc| {
+                        k = k + 1;
+                        if slice_lens.get(name_id(inc.value.name)) |count| {
+                            if common < 0 {
+                                common = count;
+                            } else if common != count {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok and common >= 0 {
+                        let _ = slice_lens.put(var r, res_id, common);
+                        changed = true;
+                    }
+                } else if node.op == Op::LocalSlot and node.args.len() == 1 and !slot_lens.contains(res_id) {
+                    if slice_lens.get(name_id(node.args.get_or_panic(0).name)) |count| {
+                        if only_loaded(module, function, node.result.name) {
+                            let _ = slot_lens.put(var r, res_id, count);
+                            changed = true;
+                        }
+                    }
+                } else if node.op == Op::RefLoad and node.args.len() == 1 and !slice_lens.contains(res_id) {
+                    if slot_lens.get(name_id(node.args.get_or_panic(0).name)) |count| {
+                        let _ = slice_lens.put(var r, res_id, count);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn slot_stores_fixed_length(
+    module: Module,
+    function: Function,
+    defs: map::Map<i64, Instr>,
+    slot: Name,
+    expected: i64,
+    depth: i64
+) -> bool {
+    var bi = 0;
+    while function_block_at(module, function, bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block_instr_at(module, block, ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            var ai = 0;
+            while node.args.get(ai) |arg| {
+                if same_name(arg.name, slot) {
+                    if node.op == Op::RefLoad and ai == 0 {} else if node.op == Op::RefStore and ai == 0 and node.args.len() == 2 {
+                        let stored_len = fixed_view_length(module, function, defs, node.args.get_or_panic(1), depth) orelse return false;
+                        if stored_len != expected {
+                            return false;
+                        }
+                    } else {
+                        return false;
+                    }
+                }
+                ai = ai + 1;
+            }
+            var ki = 0;
+            while node.incoming.get(ki) |inc| {
+                ki = ki + 1;
+                if same_name(inc.value.name, slot) {
+                    return false;
+                }
+            }
+        }
+        let term = module.block_terminator(block);
+        if same_name(term.value.name, slot) or same_name(term.cond.name, slot) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn alignment_of_const(value: i64) -> i64 {
+    if value == 0 {
+        return 64;
+    }
+    var low = value & (0 - value);
+    if low <= 0 or low > 64 {
+        low = 64;
+    }
+    return low;
+}
+
+fn known_alignment(module: Module, defs: map::Map<i64, Instr>, value: Value, depth: i64) -> i64 {
+    if integer_immediate(module, value, defs) |c| {
+        return alignment_of_const(c);
+    }
+    if depth >= upper_bound_depth() {
+        return 1;
+    }
+    let instr = defs.get(name_id(value.name)) orelse return 1;
+    let node = module.instrs.at(instr.node);
+    if node.op == Op::Id and node.args.len() == 1 {
+        return known_alignment(module, defs, node.args.get_or_panic(0), depth + 1);
+    }
+    if node.op == Op::Cast and node.args.len() == 1 {
+        let src = node.args.get_or_panic(0);
+        if module.names.is_integer_type(src.type_name) {
+            return known_alignment(module, defs, src, depth + 1);
+        }
+        return 1;
+    }
+    if node.op == Op::Phi and node.incoming.len() > 0 {
+        var best: i64 = 64;
+        var ii = 0;
+        while node.incoming.get(ii) |inc| {
+            ii = ii + 1;
+            var a: i64 = 1;
+            if defs.get(name_id(inc.value.name)) |inc_instr| {
+                let inc_node = module.instrs.at(inc_instr.node);
+                if inc_node.op == Op::Binary and inc_node.args.len() == 2 and
+                    (module.names.is(inc_node.operand, "+") or module.names.is(inc_node.operand, "-")) {
+                    let l = inc_node.args.get_or_panic(0);
+                    let r_arg = inc_node.args.get_or_panic(1);
+                    if same_name(l.name, value.name) {
+                        a = known_alignment(module, defs, r_arg, depth + 1);
+                    } else if module.names.is(inc_node.operand, "+") and same_name(r_arg.name, value.name) {
+                        a = known_alignment(module, defs, l, depth + 1);
+                    } else {
+                        a = known_alignment(module, defs, inc.value, depth + 1);
+                    }
+                } else {
+                    a = known_alignment(module, defs, inc.value, depth + 1);
+                }
+            } else {
+                a = known_alignment(module, defs, inc.value, depth + 1);
+            }
+            if a < best {
+                best = a;
+            }
+            if best <= 1 {
+                return 1;
+            }
+        }
+        return best;
+    }
+    if node.op != Op::Binary or node.args.len() != 2 {
+        return 1;
+    }
+    let left = node.args.get_or_panic(0);
+    let right = node.args.get_or_panic(1);
+    if module.names.is(node.operand, "+") or module.names.is(node.operand, "-") or
+        module.names.is(node.operand, "|") or module.names.is(node.operand, "^") {
+        let la = known_alignment(module, defs, left, depth + 1);
+        if la <= 1 {
+            return 1;
+        }
+        let ra = known_alignment(module, defs, right, depth + 1);
+        return if la < ra { la } else { ra };
+    }
+    if module.names.is(node.operand, "*") {
+        let la = known_alignment(module, defs, left, depth + 1);
+        let ra = known_alignment(module, defs, right, depth + 1);
+        let prod = la * ra;
+        return if prod > 64 { 64 } else { prod };
+    }
+    if module.names.is(node.operand, "<<") {
+        if integer_immediate(module, right, defs) |shift| {
+            if shift >= 6 {
+                return 64;
+            }
+            if shift > 0 {
+                let la = known_alignment(module, defs, left, depth + 1);
+                let shifted = la << shift;
+                return if shifted > 64 { 64 } else { shifted };
+            }
+            if shift == 0 {
+                return known_alignment(module, defs, left, depth + 1);
+            }
+        }
+        return 1;
+    }
+    if module.names.is(node.operand, "&") {
+        let la = known_alignment(module, defs, left, depth + 1);
+        let ra = known_alignment(module, defs, right, depth + 1);
+        return if la > ra { la } else { ra };
+    }
+    return 1;
+}
+
+fn packed_elem_count(module: Module, slice_type: Name, val_type: Name) -> ?i64 {
+    let elem_bytes = slice_elem_size(module, slice_type);
+    var pack_bytes: i64 = 0;
+    if module.names.is(val_type, "f32x4") or module.names.is(val_type, "u32x4") {
+        pack_bytes = 16;
+    } else if module.names.is(val_type, "u64") or module.names.is(val_type, "i64") {
+        pack_bytes = 8;
+    } else if module.names.is(val_type, "u32") or module.names.is(val_type, "i32") or module.names.is(val_type, "f32") {
+        pack_bytes = 4;
+    }
+    if elem_bytes <= 0 or pack_bytes < elem_bytes or pack_bytes % elem_bytes != 0 {
+        return null;
+    }
+    return pack_bytes / elem_bytes;
+}
+
+fn (self: BoundsWalker) visit_gpu_packed(
+    var plan_r: mem::Region,
+    module: Module,
+    counters: LoopCounters,
+    var plan: BoundsPlan in plan_r,
+    facts: BoundsFacts,
+    instr: Instr,
+    key: i64,
+    is_store: bool
+) -> void {
+    let node = module.instrs.at(instr.node);
+    if is_store and node.args.len() < 3 {
+        return;
+    }
+    if !is_store and node.args.len() < 2 {
+        return;
+    }
+    let view = node.args.get_or_panic(0);
+    let offset = node.args.get_or_panic(1);
+    let val_type = if is_store { node.args.get_or_panic(2).type_name } else { node.result.type_name };
+    let elem_count = packed_elem_count(module, view.type_name, val_type) orelse return;
+    var flags: u8 = 0;
+    if known_alignment(module, self.defs, offset, 0) >= elem_count {
+        flags = flags | check_align_proven();
+    }
+    if self.non_negative(module, counters, plan, facts, offset) {
+        let off_name = self.fact_name(plan, offset.name);
+        if fixed_view_length(module, self.function, self.defs, view, 0) |count| {
+            if count >= elem_count {
+                let limit = count - elem_count;
+                if self.upper_bound_in(module, counters, plan, facts, offset, 0) |most| {
+                    if most <= limit {
+                        flags = flags | check_bounds_proven();
+                    }
+                }
+                if (flags & check_bounds_proven()) == 0 {
+                    if facts.less_const.get(name_id(off_name)) |bound| {
+                        if bound <= limit + 1 {
+                            flags = flags | check_bounds_proven();
+                        }
+                    }
+                }
+            }
+        } else if facts.view_length.get(name_id(view.name)) |len_val| {
+            let len_name = self.fact_name(plan, len_val.name);
+            if facts.proves_offset_less(off_name, len_name, elem_count - 1) {
+                flags = flags | check_bounds_proven();
+            }
+        }
+    }
+    if flags != 0 {
+        let _ = plan.check_updates.put(var plan_r, key, flags);
+    }
+    return;
+}
+
+struct MatrixBoundsDims {
+    rows: i64,
+    cols: i64,
+}
+
+fn gpu_matrix_bounds_dims(module: Module, mat_type: Name, slice_type: Name) -> ?MatrixBoundsDims {
+    if module.names.is(mat_type, "std::gpu::SimdMatrix8x8F16") or
+        module.names.is(mat_type, "std::gpu::SimdMatrix8x8F32") {
+        return MatrixBoundsDims { rows: 8, cols: 8 };
+    }
+    let is_i32 = module.names.is(slice_type, "[]i32");
+    if module.names.is(mat_type, "std::gpu::SimdMatrix16x16F16") or
+        module.names.is(mat_type, "std::gpu::SimdMatrix16x16F32") or
+        module.names.is(mat_type, "std::gpu::SimdMatrix16x16F16Acc") {
+        return MatrixBoundsDims { rows: 16, cols: if is_i32 { 8 } else { 16 } };
+    }
+    if module.names.is(mat_type, "std::gpu::SimdMatrix16x16I32") {
+        return MatrixBoundsDims { rows: 16, cols: 16 };
+    }
+    if module.names.is(mat_type, "std::gpu::SimdMatrix16x16I8") {
+        return MatrixBoundsDims { rows: 32, cols: if is_i32 { 8 } else { 32 } };
+    }
+    return null;
+}
+
+fn (self: BoundsWalker) visit_gpu_matrix(
+    var plan_r: mem::Region,
+    module: Module,
+    counters: LoopCounters,
+    var plan: BoundsPlan in plan_r,
+    facts: BoundsFacts,
+    instr: Instr,
+    key: i64,
+    is_store: bool
+) -> void {
+    let node = module.instrs.at(instr.node);
+    if node.args.len() < 4 {
+        return;
+    }
+    let mat_type = if is_store { node.args.get_or_panic(0).type_name } else { node.result.type_name };
+    let view = if is_store { node.args.get_or_panic(1) } else { node.args.get_or_panic(0) };
+    let offset = if is_store { node.args.get_or_panic(2) } else { node.args.get_or_panic(1) };
+    let stride = if is_store { node.args.get_or_panic(3) } else { node.args.get_or_panic(2) };
+    let dims = gpu_matrix_bounds_dims(module, mat_type, view.type_name) orelse return;
+    let count = fixed_view_length(module, self.function, self.defs, view, 0) orelse return;
+    if count < dims.cols {
+        return;
+    }
+    let stride_val = constant_value(module, stride, self.defs) orelse return;
+    if stride_val < dims.cols or stride_val > 9223372036854775807 / (dims.rows - 1) {
+        return;
+    }
+    if !self.non_negative(module, counters, plan, facts, offset) {
+        return;
+    }
+    let off_max = self.upper_bound_in(module, counters, plan, facts, offset, 0) orelse return;
+    if off_max > count - dims.cols {
+        return;
+    }
+    if (dims.rows - 1) * stride_val > count - dims.cols - off_max {
+        return;
+    }
+    let _ = plan.check_updates.put(var plan_r, key, check_bounds_proven());
+    return;
 }
 
 fn bytes_literal_length(bytes: []u8) -> ?i64 {

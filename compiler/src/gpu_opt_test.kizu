@@ -1,0 +1,479 @@
+import compiler::internal::ast;
+import compiler::internal::ir;
+import compiler::internal::msl;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::spirv;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn gpu_opt_contains_bytes(haystack: []u8, needle: []u8) -> bool {
+    let hlen = mem::len(haystack);
+    let nlen = mem::len(needle);
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > hlen {
+        return false;
+    }
+    var i: i64 = 0;
+    while i + nlen <= hlen {
+        if mem::slice(haystack, i, i + nlen) |sub| {
+            if mem::equal_bytes(sub, needle) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn gpu_opt_count_bytes(haystack: []u8, needle: []u8) -> i64 {
+    let hlen = mem::len(haystack);
+    let nlen = mem::len(needle);
+    if nlen == 0 or nlen > hlen {
+        return 0;
+    }
+    var count: i64 = 0;
+    var i: i64 = 0;
+    while i + nlen <= hlen {
+        if mem::slice(haystack, i, i + nlen) |sub| {
+            if mem::equal_bytes(sub, needle) {
+                count = count + 1;
+                i = i + nlen;
+                continue;
+            }
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+fn spirv_word(bytes: []u8, pos: i64) -> i64 {
+    return cast<i64>(bytes[pos]) |
+        (cast<i64>(bytes[pos + 1]) << 8) |
+        (cast<i64>(bytes[pos + 2]) << 16) |
+        (cast<i64>(bytes[pos + 3]) << 24);
+}
+
+fn spirv_count_opcode(bytes: []u8, target_op: i64) -> i64 {
+    let n = mem::len(bytes);
+    var pos: i64 = 20;
+    var count: i64 = 0;
+    while pos + 4 <= n {
+        let w = spirv_word(bytes, pos);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if wc <= 0 {
+            return count;
+        }
+        if op == target_op {
+            count = count + 1;
+        }
+        pos = pos + wc * 4;
+    }
+    return count;
+}
+
+fn spirv_count_local_vars(bytes: []u8) -> i64 {
+    let n = mem::len(bytes);
+    var pos: i64 = 20;
+    var count: i64 = 0;
+    while pos + 4 <= n {
+        let w = spirv_word(bytes, pos);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if wc <= 0 {
+            return count;
+        }
+        if op == 59 and wc >= 4 and pos + 16 <= n {
+            let cls = spirv_word(bytes, pos + 12);
+            if cls == 6 or cls == 7 {
+                count = count + 1;
+            }
+        }
+        pos = pos + wc * 4;
+    }
+    return count;
+}
+
+fn spirv_has_glsl_ext(bytes: []u8, ext_op: i64) -> bool {
+    let n = mem::len(bytes);
+    var pos: i64 = 20;
+    while pos + 4 <= n {
+        let w = spirv_word(bytes, pos);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if wc <= 0 {
+            return false;
+        }
+        if op == 12 and wc >= 5 and pos + 20 <= n {
+            if spirv_word(bytes, pos + 16) == ext_op {
+                return true;
+            }
+        }
+        pos = pos + wc * 4;
+    }
+    return false;
+}
+
+fn spirv_int_type_id(bytes: []u8, width: i64) -> i64 {
+    let n = mem::len(bytes);
+    var pos: i64 = 20;
+    while pos + 4 <= n {
+        let w = spirv_word(bytes, pos);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if wc <= 0 {
+            return 0;
+        }
+        if op == 21 and wc >= 4 and pos + 16 <= n {
+            if spirv_word(bytes, pos + 8) == width {
+                return spirv_word(bytes, pos + 4);
+            }
+        }
+        pos = pos + wc * 4;
+    }
+    return 0;
+}
+
+fn spirv_count_typed_arith(bytes: []u8, type_id: i64) -> i64 {
+    if type_id == 0 {
+        return 0;
+    }
+    let n = mem::len(bytes);
+    var pos: i64 = 20;
+    var count: i64 = 0;
+    while pos + 4 <= n {
+        let w = spirv_word(bytes, pos);
+        let op = w & 65535;
+        let wc = (w >> 16) & 65535;
+        if wc <= 0 {
+            return count;
+        }
+        if (op == 128 or op == 130 or op == 132) and wc >= 5 and pos + 8 <= n {
+            if spirv_word(bytes, pos + 4) == type_id {
+                count = count + 1;
+            }
+        }
+        pos = pos + wc * 4;
+    }
+    return count;
+}
+
+fn compile_gpu_ir(
+    io: Io,
+    var r: mem::Region,
+    source: []u8,
+    target: stdtarget::Target
+) -> CliError!ir::Module {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => {
+            testing::fail("could not load std cache");
+            return ir::new_module(var r);
+        },
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "gpu_opt_case.kizu", source, std_cache);
+            match loaded {
+                Error(failed) => {
+                    let msg = failed.error_in(var r, loader.sources);
+                    testing::fail(msg.as_bytes());
+                    return ir::new_module(var r);
+                },
+                Program(program) => {
+                    if types::check_in_region(var r, var tree, program) |failed| {
+                        let msg = failed.error_in(var r, loader.sources);
+                        testing::fail(msg.as_bytes());
+                        return ir::new_module(var r);
+                    }
+                    var checker = ownership::new_checker(var r, tree, program);
+                    if checker.check_program(var r, var tree, program) |failed| {
+                        let msg = failed.error_in(var r, loader.sources);
+                        testing::fail(msg.as_bytes());
+                        return ir::new_module(var r);
+                    }
+                    var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                        let msg = failed.error_in(var r, loader.sources);
+                        testing::fail(msg.as_bytes());
+                        return ir::new_module(var r);
+                    }
+                    if ir::optimize_at_level(var r, var lowerer.module, target, ir::OptLevel::Speed, false) |_| {
+                        testing::fail("gpu optimize_at_level failed");
+                        return ir::new_module(var r);
+                    }
+                    keep_gpu_roots(var r, var lowerer.module);
+                    return move lowerer.module;
+                },
+            }
+        },
+    }
+}
+
+test "gpu optimizer narrows bounded local-index loops to 32-bit on SPIR-V and MSL" {
+    region r(mem::page_backing()) {
+        let source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 16, 1)
+            \\export "gpu" fn shared_accum(var out: []f32) -> void {
+            \\    var sh = gpu::group_array<[256]f32>();
+            \\    let tx = gpu::local_index_x();
+            \\    let ty = gpu::local_index_y();
+            \\    let idx = ty * 16 + tx;
+            \\    sh[idx] = cast<f32>(idx);
+            \\    gpu::barrier();
+            \\    var acc: f32 = 0.0;
+            \\    var k: i64 = 0;
+            \\    while k < 16 {
+            \\        acc = acc + sh[ty * 16 + k];
+            \\        k = k + 1;
+            \\    }
+            \\    if idx == 0 {
+            \\        out[0] = acc;
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let spv_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuSpirv);
+        var spv_out = string::new(var r);
+        if spirv::emit_in_region(var r, spv_mod, var spv_out) |_| {
+            testing::fail("spirv emit failed for narrowed shared loop");
+        }
+        let spv_bytes = spv_out.as_bytes();
+        let i32_id = spirv_int_type_id(spv_bytes, 32);
+        let i64_id = spirv_int_type_id(spv_bytes, 64);
+        testing::expect(i32_id != 0);
+        testing::expect(spirv_count_typed_arith(spv_bytes, i32_id) >= 4);
+        testing::expect_equal<i64>(2, spirv_count_typed_arith(spv_bytes, i64_id));
+
+        let pure_shared =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 16, 1)
+            \\export "gpu" fn pure_shared_loop() -> void {
+            \\    var sh = gpu::group_array<[256]f32>();
+            \\    let tx = gpu::local_index_x();
+            \\    let ty = gpu::local_index_y();
+            \\    let idx = ty * 16 + tx;
+            \\    sh[idx] = cast<f32>(idx);
+            \\    gpu::barrier();
+            \\    var acc: f32 = 0.0;
+            \\    var k: i64 = 0;
+            \\    while k < 16 {
+            \\        acc = acc + sh[ty * 16 + k];
+            \\        k = k + 1;
+            \\    }
+            \\    sh[idx] = acc;
+            \\    return;
+            \\}
+            \\
+        ;
+        let pure_mod = try compile_gpu_ir(io::blocking(), var r, pure_shared, stdtarget::Target::GpuSpirv);
+        var pure_out = string::new(var r);
+        if spirv::emit_in_region(var r, pure_mod, var pure_out) |_| {
+            testing::fail("spirv emit failed for pure shared loop");
+        }
+        let pure_bytes = pure_out.as_bytes();
+        let pure_i32 = spirv_int_type_id(pure_bytes, 32);
+        let pure_i64 = spirv_int_type_id(pure_bytes, 64);
+        testing::expect(pure_i32 != 0);
+        testing::expect(spirv_count_typed_arith(pure_bytes, pure_i32) >= 4);
+        testing::expect_equal<i64>(0, spirv_count_typed_arith(pure_bytes, pure_i64));
+
+        let msl_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuMetal);
+        var msl_out = string::new(var r);
+        if msl::emit_in_region(var r, msl_mod, var msl_out) |_| {
+            testing::fail("msl emit failed for narrowed shared loop");
+        }
+        let msl_bytes = msl_out.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(msl_bytes, "int(kz_ids.local_xyz.x)"));
+        testing::expect(gpu_opt_contains_bytes(msl_bytes, "int(kz_ids.local_xyz.y)"));
+    }
+}
+
+test "gpu optimizer eliminates proven vector and matrix checks across inlined helpers while keeping unproven traps" {
+    region r(mem::page_backing()) {
+        let proven_source =
+            \\import std::gpu;
+            \\
+            \\fn read4(buf: []f32, off: i64) -> f32x4 {
+            \\    return gpu::load_f32x4(buf, off);
+            \\}
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn proven_shared_load(var out: []f32) -> void {
+            \\    var sh = gpu::group_array<[64]f32>();
+            \\    let tx = gpu::local_index_x();
+            \\    sh[tx * 4] = cast<f32>(tx);
+            \\    gpu::barrier();
+            \\    let v = read4(sh.as_slice(), tx * 4);
+            \\    if tx == 0 {
+            \\        out[0] = v[0] + v[1] + v[2] + v[3];
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let unproven_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn misaligned_shared_load(var out: []f32) -> void {
+            \\    var sh = gpu::group_array<[64]f32>();
+            \\    let tx = gpu::local_index_x();
+            \\    sh[tx * 4] = cast<f32>(tx);
+            \\    gpu::barrier();
+            \\    let v = gpu::load_f32x4(sh.as_slice(), tx * 4 + 1);
+            \\    if tx == 0 {
+            \\        out[0] = v[0];
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let matrix_source =
+            \\import std::gpu;
+            \\
+            \\fn load_tile(buf: []u16, off: i64) -> gpu::SimdMatrix16x16F16 {
+            \\    return gpu::simd_matrix_16x16_load_f16(buf, off, 32, false);
+            \\}
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn proven_matrix(var out: []f32) -> void {
+            \\    var sh_a = gpu::group_array<[512]u16>();
+            \\    var sh_c = gpu::group_array<[512]f32>();
+            \\    let lane = gpu::local_index();
+            \\    sh_a[lane] = 0;
+            \\    gpu::barrier();
+            \\    let a = load_tile(sh_a.as_slice(), 0);
+            \\    let b = load_tile(sh_a.as_slice(), 16);
+            \\    var acc = gpu::simd_matrix_16x16_zero();
+            \\    acc = gpu::simd_matrix_16x16_mma_f16(acc, a, b);
+            \\    gpu::simd_matrix_16x16_store_f32(acc, var sh_c.as_mut_slice(), 0, 32);
+            \\    if lane == 0 {
+            \\        out[0] = sh_c[0];
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let proven_msl = try compile_gpu_ir(io::blocking(), var r, proven_source, stdtarget::Target::GpuMetal);
+        var proven_text = string::new(var r);
+        if msl::emit_in_region(var r, proven_msl, var proven_text) |_| {
+            testing::fail("msl emit failed for proven shared load");
+        }
+        let unproven_msl = try compile_gpu_ir(io::blocking(), var r, unproven_source, stdtarget::Target::GpuMetal);
+        var unproven_text = string::new(var r);
+        if msl::emit_in_region(var r, unproven_msl, var unproven_text) |_| {
+            testing::fail("msl emit failed for misaligned shared load");
+        }
+        let proven_traps = gpu_opt_count_bytes(proven_text.as_bytes(), "atomic_store_explicit(kz_status");
+        let unproven_traps = gpu_opt_count_bytes(unproven_text.as_bytes(), "atomic_store_explicit(kz_status");
+        testing::expect_equal<i64>(1, proven_traps);
+        testing::expect_equal<i64>(2, unproven_traps);
+
+        let proven_spv = try compile_gpu_ir(io::blocking(), var r, proven_source, stdtarget::Target::GpuSpirv);
+        var proven_spv_out = string::new(var r);
+        if spirv::emit_in_region(var r, proven_spv, var proven_spv_out) |_| {
+            testing::fail("spirv emit failed for proven shared load");
+        }
+        let unproven_spv = try compile_gpu_ir(io::blocking(), var r, unproven_source, stdtarget::Target::GpuSpirv);
+        var unproven_spv_out = string::new(var r);
+        if spirv::emit_in_region(var r, unproven_spv, var unproven_spv_out) |_| {
+            testing::fail("spirv emit failed for misaligned shared load");
+        }
+        let proven_brc = spirv_count_opcode(proven_spv_out.as_bytes(), 250);
+        let unproven_brc = spirv_count_opcode(unproven_spv_out.as_bytes(), 250);
+        testing::expect(proven_brc < unproven_brc);
+
+        let mat_msl = try compile_gpu_ir(io::blocking(), var r, matrix_source, stdtarget::Target::GpuMetal);
+        var mat_text = string::new(var r);
+        if msl::emit_in_region(var r, mat_msl, var mat_text) |_| {
+            testing::fail("msl emit failed for proven matrix");
+        }
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(mat_text.as_bytes(), "atomic_store_explicit(kz_status"));
+    }
+}
+
+test "gpu optimizer lowers vector fma_f32x4 and promotes constant-indexed local arrays via SROA" {
+    region r(mem::page_backing()) {
+        let sroa_source =
+            \\import std::gpu;
+            \\import std::simd;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn fma_sroa_kernel(a: []f32, b: []f32, var out: []f32, n: i64) -> void {
+            \\    let tid = gpu::thread_index();
+            \\    var acc = [8]f32{};
+            \\    var k: i64 = 0;
+            \\    while k < n {
+            \\        let va = gpu::load_f32x4(a, k * 4);
+            \\        let vb = gpu::load_f32x4(b, k * 4);
+            \\        let cur0 = f32x4{ acc[0], acc[1], acc[2], acc[3] };
+            \\        let nxt0 = simd::fma_f32x4(va, vb, cur0);
+            \\        acc[0] = nxt0[0];
+            \\        acc[1] = nxt0[1];
+            \\        acc[2] = nxt0[2];
+            \\        acc[3] = nxt0[3];
+            \\        var j: i64 = 0;
+            \\        while j < 4 {
+            \\            acc[j + 4] = acc[j + 4] + a[k * 4 + j];
+            \\            j = j + 1;
+            \\        }
+            \\        k = k + 1;
+            \\    }
+            \\    if tid == 0 {
+            \\        out[0] = acc[0] + acc[1] + acc[2] + acc[3] + acc[4] + acc[5] + acc[6] + acc[7];
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let dyn_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(16, 1, 1)
+            \\export "gpu" fn dyn_local_array(var out: []f32) -> void {
+            \\    let tx = gpu::local_index_x();
+            \\    var scratch = [8]f32{};
+            \\    scratch[tx & 7] = cast<f32>(tx);
+            \\    out[tx] = scratch[(tx + 1) & 7];
+            \\    return;
+            \\}
+            \\
+        ;
+        let spv_mod = try compile_gpu_ir(io::blocking(), var r, sroa_source, stdtarget::Target::GpuSpirv);
+        var spv_out = string::new(var r);
+        if spirv::emit_in_region(var r, spv_mod, var spv_out) |_| {
+            testing::fail("spirv emit failed for fma_sroa_kernel");
+        }
+        let spv_bytes = spv_out.as_bytes();
+        testing::expect(spirv_has_glsl_ext(spv_bytes, 50));
+        testing::expect_equal<i64>(0, spirv_count_local_vars(spv_bytes));
+
+        let msl_mod = try compile_gpu_ir(io::blocking(), var r, sroa_source, stdtarget::Target::GpuMetal);
+        var msl_out = string::new(var r);
+        if msl::emit_in_region(var r, msl_mod, var msl_out) |_| {
+            testing::fail("msl emit failed for fma_sroa_kernel");
+        }
+        let msl_bytes = msl_out.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(msl_bytes, "metal::fma("));
+        testing::expect(!gpu_opt_contains_bytes(msl_bytes, "[8];"));
+
+        let dyn_spv = try compile_gpu_ir(io::blocking(), var r, dyn_source, stdtarget::Target::GpuSpirv);
+        var dyn_spv_out = string::new(var r);
+        if spirv::emit_in_region(var r, dyn_spv, var dyn_spv_out) |_| {
+            testing::fail("spirv emit failed for dyn_local_array");
+        }
+        testing::expect_equal<i64>(1, spirv_count_local_vars(dyn_spv_out.as_bytes()));
+    }
+}
