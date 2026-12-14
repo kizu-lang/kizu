@@ -313,6 +313,20 @@ def exercise(kizu, root):
     invoke("build", "--target", "spirv", "--emit", "msl", main, error="invalid GPU --emit")
     for target in ("native", "wasm32-browser", "wasm32-wasi"):
         invoke("build", "--target", target, "--opt", "--opt", main, error="duplicate --opt")
+    windows = ("build", "--target", "native", "--triple", "x86_64-w64-windows-gnu", "--emit", "unit-obj",
+               "-o", root / "windows.o")
+    invoke(*windows, "--stack-size", "0", main, error="invalid --stack-size value: 0 (expected a positive byte count)")
+    invoke(*windows, "--stack-size", "8M", main, error="invalid --stack-size value: 8M")
+    invoke(*windows, "--subsystem", "gui", main, error="subsystem `gui` is not one of console, windows")
+    invoke(*windows, "--link-obj", error="missing value after --link-obj")
+    invoke(*windows, "--subsystem", "windows", "--stack-size", "16777216", "--link-obj", root / "app.res", main)
+    linux = ("build", "--target", "native", "--triple", "x86_64-unknown-linux-gnu", "--emit", "unit-obj",
+             "-o", root / "linux.o")
+    invoke(*linux, "--subsystem", "windows", main, error="a PE subsystem needs a Windows target")
+    invoke(*linux, "--stack-size", "4096", main, error="a stack size needs a Windows target")
+    invoke(*linux, "--link-obj", root / "app.res", main, error="needs a Windows target")
+    for output in (root / "windows.o", root / "linux.o"):
+        output.unlink(missing_ok=True)
 
     header = root / "api.h"
     header.write_text("int add(int left, int right);\n", encoding="utf-8")
