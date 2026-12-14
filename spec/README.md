@@ -12,7 +12,8 @@ spec/CoreSafety.lean              Core メモリ安全性: compiler::ownership_m
 spec/ownership_machine.kizu       compiler::ownership_model の全組を読んで表を JSON で出す program
 scripts/machine-lean              その JSON を spec/Tls.lean や spec/CoreSafety.lean の生成の block に書く道具
 spec/tls_client.tla, tls_server.tla  同じ JSON から scripts/machine-tla が作る TLA+ の機械
-spec/tls_*_properties.tla         その機械が守る性質(手書き)
+spec/tls_*_properties.tla         その機械が守る性質(手書き)と、TLC に渡す `.cfg`
+spec/registry.txt                 表の生成・鮮度検査、TLC の検査、Lean の trace の登録(下の「登録」)
 spec/core/                        Kizu v1.0 Core(region・MVS 排他・lexical freeze・制御フロー・linear resource)の素の TLA+ 仕様と 6 mutant の TLC 検査
 spec/ir/                          internal/ir の slot 判定・index check・defer 配置の Quint モデルと、lowerer に当てるプログラムの生成(README.md)
 spec/ownership/                   ownership checker の Quint モデルと、checker に当てるプログラムの生成(README.md)
@@ -60,11 +61,11 @@ trace は checked in なので、example を走らせるのに Lean は要りま
 変えた人だけが作り直します。
 
 ```sh
-just spec-table     # std::tls を読んで spec/Tls.lean の block と TLA+ の機械を作り直し、spec-verify を流す
-just spec-verify    # 到達できる全部の状態で TLA+ の性質を TLC で確かめる(tlc か nix が要る)
-just spec-sync      # spec/sync の futex、RwLock、Condvar のモデルと 4 mutant を TLC で確かめる
-just spec-core      # spec/core/kizu_core_v1.tla の全到達状態と 6 mutant を TLC で確かめる(tlc か nix が要る)
-just spec-trace     # lean --run spec/<Name>.lean > examples/fixtures/<name>_trace.json
+just spec-table        # 登録した表の program を読んで Lean の block と TLA+ の機械を作り直し、spec-verify tls を流す
+just spec-verify       # 登録した TLC の検査を全部流す(tlc か nix が要る)
+just spec-verify tls   # 対象を名指しする(tls、core、http2、http3、quic、sync)
+just spec-sync         # spec-verify sync と同じ。spec-core、spec-http2、spec-http3、spec-quic も同じ形
+just spec-trace        # 登録した trace を lean --run で作り直す
 just spec-ir        # internal/ir モデルの quint test と性質の探索、compiler/tests/mbt の fixture の再生成
 just spec-ownership # ownership モデルの quint test と健全性の探索、compiler/tests/mbt の fixture の再生成
 just spec-unsafecap # unsafe マーカーモデルの quint test、健全性と mutant の探索、compiler/tests/mbt の fixture の再生成
@@ -75,14 +76,49 @@ just spec-cimport   # C header import モデルの quint test、健全性と mut
 (`AGENTS.md`)。
 
 Lean と TLA+ は役割が違います。Lean は上限のない列について証明し、TLC は
-破れた時にそこへ至る手順を反例で出します。`spec-verify` は生成した `.tla` を TLC に直接
+破れた時にそこへ至る手順を反例で出します。`spec-verify` は `.tla` を TLC に直接
 渡して、到達できる全部の状態を調べます。`tlc` は `PATH` のものか nixpkgs の `tlaplus`
 (JDK 同梱)を使い、どちらも無ければ失敗します。Quint を経由しないので npx も Apalache も
 要りません。生成する `.tla` は `TypeOK` を持つ素の TLA+ なので、TLAPS で証明を足せる
 形です。`Connected` に届かない機械は `Connected` についての性質を素通りするので、
-`notConnected` が破れなければ検査は失敗します。`spec-core` も同じ素の TLA+ / TLC 経路で
-`spec/core/kizu_core_v1.tla` の `TypeOK` と 7 つの安全性質を全状態探索し、到達性 witness と
-1 規則ずつ外した 6 つの mutant(`.cfg`)の反例検出まで確かめます。
+`notConnected` が破れなければ検査は失敗します。`spec/core`、`spec/http2`、`spec/http3`、
+`spec/quic`、`spec/sync` も同じ経路で、全到達状態の性質、到達性 witness、1 規則ずつ外した
+mutant(`.cfg`)の反例検出まで確かめます。
+
+## 登録
+
+表から作るもの、TLC の検査、Lean の trace は `spec/registry.txt` の 1 か所に 1 行ずつ
+書きます。1 列目が種類、2 列目が対象の名前で、残りは種類ごとに次のとおりです。
+
+| 種類 | 残りの列 | 意味 |
+| --- | --- | --- |
+| `table` | `kizu run` の引数 | `std::machine` の表を JSON で出す program |
+| `lean` | `.lean` と block 名… | 同じ対象の表から `scripts/machine-lean` が書く block |
+| `tla` | `.tla`… | 同じ対象の表から `scripts/machine-tla` が書く機械 |
+| `holds` | `.tla` と `.cfg` | `.cfg` の性質が全到達状態で成り立つ |
+| `reaches` | `.tla`、`.cfg`、witness | `.cfg` の `INVARIANTS` を witness だけにすると破れる(その状態に届く) |
+| `breaks` | `.tla`、mutant の `.cfg`、性質 | mutant でその invariant か temporal property が破れる |
+| `trace` | `.lean` と出力 | `lean --run` が書く trace |
+
+`scripts/spec-tables.sh`(`just spec-table`、`-check` 付きで `scripts/check-sources.sh`)は
+`table` ごとに program を 1 回走らせ、同じ対象の `lean` と `tla` に流します。表の program が
+無い `lean` / `tla`、何も作らない `table` は登録の誤りとして落ち、表の組の欠け・古い block は
+生成器が落とします。`scripts/spec-verify.sh`(`just spec-verify [対象…]`)は `holds`、
+`reaches`、`breaks` を流し、性質違反、届かない witness、反例の出ない mutant、存在しない
+file、名指しした対象に検査が無いことのどれでも失敗します。
+
+新しい機械を足すときは、表を出す program と性質の `.tla` / `.cfg` を書き、`registry.txt` に
+`table`、`lean` / `tla`、`holds`、`reaches`(、`breaks`、`trace`)の行を足して
+`just spec-table` を流します。鮮度検査は `just selfhost` が `scripts/check-sources.sh` から
+自動で拾います。
+
+```sh
+$ just spec-verify tls
+tls holds tls_client_properties: 1620 states generated, 132 distinct states found, 0 states left on queue.
+tls reaches tls_client_properties notConnected: violated
+tls holds tls_server_properties: 594 states generated, 63 distinct states found, 0 states left on queue.
+tls reaches tls_server_properties notConnected: violated
+```
 
 `lean` は [elan](https://github.com/leanprover/elan) が `spec/lean-toolchain` の版を
 用意します。Mathlib は使いません。

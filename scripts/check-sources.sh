@@ -8,10 +8,11 @@
 #   the tree never disagree about the canonical form. examples/negative is
 #   left out: some of it is wrong on purpose in ways the formatter is not
 #   meant to read;
-# - the generated blocks of spec/Tls.lean and the generated Quint modules are
-#   what std::tls does now, and the generators pass their own tests. Neither
-#   Lean nor Quint is needed: a change the proofs would have to answer for
-#   shows as a stale block, and `just spec-table` brings it up to date.
+# - every block and module spec/registry.txt generates from a table program
+#   (spec/Tls.lean, spec/CoreSafety.lean and the TLS TLA+ machines) is what
+#   that program prints now, and the generators pass their own tests. Neither
+#   Lean nor TLC is needed: a change the proofs would have to answer for shows
+#   as a stale block, and `just spec-table` brings it up to date.
 #
 # scripts/bootstrap.sh runs it with stage1, from the repository root.
 set -eu
@@ -70,13 +71,7 @@ fi
 echo "fmt: ok"
 scripts/check-lint.sh "$kizu"
 
-tables="$(mktemp)"
-"$kizu" run spec/tls_machine.kizu > "$tables"
-"$kizu" run scripts/machine-lean/main.kizu -- -check spec/Tls.lean client server < "$tables"
-"$kizu" run scripts/machine-tla/main.kizu -- -check spec/tls_client.tla spec/tls_server.tla < "$tables"
-ownership_tables="$(mktemp)"
-"$kizu" run --package compiler spec/ownership_machine.kizu > "$ownership_tables"
-"$kizu" run scripts/machine-lean/main.kizu -- -check spec/CoreSafety.lean borrow resource region < "$ownership_tables"
+scripts/spec-tables.sh "$kizu" -check
 "$kizu" test scripts/machine-lean/main.kizu
 "$kizu" test scripts/machine-tla/main.kizu
 echo "spec tables: ok"
