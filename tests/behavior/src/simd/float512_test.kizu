@@ -273,4 +273,139 @@ test "f32x16 quantized i8x16 conversion and load_i8x16_as_f32x16" {
     testing::expect_equal<f32>(-128.0, v1_reg[0]);
     testing::expect_equal<f32>(127.0, v1_reg[1]);
     testing::expect_equal<f32>(simd::reduce_add_f32x16(v1), simd::reduce_add_f32x16(v1_reg));
+
+    var raw = [68]u8{};
+    for 0..68 |i| {
+        raw[i] = cast<u8>((i * 19 + 120) & 255);
+    }
+    let u0 = simd::load_i8x16_from_u8_as_f32x16(raw.as_bytes(), 2);
+    let u1 = simd::load_i8x16_from_u8_as_f32x16(raw.as_bytes(), 18);
+    let u8_lo = simd::load_i8x8_from_u8_as_f32x8(raw.as_bytes(), 2);
+    let u8_hi = simd::load_i8x8_from_u8_as_f32x8(raw.as_bytes(), 10);
+    var ref_sum16: f32 = 0.0;
+    for 0..16 |i| {
+        let s = cast<i8>(raw[2 + i]);
+        ref_sum16 = ref_sum16 + cast<f32>(s);
+    }
+    testing::expect_equal<f32>(ref_sum16, simd::reduce_add_f32x16(u0));
+    testing::expect_equal<f32>(ref_sum16, simd::reduce_add_f32x8(u8_lo) + simd::reduce_add_f32x8(u8_hi));
+    let reg_u1 = simd::i8x16_to_f32x16(simd::load_i8x16_from_u8(raw.as_bytes(), 18));
+    testing::expect_equal<f32>(simd::reduce_add_f32x16(reg_u1), simd::reduce_add_f32x16(u1));
+}
+
+fn q8_u8_versioned_branch_dot(w: []u8, x: []f32) -> f32 {
+    let nw = mem::len(w);
+    let nx = mem::count<f32>(x);
+    var acc = simd::splat_f32x16(0.0);
+    var boff: i64 = 0;
+    var xoff: i64 = 0;
+    while boff + 34 <= nw and xoff + 32 <= nx {
+        let q0_off = boff + 2;
+        let q1_off = boff + 18;
+        let b0 = cast<i8>(w[boff]);
+        let b1 = cast<i8>(w[boff + 1]);
+        var scale: f32 = 1.0;
+        if b0 == 0 and b1 == 0 {
+            scale = 0.5;
+        } else {
+            scale = cast<f32>(b0) * 0.25 + cast<f32>(b1) * 0.125;
+        }
+        let sv = simd::splat_f32x16(scale);
+        let q0 = simd::load_i8x16_from_u8_as_f32x16(w, q0_off);
+        let q1 = simd::load_i8x16_from_u8_as_f32x16(w, q1_off);
+        let x0 = simd::load_f32x16(x, xoff);
+        let x1 = simd::load_f32x16(x, xoff + 16);
+        acc = simd::fma_f32x16(q0 * sv, x0, acc);
+        acc = simd::fma_f32x16(q1 * sv, x1, acc);
+        boff = boff + 34;
+        xoff = xoff + 32;
+    }
+    return simd::reduce_add_f32x16(acc);
+}
+
+fn evex_bcast_fma_512_both_orders(a32: []f32, b32: []f32, var c32: []f32, a64: []f64, b64: []f64, var c64: []f64, k: i64) -> void {
+    var s0 = simd::load_f32x16(c32, 0);
+    var s1 = simd::load_f32x16(c32, 16);
+    var d0 = simd::load_f64x8(c64, 0);
+    var d1 = simd::load_f64x8(c64, 8);
+    var p: i64 = 0;
+    while p < k {
+        let bv32 = simd::load_f32x16(b32, p * 16);
+        s0 = simd::fma_f32x16(simd::broadcast_load_f32x16(a32, p * 2), bv32, s0);
+        s1 = simd::fma_f32x16(bv32, simd::broadcast_load_f32x16(a32, p * 2 + 1), s1);
+        let bv64 = simd::load_f64x8(b64, p * 8);
+        d0 = simd::fma_f64x8(simd::broadcast_load_f64x8(a64, p * 2), bv64, d0);
+        d1 = simd::fma_f64x8(bv64, simd::broadcast_load_f64x8(a64, p * 2 + 1), d1);
+        p = p + 1;
+    }
+    simd::store_f32x16(var c32, 0, s0);
+    simd::store_f32x16(var c32, 16, s1);
+    simd::store_f64x8(var c64, 0, d0);
+    simd::store_f64x8(var c64, 8, d1);
+}
+
+test "versioned u8 widening loop with dominating offsets and evex broadcast fma match scalar reference" {
+    var w = [102]u8{};
+    var x = [96]f32{};
+    for 0..102 |i| {
+        w[i] = cast<u8>((i * 29 + 131) & 255);
+    }
+    w[0] = 0;
+    w[1] = 0;
+    for 0..96 |i| {
+        x[i] = cast<f32>((i % 7) - 3) * 0.5;
+    }
+    let got_q = q8_u8_versioned_branch_dot(w.as_bytes(), x.as_slice());
+    var want_q: f32 = 0.0;
+    for 0..3 |blk| {
+        let boff = blk * 34;
+        let xoff = blk * 32;
+        let b0 = cast<i8>(w[boff]);
+        let b1 = cast<i8>(w[boff + 1]);
+        let scale: f32 = if b0 == 0 and b1 == 0 {
+            0.5
+        } else {
+            cast<f32>(b0) * 0.25 + cast<f32>(b1) * 0.125
+        };
+        for 0..32 |j| {
+            want_q = want_q + (cast<f32>(cast<i8>(w[boff + 2 + j])) * scale) * x[xoff + j];
+        }
+    }
+    testing::expect_equal<f32>(want_q, got_q);
+
+    var a32 = [8]f32{ 1.5, -2.0, 0.5, 3.0, -1.25, 2.5, 4.0, -0.5 };
+    var b32 = [64]f32{};
+    var c32 = [32]f32{};
+    var a64 = [8]f64{ 1.5, -2.0, 0.5, 3.0, -1.25, 2.5, 4.0, -0.5 };
+    var b64 = [32]f64{};
+    var c64 = [16]f64{};
+    for 0..64 |i| { b32[i] = cast<f32>((i % 9) - 4); }
+    for 0..32 |i| { c32[i] = cast<f32>(i) * 0.25; }
+    for 0..32 |i| { b64[i] = cast<f64>((i % 7) - 3); }
+    for 0..16 |i| { c64[i] = cast<f64>(i) * 0.5; }
+    var ref32 = [32]f32{};
+    var ref64 = [16]f64{};
+    for 0..32 |i| { ref32[i] = c32[i]; }
+    for 0..16 |i| { ref64[i] = c64[i]; }
+    for 0..4 |p| {
+        for 0..16 |j| {
+            ref32[j] = simd::fma_f32(a32[p * 2], b32[p * 16 + j], ref32[j]);
+            ref32[16 + j] = simd::fma_f32(b32[p * 16 + j], a32[p * 2 + 1], ref32[16 + j]);
+        }
+        for 0..8 |j| {
+            ref64[j] = simd::fma_f64(a64[p * 2], b64[p * 8 + j], ref64[j]);
+            ref64[8 + j] = simd::fma_f64(b64[p * 8 + j], a64[p * 2 + 1], ref64[8 + j]);
+        }
+    }
+    evex_bcast_fma_512_both_orders(
+        a32.as_slice(), b32.as_slice(), var c32.as_mut_slice(),
+        a64.as_slice(), b64.as_slice(), var c64.as_mut_slice(),
+        4
+    );
+    for 0..32 |i| {
+        testing::expect_equal<f32>(ref32[i], c32[i]);
+    }
+    for 0..16 |i| {
+        testing::expect_equal<f64>(ref64[i], c64[i]);
+    }
 }
