@@ -1,0 +1,138 @@
+import std::json;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn nested(allocator: Allocator, depth: i64) -> mem::Error!string::String {
+    var out = string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    for 0..depth |_| {
+        try out.append_byte_alloc(allocator, '[');
+    }
+    for 0..depth |_| {
+        try out.append_byte_alloc(allocator, ']');
+    }
+    return move out;
+}
+
+fn expect_decode_error(bytes: []u8, limits: json::DecodeLimits, want: json::Error) -> void {
+    let allocator = mem::page_allocator();
+    if json::decode_with_limits_alloc<json::Value>(allocator, bytes, limits) |value| {
+        value.deinit(allocator);
+        testing::fail("the document was accepted");
+    } else |err| {
+        testing::expect(err == want);
+    }
+    return;
+}
+
+test "a document nested ten thousand deep is DepthExceeded, not a stack overflow" {
+    let allocator = mem::page_allocator();
+    let deep = try nested(allocator, 10000);
+    defer deep.deinit(allocator);
+    let bytes = deep.as_bytes();
+    if json::decode_alloc<json::Value>(allocator, bytes) |value| {
+        value.deinit(allocator);
+        testing::fail("ten thousand levels were accepted");
+    } else |err| {
+        testing::expect(err == json::Error::DepthExceeded);
+    }
+    expect_decode_error(bytes, json::default_decode_limits(), json::Error::DepthExceeded);
+    region r(mem::page_backing()) {
+        if json::decode<json::Value>(var r, bytes) |_| {
+            testing::fail("ten thousand levels were accepted into a region");
+        } else |err| {
+            testing::expect(err == json::Error::DepthExceeded);
+        }
+    }
+    let at_limit = try nested(allocator, 128);
+    defer at_limit.deinit(allocator);
+    let value = try json::decode_alloc<json::Value>(allocator, at_limit.as_bytes());
+    value.deinit(allocator);
+}
+
+test "DecodeLimits tightens the depth and caps the length" {
+    let allocator = mem::page_allocator();
+    var limits = json::default_decode_limits();
+    limits.max_depth = 2;
+    let shallow = try json::decode_with_limits_alloc<json::Value>(allocator, "[[1, 2], {\"a\": 3}]", limits);
+    shallow.deinit(allocator);
+    expect_decode_error("[[[1]]]", limits, json::Error::DepthExceeded);
+    expect_decode_error("{\"a\": {\"b\": {\"c\": 1}}}", limits, json::Error::DepthExceeded);
+    limits.max_bytes = mem::Limit::Bytes(5);
+    let small = try json::decode_with_limits_alloc<json::Value>(allocator, "[1,2]", limits);
+    small.deinit(allocator);
+    expect_decode_error("[1, 2]", limits, json::Error::TooLarge);
+    expect_decode_error("[1,", limits, json::Error::UnexpectedToken);
+    region r(mem::page_backing()) {
+        if json::decode_with_limits<json::Value>(var r, "[1, 2]", limits) |_| {
+            testing::fail("a document past max_bytes was accepted into a region");
+        } else |err| {
+            testing::expect(err == json::Error::TooLarge);
+        }
+        let number = try json::decode_with_limits<i64>(var r, "12345", limits);
+        testing::expect_equal<i64>(12345, number);
+    }
+}
+
+fn source() -> []u8 {
+    return "{\"name\":\"ada\\u0021\",\"scores\":[1,2.50,-3e2],\"empty\":{},\"none\":[],\"nested\":{\"flag\":true,\"nothing\":null}}";
+}
+
+fn indented() -> []u8 {
+    return
+        \\{
+        \\  "name": "ada\u0021",
+        \\  "scores": [
+        \\    1,
+        \\    2.50,
+        \\    -3e2
+        \\  ],
+        \\  "empty": {},
+        \\  "none": [],
+        \\  "nested": {
+        \\    "flag": true,
+        \\    "nothing": null
+        \\  }
+        \\}
+    ;
+}
+
+test "pretty indents a document and keeps every token as it was spelled" {
+    let allocator = mem::page_allocator();
+    var out = string::new_alloc(allocator);
+    defer out.deinit(allocator);
+    try json::pretty_alloc(allocator, source(), 2, var out);
+    testing::expect_equal<[]u8>(indented(), out.as_bytes());
+
+    var compact = string::new_alloc(allocator);
+    defer compact.deinit(allocator);
+    try json::pretty_alloc(allocator, out.as_bytes(), 0, var compact);
+    testing::expect_equal<[]u8>(source(), compact.as_bytes());
+
+    let from_pretty = try json::decode_alloc<json::Value>(allocator, out.as_bytes());
+    defer from_pretty.deinit(allocator);
+    var encoded = string::new_alloc(allocator);
+    defer encoded.deinit(allocator);
+    try json::encode_alloc<json::Value>(allocator, from_pretty, var encoded);
+    let reparsed = try json::decode_alloc<json::Value>(allocator, encoded.as_bytes());
+    reparsed.deinit(allocator);
+
+    region r(mem::page_backing()) {
+        let scalar = try json::pretty(var r, "  \"just a string\"  ", 4);
+        testing::expect_equal<[]u8>("\"just a string\"", scalar.as_bytes());
+        if json::pretty(var r, "{\"a\": \"\\q\"}", 2) |_| {
+            testing::fail("an invalid escape was copied");
+        } else |err| {
+            testing::expect(err == json::Error::InvalidEscape);
+        }
+    }
+    var untouched = string::new_alloc(allocator);
+    defer untouched.deinit(allocator);
+    if json::pretty_alloc(allocator, "[1, 2", 2, var untouched) {
+        testing::fail("a cut document was rewritten");
+    } else |err| {
+        testing::expect(err == json::Error::UnexpectedToken);
+    }
+    testing::expect_equal<i64>(0, untouched.len());
+}
