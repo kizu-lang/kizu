@@ -365,18 +365,18 @@ fn chain_features(base: usize, matrix: bool) -> void {
 
 fn device_rank(kind: u32) -> i64 {
     if kind == 2 {
-        return 5;
+        return rank_discrete;
     }
     if kind == 1 {
-        return 4;
+        return rank_integrated;
     }
     if kind == 3 {
-        return 3;
+        return rank_virtual;
     }
     if kind == 4 {
-        return 2;
+        return rank_cpu;
     }
-    return 1;
+    return rank_other;
 }
 
 fn component_of(opcode: u32, width: u32, signed: u32) -> i64 {
@@ -411,9 +411,9 @@ fn component_of(opcode: u32, width: u32, signed: u32) -> i64 {
     return -1;
 }
 
-pub fn open_vulkan(allocator: Allocator) -> std::gpu::Error!Vulkan {
+pub fn open_vulkan(allocator: Allocator, index: i64) -> std::gpu::Error!Vulkan {
     var vulkan = closed_vulkan();
-    if vulkan.start(allocator) {
+    if vulkan.start(allocator, index) {
         return vulkan;
     } else |failed| {
         vulkan.close();
@@ -421,7 +421,35 @@ pub fn open_vulkan(allocator: Allocator) -> std::gpu::Error!Vulkan {
     }
 }
 
-fn (var self: Vulkan) start(allocator: Allocator) -> std::gpu::Error!void {
+pub fn list_vulkan(var r: mem::Region, var out: array::Array<std::gpu::DeviceInfo>) -> std::gpu::Error!void {
+    var vulkan = closed_vulkan();
+    defer vulkan.close();
+    if vulkan.load_instance() {} else |failed| {
+        if failed == std::gpu::Error::OutOfMemory {
+            return failed;
+        }
+        return;
+    }
+    let found = vulkan.candidates() orelse return;
+    var index: i64 = 0;
+    while found.ranked(index) |slot| {
+        var property_words = [128]u64{};
+        var property_view = property_words.as_mut_slice();
+        let properties = address_of(var property_view);
+        put32(properties, 0, 1000059001);
+        call2_void(vulkan.calls.get_properties, found.handles[slot], properties);
+        let info = std::gpu::DeviceInfo {
+            index: index,
+            kind: device_kind(found.ranks[slot]),
+            name: c_string(var r, properties + 36, 256),
+        };
+        out.push(var r, move info);
+        index = index + 1;
+    }
+    return;
+}
+
+fn (var self: Vulkan) load_instance() -> std::gpu::Error!void {
     self.library = load_vulkan_library();
     if self.library == 0 {
         return std::gpu::Error::NoDevice;
@@ -430,8 +458,12 @@ fn (var self: Vulkan) start(allocator: Allocator) -> std::gpu::Error!void {
     if self.calls.get_instance_proc == 0 {
         return std::gpu::Error::NoDevice;
     }
-    try self.create_instance();
-    try self.choose_physical_device(allocator);
+    return self.create_instance();
+}
+
+fn (var self: Vulkan) start(allocator: Allocator, index: i64) -> std::gpu::Error!void {
+    try self.load_instance();
+    try self.choose_physical_device(allocator, index);
     try self.create_device();
     try self.create_queue_objects();
     self.status = try self.make_buffer(4, usage_storage | usage_device_address, self.shared_types, self.visible_types);
@@ -576,7 +608,7 @@ fn (self: Vulkan) rank(physical: usize) -> i64 {
     return 0;
 }
 
-fn (var self: Vulkan) choose_physical_device(allocator: Allocator) -> std::gpu::Error!void {
+fn (self: Vulkan) candidates() -> ?Candidates {
     var count_words = [1]u64{};
     var count_view = count_words.as_mut_slice();
     let count = address_of(var count_view);
@@ -586,20 +618,23 @@ fn (var self: Vulkan) choose_physical_device(allocator: Allocator) -> std::gpu::
     put32(count, 0, 16);
     let result = call3(self.calls.enumerate_physical_devices, self.instance, count, handles);
     if result != result_success and result != result_incomplete {
-        return std::gpu::Error::NoDevice;
+        return null;
     }
-    var best: i64 = 0;
+    var found = no_candidates();
     for 0..cast<i64>(get32(count, 0)) |index| {
         let physical = get_address(handles, index * 8);
         let rank = self.rank(physical);
-        if rank > best {
-            best = rank;
-            self.physical = physical;
+        if rank > 0 {
+            let _ = found.add(physical, rank);
         }
     }
-    if self.physical == 0 {
-        return std::gpu::Error::NoDevice;
-    }
+    return found;
+}
+
+fn (var self: Vulkan) choose_physical_device(allocator: Allocator, index: i64) -> std::gpu::Error!void {
+    let found = self.candidates() orelse return std::gpu::Error::NoDevice;
+    let slot = found.ranked(index) orelse return std::gpu::Error::NoDevice;
+    self.physical = found.handles[slot];
     self.family = self.compute_family(self.physical) orelse return std::gpu::Error::NoDevice;
     self.matrix_extension = self.calls.get_matrix_properties != 0 and
         self.has_extension(allocator, self.physical, "VK_KHR_cooperative_matrix");

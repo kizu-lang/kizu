@@ -55,6 +55,22 @@ pub fn groups_1d(total_threads: i64, group_size: i64) -> Grid {
     return Grid { x: (total_threads - 1) / group_size + 1, y: 1, z: 1 };
 }
 
+/// How a compute device is attached, in the order `open` prefers it.
+pub enum DeviceKind {
+    Discrete,
+    Integrated,
+    Virtual,
+    Cpu,
+    Other,
+}
+
+/// One compute device `open_device(io, allocator, index)` can open.
+pub struct DeviceInfo {
+    pub index: i64,
+    pub kind: DeviceKind,
+    pub name: string::String,
+}
+
 /// An open GPU compute device and queue. Consume with `deinit(allocator)`.
 /// Native handles closed while a `CommandEncoder` is open are retired here and
 /// released once that encoder is submitted or cancelled; a handle the retired
@@ -101,17 +117,32 @@ pub resource struct CommandEncoder {
     param_count: i64,
     arguments: std::gpu::internal::Arguments,
     mutable: [32]u8,
+    ends: [32]i64,
     dispatches: i64,
 }
 
-/// Opens the default GPU compute device. macOS opens the system Metal device;
-/// Linux and Windows load the Vulkan loader (`libvulkan.so.1`, `vulkan-1.dll`)
-/// and pick a Vulkan 1.3 device with a compute queue, preferring a discrete
-/// GPU, then an integrated one, then a virtual one, then a CPU implementation.
-/// No loader, no driver, or no such device is `Error::NoDevice`.
+/// Lists the compute devices `open_device` accepts, into Region `r`, best first:
+/// discrete GPUs, then integrated ones, then virtual ones, then CPU implementations.
+/// `index` counts from 0 in that order, and index 0 is the device `open` picks.
+/// macOS lists its Metal devices; Linux and Windows list Vulkan 1.3 devices with a
+/// compute queue, 64-bit integers, and buffer device addresses. No loader, no driver,
+/// or no such device is an empty list.
+pub fn list_devices(_io: Io, var r: mem::Region) -> Error!array::Array<DeviceInfo> {
+    var out = array::new<DeviceInfo>(var r);
+    try std::gpu::internal::list_devices(var r, var out);
+    return move out;
+}
+
+/// Opens the first device `list_devices` reports. Without one it is `Error::NoDevice`.
 /// `Io` authorizes OS driver access; `allocator` backs host-side tables.
-pub fn open(_io: Io, allocator: Allocator) -> Error!Device {
-    let driver = try std::gpu::internal::open_driver(allocator);
+pub fn open(io: Io, allocator: Allocator) -> Error!Device {
+    return open_device(io, allocator, 0);
+}
+
+/// Opens the device at `index` in the `list_devices` order. An index outside
+/// that list is `Error::NoDevice`.
+pub fn open_device(_io: Io, allocator: Allocator, index: i64) -> Error!Device {
+    let driver = try std::gpu::internal::open_driver(allocator, index);
     return Device {
         driver: driver,
         allocator: allocator,
@@ -314,6 +345,7 @@ pub fn (var self: Device) begin_commands(_io: Io) -> Error!CommandEncoder {
         param_count: 0,
         arguments: std::gpu::internal::no_arguments(),
         mutable: [32]u8{},
+        ends: [32]i64{},
         dispatches: 0,
     };
 }
@@ -345,21 +377,41 @@ fn (self: CommandEncoder) expect_param(kind: u8) -> Error!void {
     return;
 }
 
-fn (self: CommandEncoder) aliases(object: usize, writable: bool) -> bool {
+fn (self: CommandEncoder) aliases(object: usize, start: i64, end: i64, writable: bool) -> bool {
     for 0..self.arguments.count |slot| {
         if std::gpu::internal::is_view(self.arguments.kinds[slot]) and self.arguments.objects[slot] == object and
-            (writable or self.mutable[slot] != 0) {
+            (writable or self.mutable[slot] != 0) and self.arguments.offsets[slot] < end and start < self.ends[slot] {
             return true;
         }
     }
     return false;
 }
 
-fn (var self: CommandEncoder) bind_view(memory: std::gpu::internal::Memory, length: i64, writable: bool) -> void {
+fn (var self: CommandEncoder) bind_view(
+    memory: std::gpu::internal::Memory,
+    length: i64,
+    size: i64,
+    offset: i64,
+    count: i64,
+    writable: bool
+) -> Error!void {
+    if offset < 0 or count < 0 or offset > length or count > length - offset {
+        return Error::LengthMismatch;
+    }
+    var start = offset * size;
+    if count == 0 {
+        start = 0;
+    }
+    let end = start + count * size;
+    if self.aliases(memory.object, start, end, writable) {
+        return Error::AliasedMutableBuffer;
+    }
     let slot = self.arguments.count;
     self.arguments.objects[slot] = memory.object;
-    self.arguments.words[slot] = memory.address;
-    self.arguments.lengths[self.arguments.views] = length;
+    self.arguments.words[slot] = memory.address + cast<u64>(start);
+    self.arguments.offsets[slot] = start;
+    self.arguments.lengths[self.arguments.views] = count;
+    self.ends[slot] = end;
     self.mutable[slot] = 0;
     if writable {
         self.mutable[slot] = 1;
@@ -369,26 +421,37 @@ fn (var self: CommandEncoder) bind_view(memory: std::gpu::internal::Memory, leng
     return;
 }
 
-/// Binds a read-only slice parameter (`[]T`) at the current parameter slot.
+/// Binds a read-only slice parameter (`[]T`) to the whole buffer at the current parameter slot.
 /// A buffer already bound as mutable in this dispatch is `Error::AliasedMutableBuffer`.
 pub fn (var self: CommandEncoder) arg_view<T>(buffer: Buffer<T>) -> Error!void {
-    try self.expect_param(std::gpu::internal::slice_kind(element_code<T>()));
-    if self.aliases(buffer.memory.object, false) {
-        return Error::AliasedMutableBuffer;
-    }
-    self.bind_view(buffer.memory, buffer.length, false);
-    return;
+    return self.arg_slice<T>(buffer, 0, buffer.length);
 }
 
-/// Binds a mutable slice parameter (`var []T`) at the current parameter slot.
+/// Binds a mutable slice parameter (`var []T`) to the whole buffer at the current parameter slot.
 /// A buffer already bound in this dispatch is `Error::AliasedMutableBuffer`.
 pub fn (var self: CommandEncoder) arg_view_mut<T>(var buffer: Buffer<T>) -> Error!void {
+    let count = buffer.length;
+    return self.arg_slice_mut<T>(var buffer, 0, count);
+}
+
+/// Binds a read-only slice parameter (`[]T`) to `buffer[offset .. offset + count]`
+/// at the current parameter slot; the kernel sees `count` elements starting at index 0.
+/// A range outside the buffer is `Error::LengthMismatch`, and a range overlapping one
+/// already bound as mutable in this dispatch is `Error::AliasedMutableBuffer`. The slice
+/// starts `offset * mem::size_of<T>()` bytes into the buffer, so a `gpu::load_*` of a
+/// wider word through it needs that byte address aligned to the word.
+pub fn (var self: CommandEncoder) arg_slice<T>(buffer: Buffer<T>, offset: i64, count: i64) -> Error!void {
+    try self.expect_param(std::gpu::internal::slice_kind(element_code<T>()));
+    return self.bind_view(buffer.memory, buffer.length, cast<i64>(mem::size_of<T>()), offset, count, false);
+}
+
+/// Binds a mutable slice parameter (`var []T`) to `buffer[offset .. offset + count]`
+/// at the current parameter slot. Disjoint ranges of one buffer may each be bound
+/// mutable in the same dispatch; a range overlapping any range of the buffer already
+/// bound is `Error::AliasedMutableBuffer`, and a range outside it is `Error::LengthMismatch`.
+pub fn (var self: CommandEncoder) arg_slice_mut<T>(var buffer: Buffer<T>, offset: i64, count: i64) -> Error!void {
     try self.expect_param(std::gpu::internal::mut_slice_kind(element_code<T>()));
-    if self.aliases(buffer.memory.object, true) {
-        return Error::AliasedMutableBuffer;
-    }
-    self.bind_view(buffer.memory, buffer.length, true);
-    return;
+    return self.bind_view(buffer.memory, buffer.length, cast<i64>(mem::size_of<T>()), offset, count, true);
 }
 
 /// Binds a scalar value parameter (`i8..i64`, `u8..u64`, `f32`) at the current parameter slot.

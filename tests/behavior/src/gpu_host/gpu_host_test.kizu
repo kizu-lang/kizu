@@ -40,19 +40,16 @@ fn foreign_target() -> []u8 {
     return "metal";
 }
 
-fn compile_fixture(var r: mem::Region, fixture: []u8, target: []u8) -> string::String {
+fn build_module(var r: mem::Region, source: []u8, name: []u8, target: []u8) -> string::String {
     let stdio = io::blocking();
     let kizu = process::env("KIZU") orelse "";
     let tmp = process::env("TMPDIR") orelse "";
     testing::expect(mem::len(kizu) > 0 and mem::len(tmp) > 0);
     var output = string::from_bytes(var r, tmp);
     output.append_bytes(var r, "/gpu_host_");
-    output.append_bytes(var r, fixture);
+    output.append_bytes(var r, name);
     output.append_bytes(var r, ".");
     output.append_bytes(var r, target);
-    var source = string::from_bytes(var r, "tests/behavior/fixtures/gpu/");
-    source.append_bytes(var r, fixture);
-    source.append_bytes(var r, ".kizu");
     var argv = array::new<string::String>(var r);
     push_arg(var r, var argv, kizu);
     push_arg(var r, var argv, "build");
@@ -60,13 +57,21 @@ fn compile_fixture(var r: mem::Region, fixture: []u8, target: []u8) -> string::S
     push_arg(var r, var argv, target);
     push_arg(var r, var argv, "-o");
     push_arg(var r, var argv, output.as_bytes());
-    push_arg(var r, var argv, source.as_bytes());
+    push_arg(var r, var argv, source);
     if process::run(stdio, var r, argv) |result| {
         testing::expect_equal<i64>(0, result.status);
     } else |_| {
         testing::fail("the compiler under test did not run");
     }
-    if fs::read_file(stdio, var r, output.as_bytes(), mem::Limit::Bytes(1048576)) |kernels| {
+    return move output;
+}
+
+fn compile_fixture(var r: mem::Region, fixture: []u8, target: []u8) -> string::String {
+    var source = string::from_bytes(var r, "tests/behavior/fixtures/gpu/");
+    source.append_bytes(var r, fixture);
+    source.append_bytes(var r, ".kizu");
+    let output = build_module(var r, source.as_bytes(), fixture, target);
+    if fs::read_file(io::blocking(), var r, output.as_bytes(), mem::Limit::Bytes(1048576)) |kernels| {
         return move kernels;
     } else |_| {
         testing::fail("the compiled kernels could not be read");
@@ -602,5 +607,303 @@ test "gpu keeps handles closed during an open encoder alive and cancels cleanly"
         }
         var again = try device.begin_commands(stdio);
         again.cancel(var device);
+    }
+}
+
+fn kind_rank(kind: gpu::DeviceKind) -> i64 {
+    if kind == gpu::DeviceKind::Discrete {
+        return 5;
+    }
+    if kind == gpu::DeviceKind::Integrated {
+        return 4;
+    }
+    if kind == gpu::DeviceKind::Virtual {
+        return 3;
+    }
+    if kind == gpu::DeviceKind::Cpu {
+        return 2;
+    }
+    return 1;
+}
+
+fn expect_no_device(stdio: Io, allocator: Allocator, index: i64) -> void {
+    if gpu::open_device(stdio, allocator, index) |device| {
+        device.deinit(allocator);
+        testing::fail("expected Error::NoDevice");
+    } else |failed| {
+        testing::expect(failed == gpu::Error::NoDevice);
+    }
+    return;
+}
+
+// Every listed device opens and runs a kernel; on a host with two GPUs this
+// is the test that drives the second one.
+test "gpu::list_devices lists, best first, the devices open_device opens" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    let present = device_present(stdio, allocator);
+    region r(mem::page_backing()) {
+        let devices = try gpu::list_devices(stdio, var r);
+        expect_no_device(stdio, allocator, -1);
+        expect_no_device(stdio, allocator, devices.len());
+        expect_no_device(stdio, allocator, 999);
+        if !present {
+            testing::expect_equal<i64>(0, devices.len());
+            return;
+        }
+        testing::expect(devices.len() >= 1);
+        let kernels = compile_kernels(var r);
+        var previous: i64 = 5;
+        var at: i64 = 0;
+        while devices.at(at) |info| {
+            testing::expect_equal<i64>(at, info.index);
+            testing::expect(info.name.len() > 0);
+            testing::expect(kind_rank(info.kind) <= previous);
+            previous = kind_rank(info.kind);
+            var device = try gpu::open_device(stdio, allocator, info.index);
+            defer device.deinit(allocator);
+            var library = try device.create_library(stdio, var r, kernels.as_bytes());
+            defer library.close(var device);
+            var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
+            defer add.close(var device);
+            var total = [256]f32{};
+            var part = [256]f32{};
+            for 0..256 |index| {
+                total[index] = cast<f32>(index + at);
+                part[index] = cast<f32>(index % 9);
+            }
+            var d_total = try device.create_buffer<f32>(stdio, 256);
+            defer d_total.close(var device);
+            var d_part = try device.create_buffer<f32>(stdio, 256);
+            defer d_part.close(var device);
+            try device.write_buffer<f32>(stdio, var d_total, 0, total.as_slice());
+            try device.write_buffer<f32>(stdio, var d_part, 0, part.as_slice());
+            {
+                var enc = try device.begin_commands(stdio);
+                errdefer enc.cancel(var device);
+                try enc.bind_pipeline(add);
+                try enc.arg_view_mut<f32>(var d_total);
+                try enc.arg_view<f32>(d_part);
+                try enc.arg_val<f32>(-1.5);
+                try enc.dispatch(gpu::groups_1d(256, 64));
+                try enc.submit_and_wait(var device, stdio);
+            }
+            var result = [256]f32{};
+            try device.read_buffer<f32>(stdio, d_total, 0, var result.as_mut_slice());
+            for 0..256 |index| {
+                testing::expect(result[index] == total[index] + part[index] * -1.5);
+            }
+            at = at + 1;
+        }
+    }
+}
+
+test "gpu arg_slice binds disjoint ranges of one buffer and checks each range" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let kernels = compile_kernels(var r);
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        var library = try device.create_library(stdio, var r, kernels.as_bytes());
+        defer library.close(var device);
+        var scale = try device.create_pipeline(stdio, var r, library, "scale_into");
+        defer scale.close(var device);
+        var pair = try device.create_pipeline(stdio, var r, library, "bump_pair");
+        defer pair.close(var device);
+        var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
+        defer add.close(var device);
+        var fill = try device.create_pipeline(stdio, var r, library, "fill_index");
+        defer fill.close(var device);
+
+        var host = [256]f32{};
+        for 0..256 |index| {
+            host[index] = cast<f32>(index);
+        }
+        var packed = try device.create_buffer<f32>(stdio, 256);
+        defer packed.close(var device);
+        try device.write_buffer<f32>(stdio, var packed, 0, host.as_slice());
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(scale);
+            try enc.arg_slice<f32>(packed, 0, 64);
+            try enc.arg_slice_mut<f32>(var packed, 64, 64);
+            try enc.arg_val<f32>(3.0);
+            try enc.dispatch(gpu::groups_1d(64, 64));
+            try enc.bind_pipeline(pair);
+            try enc.arg_slice_mut<f32>(var packed, 192, 64);
+            try enc.arg_slice_mut<f32>(var packed, 128, 64);
+            try enc.dispatch(gpu::groups_1d(64, 64));
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var result = [256]f32{};
+        try device.read_buffer<f32>(stdio, packed, 0, var result.as_mut_slice());
+        for 0..64 |index| {
+            testing::expect(result[index] == host[index]);
+            testing::expect(result[64 + index] == host[index] * 3.0);
+            testing::expect(result[128 + index] == host[128 + index] + 2.0);
+            testing::expect(result[192 + index] == host[192 + index] + 1.0);
+        }
+
+        var other = try device.create_buffer<f32>(stdio, 256);
+        defer other.close(var device);
+        var ints = try device.create_buffer<i32>(stdio, 64);
+        defer ints.close(var device);
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(scale);
+        try enc.arg_slice<f32>(packed, 0, 64);
+        expect_failure(enc.arg_slice_mut<f32>(var packed, 63, 64), gpu::Error::AliasedMutableBuffer);
+        try enc.arg_slice_mut<f32>(var packed, 64, 64);
+        expect_failure(enc.arg_val<i32>(1), gpu::Error::SignatureMismatch);
+        try enc.arg_val<f32>(1.0);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.bind_pipeline(pair);
+        try enc.arg_slice_mut<f32>(var packed, 0, 128);
+        expect_failure(enc.arg_slice_mut<f32>(var packed, 127, 2), gpu::Error::AliasedMutableBuffer);
+        expect_failure(enc.arg_view_mut<f32>(var packed), gpu::Error::AliasedMutableBuffer);
+        try enc.arg_slice_mut<f32>(var packed, 128, 0);
+        try enc.bind_pipeline(scale);
+        try enc.arg_view<f32>(packed);
+        expect_failure(enc.arg_slice_mut<f32>(var packed, 255, 1), gpu::Error::AliasedMutableBuffer);
+        try enc.arg_slice_mut<f32>(var packed, 256, 0);
+        try enc.bind_pipeline(scale);
+        expect_failure(enc.arg_slice<f32>(other, -1, 4), gpu::Error::LengthMismatch);
+        expect_failure(enc.arg_slice<f32>(other, 0, -1), gpu::Error::LengthMismatch);
+        expect_failure(enc.arg_slice<f32>(other, 257, 0), gpu::Error::LengthMismatch);
+        expect_failure(enc.arg_slice<f32>(other, 200, 57), gpu::Error::LengthMismatch);
+        expect_failure(enc.arg_slice<f32>(other, 1, 9223372036854775807), gpu::Error::LengthMismatch);
+        expect_failure(enc.arg_slice<f32>(other, 9223372036854775807, 1), gpu::Error::LengthMismatch);
+        expect_failure(enc.arg_slice<i32>(ints, 0, 4), gpu::Error::SignatureMismatch);
+        try enc.arg_slice<f32>(other, 200, 56);
+        try enc.bind_pipeline(fill);
+        try enc.arg_slice_mut<i32>(var ints, 64, 0);
+        try enc.arg_val<i32>(5);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.bind_pipeline(add);
+        try enc.arg_slice_mut<f32>(var other, 0, 32);
+        try enc.arg_slice<f32>(packed, 32, 32);
+        try enc.arg_val<f32>(1.0);
+        try enc.dispatch(gpu::grid_1d(1));
+        expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+    }
+}
+
+test "gpu arg_slice binds byte-offset ranges of u8 and i8 buffers" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let kernels = compile_kernels(var r);
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        var library = try device.create_library(stdio, var r, kernels.as_bytes());
+        defer library.close(var device);
+        var add = try device.create_pipeline(stdio, var r, library, "add_bytes");
+        defer add.close(var device);
+        var negate = try device.create_pipeline(stdio, var r, library, "negate_bytes");
+        defer negate.close(var device);
+        var words = try device.create_pipeline(stdio, var r, library, "load_words");
+        defer words.close(var device);
+
+        var bytes = [96]u8{};
+        for 0..96 |index| {
+            bytes[index] = cast<u8>((index * 7 + 3) % 113);
+        }
+        var d_bytes = try device.create_buffer<u8>(stdio, 96);
+        defer d_bytes.close(var device);
+        try device.write_buffer<u8>(stdio, var d_bytes, 0, bytes.as_bytes());
+        var signed = [64]i8{};
+        for 0..64 |index| {
+            signed[index] = cast<i8>(index - 32);
+        }
+        var d_signed = try device.create_buffer<i8>(stdio, 64);
+        defer d_signed.close(var device);
+        try device.write_buffer<i8>(stdio, var d_signed, 0, signed.as_slice());
+        var d_words = try device.create_buffer<u32>(stdio, 8);
+        defer d_words.close(var device);
+        {
+            var enc = try device.begin_commands(stdio);
+            errdefer enc.cancel(var device);
+            try enc.bind_pipeline(add);
+            try enc.arg_slice<u8>(d_bytes, 1, 29);
+            try enc.arg_slice_mut<u8>(var d_bytes, 33, 29);
+            try enc.dispatch(gpu::grid_1d(1));
+            try enc.bind_pipeline(negate);
+            try enc.arg_slice<i8>(d_signed, 3, 17);
+            try enc.arg_slice_mut<i8>(var d_signed, 41, 17);
+            try enc.dispatch(gpu::grid_1d(1));
+            try enc.bind_pipeline(words);
+            try enc.arg_slice<u8>(d_bytes, 64, 32);
+            try enc.arg_view_mut<u32>(var d_words);
+            try enc.dispatch(gpu::grid_1d(1));
+            try enc.submit_and_wait(var device, stdio);
+        }
+        var got = [96]u8{};
+        try device.read_buffer<u8>(stdio, d_bytes, 0, var got.as_mut_bytes());
+        for 0..96 |index| {
+            var expected = bytes[index];
+            if index >= 33 and index < 62 {
+                expected = bytes[index] + bytes[index - 32];
+            }
+            testing::expect(got[index] == expected);
+        }
+        var got_signed = [64]i8{};
+        try device.read_buffer<i8>(stdio, d_signed, 0, var got_signed.as_mut_slice());
+        for 0..64 |index| {
+            var expected = signed[index];
+            if index >= 41 and index < 58 {
+                expected = 0 - signed[index - 38];
+            }
+            testing::expect(got_signed[index] == expected);
+        }
+        var got_words = [8]u32{};
+        try device.read_buffer<u32>(stdio, d_words, 0, var got_words.as_mut_slice());
+        for 0..8 |word| {
+            var expected: u32 = 0;
+            for 0..4 |lane| {
+                expected = expected | (cast<u32>(bytes[64 + word * 4 + lane]) << cast<u32>(lane * 8));
+            }
+            testing::expect(got_words[word] == expected);
+        }
+
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(words);
+        try enc.arg_slice<u8>(d_bytes, 61, 32);
+        try enc.arg_view_mut<u32>(var d_words);
+        try enc.dispatch(gpu::grid_1d(1));
+        expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+    }
+}
+
+test "gpu the compute example runs its kernel and matches its CPU reference" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let example = "examples/gpu_compute.kizu";
+        let module = build_module(var r, example, "example", native_target());
+        var argv = array::new<string::String>(var r);
+        push_arg(var r, var argv, process::env("KIZU") orelse "");
+        push_arg(var r, var argv, "run");
+        push_arg(var r, var argv, example);
+        push_arg(var r, var argv, "--");
+        push_arg(var r, var argv, module.as_bytes());
+        if process::run(stdio, var r, argv) |result| {
+            testing::expect_equal<i64>(0, result.status);
+            let text = result.stdout.as_bytes();
+            testing::expect(mem::ends_with(text, "axpy elements that differ from the CPU:\n0\n"));
+        } else |_| {
+            testing::fail("the compute example did not run");
+        }
     }
 }

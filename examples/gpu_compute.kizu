@@ -1,0 +1,93 @@
+import std::fs;
+import std::gpu;
+import std::io;
+import std::mem;
+import std::process;
+
+error RunError = gpu::Error or fs::Error or process::Error;
+
+export "gpu" fn axpy(x: []f32, var y: []f32, a: f32) -> void {
+    let index = gpu::thread_index();
+    if index < mem::count<f32>(y) {
+        y[index] = a * x[index] + y[index];
+    }
+    return;
+}
+
+fn kind_name(kind: gpu::DeviceKind) -> []u8 {
+    if kind == gpu::DeviceKind::Discrete {
+        return "discrete";
+    }
+    if kind == gpu::DeviceKind::Integrated {
+        return "integrated";
+    }
+    if kind == gpu::DeviceKind::Virtual {
+        return "virtual";
+    }
+    if kind == gpu::DeviceKind::Cpu {
+        return "cpu";
+    }
+    return "other";
+}
+
+fn main() -> RunError!void {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        let devices = try gpu::list_devices(stdio, var r);
+        var at = 0;
+        while devices.at(at) |info| {
+            print(info.index);
+            print(info.name.as_bytes());
+            print(kind_name(info.kind));
+            at = at + 1;
+        }
+        if devices.len() == 0 {
+            print("no GPU compute device");
+            return;
+        }
+
+        let module = try fs::read_file(stdio, var r, try process::arg(0), mem::Limit::Bytes(1048576));
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        var library = try device.create_library(stdio, var r, module.as_bytes());
+        defer library.close(var device);
+        var pipeline = try device.create_pipeline(stdio, var r, library, "axpy");
+        defer pipeline.close(var device);
+
+        let n = 1000;
+        var host = [2000]f32{};
+        for 0..n |index| {
+            host[index] = cast<f32>(index % 17);
+            host[n + index] = cast<f32>(index % 5);
+        }
+        var packed = try device.create_buffer<f32>(stdio, 2 * n);
+        defer packed.close(var device);
+        try device.write_buffer<f32>(stdio, var packed, 0, host.as_slice());
+        {
+            var commands = try device.begin_commands(stdio);
+            errdefer commands.cancel(var device);
+            try commands.bind_pipeline(pipeline);
+            try commands.arg_slice<f32>(packed, 0, n);
+            try commands.arg_slice_mut<f32>(var packed, n, n);
+            try commands.arg_val<f32>(2.0);
+            try commands.dispatch(gpu::groups_1d(n, pipeline.workgroup_size().x));
+            try commands.submit_and_wait(var device, stdio);
+        }
+        var y = [1000]f32{};
+        try device.read_buffer<f32>(stdio, packed, n, var y.as_mut_slice());
+
+        var mismatches = 0;
+        for 0..n |index| {
+            if y[index] != 2.0 * host[index] + host[n + index] {
+                mismatches = mismatches + 1;
+            }
+        }
+        print("axpy elements that differ from the CPU:");
+        print(mismatches);
+    }
+    return;
+}
+
+// check
+// features: std-gpu gpu-export
