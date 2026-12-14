@@ -29,6 +29,7 @@ pub struct Parser {
     workgroup_x: i64,
     workgroup_y: i64,
     workgroup_z: i64,
+    target_cpu: ?ast::Text,
     pub embeds: array::Array<ast::Expression>,
     pub skip_non_generic_bodies: bool,
     type_site_base: i64,
@@ -140,6 +141,7 @@ pub fn new(var r: mem::Region, move scanner: lexer::Lexer) -> Parser {
         workgroup_x: 0,
         workgroup_y: 0,
         workgroup_z: 0,
+        target_cpu: null,
         embeds: array::new<ast::Expression>(var r),
         skip_non_generic_bodies: false,
         type_site_base: -1,
@@ -630,6 +632,7 @@ fn (self: Parser) function_stub_with_doc(
             workgroup_x: 0,
             workgroup_y: 0,
             workgroup_z: 0,
+            target_cpu: empty,
             public: public,
             std: false,
             span: ast::zero_span()
@@ -896,6 +899,7 @@ fn (var self: Parser) parse_function_after_fn(
     move function: ast::FunctionDecl
 ) -> ast::Declaration {
     var value = move function;
+    self.take_target_cpu_attribute(var value.signature);
     if !self.parse_function_signature_after_fn(var r, var tree, var value.signature) {
         return add_function_decl(var r, var tree, move value);
     }
@@ -1115,6 +1119,14 @@ fn (var self: Parser) take_workgroup_size(var signature: ast::FunctionSignature)
     return;
 }
 
+fn (var self: Parser) take_target_cpu_attribute(var signature: ast::FunctionSignature) -> void {
+    if self.target_cpu |value| {
+        signature.target_cpu = ast::Text { node: value.node, location: value.location };
+    }
+    self.target_cpu = null;
+    return;
+}
+
 fn (var self: Parser) parse_attributed_decl(
     var r: mem::Region,
     var tree: ast::Ast
@@ -1125,6 +1137,7 @@ fn (var self: Parser) parse_attributed_decl(
     self.workgroup_x = 0;
     self.workgroup_y = 0;
     self.workgroup_z = 0;
+    self.target_cpu = null;
     while self.current_kind() == token::Kind::At {
         if !self.parse_link_attribute(var r, var tree) {
             self.link_library = null;
@@ -1132,22 +1145,34 @@ fn (var self: Parser) parse_attributed_decl(
             self.workgroup_x = 0;
             self.workgroup_y = 0;
             self.workgroup_z = 0;
+            self.target_cpu = null;
             return null;
         }
         self.next_token(var r);
     }
     if self.current_kind() == token::Kind::Public {
-        let declaration = self.parse_public_decl(var r, var tree);
+        self.next_token(var r);
+        let declaration = self.parse_top_level_decl_with_doc(var r, var tree, move docs);
         self.finish_attributed_decl(var r);
         return declaration;
     }
-    if self.current_kind() == token::Kind::Extern {
-        let declaration = self.parse_extern_decl_with_doc(var r, var tree, move docs, false);
+    if self.current_kind() == token::Kind::Function {
+        let declaration = self.parse_function_decl_with_doc(var r, var tree, move docs, false);
+        self.finish_attributed_decl(var r);
+        return declaration;
+    }
+    if self.current_kind() == token::Kind::Unsafe {
+        let declaration = self.parse_unsafe_decl(var r, var tree, move docs, false);
         self.finish_attributed_decl(var r);
         return declaration;
     }
     if self.current_kind() == token::Kind::Export {
         let declaration = self.parse_export_decl_with_doc(var r, var tree, move docs, false);
+        self.finish_attributed_decl(var r);
+        return declaration;
+    }
+    if self.current_kind() == token::Kind::Extern {
+        let declaration = self.parse_extern_decl_with_doc(var r, var tree, move docs, false);
         self.finish_attributed_decl(var r);
         return declaration;
     }
@@ -1164,12 +1189,21 @@ fn (var self: Parser) finish_attributed_decl(var r: mem::Region) -> void {
     if self.link_framework |_| {
         pending_link = true;
     }
+    var pending_cpu = false;
+    if self.target_cpu |_| {
+        pending_cpu = true;
+    }
     let pending_wg = self.workgroup_x > 0;
     self.link_library = null;
     self.link_framework = null;
     self.workgroup_x = 0;
     self.workgroup_y = 0;
     self.workgroup_z = 0;
+    self.target_cpu = null;
+    if pending_cpu {
+        let err_span = token_span_at(self);
+        record_error_at(var r, var self.diagnostics_store, err_span, "parse error: @target_cpu applies to function declarations");
+    }
     if pending_link {
         region scratch(r) {
             var msg = string::from_bytes(var scratch, "parse error: link attributes apply to extern ");
@@ -1267,6 +1301,7 @@ fn (var self: Parser) parse_link_attribute(var r: mem::Region, var tree: ast::As
     let is_library = self.token_literal_equal(self.current_token(), "link_library");
     let is_framework = self.token_literal_equal(self.current_token(), "link_framework");
     let is_workgroup = self.token_literal_equal(self.current_token(), "workgroup_size");
+    let is_target_cpu = self.token_literal_equal(self.current_token(), "target_cpu");
     let name = self.retain_current_literal(var r, var tree);
     if is_workgroup {
         return self.parse_workgroup_size_attr(var r, var tree, name);
@@ -1286,7 +1321,7 @@ fn (var self: Parser) parse_link_attribute(var r: mem::Region, var tree: ast::As
         self.error_attribute(var r, "parse error: attribute @", name, " needs a name", tree);
         return false;
     }
-    if !is_library and !is_framework {
+    if !is_library and !is_framework and !is_target_cpu {
         self.error_attribute(var r, "parse error: unknown attribute @", name, "", tree);
         return false;
     }
@@ -1298,11 +1333,19 @@ fn (var self: Parser) parse_link_attribute(var r: mem::Region, var tree: ast::As
         self.link_library = value;
         return true;
     }
-    if self.link_framework |_| {
+    if is_framework {
+        if self.link_framework |_| {
+            self.error_attribute(var r, "parse error: duplicate attribute @", name, "", tree);
+            return false;
+        }
+        self.link_framework = value;
+        return true;
+    }
+    if self.target_cpu |_| {
         self.error_attribute(var r, "parse error: duplicate attribute @", name, "", tree);
         return false;
     }
-    self.link_framework = value;
+    self.target_cpu = value;
     return true;
 }
 

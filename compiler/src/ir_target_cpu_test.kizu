@@ -198,3 +198,191 @@ test "comptime ARM64 NEON and DotProd predicates keep only the selected branch" 
         return run_arm_simd_cpu_branches(io::blocking(), var r);
     }
 }
+
+fn per_fn_target_cpu_source() -> []u8 {
+    return
+        \\fn v4_leaf() -> i64 {
+        \\    return 44;
+        \\}
+        \\
+        \\fn vnni_leaf() -> i64 {
+        \\    return 55;
+        \\}
+        \\
+        \\fn base_leaf() -> i64 {
+        \\    return 11;
+        \\}
+        \\
+        \\@target_cpu("x86-64-v4")
+        \\fn kernel_v4(x: i64) -> i64 {
+        \\    var out = base_leaf();
+        \\    comptime if std::target::has_avx512() and !std::target::has_avx512_vnni() {
+        \\        out = v4_leaf();
+        \\    }
+        \\    return out + x;
+        \\}
+        \\
+        \\@target_cpu("x86-64-v4-vnni")
+        \\fn kernel_vnni(x: i64) -> i64 {
+        \\    var out = base_leaf();
+        \\    comptime if std::target::has_avx512_vnni() {
+        \\        out = vnni_leaf();
+        \\    }
+        \\    return out + x;
+        \\}
+        \\
+        \\fn baseline_caller(x: i64) -> i64 {
+        \\    var out = base_leaf();
+        \\    comptime if std::target::has_avx512() {
+        \\        out = v4_leaf();
+        \\    }
+        \\    if std::target::runtime_has_avx512_vnni() {
+        \\        return out + kernel_vnni(x);
+        \\    }
+        \\    if std::target::runtime_has_avx512() {
+        \\        return out + kernel_v4(x);
+        \\    }
+        \\    return out + x;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    print(baseline_caller(1));
+        \\    return;
+        \\}
+    ;
+}
+
+fn function_calls_name(module: ir::Module, caller_name: []u8, callee_name: []u8) -> bool {
+    var fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        if !module.names.is(module.function_name(function), caller_name) {
+            continue;
+        }
+        let fn_node = module.function_nodes.at(function.node);
+        var bi = 0;
+        while fn_node.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let block_node = module.blocks.at(block.node);
+            var ii = 0;
+            while block_node.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == ir::Op::Call and module.names.is(node.operand, callee_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn function_cpu(module: ir::Module, fn_name: []u8) -> ?stdtarget::Cpu {
+    var fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        if module.names.is(module.function_name(function), fn_name) {
+            return module.function_nodes.at(function.node).cpu;
+        }
+    }
+    return null;
+}
+
+fn run_per_fn_target_cpu_and_inliner(io: Io, var r: mem::Region) -> CliError!void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::fail("std cache did not load"),
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", per_fn_target_cpu_source(), std_cache);
+            match loaded {
+                Error(_) => testing::fail("per-fn target cpu source did not load"),
+                Program(program) => {
+                    let target = stdtarget::Target::NativeLinux;
+                    let cpu = stdtarget::Cpu::Baseline;
+                    if types::check_for_target_in_region(var r, var tree, program, target, cpu) |_| {
+                        testing::fail("per-fn target cpu source did not type check");
+                        return;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+                    if checker.check_program(var r, var tree, program) |_| {
+                        testing::fail("per-fn target cpu source did not pass ownership");
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                        testing::fail("per-fn target cpu source did not lower");
+                        return;
+                    }
+                    if function_cpu(lowerer.module, "baseline_caller") |c| { testing::expect(c == stdtarget::Cpu::Baseline); } else { testing::fail("missing baseline_caller"); }
+                    if function_cpu(lowerer.module, "kernel_v4") |c| { testing::expect(c == stdtarget::Cpu::X86_64V4); } else { testing::fail("missing kernel_v4"); }
+                    if function_cpu(lowerer.module, "kernel_vnni") |c| { testing::expect(c == stdtarget::Cpu::X86_64V4Vnni); } else { testing::fail("missing kernel_vnni"); }
+                    testing::expect(function_calls_name(lowerer.module, "kernel_v4", "v4_leaf"));
+                    testing::expect(function_calls_name(lowerer.module, "kernel_vnni", "vnni_leaf"));
+                    testing::expect(!function_calls_name(lowerer.module, "baseline_caller", "v4_leaf"));
+                    testing::expect(function_calls_name(lowerer.module, "baseline_caller", "base_leaf"));
+
+                    if ir::optimize_in_region(var r, var lowerer.module, target) |_| {
+                        testing::fail("per-fn target cpu source did not optimize");
+                        return;
+                    }
+                    testing::expect(function_calls_name(lowerer.module, "baseline_caller", "kernel_v4"));
+                    testing::expect(function_calls_name(lowerer.module, "baseline_caller", "kernel_vnni"));
+                    testing::expect(!function_calls_name(lowerer.module, "kernel_v4", "v4_leaf"));
+                    testing::expect(!function_calls_name(lowerer.module, "kernel_vnni", "vnni_leaf"));
+                    testing::expect(!function_calls_name(lowerer.module, "baseline_caller", "base_leaf"));
+                },
+            }
+
+            var arm_tree = ast::new(var r);
+            var arm_loader = project::new_loader(io, var r, "lib/kizu");
+            let arm_loaded = try arm_loader.load_source_cached(var r, var arm_tree, "", per_fn_target_cpu_source(), std_cache);
+            match arm_loaded {
+                Error(_) => testing::fail("cross-arch target cpu source did not load"),
+                Program(program) => {
+                    let target = stdtarget::Target::NativeDarwinArm64;
+                    let cpu = stdtarget::Cpu::Baseline;
+                    if types::check_for_target_in_region(var r, var arm_tree, program, target, cpu) |_| {
+                        testing::fail("cross-arch target cpu source did not type check");
+                        return;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, arm_tree, program, target, cpu);
+                    if checker.check_program(var r, var arm_tree, program) |_| {
+                        testing::fail("cross-arch target cpu source did not pass ownership");
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var r, arm_tree, program, checker, target, cpu);
+                    if lowerer.lower(var r, var arm_tree, program, std_cache.error_codes, arm_loader.sources) |_| {
+                        testing::fail("cross-arch target cpu source did not lower");
+                        return;
+                    }
+                    if function_cpu(lowerer.module, "kernel_v4") |c| { testing::expect(c == stdtarget::Cpu::Baseline); } else { testing::fail("missing kernel_v4"); }
+                    if function_cpu(lowerer.module, "kernel_vnni") |c| { testing::expect(c == stdtarget::Cpu::Baseline); } else { testing::fail("missing kernel_vnni"); }
+                    testing::expect(!function_calls_name(lowerer.module, "kernel_v4", "v4_leaf"));
+                    testing::expect(!function_calls_name(lowerer.module, "kernel_vnni", "vnni_leaf"));
+                },
+            }
+
+            var bad_tree = ast::new(var r);
+            var bad_loader = project::new_loader(io, var r, "lib/kizu");
+            let bad_src = "@target_cpu(\"bogus-cpu\")\nfn bad() -> void { return; }\nfn main() -> void { bad(); return; }\n";
+            let bad_loaded = try bad_loader.load_source_cached(var r, var bad_tree, "", bad_src, std_cache);
+            match bad_loaded {
+                Error(_) => testing::fail("bad target cpu source did not load"),
+                Program(program) => {
+                    if types::check_for_target_in_region(var r, var bad_tree, program, stdtarget::Target::NativeLinux, stdtarget::Cpu::Baseline) |_| {} else {
+                        testing::fail("unknown @target_cpu value was accepted");
+                    }
+                },
+            }
+        },
+    }
+    return;
+}
+
+test "per-function @target_cpu upgrades comptime predicates and blocks upward IR inlining" {
+    region r(mem::page_backing()) {
+        return run_per_fn_target_cpu_and_inliner(io::blocking(), var r);
+    }
+}
