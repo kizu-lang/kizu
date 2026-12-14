@@ -463,6 +463,8 @@ def exercise_aarch64_freestanding(invoke, root):
         '    let v = unsafe aarch64::mrs_raw<49152>();\n'
         '    unsafe aarch64::msr_raw<49664>(v);\n'
         '    let _ = unsafe aarch64::smc(0x84000008, 0, 0, 0);\n'
+        '    aarch64::ic_iallu();\n'
+        '    if v == 1 { unsafe aarch64::jump(0x40080000, 0x40000000); }\n'
         '    while true { aarch64::wfe(); }\n'
         '}\n',
         encoding="utf-8",
@@ -481,6 +483,8 @@ def exercise_aarch64_freestanding(invoke, root):
     c_insns = [struct.unpack_from("<I", c_text, off)[0] for off in range(0, len(c_text), 4)]
     assert 0xD4000003 in c_insns
     assert 0xD503205F in c_insns
+    assert 0xD508751F in c_insns
+    assert 0xD61F0020 in c_insns
     bl_off = 15 * 4
     bl_word = struct.unpack_from("<I", c_text, bl_off)[0]
     assert (bl_word >> 26) == 0b100101, hex(bl_word)
