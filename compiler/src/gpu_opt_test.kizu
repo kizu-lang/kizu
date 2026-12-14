@@ -3,6 +3,7 @@ import compiler::internal::ir;
 import compiler::internal::msl;
 import compiler::internal::ownership;
 import compiler::internal::project;
+import compiler::internal::ptx;
 import compiler::internal::spirv;
 import compiler::internal::stdtarget;
 import compiler::internal::types;
@@ -297,6 +298,88 @@ test "gpu optimizer narrows bounded local-index loops to 32-bit on SPIR-V and MS
         let msl_bytes = msl_out.as_bytes();
         testing::expect(gpu_opt_contains_bytes(msl_bytes, "int(kz_ids.local_xyz.x)"));
         testing::expect(gpu_opt_contains_bytes(msl_bytes, "int(kz_ids.local_xyz.y)"));
+
+        let ptx_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuPtx);
+        var ptx_out = string::new(var r);
+        if ptx::emit_in_region_opt(var r, ptx_mod, var ptx_out, true, "sm_89") |_| {
+            testing::fail("ptx emit failed for narrowed shared loop");
+        }
+        let ptx_bytes = ptx_out.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "add.s32 "));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "mul.lo.s32 "));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "setp.lt.s32 "));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "mad.wide.s32 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(ptx_bytes, "add.s64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(ptx_bytes, "mul.lo.s64 "));
+    }
+}
+
+test "gpu optimizer narrows bounded PTX loops while preserving 64-bit global addressing and rejects warp MMA on non-PTX" {
+    region r(mem::page_backing()) {
+        let ptx_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tiled_matmul_ptx(
+            \\    a: []u32,
+            \\    b: []u32,
+            \\    var out_f: []f32,
+            \\    var out_i: []i32
+            \\) -> void {
+            \\    var sh = gpu::group_array<[64]u32>();
+            \\    let lane = gpu::lane_index();
+            \\    let gid = gpu::thread_index();
+            \\    sh[lane] = a[gid];
+            \\    sh[lane + 32] = b[gid];
+            \\    gpu::barrier();
+            \\    var acc_f16: f32x4 = f32x4{ 0.0, 0.0, 0.0, 0.0 };
+            \\    var acc_bf16: f32x4 = f32x4{ 0.0, 0.0, 0.0, 0.0 };
+            \\    var acc_s8: i32x4 = i32x4{ 0, 0, 0, 0 };
+            \\    var k: i64 = 0;
+            \\    while k < 4 {
+            \\        let a0 = sh[lane];
+            \\        let av = u32x4{ a0, a0, a0, a0 };
+            \\        let b0 = sh[lane + 32];
+            \\        acc_f16 = gpu::mma_m16n8k16_f16(acc_f16, av, b0, b0);
+            \\        acc_bf16 = gpu::mma_m16n8k16_bf16(acc_bf16, av, b0, b0);
+            \\        acc_s8 = gpu::mma_m16n8k32_s8(acc_s8, av, b0, b0);
+            \\        k = k + 1;
+            \\    }
+            \\    let reduced = gpu::shuffle_xor(acc_f16[0] + acc_bf16[0], 16);
+            \\    let lane0 = gpu::simd_shuffle(reduced, lane);
+            \\    out_f[gid] = lane0;
+            \\    out_i[gid] = acc_s8[0] + acc_s8[1];
+            \\    return;
+            \\}
+            \\
+        ;
+        let ptx_mod = try compile_gpu_ir(io::blocking(), var r, ptx_source, stdtarget::Target::GpuPtx);
+        var ptx_out = string::new(var r);
+        if ptx::emit_in_region_opt(var r, ptx_mod, var ptx_out, true, "sm_89") |_| {
+            testing::fail("ptx emit failed for tiled_matmul_ptx");
+        }
+        let ptx_bytes = ptx_out.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "add.s32 "));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "mad.wide.s32 "));
+        testing::expect(gpu_opt_contains_bytes(ptx_bytes, "mad.lo.u64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(ptx_bytes, "cvt.u32.u64 "));
+
+        var msl_out = string::new(var r);
+        var msl_rejected = false;
+        if msl::emit_in_region(var r, ptx_mod, var msl_out) |_| {
+            msl_rejected = true;
+        }
+        testing::expect(msl_rejected);
+
+        var spv_out = string::new(var r);
+        var spv_rejected = false;
+        if spirv::emit_in_region(var r, ptx_mod, var spv_out) |_| {
+            spv_rejected = true;
+        }
+        testing::expect(spv_rejected);
     }
 }
 
