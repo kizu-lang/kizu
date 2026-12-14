@@ -242,11 +242,137 @@ fn open_file(path: usize, write: bool) -> usize {
 }
 
 fn open_file_mode(path: usize, write_mode: i64) -> usize {
-    return unsafe fopen(path, if write_mode == 2 { c"ab" } else if write_mode == 1 { c"wb" } else { c"rb" });
+    return unsafe fopen(
+        path,
+        if write_mode == 3 { c"wbx" } else if write_mode == 2 { c"ab" } else if write_mode == 1 { c"wb" } else { c"rb" }
+    );
 }
 
 fn resolve_path(path: usize) -> usize {
     return unsafe realpath(path, 0);
+}
+
+extern "c" fn fsync(fd: i32) -> i32
+extern "c" fn flock(fd: i32, operation: i32) -> i32
+extern "c" fn chmod(path: usize, mode: u32) -> i32
+extern "c" fn symlink(target: usize, link: usize) -> i32
+extern "c" fn readlink(path: ptr<const u8>, buffer: usize, size: usize) -> i64
+fn sync_file(stream: usize) -> i64 {
+    if unsafe fflush(stream) != 0 {
+        return KIZU_ERR_STD_FS_ERROR_WRITE_FAILED;
+    }
+    let fd = unsafe fileno(stream);
+    if fd < 0 {
+        return KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED;
+    }
+    while true {
+        if sync_descriptor(fd) == 0 {
+            return 0;
+        }
+        let code = errno_value();
+        if code != 4 {
+            return fs_failure(code);
+        }
+    }
+    return KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED;
+}
+
+fn lock_file(stream: usize, operation: i64) -> FileResult {
+    let fd = unsafe fileno(stream);
+    if fd < 0 {
+        return file_error(KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED);
+    }
+    let nonblocking = (operation & 4) != 0;
+    let kind = operation & 3;
+    var request = if kind == 0 { cast<i32>(8) } else if kind == 1 { cast<i32>(1) } else { cast<i32>(2) };
+    if nonblocking {
+        request = request | 4;
+    }
+    while true {
+        if unsafe flock(fd, request) == 0 {
+            return file_ok(1);
+        }
+        let code = errno_value();
+        if nonblocking and code == errno_would_block {
+            return file_ok(0);
+        }
+        if code != 4 {
+            return file_error(fs_failure(code));
+        }
+    }
+    return file_error(KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED);
+}
+
+fn set_path_permissions(path: usize, mode: i64) -> i64 {
+    if unsafe chmod(path, cast<u32>(mode & 4095)) == 0 {
+        return 0;
+    }
+    return fs_failure(errno_value());
+}
+
+fn create_symlink(target: usize, link: usize) -> i64 {
+    if unsafe symlink(target, link) == 0 {
+        return 0;
+    }
+    return fs_failure(errno_value());
+}
+
+fn read_link_into(path: usize, allocator: usize, dst: ptr<ArrayHeader>) -> i64 {
+    let start = unsafe dst.*.len;
+    var room: i64 = 256;
+    while room <= 1048576 {
+        if start > max_size - room or !kizu_array_reserve_storage(allocator, dst, start + room, 1) {
+            return KIZU_ERR_STD_FS_ERROR_OUT_OF_MEMORY;
+        }
+        let buffer = unsafe dst.*.data + cast<usize>(start);
+        let count = unsafe readlink(unsafe ptr_from_int<ptr<const u8>>(path), buffer, cast<usize>(room));
+        if count < 0 {
+            let code = errno_value();
+            return if code == 22 { KIZU_ERR_STD_FS_ERROR_INVALID_PATH } else { fs_failure(code) };
+        }
+        if count < room {
+            unsafe dst.*.len = start + count;
+            return 0;
+        }
+        room = room * 2;
+    }
+    return KIZU_ERR_STD_FS_ERROR_LIMIT_EXCEEDED;
+}
+
+fn map_file_readonly(path: usize) -> MapResult {
+    let fd = unsafe open(unsafe ptr_from_int<ptr<const u8>>(path), 0);
+    if fd < 0 {
+        return map_error(fs_failure(errno_value()));
+    }
+    var storage = [18]u64{};
+    let view = storage.as_mut_slice();
+    let buffer = unsafe int_from_ptr<usize>(mut_ptr_of(view));
+    if unsafe fstat(fd, buffer) != 0 {
+        let code = errno_value();
+        let _ = unsafe close(fd);
+        return map_error(fs_failure(code));
+    }
+    let mode = stat_mode(buffer);
+    if mode != 0x8000 {
+        let _ = unsafe close(fd);
+        return map_error(if mode == 0x4000 { KIZU_ERR_STD_FS_ERROR_IS_DIRECTORY } else { KIZU_ERR_STD_FS_ERROR_OPERATION_FAILED });
+    }
+    let length = unsafe ptr_from_int<ptr<const i64>>(buffer + stat_size_offset).*;
+    if length <= 0 {
+        let _ = unsafe close(fd);
+        return MapResult { error: 0, address: 0, length: 0 };
+    }
+    let address = unsafe mmap(0, cast<usize>(length), 1, 2, fd, 0);
+    let code = errno_value();
+    let _ = unsafe close(fd);
+    if address == cast<usize>(0) - 1 {
+        return map_error(fs_failure(code));
+    }
+    return MapResult { error: 0, address: address, length: length };
+}
+
+fn unmap_file(address: usize, length: i64) -> void {
+    let _ = unsafe munmap(address, cast<usize>(length));
 }
 
 fn rename_path(from: usize, to: usize) -> i32 {

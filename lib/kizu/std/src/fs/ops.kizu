@@ -224,12 +224,22 @@ fn scan_and_remove_children(
 }
 
 /// Recursively deletes a directory and all of its contents without ever
-/// following symbolic links.
+/// following symbolic links, keeping traversal state in Region r.
 /// Symbolic links (including directory symlinks and Windows reparse points)
 /// are unlinked themselves rather than traversed. Fails with `Error::NotFound`
 /// if `path` does not exist, or `Error::NotDirectory` if `path` is a non-symlink
 /// regular file.
-pub fn remove_dir_all(io: Io, path: []u8) -> Error!void {
+pub fn remove_dir_all(io: Io, var r: std::mem::Region, path: []u8) -> Error!void {
+    region scratch(r) {
+        let allocator = std::mem::region_allocator(var scratch);
+        try remove_dir_all_alloc(io, allocator, path);
+    }
+    return;
+}
+
+/// Recursively deletes a directory like remove_dir_all, growing traversal state
+/// through allocator and releasing it before returning.
+pub fn remove_dir_all_alloc(io: Io, allocator: Allocator, path: []u8) -> Error!void {
     if std::mem::len(path) == 0 {
         let _ = try symlink_metadata(io, ".");
         return Error::InvalidPath;
@@ -242,7 +252,6 @@ pub fn remove_dir_all(io: Io, path: []u8) -> Error!void {
     if root_info.kind != EntryKind::Directory {
         return Error::NotDirectory;
     }
-    let allocator = std::mem::page_allocator();
     var dirs = std::array::new_alloc<std::string::String>(allocator);
     defer dirs.deinit(allocator);
     var expanded = std::array::new_alloc<bool>(allocator);
@@ -265,7 +274,7 @@ pub fn remove_dir_all(io: Io, path: []u8) -> Error!void {
             try remove_dir(io, finished_bytes);
         } else {
             expanded.set(top, true) catch
-                std::internal::builtin::panic("std::fs::remove_dir_all: stack index out of range");
+                std::internal::builtin::panic("std::fs::remove_dir_all_alloc: stack index out of range");
             var current_copy = std::string::new_alloc(allocator);
             defer current_copy.deinit(allocator);
             if dirs.at(top) |entry| {
@@ -301,5 +310,191 @@ pub fn temp_dir_alloc(io: Io, allocator: Allocator) -> Error!std::string::String
     var out = std::string::new_alloc(allocator);
     errdefer out.deinit(allocator);
     try std::internal::builtin::fs_temp_dir_into(io, allocator, var out);
+    return move out;
+}
+
+fn file_name_start(path: []u8) -> i64 {
+    var split = std::mem::len(path);
+    while split > 0 and !is_path_separator(path[split - 1]) {
+        split = split - 1;
+    }
+    return split;
+}
+
+fn fill_random(io: Io, allocator: Allocator, var out: std::string::String) -> bool {
+    std::internal::builtin::crypto_random_into(io, allocator, var out, 8) catch return false;
+    return true;
+}
+
+fn append_temp_name(
+    io: Io,
+    allocator: Allocator,
+    path: []u8,
+    split: i64,
+    var out: std::string::String
+) -> Error!void {
+    let digits = "0123456789abcdef";
+    var random = std::string::new_alloc(allocator);
+    defer random.deinit(allocator);
+    random.reserve_alloc(allocator, 8) catch return Error::OutOfMemory;
+    if !fill_random(io, allocator, var random) {
+        let _ = try exists(io, ".");
+        return Error::ReadFailed;
+    }
+    out.clear();
+    let n = std::mem::len(path);
+    out.append_bytes_alloc(allocator, path[0..split]) catch return Error::OutOfMemory;
+    out.append_byte_alloc(allocator, '.') catch return Error::OutOfMemory;
+    out.append_bytes_alloc(allocator, path[split..n]) catch return Error::OutOfMemory;
+    out.append_bytes_alloc(allocator, ".tmp-") catch return Error::OutOfMemory;
+    let random_bytes = random.as_bytes();
+    for 0..std::mem::len(random_bytes) |index| {
+        let byte = random_bytes[index];
+        out.append_byte_alloc(allocator, digits[cast<i64>(byte >> 4)]) catch return Error::OutOfMemory;
+        out.append_byte_alloc(allocator, digits[cast<i64>(byte & 15)]) catch return Error::OutOfMemory;
+    }
+    return;
+}
+
+fn create_temp_sibling(
+    io: Io,
+    allocator: Allocator,
+    path: []u8,
+    split: i64,
+    var temp: std::string::String
+) -> Error!File {
+    var attempt = 0;
+    while true {
+        attempt = attempt + 1;
+        try append_temp_name(io, allocator, path, split, var temp);
+        let candidate = temp.as_bytes();
+        if create_new(io, candidate) |file| {
+            return move file;
+        } else |failure| {
+            if failure != Error::AlreadyExists or attempt >= 16 {
+                return failure;
+            }
+        }
+    }
+    return Error::AlreadyExists;
+}
+
+fn remove_file_quietly(io: Io, path: []u8) -> void {
+    if remove_file(io, path) {} else |_| {}
+}
+
+/// Replaces the file at path with data so readers see either the old contents
+/// or all of data. Writes a uniquely named sibling temporary file in the same
+/// directory, syncs it with File.sync_all, and renames it over path (Windows
+/// uses MoveFileExW with MOVEFILE_REPLACE_EXISTING). The temporary file is
+/// removed when any step fails, leaving an existing file at path untouched.
+/// The temporary name is kept in Region r.
+pub fn write_file_atomic(io: Io, var r: std::mem::Region, path: []u8, data: []u8) -> Error!void {
+    region scratch(r) {
+        let allocator = std::mem::region_allocator(var scratch);
+        try write_file_atomic_alloc(io, allocator, path, data);
+    }
+    return;
+}
+
+/// Replaces the file at path with data like write_file_atomic, growing the
+/// temporary name through allocator and releasing it before returning.
+pub fn write_file_atomic_alloc(io: Io, allocator: Allocator, path: []u8, data: []u8) -> Error!void {
+    let n = std::mem::len(path);
+    if n == 0 or has_embedded_nul(path) {
+        let _ = try exists(io, ".");
+        return Error::InvalidPath;
+    }
+    let split = file_name_start(path);
+    if split == n {
+        let _ = try exists(io, ".");
+        return Error::InvalidPath;
+    }
+    var temp = std::string::new_alloc(allocator);
+    defer temp.deinit(allocator);
+    var file = try create_temp_sibling(io, allocator, path, split, var temp);
+    let temp_path = temp.as_bytes();
+    errdefer remove_file_quietly(io, temp_path);
+    errdefer file.deinit();
+    try file.write_all(io, data);
+    try file.sync_all(io);
+    try file.close(io);
+    try rename(io, temp_path, path);
+    return;
+}
+
+/// Copies the bytes of the file at source to destination through a fixed
+/// buffer, creating or truncating destination, and returns the number of bytes
+/// copied. Permissions and timestamps are not copied. Copying a file onto itself
+/// fails with Error::InvalidPath before anything is truncated.
+pub fn copy_file(io: Io, source: []u8, destination: []u8) -> Error!u64 {
+    var input = try open(io, source);
+    defer input.deinit();
+    let info = try input.metadata(io);
+    if info.kind == EntryKind::Directory {
+        return Error::IsDirectory;
+    }
+    if file_metadata(io, destination) |existing| {
+        if existing.id.device == info.id.device and existing.id.inode == info.id.inode {
+            return Error::InvalidPath;
+        }
+    } else |failure| {
+        if failure != Error::NotFound {
+            return failure;
+        }
+    }
+    var output = try create(io, destination);
+    errdefer output.deinit();
+    var buffer = [16384]u8{};
+    var total: u64 = 0;
+    while true {
+        var chunk = buffer.as_mut_bytes();
+        let count = try input.read(io, var chunk);
+        if count == 0 {
+            break;
+        }
+        try output.write_all(io, chunk[0..count]);
+        total = total + cast<u64>(count);
+    }
+    try output.close(io);
+    return total;
+}
+
+/// Sets the permission bits of path. POSIX passes the low twelve bits of mode
+/// to chmod. Windows only has a read-only attribute: it is set when mode grants
+/// no write bit (0o222) and cleared otherwise. Wasm targets reject calls at
+/// build time.
+pub fn set_permissions(io: Io, path: []u8, mode: u32) -> Error!void {
+    try std::internal::builtin::fs_set_permissions(io, path, cast<i64>(mode));
+    return;
+}
+
+/// Creates a symbolic link at link_path whose contents are target. A relative
+/// target resolves against the directory of link_path. Windows creates a
+/// directory link when target names an existing directory, stores forward
+/// slashes in target as backslashes, and reports Error::PermissionDenied when
+/// neither Developer Mode nor the symlink privilege is available. Wasm targets
+/// reject calls at build time.
+pub fn symlink(io: Io, target: []u8, link_path: []u8) -> Error!void {
+    try std::internal::builtin::fs_symlink(io, target, link_path);
+    return;
+}
+
+/// Reads the contents of the symbolic link at path into Region r without
+/// resolving it. Fails with Error::InvalidPath when path is not a symbolic
+/// link. Wasm targets reject calls at build time.
+pub fn read_link(io: Io, var r: std::mem::Region, path: []u8) -> Error!std::string::String {
+    var out = std::string::new(var r);
+    let allocator = std::mem::region_allocator(var r);
+    try std::internal::builtin::fs_read_link_into(io, allocator, path, var out);
+    return move out;
+}
+
+/// Reads the contents of the symbolic link at path like read_link into a String
+/// owned by allocator.
+pub fn read_link_alloc(io: Io, allocator: Allocator, path: []u8) -> Error!std::string::String {
+    var out = std::string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    try std::internal::builtin::fs_read_link_into(io, allocator, path, var out);
     return move out;
 }

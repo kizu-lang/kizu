@@ -1,0 +1,342 @@
+import std;
+import std::crypto;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+error Failure = fs::Error or mem::Error or crypto::Error;
+
+fn make_sandbox(io: Io, var r: mem::Region, label: []u8) -> Failure!string::String {
+    let base = try fs::temp_dir(io, var r);
+    var path = string::from_bytes(var r, base.as_bytes());
+    let base_bytes = base.as_bytes();
+    let n = mem::len(base_bytes);
+    if n > 0 and base_bytes[n - 1] != '/' and base_bytes[n - 1] != '\\' {
+        path.append_byte(var r, '/');
+    }
+    path.append_bytes(var r, "kizu-fs-durability-");
+    path.append_bytes(var r, label);
+    region scratch(r) {
+        let allocator = mem::region_allocator(var scratch);
+        let random = try crypto::random_bytes_alloc(io, allocator, 8);
+        defer random.deinit(allocator);
+        let rand_bytes = random.as_bytes();
+        for 0..8 |index| {
+            path.append_byte(var r, '-');
+            fmt::append_u64(var r, var path, cast<u64>(rand_bytes[index]));
+        }
+    }
+    try fs::create_dir(io, path.as_bytes());
+    return move path;
+}
+
+fn cleanup_dir(io: Io, path: []u8) -> void {
+    if fs::remove_dir_all_alloc(io, mem::page_allocator(), path) {} else |_| {}
+}
+
+fn join_child(var r: mem::Region, parent: []u8, child: []u8) -> string::String {
+    var out = string::from_bytes(var r, parent);
+    out.append_byte(var r, '/');
+    out.append_bytes(var r, child);
+    return move out;
+}
+
+fn pattern(var r: mem::Region, length: i64) -> string::String {
+    var out = string::new(var r);
+    for 0..length |index| {
+        out.append_byte(var r, cast<u8>((index * 31 + 7) % 251));
+    }
+    return move out;
+}
+
+fn count_entries(io: Io, var r: mem::Region, dir: []u8) -> fs::Error!i64 {
+    let entries = try fs::read_dir(io, var r, dir);
+    return entries.len();
+}
+
+test "sync_all persists written bytes and honors failing Io" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "sync");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+        let path = join_child(var r, root, "synced.txt");
+        var file = try fs::create(handle, path.as_bytes());
+        errdefer file.deinit();
+        try file.write_all(handle, "durable bytes");
+        try file.sync_all(handle);
+        if file.sync_all(testing::failing_io()) {
+            testing::fail("sync_all accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+        try file.close(handle);
+        let read = try fs::read_file(handle, var r, path.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("durable bytes", read.as_bytes());
+    }
+}
+
+test "write_file_atomic creates, replaces, and leaves no temporary files" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "atomic");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+        let path = join_child(var r, root, "config.txt");
+
+        try fs::write_file_atomic(handle, var r, path.as_bytes(), "first");
+        let first = try fs::read_file(handle, var r, path.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("first", first.as_bytes());
+
+        let large = pattern(var r, 70000);
+        try fs::write_file_atomic_alloc(handle, mem::page_allocator(), path.as_bytes(), large.as_bytes());
+        let second = try fs::read_file(handle, var r, path.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>(large.as_bytes(), second.as_bytes());
+
+        try fs::write_file_atomic(handle, var r, path.as_bytes(), "");
+        let empty = try fs::read_file(handle, var r, path.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<i64>(0, empty.len());
+        testing::expect_equal<i64>(1, try count_entries(handle, var r, root));
+    }
+}
+
+test "write_file_atomic keeps the original when a step fails" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "atomic-fail");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+
+        let missing = join_child(var r, root, "missing/out.txt");
+        if fs::write_file_atomic(handle, var r, missing.as_bytes(), "data") {
+            testing::fail("write_file_atomic wrote into a missing directory");
+        } else |err| {
+            testing::expect(err == fs::Error::NotFound);
+        }
+        testing::expect_equal<i64>(0, try count_entries(handle, var r, root));
+
+        let occupied = join_child(var r, root, "occupied");
+        try fs::create_dir(handle, occupied.as_bytes());
+        let inner = join_child(var r, occupied.as_bytes(), "keep.txt");
+        try fs::write_file(handle, inner.as_bytes(), "original");
+        if fs::write_file_atomic(handle, var r, occupied.as_bytes(), "replacement") {
+            testing::fail("write_file_atomic replaced a directory");
+        } else |_| {}
+        let kept = try fs::read_file(handle, var r, inner.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("original", kept.as_bytes());
+        testing::expect_equal<i64>(1, try count_entries(handle, var r, root));
+
+        let trailing = join_child(var r, root, "dir/");
+        if fs::write_file_atomic(handle, var r, trailing.as_bytes(), "data") {
+            testing::fail("write_file_atomic accepted a path without a file name");
+        } else |err| {
+            testing::expect(err == fs::Error::InvalidPath);
+        }
+        if fs::write_file_atomic(testing::failing_io(), var r, inner.as_bytes(), "data") {
+            testing::fail("write_file_atomic accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+        let still = try fs::read_file(handle, var r, inner.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("original", still.as_bytes());
+    }
+}
+
+test "copy_file streams bytes and refuses to copy a file onto itself" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "copy");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+        let source = join_child(var r, root, "source.bin");
+        let destination = join_child(var r, root, "destination.bin");
+        let data = pattern(var r, 40000);
+        try fs::write_file(handle, source.as_bytes(), data.as_bytes());
+        try fs::write_file(handle, destination.as_bytes(), "stale contents that are longer than nothing");
+
+        let copied = try fs::copy_file(handle, source.as_bytes(), destination.as_bytes());
+        testing::expect_equal<u64>(40000, copied);
+        let read = try fs::read_file(handle, var r, destination.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>(data.as_bytes(), read.as_bytes());
+
+        if fs::copy_file(handle, source.as_bytes(), source.as_bytes()) |_| {
+            testing::fail("copy_file copied a file onto itself");
+        } else |err| {
+            testing::expect(err == fs::Error::InvalidPath);
+        }
+        let intact = try fs::read_file(handle, var r, source.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>(data.as_bytes(), intact.as_bytes());
+
+        let missing = join_child(var r, root, "missing.bin");
+        if fs::copy_file(handle, missing.as_bytes(), destination.as_bytes()) |_| {
+            testing::fail("copy_file copied a missing file");
+        } else |err| {
+            testing::expect(err == fs::Error::NotFound);
+        }
+        if fs::copy_file(handle, root, destination.as_bytes()) |_| {
+            testing::fail("copy_file copied a directory");
+        } else |err| {
+            testing::expect(err == fs::Error::IsDirectory or err == fs::Error::PermissionDenied);
+        }
+    }
+}
+
+test "set_permissions toggles whether a file can be opened for writing" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "perm");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+        let path = join_child(var r, root, "locked.txt");
+        try fs::write_file(handle, path.as_bytes(), "read only");
+
+        try fs::set_permissions(handle, path.as_bytes(), 292);
+        if fs::open_append(handle, path.as_bytes()) |opened| {
+            opened.deinit();
+            testing::fail("a read-only file opened for writing");
+        } else |err| {
+            testing::expect(err == fs::Error::PermissionDenied);
+        }
+        try fs::set_permissions(handle, path.as_bytes(), 420);
+        var writable = try fs::open_append(handle, path.as_bytes());
+        errdefer writable.deinit();
+        try writable.write_all(handle, "!");
+        try writable.close(handle);
+        let read = try fs::read_file(handle, var r, path.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("read only!", read.as_bytes());
+
+        let missing = join_child(var r, root, "missing.txt");
+        if fs::set_permissions(handle, missing.as_bytes(), 420) {
+            testing::fail("set_permissions changed a missing file");
+        } else |err| {
+            testing::expect(err == fs::Error::NotFound);
+        }
+    }
+}
+
+test "symlink and read_link round-trip the link contents" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "link");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+        let data = join_child(var r, root, "data.txt");
+        try fs::write_file(handle, data.as_bytes(), "linked");
+        let link = join_child(var r, root, "alias");
+        if fs::symlink(handle, "data.txt", link.as_bytes()) {} else |err| {
+            comptime if std::target::is_windows() {
+                testing::expect(err == fs::Error::PermissionDenied);
+                return;
+            }
+            return err;
+        }
+        let contents = try fs::read_link(handle, var r, link.as_bytes());
+        testing::expect_equal<[]u8>("data.txt", contents.as_bytes());
+        let allocator = mem::page_allocator();
+        let owned = try fs::read_link_alloc(handle, allocator, link.as_bytes());
+        defer owned.deinit(allocator);
+        testing::expect_equal<[]u8>("data.txt", owned.as_bytes());
+        let through = try fs::read_file(handle, var r, link.as_bytes(), mem::Limit::Unlimited);
+        testing::expect_equal<[]u8>("linked", through.as_bytes());
+        let info = try fs::symlink_metadata(handle, link.as_bytes());
+        testing::expect(info.kind == fs::EntryKind::Symlink);
+
+        if fs::read_link(handle, var r, data.as_bytes()) |_| {
+            testing::fail("read_link read a regular file");
+        } else |err| {
+            testing::expect(err == fs::Error::InvalidPath);
+        }
+        if fs::symlink(handle, "data.txt", link.as_bytes()) {
+            testing::fail("symlink replaced an existing link");
+        } else |err| {
+            testing::expect(err == fs::Error::AlreadyExists);
+        }
+    }
+}
+
+test "file locks exclude other handles until unlocked" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "lock");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+        let path = join_child(var r, root, "lockfile");
+        try fs::write_file(handle, path.as_bytes(), "lock");
+
+        var first = try fs::open(handle, path.as_bytes());
+        defer first.deinit();
+        var second = try fs::open(handle, path.as_bytes());
+        defer second.deinit();
+
+        try first.lock_exclusive(handle);
+        testing::expect(!(try second.try_lock_exclusive(handle)));
+        try first.unlock(handle);
+        testing::expect(try second.try_lock_exclusive(handle));
+        testing::expect(!(try first.try_lock_exclusive(handle)));
+        try second.unlock(handle);
+
+        try first.lock_shared(handle);
+        try second.lock_shared(handle);
+        try first.unlock(handle);
+        try second.unlock(handle);
+
+        if first.lock_exclusive(testing::failing_io()) {
+            testing::fail("lock_exclusive accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+    }
+}
+
+test "map_file views file bytes and handles empty files" {
+    region r(mem::page_backing()) {
+        let handle = io::blocking();
+        let sandbox = try make_sandbox(handle, var r, "map");
+        let root = sandbox.as_bytes();
+        defer cleanup_dir(handle, root);
+        let path = join_child(var r, root, "mapped.bin");
+        let data = pattern(var r, 9000);
+        try fs::write_file(handle, path.as_bytes(), data.as_bytes());
+
+        let mapped = try fs::map_file(handle, path.as_bytes());
+        defer mapped.close();
+        let bytes = mapped.as_bytes();
+        testing::expect_equal<i64>(9000, mapped.len());
+        testing::expect_equal<[]u8>(data.as_bytes(), bytes);
+
+        let empty_path = join_child(var r, root, "empty.bin");
+        try fs::write_file(handle, empty_path.as_bytes(), "");
+        let empty = try fs::map_file(handle, empty_path.as_bytes());
+        defer empty.close();
+        testing::expect_equal<i64>(0, empty.len());
+        testing::expect_equal<i64>(0, mem::len(empty.as_bytes()));
+
+        let missing = join_child(var r, root, "missing.bin");
+        if fs::map_file(handle, missing.as_bytes()) |unexpected| {
+            unexpected.close();
+            testing::fail("map_file mapped a missing file");
+        } else |err| {
+            testing::expect(err == fs::Error::NotFound);
+        }
+        if fs::map_file(handle, root) |unexpected| {
+            unexpected.close();
+            testing::fail("map_file mapped a directory");
+        } else |err| {
+            testing::expect(err == fs::Error::IsDirectory);
+        }
+        if fs::map_file(testing::failing_io(), path.as_bytes()) |unexpected| {
+            unexpected.close();
+            testing::fail("map_file accepted failing Io");
+        } else |err| {
+            testing::expect(err == fs::Error::IoFailing);
+        }
+    }
+}
+
+// Promises File.sync_all, write_file_atomic (create, replace, failure keeps the
+// original), streaming copy_file, set_permissions, symlink / read_link,
+// whole-file locks across handles, and read-only MappedFile views including
+// empty files, on POSIX and Windows.
