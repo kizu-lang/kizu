@@ -1,0 +1,140 @@
+import std::array;
+import std::http::sse;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn stream_text() -> []u8 {
+    return "\xEF\xBB\xBF: a comment the client ignores\r\nevent: greeting\r\ndata: hello\r\ndata:  two spaces keep one\r\nid: 7\r\nretry: 2500\r\n\r\ndata\nretry: 12x\nid: has\x00null\n\ndata: id cleared\rid\r\r: no data, no event\n\nevent: lost\nunknown: field\n\nfield-only-name\ndata:last\n\ndata: never ended";
+}
+
+fn summarize(allocator: Allocator, events: array::Array<sse::Event>) -> mem::Error!string::String {
+    var out = string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    for 0..events.len() |at| {
+        if events.at(at) |event| {
+            let kind = event.kind.as_bytes();
+            let data = event.data.as_bytes();
+            let id = event.id.as_bytes();
+            try out.append_bytes_alloc(allocator, kind);
+            try out.append_byte_alloc(allocator, '|');
+            try out.append_bytes_alloc(allocator, data);
+            try out.append_byte_alloc(allocator, '|');
+            try out.append_bytes_alloc(allocator, id);
+            try out.append_byte_alloc(allocator, ';');
+        }
+    }
+    return move out;
+}
+
+fn expected_summary() -> []u8 {
+    return "greeting|hello\n two spaces keep one|7;message||7;message|id cleared|;message|last|;";
+}
+
+fn parse_in_chunks(allocator: Allocator, text: []u8, first: i64, step: i64) -> sse::Failure!string::String {
+    var parser = sse::new_parser(allocator, mem::Limit::Unlimited);
+    defer parser.deinit(allocator);
+    var events = array::new_alloc<sse::Event>(allocator);
+    defer events.deinit(allocator);
+    let end = mem::len(text);
+    try parser.feed(allocator, text[0..first], var events);
+    var at = first;
+    while at < end {
+        var next = at + step;
+        if next > end {
+            next = end;
+        }
+        try parser.feed(allocator, text[at..next], var events);
+        at = next;
+    }
+    if parser.retry() |millis| {
+        testing::expect_equal<i64>(2500, millis);
+    } else {
+        testing::fail("a valid retry field was not kept");
+    }
+    let last = parser.last_event_id();
+    testing::expect_equal<[]u8>("", last);
+    return summarize(allocator, events);
+}
+
+test "an event stream parses the same at every split point and in single bytes" {
+    let allocator = mem::page_allocator();
+    let text = stream_text();
+    let end = mem::len(text);
+    for 0..end + 1 |split| {
+        let whole = try parse_in_chunks(allocator, text, split, end);
+        defer whole.deinit(allocator);
+        let got = whole.as_bytes();
+        testing::expect_equal<[]u8>(expected_summary(), got);
+    }
+    for 1..4 |step| {
+        let small = try parse_in_chunks(allocator, text, 0, step);
+        defer small.deinit(allocator);
+        let got = small.as_bytes();
+        testing::expect_equal<[]u8>(expected_summary(), got);
+    }
+}
+
+test "a CR at the end of one chunk and an LF at the start of the next end one line" {
+    let allocator = mem::page_allocator();
+    var parser = sse::new_parser(allocator, mem::Limit::Unlimited);
+    defer parser.deinit(allocator);
+    var events = array::new_alloc<sse::Event>(allocator);
+    defer events.deinit(allocator);
+    try parser.feed(allocator, "data: a\r", var events);
+    try parser.feed(allocator, "\n", var events);
+    try parser.feed(allocator, "data: b\r", var events);
+    try parser.feed(allocator, "\n", var events);
+    testing::expect_equal<i64>(0, events.len());
+    try parser.feed(allocator, "\r", var events);
+    testing::expect_equal<i64>(1, events.len());
+    try parser.feed(allocator, "\n", var events);
+    testing::expect_equal<i64>(1, events.len());
+    let summary = try summarize(allocator, events);
+    defer summary.deinit(allocator);
+    let got = summary.as_bytes();
+    testing::expect_equal<[]u8>("message|a\nb|;", got);
+}
+
+test "a byte order mark only counts before the first line" {
+    let allocator = mem::page_allocator();
+    var parser = sse::new_parser(allocator, mem::Limit::Unlimited);
+    defer parser.deinit(allocator);
+    var events = array::new_alloc<sse::Event>(allocator);
+    defer events.deinit(allocator);
+    try parser.feed(allocator, "\xEF\xBB", var events);
+    try parser.feed(allocator, "\xBFdata: first\n\n\xEF\xBB\xBFdata: second\n\n", var events);
+    let summary = try summarize(allocator, events);
+    defer summary.deinit(allocator);
+    let got = summary.as_bytes();
+    testing::expect_equal<[]u8>("message|first|;", got);
+}
+
+test "an event larger than the limit is EventTooLarge, and the parser stays refused" {
+    let allocator = mem::page_allocator();
+    var parser = sse::new_parser(allocator, mem::Limit::Bytes(16));
+    defer parser.deinit(allocator);
+    var events = array::new_alloc<sse::Event>(allocator);
+    defer events.deinit(allocator);
+    try parser.feed(allocator, "data: 0123456789\n\n", var events);
+    testing::expect_equal<i64>(1, events.len());
+    try parser.feed(allocator, "data: 0123\ndata: 45678", var events);
+    if parser.feed(allocator, "9", var events) {
+        testing::fail("an event past the limit was accepted");
+    } else |err| {
+        testing::expect(err == sse::Error::EventTooLarge);
+    }
+    if parser.feed(allocator, "\n", var events) {
+        testing::fail("a refused parser took more input");
+    } else |err| {
+        testing::expect(err == sse::Error::EventTooLarge);
+    }
+    var long_line = sse::new_parser(allocator, mem::Limit::Bytes(8));
+    defer long_line.deinit(allocator);
+    if long_line.feed(allocator, ": a comment longer than eight", var events) {
+        testing::fail("an unended line past the limit was buffered");
+    } else |err| {
+        testing::expect(err == sse::Error::EventTooLarge);
+    }
+    testing::expect_equal<i64>(1, events.len());
+}

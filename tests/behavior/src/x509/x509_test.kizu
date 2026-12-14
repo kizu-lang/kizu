@@ -692,3 +692,90 @@ test "the tls fixture certificates read until 9999 and verify on the real clock"
     try expect_until_year_9999(allocator, "localhost-rsa2048", "localhost");
     try expect_until_year_9999(allocator, "other-p256", "localhost");
 }
+
+fn ed25519_root_hex() -> []u8 {
+    return "3082012e3081e1a003020102020101300506032b6570301f311d301b06035504030c144578616d706c65204564323535313920526f6f74301e170d3235303130313030303030305a170d3335303130313030303030305a301f311d301b06035504030c144578616d706c65204564323535313920526f6f74302a300506032b6570032100c9c63ef06f9612b00cca04cbc205a31e82d8d3e96126e25fc81e3d68c505b719a3423040300f0603551d130101ff040530030101ff300e0603551d0f0101ff040403020106301d0603551d0e0416041482ea2a7c41b6b8508262d9235f017b8fc9d28911300506032b6570034100625331dfa80a11335101a7ddcb1c9354df0b81a71ae1b6bbf9b113eb4d6c49f33c548afaacb33bdf6a4d72315a62230d148d28260fef1fea008d1b1f34ff0f0e";
+}
+
+fn ed25519_leaf_hex() -> []u8 {
+    return "3082017330820125a003020102020102300506032b6570301f311d301b06035504030c144578616d706c65204564323535313920526f6f74301e170d3235303130313030303030305a170d3335303130313030303030305a30163114301206035504030c0b6578616d706c652e636f6d302a300506032b65700321003329560efa86420b6459ae57e3e94a33596a8135259b222871ec05a1569aaea5a3818e30818b300c0603551d130101ff04023000300e0603551d0f0101ff04040302078030130603551d25040c300a06082b0601050507030130160603551d11040f300d820b6578616d706c652e636f6d301d0603551d0e041604147fcc58dc7724919091092aec5f8956220ae30e86301f0603551d2304183016801482ea2a7c41b6b8508262d9235f017b8fc9d28911300506032b6570034100839dfe8db1c775b2ae4f40ebcb7b4b1ed50e40ed9c5245ff9dbb577e79de46ff04ab3179e12b61439adee2d1526e3ac6edef85b639a168568693e759eec93a0f";
+}
+
+fn ed25519_root_key_hex() -> []u8 {
+    return "302e020100300506032b657004220420859935e015d7e17eddb963160f987aab3c955ee064969d7afb0b8896f4815290";
+}
+
+test "an Ed25519 chain made by OpenSSL verifies, and a flipped signature does not" {
+    let allocator = mem::page_allocator();
+    var root = try bytes_of_hex(allocator, ed25519_root_hex());
+    errdefer root.deinit(allocator);
+    var leaf = try bytes_of_hex(allocator, ed25519_leaf_hex());
+    errdefer leaf.deinit(allocator);
+    {
+        let root_der = root.as_bytes();
+        let root_cert = try x509::parse(root_der);
+        testing::expect(root_cert.key_algorithm == x509::KeyAlgorithm::Ed25519);
+        testing::expect(root_cert.signature_algorithm == x509::SignatureAlgorithm::Ed25519);
+        testing::expect_equal<i64>(32, mem::len(root_cert.public_key()));
+        let leaf_der = leaf.as_bytes();
+        let leaf_cert = try x509::parse(leaf_der);
+        testing::expect(leaf_cert.key_algorithm == x509::KeyAlgorithm::Ed25519);
+        testing::expect(leaf_cert.issued_by(root_cert));
+        testing::expect(!root_cert.issued_by(leaf_cert));
+    }
+    var chain = array::new_alloc<string::String>(allocator);
+    defer chain.deinit(allocator);
+    try chain.push_alloc(allocator, move leaf);
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    try roots.push_alloc(allocator, move root);
+    expect_chain(chain, roots, "example.com", jan_2030(), "ok");
+    expect_chain(chain, roots, "example.org", jan_2030(), "NameMismatch");
+
+    var tampered = try bytes_of_hex(allocator, ed25519_leaf_hex());
+    errdefer tampered.deinit(allocator);
+    {
+        let view = tampered.as_mut_bytes();
+        let last = mem::len(view) - 1;
+        view[last] = view[last] ^ 1;
+    }
+    var tampered_chain = array::new_alloc<string::String>(allocator);
+    defer tampered_chain.deinit(allocator);
+    try tampered_chain.push_alloc(allocator, move tampered);
+    expect_chain(tampered_chain, roots, "example.com", jan_2030(), "UnknownIssuer");
+
+    var p256_roots = array::new_alloc<string::String>(allocator);
+    defer p256_roots.deinit(allocator);
+    var p256_root = try bytes_of_hex(allocator, root_hex());
+    errdefer p256_root.deinit(allocator);
+    try p256_roots.push_alloc(allocator, move p256_root);
+    expect_chain(chain, p256_roots, "example.com", jan_2030(), "UnknownIssuer");
+}
+
+test "an Ed25519 PKCS #8 key reads, and its seed derives the certificate's key" {
+    let allocator = mem::page_allocator();
+    let key_der = try bytes_of_hex(allocator, ed25519_root_key_hex());
+    defer key_der.deinit(allocator);
+    let key_bytes = key_der.as_bytes();
+    let key = try x509::parse_private_key(key_bytes);
+    testing::expect(key.algorithm == x509::KeyAlgorithm::Ed25519);
+    testing::expect_equal<i64>(32, mem::len(key.scalar()));
+    let root = try bytes_of_hex(allocator, ed25519_root_hex());
+    defer root.deinit(allocator);
+    let root_der = root.as_bytes();
+    let cert = try x509::parse(root_der);
+    var derived = [32]u8{};
+    let derived_view = derived.as_mut_bytes();
+    try crypto::ed25519_keygen_from_seed(key.scalar(), var derived_view);
+    testing::expect(mem::equal_bytes(derived_view, cert.public_key()));
+    var signature = [64]u8{};
+    let signature_view = signature.as_mut_bytes();
+    try crypto::ed25519_sign(key.scalar(), "signed by the root key", var signature_view);
+    testing::expect(crypto::ed25519_verify(cert.public_key(), "signed by the root key", signature_view));
+    if x509::sign(allocator, key, crypto::Hash::Sha256, "digest", "") |made| {
+        made.deinit(allocator);
+        testing::fail("x509::sign took an Ed25519 key");
+    } else |err| {
+        testing::expect(err == x509::Error::Unsupported);
+    }
+}

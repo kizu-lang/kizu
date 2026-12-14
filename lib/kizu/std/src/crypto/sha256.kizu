@@ -1,91 +1,137 @@
+const sha256_round_constants = [64]u32{
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+};
+
+/// An incremental FIPS 180-4 SHA-256 digest. `absorb` takes the message in
+/// any number of fragments, split anywhere, and `finish` writes the digest
+/// that `sha256` would have written for their concatenation.
+pub struct Sha256 {
+    state: [8]u32,
+    block: [64]u8,
+    filled: i64,
+    total: i64,
+    active: bool,
+}
+
+/// Starts a SHA-256 digest.
+pub fn new_sha256() -> Sha256 {
+    return Sha256 {
+        state: [8]u32{ 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19 },
+        block: [64]u8{},
+        filled: 0,
+        total: 0,
+        active: true,
+    };
+}
+
+/// Absorbs another message fragment. The digest must still be active.
+pub fn (var self: Sha256) absorb(bytes: []u8) -> void {
+    sha2_require_active(self.active);
+    let end = std::mem::len(bytes);
+    self.total = self.total + end;
+    var at = 0;
+    if self.filled > 0 {
+        while self.filled < 64 and at < end {
+            self.block[self.filled] = bytes[at];
+            self.filled = self.filled + 1;
+            at = at + 1;
+        }
+        if self.filled < 64 {
+            return;
+        }
+        {
+            let full = self.block.as_bytes();
+            sha256_compress(var self.state, full);
+        }
+        self.filled = 0;
+    }
+    while at + 64 <= end {
+        sha256_compress(var self.state, bytes[at..at + 64]);
+        at = at + 64;
+    }
+    while at < end {
+        self.block[self.filled] = bytes[at];
+        self.filled = self.filled + 1;
+        at = at + 1;
+    }
+    return;
+}
+
+/// Writes the 32-byte digest to the front of out and wipes the state.
+pub fn (var self: Sha256) finish(var out: []u8) -> void {
+    sha2_require_active(self.active);
+    let total_bits = self.total * 8;
+    self.block[self.filled] = 128;
+    var index = self.filled + 1;
+    if self.filled + 9 > 64 {
+        while index < 64 {
+            self.block[index] = 0;
+            index = index + 1;
+        }
+        {
+            let full = self.block.as_bytes();
+            sha256_compress(var self.state, full);
+        }
+        index = 0;
+    }
+    while index < 56 {
+        self.block[index] = 0;
+        index = index + 1;
+    }
+    for 0..8 |offset| {
+        self.block[56 + offset] = cast<u8>((total_bits >> ((7 - offset) * 8)) & 255);
+    }
+    {
+        let last = self.block.as_bytes();
+        sha256_compress(var self.state, last);
+    }
+    for 0..8 |word| {
+        set_word(var out, word, self.state[word]);
+    }
+    self.wipe();
+    return;
+}
+
+/// Wipes and invalidates the digest state.
+pub fn (var self: Sha256) wipe() -> void {
+    let state_view = self.state.as_mut_slice();
+    wipe_elements<u32>(var state_view, 8, 0);
+    let block_view = self.block.as_mut_bytes();
+    std::crypto::wipe(var block_view);
+    self.filled = 0;
+    self.total = 0;
+    self.active = false;
+    return;
+}
+
 /// sha256 writes the 32-byte digest of `bytes` to the front of `digest`.
 /// The digest is a view of the caller's buffer -- `var out = [32]u8{}` and
 /// its `as_mut_bytes()` -- so hashing allocates nothing and cannot fail. A
 /// view shorter than 32 bytes is a bounds trap, the way any index past the
 /// end is.
 pub fn sha256(bytes: []u8, var digest: []u8) -> void {
-    std::crypto::sha256_parts("", bytes, "", "", var digest);
+    var state = new_sha256();
+    state.absorb(bytes);
+    state.finish(var digest);
     return;
 }
 
-fn sha256_parts(prefix: []u8, a: []u8, b: []u8, c: []u8, var digest: []u8) -> void {
-    var state = [8]u32{};
+fn sha2_require_active(active: bool) -> void {
+    if !active {
+        std::internal::builtin::panic("crypto SHA-2: state was finished or wiped");
+    }
+    return;
+}
+
+fn sha256_compress(var state: [8]u32, block: []u8) -> void {
     var schedule = [64]u32{};
-    var constants = [64]u32{};
-    var block = [64]u8{};
-    fill_hex_words(var constants, round_constants());
-    fill_hex_words(var state, initial_state());
-    let k = constants.as_slice();
-    if std::mem::len(prefix) == 64 {
-        compress_block(var state, prefix, var schedule, k);
-    }
-    var filled = 0;
-    filled = absorb(var state, var block, filled, a, var schedule, k);
-    filled = absorb(var state, var block, filled, b, var schedule, k);
-    filled = absorb(var state, var block, filled, c, var schedule, k);
-    let total_bits = (std::mem::len(prefix) + std::mem::len(a) + std::mem::len(b) + std::mem::len(c)) * 8;
-    block[filled] = 128;
-    var index = filled + 1;
-    if filled + 9 > 64 {
-        while index < 64 {
-            block[index] = 0;
-            index = index + 1;
-        }
-        let full = block.as_bytes();
-        compress_block(var state, full, var schedule, k);
-        index = 0;
-    }
-    while index < 56 {
-        block[index] = 0;
-        index = index + 1;
-    }
-    put_length(var block, 56, total_bits);
-    let last = block.as_bytes();
-    compress_block(var state, last, var schedule, k);
-    for 0..8 |index| {
-        set_word(var digest, index, state[index]);
-    }
-    return;
-}
-
-fn absorb(
-    var state: []u32,
-    var block: []u8,
-    filled: i64,
-    bytes: []u8,
-    var schedule: []u32,
-    constants: []u32
-) -> i64 {
-    var held = filled;
-    var at = 0;
-    let end = std::mem::len(bytes);
-    if held > 0 {
-        while held < 64 and at < end {
-            block[held] = bytes[at];
-            held = held + 1;
-            at = at + 1;
-        }
-        if held < 64 {
-            return held;
-        }
-        let full = block[0..64];
-        compress_block(var state, full, var schedule, constants);
-        held = 0;
-    }
-    while at + 64 <= end {
-        let chunk = bytes[at..at + 64];
-        compress_block(var state, chunk, var schedule, constants);
-        at = at + 64;
-    }
-    while at < end {
-        block[held] = bytes[at];
-        held = held + 1;
-        at = at + 1;
-    }
-    return held;
-}
-
-fn compress_block(var state: []u32, block: []u8, var schedule: []u32, k: []u32) -> void {
     for 0..16 |t| {
         schedule[t] = word_at(block, t);
     }
@@ -109,7 +155,7 @@ fn compress_block(var state: []u32, block: []u8, var schedule: []u32, k: []u32) 
     for 0..64 |t| {
         let big1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
         let choose = (e & f) ^ (~e & g);
-        let t1 = h + big1 + choose + k[t] + schedule[t];
+        let t1 = h + big1 + choose + sha256_round_constants[t] + schedule[t];
         let big0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
         let majority = (a & b) ^ (a & c) ^ (b & c);
         let t2 = big0 + majority;
@@ -154,35 +200,6 @@ fn set_word(var view: []u8, index: i64, value: u32) -> void {
     return;
 }
 
-fn put_length(var view: []u8, at: i64, value: i64) -> void {
-    for 0..8 |index| {
-        let shift = (7 - index) * 8;
-        view[at + index] = cast<u8>((value >> shift) & 255);
-    }
-    return;
-}
-
-fn fill_hex_words(var view: []u32, hex: []u8) -> void {
-    var at = 0;
-    var word: u32 = 0;
-    var digits = 0;
-    for 0..std::mem::len(hex) |index| {
-        let value = hex_digit(hex[index]);
-        if value < 0 {
-            continue;
-        }
-        word = (word << 4) | cast<u32>(value);
-        digits = digits + 1;
-        if digits == 8 {
-            view[at] = word;
-            at = at + 1;
-            word = 0;
-            digits = 0;
-        }
-    }
-    return;
-}
-
 fn hex_digit(byte: u8) -> i64 {
     let value = cast<i64>(byte);
     if value >= 48 and value <= 57 {
@@ -192,21 +209,4 @@ fn hex_digit(byte: u8) -> i64 {
         return value - 87;
     }
     return -1;
-}
-
-fn initial_state() -> []u8 {
-    return "6a09e667 bb67ae85 3c6ef372 a54ff53a 510e527f 9b05688c 1f83d9ab 5be0cd19";
-}
-
-fn round_constants() -> []u8 {
-    return
-        \\428a2f98 71374491 b5c0fbcf e9b5dba5 3956c25b 59f111f1 923f82a4 ab1c5ed5
-        \\d807aa98 12835b01 243185be 550c7dc3 72be5d74 80deb1fe 9bdc06a7 c19bf174
-        \\e49b69c1 efbe4786 0fc19dc6 240ca1cc 2de92c6f 4a7484aa 5cb0a9dc 76f988da
-        \\983e5152 a831c66d b00327c8 bf597fc7 c6e00bf3 d5a79147 06ca6351 14292967
-        \\27b70a85 2e1b2138 4d2c6dfc 53380d13 650a7354 766a0abb 81c2c92e 92722c85
-        \\a2bfe8a1 a81a664b c24b8b70 c76c51a3 d192e819 d6990624 f40e3585 106aa070
-        \\19a4c116 1e376c08 2748774c 34b0bcb5 391c0cb3 4ed8aa4a 5b9cca4f 682e6ff3
-        \\748f82ee 78a5636f 84c87814 8cc70208 90befffa a4506ceb bef9a3f7 c67178f2
-    ;
 }
