@@ -54,8 +54,35 @@ fn emit_freestanding_elf_entry(
     }
     let entry_ir_name = module.function_name(entry_fn);
     let entry_sym = selector.function_symbol(var mem_r, module, entry_ir_name);
+    var has_exc_handler = false;
+    var exc_handler_sym = empty_sym();
+    if find_exception_handler(var mem_r, module, entry_name) |handler_fn| {
+        if module.function_param_count(handler_fn) != 4 {
+            return diagnostic::from_text_in(
+                var mem_r,
+                diagnostic::Severity::Error,
+                ast::zero_span(),
+                "freestanding error: aarch64_exception_handler must take 4 parameters (kind, esr, elr, far)",
+            );
+        }
+        let handler_ret = selector.shapes.of(module, module.function_return(handler_fn));
+        if handler_ret.class != Class::Void {
+            return diagnostic::from_text_in(
+                var mem_r,
+                diagnostic::Severity::Error,
+                ast::zero_span(),
+                "freestanding error: aarch64_exception_handler must return void",
+            );
+        }
+        let handler_ir_name = module.function_name(handler_fn);
+        exc_handler_sym = selector.function_symbol(var mem_r, module, handler_ir_name);
+        has_exc_handler = true;
+    }
     sink.obj.enter(var mem_r, var selector.syms, SectionKind::Text);
-    emit_aarch64_boot_stub(var mem_r, var sink.obj, var selector.syms, entry_sym);
+    emit_aarch64_boot_stub(var mem_r, var sink.obj, var selector.syms, entry_sym, has_exc_handler);
+    if has_exc_handler {
+        emit_aarch64_exception_vectors(var mem_r, var sink.obj, var selector.syms, exc_handler_sym);
+    }
     var order = callee_first(var mem_r, module, selector);
     var inliner = new_inliner(var mem_r);
     var reuse = new_reuse(var mem_r);
@@ -101,7 +128,37 @@ fn emit_freestanding_elf_entry(
     return null;
 }
 
-fn emit_aarch64_boot_stub(var mem_r: mem::Region, var obj: Obj, var syms: SymTable, entry_sym: Sym) -> void {
+fn find_exception_handler(var mem_r: mem::Region, module: ir::Module, entry_name: []u8) -> ?ir::Function {
+    if module.function_named("aarch64_exception_handler") |fn_val| {
+        return fn_val;
+    }
+    let n = mem::len(entry_name);
+    var sep: i64 = -1;
+    var i: i64 = 0;
+    while i + 1 < n {
+        if entry_name[i] == ':' and entry_name[i + 1] == ':' {
+            sep = i + 2;
+        }
+        i = i + 1;
+    }
+    if sep > 0 {
+        var qualified = string::from_bytes(var mem_r, entry_name[0..sep]);
+        qualified.append_bytes(var mem_r, "aarch64_exception_handler");
+        let q_bytes = qualified.as_bytes();
+        if module.function_named(q_bytes) |fn_val| {
+            return fn_val;
+        }
+    }
+    return null;
+}
+
+fn emit_aarch64_boot_stub(
+    var mem_r: mem::Region,
+    var obj: Obj,
+    var syms: SymTable,
+    entry_sym: Sym,
+    has_exc_handler: bool
+) -> void {
     let start_sym = syms.intern(var mem_r, "__start");
     let stack_top = syms.intern(var mem_r, "___stack_top");
     let bss_start = syms.intern(var mem_r, "___bss_start");
@@ -131,11 +188,83 @@ fn emit_aarch64_boot_stub(var mem_r: mem::Region, var obj: Obj, var syms: SymTab
     obj.word(var mem_r, 0x54000062, "b.hs");
     obj.word(var mem_r, 0xF800841F, "str xzr");
     obj.word(var mem_r, 0x17FFFFFD, "b");
+    if has_exc_handler {
+        let vec_sym = syms.intern(var mem_r, "___aarch64_vectors");
+        obj.relocate(var mem_r, syms, vec_sym, reloc_page21());
+        obj.word(var mem_r, 0x90000000, "adrp");
+        obj.relocate(var mem_r, syms, vec_sym, reloc_pageoff12());
+        obj.word(var mem_r, 0x91000000, "add");
+        obj.word(var mem_r, 0xD518C000, "msr vbar_el1");
+        obj.word(var mem_r, enc_isb(), "isb");
+    }
     obj.call(var mem_r, syms, entry_sym);
     obj.word(var mem_r, enc_wfi(), "wfi");
     obj.word(var mem_r, 0x17FFFFFF, "b");
     let start_idx = obj.symbol_of(var mem_r, syms, start_sym);
     obj.set_symbol_size(start_idx, obj.here() - begin);
+    return;
+}
+
+fn emit_aarch64_exception_vectors(
+    var mem_r: mem::Region,
+    var obj: Obj,
+    var syms: SymTable,
+    handler_sym: Sym
+) -> void {
+    let vec_sym = syms.intern(var mem_r, "___aarch64_vectors");
+    let common_sym = syms.intern(var mem_r, "___aarch64_exc_common");
+    obj.global(var mem_r, syms, vec_sym);
+    obj.align(var mem_r, 11);
+    let vec_begin = obj.here();
+    obj.define(var mem_r, syms, vec_sym);
+    for 0..16 |slot| {
+        let kind = slot & 3;
+        obj.word(var mem_r, 0xA9BF07E0, "stp x0, x1");
+        obj.word(var mem_r, 0xD2800000 | (kind << 5), "movz x0");
+        obj.relocate(var mem_r, syms, common_sym, reloc_jump26());
+        obj.word(var mem_r, 0x14000000, "b");
+        for 0..29 |_pad| {
+            obj.word(var mem_r, enc_nop(), "nop");
+        }
+    }
+    let vec_idx = obj.symbol_of(var mem_r, syms, vec_sym);
+    obj.set_symbol_size(vec_idx, obj.here() - vec_begin);
+
+    let common_begin = obj.here();
+    obj.define(var mem_r, syms, common_sym);
+    obj.word(var mem_r, 0xA9BF0FE2, "stp x2, x3");
+    obj.word(var mem_r, 0xA9BF17E4, "stp x4, x5");
+    obj.word(var mem_r, 0xA9BF1FE6, "stp x6, x7");
+    obj.word(var mem_r, 0xA9BF27E8, "stp x8, x9");
+    obj.word(var mem_r, 0xA9BF2FEA, "stp x10, x11");
+    obj.word(var mem_r, 0xA9BF37EC, "stp x12, x13");
+    obj.word(var mem_r, 0xA9BF3FEE, "stp x14, x15");
+    obj.word(var mem_r, 0xA9BF47F0, "stp x16, x17");
+    obj.word(var mem_r, 0xA9BF77F2, "stp x18, x29");
+    obj.word(var mem_r, 0xD5385201, "mrs esr_el1");
+    obj.word(var mem_r, 0xD5384022, "mrs elr_el1");
+    obj.word(var mem_r, 0xD5386003, "mrs far_el1");
+    obj.word(var mem_r, 0xD5384004, "mrs spsr_el1");
+    obj.word(var mem_r, 0xA9BF13FE, "stp x30, x4");
+    obj.word(var mem_r, 0xA9BF7FE2, "stp x2, xzr");
+    obj.call(var mem_r, syms, handler_sym);
+    obj.word(var mem_r, 0xA8C17FE2, "ldp x2, xzr");
+    obj.word(var mem_r, 0xA8C113FE, "ldp x30, x4");
+    obj.word(var mem_r, 0xD5184022, "msr elr_el1");
+    obj.word(var mem_r, 0xD5184004, "msr spsr_el1");
+    obj.word(var mem_r, 0xA8C177F2, "ldp x18, x29");
+    obj.word(var mem_r, 0xA8C147F0, "ldp x16, x17");
+    obj.word(var mem_r, 0xA8C13FEE, "ldp x14, x15");
+    obj.word(var mem_r, 0xA8C137EC, "ldp x12, x13");
+    obj.word(var mem_r, 0xA8C12FEA, "ldp x10, x11");
+    obj.word(var mem_r, 0xA8C127E8, "ldp x8, x9");
+    obj.word(var mem_r, 0xA8C11FE6, "ldp x6, x7");
+    obj.word(var mem_r, 0xA8C117E4, "ldp x4, x5");
+    obj.word(var mem_r, 0xA8C10FE2, "ldp x2, x3");
+    obj.word(var mem_r, 0xA8C107E0, "ldp x0, x1");
+    obj.word(var mem_r, 0xD69F03E0, "eret");
+    let common_idx = obj.symbol_of(var mem_r, syms, common_sym);
+    obj.set_symbol_size(common_idx, obj.here() - common_begin);
     return;
 }
 

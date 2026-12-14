@@ -501,6 +501,40 @@ def exercise_aarch64_freestanding(invoke, root):
     invoke("build", "--target", "aarch64-freestanding", "--entry", "nonexistent", kernel,
            error="not found")
 
+    exc_kernel = root / "exc_kernel.kizu"
+    exc_kernel.write_text(
+        'import std::aarch64;\n'
+        'const UART0_DR: usize = 0x09000000;\n'
+        'const PSCI_SYSTEM_OFF: u64 = 0x84000008;\n'
+        'pub fn aarch64_exception_handler(kind: u64, esr: u64, elr: u64, far: u64) {\n'
+        '    let _ = esr;\n'
+        '    let _ = elr;\n'
+        '    if kind == 0 and far == 1 {\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, 0x4F);\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, 0x4B);\n'
+        '        unsafe aarch64::mmio_write_u8(UART0_DR, 0x0A);\n'
+        '    }\n'
+        '    let _ = unsafe aarch64::hvc(PSCI_SYSTEM_OFF, 0, 0, 0);\n'
+        '    while true { aarch64::wfi(); }\n'
+        '}\n'
+        'fn main() {\n'
+        '    unsafe aarch64::irq_enable();\n'
+        '    let _ = unsafe aarch64::mmio_read_u64(1);\n'
+        '    while true { aarch64::wfi(); }\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    exc_elf = root / "exc_kernel.elf"
+    invoke("build", "--target", "aarch64-freestanding", "--opt", "-o", exc_elf, exc_kernel)
+    exc_parsed = parse_elf64_exec(exc_elf.read_bytes())
+    assert exc_parsed["symbols"][b"__aarch64_vectors"][0] % 2048 == 0
+    if qemu:
+        ran_exc = subprocess.run(
+            [qemu, "-M", "virt", "-cpu", "cortex-a57", "-nographic", "-kernel", str(exc_elf)],
+            capture_output=True, timeout=15,
+        )
+        assert ran_exc.returncode == 0 and ran_exc.stdout == b"OK\n", (ran_exc.returncode, ran_exc.stdout, ran_exc.stderr)
+
     hosted = root / "hosted_in_freestanding.kizu"
     hosted.write_text('fn main() { print("nope"); }\n', encoding="utf-8")
     invoke("build", "--target", "aarch64-freestanding", hosted, error="undefined symbol")
