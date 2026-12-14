@@ -1,0 +1,269 @@
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::string;
+
+pub fn dump_mir(
+    var mem_r: mem::Region,
+    module: ir::Module,
+    arch: Arch,
+    format: Format,
+    cpu: stdtarget::Cpu,
+    var text: string::String
+) -> ?diagnostic::Diagnostic {
+    var out = new_out(var mem_r, format);
+    out.cpu = cpu;
+    out.optimized = module.optimized;
+    out.obj.x86 = is_x86(arch);
+    var selector = new_selector(var mem_r, arch);
+    selector.cpu = cpu;
+    selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(cpu));
+    selector.index_functions(var mem_r, module);
+    selector.shapes.cover(var mem_r, module);
+    selector.stacks_variadics = format == Format::MachO and !is_x86(arch);
+    if arch == Arch::Amd64Windows {
+        let _ = selector.syms.intern(var mem_r, "____chkstk_ms");
+    }
+    if module.error_sets.at("std::mem::Error") |declared| {
+        selector.oom = declared.tags.get("OutOfMemory") orelse 0 - 1;
+    }
+    if module.error_sets.at("std::array::Error") |declared| {
+        selector.oob = declared.tags.get("OutOfBounds") orelse 0 - 1;
+    }
+    if module.function_named("main") |main_function| {
+        selector.main_wraps = !module.names.is(module.function_return(main_function), "void");
+    }
+    var order = callee_first(var mem_r, module, selector);
+    var inliner = new_inliner(var mem_r);
+    var position = 0;
+    while order.get(position) |index| {
+        position = position + 1;
+        let function = module.functions.get_or_panic(index);
+        let name = module.function_nodes.at(function.node).name;
+        let symbol = selector.function_symbol(var mem_r, module, name);
+        if selector.select_function(var mem_r, module, function) |failed| {
+            return move failed;
+        }
+        dump_selected(var mem_r, out, var selector, var inliner, symbol, arch, format, var text);
+    }
+    return null;
+}
+
+fn dump_selected(
+    var mem_r: mem::Region,
+    out: Out,
+    var selector: Selector,
+    var inliner: Inliner,
+    symbol: Sym,
+    arch: Arch,
+    format: Format,
+    var text: string::String
+) -> void {
+    selector.mark_cold_blocks();
+    region scratch(mem_r) {
+        var func = clone_function(var scratch, selector.func);
+        inliner.inline_into(var scratch, var func, symbol);
+        inliner.remember(var mem_r, func, symbol);
+        let use_x86_bp = arch == Arch::Amd64 and amd64_omit_frame_pointer(out, format);
+        let first_spill = func.slots.len();
+        let split_frame = out.optimized and (arch == Arch::Arm64 or use_x86_bp);
+        let vex = is_x86(arch) and stdtarget::is_x86_64_v3(out.cpu);
+        let evex = is_x86(arch) and stdtarget::is_x86_64_v4(out.cpu);
+        var allocation = allocate_for_frame_evex(var scratch, var func, arch, symbol, use_x86_bp, split_frame, out.optimized, vex, evex);
+        if out.optimized {
+            remove_allocated_jump_stubs(var scratch, var func, var allocation.order, allocation.split_entry);
+            duplicate_tiny_latches(var scratch, var func, allocation.order, allocation.split_entry);
+            if func.slots.len() > first_spill and func.ret_words > 0 and arch != Arch::Amd64Windows {
+                reuse_return_spills(var func, allocation.order, first_spill, arch);
+            }
+        }
+        append_mir_function(var mem_r, var text, func, allocation.order, selector.syms, symbol);
+    }
+    return;
+}
+
+fn append_mir_function(
+    var mem_r: mem::Region,
+    var text: string::String,
+    func: MFunction,
+    order: array::Array<i64>,
+    syms: SymTable,
+    symbol: Sym
+) -> void {
+    text.append_bytes(var mem_r, "fn ");
+    text.append_string(var mem_r, sym_text(syms, symbol));
+    text.append_bytes(var mem_r, " slots=");
+    append_i64(var mem_r, var text, func.slots.len());
+    text.append_bytes(var mem_r, " out_words=");
+    append_i64(var mem_r, var text, func.out_words);
+    if func.calls {
+        text.append_bytes(var mem_r, " calls");
+    }
+    text.append_byte(var mem_r, '\n');
+    var position = 0;
+    while order.get(position) |index| {
+        position = position + 1;
+        if func.blocks.at(index) |block| {
+            append_mir_block(var mem_r, var text, func, index, block, syms);
+        }
+    }
+    return;
+}
+
+fn append_mir_block(
+    var mem_r: mem::Region,
+    var text: string::String,
+    func: MFunction,
+    index: i64,
+    block: MBlock,
+    syms: SymTable
+) -> void {
+    text.append_bytes(var mem_r, "  b");
+    append_i64(var mem_r, var text, index);
+    text.append_byte(var mem_r, ':');
+    if block.cold {
+        text.append_bytes(var mem_r, " cold");
+    }
+    text.append_byte(var mem_r, '\n');
+    var at = 0;
+    while block.insts.at(at) |inst| {
+        at = at + 1;
+        append_mir_inst(var mem_r, var text, inst, func.copies, syms);
+    }
+    append_mir_term(var mem_r, var text, block);
+    return;
+}
+
+fn append_variant<T>(var mem_r: mem::Region, var text: string::String, value: T) -> void {
+    comptime match value |v| {
+        text.append_bytes(var mem_r, std::meta::variant_name<T, v>());
+    }
+    return;
+}
+
+fn append_mir_reg(var mem_r: mem::Region, var text: string::String, reg: i64) -> void {
+    if is_vreg(reg) {
+        text.append_byte(var mem_r, 'v');
+        append_i64(var mem_r, var text, reg - first_vreg());
+    } else if reg == reg_zr() {
+        text.append_bytes(var mem_r, "zr");
+    } else if reg == reg_frame() {
+        text.append_bytes(var mem_r, "frame");
+    } else if reg == reg_inarg() {
+        text.append_bytes(var mem_r, "inarg");
+    } else if reg == reg_imm() {
+        text.append_bytes(var mem_r, "imm");
+    } else if is_float_reg(reg) {
+        text.append_byte(var mem_r, 'f');
+        append_i64(var mem_r, var text, reg - first_arg_float_reg());
+    } else {
+        text.append_byte(var mem_r, 'r');
+        append_i64(var mem_r, var text, reg);
+    }
+    return;
+}
+
+fn append_mir_field(var mem_r: mem::Region, var text: string::String, label: []u8, value: i64) -> void {
+    text.append_byte(var mem_r, ' ');
+    text.append_bytes(var mem_r, label);
+    text.append_byte(var mem_r, '=');
+    append_i64(var mem_r, var text, value);
+    return;
+}
+
+fn append_mir_operand(var mem_r: mem::Region, var text: string::String, label: []u8, reg: i64) -> void {
+    if reg == reg_none() {
+        return;
+    }
+    text.append_byte(var mem_r, ' ');
+    text.append_bytes(var mem_r, label);
+    text.append_byte(var mem_r, '=');
+    append_mir_reg(var mem_r, var text, reg);
+    return;
+}
+
+fn uses_cond(op: MOp) -> bool {
+    return op == MOp::CSet or op == MOp::CSel or op == MOp::CSInc or op == MOp::FSelect;
+}
+
+fn append_mir_inst(var mem_r: mem::Region, var text: string::String, inst: MInst, copies: array::Array<Copy>, syms: SymTable) -> void {
+    text.append_bytes(var mem_r, "    ");
+    append_variant<MOp>(var mem_r, var text, inst.op);
+    append_mir_operand(var mem_r, var text, "rd", inst.rd);
+    append_mir_operand(var mem_r, var text, "rn", inst.rn);
+    append_mir_operand(var mem_r, var text, "rm", inst.rm);
+    append_mir_operand(var mem_r, var text, "ra", inst.ra);
+    append_mir_operand(var mem_r, var text, "rx", inst.rx);
+    if inst.op == MOp::ParCopy {
+        for 0..inst.imm |index| {
+            let copy = copies.get_or_panic(inst.slot + index);
+            text.append_byte(var mem_r, ' ');
+            append_mir_reg(var mem_r, var text, copy.dst);
+            text.append_bytes(var mem_r, "<-");
+            if copy.src_imm {
+                append_i64(var mem_r, var text, copy.imm);
+            } else {
+                append_mir_reg(var mem_r, var text, copy.src);
+            }
+        }
+        text.append_byte(var mem_r, '\n');
+        return;
+    }
+    if inst.imm != 0 {
+        append_mir_field(var mem_r, var text, "imm", inst.imm);
+    }
+    if inst.disp != 0 {
+        append_mir_field(var mem_r, var text, "disp", inst.disp);
+    }
+    if inst.slot >= 0 {
+        append_mir_field(var mem_r, var text, "slot", inst.slot);
+    }
+    if inst.width != 8 {
+        append_mir_field(var mem_r, var text, "width", inst.width);
+    }
+    if inst.vec != 0 {
+        append_mir_field(var mem_r, var text, "vec", inst.vec);
+    }
+    if inst.signed {
+        text.append_bytes(var mem_r, " signed");
+    }
+    if uses_cond(inst.op) {
+        text.append_bytes(var mem_r, " cond=");
+        append_variant<Cond>(var mem_r, var text, inst.cond);
+    }
+    if !is_empty_sym(inst.sym) {
+        text.append_bytes(var mem_r, " sym=");
+        text.append_string(var mem_r, sym_text(syms, inst.sym));
+    }
+    text.append_byte(var mem_r, '\n');
+    return;
+}
+
+fn append_mir_term(var mem_r: mem::Region, var text: string::String, block: MBlock) -> void {
+    text.append_bytes(var mem_r, "    -> ");
+    append_variant<Term>(var mem_r, var text, block.term);
+    match block.term {
+        Jump => append_mir_field(var mem_r, var text, "to", block.succ0),
+        Flags => {
+            text.append_bytes(var mem_r, " cond=");
+            append_variant<Cond>(var mem_r, var text, block.cond);
+            append_mir_field(var mem_r, var text, "then", block.succ0);
+            append_mir_field(var mem_r, var text, "else", block.succ1);
+        },
+        Zero => {
+            append_mir_operand(var mem_r, var text, "reg", block.treg);
+            append_mir_field(var mem_r, var text, "then", block.succ0);
+            append_mir_field(var mem_r, var text, "else", block.succ1);
+        },
+        NonZero => {
+            append_mir_operand(var mem_r, var text, "reg", block.treg);
+            append_mir_field(var mem_r, var text, "then", block.succ0);
+            append_mir_field(var mem_r, var text, "else", block.succ1);
+        },
+        _ => {},
+    }
+    text.append_byte(var mem_r, '\n');
+    return;
+}

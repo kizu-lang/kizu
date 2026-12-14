@@ -576,6 +576,28 @@ def exercise_opt_levels(invoke, root):
         assert metadata["optimization_mode"] == mode, (flag, metadata)
 
 
+def exercise_mir_dump(invoke, root):
+    program = root / "mir.kizu"
+    program.write_text(
+        'fn add(a: i64, b: i64) -> i64 { return a + b; }\n'
+        'fn main() { print(add(2, 3)); }\n', encoding="utf-8",
+    )
+    for flags in ((), ("--opt",), ("--opt=size",)):
+        dumped = invoke("ir", "--mir", *flags, program).stdout
+        assert "fn " in dumped and "  b0:" in dumped and "-> Return" in dumped, (flags, dumped)
+    simd = root / "cpu_select.kizu"
+    linux = ("--triple", "x86_64-unknown-linux-gnu")
+    widths = {}
+    for cpu in ("baseline", "x86-64-v3", "x86-64-v4"):
+        dumped = invoke("ir", "--mir", "--opt", *linux, f"--cpu={cpu}", simd).stdout
+        widths[cpu] = {line.split()[0] for line in dumped.splitlines() if "width=64" in line and "Packed" in line}
+    assert not widths["baseline"] and not widths["x86-64-v3"] and "PackedFMAdd" in widths["x86-64-v4"], widths
+    invoke("ir", "--mir", "--triple", "x86_64-w64-windows-gnu", program)
+    invoke("ir", "--mir", "--triple", "aarch64-unknown-linux-gnu", "--cpu", "x86-64-v3", program,
+           error="--cpu x86-64-v3 requires an x86_64 target")
+    invoke("ir", "--mir", "--mir", program, error="invalid command arguments")
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -707,6 +729,7 @@ def exercise(kizu, root):
     exercise_shutdown_wakeup(invoke, root)
     exercise_cpu_feature_select(invoke, root)
     exercise_aarch64_freestanding(invoke, root)
+    exercise_mir_dump(invoke, root)
     exercise_opt_levels(invoke, root)
 
     invoke("fmt", src, "--write")

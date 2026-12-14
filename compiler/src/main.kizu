@@ -344,6 +344,7 @@ fn exit_of(code: i64) -> process::ExitStatus {
 
 enum Output {
     Ir,
+    Mir,
     Wasm,
     WasmBinary,
     WasmBrowser,
@@ -436,7 +437,9 @@ fn ir_command(
     args: array::Array<[]u8>
 ) -> CliError!i64 {
     var opt = ir::OptLevel::None;
+    var mir = false;
     var cpu = string::new(var r);
+    var triple = string::new(var r);
     var source = "";
     var index = start;
     while index < args.len() {
@@ -447,6 +450,17 @@ fn ir_command(
                 opt = level;
                 continue;
             }
+        }
+        if mem::equal_bytes(argument, "--mir") and !mir {
+            mir = true;
+            continue;
+        }
+        if mem::equal_bytes(argument, "--triple") and triple.len() == 0 {
+            index = try take_flag_value(io, var r, index, args, "--triple", var triple);
+            if index < 0 {
+                return 1;
+            }
+            continue;
         }
         if cpu_equals_value(argument) |val| {
             if mem::len(val) == 0 {
@@ -478,12 +492,20 @@ fn ir_command(
         try io::write_stderr_line(io, "error: invalid command arguments");
         return 1;
     }
-    let target = stdtarget::host();
+    var target = stdtarget::host();
+    with triple.as_bytes() |triple_bytes| {
+        if native::target_for(var r, triple_bytes, var target) |failed| {
+            let sources = source::new(var r);
+            try report(io, var r, sources, failed);
+            return 1;
+        }
+    }
     var resolved = stdtarget::Cpu::Baseline;
     if !try resolve_lower_cpu(io, var r, cpu, target, var resolved) {
         return 1;
     }
-    return lower_target(io, var r, libraries, source, opt, Output::Ir, "", target, resolved);
+    let output = if mir { Output::Mir } else { Output::Ir };
+    return lower_target(io, var r, libraries, source, opt, output, "", target, resolved);
 }
 
 fn resolve_lower_cpu(
@@ -931,7 +953,7 @@ fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "usage: kizu lsp");
     try io::write_stderr_line(io, "usage: kizu fmt [--write|--check] <file|dir|package>...");
     try io::write_stderr_line(io, "usage: kizu lint [--fix|--comments-only] <file|dir|package>...");
-    try io::write_stderr_line(io, "usage: kizu ir [--opt[=speed|size]] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] <file>");
+    try io::write_stderr_line(io, "usage: kizu ir [--mir] [--opt[=speed|size]] [--triple T] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] <file>");
     try io::write_stderr_line(io, "usage: kizu build --target native [-g] [--opt[=speed|size]] [--triple T] [--cpu baseline|x86-64-v3|x86-64-v4|aarch64-dotprod|native] [--emit exe|obj|unit-obj] [-o file] <file|package>");
     try io::write_stderr_line(io, "       -g emits source lines and function names (DWARF on Linux and macOS, CodeView and PDB on Windows)");
     try io::write_stderr_line(io, "       Windows targets also take [--subsystem console|windows] [--stack-size bytes] [--link-obj file.obj|file.res]...");
@@ -2019,7 +2041,8 @@ fn lower_target(
                     if output == Output::Metal or output == Output::Spirv {
                         keep_gpu_roots(var r, var lowerer.module);
                     }
-                    if ir::optimize_at_level(var r, var lowerer.module, build_target, opt, false) |failed| {
+                    let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
+                    if ir::optimize_at_level(var r, var lowerer.module, build_target, opt, arm64) |failed| {
                         try report(io, var r, loader.sources, failed);
                         return 1;
                     }
@@ -2136,6 +2159,9 @@ fn lower_target(
                         return 0;
                     }
                     keep_target_program(var r, var lowerer.module, "c");
+                    if output == Output::Mir {
+                        return try print_mir(io, var r, lowerer.module, loader.sources, build_target, cpu);
+                    }
                     let rendered = ir::render_in_region(var r, lowerer.module);
                     let rendered_bytes = rendered.as_bytes();
                     try io::write_stdout_line(io, rendered_bytes);
@@ -2144,6 +2170,26 @@ fn lower_target(
             }
         },
     }
+}
+
+fn print_mir(
+    io: Io, var r: mem::Region, module: ir::Module, sources: source::SourceMap, build_target: stdtarget::Target, cpu: stdtarget::Cpu
+) -> CliError!i64 {
+    let x86_64 = stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsX86_64);
+    let arm64 = stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
+    var arch = direct::Arch::Arm64;
+    var format = direct::Format::MachO;
+    if !try direct_machine(io, build_target, x86_64, arm64, var arch, var format) {
+        return 1;
+    }
+    var text = string::new(var r);
+    if direct::dump_mir(var r, module, arch, format, cpu, var text) |failed| {
+        try report(io, var r, sources, failed);
+        return 1;
+    }
+    let text_bytes = text.as_bytes();
+    try io::write_stdout(io, text_bytes);
+    return 0;
 }
 
 fn add_package_main(var r: mem::Region, var module: ir::Module, entry: []u8) -> ?diagnostic::Diagnostic {
@@ -3460,25 +3506,10 @@ fn native_target_with(
             }
             let os = stdtarget::os_name(options.target);
             loader.append_package_search(var r, os, var options.library_search, var options.framework_search);
-            let darwin = stdtarget::evaluate(build_target, options.resolved_cpu, stdtarget::Predicate::IsDarwin);
-            let linux = stdtarget::evaluate(build_target, options.resolved_cpu, stdtarget::Predicate::IsLinux);
-            let windows = build_target == stdtarget::Target::NativeWindows;
             var arch = direct::Arch::Arm64;
-            if native::target_is_x86_64(options, host) and (windows or linux or darwin) {
-                if windows {
-                    arch = direct::Arch::Amd64Windows;
-                } else {
-                    arch = direct::Arch::Amd64;
-                }
-            } else if !arm64 or !(darwin or linux) {
-                try io::write_stderr_line(io, "error: the native direct backend supports macOS and Linux arm64 or x86_64, and Windows x86_64");
-                return 1;
-            }
             var format = direct::Format::MachO;
-            if linux {
-                format = direct::Format::Elf;
-            } else if windows {
-                format = direct::Format::Coff;
+            if !try direct_machine(io, build_target, native::target_is_x86_64(options, host), arm64, var arch, var format) {
+                return 1;
             }
             var object = string::new(var r);
             if try emit_direct_object(io, var r, lowered.module, loader.sources, arch, format, var options, var object) |failed| {
@@ -3521,6 +3552,32 @@ fn native_target_with(
             return 0;
         },
     }
+}
+
+fn direct_machine(
+    io: Io, build_target: stdtarget::Target, x86_64: bool, arm64: bool, var arch: direct::Arch, var format: direct::Format
+) -> CliError!bool {
+    let darwin = stdtarget::evaluate(build_target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsDarwin);
+    let linux = stdtarget::evaluate(build_target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsLinux);
+    let windows = build_target == stdtarget::Target::NativeWindows;
+    arch = direct::Arch::Arm64;
+    if x86_64 and (windows or linux or darwin) {
+        if windows {
+            arch = direct::Arch::Amd64Windows;
+        } else {
+            arch = direct::Arch::Amd64;
+        }
+    } else if !arm64 or !(darwin or linux) {
+        try io::write_stderr_line(io, "error: the native direct backend supports macOS and Linux arm64 or x86_64, and Windows x86_64");
+        return false;
+    }
+    format = direct::Format::MachO;
+    if linux {
+        format = direct::Format::Elf;
+    } else if windows {
+        format = direct::Format::Coff;
+    }
+    return true;
 }
 
 fn emit_direct_object(
