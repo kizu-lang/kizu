@@ -1,0 +1,438 @@
+const ed25519_d = [16]i64{
+    0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+    0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203
+};
+const ed25519_d2 = [16]i64{
+    0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+    0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406
+};
+const ed25519_base_x = [16]i64{
+    0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+    0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169
+};
+const ed25519_base_y = [16]i64{
+    0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+    0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666
+};
+const ed25519_sqrt_minus_one = [16]i64{
+    0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+    0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83
+};
+const ed25519_order = [32]i64{
+    0xed, 0xd3, 0xf5, 0x5c, 0x1a, 0x63, 0x12, 0x58, 0xd6, 0x9c, 0xf7, 0xa2, 0xde, 0xf9, 0xde, 0x14,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10
+};
+
+struct EdPoint {
+    x: [16]i64,
+    y: [16]i64,
+    z: [16]i64,
+    t: [16]i64,
+}
+
+/// Generates an Ed25519 key pair from fresh host entropy: the 32-byte
+/// private `seed` RFC 8032 §5.1.5 calls the private key, and the 32-byte
+/// `public_key` derived from it. The caller owns the seed and wipes it
+/// with `wipe` when it is no longer needed. Views of another length are
+/// `InvalidKey`.
+pub fn ed25519_keygen(io: Io, allocator: Allocator, var public_key: []u8, var seed: []u8) -> Error!void {
+    if std::mem::len(public_key) != 32 or std::mem::len(seed) != 32 {
+        return Error::InvalidKey;
+    }
+    var random = try random_bytes_alloc(io, allocator, 32);
+    defer random.deinit(allocator);
+    let drawn = random.as_mut_bytes();
+    defer wipe(var drawn);
+    for 0..32 |index| {
+        seed[index] = drawn[index];
+    }
+    ed25519_derive_public(seed, var public_key);
+    return;
+}
+
+/// Writes the 32-byte public key of the 32-byte private `seed` to
+/// `public_key` (RFC 8032 §5.1.5). Views of another length are
+/// `InvalidKey`.
+pub fn ed25519_keygen_from_seed(seed: []u8, var public_key: []u8) -> Error!void {
+    if std::mem::len(public_key) != 32 or std::mem::len(seed) != 32 {
+        return Error::InvalidKey;
+    }
+    ed25519_derive_public(seed, var public_key);
+    return;
+}
+
+/// Writes the 64-byte RFC 8032 §5.1.6 signature of `message` under the
+/// 32-byte private `seed` to `signature`. Signing is deterministic and
+/// runs in time independent of the seed; the expanded key and the nonce
+/// are wiped before it returns. Views of another length are `InvalidKey`.
+pub fn ed25519_sign(seed: []u8, message: []u8, var signature: []u8) -> Error!void {
+    if std::mem::len(seed) != 32 or std::mem::len(signature) != 64 {
+        return Error::InvalidKey;
+    }
+    var expanded = [64]u8{};
+    let expanded_view = expanded.as_mut_bytes();
+    defer wipe(var expanded_view);
+    sha512(seed, var expanded_view);
+    expanded_view[0] = expanded_view[0] & 248;
+    expanded_view[31] = (expanded_view[31] & 127) | 64;
+
+    var public_buffer = [32]u8{};
+    let public_view = public_buffer.as_mut_bytes();
+    var public_point = ed25519_scalar_base(expanded_view[0..32]);
+    ed25519_encode(public_point, var public_view);
+    ed25519_wipe_point(var public_point);
+
+    var nonce_wide = [64]u8{};
+    let nonce_wide_view = nonce_wide.as_mut_bytes();
+    defer wipe(var nonce_wide_view);
+    var nonce_hash = new_sha512();
+    nonce_hash.absorb(expanded_view[32..64]);
+    nonce_hash.absorb(message);
+    nonce_hash.finish(var nonce_wide_view);
+    var nonce = [32]u8{};
+    let nonce_view = nonce.as_mut_bytes();
+    defer wipe(var nonce_view);
+    ed25519_reduce_wide(nonce_wide_view, var nonce_view);
+
+    var commitment = [32]u8{};
+    let commitment_view = commitment.as_mut_bytes();
+    var commitment_point = ed25519_scalar_base(nonce_view);
+    ed25519_encode(commitment_point, var commitment_view);
+    ed25519_wipe_point(var commitment_point);
+
+    var challenge = [32]u8{};
+    let challenge_view = challenge.as_mut_bytes();
+    ed25519_challenge(commitment_view, public_view, message, var challenge_view);
+
+    var wide = [64]i64{};
+    for 0..32 |index| {
+        wide[index] = cast<i64>(nonce_view[index]);
+    }
+    for 0..32 |i| {
+        for 0..32 |j| {
+            wide[i + j] = wide[i + j] + cast<i64>(challenge_view[i]) * cast<i64>(expanded_view[j]);
+        }
+    }
+    var response = [32]u8{};
+    let response_view = response.as_mut_bytes();
+    ed25519_mod_order(var wide, var response_view);
+    let wide_view = wide.as_mut_slice();
+    wipe_elements<i64>(var wide_view, 64, 0);
+    for 0..32 |index| {
+        signature[index] = commitment_view[index];
+        signature[32 + index] = response_view[index];
+    }
+    return;
+}
+
+/// Reports whether `signature` is a valid RFC 8032 §5.1.7 Ed25519
+/// signature of `message` under `public_key`. Beyond the RFC's checks
+/// it is strict: S must be below the group order, the key and R must be
+/// canonical encodings (y below p, no negative zero), and a key or R of
+/// small order is refused, so no signature verifies for every message.
+/// A key or signature of the wrong length gives false.
+pub fn ed25519_verify(public_key: []u8, message: []u8, signature: []u8) -> bool {
+    if std::mem::len(public_key) != 32 or std::mem::len(signature) != 64 {
+        return false;
+    }
+    let commitment = signature[0..32];
+    let response = signature[32..64];
+    if !ed25519_scalar_canonical(response) {
+        return false;
+    }
+    var negated_key = ed25519_identity();
+    if !ed25519_decode_negated(public_key, var negated_key) or ed25519_small_order(negated_key) {
+        return false;
+    }
+    var negated_commitment = ed25519_identity();
+    if !ed25519_decode_negated(commitment, var negated_commitment) or ed25519_small_order(negated_commitment) {
+        return false;
+    }
+    var challenge = [32]u8{};
+    let challenge_view = challenge.as_mut_bytes();
+    ed25519_challenge(commitment, public_key, message, var challenge_view);
+    let keyed = ed25519_scalar_mult(negated_key, challenge_view);
+    let based = ed25519_scalar_base(response);
+    let sum = ed25519_sum(keyed, based);
+    var encoded = [32]u8{};
+    let encoded_view = encoded.as_mut_bytes();
+    ed25519_encode(sum, var encoded_view);
+    return equal_constant_time(encoded_view, commitment);
+}
+
+fn ed25519_derive_public(seed: []u8, var public_key: []u8) -> void {
+    var expanded = [64]u8{};
+    let expanded_view = expanded.as_mut_bytes();
+    sha512(seed, var expanded_view);
+    expanded_view[0] = expanded_view[0] & 248;
+    expanded_view[31] = (expanded_view[31] & 127) | 64;
+    var point = ed25519_scalar_base(expanded_view[0..32]);
+    ed25519_encode(point, var public_key);
+    ed25519_wipe_point(var point);
+    wipe(var expanded_view);
+    return;
+}
+
+fn ed25519_challenge(commitment: []u8, public_key: []u8, message: []u8, var out: []u8) -> void {
+    var wide = [64]u8{};
+    let wide_view = wide.as_mut_bytes();
+    var hash = new_sha512();
+    hash.absorb(commitment);
+    hash.absorb(public_key);
+    hash.absorb(message);
+    hash.finish(var wide_view);
+    ed25519_reduce_wide(wide_view, var out);
+    return;
+}
+
+fn ed25519_reduce_wide(wide: []u8, var out: []u8) -> void {
+    var limbs = [64]i64{};
+    for 0..64 |index| {
+        limbs[index] = cast<i64>(wide[index]);
+    }
+    ed25519_mod_order(var limbs, var out);
+    let limbs_view = limbs.as_mut_slice();
+    wipe_elements<i64>(var limbs_view, 64, 0);
+    return;
+}
+
+fn ed25519_mod_order(var x: [64]i64, var out: []u8) -> void {
+    var i = 63;
+    while i >= 32 {
+        var carry = 0;
+        var j = i - 32;
+        while j < i - 12 {
+            x[j] = x[j] + carry - 16 * x[i] * ed25519_order[j - (i - 32)];
+            carry = (x[j] + 128) >> 8;
+            x[j] = x[j] - (carry << 8);
+            j = j + 1;
+        }
+        x[j] = x[j] + carry;
+        x[i] = 0;
+        i = i - 1;
+    }
+    var carry = 0;
+    for 0..32 |j| {
+        x[j] = x[j] + carry - (x[31] >> 4) * ed25519_order[j];
+        carry = x[j] >> 8;
+        x[j] = x[j] & 255;
+    }
+    for 0..32 |j| {
+        x[j] = x[j] - carry * ed25519_order[j];
+    }
+    for 0..32 |j| {
+        x[j + 1] = x[j + 1] + (x[j] >> 8);
+        out[j] = cast<u8>(x[j] & 255);
+    }
+    return;
+}
+
+fn ed25519_scalar_canonical(scalar: []u8) -> bool {
+    var index = 31;
+    while index >= 0 {
+        let byte = cast<i64>(scalar[index]);
+        if byte < ed25519_order[index] {
+            return true;
+        }
+        if byte > ed25519_order[index] {
+            return false;
+        }
+        index = index - 1;
+    }
+    return false;
+}
+
+fn ed25519_identity() -> EdPoint {
+    var one = [16]i64{};
+    one[0] = 1;
+    return EdPoint { x: [16]i64{}, y: one, z: one, t: [16]i64{} };
+}
+
+fn ed25519_base() -> EdPoint {
+    var one = [16]i64{};
+    one[0] = 1;
+    return EdPoint {
+        x: ed25519_base_x,
+        y: ed25519_base_y,
+        z: one,
+        t: fe_mul(ed25519_base_x, ed25519_base_y),
+    };
+}
+
+fn ed25519_sum(p: EdPoint, q: EdPoint) -> EdPoint {
+    let a = fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x));
+    let b = fe_mul(fe_add(p.x, p.y), fe_add(q.x, q.y));
+    let c = fe_mul(fe_mul(p.t, q.t), ed25519_d2);
+    let zz = fe_mul(p.z, q.z);
+    let d = fe_add(zz, zz);
+    let e = fe_sub(b, a);
+    let f = fe_sub(d, c);
+    let g = fe_add(d, c);
+    let h = fe_add(b, a);
+    return EdPoint { x: fe_mul(e, f), y: fe_mul(h, g), z: fe_mul(g, f), t: fe_mul(e, h) };
+}
+
+fn ed25519_scalar_mult(point: EdPoint, scalar: []u8) -> EdPoint {
+    var p = ed25519_identity();
+    var q = EdPoint { x: point.x, y: point.y, z: point.z, t: point.t };
+    var index = 255;
+    while index >= 0 {
+        let bit = cast<i64>(scalar[index >> 3] >> cast<u8>(index & 7)) & 1;
+        conditional_swap(bit, var p.x, var q.x);
+        conditional_swap(bit, var p.y, var q.y);
+        conditional_swap(bit, var p.z, var q.z);
+        conditional_swap(bit, var p.t, var q.t);
+        q = ed25519_sum(q, p);
+        p = ed25519_sum(p, p);
+        conditional_swap(bit, var p.x, var q.x);
+        conditional_swap(bit, var p.y, var q.y);
+        conditional_swap(bit, var p.z, var q.z);
+        conditional_swap(bit, var p.t, var q.t);
+        index = index - 1;
+    }
+    ed25519_wipe_point(var q);
+    return p;
+}
+
+fn ed25519_scalar_base(scalar: []u8) -> EdPoint {
+    return ed25519_scalar_mult(ed25519_base(), scalar);
+}
+
+fn ed25519_encode(p: EdPoint, var out: []u8) -> void {
+    var inverse = [16]i64{};
+    invert(var inverse, p.z);
+    let x = fe_mul(p.x, inverse);
+    let y = fe_mul(p.y, inverse);
+    pack(var out, y);
+    out[31] = out[31] ^ (fe_parity(x) << 7);
+    return;
+}
+
+fn ed25519_decode_negated(bytes: []u8, var out: EdPoint) -> bool {
+    var y = [16]i64{};
+    unpack(var y, bytes);
+    var repacked = [32]u8{};
+    let repacked_view = repacked.as_mut_bytes();
+    pack(var repacked_view, y);
+    for 0..31 |index| {
+        if repacked_view[index] != bytes[index] {
+            return false;
+        }
+    }
+    if repacked_view[31] != (bytes[31] & 127) {
+        return false;
+    }
+    var one = [16]i64{};
+    one[0] = 1;
+    let y_squared = fe_sq(y);
+    let numerator = fe_sub(y_squared, one);
+    let denominator = fe_add(fe_mul(y_squared, ed25519_d), one);
+    let den2 = fe_sq(denominator);
+    let den4 = fe_sq(den2);
+    let den6 = fe_mul(den4, den2);
+    let root_input = fe_mul(fe_mul(den6, numerator), denominator);
+    let power = fe_pow2523(root_input);
+    var x = fe_mul(fe_mul(fe_mul(fe_mul(power, numerator), denominator), denominator), denominator);
+    if !fe_equal(fe_mul(fe_sq(x), denominator), numerator) {
+        x = fe_mul(x, ed25519_sqrt_minus_one);
+    }
+    if !fe_equal(fe_mul(fe_sq(x), denominator), numerator) {
+        return false;
+    }
+    let sign = bytes[31] >> 7;
+    if fe_is_zero(x) and sign == 1 {
+        return false;
+    }
+    if fe_parity(x) == sign {
+        x = fe_sub([16]i64{}, x);
+    }
+    out = EdPoint { x: x, y: y, z: one, t: fe_mul(x, y) };
+    return true;
+}
+
+fn ed25519_small_order(p: EdPoint) -> bool {
+    let twice = ed25519_sum(p, p);
+    let four = ed25519_sum(twice, twice);
+    let eight = ed25519_sum(four, four);
+    return fe_is_zero(eight.x);
+}
+
+fn ed25519_wipe_point(var p: EdPoint) -> void {
+    let x_view = p.x.as_mut_slice();
+    wipe_elements<i64>(var x_view, 16, 0);
+    let y_view = p.y.as_mut_slice();
+    wipe_elements<i64>(var y_view, 16, 0);
+    let z_view = p.z.as_mut_slice();
+    wipe_elements<i64>(var z_view, 16, 0);
+    let t_view = p.t.as_mut_slice();
+    wipe_elements<i64>(var t_view, 16, 0);
+    return;
+}
+
+fn fe_add(a: [16]i64, b: [16]i64) -> [16]i64 {
+    var o = [16]i64{};
+    add(var o, a, b);
+    return o;
+}
+
+fn fe_sub(a: [16]i64, b: [16]i64) -> [16]i64 {
+    var o = [16]i64{};
+    subtract(var o, a, b);
+    return o;
+}
+
+fn fe_mul(a: [16]i64, b: [16]i64) -> [16]i64 {
+    var o = [16]i64{};
+    multiply(var o, a, b);
+    return o;
+}
+
+fn fe_sq(a: [16]i64) -> [16]i64 {
+    var o = [16]i64{};
+    multiply(var o, a, a);
+    return o;
+}
+
+fn fe_pow2523(input: [16]i64) -> [16]i64 {
+    var c = [16]i64{};
+    for 0..16 |index| {
+        c[index] = input[index];
+    }
+    var bit = 250;
+    while bit >= 0 {
+        c = fe_sq(c);
+        if bit != 1 {
+            c = fe_mul(c, input);
+        }
+        bit = bit - 1;
+    }
+    return c;
+}
+
+fn fe_parity(a: [16]i64) -> u8 {
+    var packed = [32]u8{};
+    let view = packed.as_mut_bytes();
+    pack(var view, a);
+    return view[0] & 1;
+}
+
+fn fe_is_zero(a: [16]i64) -> bool {
+    var packed = [32]u8{};
+    let view = packed.as_mut_bytes();
+    pack(var view, a);
+    var all: u8 = 0;
+    for 0..32 |index| {
+        all = all | view[index];
+    }
+    return all == 0;
+}
+
+fn fe_equal(a: [16]i64, b: [16]i64) -> bool {
+    var left = [32]u8{};
+    var right = [32]u8{};
+    let left_view = left.as_mut_bytes();
+    let right_view = right.as_mut_bytes();
+    pack(var left_view, a);
+    pack(var right_view, b);
+    return equal_constant_time(left_view, right_view);
+}
