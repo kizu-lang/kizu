@@ -551,6 +551,8 @@ fn check_command(
                 target = stdtarget::Target::GpuMetal;
             } else if mem::equal_bytes(kind, "spirv") {
                 target = stdtarget::Target::GpuSpirv;
+            } else if mem::equal_bytes(kind, "aarch64-freestanding") {
+                target = stdtarget::Target::FreestandingArm64;
             } else {
                 try io::write_stderr_line(io, "error: invalid check target");
                 return 1;
@@ -601,6 +603,9 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
     }
     if mem::equal_bytes(target_kind, "spirv") {
         return gpu_build_command(io, var r, libraries, next + 3, args, Output::Spirv);
+    }
+    if mem::equal_bytes(target_kind, "aarch64-freestanding") {
+        return build_freestanding_command(io, var r, libraries, next + 3, args);
     }
     try usage(io);
     var message = string::from_bytes(var r, "error: invalid build target `");
@@ -934,6 +939,7 @@ fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit wasm -o file [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit esm -o directory [--opt] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target metal|spirv [--opt] [-o file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target aarch64-freestanding [--opt] [--load-addr hex] [--entry fn] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu cache <status|prune>");
     try io::write_stderr_line(io, "usage: kizu import-c-header <file>");
     return io::write_stderr_line(io, "usage: kizu version");
@@ -2619,6 +2625,280 @@ fn build_native_command(io: Io, var r: mem::Region, libraries: project::Librarie
     }
     let target_bytes = target_path.as_bytes();
     return planned_native_build(io, var r, libraries, target_bytes, NativeCommand::Build, var options, null);
+}
+
+fn parse_hex_u64(text: []u8) -> ?i64 {
+    let length = mem::len(text);
+    if length < 3 or text[0] != '0' or (text[1] != 'x' and text[1] != 'X') {
+        return null;
+    }
+    if length - 2 > 16 {
+        return null;
+    }
+    var value: u64 = 0;
+    var index = 2;
+    while index < length {
+        let byte = text[index];
+        index = index + 1;
+        var digit: u64 = 0;
+        if byte >= '0' and byte <= '9' {
+            digit = cast<u64>(byte - '0');
+        } else if byte >= 'a' and byte <= 'f' {
+            digit = cast<u64>(byte - 'a') + 10;
+        } else if byte >= 'A' and byte <= 'F' {
+            digit = cast<u64>(byte - 'A') + 10;
+        } else {
+            return null;
+        }
+        value = (value << 4) | digit;
+    }
+    return cast<i64>(value);
+}
+
+fn default_freestanding_output(var r: mem::Region, path: []u8, var out: string::String) -> void {
+    comptime if std::target::is_windows() {
+        let normalized = fsutil::windows_slashes(var r, path);
+        let bytes = normalized.as_bytes();
+        append_freestanding_output(var r, bytes, var out);
+    } else {
+        append_freestanding_output(var r, path, var out);
+    }
+    return;
+}
+
+fn append_freestanding_output(var r: mem::Region, path: []u8, var out: string::String) -> void {
+    let base = path::basename(path);
+    let ext = path::extension(base);
+    let stem_end = mem::len(base) - mem::len(ext);
+    let name = base[0..stem_end];
+    out.append_bytes(var r, "target/aarch64-freestanding/");
+    out.append_bytes(var r, name);
+    out.append_bytes(var r, ".elf");
+    return;
+}
+
+fn build_freestanding_command(
+    io: Io,
+    var r: mem::Region,
+    libraries: project::Libraries,
+    first: i64,
+    args: array::Array<[]u8>
+) -> CliError!i64 {
+    var opt = false;
+    var load_addr: i64 = 0x40080000;
+    var load_addr_seen = false;
+    var entry = string::new(var r);
+    var entry_seen = false;
+    var output = string::new(var r);
+    var target_path = string::new(var r);
+    var index = first;
+    while index < args.len() {
+        let arg = args.get_or_panic(index);
+        index = index + 1;
+        if mem::equal_bytes(arg, "--opt") {
+            if opt {
+                try io::write_stderr_line(io, "error: duplicate --opt");
+                return 1;
+            }
+            opt = true;
+            continue;
+        }
+        if mem::equal_bytes(arg, "-o") or mem::equal_bytes(arg, "--output") {
+            if output.len() > 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: duplicate -o");
+                return 1;
+            }
+            index = try take_flag_value(io, var r, index, args, "-o", var output);
+            if index < 0 {
+                return 1;
+            }
+            continue;
+        }
+        if mem::equal_bytes(arg, "--load-addr") {
+            if load_addr_seen {
+                try io::write_stderr_line(io, "error: duplicate --load-addr");
+                return 1;
+            }
+            var raw = string::new(var r);
+            index = try take_flag_value(io, var r, index, args, "--load-addr", var raw);
+            if index < 0 {
+                return 1;
+            }
+            let raw_bytes = raw.as_bytes();
+            if parse_hex_u64(raw_bytes) |parsed| {
+                if (parsed & 15) != 0 {
+                    try io::write_stderr_line(io, "error: --load-addr must be 16-byte aligned");
+                    return 1;
+                }
+                load_addr = parsed;
+                load_addr_seen = true;
+            } else {
+                try io::write_stderr_line(io, "error: --load-addr expects a 64-bit hex address like 0x40080000");
+                return 1;
+            }
+            continue;
+        }
+        if mem::starts_with(arg, "--load-addr=") {
+            if load_addr_seen {
+                try io::write_stderr_line(io, "error: duplicate --load-addr");
+                return 1;
+            }
+            let raw_bytes = arg[12..mem::len(arg)];
+            if parse_hex_u64(raw_bytes) |parsed| {
+                if (parsed & 15) != 0 {
+                    try io::write_stderr_line(io, "error: --load-addr must be 16-byte aligned");
+                    return 1;
+                }
+                load_addr = parsed;
+                load_addr_seen = true;
+            } else {
+                try io::write_stderr_line(io, "error: --load-addr expects a 64-bit hex address like 0x40080000");
+                return 1;
+            }
+            continue;
+        }
+        if mem::equal_bytes(arg, "--entry") {
+            if entry_seen {
+                try io::write_stderr_line(io, "error: duplicate --entry");
+                return 1;
+            }
+            index = try take_flag_value(io, var r, index, args, "--entry", var entry);
+            if index < 0 {
+                return 1;
+            }
+            entry_seen = true;
+            continue;
+        }
+        if mem::starts_with(arg, "--entry=") {
+            if entry_seen {
+                try io::write_stderr_line(io, "error: duplicate --entry");
+                return 1;
+            }
+            let val = arg[8..mem::len(arg)];
+            if mem::len(val) == 0 {
+                try usage(io);
+                try io::write_stderr_line(io, "error: missing value after --entry");
+                return 1;
+            }
+            entry.clear();
+            entry.append_bytes(var r, val);
+            entry_seen = true;
+            continue;
+        }
+        if target_path.len() > 0 or starts_with_dash(arg) {
+            try usage(io);
+            try io::write_stderr_line(io, "error: invalid command arguments");
+            return 1;
+        }
+        target_path.append_bytes(var r, arg);
+    }
+    if target_path.len() == 0 {
+        try usage(io);
+        try io::write_stderr_line(io, "error: missing source file");
+        return 1;
+    }
+    let target_bytes = target_path.as_bytes();
+    if output.len() == 0 {
+        default_freestanding_output(var r, target_bytes, var output);
+    }
+    var tree = ast::new(var r);
+    var loader = project::loader_with_libraries(io, var r, libraries);
+    var package_name = string::new(var r);
+    let loaded = try load_target(io, var r, var loader, var tree, target_bytes, var package_name, false);
+    match loaded {
+        Error(failed) => {
+            try report(io, var r, loader.sources, failed);
+            return 1;
+        },
+        Program(program) => {
+            let build_target = stdtarget::Target::FreestandingArm64;
+            let cpu = stdtarget::Cpu::Baseline;
+            if types::check_for_target_in_region(var r, var tree, program, build_target, cpu) |failed| {
+                try report(io, var r, loader.sources, failed);
+                return 1;
+            }
+            var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
+            if checker.check_program(var r, var tree, program) |failed| {
+                try report(io, var r, loader.sources, failed);
+                return 1;
+            }
+            var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target, cpu);
+            let codes = try loader.std_error_codes(var r);
+            match codes {
+                Error(failed) => {
+                    try report(io, var r, loader.sources, failed);
+                    return 1;
+                },
+                Codes(std_errors) => {
+                    if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
+                        try report(io, var r, loader.sources, failed);
+                        return 1;
+                    }
+                    if opt {
+                        if ir::optimize_for_native_registers(var r, var lowerer.module, build_target, true) |failed| {
+                            try report(io, var r, loader.sources, failed);
+                            return 1;
+                        }
+                    }
+                    var resolved_entry = string::new(var r);
+                    if entry.len() == 0 {
+                        if lowerer.module.function_named("main") |_| {
+                            resolved_entry.append_bytes(var r, "main");
+                        } else if package_name.len() > 0 {
+                            resolved_entry.append_string(var r, package_name);
+                            resolved_entry.append_bytes(var r, "::main");
+                        } else {
+                            resolved_entry.append_bytes(var r, "main");
+                        }
+                    } else {
+                        let given = entry.as_bytes();
+                        if lowerer.module.function_named(given) |_| {
+                            resolved_entry.append_bytes(var r, given);
+                        } else if package_name.len() > 0 {
+                            var qualified = string::new(var r);
+                            qualified.append_string(var r, package_name);
+                            qualified.append_bytes(var r, "::");
+                            qualified.append_bytes(var r, given);
+                            let q_bytes = qualified.as_bytes();
+                            if lowerer.module.function_named(q_bytes) |_| {
+                                resolved_entry.append_bytes(var r, q_bytes);
+                            } else {
+                                resolved_entry.append_bytes(var r, given);
+                            }
+                        } else {
+                            resolved_entry.append_bytes(var r, given);
+                        }
+                    }
+                    let entry_bytes = resolved_entry.as_bytes();
+                    var roots = array::new<string::String>(var r);
+                    let root_item = string::from_bytes(var r, entry_bytes);
+                    roots.push(var r, move root_item);
+                    let exc_root = string::from_bytes(var r, "aarch64_exception_handler");
+                    roots.push(var r, move exc_root);
+                    if package_name.len() > 0 {
+                        var qual_exc = string::new(var r);
+                        qual_exc.append_string(var r, package_name);
+                        qual_exc.append_bytes(var r, "::aarch64_exception_handler");
+                        roots.push(var r, move qual_exc);
+                    }
+                    ir::keep_target_reachable_functions_in_region(var r, var lowerer.module, roots, "c");
+                    var elf = string::new(var r);
+                    if direct::emit_freestanding_elf(var r, lowerer.module, entry_bytes, load_addr, var elf) |failed| {
+                        try report(io, var r, loader.sources, failed);
+                        return 1;
+                    }
+                    let output_bytes = output.as_bytes();
+                    let parent = path::dirname(output_bytes);
+                    try fsutil::create_dir_all(io, parent);
+                    let elf_bytes = elf.as_bytes();
+                    try fs::write_file(io, output_bytes, elf_bytes);
+                    try io::write_stdout_line(io, output_bytes);
+                    return 0;
+                },
+            }
+        },
+    }
 }
 
 fn planned_native_build(
