@@ -912,19 +912,16 @@ fn zstd_max_window() -> u64 {
     return cast<u64>(134217728);
 }
 
-fn zstd_decode_frame(
-    allocator: Allocator,
-    bytes: []u8,
-    start: i64,
-    cap: i64,
-    base: i64,
-    var huf_arr: std::array::Array<u32>,
-    var ll_arr: std::array::Array<u32>,
-    var of_arr: std::array::Array<u32>,
-    var ml_arr: std::array::Array<u32>,
-    var literals: std::string::String,
-    var out: std::string::String
-) -> std::compress::Failure!i64 {
+struct ZstdFrame {
+    pos: i64,
+    has_checksum: bool,
+    has_fcs: bool,
+    fcs: u64,
+    window: i64,
+    block_max: i64,
+}
+
+fn zstd_frame_header(bytes: []u8, start: i64, cap: i64, written: i64) -> std::compress::Error!ZstdFrame {
     let end = std::mem::len(bytes);
     var pos = start + 4;
     if pos >= end {
@@ -1010,7 +1007,6 @@ fn zstd_decode_frame(
 
     if has_fcs {
         if cap >= 0 {
-            let written = out.len() - base;
             let avail = cap - written;
             if avail < 0 or fcs > cast<u64>(avail) {
                 return std::compress::Error::LimitExceeded;
@@ -1033,81 +1029,120 @@ fn zstd_decode_frame(
     } else if single_segment {
         window_i64 = cast<i64>(window_size);
     }
+    return ZstdFrame {
+        pos: pos,
+        has_checksum: has_checksum,
+        has_fcs: has_fcs,
+        fcs: fcs,
+        window: window_i64,
+        block_max: block_max,
+    };
+}
 
-    let frame_base = out.len();
-    var st = zstd_dec_state_init();
+fn zstd_block(
+    allocator: Allocator,
+    bytes: []u8,
+    start: i64,
+    frame: ZstdFrame,
+    frame_base: i64,
+    cap: i64,
+    base: i64,
+    var st: ZstdDecState,
+    var huf_arr: std::array::Array<u32>,
+    var ll_arr: std::array::Array<u32>,
+    var of_arr: std::array::Array<u32>,
+    var ml_arr: std::array::Array<u32>,
+    var literals: std::string::String,
+    var out: std::string::String
+) -> std::compress::Failure!i64 {
+    let end = std::mem::len(bytes);
+    var pos = start;
+    if pos + 3 > end {
+        return std::compress::Error::Truncated;
+    }
+    let bh = cast<i64>(bytes[pos])
+        | (cast<i64>(bytes[pos + 1]) << 8)
+        | (cast<i64>(bytes[pos + 2]) << 16);
+    pos = pos + 3;
+    let block_type = (bh >> 1) & 3;
+    let block_size = bh >> 3;
+    if block_type == 3 {
+        return std::compress::Error::Malformed;
+    }
+    if block_size > frame.block_max or block_size > 131072 {
+        return std::compress::Error::Malformed;
+    }
+    if block_type == 1 {
+        if pos + 1 > end {
+            return std::compress::Error::Truncated;
+        }
+        try zstd_room(out, cap, base, block_size);
+        try zstd_append_rle(allocator, var out, bytes[pos], block_size);
+        return pos + 1;
+    }
+    if pos + block_size > end {
+        return std::compress::Error::Truncated;
+    }
+    if block_type == 0 {
+        try zstd_room(out, cap, base, block_size);
+        try out.append_bytes_alloc(allocator, bytes[pos..pos + block_size]);
+        return pos + block_size;
+    }
     let huf_table = huf_arr.as_mut_slice();
     let ll_table = ll_arr.as_mut_slice();
     let of_table = of_arr.as_mut_slice();
     let ml_table = ml_arr.as_mut_slice();
+    try zstd_decode_compressed_block(
+        allocator,
+        bytes[pos..pos + block_size],
+        frame.block_max,
+        frame.window,
+        frame_base,
+        cap,
+        base,
+        var st,
+        var huf_table,
+        var ll_table,
+        var of_table,
+        var ml_table,
+        var literals,
+        var out);
+    return pos + block_size;
+}
 
+fn zstd_decode_frame(
+    allocator: Allocator,
+    bytes: []u8,
+    start: i64,
+    cap: i64,
+    base: i64,
+    var huf_arr: std::array::Array<u32>,
+    var ll_arr: std::array::Array<u32>,
+    var of_arr: std::array::Array<u32>,
+    var ml_arr: std::array::Array<u32>,
+    var literals: std::string::String,
+    var out: std::string::String
+) -> std::compress::Failure!i64 {
+    let end = std::mem::len(bytes);
+    let frame = try zstd_frame_header(bytes, start, cap, out.len() - base);
+    var pos = frame.pos;
+    let frame_base = out.len();
+    var st = zstd_dec_state_init();
     var last_block = false;
     while !last_block {
-        if pos + 3 > end {
-            return std::compress::Error::Truncated;
+        if pos < end {
+            last_block = (bytes[pos] & 1) != 0;
         }
-        let bh = cast<i64>(bytes[pos])
-            | (cast<i64>(bytes[pos + 1]) << 8)
-            | (cast<i64>(bytes[pos + 2]) << 16);
-        pos = pos + 3;
-        last_block = (bh & 1) != 0;
-        let block_type = (bh >> 1) & 3;
-        let block_size = bh >> 3;
-
-        if block_type == 3 {
-            return std::compress::Error::Malformed;
-        }
-        if block_type == 0 {
-            if block_size > block_max or block_size > 131072 {
-                return std::compress::Error::Malformed;
-            }
-            if pos + block_size > end {
-                return std::compress::Error::Truncated;
-            }
-            try zstd_room(out, cap, base, block_size);
-            try out.append_bytes_alloc(allocator, bytes[pos..pos + block_size]);
-            pos = pos + block_size;
-        } else if block_type == 1 {
-            if block_size > block_max or block_size > 131072 {
-                return std::compress::Error::Malformed;
-            }
-            if pos + 1 > end {
-                return std::compress::Error::Truncated;
-            }
-            try zstd_room(out, cap, base, block_size);
-            try zstd_append_rle(allocator, var out, bytes[pos], block_size);
-            pos = pos + 1;
-        } else {
-            if block_size > block_max or block_size > 131072 {
-                return std::compress::Error::Malformed;
-            }
-            if pos + block_size > end {
-                return std::compress::Error::Truncated;
-            }
-            try zstd_decode_compressed_block(
-                allocator,
-                bytes[pos..pos + block_size],
-                block_max,
-                window_i64,
-                frame_base,
-                cap,
-                base,
-                var st,
-                var huf_table,
-                var ll_table,
-                var of_table,
-                var ml_table,
-                var literals,
-                var out);
-            pos = pos + block_size;
-        }
+        pos = try zstd_block(
+            allocator, bytes, pos, frame, frame_base, cap, base, var st,
+            var huf_arr, var ll_arr, var of_arr, var ml_arr, var literals, var out);
     }
 
     let frame_written = out.len() - frame_base;
-    if has_fcs and cast<u64>(frame_written) != fcs {
+    if frame.has_fcs and cast<u64>(frame_written) != frame.fcs {
         return std::compress::Error::Malformed;
     }
-    if has_checksum {
+    if frame.has_checksum {
         if pos + 4 > end {
             return std::compress::Error::Truncated;
         }

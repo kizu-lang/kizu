@@ -1,0 +1,659 @@
+/// Format names what a `Decoder` reads: one raw deflate stream, gzip
+/// members one after another, one zlib stream, or Zstandard frames
+/// (skippable frames included).
+pub enum Format {
+    Deflate,
+    Gzip,
+    Zlib,
+    Zstd,
+}
+
+enum Phase {
+    Container,
+    BlockHeader,
+    Stored,
+    Codes,
+    Trailer,
+    Between,
+    Done,
+    ZstdBlock,
+    ZstdChecksum,
+    Skip,
+    Failed,
+}
+
+struct BlockStart {
+    last: bool,
+    kind: i64,
+    length: i64,
+}
+
+struct Unit {
+    literal: i64,
+    length: i64,
+    distance: i64,
+}
+
+/// Decoder reads one compressed stream handed over in pieces of any size,
+/// down to one byte at a time, and appends the bytes it decodes to the
+/// caller's String as soon as they are known. What it keeps between pieces
+/// is bounded by the format, not by the stream: the input of one unit it
+/// cannot decode yet (a deflate symbol or block header, a gzip header, a
+/// whole Zstandard block of at most 128 KiB), and twice the window the
+/// stream may refer back into (32 KiB for deflate, the frame's window for
+/// Zstandard).
+///
+/// The limit counts every byte the stream decodes to across all pushes, and
+/// is checked before the bytes are appended: a decompression bomb fails with
+/// `Error::LimitExceeded` before it costs memory. After any error the
+/// decoder refuses further input as `Error::Malformed`.
+pub struct Decoder {
+    format: std::compress::Format,
+    cap: i64,
+    produced: i64,
+    phase: Phase,
+    pending: std::string::String,
+    bits: std::compress::Bits,
+    last_block: bool,
+    remaining: i64,
+    tables: [1056]u8,
+    history: std::string::String,
+    window: i64,
+    emitted: i64,
+    member: i64,
+    check: i64,
+    units: i64,
+    xxh: Xxh64,
+    frame: ZstdFrame,
+    st: ZstdDecState,
+    huf: std::array::Array<u32>,
+    ll: std::array::Array<u32>,
+    of: std::array::Array<u32>,
+    ml: std::array::Array<u32>,
+    literals: std::string::String,
+}
+
+/// decoder starts reading a stream of `format` whose decoded bytes may not
+/// pass `limit`.
+pub fn decoder(
+    allocator: Allocator,
+    format: std::compress::Format,
+    limit: std::mem::Limit
+) -> std::mem::Error!std::compress::Decoder {
+    var size = 0;
+    if format == std::compress::Format::Zstd {
+        size = 1;
+    }
+    var huf = try zstd_alloc_u32_buf(allocator, 2048 * size);
+    errdefer huf.deinit(allocator);
+    var ll = try zstd_alloc_u32_buf(allocator, 512 * size);
+    errdefer ll.deinit(allocator);
+    var of = try zstd_alloc_u32_buf(allocator, 256 * size);
+    errdefer of.deinit(allocator);
+    let ml = try zstd_alloc_u32_buf(allocator, 512 * size);
+    var phase = Phase::Container;
+    if format == std::compress::Format::Deflate {
+        phase = Phase::BlockHeader;
+    }
+    return std::compress::Decoder {
+        format: format,
+        cap: std::mem::limit_bytes(limit),
+        produced: 0,
+        phase: phase,
+        pending: std::string::new_alloc(allocator),
+        bits: std::compress::Bits { pos: 0, buf: 0, count: 0 },
+        last_block: false,
+        remaining: 0,
+        tables: [1056]u8{},
+        history: std::string::new_alloc(allocator),
+        window: 32768,
+        emitted: 0,
+        member: 0,
+        check: 0,
+        units: 0,
+        xxh: xxh64_new(0),
+        frame: ZstdFrame {
+            pos: 0,
+            has_checksum: false,
+            has_fcs: false,
+            fcs: 0,
+            window: 0,
+            block_max: 0,
+        },
+        st: zstd_dec_state_init(),
+        huf: move huf,
+        ll: move ll,
+        of: move of,
+        ml: move ml,
+        literals: std::string::new_alloc(allocator),
+    };
+}
+
+/// push hands over the next piece of the stream and appends to `out` every
+/// byte it completes. A piece may end anywhere, inside a header, a symbol,
+/// or a checksum.
+pub fn (var self: Decoder) push(
+    allocator: Allocator,
+    input: []u8,
+    var out: std::string::String
+) -> std::compress::Failure!void {
+    if self.phase == Phase::Failed {
+        return std::compress::Error::Malformed;
+    }
+    self.discard_consumed();
+    try self.pending.append_bytes_alloc(allocator, input);
+    if self.advance(allocator, var out) {} else |err| {
+        self.phase = Phase::Failed;
+        return err;
+    }
+    return;
+}
+
+/// finish says the input is over. It succeeds when the stream ended where
+/// it may end, and fails with `Error::Truncated` when the input stopped
+/// part way, which a whole-buffer reader would have said of the same bytes.
+pub fn (self: Decoder) finish() -> std::compress::Error!void {
+    if self.phase == Phase::Failed {
+        return std::compress::Error::Malformed;
+    }
+    if self.phase == Phase::Done {
+        return;
+    }
+    if self.phase == Phase::Between and self.units > 0 {
+        return;
+    }
+    return std::compress::Error::Truncated;
+}
+
+/// decoded is the number of bytes the stream has decoded to so far.
+pub fn (self: Decoder) decoded() -> i64 {
+    return self.produced;
+}
+
+/// deinit releases what the decoder holds between pieces.
+pub fn (move self: Decoder) deinit(allocator: Allocator) -> void {
+    self.pending.deinit(allocator);
+    self.history.deinit(allocator);
+    self.literals.deinit(allocator);
+    self.huf.deinit(allocator);
+    self.ll.deinit(allocator);
+    self.of.deinit(allocator);
+    self.ml.deinit(allocator);
+    return;
+}
+
+fn (var self: Decoder) discard_consumed() -> void {
+    let used = self.bits.pos;
+    let total = self.pending.len();
+    if used == 0 or used * 2 < total {
+        return;
+    }
+    let kept = total - used;
+    {
+        let view = self.pending.as_mut_bytes();
+        for 0..kept |index| {
+            view[index] = view[used + index];
+        }
+    }
+    if self.pending.truncate(kept) {} else |_| {}
+    self.bits.pos = 0;
+    return;
+}
+
+fn (self: Decoder) available() -> i64 {
+    return self.pending.len() - self.bits.pos;
+}
+
+fn (var self: Decoder) advance(allocator: Allocator, var out: std::string::String) -> std::compress::Failure!void {
+    var going = true;
+    while going {
+        going = try self.step(allocator, var out);
+    }
+    return self.flush(allocator, var out);
+}
+
+fn (var self: Decoder) step(allocator: Allocator, var out: std::string::String) -> std::compress::Failure!bool {
+    if self.phase == Phase::Container {
+        return self.container();
+    }
+    if self.phase == Phase::BlockHeader {
+        return self.block_header();
+    }
+    if self.phase == Phase::Stored {
+        return self.stored_bytes(allocator, var out);
+    }
+    if self.phase == Phase::Codes {
+        return self.symbols(allocator, var out);
+    }
+    if self.phase == Phase::Trailer {
+        return self.trailer(allocator, var out);
+    }
+    if self.phase == Phase::ZstdBlock {
+        return self.zstd_block_step(allocator, var out);
+    }
+    if self.phase == Phase::ZstdChecksum {
+        return self.zstd_checksum(allocator, var out);
+    }
+    if self.phase == Phase::Skip {
+        return self.skip();
+    }
+    if self.available() == 0 {
+        return false;
+    }
+    if self.phase == Phase::Between {
+        self.phase = Phase::Container;
+        return true;
+    }
+    return std::compress::Error::Malformed;
+}
+
+fn (var self: Decoder) grow(n: i64) -> std::compress::Error!void {
+    if self.cap >= 0 and n > self.cap - self.produced {
+        return std::compress::Error::LimitExceeded;
+    }
+    self.produced = self.produced + n;
+    self.member = self.member + n;
+    return;
+}
+
+fn (var self: Decoder) flush(allocator: Allocator, var out: std::string::String) -> std::mem::Error!void {
+    let total = self.history.len();
+    if self.emitted < total {
+        let view = self.history.as_bytes();
+        let fresh = view[self.emitted..total];
+        if self.format == std::compress::Format::Gzip {
+            self.check = std::compress::crc32_update(self.check, fresh);
+        } else if self.format == std::compress::Format::Zlib {
+            self.check = std::compress::adler32_update(self.check, fresh);
+        } else if self.format == std::compress::Format::Zstd {
+            xxh64_update(var self.xxh, fresh);
+        }
+        try out.append_bytes_alloc(allocator, fresh);
+        self.emitted = total;
+    }
+    let keep = self.window;
+    if total > 2 * keep {
+        {
+            let edit = self.history.as_mut_bytes();
+            for 0..keep |index| {
+                edit[index] = edit[total - keep + index];
+            }
+        }
+        if self.history.truncate(keep) {} else |_| {}
+        self.emitted = keep;
+    }
+    return;
+}
+
+fn (var self: Decoder) container() -> std::compress::Error!bool {
+    let pos = self.bits.pos;
+    if self.format == std::compress::Format::Gzip {
+        var data = 0;
+        {
+            let input = self.pending.as_bytes();
+            if std::compress::gzip_header(input, pos) |found| {
+                data = found;
+            } else |err| {
+                return waiting(err);
+            }
+        }
+        self.bits = std::compress::Bits { pos: data, buf: 0, count: 0 };
+        self.check = 0;
+        self.member = 0;
+        self.phase = Phase::BlockHeader;
+        return true;
+    }
+    if self.format == std::compress::Format::Zlib {
+        if self.available() < 2 {
+            return false;
+        }
+        var method: u8 = 0;
+        var flags: u8 = 0;
+        {
+            let input = self.pending.as_bytes();
+            method = input[pos];
+            flags = input[pos + 1];
+        }
+        if method & 0x0F != 8 or method >> 4 > 7 {
+            return std::compress::Error::Malformed;
+        }
+        if (cast<i64>(method) * 256 + cast<i64>(flags)) % 31 != 0 {
+            return std::compress::Error::Malformed;
+        }
+        if flags & 0x20 != 0 {
+            return std::compress::Error::Malformed;
+        }
+        self.bits = std::compress::Bits { pos: pos + 2, buf: 0, count: 0 };
+        self.check = 1;
+        self.member = 0;
+        self.phase = Phase::BlockHeader;
+        return true;
+    }
+    if self.available() < 4 {
+        return false;
+    }
+    var magic: u64 = 0;
+    var skipped: u64 = 0;
+    {
+        let input = self.pending.as_bytes();
+        magic = zstd_read_u32_le(input, pos);
+        if self.available() >= 8 {
+            skipped = zstd_read_u32_le(input, pos + 4);
+        }
+    }
+    if magic >= cast<u64>(0x184D2A50) and magic <= cast<u64>(0x184D2A5F) {
+        if self.available() < 8 {
+            return false;
+        }
+        self.remaining = cast<i64>(skipped);
+        self.bits.pos = pos + 8;
+        self.phase = Phase::Skip;
+        return true;
+    }
+    if magic != cast<u64>(0xFD2FB528) {
+        return std::compress::Error::Malformed;
+    }
+    var frame = self.frame;
+    {
+        let input = self.pending.as_bytes();
+        if zstd_frame_header(input, pos, self.cap, self.produced) |found| {
+            frame = found;
+        } else |err| {
+            return waiting(err);
+        }
+    }
+    self.bits.pos = frame.pos;
+    self.window = frame.window;
+    self.frame = frame;
+    self.st = zstd_dec_state_init();
+    self.xxh = xxh64_new(0);
+    self.history.clear();
+    self.emitted = 0;
+    self.member = 0;
+    self.phase = Phase::ZstdBlock;
+    return true;
+}
+
+fn (var self: Decoder) block_header() -> std::compress::Error!bool {
+    var bits = std::compress::Bits { pos: self.bits.pos, buf: self.bits.buf, count: self.bits.count };
+    var start = BlockStart { last: false, kind: 0, length: 0 };
+    {
+        let input = self.pending.as_bytes();
+        let tables = self.tables.as_mut_bytes();
+        if stream_block_start(input, var bits, var tables) |found| {
+            start = found;
+        } else |err| {
+            return waiting(err);
+        }
+    }
+    self.bits = bits;
+    self.last_block = start.last;
+    self.remaining = start.length;
+    if start.kind == 0 {
+        self.phase = Phase::Stored;
+    } else {
+        self.phase = Phase::Codes;
+    }
+    return true;
+}
+
+fn (var self: Decoder) end_block() -> void {
+    if !self.last_block {
+        self.phase = Phase::BlockHeader;
+        return;
+    }
+    self.bits.buf = 0;
+    self.bits.count = 0;
+    if self.format == std::compress::Format::Deflate {
+        self.phase = Phase::Done;
+        return;
+    }
+    self.phase = Phase::Trailer;
+    return;
+}
+
+fn (var self: Decoder) stored_bytes(allocator: Allocator, var out: std::string::String) -> std::compress::Failure!bool {
+    var n = self.available();
+    if n > self.remaining {
+        n = self.remaining;
+    }
+    if n == 0 and self.remaining > 0 {
+        return false;
+    }
+    try self.grow(n);
+    let pos = self.bits.pos;
+    {
+        let input = self.pending.as_bytes();
+        try self.history.append_bytes_alloc(allocator, input[pos..pos + n]);
+    }
+    self.bits.pos = pos + n;
+    self.remaining = self.remaining - n;
+    if self.remaining == 0 {
+        self.end_block();
+    }
+    try self.flush(allocator, var out);
+    return true;
+}
+
+fn (var self: Decoder) symbols(allocator: Allocator, var out: std::string::String) -> std::compress::Failure!bool {
+    while true {
+        var bits = std::compress::Bits { pos: self.bits.pos, buf: self.bits.buf, count: self.bits.count };
+        var unit = Unit { literal: -1, length: 0, distance: 0 };
+        {
+            let input = self.pending.as_bytes();
+            let tables = self.tables.as_bytes();
+            if stream_symbol(input, var bits, tables) |found| {
+                unit = found;
+            } else |err| {
+                return waiting(err);
+            }
+        }
+        self.bits = bits;
+        if unit.literal >= 0 {
+            try self.grow(1);
+            try self.history.append_byte_alloc(allocator, cast<u8>(unit.literal));
+        } else if unit.length == 0 {
+            self.end_block();
+            return true;
+        } else {
+            if unit.distance > self.history.len() {
+                return std::compress::Error::Malformed;
+            }
+            try self.grow(unit.length);
+            for 0..unit.length |_| {
+                let byte = std::compress::byte_of(self.history, self.history.len() - unit.distance);
+                try self.history.append_byte_alloc(allocator, byte);
+            }
+        }
+        if self.history.len() - self.emitted >= 65536 {
+            try self.flush(allocator, var out);
+        }
+    }
+    return true;
+}
+
+fn (var self: Decoder) trailer(allocator: Allocator, var out: std::string::String) -> std::compress::Failure!bool {
+    var size = 4;
+    if self.format == std::compress::Format::Gzip {
+        size = 8;
+    }
+    if self.available() < size {
+        return false;
+    }
+    try self.flush(allocator, var out);
+    let pos = self.bits.pos;
+    var want = 0;
+    var length = 0;
+    {
+        let input = self.pending.as_bytes();
+        if self.format == std::compress::Format::Gzip {
+            want = std::compress::read32(input, pos);
+            length = std::compress::read32(input, pos + 4);
+        } else {
+            want = cast<i64>(input[pos]) << 24
+                | cast<i64>(input[pos + 1]) << 16
+                | cast<i64>(input[pos + 2]) << 8
+                | cast<i64>(input[pos + 3]);
+        }
+    }
+    if want != self.check {
+        return std::compress::Error::ChecksumMismatch;
+    }
+    self.bits.pos = pos + size;
+    if self.format == std::compress::Format::Gzip {
+        if length != (self.member & 0xFFFFFFFF) {
+            return std::compress::Error::ChecksumMismatch;
+        }
+        self.units = self.units + 1;
+        self.phase = Phase::Between;
+        return true;
+    }
+    self.phase = Phase::Done;
+    return true;
+}
+
+fn (var self: Decoder) zstd_block_step(allocator: Allocator, var out: std::string::String) -> std::compress::Failure!bool {
+    let pos = self.bits.pos;
+    if self.available() < 3 {
+        return false;
+    }
+    var header = 0;
+    {
+        let input = self.pending.as_bytes();
+        header = cast<i64>(input[pos])
+            | (cast<i64>(input[pos + 1]) << 8)
+            | (cast<i64>(input[pos + 2]) << 16);
+    }
+    var need = 3 + (header >> 3);
+    if (header >> 1) & 3 == 1 {
+        need = 4;
+    }
+    if self.available() < need {
+        return false;
+    }
+    var cap = -1;
+    if self.cap >= 0 {
+        cap = self.cap - self.produced;
+    }
+    let base = self.history.len();
+    var next = pos;
+    {
+        let input = self.pending.as_bytes();
+        next = try zstd_block(
+            allocator, input, pos, self.frame, 0, cap, base, var self.st,
+            var self.huf, var self.ll, var self.of, var self.ml, var self.literals, var self.history);
+    }
+    let made = self.history.len() - base;
+    self.produced = self.produced + made;
+    self.member = self.member + made;
+    self.bits.pos = next;
+    try self.flush(allocator, var out);
+    if header & 1 == 0 {
+        return true;
+    }
+    if self.frame.has_fcs and cast<u64>(self.member) != self.frame.fcs {
+        return std::compress::Error::Malformed;
+    }
+    if self.frame.has_checksum {
+        self.phase = Phase::ZstdChecksum;
+    } else {
+        self.units = self.units + 1;
+        self.phase = Phase::Between;
+    }
+    return true;
+}
+
+fn (var self: Decoder) zstd_checksum(allocator: Allocator, var out: std::string::String) -> std::compress::Failure!bool {
+    if self.available() < 4 {
+        return false;
+    }
+    try self.flush(allocator, var out);
+    var want: u64 = 0;
+    {
+        let input = self.pending.as_bytes();
+        want = zstd_read_u32_le(input, self.bits.pos);
+    }
+    let got = xxh64_digest(self.xxh) & cast<u64>(0xFFFFFFFF);
+    if got != want {
+        return std::compress::Error::ChecksumMismatch;
+    }
+    self.bits.pos = self.bits.pos + 4;
+    self.units = self.units + 1;
+    self.phase = Phase::Between;
+    return true;
+}
+
+fn (var self: Decoder) skip() -> bool {
+    var n = self.available();
+    if n > self.remaining {
+        n = self.remaining;
+    }
+    self.bits.pos = self.bits.pos + n;
+    self.remaining = self.remaining - n;
+    if self.remaining > 0 {
+        return false;
+    }
+    self.units = self.units + 1;
+    self.phase = Phase::Between;
+    return true;
+}
+
+fn waiting(err: std::compress::Error) -> std::compress::Error!bool {
+    if err == std::compress::Error::Truncated {
+        return false;
+    }
+    return err;
+}
+
+fn stream_block_start(
+    input: []u8,
+    var bits: std::compress::Bits,
+    var tables: []u8
+) -> std::compress::Error!BlockStart {
+    let last = try std::compress::take(input, var bits, 1);
+    let kind = try std::compress::take(input, var bits, 2);
+    if kind == 3 {
+        return std::compress::Error::Malformed;
+    }
+    if kind == 0 {
+        bits.buf = 0;
+        bits.count = 0;
+        if bits.pos + 4 > std::mem::len(input) {
+            return std::compress::Error::Truncated;
+        }
+        let length = cast<i64>(input[bits.pos]) | cast<i64>(input[bits.pos + 1]) << 8;
+        let complement = cast<i64>(input[bits.pos + 2]) | cast<i64>(input[bits.pos + 3]) << 8;
+        if length != (complement ^ 0xFFFF) {
+            return std::compress::Error::Malformed;
+        }
+        bits.pos = bits.pos + 4;
+        return BlockStart { last: last == 1, kind: 0, length: length };
+    }
+    if kind == 1 {
+        try std::compress::fixed_tables(var tables);
+    } else {
+        try std::compress::dynamic_tables(input, var bits, var tables);
+    }
+    return BlockStart { last: last == 1, kind: kind, length: 0 };
+}
+
+fn stream_symbol(input: []u8, var bits: std::compress::Bits, tables: []u8) -> std::compress::Error!Unit {
+    let symbol = try std::compress::decode(input, var bits, tables, std::compress::len_count(), std::compress::len_symbol());
+    if symbol < 256 {
+        return Unit { literal: symbol, length: 0, distance: 0 };
+    }
+    if symbol == 256 {
+        return Unit { literal: -1, length: 0, distance: 0 };
+    }
+    let length_code = symbol - 257;
+    if length_code >= 29 {
+        return std::compress::Error::Malformed;
+    }
+    let length = std::compress::length_base(length_code)
+        + try std::compress::take(input, var bits, std::compress::length_extra(length_code));
+    let distance_code = try std::compress::decode(
+        input, var bits, tables, std::compress::dist_count(), std::compress::dist_symbol());
+    let distance = std::compress::distance_base(distance_code)
+        + try std::compress::take(input, var bits, std::compress::distance_extra(distance_code));
+    return Unit { literal: -1, length: length, distance: distance };
+}
