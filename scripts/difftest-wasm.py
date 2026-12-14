@@ -134,19 +134,19 @@ def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt
             text = run([*wasi_command, wat, *args], build_env)
             if (text.returncode, text.stdout, text.stderr) != (wasi.returncode, wasi.stdout, wasi.stderr):
                 return "FAIL", "binary and WAT execution differ"
-        if wasm_opt and not opt:
-            result = run([*command, "--opt", source], build_env)
+        for level in ("--opt", "--opt=size") if wasm_opt and not opt else ():
+            result = run([*command, level, source], build_env)
             if result.returncode:
-                return "FAIL", f"WASI opt build failed\n{result.stderr.decode(errors='replace')}"
+                return "FAIL", f"WASI {level} build failed\n{result.stderr.decode(errors='replace')}"
             if not binary:
                 wasm.write_bytes(result.stdout)
             optimized = run([*wasi_command, wasm, *args], build_env)
             if (optimized.returncode, optimized.stdout, optimized.stderr) != (
                 wasi.returncode, wasi.stdout, wasi.stderr
             ):
-                return "FAIL", (f"WASI opt result differs (default {wasi.returncode}, opt {optimized.returncode})"
-                                f"\ndefault stdout: {wasi.stdout!r}\nopt stdout: {optimized.stdout!r}"
-                                f"\ndefault stderr: {wasi.stderr!r}\nopt stderr: {optimized.stderr!r}")
+                return "FAIL", (f"WASI {level} result differs (default {wasi.returncode}, {level} {optimized.returncode})"
+                                f"\ndefault stdout: {wasi.stdout!r}\n{level} stdout: {optimized.stdout!r}"
+                                f"\ndefault stderr: {wasi.stderr!r}\n{level} stderr: {optimized.stderr!r}")
         native_env = build_env | dict(binding.split("=", 1) for binding in bindings)
         for variant, flags in (
             ("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])

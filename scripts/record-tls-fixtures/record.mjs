@@ -1,4 +1,5 @@
-// Records the TLS fixtures under examples/fixtures/tls/: one connection
+// Records the TLS fixtures under examples/fixtures/tls/ (the https-client ones under
+// tests/behavior/fixtures/tls/, where the replay reads them): one connection
 // between a Kizu program and node's TLS, each record either side sent, in the
 // order they reached the relay between them. lib/kizu/std/src/tls/internal/tls_replay/
 // replays them with node out of the loop: the Kizu end must send the same
@@ -22,11 +23,11 @@
 //     Kizu program  --TCP--  relay (this script)  --TCP--  node tls / https
 //
 // client-echo-p256 / -p384 / -rsa  client.kizu against a tls server that
-//                                   answers in upper case
+//   / -ed25519                      answers in upper case
 // client-wrong-host                 client.kizu asking for example.test
 // client-wrong-root                 client.kizu trusting other-p256
 // server-echo-p256 / -p384 / -rsa   server.kizu against a tls client that says
-//                                   "hello over tls"
+//   / -ed25519                      "hello over tls"
 // server-wrong-root                 server.kizu against a client trusting
 //                                   other-p256
 // https-client-fetch                https_client.kizu against an https server
@@ -79,6 +80,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const fixtures = path.join(root, 'examples/fixtures/tls');
+const httpsClientTraces = path.join(root, 'tests/behavior/fixtures/tls');
 const recorder = 'scripts/record-tls-fixtures/record.mjs';
 const now = 1893456000;
 
@@ -724,11 +726,13 @@ const cases = [
   { name: 'client-echo-p256', run: clientCase, chain: 'localhost-p256', roots: 'localhost-p256', host: 'localhost', kizuPrints: echoed },
   { name: 'client-echo-p384', run: clientCase, chain: 'localhost-p384', roots: 'localhost-p384', host: 'localhost', kizuPrints: echoed },
   { name: 'client-echo-rsa', run: clientCase, chain: 'localhost-rsa2048', roots: 'localhost-rsa2048', host: 'localhost', kizuPrints: echoed },
+  { name: 'client-echo-ed25519', run: clientCase, chain: 'localhost-ed25519', roots: 'localhost-ed25519', host: 'localhost', kizuPrints: echoed },
   { name: 'client-wrong-host', run: clientCase, chain: 'localhost-p256', roots: 'localhost-p256', host: 'example.test', kizuPrints: 'NameMismatch', peerAlert: 42 },
   { name: 'client-wrong-root', run: clientCase, chain: 'localhost-p256', roots: 'other-p256', host: 'localhost', kizuPrints: 'UnknownIssuer', peerAlert: 48 },
   { name: 'server-echo-p256', run: serverCase, chain: 'localhost-p256', roots: 'localhost-p256', kizuPrints: served },
   { name: 'server-echo-p384', run: serverCase, chain: 'localhost-p384', roots: 'localhost-p384', kizuPrints: served },
   { name: 'server-echo-rsa', run: serverCase, chain: 'localhost-rsa2048', roots: 'localhost-rsa2048', kizuPrints: served },
+  { name: 'server-echo-ed25519', run: serverCase, chain: 'localhost-ed25519', roots: 'localhost-ed25519', kizuPrints: served },
   { name: 'server-wrong-root', run: serverCase, chain: 'localhost-p256', roots: 'other-p256', kizuPrints: 'Closed', peerError: 'DEPTH_ZERO_SELF_SIGNED_CERT' },
   { name: 'https-client-fetch', run: httpsClientCase, chain: 'localhost-p256', roots: 'localhost-p256', host: 'localhost', kizuPrints: '200\nhello over tls from /greeting' },
   { name: 'https-client-wrong-root', run: httpsClientCase, chain: 'localhost-p256', roots: 'other-p256', host: 'localhost', kizuPrints: 'UnknownIssuer', peerAlert: 48 },
@@ -805,9 +809,10 @@ async function main() {
     }
   }
   for (const fixture of written) {
-    fs.writeFileSync(path.join(fixtures, `${fixture.name}.trace`), fixture.text);
+    const dir = fixture.name.startsWith('https-client-') ? httpsClientTraces : fixtures;
+    fs.writeFileSync(path.join(dir, `${fixture.name}.trace`), fixture.text);
   }
-  console.log(`wrote ${written.length} fixtures to examples/fixtures/tls/`);
+  console.log(`wrote ${written.length} fixtures to examples/fixtures/tls/ and tests/behavior/fixtures/tls/`);
 }
 
 main().catch((error) => {

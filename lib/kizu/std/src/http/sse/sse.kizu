@@ -1,0 +1,227 @@
+/// Server-sent event stream errors (WHATWG HTML, "Interpreting an event stream").
+pub error Error {
+    /// A line, or the data of one event, grew past the parser's limit.
+    EventTooLarge,
+}
+
+/// Errors returned while feeding an event stream.
+pub error Failure = Error or std::mem::Error;
+
+/// One dispatched event.
+pub struct Event {
+    /// The `event:` field, or `message` when the event named none.
+    pub kind: std::string::String,
+    /// The `data:` lines joined by LF, without the final LF.
+    pub data: std::string::String,
+    /// The last event ID at dispatch: the latest `id:` field, which carries over to later events.
+    pub id: std::string::String,
+}
+
+/// Releases the event's three buffers.
+pub fn (move self: Event) deinit(allocator: Allocator) -> void {
+    self.kind.deinit(allocator);
+    self.data.deinit(allocator);
+    self.id.deinit(allocator);
+    return;
+}
+
+/// An incremental event-stream parser. It does no I/O: bytes go in through
+/// `feed` in chunks split anywhere, and complete events come out.
+pub resource struct Parser {
+    line: std::string::String,
+    data: std::string::String,
+    kind: std::string::String,
+    last_id: std::string::String,
+    retry: ?i64,
+    cap: i64,
+    after_cr: bool,
+    first_line: bool,
+    failed: bool,
+}
+
+/// Returns a parser that refuses a line or an event's data longer than `limit`.
+pub fn new_parser(allocator: Allocator, limit: std::mem::Limit) -> Parser {
+    return Parser {
+        line: std::string::new_alloc(allocator),
+        data: std::string::new_alloc(allocator),
+        kind: std::string::new_alloc(allocator),
+        last_id: std::string::new_alloc(allocator),
+        retry: null,
+        cap: std::mem::limit_bytes(limit),
+        after_cr: false,
+        first_line: true,
+        failed: false,
+    };
+}
+
+/// Releases the parser's buffers, including any event not yet ended by a blank line.
+pub fn (move self: Parser) deinit(allocator: Allocator) -> void {
+    self.line.deinit(allocator);
+    self.data.deinit(allocator);
+    self.kind.deinit(allocator);
+    self.last_id.deinit(allocator);
+    return;
+}
+
+/// The reconnection time in milliseconds from the latest valid `retry:` field.
+pub fn (self: Parser) retry() -> ?i64 {
+    return self.retry;
+}
+
+/// The last event ID the stream set, for a reconnecting `Last-Event-ID` field.
+pub fn (self: Parser) last_event_id() -> []u8 {
+    let bytes = self.last_id.as_bytes();
+    return bytes;
+}
+
+/// Parses `bytes` and appends every event a blank line completes to `events`.
+/// Lines end at CRLF, LF or CR, a CR at the end of one chunk pairs with an LF
+/// at the start of the next, and a UTF-8 byte order mark before the first line
+/// is dropped. An event still open when the stream ends is never dispatched.
+/// After `EventTooLarge` the parser refuses further input.
+pub fn (var self: Parser) feed(
+    allocator: Allocator,
+    bytes: []u8,
+    var events: std::array::Array<Event>
+) -> Failure!void {
+    if self.failed {
+        return Error::EventTooLarge;
+    }
+    let end = std::mem::len(bytes);
+    var index = 0;
+    while index < end {
+        if self.after_cr {
+            self.after_cr = false;
+            if bytes[index] == 10 {
+                index = index + 1;
+                continue;
+            }
+        }
+        var stop = index;
+        while stop < end and bytes[stop] != 10 and bytes[stop] != 13 {
+            stop = stop + 1;
+        }
+        try self.line.append_bytes_alloc(allocator, bytes[index..stop]);
+        try self.check_size();
+        if stop == end {
+            return;
+        }
+        self.after_cr = bytes[stop] == 13;
+        index = stop + 1;
+        try self.end_line(allocator, var events);
+    }
+    return;
+}
+
+fn (var self: Parser) check_size() -> Error!void {
+    if self.cap >= 0 and self.line.len() + self.data.len() > self.cap {
+        self.failed = true;
+        self.line.clear();
+        self.data.clear();
+        return Error::EventTooLarge;
+    }
+    return;
+}
+
+fn (var self: Parser) end_line(allocator: Allocator, var events: std::array::Array<Event>) -> Failure!void {
+    var line = std::string::new_alloc(allocator);
+    defer line.deinit(allocator);
+    {
+        let raw = self.line.as_bytes();
+        var from = 0;
+        if self.first_line and std::mem::len(raw) >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF {
+            from = 3;
+        }
+        try line.append_bytes_alloc(allocator, raw[from..std::mem::len(raw)]);
+    }
+    self.first_line = false;
+    self.line.clear();
+    let text = line.as_bytes();
+    let length = std::mem::len(text);
+    if length == 0 {
+        return self.dispatch(allocator, var events);
+    }
+    if text[0] == 58 {
+        return;
+    }
+    var colon = 0;
+    while colon < length and text[colon] != 58 {
+        colon = colon + 1;
+    }
+    var value_from = colon;
+    if colon < length {
+        value_from = colon + 1;
+        if value_from < length and text[value_from] == 32 {
+            value_from = value_from + 1;
+        }
+    }
+    return self.take_field(allocator, text[0..colon], text[value_from..length]);
+}
+
+fn (var self: Parser) take_field(allocator: Allocator, name: []u8, value: []u8) -> Failure!void {
+    if std::mem::equal_bytes(name, "data") {
+        try self.data.append_bytes_alloc(allocator, value);
+        try self.data.append_byte_alloc(allocator, 10);
+        try self.check_size();
+    } else if std::mem::equal_bytes(name, "event") {
+        self.kind.clear();
+        try self.kind.append_bytes_alloc(allocator, value);
+    } else if std::mem::equal_bytes(name, "id") {
+        if !has_null(value) {
+            self.last_id.clear();
+            try self.last_id.append_bytes_alloc(allocator, value);
+        }
+    } else if std::mem::equal_bytes(name, "retry") {
+        if retry_millis(value) |millis| {
+            self.retry = millis;
+        }
+    }
+    return;
+}
+
+fn has_null(value: []u8) -> bool {
+    for 0..std::mem::len(value) |at| {
+        if value[at] == 0 {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn retry_millis(value: []u8) -> ?i64 {
+    if std::mem::len(value) == 0 or value[0] < '0' or value[0] > '9' {
+        return null;
+    }
+    return std::io::parse_i64(value);
+}
+
+fn (var self: Parser) dispatch(allocator: Allocator, var events: std::array::Array<Event>) -> Failure!void {
+    if self.data.len() == 0 {
+        self.kind.clear();
+        return;
+    }
+    var data = std::string::new_alloc(allocator);
+    errdefer data.deinit(allocator);
+    var kind = std::string::new_alloc(allocator);
+    errdefer kind.deinit(allocator);
+    var id = std::string::new_alloc(allocator);
+    errdefer id.deinit(allocator);
+    {
+        let raw = self.data.as_bytes();
+        try data.append_bytes_alloc(allocator, raw[0..std::mem::len(raw) - 1]);
+    }
+    if self.kind.len() == 0 {
+        try kind.append_bytes_alloc(allocator, "message");
+    } else {
+        let named = self.kind.as_bytes();
+        try kind.append_bytes_alloc(allocator, named);
+    }
+    {
+        let last = self.last_id.as_bytes();
+        try id.append_bytes_alloc(allocator, last);
+    }
+    self.data.clear();
+    self.kind.clear();
+    try events.push_alloc(allocator, Event { kind: move kind, data: move data, id: move id });
+    return;
+}

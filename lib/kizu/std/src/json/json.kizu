@@ -758,6 +758,28 @@ pub error Error {
     /// Input-dependent, so it is recoverable rather than a trap: the caller
     /// rejects the document, the way it rejects any other malformed input.
     DepthExceeded,
+    /// The document is longer than the `max_bytes` its caller allowed in
+    /// `DecodeLimits`; nothing of it was read.
+    TooLarge,
+}
+
+/// The nesting depth a `DecodeLimits` may allow: from none to the 128
+/// levels every decode already enforces, so a limit only ever tightens.
+pub type DepthLimit = i64 where 0..=128;
+
+/// DecodeLimits bounds a document before anything is built from it:
+/// arrays and objects nested deeper than `max_depth` are `DepthExceeded`,
+/// and a document longer than `max_bytes` is `TooLarge`. Both are checked
+/// in one pass over the bytes, without recursion past the limit, so a
+/// hostile `[[[[...` of any length is refused without touching the stack.
+pub struct DecodeLimits {
+    pub max_depth: DepthLimit,
+    pub max_bytes: std::mem::Limit,
+}
+
+/// The limits every plain decode has: 128 levels and no byte ceiling.
+pub fn default_decode_limits() -> DecodeLimits {
+    return DecodeLimits { max_depth: 128, max_bytes: std::mem::Limit::Unlimited };
 }
 
 /// Decoding fails two ways: the document does not describe a `T` (`Error`),
@@ -1083,15 +1105,19 @@ fn decode_string(
 }
 
 fn skip_value(bytes: []u8, var index: i64, depth: i64) -> Error!void {
-    if depth > max_depth() {
+    return skip_value_within(bytes, var index, depth, max_depth());
+}
+
+fn skip_value_within(bytes: []u8, var index: i64, depth: i64, limit: i64) -> Error!void {
+    if depth > limit {
         return Error::DepthExceeded;
     }
     if peek_byte(bytes, var index) |byte| {
         if byte == '\x7b' {
-            return skip_object(bytes, var index, depth);
+            return skip_object(bytes, var index, depth, limit);
         }
         if byte == '\x5b' {
-            return skip_array(bytes, var index, depth);
+            return skip_array(bytes, var index, depth, limit);
         }
         if byte == '\x22' {
             return skip_string(bytes, var index);
@@ -1123,7 +1149,7 @@ fn skip_string(bytes: []u8, var index: i64) -> Error!void {
     return Error::UnexpectedToken;
 }
 
-fn skip_object(bytes: []u8, var index: i64, depth: i64) -> Error!void {
+fn skip_object(bytes: []u8, var index: i64, depth: i64, limit: i64) -> Error!void {
     try expect_byte(bytes, var index, '\x7b');
     if peek_byte(bytes, var index) |byte| {
         if byte == '\x7d' {
@@ -1135,13 +1161,13 @@ fn skip_object(bytes: []u8, var index: i64, depth: i64) -> Error!void {
     while more {
         try skip_string(bytes, var index);
         try expect_byte(bytes, var index, ':');
-        try skip_value(bytes, var index, depth + 1);
+        try skip_value_within(bytes, var index, depth + 1, limit);
         more = try comma_or_close(bytes, var index, '\x7d');
     }
     return;
 }
 
-fn skip_array(bytes: []u8, var index: i64, depth: i64) -> Error!void {
+fn skip_array(bytes: []u8, var index: i64, depth: i64, limit: i64) -> Error!void {
     try expect_byte(bytes, var index, '\x5b');
     if peek_byte(bytes, var index) |byte| {
         if byte == '\x5d' {
@@ -1151,7 +1177,7 @@ fn skip_array(bytes: []u8, var index: i64, depth: i64) -> Error!void {
     }
     var more = true;
     while more {
-        try skip_value(bytes, var index, depth + 1);
+        try skip_value_within(bytes, var index, depth + 1, limit);
         more = try comma_or_close(bytes, var index, '\x5d');
     }
     return;
@@ -1413,6 +1439,134 @@ pub fn decode_ignore_unknown_alloc<T>(allocator: Allocator, bytes: []u8) -> std:
     try check_one_document(bytes);
     var index = 0;
     return decode_value<T>(allocator, bytes, var index, true);
+}
+
+/// decode_with_limits reads one JSON document as a `T`, as `decode` does,
+/// after checking it against `limits`: a document nested deeper than
+/// `limits.max_depth` is `DepthExceeded` and one longer than
+/// `limits.max_bytes` is `TooLarge`, before any of it is built.
+pub fn decode_with_limits_alloc<T>(allocator: Allocator, bytes: []u8, limits: DecodeLimits) -> std::json::DecodeError!T {
+    try check_within(bytes, limits);
+    var index = 0;
+    return decode_value<T>(allocator, bytes, var index, false);
+}
+
+/// Decodes one JSON document as T allocated in Region r under `limits`,
+/// rejecting unknown fields, as `decode_with_limits_alloc` does.
+pub fn decode_with_limits<T>(var r: std::mem::Region, bytes: []u8, limits: DecodeLimits) -> std::json::Error!T {
+    try check_within(bytes, limits);
+    var index = 0;
+    return decode_value_in<T>(var r, bytes, var index, false);
+}
+
+fn check_within(bytes: []u8, limits: DecodeLimits) -> Error!void {
+    let ceiling = std::mem::limit_bytes(limits.max_bytes);
+    if ceiling >= 0 and std::mem::len(bytes) > ceiling {
+        return Error::TooLarge;
+    }
+    var index = 0;
+    try skip_value_within(bytes, var index, 0, limits.max_depth.get());
+    try expect_end(bytes, var index);
+    return;
+}
+
+/// pretty rewrites one JSON document with each member and element on a
+/// line of its own, indented `width` spaces per level, and a space after
+/// each `:`; a width of 0 writes it with no whitespace at all. Keys,
+/// strings and numbers are copied as they were spelled and in the order
+/// they came, so nothing is reordered, merged, or rounded. The document
+/// is checked first as `decode` checks it, and one that is not JSON is
+/// the same error, with nothing appended to `out`.
+pub fn pretty_alloc(allocator: Allocator, bytes: []u8, width: IndentWidth, var out: std::string::String) -> std::json::DecodeError!void {
+    try check_one_document(bytes);
+    var staged = std::string::new_alloc(allocator);
+    defer staged.deinit(allocator);
+    var index = 0;
+    try pretty_value(allocator, bytes, var index, width.get(), 0, var staged);
+    try out.append_bytes_alloc(allocator, staged.as_bytes());
+    return;
+}
+
+/// Rewrites one JSON document as `pretty_alloc` does, into Region r.
+pub fn pretty(var r: std::mem::Region, bytes: []u8, width: IndentWidth) -> std::json::Error!std::string::String {
+    var out = std::string::new(var r);
+    let allocator = std::mem::region_allocator(var r);
+    if pretty_alloc(allocator, bytes, width, var out) {
+        return move out;
+    } else |err| {
+        return map_decode_error(err);
+    }
+}
+
+fn pretty_value(
+    allocator: Allocator,
+    bytes: []u8,
+    var index: i64,
+    width: i64,
+    level: i64,
+    var out: std::string::String,
+) -> std::json::DecodeError!void {
+    skip_space(bytes, var index);
+    let opening = std::mem::byte_at(bytes, index) orelse return Error::UnexpectedToken;
+    if opening != '\x7b' and opening != '\x5b' {
+        let start = index;
+        if opening == '\x22' {
+            let checked = try decode_string(allocator, bytes, var index);
+            checked.deinit(allocator);
+        } else {
+            try skip_value(bytes, var index, 0);
+        }
+        try out.append_bytes_alloc(allocator, bytes[start..index]);
+        return;
+    }
+    let object = opening == '\x7b';
+    let closing: u8 = if object { '\x7d' } else { '\x5d' };
+    try out.append_byte_alloc(allocator, opening);
+    index = index + 1;
+    if peek_byte(bytes, var index) |byte| {
+        if byte == closing {
+            index = index + 1;
+            try out.append_byte_alloc(allocator, closing);
+            return;
+        }
+    }
+    var more = true;
+    var first = true;
+    while more {
+        if !first {
+            try out.append_byte_alloc(allocator, ',');
+        }
+        first = false;
+        try pretty_break(allocator, width, level + 1, var out);
+        if object {
+            skip_space(bytes, var index);
+            let key_start = index;
+            let key = try decode_string(allocator, bytes, var index);
+            key.deinit(allocator);
+            try out.append_bytes_alloc(allocator, bytes[key_start..index]);
+            try expect_byte(bytes, var index, ':');
+            try out.append_byte_alloc(allocator, ':');
+            if width > 0 {
+                try out.append_byte_alloc(allocator, ' ');
+            }
+        }
+        try pretty_value(allocator, bytes, var index, width, level + 1, var out);
+        more = try comma_or_close(bytes, var index, closing);
+    }
+    try pretty_break(allocator, width, level, var out);
+    try out.append_byte_alloc(allocator, closing);
+    return;
+}
+
+fn pretty_break(allocator: Allocator, width: i64, level: i64, var out: std::string::String) -> std::mem::Error!void {
+    if width == 0 {
+        return;
+    }
+    try out.append_byte_alloc(allocator, '\n');
+    for 0..level * width |_| {
+        try out.append_byte_alloc(allocator, ' ');
+    }
+    return;
 }
 
 fn check_one_document(bytes: []u8) -> std::json::DecodeError!void {
@@ -1901,6 +2055,7 @@ fn map_decode_error(err: std::json::DecodeError) -> Error {
         InvalidNumber => return Error::InvalidNumber,
         InvalidEscape => return Error::InvalidEscape,
         DepthExceeded => return Error::DepthExceeded,
+        TooLarge => return Error::TooLarge,
         OutOfMemory => {
             std::internal::builtin::panic("std::json::decode: out of memory");
             return Error::UnexpectedToken;

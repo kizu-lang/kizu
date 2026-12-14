@@ -544,6 +544,60 @@ def exercise_aarch64_freestanding(invoke, root):
     invoke("build", "--target", "aarch64-freestanding", hosted, error="undefined symbol")
 
 
+def exercise_opt_levels(invoke, root):
+    program = Path(__file__).resolve().parents[2] / "examples" / "std_json_decode.kizu"
+    expected = invoke("run", program).stdout
+    for flag in ("--opt", "--opt=speed", "--opt=size"):
+        assert invoke("run", flag, program).stdout == expected, flag
+    sizes = {}
+    wasmtime = shutil.which("wasmtime")
+    for name, flags in (("none", ()), ("opt", ("--opt",)), ("speed", ("--opt=speed",)), ("size", ("--opt=size",))):
+        output = root / f"json-{name}.wasm"
+        invoke("build", "--target", "wasm32-wasi", "--emit", "wasm", *flags, "-o", output, program)
+        sizes[name] = output.read_bytes()
+        if wasmtime:
+            ran = subprocess.run(
+                [wasmtime, "run", "-C", "parallel-compilation=n", output],
+                capture_output=True, text=True, timeout=60,
+            )
+            assert ran.returncode == 0 and ran.stdout == expected, (name, ran.stdout, ran.stderr)
+        output.unlink()
+    assert sizes["opt"] == sizes["speed"]
+    assert len(sizes["size"]) < len(sizes["none"]) < len(sizes["opt"]), {k: len(v) for k, v in sizes.items()}
+    for target in ("native", "wasm32-wasi", "wasm32-browser", "aarch64-freestanding"):
+        invoke("build", "--target", target, "--opt", "--opt=size", program, error="duplicate --opt")
+    invoke("build", "--target", "wasm32-wasi", "--opt=fast", program, error="invalid wasm build arguments")
+    invoke("run", "--opt=fast", program, error="invalid command arguments")
+    suffix = ".exe" if os.name == "nt" else ""
+    for name, flag, mode in (("size", "--opt=size", "opt-size"), ("speed", "--opt=speed", "opt"), ("bare", "--opt", "opt")):
+        output = root / f"json-native-{name}{suffix}"
+        invoke("build", "--target", "native", flag, "-o", output, program)
+        metadata = json.loads(Path(f"{output}.kizu-build.json").read_text())
+        assert metadata["optimization_mode"] == mode, (flag, metadata)
+
+
+def exercise_mir_dump(invoke, root):
+    program = root / "mir.kizu"
+    program.write_text(
+        'fn add(a: i64, b: i64) -> i64 { return a + b; }\n'
+        'fn main() { print(add(2, 3)); }\n', encoding="utf-8",
+    )
+    for flags in ((), ("--opt",), ("--opt=size",)):
+        dumped = invoke("ir", "--mir", *flags, program).stdout
+        assert "fn " in dumped and "  b0:" in dumped and "-> Return" in dumped, (flags, dumped)
+    simd = root / "cpu_select.kizu"
+    linux = ("--triple", "x86_64-unknown-linux-gnu")
+    widths = {}
+    for cpu in ("baseline", "x86-64-v3", "x86-64-v4"):
+        dumped = invoke("ir", "--mir", "--opt", *linux, f"--cpu={cpu}", simd).stdout
+        widths[cpu] = {line.split()[0] for line in dumped.splitlines() if "width=64" in line and "Packed" in line}
+    assert not widths["baseline"] and not widths["x86-64-v3"] and "PackedFMAdd" in widths["x86-64-v4"], widths
+    invoke("ir", "--mir", "--triple", "x86_64-w64-windows-gnu", program)
+    invoke("ir", "--mir", "--triple", "aarch64-unknown-linux-gnu", "--cpu", "x86-64-v3", program,
+           error="--cpu x86-64-v3 requires an x86_64 target")
+    invoke("ir", "--mir", "--mir", program, error="invalid command arguments")
+
+
 def exercise(kizu, root):
     def invoke(*args, expected=None, error=None):
         result = subprocess.run(
@@ -675,6 +729,8 @@ def exercise(kizu, root):
     exercise_shutdown_wakeup(invoke, root)
     exercise_cpu_feature_select(invoke, root)
     exercise_aarch64_freestanding(invoke, root)
+    exercise_mir_dump(invoke, root)
+    exercise_opt_levels(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
