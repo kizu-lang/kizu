@@ -574,7 +574,7 @@ fn (var self: Emitter) view_pointer(var r: mem::Region, name: ir::Name) -> void 
     return;
 }
 
-fn (var self: Emitter) packed_misaligned(
+fn (var self: Emitter) packed_misaligned_expr(
     var r: mem::Region,
     space: Space,
     view: ir::Name,
@@ -583,7 +583,7 @@ fn (var self: Emitter) packed_misaligned(
     pack_bytes: i64
 ) -> void {
     if space == Space::Device {
-        self.text(var r, " || ((ulong)(");
+        self.text(var r, "((ulong)(");
         self.view_pointer(var r, view);
         self.text(var r, " + ");
         self.value(var r, offset);
@@ -592,11 +592,52 @@ fn (var self: Emitter) packed_misaligned(
         self.text(var r, ") != 0");
         return;
     }
-    self.text(var r, " || (");
+    self.text(var r, "(");
     self.value(var r, offset);
     self.text(var r, " & ");
     self.number(var r, elem_count - 1);
     self.text(var r, ") != 0");
+    return;
+}
+
+fn (var self: Emitter) emit_packed_guard(
+    var r: mem::Region,
+    space: Space,
+    view: ir::Name,
+    offset: ir::Name,
+    elem_count: i64,
+    pack_bytes: i64,
+    check_flags: u8
+) -> void {
+    let bounds_ok = (check_flags & ir::check_bounds_proven()) != 0;
+    let align_ok = space != Space::Device and (check_flags & ir::check_align_proven()) != 0;
+    if bounds_ok and align_ok {
+        return;
+    }
+    self.text(var r, "            if (");
+    if bounds_ok {
+        self.packed_misaligned_expr(var r, space, view, offset, elem_count, pack_bytes);
+    } else {
+        self.value(var r, offset);
+        self.text(var r, " < 0 || ");
+        self.view_length(var r, view);
+        self.text(var r, " < ");
+        self.number(var r, elem_count);
+        self.text(var r, " || ");
+        self.value(var r, offset);
+        self.text(var r, " > ");
+        self.view_length(var r, view);
+        self.text(var r, " - ");
+        self.number(var r, elem_count);
+        if !align_ok {
+            self.text(var r, " || ");
+            self.packed_misaligned_expr(var r, space, view, offset, elem_count, pack_bytes);
+        }
+    }
+    self.text(var r, ") {");
+    self.end_line(var r);
+    self.emit_fail_action(var r, "                ");
+    self.line(var r, "            ", "}");
     return;
 }
 
@@ -1491,9 +1532,12 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 return fail(var r, module, node.span, "`", node.result.type_name,
                     "` load requires device or threadgroup memory");
             }
+            let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
             if is_i8 {
                 let src_is_i32 = module.names.is(src.type_name, "[]i32");
-                self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, if src_is_i32 { 8 } else { 16 });
+                if !bounds_ok {
+                    self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, if src_is_i32 { 8 } else { 16 });
+                }
                 self.text(var r, "            { const ");
                 self.text(var r, space_spelling(space));
                 self.text(var r, " char *kz_mp = (const ");
@@ -1518,10 +1562,12 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             }
             if wide {
                 let src_is_i32 = module.names.is(src.type_name, "[]i32");
-                if src_is_i32 {
-                    self.emit_matrix_bounds_check_rect(var r, src.name, offset.name, stride.name, 16, 8);
-                } else {
-                    self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 16);
+                if !bounds_ok {
+                    if src_is_i32 {
+                        self.emit_matrix_bounds_check_rect(var r, src.name, offset.name, stride.name, 16, 8);
+                    } else {
+                        self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 16);
+                    }
                 }
                 self.text(var r, "            { const ");
                 self.text(var r, space_spelling(space));
@@ -1551,7 +1597,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 self.end_line(var r);
                 return null;
             }
-            self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 8);
+            if !bounds_ok {
+                self.emit_matrix_bounds_check(var r, src.name, offset.name, stride.name, 8);
+            }
             self.text(var r, "            simdgroup_load(");
             self.value(var r, result);
             self.text(var r, ", (const ");
@@ -1629,8 +1677,11 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 return fail(var r, module, node.span, "`", acc.type_name,
                     "` store requires device or threadgroup memory");
             }
+            let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
             if is_i32 {
-                self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
+                if !bounds_ok {
+                    self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
+                }
                 self.text(var r, "            { ");
                 self.text(var r, space_spelling(space));
                 self.text(var r, " int *kz_dp = ");
@@ -1646,7 +1697,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 return null;
             }
             if wide {
-                self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
+                if !bounds_ok {
+                    self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
+                }
                 self.text(var r, "            { ");
                 self.text(var r, space_spelling(space));
                 if is_f16 {
@@ -1677,7 +1730,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 self.end_line(var r);
                 return null;
             }
-            self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 8);
+            if !bounds_ok {
+                self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 8);
+            }
             self.text(var r, "            simdgroup_store(");
             self.value(var r, acc.name);
             self.text(var r, ", ");
@@ -1701,23 +1756,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let pack_bytes = scalar_bytes(dst_shape.element);
             let elem_count = pack_bytes / elem_bytes;
             let space = self.space_of(src.name) orelse Space::Device;
-            self.text(var r, "            if (");
-            self.value(var r, offset.name);
-            self.text(var r, " < 0 || ");
-            self.view_length(var r, src.name);
-            self.text(var r, " < ");
-            self.number(var r, elem_count);
-            self.text(var r, " || ");
-            self.value(var r, offset.name);
-            self.text(var r, " > ");
-            self.view_length(var r, src.name);
-            self.text(var r, " - ");
-            self.number(var r, elem_count);
-            self.packed_misaligned(var r, space, src.name, offset.name, elem_count, pack_bytes);
-            self.text(var r, ") {");
-            self.end_line(var r);
-            self.emit_fail_action(var r, "                ");
-            self.line(var r, "            ", "}");
+            self.emit_packed_guard(var r, space, src.name, offset.name, elem_count, pack_bytes, node.check_flags);
             self.text(var r, "            ");
             self.value(var r, result);
             self.text(var r, " = *(const ");
@@ -1744,23 +1783,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let pack_bytes = scalar_bytes(val_shape.element);
             let elem_count = pack_bytes / elem_bytes;
             let space = self.space_of(dst.name) orelse Space::Device;
-            self.text(var r, "            if (");
-            self.value(var r, offset.name);
-            self.text(var r, " < 0 || ");
-            self.view_length(var r, dst.name);
-            self.text(var r, " < ");
-            self.number(var r, elem_count);
-            self.text(var r, " || ");
-            self.value(var r, offset.name);
-            self.text(var r, " > ");
-            self.view_length(var r, dst.name);
-            self.text(var r, " - ");
-            self.number(var r, elem_count);
-            self.packed_misaligned(var r, space, dst.name, offset.name, elem_count, pack_bytes);
-            self.text(var r, ") {");
-            self.end_line(var r);
-            self.emit_fail_action(var r, "                ");
-            self.line(var r, "            ", "}");
+            self.emit_packed_guard(var r, space, dst.name, offset.name, elem_count, pack_bytes, node.check_flags);
             self.text(var r, "            *(");
             self.text(var r, space_spelling(space));
             self.text(var r, " ");
@@ -1781,7 +1804,13 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.number(var r, shape.count);
             self.text(var r, "; k++) { ");
             self.value(var r, result);
-            self.text(var r, "[k] = 0; }");
+            if shape.element == Scalar::F32x4 {
+                self.text(var r, "[k] = float4(0.0f); }");
+            } else if shape.element == Scalar::U32x4 {
+                self.text(var r, "[k] = uint4(0u); }");
+            } else {
+                self.text(var r, "[k] = 0; }");
+            }
             self.end_line(var r);
             return null;
         },
@@ -2052,30 +2081,32 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
         },
         Id => self.value(var r, node.args.get_or_panic(0).name),
         GpuIndex => {
+            let cast_prefix = if module.names.is(node.result.type_name, "i32") { "int(" } else { "long(" };
+            self.text(var r, cast_prefix);
             if module.names.is(node.immediate, "thread") or module.names.is(node.immediate, "thread_x") {
-                self.text(var r, "long(kz_ids.thread_id.x)");
+                self.text(var r, "kz_ids.thread_id.x)");
             } else if module.names.is(node.immediate, "thread_y") {
-                self.text(var r, "long(kz_ids.thread_id.y)");
+                self.text(var r, "kz_ids.thread_id.y)");
             } else if module.names.is(node.immediate, "thread_z") {
-                self.text(var r, "long(kz_ids.thread_id.z)");
+                self.text(var r, "kz_ids.thread_id.z)");
             } else if module.names.is(node.immediate, "group") or module.names.is(node.immediate, "group_x") {
-                self.text(var r, "long(kz_ids.group_id.x)");
+                self.text(var r, "kz_ids.group_id.x)");
             } else if module.names.is(node.immediate, "group_y") {
-                self.text(var r, "long(kz_ids.group_id.y)");
+                self.text(var r, "kz_ids.group_id.y)");
             } else if module.names.is(node.immediate, "group_z") {
-                self.text(var r, "long(kz_ids.group_id.z)");
+                self.text(var r, "kz_ids.group_id.z)");
             } else if module.names.is(node.immediate, "local") {
-                self.text(var r, "long(kz_ids.local_id)");
+                self.text(var r, "kz_ids.local_id)");
             } else if module.names.is(node.immediate, "local_x") {
-                self.text(var r, "long(kz_ids.local_xyz.x)");
+                self.text(var r, "kz_ids.local_xyz.x)");
             } else if module.names.is(node.immediate, "local_y") {
-                self.text(var r, "long(kz_ids.local_xyz.y)");
+                self.text(var r, "kz_ids.local_xyz.y)");
             } else if module.names.is(node.immediate, "local_z") {
-                self.text(var r, "long(kz_ids.local_xyz.z)");
+                self.text(var r, "kz_ids.local_xyz.z)");
             } else if module.names.is(node.immediate, "simdgroup") {
-                self.text(var r, "long(kz_ids.simdgroup_id)");
+                self.text(var r, "kz_ids.simdgroup_id)");
             } else {
-                self.text(var r, "long(kz_ids.lane_id)");
+                self.text(var r, "kz_ids.lane_id)");
             }
         },
         GpuShuffleXor => {
@@ -2236,6 +2267,20 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
         FloatFromBits => {
             self.text(var r, "as_type<float>(");
             self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ")");
+        },
+        FloatFma => {
+            let shape = shape_named(module, node.result.type_name) orelse return unsupported(var r, module, node.span,
+                "a kernel computes a value of type `", node.result.type_name);
+            if shape.form != Form::Value or (shape.element != Scalar::F32 and shape.element != Scalar::F32x4) {
+                return unsupported(var r, module, node.span, "a kernel computes a value of type `", node.result.type_name);
+            }
+            self.text(var r, "metal::fma(");
+            self.value(var r, node.args.get_or_panic(0).name);
+            self.text(var r, ", ");
+            self.value(var r, node.args.get_or_panic(1).name);
+            self.text(var r, ", ");
+            self.value(var r, node.args.get_or_panic(2).name);
             self.text(var r, ")");
         },
         Cast => {

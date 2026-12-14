@@ -13,21 +13,32 @@ struct ShortLoop {
     trips: i64,
 }
 
-fn unroll_short_loops(var r: mem::Region, var module: Module, target: stdtarget::Target) -> void {
+fn unroll_short_loops(var r: mem::Region, var module: Module, target: stdtarget::Target, is_gpu: bool) -> void {
     let ptr_bits = stdtarget::pointer_width(target);
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        region scratch(r) {
-            unroll_short_loop_in(var r, var scratch, var module, function, ptr_bits);
+        var round = 0;
+        let max_rounds = if is_gpu { 8 } else { 1 };
+        while round < max_rounds {
+            round = round + 1;
+            var changed = false;
+            region scratch(r) {
+                changed = unroll_short_loop_in(var r, var scratch, var module, function, ptr_bits, is_gpu);
+            }
+            if !changed {
+                break;
+            }
         }
     }
     return;
 }
 
-fn unroll_short_loop_in(var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function, ptr_bits: i64) -> void {
+fn unroll_short_loop_in(
+    var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function, ptr_bits: i64, is_gpu: bool
+) -> bool {
     if function_block_count(module, function) < 4 {
-        return;
+        return false;
     }
     let blocks = block_index(var scratch, module, function);
     let preds = block_predecessors(var scratch, module, function, blocks);
@@ -40,15 +51,15 @@ fn unroll_short_loop_in(var r: mem::Region, var scratch: mem::Region, var module
             continue;
         }
         region candidate(scratch) {
-            if short_loop(var candidate, module, function, blocks, preds, header, term) |loop| {
+            if short_loop(var candidate, module, function, blocks, preds, header, term, is_gpu) |loop| {
                 expand_short_loop(var r, var candidate, var module, function, blocks, loop);
                 let types = constant_types_with_ptr_bits(module, ptr_bits);
                 propagate_constants_in(var r, var module, function, types);
-                return;
+                return true;
             }
         }
     }
-    return;
+    return false;
 }
 
 fn has_phi(module: Module, block: Block) -> bool {
@@ -58,7 +69,7 @@ fn has_phi(module: Module, block: Block) -> bool {
 
 fn short_loop(
     var r: mem::Region, module: Module, function: Function, blocks: BlockIndex,
-    preds: array::Array<array::Array<i64>>, header: i64, term: Terminator
+    preds: array::Array<array::Array<i64>>, header: i64, term: Terminator, is_gpu: bool
 ) -> ?ShortLoop {
     var first_pred = -1;
     var second_pred = -1;
@@ -107,14 +118,15 @@ fn short_loop(
         let block = blocks.block_at(position);
         let block_node = module.blocks.at(block.node);
         size = size + block_node.instrs.len() + 1;
-        if size > 256 {
+        let max_body_size = if is_gpu { 512 } else { 256 };
+        if size > max_body_size {
             return null;
         }
         var instr_index = 0;
         while block_node.instrs.get(instr_index) |instr| {
             instr_index = instr_index + 1;
             let op = module.instr_op(instr);
-            if op == Op::LocalSlot or op == Op::BufferNew {
+            if op == Op::LocalSlot or op == Op::BufferNew or op == Op::GpuBarrier {
                 return null;
             }
         }
@@ -156,12 +168,44 @@ fn short_loop(
         return null;
     }
     let defs = instr_definitions(var r, module, function);
-    let counter = short_loop_counter(module, defs, term.cond, blocks, loop) orelse return null;
+    let counter = short_loop_counter(module, defs, term.cond, blocks, loop, is_gpu) orelse return null;
     loop.trips = counter.trips;
-    if loop.trips * size > 768 or !has_counter_branch(module, blocks, loop, defs, counter.value) {
+    if is_gpu and has_local_buffer_addr(module, blocks, loop, defs) {
+        if loop.trips * size > 2048 {
+            return null;
+        }
+        return move loop;
+    }
+    if loop.trips > 4 or loop.trips * size > 768 or !has_counter_branch(module, blocks, loop, defs, counter.value) {
         return null;
     }
     return move loop;
+}
+
+fn has_local_buffer_addr(module: Module, blocks: BlockIndex, loop: ShortLoop, defs: map::Map<i64, Instr>) -> bool {
+    var index = 0;
+    while loop.body.get(index) |position| {
+        index = index + 1;
+        var ii = 0;
+        while block_instr_at(module, blocks.block_at(position), ii) |instr| {
+            ii = ii + 1;
+            let node = module.instrs.at(instr.node);
+            if node.op != Op::BufferAddr or node.args.len() != 2 {
+                continue;
+            }
+            let base = node.args.get_or_panic(0);
+            let slot_instr = defs.get(name_id(base.name)) orelse continue;
+            let slot_node = module.instrs.at(slot_instr.node);
+            if slot_node.op != Op::LocalSlot or slot_node.args.len() != 1 {
+                continue;
+            }
+            let init_instr = defs.get(name_id(slot_node.args.get_or_panic(0).name)) orelse continue;
+            if module.instrs.at(init_instr.node).op == Op::BufferNew {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 struct ShortLoopCounter {
@@ -170,11 +214,13 @@ struct ShortLoopCounter {
 }
 
 fn short_loop_counter(
-    module: Module, defs: map::Map<i64, Instr>, condition: Value, blocks: BlockIndex, loop: ShortLoop
+    module: Module, defs: map::Map<i64, Instr>, condition: Value, blocks: BlockIndex, loop: ShortLoop, is_gpu: bool
 ) -> ?ShortLoopCounter {
     let comparison = defs.get(name_id(condition.name)) orelse return null;
     let cmp = module.instrs.at(comparison.node);
-    if cmp.op != Op::Binary or !module.names.is(cmp.operand, "<") or cmp.args.len() != 2 {
+    let is_lt = cmp.op == Op::Binary and module.names.is(cmp.operand, "<");
+    let is_le = is_gpu and cmp.op == Op::Binary and module.names.is(cmp.operand, "<=");
+    if (!is_lt and !is_le) or cmp.args.len() != 2 {
         return null;
     }
     let counter = cmp.args.get_or_panic(0);
@@ -198,11 +244,10 @@ fn short_loop_counter(
     let next = loop_phi_input(module, phi, blocks.name_at(loop.latch)) orelse return null;
     let start = constant_value(module, initial, defs) orelse return null;
     let end = constant_value(module, cmp.args.get_or_panic(1), defs) orelse return null;
-    if end <= start {
+    if is_lt and end <= start {
         return null;
     }
-    let trips = cast<u64>(end) - cast<u64>(start);
-    if trips > 4 {
+    if is_le and end < start {
         return null;
     }
     let add = defs.get(name_id(next.name)) orelse return null;
@@ -217,7 +262,14 @@ fn short_loop_counter(
         return null;
     }
     let amount = constant_value(module, other, defs) orelse return null;
-    if amount != 1 {
+    if amount <= 0 or (!is_gpu and amount != 1) {
+        return null;
+    }
+    let span = if is_le { (cast<u64>(end) - cast<u64>(start)) + 1 } else { cast<u64>(end) - cast<u64>(start) };
+    let ustep = cast<u64>(amount);
+    let trips = (span + ustep - 1) / ustep;
+    let max_trips: u64 = if is_gpu { 16 } else { 4 };
+    if trips == 0 or trips > max_trips {
         return null;
     }
     return ShortLoopCounter { value: counter, trips: cast<i64>(trips) };
