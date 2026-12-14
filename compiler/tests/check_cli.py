@@ -297,6 +297,103 @@ def evex_512_count(code):
     )
 
 
+def evex_opcode_count(code, map_id, opcode, ll=None):
+    count = 0
+    for index in range(len(code) - 4):
+        if (
+            code[index] == 0x62
+            and (code[index + 1] & 0x0C) == 0
+            and (code[index + 1] & 0x03) == map_id
+            and (code[index + 2] & 0x04) != 0
+            and code[index + 4] == opcode
+        ):
+            if ll is None or ((code[index + 3] >> 5) & 0x3) == ll:
+                count += 1
+    return count
+
+
+def arm64_sdot_count(code):
+    count = 0
+    for index in range(0, len(code) - 3, 4):
+        word = struct.unpack_from("<I", code, index)[0]
+        if (word & 0xBFE0FC00) == 0x0E809400:
+            count += 1
+    return count
+
+
+def exercise_target_cpu_multiversion(invoke, root):
+    program = root / "multiversion.kizu"
+    program.write_text(
+        'import std::simd;\n'
+        'fn baseline_add(a: []u8, b: []i8) -> i32 {\n'
+        '    let d = simd::udot_u8_i8x16(simd::splat_i32x4(0), simd::load_u8x16(a, 0), simd::load_i8x16(b, 0));\n'
+        '    return simd::reduce_add_i32x4(d);\n'
+        '}\n'
+        '@target_cpu("x86-64-v4")\n'
+        'fn v4_fma_kernel(a: []f64, b: []f64) -> f64 {\n'
+        '    let va = simd::load_f64x8(a, 0);\n'
+        '    let vb = simd::load_f64x8(b, 0);\n'
+        '    return simd::reduce_add_f64x8(simd::fma_f64x8(va, vb, simd::splat_f64x8(1.0)));\n'
+        '}\n'
+        '@target_cpu("x86-64-v4-vnni")\n'
+        'fn vnni_kernel(a: []u8, b: []i8) -> i32 {\n'
+        '    let d = simd::udot_u8_i8x64(simd::splat_i32x16(0), simd::load_u8x64(a, 0), simd::load_i8x64(b, 0));\n'
+        '    return simd::reduce_add_i32x16(d);\n'
+        '}\n'
+        '@target_cpu("aarch64-dotprod")\n'
+        'fn arm_dp_kernel(b: []i8) -> i32 {\n'
+        '    let d = simd::sdot_i8x16(simd::splat_i32x4(0), simd::load_i8x16(b, 0), simd::load_i8x16(b, 0));\n'
+        '    return simd::reduce_add_i32x4(d);\n'
+        '}\n'
+        'fn main() {\n'
+        '    var a = [64]u8{};\n'
+        '    var b = [64]i8{};\n'
+        '    a[0] = 255;\n'
+        '    b[0] = -128;\n'
+        '    let x = [8]f64{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 };\n'
+        '    let y = [8]f64{ 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0 };\n'
+        '    var out: i32 = baseline_add(a.as_bytes(), b.as_slice());\n'
+        '    if std::target::runtime_has_avx512_vnni() {\n'
+        '        out = vnni_kernel(a.as_bytes(), b.as_slice());\n'
+        '    }\n'
+        '    if std::target::runtime_has_avx512() {\n'
+        '        let _ = v4_fma_kernel(x.as_slice(), y.as_slice());\n'
+        '    }\n'
+        '    if std::target::runtime_has_dotprod() {\n'
+        '        let _ = arm_dp_kernel(b.as_slice());\n'
+        '    }\n'
+        '    print(out);\n'
+        '}\n', encoding="utf-8",
+    )
+    x86_obj = root / "multiversion-x86.o"
+    invoke("build", "--target", "native", "--triple", "x86_64-unknown-linux-gnu", "--cpu", "baseline",
+           "--opt", "--emit", "unit-obj", "-o", x86_obj, program)
+    x86_funcs = elf_functions(x86_obj.read_bytes())
+    assert b"main" in x86_funcs, sorted(x86_funcs)
+    assert b"kz_v4_fma_kernel" in x86_funcs, "v4 kernel was unexpectedly inlined or missing"
+    assert b"kz_vnni_kernel" in x86_funcs, "vnni kernel was unexpectedly inlined or missing"
+    for name, code in x86_funcs.items():
+        if name not in (b"kz_v4_fma_kernel", b"kz_vnni_kernel"):
+            assert evex_512_count(code) == 0, (name, "leaked EVEX 512-bit code")
+    assert evex_opcode_count(x86_funcs[b"kz_v4_fma_kernel"], 2, 0xB8, ll=2) >= 1, "v4 kernel missing EVEX vfmadd231pd zmm"
+    assert evex_opcode_count(x86_funcs[b"kz_vnni_kernel"], 2, 0x50, ll=2) >= 1, "vnni kernel missing EVEX vpdpbusd zmm"
+
+    arm_obj = root / "multiversion-arm64.o"
+    invoke("build", "--target", "native", "--triple", "aarch64-unknown-linux-gnu", "--cpu", "baseline",
+           "--opt", "--emit", "unit-obj", "-o", arm_obj, program)
+    arm_funcs = elf_functions(arm_obj.read_bytes())
+    assert b"main" in arm_funcs, sorted(arm_funcs)
+    assert b"kz_arm_dp_kernel" in arm_funcs, "aarch64-dotprod kernel was unexpectedly inlined or missing"
+    for name, code in arm_funcs.items():
+        if name != b"kz_arm_dp_kernel":
+            assert arm64_sdot_count(code) == 0, (name, "leaked arm64 sdot")
+    assert arm64_sdot_count(arm_funcs[b"kz_arm_dp_kernel"]) >= 1, "aarch64-dotprod kernel missing sdot"
+
+    invoke("build", "--target", "wasm32-wasi", "--cpu", "x86-64-v4-vnni", program,
+           error="--cpu x86-64-v4-vnni requires an x86_64 target")
+    invoke("run", "--opt", program, expected="-32640")
+
+
 def exercise_cpu_feature_select(invoke, root):
     program = root / "cpu_select.kizu"
     program.write_text(
@@ -731,6 +828,7 @@ def exercise(kizu, root):
     exercise_aarch64_freestanding(invoke, root)
     exercise_mir_dump(invoke, root)
     exercise_opt_levels(invoke, root)
+    exercise_target_cpu_multiversion(invoke, root)
 
     invoke("fmt", src, "--write")
     invoke("fmt", "--check", src)
