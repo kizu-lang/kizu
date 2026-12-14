@@ -99,3 +99,165 @@ test "COFF CodeView relocations preserve adjacent fields and section-relative ad
         testing::expect(obj.failure.len() == 0);
     }
 }
+
+fn coff_u16(bytes: []u8, at: i64) -> i64 {
+    return cast<i64>(bytes[at]) | (cast<i64>(bytes[at + 1]) << 8);
+}
+
+fn coff_u32(bytes: []u8, at: i64) -> i64 {
+    return coff_u16(bytes, at) | (coff_u16(bytes, at + 2) << 16);
+}
+
+fn coff_name(bytes: []u8, entry: i64) -> []u8 {
+    var start = entry;
+    var end = entry;
+    if coff_u32(bytes, entry) == 0 {
+        let count = coff_u32(bytes, 12);
+        start = coff_u32(bytes, 8) + 18 * count + coff_u32(bytes, entry + 4);
+        end = start;
+        while bytes[end] != 0 {
+            end = end + 1;
+        }
+        return bytes[start..end];
+    }
+    while end < entry + 8 and bytes[end] != 0 {
+        end = end + 1;
+    }
+    return bytes[start..end];
+}
+
+fn coff_section_named(bytes: []u8, name: []u8) -> i64 {
+    for 0..coff_u16(bytes, 2) |index| {
+        let header = 20 + 40 * index;
+        if mem::equal_bytes(coff_name(bytes, header), name) {
+            return header;
+        }
+    }
+    return 0 - 1;
+}
+
+fn expect_coff_reloc(bytes: []u8, header: i64, index: i64, address: i64, symbol: i64, kind: i64) -> void {
+    let entry = coff_u32(bytes, header + 24) + 10 * index;
+    testing::expect_equal<i64>(address, coff_u32(bytes, entry));
+    testing::expect_equal<i64>(symbol, coff_u32(bytes, entry + 4));
+    testing::expect_equal<i64>(kind, coff_u16(bytes, entry + 8));
+}
+
+fn coff_symbol_named(bytes: []u8, name: []u8) -> i64 {
+    let symbols = coff_u32(bytes, 8);
+    for 0..coff_u32(bytes, 12) |index| {
+        let entry = symbols + 18 * index;
+        if cast<i64>(bytes[entry + 17]) == 0 and mem::equal_bytes(coff_name(bytes, entry), name) {
+            return index;
+        }
+    }
+    return 0 - 1;
+}
+
+test "write the ARM64 COFF object of calls, page addresses, far labels and pointers" {
+    region r(mem::page_backing()) {
+        var syms = new_sym_table(var r);
+        var obj = new_obj(var r, Format::Coff);
+        obj.enter(var r, var syms, SectionKind::Text);
+        let main = syms.intern(var r, "_main");
+        let local = syms.intern(var r, "kz_local");
+        let external = syms.intern(var r, "_external_function");
+        let tail = syms.intern(var r, "_tail_function");
+        let near = syms.intern(var r, "Lkz_near");
+        let far = syms.intern(var r, "Lkz_far");
+        let table = syms.intern(var r, "Lkz_table");
+        obj.global(var r, syms, main);
+        obj.define(var r, syms, main);
+        obj.call(var r, syms, local);
+        obj.call(var r, syms, external);
+        obj.branch_symbol(var r, syms, tail, false);
+        obj.relocate(var r, syms, near, reloc_page21());
+        obj.word(var r, 0x90000000, "adrp x0");
+        obj.relocate(var r, syms, near, reloc_pageoff12());
+        obj.word(var r, 0x91000000, "add x0, x0");
+        obj.relocate(var r, syms, far, reloc_page21());
+        obj.word(var r, 0x90000001, "adrp x1");
+        obj.relocate(var r, syms, far, reloc_pageoff12());
+        obj.word(var r, 0x91000021, "add x1, x1");
+        obj.word(var r, enc_ret(), "ret");
+        obj.define(var r, syms, local);
+        obj.word(var r, enc_ret(), "ret");
+        obj.enter(var r, var syms, SectionKind::TextConst);
+        obj.datum(var r, 0, 8);
+        obj.define(var r, syms, near);
+        obj.datum(var r, 0x2A, 8);
+        obj.define(var r, syms, table);
+        obj.relocate(var r, syms, near, reloc_unsigned());
+        obj.datum(var r, 0, 8);
+        var pad = string::new(var r);
+        for 0..4096 |_byte| {
+            pad.append_byte(var r, 0);
+        }
+        let pad_bytes = pad.as_bytes();
+        for 0..257 |_page| {
+            obj.bytes(var r, pad_bytes);
+        }
+        obj.define(var r, syms, far);
+        obj.datum(var r, 0x2B, 8);
+        var written = string::new(var r);
+        obj.write_coff(var r, syms, var written);
+        testing::expect_equal<i64>(0, obj.failure.len());
+        let bytes = written.as_bytes();
+        testing::expect_equal<i64>(0xAA64, coff_u16(bytes, 0));
+        let text = coff_section_named(bytes, ".text");
+        testing::expect_equal<i64>(0x60000020, coff_u32(bytes, text + 36) & 0xFF0FFFFF);
+        let code = coff_u32(bytes, text + 20);
+        testing::expect_equal<i64>(0x94000008, coff_u32(bytes, code));
+        testing::expect_equal<i64>(0x94000000, coff_u32(bytes, code + 4));
+        testing::expect_equal<i64>(0x14000000, coff_u32(bytes, code + 8));
+        testing::expect_equal<i64>(0x90000000 | (2 << 5), coff_u32(bytes, code + 12));
+        testing::expect_equal<i64>(0x91000000 | (8 << 10), coff_u32(bytes, code + 16));
+        testing::expect_equal<i64>(0x90000001, coff_u32(bytes, code + 20));
+        testing::expect_equal<i64>(0x91000021, coff_u32(bytes, code + 24));
+        testing::expect_equal<i64>(6, coff_u16(bytes, text + 32));
+        let rdata_symbol = 6;
+        let far_symbol = coff_symbol_named(bytes, ".Lkz_far");
+        testing::expect(far_symbol > rdata_symbol);
+        let far_entry = coff_u32(bytes, 8) + 18 * far_symbol;
+        testing::expect_equal<i64>(24 + 257 * 4096, coff_u32(bytes, far_entry + 8));
+        testing::expect_equal<i64>(4, coff_u16(bytes, far_entry + 12));
+        testing::expect_equal<i64>(3, cast<i64>(bytes[far_entry + 16]));
+        expect_coff_reloc(bytes, text, 0, 4, coff_symbol_named(bytes, "external_function"), 3);
+        expect_coff_reloc(bytes, text, 1, 8, coff_symbol_named(bytes, "tail_function"), 3);
+        expect_coff_reloc(bytes, text, 2, 12, rdata_symbol, 4);
+        expect_coff_reloc(bytes, text, 3, 16, rdata_symbol, 6);
+        expect_coff_reloc(bytes, text, 4, 20, far_symbol, 4);
+        expect_coff_reloc(bytes, text, 5, 24, far_symbol, 6);
+        let rdata = coff_section_named(bytes, ".rdata");
+        testing::expect_equal<i64>(1, coff_u16(bytes, rdata + 32));
+        expect_coff_reloc(bytes, rdata, 0, 16, rdata_symbol, 0xE);
+        let data = coff_u32(bytes, rdata + 20);
+        testing::expect_equal<i64>(8, coff_u32(bytes, data + 16));
+        testing::expect_equal<i64>(0, coff_u32(bytes, data + 20));
+    }
+}
+
+test "ARM64 COFF data exports keep their .drectve exports" {
+    region r(mem::page_backing()) {
+        let module = exported_module(var r);
+        var syms = new_sym_table(var r);
+        var obj = new_obj(var r, Format::Coff);
+        obj.enter(var r, var syms, SectionKind::Text);
+        obj.word(var r, enc_ret(), "ret");
+        write_data_exports(var r, module, var syms, var obj);
+        var written = string::new(var r);
+        obj.write_coff(var r, syms, var written);
+        testing::expect_equal<i64>(0, obj.failure.len());
+        let bytes = written.as_bytes();
+        testing::expect_equal<i64>(0xAA64, coff_u16(bytes, 0));
+        let directives = coff_section_named(bytes, ".drectve");
+        testing::expect(directives > 0);
+        let start = coff_u32(bytes, directives + 20);
+        let size = coff_u32(bytes, directives + 16);
+        testing::expect_equal<[]u8>(
+            " /EXPORT:NvOptimusEnablement,DATA /EXPORT:kizu_ratio,DATA /EXPORT:kizu_wide,DATA",
+            bytes[start..start + size]
+        );
+        testing::expect(coff_symbol_named(bytes, "kizu_ratio") >= 0);
+    }
+}
