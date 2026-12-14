@@ -579,6 +579,7 @@ fn is_bounds_work(op: Op) -> bool {
     return op == Op::CondFail or op == Op::ArrayLen or op == Op::SliceLen or
         op == Op::VectorLoad or op == Op::VectorStore or
         op == Op::GpuLoadPacked or op == Op::GpuStorePacked or
+        op == Op::GpuCpAsync or op == Op::GpuPrefetch or
         op == Op::GpuSimdMatrixLoadF16 or op == Op::GpuSimdMatrixStoreF32 or
         op == Op::ArrayGetOrPanic or op == Op::ArraySet or op == Op::ArrayAt or op == Op::ArrayAtMut;
 }
@@ -1604,6 +1605,11 @@ fn leaves_headers(op: Op) -> bool {
         SliceStore => true,
         VectorStore => true,
         FieldRefSet => true,
+        GpuBarrier => true,
+        GpuCpAsync => true,
+        GpuCpAsyncSync => true,
+        GpuPrefetch => true,
+        GpuGridDepControl => true,
         _ => is_pure_op(op),
     };
 }
@@ -2120,6 +2126,14 @@ fn (self: BoundsWalker) visit(
         },
         GpuStorePacked => {
             self.visit_gpu_packed(var plan_r, module, counters, var plan, facts, instr, key, true);
+            return;
+        },
+        GpuCpAsync => {
+            self.visit_gpu_cp_async(var plan_r, module, counters, var plan, facts, instr, key);
+            return;
+        },
+        GpuPrefetch => {
+            self.visit_gpu_prefetch(var plan_r, module, counters, var plan, facts, instr, key);
             return;
         },
         GpuSimdMatrixLoadF16 => {
@@ -3956,6 +3970,111 @@ fn packed_elem_count(module: Module, slice_type: Name, val_type: Name) -> ?i64 {
     return pack_bytes / elem_bytes;
 }
 
+fn view_base_aligned(
+    module: Module,
+    function: Function,
+    defs: map::Map<i64, Instr>,
+    view: Value,
+    align_bytes: i64,
+    depth: i64
+) -> bool {
+    if depth >= upper_bound_depth() {
+        return false;
+    }
+    if defs.get(name_id(view.name)) |instr| {
+        let node = module.instrs.at(instr.node);
+        if node.op == Op::BufferAsBytes {
+            return align_bytes <= 16;
+        }
+        if node.op == Op::Id and node.args.len() == 1 {
+            return view_base_aligned(module, function, defs, node.args.get_or_panic(0), align_bytes, depth + 1);
+        }
+        if node.op == Op::Phi and node.incoming.len() > 0 {
+            var ii = 0;
+            while node.incoming.get(ii) |inc| {
+                ii = ii + 1;
+                if !view_base_aligned(module, function, defs, inc.value, align_bytes, depth + 1) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if node.op == Op::RefLoad and node.args.len() == 1 {
+            let slot = node.args.get_or_panic(0);
+            let slot_instr = defs.get(name_id(slot.name)) orelse return false;
+            let slot_node = module.instrs.at(slot_instr.node);
+            if slot_node.op != Op::LocalSlot or slot_node.args.len() != 1 {
+                return false;
+            }
+            if only_loaded(module, function, slot.name) {
+                return view_base_aligned(module, function, defs, slot_node.args.get_or_panic(0), align_bytes, depth + 1);
+            }
+            return false;
+        }
+        if node.op == Op::SliceSlice and node.args.len() == 3 {
+            let base = node.args.get_or_panic(0);
+            let start = node.args.get_or_panic(1);
+            let elem_bytes = slice_elem_size(module, base.type_name);
+            if elem_bytes <= 0 {
+                return false;
+            }
+            if known_alignment(module, defs, start, 0) * elem_bytes < align_bytes {
+                return false;
+            }
+            return view_base_aligned(module, function, defs, base, align_bytes, depth + 1);
+        }
+        return false;
+    }
+    let fn_node = module.function_nodes.at(function.node);
+    return module.names.is(fn_node.export_abi, "gpu");
+}
+
+fn (self: BoundsWalker) proves_view_range(
+    module: Module,
+    counters: LoopCounters,
+    plan: BoundsPlan,
+    facts: BoundsFacts,
+    view: Value,
+    offset: Value,
+    elem_count: i64
+) -> bool {
+    if !self.non_negative(module, counters, plan, facts, offset) {
+        return false;
+    }
+    let off_name = self.fact_name(plan, offset.name);
+    if fixed_view_length(module, self.function, self.defs, view, 0) |count| {
+        if count >= elem_count {
+            let limit = count - elem_count;
+            if self.upper_bound_in(module, counters, plan, facts, offset, 0) |most| {
+                if most <= limit {
+                    return true;
+                }
+            }
+            if facts.less_const.get(name_id(off_name)) |bound| {
+                if bound <= limit + 1 {
+                    return true;
+                }
+            }
+        }
+    }
+    if facts.view_length.get(name_id(view.name)) |len_val| {
+        let len_name = self.fact_name(plan, len_val.name);
+        if facts.proves_offset_less(off_name, len_name, elem_count - 1) {
+            return true;
+        }
+    }
+    let resolved_view = self.fact_name(plan, view.name);
+    if !same_name(resolved_view, view.name) {
+        if facts.view_length.get(name_id(resolved_view)) |len_val| {
+            let len_name = self.fact_name(plan, len_val.name);
+            if facts.proves_offset_less(off_name, len_name, elem_count - 1) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 fn (self: BoundsWalker) visit_gpu_packed(
     var plan_r: mem::Region,
     module: Module,
@@ -3981,33 +4100,70 @@ fn (self: BoundsWalker) visit_gpu_packed(
     if known_alignment(module, self.defs, offset, 0) >= elem_count {
         flags = flags | check_align_proven();
     }
-    if self.non_negative(module, counters, plan, facts, offset) {
-        let off_name = self.fact_name(plan, offset.name);
-        if fixed_view_length(module, self.function, self.defs, view, 0) |count| {
-            if count >= elem_count {
-                let limit = count - elem_count;
-                if self.upper_bound_in(module, counters, plan, facts, offset, 0) |most| {
-                    if most <= limit {
-                        flags = flags | check_bounds_proven();
-                    }
-                }
-                if (flags & check_bounds_proven()) == 0 {
-                    if facts.less_const.get(name_id(off_name)) |bound| {
-                        if bound <= limit + 1 {
-                            flags = flags | check_bounds_proven();
-                        }
-                    }
-                }
-            }
-        } else if facts.view_length.get(name_id(view.name)) |len_val| {
-            let len_name = self.fact_name(plan, len_val.name);
-            if facts.proves_offset_less(off_name, len_name, elem_count - 1) {
-                flags = flags | check_bounds_proven();
-            }
-        }
+    if self.proves_view_range(module, counters, plan, facts, view, offset, elem_count) {
+        flags = flags | check_bounds_proven();
     }
     if flags != 0 {
         let _ = plan.check_updates.put(var plan_r, key, flags);
+    }
+    return;
+}
+
+fn (self: BoundsWalker) visit_gpu_cp_async(
+    var plan_r: mem::Region,
+    module: Module,
+    counters: LoopCounters,
+    var plan: BoundsPlan in plan_r,
+    facts: BoundsFacts,
+    instr: Instr,
+    key: i64
+) -> void {
+    let node = module.instrs.at(instr.node);
+    if node.args.len() < 4 {
+        return;
+    }
+    let dst = node.args.get_or_panic(0);
+    let dst_off = node.args.get_or_panic(1);
+    let src = node.args.get_or_panic(2);
+    let src_off = node.args.get_or_panic(3);
+    var flags: u8 = 0;
+    if known_alignment(module, self.defs, dst_off, 0) >= 16 and
+        view_base_aligned(module, self.function, self.defs, dst, 16, 0) {
+        flags = flags | check_align_proven();
+    }
+    if self.proves_view_range(module, counters, plan, facts, dst, dst_off, 16) {
+        flags = flags | check_bounds_proven();
+    }
+    if known_alignment(module, self.defs, src_off, 0) >= 16 and
+        view_base_aligned(module, self.function, self.defs, src, 16, 0) {
+        flags = flags | check_src_align_proven();
+    }
+    if self.proves_view_range(module, counters, plan, facts, src, src_off, 16) {
+        flags = flags | check_src_bounds_proven();
+    }
+    if flags != 0 {
+        let _ = plan.check_updates.put(var plan_r, key, flags);
+    }
+    return;
+}
+
+fn (self: BoundsWalker) visit_gpu_prefetch(
+    var plan_r: mem::Region,
+    module: Module,
+    counters: LoopCounters,
+    var plan: BoundsPlan in plan_r,
+    facts: BoundsFacts,
+    instr: Instr,
+    key: i64
+) -> void {
+    let node = module.instrs.at(instr.node);
+    if node.args.len() < 2 {
+        return;
+    }
+    let src = node.args.get_or_panic(0);
+    let src_off = node.args.get_or_panic(1);
+    if self.proves_view_range(module, counters, plan, facts, src, src_off, 1) {
+        let _ = plan.check_updates.put(var plan_r, key, check_bounds_proven());
     }
     return;
 }

@@ -111,14 +111,38 @@ fn (var self: Emitter) emit_elem_addr_val(
     return self.emit_elem_addr(var r, base_rd, idx_reg, elem_bytes);
 }
 
+enum LoadHint {
+    Normal,
+    Cs,
+    L1NoAlloc,
+    L2EvictFirst,
+}
+
 fn (var self: Emitter) emit_load_scalar(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, dst_reg: i64) -> void {
-    self.emit_load_scalar_hint(var r, space, s, addr_rd, dst_reg, false);
+    self.emit_load_scalar_hint(var r, space, s, addr_rd, dst_reg, LoadHint::Normal);
     return;
 }
 
-fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, dst_reg: i64, cs_hint: bool) -> void {
+fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, dst_reg: i64, hint_kind: LoadHint) -> void {
     let sp = ptx_space_name(space);
-    let hint = if cs_hint and space == 0 { ".cs" } else { "" };
+    let use_l2_policy = space == 0 and hint_kind == LoadHint::L2EvictFirst;
+    var policy_rd: i64 = -1;
+    if use_l2_policy {
+        policy_rd = self.alloc_rd();
+        self.b_str(var r, "    createpolicy.fractional.L2::evict_first.b64 ");
+        self.b_rd(var r, policy_rd);
+        self.b_str(var r, ", 1.0;\n");
+    }
+    let hint = if space == 0 {
+        match hint_kind {
+            Cs => ".cs",
+            L1NoAlloc => ".L1::no_allocate",
+            L2EvictFirst => ".L2::cache_hint",
+            Normal => "",
+        }
+    } else {
+        ""
+    };
     if s == msl::Scalar::Bool {
         let tmp = self.alloc_r();
         self.b_str(var r, "    ld.");
@@ -128,7 +152,12 @@ fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: 
         self.b_r(var r, tmp);
         self.b_str(var r, ", [");
         self.b_rd(var r, addr_rd);
-        self.b_str(var r, "];\n    setp.ne.u32 ");
+        self.b_str(var r, "]");
+        if use_l2_policy {
+            self.b_str(var r, ", ");
+            self.b_rd(var r, policy_rd);
+        }
+        self.b_str(var r, ";\n    setp.ne.u32 ");
         self.b_p(var r, dst_reg);
         self.b_str(var r, ", ");
         self.b_r(var r, tmp);
@@ -143,7 +172,12 @@ fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: 
         self.b_f(var r, dst_reg);
         self.b_str(var r, ", [");
         self.b_rd(var r, addr_rd);
-        self.b_str(var r, "];\n");
+        self.b_str(var r, "]");
+        if use_l2_policy {
+            self.b_str(var r, ", ");
+            self.b_rd(var r, policy_rd);
+        }
+        self.b_str(var r, ";\n");
         return;
     }
     if s == msl::Scalar::F32x4 {
@@ -160,7 +194,12 @@ fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: 
         self.b_f(var r, dst_reg + 3);
         self.b_str(var r, "}, [");
         self.b_rd(var r, addr_rd);
-        self.b_str(var r, "];\n");
+        self.b_str(var r, "]");
+        if use_l2_policy {
+            self.b_str(var r, ", ");
+            self.b_rd(var r, policy_rd);
+        }
+        self.b_str(var r, ";\n");
         return;
     }
     if s == msl::Scalar::I32x4 or s == msl::Scalar::U32x4 {
@@ -177,7 +216,12 @@ fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: 
         self.b_r(var r, dst_reg + 3);
         self.b_str(var r, "}, [");
         self.b_rd(var r, addr_rd);
-        self.b_str(var r, "];\n");
+        self.b_str(var r, "]");
+        if use_l2_policy {
+            self.b_str(var r, ", ");
+            self.b_rd(var r, policy_rd);
+        }
+        self.b_str(var r, ";\n");
         return;
     }
     if is_wide_scalar(s) {
@@ -188,7 +232,12 @@ fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: 
         self.b_rd(var r, dst_reg);
         self.b_str(var r, ", [");
         self.b_rd(var r, addr_rd);
-        self.b_str(var r, "];\n");
+        self.b_str(var r, "]");
+        if use_l2_policy {
+            self.b_str(var r, ", ");
+            self.b_rd(var r, policy_rd);
+        }
+        self.b_str(var r, ";\n");
         return;
     }
     self.b_str(var r, "    ld.");
@@ -200,8 +249,107 @@ fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: 
     self.b_r(var r, dst_reg);
     self.b_str(var r, ", [");
     self.b_rd(var r, addr_rd);
-    self.b_str(var r, "];\n");
+    self.b_str(var r, "]");
+    if use_l2_policy {
+        self.b_str(var r, ", ");
+        self.b_rd(var r, policy_rd);
+    }
+    self.b_str(var r, ";\n");
     return;
+}
+
+fn (var self: Emitter) emit_i64_offset_reg(var r: mem::Region, module: ir::Module, off_val: ir::Value) -> i64 {
+    let off_reg = self.reg_of(off_val.name);
+    let off_ty = module.scalar_type(off_val.type_name);
+    if module.names.is(off_ty, "i32") {
+        let wide = self.alloc_rd();
+        self.b_str(var r, "    cvt.s64.s32 ");
+        self.b_rd(var r, wide);
+        self.b_str(var r, ", ");
+        self.b_r(var r, off_reg);
+        self.b_str(var r, ";\n");
+        return wide;
+    }
+    return off_reg;
+}
+
+fn (var self: Emitter) emit_range_align_bad_pred(
+    var r: mem::Region,
+    module: ir::Module,
+    view_reg: i64,
+    off_val: ir::Value,
+    addr_rd: i64,
+    byte_width: i64,
+    bounds_ok: bool,
+    align_ok: bool
+) -> ?i64 {
+    if bounds_ok and align_ok {
+        return null;
+    }
+    var bad_p: ?i64 = null;
+    if !bounds_ok {
+        let off_rd = self.emit_i64_offset_reg(var r, module, off_val);
+        let len_rd = view_reg + 1;
+        let p_small = self.alloc_p();
+        let lim_rd = self.alloc_rd();
+        let p_hi = self.alloc_p();
+        let p_oob = self.alloc_p();
+        self.b_str(var r, "    setp.lt.s64 ");
+        self.b_p(var r, p_small);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, len_rd);
+        self.b_str(var r, ", ");
+        self.b_int(var r, byte_width);
+        self.b_str(var r, ";\n    sub.s64 ");
+        self.b_rd(var r, lim_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, len_rd);
+        self.b_str(var r, ", ");
+        self.b_int(var r, byte_width);
+        self.b_str(var r, ";\n    setp.gt.u64 ");
+        self.b_p(var r, p_hi);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, off_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, lim_rd);
+        self.b_str(var r, ";\n    or.pred ");
+        self.b_p(var r, p_oob);
+        self.b_str(var r, ", ");
+        self.b_p(var r, p_small);
+        self.b_str(var r, ", ");
+        self.b_p(var r, p_hi);
+        self.b_str(var r, ";\n");
+        bad_p = p_oob;
+    }
+    if !align_ok {
+        let rem_rd = self.alloc_rd();
+        let p_mis = self.alloc_p();
+        self.b_str(var r, "    and.b64 ");
+        self.b_rd(var r, rem_rd);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, addr_rd);
+        self.b_str(var r, ", ");
+        self.b_int(var r, byte_width - 1);
+        self.b_str(var r, ";\n    setp.ne.u64 ");
+        self.b_p(var r, p_mis);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, rem_rd);
+        self.b_str(var r, ", 0;\n");
+        if bad_p |prev| {
+            let p_comb = self.alloc_p();
+            self.b_str(var r, "    or.pred ");
+            self.b_p(var r, p_comb);
+            self.b_str(var r, ", ");
+            self.b_p(var r, prev);
+            self.b_str(var r, ", ");
+            self.b_p(var r, p_mis);
+            self.b_str(var r, ";\n");
+            bad_p = p_comb;
+        } else {
+            bad_p = p_mis;
+        }
+    }
+    return bad_p;
 }
 
 fn (var self: Emitter) emit_store_scalar(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, val_reg: i64) -> void {
@@ -1220,9 +1368,155 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let src_sp = self.space_of(src.name);
             let addr = self.emit_elem_addr_val(var r, module, src_reg, off_arg, scalar_bytes(svt.elem));
             let dst = self.ensure_val_reg(var r, result, dvt);
-            let is_cs = module.names.is(node.immediate, "cs");
-            self.emit_load_scalar_hint(var r, src_sp, dvt.elem, addr, dst, is_cs);
+            let hint = if module.names.is(node.immediate, "cs") {
+                LoadHint::Cs
+            } else if module.names.is(node.immediate, "l1_no_alloc") {
+                LoadHint::L1NoAlloc
+            } else if module.names.is(node.immediate, "l2_evict_first") {
+                LoadHint::L2EvictFirst
+            } else {
+                LoadHint::Normal
+            };
+            self.emit_load_scalar_hint(var r, src_sp, dvt.elem, addr, dst, hint);
             return null;
+        },
+        GpuCpAsync => {
+            let dst_arg = node.args.get_or_panic(0);
+            let dst_off = node.args.get_or_panic(1);
+            let src_arg = node.args.get_or_panic(2);
+            let src_off = node.args.get_or_panic(3);
+            let dst_sp = self.space_of(dst_arg.name);
+            let src_sp = self.space_of(src_arg.name);
+            if dst_sp != 2 {
+                return fail_ptx(var r, module, node.span, "cp_async destination must be shared memory for `", dst_arg.name, "`");
+            }
+            if src_sp != 0 {
+                return fail_ptx(var r, module, node.span, "cp_async source must be global memory for `", src_arg.name, "`");
+            }
+            let dst_reg = self.reg_of(dst_arg.name);
+            let src_reg = self.reg_of(src_arg.name);
+            let dst_addr = self.emit_elem_addr_val(var r, module, dst_reg, dst_off, 1);
+            let src_addr = self.emit_elem_addr_val(var r, module, src_reg, src_off, 1);
+            if !self.unchecked {
+                let dst_bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
+                let dst_align_ok = (node.check_flags & ir::check_align_proven()) != 0;
+                let src_bounds_ok = (node.check_flags & ir::check_src_bounds_proven()) != 0;
+                let src_align_ok = (node.check_flags & ir::check_src_align_proven()) != 0;
+                let dst_bad = self.emit_range_align_bad_pred(
+                    var r, module, dst_reg, dst_off, dst_addr, 16, dst_bounds_ok, dst_align_ok
+                );
+                let src_bad = self.emit_range_align_bad_pred(
+                    var r, module, src_reg, src_off, src_addr, 16, src_bounds_ok, src_align_ok
+                );
+                if dst_bad |dp| {
+                    if src_bad |sp| {
+                        let p_any = self.alloc_p();
+                        self.b_str(var r, "    or.pred ");
+                        self.b_p(var r, p_any);
+                        self.b_str(var r, ", ");
+                        self.b_p(var r, dp);
+                        self.b_str(var r, ", ");
+                        self.b_p(var r, sp);
+                        self.b_str(var r, ";\n");
+                        self.emit_fail_when(var r, p_any);
+                    } else {
+                        self.emit_fail_when(var r, dp);
+                    }
+                } else if src_bad |sp| {
+                    self.emit_fail_when(var r, sp);
+                }
+            }
+            let opcode = if module.names.is(node.immediate, "cg16") {
+                "    cp.async.cg.shared.global ["
+            } else {
+                "    cp.async.ca.shared.global ["
+            };
+            self.b_str(var r, opcode);
+            self.b_rd(var r, dst_addr);
+            self.b_str(var r, "], [");
+            self.b_rd(var r, src_addr);
+            self.b_str(var r, "], 16;\n");
+            return null;
+        },
+        GpuCpAsyncSync => {
+            if module.names.is(node.immediate, "commit_group") {
+                self.b_str(var r, "    cp.async.commit_group;\n");
+                return null;
+            }
+            if module.names.is(node.immediate, "wait_all") {
+                self.b_str(var r, "    cp.async.wait_all;\n");
+                return null;
+            }
+            if module.names.is(node.immediate, "wait_group") {
+                let pending_arg = node.args.get_or_panic(0).name;
+                let imm_name = self.int_consts.get(ir::name_id(pending_arg)) orelse return fail_ptx(
+                    var r, module, node.span, "cp_async_wait_group requires a constant group count for `", pending_arg, "`"
+                );
+                let imm_txt = ir::name_text(module.names, imm_name);
+                let imm_bytes = imm_txt.as_bytes();
+                let n = parse_int_literal(imm_bytes) orelse return fail_ptx(
+                    var r, module, node.span, "cp_async_wait_group got invalid group count for `", pending_arg, "`"
+                );
+                if n < 0 {
+                    return fail_ptx(var r, module, node.span, "cp_async_wait_group requires a non-negative count for `", pending_arg, "`");
+                }
+                self.b_str(var r, "    cp.async.wait_group ");
+                self.b_int(var r, n);
+                self.b_str(var r, ";\n");
+                return null;
+            }
+            return fail_ptx(var r, module, node.span, "unsupported cp_async sync op `", node.immediate, "`");
+        },
+        GpuPrefetch => {
+            let src_arg = node.args.get_or_panic(0);
+            let off_arg = node.args.get_or_panic(1);
+            let src_sp = self.space_of(src_arg.name);
+            if src_sp != 0 {
+                return null;
+            }
+            let src_reg = self.reg_of(src_arg.name);
+            let addr = self.emit_elem_addr_val(var r, module, src_reg, off_arg, 1);
+            let bounds_ok = self.unchecked or (node.check_flags & ir::check_bounds_proven()) != 0;
+            if bounds_ok {
+                self.b_str(var r, "    prefetch.global.L2 [");
+                self.b_rd(var r, addr);
+                self.b_str(var r, "];\n");
+                return null;
+            }
+            let off_rd = self.emit_i64_offset_reg(var r, module, off_arg);
+            let len_rd = src_reg + 1;
+            let p_ok = self.alloc_p();
+            self.b_str(var r, "    setp.lt.u64 ");
+            self.b_p(var r, p_ok);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, off_rd);
+            self.b_str(var r, ", ");
+            self.b_rd(var r, len_rd);
+            self.b_str(var r, ";\n    @");
+            self.b_p(var r, p_ok);
+            self.b_str(var r, " prefetch.global.L2 [");
+            self.b_rd(var r, addr);
+            self.b_str(var r, "];\n");
+            return null;
+        },
+        GpuGridDepControl => {
+            var enabled = false;
+            {
+                let arch_b = self.arch.as_bytes();
+                enabled = is_sm90_or_newer(arch_b);
+            }
+            if !enabled {
+                return null;
+            }
+            if module.names.is(node.immediate, "launch_dependents") {
+                self.b_str(var r, "    griddepcontrol.launch_dependents;\n");
+                return null;
+            }
+            if module.names.is(node.immediate, "wait") {
+                self.b_str(var r, "    griddepcontrol.wait;\n");
+                return null;
+            }
+            return fail_ptx(var r, module, node.span, "unsupported griddepcontrol op `", node.immediate, "`");
         },
         GpuStorePacked => {
             let dst_arg = node.args.get_or_panic(0);

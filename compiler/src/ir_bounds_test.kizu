@@ -1741,3 +1741,151 @@ test "gpu warp mma builtins lower to Op::GpuWarpMma and are not loop-versioned" 
         return run_gpu_warp_mma_test(io::blocking(), var r);
     }
 }
+
+fn find_first_op_check_flags(module: ir::Module, fn_suffix: []u8, op: ir::Op) -> ?u8 {
+    var fi = 0;
+    while module.functions.get(fi) |function| {
+        fi = fi + 1;
+        let fnode = module.function_nodes.at(function.node);
+        let fname = ir::name_text(module.names, fnode.name);
+        let fbytes = fname.as_bytes();
+        let flen = mem::len(fbytes);
+        let slen = mem::len(fn_suffix);
+        if flen < slen or !mem::equal_bytes(fbytes[flen - slen..flen], fn_suffix) {
+            continue;
+        }
+        var bi = 0;
+        while fnode.blocks.get(bi) |block| {
+            bi = bi + 1;
+            let bnode = module.blocks.at(block.node);
+            var ii = 0;
+            while bnode.instrs.get(ii) |instr| {
+                ii = ii + 1;
+                let inode = module.instrs.at(instr.node);
+                if inode.op == op {
+                    return inode.check_flags;
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn gpu_cp_async_bounds_source() -> []u8 {
+    return
+        \\import std::gpu;
+        \\import std::mem;
+        \\
+        \\@workgroup_size(32)
+        \\export "gpu" fn cp_async_proven(src: []u8) -> void {
+        \\    var sh = gpu::group_array<[512]u8>();
+        \\    let lane = gpu::local_index();
+        \\    let off = lane * 16;
+        \\    if off + 16 <= mem::len(src) {
+        \\        gpu::cp_async_cg_shared_global_16(var sh.as_mut_bytes(), off, src, off);
+        \\        gpu::prefetch_global_l2(src, off);
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\@workgroup_size(32)
+        \\export "gpu" fn cp_async_oob_shared(src: []u8) -> void {
+        \\    var sh = gpu::group_array<[256]u8>();
+        \\    let lane = gpu::local_index();
+        \\    let off = lane * 16;
+        \\    if off + 16 <= mem::len(src) {
+        \\        gpu::cp_async_ca_shared_global_16(var sh.as_mut_bytes(), off, src, off);
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\@workgroup_size(32)
+        \\export "gpu" fn cp_async_misaligned_subslice(src: []u8) -> void {
+        \\    var sh = gpu::group_array<[512]u8>();
+        \\    let lane = gpu::local_index();
+        \\    let off = lane * 16;
+        \\    if mem::len(src) >= 520 {
+        \\        let sub = src[4..520];
+        \\        if off + 16 <= mem::len(sub) {
+        \\            gpu::cp_async_ca_shared_global_16(var sh.as_mut_bytes(), off, sub, off);
+        \\        }
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    return;
+        \\}
+    ;
+}
+
+fn run_gpu_cp_async_bounds_test(io: Io, var r: mem::Region) -> CliError!void {
+    let target = stdtarget::Target::GpuPtx;
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => {
+            testing::expect(false);
+        },
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", gpu_cp_async_bounds_source(), std_cache);
+            match loaded {
+                Error(_) => {
+                    testing::expect(false);
+                },
+                Program(program) => {
+                    if types::check_for_target_in_region(var r, var tree, program, target, stdtarget::Cpu::Baseline) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, tree, program, target, stdtarget::Cpu::Baseline);
+                    if checker.check_program(var r, var tree, program) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, stdtarget::Cpu::Baseline);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    if ir::optimize_in_region(var r, var lowerer.module, target) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    let all_four = ir::check_bounds_proven() | ir::check_align_proven() |
+                        ir::check_src_bounds_proven() | ir::check_src_align_proven();
+                    if find_first_op_check_flags(lowerer.module, "cp_async_proven", ir::Op::GpuCpAsync) |flags| {
+                        testing::expect_equal<u8>(all_four, flags);
+                    } else {
+                        testing::fail("missing GpuCpAsync in cp_async_proven");
+                    }
+                    if find_first_op_check_flags(lowerer.module, "cp_async_proven", ir::Op::GpuPrefetch) |flags| {
+                        testing::expect_equal<u8>(ir::check_bounds_proven(), flags);
+                    } else {
+                        testing::fail("missing GpuPrefetch in cp_async_proven");
+                    }
+                    if find_first_op_check_flags(lowerer.module, "cp_async_oob_shared", ir::Op::GpuCpAsync) |flags| {
+                        testing::expect_equal<u8>(0, flags & ir::check_bounds_proven());
+                        testing::expect((flags & ir::check_src_bounds_proven()) != 0);
+                    } else {
+                        testing::fail("missing GpuCpAsync in cp_async_oob_shared");
+                    }
+                    if find_first_op_check_flags(lowerer.module, "cp_async_misaligned_subslice", ir::Op::GpuCpAsync) |flags| {
+                        testing::expect((flags & ir::check_align_proven()) != 0);
+                        testing::expect_equal<u8>(0, flags & ir::check_src_align_proven());
+                    } else {
+                        testing::fail("missing GpuCpAsync in cp_async_misaligned_subslice");
+                    }
+                },
+            }
+        },
+    }
+    return;
+}
+
+test "ir bounds proves alignment and bounds for cp.async and prefetch and rejects OOB or misaligned slices" {
+    region r(mem::page_backing()) {
+        return run_gpu_cp_async_bounds_test(io::blocking(), var r);
+    }
+}
