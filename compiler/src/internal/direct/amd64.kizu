@@ -8,6 +8,7 @@ struct Amd {
     windows: bool,
     avx2: bool,
     avx512: bool,
+    avx512_vnni: bool,
     uses_ymm: bool,
     ymm_dirty: bool,
     rdx: i64,
@@ -54,11 +55,13 @@ fn amd64_init_state(out: Out, func: MFunction, allocation: Allocation, arch: Arc
     let windows = arch == Arch::Amd64Windows;
     let avx2 = stdtarget::is_x86_64_v3(out.cpu);
     let avx512 = stdtarget::is_x86_64_v4(out.cpu);
+    let avx512_vnni = stdtarget::is_x86_64_v4_vnni(out.cpu);
     var amd = Amd {
         format: format,
         windows: windows,
         avx2: avx2,
         avx512: avx512,
+        avx512_vnni: avx512_vnni,
         uses_ymm: avx2 and func.wide_regs.len() > 0 and (has_ymm_regs(func.wide_regs) or func_has_ymm_inst(func)),
         ymm_dirty: false,
         rdx: 2,
@@ -249,6 +252,7 @@ fn inst_uses_ymm(inst: MInst) -> bool {
         PackedI8ToF32 => inst.width >= 32,
         PackedLoadI8ToF32 => inst.width >= 32,
         PackedSDot => true,
+        PackedUDot => true,
         PackedExtractHi128 => true,
         _ => false,
     };
@@ -2749,6 +2753,7 @@ fn (var self: Amd) inst(var mem_r: mem::Region, var out: Out, func: MFunction, i
         PackedLoadI8ToF32 => return self.packed_load_i8_to_f32(var mem_r, var out, func, inst),
         PackedI32ToF32 => return self.packed_i32_to_f32(var mem_r, var out, inst),
         PackedSDot => return self.packed_sdot(var mem_r, var out, inst),
+        PackedUDot => return self.packed_udot(var mem_r, var out, func, inst),
         PackedExtractHi128 => {
             if !self.avx2 {
                 return self.fail(var mem_r, var out, "amd64: PackedExtractHi128 requires x86-64-v3");
@@ -4822,6 +4827,79 @@ fn (var self: Amd) packed_sdot(var mem_r: mem::Region, var out: Out, inst: MInst
     return out.obj.x86_vex_rr(var mem_r, 2, 1, false, false, 0x02, dst, dst, tmp, "vphaddd");
 }
 
+fn (var self: Amd) packed_udot(var mem_r: mem::Region, var out: Out, func: MFunction, inst: MInst) -> void {
+    if inst.ra != reg_none() {
+        if !self.avx512_vnni {
+            return self.fail(var mem_r, var out, "amd64: accumulating PackedUDot requires x86-64-v4-vnni");
+        }
+        let ll = if inst.width == 64 { 2 } else if inst.width == 32 { 1 } else { 0 };
+        let dst = self.xmm_number(self.xmm_of(inst.rd));
+        let a = self.xmm_number(self.xmm_of(inst.rn));
+        let acc = self.xmm_number(self.xmm_of(inst.ra));
+        if inst.rm == reg_frame() {
+            let at = self.mem(func, inst.rm, inst.disp, inst.slot);
+            if dst == acc {
+                return out.obj.x86_evex_vpdpbusd_mx(
+                    var mem_r, ll, dst, a,
+                    self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp
+                );
+            }
+            if dst != a {
+                out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, acc, "vmovdqu64");
+                return out.obj.x86_evex_vpdpbusd_mx(
+                    var mem_r, ll, dst, a,
+                    self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp
+                );
+            }
+            let s15 = self.xmm_number(15);
+            let s14 = self.xmm_number(14);
+            let tmp = if s15 != a and s15 != acc { s15 } else { s14 };
+            out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, tmp, 0, acc, "vmovdqu64");
+            out.obj.x86_evex_vpdpbusd_mx(
+                var mem_r, ll, tmp, a,
+                self.number_or_none(at.base), self.number_or_none(at.index), at.shift, at.disp
+            );
+            return out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, tmp, "vmovdqu64");
+        }
+        let b = self.xmm_number(self.xmm_of(inst.rm));
+        if dst == acc {
+            return out.obj.x86_evex_vpdpbusd_rr(var mem_r, ll, dst, a, b);
+        }
+        if dst != a and dst != b {
+            out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, acc, "vmovdqu64");
+            return out.obj.x86_evex_vpdpbusd_rr(var mem_r, ll, dst, a, b);
+        }
+        let s15 = self.xmm_number(15);
+        let s14 = self.xmm_number(14);
+        let tmp = if s15 != a and s15 != b and s15 != acc { s15 } else { s14 };
+        out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, tmp, 0, acc, "vmovdqu64");
+        out.obj.x86_evex_vpdpbusd_rr(var mem_r, ll, tmp, a, b);
+        return out.obj.x86_evex_rr(var mem_r, 1, 2, ll, true, 0x6F, dst, 0, tmp, "vmovdqu64");
+    }
+    if !self.avx2 {
+        return self.fail(var mem_r, var out, "amd64: PackedUDot requires x86-64-v3");
+    }
+    let dst = self.xmm_number(self.xmm_of(inst.rd));
+    let a = self.xmm_number(self.xmm_of(inst.rn));
+    let b = self.xmm_number(self.xmm_of(inst.rm));
+    let tmp = if dst != self.xmm_number(15) { self.xmm_number(15) } else { self.xmm_number(14) };
+    if dst != b {
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x30, dst, 0, a, "vpmovzxbw");
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, tmp, 0, b, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 1, 1, true, false, 0xF5, dst, dst, tmp, "vpmaddwd");
+    } else if a != b and tmp == a {
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, dst, 0, b, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x30, tmp, 0, a, "vpmovzxbw");
+        out.obj.x86_vex_rr(var mem_r, 1, 1, true, false, 0xF5, dst, dst, tmp, "vpmaddwd");
+    } else {
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x20, tmp, 0, b, "vpmovsxbw");
+        out.obj.x86_vex_rr(var mem_r, 2, 1, true, false, 0x30, dst, 0, a, "vpmovzxbw");
+        out.obj.x86_vex_rr(var mem_r, 1, 1, true, false, 0xF5, dst, dst, tmp, "vpmaddwd");
+    }
+    out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x39, dst, 0, tmp, 1, "vextracti128");
+    return out.obj.x86_vex_rr(var mem_r, 2, 1, false, false, 0x02, dst, dst, tmp, "vphaddd");
+}
+
 fn (self: Amd) packed_splat(var mem_r: mem::Region, var out: Out, inst: MInst) -> void {
     let dst = self.xmm_number(self.xmm_of(inst.rd));
     if self.avx512 and inst.vec == 64 {
@@ -4889,6 +4967,9 @@ fn (var self: Amd) packed_int_binary(var mem_r: mem::Region, var out: Out, inst:
         }
         if inst.imm == packed_xor() or inst.imm == packed_and() or inst.imm == packed_or() {
             return out.obj.x86_evex_rr(var mem_r, 1, 1, 2, false, op & 255, dst, lhs, rhs, "vpbitd");
+        }
+        if inst.imm == packed_add() or inst.imm == packed_sub() {
+            return out.obj.x86_evex_rr(var mem_r, 1, 1, 2, inst.width == 8, op & 255, dst, lhs, rhs, "vpaddsub");
         }
         return self.fail(var mem_r, var out, "amd64: unsupported 512-bit packed integer op");
     }
@@ -5311,7 +5392,14 @@ fn (self: Amd) packed_reduce(var mem_r: mem::Region, var out: Out, inst: MInst) 
     let t1 = self.xmm_number(14);
     if self.avx2 {
         let vop = op & 255;
-        if inst.vec == 32 {
+        if self.avx512 and inst.vec == 64 {
+            out.obj.x86_evex_rr_imm(var mem_r, 3, 1, 2, true, 0x3B, src, 0, t0, 1, "vextracti64x4");
+            out.obj.x86_evex_rr(var mem_r, 1, 1, 1, inst.width == 8, vop, t0, src, t0, "vreduce256");
+            out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x39, t0, 0, t1, 1, "vextracti128");
+            out.obj.x86_vex_rr(var mem_r, 1, 1, false, false, vop, t0, t0, t1, "vreduce");
+            out.obj.x86_vex_rr_imm(var mem_r, 1, 1, false, false, 0x70, t1, 0, t0, 0x4E, "vpshufd");
+            out.obj.x86_vex_rr(var mem_r, 1, 1, false, false, vop, t0, t0, t1, "vreduce");
+        } else if inst.vec == 32 {
             out.obj.x86_vex_rr_imm(var mem_r, 3, 1, true, false, 0x39, src, 0, t0, 1, "vextracti128");
             out.obj.x86_vex_rr(var mem_r, 1, 1, false, false, vop, t0, src, t0, "vreduce");
             out.obj.x86_vex_rr_imm(var mem_r, 1, 1, false, false, 0x70, t1, 0, t0, 0x4E, "vpshufd");
