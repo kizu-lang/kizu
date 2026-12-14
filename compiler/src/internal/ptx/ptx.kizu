@@ -1,0 +1,1599 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import compiler::internal::msl;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+enum Role {
+    Kernel,
+    Helper,
+}
+
+enum ValKind {
+    Void,
+    Pred,
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    F32,
+    F32x4,
+    U32x4,
+    Mat16F16,
+    Mat16F32,
+    Mat16I8,
+    Mat16I32,
+    View,
+    Array,
+    Ptr,
+    ViewSlot,
+}
+
+struct ValType {
+    kind: ValKind,
+    elem: msl::Scalar,
+    count: i64,
+}
+
+struct HelperReq {
+    func: ir::Function,
+    sig: string::String,
+    ptx_name: string::String,
+    ret_mat_role: i64,
+}
+
+struct Emitter {
+    arch: string::String,
+    unchecked: bool,
+    decls: string::String,
+    helpers: string::String,
+    entries: string::String,
+    body: string::String,
+    locals: string::String,
+    role: Role,
+    n_p: i64,
+    n_r: i64,
+    n_rd: i64,
+    n_f: i64,
+    n_h: i64,
+    n_sh: i64,
+    n_loc: i64,
+    n_lbl: i64,
+    status_reg: i64,
+    val_regs: map::Map<i64, i64>,
+    phi_regs: map::Map<i64, i64>,
+    val_spaces: map::Map<i64, i64>,
+    mat_roles: map::Map<i64, i64>,
+    wide_consts: map::Map<i64, ir::Name>,
+    u32_consts: map::Map<i64, ir::Name>,
+    bool_lits: map::Map<i64, bool>,
+    is_1d_wg: bool,
+    use_counts: map::Map<i64, i64>,
+    block_ids: map::Map<i64, i64>,
+    aliased_slots: map::Map<i64, bool>,
+    helper_reqs: array::Array<HelperReq>,
+    helper_emitted: i64,
+    cur_ret_mat_role: i64,
+}
+
+fn scalar_val_kind(s: msl::Scalar) -> ValKind {
+    return match s {
+        Bool => ValKind::Pred,
+        I8 => ValKind::I8,
+        I16 => ValKind::I16,
+        I32 => ValKind::I32,
+        I64 => ValKind::I64,
+        U8 => ValKind::U8,
+        U16 => ValKind::U16,
+        U32 => ValKind::U32,
+        U64 => ValKind::U64,
+        F32 => ValKind::F32,
+        F32x4 => ValKind::F32x4,
+        U32x4 => ValKind::U32x4,
+    };
+}
+
+fn scalar_bytes(s: msl::Scalar) -> i64 {
+    return match s {
+        Bool => 1,
+        I8 => 1,
+        U8 => 1,
+        I16 => 2,
+        U16 => 2,
+        I32 => 4,
+        U32 => 4,
+        F32 => 4,
+        I64 => 8,
+        U64 => 8,
+        F32x4 => 16,
+        U32x4 => 16,
+    };
+}
+
+fn is_signed_scalar(s: msl::Scalar) -> bool {
+    return s == msl::Scalar::I8 or s == msl::Scalar::I16 or s == msl::Scalar::I32 or s == msl::Scalar::I64;
+}
+
+fn is_wide_scalar(s: msl::Scalar) -> bool {
+    return s == msl::Scalar::I64 or s == msl::Scalar::U64;
+}
+
+fn ptx_mem_type(s: msl::Scalar) -> []u8 {
+    return match s {
+        Bool => "u8",
+        I8 => "s8",
+        U8 => "u8",
+        I16 => "s16",
+        U16 => "u16",
+        I32 => "u32",
+        U32 => "u32",
+        I64 => "u64",
+        U64 => "u64",
+        F32 => "f32",
+        F32x4 => "v4.f32",
+        U32x4 => "v4.u32",
+    };
+}
+
+fn ptx_store_mem_type(s: msl::Scalar) -> []u8 {
+    return match s {
+        Bool => "u8",
+        I8 => "u8",
+        U8 => "u8",
+        I16 => "u16",
+        U16 => "u16",
+        I32 => "u32",
+        U32 => "u32",
+        I64 => "u64",
+        U64 => "u64",
+        F32 => "f32",
+        F32x4 => "v4.f32",
+        U32x4 => "v4.u32",
+    };
+}
+
+fn ptx_space_name(space: i64) -> []u8 {
+    if space == 1 {
+        return "local";
+    }
+    if space == 2 {
+        return "shared";
+    }
+    return "global";
+}
+
+fn ptx_space_char(space: i64) -> u8 {
+    if space == 1 {
+        return 't';
+    }
+    if space == 2 {
+        return 'g';
+    }
+    return 'd';
+}
+
+fn space_from_char(ch: u8) -> i64 {
+    if ch == 't' {
+        return 1;
+    }
+    if ch == 'g' {
+        return 2;
+    }
+    return 0;
+}
+
+fn val_type_of_bytes(text: []u8) -> ?ValType {
+    if mem::equal_bytes(text, "void") {
+        return ValType { kind: ValKind::Void, elem: msl::Scalar::I32, count: 0 };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F16") {
+        return ValType { kind: ValKind::Mat16F16, elem: msl::Scalar::U16, count: 4 };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16F32") {
+        return ValType { kind: ValKind::Mat16F32, elem: msl::Scalar::F32, count: 8 };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16I8") {
+        return ValType { kind: ValKind::Mat16I8, elem: msl::Scalar::I8, count: 4 };
+    }
+    if mem::equal_bytes(text, "std::gpu::SimdMatrix16x16I32") {
+        return ValType { kind: ValKind::Mat16I32, elem: msl::Scalar::I32, count: 8 };
+    }
+    let len = mem::len(text);
+    if len > 0 and text[0] == '&' {
+        var st: i64 = 1;
+        if len > 5 and text[1] == 'v' and text[2] == 'a' and text[3] == 'r' and text[4] == ' ' {
+            st = 5;
+        }
+        let inner = text[st..len];
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F16") {
+            return ValType { kind: ValKind::Ptr, elem: msl::Scalar::U16, count: -16 };
+        }
+        if mem::equal_bytes(inner, "std::gpu::SimdMatrix16x16F32") {
+            return ValType { kind: ValKind::Ptr, elem: msl::Scalar::F32, count: -32 };
+        }
+    }
+    let shape = msl::shape_of(text) orelse return null;
+    if shape.form == msl::Form::Value {
+        return ValType { kind: scalar_val_kind(shape.element), elem: shape.element, count: 0 };
+    }
+    if shape.form == msl::Form::View {
+        return ValType { kind: ValKind::View, elem: shape.element, count: 0 };
+    }
+    if shape.form == msl::Form::Array {
+        return ValType { kind: ValKind::Array, elem: shape.element, count: shape.count };
+    }
+    if shape.form == msl::Form::Pointer {
+        return ValType { kind: ValKind::Ptr, elem: shape.element, count: shape.count };
+    }
+    if shape.form == msl::Form::ViewSlot {
+        return ValType { kind: ValKind::ViewSlot, elem: shape.element, count: 0 };
+    }
+    return null;
+}
+
+fn val_type_named(module: ir::Module, name: ir::Name) -> ?ValType {
+    let text = ir::name_text(module.names, name);
+    let bytes = text.as_bytes();
+    return val_type_of_bytes(bytes);
+}
+
+fn is_ptx_reg_scalar_i32(kind: ValKind) -> bool {
+    return kind == ValKind::I8 or kind == ValKind::I16 or kind == ValKind::I32 or
+        kind == ValKind::U8 or kind == ValKind::U16 or kind == ValKind::U32;
+}
+
+fn is_ptx_reg_scalar_i64(kind: ValKind) -> bool {
+    return kind == ValKind::I64 or kind == ValKind::U64 or
+        kind == ValKind::Array or kind == ValKind::Ptr or kind == ValKind::ViewSlot;
+}
+
+fn append_int(var r: mem::Region, var out: string::String, value: i64) -> void {
+    if value == 0 {
+        out.append_byte(var r, '0');
+        return;
+    }
+    var n = value;
+    if n < 0 {
+        out.append_byte(var r, '-');
+        if n == -9223372036854775807 - 1 {
+            out.append_bytes(var r, "9223372036854775808");
+            return;
+        }
+        n = 0 - n;
+    }
+    var buf = [24]u8{};
+    var pos: i64 = 0;
+    while n > 0 {
+        buf[pos] = cast<u8>(48 + (n % 10));
+        pos = pos + 1;
+        n = n / 10;
+    }
+    while pos > 0 {
+        pos = pos - 1;
+        out.append_byte(var r, buf[pos]);
+    }
+    return;
+}
+
+fn append_u64_dec(var r: mem::Region, var out: string::String, value: u64) -> void {
+    if value == 0 {
+        out.append_byte(var r, '0');
+        return;
+    }
+    var n = value;
+    var buf = [24]u8{};
+    var pos: i64 = 0;
+    while n > 0 {
+        buf[pos] = cast<u8>(48 + cast<i64>(n % 10));
+        pos = pos + 1;
+        n = n / 10;
+    }
+    while pos > 0 {
+        pos = pos - 1;
+        out.append_byte(var r, buf[pos]);
+    }
+    return;
+}
+
+fn append_hex32(var r: mem::Region, var out: string::String, bits: u64) -> void {
+    let hex = "0123456789ABCDEF";
+    var shift: i64 = 28;
+    while shift >= 0 {
+        let nib = cast<i64>((bits >> cast<u64>(shift)) & 15);
+        out.append_byte(var r, hex[nib]);
+        shift = shift - 4;
+    }
+    return;
+}
+
+fn append_f32_hex(var r: mem::Region, var out: string::String, bits: u64) -> void {
+    out.append_bytes(var r, "0f");
+    append_hex32(var r, var out, bits);
+    return;
+}
+
+fn append_leaf_name(var r: mem::Region, var out: string::String, module: ir::Module, name: ir::Name) -> void {
+    let text = ir::name_text(module.names, name);
+    let bytes = text.as_bytes();
+    let len = mem::len(bytes);
+    var start: i64 = 0;
+    var i: i64 = 0;
+    while i + 1 < len {
+        if bytes[i] == ':' and bytes[i + 1] == ':' {
+            start = i + 2;
+            i = i + 2;
+            continue;
+        }
+        i = i + 1;
+    }
+    var j = start;
+    while j < len {
+        let b = bytes[j];
+        j = j + 1;
+        if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' {
+            out.append_byte(var r, b);
+        } else {
+            out.append_byte(var r, '_');
+        }
+    }
+    return;
+}
+
+fn append_sanitized_name(var r: mem::Region, var out: string::String, module: ir::Module, name: ir::Name) -> void {
+    let text = ir::name_text(module.names, name);
+    let bytes = text.as_bytes();
+    let len = mem::len(bytes);
+    var i: i64 = 0;
+    while i < len {
+        let b = bytes[i];
+        i = i + 1;
+        if (b >= 'a' and b <= 'z') or (b >= 'A' and b <= 'Z') or (b >= '0' and b <= '9') or b == '_' {
+            out.append_byte(var r, b);
+        } else {
+            out.append_byte(var r, '_');
+        }
+    }
+    return;
+}
+
+fn fail_ptx(var r: mem::Region, module: ir::Module, span: ast::Span, prefix: []u8, name: ir::Name, suffix: []u8) -> diagnostic::Diagnostic {
+    var msg = string::from_bytes(var r, "ptx error: ");
+    msg.append_bytes(var r, prefix);
+    if !ir::is_empty(name) {
+        let text = ir::name_text(module.names, name);
+        let text_bytes = text.as_bytes();
+        msg.append_bytes(var r, text_bytes);
+    }
+    msg.append_bytes(var r, suffix);
+    let bytes = msg.as_bytes();
+    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, span, bytes);
+}
+
+fn unsupported_ptx(var r: mem::Region, module: ir::Module, span: ast::Span, prefix: []u8, name: ir::Name) -> diagnostic::Diagnostic {
+    return fail_ptx(var r, module, span, prefix, name, "`, which the ptx target does not support yet");
+}
+
+fn (var self: Emitter) alloc_p() -> i64 {
+    let id = self.n_p;
+    self.n_p = id + 1;
+    return id;
+}
+
+fn (var self: Emitter) alloc_r() -> i64 {
+    let id = self.n_r;
+    self.n_r = id + 1;
+    return id;
+}
+
+fn (var self: Emitter) alloc_r_n(count: i64) -> i64 {
+    let id = self.n_r;
+    self.n_r = id + count;
+    return id;
+}
+
+fn (var self: Emitter) alloc_rd() -> i64 {
+    let id = self.n_rd;
+    self.n_rd = id + 1;
+    return id;
+}
+
+fn (var self: Emitter) alloc_rd_n(count: i64) -> i64 {
+    let id = self.n_rd;
+    self.n_rd = id + count;
+    return id;
+}
+
+fn (var self: Emitter) alloc_f() -> i64 {
+    let id = self.n_f;
+    self.n_f = id + 1;
+    return id;
+}
+
+fn (var self: Emitter) alloc_f_n(count: i64) -> i64 {
+    let id = self.n_f;
+    self.n_f = id + count;
+    return id;
+}
+
+fn (var self: Emitter) alloc_sh() -> i64 {
+    let id = self.n_sh;
+    self.n_sh = id + 1;
+    return id;
+}
+
+fn (var self: Emitter) alloc_loc() -> i64 {
+    let id = self.n_loc;
+    self.n_loc = id + 1;
+    return id;
+}
+
+fn (var self: Emitter) alloc_lbl() -> i64 {
+    let id = self.n_lbl;
+    self.n_lbl = id + 1;
+    return id;
+}
+
+fn (var self: Emitter) alloc_val_reg(vt: ValType, mat_role: i64) -> i64 {
+    return match vt.kind {
+        Void => 0,
+        Pred => self.alloc_p(),
+        I8 => self.alloc_r(),
+        I16 => self.alloc_r(),
+        I32 => self.alloc_r(),
+        U8 => self.alloc_r(),
+        U16 => self.alloc_r(),
+        U32 => self.alloc_r(),
+        I64 => self.alloc_rd(),
+        U64 => self.alloc_rd(),
+        F32 => self.alloc_f(),
+        F32x4 => self.alloc_f_n(4),
+        U32x4 => self.alloc_r_n(4),
+        Mat16F16 => if mat_role == 3 { self.alloc_r_n(8) } else { self.alloc_r_n(4) },
+        Mat16F32 => self.alloc_f_n(8),
+        Mat16I8 => if mat_role == 3 { self.alloc_r_n(8) } else { self.alloc_r_n(4) },
+        Mat16I32 => self.alloc_r_n(8),
+        View => self.alloc_rd_n(2),
+        Array => self.alloc_rd(),
+        Ptr => self.alloc_rd(),
+        ViewSlot => self.alloc_rd(),
+    };
+}
+
+fn (var self: Emitter) ensure_val_reg(var r: mem::Region, name: ir::Name, vt: ValType) -> i64 {
+    let key = ir::name_id(name);
+    if self.val_regs.get(key) |reg| {
+        return reg;
+    }
+    let mrole = self.mat_roles.get(key) orelse 0;
+    let reg = self.alloc_val_reg(vt, mrole);
+    let _ = self.val_regs.put(var r, key, reg);
+    return reg;
+}
+
+fn (self: Emitter) reg_of(name: ir::Name) -> i64 {
+    return self.val_regs.get(ir::name_id(name)) orelse 0;
+}
+
+fn (self: Emitter) space_of(name: ir::Name) -> i64 {
+    return self.val_spaces.get(ir::name_id(name)) orelse 0;
+}
+
+fn (self: Emitter) mat_role_of(name: ir::Name) -> i64 {
+    return self.mat_roles.get(ir::name_id(name)) orelse 1;
+}
+
+fn (var self: Emitter) b_str(var r: mem::Region, s: []u8) -> void {
+    self.body.append_bytes(var r, s);
+    return;
+}
+
+fn (var self: Emitter) b_int(var r: mem::Region, n: i64) -> void {
+    append_int(var r, var self.body, n);
+    return;
+}
+
+fn (var self: Emitter) b_p(var r: mem::Region, id: i64) -> void {
+    self.body.append_bytes(var r, "%p");
+    append_int(var r, var self.body, id);
+    return;
+}
+
+fn (var self: Emitter) b_r(var r: mem::Region, id: i64) -> void {
+    self.body.append_bytes(var r, "%r");
+    append_int(var r, var self.body, id);
+    return;
+}
+
+fn (var self: Emitter) b_rd(var r: mem::Region, id: i64) -> void {
+    self.body.append_bytes(var r, "%rd");
+    append_int(var r, var self.body, id);
+    return;
+}
+
+fn (var self: Emitter) b_f(var r: mem::Region, id: i64) -> void {
+    self.body.append_bytes(var r, "%f");
+    append_int(var r, var self.body, id);
+    return;
+}
+
+fn (var self: Emitter) emit_mov_val(var r: mem::Region, vt: ValType, dst: i64, src: i64, dst_mrole: i64, src_mrole: i64) -> void {
+    if vt.kind == ValKind::Void {
+        return;
+    }
+    if vt.kind == ValKind::Pred {
+        self.b_str(var r, "    mov.pred ");
+        self.b_p(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_p(var r, src);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    if is_ptx_reg_scalar_i32(vt.kind) {
+        self.b_str(var r, "    mov.b32 ");
+        self.b_r(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_r(var r, src);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    if is_ptx_reg_scalar_i64(vt.kind) {
+        self.b_str(var r, "    mov.b64 ");
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, src);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    if vt.kind == ValKind::F32 {
+        self.b_str(var r, "    mov.f32 ");
+        self.b_f(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_f(var r, src);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    if vt.kind == ValKind::View {
+        self.b_str(var r, "    mov.b64 ");
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, src);
+        self.b_str(var r, ";\n    mov.b64 ");
+        self.b_rd(var r, dst + 1);
+        self.b_str(var r, ", ");
+        self.b_rd(var r, src + 1);
+        self.b_str(var r, ";\n");
+        return;
+    }
+    if vt.kind == ValKind::F32x4 {
+        var i: i64 = 0;
+        while i < 4 {
+            self.b_str(var r, "    mov.f32 ");
+            self.b_f(var r, dst + i);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src + i);
+            self.b_str(var r, ";\n");
+            i = i + 1;
+        }
+        return;
+    }
+    if vt.kind == ValKind::U32x4 {
+        var i: i64 = 0;
+        while i < 4 {
+            self.b_str(var r, "    mov.b32 ");
+            self.b_r(var r, dst + i);
+            self.b_str(var r, ", ");
+            self.b_r(var r, src + i);
+            self.b_str(var r, ";\n");
+            i = i + 1;
+        }
+        return;
+    }
+    if vt.kind == ValKind::Mat16F32 {
+        var i: i64 = 0;
+        while i < 8 {
+            self.b_str(var r, "    mov.f32 ");
+            self.b_f(var r, dst + i);
+            self.b_str(var r, ", ");
+            self.b_f(var r, src + i);
+            self.b_str(var r, ";\n");
+            i = i + 1;
+        }
+        return;
+    }
+    if vt.kind == ValKind::Mat16I32 {
+        var i: i64 = 0;
+        while i < 8 {
+            self.b_str(var r, "    mov.b32 ");
+            self.b_r(var r, dst + i);
+            self.b_str(var r, ", ");
+            self.b_r(var r, src + i);
+            self.b_str(var r, ";\n");
+            i = i + 1;
+        }
+        return;
+    }
+    if vt.kind == ValKind::Mat16F16 or vt.kind == ValKind::Mat16I8 {
+        if dst_mrole == 3 and src_mrole == 3 {
+            var i: i64 = 0;
+            while i < 8 {
+                self.b_str(var r, "    mov.b32 ");
+                self.b_r(var r, dst + i);
+                self.b_str(var r, ", ");
+                self.b_r(var r, src + i);
+                self.b_str(var r, ";\n");
+                i = i + 1;
+            }
+            return;
+        }
+        var src_off: i64 = 0;
+        if dst_mrole == 2 and src_mrole == 3 {
+            src_off = 4;
+        }
+        var i: i64 = 0;
+        while i < 4 {
+            self.b_str(var r, "    mov.b32 ");
+            self.b_r(var r, dst + i);
+            self.b_str(var r, ", ");
+            self.b_r(var r, src + src_off + i);
+            self.b_str(var r, ";\n");
+            i = i + 1;
+        }
+        return;
+    }
+    return;
+}
+
+fn (var self: Emitter) emit_fail_when(var r: mem::Region, pred_reg: i64) -> void {
+    if self.unchecked {
+        return;
+    }
+    let st_reg = self.status_reg;
+    self.b_str(var r, "    @");
+    self.b_p(var r, pred_reg);
+    self.b_str(var r, " st.global.wt.u32 [");
+    self.b_rd(var r, st_reg);
+    self.b_str(var r, "], 1;\n    @");
+    self.b_p(var r, pred_reg);
+    self.b_str(var r, " exit;\n");
+    return;
+}
+
+fn (var self: Emitter) add_mat_role(var r: mem::Region, name: ir::Name, bit: i64) -> bool {
+    let key = ir::name_id(name);
+    let old = self.mat_roles.get(key) orelse 0;
+    let next = old | bit;
+    if next != old {
+        let _ = self.mat_roles.put(var r, key, next);
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, sig_bytes: []u8) -> void {
+    self.val_regs = map::new<i64, i64>(var r);
+    self.phi_regs = map::new<i64, i64>(var r);
+    self.val_spaces = map::new<i64, i64>(var r);
+    self.mat_roles = map::new<i64, i64>(var r);
+    self.wide_consts = map::new<i64, ir::Name>(var r);
+    self.u32_consts = map::new<i64, ir::Name>(var r);
+    self.bool_lits = map::new<i64, bool>(var r);
+    self.use_counts = map::new<i64, i64>(var r);
+    self.block_ids = map::new<i64, i64>(var r);
+    self.aliased_slots = map::new<i64, bool>(var r);
+
+    var p_idx: i64 = 0;
+    var sig_pos: i64 = 0;
+    while node.params.get(p_idx) |param| {
+        p_idx = p_idx + 1;
+        if val_type_named(module, param.type_name) |vt| {
+            if vt.kind == ValKind::View or vt.kind == ValKind::Ptr or vt.kind == ValKind::ViewSlot {
+                var sp: i64 = 0;
+                if sig_pos < mem::len(sig_bytes) {
+                    sp = space_from_char(sig_bytes[sig_pos]);
+                    sig_pos = sig_pos + 1;
+                }
+                let _ = self.val_spaces.put(var r, ir::name_id(param.name), sp);
+            } else if vt.kind == ValKind::Mat16F16 or vt.kind == ValKind::Mat16I8 {
+                var mr: i64 = 1;
+                if sig_pos < mem::len(sig_bytes) {
+                    if sig_bytes[sig_pos] == 'B' {
+                        mr = 2;
+                    } else if sig_bytes[sig_pos] == 'X' {
+                        mr = 3;
+                    }
+                    sig_pos = sig_pos + 1;
+                }
+                let _ = self.mat_roles.put(var r, ir::name_id(param.name), mr);
+            }
+        }
+    }
+
+    var b_idx: i64 = 0;
+    while node.blocks.get(b_idx) |block| {
+        let bn = module.blocks.at(block.node);
+        let _ = self.block_ids.put(var r, ir::name_id(bn.name), b_idx);
+        var i_idx: i64 = 0;
+        while bn.instrs.get(i_idx) |instr| {
+            i_idx = i_idx + 1;
+            let in_node = module.instrs.at(instr.node);
+            if in_node.op == ir::Op::Const {
+                if module.names.is(in_node.result.type_name, "f64") {
+                    let _ = self.wide_consts.put(var r, ir::name_id(in_node.result.name), in_node.immediate);
+                } else if module.names.is(in_node.result.type_name, "u32") or module.names.is(in_node.result.type_name, "i32") {
+                    let _ = self.u32_consts.put(var r, ir::name_id(in_node.result.name), in_node.immediate);
+                } else if module.names.is(in_node.result.type_name, "bool") {
+                    let lit = ir::name_text(module.names, in_node.immediate);
+                    let lit_bytes = lit.as_bytes();
+                    let _ = self.bool_lits.put(var r, ir::name_id(in_node.result.name), mem::equal_bytes(lit_bytes, "true"));
+                }
+            }
+            var a_idx: i64 = 0;
+            while in_node.args.get(a_idx) |arg| {
+                a_idx = a_idx + 1;
+                let ak = ir::name_id(arg.name);
+                let c = self.use_counts.get(ak) orelse 0;
+                let _ = self.use_counts.put(var r, ak, c + 1);
+            }
+            var inc_idx: i64 = 0;
+            while in_node.incoming.get(inc_idx) |inc| {
+                inc_idx = inc_idx + 1;
+                let ik = ir::name_id(inc.value.name);
+                let c = self.use_counts.get(ik) orelse 0;
+                let _ = self.use_counts.put(var r, ik, c + 1);
+            }
+        }
+        if !ir::is_empty(bn.terminator.value.name) {
+            let vk = ir::name_id(bn.terminator.value.name);
+            let c = self.use_counts.get(vk) orelse 0;
+            let _ = self.use_counts.put(var r, vk, c + 1);
+        }
+        if !ir::is_empty(bn.terminator.cond.name) {
+            let ck = ir::name_id(bn.terminator.cond.name);
+            let c = self.use_counts.get(ck) orelse 0;
+            let _ = self.use_counts.put(var r, ck, c + 1);
+        }
+        b_idx = b_idx + 1;
+    }
+
+    var changed = true;
+    var iter: i64 = 0;
+    while changed and iter < 16 {
+        changed = false;
+        iter = iter + 1;
+        b_idx = 0;
+        while node.blocks.get(b_idx) |block| {
+            b_idx = b_idx + 1;
+            let bn = module.blocks.at(block.node);
+            var i_idx: i64 = 0;
+            while bn.instrs.get(i_idx) |instr| {
+                i_idx = i_idx + 1;
+                let in_node = module.instrs.at(instr.node);
+                let rk = ir::name_id(in_node.result.name);
+                var next_sp: i64 = -1;
+                match in_node.op {
+                    BufferNew => { next_sp = 1; },
+                    GpuGroupArray => { next_sp = 2; },
+                    LocalSlot => {
+                        let src = in_node.args.get_or_panic(0);
+                        if val_type_named(module, src.type_name) |svt| {
+                            if svt.kind == ValKind::View {
+                                next_sp = self.space_of(src.name);
+                            } else if svt.kind == ValKind::Array and (self.use_counts.get(ir::name_id(src.name)) orelse 0) == 1 {
+                                next_sp = self.space_of(src.name);
+                                let _ = self.aliased_slots.put(var r, rk, true);
+                            } else {
+                                next_sp = 1;
+                            }
+                        } else {
+                            next_sp = 1;
+                        }
+                    },
+                    RefLoad => {
+                        if val_type_named(module, in_node.result.type_name) |rvt| {
+                            if rvt.kind == ValKind::View {
+                                next_sp = self.space_of(in_node.args.get_or_panic(0).name);
+                            }
+                        }
+                    },
+                    BufferAddr => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    BufferAsBytes => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    SliceSlice => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    Id => { next_sp = self.space_of(in_node.args.get_or_panic(0).name); },
+                    Phi => {
+                        var inc_idx: i64 = 0;
+                        while in_node.incoming.get(inc_idx) |inc| {
+                            inc_idx = inc_idx + 1;
+                            if self.val_spaces.get(ir::name_id(inc.value.name)) |sp| {
+                                next_sp = sp;
+                                break;
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+                if next_sp >= 0 {
+                    let old_sp = self.val_spaces.get(rk) orelse -1;
+                    if old_sp != next_sp {
+                        let _ = self.val_spaces.put(var r, rk, next_sp);
+                        changed = true;
+                    }
+                }
+                if in_node.op == ir::Op::GpuSimdMatrixMmaF16 {
+                    if self.add_mat_role(var r, in_node.args.get_or_panic(1).name, 1) {
+                        changed = true;
+                    }
+                    if self.add_mat_role(var r, in_node.args.get_or_panic(2).name, 2) {
+                        changed = true;
+                    }
+                } else if in_node.op == ir::Op::Id or in_node.op == ir::Op::LocalSlot or in_node.op == ir::Op::RefLoad {
+                    let mr = self.mat_roles.get(rk) orelse 0;
+                    if mr > 0 and in_node.args.len() > 0 {
+                        if self.add_mat_role(var r, in_node.args.get_or_panic(0).name, mr) {
+                            changed = true;
+                        }
+                    }
+                } else if in_node.op == ir::Op::RefStore {
+                    let dst_mr = self.mat_roles.get(ir::name_id(in_node.args.get_or_panic(0).name)) orelse 0;
+                    if dst_mr > 0 {
+                        if self.add_mat_role(var r, in_node.args.get_or_panic(1).name, dst_mr) {
+                            changed = true;
+                        }
+                    }
+                } else if in_node.op == ir::Op::Phi {
+                    let mr = self.mat_roles.get(rk) orelse 0;
+                    if mr > 0 {
+                        var inc_idx: i64 = 0;
+                        while in_node.incoming.get(inc_idx) |inc| {
+                            inc_idx = inc_idx + 1;
+                            if self.add_mat_role(var r, inc.value.name, mr) {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            let cur_rmr = self.cur_ret_mat_role;
+            if bn.terminator.op == ir::TermOp::Return and cur_rmr > 0 and !ir::is_empty(bn.terminator.value.name) {
+                if self.add_mat_role(var r, bn.terminator.value.name, cur_rmr) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: Emitter) prealloc_phis(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> ?diagnostic::Diagnostic {
+    var p_idx: i64 = 0;
+    while node.params.get(p_idx) |param| {
+        p_idx = p_idx + 1;
+        if val_type_named(module, param.type_name) |pvt| {
+            let _ = self.ensure_val_reg(var r, param.name, pvt);
+        }
+    }
+    var b_idx: i64 = 0;
+    while node.blocks.get(b_idx) |block| {
+        b_idx = b_idx + 1;
+        let bn = module.blocks.at(block.node);
+        var i_idx: i64 = 0;
+        while bn.instrs.get(i_idx) |instr| {
+            i_idx = i_idx + 1;
+            let in_node = module.instrs.at(instr.node);
+            if in_node.op == ir::Op::Phi {
+                let vt = val_type_named(module, in_node.result.type_name) orelse return unsupported_ptx(
+                    var r, module, in_node.span, "a kernel merges a value of type `", in_node.result.type_name
+                );
+                let key = ir::name_id(in_node.result.name);
+                let mr = self.mat_roles.get(key) orelse 1;
+                let dst_reg = self.alloc_val_reg(vt, mr);
+                let phi_reg = self.alloc_val_reg(vt, mr);
+                let _ = self.val_regs.put(var r, key, dst_reg);
+                let _ = self.phi_regs.put(var r, key, phi_reg);
+            } else if !ir::is_empty(in_node.result.name) {
+                if val_type_named(module, in_node.result.type_name) |vt| {
+                    if vt.kind != ValKind::Void {
+                        let _ = self.ensure_val_reg(var r, in_node.result.name, vt);
+                    }
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn (var self: Emitter) emit_phi_edge_copies(var r: mem::Region, module: ir::Module, node: ir::FunctionNode, from_block: ir::Name, to_block: ir::Name) -> void {
+    let tid = self.block_ids.get(ir::name_id(to_block)) orelse return;
+    let tb = node.blocks.get(tid) orelse return;
+    let tbn = module.blocks.at(tb.node);
+    var i_idx: i64 = 0;
+    while tbn.instrs.get(i_idx) |instr| {
+        i_idx = i_idx + 1;
+        let in_node = module.instrs.at(instr.node);
+        if in_node.op != ir::Op::Phi {
+            continue;
+        }
+        let vt = val_type_named(module, in_node.result.type_name) orelse continue;
+        let dst_phi = self.phi_regs.get(ir::name_id(in_node.result.name)) orelse continue;
+        let dst_mr = self.mat_role_of(in_node.result.name);
+        var inc_idx: i64 = 0;
+        while in_node.incoming.get(inc_idx) |inc| {
+            inc_idx = inc_idx + 1;
+            if ir::same_name(inc.block, from_block) {
+                let src_reg = self.reg_of(inc.value.name);
+                let src_mr = self.mat_role_of(inc.value.name);
+                self.emit_mov_val(var r, vt, dst_phi, src_reg, dst_mr, src_mr);
+                break;
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: Emitter) emit_block_phi_defs(var r: mem::Region, module: ir::Module, bn: ir::BlockNode) -> void {
+    var i_idx: i64 = 0;
+    while bn.instrs.get(i_idx) |instr| {
+        i_idx = i_idx + 1;
+        let in_node = module.instrs.at(instr.node);
+        if in_node.op != ir::Op::Phi {
+            continue;
+        }
+        let vt = val_type_named(module, in_node.result.type_name) orelse continue;
+        let key = ir::name_id(in_node.result.name);
+        let dst_reg = self.val_regs.get(key) orelse continue;
+        let phi_reg = self.phi_regs.get(key) orelse continue;
+        let mr = self.mat_role_of(in_node.result.name);
+        self.emit_mov_val(var r, vt, dst_reg, phi_reg, mr, mr);
+    }
+    return;
+}
+
+fn (var self: Emitter) request_helper(
+    var r: mem::Region,
+    module: ir::Module,
+    callee: ir::Function,
+    sig_bytes: []u8,
+    ret_mat_role: i64
+) -> string::String {
+    var idx: i64 = 0;
+    while self.helper_reqs.at(idx) |req| {
+        idx = idx + 1;
+        let req_sig_bytes = req.sig.as_bytes();
+        if req.func.node == callee.node and req.ret_mat_role == ret_mat_role and mem::equal_bytes(req_sig_bytes, sig_bytes) {
+            let req_name_bytes = req.ptx_name.as_bytes();
+            return string::from_bytes(var r, req_name_bytes);
+        }
+    }
+    let fn_node = module.function_nodes.at(callee.node);
+    var pname = string::from_bytes(var r, "kz_fn_");
+    append_sanitized_name(var r, var pname, module, fn_node.name);
+    pname.append_bytes(var r, "__");
+    append_int(var r, var pname, self.helper_reqs.len());
+    var ret_copy = string::new(var r);
+    {
+        let pname_bytes = pname.as_bytes();
+        ret_copy.append_bytes(var r, pname_bytes);
+    }
+    let req = HelperReq {
+        func: callee,
+        sig: string::from_bytes(var r, sig_bytes),
+        ptx_name: move pname,
+        ret_mat_role: ret_mat_role,
+    };
+    self.helper_reqs.push(var r, move req);
+    return move ret_copy;
+}
+
+fn append_func_proto(
+    var r: mem::Region,
+    var out: string::String,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    ptx_name: []u8,
+    unchecked: bool,
+    ret_mat_role: i64
+) -> ?diagnostic::Diagnostic {
+    out.append_bytes(var r, ".func ");
+    let rvt = val_type_named(module, node.return_type) orelse return unsupported_ptx(
+        var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type
+    );
+    if rvt.kind != ValKind::Void {
+        out.append_bytes(var r, "(");
+        if rvt.kind == ValKind::Pred or is_ptx_reg_scalar_i32(rvt.kind) {
+            out.append_bytes(var r, ".param .b32 kz_rv");
+        } else if is_ptx_reg_scalar_i64(rvt.kind) {
+            out.append_bytes(var r, ".param .b64 kz_rv");
+        } else if rvt.kind == ValKind::F32 {
+            out.append_bytes(var r, ".param .f32 kz_rv");
+        } else if rvt.kind == ValKind::F32x4 or rvt.kind == ValKind::U32x4 {
+            out.append_bytes(var r, ".param .align 16 .b8 kz_rv[16]");
+        } else if rvt.kind == ValKind::Mat16F16 {
+            if ret_mat_role == 3 {
+                out.append_bytes(var r, ".param .align 16 .b8 kz_rv[32]");
+            } else {
+                out.append_bytes(var r, ".param .align 16 .b8 kz_rv[16]");
+            }
+        } else if rvt.kind == ValKind::Mat16F32 {
+            out.append_bytes(var r, ".param .align 16 .b8 kz_rv[32]");
+        } else {
+            return unsupported_ptx(var r, module, ast::zero_span(), "a kernel calls a function returning `", node.return_type);
+        }
+        out.append_bytes(var r, ") ");
+    }
+    out.append_bytes(var r, ptx_name);
+    out.append_bytes(var r, " (\n");
+    var first = true;
+    var p_idx: i64 = 0;
+    while node.params.get(p_idx) |param| {
+        let pvt = val_type_named(module, param.type_name) orelse return unsupported_ptx(
+            var r, module, ast::zero_span(), "a helper takes a parameter of type `", param.type_name
+        );
+        if !first {
+            out.append_bytes(var r, ",\n");
+        }
+        first = false;
+        out.append_bytes(var r, "    ");
+        if pvt.kind == ValKind::View {
+            out.append_bytes(var r, ".param .u64 kz_p");
+            append_int(var r, var out, p_idx);
+            out.append_bytes(var r, "_ptr,\n    .param .u64 kz_p");
+            append_int(var r, var out, p_idx);
+            out.append_bytes(var r, "_len");
+        } else if pvt.kind == ValKind::Pred or is_ptx_reg_scalar_i32(pvt.kind) {
+            out.append_bytes(var r, ".param .b32 kz_p");
+            append_int(var r, var out, p_idx);
+        } else if is_ptx_reg_scalar_i64(pvt.kind) {
+            out.append_bytes(var r, ".param .b64 kz_p");
+            append_int(var r, var out, p_idx);
+        } else if pvt.kind == ValKind::F32 {
+            out.append_bytes(var r, ".param .f32 kz_p");
+            append_int(var r, var out, p_idx);
+        } else if pvt.kind == ValKind::F32x4 or pvt.kind == ValKind::U32x4 {
+            out.append_bytes(var r, ".param .align 16 .b8 kz_p");
+            append_int(var r, var out, p_idx);
+            out.append_bytes(var r, "[16]");
+        } else if pvt.kind == ValKind::Mat16F16 {
+            out.append_bytes(var r, ".param .align 16 .b8 kz_p");
+            append_int(var r, var out, p_idx);
+            out.append_bytes(var r, "[16]");
+        } else if pvt.kind == ValKind::Mat16F32 {
+            out.append_bytes(var r, ".param .align 16 .b8 kz_p");
+            append_int(var r, var out, p_idx);
+            out.append_bytes(var r, "[32]");
+        } else {
+            return unsupported_ptx(var r, module, ast::zero_span(), "a helper takes a parameter of type `", param.type_name);
+        }
+        p_idx = p_idx + 1;
+    }
+    if !unchecked {
+        if !first {
+            out.append_bytes(var r, ",\n");
+        }
+        out.append_bytes(var r, "    .param .u64 kz_status");
+    }
+    out.append_bytes(var r, "\n)");
+    return null;
+}
+
+fn (var self: Emitter) emit_function(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::FunctionNode,
+    role: Role,
+    sig_bytes: []u8,
+    ptx_name: []u8,
+    ret_mat_role: i64
+) -> ?diagnostic::Diagnostic {
+    self.role = role;
+    self.is_1d_wg = role == Role::Kernel and node.workgroup_x > 0 and node.workgroup_y <= 1 and node.workgroup_z <= 1;
+    self.cur_ret_mat_role = ret_mat_role;
+    self.body = string::new(var r);
+    self.locals = string::new(var r);
+    self.n_p = 1;
+    self.n_r = 1;
+    self.n_rd = 1;
+    self.n_f = 1;
+    self.n_h = 2;
+    self.n_sh = 0;
+    self.n_loc = 0;
+    self.n_lbl = 0;
+    self.status_reg = 0;
+
+    self.analyze_function(var r, module, node, sig_bytes);
+    if self.prealloc_phis(var r, module, node) |failed| {
+        return move failed;
+    }
+
+    var header = string::new(var r);
+    if role == Role::Kernel {
+        var view_count: i64 = 0;
+        var p_idx: i64 = 0;
+        while node.params.get(p_idx) |param| {
+            p_idx = p_idx + 1;
+            let pvt = val_type_named(module, param.type_name) orelse return unsupported_ptx(
+                var r, module, ast::zero_span(), "a kernel takes a parameter of type `", param.type_name
+            );
+            if pvt.kind == ValKind::View {
+                view_count = view_count + 1;
+            }
+        }
+        let total_slots = node.params.len() + view_count + 1;
+        header.append_bytes(var r, ".visible .entry ");
+        header.append_bytes(var r, ptx_name);
+        header.append_bytes(var r, " (\n    .param .align 8 .b8 kz_params[");
+        append_int(var r, var header, total_slots * 8);
+        header.append_bytes(var r, "]\n)\n");
+        if node.workgroup_x > 0 {
+            header.append_bytes(var r, ".reqntid ");
+            append_int(var r, var header, node.workgroup_x);
+            header.append_bytes(var r, ", ");
+            append_int(var r, var header, if node.workgroup_y > 0 { node.workgroup_y } else { 1 });
+            header.append_bytes(var r, ", ");
+            append_int(var r, var header, if node.workgroup_z > 0 { node.workgroup_z } else { 1 });
+            header.append_bytes(var r, "\n");
+        }
+        header.append_bytes(var r, "{\n");
+
+        var v_slot = node.params.len();
+        p_idx = 0;
+        while node.params.get(p_idx) |param| {
+            let pvt = val_type_named(module, param.type_name) orelse return unsupported_ptx(
+                var r, module, ast::zero_span(), "a kernel takes a parameter of type `", param.type_name
+            );
+            let reg = self.ensure_val_reg(var r, param.name, pvt);
+            let byte_off = p_idx * 8;
+            if pvt.kind == ValKind::View {
+                self.b_str(var r, "    ld.param.u64 ");
+                self.b_rd(var r, reg);
+                self.b_str(var r, ", [kz_params + ");
+                self.b_int(var r, byte_off);
+                self.b_str(var r, "];\n    ld.param.u64 ");
+                self.b_rd(var r, reg + 1);
+                self.b_str(var r, ", [kz_params + ");
+                self.b_int(var r, v_slot * 8);
+                self.b_str(var r, "];\n");
+                v_slot = v_slot + 1;
+            } else if pvt.kind == ValKind::Pred {
+                let tmp = self.alloc_r();
+                self.b_str(var r, "    ld.param.u32 ");
+                self.b_r(var r, tmp);
+                self.b_str(var r, ", [kz_params + ");
+                self.b_int(var r, byte_off);
+                self.b_str(var r, "];\n    setp.ne.u32 ");
+                self.b_p(var r, reg);
+                self.b_str(var r, ", ");
+                self.b_r(var r, tmp);
+                self.b_str(var r, ", 0;\n");
+            } else if is_ptx_reg_scalar_i32(pvt.kind) {
+                self.b_str(var r, "    ld.param.");
+                self.b_str(var r, ptx_mem_type(pvt.elem));
+                self.b_str(var r, " ");
+                self.b_r(var r, reg);
+                self.b_str(var r, ", [kz_params + ");
+                self.b_int(var r, byte_off);
+                self.b_str(var r, "];\n");
+            } else if is_ptx_reg_scalar_i64(pvt.kind) {
+                self.b_str(var r, "    ld.param.u64 ");
+                self.b_rd(var r, reg);
+                self.b_str(var r, ", [kz_params + ");
+                self.b_int(var r, byte_off);
+                self.b_str(var r, "];\n");
+            } else if pvt.kind == ValKind::F32 {
+                self.b_str(var r, "    ld.param.f32 ");
+                self.b_f(var r, reg);
+                self.b_str(var r, ", [kz_params + ");
+                self.b_int(var r, byte_off);
+                self.b_str(var r, "];\n");
+            } else {
+                return unsupported_ptx(var r, module, ast::zero_span(), "a kernel takes a parameter of type `", param.type_name);
+            }
+            p_idx = p_idx + 1;
+        }
+        if !self.unchecked {
+            let st_reg = self.alloc_rd();
+            self.status_reg = st_reg;
+            self.b_str(var r, "    ld.param.u64 ");
+            self.b_rd(var r, st_reg);
+            self.b_str(var r, ", [kz_params + ");
+            self.b_int(var r, (total_slots - 1) * 8);
+            self.b_str(var r, "];\n");
+        }
+    } else {
+        if append_func_proto(var r, var header, module, node, ptx_name, self.unchecked, ret_mat_role) |failed| {
+            return move failed;
+        }
+        {
+            let hdr_bytes = header.as_bytes();
+            self.decls.append_bytes(var r, hdr_bytes);
+            self.decls.append_bytes(var r, ";\n");
+        }
+        header.append_bytes(var r, "\n{\n");
+
+        var p_idx: i64 = 0;
+        while node.params.get(p_idx) |param| {
+            let pvt = val_type_named(module, param.type_name) orelse return unsupported_ptx(
+                var r, module, ast::zero_span(), "a helper takes a parameter of type `", param.type_name
+            );
+            let reg = self.ensure_val_reg(var r, param.name, pvt);
+            if pvt.kind == ValKind::View {
+                self.b_str(var r, "    ld.param.u64 ");
+                self.b_rd(var r, reg);
+                self.b_str(var r, ", [kz_p");
+                self.b_int(var r, p_idx);
+                self.b_str(var r, "_ptr];\n    ld.param.u64 ");
+                self.b_rd(var r, reg + 1);
+                self.b_str(var r, ", [kz_p");
+                self.b_int(var r, p_idx);
+                self.b_str(var r, "_len];\n");
+            } else if pvt.kind == ValKind::Pred {
+                let tmp = self.alloc_r();
+                self.b_str(var r, "    ld.param.b32 ");
+                self.b_r(var r, tmp);
+                self.b_str(var r, ", [kz_p");
+                self.b_int(var r, p_idx);
+                self.b_str(var r, "];\n    setp.ne.u32 ");
+                self.b_p(var r, reg);
+                self.b_str(var r, ", ");
+                self.b_r(var r, tmp);
+                self.b_str(var r, ", 0;\n");
+            } else if is_ptx_reg_scalar_i32(pvt.kind) {
+                self.b_str(var r, "    ld.param.b32 ");
+                self.b_r(var r, reg);
+                self.b_str(var r, ", [kz_p");
+                self.b_int(var r, p_idx);
+                self.b_str(var r, "];\n");
+            } else if is_ptx_reg_scalar_i64(pvt.kind) {
+                self.b_str(var r, "    ld.param.b64 ");
+                self.b_rd(var r, reg);
+                self.b_str(var r, ", [kz_p");
+                self.b_int(var r, p_idx);
+                self.b_str(var r, "];\n");
+            } else if pvt.kind == ValKind::F32 {
+                self.b_str(var r, "    ld.param.f32 ");
+                self.b_f(var r, reg);
+                self.b_str(var r, ", [kz_p");
+                self.b_int(var r, p_idx);
+                self.b_str(var r, "];\n");
+            } else if pvt.kind == ValKind::F32x4 {
+                var k: i64 = 0;
+                while k < 4 {
+                    self.b_str(var r, "    ld.param.f32 ");
+                    self.b_f(var r, reg + k);
+                    self.b_str(var r, ", [kz_p");
+                    self.b_int(var r, p_idx);
+                    self.b_str(var r, " + ");
+                    self.b_int(var r, k * 4);
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+            } else if pvt.kind == ValKind::U32x4 or pvt.kind == ValKind::Mat16F16 {
+                var k: i64 = 0;
+                while k < 4 {
+                    self.b_str(var r, "    ld.param.b32 ");
+                    self.b_r(var r, reg + k);
+                    self.b_str(var r, ", [kz_p");
+                    self.b_int(var r, p_idx);
+                    self.b_str(var r, " + ");
+                    self.b_int(var r, k * 4);
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+            } else if pvt.kind == ValKind::Mat16F32 {
+                var k: i64 = 0;
+                while k < 8 {
+                    self.b_str(var r, "    ld.param.f32 ");
+                    self.b_f(var r, reg + k);
+                    self.b_str(var r, ", [kz_p");
+                    self.b_int(var r, p_idx);
+                    self.b_str(var r, " + ");
+                    self.b_int(var r, k * 4);
+                    self.b_str(var r, "];\n");
+                    k = k + 1;
+                }
+            }
+            p_idx = p_idx + 1;
+        }
+        if !self.unchecked {
+            let st_reg = self.alloc_rd();
+            self.status_reg = st_reg;
+            self.b_str(var r, "    ld.param.u64 ");
+            self.b_rd(var r, st_reg);
+            self.b_str(var r, ", [kz_status];\n");
+        }
+    }
+
+    var b_idx: i64 = 0;
+    while node.blocks.get(b_idx) |block| {
+        let bn = module.blocks.at(block.node);
+        self.b_str(var r, "$L_bb");
+        self.b_int(var r, b_idx);
+        self.b_str(var r, ":\n");
+        self.emit_block_phi_defs(var r, module, bn);
+        var i_idx: i64 = 0;
+        while bn.instrs.get(i_idx) |instr| {
+            i_idx = i_idx + 1;
+            let in_node = module.instrs.at(instr.node);
+            if in_node.op == ir::Op::Phi {
+                continue;
+            }
+            if self.emit_instr(var r, module, in_node) |failed| {
+                return move failed;
+            }
+        }
+        let term = bn.terminator;
+        match term.op {
+            Jump => {
+                self.emit_phi_edge_copies(var r, module, node, bn.name, term.target);
+                let tid = self.block_ids.get(ir::name_id(term.target)) orelse 0;
+                if tid != b_idx + 1 {
+                    self.b_str(var r, "    bra $L_bb");
+                    self.b_int(var r, tid);
+                    self.b_str(var r, ";\n");
+                }
+            },
+            Branch => {
+                self.emit_phi_edge_copies(var r, module, node, bn.name, term.target);
+                self.emit_phi_edge_copies(var r, module, node, bn.name, term.else_target);
+                let cond_reg = self.reg_of(term.cond.name);
+                let t_id = self.block_ids.get(ir::name_id(term.target)) orelse 0;
+                let f_id = self.block_ids.get(ir::name_id(term.else_target)) orelse 0;
+                self.b_str(var r, "    @");
+                self.b_p(var r, cond_reg);
+                self.b_str(var r, " bra $L_bb");
+                self.b_int(var r, t_id);
+                self.b_str(var r, ";\n");
+                if f_id != b_idx + 1 {
+                    self.b_str(var r, "    bra $L_bb");
+                    self.b_int(var r, f_id);
+                    self.b_str(var r, ";\n");
+                }
+            },
+            Return => {
+                if role == Role::Helper and !ir::is_empty(term.value.name) and !module.names.is(term.value.type_name, "void") {
+                    let rvt = val_type_named(module, term.value.type_name) orelse return unsupported_ptx(
+                        var r, module, term.span, "a helper returns `", term.value.type_name
+                    );
+                    let reg = self.reg_of(term.value.name);
+                    if rvt.kind == ValKind::Pred {
+                        let tmp = self.alloc_r();
+                        self.b_str(var r, "    selp.u32 ");
+                        self.b_r(var r, tmp);
+                        self.b_str(var r, ", 1, 0, ");
+                        self.b_p(var r, reg);
+                        self.b_str(var r, ";\n    st.param.b32 [kz_rv], ");
+                        self.b_r(var r, tmp);
+                        self.b_str(var r, ";\n");
+                    } else if is_ptx_reg_scalar_i32(rvt.kind) {
+                        self.b_str(var r, "    st.param.b32 [kz_rv], ");
+                        self.b_r(var r, reg);
+                        self.b_str(var r, ";\n");
+                    } else if is_ptx_reg_scalar_i64(rvt.kind) {
+                        self.b_str(var r, "    st.param.b64 [kz_rv], ");
+                        self.b_rd(var r, reg);
+                        self.b_str(var r, ";\n");
+                    } else if rvt.kind == ValKind::F32 {
+                        self.b_str(var r, "    st.param.f32 [kz_rv], ");
+                        self.b_f(var r, reg);
+                        self.b_str(var r, ";\n");
+                    } else if rvt.kind == ValKind::F32x4 {
+                        var k: i64 = 0;
+                        while k < 4 {
+                            self.b_str(var r, "    st.param.f32 [kz_rv + ");
+                            self.b_int(var r, k * 4);
+                            self.b_str(var r, "], ");
+                            self.b_f(var r, reg + k);
+                            self.b_str(var r, ";\n");
+                            k = k + 1;
+                        }
+                    } else if rvt.kind == ValKind::U32x4 {
+                        var k: i64 = 0;
+                        while k < 4 {
+                            self.b_str(var r, "    st.param.b32 [kz_rv + ");
+                            self.b_int(var r, k * 4);
+                            self.b_str(var r, "], ");
+                            self.b_r(var r, reg + k);
+                            self.b_str(var r, ";\n");
+                            k = k + 1;
+                        }
+                    } else if rvt.kind == ValKind::Mat16F16 {
+                        let cnt: i64 = if self.cur_ret_mat_role == 3 { 8 } else { 4 };
+                        var off: i64 = 0;
+                        if self.cur_ret_mat_role == 2 and self.mat_role_of(term.value.name) == 3 {
+                            off = 4;
+                        }
+                        var k: i64 = 0;
+                        while k < cnt {
+                            self.b_str(var r, "    st.param.b32 [kz_rv + ");
+                            self.b_int(var r, k * 4);
+                            self.b_str(var r, "], ");
+                            self.b_r(var r, reg + off + k);
+                            self.b_str(var r, ";\n");
+                            k = k + 1;
+                        }
+                    } else if rvt.kind == ValKind::Mat16F32 {
+                        var k: i64 = 0;
+                        while k < 8 {
+                            self.b_str(var r, "    st.param.f32 [kz_rv + ");
+                            self.b_int(var r, k * 4);
+                            self.b_str(var r, "], ");
+                            self.b_f(var r, reg + k);
+                            self.b_str(var r, ";\n");
+                            k = k + 1;
+                        }
+                    }
+                }
+                self.b_str(var r, "    ret;\n");
+            },
+            Unreachable => {
+                self.b_str(var r, "    trap;\n");
+            },
+            None => {
+                self.b_str(var r, "    ret;\n");
+            },
+        }
+        b_idx = b_idx + 1;
+    }
+
+    var fn_text = string::new(var r);
+    let header_bytes = header.as_bytes();
+    fn_text.append_bytes(var r, header_bytes);
+    if self.locals.len() > 0 {
+        let locals_bytes = self.locals.as_bytes();
+        fn_text.append_bytes(var r, locals_bytes);
+    }
+    fn_text.append_bytes(var r, "    .reg .pred %p<");
+    append_int(var r, var fn_text, self.n_p);
+    fn_text.append_bytes(var r, ">;\n    .reg .b16 %h<");
+    append_int(var r, var fn_text, self.n_h);
+    fn_text.append_bytes(var r, ">;\n    .reg .b32 %r<");
+    append_int(var r, var fn_text, self.n_r);
+    fn_text.append_bytes(var r, ">;\n    .reg .b64 %rd<");
+    append_int(var r, var fn_text, self.n_rd);
+    fn_text.append_bytes(var r, ">;\n    .reg .f32 %f<");
+    append_int(var r, var fn_text, self.n_f);
+    fn_text.append_bytes(var r, ">;\n");
+    let body_bytes = self.body.as_bytes();
+    fn_text.append_bytes(var r, body_bytes);
+    fn_text.append_bytes(var r, "}\n\n");
+
+    let fn_text_bytes = fn_text.as_bytes();
+    if role == Role::Kernel {
+        self.entries.append_bytes(var r, fn_text_bytes);
+    } else {
+        self.helpers.append_bytes(var r, fn_text_bytes);
+    }
+    return null;
+}
+
+fn append_unescaped_newlines(var r: mem::Region, var out: string::String, src: []u8) {
+    let n = mem::len(src);
+    var i: i64 = 0;
+    while i < n {
+        let b = src[i];
+        if b == 92 and i + 1 < n and src[i + 1] == 110 {
+            out.append_byte(var r, 10);
+            i = i + 2;
+        } else {
+            out.append_byte(var r, b);
+            i = i + 1;
+        }
+    }
+}
+
+pub fn emit_in_region(var r: mem::Region, module: ir::Module, var out: string::String) -> ?diagnostic::Diagnostic {
+    return emit_in_region_opt(var r, module, var out, false, "sm_89");
+}
+
+pub fn emit_in_region_opt(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    unchecked: bool,
+    gpu_arch: []u8
+) -> ?diagnostic::Diagnostic {
+    var emitter = Emitter {
+        arch: string::from_bytes(var r, gpu_arch),
+        unchecked: unchecked,
+        decls: string::new(var r),
+        helpers: string::new(var r),
+        entries: string::new(var r),
+        body: string::new(var r),
+        locals: string::new(var r),
+        role: Role::Kernel,
+        n_p: 1,
+        n_r: 1,
+        n_rd: 1,
+        n_f: 1,
+        n_h: 2,
+        n_sh: 0,
+        n_loc: 0,
+        n_lbl: 0,
+        status_reg: 0,
+        val_regs: map::new<i64, i64>(var r),
+        phi_regs: map::new<i64, i64>(var r),
+        val_spaces: map::new<i64, i64>(var r),
+        mat_roles: map::new<i64, i64>(var r),
+        wide_consts: map::new<i64, ir::Name>(var r),
+        u32_consts: map::new<i64, ir::Name>(var r),
+        bool_lits: map::new<i64, bool>(var r),
+        is_1d_wg: false,
+        use_counts: map::new<i64, i64>(var r),
+        block_ids: map::new<i64, i64>(var r),
+        aliased_slots: map::new<i64, bool>(var r),
+        helper_reqs: array::new<HelperReq>(var r),
+        helper_emitted: 0,
+        cur_ret_mat_role: 0,
+    };
+
+    var idx: i64 = 0;
+    while module.functions.get(idx) |function| {
+        idx = idx + 1;
+        let node = module.function_nodes.at(function.node);
+        if !module.names.is(node.export_abi, "gpu") {
+            continue;
+        }
+        var leaf = string::new(var r);
+        append_leaf_name(var r, var leaf, module, node.name);
+        let leaf_bytes = leaf.as_bytes();
+        if emitter.emit_function(var r, module, node, Role::Kernel, "", leaf_bytes, 0) |failed| {
+            return move failed;
+        }
+    }
+
+    while emitter.helper_emitted < emitter.helper_reqs.len() {
+        let pos = emitter.helper_emitted;
+        emitter.helper_emitted = pos + 1;
+        var func_node_handle = module.functions.get_or_panic(0).node;
+        var ret_mr: i64 = 0;
+        var sig_copy = string::new(var r);
+        var name_copy = string::new(var r);
+        if emitter.helper_reqs.at(pos) |req| {
+            func_node_handle = req.func.node;
+            ret_mr = req.ret_mat_role;
+            let req_sig_b = req.sig.as_bytes();
+            let req_name_b = req.ptx_name.as_bytes();
+            sig_copy.append_bytes(var r, req_sig_b);
+            name_copy.append_bytes(var r, req_name_b);
+        }
+        let node = module.function_nodes.at(func_node_handle);
+        let sig_copy_b = sig_copy.as_bytes();
+        let name_copy_b = name_copy.as_bytes();
+        if emitter.emit_function(var r, module, node, Role::Helper, sig_copy_b, name_copy_b, ret_mr) |failed| {
+            return move failed;
+        }
+    }
+
+    var raw = string::new(var r);
+    let is_sm120 = mem::equal_bytes(gpu_arch, "sm_120") or mem::equal_bytes(gpu_arch, "sm_120a");
+    if is_sm120 {
+        raw.append_bytes(var r, ".version 8.7\n.target sm_120a\n.address_size 64\n\n");
+    } else {
+        raw.append_bytes(var r, ".version 8.4\n.target ");
+        if mem::len(gpu_arch) > 0 {
+            raw.append_bytes(var r, gpu_arch);
+        } else {
+            raw.append_bytes(var r, "sm_89");
+        }
+        raw.append_bytes(var r, "\n.address_size 64\n\n");
+    }
+    if emitter.decls.len() > 0 {
+        let decls_bytes = emitter.decls.as_bytes();
+        raw.append_bytes(var r, decls_bytes);
+        raw.append_bytes(var r, "\n");
+    }
+    if emitter.helpers.len() > 0 {
+        let helpers_bytes = emitter.helpers.as_bytes();
+        raw.append_bytes(var r, helpers_bytes);
+    }
+    let entries_bytes = emitter.entries.as_bytes();
+    raw.append_bytes(var r, entries_bytes);
+    let raw_bytes = raw.as_bytes();
+    append_unescaped_newlines(var r, var out, raw_bytes);
+    return null;
+}

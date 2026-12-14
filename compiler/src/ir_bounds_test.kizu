@@ -1475,3 +1475,224 @@ test "512-bit integer SIMD BCE eliminates proved checks and preserves off-by-one
         return check_simd_int512_bce_ir(io::blocking(), var r);
     }
 }
+
+fn bounds_gpu_index_source() -> []u8 {
+    return
+        \\import std::gpu;
+        \\import std::mem;
+        \\
+        \\@workgroup_size(256)
+        \\export "gpu" fn gemm_shared_no_mask(var out: []f32) -> void {
+        \\    var tile_a = gpu::group_array<[256]f32>();
+        \\    var tile_b = gpu::group_array<[256]f32>();
+        \\    let ta = tile_a.as_mut_slice();
+        \\    let tb = tile_b.as_mut_slice();
+        \\    let lid = gpu::local_index();
+        \\    let ty = lid / 16;
+        \\    let tx = lid % 16;
+        \\    ta[lid] = 1.0;
+        \\    tb[lid] = 2.0;
+        \\    gpu::barrier();
+        \\    var acc: f32 = 0.0;
+        \\    var k: i64 = 0;
+        \\    while k < 16 {
+        \\        acc = acc + ta[ty * 16 + k] * tb[k * 16 + tx];
+        \\        k = k + 1;
+        \\    }
+        \\    let tid = gpu::thread_index();
+        \\    if tid < 256 and tid < mem::count<f32>(out) {
+        \\        out[tid] = acc;
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\@workgroup_size(16, 16)
+        \\export "gpu" fn shared_2d_local_ids() -> void {
+        \\    var tile = gpu::group_array<[256]f32>();
+        \\    let tv = tile.as_mut_slice();
+        \\    let ly = gpu::local_index_y();
+        \\    let lx = gpu::local_index_x();
+        \\    tv[ly * 16 + lx] = 1.0;
+        \\    return;
+        \\}
+        \\
+        \\@workgroup_size(256)
+        \\export "gpu" fn lane_and_simdgroup_bounds() -> void {
+        \\    var lanes = gpu::group_array<[32]f32>();
+        \\    var groups = gpu::group_array<[8]f32>();
+        \\    let lv = lanes.as_mut_slice();
+        \\    let gv = groups.as_mut_slice();
+        \\    lv[gpu::lane_index()] = 1.0;
+        \\    gv[gpu::simdgroup_index()] = 2.0;
+        \\    return;
+        \\}
+        \\
+        \\export "gpu" fn group_index_guarded(var out: []f32) -> void {
+        \\    let gid = gpu::group_index();
+        \\    if gid < mem::count<f32>(out) {
+        \\        out[gid] = 3.0;
+        \\    }
+        \\    return;
+        \\}
+        \\
+        \\@workgroup_size(256)
+        \\export "gpu" fn shared_too_small_keeps_check() -> void {
+        \\    var tile = gpu::group_array<[128]f32>();
+        \\    let tv = tile.as_mut_slice();
+        \\    tv[gpu::local_index()] = 1.0;
+        \\    return;
+        \\}
+        \\
+        \\export "gpu" fn unannotated_local_keeps_check() -> void {
+        \\    var tile = gpu::group_array<[256]f32>();
+        \\    let tv = tile.as_mut_slice();
+        \\    tv[gpu::local_index()] = 1.0;
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    return;
+        \\}
+    ;
+}
+
+fn run_bounds_gpu_index_test(io: Io, var r: mem::Region) -> CliError!void {
+    let target = stdtarget::Target::GpuMetal;
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => {
+            testing::expect(false);
+        },
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", bounds_gpu_index_source(), std_cache);
+            match loaded {
+                Error(_) => {
+                    testing::expect(false);
+                },
+                Program(program) => {
+                    if types::check_for_target_in_region(var r, var tree, program, target, stdtarget::Cpu::Baseline) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, tree, program, target, stdtarget::Cpu::Baseline);
+                    if checker.check_program(var r, var tree, program) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, stdtarget::Cpu::Baseline);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    if ir::optimize_in_region(var r, var lowerer.module, target) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    testing::expect_equal<i64>(0, count_op_in_function(lowerer.module, "gemm_shared_no_mask", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(lowerer.module, "shared_2d_local_ids", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(lowerer.module, "lane_and_simdgroup_bounds", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(lowerer.module, "group_index_guarded", ir::Op::CondFail));
+                    testing::expect(count_op_in_function(lowerer.module, "shared_too_small_keeps_check", ir::Op::CondFail) > 0);
+                    testing::expect(count_op_in_function(lowerer.module, "unannotated_local_keeps_check", ir::Op::CondFail) > 0);
+                },
+            }
+        },
+    }
+    return;
+}
+
+test "gpu index range analysis eliminates proven shared memory bounds checks" {
+    region r(mem::page_backing()) {
+        return run_bounds_gpu_index_test(io::blocking(), var r);
+    }
+}
+
+fn gpu_warp_mma_ir_source() -> []u8 {
+    return
+        \\import std::gpu;
+        \\
+        \\@workgroup_size(128)
+        \\export "gpu" fn fp8_mma_loop(a: []u32, b: []u32, var out: []f32, n: i64) -> void {
+        \\    let lane = gpu::lane_index();
+        \\    var acc: f32x4 = f32x4{ 0.0, 0.0, 0.0, 0.0 };
+        \\    var k: i64 = 0;
+        \\    while k < n {
+        \\        let av = u32x4{ a[k + lane], a[k + lane], a[k + lane], a[k + lane] };
+        \\        acc = gpu::mma_m16n8k32_e4m3(acc, av, b[k + lane], b[k + lane]);
+        \\        k = k + 8;
+        \\    }
+        \\    out[lane] = acc[0];
+        \\    return;
+        \\}
+        \\
+        \\@workgroup_size(128)
+        \\export "gpu" fn nvf4_mma_loop(a: []u32, b: []u32, sf: []u8, var out: []f32, n: i64) -> void {
+        \\    let lane = gpu::lane_index();
+        \\    var acc: f32x4 = f32x4{ 0.0, 0.0, 0.0, 0.0 };
+        \\    var k: i64 = 0;
+        \\    while k < n {
+        \\        let av = u32x4{ a[k + lane], a[k + lane], a[k + lane], a[k + lane] };
+        \\        let s: u32 = cast<u32>(sf[k]);
+        \\        acc = gpu::mma_m16n8k64_nvf4(acc, av, b[k + lane], b[k + lane], s, s, 0, 0);
+        \\        k = k + 8;
+        \\    }
+        \\    out[lane] = acc[0];
+        \\    return;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    return;
+        \\}
+    ;
+}
+
+fn run_gpu_warp_mma_test(io: Io, var r: mem::Region) -> CliError!void {
+    let target = stdtarget::Target::GpuMetal;
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => {
+            testing::expect(false);
+        },
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", gpu_warp_mma_ir_source(), std_cache);
+            match loaded {
+                Error(_) => {
+                    testing::expect(false);
+                },
+                Program(program) => {
+                    if types::check_for_target_in_region(var r, var tree, program, target, stdtarget::Cpu::Baseline) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, tree, program, target, stdtarget::Cpu::Baseline);
+                    if checker.check_program(var r, var tree, program) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, stdtarget::Cpu::Baseline);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    if ir::optimize_in_region(var r, var lowerer.module, target) |_| {
+                        testing::expect(false);
+                        return;
+                    }
+                    testing::expect_equal<i64>(1, count_op_in_function(lowerer.module, "fp8_mma_loop", ir::Op::GpuWarpMma));
+                    testing::expect_equal<i64>(1, count_op_in_function(lowerer.module, "nvf4_mma_loop", ir::Op::GpuWarpMma));
+                },
+            }
+        },
+    }
+    return;
+}
+
+test "gpu warp mma builtins lower to Op::GpuWarpMma and are not loop-versioned" {
+    region r(mem::page_backing()) {
+        return run_gpu_warp_mma_test(io::blocking(), var r);
+    }
+}

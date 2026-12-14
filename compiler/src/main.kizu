@@ -15,6 +15,7 @@ import compiler::internal::native;
 import compiler::internal::ownership;
 import compiler::internal::parser;
 import compiler::internal::project;
+import compiler::internal::ptx;
 import compiler::internal::source;
 import compiler::internal::spirv;
 import compiler::internal::stdfmt;
@@ -352,6 +353,7 @@ enum Output {
     WasmBrowserEsm,
     Metal,
     Spirv,
+    Ptx,
     Check,
 }
 
@@ -359,7 +361,7 @@ fn output_target(output: Output) -> stdtarget::Target {
     if output == Output::Spirv {
         return stdtarget::Target::GpuSpirv;
     }
-    if output == Output::Metal {
+    if output == Output::Metal or output == Output::Ptx {
         return stdtarget::Target::GpuMetal;
     }
     if output == Output::WasmBrowser or output == Output::WasmBrowserBinary or
@@ -505,7 +507,7 @@ fn ir_command(
         return 1;
     }
     let output = if mir { Output::Mir } else { Output::Ir };
-    return lower_target(io, var r, libraries, source, opt, output, "", target, resolved);
+    return lower_target(io, var r, libraries, source, opt, false, output, "", "", target, resolved);
 }
 
 fn resolve_lower_cpu(
@@ -571,7 +573,7 @@ fn check_command(
                 target = stdtarget::Target::WasmWasi;
             } else if mem::equal_bytes(kind, "wasm32-browser") {
                 target = stdtarget::Target::WasmBrowser;
-            } else if mem::equal_bytes(kind, "metal") {
+            } else if mem::equal_bytes(kind, "metal") or mem::equal_bytes(kind, "ptx") {
                 target = stdtarget::Target::GpuMetal;
             } else if mem::equal_bytes(kind, "spirv") {
                 target = stdtarget::Target::GpuSpirv;
@@ -597,7 +599,7 @@ fn check_command(
     if !try resolve_lower_cpu(io, var r, cpu, target, var resolved) {
         return 1;
     }
-    return lower_target(io, var r, libraries, file, ir::OptLevel::None, Output::Check, "", target, resolved);
+    return lower_target(io, var r, libraries, file, ir::OptLevel::None, false, Output::Check, "", "", target, resolved);
 }
 
 fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: i64, args: array::Array<[]u8>) -> CliError!i64 {
@@ -628,6 +630,9 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
     if mem::equal_bytes(target_kind, "spirv") {
         return gpu_build_command(io, var r, libraries, next + 3, args, Output::Spirv);
     }
+    if mem::equal_bytes(target_kind, "ptx") {
+        return gpu_build_command(io, var r, libraries, next + 3, args, Output::Ptx);
+    }
     if mem::equal_bytes(target_kind, "aarch64-freestanding") {
         return build_freestanding_command(io, var r, libraries, next + 3, args);
     }
@@ -642,6 +647,9 @@ fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next
 
 fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, start: i64, args: array::Array<[]u8>, output: Output) -> CliError!i64 {
     var opt = ir::OptLevel::None;
+    var gpu_unchecked = false;
+    var gpu_arch = "sm_89";
+    var gpu_arch_set = false;
     var emit_seen = false;
     var cpu = string::new(var r);
     var output_file = "";
@@ -655,6 +663,16 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
                 opt = level;
                 continue;
             }
+        }
+        if mem::equal_bytes(argument, "--gpu-unchecked") and !gpu_unchecked {
+            gpu_unchecked = true;
+            continue;
+        }
+        if mem::equal_bytes(argument, "--gpu-arch") and index < args.len() and !gpu_arch_set {
+            gpu_arch = args.get_or_panic(index);
+            gpu_arch_set = true;
+            index = index + 1;
+            continue;
         }
         if cpu_equals_value(argument) |val| {
             if mem::len(val) == 0 {
@@ -675,7 +693,7 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
         }
         if mem::equal_bytes(argument, "--emit") and !emit_seen and index < args.len() {
             let emit = args.get_or_panic(index);
-            let supported = if output == Output::Spirv { "spirv" } else { "msl" };
+            let supported = if output == Output::Spirv { "spirv" } else if output == Output::Ptx { "ptx" } else { "msl" };
             if !mem::equal_bytes(emit, supported) {
                 try io::write_stderr_line(io, "error: invalid GPU --emit value");
                 return 1;
@@ -717,7 +735,7 @@ fn gpu_build_command(io: Io, var r: mem::Region, libraries: project::Libraries, 
         try io::write_stderr_line(io, "error: --target spirv writes a binary module; name it with -o");
         return 1;
     }
-    return lower_target(io, var r, libraries, source, opt, output, output_file, output_target(output), stdtarget::Cpu::Baseline);
+    return lower_target(io, var r, libraries, source, opt, gpu_unchecked, output, output_file, gpu_arch, output_target(output), stdtarget::Cpu::Baseline);
 }
 
 struct WasmBuildOptions {
@@ -808,8 +826,10 @@ fn wasm_build_command(
         libraries,
         path,
         options.opt,
+        false,
         output,
         output_file,
+        "",
         output_target(output),
         stdtarget::Cpu::Baseline
     );
@@ -962,7 +982,7 @@ fn usage(io: Io) -> CliError!void {
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser [--emit wat] [--opt[=speed|size]] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit wasm -o file [--opt[=speed|size]] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target wasm32-browser --emit esm -o directory [--opt[=speed|size]] <file|package>");
-    try io::write_stderr_line(io, "usage: kizu build --target metal|spirv [--opt[=speed|size]] [-o file] <file|package>");
+    try io::write_stderr_line(io, "usage: kizu build --target metal|spirv|ptx [--opt[=speed|size]] [--gpu-arch sm_89|sm_120] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu build --target aarch64-freestanding [--opt[=speed|size]] [--load-addr hex] [--entry fn] [-o file] <file|package>");
     try io::write_stderr_line(io, "usage: kizu cache <status|prune>");
     try io::write_stderr_line(io, "usage: kizu import-c-header <file>");
@@ -1988,8 +2008,10 @@ fn lower_target(
     libraries: project::Libraries,
     target: []u8,
     opt: ir::OptLevel,
+    gpu_unchecked: bool,
     output: Output,
     output_file: []u8,
+    gpu_arch: []u8,
     build_target: stdtarget::Target,
     cpu: stdtarget::Cpu
 ) -> CliError!i64 {
@@ -2038,7 +2060,7 @@ fn lower_target(
                         try report(io, var r, loader.sources, failed);
                         return 1;
                     }
-                    if output == Output::Metal or output == Output::Spirv {
+                    if output == Output::Metal or output == Output::Spirv or output == Output::Ptx {
                         keep_gpu_roots(var r, var lowerer.module);
                     }
                     let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
@@ -2150,12 +2172,27 @@ fn lower_target(
                     if output == Output::Spirv {
                         keep_gpu_roots(var r, var lowerer.module);
                         var words = string::new(var r);
-                        if spirv::emit_in_region(var r, lowerer.module, var words) |failed| {
+                        if spirv::emit_in_region_opt(var r, lowerer.module, var words, gpu_unchecked) |failed| {
                             try report(io, var r, loader.sources, failed);
                             return 1;
                         }
                         let word_bytes = words.as_bytes();
                         try fs::write_file(io, output_file, word_bytes);
+                        return 0;
+                    }
+                    if output == Output::Ptx {
+                        keep_gpu_roots(var r, var lowerer.module);
+                        var text = string::new(var r);
+                        if ptx::emit_in_region_opt(var r, lowerer.module, var text, gpu_unchecked, gpu_arch) |failed| {
+                            try report(io, var r, loader.sources, failed);
+                            return 1;
+                        }
+                        let text_bytes = text.as_bytes();
+                        if mem::len(output_file) > 0 {
+                            try fs::write_file(io, output_file, text_bytes);
+                            return 0;
+                        }
+                        try io::write_stdout_line(io, text_bytes);
                         return 0;
                     }
                     keep_target_program(var r, var lowerer.module, "c");
@@ -2213,6 +2250,9 @@ fn add_package_main(var r: mem::Region, var module: ir::Module, entry: []u8) -> 
         blocks: array::new<ir::Block>(var r),
         export_abi: ir::empty_name(),
         export_name: ir::empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
         module: ir::empty_name(),
         instance: false,
         cpu: stdtarget::Cpu::Baseline
@@ -2417,6 +2457,7 @@ fn set_link_inputs(
                     let search = found.native_search_in(var r, os);
                     append_search_paths(var r, root_bytes, search.libraries, var options.library_search);
                     append_search_paths(var r, root_bytes, search.frameworks, var options.framework_search);
+                    append_unique_names(var r, search.link_frameworks, var options.frameworks);
                     if options.target == stdtarget::Target::NativeWindows {
                         apply_windows_link(var r, root_bytes, found.windows_link, var options);
                     }
@@ -2464,6 +2505,33 @@ fn append_search_paths(
         }
         let joined = fsutil::path_join(var r, root, dir_bytes);
         out.push(var r, move joined);
+    }
+    return;
+}
+
+fn append_unique_names(
+    var r: mem::Region,
+    names: array::Array<string::String>,
+    var out: array::Array<string::String>
+) -> void {
+    var index = 0;
+    while names.at(index) |item| {
+        index = index + 1;
+        let bytes = item.as_bytes();
+        var exists = false;
+        var out_index = 0;
+        while out.at(out_index) |existing| {
+            out_index = out_index + 1;
+            let existing_bytes = existing.as_bytes();
+            if mem::equal_bytes(existing_bytes, bytes) {
+                exists = true;
+                break;
+            }
+        }
+        if !exists {
+            let owned = string::from_bytes(var r, bytes);
+            out.push(var r, move owned);
+        }
     }
     return;
 }
@@ -3721,6 +3789,9 @@ fn add_test_main(
         blocks: array::new<ir::Block>(var r),
         export_abi: ir::empty_name(),
         export_name: ir::empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
         module: ir::empty_name(),
         instance: false,
         cpu: stdtarget::Cpu::Baseline

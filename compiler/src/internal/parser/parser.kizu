@@ -26,6 +26,9 @@ pub struct Parser {
     diagnostics_store: array::Array<diagnostic::Diagnostic>,
     link_library: ?ast::Text,
     link_framework: ?ast::Text,
+    workgroup_x: i64,
+    workgroup_y: i64,
+    workgroup_z: i64,
     target_cpu: ?ast::Text,
     pub embeds: array::Array<ast::Expression>,
     pub skip_non_generic_bodies: bool,
@@ -135,6 +138,9 @@ pub fn new(var r: mem::Region, move scanner: lexer::Lexer) -> Parser {
         diagnostics_store: array::new<diagnostic::Diagnostic>(var r),
         link_library: null,
         link_framework: null,
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
         target_cpu: null,
         embeds: array::new<ast::Expression>(var r),
         skip_non_generic_bodies: false,
@@ -623,6 +629,9 @@ fn (self: Parser) function_stub_with_doc(
             export_abi: empty,
             link_library: empty,
             link_framework: empty,
+            workgroup_x: 0,
+            workgroup_y: 0,
+            workgroup_z: 0,
             target_cpu: empty,
             public: public,
             std: false,
@@ -1098,6 +1107,18 @@ fn (var self: Parser) take_link_attributes(var signature: ast::FunctionSignature
     return;
 }
 
+fn (var self: Parser) take_workgroup_size(var signature: ast::FunctionSignature) -> void {
+    if self.workgroup_x > 0 {
+        signature.workgroup_x = self.workgroup_x;
+        signature.workgroup_y = self.workgroup_y;
+        signature.workgroup_z = self.workgroup_z;
+    }
+    self.workgroup_x = 0;
+    self.workgroup_y = 0;
+    self.workgroup_z = 0;
+    return;
+}
+
 fn (var self: Parser) take_target_cpu_attribute(var signature: ast::FunctionSignature) -> void {
     if self.target_cpu |value| {
         signature.target_cpu = ast::Text { node: value.node, location: value.location };
@@ -1113,11 +1134,17 @@ fn (var self: Parser) parse_attributed_decl(
     let docs = self.current_comment_text(var r);
     self.link_library = null;
     self.link_framework = null;
+    self.workgroup_x = 0;
+    self.workgroup_y = 0;
+    self.workgroup_z = 0;
     self.target_cpu = null;
     while self.current_kind() == token::Kind::At {
         if !self.parse_link_attribute(var r, var tree) {
             self.link_library = null;
             self.link_framework = null;
+            self.workgroup_x = 0;
+            self.workgroup_y = 0;
+            self.workgroup_z = 0;
             self.target_cpu = null;
             return null;
         }
@@ -1166,27 +1193,105 @@ fn (var self: Parser) finish_attributed_decl(var r: mem::Region) -> void {
     if self.target_cpu |_| {
         pending_cpu = true;
     }
+    let pending_wg = self.workgroup_x > 0;
     self.link_library = null;
     self.link_framework = null;
+    self.workgroup_x = 0;
+    self.workgroup_y = 0;
+    self.workgroup_z = 0;
     self.target_cpu = null;
     if pending_cpu {
         let err_span = token_span_at(self);
         record_error_at(var r, var self.diagnostics_store, err_span, "parse error: @target_cpu applies to function declarations");
     }
-    if !pending_link {
-        return;
+    if pending_link {
+        region scratch(r) {
+            var msg = string::from_bytes(var scratch, "parse error: link attributes apply to extern ");
+            msg.append_byte(var scratch, '"');
+            msg.append_bytes(var scratch, "c");
+            msg.append_byte(var scratch, '"');
+            msg.append_bytes(var scratch, " fn declarations");
+            let bytes = msg.as_bytes();
+            let err_span = token_span_at(self);
+            record_error_at(var r, var self.diagnostics_store, err_span, bytes);
+        }
     }
-    region scratch(r) {
-        var msg = string::from_bytes(var scratch, "parse error: link attributes apply to extern ");
-        msg.append_byte(var scratch, '"');
-        msg.append_bytes(var scratch, "c");
-        msg.append_byte(var scratch, '"');
-        msg.append_bytes(var scratch, " fn declarations");
-        let bytes = msg.as_bytes();
-        let err_span = token_span_at(self);
-        record_error_at(var r, var self.diagnostics_store, err_span, bytes);
+    if pending_wg {
+        region scratch(r) {
+            var msg = string::from_bytes(var scratch, "parse error: @workgroup_size applies to export ");
+            msg.append_byte(var scratch, '"');
+            msg.append_bytes(var scratch, "gpu");
+            msg.append_byte(var scratch, '"');
+            msg.append_bytes(var scratch, " fn declarations");
+            let bytes = msg.as_bytes();
+            let err_span = token_span_at(self);
+            record_error_at(var r, var self.diagnostics_store, err_span, bytes);
+        }
     }
     return;
+}
+
+fn parse_positive_workgroup_dim(bytes: []u8) -> i64 {
+    let length = mem::len(bytes);
+    if length == 0 {
+        return 0;
+    }
+    var value: i64 = 0;
+    var index = 0;
+    while index < length {
+        let ch = bytes[index];
+        index = index + 1;
+        if ch == '_' {
+            continue;
+        }
+        if ch < '0' or ch > '9' {
+            return 0;
+        }
+        if value > 65536 {
+            return 0;
+        }
+        value = value * 10 + cast<i64>(ch - '0');
+    }
+    return value;
+}
+
+fn (var self: Parser) parse_workgroup_size_attr(var r: mem::Region, var tree: ast::Ast, name: ast::Text) -> bool {
+    if self.workgroup_x > 0 {
+        self.error_attribute(var r, "parse error: duplicate attribute @", name, "", tree);
+        return false;
+    }
+    if !self.expect_peek(var r, token::Kind::LParen) {
+        return false;
+    }
+    var dims = [3]i64{ 0, 1, 1 };
+    var count: i64 = 0;
+    while count < 3 {
+        if !self.expect_peek(var r, token::Kind::Int) {
+            return false;
+        }
+        let lit = self.retain_current_literal(var r, var tree);
+        let retained = tree.texts.at(lit.node);
+        let bytes = retained.as_bytes();
+        let dim = parse_positive_workgroup_dim(bytes);
+        if dim <= 0 {
+            self.error_attribute(var r, "parse error: attribute @", name, " needs positive integer dimensions", tree);
+            return false;
+        }
+        dims[count] = dim;
+        count = count + 1;
+        if self.peek_kind() == token::Kind::Comma {
+            self.next_token(var r);
+            continue;
+        }
+        break;
+    }
+    if !self.expect_peek(var r, token::Kind::RParen) {
+        return false;
+    }
+    self.workgroup_x = dims[0];
+    self.workgroup_y = dims[1];
+    self.workgroup_z = dims[2];
+    return true;
 }
 
 fn (var self: Parser) parse_link_attribute(var r: mem::Region, var tree: ast::Ast) -> bool {
@@ -1195,8 +1300,12 @@ fn (var self: Parser) parse_link_attribute(var r: mem::Region, var tree: ast::As
     }
     let is_library = self.token_literal_equal(self.current_token(), "link_library");
     let is_framework = self.token_literal_equal(self.current_token(), "link_framework");
+    let is_workgroup = self.token_literal_equal(self.current_token(), "workgroup_size");
     let is_target_cpu = self.token_literal_equal(self.current_token(), "target_cpu");
     let name = self.retain_current_literal(var r, var tree);
+    if is_workgroup {
+        return self.parse_workgroup_size_attr(var r, var tree, name);
+    }
     if !self.expect_peek(var r, token::Kind::LParen) {
         return false;
     }
@@ -1287,6 +1396,9 @@ fn (var self: Parser) parse_export_decl_with_doc(
     self.require_abi_name(var r, "parse error: export fn needs an ABI name: `c` or `browser`");
     var function = self.function_stub(var r, var tree, public, move docs);
     function.signature.export_abi = abi;
+    if !self.token_literal_is(self.current_token(), "") {
+        self.take_workgroup_size(var function.signature);
+    }
     if !self.expect_peek(var r, token::Kind::Function) {
         return tree.add_recovered_declaration(var r, token_span_at(self));
     }
