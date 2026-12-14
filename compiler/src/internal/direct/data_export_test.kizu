@@ -1,0 +1,209 @@
+import compiler::internal::ir;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn exported_module(var r: mem::Region) -> ir::Module {
+    var module = ir::new_module(var r);
+    let enablement = module.names.intern(var r, "NvOptimusEnablement");
+    let u32_type = module.names.intern(var r, "u32");
+    module.data_exports.push(var r, ir::DataExport {
+        name: enablement, type_name: u32_type, size: 4, integer: 1, float: 0.0, is_float: false
+    });
+    let ratio = module.names.intern(var r, "kizu_ratio");
+    let f32_type = module.names.intern(var r, "f32");
+    module.data_exports.push(var r, ir::DataExport {
+        name: ratio, type_name: f32_type, size: 4, integer: 0, float: 1.5, is_float: true
+    });
+    let wide = module.names.intern(var r, "kizu_wide");
+    let i16_type = module.names.intern(var r, "i16");
+    module.data_exports.push(var r, ir::DataExport {
+        name: wide, type_name: i16_type, size: 2, integer: -2, float: 0.0, is_float: false
+    });
+    return move module;
+}
+
+fn exported_object(var r: mem::Region, format: Format, var out: string::String) -> void {
+    let module = exported_module(var r);
+    var syms = new_sym_table(var r);
+    var obj = new_obj(var r, format);
+    obj.x86 = format != Format::MachO;
+    obj.enter(var r, var syms, SectionKind::Text);
+    obj.datum(var r, 0xC3, 1);
+    write_data_exports(var r, module, var syms, var obj);
+    testing::expect_equal<i64>(0, obj.failure.len());
+    if format == Format::Coff {
+        obj.write_coff(var r, syms, var out);
+    } else if format == Format::Elf {
+        obj.write_elf(var r, syms, var out);
+    } else {
+        obj.write_macho(var r, syms, 0, var out);
+    }
+    return;
+}
+
+fn u16_at(bytes: []u8, at: i64) -> i64 {
+    return cast<i64>(bytes[at]) | (cast<i64>(bytes[at + 1]) << 8);
+}
+
+fn u32_at(bytes: []u8, at: i64) -> i64 {
+    return u16_at(bytes, at) | (u16_at(bytes, at + 2) << 16);
+}
+
+fn u64_at(bytes: []u8, at: i64) -> i64 {
+    return u32_at(bytes, at) | (u32_at(bytes, at + 4) << 32);
+}
+
+fn cstring_at(bytes: []u8, at: i64) -> []u8 {
+    var end = at;
+    while end < mem::len(bytes) and bytes[end] != 0 {
+        end = end + 1;
+    }
+    return bytes[at..end];
+}
+
+fn expect_rodata(bytes: []u8, at: i64) -> void {
+    testing::expect_equal<i64>(1, u32_at(bytes, at));
+    testing::expect_equal<i64>(0x3FC00000, u32_at(bytes, at + 4));
+    testing::expect_equal<i64>(0xFFFE, u16_at(bytes, at + 8));
+    return;
+}
+
+test "COFF data exports live in .rdata and name themselves in a .drectve section" {
+    region r(mem::page_backing()) {
+        var written = string::new(var r);
+        exported_object(var r, Format::Coff, var written);
+        let bytes = written.as_bytes();
+        let sections = u16_at(bytes, 2);
+        var directives = 0;
+        var rdata = 0;
+        for 0..sections |index| {
+            let header = 20 + 40 * index;
+            let name = cstring_at(bytes[header..header + 8], 0);
+            if mem::equal_bytes(name, ".drectve") {
+                directives = directives + 1;
+                testing::expect_equal<i64>(0x00100A00, u32_at(bytes, header + 36));
+                let start = u32_at(bytes, header + 20);
+                let size = u32_at(bytes, header + 16);
+                testing::expect_equal<[]u8>(
+                    " /EXPORT:NvOptimusEnablement,DATA /EXPORT:kizu_ratio,DATA /EXPORT:kizu_wide,DATA",
+                    bytes[start..start + size]
+                );
+            }
+            if mem::equal_bytes(name, ".rdata") {
+                rdata = rdata + 1;
+                testing::expect_equal<i64>(0x40000040, u32_at(bytes, header + 36) & 0xFF0000FF);
+                expect_rodata(bytes, u32_at(bytes, header + 20));
+            }
+        }
+        testing::expect_equal<i64>(1, directives);
+        testing::expect_equal<i64>(1, rdata);
+        let symbols = u32_at(bytes, 8);
+        let count = u32_at(bytes, 12);
+        let strings = symbols + 18 * count;
+        var external = 0;
+        for 0..count |index| {
+            let entry = symbols + 18 * index;
+            var name = cstring_at(bytes[entry..entry + 8], 0);
+            if u32_at(bytes, entry) == 0 {
+                name = cstring_at(bytes, strings + u32_at(bytes, entry + 4));
+            }
+            if mem::equal_bytes(name, "NvOptimusEnablement") or mem::equal_bytes(name, "kizu_ratio") or mem::equal_bytes(name, "kizu_wide") {
+                external = external + 1;
+                testing::expect_equal<i64>(2, cast<i64>(bytes[entry + 16]));
+            }
+        }
+        testing::expect_equal<i64>(3, external);
+    }
+}
+
+test "ELF data exports are global objects in .rodata" {
+    region r(mem::page_backing()) {
+        var written = string::new(var r);
+        exported_object(var r, Format::Elf, var written);
+        let bytes = written.as_bytes();
+        let headers = u64_at(bytes, 0x28);
+        let count = u16_at(bytes, 0x3C);
+        let names_at = u64_at(bytes, headers + 64 * u16_at(bytes, 0x3E) + 24);
+        var rodata = 0 - 1;
+        var found = 0;
+        for 0..count |index| {
+            let header = headers + 64 * index;
+            let name = cstring_at(bytes, names_at + u32_at(bytes, header));
+            if mem::equal_bytes(name, ".rodata") {
+                rodata = index;
+                testing::expect_equal<i64>(2, u64_at(bytes, header + 8));
+                expect_rodata(bytes, u64_at(bytes, header + 24));
+            }
+        }
+        testing::expect(rodata > 0);
+        for 0..count |index| {
+            let header = headers + 64 * index;
+            if u32_at(bytes, header + 4) != 2 {
+                continue;
+            }
+            let table = u64_at(bytes, header + 24);
+            let entries = u64_at(bytes, header + 32) / 24;
+            let strings = u64_at(bytes, headers + 64 * u32_at(bytes, header + 40) + 24);
+            for 0..entries |symbol| {
+                let entry = table + 24 * symbol;
+                let name = cstring_at(bytes, strings + u32_at(bytes, entry));
+                if mem::equal_bytes(name, "NvOptimusEnablement") {
+                    found = found + 1;
+                    testing::expect_equal<i64>(0x11, cast<i64>(bytes[entry + 4]));
+                    testing::expect_equal<i64>(rodata, u16_at(bytes, entry + 6));
+                    testing::expect_equal<i64>(4, u64_at(bytes, entry + 16));
+                }
+                if mem::equal_bytes(name, "kizu_wide") {
+                    found = found + 1;
+                    testing::expect_equal<i64>(2, u64_at(bytes, entry + 16));
+                }
+            }
+        }
+        testing::expect_equal<i64>(2, found);
+    }
+}
+
+test "Mach-O data exports are external symbols in __TEXT,__const" {
+    region r(mem::page_backing()) {
+        var written = string::new(var r);
+        exported_object(var r, Format::MachO, var written);
+        let bytes = written.as_bytes();
+        let commands = u32_at(bytes, 16);
+        var at = 32;
+        var found = 0;
+        var const_section = 0;
+        for 0..commands |_command| {
+            let command = u32_at(bytes, at);
+            if command == 0x19 {
+                let sections = u32_at(bytes, at + 64);
+                for 0..sections |index| {
+                    let header = at + 72 + 80 * index;
+                    let section = cstring_at(bytes[header..header + 16], 0);
+                    let segment = cstring_at(bytes[header + 16..header + 32], 0);
+                    if mem::equal_bytes(section, "__const") and mem::equal_bytes(segment, "__TEXT") {
+                        const_section = index + 1;
+                        expect_rodata(bytes, u32_at(bytes, header + 48));
+                    }
+                }
+            }
+            if command == 2 {
+                let symbols = u32_at(bytes, at + 8);
+                let count = u32_at(bytes, at + 12);
+                let strings = u32_at(bytes, at + 16);
+                for 0..count |index| {
+                    let entry = symbols + 16 * index;
+                    let name = cstring_at(bytes, strings + u32_at(bytes, entry));
+                    if mem::equal_bytes(name, "_NvOptimusEnablement") or mem::equal_bytes(name, "_kizu_ratio") {
+                        found = found + 1;
+                        testing::expect_equal<i64>(0x0F, cast<i64>(bytes[entry + 4]));
+                        testing::expect_equal<i64>(const_section, cast<i64>(bytes[entry + 5]));
+                    }
+                }
+            }
+            at = at + u32_at(bytes, at + 4);
+        }
+        testing::expect(const_section > 0);
+        testing::expect_equal<i64>(2, found);
+    }
+}
