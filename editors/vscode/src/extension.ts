@@ -9,6 +9,7 @@ import {
 } from "vscode-languageclient/node";
 
 let client: LanguageClient | undefined;
+let sourceWatcher: vscode.FileSystemWatcher | undefined;
 const terminalName = "Kizu";
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   const output = vscode.window.createOutputChannel("Kizu Language Server");
@@ -68,11 +69,13 @@ async function startClient(output: vscode.OutputChannel): Promise<void> {
     args: ["lsp"],
     options: {}
   };
+  sourceWatcher = vscode.workspace.createFileSystemWatcher("**/{*.kizu,kizu.toml}");
   const clientOptions: LanguageClientOptions = {
     documentSelector: [{ scheme: "file", language: "kizu" }],
     outputChannel: output,
     synchronize: {
-      configurationSection: "kizu"
+      configurationSection: "kizu",
+      fileEvents: sourceWatcher
     }
   };
 
@@ -99,6 +102,8 @@ async function stopClient(): Promise<void> {
   if (running) {
     await running.stop();
   }
+  sourceWatcher?.dispose();
+  sourceWatcher = undefined;
 }
 
 async function runCurrentFile(mode: "run" | "test"): Promise<void> {

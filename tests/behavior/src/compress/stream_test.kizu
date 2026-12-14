@@ -1,0 +1,345 @@
+import std::compress;
+import std::mem;
+import std::rand;
+import std::string;
+import std::testing;
+
+fn stream_format(kind: i64) -> compress::Format {
+    if kind == 1 {
+        return compress::Format::Gzip;
+    }
+    if kind == 2 {
+        return compress::Format::Zlib;
+    }
+    if kind == 3 {
+        return compress::Format::Zstd;
+    }
+    return compress::Format::Deflate;
+}
+
+fn stream_whole(allocator: Allocator, kind: i64, bytes: []u8, limit: mem::Limit) -> compress::Failure!string::String {
+    if kind == 3 {
+        return compress::zstd_decompress_alloc(allocator, bytes, limit);
+    }
+    return decode(allocator, kind, bytes, limit);
+}
+
+fn stream_chunk(index: i64) -> i64 {
+    if index == 0 {
+        return 1;
+    }
+    if index == 1 {
+        return 7;
+    }
+    if index == 2 {
+        return 13;
+    }
+    if index == 3 {
+        return 64;
+    }
+    if index == 4 {
+        return 4096;
+    }
+    return 1 << 30;
+}
+
+fn stream_feed(
+    allocator: Allocator,
+    var decoder: compress::Decoder,
+    bytes: []u8,
+    chunk: i64,
+    var out: string::String
+) -> compress::Failure!void {
+    var at = 0;
+    let total = mem::len(bytes);
+    while at < total {
+        var end = at + chunk;
+        if end > total {
+            end = total;
+        }
+        try decoder.push(allocator, bytes[at..end], var out);
+        at = end;
+    }
+    return;
+}
+
+fn stream_decode(
+    allocator: Allocator,
+    kind: i64,
+    bytes: []u8,
+    chunk: i64,
+    limit: mem::Limit
+) -> compress::Failure!string::String {
+    var decoder = try compress::decoder(allocator, stream_format(kind), limit);
+    defer decoder.deinit(allocator);
+    var out = string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    try stream_feed(allocator, var decoder, bytes, chunk, var out);
+    try decoder.finish();
+    testing::expect_equal<i64>(out.len(), decoder.decoded());
+    return move out;
+}
+
+fn stream_matches(allocator: Allocator, kind: i64, bytes: []u8, want: []u8) -> RunError!void {
+    let whole = try stream_whole(allocator, kind, bytes, mem::Limit::Unlimited);
+    defer whole.deinit(allocator);
+    testing::expect_equal<[]u8>(want, whole.as_bytes());
+    for 0..6 |index| {
+        let got = try stream_decode(allocator, kind, bytes, stream_chunk(index), mem::Limit::Unlimited);
+        defer got.deinit(allocator);
+        testing::expect_equal<[]u8>(want, got.as_bytes());
+    }
+    return;
+}
+
+fn stream_fixture(allocator: Allocator, kind: i64, stream_name: []u8, plain_name: []u8) -> RunError!void {
+    let stream = try fixture(allocator, stream_name);
+    defer stream.deinit(allocator);
+    let plain = try fixture(allocator, plain_name);
+    defer plain.deinit(allocator);
+    return stream_matches(allocator, kind, stream.as_bytes(), plain.as_bytes());
+}
+
+fn stream_like_whole(allocator: Allocator, kind: i64, stream_name: []u8) -> RunError!void {
+    let stream = try fixture(allocator, stream_name);
+    defer stream.deinit(allocator);
+    let bytes = stream.as_bytes();
+    let whole = try stream_whole(allocator, kind, bytes, mem::Limit::Unlimited);
+    defer whole.deinit(allocator);
+    return stream_matches(allocator, kind, bytes, whole.as_bytes());
+}
+
+fn stream_refusal(allocator: Allocator, kind: i64, bytes: []u8, chunk: i64, limit: mem::Limit) -> ?compress::Failure {
+    if stream_decode(allocator, kind, bytes, chunk, limit) |text| {
+        text.deinit(allocator);
+        return null;
+    } else |err| {
+        return err;
+    }
+}
+
+fn expect_stream_refused(allocator: Allocator, kind: i64, bytes: []u8, want: compress::Error) -> void {
+    for 0..6 |index| {
+        if stream_refusal(allocator, kind, bytes, stream_chunk(index), mem::Limit::Unlimited) |err| {
+            testing::expect(err == want);
+        } else {
+            testing::fail("a damaged stream was read in pieces");
+        }
+    }
+    return;
+}
+
+fn stream_sample(kind: i64) -> []u8 {
+    if kind == 1 {
+        return "text.gz";
+    }
+    if kind == 2 {
+        return "text.zlib";
+    }
+    if kind == 3 {
+        return "mixed.zst";
+    }
+    return "text.deflate";
+}
+
+fn stream_damaged(allocator: Allocator, name: []u8, from_end: i64) -> RunError!string::String {
+    let stream = try fixture(allocator, name);
+    defer stream.deinit(allocator);
+    let at = stream.len() - from_end;
+    return try with_byte(allocator, stream, at, byte_at(stream, at) ^ 0x5A);
+}
+
+test "streamed gzip, zlib, and deflate fixtures match the whole-buffer readers byte for byte" {
+    let allocator = mem::page_allocator();
+    try stream_fixture(allocator, 0, "empty.deflate", "empty.txt");
+    try stream_fixture(allocator, 0, "hello.deflate", "hello.txt");
+    try stream_fixture(allocator, 0, "runs.deflate", "runs.txt");
+    try stream_fixture(allocator, 0, "text.deflate", "text.txt");
+    try stream_fixture(allocator, 0, "text.best.deflate", "text.txt");
+    try stream_fixture(allocator, 0, "text.speed.deflate", "text.txt");
+    try stream_fixture(allocator, 0, "text.huffman.deflate", "text.txt");
+    try stream_fixture(allocator, 0, "text.stored.deflate", "text.txt");
+    try stream_fixture(allocator, 0, "binary.deflate", "binary.bin");
+    try stream_fixture(allocator, 0, "far.deflate", "far.bin");
+    try stream_fixture(allocator, 1, "empty.gz", "empty.txt");
+    try stream_fixture(allocator, 1, "hello.gz", "hello.txt");
+    try stream_fixture(allocator, 1, "hello.header.gz", "hello.txt");
+    try stream_fixture(allocator, 1, "hello.hcrc.gz", "hello.txt");
+    try stream_fixture(allocator, 1, "runs.gz", "runs.txt");
+    try stream_fixture(allocator, 1, "text.gz", "text.txt");
+    try stream_fixture(allocator, 1, "binary.gz", "binary.bin");
+    try stream_like_whole(allocator, 1, "multi.gz");
+    try stream_fixture(allocator, 2, "empty.zlib", "empty.txt");
+    try stream_fixture(allocator, 2, "hello.zlib", "hello.txt");
+    try stream_fixture(allocator, 2, "runs.zlib", "runs.txt");
+    try stream_fixture(allocator, 2, "text.zlib", "text.txt");
+    try stream_fixture(allocator, 2, "binary.zlib", "binary.bin");
+}
+
+test "streamed zstd fixtures with raw, RLE, compressed, and treeless blocks match byte for byte" {
+    let allocator = mem::page_allocator();
+    try stream_fixture(allocator, 3, "empty.zst", "empty.txt");
+    try stream_fixture(allocator, 3, "hello.zst", "hello.txt");
+    try stream_fixture(allocator, 3, "runs.zst", "runs.txt");
+    try stream_fixture(allocator, 3, "text.zst", "text.txt");
+    try stream_fixture(allocator, 3, "text.level1.zst", "text.txt");
+    try stream_fixture(allocator, 3, "text.level9.zst", "text.txt");
+    try stream_fixture(allocator, 3, "text.nocheck.zst", "text.txt");
+    try stream_fixture(allocator, 3, "text.stream.zst", "text.txt");
+    try stream_fixture(allocator, 3, "binary.zst", "binary.bin");
+    try stream_fixture(allocator, 3, "far.zst", "far.bin");
+    try stream_fixture(allocator, 3, "mixed.zst", "mixed.bin");
+    try stream_fixture(allocator, 3, "window.zst", "text.txt");
+    try stream_like_whole(allocator, 3, "huf4_treeless.zst");
+    try stream_like_whole(allocator, 3, "multi.zst");
+    try stream_like_whole(allocator, 3, "rle.zst");
+}
+
+test "streamed decoding of the encoders' output crosses windows and blocks intact" {
+    let allocator = mem::page_allocator();
+    var rng = rand::new(0x5EED5);
+    var plain = string::new_alloc(allocator);
+    defer plain.deinit(allocator);
+    try structured(allocator, var rng, var plain, 300000);
+    let bytes = plain.as_bytes();
+    for 0..4 |kind| {
+        var packed = string::new_alloc(allocator);
+        defer packed.deinit(allocator);
+        if kind == 3 {
+            try compress::zstd_compress_into(allocator, bytes, var packed);
+        } else {
+            let encoded = try encode(allocator, kind, bytes);
+            defer encoded.deinit(allocator);
+            try packed.append_string_alloc(allocator, encoded);
+        }
+        let stream = packed.as_bytes();
+        for 0..6 |index| {
+            let got = try stream_decode(allocator, kind, stream, stream_chunk(index), mem::Limit::Unlimited);
+            defer got.deinit(allocator);
+            testing::expect_equal<[]u8>(bytes, got.as_bytes());
+        }
+    }
+}
+
+test "a streamed bomb stops at the limit before its output is appended" {
+    let allocator = mem::page_allocator();
+    var zeros = string::new_alloc(allocator);
+    defer zeros.deinit(allocator);
+    let page = [4096]u8{};
+    for 0..1024 |_| {
+        try zeros.append_bytes_alloc(allocator, page.as_bytes());
+    }
+    let cap = 65536;
+    for 0..3 |kind| {
+        let bomb = try encode(allocator, kind, zeros.as_bytes());
+        defer bomb.deinit(allocator);
+        testing::expect(bomb.len() < 16384);
+        for 0..6 |index| {
+            var decoder = try compress::decoder(allocator, stream_format(kind), mem::Limit::Bytes(cap));
+            defer decoder.deinit(allocator);
+            var out = string::new_alloc(allocator);
+            defer out.deinit(allocator);
+            if stream_feed(allocator, var decoder, bomb.as_bytes(), stream_chunk(index), var out) {
+                testing::fail("a bomb was read past its limit");
+            } else |err| {
+                testing::expect(err == compress::Error::LimitExceeded);
+            }
+            testing::expect(out.len() <= cap);
+            testing::expect(decoder.decoded() <= cap);
+        }
+    }
+
+    var frame = string::new_alloc(allocator);
+    defer frame.deinit(allocator);
+    try zstd_append_le32(allocator, var frame, cast<u64>(0xFD2FB528));
+    try frame.append_byte_alloc(allocator, 0x00);
+    try frame.append_byte_alloc(allocator, 0x58);
+    for 0..2048 |block| {
+        try zstd_append_bh(allocator, var frame, block == 2047, 1, 131072);
+        try frame.append_byte_alloc(allocator, 0x41);
+    }
+    for 0..6 |index| {
+        var decoder = try compress::decoder(allocator, compress::Format::Zstd, mem::Limit::Bytes(1 << 20));
+        defer decoder.deinit(allocator);
+        var out = string::new_alloc(allocator);
+        defer out.deinit(allocator);
+        if stream_feed(allocator, var decoder, frame.as_bytes(), stream_chunk(index), var out) {
+            testing::fail("a zstd RLE bomb was read past its limit");
+        } else |err| {
+            testing::expect(err == compress::Error::LimitExceeded);
+        }
+        testing::expect(out.len() <= 1 << 20);
+        testing::expect(decoder.decoded() <= 1 << 20);
+    }
+
+    var declared = string::new_alloc(allocator);
+    defer declared.deinit(allocator);
+    try zstd_append_le32(allocator, var declared, cast<u64>(0xFD2FB528));
+    try declared.append_byte_alloc(allocator, 0xA0);
+    try zstd_append_le32(allocator, var declared, cast<u64>(0x40000000));
+    var decoder = try compress::decoder(allocator, compress::Format::Zstd, mem::Limit::Bytes(4096));
+    defer decoder.deinit(allocator);
+    var out = string::new_alloc(allocator);
+    defer out.deinit(allocator);
+    if decoder.push(allocator, declared.as_bytes(), var out) {
+        testing::fail("a frame declaring more than the limit was accepted");
+    } else |err| {
+        testing::expect(err == compress::Error::LimitExceeded);
+    }
+    testing::expect_equal<i64>(0, out.len());
+    if decoder.push(allocator, "more", var out) {
+        testing::fail("a failed decoder accepted more input");
+    } else |err| {
+        testing::expect(err == compress::Error::Malformed);
+    }
+}
+
+test "streamed truncation, damaged checks, and trailing bytes are refused like the whole-buffer readers" {
+    let allocator = mem::page_allocator();
+    for 0..4 |kind| {
+        let stream = try fixture(allocator, stream_sample(kind));
+        defer stream.deinit(allocator);
+        let bytes = stream.as_bytes();
+        var cut = 0;
+        while cut < stream.len() {
+            if stream_refusal(allocator, kind, bytes[0..cut], 7, mem::Limit::Unlimited) |err| {
+                testing::expect(err == compress::Error::Truncated);
+            } else {
+                testing::fail("a truncated stream was read in pieces");
+            }
+            if cut < 64 {
+                cut = cut + 1;
+            } else {
+                cut = cut + 37;
+            }
+        }
+    }
+
+    let gz_crc = try stream_damaged(allocator, "text.gz", 8);
+    defer gz_crc.deinit(allocator);
+    expect_stream_refused(allocator, 1, gz_crc.as_bytes(), compress::Error::ChecksumMismatch);
+    let gz_size = try stream_damaged(allocator, "text.gz", 1);
+    defer gz_size.deinit(allocator);
+    expect_stream_refused(allocator, 1, gz_size.as_bytes(), compress::Error::ChecksumMismatch);
+    let zl_sum = try stream_damaged(allocator, "text.zlib", 1);
+    defer zl_sum.deinit(allocator);
+    expect_stream_refused(allocator, 2, zl_sum.as_bytes(), compress::Error::ChecksumMismatch);
+    let zst_sum = try stream_damaged(allocator, "mixed.zst", 2);
+    defer zst_sum.deinit(allocator);
+    expect_stream_refused(allocator, 3, zst_sum.as_bytes(), compress::Error::ChecksumMismatch);
+    let window_sum = try stream_damaged(allocator, "window.zst", 4);
+    defer window_sum.deinit(allocator);
+    expect_stream_refused(allocator, 3, window_sum.as_bytes(), compress::Error::ChecksumMismatch);
+
+    for 0..4 |kind| {
+        if kind != 1 {
+            let stream = try fixture(allocator, stream_sample(kind));
+            defer stream.deinit(allocator);
+            var tail = string::new_alloc(allocator);
+            defer tail.deinit(allocator);
+            try tail.append_string_alloc(allocator, stream);
+            try tail.append_bytes_alloc(allocator, "!!!!!!!!");
+            expect_stream_refused(allocator, kind, tail.as_bytes(), compress::Error::Malformed);
+        }
+    }
+}

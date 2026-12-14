@@ -32,6 +32,7 @@ struct Session {
     snapshot_regions: map::Map<i64, mem::Region>,
     next_snapshot: i64,
     root: string::String,
+    target: stdtarget::Target,
     initialized: bool,
     shut_down: bool,
 }
@@ -41,7 +42,7 @@ fn lsp_heap_allocator() -> Allocator {
     return heap.allocator();
 }
 
-fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
+fn lsp_command(io: Io, libraries: project::Libraries, target: stdtarget::Target) -> CliError!i64 {
     region r(mem::page_backing()) {
         var session = Session {
             libraries: project::Libraries {
@@ -54,6 +55,7 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
             snapshot_regions: map::new<i64, mem::Region>(var r),
             next_snapshot: 0,
             root: string::new(var r),
+            target: target,
             initialized: false,
             shut_down: false
         };
@@ -98,7 +100,7 @@ fn lsp_command(io: Io, libraries: project::Libraries) -> CliError!i64 {
                         let uri = lsp::text_at(message, "params.textDocument.uri");
                         try remember_change(var r, var session, uri, message);
                         try coalesce_changes(var r, var session, uri, var reader, var queued);
-                        try refresh_snapshot(io, var r, var session, uri);
+                        try refresh_document(io, var r, var session, uri);
                         try publish(io, var r, var req_r, var session);
                     } else {
                         try handle(io, var r, var req_r, var session, method, message);
@@ -154,7 +156,9 @@ fn handle(io: Io, var storage: mem::Region, var r: mem::Region, var session: Ses
         }
         session.initialized = true;
         lsp::workspace_root(var storage, message, var session.root);
-        return answer_initialize(io, var r, message);
+        try answer_initialize(io, var r, message);
+        let configured = lsp::text_at(message, "params.initializationOptions.target");
+        return configure_target(io, var storage, var r, var session, configured);
     }
     if mem::equal_bytes(method, "shutdown") {
         if !lsp::has(message, "id") {
@@ -179,20 +183,32 @@ fn handle(io: Io, var storage: mem::Region, var r: mem::Region, var session: Ses
             }
         }
     }
+    if mem::equal_bytes(method, "workspace/didChangeConfiguration") {
+        var configured = lsp::text_at(message, "params.settings.kizu.target");
+        if mem::len(configured) == 0 {
+            configured = lsp::text_at(message, "params.settings.target");
+        }
+        return configure_target(io, var storage, var r, var session, configured);
+    }
+    if mem::equal_bytes(method, "workspace/didChangeWatchedFiles") {
+        try refresh_open_snapshots(io, var storage, var r, var session);
+        return publish(io, var storage, var r, var session);
+    }
     let uri = lsp::text_at(message, "params.textDocument.uri");
     if mem::equal_bytes(method, "textDocument/didOpen") {
         let text = lsp::text_at(message, "params.textDocument.text");
         try remember_document(var session.documents, lsp_heap_allocator(), uri, text);
-        try refresh_snapshot(io, var storage, var session, uri);
+        try refresh_document(io, var storage, var session, uri);
         return publish(io, var storage, var r, var session);
     }
     if mem::equal_bytes(method, "textDocument/didSave") {
-        try refresh_snapshot(io, var storage, var session, uri);
+        try refresh_document(io, var storage, var session, uri);
         return publish(io, var storage, var r, var session);
     }
     if mem::equal_bytes(method, "textDocument/didClose") {
         forget_document(var session.documents, lsp_heap_allocator(), uri);
         try close_snapshot(io, var storage, var r, var session, uri);
+        try refresh_dependents(io, var storage, var session, uri);
         return publish(io, var storage, var r, var session);
     }
     if mem::equal_bytes(method, "textDocument/formatting") {
@@ -364,7 +380,7 @@ fn add_problem(
     return;
 }
 
-fn override_documents(var r: mem::Region, session: Session, var loader: project::Loader) -> void {
+fn override_documents(io: Io, var r: mem::Region, session: Session, var loader: project::Loader) -> void {
     var index = 0;
     while session.documents.key_at(index) |uri| {
         index = index + 1;
@@ -374,6 +390,12 @@ fn override_documents(var r: mem::Region, session: Session, var loader: project:
                 let file_bytes = file.as_bytes();
                 let text_bytes = text.as_bytes();
                 loader.override_source(var r, file_bytes, text_bytes);
+                if fsutil::real_path(io, var r, file_bytes) |resolved| {
+                    let resolved_bytes = resolved.as_bytes();
+                    if !mem::equal_bytes(resolved_bytes, file_bytes) {
+                        loader.override_source(var r, resolved_bytes, text_bytes);
+                    }
+                } else |_| {}
             }
         }
     }
@@ -410,6 +432,7 @@ struct Snapshot {
     files: map::Map<[]u8, project::EditorFile>,
     problems: array::Array<Problem>,
     reusable: bool,
+    reused: i64,
 }
 
 fn (move self: Session) close_session(var r: mem::Region) -> void {
@@ -501,7 +524,7 @@ fn analyze(
     var tree = ast::new(var r);
     tree.locate_names = true;
     var loader = project::loader_with_libraries(io, var r, session.libraries);
-    override_documents(var r, session, var loader);
+    override_documents(io, var r, session, var loader);
     var package_name = string::new(var r);
     let loaded = try load_for(io, var r, session, var loader, var tree, file, uri, var package_name);
     var problems = array::new<Problem>(var r);
@@ -515,19 +538,20 @@ fn analyze(
                 index: types::new_index_in_region(var r),
                 problems: move problems,
                 files: map::new<[]u8, project::EditorFile>(var r),
-                reusable: false
+                reusable: false,
+                reused: 0
             };
         },
         Program(program) => {
             let sources = copy_sources(var r, loader.sources);
             let files = loader.editor_files(var r);
             let kernel = gpu_kernel(tree, program);
-            var target = stdtarget::host();
+            var target = session.target;
             if !kernel.is_zero() {
                 target = output_target(Output::Metal);
             }
             var unchanged = map::new<i64, bool>(var r);
-            if kernel.is_zero() and !loader.embedded_inputs and !loader.has_local_packages() {
+            if kernel.is_zero() and !loader.embedded_inputs {
                 unchanged_editor_sources(var r, loader, files, tree, program, previous, var unchanged);
             }
             let checked = types::check_indexed_in_region(
@@ -550,14 +574,15 @@ fn analyze(
             } else {
                 try check_editor_target(var r, var tree, program, var loader, file, kernel, target, var problems, unchanged);
             }
-            let reusable = problems.len() == 0 and kernel.is_zero() and !loader.embedded_inputs and !loader.has_local_packages();
+            let reusable = problems.len() == 0 and kernel.is_zero() and !loader.embedded_inputs;
             return Snapshot {
                 generation: -1,
                 sources: move sources,
                 index: move index,
                 problems: move problems,
                 files: move files,
-                reusable: reusable
+                reusable: reusable,
+                reused: unchanged.len()
             };
         },
     }

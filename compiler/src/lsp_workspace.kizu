@@ -1,0 +1,184 @@
+import compiler::internal::fsutil;
+import compiler::internal::lsp;
+import compiler::internal::stdtarget;
+import std::array;
+import std::json;
+import std::map;
+import std::mem;
+import std::string;
+
+fn analysis_target(name: []u8) -> ?stdtarget::Target {
+    let host = stdtarget::host();
+    if mem::equal_bytes(name, "native") {
+        return host;
+    }
+    if mem::equal_bytes(name, "wasm32-wasi") {
+        return stdtarget::Target::WasmWasi;
+    }
+    if mem::equal_bytes(name, "wasm32-browser") {
+        return stdtarget::Target::WasmBrowser;
+    }
+    if mem::equal_bytes(name, "aarch64-freestanding") {
+        return stdtarget::Target::FreestandingArm64;
+    }
+    if stdtarget::native_for(name) |native| {
+        if mem::equal_bytes(stdtarget::os_name(host), name) {
+            return host;
+        }
+        return stdtarget::with_native_arch(native, stdtarget::is_arm64(host));
+    }
+    return null;
+}
+
+fn analysis_target_help() -> []u8 {
+    return "error: unknown lsp target; use native, darwin, linux, windows, wasm32-wasi, wasm32-browser, or aarch64-freestanding";
+}
+
+fn configure_target(
+    io: Io, var storage: mem::Region, var r: mem::Region, var session: Session in storage, name: []u8
+) -> CliError!void {
+    if mem::len(name) == 0 {
+        return;
+    }
+    if analysis_target(name) |target| {
+        if target == session.target {
+            return;
+        }
+        session.target = target;
+        drop_snapshots(var storage, var r, var session);
+        try refresh_open_snapshots(io, var storage, var r, var session);
+        return publish(io, var storage, var r, var session);
+    }
+    return show_message(io, var r, analysis_target_help());
+}
+
+fn show_message(io: Io, var r: mem::Region, text: []u8) -> CliError!void {
+    region enc_r(r) {
+        let alloc = mem::region_allocator(var enc_r);
+        var encoder = json::encoder(alloc);
+        defer encoder.deinit(alloc);
+        try lsp::begin_message(var encoder);
+        try encoder.write_bytes_field("method", "window/showMessage");
+        try encoder.begin_object_field("params");
+        try encoder.write_i64_field("type", 1);
+        try encoder.write_bytes_field("message", text);
+        try encoder.end_object();
+        try encoder.end_object();
+        region body_r(r) {
+            let body = encoder.finish(var body_r);
+            let body_bytes = body.as_bytes();
+            return lsp::write_message(io, var body_r, body_bytes);
+        }
+    }
+}
+
+fn drop_snapshots(var storage: mem::Region, var r: mem::Region, var session: Session in storage) -> void {
+    while session.snapshots.len() > 0 {
+        region scratch(r) {
+            var key = string::new(var scratch);
+            if session.snapshots.key_at(0) |found| {
+                key.append_bytes(var scratch, found);
+            }
+            let key_bytes = key.as_bytes();
+            if session.snapshots.remove(var storage, key_bytes) |previous| {
+                session.release_snapshot_region(var storage, previous.generation);
+            }
+        }
+    }
+    while session.valid_snapshots.len() > 0 {
+        region scratch(r) {
+            var key = string::new(var scratch);
+            if session.valid_snapshots.key_at(0) |found| {
+                key.append_bytes(var scratch, found);
+            }
+            let key_bytes = key.as_bytes();
+            if session.valid_snapshots.remove(var storage, key_bytes) |previous| {
+                session.release_snapshot_region(var storage, previous.generation);
+            }
+        }
+    }
+    return;
+}
+
+fn refresh_open_snapshots(
+    io: Io, var storage: mem::Region, var r: mem::Region, var session: Session in storage
+) -> CliError!void {
+    region work(r) {
+        var uris = array::new<string::String>(var work);
+        var at = 0;
+        while session.documents.key_at(at) |uri| {
+            at = at + 1;
+            let copied = string::from_bytes(var work, uri);
+            uris.push(var work, move copied);
+        }
+        var done = map::new<[]u8, bool>(var work);
+        var index = 0;
+        while uris.at(index) |uri| {
+            index = index + 1;
+            let uri_bytes = uri.as_bytes();
+            var file = string::new(var work);
+            if !lsp::path_of_uri(var work, uri_bytes, var file) {
+                continue;
+            }
+            var key = string::new(var work);
+            let file_bytes = file.as_bytes();
+            snapshot_key(io, var work, file_bytes, var key);
+            let key_bytes = key.as_bytes();
+            if done.contains(key_bytes) {
+                continue;
+            }
+            if done.put(var work, key_bytes, true) |_| {}
+            try refresh_snapshot(io, var storage, var session, uri_bytes);
+        }
+    }
+    return;
+}
+
+fn refresh_document(io: Io, var r: mem::Region, var session: Session, uri: []u8) -> CliError!void {
+    try refresh_snapshot(io, var r, var session, uri);
+    return refresh_dependents(io, var r, var session, uri);
+}
+
+fn refresh_dependents(io: Io, var storage: mem::Region, var session: Session, uri: []u8) -> CliError!void {
+    region work(storage) {
+        var file = string::new(var work);
+        if !lsp::path_of_uri(var work, uri, var file) {
+            return;
+        }
+        let file_bytes = file.as_bytes();
+        var resolved = string::new(var work);
+        if fsutil::real_path(io, var work, file_bytes) |real| {
+            resolved.append_string(var work, real);
+        } else |_| {}
+        let resolved_bytes = resolved.as_bytes();
+        var own = string::new(var work);
+        snapshot_key(io, var work, file_bytes, var own);
+        let own_bytes = own.as_bytes();
+        var keys = array::new<string::String>(var work);
+        var at = 0;
+        while session.snapshots.key_at(at) |key| {
+            at = at + 1;
+            if mem::equal_bytes(key, own_bytes) {
+                continue;
+            }
+            if session.snapshots.at(key) |snapshot| {
+                if snapshot.files.contains(file_bytes) or
+                    (mem::len(resolved_bytes) > 0 and snapshot.files.contains(resolved_bytes)) {
+                    let copied = string::from_bytes(var work, key);
+                    keys.push(var work, move copied);
+                }
+            }
+        }
+        var index = 0;
+        while keys.at(index) |key| {
+            index = index + 1;
+            let key_bytes = key.as_bytes();
+            let replacement = open_document_in(io, var work, session, key_bytes);
+            if replacement.len() > 0 {
+                let replacement_uri = replacement.as_bytes();
+                try refresh_snapshot(io, var storage, var session, replacement_uri);
+            }
+        }
+    }
+    return;
+}
