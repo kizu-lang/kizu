@@ -1,3 +1,4 @@
+import std::array;
 import std::mem;
 
 extern "c" struct MtlSize {
@@ -51,22 +52,11 @@ pub fn closed_metal() -> Metal {
     };
 }
 
-pub fn open_metal() -> std::gpu::Error!Metal {
-    var metal = Metal {
-        objc: load(c"/usr/lib/libobjc.A.dylib"),
-        foundation: load(c"/System/Library/Frameworks/Foundation.framework/Foundation"),
-        framework: load(c"/System/Library/Frameworks/Metal.framework/Metal"),
-        msg_send: 0,
-        sel_register: 0,
-        get_class: 0,
-        pool_push: 0,
-        pool_pop: 0,
-        device: 0,
-        queue: 0,
-        status: 0,
-        status_contents: 0,
-        max_buffer_bytes: 0,
-    };
+fn load_metal() -> std::gpu::Error!Metal {
+    var metal = closed_metal();
+    metal.objc = load(c"/usr/lib/libobjc.A.dylib");
+    metal.foundation = load(c"/System/Library/Frameworks/Foundation.framework/Foundation");
+    metal.framework = load(c"/System/Library/Frameworks/Metal.framework/Metal");
     if metal.objc == 0 or metal.foundation == 0 or metal.framework == 0 {
         metal.unload_all();
         return std::gpu::Error::NoDevice;
@@ -76,15 +66,94 @@ pub fn open_metal() -> std::gpu::Error!Metal {
     metal.get_class = symbol(metal.objc, c"objc_getClass");
     metal.pool_push = symbol(metal.objc, c"objc_autoreleasePoolPush");
     metal.pool_pop = symbol(metal.objc, c"objc_autoreleasePoolPop");
-    let create_device = symbol(metal.framework, c"MTLCreateSystemDefaultDevice");
     if metal.msg_send == 0 or metal.sel_register == 0 or metal.get_class == 0 or
-        metal.pool_push == 0 or metal.pool_pop == 0 or create_device == 0 {
+        metal.pool_push == 0 or metal.pool_pop == 0 {
         metal.unload_all();
         return std::gpu::Error::NoDevice;
     }
+    return metal;
+}
+
+fn (self: Metal) rank(device: usize) -> i64 {
+    if self.send0_flag(device, c"isRemovable") {
+        return rank_discrete;
+    }
+    if self.send0_flag(device, c"hasUnifiedMemory") or self.send0_flag(device, c"isLowPower") {
+        return rank_integrated;
+    }
+    return rank_discrete;
+}
+
+fn (self: Metal) candidates() -> Candidates {
+    var found = no_candidates();
+    let copy_all = symbol(self.framework, c"MTLCopyAllDevices");
+    if copy_all != 0 {
+        let copy = unsafe cast<extern "c" fn() -> usize>(function(copy_all));
+        let devices = unsafe copy();
+        if devices != 0 {
+            let count = cast<i64>(self.send0(devices, c"count"));
+            for 0..count |index| {
+                let device = self.send1(devices, c"objectAtIndex:", cast<usize>(index));
+                if device != 0 and found.add(device, self.rank(device)) {
+                    let _ = self.send0(device, c"retain");
+                }
+            }
+            self.release(devices);
+        }
+    }
+    if found.count == 0 {
+        let create_default = symbol(self.framework, c"MTLCreateSystemDefaultDevice");
+        if create_default != 0 {
+            let create = unsafe cast<extern "c" fn() -> usize>(function(create_default));
+            let device = unsafe create();
+            if device != 0 {
+                let _ = found.add(device, self.rank(device));
+            }
+        }
+    }
+    return found;
+}
+
+fn (self: Metal) release_candidates(found: Candidates, kept: usize) -> void {
+    for 0..found.count |slot| {
+        if found.handles[slot] != kept {
+            self.release(found.handles[slot]);
+        }
+    }
+    return;
+}
+
+pub fn list_metal(var r: mem::Region, var out: array::Array<std::gpu::DeviceInfo>) -> void {
+    if load_metal() |metal| {
+        let pool = metal.pool();
+        let found = metal.candidates();
+        var index: i64 = 0;
+        while found.ranked(index) |slot| {
+            let device = found.handles[slot];
+            let text = metal.send0(metal.send0(device, c"name"), c"UTF8String");
+            let info = std::gpu::DeviceInfo {
+                index: index,
+                kind: device_kind(found.ranks[slot]),
+                name: c_string(var r, text, 256),
+            };
+            out.push(var r, move info);
+            index = index + 1;
+        }
+        metal.release_candidates(found, 0);
+        metal.drain(pool);
+        metal.unload_all();
+    } else |_| {}
+    return;
+}
+
+pub fn open_metal(index: i64) -> std::gpu::Error!Metal {
+    var metal = try load_metal();
     let pool = metal.pool();
-    let create = unsafe cast<extern "c" fn() -> usize>(function(create_device));
-    metal.device = unsafe create();
+    let found = metal.candidates();
+    if found.ranked(index) |slot| {
+        metal.device = found.handles[slot];
+    }
+    metal.release_candidates(found, metal.device);
     if metal.device == 0 {
         metal.drain(pool);
         metal.unload_all();
@@ -156,6 +225,11 @@ fn (self: Metal) class(name: ptr<const u8>) -> usize {
 fn (self: Metal) send0(object: usize, name: ptr<const u8>) -> usize {
     let send = unsafe cast<extern "c" fn(usize, usize) -> usize>(function(self.msg_send));
     return unsafe send(object, self.selector(name));
+}
+
+fn (self: Metal) send0_flag(object: usize, name: ptr<const u8>) -> bool {
+    let send = unsafe cast<extern "c" fn(usize, usize) -> u8>(function(self.msg_send));
+    return unsafe send(object, self.selector(name)) != 0;
 }
 
 fn (self: Metal) send0_void(object: usize, name: ptr<const u8>) -> void {
@@ -292,8 +366,8 @@ pub fn (self: Metal) begin() -> std::gpu::Error!Commands {
     return Commands { buffer: buffer, encoder: encoder };
 }
 
-fn (self: Metal) set_buffer(commands: Commands, buffer: usize, index: i64) -> void {
-    self.send3_void(commands.encoder, c"setBuffer:offset:atIndex:", buffer, 0, cast<usize>(index));
+fn (self: Metal) set_buffer(commands: Commands, buffer: usize, offset: i64, index: i64) -> void {
+    self.send3_void(commands.encoder, c"setBuffer:offset:atIndex:", buffer, cast<usize>(offset), cast<usize>(index));
     return;
 }
 
@@ -322,7 +396,7 @@ pub fn (self: Metal) record(
     for 0..arguments.count |slot| {
         let kind = arguments.kinds[slot];
         if is_view(kind) {
-            self.set_buffer(commands, arguments.objects[slot], slot);
+            self.set_buffer(commands, arguments.objects[slot], arguments.offsets[slot], slot);
         } else {
             var bytes = [8]u8{};
             for 0..8 |byte| {
@@ -346,7 +420,7 @@ pub fn (self: Metal) record(
         let view = lengths.as_bytes();
         self.set_bytes(commands, view[0..length_bytes], arguments.count);
     }
-    self.set_buffer(commands, self.status, arguments.count + 1);
+    self.set_buffer(commands, self.status, 0, arguments.count + 1);
     let groups = MtlSize { width: cast<usize>(groups_x), height: cast<usize>(groups_y), depth: cast<usize>(groups_z) };
     let threads = MtlSize { width: cast<usize>(threads_x), height: cast<usize>(threads_y), depth: cast<usize>(threads_z) };
     self.send_sizes_void(commands.encoder, c"dispatchThreadgroups:threadsPerThreadgroup:", groups, threads);
