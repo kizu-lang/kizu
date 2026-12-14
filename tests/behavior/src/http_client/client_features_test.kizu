@@ -1,0 +1,536 @@
+import std::array;
+import std::compress;
+import std::fmt;
+import std::http;
+import std::io;
+import std::mem;
+import std::net;
+import std::string;
+import std::testing;
+import std::thread;
+import std::time;
+
+struct Received {
+    request: http::Request,
+    body: string::String,
+}
+
+fn (move self: Received) deinit(allocator: Allocator) -> void {
+    self.request.deinit(allocator);
+    self.body.deinit(allocator);
+    return;
+}
+
+fn (self: Received) target_is(target: []u8) -> bool {
+    let bytes = self.request.target.as_bytes();
+    return mem::equal_bytes(bytes, target);
+}
+
+fn (self: Received) asks(method: []u8, target: []u8) -> bool {
+    let bytes = self.request.method.as_bytes();
+    return mem::equal_bytes(bytes, method) and self.target_is(target);
+}
+
+fn (self: Received) body_is(body: []u8) -> bool {
+    let bytes = self.body.as_bytes();
+    return mem::equal_bytes(bytes, body);
+}
+
+fn (self: Received) header_is(name: []u8, value: []u8) -> bool {
+    if self.request.headers.find(name) |field| {
+        return mem::equal_bytes(field.value.as_bytes(), value);
+    }
+    return false;
+}
+
+fn parse_served_head(allocator: Allocator, buffer: string::String, head_length: i64) -> http::Failure!http::Request {
+    let raw = buffer.as_bytes();
+    return http::parse_request_head(allocator, raw[0..head_length], http::default_limits());
+}
+
+fn read_request(handle: Io, allocator: Allocator, var stream: net::TcpStream, var buffer: string::String) -> http::Failure!Received {
+    let head_length = try http::read_head(handle, allocator, var stream, var buffer, http::default_limits());
+    var request = try parse_served_head(allocator, buffer, head_length);
+    errdefer request.deinit(allocator);
+    var declared = 0;
+    if request.headers.find("Content-Length") |field| {
+        let digits = field.value.as_bytes();
+        declared = io::parse_i64(digits) orelse 0;
+    }
+    while buffer.len() < head_length + declared {
+        let got = try stream.read_into(handle, allocator, var buffer, 4096);
+        if got == 0 {
+            return http::Error::Incomplete;
+        }
+    }
+    var body = string::new_alloc(allocator);
+    errdefer body.deinit(allocator);
+    var rest = string::new_alloc(allocator);
+    defer rest.deinit(allocator);
+    {
+        let raw = buffer.as_bytes();
+        try body.append_bytes_alloc(allocator, raw[head_length..head_length + declared]);
+        try rest.append_bytes_alloc(allocator, raw[head_length + declared..mem::len(raw)]);
+    }
+    buffer.clear();
+    {
+        let left = rest.as_bytes();
+        try buffer.append_bytes_alloc(allocator, left);
+    }
+    return Received { request: move request, body: move body };
+}
+
+fn reply(handle: Io, allocator: Allocator, var stream: net::TcpStream, status: []u8, extra: []u8, body: []u8) -> http::Failure!void {
+    var out = string::new_alloc(allocator);
+    defer out.deinit(allocator);
+    try out.append_bytes_alloc(allocator, "HTTP/1.1 ");
+    try out.append_bytes_alloc(allocator, status);
+    try out.append_bytes_alloc(allocator, "\r\n");
+    try out.append_bytes_alloc(allocator, extra);
+    try out.append_bytes_alloc(allocator, "Content-Length: ");
+    try fmt::append_i64_alloc(allocator, var out, mem::len(body));
+    try out.append_bytes_alloc(allocator, "\r\n\r\n");
+    try out.append_bytes_alloc(allocator, body);
+    try stream.write_all(handle, out.as_bytes());
+    return;
+}
+
+fn address_of(allocator: Allocator, port: i64, path: []u8) -> mem::Error!string::String {
+    var out = string::new_alloc(allocator);
+    errdefer out.deinit(allocator);
+    try out.append_bytes_alloc(allocator, "http://127.0.0.1:");
+    try fmt::append_i64_alloc(allocator, var out, port);
+    try out.append_bytes_alloc(allocator, path);
+    return move out;
+}
+
+test "two HTTP/1.1 requests reuse one accepted connection and neither asks to close it" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    defer listener.deinit();
+    let port = try listener.local_port();
+    var address = string::new_alloc(allocator);
+    defer address.deinit(allocator);
+    try address.append_bytes_alloc(allocator, "127.0.0.1:");
+    try fmt::append_i64_alloc(allocator, var address, port);
+    var client = try http::connect(handle, allocator, address.as_bytes(), http::default_limits());
+    defer client.deinit(allocator);
+    let first_text = try address_of(allocator, port, "/first");
+    defer first_text.deinit(allocator);
+    var first_url = try http::parse_url(allocator, first_text.as_bytes());
+    defer first_url.deinit(allocator);
+    let second_text = try address_of(allocator, port, "/second");
+    defer second_text.deinit(allocator);
+    var second_url = try http::parse_url(allocator, second_text.as_bytes());
+    defer second_url.deinit(allocator);
+
+    try client.send(handle, allocator, "GET", first_url, "", "", 30000);
+    var served = try listener.accept(handle);
+    defer served.deinit();
+    var buffer = string::new_alloc(allocator);
+    defer buffer.deinit(allocator);
+    let first = try read_request(handle, allocator, var served, var buffer);
+    defer first.deinit(allocator);
+    testing::expect(first.target_is("/first"));
+    testing::expect(!first.request.headers.has("Connection"));
+    try reply(handle, allocator, var served, "200 OK", "", "one");
+    var one = try client.receive(handle, allocator, "GET", http::default_limits());
+    defer one.deinit(allocator);
+    try client.read_body(handle, allocator, var one, 1024);
+    testing::expect_equal<[]u8>("one", one.body.as_bytes());
+    testing::expect(client.finished());
+
+    try client.send(handle, allocator, "POST", second_url, "text/plain", "again", 30000);
+    let second = try read_request(handle, allocator, var served, var buffer);
+    defer second.deinit(allocator);
+    testing::expect(second.target_is("/second"));
+    testing::expect(second.body_is("again"));
+    testing::expect(!second.request.headers.has("Connection"));
+    try reply(handle, allocator, var served, "200 OK", "", "two");
+    var two = try client.receive(handle, allocator, "POST", http::default_limits());
+    defer two.deinit(allocator);
+    try client.read_body(handle, allocator, var two, 1024);
+    testing::expect_equal<[]u8>("two", two.body.as_bytes());
+
+    listener.set_accept_deadline(time::after(handle, time::millis(50)));
+    if listener.accept(handle) |extra| {
+        extra.deinit();
+        testing::fail("the second request opened another connection");
+    } else |err| {
+        testing::expect(err == net::Error::TimedOut);
+    }
+}
+
+resource struct Origins {
+    first: net::TcpListener,
+    second: net::TcpListener,
+    second_port: i64,
+}
+
+fn (move self: Origins) deinit() -> void {
+    self.first.deinit();
+    self.second.deinit();
+    return;
+}
+
+fn expect_seen(condition: bool, var problems: string::String, allocator: Allocator, what: []u8) -> void {
+    if !condition {
+        problems.append_bytes_alloc(allocator, what) catch return;
+        problems.append_byte_alloc(allocator, ' ') catch return;
+    }
+    return;
+}
+
+fn serve_redirects(move origins: Origins) -> i64 {
+    var state = move origins;
+    defer state.deinit();
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    state.first.set_accept_deadline(time::after(handle, time::seconds(10)));
+    state.second.set_accept_deadline(time::after(handle, time::seconds(10)));
+    var problems = string::new_alloc(allocator);
+    defer problems.deinit(allocator);
+    var count = 0;
+    var cross = string::new_alloc(allocator);
+    defer cross.deinit(allocator);
+    cross.append_bytes_alloc(allocator, "Location: http://127.0.0.1:") catch return count;
+    fmt::append_i64_alloc(allocator, var cross, state.second_port) catch return count;
+    cross.append_bytes_alloc(allocator, "/cross?from=first\r\n") catch return count;
+    for 0..3 |step| {
+        var stream = state.first.accept(handle) catch return count;
+        defer stream.deinit();
+        var buffer = string::new_alloc(allocator);
+        defer buffer.deinit(allocator);
+        let seen = read_request(handle, allocator, var stream, var buffer) catch return count;
+        defer seen.deinit(allocator);
+        count = count + 1;
+        expect_seen(seen.header_is("Authorization", "Bearer secret"), var problems, allocator, "auth-dropped-same-origin");
+        expect_seen(seen.header_is("Cookie", "session=1"), var problems, allocator, "cookie-dropped-same-origin");
+        if step == 0 {
+            expect_seen(seen.asks("POST", "/start"), var problems, allocator, "start");
+            expect_seen(seen.body_is("payload"), var problems, allocator, "start-body");
+            reply(handle, allocator, var stream, "307 Temporary Redirect", "Location: /keep\r\n", "") catch return count;
+        } else if step == 1 {
+            expect_seen(seen.asks("POST", "/keep"), var problems, allocator, "307-method");
+            expect_seen(seen.body_is("payload"), var problems, allocator, "307-body");
+            expect_seen(seen.header_is("Content-Type", "text/plain"), var problems, allocator, "307-type");
+            reply(handle, allocator, var stream, "303 See Other", "Location: see-other\r\n", "") catch return count;
+        } else {
+            expect_seen(seen.asks("GET", "/see-other"), var problems, allocator, "303-method");
+            expect_seen(seen.body.len() == 0 and !seen.request.headers.has("Content-Type"), var problems, allocator, "303-body");
+            reply(handle, allocator, var stream, "302 Found", cross.as_bytes(), "") catch return count;
+        }
+    }
+    var stream = state.second.accept(handle) catch return count;
+    defer stream.deinit();
+    var buffer = string::new_alloc(allocator);
+    defer buffer.deinit(allocator);
+    let seen = read_request(handle, allocator, var stream, var buffer) catch return count;
+    defer seen.deinit(allocator);
+    count = count + 1;
+    expect_seen(seen.asks("GET", "/cross?from=first"), var problems, allocator, "cross");
+    expect_seen(!seen.request.headers.has("Authorization"), var problems, allocator, "auth-kept-cross-origin");
+    expect_seen(!seen.request.headers.has("Cookie"), var problems, allocator, "cookie-kept-cross-origin");
+    expect_seen(seen.header_is("X-Request", "kept"), var problems, allocator, "plain-field-dropped");
+    if problems.len() == 0 {
+        reply(handle, allocator, var stream, "200 OK", "", "arrived") catch return count;
+    } else {
+        reply(handle, allocator, var stream, "500 Internal Server Error", "", problems.as_bytes()) catch return count;
+    }
+    return count;
+}
+
+fn fetch_redirected(handle: Io, allocator: Allocator, port: i64) -> http::h3::IoFailure!http::ClientResponse {
+    let url = try address_of(allocator, port, "/start");
+    defer url.deinit(allocator);
+    var headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    try headers.add(allocator, "Authorization", "Bearer secret");
+    try headers.add(allocator, "Cookie", "session=1");
+    try headers.add(allocator, "Content-Type", "text/plain");
+    try headers.add(allocator, "X-Request", "kept");
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    let target = url.as_bytes();
+    return http::fetch_with_options(handle, allocator, "POST", target, headers, "payload", roots, http::default_fetch_options(), 4096);
+}
+
+test "redirects keep credentials within an origin and drop them across origins" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var first = try net::tcp_listen(handle, "127.0.0.1:0");
+    errdefer first.deinit();
+    let first_port = try first.local_port();
+    var second = try net::tcp_listen(handle, "127.0.0.1:0");
+    errdefer second.deinit();
+    let second_port = try second.local_port();
+    let origins = Origins { first: move first, second: move second, second_port: second_port };
+    let outcome = thread::spawn<Origins, i64>(handle, allocator, serve_redirects, move origins);
+    match outcome {
+        Started(worker) => {
+            if fetch_redirected(handle, allocator, first_port) |response| {
+                defer response.deinit(allocator);
+                let body = response.body.as_bytes();
+                testing::expect_equal<[]u8>("arrived", body);
+                testing::expect_equal<i64>(200, response.status);
+            } else |_| {
+                testing::fail("the redirected fetch failed");
+            }
+            testing::expect_equal<i64>(4, worker.join(allocator));
+        },
+        Failed(failure) => {
+            let unstarted = failure.take_state();
+            unstarted.deinit();
+            testing::fail("could not start the redirecting server");
+        },
+    }
+}
+
+resource struct LoopServer {
+    listener: net::TcpListener,
+    requests: i64,
+}
+
+fn (move self: LoopServer) deinit() -> void {
+    self.listener.deinit();
+    return;
+}
+
+fn serve_loop(move server: LoopServer) -> i64 {
+    var state = move server;
+    defer state.deinit();
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    state.listener.set_accept_deadline(time::after(handle, time::seconds(10)));
+    var count = 0;
+    while count < state.requests {
+        var stream = state.listener.accept(handle) catch return count;
+        defer stream.deinit();
+        var buffer = string::new_alloc(allocator);
+        defer buffer.deinit(allocator);
+        let seen = read_request(handle, allocator, var stream, var buffer) catch return count;
+        seen.deinit(allocator);
+        count = count + 1;
+        reply(handle, allocator, var stream, "302 Found", "Location: /again\r\n", "") catch return count;
+    }
+    return count;
+}
+
+fn fetch_loop(handle: Io, allocator: Allocator, port: i64, max_redirects: i64) -> http::h3::IoFailure!http::ClientResponse {
+    let url = try address_of(allocator, port, "/loop");
+    defer url.deinit(allocator);
+    var headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    var options = http::default_fetch_options();
+    options.max_redirects = max_redirects;
+    let target = url.as_bytes();
+    return http::fetch_with_options(handle, allocator, "GET", target, headers, "", roots, options, 4096);
+}
+
+fn fetch_exchange(handle: Io, allocator: Allocator, port: i64) -> http::Failure!http::ClientResponse {
+    let url = try address_of(allocator, port, "/loop");
+    defer url.deinit(allocator);
+    var headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    let target = url.as_bytes();
+    return http::fetch_with(handle, allocator, "GET", target, headers, "", roots, http::default_limits(), 4096);
+}
+
+test "a redirect loop stops at max_redirects, and zero or fetch_with returns the redirect itself" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    for 0..3 |round| {
+        var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+        errdefer listener.deinit();
+        let port = try listener.local_port();
+        let requests = if round == 0 { 4 } else { 1 };
+        let server = LoopServer { listener: move listener, requests: requests };
+        let outcome = thread::spawn<LoopServer, i64>(handle, allocator, serve_loop, move server);
+        match outcome {
+            Started(worker) => {
+                if round == 0 {
+                    if fetch_loop(handle, allocator, port, 3) |response| {
+                        response.deinit(allocator);
+                        testing::fail("a redirect loop ended in an answer");
+                    } else |err| {
+                        testing::expect(err == http::Error::TooManyRedirects);
+                    }
+                    testing::expect_equal<i64>(4, worker.join(allocator));
+                } else if round == 1 {
+                    if fetch_loop(handle, allocator, port, 0) |response| {
+                        defer response.deinit(allocator);
+                        testing::expect_equal<i64>(302, response.status);
+                        testing::expect(response.headers.has("Location"));
+                    } else |_| {
+                        testing::fail("max_redirects 0 did not return the redirect");
+                    }
+                    testing::expect_equal<i64>(1, worker.join(allocator));
+                } else {
+                    if fetch_exchange(handle, allocator, port) |response| {
+                        defer response.deinit(allocator);
+                        testing::expect_equal<i64>(302, response.status);
+                    } else |_| {
+                        testing::fail("fetch_with did not return the redirect");
+                    }
+                    testing::expect_equal<i64>(1, worker.join(allocator));
+                }
+            },
+            Failed(failure) => {
+                let unstarted = failure.take_state();
+                unstarted.deinit();
+                testing::fail("could not start the looping server");
+            },
+        }
+    }
+}
+
+fn plain_text(allocator: Allocator) -> mem::Error!string::String {
+    var plain = string::new_alloc(allocator);
+    errdefer plain.deinit(allocator);
+    for 0..40 |_| {
+        try plain.append_bytes_alloc(allocator, "a line that repeats, and compresses\n");
+    }
+    return move plain;
+}
+
+fn serve_codings(move listener: net::TcpListener) -> i64 {
+    var server = move listener;
+    defer server.deinit();
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    server.set_accept_deadline(time::after(handle, time::seconds(10)));
+    let plain = plain_text(allocator) catch return 0;
+    defer plain.deinit(allocator);
+    var count = 0;
+    for 0..4 |_| {
+        var stream = server.accept(handle) catch return count;
+        defer stream.deinit();
+        var buffer = string::new_alloc(allocator);
+        defer buffer.deinit(allocator);
+        let seen = read_request(handle, allocator, var stream, var buffer) catch return count;
+        defer seen.deinit(allocator);
+        count = count + 1;
+        let asked = seen.header_is("Accept-Encoding", "gzip, zstd");
+        if seen.target_is("/raw") {
+            if seen.request.headers.has("Accept-Encoding") {
+                reply(handle, allocator, var stream, "400 Bad Request", "", "asked for a coding") catch return count;
+                continue;
+            }
+        } else if !asked {
+            reply(handle, allocator, var stream, "400 Bad Request", "", "no Accept-Encoding: gzip, zstd") catch return count;
+            continue;
+        }
+        var packed = string::new_alloc(allocator);
+        defer packed.deinit(allocator);
+        var coding = "gzip";
+        if seen.target_is("/zstd") {
+            coding = "zstd";
+            compress::zstd_compress_into(allocator, plain.as_bytes(), var packed) catch return count;
+        } else if seen.target_is("/bomb") {
+            var zeros = string::new_alloc(allocator);
+            defer zeros.deinit(allocator);
+            for 0..1048576 |_| {
+                zeros.append_byte_alloc(allocator, 0) catch return count;
+            }
+            compress::gzip_into(allocator, zeros.as_bytes(), var packed) catch return count;
+        } else {
+            compress::gzip_into(allocator, plain.as_bytes(), var packed) catch return count;
+        }
+        var extra = string::new_alloc(allocator);
+        defer extra.deinit(allocator);
+        extra.append_bytes_alloc(allocator, "Content-Encoding: ") catch return count;
+        extra.append_bytes_alloc(allocator, coding) catch return count;
+        extra.append_bytes_alloc(allocator, "\r\n") catch return count;
+        reply(handle, allocator, var stream, "200 OK", extra.as_bytes(), packed.as_bytes()) catch return count;
+    }
+    return count;
+}
+
+fn get_plain(handle: Io, allocator: Allocator, port: i64, path: []u8, plain: []u8) -> http::Failure!void {
+    let url = try address_of(allocator, port, path);
+    defer url.deinit(allocator);
+    let target = url.as_bytes();
+    var response = try http::get(handle, allocator, target, 65536);
+    defer response.deinit(allocator);
+    testing::expect_equal<i64>(200, response.status);
+    let body = response.body.as_bytes();
+    testing::expect_equal<[]u8>(plain, body);
+    testing::expect(!response.headers.has("Content-Encoding"));
+    return;
+}
+
+fn get_bomb(handle: Io, allocator: Allocator, port: i64) -> http::Failure!void {
+    let url = try address_of(allocator, port, "/bomb");
+    defer url.deinit(allocator);
+    let target = url.as_bytes();
+    if http::get(handle, allocator, target, 65536) |response| {
+        response.deinit(allocator);
+        testing::fail("a megabyte of zeros was unpacked under a 64 KiB ceiling");
+    } else |err| {
+        testing::expect(err == http::Error::BodyTooLarge);
+    }
+    return;
+}
+
+fn get_raw(handle: Io, allocator: Allocator, port: i64, plain: []u8) -> http::h3::IoFailure!void {
+    let url = try address_of(allocator, port, "/raw");
+    defer url.deinit(allocator);
+    var headers = http::headers_new(allocator);
+    defer headers.deinit(allocator);
+    var roots = array::new_alloc<string::String>(allocator);
+    defer roots.deinit(allocator);
+    var options = http::default_fetch_options();
+    options.decompress = false;
+    let target = url.as_bytes();
+    var response = try http::fetch_with_options(handle, allocator, "GET", target, headers, "", roots, options, 65536);
+    defer response.deinit(allocator);
+    testing::expect_equal<i64>(200, response.status);
+    testing::expect(response.headers.has("Content-Encoding"));
+    let body = response.body.as_bytes();
+    if compress::gunzip_alloc(allocator, body, mem::Limit::Bytes(65536)) |unpacked| {
+        defer unpacked.deinit(allocator);
+        let bytes = unpacked.as_bytes();
+        testing::expect_equal<[]u8>(plain, bytes);
+    } else |_| {
+        testing::fail("the raw body was not the gzip the server sent");
+    }
+    return;
+}
+
+fn fetch_codings(handle: Io, allocator: Allocator, port: i64) -> http::h3::IoFailure!void {
+    let plain = try plain_text(allocator);
+    defer plain.deinit(allocator);
+    let expected = plain.as_bytes();
+    try get_plain(handle, allocator, port, "/gzip", expected);
+    try get_plain(handle, allocator, port, "/zstd", expected);
+    try get_bomb(handle, allocator, port);
+    try get_raw(handle, allocator, port, expected);
+    return;
+}
+
+test "gzip and zstd answers arrive plain, a bomb is BodyTooLarge, and decompress false keeps the bytes" {
+    let handle = io::blocking();
+    let allocator = mem::page_allocator();
+    var listener = try net::tcp_listen(handle, "127.0.0.1:0");
+    errdefer listener.deinit();
+    let port = try listener.local_port();
+    let outcome = thread::spawn<net::TcpListener, i64>(handle, allocator, serve_codings, move listener);
+    match outcome {
+        Started(worker) => {
+            if fetch_codings(handle, allocator, port) {} else |_| {
+                testing::fail("a coded fetch failed");
+            }
+            testing::expect_equal<i64>(4, worker.join(allocator));
+        },
+        Failed(failure) => {
+            let unstarted = failure.take_state();
+            unstarted.deinit();
+            testing::fail("could not start the coding server");
+        },
+    }
+}
