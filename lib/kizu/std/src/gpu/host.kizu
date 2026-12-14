@@ -1,0 +1,493 @@
+import std::array;
+import std::mem;
+import std::string;
+
+/// Errors reported by host-side GPU compute operations.
+pub error Error {
+    NoDevice,
+    UnsupportedTarget,
+    MissingFeature,
+    InvalidModule,
+    KernelNotFound,
+    SignatureMismatch,
+    InvalidWorkgroupSize,
+    InvalidGridSize,
+    AliasedMutableBuffer,
+    LengthMismatch,
+    BufferTooLarge,
+    TooManyArguments,
+    EncoderActive,
+    OutOfMemory,
+    OutOfDeviceMemory,
+    KernelPanicked,
+    DeviceLost,
+    DriverError,
+}
+
+/// Three-dimensional compute dispatch or workgroup extent. Each axis must be >= 1.
+pub struct Grid {
+    pub x: i64,
+    pub y: i64,
+    pub z: i64,
+}
+
+/// Constructs a 1D grid `(x, 1, 1)`.
+pub fn grid_1d(x: i64) -> Grid {
+    return Grid { x: x, y: 1, z: 1 };
+}
+
+/// Constructs a 2D grid `(x, y, 1)`.
+pub fn grid_2d(x: i64, y: i64) -> Grid {
+    return Grid { x: x, y: y, z: 1 };
+}
+
+/// Constructs a 3D grid `(x, y, z)`.
+pub fn grid_3d(x: i64, y: i64, z: i64) -> Grid {
+    return Grid { x: x, y: y, z: z };
+}
+
+/// Computes `ceil(total_threads / group_size)` as a 1D workgroup count grid.
+/// A non-positive input yields a zero-width grid, which `dispatch` rejects.
+pub fn groups_1d(total_threads: i64, group_size: i64) -> Grid {
+    if total_threads <= 0 or group_size <= 0 {
+        return Grid { x: 0, y: 1, z: 1 };
+    }
+    return Grid { x: (total_threads - 1) / group_size + 1, y: 1, z: 1 };
+}
+
+/// An open GPU compute device and queue. Consume with `deinit(allocator)`.
+/// Native handles closed while a `CommandEncoder` is open are retired here and
+/// released once that encoder is submitted or cancelled; a handle the retired
+/// list has no memory to record stays alive instead of being released early.
+pub resource struct Device {
+    metal: std::gpu::internal::Metal,
+    allocator: Allocator,
+    retired: array::Array<usize>,
+    encoder_open: bool,
+}
+
+/// A loaded kernel module and its `kizu-gpu-v1` signature table. Consume with `close(var device)`.
+pub resource struct Library {
+    handle: usize,
+    table: string::String,
+}
+
+/// A compiled compute pipeline for one `export "gpu" fn`. Consume with `close(var device)`.
+pub resource struct Pipeline {
+    handle: usize,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64,
+    param_count: i64,
+    params: [32]u8,
+}
+
+/// A typed device memory buffer of `T`. Consume with `close(var device)`.
+pub resource struct Buffer<T> {
+    handle: usize,
+    contents: usize,
+    length: i64,
+}
+
+/// A batch of compute dispatches submitted in one queue round-trip.
+/// Consume with `submit_and_wait(var device, io)` or `cancel(var device)`.
+pub resource struct CommandEncoder {
+    metal: std::gpu::internal::Metal,
+    commands: std::gpu::internal::Commands,
+    bound: bool,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64,
+    param_count: i64,
+    params: [32]u8,
+    cursor: i64,
+    views: i64,
+    handles: [32]usize,
+    mutable: [32]u8,
+    lengths: [256]u8,
+    dispatches: i64,
+}
+
+/// Opens the default GPU compute device. macOS opens the system Metal device;
+/// other native targets report `Error::NoDevice` until their backend lands.
+/// `Io` authorizes OS driver access; `allocator` backs host-side tables.
+pub fn open(_io: Io, allocator: Allocator) -> Error!Device {
+    comptime if std::target::is_darwin() {
+        let metal = try std::gpu::internal::open_metal();
+        return Device {
+            metal: metal,
+            allocator: allocator,
+            retired: array::new_alloc<usize>(allocator),
+            encoder_open: false,
+        };
+    }
+    return Error::NoDevice;
+}
+
+/// Releases the device, every handle retired while an encoder was open, and its host-side tables.
+pub fn (move self: Device) deinit(allocator: Allocator) -> void {
+    self.release_retired();
+    self.metal.close();
+    self.retired.deinit(allocator);
+    return;
+}
+
+fn (var self: Device) release_retired() -> void {
+    while self.retired.pop() |handle| {
+        self.metal.release(handle);
+    }
+    return;
+}
+
+fn (var self: Device) retire(handle: usize) -> void {
+    if !self.encoder_open {
+        self.metal.release(handle);
+        return;
+    }
+    if self.retired.push_alloc(self.allocator, handle) {} else |_| {}
+    return;
+}
+
+/// Loads a kernel module emitted by `kizu build --target metal|spirv`. The module
+/// must carry its `kizu-gpu-v1` signature table, or the call fails with
+/// `Error::InvalidModule`; a SPIR-V module on a Metal device is
+/// `Error::UnsupportedTarget`. `r` holds scratch memory while the table is read.
+pub fn (self: Device) create_library(
+    _io: Io,
+    var r: mem::Region,
+    module_bytes: []u8
+) -> Error!Library {
+    let scratch = std::gpu::internal::read_table(var r, module_bytes) orelse return Error::InvalidModule;
+    if std::gpu::internal::is_spirv(module_bytes) {
+        return Error::UnsupportedTarget;
+    }
+    var table = string::new_alloc(self.allocator);
+    if table.append_bytes_alloc(self.allocator, scratch.as_bytes()) {} else |_| {
+        table.deinit(self.allocator);
+        return Error::OutOfMemory;
+    }
+    if self.metal.new_library(module_bytes) |handle| {
+        return Library { handle: handle, table: move table };
+    } else |failed| {
+        table.deinit(self.allocator);
+        return failed;
+    }
+}
+
+/// Releases the loaded kernel module.
+pub fn (move self: Library) close(var device: Device) -> void {
+    device.retire(self.handle);
+    self.table.deinit(device.allocator);
+    return;
+}
+
+/// Creates a compute pipeline using the kernel's `@workgroup_size`, or `(64, 1, 1)` when it has none.
+pub fn (self: Device) create_pipeline(
+    _io: Io,
+    var _r: mem::Region,
+    library: Library,
+    entry_name: []u8
+) -> Error!Pipeline {
+    let entry = std::gpu::internal::find_entry(library.table.as_bytes(), entry_name) orelse return Error::KernelNotFound;
+    return self.build_pipeline(library, entry_name, entry, entry.workgroup_x, entry.workgroup_y, entry.workgroup_z);
+}
+
+/// Creates a 1D compute pipeline with `workgroup_x` threads per workgroup for a
+/// kernel declared without `@workgroup_size`. A kernel with a fixed size is
+/// `Error::InvalidWorkgroupSize`.
+pub fn (self: Device) create_pipeline_1d(
+    _io: Io,
+    var _r: mem::Region,
+    library: Library,
+    entry_name: []u8,
+    workgroup_x: i64
+) -> Error!Pipeline {
+    let entry = std::gpu::internal::find_entry(library.table.as_bytes(), entry_name) orelse return Error::KernelNotFound;
+    if entry.fixed or workgroup_x < 1 {
+        return Error::InvalidWorkgroupSize;
+    }
+    return self.build_pipeline(library, entry_name, entry, workgroup_x, 1, 1);
+}
+
+fn (self: Device) build_pipeline(
+    library: Library,
+    entry_name: []u8,
+    entry: std::gpu::internal::Entry,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64
+) -> Error!Pipeline {
+    if entry.param_count + 2 > 31 {
+        return Error::TooManyArguments;
+    }
+    let handle = try self.metal.new_pipeline(library.handle, entry_name, wg_x * wg_y * wg_z);
+    return Pipeline {
+        handle: handle,
+        wg_x: wg_x,
+        wg_y: wg_y,
+        wg_z: wg_z,
+        param_count: entry.param_count,
+        params: entry.params,
+    };
+}
+
+/// Returns the pipeline's fixed workgroup size `(x, y, z)`.
+pub fn (self: Pipeline) workgroup_size() -> Grid {
+    return Grid { x: self.wg_x, y: self.wg_y, z: self.wg_z };
+}
+
+/// Releases the compute pipeline.
+pub fn (move self: Pipeline) close(var device: Device) -> void {
+    device.retire(self.handle);
+    return;
+}
+
+/// Allocates a device buffer holding `count` elements of `T` (`i8..i64`, `u8..u64`, `f32`).
+/// Other element types are rejected at compile time. A zero-length buffer is allowed.
+pub fn (var self: Device) create_buffer<T>(_io: Io, count: i64) -> Error!Buffer<T> {
+    let _ = element_code<T>();
+    if count < 0 {
+        return Error::LengthMismatch;
+    }
+    let size = cast<i64>(mem::size_of<T>());
+    if count > self.metal.buffer_limit() / size {
+        return Error::BufferTooLarge;
+    }
+    let handle = try self.metal.new_buffer(count * size);
+    return Buffer<T> { handle: handle, contents: self.metal.contents(handle), length: count };
+}
+
+/// Returns the number of `T` elements in the buffer.
+pub fn (self: Buffer<T>) count() -> i64 {
+    return self.length;
+}
+
+/// Copies `src` into `dst[dst_offset .. dst_offset + mem::count<T>(src)]`.
+pub fn (var self: Device) write_buffer<T>(
+    _io: Io,
+    var dst: Buffer<T>,
+    dst_offset: i64,
+    src: []T
+) -> Error!void {
+    let n = mem::count<T>(src);
+    if dst_offset < 0 or dst_offset > dst.length or n > dst.length - dst_offset {
+        return Error::LengthMismatch;
+    }
+    let size = cast<i64>(mem::size_of<T>());
+    let source = unsafe int_from_ptr<usize>(ptr_of(src));
+    std::gpu::internal::copy_bytes(dst.contents + cast<usize>(dst_offset * size), source, n * size);
+    return;
+}
+
+/// Copies `src[src_offset .. src_offset + mem::count<T>(dst)]` into `dst`.
+pub fn (var self: Device) read_buffer<T>(
+    _io: Io,
+    src: Buffer<T>,
+    src_offset: i64,
+    var dst: []T
+) -> Error!void {
+    let n = mem::count<T>(dst);
+    if src_offset < 0 or src_offset > src.length or n > src.length - src_offset {
+        return Error::LengthMismatch;
+    }
+    let size = cast<i64>(mem::size_of<T>());
+    let destination = unsafe int_from_ptr<usize>(mut_ptr_of(dst));
+    std::gpu::internal::copy_bytes(destination, src.contents + cast<usize>(src_offset * size), n * size);
+    return;
+}
+
+/// Releases the device buffer.
+pub fn (move self: Buffer<T>) close(var device: Device) -> void {
+    device.retire(self.handle);
+    return;
+}
+
+/// Begins recording a batch of compute dispatches. Only one encoder may be active per `Device`.
+pub fn (var self: Device) begin_commands(_io: Io) -> Error!CommandEncoder {
+    if self.encoder_open {
+        return Error::EncoderActive;
+    }
+    let commands = try self.metal.begin();
+    self.encoder_open = true;
+    return CommandEncoder {
+        metal: self.metal,
+        commands: commands,
+        bound: false,
+        wg_x: 0,
+        wg_y: 0,
+        wg_z: 0,
+        param_count: 0,
+        params: [32]u8{},
+        cursor: 0,
+        views: 0,
+        handles: [32]usize{},
+        mutable: [32]u8{},
+        lengths: [256]u8{},
+        dispatches: 0,
+    };
+}
+
+/// Selects the pipeline for the next dispatch and resets the argument cursor to parameter 0.
+pub fn (var self: CommandEncoder) bind_pipeline(pipeline: Pipeline) -> Error!void {
+    self.metal.set_pipeline(self.commands, pipeline.handle);
+    self.bound = true;
+    self.wg_x = pipeline.wg_x;
+    self.wg_y = pipeline.wg_y;
+    self.wg_z = pipeline.wg_z;
+    self.param_count = pipeline.param_count;
+    self.params = pipeline.params;
+    self.reset_arguments();
+    return;
+}
+
+fn (var self: CommandEncoder) reset_arguments() -> void {
+    self.cursor = 0;
+    self.views = 0;
+    return;
+}
+
+fn (self: CommandEncoder) expect_param(kind: u8) -> Error!void {
+    if !self.bound or self.cursor >= self.param_count or self.params[self.cursor] != kind {
+        return Error::SignatureMismatch;
+    }
+    return;
+}
+
+fn (self: CommandEncoder) aliases(handle: usize, writable: bool) -> bool {
+    for 0..self.cursor |slot| {
+        if self.handles[slot] == handle and (writable or self.mutable[slot] != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn (var self: CommandEncoder) bind_view(handle: usize, length: i64, writable: bool) -> void {
+    self.metal.set_buffer(self.commands, handle, self.cursor);
+    let at = self.views * 8;
+    for 0..8 |byte| {
+        self.lengths[at + byte] = cast<u8>((length >> (byte * 8)) & 255);
+    }
+    self.handles[self.cursor] = handle;
+    self.mutable[self.cursor] = 0;
+    if writable {
+        self.mutable[self.cursor] = 1;
+    }
+    self.views = self.views + 1;
+    self.cursor = self.cursor + 1;
+    return;
+}
+
+/// Binds a read-only slice parameter (`[]T`) at the current parameter slot.
+/// A buffer already bound as mutable in this dispatch is `Error::AliasedMutableBuffer`.
+pub fn (var self: CommandEncoder) arg_view<T>(buffer: Buffer<T>) -> Error!void {
+    try self.expect_param(std::gpu::internal::slice_kind(element_code<T>()));
+    if self.aliases(buffer.handle, false) {
+        return Error::AliasedMutableBuffer;
+    }
+    self.bind_view(buffer.handle, buffer.length, false);
+    return;
+}
+
+/// Binds a mutable slice parameter (`var []T`) at the current parameter slot.
+/// A buffer already bound in this dispatch is `Error::AliasedMutableBuffer`.
+pub fn (var self: CommandEncoder) arg_view_mut<T>(var buffer: Buffer<T>) -> Error!void {
+    try self.expect_param(std::gpu::internal::mut_slice_kind(element_code<T>()));
+    if self.aliases(buffer.handle, true) {
+        return Error::AliasedMutableBuffer;
+    }
+    self.bind_view(buffer.handle, buffer.length, true);
+    return;
+}
+
+/// Binds a scalar value parameter (`i8..i64`, `u8..u64`, `f32`) at the current parameter slot.
+pub fn (var self: CommandEncoder) arg_val<T>(value: T) -> Error!void {
+    try self.expect_param(std::gpu::internal::scalar_kind(element_code<T>()));
+    var word: u64 = 0;
+    comptime if T == type<f32> {
+        word = cast<u64>(std::float::bits_f32(value));
+    } else {
+        word = cast<u64>(value);
+    }
+    var bytes = [8]u8{};
+    for 0..8 |byte| {
+        bytes[byte] = cast<u8>((word >> cast<u64>(byte * 8)) & 255);
+    }
+    let view = bytes.as_bytes();
+    self.metal.set_bytes(self.commands, view[0..cast<i64>(mem::size_of<T>())], self.cursor);
+    self.handles[self.cursor] = 0;
+    self.mutable[self.cursor] = 0;
+    self.cursor = self.cursor + 1;
+    return;
+}
+
+/// Validates that all parameters of the bound pipeline were supplied, inserts a
+/// buffer memory barrier after any prior dispatch in this encoder, and records
+/// `groups` workgroups. The arguments must be bound again before the next dispatch.
+pub fn (var self: CommandEncoder) dispatch(groups: Grid) -> Error!void {
+    if !self.bound or self.cursor != self.param_count {
+        return Error::SignatureMismatch;
+    }
+    if groups.x < 1 or groups.y < 1 or groups.z < 1 or
+        groups.x > 4294967295 / self.wg_x or groups.y > 4294967295 / self.wg_y or
+        groups.z > 4294967295 / self.wg_z {
+        return Error::InvalidGridSize;
+    }
+    if self.dispatches > 0 {
+        self.metal.buffer_barrier(self.commands);
+    }
+    var length_bytes = self.views * 8;
+    if length_bytes == 0 {
+        length_bytes = 8;
+    }
+    {
+        let lengths = self.lengths.as_bytes();
+        self.metal.set_bytes(self.commands, lengths[0..length_bytes], self.param_count);
+    }
+    self.metal.set_buffer(self.commands, self.metal.status_buffer(), self.param_count + 1);
+    self.metal.dispatch(self.commands, groups.x, groups.y, groups.z, self.wg_x, self.wg_y, self.wg_z);
+    self.dispatches = self.dispatches + 1;
+    self.reset_arguments();
+    return;
+}
+
+/// Submits all recorded dispatches, waits for completion, and releases handles
+/// retired meanwhile. A kernel that failed a bounds check is `Error::KernelPanicked`.
+pub fn (move self: CommandEncoder) submit_and_wait(var device: Device, _io: Io) -> Error!void {
+    let finished = self.metal.finish(self.commands);
+    device.encoder_open = false;
+    device.release_retired();
+    return move finished;
+}
+
+/// Discards recorded commands without submitting and releases handles retired meanwhile.
+pub fn (move self: CommandEncoder) cancel(var device: Device) -> void {
+    self.metal.abandon(self.commands);
+    device.encoder_open = false;
+    device.release_retired();
+    return;
+}
+
+fn element_code<T>() -> u8 {
+    comptime if T == type<i8> {
+        return 1;
+    } else comptime if T == type<i16> {
+        return 2;
+    } else comptime if T == type<i32> {
+        return 3;
+    } else comptime if T == type<i64> {
+        return 4;
+    } else comptime if T == type<u8> {
+        return 5;
+    } else comptime if T == type<u16> {
+        return 6;
+    } else comptime if T == type<u32> {
+        return 7;
+    } else comptime if T == type<u64> {
+        return 8;
+    } else comptime if T == type<f32> {
+        return 9;
+    } else {
+        return std::meta::unsupported<T>();
+    }
+}
