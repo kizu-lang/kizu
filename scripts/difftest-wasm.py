@@ -23,6 +23,7 @@ WASI_UNSUPPORTED = {
     b"std::fs::File",
     b"std::fs::ReadDir",
     b"std::fs::FileMetadata",
+    b"std::fs::MappedFile",
     b"std::net",
     b"std::process::run",
     b"std::thread",
