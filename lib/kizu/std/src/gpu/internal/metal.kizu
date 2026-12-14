@@ -1,16 +1,11 @@
 import std::mem;
 
-extern "c" fn dlopen(path: ptr<const u8>, mode: i32) -> usize
-extern "c" fn dlsym(handle: usize, name: ptr<const u8>) -> usize
-extern "c" fn dlclose(handle: usize) -> i32
-extern "c" fn memcpy(destination: usize, source: usize, size: usize) -> usize
 extern "c" struct MtlSize {
     width: usize,
     height: usize,
     depth: usize,
 }
 
-const rtld_lazy_local: i32 = 5;
 const utf8_encoding: usize = 4;
 const storage_mode_shared: usize = 0;
 const barrier_scope_buffers: usize = 1;
@@ -38,40 +33,22 @@ pub struct Commands {
     pub encoder: usize,
 }
 
-fn load(path: ptr<const u8>) -> usize {
-    comptime if std::target::is_darwin() {
-        return unsafe dlopen(path, rtld_lazy_local);
-    }
-    return 0;
-}
-
-fn symbol(handle: usize, name: ptr<const u8>) -> usize {
-    comptime if std::target::is_darwin() {
-        return unsafe dlsym(handle, name);
-    }
-    return 0;
-}
-
-fn unload(handle: usize) -> void {
-    comptime if std::target::is_darwin() {
-        if handle != 0 {
-            let _ = unsafe dlclose(handle);
-        }
-    }
-    return;
-}
-
-pub fn copy_bytes(destination: usize, source: usize, size: i64) -> void {
-    comptime if std::target::is_darwin() {
-        if size > 0 {
-            let _ = unsafe memcpy(destination, source, cast<usize>(size));
-        }
-    }
-    return;
-}
-
-fn function(address: usize) -> ptr<u8> {
-    return unsafe ptr_from_int<ptr<u8>>(address);
+pub fn closed_metal() -> Metal {
+    return Metal {
+        objc: 0,
+        foundation: 0,
+        framework: 0,
+        msg_send: 0,
+        sel_register: 0,
+        get_class: 0,
+        pool_push: 0,
+        pool_pop: 0,
+        device: 0,
+        queue: 0,
+        status: 0,
+        status_contents: 0,
+        max_buffer_bytes: 0,
+    };
 }
 
 pub fn open_metal() -> std::gpu::Error!Metal {
@@ -155,10 +132,6 @@ pub fn (self: Metal) buffer_limit() -> i64 {
     return self.max_buffer_bytes;
 }
 
-pub fn (self: Metal) status_buffer() -> usize {
-    return self.status;
-}
-
 pub fn (self: Metal) pool() -> usize {
     let push = unsafe cast<extern "c" fn() -> usize>(function(self.pool_push));
     return unsafe push();
@@ -237,7 +210,7 @@ fn (self: Metal) new_string(bytes: []u8) -> usize {
     return self.send3(empty, c"initWithBytes:length:encoding:", address, cast<usize>(mem::len(bytes)), utf8_encoding);
 }
 
-pub fn (self: Metal) new_library(source: []u8) -> std::gpu::Error!usize {
+pub fn (self: Metal) new_library(var _r: mem::Region, source: []u8) -> std::gpu::Error!Module {
     let pool = self.pool();
     defer self.drain(pool);
     let text = self.new_string(source);
@@ -249,17 +222,24 @@ pub fn (self: Metal) new_library(source: []u8) -> std::gpu::Error!usize {
     if library == 0 {
         return std::gpu::Error::InvalidModule;
     }
-    return library;
+    return Module { object: library, full_subgroups: false };
 }
 
-pub fn (self: Metal) new_pipeline(library: usize, name: []u8, threads: i64) -> std::gpu::Error!usize {
+pub fn (self: Metal) new_pipeline(
+    var _r: mem::Region,
+    library: Module,
+    name: []u8,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64
+) -> std::gpu::Error!Program {
     let pool = self.pool();
     defer self.drain(pool);
     let text = self.new_string(name);
     if text == 0 {
         return std::gpu::Error::OutOfMemory;
     }
-    let kernel = self.send1(library, c"newFunctionWithName:", text);
+    let kernel = self.send1(library.object, c"newFunctionWithName:", text);
     self.release(text);
     if kernel == 0 {
         return std::gpu::Error::KernelNotFound;
@@ -270,14 +250,18 @@ pub fn (self: Metal) new_pipeline(library: usize, name: []u8, threads: i64) -> s
         return std::gpu::Error::DriverError;
     }
     let limit = cast<i64>(self.send0(pipeline, c"maxTotalThreadsPerThreadgroup"));
-    if threads > limit {
+    if wg_x * wg_y * wg_z > limit {
         self.release(pipeline);
         return std::gpu::Error::InvalidWorkgroupSize;
     }
-    return pipeline;
+    return Program { object: pipeline, layout: 0 };
 }
 
-pub fn (self: Metal) new_buffer(bytes: i64) -> std::gpu::Error!usize {
+pub fn (self: Metal) grid_fits(_x: i64, _y: i64, _z: i64) -> bool {
+    return true;
+}
+
+pub fn (self: Metal) new_buffer(bytes: i64) -> std::gpu::Error!Memory {
     let pool = self.pool();
     defer self.drain(pool);
     var length = bytes;
@@ -288,11 +272,7 @@ pub fn (self: Metal) new_buffer(bytes: i64) -> std::gpu::Error!usize {
     if buffer == 0 {
         return std::gpu::Error::OutOfDeviceMemory;
     }
-    return buffer;
-}
-
-pub fn (self: Metal) contents(buffer: usize) -> usize {
-    return self.send0(buffer, c"contents");
+    return Memory { object: buffer, memory: 0, address: 0, contents: self.send0(buffer, c"contents") };
 }
 
 pub fn (self: Metal) begin() -> std::gpu::Error!Commands {
@@ -312,36 +292,61 @@ pub fn (self: Metal) begin() -> std::gpu::Error!Commands {
     return Commands { buffer: buffer, encoder: encoder };
 }
 
-pub fn (self: Metal) set_pipeline(commands: Commands, pipeline: usize) -> void {
-    self.send1_void(commands.encoder, c"setComputePipelineState:", pipeline);
-    return;
-}
-
-pub fn (self: Metal) set_buffer(commands: Commands, buffer: usize, index: i64) -> void {
+fn (self: Metal) set_buffer(commands: Commands, buffer: usize, index: i64) -> void {
     self.send3_void(commands.encoder, c"setBuffer:offset:atIndex:", buffer, 0, cast<usize>(index));
     return;
 }
 
-pub fn (self: Metal) set_bytes(commands: Commands, bytes: []u8, index: i64) -> void {
+fn (self: Metal) set_bytes(commands: Commands, bytes: []u8, index: i64) -> void {
     let address = unsafe int_from_ptr<usize>(ptr_of(bytes));
     self.send3_void(commands.encoder, c"setBytes:length:atIndex:", address, cast<usize>(mem::len(bytes)), cast<usize>(index));
     return;
 }
 
-pub fn (self: Metal) buffer_barrier(commands: Commands) -> void {
-    self.send1_void(commands.encoder, c"memoryBarrierWithScope:", barrier_scope_buffers);
-    return;
-}
-
-pub fn (self: Metal) dispatch(
+pub fn (self: Metal) record(
     commands: Commands,
+    pipeline: usize,
+    arguments: Arguments,
     groups_x: i64,
     groups_y: i64,
     groups_z: i64,
     threads_x: i64,
     threads_y: i64,
-    threads_z: i64
+    threads_z: i64,
+    first: bool
 ) -> void {
+    if !first {
+        self.send1_void(commands.encoder, c"memoryBarrierWithScope:", barrier_scope_buffers);
+    }
+    self.send1_void(commands.encoder, c"setComputePipelineState:", pipeline);
+    for 0..arguments.count |slot| {
+        let kind = arguments.kinds[slot];
+        if is_view(kind) {
+            self.set_buffer(commands, arguments.objects[slot], slot);
+        } else {
+            var bytes = [8]u8{};
+            for 0..8 |byte| {
+                bytes[byte] = cast<u8>((arguments.words[slot] >> cast<u64>(byte * 8)) & 255);
+            }
+            let view = bytes.as_bytes();
+            self.set_bytes(commands, view[0..scalar_bytes(kind)], slot);
+        }
+    }
+    var lengths = [256]u8{};
+    for 0..arguments.views |view| {
+        for 0..8 |byte| {
+            lengths[view * 8 + byte] = cast<u8>((arguments.lengths[view] >> (byte * 8)) & 255);
+        }
+    }
+    var length_bytes = arguments.views * 8;
+    if length_bytes == 0 {
+        length_bytes = 8;
+    }
+    {
+        let view = lengths.as_bytes();
+        self.set_bytes(commands, view[0..length_bytes], arguments.count);
+    }
+    self.set_buffer(commands, self.status, arguments.count + 1);
     let groups = MtlSize { width: cast<usize>(groups_x), height: cast<usize>(groups_y), depth: cast<usize>(groups_z) };
     let threads = MtlSize { width: cast<usize>(threads_x), height: cast<usize>(threads_y), depth: cast<usize>(threads_z) };
     self.send_sizes_void(commands.encoder, c"dispatchThreadgroups:threadsPerThreadgroup:", groups, threads);

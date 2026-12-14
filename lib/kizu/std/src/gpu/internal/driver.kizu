@@ -1,0 +1,239 @@
+import std::mem;
+
+const max_arguments: i64 = 32;
+const retired_library: u8 = 1;
+const retired_pipeline: u8 = 2;
+const retired_buffer: u8 = 3;
+
+pub struct Memory {
+    pub object: usize,
+    pub memory: usize,
+    pub address: u64,
+    pub contents: usize,
+}
+
+pub struct Module {
+    pub object: usize,
+    pub full_subgroups: bool,
+}
+
+pub struct Program {
+    pub object: usize,
+    pub layout: usize,
+}
+
+pub struct Retired {
+    pub kind: u8,
+    pub object: usize,
+    pub extra: usize,
+}
+
+pub struct Arguments {
+    pub count: i64,
+    pub views: i64,
+    pub kinds: [32]u8,
+    pub objects: [32]usize,
+    pub words: [32]u64,
+    pub lengths: [32]i64,
+}
+
+pub struct Driver {
+    metal: Metal,
+    vulkan: Vulkan,
+}
+
+pub fn retired_module(module: Module) -> Retired {
+    return Retired { kind: retired_library, object: module.object, extra: 0 };
+}
+
+pub fn retired_program(program: Program) -> Retired {
+    return Retired { kind: retired_pipeline, object: program.object, extra: program.layout };
+}
+
+pub fn retired_memory(memory: Memory) -> Retired {
+    return Retired { kind: retired_buffer, object: memory.object, extra: memory.memory };
+}
+
+pub fn no_arguments() -> Arguments {
+    return Arguments {
+        count: 0,
+        views: 0,
+        kinds: [32]u8{},
+        objects: [32]usize{},
+        words: [32]u64{},
+        lengths: [32]i64{},
+    };
+}
+
+pub fn is_view(kind: u8) -> bool {
+    return kind & 48 != 0;
+}
+
+fn scalar_bytes(kind: u8) -> i64 {
+    let element = kind & 15;
+    if element == 1 or element == 5 {
+        return 1;
+    }
+    if element == 2 or element == 6 {
+        return 2;
+    }
+    if element == 4 or element == 8 {
+        return 8;
+    }
+    return 4;
+}
+
+pub fn open_driver(allocator: Allocator) -> std::gpu::Error!Driver {
+    comptime if std::target::is_darwin() {
+        let metal = try open_metal();
+        return Driver { metal: metal, vulkan: closed_vulkan() };
+    } else comptime if std::target::is_linux() or std::target::is_windows() {
+        let vulkan = try open_vulkan(allocator);
+        return Driver { metal: closed_metal(), vulkan: vulkan };
+    }
+    return std::gpu::Error::NoDevice;
+}
+
+pub fn (self: Driver) close() -> void {
+    comptime if std::target::is_darwin() {
+        self.metal.close();
+    } else {
+        self.vulkan.close();
+    }
+    return;
+}
+
+pub fn (self: Driver) buffer_limit() -> i64 {
+    comptime if std::target::is_darwin() {
+        return self.metal.buffer_limit();
+    }
+    return self.vulkan.buffer_limit();
+}
+
+pub fn (self: Driver) new_library(var r: mem::Region, module_bytes: []u8) -> std::gpu::Error!Module {
+    comptime if std::target::is_darwin() {
+        if is_spirv(module_bytes) {
+            return std::gpu::Error::UnsupportedTarget;
+        }
+        return self.metal.new_library(var r, module_bytes);
+    }
+    if !is_spirv(module_bytes) {
+        return std::gpu::Error::UnsupportedTarget;
+    }
+    return self.vulkan.new_library(var r, module_bytes);
+}
+
+pub fn (self: Driver) new_pipeline(
+    var r: mem::Region,
+    library: Module,
+    name: []u8,
+    entry: Entry,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64
+) -> std::gpu::Error!Program {
+    if entry.param_count > max_arguments {
+        return std::gpu::Error::TooManyArguments;
+    }
+    var views: i64 = 0;
+    for 0..entry.param_count |slot| {
+        if is_view(entry.params[slot]) {
+            views = views + 1;
+        }
+    }
+    comptime if std::target::is_darwin() {
+        if entry.param_count + 2 > 31 {
+            return std::gpu::Error::TooManyArguments;
+        }
+        return self.metal.new_pipeline(var r, library, name, wg_x, wg_y, wg_z);
+    }
+    return self.vulkan.new_pipeline(var r, library, name, !entry.fixed, wg_x, wg_y, wg_z, entry.param_count + views + 1);
+}
+
+pub fn (self: Driver) new_buffer(bytes: i64) -> std::gpu::Error!Memory {
+    comptime if std::target::is_darwin() {
+        return self.metal.new_buffer(bytes);
+    }
+    return self.vulkan.new_buffer(bytes);
+}
+
+pub fn (self: Driver) write(memory: Memory, offset: i64, source: usize, size: i64) -> std::gpu::Error!void {
+    if memory.contents != 0 {
+        copy_bytes(memory.contents + cast<usize>(offset), source, size);
+        return;
+    }
+    comptime if std::target::is_darwin() {
+        return std::gpu::Error::DriverError;
+    }
+    return self.vulkan.transfer(memory, offset, source, size, true);
+}
+
+pub fn (self: Driver) read(memory: Memory, offset: i64, destination: usize, size: i64) -> std::gpu::Error!void {
+    if memory.contents != 0 {
+        copy_bytes(destination, memory.contents + cast<usize>(offset), size);
+        return;
+    }
+    comptime if std::target::is_darwin() {
+        return std::gpu::Error::DriverError;
+    }
+    return self.vulkan.transfer(memory, offset, destination, size, false);
+}
+
+pub fn (self: Driver) release(retired: Retired) -> void {
+    comptime if std::target::is_darwin() {
+        self.metal.release(retired.object);
+    } else {
+        self.vulkan.release(retired);
+    }
+    return;
+}
+
+pub fn (self: Driver) grid_fits(x: i64, y: i64, z: i64) -> bool {
+    comptime if std::target::is_darwin() {
+        return self.metal.grid_fits(x, y, z);
+    }
+    return self.vulkan.grid_fits(x, y, z);
+}
+
+pub fn (self: Driver) begin() -> std::gpu::Error!Commands {
+    comptime if std::target::is_darwin() {
+        return self.metal.begin();
+    }
+    return self.vulkan.begin();
+}
+
+pub fn (self: Driver) record(
+    commands: Commands,
+    program: Program,
+    arguments: Arguments,
+    groups_x: i64,
+    groups_y: i64,
+    groups_z: i64,
+    wg_x: i64,
+    wg_y: i64,
+    wg_z: i64,
+    first: bool
+) -> void {
+    comptime if std::target::is_darwin() {
+        self.metal.record(commands, program.object, arguments, groups_x, groups_y, groups_z, wg_x, wg_y, wg_z, first);
+    } else {
+        self.vulkan.record(commands, program, arguments, groups_x, groups_y, groups_z, first);
+    }
+    return;
+}
+
+pub fn (self: Driver) finish(commands: Commands) -> std::gpu::Error!void {
+    comptime if std::target::is_darwin() {
+        return self.metal.finish(commands);
+    }
+    return self.vulkan.finish(commands);
+}
+
+pub fn (self: Driver) abandon(commands: Commands) -> void {
+    comptime if std::target::is_darwin() {
+        self.metal.abandon(commands);
+    } else {
+        self.vulkan.abandon(commands);
+    }
+    return;
+}
