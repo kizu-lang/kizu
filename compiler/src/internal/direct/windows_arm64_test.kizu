@@ -1,0 +1,139 @@
+import compiler::internal::stdtarget;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn uses_register(inst: MInst, reg: i64) -> bool {
+    return inst.rd == reg or inst.rn == reg or inst.rm == reg or inst.ra == reg or inst.rx == reg;
+}
+
+fn crowded_function(var r: mem::Region, count: i64) -> MFunction {
+    var func = new_function(var r);
+    let block = func.add_block(var r);
+    let base = func.new_vreg();
+    var load_base = blank(MOp::Mov);
+    load_base.rd = base;
+    load_base.rn = 0;
+    func.emit(var r, block, load_base);
+    let first = func.vregs;
+    for 0..count |index| {
+        let value = func.new_vreg();
+        var load = blank(MOp::Load);
+        load.rd = value;
+        load.rn = base;
+        load.imm = 8 * index;
+        load.width = 8;
+        func.emit(var r, block, load);
+    }
+    func.emit(var r, block, blank(MOp::Call));
+    var total = first + first_vreg();
+    for 1..count |index| {
+        let sum = func.new_vreg();
+        var add = blank(MOp::Add);
+        add.rd = sum;
+        add.rn = total;
+        add.rm = first + first_vreg() + index;
+        func.emit(var r, block, add);
+        total = sum;
+    }
+    var store = blank(MOp::Store);
+    store.rd = total;
+    store.rn = base;
+    store.width = 8;
+    func.emit(var r, block, store);
+    func.end(block, Term::Return, Cond::Eq, reg_none(), 0 - 1, 0 - 1);
+    return move func;
+}
+
+fn printed_words(var r: mem::Region, var func: MFunction, format: Format, var out: Out) -> void {
+    let allocation = allocate(var r, var func, Arch::Arm64);
+    var syms = new_sym_table(var r);
+    out.obj.enter(var r, var syms, SectionKind::Text);
+    let name = syms.intern(var r, "_crowded");
+    begin_symbol(var r, var out, func, name, empty_sym(), syms);
+    print_function(var r, var out, var func, allocation, var syms);
+    out.obj.end_function(var r);
+    testing::expect_equal<i64>(0, out.obj.failure.len());
+    return;
+}
+
+fn text_has_word(out: Out, word: i64) -> bool {
+    if out.obj.sections.at(0) |section| {
+        let bytes = section.bytes.as_bytes();
+        var at = 0;
+        while at + 4 <= mem::len(bytes) {
+            var value = 0;
+            for 0..4 |byte| {
+                value = value | (cast<i64>(bytes[at + byte]) << (8 * byte));
+            }
+            if value == word {
+                return true;
+            }
+            at = at + 4;
+        }
+    }
+    return false;
+}
+
+test "arm64 allocation never hands out x18, which Windows keeps for the thread block" {
+    region r(mem::page_backing()) {
+        var func = crowded_function(var r, 40);
+        let _ = allocate(var r, var func, Arch::Arm64);
+        var seen = 0;
+        var block_index = 0;
+        while func.blocks.at(block_index) |block| {
+            block_index = block_index + 1;
+            var inst_index = 0;
+            while block.insts.at(inst_index) |inst| {
+                inst_index = inst_index + 1;
+                seen = seen + 1;
+                testing::expect(!uses_register(inst, 18));
+            }
+        }
+        testing::expect(seen > 40);
+    }
+}
+
+test "a Windows arm64 frame of a page or more probes each page before it moves sp" {
+    region r(mem::page_backing()) {
+        var probe = 0;
+        for 0..2 |pass| {
+            let format = if pass == 0 { Format::Coff } else { Format::Elf };
+            var func = crowded_function(var r, 4);
+            let slot = func.add_slot(var r, 20000, 16);
+            let address = func.new_vreg();
+            var frame = blank(MOp::FrameAddr);
+            frame.rd = address;
+            frame.slot = slot;
+            var keep = blank(MOp::Store);
+            keep.rd = first_vreg();
+            keep.rn = address;
+            keep.width = 8;
+            if func.blocks.at_mut(0) |block| {
+                block.insts.push(var r, frame);
+                block.insts.push(var r, keep);
+            }
+            var out = new_out(var r, format);
+            printed_words(var r, var func, format, var out);
+            if text_has_word(out, 0xF940021F) {
+                probe = probe + (if pass == 0 { 1 } else { 10 });
+            }
+        }
+        testing::expect_equal<i64>(1, probe);
+    }
+}
+
+test "the Windows arm64 machine switch carries the thread block stack bounds" {
+    region r(mem::page_backing()) {
+        for 0..2 |pass| {
+            let format = if pass == 0 { Format::Coff } else { Format::MachO };
+            var syms = new_sym_table(var r);
+            var obj = new_obj(var r, format);
+            emit_runtime_primitives(var r, var obj, var syms, Arch::Arm64);
+            var out = Out { file: string::new(var r), obj: move obj, optimized: false, cpu: stdtarget::Cpu::Baseline };
+            testing::expect_equal<bool>(pass == 0, text_has_word(out, 0xF9400642));
+            testing::expect_equal<bool>(pass == 0, text_has_word(out, 0xF94A3E42));
+            testing::expect(text_has_word(out, 0x6D072408));
+        }
+    }
+}

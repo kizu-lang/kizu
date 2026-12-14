@@ -50,6 +50,7 @@ kizu test examples/std_testing.kizu
 | --- | --- | --- |
 | Tier 1 · 主要 | `darwin-arm64`、`linux-amd64`、`linux-arm64`、`wasm32-wasi` | ネイティブリリースは各プラットフォームでブートストラップとスモークテストを行います。PR の CI は Linux amd64 で完全なセルフホスト検査を行い、ネイティブと Wasmtime 上の WASI で例の出力を比較します。 |
 | Tier 2 · サポート対象 | `windows-amd64`、`wasm32-browser` | CI は Windows コンパイラをクロスビルドし、Windows 上でテストします。ブラウザ向けには `--target wasm32-browser --emit esm` で Wasm モジュールと JavaScript ローダーを出力できます。 |
+| Tier 3 · クロスビルド | `windows-arm64` | `--triple aarch64-w64-windows-gnu` で ARM64 の PE32+ 実行ファイルを出力します。CI は ARM64 Windows 向けのプログラムをクロスビルド・リンクしてイメージを検査しますが、ARM64 Windows 上では実行しません。 |
 | Experimental · オプトイン、変更の可能性あり | `metal`（Metal 出力）、`spirv`（Vulkan） | `--target metal` で Metal Shading Language を、`--target spirv` で Vulkan 用の SPIR-V モジュールを出力します。 |
 
 ネイティブビルドはプラットフォームのリンカを使います。`--target native --emit unit-obj` はリンカを呼ばずにオブジェクトを出力します。

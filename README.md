@@ -54,6 +54,7 @@ Browse [`examples/`](examples/README.md) for runnable programs and [`examples/ne
 | --- | --- | --- |
 | Tier 1 · Primary | `darwin-arm64`, `linux-amd64`, `linux-arm64`, `wasm32-wasi` | Native release builds bootstrap and smoke-test on their platforms. PR CI runs the full self-host check on Linux amd64 and compares native and WASI example output under Wasmtime. |
 | Tier 2 · Supported | `windows-amd64`, `wasm32-browser` | CI cross-builds and tests the Windows compiler. Browser builds can emit a Wasm module and JavaScript loader with `--target wasm32-browser --emit esm`. |
+| Tier 3 · Cross-built | `windows-arm64` | `--triple aarch64-w64-windows-gnu` builds an ARM64 PE32+ executable. CI cross-builds and links ARM64 Windows programs and inspects the image; it does not run them on ARM64 Windows. |
 | Experimental · Opt-in and subject to change | `metal` (Metal output), `spirv` (Vulkan) | Use `--target metal` for Metal Shading Language and `--target spirv` for a Vulkan SPIR-V module. |
 
 Native builds use the platform linker. `--target native --emit unit-obj` emits an object

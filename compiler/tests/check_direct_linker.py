@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import tempfile
 from zipfile import ZipFile
 
 from check_stdio import verify_stdio
-from check_windows_link import verify_windows_link
+from check_windows_link import IMAGE_FILE_MACHINE_ARM64, read_pe, verify_windows_link
 
 
 REPO = Path(__file__).resolve().parents[2]
@@ -316,6 +317,74 @@ def verify_packed_call(kizu, root, host, env):
     subprocess.run([exe], check=True)
 
 
+WINDOWS_ARM64 = ["--triple", "aarch64-w64-windows-gnu"]
+
+WINDOWS_ARM64_EXAMPLES = (
+    "hello", "c_export_const", "fs_read_dir", "net_round_trip", "std_sync_channel",
+    "thread_each", "coro_suspend", "std_simd", "target_os",
+)
+
+
+def x18_uses(objdump, file):
+    listing = subprocess.check_output([objdump, "-d", str(file)], text=True)
+    function, uses = None, []
+    for line in listing.splitlines():
+        if line.endswith(">:"):
+            function = line.split("<", 1)[1][:-2]
+        elif re.search(r"\b[xw]18\b", line) and function != "kizu_rt_machine_switch":
+            uses.append(f"{function}: {line.strip()}")
+    return uses
+
+
+def verify_arm64_coff(objdump, file):
+    if Path(file).read_bytes()[:2] != IMAGE_FILE_MACHINE_ARM64.to_bytes(2, "little"):
+        raise RuntimeError(f"{file}: not an ARM64 COFF object")
+    if uses := x18_uses(objdump, file):
+        raise RuntimeError(f"{file}: x18 belongs to the Windows thread block: {uses[:5]}")
+
+
+def verify_windows_arm64(kizu, root, env):
+    objdump = shutil.which("llvm-objdump")
+    if objdump is None:
+        raise RuntimeError("llvm-objdump is required to inspect Windows ARM64 code")
+    arm = root / "windows arm64"
+    arm.mkdir()
+    cache = arm / "cache"
+    arm_env = env | {"KIZU_CACHE_DIR": str(cache)}
+    for name in WINDOWS_ARM64_EXAMPLES:
+        source = REPO / "examples" / f"{name}.kizu"
+        for label, mode in (("default", []), ("optimized", ["--opt"]), ("debug", ["-g"])):
+            program = arm / f"{name} {label}.exe"
+            subprocess.run(
+                [kizu, "build", "--target", "native", *WINDOWS_ARM64, *mode, "-o", program, source],
+                env=arm_env, check=True,
+            )
+            if read_pe(program)["machine"] != IMAGE_FILE_MACHINE_ARM64:
+                raise RuntimeError(f"{program}: not an ARM64 PE image")
+            if label == "debug":
+                symbols = subprocess.check_output(
+                    ["llvm-pdbutil", "dump", "--symbols", str(program) + ".pdb"], text=True,
+                )
+                if "machine = arm64, Ver = Kizu" not in symbols:
+                    raise RuntimeError(f"{program}.pdb: no ARM64 Kizu compile unit")
+        unit = arm / f"{name}.o"
+        subprocess.run(
+            [kizu, "build", "--target", "native", *WINDOWS_ARM64, "--opt", "--emit", "unit-obj", "-o", unit, source],
+            env=arm_env, check=True,
+        )
+        verify_arm64_coff(objdump, unit)
+    runtimes = 0
+    for record in cache.glob("*.json"):
+        artifact = json.loads(record.read_text(encoding="utf-8"))
+        if artifact["target"].startswith("native-runtime-direct/"):
+            verify_arm64_coff(objdump, cache / artifact["output"])
+            runtimes += 1
+    if runtimes != 2:
+        raise RuntimeError(f"expected 2 Windows ARM64 runtime objects, got {runtimes}")
+    verify_windows_link(kizu, arm, env, WINDOWS_ARM64, False, IMAGE_FILE_MACHINE_ARM64)
+    print(f"windows arm64: {len(WINDOWS_ARM64_EXAMPLES)} programs cross-built")
+
+
 def verify(kizu, cross_windows):
     host = platform.system()
     windows = host == "Windows" or cross_windows
@@ -419,6 +488,8 @@ def verify(kizu, cross_windows):
             )
         if windows:
             verify_windows_link(kizu, root, env, target, not cross_windows)
+            if cross_windows:
+                verify_windows_arm64(kizu, root, env)
         else:
             verify_data_exports(kizu, root, env)
         if attempted.exists():

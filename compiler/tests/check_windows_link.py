@@ -22,13 +22,20 @@ fn main() -> void {
 """
 
 
-def coff_function_object(value):
+IMAGE_FILE_MACHINE_AMD64 = 0x8664
+IMAGE_FILE_MACHINE_ARM64 = 0xAA64
+
+
+def coff_function_object(value, machine):
     name = b"kizu_extra_value"
-    code = b"\xb8" + struct.pack("<i", value) + b"\xc3"
+    if machine == IMAGE_FILE_MACHINE_ARM64:
+        code = struct.pack("<II", 0x52800000 | value << 5, 0xD65F03C0)
+    else:
+        code = b"\xb8" + struct.pack("<i", value) + b"\xc3"
     strings = name + b"\0"
     text_at = 20 + 40
     symbols_at = text_at + len(code)
-    header = struct.pack("<HHIIIHH", 0x8664, 1, 0, symbols_at, 1, 0, 0)
+    header = struct.pack("<HHIIIHH", machine, 1, 0, symbols_at, 1, 0, 0)
     section = struct.pack(
         "<8sIIIIIIHHI", b".text", 0, 0, len(code), text_at, 0, 0, 0, 0, 0x60500020,
     )
@@ -63,7 +70,7 @@ def read_pe(path):
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     if data[pe:pe + 4] != b"PE\0\0":
         raise RuntimeError(f"{path}: not a PE image")
-    sections, optional_size = struct.unpack_from("<2xH12xH", data, pe + 4)
+    machine, sections, optional_size = struct.unpack_from("<HH12xH", data, pe + 4)
     optional = pe + 24
     if struct.unpack_from("<H", data, optional)[0] != 0x20B:
         raise RuntimeError(f"{path}: not a PE32+ image")
@@ -100,6 +107,7 @@ def read_pe(path):
             entry = section_of(rva)
             exports[name] = (struct.unpack_from("<I", data, offset(rva))[0], entry[0], entry[4])
     return {
+        "machine": machine,
         "subsystem": subsystem,
         "stack_reserve": stack_reserve,
         "checksum": checksum,
@@ -109,8 +117,10 @@ def read_pe(path):
     }
 
 
-def verify_image(path, subsystem, stack_reserve, resources):
+def verify_image(path, machine, subsystem, stack_reserve, resources):
     image = read_pe(path)
+    if image["machine"] != machine:
+        raise RuntimeError(f"{path}: machine {image['machine']:#x}, want {machine:#x}")
     if image["subsystem"] != subsystem:
         raise RuntimeError(f"{path}: subsystem {image['subsystem']}, want {subsystem}")
     if image["stack_reserve"] != stack_reserve:
@@ -141,13 +151,13 @@ def expect_refused(kizu, env, args, message):
         raise RuntimeError(f"{args}: exit {result.returncode}, stderr {result.stderr!r}")
 
 
-def verify_windows_link(kizu, root, env, target, run):
+def verify_windows_link(kizu, root, env, target, run, machine=IMAGE_FILE_MACHINE_AMD64):
     package = root / "windows link"
     (package / "src").mkdir(parents=True)
     (package / "res").mkdir()
     (package / "src" / "main.kizu").write_text(PROGRAM, encoding="utf-8")
     extra = package / "res" / "extra.obj"
-    extra.write_bytes(coff_function_object(7))
+    extra.write_bytes(coff_function_object(7, machine))
     (package / "res" / "app.res").write_bytes(resource_file())
     (package / "kizu.toml").write_text(
         '[package]\nname = "windows_link"\n\n[native.windows]\nsubsystem = "windows"\n'
@@ -156,7 +166,7 @@ def verify_windows_link(kizu, root, env, target, run):
     )
     gui = root / "gui.exe"
     subprocess.run([kizu, "build", "--target", "native", *target, "-o", gui, package], env=env, check=True)
-    verify_image(gui, IMAGE_SUBSYSTEM_WINDOWS_GUI, 16777216, True)
+    verify_image(gui, machine, IMAGE_SUBSYSTEM_WINDOWS_GUI, 16777216, True)
     command = json.loads(Path(str(gui) + ".kizu-build.json").read_text(encoding="utf-8"))["command"]
     for flag in ("/subsystem:windows", "/stack:16777216", "/release", "/brepro", "/entry:mainCRTStartup"):
         if flag not in command:
@@ -170,7 +180,7 @@ def verify_windows_link(kizu, root, env, target, run):
          "--link-obj", extra, "-o", flags, source],
         env=env, check=True,
     )
-    verify_image(flags, IMAGE_SUBSYSTEM_WINDOWS_CUI, 4194304, False)
+    verify_image(flags, machine, IMAGE_SUBSYSTEM_WINDOWS_CUI, 4194304, False)
 
     plain = root / "plain.kizu"
     plain.write_text('export "c" const NvOptimusEnablement: u32 = 1;\n'
@@ -178,7 +188,7 @@ def verify_windows_link(kizu, root, env, target, run):
                      'fn main() -> void {\n    print("plain");\n    return;\n}\n', encoding="utf-8")
     default = root / "plain.exe"
     subprocess.run([kizu, "build", "--target", "native", *target, "-o", default, plain], env=env, check=True)
-    verify_image(default, IMAGE_SUBSYSTEM_WINDOWS_CUI, 8388608, False)
+    verify_image(default, machine, IMAGE_SUBSYSTEM_WINDOWS_CUI, 8388608, False)
 
     expect_refused(kizu, env, ["build", "--target", "native", *target, "--subsystem", "gui", "-o", root / "x.exe", plain],
                    "subsystem `gui` is not one of console, windows")
@@ -193,6 +203,6 @@ def verify_windows_link(kizu, root, env, target, run):
         expect_output([flags], env, "7\n")
         run_env = env | {"KIZU_CACHE_DIR": str(root / "windows-link-cache")}
         expect_output([kizu, "run", package], run_env, "7\n")
-        extra.write_bytes(coff_function_object(9))
+        extra.write_bytes(coff_function_object(9, machine))
         expect_output([kizu, "run", package], run_env, "9\n")
     print("windows link options: ok")

@@ -10,6 +10,39 @@ fn coff_debug_section(kind: SectionKind) -> bool {
     return kind == SectionKind::CodeViewSymbols or kind == SectionKind::CodeViewTypes;
 }
 
+fn coff_machine(x86: bool) -> i64 {
+    return if x86 { 0x8664 } else { 0xAA64 };
+}
+
+fn coff_arm64_reloc_type(kind: i64) -> i64 {
+    if kind == reloc_unsigned() {
+        return 0xE;
+    }
+    if kind == reloc_branch26() or kind == reloc_jump26() {
+        return 3;
+    }
+    if kind == reloc_page21() {
+        return 4;
+    }
+    if kind == reloc_pageoff12() {
+        return 6;
+    }
+    if kind == reloc_coff_section() {
+        return 0xD;
+    }
+    if kind == reloc_coff_secrel() {
+        return 8;
+    }
+    return 0 - 1;
+}
+
+fn coff_reloc_type_for(kind: i64, x86: bool) -> i64 {
+    if x86 {
+        return coff_reloc_type(kind);
+    }
+    return coff_arm64_reloc_type(kind);
+}
+
 fn coff_reloc_type(kind: i64) -> i64 {
     if kind == reloc_unsigned() {
         return 1;
@@ -73,7 +106,105 @@ fn coff_number(index: i64) -> i64 {
     return index + 3;
 }
 
+fn (self: Obj) word_at(section_index: i64, at: i64) -> i64 {
+    var value = 0;
+    if self.sections.at(section_index) |section| {
+        let bytes = section.bytes.as_bytes();
+        for 0..4 |byte| {
+            value = value | (cast<i64>(bytes[at + byte]) << (8 * byte));
+        }
+    }
+    return value;
+}
+
+fn arm64_page_reach(offset: i64) -> bool {
+    return offset >= 0 - (1 << 20) and offset < (1 << 20);
+}
+
+fn arm64_page_immediate(word: i64, kind: i64, addend: i64) -> i64 {
+    if kind == reloc_page21() {
+        return word | ((addend & 3) << 29) | (((addend >> 2) & 0x7FFFF) << 5);
+    }
+    return word | ((addend & 0xFFF) << 10);
+}
+
+fn (var self: Obj) resolve_coff_arm64(var mem_r: mem::Region) -> void {
+    var section_index = 0;
+    while section_index < self.sections.len() {
+        var relocs = self.relocs_of(var mem_r, section_index);
+        var kept = array::new<Reloc>(var mem_r);
+        var reloc_index = 0;
+        while relocs.get(reloc_index) |held| {
+            reloc_index = reloc_index + 1;
+            var reloc = held;
+            let symbol = self.symbols.get_or_panic(reloc.symbol);
+            let coff_type = coff_arm64_reloc_type(reloc.kind);
+            if coff_type < 0 {
+                self.fail(var mem_r, "a relocation COFF has not, of kind", reloc.kind);
+                continue;
+            }
+            if symbol.temp and symbol.section < 0 {
+                self.fail(var mem_r, "a relocation names an undefined label, symbol", reloc.symbol);
+                continue;
+            }
+            if coff_type == 3 {
+                if symbol.section == section_index {
+                    let distance = (symbol.value + reloc.addend - reloc.address) / 4;
+                    if distance < 0 - (1 << 25) or distance >= (1 << 25) {
+                        self.fail(var mem_r, "call out of range", distance);
+                    }
+                    let opcode = if reloc.kind == reloc_branch26() { 0x94000000 } else { 0x14000000 };
+                    self.patch(section_index, reloc.address, opcode | (distance & 0x3FFFFFF), 4);
+                    continue;
+                }
+                if reloc.addend != 0 {
+                    self.fail(var mem_r, "a branch relocation carries an addend", reloc.addend);
+                }
+                kept.push(var mem_r, reloc);
+                continue;
+            }
+            if coff_type == 4 or coff_type == 6 {
+                var addend = reloc.addend;
+                if symbol.temp {
+                    if arm64_page_reach(symbol.value + addend) {
+                        addend = addend + symbol.value;
+                        reloc.symbol = 0 - 1 - symbol.section;
+                    } else if self.symbols.at_mut(reloc.symbol) |listed| {
+                        listed.named = true;
+                    }
+                }
+                if !arm64_page_reach(addend) {
+                    self.fail(var mem_r, "addend out of range", addend);
+                }
+                let word = self.word_at(section_index, reloc.address);
+                self.patch(section_index, reloc.address, arm64_page_immediate(word, reloc.kind, addend), 4);
+                kept.push(var mem_r, reloc);
+                continue;
+            }
+            var addend = reloc.addend;
+            let size = if coff_type == 0xE { 8 } else if coff_type == 0xD { 2 } else { 4 };
+            if symbol.temp {
+                if coff_type != 0xD {
+                    addend = addend + symbol.value;
+                }
+                reloc.symbol = 0 - 1 - symbol.section;
+            }
+            if addend < 0 - 2147483648 or addend > 2147483647 {
+                self.fail(var mem_r, "addend out of range", addend);
+            }
+            self.patch(section_index, reloc.address, addend, size);
+            kept.push(var mem_r, reloc);
+        }
+        self.set_relocs(var mem_r, section_index, kept);
+        section_index = section_index + 1;
+    }
+    return;
+}
+
 fn (var self: Obj) resolve_coff(var mem_r: mem::Region) -> void {
+    if !self.x86 {
+        return self.resolve_coff_arm64(var mem_r);
+    }
     var section_index = 0;
     while section_index < self.sections.len() {
         var relocs = self.relocs_of(var mem_r, section_index);
@@ -130,7 +261,7 @@ fn (var self: Obj) resolve_coff(var mem_r: mem::Region) -> void {
 }
 
 fn coff_listed(symbol: Symbol) -> bool {
-    return symbol.kind == SymbolKind::Named and !symbol.temp;
+    return symbol.kind == SymbolKind::Named and (!symbol.temp or symbol.named);
 }
 
 fn crc_table(var mem_r: mem::Region) -> array::Array<i64> {
@@ -272,7 +403,7 @@ pub fn (var self: Obj) write_coff(var mem_r: mem::Region, syms: SymTable, var ou
         section_index = section_index + 1;
     }
     let symbols_at = at;
-    put(var mem_r, var out, 0x8664, 2);
+    put(var mem_r, var out, coff_machine(self.x86), 2);
     put(var mem_r, var out, count, 2);
     put(var mem_r, var out, 0, 4);
     put(var mem_r, var out, symbols_at, 4);
@@ -314,7 +445,7 @@ pub fn (var self: Obj) write_coff(var mem_r: mem::Region, syms: SymTable, var ou
             }
             put(var mem_r, var out, reloc.address, 4);
             put(var mem_r, var out, index, 4);
-            put(var mem_r, var out, coff_reloc_type(reloc.kind), 2);
+            put(var mem_r, var out, coff_reloc_type_for(reloc.kind, self.x86), 2);
         }
     }
     var crcs = crc_table(var mem_r);
