@@ -20,6 +20,14 @@ pub struct Command {
     stderr: std::process::Stdio,
 }
 
+/// CommandOutput is a finished child's exit status with everything it wrote
+/// to its stdout and stderr pipes.
+pub struct CommandOutput {
+    pub status: i64,
+    pub stdout: std::string::String,
+    pub stderr: std::string::String,
+}
+
 /// A Child owns a process and the parent ends of any pipes opened for it.
 /// Use the ready reads to take available output without waiting. On POSIX,
 /// a Poller can also watch the pipes.
@@ -61,15 +69,7 @@ pub fn (var self: Command) env(
     name: []u8,
     value: []u8
 ) -> std::process::Error!void {
-    if std::mem::len(name) == 0 {
-        return std::process::Error::InvalidLength;
-    }
-    if index_of_byte(name, '=', 0) |_| {
-        return std::process::Error::InvalidLength;
-    }
-    if index_of_byte(name, '\0', 0) |_| {
-        return std::process::Error::InvalidLength;
-    }
+    try check_env_name(name);
     if index_of_byte(value, '\0', 0) |_| {
         return std::process::Error::InvalidLength;
     }
@@ -79,6 +79,25 @@ pub fn (var self: Command) env(
     self.bindings.append_byte_alloc(allocator, '=') catch return std::process::Error::OutOfMemory;
     self.bindings.append_bytes_alloc(allocator, value) catch return std::process::Error::OutOfMemory;
     self.bindings.append_byte_alloc(allocator, '\0') catch return std::process::Error::OutOfMemory;
+    return;
+}
+
+/// env_remove takes one variable out of the child's environment, whether it
+/// was inherited or set by an earlier `env`; a later `env` of the same name
+/// sets it again. The name rules are `env`'s.
+pub fn (var self: Command) env_remove(allocator: Allocator, name: []u8) -> std::process::Error!void {
+    try check_env_name(name);
+    self.bindings.append_bytes_alloc(allocator, name) catch return std::process::Error::OutOfMemory;
+    self.bindings.append_byte_alloc(allocator, '\0') catch return std::process::Error::OutOfMemory;
+    return;
+}
+
+/// env_clear starts the child with an empty environment instead of this
+/// process's, dropping the bindings made so far; `env` calls after it add to
+/// the empty one.
+pub fn (var self: Command) env_clear(allocator: Allocator) -> std::process::Error!void {
+    self.bindings.clear();
+    self.bindings.append_bytes_alloc(allocator, "=\0") catch return std::process::Error::OutOfMemory;
     return;
 }
 
@@ -274,12 +293,84 @@ pub fn (var self: Child) kill(io: Io) -> std::process::Error!void {
     return;
 }
 
+/// wait_with_output closes the child's stdin, reads its stdout and stderr to
+/// their ends in Region r, and then waits for it. Both pipes are read as data
+/// arrives on either, so a child that fills one pipe while this process would
+/// be reading the other cannot block both. A stream that was not piped comes
+/// back empty. The waits between reads hold the thread, as `wait` does; on
+/// Windows they check the pipes every millisecond.
+pub fn (var self: Child) wait_with_output(
+    io: Io,
+    var r: std::mem::Region
+) -> std::process::Error!std::process::CommandOutput {
+    var stdout = std::string::new(var r);
+    var stderr = std::string::new(var r);
+    let allocator = std::mem::region_allocator(var r);
+    self.close_stdin();
+    try self.drain_pipes(io, allocator, var stdout, var stderr);
+    let status = try self.wait(io);
+    return CommandOutput { status: status, stdout: move stdout, stderr: move stderr };
+}
+
+fn (var self: Child) drain_pipes(
+    io: Io,
+    allocator: Allocator,
+    var stdout: std::string::String,
+    var stderr: std::string::String
+) -> std::process::Error!void {
+    var out_open = std::internal::builtin::net_child_fd(self.handle, 1) >= 0;
+    var err_open = std::internal::builtin::net_child_fd(self.handle, 2) >= 0;
+    while out_open or err_open {
+        let out_moved = try read_pipe_step(io, allocator, self.handle, 1, var stdout, var out_open);
+        let err_moved = try read_pipe_step(io, allocator, self.handle, 2, var stderr, var err_open);
+        if !out_moved and !err_moved and (out_open or err_open) {
+            try std::internal::builtin::net_child_wait_readable(io, self.handle);
+        }
+    }
+    return;
+}
+
+fn read_pipe_step(
+    io: Io,
+    allocator: Allocator,
+    handle: i64,
+    stream: i64,
+    var out: std::string::String,
+    var open: bool
+) -> std::process::Error!bool {
+    if !open {
+        return false;
+    }
+    let fd = std::internal::builtin::net_child_fd(handle, stream);
+    if try read_pipe_ready(io, allocator, fd, var out, 65536) |count| {
+        if count == 0 {
+            std::internal::builtin::net_child_close_fd(handle, stream);
+            open = false;
+        }
+        return true;
+    }
+    return false;
+}
+
 /// deinit closes the pipes and releases the child. One that was never waited
 /// for is killed and reaped here, so dropping a Child leaves neither a running
 /// process nor a zombie behind -- a child meant to outlive its owner is not
 /// something this type makes.
 pub fn (move self: Child) deinit() -> void {
     std::internal::builtin::net_child_close(self.handle);
+    return;
+}
+
+fn check_env_name(name: []u8) -> std::process::Error!void {
+    if std::mem::len(name) == 0 {
+        return std::process::Error::InvalidLength;
+    }
+    if index_of_byte(name, '=', 0) |_| {
+        return std::process::Error::InvalidLength;
+    }
+    if index_of_byte(name, '\0', 0) |_| {
+        return std::process::Error::InvalidLength;
+    }
     return;
 }
 

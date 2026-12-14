@@ -2,11 +2,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import select
 import signal
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def exercise_file_times(invoke, root):
@@ -87,6 +89,83 @@ def exercise_hostname_targets(invoke, root):
         for target in ("wasm32-wasi", "wasm32-browser"):
             invoke("build", "--target", target, program,
                    error=f"target {target} does not support std::process::hostname")
+
+
+def exercise_current_dir_and_sleep_targets(invoke, root):
+    program = root / "current_dir.kizu"
+    for call in (
+        "let here = try std::process::current_dir(io, var r);",
+        "let allocator = std::mem::page_allocator();\n"
+        "        let here = try std::process::current_dir_alloc(io, allocator);\n"
+        "        defer here.deinit(allocator);",
+    ):
+        program.write_text(
+            'import std;\n'
+            'fn main() -> std::process::Error!void {\n'
+            '    let io = std::io::blocking();\n'
+            '    region r(std::mem::page_backing()) {\n'
+            f'        {call}\n'
+            '        print(here.as_bytes());\n'
+            '    }\n'
+            '    return;\n'
+            '}\n', encoding="utf-8",
+        )
+        for target in ("wasm32-wasi", "wasm32-browser"):
+            invoke("build", "--target", target, program,
+                   error=f"target {target} does not support std::process::current_dir")
+    sleeper = root / "sleep.kizu"
+    sleeper.write_text(
+        'import std;\n'
+        'fn main() {\n'
+        '    std::time::sleep(std::io::blocking(), std::time::millis(1));\n'
+        '}\n', encoding="utf-8",
+    )
+    invoke("build", "--target", "wasm32-browser", sleeper,
+           error="target wasm32-browser does not support std::time::sleep")
+    invoke("build", "--target", "wasm32-wasi", "-o", root / "sleep.wat", sleeper)
+    assert '"poll_oneoff"' in (root / "sleep.wat").read_text()
+
+
+def exercise_shutdown_wakeup(invoke, root):
+    source = Path(__file__).resolve().parent / "fixtures" / "shutdown_wakeup.kizu"
+    binary = root / ("shutdown-wakeup.exe" if os.name == "nt" else "shutdown-wakeup")
+    invoke("build", "--target", "native", "-o", binary, source)
+    if os.name == "nt":
+        return
+    child = subprocess.Popen([binary], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    pending = b""
+
+    def next_line(signum, budget):
+        nonlocal pending
+        deadline = time.monotonic() + budget
+        while b"\n" not in pending:
+            remaining = deadline - time.monotonic()
+            assert remaining > 0, f"no wakeup within {budget}s after {pending!r}"
+            if signum is not None:
+                child.send_signal(signum)
+            ready, _, _ = select.select([child.stdout], [], [], min(0.1, remaining))
+            if ready:
+                chunk = os.read(child.stdout.fileno(), 4096)
+                assert chunk, f"rc={child.wait(timeout=5)} stderr={child.stderr.read()!r}"
+                pending += chunk
+        line, _, pending = pending.partition(b"\n")
+        return line.decode()
+
+    try:
+        assert next_line(None, 30) == "poller"
+        for expected, signum in (
+            ("accept", signal.SIGTERM),
+            ("server", signal.SIGINT),
+            ("sleep", signal.SIGTERM),
+            ("done", signal.SIGINT),
+        ):
+            assert next_line(signum, 3) == expected, expected
+        child.wait(timeout=10)
+        assert child.returncode == 0, f"rc={child.returncode} stderr={child.stderr.read()!r}"
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
 
 
 def exercise_stdio_write_errors(invoke, root):
@@ -377,6 +456,8 @@ def exercise(kizu, root):
     exercise_hostname_targets(invoke, root)
     exercise_stdio_write_errors(invoke, root)
     exercise_temp_dir_and_shutdown(invoke, root)
+    exercise_current_dir_and_sleep_targets(invoke, root)
+    exercise_shutdown_wakeup(invoke, root)
     exercise_cpu_feature_select(invoke, root)
 
     invoke("fmt", src, "--write")

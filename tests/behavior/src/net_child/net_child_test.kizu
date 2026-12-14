@@ -486,5 +486,151 @@ test "Windows child redirects to NUL and takes working directory and environment
     testing::expect_equal<i64>(9, try child.wait(handle));
 }
 
+fn expect_filled(bytes: []u8, length: i64, fill: u8) -> void {
+    testing::expect_equal<i64>(length, mem::len(bytes));
+    var index = 0;
+    while index < mem::len(bytes) {
+        if bytes[index] != fill {
+            testing::fail("captured output holds a byte the child did not write");
+            return;
+        }
+        index = index + 1;
+    }
+    return;
+}
+
+test "env_remove drops one variable and env_clear starts from an empty environment" {
+    comptime if std::target::is_windows() {
+        return;
+    }
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var removed = try shell(
+        allocator,
+        \\printf '%s|%s|%s' "${KIZU_CHILD_A-unset}" "${HOME-unset}" "${KIZU_CHILD_B-unset}"
+    );
+    defer removed.deinit(allocator);
+    removed.set_stdout(process::Stdio::Pipe);
+    try removed.env(allocator, "KIZU_CHILD_A", "a");
+    try removed.env(allocator, "KIZU_CHILD_B", "b");
+    try removed.env_remove(allocator, "HOME");
+    try removed.env_remove(allocator, "KIZU_CHILD_B");
+    try removed.env_remove(allocator, "KIZU_CHILD_NEVER_SET");
+    let out = try stdout_of(handle, allocator, removed);
+    defer out.deinit(allocator);
+    testing::expect_equal<[]u8>("a|unset|unset", out.as_bytes());
+
+    var cleared = try shell(
+        allocator,
+        \\printf '%s|%s|%s' "${KIZU_CHILD_A-unset}" "${HOME-unset}" "${KIZU_CHILD_C-unset}"
+    );
+    defer cleared.deinit(allocator);
+    cleared.set_stdout(process::Stdio::Pipe);
+    try cleared.env(allocator, "KIZU_CHILD_A", "a");
+    try cleared.env_clear(allocator);
+    try cleared.env(allocator, "KIZU_CHILD_C", "c");
+    let fresh = try stdout_of(handle, allocator, cleared);
+    defer fresh.deinit(allocator);
+    testing::expect_equal<[]u8>("unset|unset|c", fresh.as_bytes());
+
+    if cleared.env_remove(allocator, "A=B") {
+        testing::fail("env_remove accepted a name with `=`");
+    } else |failed| {
+        testing::expect(failed == process::Error::InvalidLength);
+    }
+    if cleared.env_remove(allocator, "") {
+        testing::fail("env_remove accepted an empty name");
+    } else |failed| {
+        testing::expect(failed == process::Error::InvalidLength);
+    }
+}
+
+test "wait_with_output drains stdout and stderr together past the pipe buffers" {
+    comptime if std::target::is_windows() {
+        return;
+    }
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var command = try shell(
+        allocator,
+        \\head -c 200000 /dev/zero | tr '\0' o &
+        \\head -c 300000 /dev/zero | tr '\0' e >&2 &
+        \\wait; exit 7
+    );
+    defer command.deinit(allocator);
+    command.set_stdin(process::Stdio::Pipe);
+    command.set_stdout(process::Stdio::Pipe);
+    command.set_stderr(process::Stdio::Pipe);
+    region r(mem::page_backing()) {
+        var child = try command.spawn(handle);
+        defer child.deinit();
+        let output = try child.wait_with_output(handle, var r);
+        testing::expect_equal<i64>(7, output.status);
+        expect_filled(output.stdout.as_bytes(), 200000, 'o');
+        expect_filled(output.stderr.as_bytes(), 300000, 'e');
+
+        command.set_stderr(process::Stdio::Null);
+        var quiet = try command.spawn(handle);
+        defer quiet.deinit();
+        let only = try quiet.wait_with_output(handle, var r);
+        testing::expect_equal<i64>(7, only.status);
+        expect_filled(only.stdout.as_bytes(), 200000, 'o');
+        testing::expect_equal<i64>(0, only.stderr.len());
+    }
+}
+
+test "Windows wait_with_output drains both pipes and env controls reach the child" {
+    comptime if !std::target::is_windows() {
+        return;
+    }
+    let allocator = mem::page_allocator();
+    let handle = io::blocking();
+    var command = try windows_shell(
+        allocator,
+        "(for /l %i in (1,1,2000) do @(echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef&1>&2 echo 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef))&exit /b 5"
+    );
+    defer command.deinit(allocator);
+    command.set_stdout(process::Stdio::Pipe);
+    command.set_stderr(process::Stdio::Pipe);
+    region r(mem::page_backing()) {
+        var child = try command.spawn(handle);
+        defer child.deinit();
+        let output = try child.wait_with_output(handle, var r);
+        testing::expect_equal<i64>(5, output.status);
+        testing::expect_equal<i64>(132000, output.stdout.len());
+        testing::expect_equal<i64>(132000, output.stderr.len());
+    }
+
+    var scoped = try windows_shell(allocator, "echo [%KIZU_CHILD_A%][%KIZU_CHILD_C%]");
+    defer scoped.deinit(allocator);
+    scoped.set_stdout(process::Stdio::Pipe);
+    try scoped.env(allocator, "KIZU_CHILD_A", "a");
+    try scoped.env(allocator, "KIZU_CHILD_C", "c");
+    try scoped.env_remove(allocator, "kizu_child_a");
+    var removed = string::new_alloc(allocator);
+    defer removed.deinit(allocator);
+    {
+        var child = try scoped.spawn(handle);
+        defer child.deinit();
+        while try child.read_stdout_into(handle, allocator, var removed, 64) > 0 {}
+        testing::expect_equal<i64>(0, try child.wait(handle));
+    }
+    testing::expect_equal<[]u8>("[%KIZU_CHILD_A%][c]\r\n", removed.as_bytes());
+
+    let root = process::env("SystemRoot") orelse "C:\\Windows";
+    try scoped.env_clear(allocator);
+    try scoped.env(allocator, "SystemRoot", root);
+    try scoped.env(allocator, "KIZU_CHILD_A", "fresh");
+    var cleared = string::new_alloc(allocator);
+    defer cleared.deinit(allocator);
+    {
+        var child = try scoped.spawn(handle);
+        defer child.deinit();
+        while try child.read_stdout_into(handle, allocator, var cleared, 64) > 0 {}
+        testing::expect_equal<i64>(0, try child.wait(handle));
+    }
+    testing::expect_equal<[]u8>("[fresh][%KIZU_CHILD_C%]\r\n", cleared.as_bytes());
+}
+
 // test
 // features: std-process child-spawn child-pipes
