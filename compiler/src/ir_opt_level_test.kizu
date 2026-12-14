@@ -1,0 +1,165 @@
+import compiler::internal::ast;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::io;
+import std::mem;
+import std::testing;
+
+fn opt_level_source() -> []u8 {
+    return
+        \\fn mix(a: i64, b: i64) -> i64 {
+        \\    let c = a * 31 + b;
+        \\    let d = c ^ (c >> 7);
+        \\    let e = d * 17 + a;
+        \\    return e - (e >> 3);
+        \\}
+        \\
+        \\fn double(a: i64) -> i64 {
+        \\    return a + a;
+        \\}
+        \\
+        \\fn forward(a: i64) -> i64 {
+        \\    return mix(a, 7);
+        \\}
+        \\
+        \\fn once(a: i64) -> i64 {
+        \\    if a > 10 {
+        \\        return mix(a, 1) + 1;
+        \\    }
+        \\    return mix(a, 2) + 2;
+        \\}
+        \\
+        \\fn short_sum(base: i64) -> i64 {
+        \\    var total: i64 = 0;
+        \\    var i: i64 = 0;
+        \\    while i < 4 {
+        \\        if i == 2 {
+        \\            total = total + base;
+        \\        } else {
+        \\            total = total - i;
+        \\        }
+        \\        i = i + 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\pub fn entry() -> i64 {
+        \\    let x = once(3);
+        \\    let y = forward(double(x));
+        \\    let z = forward(double(y));
+        \\    return short_sum(z) & 1;
+        \\}
+        \\
+    ;
+}
+
+struct OptLevelCounts {
+    mix_calls: i64,
+    forward_calls: i64,
+    double_calls: i64,
+    once_calls: i64,
+    short_sum_calls: i64,
+    short_sum_phis: i64,
+}
+
+fn opt_level_counts_new() -> OptLevelCounts {
+    return OptLevelCounts { mix_calls: 0, forward_calls: 0, double_calls: 0, once_calls: 0, short_sum_calls: 0, short_sum_phis: 0 };
+}
+
+fn count_calls_to(module: ir::Module, caller: []u8, callee: []u8) -> i64 {
+    var count = 0;
+    var fn_index = 0;
+    while module.functions.get(fn_index) |function| {
+        fn_index = fn_index + 1;
+        if !module.names.is(module.function_name(function), caller) {
+            continue;
+        }
+        let fn_node = module.function_nodes.at(function.node);
+        var block_index = 0;
+        while fn_node.blocks.get(block_index) |block| {
+            block_index = block_index + 1;
+            let block_node = module.blocks.at(block.node);
+            var instr_index = 0;
+            while block_node.instrs.get(instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let node = module.instrs.at(instr.node);
+                if node.op == ir::Op::Call and module.names.is(node.operand, callee) {
+                    count = count + 1;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+fn opt_level_counts(io: Io, var r: mem::Region, level: ir::OptLevel, var out: OptLevelCounts) -> CliError!bool {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => return false,
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", opt_level_source(), std_cache);
+            match loaded {
+                Error(_) => return false,
+                Program(program) => {
+                    if types::check_in_region(var r, var tree, program) |_| {
+                        return false;
+                    }
+                    var checker = ownership::new_checker(var r, tree, program);
+                    if checker.check_program(var r, var tree, program) |_| {
+                        return false;
+                    }
+                    var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |_| {
+                        return false;
+                    }
+                    if ir::optimize_at_level(var r, var lowerer.module, stdtarget::Target::WasmWasi, level, false) |_| {
+                        return false;
+                    }
+                    out.mix_calls = count_calls_to(lowerer.module, "entry", "mix");
+                    out.forward_calls = count_calls_to(lowerer.module, "entry", "forward");
+                    out.double_calls = count_calls_to(lowerer.module, "entry", "double");
+                    out.once_calls = count_calls_to(lowerer.module, "entry", "once");
+                    out.short_sum_calls = count_calls_to(lowerer.module, "entry", "short_sum");
+                    out.short_sum_phis = count_op_in_function(lowerer.module, "short_sum", ir::Op::Phi);
+                    return true;
+                },
+            }
+        },
+    }
+}
+
+test "opt levels: none keeps every call, speed inlines and unrolls, size inlines only single-use callees and forwarders" {
+    region r(mem::page_backing()) {
+        var none = opt_level_counts_new();
+        testing::expect(try opt_level_counts(io::blocking(), var r, ir::OptLevel::None, var none));
+        testing::expect_equal<i64>(0, none.mix_calls);
+        testing::expect_equal<i64>(2, none.forward_calls);
+        testing::expect_equal<i64>(2, none.double_calls);
+        testing::expect_equal<i64>(1, none.once_calls);
+        testing::expect_equal<i64>(1, none.short_sum_calls);
+        testing::expect(none.short_sum_phis > 0);
+
+        var speed = opt_level_counts_new();
+        testing::expect(try opt_level_counts(io::blocking(), var r, ir::OptLevel::Speed, var speed));
+        testing::expect_equal<i64>(0, speed.mix_calls);
+        testing::expect_equal<i64>(0, speed.forward_calls);
+        testing::expect_equal<i64>(0, speed.double_calls);
+        testing::expect_equal<i64>(0, speed.once_calls);
+        testing::expect_equal<i64>(0, speed.short_sum_calls);
+        testing::expect_equal<i64>(0, speed.short_sum_phis);
+
+        var size = opt_level_counts_new();
+        testing::expect(try opt_level_counts(io::blocking(), var r, ir::OptLevel::Size, var size));
+        testing::expect(size.mix_calls >= 3);
+        testing::expect_equal<i64>(0, size.forward_calls);
+        testing::expect_equal<i64>(2, size.double_calls);
+        testing::expect_equal<i64>(0, size.once_calls);
+        testing::expect_equal<i64>(0, size.short_sum_calls);
+        testing::expect(size.short_sum_phis > 0);
+    }
+}
