@@ -1,0 +1,330 @@
+import harness::scratch;
+import std::fmt;
+import std::fs;
+import std::io;
+import std::json;
+import std::mem;
+import std::string;
+
+struct Span {
+    start: i64,
+    end: i64,
+}
+
+fn reply_span(allocator: Allocator, output: []u8, id: i64) -> Span {
+    var at = 0;
+    let header = "Content-Length: ";
+    while at + mem::len(header) <= mem::len(output) {
+        if !mem::starts_with(output[at..mem::len(output)], header) {
+            break;
+        }
+        let start = at;
+        at = at + mem::len(header);
+        var length = 0;
+        while at < mem::len(output) and output[at] >= cast<u8>(48) and output[at] <= cast<u8>(57) {
+            length = length * 10 + cast<i64>(output[at]) - 48;
+            at = at + 1;
+        }
+        at = at + 4;
+        let end = at + length;
+        if end > mem::len(output) {
+            break;
+        }
+        if json::decode_alloc<json::Value>(allocator, output[at..end]) |message| {
+            defer message.deinit(allocator);
+            if reply_id(message) == id {
+                return Span { start: start, end: end };
+            }
+        } else |_| {}
+        at = end;
+    }
+    return Span { start: -1, end: -1 };
+}
+
+fn between(allocator: Allocator, output: []u8, first: i64, second: i64) -> []u8 {
+    let before = reply_span(allocator, output, first);
+    let after = reply_span(allocator, output, second);
+    if before.end < 0 or after.start < before.end {
+        return "";
+    }
+    return output[before.end..after.start];
+}
+
+fn expect_between(
+    handle: Io, allocator: Allocator, output: []u8, first: i64, second: i64, wanted: []u8, label: []u8
+) -> Failure!bool {
+    return expect(handle, allocator, between(allocator, output, first, second), wanted, label);
+}
+
+fn refuse_between(
+    handle: Io, allocator: Allocator, output: []u8, first: i64, second: i64, unwanted: []u8, label: []u8
+) -> Failure!bool {
+    if !contains(between(allocator, output, first, second), unwanted) {
+        return true;
+    }
+    var message = try string::from_bytes_alloc(allocator, "lsp: ");
+    defer message.deinit(allocator);
+    try message.append_bytes_alloc(allocator, label);
+    try message.append_bytes_alloc(allocator, ": still says ");
+    try message.append_bytes_alloc(allocator, unwanted);
+    try io::write_stdout_line(handle, message.as_bytes());
+    return false;
+}
+
+fn marker(allocator: Allocator, var out: string::String, id: i64) -> mem::Error!void {
+    var body = try string::from_bytes_alloc(allocator,
+        \\{"jsonrpc":"2.0","id":
+    );
+    defer body.deinit(allocator);
+    try fmt::append_i64_alloc(allocator, var body, id);
+    try body.append_bytes_alloc(allocator,
+        \\,"method":"workspace/symbol","params":{"query":"zzz"}}
+    );
+    let bytes = body.as_bytes();
+    return frame(allocator, var out, bytes, "", "");
+}
+
+fn file_uri(allocator: Allocator, root: []u8, name: []u8) -> mem::Error!string::String {
+    var uri = try string::from_bytes_alloc(allocator, "file://");
+    errdefer uri.deinit(allocator);
+    try uri.append_bytes_alloc(allocator, root);
+    try uri.append_byte_alloc(allocator, cast<u8>(47));
+    try uri.append_bytes_alloc(allocator, name);
+    return move uri;
+}
+
+fn dependent_main() -> []u8 {
+    return
+        \\import dep;
+        \\
+        \\fn main() -> void {
+        \\    let number: i64 = dep::value();
+        \\    print(number);
+        \\    return;
+        \\}
+        \\
+    ;
+}
+
+fn dependency_source(text: bool) -> []u8 {
+    if text {
+        return
+            \\pub fn value() -> []u8 {
+            \\    return "seven";
+            \\}
+            \\
+        ;
+    }
+    return
+        \\pub fn value() -> i64 {
+        \\    return 7;
+        \\}
+        \\
+    ;
+}
+
+fn stale_dependency() -> []u8 {
+    return "`number` is declared i64, got []u8";
+}
+
+fn package_session(handle: Io, allocator: Allocator, kizu: []u8, root: []u8) -> Failure!bool {
+    try make_dir(handle, allocator, root, "dep");
+    try make_dir(handle, allocator, root, "dep/src");
+    try write_file(handle, allocator, root, "dep/kizu.toml", "[package]\nname = \"dep\"\n");
+    try write_file(handle, allocator, root, "dep/src/value.kizu", dependency_source(false));
+    try make_dir(handle, allocator, root, "app");
+    try make_dir(handle, allocator, root, "app/src");
+    try write_file(handle, allocator, root, "app/kizu.toml",
+        "[package]\nname = \"app\"\n\n[dependencies.dep]\npath = \"../dep\"\n");
+    try write_file(handle, allocator, root, "app/src/main.kizu", dependent_main());
+    var app_uri = try file_uri(allocator, root, "app/src/main.kizu");
+    defer app_uri.deinit(allocator);
+    let app = app_uri.as_bytes();
+    var dep_uri = try file_uri(allocator, root, "dep/src/value.kizu");
+    defer dep_uri.deinit(allocator);
+    let dep = dep_uri.as_bytes();
+
+    var conversation = string::new_alloc(allocator);
+    defer conversation.deinit(allocator);
+    try frame(allocator, var conversation, initialize_message(), "", "");
+    try open_source(allocator, var conversation, app, dependent_main());
+    try marker(allocator, var conversation, 70);
+    try change_source(allocator, var conversation, app, dependent_main());
+    try document_request(allocator, var conversation, 71, "hover", app, 3, 27, "");
+    try open_source(allocator, var conversation, dep, dependency_source(true));
+    try marker(allocator, var conversation, 72);
+    try change_source(allocator, var conversation, dep, dependency_source(false));
+    try marker(allocator, var conversation, 73);
+    try change_source(allocator, var conversation, dep, dependency_source(true));
+    try marker(allocator, var conversation, 74);
+    try document_request(allocator, var conversation, 75, "hover", app, 3, 27, "");
+    try frame(allocator, var conversation,
+        \\{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":"
+    , dep,
+        \\"}}}
+    );
+    try marker(allocator, var conversation, 76);
+    try change_source(allocator, var conversation, app, dependent_main());
+    try marker(allocator, var conversation, 77);
+    try frame(allocator, var conversation, shutdown_message(), "", "");
+    try frame(allocator, var conversation, exit_message(), "", "");
+
+    var output = string::new_alloc(allocator);
+    defer output.deinit(allocator);
+    let input = conversation.as_bytes();
+    let status = try exchange(handle, allocator, kizu, input, var output);
+    let text = output.as_bytes();
+    var passed = status == 0;
+    passed = try refuse_between(handle, allocator, text, 1, 70, "is declared", "local package opens clean") and passed;
+    passed = try expect_reply(handle, allocator, text, 71, "fn value() -> i64", "local package hover after an edit") and passed;
+    passed = try expect_between(handle, allocator, text, 71, 72, stale_dependency(), "opening a changed dependency rechecks its dependent") and passed;
+    passed = try expect_between(handle, allocator, text, 72, 73,
+        \\"diagnostics":[]
+    , "fixing the dependency clears the dependent") and passed;
+    passed = try refuse_between(handle, allocator, text, 72, 73, stale_dependency(), "fixed dependency") and passed;
+    passed = try expect_between(handle, allocator, text, 73, 74, stale_dependency(), "editing the dependency again rechecks the dependent") and passed;
+    passed = try expect_reply(handle, allocator, text, 75, "fn value() -> []u8", "dependent hover follows the dependency buffer") and passed;
+    passed = try refuse_between(handle, allocator, text, 75, 76, stale_dependency(), "closing the dependency restores disk") and passed;
+    passed = try refuse_between(handle, allocator, text, 76, 77, stale_dependency(), "reused snapshot after the close") and passed;
+    return passed;
+}
+
+fn target_source(broken: bool) -> []u8 {
+    if broken {
+        return
+            \\fn windows_value() -> i64 {
+            \\    return 1;
+            \\}
+            \\
+            \\fn main() -> void {
+            \\    comptime if std::target::is_windows() {
+            \\        let windows_picked: i64 = "windows";
+            \\        print(windows_picked);
+            \\    }
+            \\    comptime if std::target::is_wasi() {
+            \\        let wasi_picked: i64 = "wasi";
+            \\        print(wasi_picked);
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+    }
+    return
+        \\fn windows_value() -> i64 {
+        \\    return 1;
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    comptime if std::target::is_windows() {
+        \\        print(windows_value());
+        \\    }
+        \\    comptime if std::target::is_wasi() {
+        \\        print(2);
+        \\    }
+        \\    return;
+        \\}
+        \\
+    ;
+}
+
+fn configure(allocator: Allocator, var out: string::String, settings: []u8) -> mem::Error!void {
+    return frame(allocator, var out,
+        \\{"jsonrpc":"2.0","method":"workspace/didChangeConfiguration","params":{"settings":
+    , settings, "}}");
+}
+
+fn target_session(handle: Io, allocator: Allocator, kizu: []u8, root: []u8) -> Failure!bool {
+    try write_file(handle, allocator, root, "targets.kizu", target_source(false));
+    var uri_text = try file_uri(allocator, root, "targets.kizu");
+    defer uri_text.deinit(allocator);
+    let uri = uri_text.as_bytes();
+
+    var conversation = string::new_alloc(allocator);
+    defer conversation.deinit(allocator);
+    try frame(allocator, var conversation, initialize_message(), "", "");
+    try open_source(allocator, var conversation, uri, target_source(false));
+    try document_request(allocator, var conversation, 60, "hover", uri, 6, 16, "");
+    try document_request(allocator, var conversation, 61, "definition", uri, 6, 16, "");
+    try change_source(allocator, var conversation, uri, target_source(true));
+    try marker(allocator, var conversation, 62);
+    try configure(allocator, var conversation,
+        \\{"kizu":{"target":"wasm32-wasi"}}
+    );
+    try marker(allocator, var conversation, 63);
+    try configure(allocator, var conversation,
+        \\{"target":"linux"}
+    );
+    try marker(allocator, var conversation, 64);
+    try change_source(allocator, var conversation, uri, target_source(false));
+    try document_request(allocator, var conversation, 65, "hover", uri, 6, 16, "");
+    try configure(allocator, var conversation,
+        \\{"kizu":{"target":"plan9"}}
+    );
+    try marker(allocator, var conversation, 66);
+    try frame(allocator, var conversation, shutdown_message(), "", "");
+    try frame(allocator, var conversation, exit_message(), "", "");
+    var output = string::new_alloc(allocator);
+    defer output.deinit(allocator);
+    let input = conversation.as_bytes();
+    let status = try exchange_target(handle, allocator, kizu, "windows", input, var output);
+    let text = output.as_bytes();
+    var passed = status == 0;
+    passed = try expect_reply(handle, allocator, text, 60, "fn windows_value() -> i64", "hover inside a Windows-only branch") and passed;
+    passed = try expect_reply(handle, allocator, text, 61,
+        \\"range":{"start":{"line":0,"character":3}
+    , "definition from a Windows-only branch") and passed;
+    passed = try expect_between(handle, allocator, text, 61, 62, "`windows_picked` is declared i64", "--target windows diagnostics") and passed;
+    passed = try refuse_between(handle, allocator, text, 61, 62, "wasi_picked", "--target windows skips the WASI branch") and passed;
+    passed = try expect_between(handle, allocator, text, 62, 63, "`wasi_picked` is declared i64", "configured WASI diagnostics") and passed;
+    passed = try refuse_between(handle, allocator, text, 62, 63, "windows_picked", "configured WASI skips the Windows branch") and passed;
+    passed = try expect_between(handle, allocator, text, 63, 64,
+        \\"diagnostics":[]
+    , "configured Linux clears both branches") and passed;
+    passed = try refuse_between(handle, allocator, text, 63, 64, "_picked", "configured Linux") and passed;
+    passed = try expect_reply(handle, allocator, text, 65,
+        \\"result":null
+    , "no hover in a branch Linux does not build") and passed;
+    passed = try expect_between(handle, allocator, text, 65, 66, "unknown lsp target", "unknown target is reported") and passed;
+
+    var initialized = string::new_alloc(allocator);
+    defer initialized.deinit(allocator);
+    try frame(allocator, var initialized,
+        \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"initializationOptions":{"target":"wasm32-wasi"}}}
+    , "", "");
+    try open_source(allocator, var initialized, uri, target_source(true));
+    try marker(allocator, var initialized, 67);
+    try frame(allocator, var initialized, shutdown_message(), "", "");
+    try frame(allocator, var initialized, exit_message(), "", "");
+    var answered = string::new_alloc(allocator);
+    defer answered.deinit(allocator);
+    let second = initialized.as_bytes();
+    let second_status = try exchange(handle, allocator, kizu, second, var answered);
+    let replies = answered.as_bytes();
+    passed = second_status == 0 and passed;
+    passed = try expect_between(handle, allocator, replies, 1, 67, "`wasi_picked` is declared i64", "initializationOptions target") and passed;
+    passed = try refuse_between(handle, allocator, replies, 1, 67, "windows_picked", "initializationOptions skips Windows") and passed;
+
+    var refused = string::new_alloc(allocator);
+    defer refused.deinit(allocator);
+    let refused_status = try exchange_target(handle, allocator, kizu, "plan9", "", var refused);
+    if refused_status == 0 {
+        try io::write_stdout_line(handle, "lsp: --target plan9 was accepted");
+        passed = false;
+    }
+    return passed;
+}
+
+fn workspace_sessions(handle: Io, allocator: Allocator, kizu: []u8) -> Failure!bool {
+    var root = try scratch::dir(allocator, "kizu-lsp-workspace-");
+    defer root.deinit(allocator);
+    let root_path = root.as_bytes();
+    try fs::create_dir(handle, root_path);
+    let resolved = try fs::real_path_alloc(handle, allocator, root_path);
+    defer resolved.deinit(allocator);
+    let base = resolved.as_bytes();
+    let packages = try package_session(handle, allocator, kizu, base);
+    let targets = try target_session(handle, allocator, kizu, base);
+    try scratch::remove_tree(handle, allocator, base);
+    return packages and targets;
+}

@@ -1,0 +1,252 @@
+import compiler::internal::fsutil;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import std::array;
+import std::fs;
+import std::io;
+import std::map;
+import std::mem;
+import std::process;
+import std::string;
+import std::testing;
+
+fn snapshot_lib_dir(var r: mem::Region) -> string::String {
+    if process::env("KIZU_LIB_DIR") |from_env| {
+        if mem::len(from_env) > 0 {
+            return string::from_bytes(var r, from_env);
+        }
+    }
+    return string::from_bytes(var r, "lib/kizu");
+}
+
+fn snapshot_write(io: Io, var r: mem::Region, root: []u8, name: []u8, text: []u8) -> CliError!void {
+    let file = fsutil::path_join(var r, root, name);
+    let file_bytes = file.as_bytes();
+    try fs::write_file(io, file_bytes, text);
+    return;
+}
+
+fn snapshot_dir(io: Io, var r: mem::Region, root: []u8, name: []u8) -> CliError!void {
+    let dir = fsutil::path_join(var r, root, name);
+    let dir_bytes = dir.as_bytes();
+    try fs::create_dir(io, dir_bytes);
+    return;
+}
+
+fn snapshot_uri(var r: mem::Region, root: []u8, name: []u8) -> string::String {
+    var uri = string::from_bytes(var r, "file://");
+    let file = fsutil::path_join(var r, root, name);
+    uri.append_string(var r, file);
+    return move uri;
+}
+
+fn app_main(extra: []u8) -> []u8 {
+    if mem::len(extra) > 0 {
+        return
+            \\import app::shape;
+            \\import dep;
+            \\
+            \\fn main() -> void {
+            \\    let number: i64 = dep::value() + shape::sides();
+            \\    print(number);
+            \\    return;
+            \\}
+            \\
+            \\fn unused_helper() -> i64 {
+            \\    return 2;
+            \\}
+            \\
+        ;
+    }
+    return
+        \\import app::shape;
+        \\import dep;
+        \\
+        \\fn main() -> void {
+        \\    let number: i64 = dep::value() + shape::sides();
+        \\    print(number);
+        \\    return;
+        \\}
+        \\
+    ;
+}
+
+fn dep_value(broken: bool, value: i64) -> []u8 {
+    if value == 8 {
+        return
+            \\pub fn value() -> i64 {
+            \\    return 8;
+            \\}
+            \\
+        ;
+    }
+    if broken {
+        return
+            \\pub fn value() -> []u8 {
+            \\    return "seven";
+            \\}
+            \\
+        ;
+    }
+    return
+        \\pub fn value() -> i64 {
+        \\    return 7;
+        \\}
+        \\
+    ;
+}
+
+fn snapshot_problems(session: Session, key: []u8) -> i64 {
+    if session.snapshots.at(key) |snapshot| {
+        return snapshot.problems.len();
+    }
+    return -1;
+}
+
+fn snapshot_reused(session: Session, key: []u8) -> i64 {
+    if session.snapshots.at(key) |snapshot| {
+        return snapshot.reused;
+    }
+    return -1;
+}
+
+fn snapshot_sources(session: Session, key: []u8) -> i64 {
+    if session.snapshots.at(key) |snapshot| {
+        return snapshot.sources.len();
+    }
+    return -1;
+}
+
+fn snapshot_says(session: Session, key: []u8, needle: []u8) -> bool {
+    if session.snapshots.at(key) |snapshot| {
+        var at = 0;
+        while snapshot.problems.at(at) |problem| {
+            at = at + 1;
+            let text = problem.text.as_bytes();
+            if mem::index_of(text, needle) |_| {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn exercise_local_package_snapshots(io: Io, var r: mem::Region, var session: Session, root: []u8) -> CliError!void {
+    try snapshot_dir(io, var r, root, "dep");
+    try snapshot_dir(io, var r, root, "dep/src");
+    try snapshot_write(io, var r, root, "dep/kizu.toml", "[package]\nname = \"dep\"\n");
+    try snapshot_write(io, var r, root, "dep/src/value.kizu", dep_value(false, 7));
+    try snapshot_dir(io, var r, root, "app");
+    try snapshot_dir(io, var r, root, "app/src");
+    try snapshot_dir(io, var r, root, "app/src/shape");
+    try snapshot_write(io, var r, root, "app/kizu.toml",
+        "[package]\nname = \"app\"\n\n[modules]\npaths = [\"src\"]\n\n[dependencies.dep]\npath = \"../dep\"\n");
+    try snapshot_write(io, var r, root, "app/src/shape/shape.kizu", "pub fn sides() -> i64 {\n    return 4;\n}\n");
+    try snapshot_write(io, var r, root, "app/src/main.kizu", app_main(""));
+    let app_key = fsutil::path_join(var r, root, "app");
+    let key = app_key.as_bytes();
+    let main_uri = snapshot_uri(var r, root, "app/src/main.kizu");
+    let uri = main_uri.as_bytes();
+    let dep_uri_text = snapshot_uri(var r, root, "dep/src/value.kizu");
+    let dep_uri = dep_uri_text.as_bytes();
+
+    try remember_document(var session.documents, lsp_heap_allocator(), uri, app_main(""));
+    try refresh_document(io, var r, var session, uri);
+    testing::expect_equal<i64>(0, snapshot_problems(session, key));
+    testing::expect_equal<i64>(0, snapshot_reused(session, key));
+    let total = snapshot_sources(session, key);
+    testing::expect(total > 3);
+
+    try remember_document(var session.documents, lsp_heap_allocator(), uri, app_main("helper"));
+    try refresh_document(io, var r, var session, uri);
+    testing::expect_equal<i64>(0, snapshot_problems(session, key));
+    testing::expect_equal<i64>(total, snapshot_sources(session, key));
+    testing::expect_equal<i64>(total - 1, snapshot_reused(session, key));
+
+    try snapshot_write(io, var r, root, "dep/src/value.kizu", dep_value(true, 7));
+    try refresh_document(io, var r, var session, uri);
+    testing::expect(snapshot_says(session, key, "left operand has type []u8"));
+
+    try snapshot_write(io, var r, root, "dep/src/value.kizu", dep_value(false, 7));
+    try refresh_document(io, var r, var session, uri);
+    testing::expect_equal<i64>(0, snapshot_problems(session, key));
+    testing::expect_equal<i64>(total, snapshot_reused(session, key));
+
+    try remember_document(var session.documents, lsp_heap_allocator(), dep_uri, dep_value(true, 7));
+    try refresh_document(io, var r, var session, dep_uri);
+    testing::expect(snapshot_says(session, key, "left operand has type []u8"));
+
+    try remember_document(var session.documents, lsp_heap_allocator(), dep_uri, dep_value(false, 8));
+    try refresh_document(io, var r, var session, dep_uri);
+    testing::expect_equal<i64>(0, snapshot_problems(session, key));
+    testing::expect_equal<i64>(total - 2, snapshot_reused(session, key));
+
+    try remember_document(var session.documents, lsp_heap_allocator(), uri, app_main(""));
+    try refresh_document(io, var r, var session, uri);
+    testing::expect_equal<i64>(0, snapshot_problems(session, key));
+    testing::expect_equal<i64>(total - 1, snapshot_reused(session, key));
+
+    forget_document(var session.documents, lsp_heap_allocator(), dep_uri);
+    try snapshot_write(io, var r, root, "dep/src/value.kizu", dep_value(true, 7));
+    region work(r) {
+        try refresh_open_snapshots(io, var r, var work, var session);
+    }
+    testing::expect(snapshot_says(session, key, "left operand has type []u8"));
+    return;
+}
+
+fn remove_snapshot_entry(io: Io, var r: mem::Region, root: []u8, name: []u8, file: bool) -> void {
+    let path = fsutil::path_join(var r, root, name);
+    let path_bytes = path.as_bytes();
+    if file {
+        if fs::remove_file(io, path_bytes) {} else |_| {}
+    } else {
+        if fs::remove_dir(io, path_bytes) {} else |_| {}
+    }
+    return;
+}
+
+fn remove_snapshot_tree(io: Io, root: []u8, var r: mem::Region) -> void {
+    remove_snapshot_entry(io, var r, root, "app/src/shape/shape.kizu", true);
+    remove_snapshot_entry(io, var r, root, "app/src/main.kizu", true);
+    remove_snapshot_entry(io, var r, root, "app/kizu.toml", true);
+    remove_snapshot_entry(io, var r, root, "dep/src/value.kizu", true);
+    remove_snapshot_entry(io, var r, root, "dep/kizu.toml", true);
+    remove_snapshot_entry(io, var r, root, "app/src/shape", false);
+    remove_snapshot_entry(io, var r, root, "app/src", false);
+    remove_snapshot_entry(io, var r, root, "app", false);
+    remove_snapshot_entry(io, var r, root, "dep/src", false);
+    remove_snapshot_entry(io, var r, root, "dep", false);
+    if fs::remove_dir(io, root) {} else |_| {}
+    return;
+}
+
+test "local package snapshots are reused and invalidated by edits to the package" {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let lib_dir = snapshot_lib_dir(var r);
+        let lib_bytes = lib_dir.as_bytes();
+        let temp = try fsutil::create_temp_dir(io, var r, "kizu-lsp-snapshot-test");
+        let temp_bytes = temp.as_bytes();
+        let root = try fsutil::real_path(io, var r, temp_bytes);
+        let root_bytes = root.as_bytes();
+        var session = Session {
+            libraries: project::Libraries { dir: lib_bytes, packages: array::new<[]u8>(var r) },
+            documents: map::new_alloc<[]u8, string::String>(lsp_heap_allocator()),
+            published: array::new<map::Map<[]u8, bool>>(var r),
+            snapshots: map::new<[]u8, Snapshot>(var r),
+            valid_snapshots: map::new<[]u8, Snapshot>(var r),
+            snapshot_regions: map::new<i64, mem::Region>(var r),
+            next_snapshot: 0,
+            root: string::new(var r),
+            target: stdtarget::host(),
+            initialized: true,
+            shut_down: false
+        };
+        defer session.close_session(var r);
+        if exercise_local_package_snapshots(io, var r, var session, root_bytes) {} else |_| {
+            testing::fail("the local package session could not be analyzed");
+        }
+        remove_snapshot_tree(io, root_bytes, var r);
+    }
+}
