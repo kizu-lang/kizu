@@ -1109,3 +1109,110 @@ test "gpu optimized kernels compute exact fma_f32x4 SROA results and trap OOB or
         }
     }
 }
+
+fn top_k_value(t: i64, j: i64) -> f32 {
+    return cast<f32>((t * 7 + j * 13) % 9);
+}
+
+fn ranks_before(va: f32, ia: i64, vb: f32, ib: i64) -> bool {
+    return va > vb or (va == vb and ia < ib);
+}
+
+fn run_short_circuit_loops(stdio: Io, allocator: Allocator, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
+    var device = try gpu::open(stdio, allocator);
+    defer device.deinit(allocator);
+    var library = try device.create_library(stdio, var r, kernels);
+    defer library.close(var device);
+
+    var step = try device.create_pipeline(stdio, var r, library, "step_counter");
+    defer step.close(var device);
+    var d_steps = try device.create_buffer<i64>(stdio, 32);
+    defer d_steps.close(var device);
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(step);
+        try enc.arg_view_mut<i64>(var d_steps);
+        try enc.arg_val<i64>(20);
+        try enc.arg_val<i64>(30);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var steps = [32]i64{};
+    try device.read_buffer<i64>(stdio, d_steps, 0, var steps.as_mut_slice());
+    for 0..16 |t| {
+        var i: i64 = 0;
+        var acc: i64 = 7;
+        while i < 20 and i * i < 30 + t {
+            acc = acc + i;
+            i = i + 1;
+        }
+        testing::expect_equal<i64>(i, steps[t * 2]);
+        testing::expect_equal<i64>(acc, steps[t * 2 + 1]);
+    }
+
+    var top = try device.create_pipeline(stdio, var r, library, "top_k");
+    defer top.close(var device);
+    var values = [384]f32{};
+    for 0..16 |t| {
+        for 0..24 |j| {
+            values[t * 24 + j] = top_k_value(t, j);
+        }
+    }
+    var d_values = try device.create_buffer<f32>(stdio, 384);
+    defer d_values.close(var device);
+    var d_top_v = try device.create_buffer<f32>(stdio, 128);
+    defer d_top_v.close(var device);
+    var d_top_i = try device.create_buffer<i32>(stdio, 128);
+    defer d_top_i.close(var device);
+    try device.write_buffer<f32>(stdio, var d_values, 0, values.as_slice());
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(top);
+        try enc.arg_view<f32>(d_values);
+        try enc.arg_view_mut<f32>(var d_top_v);
+        try enc.arg_view_mut<i32>(var d_top_i);
+        try enc.arg_val<i64>(24);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var top_v = [128]f32{};
+    var top_i = [128]i32{};
+    try device.read_buffer<f32>(stdio, d_top_v, 0, var top_v.as_mut_slice());
+    try device.read_buffer<i32>(stdio, d_top_i, 0, var top_i.as_mut_slice());
+    for 0..16 |t| {
+        var used = [24]bool{};
+        for 0..8 |slot| {
+            var best: i64 = -1;
+            for 0..24 |j| {
+                if !used[j] {
+                    if best < 0 or ranks_before(top_k_value(t, j), j, top_k_value(t, best), best) {
+                        best = j;
+                    }
+                }
+            }
+            used[best] = true;
+            testing::expect(top_v[t * 8 + slot] == top_k_value(t, best));
+            testing::expect_equal<i64>(best, cast<i64>(top_i[t * 8 + slot]));
+        }
+    }
+    return;
+}
+
+test "gpu short-circuit while loops keep the values their bodies wrote" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let ptx_plain = build_module_with(var r, "tests/behavior/fixtures/gpu/short_circuit_loop.kizu", "short_circuit_loop", "ptx", false);
+        let ptx_opt = build_module_with(var r, "tests/behavior/fixtures/gpu/short_circuit_loop.kizu", "short_circuit_loop", "ptx", true);
+        testing::expect(mem::len(ptx_plain.as_bytes()) > 0 and mem::len(ptx_opt.as_bytes()) > 0);
+        let plain = compile_fixture(var r, "short_circuit_loop", native_target());
+        must(run_short_circuit_loops(stdio, allocator, var r, plain.as_bytes()));
+        let optimized = compile_fixture_opt(var r, "short_circuit_loop", native_target());
+        must(run_short_circuit_loops(stdio, allocator, var r, optimized.as_bytes()));
+    }
+}
