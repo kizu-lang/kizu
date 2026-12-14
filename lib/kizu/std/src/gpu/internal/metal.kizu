@@ -1,0 +1,387 @@
+import std::mem;
+
+extern "c" fn dlopen(path: ptr<const u8>, mode: i32) -> usize
+extern "c" fn dlsym(handle: usize, name: ptr<const u8>) -> usize
+extern "c" fn dlclose(handle: usize) -> i32
+extern "c" fn memcpy(destination: usize, source: usize, size: usize) -> usize
+extern "c" struct MtlSize {
+    width: usize,
+    height: usize,
+    depth: usize,
+}
+
+const rtld_lazy_local: i32 = 5;
+const utf8_encoding: usize = 4;
+const storage_mode_shared: usize = 0;
+const barrier_scope_buffers: usize = 1;
+const status_completed: usize = 4;
+const error_out_of_memory: usize = 8;
+
+pub struct Metal {
+    objc: usize,
+    foundation: usize,
+    framework: usize,
+    msg_send: usize,
+    sel_register: usize,
+    get_class: usize,
+    pool_push: usize,
+    pool_pop: usize,
+    device: usize,
+    queue: usize,
+    status: usize,
+    status_contents: usize,
+    max_buffer_bytes: i64,
+}
+
+pub struct Commands {
+    pub buffer: usize,
+    pub encoder: usize,
+}
+
+fn load(path: ptr<const u8>) -> usize {
+    comptime if std::target::is_darwin() {
+        return unsafe dlopen(path, rtld_lazy_local);
+    }
+    return 0;
+}
+
+fn symbol(handle: usize, name: ptr<const u8>) -> usize {
+    comptime if std::target::is_darwin() {
+        return unsafe dlsym(handle, name);
+    }
+    return 0;
+}
+
+fn unload(handle: usize) -> void {
+    comptime if std::target::is_darwin() {
+        if handle != 0 {
+            let _ = unsafe dlclose(handle);
+        }
+    }
+    return;
+}
+
+pub fn copy_bytes(destination: usize, source: usize, size: i64) -> void {
+    comptime if std::target::is_darwin() {
+        if size > 0 {
+            let _ = unsafe memcpy(destination, source, cast<usize>(size));
+        }
+    }
+    return;
+}
+
+fn function(address: usize) -> ptr<u8> {
+    return unsafe ptr_from_int<ptr<u8>>(address);
+}
+
+pub fn open_metal() -> std::gpu::Error!Metal {
+    var metal = Metal {
+        objc: load(c"/usr/lib/libobjc.A.dylib"),
+        foundation: load(c"/System/Library/Frameworks/Foundation.framework/Foundation"),
+        framework: load(c"/System/Library/Frameworks/Metal.framework/Metal"),
+        msg_send: 0,
+        sel_register: 0,
+        get_class: 0,
+        pool_push: 0,
+        pool_pop: 0,
+        device: 0,
+        queue: 0,
+        status: 0,
+        status_contents: 0,
+        max_buffer_bytes: 0,
+    };
+    if metal.objc == 0 or metal.foundation == 0 or metal.framework == 0 {
+        metal.unload_all();
+        return std::gpu::Error::NoDevice;
+    }
+    metal.msg_send = symbol(metal.objc, c"objc_msgSend");
+    metal.sel_register = symbol(metal.objc, c"sel_registerName");
+    metal.get_class = symbol(metal.objc, c"objc_getClass");
+    metal.pool_push = symbol(metal.objc, c"objc_autoreleasePoolPush");
+    metal.pool_pop = symbol(metal.objc, c"objc_autoreleasePoolPop");
+    let create_device = symbol(metal.framework, c"MTLCreateSystemDefaultDevice");
+    if metal.msg_send == 0 or metal.sel_register == 0 or metal.get_class == 0 or
+        metal.pool_push == 0 or metal.pool_pop == 0 or create_device == 0 {
+        metal.unload_all();
+        return std::gpu::Error::NoDevice;
+    }
+    let pool = metal.pool();
+    let create = unsafe cast<extern "c" fn() -> usize>(function(create_device));
+    metal.device = unsafe create();
+    if metal.device == 0 {
+        metal.drain(pool);
+        metal.unload_all();
+        return std::gpu::Error::NoDevice;
+    }
+    metal.queue = metal.send0(metal.device, c"newCommandQueue");
+    if metal.queue == 0 {
+        metal.release(metal.device);
+        metal.drain(pool);
+        metal.unload_all();
+        return std::gpu::Error::DriverError;
+    }
+    metal.status = metal.send2(metal.device, c"newBufferWithLength:options:", 4, storage_mode_shared);
+    if metal.status == 0 {
+        metal.release(metal.queue);
+        metal.release(metal.device);
+        metal.drain(pool);
+        metal.unload_all();
+        return std::gpu::Error::OutOfDeviceMemory;
+    }
+    metal.status_contents = metal.send0(metal.status, c"contents");
+    metal.max_buffer_bytes = cast<i64>(metal.send0(metal.device, c"maxBufferLength"));
+    metal.drain(pool);
+    return metal;
+}
+
+fn (self: Metal) unload_all() -> void {
+    unload(self.framework);
+    unload(self.foundation);
+    unload(self.objc);
+    return;
+}
+
+pub fn (self: Metal) close() -> void {
+    let pool = self.pool();
+    self.release(self.status);
+    self.release(self.queue);
+    self.release(self.device);
+    self.drain(pool);
+    self.unload_all();
+    return;
+}
+
+pub fn (self: Metal) buffer_limit() -> i64 {
+    return self.max_buffer_bytes;
+}
+
+pub fn (self: Metal) status_buffer() -> usize {
+    return self.status;
+}
+
+pub fn (self: Metal) pool() -> usize {
+    let push = unsafe cast<extern "c" fn() -> usize>(function(self.pool_push));
+    return unsafe push();
+}
+
+pub fn (self: Metal) drain(pool: usize) -> void {
+    let pop = unsafe cast<extern "c" fn(usize) -> void>(function(self.pool_pop));
+    unsafe pop(pool);
+    return;
+}
+
+fn (self: Metal) selector(name: ptr<const u8>) -> usize {
+    let register = unsafe cast<extern "c" fn(ptr<const u8>) -> usize>(function(self.sel_register));
+    return unsafe register(name);
+}
+
+fn (self: Metal) class(name: ptr<const u8>) -> usize {
+    let lookup = unsafe cast<extern "c" fn(ptr<const u8>) -> usize>(function(self.get_class));
+    return unsafe lookup(name);
+}
+
+fn (self: Metal) send0(object: usize, name: ptr<const u8>) -> usize {
+    let send = unsafe cast<extern "c" fn(usize, usize) -> usize>(function(self.msg_send));
+    return unsafe send(object, self.selector(name));
+}
+
+fn (self: Metal) send0_void(object: usize, name: ptr<const u8>) -> void {
+    let send = unsafe cast<extern "c" fn(usize, usize) -> void>(function(self.msg_send));
+    unsafe send(object, self.selector(name));
+    return;
+}
+
+fn (self: Metal) send1(object: usize, name: ptr<const u8>, first: usize) -> usize {
+    let send = unsafe cast<extern "c" fn(usize, usize, usize) -> usize>(function(self.msg_send));
+    return unsafe send(object, self.selector(name), first);
+}
+
+fn (self: Metal) send1_void(object: usize, name: ptr<const u8>, first: usize) -> void {
+    let send = unsafe cast<extern "c" fn(usize, usize, usize) -> void>(function(self.msg_send));
+    unsafe send(object, self.selector(name), first);
+    return;
+}
+
+fn (self: Metal) send2(object: usize, name: ptr<const u8>, first: usize, second: usize) -> usize {
+    let send = unsafe cast<extern "c" fn(usize, usize, usize, usize) -> usize>(function(self.msg_send));
+    return unsafe send(object, self.selector(name), first, second);
+}
+
+fn (self: Metal) send3(object: usize, name: ptr<const u8>, first: usize, second: usize, third: usize) -> usize {
+    let send = unsafe cast<extern "c" fn(usize, usize, usize, usize, usize) -> usize>(function(self.msg_send));
+    return unsafe send(object, self.selector(name), first, second, third);
+}
+
+fn (self: Metal) send3_void(object: usize, name: ptr<const u8>, first: usize, second: usize, third: usize) -> void {
+    let send = unsafe cast<extern "c" fn(usize, usize, usize, usize, usize) -> void>(function(self.msg_send));
+    unsafe send(object, self.selector(name), first, second, third);
+    return;
+}
+
+fn (self: Metal) send_sizes_void(object: usize, name: ptr<const u8>, first: MtlSize, second: MtlSize) -> void {
+    let send = unsafe cast<extern "c" fn(usize, usize, MtlSize, MtlSize) -> void>(function(self.msg_send));
+    unsafe send(object, self.selector(name), first, second);
+    return;
+}
+
+pub fn (self: Metal) release(object: usize) -> void {
+    if object != 0 {
+        self.send0_void(object, c"release");
+    }
+    return;
+}
+
+fn (self: Metal) new_string(bytes: []u8) -> usize {
+    let empty = self.send0(self.class(c"NSString"), c"alloc");
+    let address = unsafe int_from_ptr<usize>(ptr_of(bytes));
+    return self.send3(empty, c"initWithBytes:length:encoding:", address, cast<usize>(mem::len(bytes)), utf8_encoding);
+}
+
+pub fn (self: Metal) new_library(source: []u8) -> std::gpu::Error!usize {
+    let pool = self.pool();
+    defer self.drain(pool);
+    let text = self.new_string(source);
+    if text == 0 {
+        return std::gpu::Error::OutOfMemory;
+    }
+    let library = self.send3(self.device, c"newLibraryWithSource:options:error:", text, 0, 0);
+    self.release(text);
+    if library == 0 {
+        return std::gpu::Error::InvalidModule;
+    }
+    return library;
+}
+
+pub fn (self: Metal) new_pipeline(library: usize, name: []u8, threads: i64) -> std::gpu::Error!usize {
+    let pool = self.pool();
+    defer self.drain(pool);
+    let text = self.new_string(name);
+    if text == 0 {
+        return std::gpu::Error::OutOfMemory;
+    }
+    let kernel = self.send1(library, c"newFunctionWithName:", text);
+    self.release(text);
+    if kernel == 0 {
+        return std::gpu::Error::KernelNotFound;
+    }
+    let pipeline = self.send2(self.device, c"newComputePipelineStateWithFunction:error:", kernel, 0);
+    self.release(kernel);
+    if pipeline == 0 {
+        return std::gpu::Error::DriverError;
+    }
+    let limit = cast<i64>(self.send0(pipeline, c"maxTotalThreadsPerThreadgroup"));
+    if threads > limit {
+        self.release(pipeline);
+        return std::gpu::Error::InvalidWorkgroupSize;
+    }
+    return pipeline;
+}
+
+pub fn (self: Metal) new_buffer(bytes: i64) -> std::gpu::Error!usize {
+    let pool = self.pool();
+    defer self.drain(pool);
+    var length = bytes;
+    if length < 4 {
+        length = 4;
+    }
+    let buffer = self.send2(self.device, c"newBufferWithLength:options:", cast<usize>(length), storage_mode_shared);
+    if buffer == 0 {
+        return std::gpu::Error::OutOfDeviceMemory;
+    }
+    return buffer;
+}
+
+pub fn (self: Metal) contents(buffer: usize) -> usize {
+    return self.send0(buffer, c"contents");
+}
+
+pub fn (self: Metal) begin() -> std::gpu::Error!Commands {
+    let pool = self.pool();
+    defer self.drain(pool);
+    let buffer = self.send0(self.queue, c"commandBuffer");
+    if buffer == 0 {
+        return std::gpu::Error::DriverError;
+    }
+    let encoder = self.send0(buffer, c"computeCommandEncoder");
+    if encoder == 0 {
+        return std::gpu::Error::DriverError;
+    }
+    let _ = self.send0(buffer, c"retain");
+    let _ = self.send0(encoder, c"retain");
+    unsafe ptr_write(unsafe ptr_from_int<ptr<u32>>(self.status_contents), 0);
+    return Commands { buffer: buffer, encoder: encoder };
+}
+
+pub fn (self: Metal) set_pipeline(commands: Commands, pipeline: usize) -> void {
+    self.send1_void(commands.encoder, c"setComputePipelineState:", pipeline);
+    return;
+}
+
+pub fn (self: Metal) set_buffer(commands: Commands, buffer: usize, index: i64) -> void {
+    self.send3_void(commands.encoder, c"setBuffer:offset:atIndex:", buffer, 0, cast<usize>(index));
+    return;
+}
+
+pub fn (self: Metal) set_bytes(commands: Commands, bytes: []u8, index: i64) -> void {
+    let address = unsafe int_from_ptr<usize>(ptr_of(bytes));
+    self.send3_void(commands.encoder, c"setBytes:length:atIndex:", address, cast<usize>(mem::len(bytes)), cast<usize>(index));
+    return;
+}
+
+pub fn (self: Metal) buffer_barrier(commands: Commands) -> void {
+    self.send1_void(commands.encoder, c"memoryBarrierWithScope:", barrier_scope_buffers);
+    return;
+}
+
+pub fn (self: Metal) dispatch(
+    commands: Commands,
+    groups_x: i64,
+    groups_y: i64,
+    groups_z: i64,
+    threads_x: i64,
+    threads_y: i64,
+    threads_z: i64
+) -> void {
+    let groups = MtlSize { width: cast<usize>(groups_x), height: cast<usize>(groups_y), depth: cast<usize>(groups_z) };
+    let threads = MtlSize { width: cast<usize>(threads_x), height: cast<usize>(threads_y), depth: cast<usize>(threads_z) };
+    self.send_sizes_void(commands.encoder, c"dispatchThreadgroups:threadsPerThreadgroup:", groups, threads);
+    return;
+}
+
+pub fn (self: Metal) finish(commands: Commands) -> std::gpu::Error!void {
+    let pool = self.pool();
+    defer self.drain(pool);
+    self.send0_void(commands.encoder, c"endEncoding");
+    self.send0_void(commands.buffer, c"commit");
+    self.send0_void(commands.buffer, c"waitUntilCompleted");
+    let status = self.send0(commands.buffer, c"status");
+    var code: usize = 0;
+    if status != status_completed {
+        let failure = self.send0(commands.buffer, c"error");
+        if failure != 0 {
+            code = self.send0(failure, c"code");
+        }
+    }
+    self.release(commands.encoder);
+    self.release(commands.buffer);
+    if status != status_completed {
+        if code == error_out_of_memory {
+            return std::gpu::Error::OutOfDeviceMemory;
+        }
+        return std::gpu::Error::DeviceLost;
+    }
+    let flag = unsafe ptr_read(unsafe ptr_from_int<ptr<u32>>(self.status_contents));
+    if flag != 0 {
+        return std::gpu::Error::KernelPanicked;
+    }
+    return;
+}
+
+pub fn (self: Metal) abandon(commands: Commands) -> void {
+    let pool = self.pool();
+    self.send0_void(commands.encoder, c"endEncoding");
+    self.release(commands.encoder);
+    self.release(commands.buffer);
+    self.drain(pool);
+    return;
+}

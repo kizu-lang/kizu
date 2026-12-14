@@ -1,0 +1,321 @@
+import std::mem;
+import std::string;
+
+const max_params: i64 = 32;
+const form_scalar: u8 = 0;
+const form_slice: u8 = 16;
+const form_mut_slice: u8 = 32;
+
+pub struct Entry {
+    pub fixed: bool,
+    pub workgroup_x: i64,
+    pub workgroup_y: i64,
+    pub workgroup_z: i64,
+    pub param_count: i64,
+    pub params: [32]u8,
+}
+
+struct Record {
+    name_start: i64,
+    name_end: i64,
+    entry: Entry,
+}
+
+pub fn scalar_kind(element: u8) -> u8 {
+    return form_scalar | element;
+}
+
+pub fn slice_kind(element: u8) -> u8 {
+    return form_slice | element;
+}
+
+pub fn mut_slice_kind(element: u8) -> u8 {
+    return form_mut_slice | element;
+}
+
+pub fn is_spirv(bytes: []u8) -> bool {
+    let length = mem::len(bytes);
+    return length >= 20 and length % 4 == 0 and word_at(bytes, 0) == 0x07230203;
+}
+
+pub fn read_table(var r: mem::Region, module_bytes: []u8) -> ?string::String {
+    var table = string::new(var r);
+    if is_spirv(module_bytes) {
+        if !spirv_records(var r, module_bytes, var table) {
+            return null;
+        }
+    } else {
+        msl_records(var r, module_bytes, var table);
+    }
+    if !valid_table(table.as_bytes()) {
+        return null;
+    }
+    return move table;
+}
+
+pub fn find_entry(table: []u8, name: []u8) -> ?Entry {
+    let header_end = line_end(table, 0) orelse return null;
+    var at = header_end + 1;
+    while at < mem::len(table) {
+        let end = line_end(table, at) orelse return null;
+        let line = table[at..end];
+        let record = parse_record(line) orelse return null;
+        if mem::equal_bytes(line[record.name_start..record.name_end], name) {
+            return record.entry;
+        }
+        at = end + 1;
+    }
+    return null;
+}
+
+fn element_name(code: u8) -> []u8 {
+    if code == 1 {
+        return "i8";
+    }
+    if code == 2 {
+        return "i16";
+    }
+    if code == 3 {
+        return "i32";
+    }
+    if code == 4 {
+        return "i64";
+    }
+    if code == 5 {
+        return "u8";
+    }
+    if code == 6 {
+        return "u16";
+    }
+    if code == 7 {
+        return "u32";
+    }
+    if code == 8 {
+        return "u64";
+    }
+    return "f32";
+}
+
+fn word_at(bytes: []u8, index: i64) -> u32 {
+    let at = index * 4;
+    return cast<u32>(bytes[at]) | (cast<u32>(bytes[at + 1]) << 8) |
+        (cast<u32>(bytes[at + 2]) << 16) | (cast<u32>(bytes[at + 3]) << 24);
+}
+
+fn line_end(bytes: []u8, start: i64) -> ?i64 {
+    var at = start;
+    while at < mem::len(bytes) {
+        if bytes[at] == '\n' {
+            return at;
+        }
+        at = at + 1;
+    }
+    return null;
+}
+
+fn msl_records(var r: mem::Region, bytes: []u8, var table: string::String) -> void {
+    var at = 0;
+    while at < mem::len(bytes) {
+        let end = line_end(bytes, at) orelse return;
+        let line = bytes[at..end];
+        if !mem::starts_with(line, "// kizu-gpu-v1 ") {
+            return;
+        }
+        table.append_bytes(var r, line[3..mem::len(line)]);
+        table.append_byte(var r, '\n');
+        at = end + 1;
+    }
+    return;
+}
+
+fn spirv_records(var r: mem::Region, bytes: []u8, var table: string::String) -> bool {
+    let words = mem::len(bytes) / 4;
+    var at = 5;
+    while at < words {
+        let word = word_at(bytes, at);
+        let count = cast<i64>(word >> 16);
+        let opcode = word & 65535;
+        if count == 0 or at + count > words {
+            return false;
+        }
+        if opcode == 54 {
+            return true;
+        }
+        if opcode == 4 {
+            let limit = (at + count) * 4;
+            var end = (at + 1) * 4;
+            let start = end;
+            while end < limit and bytes[end] != 0 {
+                end = end + 1;
+            }
+            if end == limit {
+                return false;
+            }
+            let text = bytes[start..end];
+            if mem::starts_with(text, "kizu-gpu-v1 ") {
+                table.append_bytes(var r, text);
+                table.append_byte(var r, '\n');
+            }
+        }
+        at = at + count;
+    }
+    return true;
+}
+
+fn valid_table(table: []u8) -> bool {
+    let header_end = line_end(table, 0) orelse return false;
+    let header = table[0..header_end];
+    if !mem::starts_with(header, "kizu-gpu-v1 entries=") {
+        return false;
+    }
+    let expected = parse_decimal(header[20..header_end]) orelse return false;
+    var seen = 0;
+    var at = header_end + 1;
+    while at < mem::len(table) {
+        let end = line_end(table, at) orelse return false;
+        let _ = parse_record(table[at..end]) orelse return false;
+        seen = seen + 1;
+        at = end + 1;
+    }
+    return seen == expected;
+}
+
+fn parse_decimal(text: []u8) -> ?i64 {
+    let length = mem::len(text);
+    if length == 0 or length > 9 {
+        return null;
+    }
+    var value: i64 = 0;
+    for 0..length |index| {
+        let byte = text[index];
+        if byte < '0' or byte > '9' {
+            return null;
+        }
+        value = value * 10 + cast<i64>(byte - '0');
+    }
+    return value;
+}
+
+fn digits_end(text: []u8, start: i64) -> i64 {
+    var at = start;
+    while at < mem::len(text) and text[at] >= '0' and text[at] <= '9' {
+        at = at + 1;
+    }
+    return at;
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    return (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or
+        (byte >= '0' and byte <= '9') or byte == '_';
+}
+
+fn parse_record(line: []u8) -> ?Record {
+    let length = mem::len(line);
+    if !mem::starts_with(line, "kizu-gpu-v1 entry=") {
+        return null;
+    }
+    var at = 18;
+    let name_start = at;
+    while at < length and is_name_byte(line[at]) {
+        at = at + 1;
+    }
+    let name_end = at;
+    if name_end == name_start or !mem::starts_with(line[at..length], " workgroup=") {
+        return null;
+    }
+    at = at + 11;
+    var entry = Entry {
+        fixed: false,
+        workgroup_x: 64,
+        workgroup_y: 1,
+        workgroup_z: 1,
+        param_count: 0,
+        params: [32]u8{},
+    };
+    if mem::starts_with(line[at..length], "spec:64") {
+        at = at + 7;
+    } else if mem::starts_with(line[at..length], "fixed:") {
+        entry.fixed = true;
+        var axis = 0;
+        at = at + 6;
+        while axis < 3 {
+            let end = digits_end(line, at);
+            let value = parse_decimal(line[at..end]) orelse return null;
+            if value < 1 {
+                return null;
+            }
+            if axis == 0 {
+                entry.workgroup_x = value;
+            } else if axis == 1 {
+                entry.workgroup_y = value;
+            } else {
+                entry.workgroup_z = value;
+            }
+            at = end;
+            axis = axis + 1;
+            if axis < 3 {
+                if at >= length or line[at] != ',' {
+                    return null;
+                }
+                at = at + 1;
+            }
+        }
+    } else {
+        return null;
+    }
+    if !mem::starts_with(line[at..length], " params=") {
+        return null;
+    }
+    at = at + 8;
+    while at < length {
+        if entry.param_count > 0 {
+            if line[at] != ',' {
+                return null;
+            }
+            at = at + 1;
+        }
+        var colon = at;
+        while colon < length and line[colon] != ':' {
+            colon = colon + 1;
+        }
+        if colon >= length {
+            return null;
+        }
+        var end = colon + 1;
+        while end < length and line[end] != ',' {
+            end = end + 1;
+        }
+        let form = form_code(line[at..colon]) orelse return null;
+        let element = element_code(line[colon + 1..end]) orelse return null;
+        if entry.param_count < max_params {
+            entry.params[entry.param_count] = form | element;
+        }
+        entry.param_count = entry.param_count + 1;
+        at = end;
+    }
+    return Record { name_start: name_start, name_end: name_end, entry: entry };
+}
+
+fn form_code(text: []u8) -> ?u8 {
+    if mem::equal_bytes(text, "scalar") {
+        return form_scalar;
+    }
+    if mem::equal_bytes(text, "slice") {
+        return form_slice;
+    }
+    if mem::equal_bytes(text, "mut_slice") {
+        return form_mut_slice;
+    }
+    return null;
+}
+
+fn element_code(text: []u8) -> ?u8 {
+    var code: u8 = 1;
+    while code <= 9 {
+        if mem::equal_bytes(text, element_name(code)) {
+            return code;
+        }
+        code = code + 1;
+    }
+    return null;
+}
