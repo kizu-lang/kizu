@@ -1072,3 +1072,86 @@ test "ptx emit moves group arrays past 48 KiB into one dynamic shared block and 
         validate_ptxas(var r, small_bytes, "sm_80");
     }
 }
+
+test "ptx emit lowers ldmatrix from shared memory to u32x4 and rejects other state spaces" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let p_src = module.names.intern(var r, "%src");
+        let t_u32x4 = module.names.intern(var r, "u32x4");
+        let t_i64 = module.names.intern(var r, "i64");
+        let t_bytes = module.names.intern(var r, "[]u8");
+        params.push(var r, ir::Param { name: p_src, type_name: t_bytes, passing: ir::Passing::Value });
+        let func = make_ptx_kernel(var r, var module, "tile_load_matrix", params, 32);
+        let blk = add_ptx_block(var r, var module, func, "entry");
+
+        let v_sh = ir::Value { name: module.names.intern(var r, "%sh"), type_name: module.names.intern(var r, "[512]u8") };
+        let n_sh = ir::blank_instr_in(var r, v_sh, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, blk, move n_sh);
+        let v_tile = ir::Value { name: module.names.intern(var r, "%tile"), type_name: t_bytes };
+        var n_tile = ir::blank_instr_in(var r, v_tile, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        n_tile.args.push(var r, v_sh);
+        let _ = module.add_instr(var r, blk, move n_tile);
+        let v_zero = ir::Value { name: module.names.intern(var r, "%z"), type_name: t_i64 };
+        let imm_zero = module.names.intern(var r, "0");
+        let n_zero = ir::blank_instr_in(var r, v_zero, ir::Op::Const, ir::empty_name(), imm_zero);
+        let _ = module.add_instr(var r, blk, move n_zero);
+
+        let v_rows = ir::Value { name: module.names.intern(var r, "%rows"), type_name: t_u32x4 };
+        let imm_x4 = module.names.intern(var r, "x4");
+        var n_ld = ir::blank_instr_in(var r, v_rows, ir::Op::GpuLdMatrix, ir::empty_name(), imm_x4);
+        n_ld.args.push(var r, v_tile);
+        n_ld.args.push(var r, v_zero);
+        n_ld.check_flags = ir::check_bounds_proven() | ir::check_align_proven();
+        let _ = module.add_instr(var r, blk, move n_ld);
+        let v_cols = ir::Value { name: module.names.intern(var r, "%cols"), type_name: t_u32x4 };
+        let imm_x4_trans = module.names.intern(var r, "x4_trans");
+        var n_tr = ir::blank_instr_in(var r, v_cols, ir::Op::GpuLdMatrix, ir::empty_name(), imm_x4_trans);
+        n_tr.args.push(var r, v_tile);
+        n_tr.args.push(var r, v_zero);
+        let _ = module.add_instr(var r, blk, move n_tr);
+        set_ptx_return_void(var r, var module, blk);
+
+        var out75 = string::new(var r);
+        if emit_in_region_opt(var r, module, var out75, false, "sm_75") |_| {
+            testing::fail("expected ptx emit to succeed for sm_75 ldmatrix");
+        }
+        let b75 = out75.as_bytes();
+        testing::expect(contains_bytes(b75, ".version 7.0"));
+        testing::expect(contains_bytes(b75, "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {"));
+        testing::expect(contains_bytes(b75, "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {"));
+        testing::expect(contains_bytes(b75, "vote.sync.any.pred "));
+
+        var unchecked = string::new(var r);
+        if emit_in_region_opt(var r, module, var unchecked, true, "sm_75") |_| {
+            testing::fail("expected unchecked ptx emit to succeed for ldmatrix");
+        }
+        testing::expect(!contains_bytes(unchecked.as_bytes(), "vote.sync.any.pred "));
+
+        var global_module = ir::new_module(var r);
+        var global_params = array::new<ir::Param>(var r);
+        let g_src = global_module.names.intern(var r, "%src");
+        let g_bytes = global_module.names.intern(var r, "[]u8");
+        let g_i64 = global_module.names.intern(var r, "i64");
+        global_params.push(var r, ir::Param { name: g_src, type_name: g_bytes, passing: ir::Passing::Value });
+        let g_func = make_ptx_kernel(var r, var global_module, "global_load_matrix", global_params, 32);
+        let g_blk = add_ptx_block(var r, var global_module, g_func, "entry");
+        let g_zero = ir::Value { name: global_module.names.intern(var r, "%z"), type_name: g_i64 };
+        let g_imm_zero = global_module.names.intern(var r, "0");
+        let g_n_zero = ir::blank_instr_in(var r, g_zero, ir::Op::Const, ir::empty_name(), g_imm_zero);
+        let _ = global_module.add_instr(var r, g_blk, move g_n_zero);
+        let g_rows = ir::Value { name: global_module.names.intern(var r, "%rows"), type_name: global_module.names.intern(var r, "u32x4") };
+        let g_imm_x4 = global_module.names.intern(var r, "x4");
+        var g_ld = ir::blank_instr_in(var r, g_rows, ir::Op::GpuLdMatrix, ir::empty_name(), g_imm_x4);
+        g_ld.args.push(var r, ir::Value { name: g_src, type_name: g_bytes });
+        g_ld.args.push(var r, g_zero);
+        let _ = global_module.add_instr(var r, g_blk, move g_ld);
+        set_ptx_return_void(var r, var global_module, g_blk);
+        var global_out = string::new(var r);
+        if emit_in_region_opt(var r, global_module, var global_out, false, "sm_80") |failed| {
+            testing::expect(contains_bytes(failed.message.as_bytes(), "ldmatrix source must be shared memory"));
+        } else {
+            testing::fail("expected ptx emit to reject ldmatrix from global memory");
+        }
+    }
+}

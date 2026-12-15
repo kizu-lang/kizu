@@ -1044,6 +1044,147 @@ test "gpu ptx stmatrix and mbarrier gate on arch and shared memory and drop prov
     }
 }
 
+test "gpu ptx ldmatrix loads shared fragments for mma, drops proven checks, and rejects other memory and backends" {
+    region r(mem::page_backing()) {
+        let tile_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tile_load_matrix(src: []u8, var out: []u8) -> void {
+            \\    var sh = gpu::group_array<[512]u8>();
+            \\    let off = gpu::local_index() * 16;
+            \\    gpu::store_u32x4_u8(var sh.as_mut_bytes(), off, gpu::load_u32x4_u8(src, off));
+            \\    gpu::barrier();
+            \\    let rows = gpu::ldmatrix_m8n8_x4_b16(sh.as_bytes(), off);
+            \\    let cols = gpu::ldmatrix_m8n8_x4_trans_b16(sh.as_bytes(), off);
+            \\    gpu::store_u32x4_u8(var out, off, rows);
+            \\    gpu::store_u32x4_u8(var out, 512 + off, cols);
+            \\    return;
+            \\}
+            \\
+        ;
+        let unproven_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tile_load_unproven(var out: []u8, shift: i64) -> void {
+            \\    var sh = gpu::group_array<[512]u8>();
+            \\    let off = gpu::local_index() * 16;
+            \\    let rows = gpu::ldmatrix_m8n8_x4_b16(sh.as_bytes(), off + shift);
+            \\    gpu::store_u32x4_u8(var out, off, rows);
+            \\    return;
+            \\}
+            \\
+        ;
+        let global_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn global_load_matrix(src: []u8, var out: []u8) -> void {
+            \\    let off = gpu::local_index() * 16;
+            \\    gpu::store_u32x4_u8(var out, off, gpu::ldmatrix_m8n8_x4_trans_b16(src, off));
+            \\    return;
+            \\}
+            \\
+        ;
+        let gemm_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn ldmatrix_gemm16x16(a: []u8, b: []u8, var out: []f32) -> void {
+            \\    var tile = gpu::group_array<[65536]u8>();
+            \\    let lane = gpu::local_index();
+            \\    gpu::cp_async_cg_shared_global_16(var tile.as_mut_bytes(), lane * 16, a, lane * 16);
+            \\    gpu::cp_async_cg_shared_global_16(var tile.as_mut_bytes(), 65024 + lane * 16, b, lane * 16);
+            \\    gpu::cp_async_commit_group();
+            \\    gpu::cp_async_wait_all();
+            \\    gpu::barrier();
+            \\    let shared = tile.as_bytes();
+            \\    let row = (lane % 8 + lane / 8 % 2 * 8) * 32 + lane / 16 * 16;
+            \\    let fa = gpu::ldmatrix_m8n8_x4_b16(shared, row);
+            \\    let fb = gpu::ldmatrix_m8n8_x4_trans_b16(shared, 65024 + row);
+            \\    let zero = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+            \\    let left = gpu::mma_m16n8k16_f16(zero, fa, fb[0], fb[1]);
+            \\    let right = gpu::mma_m16n8k16_f16(zero, fa, fb[2], fb[3]);
+            \\    let group = lane / 4;
+            \\    let pair = lane % 4 * 2;
+            \\    out[group * 16 + pair] = left[0];
+            \\    out[group * 16 + pair + 1] = left[1];
+            \\    out[(group + 8) * 16 + pair] = left[2];
+            \\    out[(group + 8) * 16 + pair + 1] = left[3];
+            \\    out[group * 16 + pair + 8] = right[0];
+            \\    out[group * 16 + pair + 9] = right[1];
+            \\    out[(group + 8) * 16 + pair + 8] = right[2];
+            \\    out[(group + 8) * 16 + pair + 9] = right[3];
+            \\    return;
+            \\}
+            \\
+        ;
+        let tile_mod = try compile_gpu_ir(io::blocking(), var r, tile_source, stdtarget::Target::GpuPtx);
+        var tile75 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, tile_mod, var tile75, false, "sm_75") |_| {
+            testing::fail("ptx emit failed for tile_load_matrix on sm_75");
+        }
+        let tile_bytes = tile75.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(tile_bytes, ".version 7.0"));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(tile_bytes, "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {"));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(tile_bytes, "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(tile_bytes, "vote.sync.any.pred"));
+
+        let unproven_mod = try compile_gpu_ir(io::blocking(), var r, unproven_source, stdtarget::Target::GpuPtx);
+        var unproven = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var unproven, false, "sm_80") |_| {
+            testing::fail("ptx emit failed for tile_load_unproven");
+        }
+        let unproven_bytes = unproven.as_bytes();
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(unproven_bytes, "vote.sync.any.pred"));
+        testing::expect(gpu_opt_contains_bytes(unproven_bytes, ", 15;"));
+        var unchecked = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var unchecked, true, "sm_80") |_| {
+            testing::fail("ptx emit failed for unchecked tile_load_unproven");
+        }
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "vote.sync.any.pred"));
+
+        var global_message = string::new(var r);
+        testing::expect(try ptx_failure(var r, global_source, "sm_80", var global_message));
+        testing::expect(gpu_opt_contains_bytes(global_message.as_bytes(), "ldmatrix source must be shared memory"));
+
+        let gemm_mod = try compile_gpu_ir(io::blocking(), var r, gemm_source, stdtarget::Target::GpuPtx);
+        var gemm80 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, gemm_mod, var gemm80, false, "sm_80") |_| {
+            testing::fail("ptx emit failed for ldmatrix_gemm16x16 on sm_80");
+        }
+        let gemm_bytes = gemm80.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(gemm_bytes, "shared=65536"));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(gemm_bytes, "cp.async.cg.shared.global"));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(gemm_bytes, "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {"));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(gemm_bytes, "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {"));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(gemm_bytes, "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(gemm_bytes, "vote.sync.any.pred"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(gemm_bytes, "ld.shared.u32"));
+        var gemm89 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, gemm_mod, var gemm89, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for ldmatrix_gemm16x16 on sm_89");
+        }
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(gemm89.as_bytes(), "ldmatrix.sync.aligned.m8n8.x4."));
+
+        let tile_msl_mod = try compile_gpu_ir(io::blocking(), var r, tile_source, stdtarget::Target::GpuMetal);
+        var tile_msl = string::new(var r);
+        var tile_msl_rejected = false;
+        if msl::emit_in_region(var r, tile_msl_mod, var tile_msl) |_| {
+            tile_msl_rejected = true;
+        }
+        testing::expect(tile_msl_rejected);
+        let tile_spv_mod = try compile_gpu_ir(io::blocking(), var r, tile_source, stdtarget::Target::GpuSpirv);
+        var tile_spv = string::new(var r);
+        var tile_spv_rejected = false;
+        if spirv::emit_in_region(var r, tile_spv_mod, var tile_spv) |_| {
+            tile_spv_rejected = true;
+        }
+        testing::expect(tile_spv_rejected);
+    }
+}
+
 fn ptx_failure(var r: mem::Region, source: []u8, arch: []u8, var message: string::String) -> CliError!bool {
     let module = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuPtx);
     var out = string::new(var r);

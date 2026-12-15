@@ -1206,6 +1206,24 @@ fn (var self: Emitter) emit_mat16_load_role(
     return;
 }
 
+fn (var self: Emitter) emit_matrix_rows_guard(var r: mem::Region, module: ir::Module, node: ir::InstrNode, base_reg: i64, off_arg: ir::Value, addr: i64) -> void {
+    if self.unchecked {
+        return;
+    }
+    let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
+    let align_ok = (node.check_flags & ir::check_align_proven()) != 0;
+    if self.emit_range_align_bad_pred(var r, module, base_reg, off_arg, addr, 16, 16, bounds_ok, align_ok) |bad| {
+        let p_any = self.alloc_p();
+        self.b_str(var r, "    vote.sync.any.pred ");
+        self.b_p(var r, p_any);
+        self.b_str(var r, ", ");
+        self.b_p(var r, bad);
+        self.b_str(var r, ", 0xffffffff;\n");
+        self.emit_fail_when(var r, p_any);
+    }
+    return;
+}
+
 fn gpu_math_required_sm(module: ir::Module, name: ir::Name) -> i64 {
     if module.names.is(name, "mma_m16n8k64_nvf4") or module.names.is(name, "pack_e2m1x4") {
         return 120;
@@ -1229,6 +1247,7 @@ fn required_sm(module: ir::Module, node: ir::InstrNode) -> i64 {
         GpuSimdMatrixMmaF16 => 80,
         GpuSimdReduceInt => 80,
         GpuStMatrix => 90,
+        GpuLdMatrix => 75,
         GpuMbarrier => if module.names.is(node.immediate, "arrive_expect_tx") { 90 } else { 80 },
         GpuLoadPacked => if module.names.is(node.immediate, "l2_evict_first") { 80 } else { 0 },
         GpuMath => gpu_math_required_sm(module, node.immediate),
@@ -1244,6 +1263,7 @@ fn required_sm_label(op: ir::Op) -> []u8 {
         GpuSimdMatrixMmaF16 => "16x16 simd matrix mma",
         GpuSimdReduceInt => "integer simd reduction (redux.sync)",
         GpuStMatrix => "stmatrix",
+        GpuLdMatrix => "ldmatrix",
         GpuMbarrier => "mbarrier",
         GpuLoadPacked => "L2 evict_first load (createpolicy)",
         _ => "gpu op",
@@ -1924,19 +1944,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             }
             let dst_reg = self.reg_of(dst_arg.name);
             let addr = self.emit_elem_addr_val(var r, module, dst_reg, off_arg, 1);
-            if !self.unchecked {
-                let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
-                let align_ok = (node.check_flags & ir::check_align_proven()) != 0;
-                if self.emit_range_align_bad_pred(var r, module, dst_reg, off_arg, addr, 16, 16, bounds_ok, align_ok) |bad| {
-                    let p_any = self.alloc_p();
-                    self.b_str(var r, "    vote.sync.any.pred ");
-                    self.b_p(var r, p_any);
-                    self.b_str(var r, ", ");
-                    self.b_p(var r, bad);
-                    self.b_str(var r, ", 0xffffffff;\n");
-                    self.emit_fail_when(var r, p_any);
-                }
-            }
+            self.emit_matrix_rows_guard(var r, module, node, dst_reg, off_arg, addr);
             let vals = self.reg_of(val_arg.name);
             let opcode = if module.names.is(node.immediate, "x4_trans") {
                 "    stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 ["
@@ -1954,6 +1962,37 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             self.b_str(var r, ", ");
             self.b_r(var r, vals + 3);
             self.b_str(var r, "};\n");
+            return null;
+        },
+        GpuLdMatrix => {
+            let src_arg = node.args.get_or_panic(0);
+            let off_arg = node.args.get_or_panic(1);
+            if self.space_of(src_arg.name) != 2 {
+                return fail_ptx(var r, module, node.span, "ldmatrix source must be shared memory for `", src_arg.name, "`");
+            }
+            let dvt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "ldmatrix result of type `", node.result.type_name
+            );
+            let src_reg = self.reg_of(src_arg.name);
+            let addr = self.emit_elem_addr_val(var r, module, src_reg, off_arg, 1);
+            self.emit_matrix_rows_guard(var r, module, node, src_reg, off_arg, addr);
+            let dst = self.ensure_val_reg(var r, result, dvt);
+            let opcode = if module.names.is(node.immediate, "x4_trans") {
+                "    ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {"
+            } else {
+                "    ldmatrix.sync.aligned.m8n8.x4.shared.b16 {"
+            };
+            self.b_str(var r, opcode);
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, dst + 1);
+            self.b_str(var r, ", ");
+            self.b_r(var r, dst + 2);
+            self.b_str(var r, ", ");
+            self.b_r(var r, dst + 3);
+            self.b_str(var r, "}, [");
+            self.b_rd(var r, addr);
+            self.b_str(var r, "];\n");
             return null;
         },
         GpuMbarrier => return self.emit_mbarrier(var r, module, node),
