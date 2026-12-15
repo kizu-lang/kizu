@@ -9,9 +9,9 @@ import std::testing;
 
 // The kernels are built from tests/behavior/fixtures/gpu/ by the compiler
 // under test, which the behavior harness names in KIZU, so the `kizu-gpu-v1`
-// table they carry is the one this compiler writes. macOS builds them with
-// `--target metal` for Metal; Linux and Windows with `--target spirv` for
-// Vulkan.
+// table they carry is the one this compiler writes. Each test builds them for
+// the backend of the device it opened: `--target metal` for Metal, `--target
+// ptx` for CUDA, and `--target spirv` for Vulkan.
 //
 // The Vulkan loader ignores VK_ICD_FILENAMES in an elevated Windows process,
 // so the driverless open runs on Linux only.
@@ -26,21 +26,27 @@ fn push_arg(var r: mem::Region, var argv: array::Array<string::String>, text: []
     return;
 }
 
-fn native_target() -> []u8 {
-    comptime if std::target::is_darwin() {
-        return "metal";
-    }
-    return "spirv";
+fn target_of(backend: gpu::Backend) -> []u8 {
+    return match backend {
+        Metal => "metal",
+        Cuda => "ptx",
+        Vulkan => "spirv",
+    };
 }
 
-fn foreign_target() -> []u8 {
-    comptime if std::target::is_darwin() {
-        return "spirv";
-    }
-    return "metal";
+fn backend_order(backend: gpu::Backend) -> i64 {
+    return match backend {
+        Metal => 0,
+        Cuda => 1,
+        Vulkan => 2,
+    };
 }
 
 fn build_module_with(var r: mem::Region, source: []u8, name: []u8, target: []u8, opt: bool) -> string::String {
+    return build_module_arch(var r, source, name, target, opt, "");
+}
+
+fn build_module_arch(var r: mem::Region, source: []u8, name: []u8, target: []u8, opt: bool, arch: []u8) -> string::String {
     let stdio = io::blocking();
     let kizu = process::env("KIZU") orelse "";
     let tmp = process::env("TMPDIR") orelse "";
@@ -51,6 +57,10 @@ fn build_module_with(var r: mem::Region, source: []u8, name: []u8, target: []u8,
     if opt {
         output.append_bytes(var r, "_opt");
     }
+    if mem::len(arch) > 0 {
+        output.append_bytes(var r, "_");
+        output.append_bytes(var r, arch);
+    }
     output.append_bytes(var r, ".");
     output.append_bytes(var r, target);
     var argv = array::new<string::String>(var r);
@@ -60,6 +70,10 @@ fn build_module_with(var r: mem::Region, source: []u8, name: []u8, target: []u8,
     push_arg(var r, var argv, target);
     if opt {
         push_arg(var r, var argv, "--opt");
+    }
+    if mem::len(arch) > 0 {
+        push_arg(var r, var argv, "--gpu-arch");
+        push_arg(var r, var argv, arch);
     }
     push_arg(var r, var argv, "-o");
     push_arg(var r, var argv, output.as_bytes());
@@ -90,10 +104,14 @@ fn compile_fixture_opt(var r: mem::Region, fixture: []u8, target: []u8) -> strin
 }
 
 fn compile_fixture(var r: mem::Region, fixture: []u8, target: []u8) -> string::String {
+    return compile_fixture_arch(var r, fixture, target, "");
+}
+
+fn compile_fixture_arch(var r: mem::Region, fixture: []u8, target: []u8, arch: []u8) -> string::String {
     var source = string::from_bytes(var r, "tests/behavior/fixtures/gpu/");
     source.append_bytes(var r, fixture);
     source.append_bytes(var r, ".kizu");
-    let output = build_module(var r, source.as_bytes(), fixture, target);
+    let output = build_module_arch(var r, source.as_bytes(), fixture, target, false, arch);
     if fs::read_file(io::blocking(), var r, output.as_bytes(), mem::Limit::Bytes(1048576)) |kernels| {
         return move kernels;
     } else |_| {
@@ -102,8 +120,8 @@ fn compile_fixture(var r: mem::Region, fixture: []u8, target: []u8) -> string::S
     }
 }
 
-fn compile_kernels(var r: mem::Region) -> string::String {
-    return compile_fixture(var r, "kernels", native_target());
+fn compile_kernels(var r: mem::Region, backend: gpu::Backend) -> string::String {
+    return compile_fixture(var r, "kernels", target_of(backend));
 }
 
 fn device_present(stdio: Io, allocator: Allocator) -> bool {
@@ -153,7 +171,7 @@ fn packed_bytes(values: [4]i64) -> u32 {
     return word;
 }
 
-test "gpu::open reports NoDevice when the Vulkan loader finds no driver" {
+test "gpu::open reports NoDevice when neither CUDA nor the Vulkan loader finds a device" {
     comptime if std::target::is_linux() {
         let kizu = process::env("KIZU") orelse "";
         if mem::len(kizu) > 0 {
@@ -165,6 +183,7 @@ test "gpu::open reports NoDevice when the Vulkan loader finds no driver" {
             try command.arg(allocator, "tests/behavior/fixtures/gpu/no_device.kizu");
             try command.env(allocator, "VK_ICD_FILENAMES", "/nonexistent");
             try command.env(allocator, "VK_DRIVER_FILES", "/nonexistent");
+            try command.env(allocator, "CUDA_VISIBLE_DEVICES", "");
             command.set_stdin(process::Stdio::Null);
             command.set_stdout(process::Stdio::Null);
             command.set_stderr(process::Stdio::Null);
@@ -182,9 +201,9 @@ test "kernels compiled by kizu compute CPU-exact results" {
         return;
     }
     region r(mem::page_backing()) {
-        let kernels = compile_kernels(var r);
         var device = try gpu::open(stdio, allocator);
         defer device.deinit(allocator);
+        let kernels = compile_kernels(var r, device.backend());
         var library = try device.create_library(stdio, var r, kernels.as_bytes());
         defer library.close(var device);
 
@@ -364,59 +383,62 @@ test "matrix kernels match CPU products, or the device reports MissingFeature" {
         return;
     }
     region r(mem::page_backing()) {
-        let small = compile_fixture(var r, "matrix8", native_target());
-        let large = compile_fixture(var r, "matrix16", native_target());
         var device = try gpu::open(stdio, allocator);
         defer device.deinit(allocator);
-        if device.create_library(stdio, var r, small.as_bytes()) |library| {
-            defer library.close(var device);
-            var matmul = try device.create_pipeline_1d(stdio, var r, library, "matmul_f16_tile", 32);
-            defer matmul.close(var device);
-            testing::expect_equal<i64>(32, matmul.workgroup_size().x);
-            var a = [128]u16{};
-            var b_t = [128]u16{};
-            for 0..8 |row| {
-                for 0..16 |k| {
-                    a[row * 16 + k] = half((row + k) % 3);
-                    b_t[row * 16 + k] = half((row + 2 * k) % 3);
-                }
-            }
-            var d_a = try device.create_buffer<u16>(stdio, 128);
-            defer d_a.close(var device);
-            var d_b = try device.create_buffer<u16>(stdio, 128);
-            defer d_b.close(var device);
-            var d_out = try device.create_buffer<f32>(stdio, 64);
-            defer d_out.close(var device);
-            try device.write_buffer<u16>(stdio, var d_a, 0, a.as_slice());
-            try device.write_buffer<u16>(stdio, var d_b, 0, b_t.as_slice());
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                try enc.bind_pipeline(matmul);
-                try enc.arg_view<u16>(d_a);
-                try enc.arg_view<u16>(d_b);
-                try enc.arg_view_mut<f32>(var d_out);
-                try enc.arg_val<i64>(16);
-                try enc.arg_val<i64>(8);
-                try enc.dispatch(gpu::grid_1d(1));
-                try enc.submit_and_wait(var device, stdio);
-            }
-            var product = [64]f32{};
-            try device.read_buffer<f32>(stdio, d_out, 0, var product.as_mut_slice());
-            for 0..8 |row| {
-                for 0..8 |col| {
-                    var expected: i64 = 0;
+        let target = target_of(device.backend());
+        let large = compile_fixture(var r, "matrix16", target);
+        if device.backend() != gpu::Backend::Cuda {
+            let small = compile_fixture(var r, "matrix8", target);
+            if device.create_library(stdio, var r, small.as_bytes()) |library| {
+                defer library.close(var device);
+                var matmul = try device.create_pipeline_1d(stdio, var r, library, "matmul_f16_tile", 32);
+                defer matmul.close(var device);
+                testing::expect_equal<i64>(32, matmul.workgroup_size().x);
+                var a = [128]u16{};
+                var b_t = [128]u16{};
+                for 0..8 |row| {
                     for 0..16 |k| {
-                        expected = expected + ((row + k) % 3) * ((col + 2 * k) % 3);
+                        a[row * 16 + k] = half((row + k) % 3);
+                        b_t[row * 16 + k] = half((row + 2 * k) % 3);
                     }
-                    testing::expect(product[row * 8 + col] == cast<f32>(expected));
                 }
+                var d_a = try device.create_buffer<u16>(stdio, 128);
+                defer d_a.close(var device);
+                var d_b = try device.create_buffer<u16>(stdio, 128);
+                defer d_b.close(var device);
+                var d_out = try device.create_buffer<f32>(stdio, 64);
+                defer d_out.close(var device);
+                try device.write_buffer<u16>(stdio, var d_a, 0, a.as_slice());
+                try device.write_buffer<u16>(stdio, var d_b, 0, b_t.as_slice());
+                {
+                    var enc = try device.begin_commands(stdio);
+                    errdefer enc.cancel(var device);
+                    try enc.bind_pipeline(matmul);
+                    try enc.arg_view<u16>(d_a);
+                    try enc.arg_view<u16>(d_b);
+                    try enc.arg_view_mut<f32>(var d_out);
+                    try enc.arg_val<i64>(16);
+                    try enc.arg_val<i64>(8);
+                    try enc.dispatch(gpu::grid_1d(1));
+                    try enc.submit_and_wait(var device, stdio);
+                }
+                var product = [64]f32{};
+                try device.read_buffer<f32>(stdio, d_out, 0, var product.as_mut_slice());
+                for 0..8 |row| {
+                    for 0..8 |col| {
+                        var expected: i64 = 0;
+                        for 0..16 |k| {
+                            expected = expected + ((row + k) % 3) * ((col + 2 * k) % 3);
+                        }
+                        testing::expect(product[row * 8 + col] == cast<f32>(expected));
+                    }
+                }
+            } else |failed| {
+                comptime if std::target::is_darwin() {
+                    testing::fail("Metal runs 8x8 simdgroup matrices");
+                }
+                testing::expect(failed == gpu::Error::MissingFeature);
             }
-        } else |failed| {
-            comptime if std::target::is_darwin() {
-                testing::fail("Metal runs 8x8 simdgroup matrices");
-            }
-            testing::expect(failed == gpu::Error::MissingFeature);
         }
         if device.create_library(stdio, var r, large.as_bytes()) |library| {
             defer library.close(var device);
@@ -473,21 +495,34 @@ test "gpu rejects mismatched, aliased, malformed, foreign, and out-of-bounds wor
         return;
     }
     region r(mem::page_backing()) {
-        let kernels = compile_kernels(var r);
-        let foreign = compile_fixture(var r, "kernels", foreign_target());
         var device = try gpu::open(stdio, allocator);
         defer device.deinit(allocator);
+        let kernels = compile_kernels(var r, device.backend());
         if device.create_library(stdio, var r, "#include <metal_stdlib>\nkernel void k() {}\n") |unmarked| {
             unmarked.close(var device);
             testing::fail("expected Error::InvalidModule");
         } else |failed| {
             testing::expect(failed == gpu::Error::InvalidModule);
         }
-        if device.create_library(stdio, var r, foreign.as_bytes()) |other| {
-            other.close(var device);
-            testing::fail("expected Error::UnsupportedTarget");
-        } else |failed| {
-            testing::expect(failed == gpu::Error::UnsupportedTarget);
+        let backends = [3]gpu::Backend { gpu::Backend::Metal, gpu::Backend::Cuda, gpu::Backend::Vulkan };
+        for 0..3 |at| {
+            if backends[at] != device.backend() {
+                let foreign = compile_kernels(var r, backends[at]);
+                if device.create_library(stdio, var r, foreign.as_bytes()) |other| {
+                    other.close(var device);
+                    testing::fail("expected Error::UnsupportedTarget");
+                } else |failed| {
+                    testing::expect(failed == gpu::Error::UnsupportedTarget);
+                }
+            }
+        }
+        if device.backend() == gpu::Backend::Cuda {
+            let newest = compile_fixture_arch(var r, "kernels", "ptx", "sm_120");
+            if device.create_library(stdio, var r, newest.as_bytes()) |library| {
+                library.close(var device);
+            } else |failed| {
+                testing::expect(failed == gpu::Error::MissingFeature);
+            }
         }
         var library = try device.create_library(stdio, var r, kernels.as_bytes());
         defer library.close(var device);
@@ -562,9 +597,9 @@ test "gpu keeps handles closed during an open encoder alive and cancels cleanly"
         return;
     }
     region r(mem::page_backing()) {
-        let kernels = compile_kernels(var r);
         var device = try gpu::open(stdio, allocator);
         defer device.deinit(allocator);
+        let kernels = compile_kernels(var r, device.backend());
         var library = try device.create_library(stdio, var r, kernels.as_bytes());
         defer library.close(var device);
         var ones = [64]f32{};
@@ -675,16 +710,27 @@ test "gpu::list_devices lists, best first, the devices open_device opens" {
             return;
         }
         testing::expect(devices.len() >= 1);
-        let kernels = compile_kernels(var r);
         var previous: i64 = 5;
+        var previous_backend: i64 = 0;
         var at: i64 = 0;
         while devices.at(at) |info| {
             testing::expect_equal<i64>(at, info.index);
             testing::expect(info.name.len() > 0);
             testing::expect(kind_rank(info.kind) <= previous);
+            if kind_rank(info.kind) == previous {
+                testing::expect(backend_order(info.backend) >= previous_backend);
+            }
             previous = kind_rank(info.kind);
+            previous_backend = backend_order(info.backend);
+            comptime if std::target::is_darwin() {
+                testing::expect(info.backend == gpu::Backend::Metal);
+            } else {
+                testing::expect(info.backend != gpu::Backend::Metal);
+            }
             var device = try gpu::open_device(stdio, allocator, info.index);
             defer device.deinit(allocator);
+            testing::expect(device.backend() == info.backend);
+            let kernels = compile_kernels(var r, info.backend);
             var library = try device.create_library(stdio, var r, kernels.as_bytes());
             defer library.close(var device);
             var add = try device.create_pipeline(stdio, var r, library, "add_scaled");
@@ -728,9 +774,9 @@ test "gpu arg_slice binds disjoint ranges of one buffer and checks each range" {
         return;
     }
     region r(mem::page_backing()) {
-        let kernels = compile_kernels(var r);
         var device = try gpu::open(stdio, allocator);
         defer device.deinit(allocator);
+        let kernels = compile_kernels(var r, device.backend());
         var library = try device.create_library(stdio, var r, kernels.as_bytes());
         defer library.close(var device);
         var scale = try device.create_pipeline(stdio, var r, library, "scale_into");
@@ -823,9 +869,9 @@ test "gpu arg_slice binds byte-offset ranges of u8 and i8 buffers" {
         return;
     }
     region r(mem::page_backing()) {
-        let kernels = compile_kernels(var r);
         var device = try gpu::open(stdio, allocator);
         defer device.deinit(allocator);
+        let kernels = compile_kernels(var r, device.backend());
         var library = try device.create_library(stdio, var r, kernels.as_bytes());
         defer library.close(var device);
         var add = try device.create_pipeline(stdio, var r, library, "add_bytes");
@@ -914,13 +960,17 @@ test "gpu the compute example runs its kernel and matches its CPU reference" {
     }
     region r(mem::page_backing()) {
         let example = "examples/gpu_compute.kizu";
-        let module = build_module(var r, example, "example", native_target());
+        let metal = build_module(var r, example, "example", "metal");
+        let ptx = build_module(var r, example, "example", "ptx");
+        let spirv = build_module(var r, example, "example", "spirv");
         var argv = array::new<string::String>(var r);
         push_arg(var r, var argv, process::env("KIZU") orelse "");
         push_arg(var r, var argv, "run");
         push_arg(var r, var argv, example);
         push_arg(var r, var argv, "--");
-        push_arg(var r, var argv, module.as_bytes());
+        push_arg(var r, var argv, metal.as_bytes());
+        push_arg(var r, var argv, ptx.as_bytes());
+        push_arg(var r, var argv, spirv.as_bytes());
         if process::run(stdio, var r, argv) |result| {
             testing::expect_equal<i64>(0, result.status);
             let text = result.stdout.as_bytes();
@@ -938,10 +988,10 @@ test "gpu optimized kernels compute exact fma_f32x4 SROA results and trap OOB or
         return;
     }
     region r(mem::page_backing()) {
-        let opt_mod = compile_fixture_opt(var r, "opt_kernels", native_target());
-        let mat_mod = compile_fixture_opt(var r, "opt_matrix", native_target());
         var device = try gpu::open(stdio, allocator);
         defer device.deinit(allocator);
+        let target = target_of(device.backend());
+        let opt_mod = compile_fixture_opt(var r, "opt_kernels", target);
         var library = try device.create_library(stdio, var r, opt_mod.as_bytes());
         defer library.close(var device);
 
@@ -1036,76 +1086,79 @@ test "gpu optimized kernels compute exact fma_f32x4 SROA results and trap OOB or
             expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
         }
 
-        if device.create_library(stdio, var r, mat_mod.as_bytes()) |mat_lib| {
-            defer mat_lib.close(var device);
-            var tile_pipe = try device.create_pipeline(stdio, var r, mat_lib, "proven_matrix_tile");
-            defer tile_pipe.close(var device);
-            var ma = [64]u16{};
-            var mb = [64]u16{};
-            for 0..8 |row| {
-                for 0..8 |col| {
-                    ma[row * 8 + col] = half((row + col) % 3);
-                    mb[row * 8 + col] = half((row * 2 + col) % 3);
-                }
-            }
-            var d_ma = try device.create_buffer<u16>(stdio, 64);
-            defer d_ma.close(var device);
-            var d_mb = try device.create_buffer<u16>(stdio, 64);
-            defer d_mb.close(var device);
-            var d_mc = try device.create_buffer<f32>(stdio, 64);
-            defer d_mc.close(var device);
-            try device.write_buffer<u16>(stdio, var d_ma, 0, ma.as_slice());
-            try device.write_buffer<u16>(stdio, var d_mb, 0, mb.as_slice());
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                try enc.bind_pipeline(tile_pipe);
-                try enc.arg_view<u16>(d_ma);
-                try enc.arg_view<u16>(d_mb);
-                try enc.arg_view_mut<f32>(var d_mc);
-                try enc.dispatch(gpu::grid_1d(1));
-                try enc.submit_and_wait(var device, stdio);
-            }
-            var got_mc = [64]f32{};
-            try device.read_buffer<f32>(stdio, d_mc, 0, var got_mc.as_mut_slice());
-            for 0..8 |row| {
-                for 0..8 |col| {
-                    var expected: i64 = 0;
-                    for 0..8 |k| {
-                        expected = expected + ((row + k) % 3) * ((k * 2 + col) % 3);
+        if device.backend() != gpu::Backend::Cuda {
+            let mat_mod = compile_fixture_opt(var r, "opt_matrix", target);
+            if device.create_library(stdio, var r, mat_mod.as_bytes()) |mat_lib| {
+                defer mat_lib.close(var device);
+                var tile_pipe = try device.create_pipeline(stdio, var r, mat_lib, "proven_matrix_tile");
+                defer tile_pipe.close(var device);
+                var ma = [64]u16{};
+                var mb = [64]u16{};
+                for 0..8 |row| {
+                    for 0..8 |col| {
+                        ma[row * 8 + col] = half((row + col) % 3);
+                        mb[row * 8 + col] = half((row * 2 + col) % 3);
                     }
-                    testing::expect(got_mc[row * 8 + col] == cast<f32>(expected));
                 }
-            }
+                var d_ma = try device.create_buffer<u16>(stdio, 64);
+                defer d_ma.close(var device);
+                var d_mb = try device.create_buffer<u16>(stdio, 64);
+                defer d_mb.close(var device);
+                var d_mc = try device.create_buffer<f32>(stdio, 64);
+                defer d_mc.close(var device);
+                try device.write_buffer<u16>(stdio, var d_ma, 0, ma.as_slice());
+                try device.write_buffer<u16>(stdio, var d_mb, 0, mb.as_slice());
+                {
+                    var enc = try device.begin_commands(stdio);
+                    errdefer enc.cancel(var device);
+                    try enc.bind_pipeline(tile_pipe);
+                    try enc.arg_view<u16>(d_ma);
+                    try enc.arg_view<u16>(d_mb);
+                    try enc.arg_view_mut<f32>(var d_mc);
+                    try enc.dispatch(gpu::grid_1d(1));
+                    try enc.submit_and_wait(var device, stdio);
+                }
+                var got_mc = [64]f32{};
+                try device.read_buffer<f32>(stdio, d_mc, 0, var got_mc.as_mut_slice());
+                for 0..8 |row| {
+                    for 0..8 |col| {
+                        var expected: i64 = 0;
+                        for 0..8 |k| {
+                            expected = expected + ((row + k) % 3) * ((k * 2 + col) % 3);
+                        }
+                        testing::expect(got_mc[row * 8 + col] == cast<f32>(expected));
+                    }
+                }
 
-            var oob_ml = try device.create_pipeline(stdio, var r, mat_lib, "oob_matrix_load");
-            defer oob_ml.close(var device);
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                try enc.bind_pipeline(oob_ml);
-                try enc.arg_view_mut<f32>(var d_mc);
-                try enc.arg_val<i64>(32);
-                try enc.dispatch(gpu::grid_1d(1));
-                expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
-            }
+                var oob_ml = try device.create_pipeline(stdio, var r, mat_lib, "oob_matrix_load");
+                defer oob_ml.close(var device);
+                {
+                    var enc = try device.begin_commands(stdio);
+                    errdefer enc.cancel(var device);
+                    try enc.bind_pipeline(oob_ml);
+                    try enc.arg_view_mut<f32>(var d_mc);
+                    try enc.arg_val<i64>(32);
+                    try enc.dispatch(gpu::grid_1d(1));
+                    expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+                }
 
-            var oob_ms = try device.create_pipeline(stdio, var r, mat_lib, "oob_matrix_store");
-            defer oob_ms.close(var device);
-            {
-                var enc = try device.begin_commands(stdio);
-                errdefer enc.cancel(var device);
-                try enc.bind_pipeline(oob_ms);
-                try enc.arg_view_mut<f32>(var d_mc);
-                try enc.arg_val<i64>(32);
-                try enc.dispatch(gpu::grid_1d(1));
-                expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+                var oob_ms = try device.create_pipeline(stdio, var r, mat_lib, "oob_matrix_store");
+                defer oob_ms.close(var device);
+                {
+                    var enc = try device.begin_commands(stdio);
+                    errdefer enc.cancel(var device);
+                    try enc.bind_pipeline(oob_ms);
+                    try enc.arg_view_mut<f32>(var d_mc);
+                    try enc.arg_val<i64>(32);
+                    try enc.dispatch(gpu::grid_1d(1));
+                    expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+                }
+            } else |failed| {
+                comptime if std::target::is_darwin() {
+                    testing::fail("Metal runs 8x8 simdgroup matrices");
+                }
+                testing::expect(failed == gpu::Error::MissingFeature);
             }
-        } else |failed| {
-            comptime if std::target::is_darwin() {
-                testing::fail("Metal runs 8x8 simdgroup matrices");
-            }
-            testing::expect(failed == gpu::Error::MissingFeature);
         }
     }
 }
@@ -1118,9 +1171,7 @@ fn ranks_before(va: f32, ia: i64, vb: f32, ib: i64) -> bool {
     return va > vb or (va == vb and ia < ib);
 }
 
-fn run_short_circuit_loops(stdio: Io, allocator: Allocator, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
-    var device = try gpu::open(stdio, allocator);
-    defer device.deinit(allocator);
+fn run_short_circuit_loops(stdio: Io, var device: gpu::Device, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
     var library = try device.create_library(stdio, var r, kernels);
     defer library.close(var device);
 
@@ -1210,10 +1261,13 @@ test "gpu short-circuit while loops keep the values their bodies wrote" {
         let ptx_plain = build_module_with(var r, "tests/behavior/fixtures/gpu/short_circuit_loop.kizu", "short_circuit_loop", "ptx", false);
         let ptx_opt = build_module_with(var r, "tests/behavior/fixtures/gpu/short_circuit_loop.kizu", "short_circuit_loop", "ptx", true);
         testing::expect(mem::len(ptx_plain.as_bytes()) > 0 and mem::len(ptx_opt.as_bytes()) > 0);
-        let plain = compile_fixture(var r, "short_circuit_loop", native_target());
-        must(run_short_circuit_loops(stdio, allocator, var r, plain.as_bytes()));
-        let optimized = compile_fixture_opt(var r, "short_circuit_loop", native_target());
-        must(run_short_circuit_loops(stdio, allocator, var r, optimized.as_bytes()));
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        let target = target_of(device.backend());
+        let plain = compile_fixture(var r, "short_circuit_loop", target);
+        must(run_short_circuit_loops(stdio, var device, var r, plain.as_bytes()));
+        let optimized = compile_fixture_opt(var r, "short_circuit_loop", target);
+        must(run_short_circuit_loops(stdio, var device, var r, optimized.as_bytes()));
     }
 }
 
@@ -1228,9 +1282,7 @@ fn reduce_src_u(t: i64) -> u32 {
     return cast<u32>(t * 31 + 7);
 }
 
-fn run_subgroup_reduce(stdio: Io, allocator: Allocator, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
-    var device = try gpu::open(stdio, allocator);
-    defer device.deinit(allocator);
+fn run_subgroup_reduce(stdio: Io, var device: gpu::Device, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
     var library = try device.create_library(stdio, var r, kernels);
     defer library.close(var device);
     var pipeline = try device.create_pipeline(stdio, var r, library, "warp_reduce_ints");
@@ -1324,9 +1376,111 @@ test "gpu integer subgroup reductions match a CPU reference per subgroup" {
         let ptx_reduce = build_module_with(var r, "tests/behavior/fixtures/gpu/subgroup_reduce.kizu", "subgroup_reduce", "ptx", true);
         let ptx_barrier = build_module_with(var r, "tests/behavior/fixtures/gpu/async_barrier.kizu", "async_barrier", "ptx", true);
         testing::expect(mem::len(ptx_reduce.as_bytes()) > 0 and mem::len(ptx_barrier.as_bytes()) > 0);
-        let plain = compile_fixture(var r, "subgroup_reduce", native_target());
-        must(run_subgroup_reduce(stdio, allocator, var r, plain.as_bytes()));
-        let optimized = compile_fixture_opt(var r, "subgroup_reduce", native_target());
-        must(run_subgroup_reduce(stdio, allocator, var r, optimized.as_bytes()));
+        var device = try gpu::open(stdio, allocator);
+        defer device.deinit(allocator);
+        let target = target_of(device.backend());
+        let plain = compile_fixture(var r, "subgroup_reduce", target);
+        must(run_subgroup_reduce(stdio, var device, var r, plain.as_bytes()));
+        let optimized = compile_fixture_opt(var r, "subgroup_reduce", target);
+        must(run_subgroup_reduce(stdio, var device, var r, optimized.as_bytes()));
     }
+}
+
+fn gemm_half(value: i64) -> u8 {
+    return cast<u8>(half(value) >> 8);
+}
+
+fn run_shared_gemm(stdio: Io, allocator: Allocator, var r: mem::Region) -> gpu::Error!void {
+    var device = try gpu::open_backend(stdio, allocator, gpu::Backend::Cuda);
+    defer device.deinit(allocator);
+    testing::expect(device.backend() == gpu::Backend::Cuda);
+    let module = compile_fixture(var r, "shared_gemm", "ptx");
+    var library = try device.create_library(stdio, var r, module.as_bytes());
+    defer library.close(var device);
+    var gemm = try device.create_pipeline(stdio, var r, library, "shared_gemm16x8");
+    defer gemm.close(var device);
+    testing::expect_equal<i64>(32, gemm.workgroup_size().x);
+    var a = [512]u8{};
+    var b_t = [256]u8{};
+    for 0..16 |row| {
+        for 0..16 |k| {
+            a[(row * 16 + k) * 2 + 1] = gemm_half((row + k) % 3);
+        }
+    }
+    for 0..8 |col| {
+        for 0..16 |k| {
+            b_t[(col * 16 + k) * 2 + 1] = gemm_half((col + 2 * k) % 3);
+        }
+    }
+    var d_a = try device.create_buffer<u8>(stdio, 512);
+    defer d_a.close(var device);
+    var d_b = try device.create_buffer<u8>(stdio, 256);
+    defer d_b.close(var device);
+    var d_out = try device.create_buffer<f32>(stdio, 128);
+    defer d_out.close(var device);
+    try device.write_buffer<u8>(stdio, var d_a, 0, a.as_bytes());
+    try device.write_buffer<u8>(stdio, var d_b, 0, b_t.as_bytes());
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(gemm);
+        try enc.arg_view<u8>(d_a);
+        try enc.arg_view<u8>(d_b);
+        try enc.arg_view_mut<f32>(var d_out);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var product = [128]f32{};
+    try device.read_buffer<f32>(stdio, d_out, 0, var product.as_mut_slice());
+    for 0..16 |row| {
+        for 0..8 |col| {
+            var expected: i64 = 0;
+            for 0..16 |k| {
+                expected = expected + ((row + k) % 3) * ((col + 2 * k) % 3);
+            }
+            testing::expect(product[row * 8 + col] == cast<f32>(expected));
+        }
+    }
+    var enc = try device.begin_commands(stdio);
+    errdefer enc.cancel(var device);
+    try enc.bind_pipeline(gemm);
+    try enc.arg_slice<u8>(d_a, 0, 496);
+    try enc.arg_view<u8>(d_b);
+    try enc.arg_view_mut<f32>(var d_out);
+    try enc.dispatch(gpu::grid_1d(1));
+    expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+    return;
+}
+
+test "gpu CUDA opts in past 48 KiB of shared memory for a cp.async mma GEMM tile" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        if run_shared_gemm(stdio, allocator, var r) {} else |failed| {
+            testing::expect(failed == gpu::Error::NoDevice);
+        }
+    }
+}
+
+test "gpu::open_backend opens only a backend this host has" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    let present = device_present(stdio, allocator);
+    let backends = [3]gpu::Backend { gpu::Backend::Metal, gpu::Backend::Cuda, gpu::Backend::Vulkan };
+    var opened: i64 = 0;
+    for 0..3 |at| {
+        if gpu::open_backend(stdio, allocator, backends[at]) |device| {
+            testing::expect(device.backend() == backends[at]);
+            comptime if std::target::is_darwin() {
+                testing::expect(backends[at] == gpu::Backend::Metal);
+            } else {
+                testing::expect(backends[at] != gpu::Backend::Metal);
+            }
+            device.deinit(allocator);
+            opened = opened + 1;
+        } else |failed| {
+            testing::expect(failed == gpu::Error::NoDevice);
+        }
+    }
+    testing::expect(present == (opened > 0));
 }
