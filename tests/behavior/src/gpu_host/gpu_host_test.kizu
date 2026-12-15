@@ -1216,3 +1216,119 @@ test "gpu short-circuit while loops keep the values their bodies wrote" {
         must(run_short_circuit_loops(stdio, allocator, var r, optimized.as_bytes()));
     }
 }
+
+fn reduce_src_i(t: i64) -> i32 {
+    return cast<i32>((t * 7919) % 2001 - 1000);
+}
+
+fn reduce_src_u(t: i64) -> u32 {
+    if t % 3 == 0 {
+        return cast<u32>(2147483648 + t * 104729);
+    }
+    return cast<u32>(t * 31 + 7);
+}
+
+fn run_subgroup_reduce(stdio: Io, allocator: Allocator, var r: mem::Region, kernels: []u8) -> gpu::Error!void {
+    var device = try gpu::open(stdio, allocator);
+    defer device.deinit(allocator);
+    var library = try device.create_library(stdio, var r, kernels);
+    defer library.close(var device);
+    var pipeline = try device.create_pipeline(stdio, var r, library, "warp_reduce_ints");
+    defer pipeline.close(var device);
+    var src_i = [128]i32{};
+    var src_u = [128]u32{};
+    for 0..128 |t| {
+        src_i[t] = reduce_src_i(t);
+        src_u[t] = reduce_src_u(t);
+    }
+    var d_src_i = try device.create_buffer<i32>(stdio, 128);
+    defer d_src_i.close(var device);
+    var d_src_u = try device.create_buffer<u32>(stdio, 128);
+    defer d_src_u.close(var device);
+    var d_out_i = try device.create_buffer<i32>(stdio, 384);
+    defer d_out_i.close(var device);
+    var d_out_u = try device.create_buffer<u32>(stdio, 384);
+    defer d_out_u.close(var device);
+    var d_groups = try device.create_buffer<i64>(stdio, 128);
+    defer d_groups.close(var device);
+    try device.write_buffer<i32>(stdio, var d_src_i, 0, src_i.as_slice());
+    try device.write_buffer<u32>(stdio, var d_src_u, 0, src_u.as_slice());
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(pipeline);
+        try enc.arg_view<i32>(d_src_i);
+        try enc.arg_view<u32>(d_src_u);
+        try enc.arg_view_mut<i32>(var d_out_i);
+        try enc.arg_view_mut<u32>(var d_out_u);
+        try enc.arg_view_mut<i64>(var d_groups);
+        try enc.dispatch(gpu::grid_1d(2));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var out_i = [384]i32{};
+    var out_u = [384]u32{};
+    var groups = [128]i64{};
+    try device.read_buffer<i32>(stdio, d_out_i, 0, var out_i.as_mut_slice());
+    try device.read_buffer<u32>(stdio, d_out_u, 0, var out_u.as_mut_slice());
+    try device.read_buffer<i64>(stdio, d_groups, 0, var groups.as_mut_slice());
+    var saw_negative_min = false;
+    var saw_high_max = false;
+    for 0..128 |t| {
+        var sum_i: i64 = 0;
+        var min_i: i32 = 2147483647;
+        var max_i: i32 = -2147483648;
+        var sum_u: u64 = 0;
+        var min_u: u32 = 4294967295;
+        var max_u: u32 = 0;
+        var lanes: i64 = 0;
+        for 0..128 |j| {
+            if j / 64 == t / 64 and groups[j] == groups[t] {
+                lanes = lanes + 1;
+                sum_i = sum_i + cast<i64>(src_i[j]);
+                if src_i[j] < min_i {
+                    min_i = src_i[j];
+                }
+                if src_i[j] > max_i {
+                    max_i = src_i[j];
+                }
+                sum_u = sum_u + cast<u64>(src_u[j]);
+                if src_u[j] < min_u {
+                    min_u = src_u[j];
+                }
+                if src_u[j] > max_u {
+                    max_u = src_u[j];
+                }
+            }
+        }
+        testing::expect(lanes >= 4);
+        testing::expect_equal<i64>(sum_i, cast<i64>(out_i[t * 3]));
+        testing::expect_equal<i64>(cast<i64>(min_i), cast<i64>(out_i[t * 3 + 1]));
+        testing::expect_equal<i64>(cast<i64>(max_i), cast<i64>(out_i[t * 3 + 2]));
+        testing::expect_equal<u64>(sum_u & 4294967295, cast<u64>(out_u[t * 3]));
+        testing::expect_equal<u64>(cast<u64>(min_u), cast<u64>(out_u[t * 3 + 1]));
+        testing::expect_equal<u64>(cast<u64>(max_u), cast<u64>(out_u[t * 3 + 2]));
+        saw_negative_min = saw_negative_min or min_i < 0;
+        saw_high_max = saw_high_max or max_u > 2147483647;
+    }
+    testing::expect(saw_negative_min and saw_high_max);
+    return;
+}
+
+test "gpu integer subgroup reductions match a CPU reference per subgroup" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    region ptx_r(mem::page_backing()) {
+        let ptx_reduce = build_module_with(var ptx_r, "tests/behavior/fixtures/gpu/subgroup_reduce.kizu", "subgroup_reduce", "ptx", true);
+        let ptx_barrier = build_module_with(var ptx_r, "tests/behavior/fixtures/gpu/async_barrier.kizu", "async_barrier", "ptx", true);
+        testing::expect(mem::len(ptx_reduce.as_bytes()) > 0 and mem::len(ptx_barrier.as_bytes()) > 0);
+    }
+    if !device_present(stdio, allocator) {
+        return;
+    }
+    region r(mem::page_backing()) {
+        let plain = compile_fixture(var r, "subgroup_reduce", native_target());
+        must(run_subgroup_reduce(stdio, allocator, var r, plain.as_bytes()));
+        let optimized = compile_fixture_opt(var r, "subgroup_reduce", native_target());
+        must(run_subgroup_reduce(stdio, allocator, var r, optimized.as_bytes()));
+    }
+}
