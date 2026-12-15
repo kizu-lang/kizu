@@ -126,6 +126,9 @@ fn (var self: Emitter) emit_load_scalar(var r: mem::Region, space: i64, s: msl::
 fn (var self: Emitter) emit_load_scalar_hint(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, dst_reg: i64, hint_kind: LoadHint) -> void {
     let sp = ptx_space_name(space);
     let use_l2_policy = space == 0 and hint_kind == LoadHint::L2EvictFirst;
+    if space == 0 and (hint_kind == LoadHint::L1NoAlloc or use_l2_policy) {
+        self.require_isa(74);
+    }
     var policy_rd: i64 = -1;
     if use_l2_policy {
         policy_rd = self.alloc_rd();
@@ -279,7 +282,8 @@ fn (var self: Emitter) emit_range_align_bad_pred(
     view_reg: i64,
     off_val: ir::Value,
     addr_rd: i64,
-    byte_width: i64,
+    elem_count: i64,
+    align_bytes: i64,
     bounds_ok: bool,
     align_ok: bool
 ) -> ?i64 {
@@ -299,13 +303,13 @@ fn (var self: Emitter) emit_range_align_bad_pred(
         self.b_str(var r, ", ");
         self.b_rd(var r, len_rd);
         self.b_str(var r, ", ");
-        self.b_int(var r, byte_width);
+        self.b_int(var r, elem_count);
         self.b_str(var r, ";\n    sub.s64 ");
         self.b_rd(var r, lim_rd);
         self.b_str(var r, ", ");
         self.b_rd(var r, len_rd);
         self.b_str(var r, ", ");
-        self.b_int(var r, byte_width);
+        self.b_int(var r, elem_count);
         self.b_str(var r, ";\n    setp.gt.u64 ");
         self.b_p(var r, p_hi);
         self.b_str(var r, ", ");
@@ -329,7 +333,7 @@ fn (var self: Emitter) emit_range_align_bad_pred(
         self.b_str(var r, ", ");
         self.b_rd(var r, addr_rd);
         self.b_str(var r, ", ");
-        self.b_int(var r, byte_width - 1);
+        self.b_int(var r, align_bytes - 1);
         self.b_str(var r, ";\n    setp.ne.u64 ");
         self.b_p(var r, p_mis);
         self.b_str(var r, ", ");
@@ -350,6 +354,147 @@ fn (var self: Emitter) emit_range_align_bad_pred(
         }
     }
     return bad_p;
+}
+
+fn (var self: Emitter) emit_packed_guard(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::InstrNode,
+    view_reg: i64,
+    space: i64,
+    off_val: ir::Value,
+    elem_bytes: i64,
+    pack_bytes: i64,
+    addr_rd: i64
+) -> void {
+    if self.unchecked {
+        return;
+    }
+    let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
+    let align_ok = space != 0 and (node.check_flags & ir::check_align_proven()) != 0;
+    let elem_count = if pack_bytes > elem_bytes { pack_bytes / elem_bytes } else { 1 };
+    if self.emit_range_align_bad_pred(var r, module, view_reg, off_val, addr_rd, elem_count, pack_bytes, bounds_ok, align_ok) |bad| {
+        self.emit_fail_when(var r, bad);
+    }
+    return;
+}
+
+fn (var self: Emitter) emit_matrix_guard(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::InstrNode,
+    view_reg: i64,
+    off_val: ir::Value,
+    stride_val: ir::Value,
+    rows: i64,
+    cols: i64
+) -> void {
+    if self.unchecked or (node.check_flags & ir::check_bounds_proven()) != 0 {
+        return;
+    }
+    let off_rd = self.emit_i64_offset_reg(var r, module, off_val);
+    let stride_rd = self.emit_i64_offset_reg(var r, module, stride_val);
+    let len_rd = view_reg + 1;
+    let lim_rd = self.alloc_rd();
+    let span_rd = self.alloc_rd();
+    let room_rd = self.alloc_rd();
+    let p_neg = self.alloc_p();
+    let p_narrow = self.alloc_p();
+    let p_wide = self.alloc_p();
+    let p_short = self.alloc_p();
+    let p_far = self.alloc_p();
+    let p_tall = self.alloc_p();
+    let p_any = self.alloc_p();
+    let p_warp = self.alloc_p();
+    self.b_str(var r, "    setp.lt.s64 ");
+    self.b_p(var r, p_neg);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, off_rd);
+    self.b_str(var r, ", 0;\n    setp.lt.s64 ");
+    self.b_p(var r, p_narrow);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, stride_rd);
+    self.b_str(var r, ", ");
+    self.b_int(var r, cols);
+    self.b_str(var r, ";\n    setp.gt.s64 ");
+    self.b_p(var r, p_wide);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, stride_rd);
+    self.b_str(var r, ", ");
+    self.b_int(var r, 9223372036854775807 / (rows - 1));
+    self.b_str(var r, ";\n    setp.lt.s64 ");
+    self.b_p(var r, p_short);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, len_rd);
+    self.b_str(var r, ", ");
+    self.b_int(var r, cols);
+    self.b_str(var r, ";\n    sub.s64 ");
+    self.b_rd(var r, lim_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, len_rd);
+    self.b_str(var r, ", ");
+    self.b_int(var r, cols);
+    self.b_str(var r, ";\n    setp.gt.s64 ");
+    self.b_p(var r, p_far);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, off_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, lim_rd);
+    self.b_str(var r, ";\n    mul.lo.s64 ");
+    self.b_rd(var r, span_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, stride_rd);
+    self.b_str(var r, ", ");
+    self.b_int(var r, rows - 1);
+    self.b_str(var r, ";\n    sub.s64 ");
+    self.b_rd(var r, room_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, lim_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, off_rd);
+    self.b_str(var r, ";\n    setp.gt.s64 ");
+    self.b_p(var r, p_tall);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, span_rd);
+    self.b_str(var r, ", ");
+    self.b_rd(var r, room_rd);
+    self.b_str(var r, ";\n    or.pred ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_neg);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_narrow);
+    self.b_str(var r, ";\n    or.pred ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_wide);
+    self.b_str(var r, ";\n    or.pred ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_short);
+    self.b_str(var r, ";\n    or.pred ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_far);
+    self.b_str(var r, ";\n    or.pred ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_tall);
+    self.b_str(var r, ";\n    vote.sync.any.pred ");
+    self.b_p(var r, p_warp);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_any);
+    self.b_str(var r, ", 0xffffffff;\n");
+    self.emit_fail_when(var r, p_warp);
+    return;
 }
 
 fn (var self: Emitter) emit_u32_range_check(
@@ -411,21 +556,12 @@ fn (var self: Emitter) emit_mbarrier(var r: mem::Region, module: ir::Module, nod
     if self.space_of(bar_arg.name) != 2 {
         return fail_ptx(var r, module, node.span, "mbarrier `", bar_arg.name, "` must live in shared memory");
     }
-    var sm: i64 = 0;
-    {
-        let arch_b = self.arch.as_bytes();
-        sm = sm_arch_number(arch_b);
-    }
-    let needs = if module.names.is(node.immediate, "arrive_expect_tx") { 90 } else { 80 };
-    if sm < needs {
-        let suffix = if needs == 90 { "` needs --gpu-arch sm_90 or newer" } else { "` needs --gpu-arch sm_80 or newer" };
-        return fail_ptx(var r, module, node.span, "mbarrier op `", node.immediate, suffix);
-    }
+    self.require_isa(78);
     let bar_reg = self.reg_of(bar_arg.name);
     let addr = self.emit_elem_addr_val(var r, module, bar_reg, idx_arg, 8);
     if !self.unchecked {
         let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
-        if self.emit_range_align_bad_pred(var r, module, bar_reg, idx_arg, addr, 1, bounds_ok, true) |bad| {
+        if self.emit_range_align_bad_pred(var r, module, bar_reg, idx_arg, addr, 1, 8, bounds_ok, true) |bad| {
             self.emit_fail_when(var r, bad);
         }
     }
@@ -469,7 +605,7 @@ fn (var self: Emitter) emit_mbarrier(var r: mem::Region, module: ir::Module, nod
         self.b_str(var r, ";\n");
         return null;
     }
-    let wait_op = if sm >= 90 { "try_wait" } else { "test_wait" };
+    let wait_op = if self.sm >= 90 { "try_wait" } else { "test_wait" };
     if module.names.is(node.immediate, "try_wait") {
         self.b_str(var r, "    mbarrier.");
         self.b_str(var r, wait_op);
@@ -1070,7 +1206,80 @@ fn (var self: Emitter) emit_mat16_load_role(
     return;
 }
 
+fn gpu_math_required_sm(module: ir::Module, name: ir::Name) -> i64 {
+    if module.names.is(name, "mma_m16n8k64_nvf4") or module.names.is(name, "pack_e2m1x4") {
+        return 120;
+    }
+    if module.names.is(name, "mma_m16n8k32_e4m3") or module.names.is(name, "pack_e4m3x4") or
+        module.names.is(name, "cvt_ue4m3_f32") {
+        return 89;
+    }
+    if module.names.is(name, "mma_m16n8k16_f16") or module.names.is(name, "mma_m16n8k16_bf16") or
+        module.names.is(name, "mma_m16n8k32_s8") or module.names.is(name, "pack_half2") or
+        module.names.is(name, "bf16_from_f32") {
+        return 80;
+    }
+    return 0;
+}
+
+fn required_sm(module: ir::Module, node: ir::InstrNode) -> i64 {
+    return match node.op {
+        GpuCpAsync => 80,
+        GpuCpAsyncSync => 80,
+        GpuSimdMatrixMmaF16 => 80,
+        GpuSimdReduceInt => 80,
+        GpuStMatrix => 90,
+        GpuMbarrier => if module.names.is(node.immediate, "arrive_expect_tx") { 90 } else { 80 },
+        GpuLoadPacked => if module.names.is(node.immediate, "l2_evict_first") { 80 } else { 0 },
+        GpuMath => gpu_math_required_sm(module, node.immediate),
+        GpuWarpMma => gpu_math_required_sm(module, node.immediate),
+        _ => 0,
+    };
+}
+
+fn required_sm_label(op: ir::Op) -> []u8 {
+    return match op {
+        GpuCpAsync => "cp.async copy",
+        GpuCpAsyncSync => "cp.async group sync",
+        GpuSimdMatrixMmaF16 => "16x16 simd matrix mma",
+        GpuSimdReduceInt => "integer simd reduction (redux.sync)",
+        GpuStMatrix => "stmatrix",
+        GpuMbarrier => "mbarrier",
+        GpuLoadPacked => "L2 evict_first load (createpolicy)",
+        _ => "gpu op",
+    };
+}
+
+fn (self: Emitter) arch_gate(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let need = required_sm(module, node);
+    if self.sm >= need {
+        return null;
+    }
+    var msg = string::from_bytes(var r, "ptx error: `");
+    if node.op == ir::Op::GpuMath or node.op == ir::Op::GpuWarpMma {
+        let text = ir::name_text(module.names, node.immediate);
+        let text_bytes = text.as_bytes();
+        msg.append_bytes(var r, text_bytes);
+    } else {
+        msg.append_bytes(var r, required_sm_label(node.op));
+        if !ir::is_empty(node.immediate) {
+            msg.append_byte(var r, ' ');
+            let text = ir::name_text(module.names, node.immediate);
+            let text_bytes = text.as_bytes();
+            msg.append_bytes(var r, text_bytes);
+        }
+    }
+    msg.append_bytes(var r, "` needs --gpu-arch sm_");
+    append_int(var r, var msg, need);
+    msg.append_bytes(var r, " or newer");
+    let bytes = msg.as_bytes();
+    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, node.span, bytes);
+}
+
 fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    if self.arch_gate(var r, module, node) |failed| {
+        return move failed;
+    }
     let result = node.result.name;
     match node.op {
         CondFail => {
@@ -1138,6 +1347,24 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 var r, module, node.span, "group_array of type `", node.result.type_name
             );
             let bytes = vt.count * scalar_bytes(vt.elem);
+            if self.dyn_shared {
+                let dyn_dst = self.ensure_val_reg(var r, result, vt);
+                self.b_str(var r, "    mov.u64 ");
+                self.b_rd(var r, dyn_dst);
+                self.b_str(var r, ", __kz_dyn_sh;\n");
+                let offset = self.dyn_offset;
+                if offset != 0 {
+                    self.b_str(var r, "    add.u64 ");
+                    self.b_rd(var r, dyn_dst);
+                    self.b_str(var r, ", ");
+                    self.b_rd(var r, dyn_dst);
+                    self.b_str(var r, ", ");
+                    self.b_int(var r, offset);
+                    self.b_str(var r, ";\n");
+                }
+                self.dyn_offset = offset + shared_slot_bytes(bytes);
+                return null;
+            }
             let sh_id = self.alloc_sh();
             self.locals.append_bytes(var r, "    .shared .align 16 .b8 __sh_");
             append_int(var r, var self.locals, sh_id);
@@ -1519,6 +1746,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let src_reg = self.reg_of(src.name);
             let src_sp = self.space_of(src.name);
             let addr = self.emit_elem_addr_val(var r, module, src_reg, off_arg, scalar_bytes(svt.elem));
+            self.emit_packed_guard(var r, module, node, src_reg, src_sp, off_arg, scalar_bytes(svt.elem), scalar_bytes(dvt.elem), addr);
             let dst = self.ensure_val_reg(var r, result, dvt);
             let hint = if module.names.is(node.immediate, "cs") {
                 LoadHint::Cs
@@ -1555,10 +1783,10 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 let src_bounds_ok = (node.check_flags & ir::check_src_bounds_proven()) != 0;
                 let src_align_ok = (node.check_flags & ir::check_src_align_proven()) != 0;
                 let dst_bad = self.emit_range_align_bad_pred(
-                    var r, module, dst_reg, dst_off, dst_addr, 16, dst_bounds_ok, dst_align_ok
+                    var r, module, dst_reg, dst_off, dst_addr, 16, 16, dst_bounds_ok, dst_align_ok
                 );
                 let src_bad = self.emit_range_align_bad_pred(
-                    var r, module, src_reg, src_off, src_addr, 16, src_bounds_ok, src_align_ok
+                    var r, module, src_reg, src_off, src_addr, 16, 16, src_bounds_ok, src_align_ok
                 );
                 if dst_bad |dp| {
                     if src_bad |sp| {
@@ -1652,12 +1880,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             return null;
         },
         GpuGridDepControl => {
-            var enabled = false;
-            {
-                let arch_b = self.arch.as_bytes();
-                enabled = is_sm90_or_newer(arch_b);
-            }
-            if !enabled {
+            if self.sm < 90 {
                 return null;
             }
             if module.names.is(node.immediate, "launch_dependents") {
@@ -1671,17 +1894,6 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             return fail_ptx(var r, module, node.span, "unsupported griddepcontrol op `", node.immediate, "`");
         },
         GpuSimdReduceInt => {
-            var sm: i64 = 0;
-            {
-                let arch_b = self.arch.as_bytes();
-                sm = sm_arch_number(arch_b);
-            }
-            if sm < 80 {
-                return fail_ptx(
-                    var r, module, node.span, "integer simd reduction `", node.immediate,
-                    "` lowers to redux.sync, which needs --gpu-arch sm_80 or newer"
-                );
-            }
             let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
                 var r, module, node.span, "an integer simd reduction of type `", node.result.type_name
             );
@@ -1710,22 +1922,12 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             if self.space_of(dst_arg.name) != 2 {
                 return fail_ptx(var r, module, node.span, "stmatrix destination must be shared memory for `", dst_arg.name, "`");
             }
-            var sm: i64 = 0;
-            {
-                let arch_b = self.arch.as_bytes();
-                sm = sm_arch_number(arch_b);
-            }
-            if sm < 90 {
-                return fail_ptx(
-                    var r, module, node.span, "stmatrix into `", dst_arg.name, "` needs --gpu-arch sm_90 or newer"
-                );
-            }
             let dst_reg = self.reg_of(dst_arg.name);
             let addr = self.emit_elem_addr_val(var r, module, dst_reg, off_arg, 1);
             if !self.unchecked {
                 let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
                 let align_ok = (node.check_flags & ir::check_align_proven()) != 0;
-                if self.emit_range_align_bad_pred(var r, module, dst_reg, off_arg, addr, 16, bounds_ok, align_ok) |bad| {
+                if self.emit_range_align_bad_pred(var r, module, dst_reg, off_arg, addr, 16, 16, bounds_ok, align_ok) |bad| {
                     let p_any = self.alloc_p();
                     self.b_str(var r, "    vote.sync.any.pred ");
                     self.b_p(var r, p_any);
@@ -1769,6 +1971,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let dst_sp = self.space_of(dst_arg.name);
             let val_reg = self.reg_of(val_arg.name);
             let addr = self.emit_elem_addr_val(var r, module, dst_reg, off_arg, scalar_bytes(dvt.elem));
+            self.emit_packed_guard(var r, module, node, dst_reg, dst_sp, off_arg, scalar_bytes(dvt.elem), scalar_bytes(vvt.elem), addr);
             self.emit_store_scalar(var r, dst_sp, vvt.elem, addr, val_reg);
             return null;
         },
@@ -2133,6 +2336,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let tr_arg = node.args.get_or_panic(3);
             let elem_bytes: i64 = if module.names.is(src.type_name, "[]i32") { 4 } else if vt.kind == ValKind::Mat16I8 { 1 } else { 2 };
             let src_reg = self.reg_of(src.name);
+            self.emit_matrix_guard(var r, module, node, src_reg, off_arg, stride_arg, 16, 32 / elem_bytes);
             let base = self.emit_elem_addr_val(var r, module, src_reg, off_arg, elem_bytes);
             let row_bytes = self.alloc_rd();
             if module.names.is(module.scalar_type(stride_arg.type_name), "i32") {
@@ -2334,6 +2538,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let stride_reg = self.reg_of(stride_arg.name);
             let sp = ptx_space_name(self.space_of(dst_arg.name));
             let dst_reg = self.reg_of(dst_arg.name);
+            self.emit_matrix_guard(var r, module, node, dst_reg, off_arg, stride_arg, 16, 16);
             let base = self.emit_elem_addr_val(var r, module, dst_reg, off_arg, 4);
             let row_bytes = self.alloc_rd();
             let lane = self.alloc_r();
@@ -3038,17 +3243,6 @@ fn (var self: Emitter) emit_gpu_math(var r: mem::Region, module: ir::Module, nod
         return null;
     }
     if module.names.is(name, "pack_e2m1x4") {
-        var is_sm120 = false;
-        {
-            let arch_b = self.arch.as_bytes();
-            is_sm120 = mem::equal_bytes(arch_b, "sm_120") or mem::equal_bytes(arch_b, "sm_120a");
-        }
-        if !is_sm120 {
-            self.b_str(var r, "    mov.u32 ");
-            self.b_r(var r, dst);
-            self.b_str(var r, ", 0;\n");
-            return null;
-        }
         let f0 = self.reg_of(node.args.get_or_panic(0).name);
         let f1 = self.reg_of(node.args.get_or_panic(1).name);
         let f2 = self.reg_of(node.args.get_or_panic(2).name);
@@ -3148,23 +3342,6 @@ fn (var self: Emitter) emit_gpu_math(var r: mem::Region, module: ir::Module, nod
     }
     if module.names.is(name, "mma_m16n8k64_nvf4") {
         let c = self.reg_of(node.args.get_or_panic(0).name);
-        var is_sm120 = false;
-        {
-            let arch_b = self.arch.as_bytes();
-            is_sm120 = mem::equal_bytes(arch_b, "sm_120") or mem::equal_bytes(arch_b, "sm_120a");
-        }
-        if !is_sm120 {
-            var k: i64 = 0;
-            while k < 4 {
-                self.b_str(var r, "    mov.f32 ");
-                self.b_f(var r, dst + k);
-                self.b_str(var r, ", ");
-                self.b_f(var r, c + k);
-                self.b_str(var r, ";\n");
-                k = k + 1;
-            }
-            return null;
-        }
         let a = self.reg_of(node.args.get_or_panic(1).name);
         let b0 = self.reg_of(node.args.get_or_panic(2).name);
         let b1 = self.reg_of(node.args.get_or_panic(3).name);

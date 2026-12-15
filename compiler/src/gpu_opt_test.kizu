@@ -636,7 +636,9 @@ test "gpu optimizer eliminates proven cp.async bounds/alignment traps while pres
         testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, "cp.async.commit_group;"));
         testing::expect(gpu_opt_contains_bytes(proven_bytes, "cp.async.wait_group 1;"));
         testing::expect(gpu_opt_contains_bytes(proven_bytes, "cp.async.wait_all;"));
-        testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, "st.global.wt.u32"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, "setp.gt.u64 "));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, ", 15;\n    setp.ne.u64 "));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(proven_bytes, "st.global.wt.u32"));
 
         let oob_mod = try compile_gpu_ir(io::blocking(), var r, oob_source, stdtarget::Target::GpuPtx);
         var oob_ptx = string::new(var r);
@@ -1039,5 +1041,190 @@ test "gpu ptx stmatrix and mbarrier gate on arch and shared memory and drop prov
             bar_msl_rejected = true;
         }
         testing::expect(bar_msl_rejected);
+    }
+}
+
+fn ptx_failure(var r: mem::Region, source: []u8, arch: []u8, var message: string::String) -> CliError!bool {
+    let module = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuPtx);
+    var out = string::new(var r);
+    if ptx::emit_in_region_opt(var r, module, var out, false, arch) |failed| {
+        let text = failed.message.as_bytes();
+        message.append_bytes(var r, text);
+        return true;
+    }
+    return false;
+}
+
+test "gpu ptx promotes a 64 KiB group array to dynamic shared memory and records shared= in kizu-gpu-v1" {
+    region r(mem::page_backing()) {
+        let source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(256, 1, 1)
+            \\export "gpu" fn big_tile(src: []u8, var out: []u8) -> void {
+            \\    var tile = gpu::group_array<[65536]u8>();
+            \\    let off = gpu::local_index() * 16;
+            \\    gpu::cp_async_cg_shared_global_16(var tile.as_mut_bytes(), off, src, off);
+            \\    gpu::cp_async_commit_group();
+            \\    gpu::cp_async_wait_all();
+            \\    gpu::barrier();
+            \\    gpu::store_u32x4_u8(var out, off, gpu::load_u32x4_u8(tile.as_bytes(), 65520 - off));
+            \\    return;
+            \\}
+            \\
+            \\export "gpu" fn small_tile(a: []f32, var out: []f32) -> void {
+            \\    var x = gpu::group_array<[1024]f32>();
+            \\    let t = gpu::local_index();
+            \\    x[t % 1024] = a[t];
+            \\    gpu::barrier();
+            \\    out[t] = x[1023 - t % 1024];
+            \\    return;
+            \\}
+            \\
+        ;
+        let module = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuPtx);
+        var out = string::new(var r);
+        if ptx::emit_in_region(var r, module, var out) |_| {
+            testing::fail("ptx emit failed for big_tile");
+        }
+        let bytes = out.as_bytes();
+        let expected =
+            \\// kizu-gpu-v1 entries=2
+            \\// kizu-gpu-v1 entry=big_tile workgroup=fixed:256,1,1 shared=65536 params=slice:u8,mut_slice:u8
+            \\// kizu-gpu-v1 entry=small_tile workgroup=spec:64 params=slice:f32,mut_slice:f32
+            \\.version 7.5
+            \\.target sm_80
+            \\.address_size 64
+            \\
+            \\.extern .shared .align 16 .b8 __kz_dyn_sh[];
+            \\
+        ;
+        testing::expect(mem::starts_with(bytes, expected));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(bytes, ", __kz_dyn_sh;"));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(bytes, ".shared .align 16 .b8 __sh_0[4096];"));
+    }
+}
+
+test "gpu ptx traps out-of-range and misaligned packed and matrix accesses unless proven or unchecked" {
+    region r(mem::page_backing()) {
+        let unproven_source =
+            \\import std::gpu;
+            \\
+            \\export "gpu" fn packed_unproven(a: []f32, var out: []f32, i: i64) -> void {
+            \\    gpu::store_f32x4(var out, i, gpu::load_f32x4(a, i));
+            \\    return;
+            \\}
+            \\
+            \\export "gpu" fn matrix_unproven(a: []u16, b_t: []u16, var out: []f32, stride: i64, off: i64) -> void {
+            \\    var acc = gpu::simd_matrix_16x16_zero();
+            \\    let ma = gpu::simd_matrix_16x16_load_f16(a, off, stride, false);
+            \\    let mb = gpu::simd_matrix_16x16_load_f16(b_t, off, stride, true);
+            \\    acc = gpu::simd_matrix_16x16_mma_f16(acc, ma, mb);
+            \\    gpu::simd_matrix_16x16_store_f32(acc, var out, off, stride);
+            \\    return;
+            \\}
+            \\
+        ;
+        let proven_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn packed_proven(var out: []f32) -> void {
+            \\    var a = gpu::group_array<[256]u16>();
+            \\    var b = gpu::group_array<[256]u16>();
+            \\    var c = gpu::group_array<[256]f32>();
+            \\    var v = gpu::group_array<[64]f32>();
+            \\    let lane = gpu::local_index();
+            \\    v[lane] = 1.0;
+            \\    gpu::barrier();
+            \\    let x = gpu::load_f32x4(v.as_slice(), 4);
+            \\    var acc = gpu::simd_matrix_16x16_zero();
+            \\    acc = gpu::simd_matrix_16x16_mma_f16(acc, gpu::simd_matrix_16x16_load_f16(a.as_slice(), 0, 16, false), gpu::simd_matrix_16x16_load_f16(b.as_slice(), 0, 16, true));
+            \\    gpu::simd_matrix_16x16_store_f32(acc, var c.as_mut_slice(), 0, 16);
+            \\    gpu::barrier();
+            \\    out[lane] = x[0] + c[lane];
+            \\    return;
+            \\}
+            \\
+        ;
+        let unproven_mod = try compile_gpu_ir(io::blocking(), var r, unproven_source, stdtarget::Target::GpuPtx);
+        var checked = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var checked, false, "sm_80") |_| {
+            testing::fail("ptx emit failed for unproven packed and matrix accesses");
+        }
+        let checked_bytes = checked.as_bytes();
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(checked_bytes, ", 4;\n    sub.s64 "));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(checked_bytes, ", 15;\n    setp.ne.u64 "));
+        testing::expect_equal<i64>(3, gpu_opt_count_bytes(checked_bytes, "vote.sync.any.pred "));
+        testing::expect_equal<i64>(3, gpu_opt_count_bytes(checked_bytes, ", 614891469123651720;"));
+        testing::expect_equal<i64>(5, gpu_opt_count_bytes(checked_bytes, "st.global.wt.u32 ["));
+
+        var unchecked = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var unchecked, true, "sm_80") |_| {
+            testing::fail("ptx emit failed for unchecked packed and matrix accesses");
+        }
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "st.global.wt.u32"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "vote.sync.any.pred "));
+
+        let proven_mod = try compile_gpu_ir(io::blocking(), var r, proven_source, stdtarget::Target::GpuPtx);
+        var proven = string::new(var r);
+        if ptx::emit_in_region_opt(var r, proven_mod, var proven, false, "sm_80") |_| {
+            testing::fail("ptx emit failed for proven packed and matrix accesses");
+        }
+        let proven_bytes = proven.as_bytes();
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, "vote.sync.any.pred "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(proven_bytes, ", 15;\n    setp.ne.u64 "));
+    }
+}
+
+test "gpu ptx rejects ops newer than --gpu-arch with the arch they need" {
+    region r(mem::page_backing()) {
+        let fp8_source =
+            \\import std::gpu;
+            \\
+            \\export "gpu" fn fp8_pack(f: []f32, var out: []u32) -> void {
+            \\    let t = gpu::thread_index();
+            \\    out[t] = gpu::pack_e4m3x4(f[t], f[t], f[t], f[t]);
+            \\    return;
+            \\}
+            \\
+        ;
+        let fp4_source =
+            \\import std::gpu;
+            \\
+            \\export "gpu" fn fp4_pack(f: []f32, var out: []u32) -> void {
+            \\    let t = gpu::thread_index();
+            \\    out[t] = gpu::pack_e2m1x4(f[t], f[t], f[t], f[t]);
+            \\    return;
+            \\}
+            \\
+        ;
+        let half_source =
+            \\import std::gpu;
+            \\
+            \\export "gpu" fn half_pack(f: []f32, var out: []u32) -> void {
+            \\    let t = gpu::thread_index();
+            \\    out[t] = gpu::pack_half2(f[t], f[t]);
+            \\    return;
+            \\}
+            \\
+        ;
+        var fp8_msg = string::new(var r);
+        testing::expect(try ptx_failure(var r, fp8_source, "sm_80", var fp8_msg));
+        testing::expect(gpu_opt_contains_bytes(fp8_msg.as_bytes(), "`pack_e4m3x4` needs --gpu-arch sm_89 or newer"));
+        var fp8_ok = string::new(var r);
+        testing::expect(!try ptx_failure(var r, fp8_source, "sm_89", var fp8_ok));
+
+        var fp4_msg = string::new(var r);
+        testing::expect(try ptx_failure(var r, fp4_source, "sm_90", var fp4_msg));
+        testing::expect(gpu_opt_contains_bytes(fp4_msg.as_bytes(), "`pack_e2m1x4` needs --gpu-arch sm_120 or newer"));
+        var fp4_ok = string::new(var r);
+        testing::expect(!try ptx_failure(var r, fp4_source, "sm_120", var fp4_ok));
+
+        var half_msg = string::new(var r);
+        testing::expect(try ptx_failure(var r, half_source, "sm_75", var half_msg));
+        testing::expect(gpu_opt_contains_bytes(half_msg.as_bytes(), "`pack_half2` needs --gpu-arch sm_80 or newer"));
+        var half_ok = string::new(var r);
+        testing::expect(!try ptx_failure(var r, half_source, "sm_80", var half_ok));
     }
 }
