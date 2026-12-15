@@ -21,6 +21,7 @@ enum DeclKind {
     Union,
     ErrorSet,
     Const,
+    Type,
     Test,
 }
 
@@ -39,6 +40,7 @@ struct TopDecl {
     fixable: bool,
     is_deinit: bool,
     is_generic: bool,
+    body_incomplete: bool,
     decl_index: i64,
 }
 
@@ -449,6 +451,7 @@ fn analyze_loaded_program(
         analyzer.add_semantic_edges(var work, gpu_run.index);
     }
     analyzer.add_named_reference_edges(var work, tree);
+    analyzer.mark_incomplete_bodies(checked.incomplete);
     try analyzer.add_ast_edges(var work, tree, program);
     analyzer.compute_reachability(var work);
 
@@ -626,6 +629,7 @@ fn (var self: DeadCodeAnalyzer) collect_declarations(
                     fixable: !is_root,
                     is_deinit: is_deinit,
                     is_generic: decl_has_static_params(value.signature),
+                    body_incomplete: false,
                     decl_index: decl_index
                 });
             },
@@ -695,6 +699,21 @@ fn (var self: DeadCodeAnalyzer) collect_declarations(
                     source_id.index, value.public, value.public, decl_index
                 );
             },
+            Type(value) => {
+                let q_text = tree.texts.at(value.name.node);
+                let qualified = q_text.as_bytes();
+                if !is_std_pkg and is_std_qualified(qualified) {
+                    continue;
+                }
+                var selection = tree.text_span(value.name);
+                if selection.is_zero() {
+                    selection = extent;
+                }
+                self.add_simple_type_decl(
+                    var r, DeclKind::Type, qualified, "", selection, extent,
+                    source_id.index, value.public, value.public, decl_index
+                );
+            },
             Const(value) => {
                 let q_text = tree.texts.at(value.name.node);
                 let qualified = q_text.as_bytes();
@@ -746,6 +765,7 @@ fn (var self: DeadCodeAnalyzer) collect_declarations(
                     fixable: false,
                     is_deinit: false,
                     is_generic: false,
+                    body_incomplete: false,
                     decl_index: decl_index
                 });
             },
@@ -796,6 +816,7 @@ fn (var self: DeadCodeAnalyzer) add_simple_type_decl(
         fixable: !root,
         is_deinit: false,
         is_generic: false,
+        body_incomplete: false,
         decl_index: decl_index
     });
     return;
@@ -986,6 +1007,19 @@ fn (var self: DeadCodeAnalyzer) add_named_reference_edges(
     return;
 }
 
+fn (var self: DeadCodeAnalyzer) mark_incomplete_bodies(incomplete: array::Array<ast::Span>) -> void {
+    var at = 0;
+    while incomplete.get(at) |extent| {
+        at = at + 1;
+        if self.enclosing_decl(extent) |decl_id| {
+            if self.decls.at_mut(decl_id) |decl| {
+                decl.body_incomplete = true;
+            }
+        }
+    }
+    return;
+}
+
 fn (var self: DeadCodeAnalyzer) add_ast_edges(
     var r: mem::Region, tree: ast::Ast, program: ast::Program
 ) -> Error!void {
@@ -997,7 +1031,7 @@ fn (var self: DeadCodeAnalyzer) add_ast_edges(
         var q_copy = string::new(var r);
         if self.decls.at(id) |decl| {
             decl_index = decl.decl_index;
-            is_generic = decl.is_generic;
+            is_generic = decl.is_generic or decl.body_incomplete;
             kind = decl.kind;
             let q_b = decl.qualified.as_bytes();
             q_copy.append_bytes(var r, q_b);
@@ -1064,6 +1098,27 @@ fn (var self: DeadCodeAnalyzer) walk_declaration_edges(
         },
         Const(value) => {
             try self.walk_expr_edges(var r, tree, from_id, value.value, false);
+        },
+        Type(value) => {
+            self.walk_typ_edges(var r, from_id, tree.types, value.base);
+            var index = 0;
+            while value.constraints.at(index) |atom| {
+                index = index + 1;
+                match atom {
+                    Interval(interval) => {
+                        if interval.lower |lower| {
+                            try self.walk_expr_edges(var r, tree, from_id, lower, false);
+                        }
+                        if interval.upper |upper| {
+                            try self.walk_expr_edges(var r, tree, from_id, upper, false);
+                        }
+                    },
+                    Except(expr) => try self.walk_expr_edges(var r, tree, from_id, expr, false),
+                }
+            }
+            if value.predicate |predicate| {
+                try self.walk_expr_edges(var r, tree, from_id, predicate, false);
+            }
         },
         _ => {},
     }
@@ -1143,6 +1198,37 @@ fn (var self: DeadCodeAnalyzer) walk_typ_edges(
         },
     }
     return;
+}
+
+fn (self: DeadCodeAnalyzer) sibling_decl(var r: mem::Region, from_id: i64, name: []u8) -> ?i64 {
+    if self.decls.at(from_id) |decl| {
+        let qualified = decl.qualified.as_bytes();
+        let cut = namespace_prefix_len(qualified);
+        if cut == 0 {
+            return null;
+        }
+        region tmp(r) {
+            var joined = string::from_bytes(var tmp, qualified[0..cut]);
+            joined.append_bytes(var tmp, name);
+            let joined_bytes = joined.as_bytes();
+            return self.by_qualified.get(joined_bytes);
+        }
+    }
+    return null;
+}
+
+fn namespace_prefix_len(qualified: []u8) -> i64 {
+    var index: i64 = 0;
+    while index < mem::len(qualified) and qualified[index] != '<' {
+        index = index + 1;
+    }
+    while index > 1 {
+        index = index - 1;
+        if qualified[index] == ':' and qualified[index - 1] == ':' {
+            return index + 1;
+        }
+    }
+    return 0;
 }
 
 fn (var self: DeadCodeAnalyzer) walk_type_spelling_edges(
@@ -1296,6 +1382,10 @@ fn (var self: DeadCodeAnalyzer) walk_expr_edges(
             let bytes = text.as_bytes();
             if self.by_qualified.get(bytes) |to_id| {
                 self.add_edge(var r, from_id, to_id);
+            } else if unchecked {
+                if self.sibling_decl(var r, from_id, bytes) |to_id| {
+                    self.add_edge(var r, from_id, to_id);
+                }
             }
         },
         Type(value) => {
@@ -1497,6 +1587,7 @@ fn append_dead_decl_diagnostic(
         Union => "union",
         ErrorSet => "error set",
         Const => "const",
+        Type => "type",
         _ => "declaration",
     };
     var message = string::from_bytes(var r, "unused private ");
