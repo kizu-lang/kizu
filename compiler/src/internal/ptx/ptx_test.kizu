@@ -1,7 +1,11 @@
+import compiler::internal::fsutil;
 import compiler::internal::ir;
 import compiler::internal::stdtarget;
 import std::array;
+import std::fs;
+import std::io;
 import std::mem;
+import std::process;
 import std::string;
 import std::testing;
 
@@ -69,6 +73,16 @@ fn contains_bytes(haystack: []u8, needle: []u8) -> bool {
         i = i + 1;
     }
     return false;
+}
+
+fn count_bytes(haystack: []u8, needle: []u8) -> i64 {
+    var count: i64 = 0;
+    var start: i64 = 0;
+    while mem::index_of(haystack[start..mem::len(haystack)], needle) |at| {
+        count = count + 1;
+        start = start + at + mem::len(needle);
+    }
+    return count;
 }
 
 fn add_ptx_block(var r: mem::Region, var module: ir::Module, function: ir::Function, label: []u8) -> ir::Block {
@@ -747,5 +761,314 @@ test "ptx emit handles stmatrix and mbarrier on shared memory and rejects older 
             rejected89 = true;
         }
         testing::expect(rejected89);
+    }
+}
+
+fn find_ptxas(io: Io, var r: mem::Region, var out: string::String) -> bool {
+    if process::env("PTXAS") |given| {
+        if mem::len(given) > 0 {
+            out.append_bytes(var r, given);
+            return true;
+        }
+    }
+    let path_env = process::env("PATH") orelse return false;
+    let total = mem::len(path_env);
+    var start: i64 = 0;
+    while start <= total {
+        var end = start;
+        while end < total and path_env[end] != ':' {
+            end = end + 1;
+        }
+        if end > start {
+            out.clear();
+            out.append_bytes(var r, path_env[start..end]);
+            out.append_bytes(var r, "/ptxas");
+            let candidate = out.as_bytes();
+            if fs::exists(io, candidate) |ok| {
+                if ok {
+                    return true;
+                }
+            } else |_| {}
+        }
+        start = end + 1;
+    }
+    return false;
+}
+
+fn validate_ptxas(var r: mem::Region, ptx: []u8, gpu_name: []u8) -> void {
+    let io = io::blocking();
+    region scratch(r) {
+        var tool = string::new(var scratch);
+        if !find_ptxas(io, var scratch, var tool) {
+            return;
+        }
+        let tool_bytes = tool.as_bytes();
+        if fsutil::create_temp_dir(io, var scratch, "kizu-ptxas") |dir| {
+            var ptx_path = dir.clone(var scratch);
+            ptx_path.append_bytes(var scratch, "/module.ptx");
+            var cubin_path = dir.clone(var scratch);
+            cubin_path.append_bytes(var scratch, "/module.cubin");
+            let path_bytes = ptx_path.as_bytes();
+            let cubin_bytes = cubin_path.as_bytes();
+            let dir_bytes = dir.as_bytes();
+            var wrote = false;
+            if fs::write_file(io, path_bytes, ptx) {
+                wrote = true;
+            } else |_| {}
+            if !wrote {
+                let _ = fs::remove_dir(io, dir_bytes);
+                testing::fail("failed to write ptx module for ptxas");
+                return;
+            }
+            var argv = array::new<string::String>(var scratch);
+            let tool_arg = string::from_bytes(var scratch, tool_bytes);
+            argv.push(var scratch, move tool_arg);
+            let gpu_flag = string::from_bytes(var scratch, "--gpu-name");
+            argv.push(var scratch, move gpu_flag);
+            let gpu_arg = string::from_bytes(var scratch, gpu_name);
+            argv.push(var scratch, move gpu_arg);
+            let out_flag = string::from_bytes(var scratch, "-o");
+            argv.push(var scratch, move out_flag);
+            let out_arg = string::from_bytes(var scratch, cubin_bytes);
+            argv.push(var scratch, move out_arg);
+            let path_arg = string::from_bytes(var scratch, path_bytes);
+            argv.push(var scratch, move path_arg);
+            var status: i64 = -1;
+            if process::run(io, var scratch, argv) |out| {
+                status = out.status;
+            } else |_| {
+                status = -1;
+            }
+            let _ = fs::remove_file(io, cubin_bytes);
+            let _ = fs::remove_file(io, path_bytes);
+            let _ = fs::remove_dir(io, dir_bytes);
+            if status != 0 {
+                testing::fail("ptxas rejected generated PTX");
+            }
+        } else |_| {
+            testing::fail("failed to create temp dir for ptxas");
+        }
+    }
+    return;
+}
+
+fn add_ptx_const(var r: mem::Region, var module: ir::Module, block: ir::Block, name: []u8, type_name: ir::Name, text: []u8) -> ir::Value {
+    let value_name = module.names.intern(var r, name);
+    let value = ir::Value { name: value_name, type_name: type_name };
+    let imm = module.names.intern(var r, text);
+    let node = ir::blank_instr_in(var r, value, ir::Op::Const, ir::empty_name(), imm);
+    let _ = module.add_instr(var r, block, move node);
+    return value;
+}
+
+fn add_group_tile(var r: mem::Region, var module: ir::Module, block: ir::Block, name: []u8, array_type: []u8) -> ir::Value {
+    let array_name = module.names.intern(var r, name);
+    let array_type_name = module.names.intern(var r, array_type);
+    let array_value = ir::Value { name: array_name, type_name: array_type_name };
+    let node = ir::blank_instr_in(var r, array_value, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+    let _ = module.add_instr(var r, block, move node);
+    var view_text = string::from_bytes(var r, name);
+    view_text.append_bytes(var r, "_bytes");
+    let view_bytes = view_text.as_bytes();
+    let view_name = module.names.intern(var r, view_bytes);
+    let view_type = module.names.intern(var r, "[]u8");
+    let view = ir::Value { name: view_name, type_name: view_type };
+    var as_bytes = ir::blank_instr_in(var r, view, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+    as_bytes.args.push(var r, array_value);
+    let _ = module.add_instr(var r, block, move as_bytes);
+    return view;
+}
+
+fn add_tile_copy(var r: mem::Region, var module: ir::Module, block: ir::Block, tile: ir::Value, out: ir::Value, at: ir::Value, tag: []u8) -> void {
+    let t_u32x4 = module.names.intern(var r, "u32x4");
+    let t_void = module.names.intern(var r, "void");
+    let loaded_name = module.names.intern(var r, tag);
+    let loaded = ir::Value { name: loaded_name, type_name: t_u32x4 };
+    var load = ir::blank_instr_in(var r, loaded, ir::Op::GpuLoadPacked, ir::empty_name(), ir::empty_name());
+    load.args.push(var r, tile);
+    load.args.push(var r, at);
+    load.check_flags = ir::check_bounds_proven() | ir::check_align_proven();
+    let _ = module.add_instr(var r, block, move load);
+    var store = ir::blank_instr_in(var r, ir::Value { name: ir::empty_name(), type_name: t_void }, ir::Op::GpuStorePacked, ir::empty_name(), ir::empty_name());
+    store.args.push(var r, out);
+    store.args.push(var r, at);
+    store.args.push(var r, loaded);
+    let _ = module.add_instr(var r, block, move store);
+    return;
+}
+
+fn shared_tiles_module(var r: mem::Region, first_type: []u8, third_type: []u8) -> ir::Module {
+    var module = ir::new_module(var r);
+    var params = array::new<ir::Param>(var r);
+    let t_bytes = module.names.intern(var r, "[]u8");
+    let t_i64 = module.names.intern(var r, "i64");
+    let p_out = module.names.intern(var r, "%out");
+    params.push(var r, ir::Param { name: p_out, type_name: t_bytes, passing: ir::Passing::Value });
+    let kernel = make_ptx_kernel(var r, var module, "tiles", params, 128);
+    let blk = add_ptx_block(var r, var module, kernel, "entry");
+    let out = ir::Value { name: p_out, type_name: t_bytes };
+    let zero = add_ptx_const(var r, var module, blk, "%z", t_i64, "0");
+    let first = add_group_tile(var r, var module, blk, "%a", first_type);
+    let second = add_group_tile(var r, var module, blk, "%b", "[4]u8");
+    let third = add_group_tile(var r, var module, blk, "%c", third_type);
+    add_tile_copy(var r, var module, blk, first, out, zero, "%va");
+    add_tile_copy(var r, var module, blk, second, out, zero, "%vb");
+    add_tile_copy(var r, var module, blk, third, out, zero, "%vc");
+    set_ptx_return_void(var r, var module, blk);
+    return move module;
+}
+
+test "ptx emit writes the kizu-gpu-v1 table before .version and defaults to sm_80" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let t_f32 = module.names.intern(var r, "f32");
+        let t_view = module.names.intern(var r, "[]f32");
+        let p_x = module.names.intern(var r, "%x");
+        let p_v = module.names.intern(var r, "%v");
+        let p_s = module.names.intern(var r, "%s");
+        var fixed_params = array::new<ir::Param>(var r);
+        fixed_params.push(var r, ir::Param { name: p_x, type_name: t_f32, passing: ir::Passing::Value });
+        let fixed = make_ptx_kernel(var r, var module, "fixed_k", fixed_params, 128);
+        let fixed_entry = add_ptx_block(var r, var module, fixed, "entry");
+        set_ptx_return_void(var r, var module, fixed_entry);
+        var spec_params = array::new<ir::Param>(var r);
+        spec_params.push(var r, ir::Param { name: p_v, type_name: t_view, passing: ir::Passing::Value });
+        spec_params.push(var r, ir::Param { name: p_s, type_name: t_f32, passing: ir::Passing::Value });
+        let spec = make_ptx_kernel(var r, var module, "spec_k", spec_params, 0);
+        let spec_entry = add_ptx_block(var r, var module, spec, "entry");
+        set_ptx_return_void(var r, var module, spec_entry);
+
+        var out = string::new(var r);
+        if emit_in_region(var r, module, var out) |_| {
+            testing::fail("expected default ptx emit to succeed");
+        }
+        let bytes = out.as_bytes();
+        let expected =
+            \\// kizu-gpu-v1 entries=2
+            \\// kizu-gpu-v1 entry=fixed_k workgroup=fixed:128,1,1 params=scalar:f32
+            \\// kizu-gpu-v1 entry=spec_k workgroup=spec:64 params=slice:f32,scalar:f32
+            \\.version 7.5
+            \\.target sm_80
+            \\.address_size 64
+            \\
+        ;
+        testing::expect(mem::starts_with(bytes, expected));
+        testing::expect(!contains_bytes(bytes, "shared="));
+        testing::expect(!contains_bytes(bytes, "__kz_dyn_sh"));
+        testing::expect(contains_bytes(bytes, ".reqntid 128, 1, 1"));
+        validate_ptxas(var r, bytes, "sm_80");
+    }
+}
+
+test "ptx emit picks the minimum PTX ISA per --gpu-arch and rejects unknown arches" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        let p_x = module.names.intern(var r, "%x");
+        let t_f32 = module.names.intern(var r, "f32");
+        var params = array::new<ir::Param>(var r);
+        params.push(var r, ir::Param { name: p_x, type_name: t_f32, passing: ir::Passing::Value });
+        let kernel = make_ptx_kernel(var r, var module, "arch_k", params, 32);
+        let entry = add_ptx_block(var r, var module, kernel, "entry");
+        set_ptx_return_void(var r, var module, entry);
+        var archs = array::new<[]u8>(var r);
+        var headers = array::new<[]u8>(var r);
+        var gpu_names = array::new<[]u8>(var r);
+        archs.push(var r, "sm_75");
+        headers.push(var r, ".version 7.0\n.target sm_75\n");
+        gpu_names.push(var r, "sm_75");
+        archs.push(var r, "sm_80");
+        headers.push(var r, ".version 7.5\n.target sm_80\n");
+        gpu_names.push(var r, "sm_80");
+        archs.push(var r, "sm_86");
+        headers.push(var r, ".version 7.5\n.target sm_86\n");
+        gpu_names.push(var r, "sm_86");
+        archs.push(var r, "sm_89");
+        headers.push(var r, ".version 8.4\n.target sm_89\n");
+        gpu_names.push(var r, "sm_89");
+        archs.push(var r, "sm_90");
+        headers.push(var r, ".version 8.4\n.target sm_90\n");
+        gpu_names.push(var r, "sm_90");
+        archs.push(var r, "sm_90a");
+        headers.push(var r, ".version 8.4\n.target sm_90a\n");
+        gpu_names.push(var r, "sm_90a");
+        archs.push(var r, "sm_100");
+        headers.push(var r, ".version 8.6\n.target sm_100\n");
+        gpu_names.push(var r, "sm_100");
+        archs.push(var r, "sm_120");
+        headers.push(var r, ".version 8.7\n.target sm_120a\n");
+        gpu_names.push(var r, "sm_120a");
+        archs.push(var r, "sm_120a");
+        headers.push(var r, ".version 8.7\n.target sm_120a\n");
+        gpu_names.push(var r, "sm_120a");
+        var index: i64 = 0;
+        while archs.get(index) |arch| {
+            let header = headers.get_or_panic(index);
+            let gpu_name = gpu_names.get_or_panic(index);
+            index = index + 1;
+            var out = string::new(var r);
+            if emit_in_region_opt(var r, module, var out, false, arch) |_| {
+                testing::fail("expected ptx emit to accept a known --gpu-arch");
+            }
+            let bytes = out.as_bytes();
+            testing::expect(contains_bytes(bytes, header));
+            validate_ptxas(var r, bytes, gpu_name);
+        }
+        var bad = array::new<[]u8>(var r);
+        bad.push(var r, "sm_70");
+        bad.push(var r, "sm_89a");
+        bad.push(var r, "sm_121");
+        bad.push(var r, "sm_80x");
+        bad.push(var r, "compute_80");
+        bad.push(var r, "");
+        index = 0;
+        while bad.get(index) |arch| {
+            index = index + 1;
+            var out = string::new(var r);
+            var rejected = false;
+            if emit_in_region_opt(var r, module, var out, false, arch) |_| {
+                rejected = true;
+            }
+            testing::expect(rejected);
+        }
+    }
+}
+
+test "ptx emit moves group arrays past 48 KiB into one dynamic shared block and records shared=" {
+    region r(mem::page_backing()) {
+        let big = shared_tiles_module(var r, "[65536]u8", "[16384]u8");
+        var big_out = string::new(var r);
+        if emit_in_region_opt(var r, big, var big_out, false, "sm_80") |_| {
+            testing::fail("expected ptx emit to succeed for a 64 KiB shared kernel");
+        }
+        let big_bytes = big_out.as_bytes();
+        let expected =
+            \\// kizu-gpu-v1 entries=1
+            \\// kizu-gpu-v1 entry=tiles workgroup=fixed:128,1,1 shared=81936 params=slice:u8
+            \\.version 7.5
+            \\.target sm_80
+            \\.address_size 64
+            \\
+            \\.extern .shared .align 16 .b8 __kz_dyn_sh[];
+            \\
+        ;
+        testing::expect(mem::starts_with(big_bytes, expected));
+        testing::expect_equal<i64>(1, count_bytes(big_bytes, ".extern .shared"));
+        testing::expect_equal<i64>(3, count_bytes(big_bytes, ", __kz_dyn_sh;\n"));
+        testing::expect(contains_bytes(big_bytes, ", 65536;\n"));
+        testing::expect(contains_bytes(big_bytes, ", 65552;\n"));
+        testing::expect(!contains_bytes(big_bytes, ".shared .align 16 .b8 __sh_"));
+        validate_ptxas(var r, big_bytes, "sm_80");
+        validate_ptxas(var r, big_bytes, "sm_89");
+
+        let small = shared_tiles_module(var r, "[32768]u8", "[16368]u8");
+        var small_out = string::new(var r);
+        if emit_in_region_opt(var r, small, var small_out, false, "sm_80") |_| {
+            testing::fail("expected ptx emit to succeed for a 48 KiB shared kernel");
+        }
+        let small_bytes = small_out.as_bytes();
+        testing::expect(contains_bytes(small_bytes, "entry=tiles workgroup=fixed:128,1,1 params=slice:u8\n"));
+        testing::expect(!contains_bytes(small_bytes, "__kz_dyn_sh"));
+        testing::expect_equal<i64>(3, count_bytes(small_bytes, ".shared .align 16 .b8 __sh_"));
+        validate_ptxas(var r, small_bytes, "sm_80");
     }
 }

@@ -51,7 +51,8 @@ struct HelperReq {
 }
 
 struct Emitter {
-    arch: string::String,
+    sm: i64,
+    isa: i64,
     unchecked: bool,
     decls: string::String,
     helpers: string::String,
@@ -83,6 +84,62 @@ struct Emitter {
     helper_reqs: array::Array<HelperReq>,
     helper_emitted: i64,
     cur_ret_mat_role: i64,
+    shared_total: i64,
+    dyn_shared: bool,
+    dyn_offset: i64,
+    uses_dyn_shared: bool,
+    entry_shared: array::Array<i64>,
+}
+
+struct GpuArch {
+    sm: i64,
+    isa: i64,
+}
+
+fn max_static_shared_bytes() -> i64 {
+    return 49152;
+}
+
+fn shared_slot_bytes(bytes: i64) -> i64 {
+    let at_least = if bytes > 16 { bytes } else { 16 };
+    return (at_least + 15) / 16 * 16;
+}
+
+fn parse_gpu_arch(arch: []u8) -> ?GpuArch {
+    let len = mem::len(arch);
+    if len < 5 or arch[0] != 's' or arch[1] != 'm' or arch[2] != '_' {
+        return null;
+    }
+    var sm: i64 = 0;
+    var i: i64 = 3;
+    while i < len and arch[i] >= '0' and arch[i] <= '9' {
+        sm = sm * 10 + cast<i64>(arch[i] - '0');
+        i = i + 1;
+    }
+    let accel = i + 1 == len and arch[i] == 'a';
+    if i != len and !accel {
+        return null;
+    }
+    if accel and sm != 90 and sm != 100 and sm != 120 {
+        return null;
+    }
+    let isa = if sm == 75 {
+        70
+    } else if sm == 80 or sm == 86 or sm == 87 {
+        75
+    } else if sm == 89 or sm == 90 {
+        84
+    } else if sm == 100 {
+        86
+    } else if sm == 120 {
+        87
+    } else {
+        0
+    };
+    if isa == 0 {
+        return null;
+    }
+    return GpuArch { sm: sm, isa: isa };
 }
 
 fn scalar_val_kind(s: msl::Scalar) -> ValKind {
@@ -174,26 +231,6 @@ fn ptx_space_name(space: i64) -> []u8 {
         return "shared";
     }
     return "global";
-}
-
-fn is_sm90_or_newer(arch: []u8) -> bool {
-    return mem::equal_bytes(arch, "sm_90") or mem::equal_bytes(arch, "sm_90a") or
-        mem::equal_bytes(arch, "sm_100") or mem::equal_bytes(arch, "sm_100a") or
-        mem::equal_bytes(arch, "sm_120") or mem::equal_bytes(arch, "sm_120a");
-}
-
-fn sm_arch_number(arch: []u8) -> i64 {
-    let len = mem::len(arch);
-    if len < 4 or arch[0] != 's' or arch[1] != 'm' or arch[2] != '_' {
-        return 0;
-    }
-    var n: i64 = 0;
-    var i: i64 = 3;
-    while i < len and arch[i] >= '0' and arch[i] <= '9' {
-        n = n * 10 + cast<i64>(arch[i] - '0');
-        i = i + 1;
-    }
-    return n;
 }
 
 fn ptx_space_char(space: i64) -> u8 {
@@ -401,6 +438,21 @@ fn fail_ptx(var r: mem::Region, module: ir::Module, span: ast::Span, prefix: []u
     msg.append_bytes(var r, suffix);
     let bytes = msg.as_bytes();
     return diagnostic::from_text_in(var r, diagnostic::Severity::Error, span, bytes);
+}
+
+fn unsupported_gpu_arch(var r: mem::Region, arch: []u8) -> diagnostic::Diagnostic {
+    var msg = string::from_bytes(var r, "ptx error: unsupported --gpu-arch `");
+    msg.append_bytes(var r, arch);
+    msg.append_bytes(var r, "`; expected one of sm_75, sm_80, sm_86, sm_87, sm_89, sm_90, sm_90a, sm_100, sm_100a, sm_120, sm_120a");
+    let bytes = msg.as_bytes();
+    return diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), bytes);
+}
+
+fn (var self: Emitter) require_isa(isa: i64) -> void {
+    if self.isa < isa {
+        self.isa = isa;
+    }
+    return;
 }
 
 fn unsupported_ptx(var r: mem::Region, module: ir::Module, span: ast::Span, prefix: []u8, name: ir::Name) -> diagnostic::Diagnostic {
@@ -716,6 +768,8 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
     self.use_counts = map::new<i64, i64>(var r);
     self.block_ids = map::new<i64, i64>(var r);
     self.aliased_slots = map::new<i64, bool>(var r);
+    self.shared_total = 0;
+    self.dyn_offset = 0;
 
     var p_idx: i64 = 0;
     var sig_pos: i64 = 0;
@@ -752,6 +806,11 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
         while bn.instrs.get(i_idx) |instr| {
             i_idx = i_idx + 1;
             let in_node = module.instrs.at(instr.node);
+            if in_node.op == ir::Op::GpuGroupArray {
+                if val_type_named(module, in_node.result.type_name) |gvt| {
+                    self.shared_total = self.shared_total + shared_slot_bytes(gvt.count * scalar_bytes(gvt.elem));
+                }
+            }
             if in_node.op == ir::Op::Const {
                 if module.names.is(in_node.result.type_name, "f64") {
                     let _ = self.wide_consts.put(var r, ir::name_id(in_node.result.name), in_node.immediate);
@@ -793,6 +852,7 @@ fn (var self: Emitter) analyze_function(var r: mem::Region, module: ir::Module, 
         }
         b_idx = b_idx + 1;
     }
+    self.dyn_shared = self.role == Role::Kernel and self.shared_total > max_static_shared_bytes();
 
     var changed = true;
     var iter: i64 = 0;
@@ -1153,6 +1213,10 @@ fn (var self: Emitter) emit_function(
 
     var header = string::new(var r);
     if role == Role::Kernel {
+        self.entry_shared.push(var r, if self.dyn_shared { self.shared_total } else { 0 });
+        if self.dyn_shared {
+            self.uses_dyn_shared = true;
+        }
         var view_count: i64 = 0;
         var p_idx: i64 = 0;
         while node.params.get(p_idx) |param| {
@@ -1528,7 +1592,7 @@ fn append_unescaped_newlines(var r: mem::Region, var out: string::String, src: [
 }
 
 pub fn emit_in_region(var r: mem::Region, module: ir::Module, var out: string::String) -> ?diagnostic::Diagnostic {
-    return emit_in_region_opt(var r, module, var out, false, "sm_89");
+    return emit_in_region_opt(var r, module, var out, false, "sm_80");
 }
 
 pub fn emit_in_region_opt(
@@ -1538,8 +1602,10 @@ pub fn emit_in_region_opt(
     unchecked: bool,
     gpu_arch: []u8
 ) -> ?diagnostic::Diagnostic {
+    let target = parse_gpu_arch(gpu_arch) orelse return unsupported_gpu_arch(var r, gpu_arch);
     var emitter = Emitter {
-        arch: string::from_bytes(var r, gpu_arch),
+        sm: target.sm,
+        isa: target.isa,
         unchecked: unchecked,
         decls: string::new(var r),
         helpers: string::new(var r),
@@ -1571,6 +1637,11 @@ pub fn emit_in_region_opt(
         helper_reqs: array::new<HelperReq>(var r),
         helper_emitted: 0,
         cur_ret_mat_role: 0,
+        shared_total: 0,
+        dyn_shared: false,
+        dyn_offset: 0,
+        uses_dyn_shared: false,
+        entry_shared: array::new<i64>(var r),
     };
 
     var idx: i64 = 0;
@@ -1611,18 +1682,17 @@ pub fn emit_in_region_opt(
         }
     }
 
+    msl::append_signature_comments(var r, var out, module, emitter.entry_shared);
     var raw = string::new(var r);
-    let is_sm120 = mem::equal_bytes(gpu_arch, "sm_120") or mem::equal_bytes(gpu_arch, "sm_120a");
-    if is_sm120 {
-        raw.append_bytes(var r, ".version 8.7\n.target sm_120a\n.address_size 64\n\n");
-    } else {
-        raw.append_bytes(var r, ".version 8.4\n.target ");
-        if mem::len(gpu_arch) > 0 {
-            raw.append_bytes(var r, gpu_arch);
-        } else {
-            raw.append_bytes(var r, "sm_89");
-        }
-        raw.append_bytes(var r, "\n.address_size 64\n\n");
+    raw.append_bytes(var r, ".version ");
+    append_int(var r, var raw, emitter.isa / 10);
+    raw.append_byte(var r, '.');
+    append_int(var r, var raw, emitter.isa % 10);
+    raw.append_bytes(var r, "\n.target ");
+    raw.append_bytes(var r, if emitter.sm == 120 { "sm_120a" } else { gpu_arch });
+    raw.append_bytes(var r, "\n.address_size 64\n\n");
+    if emitter.uses_dyn_shared {
+        raw.append_bytes(var r, ".extern .shared .align 16 .b8 __kz_dyn_sh[];\n\n");
     }
     if emitter.decls.len() > 0 {
         let decls_bytes = emitter.decls.as_bytes();
