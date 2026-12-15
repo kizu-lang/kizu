@@ -13,6 +13,10 @@ fn msl_module() -> []u8 {
     return "// kizu-gpu-v1 entries=2\n// kizu-gpu-v1 entry=add_scaled workgroup=spec:64 params=mut_slice:f32,slice:f32,scalar:f32\n// kizu-gpu-v1 entry=tile workgroup=fixed:16,2,1 params=slice:u16,mut_slice:i32,scalar:u64\n#include <metal_stdlib>\nkernel void add_scaled() {}\n";
 }
 
+fn ptx_module() -> []u8 {
+    return "// kizu-gpu-v1 entries=2\n// kizu-gpu-v1 entry=gemm_tile workgroup=fixed:128,1,1 shared=65536 params=slice:u16,slice:u16,mut_slice:f32,scalar:i64\n// kizu-gpu-v1 entry=axpy workgroup=spec:64 params=slice:f32,mut_slice:f32,scalar:f32\n.version 7.5\n.target sm_80\n.address_size 64\n";
+}
+
 fn push_word(var r: mem::Region, var out: string::String, value: i64) -> void {
     for 0..4 |byte| {
         out.append_byte(var r, cast<u8>((value >> (byte * 8)) & 255));
@@ -153,4 +157,83 @@ test "a SPIR-V module without the table or with a broken stream is rejected" {
         unterminated.append_bytes(var r, "kizu");
         testing::expect(rejects(var r, unterminated.as_bytes()));
     }
+}
+
+test "a PTX leading comment table carries the dynamic shared bytes it asks for" {
+    region r(mem::page_backing()) {
+        let table = read_table(var r, ptx_module()) orelse return testing::fail("expected a table");
+        let gemm = find_entry(table.as_bytes(), "gemm_tile") orelse return testing::fail("expected gemm_tile");
+        testing::expect(gemm.fixed);
+        testing::expect_equal<i64>(128, gemm.workgroup_x);
+        testing::expect_equal<i64>(65536, gemm.shared_bytes);
+        testing::expect_equal<i64>(4, gemm.param_count);
+        testing::expect(gemm.params[0] == slice_kind(6));
+        testing::expect(gemm.params[2] == mut_slice_kind(9));
+        testing::expect(gemm.params[3] == scalar_kind(4));
+        let axpy = find_entry(table.as_bytes(), "axpy") orelse return testing::fail("expected axpy");
+        testing::expect_equal<i64>(0, axpy.shared_bytes);
+        testing::expect_equal<i64>(3, axpy.param_count);
+    }
+}
+
+test "tables without shared bytes keep parsing with none asked for" {
+    region r(mem::page_backing()) {
+        let table = read_table(var r, msl_module()) orelse return testing::fail("expected a table");
+        let tile = find_entry(table.as_bytes(), "tile") orelse return testing::fail("expected tile");
+        testing::expect_equal<i64>(0, tile.shared_bytes);
+        var module = string::new(var r);
+        spirv_header(var r, var module);
+        push_source_extension(var r, var module, "kizu-gpu-v1 entries=1");
+        push_source_extension(var r, var module, "kizu-gpu-v1 entry=fill workgroup=fixed:8,4,1 params=mut_slice:u32");
+        push_function(var r, var module);
+        let spirv_table = read_table(var r, module.as_bytes()) orelse return testing::fail("expected a table");
+        let fill = find_entry(spirv_table.as_bytes(), "fill") orelse return testing::fail("expected fill");
+        testing::expect_equal<i64>(0, fill.shared_bytes);
+        testing::expect_equal<i64>(1, fill.param_count);
+    }
+}
+
+test "a malformed or negative shared size is rejected" {
+    region r(mem::page_backing()) {
+        let good = read_table(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a workgroup=spec:64 shared=0 params=\n") orelse return testing::fail("expected a table");
+        let entry = find_entry(good.as_bytes(), "a") orelse return testing::fail("expected a");
+        testing::expect_equal<i64>(0, entry.shared_bytes);
+        testing::expect(rejects(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a workgroup=spec:64 shared=-1 params=\n"));
+        testing::expect(rejects(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a workgroup=spec:64 shared= params=\n"));
+        testing::expect(rejects(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a workgroup=spec:64 shared=64k params=\n"));
+        testing::expect(rejects(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a workgroup=spec:64 shared=1234567890 params=\n"));
+        testing::expect(rejects(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a workgroup=spec:64 shared=4096\n"));
+        testing::expect(rejects(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a workgroup=spec:64 params= shared=4096\n"));
+        testing::expect(rejects(var r, "// kizu-gpu-v1 entries=1\n// kizu-gpu-v1 entry=a shared=4096 workgroup=spec:64 params=\n"));
+    }
+}
+
+test "the module body after the table names its format" {
+    region r(mem::page_backing()) {
+        testing::expect(module_format(ptx_module()) == ModuleFormat::Ptx);
+        testing::expect(module_format(msl_module()) == ModuleFormat::Msl);
+        testing::expect(module_format(".version 8.4\n.target sm_89\n") == ModuleFormat::Ptx);
+        testing::expect(module_format("// kizu-gpu-v1 entries=0\n") == ModuleFormat::Empty);
+        testing::expect(module_format("// kizu-gpu-v1 entries=0\nkernel void k() {}\n") == ModuleFormat::Empty);
+        testing::expect(module_format("// kizu-gpu-v1 entries=0") == ModuleFormat::Empty);
+        testing::expect(module_format("") == ModuleFormat::Empty);
+        var module = string::new(var r);
+        spirv_header(var r, var module);
+        push_source_extension(var r, var module, "kizu-gpu-v1 entries=0");
+        push_function(var r, var module);
+        testing::expect(module_format(module.as_bytes()) == ModuleFormat::Spirv);
+    }
+}
+
+test "each backend loads only its own module format" {
+    let formats = [3]ModuleFormat{ ModuleFormat::Msl, ModuleFormat::Ptx, ModuleFormat::Spirv };
+    let backends = [3]std::gpu::Backend { std::gpu::Backend::Metal, std::gpu::Backend::Cuda, std::gpu::Backend::Vulkan };
+    for 0..3 |f| {
+        for 0..3 |b| {
+            testing::expect(loads_on(formats[f], backends[b]) == (f == b));
+        }
+    }
+    testing::expect(loads_on(ModuleFormat::Empty, std::gpu::Backend::Metal));
+    testing::expect(loads_on(ModuleFormat::Empty, std::gpu::Backend::Cuda));
+    testing::expect(!loads_on(ModuleFormat::Empty, std::gpu::Backend::Vulkan));
 }

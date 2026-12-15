@@ -29,6 +29,7 @@ pub struct Module {
 pub struct Program {
     pub object: usize,
     pub layout: usize,
+    pub shared_bytes: i64,
 }
 
 pub struct Retired {
@@ -53,9 +54,23 @@ pub struct Candidates {
     pub ranks: [16]i64,
 }
 
+pub struct Commands {
+    pub buffer: usize,
+    pub encoder: usize,
+    allocator: Allocator,
+    queue: array::Array<CudaDispatch>,
+}
+
 pub struct Driver {
+    backend: std::gpu::Backend,
     metal: Metal,
+    cuda: Cuda,
     vulkan: Vulkan,
+}
+
+struct Pick {
+    backend: std::gpu::Backend,
+    index: i64,
 }
 
 pub fn retired_module(module: Module) -> Retired {
@@ -96,6 +111,16 @@ pub fn (var self: Candidates) add(handle: usize, rank: i64) -> bool {
     return true;
 }
 
+fn (self: Candidates) count_rank(rank: i64) -> i64 {
+    var count: i64 = 0;
+    for 0..self.count |slot| {
+        if self.ranks[slot] == rank {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
 pub fn (self: Candidates) ranked(index: i64) -> ?i64 {
     if index < 0 {
         return null;
@@ -114,6 +139,16 @@ pub fn (self: Candidates) ranked(index: i64) -> ?i64 {
         rank = rank - 1;
     }
     return null;
+}
+
+fn kind_rank(kind: std::gpu::DeviceKind) -> i64 {
+    return match kind {
+        Discrete => rank_discrete,
+        Integrated => rank_integrated,
+        Virtual => rank_virtual,
+        Cpu => rank_cpu,
+        Other => rank_other,
+    };
 }
 
 pub fn device_kind(rank: i64) -> std::gpu::DeviceKind {
@@ -154,9 +189,75 @@ pub fn list_devices(var r: mem::Region, var out: array::Array<std::gpu::DeviceIn
         list_metal(var r, var out);
         return;
     } else comptime if std::target::is_linux() or std::target::is_windows() {
-        return list_vulkan(var r, var out);
+        var cuda = array::new<std::gpu::DeviceInfo>(var r);
+        list_cuda(var r, var cuda);
+        var vulkan = array::new<std::gpu::DeviceInfo>(var r);
+        try list_vulkan(var r, var vulkan);
+        let cuda_ranks = listed_ranks(cuda);
+        let vulkan_ranks = listed_ranks(vulkan);
+        var index: i64 = 0;
+        while pick(cuda_ranks, vulkan_ranks, index) |chosen| {
+            if chosen.backend == std::gpu::Backend::Cuda {
+                append_listed(var r, var out, cuda, chosen.index, index);
+            } else {
+                append_listed(var r, var out, vulkan, chosen.index, index);
+            }
+            index = index + 1;
+        }
     }
     return;
+}
+
+fn listed_ranks(found: array::Array<std::gpu::DeviceInfo>) -> Candidates {
+    var ranks = no_candidates();
+    var at: i64 = 0;
+    while found.at(at) |info| {
+        let _ = ranks.add(0, kind_rank(info.kind));
+        at = at + 1;
+    }
+    return ranks;
+}
+
+fn append_listed(
+    var r: mem::Region,
+    var out: array::Array<std::gpu::DeviceInfo>,
+    found: array::Array<std::gpu::DeviceInfo>,
+    at: i64,
+    index: i64
+) -> void {
+    if found.at(at) |info| {
+        let entry = std::gpu::DeviceInfo {
+            index: index,
+            kind: info.kind,
+            backend: info.backend,
+            name: string::from_bytes(var r, info.name.as_bytes()),
+        };
+        out.push(var r, move entry);
+    }
+    return;
+}
+
+fn pick(cuda: Candidates, vulkan: Candidates, index: i64) -> ?Pick {
+    var seen: i64 = 0;
+    var cuda_before: i64 = 0;
+    var vulkan_before: i64 = 0;
+    var rank = rank_discrete;
+    while rank >= rank_other {
+        let cuda_here = cuda.count_rank(rank);
+        if index < seen + cuda_here {
+            return Pick { backend: std::gpu::Backend::Cuda, index: cuda_before + index - seen };
+        }
+        seen = seen + cuda_here;
+        cuda_before = cuda_before + cuda_here;
+        let vulkan_here = vulkan.count_rank(rank);
+        if index < seen + vulkan_here {
+            return Pick { backend: std::gpu::Backend::Vulkan, index: vulkan_before + index - seen };
+        }
+        seen = seen + vulkan_here;
+        vulkan_before = vulkan_before + vulkan_here;
+        rank = rank - 1;
+    }
+    return null;
 }
 
 pub fn is_view(kind: u8) -> bool {
@@ -177,25 +278,67 @@ fn scalar_bytes(kind: u8) -> i64 {
     return 4;
 }
 
+fn closed_driver(backend: std::gpu::Backend) -> Driver {
+    return Driver { backend: backend, metal: closed_metal(), cuda: closed_cuda(), vulkan: closed_vulkan() };
+}
+
 pub fn open_driver(allocator: Allocator, index: i64) -> std::gpu::Error!Driver {
     if index < 0 {
         return std::gpu::Error::NoDevice;
     }
     comptime if std::target::is_darwin() {
-        let metal = try open_metal(index);
-        return Driver { metal: metal, vulkan: closed_vulkan() };
+        return open_local(allocator, std::gpu::Backend::Metal, index);
     } else comptime if std::target::is_linux() or std::target::is_windows() {
-        let vulkan = try open_vulkan(allocator, index);
-        return Driver { metal: closed_metal(), vulkan: vulkan };
+        let chosen = pick(cuda_ranks(), try vulkan_ranks(), index) orelse return std::gpu::Error::NoDevice;
+        return open_local(allocator, chosen.backend, chosen.index);
     }
     return std::gpu::Error::NoDevice;
+}
+
+pub fn open_backend_driver(allocator: Allocator, backend: std::gpu::Backend) -> std::gpu::Error!Driver {
+    return open_local(allocator, backend, 0);
+}
+
+fn open_local(allocator: Allocator, backend: std::gpu::Backend, index: i64) -> std::gpu::Error!Driver {
+    var driver = closed_driver(backend);
+    comptime if std::target::is_darwin() {
+        if backend == std::gpu::Backend::Metal {
+            driver.metal = try open_metal(index);
+            return driver;
+        }
+    } else comptime if std::target::is_linux() or std::target::is_windows() {
+        if backend == std::gpu::Backend::Cuda {
+            driver.cuda = try open_cuda(index);
+            return driver;
+        }
+        if backend == std::gpu::Backend::Vulkan {
+            driver.vulkan = try open_vulkan(allocator, index);
+            return driver;
+        }
+    }
+    return std::gpu::Error::NoDevice;
+}
+
+pub fn (self: Driver) backend() -> std::gpu::Backend {
+    return self.backend;
+}
+
+fn (self: Driver) on_cuda() -> bool {
+    comptime if std::target::is_linux() or std::target::is_windows() {
+        return self.backend == std::gpu::Backend::Cuda;
+    }
+    return false;
 }
 
 pub fn (self: Driver) close() -> void {
     comptime if std::target::is_darwin() {
         self.metal.close();
     } else {
-        self.vulkan.close();
+        if self.on_cuda() {
+            self.cuda.close();
+        } else {
+            self.vulkan.close();
+        }
     }
     return;
 }
@@ -204,18 +347,21 @@ pub fn (self: Driver) buffer_limit() -> i64 {
     comptime if std::target::is_darwin() {
         return self.metal.buffer_limit();
     }
+    if self.on_cuda() {
+        return self.cuda.buffer_limit();
+    }
     return self.vulkan.buffer_limit();
 }
 
 pub fn (self: Driver) new_library(var r: mem::Region, module_bytes: []u8) -> std::gpu::Error!Module {
+    if !loads_on(module_format(module_bytes), self.backend) {
+        return std::gpu::Error::UnsupportedTarget;
+    }
     comptime if std::target::is_darwin() {
-        if is_spirv(module_bytes) {
-            return std::gpu::Error::UnsupportedTarget;
-        }
         return self.metal.new_library(var r, module_bytes);
     }
-    if !is_spirv(module_bytes) {
-        return std::gpu::Error::UnsupportedTarget;
+    if self.on_cuda() {
+        return self.cuda.new_library(var r, module_bytes);
     }
     return self.vulkan.new_library(var r, module_bytes);
 }
@@ -244,12 +390,18 @@ pub fn (self: Driver) new_pipeline(
         }
         return self.metal.new_pipeline(var r, library, name, wg_x, wg_y, wg_z);
     }
+    if self.on_cuda() {
+        return self.cuda.new_pipeline(var r, library, name, entry.shared_bytes, wg_x, wg_y, wg_z);
+    }
     return self.vulkan.new_pipeline(var r, library, name, !entry.fixed, wg_x, wg_y, wg_z, entry.param_count + views + 1);
 }
 
 pub fn (self: Driver) new_buffer(bytes: i64) -> std::gpu::Error!Memory {
     comptime if std::target::is_darwin() {
         return self.metal.new_buffer(bytes);
+    }
+    if self.on_cuda() {
+        return self.cuda.new_buffer(bytes);
     }
     return self.vulkan.new_buffer(bytes);
 }
@@ -262,6 +414,9 @@ pub fn (self: Driver) write(memory: Memory, offset: i64, source: usize, size: i6
     comptime if std::target::is_darwin() {
         return std::gpu::Error::DriverError;
     }
+    if self.on_cuda() {
+        return self.cuda.transfer(memory, offset, source, size, true);
+    }
     return self.vulkan.transfer(memory, offset, source, size, true);
 }
 
@@ -273,6 +428,9 @@ pub fn (self: Driver) read(memory: Memory, offset: i64, destination: usize, size
     comptime if std::target::is_darwin() {
         return std::gpu::Error::DriverError;
     }
+    if self.on_cuda() {
+        return self.cuda.transfer(memory, offset, destination, size, false);
+    }
     return self.vulkan.transfer(memory, offset, destination, size, false);
 }
 
@@ -280,7 +438,11 @@ pub fn (self: Driver) release(retired: Retired) -> void {
     comptime if std::target::is_darwin() {
         self.metal.release(retired.object);
     } else {
-        self.vulkan.release(retired);
+        if self.on_cuda() {
+            self.cuda.release(retired);
+        } else {
+            self.vulkan.release(retired);
+        }
     }
     return;
 }
@@ -289,18 +451,29 @@ pub fn (self: Driver) grid_fits(x: i64, y: i64, z: i64) -> bool {
     comptime if std::target::is_darwin() {
         return self.metal.grid_fits(x, y, z);
     }
+    if self.on_cuda() {
+        return self.cuda.grid_fits(x, y, z);
+    }
     return self.vulkan.grid_fits(x, y, z);
 }
 
-pub fn (self: Driver) begin() -> std::gpu::Error!Commands {
+pub fn (self: Driver) begin(allocator: Allocator) -> std::gpu::Error!Commands {
+    var buffer: usize = 0;
+    var encoder: usize = 0;
     comptime if std::target::is_darwin() {
-        return self.metal.begin();
+        let started = try self.metal.begin();
+        buffer = started.buffer;
+        encoder = started.encoder;
+    } else {
+        if !self.on_cuda() {
+            buffer = try self.vulkan.begin();
+        }
     }
-    return self.vulkan.begin();
+    return Commands { buffer: buffer, encoder: encoder, allocator: allocator, queue: array::new_alloc<CudaDispatch>(allocator) };
 }
 
 pub fn (self: Driver) record(
-    commands: Commands,
+    var commands: Commands,
     program: Program,
     arguments: Arguments,
     groups_x: i64,
@@ -310,27 +483,46 @@ pub fn (self: Driver) record(
     wg_y: i64,
     wg_z: i64,
     first: bool
-) -> void {
+) -> std::gpu::Error!void {
     comptime if std::target::is_darwin() {
         self.metal.record(commands, program.object, arguments, groups_x, groups_y, groups_z, wg_x, wg_y, wg_z, first);
     } else {
-        self.vulkan.record(commands, program, arguments, groups_x, groups_y, groups_z, first);
+        if self.on_cuda() {
+            let dispatch = self.cuda.dispatch(program, arguments, groups_x, groups_y, groups_z, wg_x, wg_y, wg_z);
+            if commands.queue.push_alloc(commands.allocator, dispatch) {} else |_| {
+                return std::gpu::Error::OutOfMemory;
+            }
+        } else {
+            self.vulkan.record(commands.buffer, program, arguments, groups_x, groups_y, groups_z, first);
+        }
     }
     return;
 }
 
-pub fn (self: Driver) finish(commands: Commands) -> std::gpu::Error!void {
+pub fn (self: Driver) finish(move commands: Commands) -> std::gpu::Error!void {
+    let finished = self.submit(commands);
+    commands.queue.deinit(commands.allocator);
+    return move finished;
+}
+
+fn (self: Driver) submit(commands: Commands) -> std::gpu::Error!void {
     comptime if std::target::is_darwin() {
         return self.metal.finish(commands);
     }
-    return self.vulkan.finish(commands);
+    if self.on_cuda() {
+        return self.cuda.finish(commands.queue.as_slice());
+    }
+    return self.vulkan.finish(commands.buffer);
 }
 
-pub fn (self: Driver) abandon(commands: Commands) -> void {
+pub fn (self: Driver) abandon(move commands: Commands) -> void {
     comptime if std::target::is_darwin() {
         self.metal.abandon(commands);
     } else {
-        self.vulkan.abandon(commands);
+        if !self.on_cuda() {
+            self.vulkan.abandon(commands.buffer);
+        }
     }
+    commands.queue.deinit(commands.allocator);
     return;
 }
