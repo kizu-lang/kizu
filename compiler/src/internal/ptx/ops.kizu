@@ -352,6 +352,158 @@ fn (var self: Emitter) emit_range_align_bad_pred(
     return bad_p;
 }
 
+fn (var self: Emitter) emit_u32_range_check(
+    var r: mem::Region,
+    module: ir::Module,
+    node: ir::InstrNode,
+    value: ir::Value,
+    lo: i64,
+    hi: i64,
+    what: []u8
+) -> ?diagnostic::Diagnostic {
+    if self.int_consts.get(ir::name_id(value.name)) |imm| {
+        let imm_txt = ir::name_text(module.names, imm);
+        let imm_bytes = imm_txt.as_bytes();
+        let n = parse_int_literal(imm_bytes) orelse return fail_ptx(var r, module, node.span, what, imm, "` is not an integer");
+        if n < lo or n > hi {
+            return fail_ptx(var r, module, node.span, what, imm, "` is out of range");
+        }
+        return null;
+    }
+    if self.unchecked {
+        return null;
+    }
+    let reg = self.reg_of(value.name);
+    let p_hi = self.alloc_p();
+    self.b_str(var r, "    setp.gt.u32 ");
+    self.b_p(var r, p_hi);
+    self.b_str(var r, ", ");
+    self.b_r(var r, reg);
+    self.b_str(var r, ", ");
+    self.b_int(var r, hi);
+    self.b_str(var r, ";\n");
+    if lo <= 0 {
+        self.emit_fail_when(var r, p_hi);
+        return null;
+    }
+    let p_lo = self.alloc_p();
+    let p_bad = self.alloc_p();
+    self.b_str(var r, "    setp.lt.u32 ");
+    self.b_p(var r, p_lo);
+    self.b_str(var r, ", ");
+    self.b_r(var r, reg);
+    self.b_str(var r, ", ");
+    self.b_int(var r, lo);
+    self.b_str(var r, ";\n    or.pred ");
+    self.b_p(var r, p_bad);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_lo);
+    self.b_str(var r, ", ");
+    self.b_p(var r, p_hi);
+    self.b_str(var r, ";\n");
+    self.emit_fail_when(var r, p_bad);
+    return null;
+}
+
+fn (var self: Emitter) emit_mbarrier(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
+    let bar_arg = node.args.get_or_panic(0);
+    let idx_arg = node.args.get_or_panic(1);
+    if self.space_of(bar_arg.name) != 2 {
+        return fail_ptx(var r, module, node.span, "mbarrier `", bar_arg.name, "` must live in shared memory");
+    }
+    var sm: i64 = 0;
+    {
+        let arch_b = self.arch.as_bytes();
+        sm = sm_arch_number(arch_b);
+    }
+    let needs = if module.names.is(node.immediate, "arrive_expect_tx") { 90 } else { 80 };
+    if sm < needs {
+        let suffix = if needs == 90 { "` needs --gpu-arch sm_90 or newer" } else { "` needs --gpu-arch sm_80 or newer" };
+        return fail_ptx(var r, module, node.span, "mbarrier op `", node.immediate, suffix);
+    }
+    let bar_reg = self.reg_of(bar_arg.name);
+    let addr = self.emit_elem_addr_val(var r, module, bar_reg, idx_arg, 8);
+    if !self.unchecked {
+        let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
+        if self.emit_range_align_bad_pred(var r, module, bar_reg, idx_arg, addr, 1, bounds_ok, true) |bad| {
+            self.emit_fail_when(var r, bad);
+        }
+    }
+    if module.names.is(node.immediate, "init") {
+        let count_arg = node.args.get_or_panic(2);
+        if self.emit_u32_range_check(var r, module, node, count_arg, 1, 1048575, "mbarrier_init arrive count `") |failed| {
+            return move failed;
+        }
+        self.b_str(var r, "    mbarrier.init.shared::cta.b64 [");
+        self.b_rd(var r, addr);
+        let count_reg = self.reg_of(count_arg.name);
+        self.b_str(var r, "], ");
+        self.b_r(var r, count_reg);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+        var r, module, node.span, "an mbarrier result of type `", node.result.type_name
+    );
+    let dst = self.ensure_val_reg(var r, node.result.name, vt);
+    if module.names.is(node.immediate, "arrive") {
+        self.b_str(var r, "    mbarrier.arrive.shared::cta.b64 ");
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, addr);
+        self.b_str(var r, "];\n");
+        return null;
+    }
+    if module.names.is(node.immediate, "arrive_expect_tx") {
+        let tx_arg = node.args.get_or_panic(2);
+        if self.emit_u32_range_check(var r, module, node, tx_arg, 0, 1048575, "mbarrier_arrive_expect_tx byte count `") |failed| {
+            return move failed;
+        }
+        self.b_str(var r, "    mbarrier.arrive.expect_tx.shared::cta.b64 ");
+        self.b_rd(var r, dst);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, addr);
+        let tx_reg = self.reg_of(tx_arg.name);
+        self.b_str(var r, "], ");
+        self.b_r(var r, tx_reg);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    let wait_op = if sm >= 90 { "try_wait" } else { "test_wait" };
+    if module.names.is(node.immediate, "try_wait") {
+        self.b_str(var r, "    mbarrier.");
+        self.b_str(var r, wait_op);
+        self.b_str(var r, ".shared::cta.b64 ");
+        self.b_p(var r, dst);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, addr);
+        let state_reg = self.reg_of(node.args.get_or_panic(2).name);
+        self.b_str(var r, "], ");
+        self.b_rd(var r, state_reg);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    if module.names.is(node.immediate, "try_wait_parity") {
+        let parity_in = self.reg_of(node.args.get_or_panic(2).name);
+        let parity = self.alloc_r();
+        self.b_str(var r, "    and.b32 ");
+        self.b_r(var r, parity);
+        self.b_str(var r, ", ");
+        self.b_r(var r, parity_in);
+        self.b_str(var r, ", 1;\n    mbarrier.");
+        self.b_str(var r, wait_op);
+        self.b_str(var r, ".parity.shared::cta.b64 ");
+        self.b_p(var r, dst);
+        self.b_str(var r, ", [");
+        self.b_rd(var r, addr);
+        self.b_str(var r, "], ");
+        self.b_r(var r, parity);
+        self.b_str(var r, ";\n");
+        return null;
+    }
+    return fail_ptx(var r, module, node.span, "unsupported mbarrier op `", node.immediate, "`");
+}
+
 fn (var self: Emitter) emit_store_scalar(var r: mem::Region, space: i64, s: msl::Scalar, addr_rd: i64, val_reg: i64) -> void {
     let sp = ptx_space_name(space);
     if s == msl::Scalar::Bool {
@@ -1518,6 +1670,91 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             }
             return fail_ptx(var r, module, node.span, "unsupported griddepcontrol op `", node.immediate, "`");
         },
+        GpuSimdReduceInt => {
+            var sm: i64 = 0;
+            {
+                let arch_b = self.arch.as_bytes();
+                sm = sm_arch_number(arch_b);
+            }
+            if sm < 80 {
+                return fail_ptx(
+                    var r, module, node.span, "integer simd reduction `", node.immediate,
+                    "` lowers to redux.sync, which needs --gpu-arch sm_80 or newer"
+                );
+            }
+            let vt = val_type_named(module, node.result.type_name) orelse return unsupported_ptx(
+                var r, module, node.span, "an integer simd reduction of type `", node.result.type_name
+            );
+            let dst = self.ensure_val_reg(var r, result, vt);
+            let src = self.reg_of(node.args.get_or_panic(0).name);
+            let is_sum = module.names.is(node.immediate, "sum");
+            let is_min = module.names.is(node.immediate, "min");
+            if !is_sum and !is_min and !module.names.is(node.immediate, "max") {
+                return fail_ptx(var r, module, node.span, "unsupported integer simd reduction `", node.immediate, "`");
+            }
+            let opname = if is_sum { "add" } else if is_min { "min" } else { "max" };
+            let ty = if module.names.is(node.result.type_name, "i32") { ".s32 " } else { ".u32 " };
+            self.b_str(var r, "    redux.sync.");
+            self.b_str(var r, opname);
+            self.b_str(var r, ty);
+            self.b_r(var r, dst);
+            self.b_str(var r, ", ");
+            self.b_r(var r, src);
+            self.b_str(var r, ", 0xffffffff;\n");
+            return null;
+        },
+        GpuStMatrix => {
+            let dst_arg = node.args.get_or_panic(0);
+            let off_arg = node.args.get_or_panic(1);
+            let val_arg = node.args.get_or_panic(2);
+            if self.space_of(dst_arg.name) != 2 {
+                return fail_ptx(var r, module, node.span, "stmatrix destination must be shared memory for `", dst_arg.name, "`");
+            }
+            var sm: i64 = 0;
+            {
+                let arch_b = self.arch.as_bytes();
+                sm = sm_arch_number(arch_b);
+            }
+            if sm < 90 {
+                return fail_ptx(
+                    var r, module, node.span, "stmatrix into `", dst_arg.name, "` needs --gpu-arch sm_90 or newer"
+                );
+            }
+            let dst_reg = self.reg_of(dst_arg.name);
+            let addr = self.emit_elem_addr_val(var r, module, dst_reg, off_arg, 1);
+            if !self.unchecked {
+                let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
+                let align_ok = (node.check_flags & ir::check_align_proven()) != 0;
+                if self.emit_range_align_bad_pred(var r, module, dst_reg, off_arg, addr, 16, bounds_ok, align_ok) |bad| {
+                    let p_any = self.alloc_p();
+                    self.b_str(var r, "    vote.sync.any.pred ");
+                    self.b_p(var r, p_any);
+                    self.b_str(var r, ", ");
+                    self.b_p(var r, bad);
+                    self.b_str(var r, ", 0xffffffff;\n");
+                    self.emit_fail_when(var r, p_any);
+                }
+            }
+            let vals = self.reg_of(val_arg.name);
+            let opcode = if module.names.is(node.immediate, "x4_trans") {
+                "    stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 ["
+            } else {
+                "    stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 ["
+            };
+            self.b_str(var r, opcode);
+            self.b_rd(var r, addr);
+            self.b_str(var r, "], {");
+            self.b_r(var r, vals);
+            self.b_str(var r, ", ");
+            self.b_r(var r, vals + 1);
+            self.b_str(var r, ", ");
+            self.b_r(var r, vals + 2);
+            self.b_str(var r, ", ");
+            self.b_r(var r, vals + 3);
+            self.b_str(var r, "};\n");
+            return null;
+        },
+        GpuMbarrier => return self.emit_mbarrier(var r, module, node),
         GpuStorePacked => {
             let dst_arg = node.args.get_or_panic(0);
             let off_arg = node.args.get_or_panic(1);

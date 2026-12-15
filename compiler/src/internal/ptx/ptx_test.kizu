@@ -548,3 +548,204 @@ test "ptx emit handles L2 prefetch, L1 no_allocate, L2 evict_first, and griddepc
         testing::expect(contains_bytes(b120, "griddepcontrol.launch_dependents;"));
     }
 }
+
+fn add_ptx_reduce(
+    var r: mem::Region,
+    var module: ir::Module,
+    block: ir::Block,
+    result: []u8,
+    kind: []u8,
+    value: ir::Value
+) -> void {
+    let v = ir::Value { name: module.names.intern(var r, result), type_name: value.type_name };
+    let imm = module.names.intern(var r, kind);
+    var node = ir::blank_instr_in(var r, v, ir::Op::GpuSimdReduceInt, ir::empty_name(), imm);
+    node.args.push(var r, value);
+    let _ = module.add_instr(var r, block, move node);
+    return;
+}
+
+test "ptx emit lowers integer simd reductions to redux.sync on sm_80 and newer" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let pa = module.names.intern(var r, "%a");
+        let pb = module.names.intern(var r, "%b");
+        let t_i32 = module.names.intern(var r, "i32");
+        let t_u32 = module.names.intern(var r, "u32");
+        params.push(var r, ir::Param { name: pa, type_name: t_i32, passing: ir::Passing::Value });
+        params.push(var r, ir::Param { name: pb, type_name: t_u32, passing: ir::Passing::Value });
+        let func = make_ptx_kernel(var r, var module, "warp_reduce_k", params, 32);
+        let blk = add_ptx_block(var r, var module, func, "entry");
+        let va = ir::Value { name: pa, type_name: t_i32 };
+        let vb = ir::Value { name: pb, type_name: t_u32 };
+        add_ptx_reduce(var r, var module, blk, "%si", "sum", va);
+        add_ptx_reduce(var r, var module, blk, "%mi", "min", va);
+        add_ptx_reduce(var r, var module, blk, "%xi", "max", va);
+        add_ptx_reduce(var r, var module, blk, "%su", "sum", vb);
+        add_ptx_reduce(var r, var module, blk, "%mu", "min", vb);
+        add_ptx_reduce(var r, var module, blk, "%xu", "max", vb);
+        set_ptx_return_void(var r, var module, blk);
+
+        var out80 = string::new(var r);
+        if emit_in_region_opt(var r, module, var out80, false, "sm_80") |_| {
+            testing::fail("expected ptx emit to succeed for sm_80 redux.sync");
+        }
+        let b80 = out80.as_bytes();
+        testing::expect(contains_bytes(b80, "redux.sync.add.s32 "));
+        testing::expect(contains_bytes(b80, "redux.sync.min.s32 "));
+        testing::expect(contains_bytes(b80, "redux.sync.max.s32 "));
+        testing::expect(contains_bytes(b80, "redux.sync.add.u32 "));
+        testing::expect(contains_bytes(b80, "redux.sync.min.u32 "));
+        testing::expect(contains_bytes(b80, "redux.sync.max.u32 "));
+        testing::expect(!contains_bytes(b80, "shfl.sync"));
+
+        var out120 = string::new(var r);
+        if emit_in_region_opt(var r, module, var out120, false, "sm_120a") |_| {
+            testing::fail("expected ptx emit to succeed for sm_120a redux.sync");
+        }
+        testing::expect(contains_bytes(out120.as_bytes(), "redux.sync.max.u32 "));
+
+        var out75 = string::new(var r);
+        var rejected = false;
+        if emit_in_region_opt(var r, module, var out75, false, "sm_75") |_| {
+            rejected = true;
+        }
+        testing::expect(rejected);
+    }
+}
+
+test "ptx emit handles stmatrix and mbarrier on shared memory and rejects older arches" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+        var params = array::new<ir::Param>(var r);
+        let p_vals = module.names.intern(var r, "%vals");
+        let p_state = module.names.intern(var r, "%state");
+        let t_u32x4 = module.names.intern(var r, "u32x4");
+        let t_u64 = module.names.intern(var r, "u64");
+        let t_u32 = module.names.intern(var r, "u32");
+        let t_i64 = module.names.intern(var r, "i64");
+        let t_bool = module.names.intern(var r, "bool");
+        let t_void = module.names.intern(var r, "void");
+        let t_bytes = module.names.intern(var r, "[]u8");
+        let t_bars = module.names.intern(var r, "[]u64");
+        params.push(var r, ir::Param { name: p_state, type_name: t_u64, passing: ir::Passing::Value });
+        let func = make_ptx_kernel(var r, var module, "tile_store_matrix", params, 32);
+        let blk = add_ptx_block(var r, var module, func, "entry");
+
+        let v_sh = ir::Value { name: module.names.intern(var r, "%sh"), type_name: module.names.intern(var r, "[512]u8") };
+        let n_sh = ir::blank_instr_in(var r, v_sh, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, blk, move n_sh);
+        let v_tile = ir::Value { name: module.names.intern(var r, "%tile"), type_name: t_bytes };
+        var n_tile = ir::blank_instr_in(var r, v_tile, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        n_tile.args.push(var r, v_sh);
+        let _ = module.add_instr(var r, blk, move n_tile);
+        let v_bar_arr = ir::Value { name: module.names.intern(var r, "%bar_arr"), type_name: module.names.intern(var r, "[2]u64") };
+        let n_bar_arr = ir::blank_instr_in(var r, v_bar_arr, ir::Op::GpuGroupArray, ir::empty_name(), ir::empty_name());
+        let _ = module.add_instr(var r, blk, move n_bar_arr);
+        let v_bar = ir::Value { name: module.names.intern(var r, "%bar"), type_name: t_bars };
+        var n_bar = ir::blank_instr_in(var r, v_bar, ir::Op::BufferAsBytes, ir::empty_name(), ir::empty_name());
+        n_bar.args.push(var r, v_bar_arr);
+        let _ = module.add_instr(var r, blk, move n_bar);
+
+        let v_zero = ir::Value { name: module.names.intern(var r, "%z"), type_name: t_i64 };
+        let imm_zero = module.names.intern(var r, "0");
+        let n_zero = ir::blank_instr_in(var r, v_zero, ir::Op::Const, ir::empty_name(), imm_zero);
+        let _ = module.add_instr(var r, blk, move n_zero);
+        let v_count = ir::Value { name: module.names.intern(var r, "%count"), type_name: t_u32 };
+        let imm_count = module.names.intern(var r, "32");
+        let n_count = ir::blank_instr_in(var r, v_count, ir::Op::Const, ir::empty_name(), imm_count);
+        let _ = module.add_instr(var r, blk, move n_count);
+        let v_par = ir::Value { name: module.names.intern(var r, "%par"), type_name: t_u32 };
+        let imm_parity = module.names.intern(var r, "1");
+        let n_par = ir::blank_instr_in(var r, v_par, ir::Op::Const, ir::empty_name(), imm_parity);
+        let _ = module.add_instr(var r, blk, move n_par);
+
+        var n_vals = ir::blank_instr_in(var r, ir::Value { name: p_vals, type_name: t_u32x4 }, ir::Op::GpuLoadPacked, ir::empty_name(), ir::empty_name());
+        n_vals.args.push(var r, v_tile);
+        n_vals.args.push(var r, v_zero);
+        n_vals.check_flags = ir::check_bounds_proven() | ir::check_align_proven();
+        let _ = module.add_instr(var r, blk, move n_vals);
+
+        let v_void = ir::Value { name: ir::empty_name(), type_name: t_void };
+        let imm_x4 = module.names.intern(var r, "x4");
+        var n_st = ir::blank_instr_in(var r, v_void, ir::Op::GpuStMatrix, ir::empty_name(), imm_x4);
+        n_st.args.push(var r, v_tile);
+        n_st.args.push(var r, v_zero);
+        n_st.args.push(var r, ir::Value { name: p_vals, type_name: t_u32x4 });
+        n_st.check_flags = ir::check_bounds_proven() | ir::check_align_proven();
+        let _ = module.add_instr(var r, blk, move n_st);
+        let imm_x4_trans = module.names.intern(var r, "x4_trans");
+        var n_tr = ir::blank_instr_in(var r, v_void, ir::Op::GpuStMatrix, ir::empty_name(), imm_x4_trans);
+        n_tr.args.push(var r, v_tile);
+        n_tr.args.push(var r, v_zero);
+        n_tr.args.push(var r, ir::Value { name: p_vals, type_name: t_u32x4 });
+        let _ = module.add_instr(var r, blk, move n_tr);
+
+        let imm_init = module.names.intern(var r, "init");
+        var n_init = ir::blank_instr_in(var r, v_void, ir::Op::GpuMbarrier, ir::empty_name(), imm_init);
+        n_init.args.push(var r, v_bar);
+        n_init.args.push(var r, v_zero);
+        n_init.args.push(var r, v_count);
+        n_init.check_flags = ir::check_bounds_proven();
+        let _ = module.add_instr(var r, blk, move n_init);
+        let v_st = ir::Value { name: module.names.intern(var r, "%st"), type_name: t_u64 };
+        let imm_arrive = module.names.intern(var r, "arrive");
+        var n_arrive = ir::blank_instr_in(var r, v_st, ir::Op::GpuMbarrier, ir::empty_name(), imm_arrive);
+        n_arrive.args.push(var r, v_bar);
+        n_arrive.args.push(var r, v_zero);
+        let _ = module.add_instr(var r, blk, move n_arrive);
+        let v_tx = ir::Value { name: module.names.intern(var r, "%tx"), type_name: t_u64 };
+        let imm_expect_tx = module.names.intern(var r, "arrive_expect_tx");
+        var n_tx = ir::blank_instr_in(var r, v_tx, ir::Op::GpuMbarrier, ir::empty_name(), imm_expect_tx);
+        n_tx.args.push(var r, v_bar);
+        n_tx.args.push(var r, v_zero);
+        n_tx.args.push(var r, v_count);
+        n_tx.check_flags = ir::check_bounds_proven();
+        let _ = module.add_instr(var r, blk, move n_tx);
+        let v_ok = ir::Value { name: module.names.intern(var r, "%ok"), type_name: t_bool };
+        let imm_try_wait = module.names.intern(var r, "try_wait");
+        var n_wait = ir::blank_instr_in(var r, v_ok, ir::Op::GpuMbarrier, ir::empty_name(), imm_try_wait);
+        n_wait.args.push(var r, v_bar);
+        n_wait.args.push(var r, v_zero);
+        n_wait.args.push(var r, ir::Value { name: p_state, type_name: t_u64 });
+        n_wait.check_flags = ir::check_bounds_proven();
+        let _ = module.add_instr(var r, blk, move n_wait);
+        let v_okp = ir::Value { name: module.names.intern(var r, "%okp"), type_name: t_bool };
+        let imm_try_wait_parity = module.names.intern(var r, "try_wait_parity");
+        var n_waitp = ir::blank_instr_in(var r, v_okp, ir::Op::GpuMbarrier, ir::empty_name(), imm_try_wait_parity);
+        n_waitp.args.push(var r, v_bar);
+        n_waitp.args.push(var r, v_zero);
+        n_waitp.args.push(var r, v_par);
+        n_waitp.check_flags = ir::check_bounds_proven();
+        let _ = module.add_instr(var r, blk, move n_waitp);
+        set_ptx_return_void(var r, var module, blk);
+
+        var out120 = string::new(var r);
+        if emit_in_region_opt(var r, module, var out120, false, "sm_120") |_| {
+            testing::fail("expected ptx emit to succeed for sm_120 stmatrix and mbarrier");
+        }
+        let b120 = out120.as_bytes();
+        testing::expect(contains_bytes(b120, "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 ["));
+        testing::expect(contains_bytes(b120, "stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 ["));
+        testing::expect(contains_bytes(b120, "vote.sync.any.pred "));
+        testing::expect(contains_bytes(b120, "mbarrier.init.shared::cta.b64 ["));
+        testing::expect(contains_bytes(b120, "mbarrier.arrive.shared::cta.b64 "));
+        testing::expect(contains_bytes(b120, "mbarrier.arrive.expect_tx.shared::cta.b64 "));
+        testing::expect(contains_bytes(b120, "mbarrier.try_wait.shared::cta.b64 "));
+        testing::expect(contains_bytes(b120, "mbarrier.try_wait.parity.shared::cta.b64 "));
+
+        var out90 = string::new(var r);
+        if emit_in_region_opt(var r, module, var out90, false, "sm_90a") |_| {
+            testing::fail("expected ptx emit to succeed for sm_90a stmatrix and mbarrier");
+        }
+        testing::expect(contains_bytes(out90.as_bytes(), "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 ["));
+
+        var out89 = string::new(var r);
+        var rejected89 = false;
+        if emit_in_region_opt(var r, module, var out89, false, "sm_89") |_| {
+            rejected89 = true;
+        }
+        testing::expect(rejected89);
+    }
+}

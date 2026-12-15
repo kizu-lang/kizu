@@ -765,3 +765,279 @@ test "gpu ptx emits L2 cache hints and sm_120a griddepcontrol while portable hin
         testing::expect(pdl_spv_rejected);
     }
 }
+
+test "gpu integer simd reductions lower to redux.sync, OpGroupNonUniform, and simd_* across backends" {
+    region r(mem::page_backing()) {
+        let source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(64, 1, 1)
+            \\export "gpu" fn warp_reduce_sum(src_i: []i32, src_u: []u32, var out_i: []i32, var out_u: []u32) -> void {
+            \\    let t = gpu::thread_index();
+            \\    out_i[t * 3] = gpu::simd_sum_i32(src_i[t]);
+            \\    out_i[t * 3 + 1] = gpu::simd_min_i32(src_i[t]);
+            \\    out_i[t * 3 + 2] = gpu::simd_max_i32(src_i[t]);
+            \\    out_u[t * 3] = gpu::simd_sum_u32(src_u[t]);
+            \\    out_u[t * 3 + 1] = gpu::simd_min_u32(src_u[t]);
+            \\    out_u[t * 3 + 2] = gpu::simd_max_u32(src_u[t]);
+            \\    return;
+            \\}
+            \\
+        ;
+        let ptx_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuPtx);
+        var ptx89 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, ptx_mod, var ptx89, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for warp_reduce_sum on sm_89");
+        }
+        let b89 = ptx89.as_bytes();
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.add.s32 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.min.s32 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.max.s32 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.add.u32 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.min.u32 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(b89, "redux.sync.max.u32 "));
+        testing::expect_equal<i64>(6, gpu_opt_count_bytes(b89, ", 0xffffffff;"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(b89, "shfl.sync"));
+
+        var ptx120 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, ptx_mod, var ptx120, false, "sm_120") |_| {
+            testing::fail("ptx emit failed for warp_reduce_sum on sm_120");
+        }
+        testing::expect_equal<i64>(6, gpu_opt_count_bytes(ptx120.as_bytes(), "redux.sync."));
+
+        var ptx75 = string::new(var r);
+        var rejected75 = false;
+        if ptx::emit_in_region_opt(var r, ptx_mod, var ptx75, false, "sm_75") |_| {
+            rejected75 = true;
+        }
+        testing::expect(rejected75);
+
+        let msl_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuMetal);
+        var msl_out = string::new(var r);
+        if msl::emit_in_region(var r, msl_mod, var msl_out) |_| {
+            testing::fail("msl emit failed for warp_reduce_sum");
+        }
+        let msl_bytes = msl_out.as_bytes();
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(msl_bytes, "simd_sum("));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(msl_bytes, "simd_min("));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(msl_bytes, "simd_max("));
+
+        let spv_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuSpirv);
+        var spv_out = string::new(var r);
+        if spirv::emit_in_region(var r, spv_mod, var spv_out) |_| {
+            testing::fail("spirv emit failed for warp_reduce_sum");
+        }
+        let spv_bytes = spv_out.as_bytes();
+        testing::expect_equal<i64>(2, spirv_count_opcode(spv_bytes, 349));
+        testing::expect_equal<i64>(1, spirv_count_opcode(spv_bytes, 353));
+        testing::expect_equal<i64>(1, spirv_count_opcode(spv_bytes, 354));
+        testing::expect_equal<i64>(1, spirv_count_opcode(spv_bytes, 356));
+        testing::expect_equal<i64>(1, spirv_count_opcode(spv_bytes, 357));
+        testing::expect_equal<i64>(0, spirv_count_opcode(spv_bytes, 350));
+    }
+}
+
+test "gpu ptx stmatrix and mbarrier gate on arch and shared memory and drop proven checks" {
+    region r(mem::page_backing()) {
+        let tile_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tile_store_matrix(src: []u8, var out: []u8) -> void {
+            \\    var sh = gpu::group_array<[512]u8>();
+            \\    let lane = gpu::local_index();
+            \\    let off = lane * 16;
+            \\    let v = gpu::load_u32x4_u8(src, off);
+            \\    gpu::stmatrix_m8n8_x4_b16(var sh.as_mut_bytes(), off, v);
+            \\    gpu::stmatrix_m8n8_x4_trans_b16(var sh.as_mut_bytes(), off, v);
+            \\    gpu::barrier();
+            \\    gpu::store_u32x4_u8(var out, off, gpu::load_u32x4_u8(sh.as_bytes(), off));
+            \\    return;
+            \\}
+            \\
+        ;
+        let unproven_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tile_store_unproven(src: []u8, shift: i64) -> void {
+            \\    var sh = gpu::group_array<[512]u8>();
+            \\    let off = gpu::local_index() * 16 + shift;
+            \\    gpu::stmatrix_m8n8_x4_b16(var sh.as_mut_bytes(), off, gpu::load_u32x4_u8(src, 0));
+            \\    return;
+            \\}
+            \\
+        ;
+        let global_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tile_store_global(var out: []u8) -> void {
+            \\    gpu::stmatrix_m8n8_x4_b16(var out, gpu::local_index() * 16, u32x4{ 1, 2, 3, 4 });
+            \\    return;
+            \\}
+            \\
+        ;
+        let barrier_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn async_barrier_tile(var out: []u64) -> void {
+            \\    var bar = gpu::group_array<[2]u64>();
+            \\    if gpu::local_index() == 0 {
+            \\        gpu::mbarrier_init(var bar.as_mut_slice(), 0, 32);
+            \\        gpu::mbarrier_init(var bar.as_mut_slice(), 1, 1);
+            \\    }
+            \\    gpu::barrier();
+            \\    let st = gpu::mbarrier_arrive(var bar.as_mut_slice(), 0);
+            \\    while !gpu::mbarrier_try_wait(bar.as_slice(), 0, st) {}
+            \\    while !gpu::mbarrier_try_wait_parity(bar.as_slice(), 0, 0) {}
+            \\    out[gpu::local_index()] = st;
+            \\    return;
+            \\}
+            \\
+        ;
+        let expect_tx_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn async_barrier_expect_tx(var out: []u64, idx: i64, bytes: u32) -> void {
+            \\    var bar = gpu::group_array<[2]u64>();
+            \\    if gpu::local_index() == 0 {
+            \\        gpu::mbarrier_init(var bar.as_mut_slice(), 1, 1);
+            \\        out[0] = gpu::mbarrier_arrive_expect_tx(var bar.as_mut_slice(), idx, bytes);
+            \\    }
+            \\    return;
+            \\}
+            \\
+        ;
+        let bad_count_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn async_barrier_zero(var out: []u64) -> void {
+            \\    var bar = gpu::group_array<[1]u64>();
+            \\    gpu::mbarrier_init(var bar.as_mut_slice(), 0, 0);
+            \\    out[0] = 1;
+            \\    return;
+            \\}
+            \\
+        ;
+        let tile_mod = try compile_gpu_ir(io::blocking(), var r, tile_source, stdtarget::Target::GpuPtx);
+        var tile120 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, tile_mod, var tile120, false, "sm_120") |_| {
+            testing::fail("ptx emit failed for tile_store_matrix on sm_120");
+        }
+        let tile_bytes = tile120.as_bytes();
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(tile_bytes, "stmatrix.sync.aligned.m8n8.x4.shared::cta.b16 ["));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(tile_bytes, "stmatrix.sync.aligned.m8n8.x4.trans.shared::cta.b16 ["));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(tile_bytes, "vote.sync.any.pred"));
+        var tile90 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, tile_mod, var tile90, false, "sm_90") |_| {
+            testing::fail("ptx emit failed for tile_store_matrix on sm_90");
+        }
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(tile90.as_bytes(), "stmatrix.sync.aligned.m8n8.x4."));
+        var tile89 = string::new(var r);
+        var tile89_rejected = false;
+        if ptx::emit_in_region_opt(var r, tile_mod, var tile89, false, "sm_89") |_| {
+            tile89_rejected = true;
+        }
+        testing::expect(tile89_rejected);
+
+        let unproven_mod = try compile_gpu_ir(io::blocking(), var r, unproven_source, stdtarget::Target::GpuPtx);
+        var unproven = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var unproven, false, "sm_120") |_| {
+            testing::fail("ptx emit failed for tile_store_unproven");
+        }
+        let unproven_bytes = unproven.as_bytes();
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(unproven_bytes, "vote.sync.any.pred"));
+        testing::expect(gpu_opt_contains_bytes(unproven_bytes, ", 15;"));
+        testing::expect(gpu_opt_count_bytes(unproven_bytes, "st.global.wt.u32") > 0);
+        var unchecked = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var unchecked, true, "sm_120") |_| {
+            testing::fail("ptx emit failed for unchecked tile_store_unproven");
+        }
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "vote.sync.any.pred"));
+
+        let global_mod = try compile_gpu_ir(io::blocking(), var r, global_source, stdtarget::Target::GpuPtx);
+        var global_out = string::new(var r);
+        var global_rejected = false;
+        if ptx::emit_in_region_opt(var r, global_mod, var global_out, false, "sm_120") |_| {
+            global_rejected = true;
+        }
+        testing::expect(global_rejected);
+
+        let bar_mod = try compile_gpu_ir(io::blocking(), var r, barrier_source, stdtarget::Target::GpuPtx);
+        var bar89 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, bar_mod, var bar89, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for async_barrier_tile on sm_89");
+        }
+        let bar89_bytes = bar89.as_bytes();
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(bar89_bytes, "mbarrier.init.shared::cta.b64 ["));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(bar89_bytes, "mbarrier.arrive.shared::cta.b64 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(bar89_bytes, "mbarrier.test_wait.shared::cta.b64 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(bar89_bytes, "mbarrier.test_wait.parity.shared::cta.b64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(bar89_bytes, "mbarrier.try_wait"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(bar89_bytes, "setp.gt.u32"));
+        var bar120 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, bar_mod, var bar120, false, "sm_120") |_| {
+            testing::fail("ptx emit failed for async_barrier_tile on sm_120");
+        }
+        let bar120_bytes = bar120.as_bytes();
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(bar120_bytes, "mbarrier.try_wait.shared::cta.b64 "));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(bar120_bytes, "mbarrier.try_wait.parity.shared::cta.b64 "));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(bar120_bytes, "mbarrier.test_wait"));
+        var bar75 = string::new(var r);
+        var bar75_rejected = false;
+        if ptx::emit_in_region_opt(var r, bar_mod, var bar75, false, "sm_75") |_| {
+            bar75_rejected = true;
+        }
+        testing::expect(bar75_rejected);
+
+        let tx_mod = try compile_gpu_ir(io::blocking(), var r, expect_tx_source, stdtarget::Target::GpuPtx);
+        var tx120 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, tx_mod, var tx120, false, "sm_120") |_| {
+            testing::fail("ptx emit failed for async_barrier_expect_tx on sm_120");
+        }
+        let tx_bytes = tx120.as_bytes();
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(tx_bytes, "mbarrier.arrive.expect_tx.shared::cta.b64 "));
+        testing::expect(gpu_opt_contains_bytes(tx_bytes, "setp.gt.u32 "));
+        testing::expect(gpu_opt_contains_bytes(tx_bytes, ", 1048575;"));
+        var tx89 = string::new(var r);
+        var tx89_rejected = false;
+        if ptx::emit_in_region_opt(var r, tx_mod, var tx89, false, "sm_89") |_| {
+            tx89_rejected = true;
+        }
+        testing::expect(tx89_rejected);
+
+        let zero_mod = try compile_gpu_ir(io::blocking(), var r, bad_count_source, stdtarget::Target::GpuPtx);
+        var zero_out = string::new(var r);
+        var zero_rejected = false;
+        if ptx::emit_in_region_opt(var r, zero_mod, var zero_out, false, "sm_89") |_| {
+            zero_rejected = true;
+        }
+        testing::expect(zero_rejected);
+
+        let tile_msl_mod = try compile_gpu_ir(io::blocking(), var r, tile_source, stdtarget::Target::GpuMetal);
+        var tile_msl = string::new(var r);
+        var tile_msl_rejected = false;
+        if msl::emit_in_region(var r, tile_msl_mod, var tile_msl) |_| {
+            tile_msl_rejected = true;
+        }
+        testing::expect(tile_msl_rejected);
+        let bar_spv_mod = try compile_gpu_ir(io::blocking(), var r, barrier_source, stdtarget::Target::GpuSpirv);
+        var bar_spv = string::new(var r);
+        var bar_spv_rejected = false;
+        if spirv::emit_in_region(var r, bar_spv_mod, var bar_spv) |_| {
+            bar_spv_rejected = true;
+        }
+        testing::expect(bar_spv_rejected);
+        let bar_msl_mod = try compile_gpu_ir(io::blocking(), var r, barrier_source, stdtarget::Target::GpuMetal);
+        var bar_msl = string::new(var r);
+        var bar_msl_rejected = false;
+        if msl::emit_in_region(var r, bar_msl_mod, var bar_msl) |_| {
+            bar_msl_rejected = true;
+        }
+        testing::expect(bar_msl_rejected);
+    }
+}
