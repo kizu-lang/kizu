@@ -397,8 +397,10 @@ struct Emitter {
     aliased_slots: map::Map<i64, bool>,
     aliased_loads: map::Map<i64, bool>,
     wide_constants: map::Map<i64, ir::Name>,
+    reads_view_lengths: map::Map<i64, bool>,
     kernel_views: array::Array<i64>,
     role: Role,
+    unchecked: bool,
     returns_value: bool,
     uses_simdgroup_matrix: bool,
     uses_simdgroup_matrix_16: bool,
@@ -470,6 +472,15 @@ pub fn emit_in_region(
     module: ir::Module,
     var out: string::String
 ) -> ?diagnostic::Diagnostic {
+    return emit_in_region_opt(var r, module, var out, false);
+}
+
+pub fn emit_in_region_opt(
+    var r: mem::Region,
+    module: ir::Module,
+    var out: string::String,
+    unchecked: bool
+) -> ?diagnostic::Diagnostic {
     var emitter = Emitter {
         out: string::new(var r),
         prototypes: string::new(var r),
@@ -483,8 +494,10 @@ pub fn emit_in_region(
         aliased_slots: map::new<i64, bool>(var r),
         aliased_loads: map::new<i64, bool>(var r),
         wide_constants: map::new<i64, ir::Name>(var r),
+        reads_view_lengths: map::new<i64, bool>(var r),
         kernel_views: array::new<i64>(var r),
         role: Role::Kernel,
+        unchecked: unchecked,
         returns_value: false,
         uses_simdgroup_matrix: false,
         uses_simdgroup_matrix_16: false,
@@ -654,6 +667,9 @@ fn (var self: Emitter) emit_packed_guard(
     check_flags: u8,
     byte_granular: bool
 ) -> void {
+    if self.unchecked {
+        return;
+    }
     let bounds_ok = (check_flags & ir::check_bounds_proven()) != 0;
     let align_ok = byte_granular or (!is_device(space) and (check_flags & ir::check_align_proven()) != 0);
     if bounds_ok and align_ok {
@@ -786,6 +802,9 @@ fn (var self: Emitter) emit_byte_packed_store(
 }
 
 fn (var self: Emitter) view_length(var r: mem::Region, name: ir::Name) -> void {
+    if self.role == Role::Kernel {
+        let _ = self.reads_view_lengths.put(var r, self.key(name), true);
+    }
     self.value(var r, name);
     self.text(var r, "n");
     return;
@@ -844,8 +863,12 @@ fn (var self: Emitter) instance_name(var r: mem::Region, module: ir::Module, nam
     return;
 }
 
+fn (self: Emitter) key_id(id: i64) -> i64 {
+    return self.generation * 4294967296 + id;
+}
+
 fn (self: Emitter) key(name: ir::Name) -> i64 {
-    return self.generation * 4294967296 + ir::name_id(name);
+    return self.key_id(ir::name_id(name));
 }
 
 fn (self: Emitter) space_of(name: ir::Name) -> ?Space {
@@ -1297,6 +1320,8 @@ fn (var self: Emitter) emit_signature(
         self.text(var r, ")]], uint3 kz_thread [[thread_position_in_grid]], uint3 kz_group [[threadgroup_position_in_grid]], ");
         self.text(var r, "uint kz_local [[thread_index_in_threadgroup]], uint3 kz_local_xyz [[thread_position_in_threadgroup]], ");
         self.text(var r, "uint kz_simdgroup [[simdgroup_index_in_threadgroup]], uint kz_lane [[thread_index_in_simdgroup]])");
+    } else if self.unchecked {
+        self.text(var r, "KzIds kz_ids)");
     } else {
         self.text(var r, "thread bool &kz_failed, KzIds kz_ids)");
     }
@@ -1305,11 +1330,15 @@ fn (var self: Emitter) emit_signature(
 
 fn (var self: Emitter) emit_fail_action(var r: mem::Region, indent: []u8) -> void {
     if self.role == Role::Kernel {
-        self.line(var r, indent, "atomic_store_explicit(kz_status, 1u, memory_order_relaxed);");
+        if !self.unchecked {
+            self.line(var r, indent, "atomic_store_explicit(kz_status, 1u, memory_order_relaxed);");
+        }
         self.line(var r, indent, "return;");
         return;
     }
-    self.line(var r, indent, "kz_failed = true;");
+    if !self.unchecked {
+        self.line(var r, indent, "kz_failed = true;");
+    }
     if self.returns_value {
         self.line(var r, indent, "return {};");
         return;
@@ -1322,7 +1351,7 @@ fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: i
     let body_at = self.out.len();
     self.reads_failed = false;
     self.reads_ids = false;
-    if self.role == Role::Kernel {
+    if self.role == Role::Kernel and !self.unchecked {
         var view_index = 0;
         while self.kernel_views.get(view_index) |id| {
             self.text(var r, "    long v");
@@ -1359,7 +1388,18 @@ fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: i
 }
 
 fn (var self: Emitter) declare_kernel_state(var r: mem::Region, body_at: i64) -> void {
-    if !self.reads_failed and !self.reads_ids {
+    var any_view = false;
+    if self.unchecked {
+        var view_index = 0;
+        while self.kernel_views.get(view_index) |id| {
+            view_index = view_index + 1;
+            if self.reads_view_lengths.contains(self.key_id(id)) {
+                any_view = true;
+                break;
+            }
+        }
+    }
+    if !self.reads_failed and !self.reads_ids and !any_view {
         return;
     }
     var body = string::new(var r);
@@ -1373,6 +1413,20 @@ fn (var self: Emitter) declare_kernel_state(var r: mem::Region, body_at: i64) ->
     }
     if self.reads_ids {
         self.line(var r, "    ", "KzIds kz_ids = { kz_thread, kz_group, kz_local, kz_local_xyz, kz_simdgroup, kz_lane };");
+    }
+    if any_view {
+        var view_index = 0;
+        while self.kernel_views.get(view_index) |id| {
+            if self.reads_view_lengths.contains(self.key_id(id)) {
+                self.text(var r, "    long v");
+                self.number(var r, id);
+                self.text(var r, "n = kz_lengths[");
+                self.number(var r, view_index);
+                self.text(var r, "];");
+                self.end_line(var r);
+            }
+            view_index = view_index + 1;
+        }
     }
     self.out.append_string(var r, body);
     return;
@@ -1569,6 +1623,9 @@ fn (var self: Emitter) emit_matrix_bounds_check(var r: mem::Region, slice: ir::N
 }
 
 fn (var self: Emitter) emit_matrix_bounds_check_rect(var r: mem::Region, slice: ir::Name, offset: ir::Name, stride: ir::Name, rows: i64, cols: i64) -> void {
+    if self.unchecked {
+        return;
+    }
     let max_safe_stride = 9223372036854775807 / (rows - 1);
     self.text(var r, "            if (");
     self.value(var r, offset);
@@ -1654,6 +1711,9 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
     let result = node.result.name;
     match node.op {
         CondFail => {
+            if self.unchecked {
+                return null;
+            }
             self.text(var r, "            if (");
             self.value(var r, node.args.get_or_panic(0).name);
             self.text(var r, ") {");
@@ -1709,7 +1769,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 return fail(var r, module, node.span, "`", node.result.type_name,
                     "` load requires device or threadgroup memory");
             }
-            let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
+            let bounds_ok = self.unchecked or (node.check_flags & ir::check_bounds_proven()) != 0;
             if is_i8 {
                 let src_is_i32 = module.names.is(src.type_name, "[]i32");
                 if !bounds_ok {
@@ -1854,7 +1914,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 return fail(var r, module, node.span, "`", acc.type_name,
                     "` store requires device or threadgroup memory");
             }
-            let bounds_ok = (node.check_flags & ir::check_bounds_proven()) != 0;
+            let bounds_ok = self.unchecked or (node.check_flags & ir::check_bounds_proven()) != 0;
             if is_i32 {
                 if !bounds_ok {
                     self.emit_matrix_bounds_check(var r, dst.name, offset.name, stride.name, 16);
@@ -2239,12 +2299,17 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             }
             self.text(var r, ", ");
         }
-        self.reads_failed = true;
-        self.ids_text(var r, "kz_failed, kz_ids);");
-        self.end_line(var r);
-        self.line(var r, "            ", "if (kz_failed) {");
-        self.emit_fail_action(var r, "                ");
-        self.line(var r, "            ", "}");
+        if self.unchecked {
+            self.ids_text(var r, "kz_ids);");
+            self.end_line(var r);
+        } else {
+            self.reads_failed = true;
+            self.ids_text(var r, "kz_failed, kz_ids);");
+            self.end_line(var r);
+            self.line(var r, "            ", "if (kz_failed) {");
+            self.emit_fail_action(var r, "                ");
+            self.line(var r, "            ", "}");
+        }
     }
     return null;
 }

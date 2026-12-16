@@ -1129,3 +1129,169 @@ test "msl emit lowers integer simd reductions to simd_sum, simd_min, and simd_ma
         testing::expect(contains_bytes(bytes, "simd_max("));
     }
 }
+
+fn make_helper(
+    var r: mem::Region,
+    var module: ir::Module,
+    name: []u8,
+    params: array::Array<ir::Param>,
+    return_type: []u8
+) -> ir::Function {
+    let fn_name = module.names.intern(var r, name);
+    let ret_name = module.names.intern(var r, return_type);
+    var copied_params = array::new<ir::Param>(var r);
+    var index = 0;
+    while params.get(index) |param| {
+        index = index + 1;
+        copied_params.push(var r, param);
+    }
+    let fn_node = ir::FunctionNode {
+        name: fn_name,
+        params: move copied_params,
+        return_type: ret_name,
+        blocks: array::new<ir::Block>(var r),
+        export_abi: ir::empty_name(),
+        export_name: ir::empty_name(),
+        workgroup_x: 0,
+        workgroup_y: 0,
+        workgroup_z: 0,
+        var_params: 0,
+        module: ir::empty_name(),
+        instance: false,
+        cpu: stdtarget::Cpu::Baseline
+    };
+    let function = ir::Function {
+        node: module.function_nodes.add(var r, move fn_node)
+    };
+    module.functions.push(var r, function);
+    return function;
+}
+
+test "msl emit_in_region_opt omits runtime traps and kz_failed when unchecked while preserving kernel ABI" {
+    region r(mem::page_backing()) {
+        var module = ir::new_module(var r);
+
+        var h_params = array::new<ir::Param>(var r);
+        let hp0 = make_param(var r, var module, "%hs", "[]f32");
+        h_params.push(var r, hp0);
+        let hp1 = make_param(var r, var module, "%hi", "i64");
+        h_params.push(var r, hp1);
+        let helper = make_helper(var r, var module, "read_elem", h_params, "f32");
+        let h_entry = add_msl_block(var r, var module, helper, "entry");
+        let h_bad = add_const_instr(var r, var module, h_entry, "%hbad", "bool", "false");
+        var h_cf_args = array::new<ir::Value>(var r);
+        h_cf_args.push(var r, h_bad);
+        let _ = add_empty_instr(var r, var module, h_entry, ir::Op::CondFail, "", "void", h_cf_args);
+        let h_view = ir::Value { name: module.names.intern(var r, "%hs"), type_name: module.names.intern(var r, "[]f32") };
+        let h_idx = ir::Value { name: module.names.intern(var r, "%hi"), type_name: module.names.intern(var r, "i64") };
+        var h_ix_args = array::new<ir::Value>(var r);
+        h_ix_args.push(var r, h_view);
+        h_ix_args.push(var r, h_idx);
+        let h_val = add_empty_instr(var r, var module, h_entry, ir::Op::SliceIndex, "%hval", "f32", h_ix_args);
+        module.set_terminator(h_entry, ir::return_terminator(h_val));
+
+        var k_params = array::new<ir::Param>(var r);
+        let kp0 = make_param(var r, var module, "%src", "[]f32");
+        k_params.push(var r, kp0);
+        let kp1 = make_param(var r, var module, "%mat", "[]u16");
+        k_params.push(var r, kp1);
+        let kp2 = make_param(var r, var module, "%dst", "[]f32");
+        k_params.push(var r, kp2);
+        let kernel = make_kernel(var r, var module, "unchecked_mix", k_params);
+        if module.function_nodes.at_mut(kernel.node) |var k_node| {
+            k_node.var_params = 4;
+        }
+        let entry = add_msl_block(var r, var module, kernel, "entry");
+
+        let c0 = add_const_instr(var r, var module, entry, "%c0", "i64", "0");
+        let c8 = add_const_instr(var r, var module, entry, "%c8", "i64", "8");
+        let cfalse = add_const_instr(var r, var module, entry, "%cfalse", "bool", "false");
+        var cf_args = array::new<ir::Value>(var r);
+        cf_args.push(var r, cfalse);
+        let _ = add_empty_instr(var r, var module, entry, ir::Op::CondFail, "", "void", cf_args);
+
+        let src_val = ir::Value { name: module.names.intern(var r, "%src"), type_name: module.names.intern(var r, "[]f32") };
+        let mat_val = ir::Value { name: module.names.intern(var r, "%mat"), type_name: module.names.intern(var r, "[]u16") };
+        let dst_val = ir::Value { name: module.names.intern(var r, "%dst"), type_name: module.names.intern(var r, "[]f32") };
+
+        let call_res = ir::Value { name: module.names.intern(var r, "%got"), type_name: module.names.intern(var r, "f32") };
+        let callee_name = module.names.intern(var r, "read_elem");
+        var call_node = ir::blank_instr_in(var r, call_res, ir::Op::Call, callee_name, ir::empty_name());
+        call_node.args.push(var r, src_val);
+        call_node.args.push(var r, c0);
+        let _ = module.add_instr(var r, entry, move call_node);
+
+        var no_args = array::new<ir::Value>(var r);
+        let tg_arr = add_empty_instr(var r, var module, entry, ir::Op::GpuGroupArray, "%tg", "[16]f32", no_args);
+        var slot_args = array::new<ir::Value>(var r);
+        slot_args.push(var r, tg_arr);
+        let tg_slot = add_empty_instr(var r, var module, entry, ir::Op::LocalSlot, "%tg_slot", "&var [16]f32", slot_args);
+        var view_args = array::new<ir::Value>(var r);
+        view_args.push(var r, tg_slot);
+        let tg_view = add_empty_instr(var r, var module, entry, ir::Op::BufferAsBytes, "%tg_view", "[]f32", view_args);
+
+        var pk_load_args = array::new<ir::Value>(var r);
+        pk_load_args.push(var r, src_val);
+        pk_load_args.push(var r, c0);
+        let pk_vec = add_empty_instr(var r, var module, entry, ir::Op::GpuLoadPacked, "%pvec", "f32x4", pk_load_args);
+
+        var pk_store_args = array::new<ir::Value>(var r);
+        pk_store_args.push(var r, tg_view);
+        pk_store_args.push(var r, c0);
+        pk_store_args.push(var r, pk_vec);
+        let _ = add_empty_instr(var r, var module, entry, ir::Op::GpuStorePacked, "", "void", pk_store_args);
+
+        var mat_load_args = array::new<ir::Value>(var r);
+        mat_load_args.push(var r, mat_val);
+        mat_load_args.push(var r, c0);
+        mat_load_args.push(var r, c8);
+        mat_load_args.push(var r, cfalse);
+        let m_in = add_empty_instr(var r, var module, entry, ir::Op::GpuSimdMatrixLoadF16, "%min", "std::gpu::SimdMatrix8x8F16", mat_load_args);
+
+        let m_acc = add_empty_instr(var r, var module, entry, ir::Op::GpuSimdMatrixZeroF32, "%macc", "std::gpu::SimdMatrix8x8F32", no_args);
+        var mma_args = array::new<ir::Value>(var r);
+        mma_args.push(var r, m_acc);
+        mma_args.push(var r, m_in);
+        mma_args.push(var r, m_in);
+        let m_out = add_empty_instr(var r, var module, entry, ir::Op::GpuSimdMatrixMmaF16, "%mout", "std::gpu::SimdMatrix8x8F32", mma_args);
+
+        var mat_store_args = array::new<ir::Value>(var r);
+        mat_store_args.push(var r, m_out);
+        mat_store_args.push(var r, dst_val);
+        mat_store_args.push(var r, c0);
+        mat_store_args.push(var r, c8);
+        let _ = add_empty_instr(var r, var module, entry, ir::Op::GpuSimdMatrixStoreF32, "", "void", mat_store_args);
+
+        var st_args = array::new<ir::Value>(var r);
+        st_args.push(var r, dst_val);
+        st_args.push(var r, c0);
+        st_args.push(var r, call_res);
+        let _ = add_empty_instr(var r, var module, entry, ir::Op::SliceStore, "", "void", st_args);
+        set_return_void(var r, var module, entry);
+
+        var default_out = string::new(var r);
+        if emit_in_region(var r, module, var default_out) |_| {
+            testing::fail("expected default msl::emit_in_region to succeed");
+        }
+        var checked_out = string::new(var r);
+        if emit_in_region_opt(var r, module, var checked_out, false) |_| {
+            testing::fail("expected checked msl::emit_in_region_opt to succeed");
+        }
+        testing::expect(mem::equal_bytes(default_out.as_bytes(), checked_out.as_bytes()));
+        testing::expect(contains_bytes(checked_out.as_bytes(), "atomic_store_explicit(kz_status"));
+        testing::expect(contains_bytes(checked_out.as_bytes(), "kz_failed"));
+
+        var unchecked_out = string::new(var r);
+        if emit_in_region_opt(var r, module, var unchecked_out, true) |_| {
+            testing::fail("expected unchecked msl::emit_in_region_opt to succeed");
+        }
+        let ubytes = unchecked_out.as_bytes();
+        testing::expect(contains_bytes(ubytes, "// kizu-gpu-v1 entries=1"));
+        testing::expect(contains_bytes(ubytes, "device atomic_uint *kz_status [[buffer("));
+        testing::expect(!contains_bytes(ubytes, "atomic_store_explicit(kz_status"));
+        testing::expect(!contains_bytes(ubytes, "kz_failed"));
+        testing::expect(!contains_bytes(ubytes, "kz_lengths[1]"));
+        testing::expect(!contains_bytes(ubytes, "kz_lengths[2]"));
+        testing::expect(contains_bytes(ubytes, "kz_lengths[0]"));
+    }
+}
