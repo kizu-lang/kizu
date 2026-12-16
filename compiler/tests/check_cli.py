@@ -671,6 +671,57 @@ def exercise_opt_levels(invoke, root):
         invoke("build", "--target", "native", flag, "-o", output, program)
         metadata = json.loads(Path(f"{output}.kizu-build.json").read_text())
         assert metadata["optimization_mode"] == mode, (flag, metadata)
+    phi_loop = root / "phi_short_circuit_loop.kizu"
+    phi_loop.write_text(
+        'import std::mem;\n'
+        'fn scan(buf: []u8, start: i64) -> i64 {\n'
+        '    let n = mem::len(buf);\n'
+        '    var j = start;\n'
+        '    var depth: i64 = 1;\n'
+        '    while j < n and depth > 0 {\n'
+        '        if buf[j] == 47 and j + 1 < n {\n'
+        '            var rj = j + 1;\n'
+        '            var in_cls = false;\n'
+        '            var ok = false;\n'
+        '            while rj < n and buf[rj] != 10 and buf[rj] != 13 {\n'
+        '                if buf[rj] == 92 and rj + 1 < n {\n'
+        '                    rj = rj + 2;\n'
+        '                    continue;\n'
+        '                }\n'
+        '                if buf[rj] == 91 {\n'
+        '                    in_cls = true;\n'
+        '                } else if buf[rj] == 93 {\n'
+        '                    in_cls = false;\n'
+        '                } else if buf[rj] == 47 and !in_cls {\n'
+        '                    ok = true;\n'
+        '                    break;\n'
+        '                }\n'
+        '                rj = rj + 1;\n'
+        '            }\n'
+        '            if ok {\n'
+        '                j = rj + 1;\n'
+        '                continue;\n'
+        '            }\n'
+        '        }\n'
+        '        if buf[j] == 125 { depth = depth - 1; }\n'
+        '        j = j + 1;\n'
+        '    }\n'
+        '    return j;\n'
+        '}\n'
+        'fn main() {\n'
+        '    print(scan("abc/def/", 0));\n'
+        '    print(scan("abc/d}f/}z", 0));\n'
+        '    print(scan("/a\\\\/}b/}x", 0));\n'
+        '    print(scan("/a[/}]b/}x", 0));\n'
+        '    print(scan("/a}b\\n/}x", 0));\n'
+        '    print(scan("/a}b\\r/}x", 0));\n'
+        '    print(scan("x/}", 0));\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    phi_expected = "8\n9\n8\n9\n3\n3\n3"
+    for flags in ((), ("--opt",), ("--opt=speed",), ("--opt=size",)):
+        invoke("run", *flags, phi_loop, expected=phi_expected)
 
 
 def exercise_mir_dump(invoke, root):
