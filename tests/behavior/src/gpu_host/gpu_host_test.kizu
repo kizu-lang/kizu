@@ -948,7 +948,15 @@ test "gpu arg_slice binds byte-offset ranges of u8 and i8 buffers" {
         try enc.arg_slice<u8>(d_bytes, 61, 32);
         try enc.arg_view_mut<u32>(var d_words);
         try enc.dispatch(gpu::grid_1d(1));
-        expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+        if device.backend() != gpu::Backend::Metal {
+            expect_failure(enc.submit_and_wait(var device, stdio), gpu::Error::KernelPanicked);
+            return;
+        }
+        try enc.submit_and_wait(var device, stdio);
+        try device.read_buffer<u32>(stdio, d_words, 0, var got_words.as_mut_slice());
+        for 0..8 |word| {
+            testing::expect_equal<u32>(le_word(got.as_bytes(), 61 + word * 4), got_words[word]);
+        }
     }
 }
 
@@ -1670,6 +1678,189 @@ test "gpu CUDA unpacks e4m3 pairs to f16x2 and loads two ldmatrix fragments per 
     region r(mem::page_backing()) {
         if run_fp8_unpack_ldmatrix_x2(stdio, allocator, var r) {} else |failed| {
             testing::expect(failed == gpu::Error::NoDevice or failed == gpu::Error::MissingFeature);
+        }
+    }
+}
+
+fn le_word(bytes: []u8, at: i64) -> u32 {
+    return cast<u32>(bytes[at]) | (cast<u32>(bytes[at + 1]) << 8) | (cast<u32>(bytes[at + 2]) << 16) |
+        (cast<u32>(bytes[at + 3]) << 24);
+}
+
+fn run_packed_at(stdio: Io, var device: gpu::Device, pipeline: gpu::Pipeline, source: gpu::Buffer<u8>, offset: i64, var out: gpu::Buffer<u32>) -> gpu::Error!void {
+    var enc = try device.begin_commands(stdio);
+    errdefer enc.cancel(var device);
+    try enc.bind_pipeline(pipeline);
+    try enc.arg_view<u8>(source);
+    try enc.arg_val<i64>(offset);
+    try enc.arg_view_mut<u32>(var out);
+    try enc.dispatch(gpu::grid_1d(1));
+    try enc.submit_and_wait(var device, stdio);
+    return;
+}
+
+fn run_halves_at(stdio: Io, var device: gpu::Device, pipeline: gpu::Pipeline, source: gpu::Buffer<u16>, offset: i64, var out: gpu::Buffer<u32>) -> gpu::Error!void {
+    var enc = try device.begin_commands(stdio);
+    errdefer enc.cancel(var device);
+    try enc.bind_pipeline(pipeline);
+    try enc.arg_view<u16>(source);
+    try enc.arg_val<i64>(offset);
+    try enc.arg_view_mut<u32>(var out);
+    try enc.dispatch(gpu::grid_1d(1));
+    try enc.submit_and_wait(var device, stdio);
+    return;
+}
+
+fn run_unaligned_packed(stdio: Io, allocator: Allocator, var r: mem::Region) -> gpu::Error!void {
+    var device = try gpu::open_backend(stdio, allocator, gpu::Backend::Metal);
+    defer device.deinit(allocator);
+    let module = compile_fixture(var r, "unaligned_packed", "metal");
+    var library = try device.create_library(stdio, var r, module.as_bytes());
+    defer library.close(var device);
+    var read_bytes = try device.create_pipeline(stdio, var r, library, "read_bytes_packed");
+    defer read_bytes.close(var device);
+    var read_halves = try device.create_pipeline(stdio, var r, library, "read_halves_packed");
+    defer read_halves.close(var device);
+    var write_bytes = try device.create_pipeline(stdio, var r, library, "write_bytes_packed");
+    defer write_bytes.close(var device);
+    var bytes_at = try device.create_pipeline(stdio, var r, library, "read_bytes_at");
+    defer bytes_at.close(var device);
+    var halves_at = try device.create_pipeline(stdio, var r, library, "read_halves_at");
+    defer halves_at.close(var device);
+
+    var bytes = [96]u8{};
+    for 0..96 |at| {
+        bytes[at] = cast<u8>((at * 37 + 11) % 251);
+    }
+    let byte_offsets = [8]i32{ 0, 1, 2, 3, 17, 50, 56, 66 };
+    var halves = [48]u16{};
+    for 0..48 |at| {
+        halves[at] = cast<u16>((at * 4099 + 777) % 65521);
+    }
+    let half_offsets = [6]i32{ 0, 1, 3, 17, 25, 33 };
+    var d_bytes = try device.create_buffer<u8>(stdio, 96);
+    defer d_bytes.close(var device);
+    try device.write_buffer<u8>(stdio, var d_bytes, 0, bytes.as_bytes());
+    var d_byte_offsets = try device.create_buffer<i32>(stdio, 8);
+    defer d_byte_offsets.close(var device);
+    try device.write_buffer<i32>(stdio, var d_byte_offsets, 0, byte_offsets.as_slice());
+    var d_halves = try device.create_buffer<u16>(stdio, 48);
+    defer d_halves.close(var device);
+    try device.write_buffer<u16>(stdio, var d_halves, 0, halves.as_slice());
+    var d_half_offsets = try device.create_buffer<i32>(stdio, 6);
+    defer d_half_offsets.close(var device);
+    try device.write_buffer<i32>(stdio, var d_half_offsets, 0, half_offsets.as_slice());
+    var d_words = try device.create_buffer<u32>(stdio, 24);
+    defer d_words.close(var device);
+    var d_quads = try device.create_buffer<u32>(stdio, 32);
+    defer d_quads.close(var device);
+    var d_half_words = try device.create_buffer<u32>(stdio, 6);
+    defer d_half_words.close(var device);
+    var d_half_quads = try device.create_buffer<u32>(stdio, 24);
+    defer d_half_quads.close(var device);
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(read_bytes);
+        try enc.arg_view<u8>(d_bytes);
+        try enc.arg_view<i32>(d_byte_offsets);
+        try enc.arg_view_mut<u32>(var d_words);
+        try enc.arg_view_mut<u32>(var d_quads);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.bind_pipeline(read_halves);
+        try enc.arg_view<u16>(d_halves);
+        try enc.arg_view<i32>(d_half_offsets);
+        try enc.arg_view_mut<u32>(var d_half_words);
+        try enc.arg_view_mut<u32>(var d_half_quads);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var words = [24]u32{};
+    try device.read_buffer<u32>(stdio, d_words, 0, var words.as_mut_slice());
+    var quads = [32]u32{};
+    try device.read_buffer<u32>(stdio, d_quads, 0, var quads.as_mut_slice());
+    for 0..8 |t| {
+        let at = cast<i64>(byte_offsets[t]);
+        testing::expect_equal<u32>(le_word(bytes.as_bytes(), at), words[t * 3]);
+        testing::expect_equal<u32>(le_word(bytes.as_bytes(), at), words[t * 3 + 1]);
+        testing::expect_equal<u32>(le_word(bytes.as_bytes(), at + 4), words[t * 3 + 2]);
+        for 0..4 |lane| {
+            testing::expect_equal<u32>(le_word(bytes.as_bytes(), at + lane * 4), quads[t * 4 + lane]);
+        }
+    }
+    var half_words = [6]u32{};
+    try device.read_buffer<u32>(stdio, d_half_words, 0, var half_words.as_mut_slice());
+    var half_quads = [24]u32{};
+    try device.read_buffer<u32>(stdio, d_half_quads, 0, var half_quads.as_mut_slice());
+    for 0..6 |t| {
+        let at = cast<i64>(half_offsets[t]);
+        testing::expect_equal<u32>(cast<u32>(halves[at]) | (cast<u32>(halves[at + 1]) << 16), half_words[t]);
+        for 0..4 |lane| {
+            let pair = at + lane * 2;
+            testing::expect_equal<u32>(cast<u32>(halves[pair]) | (cast<u32>(halves[pair + 1]) << 16), half_quads[t * 4 + lane]);
+        }
+    }
+
+    let store_offsets = [3]i32{ 1, 34, 67 };
+    var store_words = [21]u32{};
+    for 0..21 |at| {
+        store_words[at] = cast<u32>(at * 0x01030507 + 0x10204080);
+    }
+    var target = [96]u8{};
+    for 0..96 |at| {
+        target[at] = 0xEE;
+    }
+    var d_target = try device.create_buffer<u8>(stdio, 96);
+    defer d_target.close(var device);
+    try device.write_buffer<u8>(stdio, var d_target, 0, target.as_bytes());
+    var d_store_offsets = try device.create_buffer<i32>(stdio, 3);
+    defer d_store_offsets.close(var device);
+    try device.write_buffer<i32>(stdio, var d_store_offsets, 0, store_offsets.as_slice());
+    var d_store_words = try device.create_buffer<u32>(stdio, 21);
+    defer d_store_words.close(var device);
+    try device.write_buffer<u32>(stdio, var d_store_words, 0, store_words.as_slice());
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(write_bytes);
+        try enc.arg_view_mut<u8>(var d_target);
+        try enc.arg_view<i32>(d_store_offsets);
+        try enc.arg_view<u32>(d_store_words);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+    var stored = [96]u8{};
+    try device.read_buffer<u8>(stdio, d_target, 0, var stored.as_mut_bytes());
+    for 0..3 |t| {
+        let at = cast<i64>(store_offsets[t]);
+        for 0..7 |word| {
+            testing::expect_equal<u32>(store_words[t * 7 + word], le_word(stored.as_bytes(), at + word * 4));
+        }
+        testing::expect_equal<u8>(0xEE, stored[at - 1]);
+        testing::expect_equal<u8>(0xEE, stored[at + 28]);
+    }
+
+    var d_one = try device.create_buffer<u32>(stdio, 1);
+    defer d_one.close(var device);
+    try run_packed_at(stdio, var device, bytes_at, d_bytes, 79, var d_one);
+    var one = [1]u32{};
+    try device.read_buffer<u32>(stdio, d_one, 0, var one.as_mut_slice());
+    testing::expect_equal<u32>(le_word(bytes.as_bytes(), 79), one[0]);
+    expect_failure(run_packed_at(stdio, var device, bytes_at, d_bytes, 81, var d_one), gpu::Error::KernelPanicked);
+    expect_failure(run_packed_at(stdio, var device, bytes_at, d_bytes, -1, var d_one), gpu::Error::KernelPanicked);
+    try run_halves_at(stdio, var device, halves_at, d_halves, 45, var d_one);
+    try device.read_buffer<u32>(stdio, d_one, 0, var one.as_mut_slice());
+    testing::expect_equal<u32>(cast<u32>(halves[45]) | (cast<u32>(halves[46]) << 16), one[0]);
+    expect_failure(run_halves_at(stdio, var device, halves_at, d_halves, 47, var d_one), gpu::Error::KernelPanicked);
+    return;
+}
+
+test "gpu Metal loads and stores u8 and u16 packed words at unaligned offsets and traps out-of-range ones" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        if run_unaligned_packed(stdio, allocator, var r) {} else |failed| {
+            testing::expect(failed == gpu::Error::NoDevice);
         }
     }
 }

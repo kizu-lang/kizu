@@ -105,6 +105,7 @@ fn scalar_bytes(kind: Scalar) -> i64 {
 
 enum Space {
     Device,
+    ReadDevice,
     Thread,
     Group,
 }
@@ -112,14 +113,27 @@ enum Space {
 fn space_spelling(space: Space) -> []u8 {
     return match space {
         Device => "device",
+        ReadDevice => "device",
         Thread => "thread",
         Group => "threadgroup",
     };
 }
 
+fn pointee_spelling(space: Space) -> []u8 {
+    if space == Space::ReadDevice {
+        return "const device";
+    }
+    return space_spelling(space);
+}
+
+fn is_device(space: Space) -> bool {
+    return space == Space::Device or space == Space::ReadDevice;
+}
+
 fn space_letter(space: Space) -> u8 {
     return match space {
         Device => 'd',
+        ReadDevice => 'r',
         Thread => 't',
         Group => 'g',
     };
@@ -131,6 +145,9 @@ fn space_of_letter(letter: u8) -> Space {
     }
     if letter == 'g' {
         return Space::Group;
+    }
+    if letter == 'r' {
+        return Space::ReadDevice;
     }
     return Space::Device;
 }
@@ -385,7 +402,12 @@ struct Emitter {
     returns_value: bool,
     uses_simdgroup_matrix: bool,
     uses_simdgroup_matrix_16: bool,
-    uses_dp4a: bool,
+    uses_dp4a_i8: bool,
+    uses_dp4a_u8: bool,
+    uses_dp4a_su8: bool,
+    space_widened: bool,
+    reads_failed: bool,
+    reads_ids: bool,
     generation: i64,
 }
 
@@ -466,7 +488,12 @@ pub fn emit_in_region(
         returns_value: false,
         uses_simdgroup_matrix: false,
         uses_simdgroup_matrix_16: false,
-        uses_dp4a: false,
+        uses_dp4a_i8: false,
+        uses_dp4a_u8: false,
+        uses_dp4a_su8: false,
+        space_widened: false,
+        reads_failed: false,
+        reads_ids: false,
         generation: 0
     };
     var index = 0;
@@ -511,9 +538,13 @@ pub fn emit_in_region(
         append_line(var r, var out, "struct KzSimdMatrix16x16I8 { char v[16]; };");
         append_line(var r, var out, "struct KzSimdMatrix16x16I32 { int v[8]; };");
     }
-    if emitter.uses_dp4a {
+    if emitter.uses_dp4a_i8 {
         append_line(var r, var out, "static inline int kz_dp4a_i8(uint a, uint b, int acc) { int4 va = int4(as_type<char4>(a)); int4 vb = int4(as_type<char4>(b)); return acc + va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w; }");
+    }
+    if emitter.uses_dp4a_u8 {
         append_line(var r, var out, "static inline uint kz_dp4a_u8(uint a, uint b, uint acc) { uint4 va = uint4(as_type<uchar4>(a)); uint4 vb = uint4(as_type<uchar4>(b)); return acc + va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w; }");
+    }
+    if emitter.uses_dp4a_su8 {
         append_line(var r, var out, "static inline int kz_dp4a_su8(uint a, uint b, int acc) { int4 va = int4(as_type<char4>(a)); int4 vb = int4(as_type<uchar4>(b)); return acc + va.x * vb.x + va.y * vb.y + va.z * vb.z + va.w * vb.w; }");
     }
     append_line(var r, var out, "struct KzIds { uint3 thread_id; uint3 group_id; uint local_id; uint3 local_xyz; uint simdgroup_id; uint lane_id; };");
@@ -564,6 +595,12 @@ fn (var self: Emitter) text(var r: mem::Region, bytes: []u8) -> void {
     return;
 }
 
+fn (var self: Emitter) ids_text(var r: mem::Region, bytes: []u8) -> void {
+    self.reads_ids = true;
+    self.text(var r, bytes);
+    return;
+}
+
 fn (var self: Emitter) number(var r: mem::Region, value: i64) -> void {
     append_i64(var r, var self.out, value);
     return;
@@ -589,7 +626,7 @@ fn (var self: Emitter) packed_misaligned_expr(
     elem_count: i64,
     pack_bytes: i64
 ) -> void {
-    if space == Space::Device {
+    if is_device(space) {
         self.text(var r, "((ulong)(");
         self.view_pointer(var r, view);
         self.text(var r, " + ");
@@ -614,10 +651,11 @@ fn (var self: Emitter) emit_packed_guard(
     offset: ir::Name,
     elem_count: i64,
     pack_bytes: i64,
-    check_flags: u8
+    check_flags: u8,
+    byte_granular: bool
 ) -> void {
     let bounds_ok = (check_flags & ir::check_bounds_proven()) != 0;
-    let align_ok = space != Space::Device and (check_flags & ir::check_align_proven()) != 0;
+    let align_ok = byte_granular or (!is_device(space) and (check_flags & ir::check_align_proven()) != 0);
     if bounds_ok and align_ok {
         return;
     }
@@ -645,6 +683,105 @@ fn (var self: Emitter) emit_packed_guard(
     self.end_line(var r);
     self.emit_fail_action(var r, "                ");
     self.line(var r, "            ", "}");
+    return;
+}
+
+fn byte_granular_pack(space: Space, elem_bytes: i64, pack_bytes: i64, check_flags: u8) -> bool {
+    if elem_bytes >= 4 or pack_bytes % 4 != 0 {
+        return false;
+    }
+    return is_device(space) or (check_flags & ir::check_align_proven()) == 0;
+}
+
+fn word_vector_spelling(words: i64) -> []u8 {
+    if words == 2 {
+        return "uint2";
+    }
+    return "uint4";
+}
+
+fn (var self: Emitter) packed_byte_pointer(var r: mem::Region, qualifier: []u8, space: Space, view: ir::Name, offset: ir::Name) -> void {
+    self.text(var r, "            { ");
+    self.text(var r, qualifier);
+    self.text(var r, space_spelling(space));
+    self.text(var r, " packed_uchar4 *kz_pp = (");
+    self.text(var r, qualifier);
+    self.text(var r, space_spelling(space));
+    self.text(var r, " packed_uchar4 *)(");
+    self.view_pointer(var r, view);
+    self.text(var r, " + ");
+    self.value(var r, offset);
+    self.text(var r, "); ");
+    return;
+}
+
+fn (var self: Emitter) emit_byte_packed_load(
+    var r: mem::Region,
+    space: Space,
+    view: ir::Name,
+    offset: ir::Name,
+    result: ir::Name,
+    element: Scalar,
+    pack_bytes: i64
+) -> void {
+    let words = pack_bytes / 4;
+    self.packed_byte_pointer(var r, "const ", space, view, offset);
+    self.value(var r, result);
+    self.text(var r, " = as_type<");
+    self.text(var r, spelling(element));
+    self.text(var r, ">(");
+    if words == 1 {
+        self.text(var r, "kz_pp[0]");
+    } else {
+        self.text(var r, word_vector_spelling(words));
+        self.text(var r, "(");
+        for 0..words |word| {
+            if word > 0 {
+                self.text(var r, ", ");
+            }
+            self.text(var r, "as_type<uint>(kz_pp[");
+            self.number(var r, word);
+            self.text(var r, "])");
+        }
+        self.text(var r, ")");
+    }
+    self.text(var r, "); }");
+    self.end_line(var r);
+    return;
+}
+
+fn (var self: Emitter) emit_byte_packed_store(
+    var r: mem::Region,
+    space: Space,
+    view: ir::Name,
+    offset: ir::Name,
+    value: ir::Name,
+    pack_bytes: i64
+) -> void {
+    let words = pack_bytes / 4;
+    self.packed_byte_pointer(var r, "", space, view, offset);
+    if words == 1 {
+        self.text(var r, "kz_pp[0] = as_type<uchar4>(");
+        self.value(var r, value);
+        self.text(var r, "); }");
+        self.end_line(var r);
+        return;
+    }
+    self.text(var r, word_vector_spelling(words));
+    self.text(var r, " kz_pw = as_type<");
+    self.text(var r, word_vector_spelling(words));
+    self.text(var r, ">(");
+    self.value(var r, value);
+    self.text(var r, ");");
+    for 0..words |word| {
+        self.text(var r, " kz_pp[");
+        self.number(var r, word);
+        self.text(var r, "] = as_type<uchar4>(kz_pw[");
+        self.number(var r, word);
+        self.text(var r, "]);");
+    }
+    self.text(var r, " }");
+    self.end_line(var r);
     return;
 }
 
@@ -721,7 +858,11 @@ fn (self: Emitter) use_count(name: ir::Name) -> i64 {
 
 fn (var self: Emitter) set_space(var r: mem::Region, name: ir::Name, space: Space) -> void {
     let key = self.key(name);
-    if self.spaces.contains(key) {
+    if self.spaces.at_mut(key) |var known| {
+        if known == Space::Device and space == Space::ReadDevice {
+            known = Space::ReadDevice;
+            self.space_widened = true;
+        }
         return;
     }
     let _ = self.spaces.put(var r, key, space);
@@ -803,6 +944,10 @@ fn (var self: Emitter) assign_param_spaces(
             space = space_of_letter(param_spaces[view_position]);
         } else {
             self.kernel_views.push(var r, ir::name_id(param.name));
+            let index = position - 1;
+            if index < 64 and (node.var_params >> cast<u64>(index)) & 1 == 0 {
+                space = Space::ReadDevice;
+            }
         }
         self.set_space(var r, param.name, space);
         view_position = view_position + 1;
@@ -812,8 +957,10 @@ fn (var self: Emitter) assign_param_spaces(
 
 fn (var self: Emitter) study_values(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> void {
     var round = 0;
-    while round < 3 {
+    self.space_widened = false;
+    while round < 3 or self.space_widened {
         round = round + 1;
+        self.space_widened = false;
         var block_index = 0;
         while node.blocks.get(block_index) |block| {
             let current_block = block_index;
@@ -1049,7 +1196,6 @@ fn (var self: Emitter) study_space(var r: mem::Region, module: ir::Module, node:
                 incoming_index = incoming_index + 1;
                 if self.space_of(incoming.value.name) |space| {
                     self.set_space(var r, result, space);
-                    return;
                 }
             }
         },
@@ -1115,7 +1261,7 @@ fn (var self: Emitter) emit_signature(
         }
         if shape.form == Form::View {
             let space = self.space_of(param.name) orelse Space::Device;
-            self.text(var r, space_spelling(space));
+            self.text(var r, pointee_spelling(space));
             self.text(var r, " ");
             self.text(var r, msl_spelling(shape.element));
             self.text(var r, " *");
@@ -1173,9 +1319,10 @@ fn (var self: Emitter) emit_fail_action(var r: mem::Region, indent: []u8) -> voi
 }
 
 fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: ir::FunctionNode) -> ?diagnostic::Diagnostic {
+    let body_at = self.out.len();
+    self.reads_failed = false;
+    self.reads_ids = false;
     if self.role == Role::Kernel {
-        self.line(var r, "    ", "bool kz_failed = false;");
-        self.line(var r, "    ", "KzIds kz_ids = { kz_thread, kz_group, kz_local, kz_local_xyz, kz_simdgroup, kz_lane };");
         var view_index = 0;
         while self.kernel_views.get(view_index) |id| {
             self.text(var r, "    long v");
@@ -1205,7 +1352,30 @@ fn (var self: Emitter) emit_body(var r: mem::Region, module: ir::Module, node: i
             return move failed;
         }
     }
+    if self.role == Role::Kernel {
+        self.declare_kernel_state(var r, body_at);
+    }
     return null;
+}
+
+fn (var self: Emitter) declare_kernel_state(var r: mem::Region, body_at: i64) -> void {
+    if !self.reads_failed and !self.reads_ids {
+        return;
+    }
+    var body = string::new(var r);
+    {
+        let emitted = self.out.as_bytes();
+        body.append_bytes(var r, emitted[body_at..mem::len(emitted)]);
+    }
+    let _ = self.out.truncate(body_at);
+    if self.reads_failed {
+        self.line(var r, "    ", "bool kz_failed = false;");
+    }
+    if self.reads_ids {
+        self.line(var r, "    ", "KzIds kz_ids = { kz_thread, kz_group, kz_local, kz_local_xyz, kz_simdgroup, kz_lane };");
+    }
+    self.out.append_string(var r, body);
+    return;
 }
 
 fn (var self: Emitter) emit_phi_entry(var r: mem::Region, module: ir::Module, node: ir::InstrNode) -> ?diagnostic::Diagnostic {
@@ -1290,7 +1460,7 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
                 return unsupported(var r, module, node.span, "a kernel cannot tell where a view of type `", result.type_name);
             }
             self.text(var r, "    ");
-            self.text(var r, space_spelling(space));
+            self.text(var r, pointee_spelling(space));
             self.text(var r, " ");
             self.text(var r, element);
             self.text(var r, " *");
@@ -1300,7 +1470,7 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
             self.text(var r, ";");
             if node.op == ir::Op::Phi {
                 self.text(var r, " ");
-                self.text(var r, space_spelling(space));
+                self.text(var r, pointee_spelling(space));
                 self.text(var r, " ");
                 self.text(var r, element);
                 self.text(var r, " *");
@@ -1317,7 +1487,7 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
             }
             if node.op == ir::Op::RefLoad and self.aliased_loads.contains(self.key(result.name)) {
                 self.text(var r, "    ");
-                self.text(var r, space_spelling(space));
+                self.text(var r, pointee_spelling(space));
                 self.text(var r, " ");
                 self.text(var r, element);
                 self.text(var r, " *");
@@ -1341,7 +1511,7 @@ fn (var self: Emitter) declare_value(var r: mem::Region, module: ir::Module, nod
                 return unsupported(var r, module, node.span, "a kernel joins values of type `", result.type_name);
             }
             self.text(var r, "    ");
-            self.text(var r, space_spelling(space));
+            self.text(var r, pointee_spelling(space));
             self.text(var r, " ");
             self.text(var r, element);
             self.text(var r, " *");
@@ -1402,13 +1572,13 @@ fn (var self: Emitter) emit_matrix_bounds_check_rect(var r: mem::Region, slice: 
     let max_safe_stride = 9223372036854775807 / (rows - 1);
     self.text(var r, "            if (");
     self.value(var r, offset);
-    self.text(var r, " < 0 || ");
+    self.text(var r, " < 0 || long(");
     self.value(var r, stride);
-    self.text(var r, " < ");
+    self.text(var r, ") < ");
     self.number(var r, cols);
-    self.text(var r, " || ");
+    self.text(var r, " || long(");
     self.value(var r, stride);
-    self.text(var r, " > ");
+    self.text(var r, ") > ");
     self.number(var r, max_safe_stride);
     self.text(var r, " || ");
     self.view_length(var r, slice);
@@ -1422,9 +1592,9 @@ fn (var self: Emitter) emit_matrix_bounds_check_rect(var r: mem::Region, slice: 
     self.number(var r, cols);
     self.text(var r, " || ");
     self.number(var r, rows - 1);
-    self.text(var r, " * ");
+    self.text(var r, " * long(");
     self.value(var r, stride);
-    self.text(var r, " > ");
+    self.text(var r, ") > ");
     self.view_length(var r, slice);
     self.text(var r, " - ");
     self.number(var r, cols);
@@ -1561,7 +1731,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                     self.text(var r, "); (void)");
                 }
                 self.value(var r, transpose.name);
-                self.text(var r, "; uint kz_r = kz_ids.lane_id >> 1u; uint kz_c = (kz_ids.lane_id & 1u) * 16u; for (uint kz_j = 0u; kz_j < 16u; ++kz_j) { ");
+                self.ids_text(var r, "; uint kz_r = kz_ids.lane_id >> 1u; uint kz_c = (kz_ids.lane_id & 1u) * 16u; for (uint kz_j = 0u; kz_j < 16u; ++kz_j) { ");
                 self.value(var r, result);
                 self.text(var r, ".v[kz_j] = kz_mp[kz_r * kz_ms + kz_c + kz_j]; } }");
                 self.end_line(var r);
@@ -1637,7 +1807,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 self.value(var r, result);
                 self.text(var r, " = ");
                 self.value(var r, acc.name);
-                self.text(var r, "; uint kz_r = kz_ids.lane_id >> 1u; uint kz_c0 = (kz_ids.lane_id & 1u) * 8u; for (uint kz_k = 0u; kz_k < 32u; ++kz_k) { int kz_av = int(simd_shuffle(");
+                self.ids_text(var r, "; uint kz_r = kz_ids.lane_id >> 1u; uint kz_c0 = (kz_ids.lane_id & 1u) * 8u; for (uint kz_k = 0u; kz_k < 32u; ++kz_k) { int kz_av = int(simd_shuffle(");
                 self.value(var r, left.name);
                 self.text(var r, ".v[kz_k & 15u], ushort((kz_r << 1u) | (kz_k >> 4u)))); for (uint kz_j = 0u; kz_j < 8u; ++kz_j) { int kz_bv = int(simd_shuffle(");
                 self.value(var r, right.name);
@@ -1697,7 +1867,7 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
                 self.value(var r, offset.name);
                 self.text(var r, "; ulong kz_ds = ulong(");
                 self.value(var r, stride.name);
-                self.text(var r, "); uint kz_r = kz_ids.lane_id >> 1u; uint kz_c = (kz_ids.lane_id & 1u) * 8u; for (uint kz_j = 0u; kz_j < 8u; ++kz_j) { kz_dp[kz_r * kz_ds + kz_c + kz_j] = ");
+                self.ids_text(var r, "); uint kz_r = kz_ids.lane_id >> 1u; uint kz_c = (kz_ids.lane_id & 1u) * 8u; for (uint kz_j = 0u; kz_j < 8u; ++kz_j) { kz_dp[kz_r * kz_ds + kz_c + kz_j] = ");
                 self.value(var r, acc.name);
                 self.text(var r, ".v[kz_j]; } }");
                 self.end_line(var r);
@@ -1763,7 +1933,12 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let pack_bytes = scalar_bytes(dst_shape.element);
             let elem_count = pack_bytes / elem_bytes;
             let space = self.space_of(src.name) orelse Space::Device;
-            self.emit_packed_guard(var r, space, src.name, offset.name, elem_count, pack_bytes, node.check_flags);
+            let byte_granular = byte_granular_pack(space, elem_bytes, pack_bytes, node.check_flags);
+            self.emit_packed_guard(var r, space, src.name, offset.name, elem_count, pack_bytes, node.check_flags, byte_granular);
+            if byte_granular {
+                self.emit_byte_packed_load(var r, space, src.name, offset.name, result, dst_shape.element, pack_bytes);
+                return null;
+            }
             self.text(var r, "            ");
             self.value(var r, result);
             self.text(var r, " = *(const ");
@@ -1790,7 +1965,12 @@ fn (var self: Emitter) emit_instr(var r: mem::Region, module: ir::Module, node: 
             let pack_bytes = scalar_bytes(val_shape.element);
             let elem_count = pack_bytes / elem_bytes;
             let space = self.space_of(dst.name) orelse Space::Device;
-            self.emit_packed_guard(var r, space, dst.name, offset.name, elem_count, pack_bytes, node.check_flags);
+            let byte_granular = byte_granular_pack(space, elem_bytes, pack_bytes, node.check_flags);
+            self.emit_packed_guard(var r, space, dst.name, offset.name, elem_count, pack_bytes, node.check_flags, byte_granular);
+            if byte_granular {
+                self.emit_byte_packed_store(var r, space, dst.name, offset.name, val.name, pack_bytes);
+                return null;
+            }
             self.text(var r, "            *(");
             self.text(var r, space_spelling(space));
             self.text(var r, " ");
@@ -2059,7 +2239,8 @@ fn (var self: Emitter) emit_call(var r: mem::Region, module: ir::Module, node: i
             }
             self.text(var r, ", ");
         }
-        self.text(var r, "kz_failed, kz_ids);");
+        self.reads_failed = true;
+        self.ids_text(var r, "kz_failed, kz_ids);");
         self.end_line(var r);
         self.line(var r, "            ", "if (kz_failed) {");
         self.emit_fail_action(var r, "                ");
@@ -2094,29 +2275,29 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
             let cast_prefix = if module.names.is(node.result.type_name, "i32") { "int(" } else { "long(" };
             self.text(var r, cast_prefix);
             if module.names.is(node.immediate, "thread") or module.names.is(node.immediate, "thread_x") {
-                self.text(var r, "kz_ids.thread_id.x)");
+                self.ids_text(var r, "kz_ids.thread_id.x)");
             } else if module.names.is(node.immediate, "thread_y") {
-                self.text(var r, "kz_ids.thread_id.y)");
+                self.ids_text(var r, "kz_ids.thread_id.y)");
             } else if module.names.is(node.immediate, "thread_z") {
-                self.text(var r, "kz_ids.thread_id.z)");
+                self.ids_text(var r, "kz_ids.thread_id.z)");
             } else if module.names.is(node.immediate, "group") or module.names.is(node.immediate, "group_x") {
-                self.text(var r, "kz_ids.group_id.x)");
+                self.ids_text(var r, "kz_ids.group_id.x)");
             } else if module.names.is(node.immediate, "group_y") {
-                self.text(var r, "kz_ids.group_id.y)");
+                self.ids_text(var r, "kz_ids.group_id.y)");
             } else if module.names.is(node.immediate, "group_z") {
-                self.text(var r, "kz_ids.group_id.z)");
+                self.ids_text(var r, "kz_ids.group_id.z)");
             } else if module.names.is(node.immediate, "local") {
-                self.text(var r, "kz_ids.local_id)");
+                self.ids_text(var r, "kz_ids.local_id)");
             } else if module.names.is(node.immediate, "local_x") {
-                self.text(var r, "kz_ids.local_xyz.x)");
+                self.ids_text(var r, "kz_ids.local_xyz.x)");
             } else if module.names.is(node.immediate, "local_y") {
-                self.text(var r, "kz_ids.local_xyz.y)");
+                self.ids_text(var r, "kz_ids.local_xyz.y)");
             } else if module.names.is(node.immediate, "local_z") {
-                self.text(var r, "kz_ids.local_xyz.z)");
+                self.ids_text(var r, "kz_ids.local_xyz.z)");
             } else if module.names.is(node.immediate, "simdgroup") {
-                self.text(var r, "kz_ids.simdgroup_id)");
+                self.ids_text(var r, "kz_ids.simdgroup_id)");
             } else {
-                self.text(var r, "kz_ids.lane_id)");
+                self.ids_text(var r, "kz_ids.lane_id)");
             }
         },
         GpuShuffleXor => {
@@ -2217,7 +2398,13 @@ fn (var self: Emitter) emit_expression(var r: mem::Region, module: ir::Module, n
             if module.names.is(node.immediate, "dp4a_i8") or
                 module.names.is(node.immediate, "dp4a_u8") or
                 module.names.is(node.immediate, "dp4a_su8") {
-                self.uses_dp4a = true;
+                if module.names.is(node.immediate, "dp4a_i8") {
+                    self.uses_dp4a_i8 = true;
+                } else if module.names.is(node.immediate, "dp4a_u8") {
+                    self.uses_dp4a_u8 = true;
+                } else {
+                    self.uses_dp4a_su8 = true;
+                }
                 self.text(var r, "kz_");
                 let dp_name = ir::name_text(module.names, node.immediate);
                 self.out.append_string(var r, dp_name);
