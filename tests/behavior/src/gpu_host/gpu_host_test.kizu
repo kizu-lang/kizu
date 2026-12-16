@@ -47,6 +47,10 @@ fn build_module_with(var r: mem::Region, source: []u8, name: []u8, target: []u8,
 }
 
 fn build_module_arch(var r: mem::Region, source: []u8, name: []u8, target: []u8, opt: bool, arch: []u8) -> string::String {
+    return build_module_opts(var r, source, name, target, opt, arch, false);
+}
+
+fn build_module_opts(var r: mem::Region, source: []u8, name: []u8, target: []u8, opt: bool, arch: []u8, unchecked: bool) -> string::String {
     let stdio = io::blocking();
     let kizu = process::env("KIZU") orelse "";
     let tmp = process::env("TMPDIR") orelse "";
@@ -56,6 +60,9 @@ fn build_module_arch(var r: mem::Region, source: []u8, name: []u8, target: []u8,
     output.append_bytes(var r, name);
     if opt {
         output.append_bytes(var r, "_opt");
+    }
+    if unchecked {
+        output.append_bytes(var r, "_unchecked");
     }
     if mem::len(arch) > 0 {
         output.append_bytes(var r, "_");
@@ -70,6 +77,9 @@ fn build_module_arch(var r: mem::Region, source: []u8, name: []u8, target: []u8,
     push_arg(var r, var argv, target);
     if opt {
         push_arg(var r, var argv, "--opt");
+    }
+    if unchecked {
+        push_arg(var r, var argv, "--gpu-unchecked");
     }
     if mem::len(arch) > 0 {
         push_arg(var r, var argv, "--gpu-arch");
@@ -1860,6 +1870,144 @@ test "gpu Metal loads and stores u8 and u16 packed words at unaligned offsets an
     let allocator = mem::page_allocator();
     region r(mem::page_backing()) {
         if run_unaligned_packed(stdio, allocator, var r) {} else |failed| {
+            testing::expect(failed == gpu::Error::NoDevice);
+        }
+    }
+}
+
+fn contains_bytes(haystack: []u8, needle: []u8) -> bool {
+    let hlen = mem::len(haystack);
+    let nlen = mem::len(needle);
+    if nlen == 0 {
+        return true;
+    }
+    if nlen > hlen {
+        return false;
+    }
+    var at: i64 = 0;
+    while at <= hlen - nlen {
+        if mem::equal_bytes(haystack[at..at + nlen], needle) {
+            return true;
+        }
+        at = at + 1;
+    }
+    return false;
+}
+
+fn run_metal_unchecked(stdio: Io, allocator: Allocator, var r: mem::Region) -> gpu::Error!void {
+    var device = try gpu::open_backend(stdio, allocator, gpu::Backend::Metal);
+    defer device.deinit(allocator);
+    let output_path = build_module_opts(var r, "tests/behavior/fixtures/gpu/kernels.kizu", "kernels", "metal", true, "", true);
+    var module = string::new(var r);
+    if fs::read_file(stdio, var r, output_path.as_bytes(), mem::Limit::Bytes(1048576)) |kernels| {
+        module = move kernels;
+    } else |_| {
+        testing::fail("the compiled unchecked metal kernels could not be read");
+        return;
+    }
+    let bytes = module.as_bytes();
+    testing::expect(!contains_bytes(bytes, "atomic_store_explicit(kz_status"));
+    testing::expect(!contains_bytes(bytes, "kz_failed"));
+    comptime if std::target::is_darwin() {
+        var air_path = string::from_bytes(var r, output_path.as_bytes());
+        air_path.append_bytes(var r, ".air");
+        var metal_argv = array::new<string::String>(var r);
+        push_arg(var r, var metal_argv, "xcrun");
+        push_arg(var r, var metal_argv, "-sdk");
+        push_arg(var r, var metal_argv, "macosx");
+        push_arg(var r, var metal_argv, "metal");
+        push_arg(var r, var metal_argv, "-std=metal3.1");
+        push_arg(var r, var metal_argv, "-Werror");
+        push_arg(var r, var metal_argv, "-c");
+        push_arg(var r, var metal_argv, "-x");
+        push_arg(var r, var metal_argv, "metal");
+        push_arg(var r, var metal_argv, output_path.as_bytes());
+        push_arg(var r, var metal_argv, "-o");
+        push_arg(var r, var metal_argv, air_path.as_bytes());
+        if process::run(stdio, var r, metal_argv) |result| {
+            testing::expect_equal<i64>(0, result.status);
+        } else |_| {
+            testing::fail("xcrun metal -std=metal3.1 -Werror did not run");
+        }
+    }
+    var library = try device.create_library(stdio, var r, bytes);
+    defer library.close(var device);
+    var add_scaled = try device.create_pipeline(stdio, var r, library, "add_scaled");
+    defer add_scaled.close(var device);
+    var block_sums = try device.create_pipeline(stdio, var r, library, "block_sums");
+    defer block_sums.close(var device);
+    var load_words = try device.create_pipeline(stdio, var r, library, "load_words");
+    defer load_words.close(var device);
+
+    var total = [64]f32{};
+    var part = [64]f32{};
+    for 0..64 |at| {
+        total[at] = cast<f32>(at);
+        part[at] = cast<f32>(at + 1);
+    }
+    var d_total = try device.create_buffer<f32>(stdio, 64);
+    defer d_total.close(var device);
+    try device.write_buffer<f32>(stdio, var d_total, 0, total.as_slice());
+    var d_part = try device.create_buffer<f32>(stdio, 64);
+    defer d_part.close(var device);
+    try device.write_buffer<f32>(stdio, var d_part, 0, part.as_slice());
+    var d_sums = try device.create_buffer<f32>(stdio, 1);
+    defer d_sums.close(var device);
+
+    var raw_bytes = [16]u8{};
+    for 0..16 |at| {
+        raw_bytes[at] = cast<u8>(at * 13 + 7);
+    }
+    var d_raw = try device.create_buffer<u8>(stdio, 16);
+    defer d_raw.close(var device);
+    try device.write_buffer<u8>(stdio, var d_raw, 0, raw_bytes.as_bytes());
+    var d_words = try device.create_buffer<u32>(stdio, 4);
+    defer d_words.close(var device);
+
+    {
+        var enc = try device.begin_commands(stdio);
+        errdefer enc.cancel(var device);
+        try enc.bind_pipeline(add_scaled);
+        try enc.arg_view_mut<f32>(var d_total);
+        try enc.arg_view<f32>(d_part);
+        try enc.arg_val<f32>(2.5);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.bind_pipeline(block_sums);
+        try enc.arg_view<f32>(d_total);
+        try enc.arg_view_mut<f32>(var d_sums);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.bind_pipeline(load_words);
+        try enc.arg_view<u8>(d_raw);
+        try enc.arg_view_mut<u32>(var d_words);
+        try enc.dispatch(gpu::grid_1d(1));
+        try enc.submit_and_wait(var device, stdio);
+    }
+
+    var out_total = [64]f32{};
+    try device.read_buffer<f32>(stdio, d_total, 0, var out_total.as_mut_slice());
+    var expected_sum: f32 = 0.0;
+    for 0..64 |at| {
+        let want = cast<f32>(at) + cast<f32>(at + 1) * 2.5;
+        testing::expect_equal<f32>(want, out_total[at]);
+        expected_sum = expected_sum + want;
+    }
+    var out_sums = [1]f32{};
+    try device.read_buffer<f32>(stdio, d_sums, 0, var out_sums.as_mut_slice());
+    testing::expect_equal<f32>(expected_sum, out_sums[0]);
+
+    var out_words = [4]u32{};
+    try device.read_buffer<u32>(stdio, d_words, 0, var out_words.as_mut_slice());
+    for 0..4 |at| {
+        testing::expect_equal<u32>(le_word(raw_bytes.as_bytes(), at * 4), out_words[at]);
+    }
+    return;
+}
+
+test "gpu Metal --gpu-unchecked compiles cleanly with metal -Werror and executes accurately" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        if run_metal_unchecked(stdio, allocator, var r) {} else |failed| {
             testing::expect(failed == gpu::Error::NoDevice);
         }
     }
