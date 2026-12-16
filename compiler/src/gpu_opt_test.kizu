@@ -1185,6 +1185,153 @@ test "gpu ptx ldmatrix loads shared fragments for mma, drops proven checks, and 
     }
 }
 
+test "gpu ptx unpacks e2m1 and e4m3 codes to f16x2 and ldmatrix x2 loads two shared fragments" {
+    region r(mem::page_backing()) {
+        let unpack_source =
+            \\import std::gpu;
+            \\
+            \\export "gpu" fn unpack_codes(codes: []u32, var out: []u32) -> void {
+            \\    let t = gpu::thread_index();
+            \\    let a = gpu::unpack_e2m1x8_f16x2(codes[t]);
+            \\    let b = gpu::unpack_e2m1x8_f16x2(codes[t] >> 1);
+            \\    out[t] = a[0] ^ a[3] ^ b[1] ^ gpu::unpack_e4m3x2_f16x2(codes[t]) ^ gpu::unpack_e4m3x2_f16x2(codes[t] >> 16);
+            \\    return;
+            \\}
+            \\
+        ;
+        let fp8_source =
+            \\import std::gpu;
+            \\
+            \\export "gpu" fn unpack_e4m3(codes: []u32, var out: []u32) -> void {
+            \\    let t = gpu::thread_index();
+            \\    out[t] = gpu::unpack_e4m3x2_f16x2(codes[t]);
+            \\    return;
+            \\}
+            \\
+        ;
+        let fp4_source =
+            \\import std::gpu;
+            \\
+            \\export "gpu" fn unpack_e2m1(codes: []u32, var out: []u32) -> void {
+            \\    let t = gpu::thread_index();
+            \\    out[t] = gpu::unpack_e2m1x8_f16x2(codes[t])[2];
+            \\    return;
+            \\}
+            \\
+        ;
+        let tile_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tile_load_x2(src: []u8, var out: []u64) -> void {
+            \\    var sh = gpu::group_array<[512]u8>();
+            \\    let off = gpu::local_index() * 16;
+            \\    gpu::store_u32x4_u8(var sh.as_mut_bytes(), off, gpu::load_u32x4_u8(src, off));
+            \\    gpu::barrier();
+            \\    out[gpu::local_index()] = gpu::ldmatrix_m8n8_x2_b16(sh.as_bytes(), off);
+            \\    return;
+            \\}
+            \\
+        ;
+        let unproven_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn tile_load_x2_unproven(var out: []u64, shift: i64) -> void {
+            \\    var sh = gpu::group_array<[512]u8>();
+            \\    let off = gpu::local_index() * 16;
+            \\    out[gpu::local_index()] = gpu::ldmatrix_m8n8_x2_b16(sh.as_bytes(), off + shift);
+            \\    return;
+            \\}
+            \\
+        ;
+        let global_source =
+            \\import std::gpu;
+            \\
+            \\@workgroup_size(32, 1, 1)
+            \\export "gpu" fn global_load_x2(src: []u8, var out: []u64) -> void {
+            \\    out[gpu::local_index()] = gpu::ldmatrix_m8n8_x2_b16(src, gpu::local_index() * 16);
+            \\    return;
+            \\}
+            \\
+        ;
+        let unpack_mod = try compile_gpu_ir(io::blocking(), var r, unpack_source, stdtarget::Target::GpuPtx);
+        var unpack120 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unpack_mod, var unpack120, false, "sm_120") |_| {
+            testing::fail("ptx emit failed for unpack_codes on sm_120");
+        }
+        let unpack_bytes = unpack120.as_bytes();
+        testing::expect(gpu_opt_contains_bytes(unpack_bytes, ".version 8.7"));
+        testing::expect_equal<i64>(8, gpu_opt_count_bytes(unpack_bytes, "cvt.rn.f16x2.e2m1x2 "));
+        testing::expect_equal<i64>(2, gpu_opt_count_bytes(unpack_bytes, "cvt.rn.f16x2.e4m3x2 "));
+
+        let fp8_mod = try compile_gpu_ir(io::blocking(), var r, fp8_source, stdtarget::Target::GpuPtx);
+        var fp8_89 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, fp8_mod, var fp8_89, false, "sm_89") |_| {
+            testing::fail("ptx emit failed for unpack_e4m3 on sm_89");
+        }
+        testing::expect(gpu_opt_contains_bytes(fp8_89.as_bytes(), ".version 8.4"));
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(fp8_89.as_bytes(), "cvt.rn.f16x2.e4m3x2 "));
+
+        let tile_mod = try compile_gpu_ir(io::blocking(), var r, tile_source, stdtarget::Target::GpuPtx);
+        var tile75 = string::new(var r);
+        if ptx::emit_in_region_opt(var r, tile_mod, var tile75, false, "sm_75") |_| {
+            testing::fail("ptx emit failed for tile_load_x2 on sm_75");
+        }
+        let tile_bytes = tile75.as_bytes();
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(tile_bytes, "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(tile_bytes, "ldmatrix.sync.aligned.m8n8.x4"));
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(tile_bytes, "vote.sync.any.pred"));
+
+        let unproven_mod = try compile_gpu_ir(io::blocking(), var r, unproven_source, stdtarget::Target::GpuPtx);
+        var unproven = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var unproven, false, "sm_80") |_| {
+            testing::fail("ptx emit failed for tile_load_x2_unproven");
+        }
+        testing::expect_equal<i64>(1, gpu_opt_count_bytes(unproven.as_bytes(), "vote.sync.any.pred"));
+        testing::expect(gpu_opt_contains_bytes(unproven.as_bytes(), ", 15;"));
+        var unchecked = string::new(var r);
+        if ptx::emit_in_region_opt(var r, unproven_mod, var unchecked, true, "sm_80") |_| {
+            testing::fail("ptx emit failed for unchecked tile_load_x2_unproven");
+        }
+        testing::expect_equal<i64>(0, gpu_opt_count_bytes(unchecked.as_bytes(), "vote.sync.any.pred"));
+
+        var global_message = string::new(var r);
+        testing::expect(try ptx_failure(var r, global_source, "sm_80", var global_message));
+        testing::expect(gpu_opt_contains_bytes(global_message.as_bytes(), "ldmatrix source must be shared memory"));
+
+        var fp8_msg = string::new(var r);
+        testing::expect(try ptx_failure(var r, fp8_source, "sm_80", var fp8_msg));
+        testing::expect(gpu_opt_contains_bytes(fp8_msg.as_bytes(), "`unpack_e4m3x2_f16x2` needs --gpu-arch sm_89 or newer"));
+        var fp4_msg = string::new(var r);
+        testing::expect(try ptx_failure(var r, fp4_source, "sm_90", var fp4_msg));
+        testing::expect(gpu_opt_contains_bytes(fp4_msg.as_bytes(), "`unpack_e2m1x8_f16x2` needs --gpu-arch sm_120 or newer"));
+
+        try expect_metal_spirv_reject(var r, fp8_source);
+        try expect_metal_spirv_reject(var r, fp4_source);
+        try expect_metal_spirv_reject(var r, tile_source);
+        try expect_metal_spirv_reject(var r, global_source);
+    }
+}
+
+fn expect_metal_spirv_reject(var r: mem::Region, source: []u8) -> CliError!void {
+    let msl_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuMetal);
+    var msl_out = string::new(var r);
+    var msl_rejected = false;
+    if msl::emit_in_region(var r, msl_mod, var msl_out) |_| {
+        msl_rejected = true;
+    }
+    testing::expect(msl_rejected);
+    let spv_mod = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuSpirv);
+    var spv_out = string::new(var r);
+    var spv_rejected = false;
+    if spirv::emit_in_region(var r, spv_mod, var spv_out) |_| {
+        spv_rejected = true;
+    }
+    testing::expect(spv_rejected);
+    return;
+}
+
 fn ptx_failure(var r: mem::Region, source: []u8, arch: []u8, var message: string::String) -> CliError!bool {
     let module = try compile_gpu_ir(io::blocking(), var r, source, stdtarget::Target::GpuPtx);
     var out = string::new(var r);

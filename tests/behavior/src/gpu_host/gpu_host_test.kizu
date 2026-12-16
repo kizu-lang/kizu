@@ -1522,6 +1522,168 @@ test "gpu CUDA ldmatrix fragments from 64 KiB shared memory feed mma to the CPU 
     }
 }
 
+fn e4m3_half(code: i64) -> i64 {
+    let sign = (code >> 7) << 15;
+    let exponent = (code >> 3) & 15;
+    let mantissa = code & 7;
+    if exponent != 0 {
+        return sign | ((exponent + 8) << 10) | (mantissa << 7);
+    }
+    if mantissa == 0 {
+        return sign;
+    }
+    var top: i64 = 2;
+    while (mantissa >> top) == 0 {
+        top = top - 1;
+    }
+    return sign | ((top + 6) << 10) | ((mantissa - (1 << top)) << (10 - top));
+}
+
+fn e2m1_half(code: i64) -> i64 {
+    let sign = (code >> 3) << 15;
+    let exponent = (code >> 1) & 3;
+    let mantissa = code & 1;
+    if exponent == 0 {
+        return sign | (mantissa * 0x3800);
+    }
+    return sign | ((exponent + 14) << 10) | (mantissa << 9);
+}
+
+fn expect_e4m3_half(code: i64, bits: u32) -> void {
+    if (code & 127) == 127 {
+        testing::expect((bits & 0x7c00) == 0x7c00 and (bits & 0x3ff) != 0);
+        return;
+    }
+    testing::expect(cast<i64>(bits) == e4m3_half(code));
+    return;
+}
+
+fn ldmatrix_x2_word(row: i64, lane: i64) -> u32 {
+    let col = lane % 4 * 2;
+    return cast<u32>(row * 8 + col) | (cast<u32>(row * 8 + col + 1) << 16);
+}
+
+fn run_fp8_unpack_ldmatrix_x2(stdio: Io, allocator: Allocator, var r: mem::Region) -> gpu::Error!void {
+    var device = try gpu::open_backend(stdio, allocator, gpu::Backend::Cuda);
+    defer device.deinit(allocator);
+    let module = compile_fixture_arch(var r, "fp8_unpack_ldmatrix_x2", "ptx", "sm_89");
+    var library = try device.create_library(stdio, var r, module.as_bytes());
+    defer library.close(var device);
+    var unpack = try device.create_pipeline(stdio, var r, library, "unpack_e4m3_pairs");
+    defer unpack.close(var device);
+    var load = try device.create_pipeline(stdio, var r, library, "ldmatrix_x2_rows");
+    defer load.close(var device);
+    var codes = [64]u32{};
+    for 0..64 |t| {
+        codes[t] = packed_bytes([4]i64{ t * 4, t * 4 + 1, t * 4 + 2, t * 4 + 3 });
+    }
+    var tile = [512]u8{};
+    for 0..256 |element| {
+        tile[element * 2] = cast<u8>(element & 255);
+        tile[element * 2 + 1] = cast<u8>(element >> 8);
+    }
+    var d_codes = try device.create_buffer<u32>(stdio, 64);
+    defer d_codes.close(var device);
+    var d_halves = try device.create_buffer<u32>(stdio, 128);
+    defer d_halves.close(var device);
+    var d_tile = try device.create_buffer<u8>(stdio, 512);
+    defer d_tile.close(var device);
+    var d_frag = try device.create_buffer<u64>(stdio, 64);
+    defer d_frag.close(var device);
+    try device.write_buffer<u32>(stdio, var d_codes, 0, codes.as_slice());
+    try device.write_buffer<u8>(stdio, var d_tile, 0, tile.as_bytes());
+    var enc = try device.begin_commands(stdio);
+    errdefer enc.cancel(var device);
+    try enc.bind_pipeline(unpack);
+    try enc.arg_view<u32>(d_codes);
+    try enc.arg_view_mut<u32>(var d_halves);
+    try enc.dispatch(gpu::grid_1d(2));
+    try enc.bind_pipeline(load);
+    try enc.arg_view<u8>(d_tile);
+    try enc.arg_view_mut<u64>(var d_frag);
+    try enc.dispatch(gpu::grid_1d(1));
+    try enc.submit_and_wait(var device, stdio);
+    var halves = [128]u32{};
+    try device.read_buffer<u32>(stdio, d_halves, 0, var halves.as_mut_slice());
+    for 0..128 |pair| {
+        expect_e4m3_half(pair * 2, halves[pair] & 0xffff);
+        expect_e4m3_half(pair * 2 + 1, halves[pair] >> 16);
+    }
+    var frag = [64]u64{};
+    try device.read_buffer<u64>(stdio, d_frag, 0, var frag.as_mut_slice());
+    for 0..32 |lane| {
+        let group = lane / 4;
+        let direct = frag[lane];
+        testing::expect(cast<u32>(direct & 0xffffffff) == ldmatrix_x2_word(group, lane));
+        testing::expect(cast<u32>(direct >> 32) == ldmatrix_x2_word(group + 8, lane));
+        let shifted = frag[32 + lane];
+        testing::expect(cast<u32>(shifted & 0xffffffff) == ldmatrix_x2_word(group + 3, lane));
+        testing::expect(cast<u32>(shifted >> 32) == ldmatrix_x2_word(group + 11, lane));
+    }
+    return;
+}
+
+fn run_fp4_unpack(stdio: Io, allocator: Allocator, var r: mem::Region) -> gpu::Error!void {
+    var device = try gpu::open_backend(stdio, allocator, gpu::Backend::Cuda);
+    defer device.deinit(allocator);
+    let module = compile_fixture_arch(var r, "fp4_unpack", "ptx", "sm_120");
+    var library = try device.create_library(stdio, var r, module.as_bytes());
+    defer library.close(var device);
+    var unpack = try device.create_pipeline(stdio, var r, library, "unpack_e2m1_words");
+    defer unpack.close(var device);
+    var codes = [32]u32{};
+    for 0..32 |t| {
+        var word: u32 = 0;
+        for 0..8 |nibble| {
+            word = word | (cast<u32>((t + nibble * 3) & 15) << cast<u32>(nibble * 4));
+        }
+        codes[t] = word;
+    }
+    var d_codes = try device.create_buffer<u32>(stdio, 32);
+    defer d_codes.close(var device);
+    var d_halves = try device.create_buffer<u32>(stdio, 128);
+    defer d_halves.close(var device);
+    try device.write_buffer<u32>(stdio, var d_codes, 0, codes.as_slice());
+    var enc = try device.begin_commands(stdio);
+    errdefer enc.cancel(var device);
+    try enc.bind_pipeline(unpack);
+    try enc.arg_view<u32>(d_codes);
+    try enc.arg_view_mut<u32>(var d_halves);
+    try enc.dispatch(gpu::grid_1d(1));
+    try enc.submit_and_wait(var device, stdio);
+    var halves = [128]u32{};
+    try device.read_buffer<u32>(stdio, d_halves, 0, var halves.as_mut_slice());
+    for 0..32 |t| {
+        for 0..4 |pair| {
+            let lo = (t + pair * 6) & 15;
+            let hi = (t + pair * 6 + 3) & 15;
+            let expected = e2m1_half(lo) | (e2m1_half(hi) << 16);
+            testing::expect(cast<i64>(halves[t * 4 + pair]) == expected);
+        }
+    }
+    return;
+}
+
+test "gpu CUDA unpacks e4m3 pairs to f16x2 and loads two ldmatrix fragments per lane" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        if run_fp8_unpack_ldmatrix_x2(stdio, allocator, var r) {} else |failed| {
+            testing::expect(failed == gpu::Error::NoDevice or failed == gpu::Error::MissingFeature);
+        }
+    }
+}
+
+test "gpu CUDA unpacks eight e2m1 values to four f16x2 words" {
+    let stdio = io::blocking();
+    let allocator = mem::page_allocator();
+    region r(mem::page_backing()) {
+        if run_fp4_unpack(stdio, allocator, var r) {} else |failed| {
+            testing::expect(failed == gpu::Error::NoDevice or failed == gpu::Error::MissingFeature);
+        }
+    }
+}
+
 test "gpu::open_backend opens only a backend this host has" {
     let stdio = io::blocking();
     let allocator = mem::page_allocator();
