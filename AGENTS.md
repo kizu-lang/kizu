@@ -112,4 +112,6 @@ PR には目的、主要変更、検証結果、対応 Issue を短く書いて�
 ## Release
 
 release はユーザー指示があったときだけ、main で `just release <version>`(例: `v0.1.2`)を実行します。
-version の source は git tag のみで、tag push を受けて CI が binary を build し Release に添付します。
+version の source は git tag のみで、tag push を受けて CI が Linux と Windows の binary を build し Release に添付します。
+`darwin-arm64` は GitHub の macOS runner を使わず、Release ができたあと Apple Silicon の Mac で
+`scripts/release-darwin.sh <version> --upload` を実行して添付します(`--upload` なしは build と smoke だけ)。
