@@ -503,6 +503,16 @@ pub struct Loader {
 }
 
 pub fn new_loader(io: Io, var r: mem::Region, lib_dir: []u8) -> Loader {
+    let inputs = buildplan::new_log(io, var r, false);
+    return loader_with_log(io, var r, lib_dir, move inputs);
+}
+
+pub fn new_memory_loader(io: Io, var r: mem::Region) -> Loader {
+    let inputs = buildplan::new_disabled_log(var r);
+    return loader_with_log(io, var r, "", move inputs);
+}
+
+fn loader_with_log(io: Io, var r: mem::Region, lib_dir: []u8, move inputs: buildplan::InputLog) -> Loader {
     return Loader {
         io: io,
         lib_dir: string::from_bytes(var r, lib_dir),
@@ -539,7 +549,7 @@ pub fn new_loader(io: Io, var r: mem::Region, lib_dir: []u8) -> Loader {
         parse_diagnostics: array::new<diagnostic::Diagnostic>(var r),
         embedded_inputs: false,
         std_signatures_only: false,
-        inputs: buildplan::new_log(io, var r, false)
+        inputs: move inputs
     };
 }
 
@@ -656,6 +666,24 @@ pub fn (var self: Loader) load_source_cached(
     self.override_source(var r, file, text);
     let graph = single_source_graph(var r, file);
     return self.load_program_with_cache(var r, var tree, graph, false, cache);
+}
+
+pub fn (var self: Loader) load_memory_source_cached(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    file: []u8,
+    text: []u8,
+    cache: StdCache
+) -> Error!LoadResult {
+    self.override_source(var r, file, text);
+    let graph = single_source_graph(var r, file);
+    if self.load_memory_package(var r, var tree, graph, false) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if self.load_memory_std_cached(var r, var tree, cache) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    return self.finish_program(var r, var tree);
 }
 
 pub fn (var self: Loader) override_source(var r: mem::Region, file: []u8, text: []u8) -> void {
@@ -787,52 +815,112 @@ fn (var self: Loader) load_package(
         if files.len() == 0 {
             continue;
         }
-        let path = copy_string(var r, module.path);
-        let group_entry = ModuleGroup {
-            path: move path,
-            pkg: copy_string(var r, graph.package_name),
-            files: array::new<arena::Handle<ModuleFile>>(var r),
-            imports: map::new<[]u8, string::String>(var r),
-            has_consts: false,
-            module_path_text: null
-        };
-        let group = self.groups.add(var r, move group_entry);
-        var file_index = 0;
+        let group = self.add_module_group(var r, graph, module);
         let skip_bodies = std and self.std_signatures_only and !tree.locate_names;
+        let root = graph.root.as_bytes();
+        var file_index = 0;
         while files.at(file_index) |file| {
             file_index = file_index + 1;
             let file_bytes = file.as_bytes();
-            let root = graph.root.as_bytes();
-            let outcome_1 = try self.parse_module_file(var r, var tree, file_bytes, root, skip_bodies);
-            match outcome_1 {
-                Program(program) => {
-                    let file_copy = string::from_bytes(var r, file_bytes);
-                    let file_entry = ModuleFile {
-                        group: group,
-                        file: move file_copy,
-                        source: self.last_source,
-                        program: move program,
-                        imports: map::new<[]u8, string::String>(var r),
-                        namespaces: map::new<[]u8, string::String>(var r),
-                        used: map::new<[]u8, bool>(var r)
-                    };
-                    let handle = self.files.add(var r, move file_entry);
-                    if self.groups.at_mut(group) |entry| {
-                        entry.files.push(var r, handle);
-                    }
-                },
-                Error(failed) => return move failed,
+            let outcome = try self.parse_module_file(var r, var tree, file_bytes, root, skip_bodies);
+            if self.add_module_file(var r, group, file_bytes, move outcome) |failed| {
+                return move failed;
             }
         }
-        let module_path = module.path.as_bytes();
-        if self.group_by_path.put(var r, module_path, group) |_| {}
-        if std {
-            self.std_order.push(var r, group);
-        } else {
-            self.order.push(var r, group);
-        }
+        self.order_module_group(var r, module, group, std);
     }
     return null;
+}
+
+fn (var self: Loader) load_memory_package(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    graph: Graph,
+    std: bool
+) -> ?diagnostic::Diagnostic {
+    var index = 0;
+    while graph.modules.at(index) |module| {
+        index = index + 1;
+        let files = module.source_files(var r, false);
+        if files.len() == 0 {
+            continue;
+        }
+        let group = self.add_module_group(var r, graph, module);
+        let skip_bodies = std and self.std_signatures_only and !tree.locate_names;
+        let root = graph.root.as_bytes();
+        var file_index = 0;
+        while files.at(file_index) |file| {
+            file_index = file_index + 1;
+            let file_bytes = file.as_bytes();
+            let outcome = self.parse_memory_module_file(var r, var tree, file_bytes, root, skip_bodies);
+            if self.add_module_file(var r, group, file_bytes, move outcome) |failed| {
+                return move failed;
+            }
+        }
+        self.order_module_group(var r, module, group, std);
+    }
+    return null;
+}
+
+fn (var self: Loader) add_module_group(
+    var r: mem::Region,
+    graph: Graph,
+    module: Module
+) -> arena::Handle<ModuleGroup> {
+    let path = copy_string(var r, module.path);
+    let group_entry = ModuleGroup {
+        path: move path,
+        pkg: copy_string(var r, graph.package_name),
+        files: array::new<arena::Handle<ModuleFile>>(var r),
+        imports: map::new<[]u8, string::String>(var r),
+        has_consts: false,
+        module_path_text: null
+    };
+    return self.groups.add(var r, move group_entry);
+}
+
+fn (var self: Loader) add_module_file(
+    var r: mem::Region,
+    group: arena::Handle<ModuleGroup>,
+    file: []u8,
+    move outcome: LoadResult
+) -> ?diagnostic::Diagnostic {
+    match outcome {
+        Program(program) => {
+            let file_copy = string::from_bytes(var r, file);
+            let file_entry = ModuleFile {
+                group: group,
+                file: move file_copy,
+                source: self.last_source,
+                program: move program,
+                imports: map::new<[]u8, string::String>(var r),
+                namespaces: map::new<[]u8, string::String>(var r),
+                used: map::new<[]u8, bool>(var r)
+            };
+            let handle = self.files.add(var r, move file_entry);
+            if self.groups.at_mut(group) |entry| {
+                entry.files.push(var r, handle);
+            }
+            return null;
+        },
+        Error(failed) => return move failed,
+    }
+}
+
+fn (var self: Loader) order_module_group(
+    var r: mem::Region,
+    module: Module,
+    group: arena::Handle<ModuleGroup>,
+    std: bool
+) -> void {
+    let module_path = module.path.as_bytes();
+    if self.group_by_path.put(var r, module_path, group) |_| {}
+    if std {
+        self.std_order.push(var r, group);
+    } else {
+        self.order.push(var r, group);
+    }
+    return;
 }
 
 fn (self: Loader) copy_source_override(var r: mem::Region, key: []u8) -> ?string::String {
@@ -860,6 +948,43 @@ fn (var self: Loader) parse_module_file(
     return self.parse_module_source(var r, var tree, file, move text, root, skip_bodies);
 }
 
+fn (var self: Loader) parse_memory_module_file(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    file: []u8,
+    root: []u8,
+    skip_bodies: bool
+) -> LoadResult {
+    let cleaned = fsutil::path_clean(var r, file);
+    let cleaned_bytes = cleaned.as_bytes();
+    let text = self.copy_source_override(var r, cleaned_bytes) orelse return LoadResult::Error(
+        missing_memory_source(var r, cleaned_bytes)
+    );
+    var embeds = array::new<ast::Expression>(var r);
+    let parsed = self.parse_source_program(var r, var tree, file, move text, skip_bodies, var embeds);
+    match parsed {
+        Error(failed) => return LoadResult::Error(move failed),
+        Program(program) => {
+            var embed_index = 0;
+            while embeds.get(embed_index) |embed| {
+                embed_index = embed_index + 1;
+                if self.embed_memory_file(var r, var tree, embed, root) |failed| {
+                    return LoadResult::Error(move failed);
+                }
+            }
+            return LoadResult::Program(move program);
+        },
+    }
+}
+
+fn missing_memory_source(var r: mem::Region, file: []u8) -> diagnostic::Diagnostic {
+    var text = module_error_text(var r);
+    text.append_bytes(var r, "no in-memory source for `");
+    text.append_bytes(var r, file);
+    text.append_bytes(var r, "`");
+    return module_error(var r, move text);
+}
+
 fn (var self: Loader) parse_module_source(
     var r: mem::Region,
     var tree: ast::Ast,
@@ -868,11 +993,35 @@ fn (var self: Loader) parse_module_source(
     root: []u8,
     skip_bodies: bool
 ) -> Error!LoadResult {
+    var embeds = array::new<ast::Expression>(var r);
+    let parsed = self.parse_source_program(var r, var tree, file, move text, skip_bodies, var embeds);
+    match parsed {
+        Error(failed) => return LoadResult::Error(move failed),
+        Program(program) => {
+            var embed_index = 0;
+            while embeds.get(embed_index) |embed| {
+                embed_index = embed_index + 1;
+                if try self.embed_file(var r, var tree, embed, root) |failed| {
+                    return LoadResult::Error(move failed);
+                }
+            }
+            return LoadResult::Program(move program);
+        },
+    }
+}
+
+fn (var self: Loader) parse_source_program(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    file: []u8,
+    move text: string::String,
+    skip_bodies: bool,
+    var embeds: array::Array<ast::Expression>
+) -> LoadResult {
     let path_copy = string::from_bytes(var r, file);
     let id = self.sources.add(var r, move path_copy, move text);
     self.last_source = id;
     var program = ast::new_program(var r);
-    var embeds = array::new<ast::Expression>(var r);
     var parse_errors = array::new<diagnostic::Diagnostic>(var r);
     if self.sources.at(id) |input| {
         let bytes = input.text.as_bytes();
@@ -896,13 +1045,6 @@ fn (var self: Loader) parse_module_source(
         }
         self.parse_diagnostics.push(var r, move copied);
     }
-    var embed_index = 0;
-    while embeds.get(embed_index) |embed| {
-        embed_index = embed_index + 1;
-        if try self.embed_file(var r, var tree, embed, root) |failed| {
-            return LoadResult::Error(move failed);
-        }
-    }
     return LoadResult::Program(move program);
 }
 
@@ -912,22 +1054,12 @@ fn (var self: Loader) embed_file(
     expression: ast::Expression,
     root: []u8
 ) -> Error!?diagnostic::Diagnostic {
-    let embed = embedded_file(tree, expression) orelse return null;
-    self.embedded_inputs = true;
-    var span = ast::zero_span();
-    var path_text = string::new(var r);
-    with tree |t| {
-        let found_span = t.spans.at(embed.span);
-        span = ast::Span { source: found_span.source, start: found_span.start, end: found_span.end };
-        let raw_path = t.texts.at(embed.path.node);
-        let raw_path_bytes = raw_path.as_bytes();
-        path_text.append_bytes(var r, raw_path_bytes);
-    }
-    let path_bytes = path_text.as_bytes();
+    let site = self.embed_site(var r, tree, expression) orelse return null;
     if mem::len(root) == 0 {
-        return self.embed_error(var r, path_bytes, span,
-            "module error: @embed_file(", ") needs a package: the path is relative to its kizu.toml");
+        return self.embed_without_package(var r, site);
     }
+    let path_bytes = site.path.as_bytes();
+    let span = site.span;
     if package_path_is_absolute(path_bytes) {
         return self.embed_error(var r, path_bytes, span,
             "module error: @embed_file path ", " is absolute; write it relative to kizu.toml");
@@ -942,21 +1074,13 @@ fn (var self: Loader) embed_file(
         "module error: @embed_file cannot read ", "");
     let resolved_bytes = resolved.as_bytes();
     self.inputs.add_path(var r, joined_bytes, resolved_bytes);
-    let root_len = mem::len(root_bytes);
-    if !mem::starts_with(resolved_bytes, root_bytes) or mem::len(resolved_bytes) <= root_len or
-        (root_bytes[root_len - 1] != '/' and resolved_bytes[root_len] != '/') {
+    if !path_inside_root(root_bytes, resolved_bytes) {
         return self.embed_error(var r, path_bytes, span,
             "module error: @embed_file path ", " is outside its package");
     }
     if fsutil::read_file(self.io, var r, resolved_bytes, mem::Limit::Unlimited) |data| {
         self.inputs.add_text(var r, resolved_bytes, data);
-        if embedded_string_text(tree, expression) |text_handle| {
-            if tree.texts.at_mut(text_handle.node) |var slot| {
-                let data_bytes = data.as_bytes();
-                slot.clear();
-                slot.append_bytes(var r, data_bytes);
-            }
-        }
+        fill_embedded_text(var r, var tree, expression, data.as_bytes());
         return null;
     } else |err| {
         match err {
@@ -964,6 +1088,86 @@ fn (var self: Loader) embed_file(
                 "module error: @embed_file cannot read ", ""),
         }
     }
+}
+
+fn (var self: Loader) embed_memory_file(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    expression: ast::Expression,
+    root: []u8
+) -> ?diagnostic::Diagnostic {
+    let site = self.embed_site(var r, tree, expression) orelse return null;
+    if mem::len(root) == 0 {
+        return self.embed_without_package(var r, site);
+    }
+    let path_bytes = site.path.as_bytes();
+    if package_path_is_absolute(path_bytes) {
+        return self.embed_error(var r, path_bytes, site.span,
+            "module error: @embed_file path ", " is absolute; write it relative to kizu.toml");
+    }
+    let clean_root = fsutil::path_clean(var r, root);
+    let joined = dependency_path(var r, root, path_bytes);
+    let resolved = fsutil::path_clean(var r, joined.as_bytes());
+    if !path_inside_root(clean_root.as_bytes(), resolved.as_bytes()) {
+        return self.embed_error(var r, path_bytes, site.span,
+            "module error: @embed_file path ", " is outside its package");
+    }
+    let data = self.copy_source_override(var r, resolved.as_bytes()) orelse return self.embed_error(var r,
+        path_bytes,
+        site.span,
+        "module error: @embed_file cannot read ",
+        ""
+    );
+    fill_embedded_text(var r, var tree, expression, data.as_bytes());
+    return null;
+}
+
+fn path_inside_root(root: []u8, path: []u8) -> bool {
+    let root_len = mem::len(root);
+    if root_len == 0 or !mem::starts_with(path, root) or mem::len(path) <= root_len {
+        return false;
+    }
+    return root[root_len - 1] == '/' or path[root_len] == '/';
+}
+
+fn fill_embedded_text(var r: mem::Region, var tree: ast::Ast, expression: ast::Expression, data: []u8) -> void {
+    if embedded_string_text(tree, expression) |text_handle| {
+        if tree.texts.at_mut(text_handle.node) |var slot| {
+            slot.clear();
+            slot.append_bytes(var r, data);
+        }
+    }
+    return;
+}
+
+struct EmbedSite {
+    span: ast::Span,
+    path: string::String,
+}
+
+fn (var self: Loader) embed_site(
+    var r: mem::Region,
+    tree: ast::Ast,
+    expression: ast::Expression
+) -> ?EmbedSite {
+    let embed = embedded_file(tree, expression) orelse return null;
+    self.embedded_inputs = true;
+    var span = ast::zero_span();
+    var path_text = string::new(var r);
+    with tree |t| {
+        let found_span = t.spans.at(embed.span);
+        span = ast::Span { source: found_span.source, start: found_span.start, end: found_span.end };
+        let raw_path = t.texts.at(embed.path.node);
+        let raw_path_bytes = raw_path.as_bytes();
+        path_text.append_bytes(var r, raw_path_bytes);
+    }
+    return EmbedSite { span: span, path: move path_text };
+}
+
+fn (self: Loader) embed_without_package(var r: mem::Region, site: EmbedSite) -> diagnostic::Diagnostic {
+    let path_bytes = site.path.as_bytes();
+    return self.embed_error(var r, path_bytes, site.span,
+        "module error: @embed_file(", ") needs a package: the path is relative to its kizu.toml");
 }
 
 fn embedded_string_text(tree: ast::Ast, expression: ast::Expression) -> ?ast::Text {
@@ -986,7 +1190,7 @@ fn (self: Loader) embed_error(
     span: ast::Span,
     prefix: []u8,
     suffix: []u8
-) -> ?diagnostic::Diagnostic {
+) -> diagnostic::Diagnostic {
     var text = string::new(var r);
     text.append_bytes(var r, prefix);
     append_bytes_literal(var r, var text, path_bytes);
