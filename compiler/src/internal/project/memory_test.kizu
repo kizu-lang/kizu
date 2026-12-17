@@ -1,0 +1,102 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import std::io;
+import std::map;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn memory_std_sources(var r: mem::Region, greeting: bool) -> map::Map<[]u8, string::String> {
+    var sources = map::new<[]u8, string::String>(var r);
+    put_source(var r, var sources, "std/kizu.toml", "[package]\nname = \"std\"\n\n[modules]\npaths = [\"src\"]\n");
+    put_source(var r, var sources, "std/src/greet/greet.kizu",
+        "pub fn greeting() -> []u8 {\n    return @embed_file(\"src/greet/hello.txt\");\n}\n");
+    put_source(var r, var sources, "std/src/count/count.kizu", "pub fn one() -> i64 {\n    return 1;\n}\n");
+    if greeting {
+        put_source(var r, var sources, "std/./src/greet/hello.txt", "hello");
+    }
+    return move sources;
+}
+
+fn put_source(var r: mem::Region, var sources: map::Map<[]u8, string::String>, path: []u8, text: []u8) -> void {
+    let owned = string::from_bytes(var r, text);
+    let _ = sources.put(var r, path, move owned);
+    return;
+}
+
+fn expect_memory_error(outcome: LoadResult, want: []u8) -> void {
+    match outcome {
+        Error(failed) => {
+            let message = failed.message.as_bytes();
+            testing::expect(mem::contains(message, want));
+        },
+        Program(_) => testing::fail("in-memory load should fail"),
+    }
+    return;
+}
+
+fn load_memory(var r: mem::Region, cache: StdCache, file: []u8, text: []u8) -> LoadResult {
+    var tree = ast::new(var r);
+    var loader = new_memory_loader(io::blocking(), var r);
+    return loader.load_memory_source_cached(var r, var tree, file, text, cache) catch
+        LoadResult::Error(diagnostic::from_text_in(var r, diagnostic::Severity::Error, ast::zero_span(), "unexpected error"));
+}
+
+test "an in-memory std cache indexes modules from source text without a filesystem" {
+    region r(mem::page_backing()) {
+        let sources = memory_std_sources(var r, true);
+        match build_std_cache_in_memory(var r, "std", sources) {
+            Error(_) => testing::fail("in-memory std cache did not build"),
+            Cache(cache) => {
+                testing::expect(cache.module_index.contains("std::greet"));
+                testing::expect(cache.module_index.contains("std::count"));
+                testing::expect(cache.files.contains("std/src/greet/hello.txt"));
+                testing::expect_equal<i64>(cache.paths.len(), 2);
+            },
+        }
+        var missing = map::new<[]u8, string::String>(var r);
+        put_source(var r, var missing, "std/src/count/count.kizu", "pub fn one() -> i64 { return 1; }");
+        match build_std_cache_in_memory(var r, "std", missing) {
+            Error(failed) => testing::expect(mem::contains(failed.message.as_bytes(), "std/kizu.toml")),
+            Cache(_) => testing::fail("a std cache without a manifest should fail"),
+        }
+    }
+}
+
+test "an in-memory load resolves std imports and std embeds from the cache" {
+    region r(mem::page_backing()) {
+        let sources = memory_std_sources(var r, true);
+        match build_std_cache_in_memory(var r, "std", sources) {
+            Error(_) => testing::fail("in-memory std cache did not build"),
+            Cache(cache) => {
+                let loaded = load_memory(var r, cache, "main.kizu",
+                    "import std::greet;\nfn main() -> []u8 {\n    return greet::greeting();\n}\n");
+                match loaded {
+                    Error(failed) => testing::fail(failed.message.as_bytes()),
+                    Program(program) => testing::expect(program.declarations.len() > 1),
+                }
+                let plain = load_memory(var r, cache, "plain.kizu", "fn main() -> i64 {\n    return 1;\n}\n");
+                match plain {
+                    Error(failed) => testing::fail(failed.message.as_bytes()),
+                    Program(program) => testing::expect_equal<i64>(program.declarations.len(), 1),
+                }
+            },
+        }
+    }
+}
+
+test "an in-memory load reports parse errors, missing modules, and missing embeds as diagnostics" {
+    region r(mem::page_backing()) {
+        let sources = memory_std_sources(var r, false);
+        match build_std_cache_in_memory(var r, "std", sources) {
+            Error(_) => testing::fail("in-memory std cache did not build"),
+            Cache(cache) => {
+                expect_memory_error(load_memory(var r, cache, "bad.kizu", "fn main( {"), "expected");
+                expect_memory_error(load_memory(var r, cache, "embed.kizu", "import std::greet;\nfn main() {}\n"),
+                    "@embed_file cannot read");
+                expect_memory_error(load_memory(var r, cache, "local.kizu", "fn main() -> []u8 {\n    return @embed_file(\"a.txt\");\n}\n"),
+                    "needs a package");
+            },
+        }
+    }
+}

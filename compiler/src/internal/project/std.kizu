@@ -10,6 +10,7 @@ import std::array;
 import std::fs;
 import std::map;
 import std::mem;
+import std::path;
 import std::sort;
 import std::string;
 import std::time;
@@ -142,9 +143,106 @@ pub fn load_std_cache(io: Io, var r: mem::Region, lib_dir: []u8) -> Error!StdCac
 }
 
 fn build_std_cache(io: Io, var r: mem::Region, move graph: Graph) -> Error!StdCacheResult {
+    var files = map::new<[]u8, string::String>(var r);
+    var index = 0;
+    while graph.modules.at(index) |module| {
+        index = index + 1;
+        var file_index = 0;
+        while module.files.at(file_index) |file| {
+            file_index = file_index + 1;
+            let file_bytes = file.as_bytes();
+            let cleaned = fsutil::path_clean(var r, file_bytes);
+            let cleaned_bytes = cleaned.as_bytes();
+            if !files.contains(cleaned_bytes) {
+                let text = try fsutil::read_file(io, var r, file_bytes, mem::Limit::Unlimited);
+                if files.put(var r, cleaned_bytes, move text) |_| {}
+            }
+        }
+    }
+    return std_cache_from_sources(var r, move graph, move files);
+}
+
+pub fn build_std_cache_in_memory(
+    var r: mem::Region,
+    std_dir: []u8,
+    sources: map::Map<[]u8, string::String>
+) -> StdCacheResult {
+    var files = map::new<[]u8, string::String>(var r);
+    var index = 0;
+    while sources.key_at(index) |key| {
+        index = index + 1;
+        if sources.at(key) |text| {
+            let cleaned = fsutil::path_clean(var r, key);
+            let cleaned_bytes = cleaned.as_bytes();
+            let copied = copy_string(var r, text);
+            if files.put(var r, cleaned_bytes, move copied) |_| {}
+        }
+    }
+    let manifest_path = fsutil::path_join(var r, std_dir, manifest_file_name());
+    let manifest_bytes = manifest_path.as_bytes();
+    var graph_outcome = GraphResult::Error(missing_memory_source(var r, manifest_bytes));
+    if files.at(manifest_bytes) |manifest_text| {
+        let text_bytes = manifest_text.as_bytes();
+        let parsed = manifest::parse_std_manifest_in(var r, text_bytes);
+        graph_outcome = match parsed {
+            Error(message) => GraphResult::Error(module_error(var r, move message)),
+            Manifest(found) => memory_std_graph(var r, std_dir, found, files),
+        };
+    }
+    match graph_outcome {
+        Error(failed) => return StdCacheResult::Error(move failed),
+        Graph(graph) => return std_cache_from_sources(var r, move graph, move files),
+    }
+}
+
+fn memory_std_graph(
+    var r: mem::Region,
+    std_dir: []u8,
+    parsed: manifest::Manifest,
+    files: map::Map<[]u8, string::String>
+) -> GraphResult {
+    var modules = array::new<Module>(var r);
+    var seen_files = map::new<[]u8, string::String>(var r);
+    let package_name = parsed.package_name.as_bytes();
+    var root_index = 0;
+    while parsed.paths.at(root_index) |source_root| {
+        root_index = root_index + 1;
+        let source_root_bytes = source_root.as_bytes();
+        let joined = fsutil::path_join(var r, std_dir, source_root_bytes);
+        let joined_bytes = joined.as_bytes();
+        let root = fsutil::path_clean(var r, joined_bytes);
+        let root_bytes = root.as_bytes();
+        let root_len = mem::len(root_bytes);
+        var file_index = 0;
+        while files.key_at(file_index) |file| {
+            file_index = file_index + 1;
+            if mem::len(file) <= root_len + 1 or !mem::starts_with(file, root_bytes) or file[root_len] != '/' {
+                continue;
+            }
+            if !mem::equal_bytes(path::extension(file), ".kizu") {
+                continue;
+            }
+            if record_source_file(var r, var modules, var seen_files, package_name, root_bytes, file) |failed| {
+                return GraphResult::Error(move failed);
+            }
+        }
+    }
+    sort_modules(var modules);
+    return GraphResult::Graph(Graph {
+        package_name: copy_string(var r, parsed.package_name),
+        dependencies: array::new<manifest::Dependency>(var r),
+        modules: move modules,
+        root: string::from_bytes(var r, std_dir)
+    });
+}
+
+fn std_cache_from_sources(
+    var r: mem::Region,
+    move graph: Graph,
+    move files: map::Map<[]u8, string::String>
+) -> StdCacheResult {
     var module_index = map::new<[]u8, i64>(var r);
     var paths = array::new<string::String>(var r);
-    var files = map::new<[]u8, string::String>(var r);
     var index = 0;
     while graph.modules.at(index) |module| {
         let mod_path = module.path.as_bytes();
@@ -152,17 +250,6 @@ fn build_std_cache(io: Io, var r: mem::Region, move graph: Graph) -> Error!StdCa
         if module.files.len() > 0 {
             let item = string::from_bytes(var r, mod_path);
             paths.push(var r, move item);
-            var file_index = 0;
-            while module.files.at(file_index) |file| {
-                file_index = file_index + 1;
-                let file_bytes = file.as_bytes();
-                let cleaned = fsutil::path_clean(var r, file_bytes);
-                let cleaned_bytes = cleaned.as_bytes();
-                if !files.contains(cleaned_bytes) {
-                    let text = try fsutil::read_file(io, var r, file_bytes, mem::Limit::Unlimited);
-                    if files.put(var r, cleaned_bytes, move text) |_| {}
-                }
-            }
         }
         index = index + 1;
     }
@@ -303,6 +390,40 @@ fn (var self: Loader) load_std_cached(
     var tree: ast::Ast,
     cache: StdCache
 ) -> Error!?diagnostic::Diagnostic {
+    let std_graph = self.cached_std_graph(var r, tree, cache) orelse return null;
+    return self.load_package(var r, var tree, std_graph, false, true);
+}
+
+fn (var self: Loader) load_memory_std_cached(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    cache: StdCache
+) -> ?diagnostic::Diagnostic {
+    let std_graph = self.cached_std_graph(var r, tree, cache) orelse return null;
+    self.override_embedded_sources(var r, cache);
+    return self.load_memory_package(var r, var tree, std_graph, true);
+}
+
+fn (var self: Loader) override_embedded_sources(var r: mem::Region, cache: StdCache) -> void {
+    var index = 0;
+    while cache.files.key_at(index) |key| {
+        index = index + 1;
+        if mem::equal_bytes(path::extension(key), ".kizu") {
+            continue;
+        }
+        if cache.files.at(key) |text| {
+            let copied = copy_string(var r, text);
+            if self.source_overrides.put(var r, key, move copied) |_| {}
+        }
+    }
+    return;
+}
+
+fn (var self: Loader) cached_std_graph(
+    var r: mem::Region,
+    tree: ast::Ast,
+    cache: StdCache
+) -> ?Graph {
     self.remember_std_modules(var r, cache.graph);
     let imports = self.std_import_paths(var r, tree);
     if imports.len() == 0 {
@@ -352,13 +473,12 @@ fn (var self: Loader) load_std_cached(
         }
     }
     let root = copy_string(var r, cache.graph.root);
-    let std_graph = Graph {
+    return Graph {
         dependencies: array::new<manifest::Dependency>(var r),
         package_name: copy_string(var r, cache.graph.package_name),
         modules: move modules,
         root: move root
     };
-    return self.load_package(var r, var tree, std_graph, false, true);
 }
 
 fn (self: Loader) std_modules_for(

@@ -136,6 +136,7 @@ stage1_gates_lane() {
   "$harness" lint "$stage1"
   scripts/check-unicode.sh "$stage1"
   node scripts/check-wasm-construction.mjs "$stage1"
+  node scripts/check-wasm-compiler.mjs "$stage1"
   node --test tests/browser/random.test.mjs
 }
 

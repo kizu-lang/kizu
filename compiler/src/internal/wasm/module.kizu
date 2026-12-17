@@ -128,6 +128,17 @@ struct WasmReachability {
     kept: array::Array<bool>,
     pending: array::Array<i64>,
     depths: array::Array<i64>,
+    active: array::Array<i64>,
+    recursive: bool,
+}
+
+struct StackNeed {
+    peak: i64,
+    recursive: bool,
+}
+
+fn in_progress_depth() -> i64 {
+    return -2;
 }
 
 fn retain_wasm_declarations(
@@ -137,7 +148,7 @@ fn retain_wasm_declarations(
     error_strings: array::Array<i64>,
     frame_sizes: map::Map<[]u8, i64>,
     size_stack: bool
-) -> i64 {
+) -> StackNeed {
     region scratch(r) {
         var reach = WasmReachability {
             functions: map::new<[]u8, i64>(var scratch),
@@ -146,7 +157,9 @@ fn retain_wasm_declarations(
             data: map::new<i64, i64>(var scratch),
             kept: array::new<bool>(var scratch),
             pending: array::new<i64>(var scratch),
-            depths: array::new<i64>(var scratch)
+            depths: array::new<i64>(var scratch),
+            active: array::new<i64>(var scratch),
+            recursive: false
         };
         reach.kept.push(var scratch, true);
         var index = 1;
@@ -180,14 +193,15 @@ fn retain_wasm_declarations(
             }
             index = index + 1;
         }
-        var peak = 0;
+        var need = StackNeed { peak: 0, recursive: false };
         if size_stack {
-            peak = reach.stack_peak(var scratch, module, frame_sizes);
+            need.peak = reach.stack_peak(var scratch, module, frame_sizes);
+            need.recursive = reach.recursive;
         }
         module.root = module.nodes.add(var r, WasmNode::List(WasmList { children: move children }));
-        return peak;
+        return need;
     }
-    return 0;
+    return StackNeed { peak: 0, recursive: false };
 }
 
 fn (var self: WasmReachability) stack_peak(
@@ -215,7 +229,7 @@ fn (var self: WasmReachability) stack_peak(
     index = 1;
     while wasm_list_get(module, module.root, index) |node| {
         if self.kept.get_or_panic(index) and wasm_list_head_is(module, node, "func") {
-            let depth = self.function_depth(module, frame_sizes, index);
+            let depth = self.function_depth(var r, module, frame_sizes, index);
             peak = wasm_max(peak, depth);
         }
         index = index + 1;
@@ -223,41 +237,85 @@ fn (var self: WasmReachability) stack_peak(
     return peak;
 }
 
-fn (var self: WasmReachability) function_depth(module: WasmModule, frame_sizes: map::Map<[]u8, i64>, index: i64) -> i64 {
+fn (var self: WasmReachability) function_depth(
+    var r: mem::Region,
+    module: WasmModule,
+    frame_sizes: map::Map<[]u8, i64>,
+    index: i64
+) -> i64 {
     let cached = self.depths.get_or_panic(index);
+    if cached == in_progress_depth() {
+        if self.cycle_has_frame(module, frame_sizes, index) {
+            self.recursive = true;
+        }
+        return 0;
+    }
     if cached >= 0 {
         return cached;
     }
-    self.depths[index] = 0;
     let node = wasm_list_get(module, module.root, index) orelse return 0;
-    let name = wasm_atom_at(module, node, 1);
-    let size = if wasm_symbol(name) { frame_sizes.get(name[1..mem::len(name)]) orelse 0 } else { 0 };
-    let peak = size + self.callee_depth(module, frame_sizes, node);
+    self.depths[index] = in_progress_depth();
+    self.active.push(var r, index);
+    let peak = function_frame_size(module, frame_sizes, index) + self.callee_depth(var r, module, frame_sizes, node);
+    let _ = self.active.pop();
     self.depths[index] = peak;
     return peak;
 }
 
-fn (var self: WasmReachability) callee_depth(module: WasmModule, frame_sizes: map::Map<[]u8, i64>, node: arena::Handle<WasmNode>) -> i64 {
+fn function_frame_size(module: WasmModule, frame_sizes: map::Map<[]u8, i64>, index: i64) -> i64 {
+    let node = wasm_list_get(module, module.root, index) orelse return 0;
+    let name = wasm_atom_at(module, node, 1);
+    if !wasm_symbol(name) {
+        return 0;
+    }
+    return frame_sizes.get(name[1..mem::len(name)]) orelse 0;
+}
+
+fn (self: WasmReachability) cycle_has_frame(
+    module: WasmModule,
+    frame_sizes: map::Map<[]u8, i64>,
+    entry: i64
+) -> bool {
+    var position = self.active.len();
+    while position > 0 {
+        position = position - 1;
+        let index = self.active.get_or_panic(position);
+        if function_frame_size(module, frame_sizes, index) > 0 {
+            return true;
+        }
+        if index == entry {
+            return false;
+        }
+    }
+    return false;
+}
+
+fn (var self: WasmReachability) callee_depth(
+    var r: mem::Region,
+    module: WasmModule,
+    frame_sizes: map::Map<[]u8, i64>,
+    node: arena::Handle<WasmNode>
+) -> i64 {
     let count = wasm_list_len(module, node) orelse return 0;
     let op = wasm_atom_at(module, node, 0);
     var peak = 0;
     if mem::equal_bytes(op, "call") {
         let name = wasm_atom_at(module, node, 1);
         if self.functions.get(name) |function| {
-            peak = self.function_depth(module, frame_sizes, function);
+            peak = self.function_depth(var r, module, frame_sizes, function);
         }
     }
     if mem::equal_bytes(op, "call_indirect") {
         var index = 0;
         while self.pending.get(index) |function| {
             index = index + 1;
-            let depth = self.function_depth(module, frame_sizes, function);
+            let depth = self.function_depth(var r, module, frame_sizes, function);
             peak = wasm_max(peak, depth);
         }
     }
     for 1..count |index| {
         let child = wasm_list_get(module, node, index) orelse continue;
-        let depth = self.callee_depth(module, frame_sizes, child);
+        let depth = self.callee_depth(var r, module, frame_sizes, child);
         peak = wasm_max(peak, depth);
     }
     return peak;
