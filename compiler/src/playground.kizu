@@ -1,0 +1,159 @@
+import compiler::internal::ast;
+import compiler::internal::diagnostic;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::source;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import compiler::internal::wasm;
+import std::io;
+import std::map;
+import std::mem;
+import std::string;
+
+extern "browser" fn input_length(slot: u32) -> usize
+extern "browser" fn read_input(slot: u32, destination: []u8) -> usize
+extern "browser" fn emit_wasm(bytes: []u8) -> void
+extern "browser" fn emit_diagnostic(line: u32, column: u32, text: []u8) -> void
+export "browser" fn load_std(file_count: u32) -> usize {
+    var arena = mem::region(mem::page_backing());
+    let outcome = read_std_cache(var arena, file_count);
+    match outcome {
+        Error(failed) => {
+            let sources = source::new(var arena);
+            let _ = report_browser_diagnostic(var arena, failed, sources);
+            arena.deinit();
+            return 0;
+        },
+        Cache(cache) => {
+            let size = cast<i64>(arena_offset() + mem::size_of<mem::Region>());
+            let handle = unsafe int_from_ptr<usize>(arena.alloc_bytes(size));
+            unsafe ptr_write(cache_cell(handle), move cache);
+            unsafe ptr_write(arena_cell(handle), move arena);
+            return handle;
+        },
+    }
+}
+
+fn read_std_cache(var r: mem::Region, file_count: u32) -> project::StdCacheResult {
+    var sources = map::new<[]u8, string::String>(var r);
+    var index = 0;
+    while index < cast<i64>(file_count) {
+        let path = read_input_slot(var r, cast<u32>(index * 2));
+        let text = read_input_slot(var r, cast<u32>(index * 2 + 1));
+        let path_bytes = path.as_bytes();
+        if sources.put(var r, path_bytes, move text) |_| {}
+        index = index + 1;
+    }
+    return project::build_std_cache_in_memory(var r, "std", sources);
+}
+
+export "browser" fn release_std(handle: usize) -> void {
+    let cache = unsafe ptr_read(cache_cell(handle));
+    mem::leak<project::StdCache>(move cache);
+    let arena = unsafe ptr_read(arena_cell(handle));
+    arena.deinit();
+    return;
+}
+
+export "browser" fn check_input(handle: usize) -> i32 {
+    return compile_session_input(unsafe cache_cell(handle).*, false);
+}
+
+export "browser" fn compile_input(handle: usize) -> i32 {
+    return compile_session_input(unsafe cache_cell(handle).*, true);
+}
+
+fn arena_offset() -> usize {
+    let size = mem::size_of<project::StdCache>();
+    return (size + cast<usize>(15)) / cast<usize>(16) * cast<usize>(16);
+}
+
+fn cache_cell(handle: usize) -> ptr<project::StdCache> {
+    return unsafe ptr_from_int<ptr<project::StdCache>>(handle);
+}
+
+fn arena_cell(handle: usize) -> ptr<mem::Region> {
+    return unsafe ptr_from_int<ptr<mem::Region>>(handle + arena_offset());
+}
+
+fn compile_session_input(cache: project::StdCache, emit: bool) -> i32 {
+    region r(mem::page_backing()) {
+        let io = io::blocking();
+        let path = read_input_slot(var r, cast<u32>(0));
+        let text = read_input_slot(var r, cast<u32>(1));
+        let path_bytes = path.as_bytes();
+        let text_bytes = text.as_bytes();
+        var loader = project::new_memory_loader(io, var r);
+        var tree = ast::new(var r);
+        let loaded = loader.load_memory_source_cached(var r, var tree, path_bytes, text_bytes, cache) catch
+            return report_browser_text("error: module error: cannot load source");
+        match loaded {
+            Error(failed) => return report_browser_diagnostic(var r, failed, loader.sources),
+            Program(program) => {
+                let target = stdtarget::Target::WasmBrowser;
+                let cpu = stdtarget::Cpu::Baseline;
+                if types::check_for_target_in_region(var r, var tree, program, target, cpu) |failed| {
+                    return report_browser_diagnostic(var r, failed, loader.sources);
+                }
+                var checker = ownership::new_checker_for_target(var r, tree, program, target, cpu);
+                if checker.check_program(var r, var tree, program) |failed| {
+                    return report_browser_diagnostic(var r, failed, loader.sources);
+                }
+                let std_errors = cache.clone_error_codes(var r);
+                var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, cpu);
+                if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
+                    return report_browser_diagnostic(var r, failed, loader.sources);
+                }
+                if ir::optimize_at_level(var r, var lowerer.module, target, ir::OptLevel::None, false) |failed| {
+                    return report_browser_diagnostic(var r, failed, loader.sources);
+                }
+                if !emit {
+                    return 0;
+                }
+                keep_target_program(var r, var lowerer.module, "browser");
+                var bytes = string::new(var r);
+                if wasm::emit_browser_binary_in_region(var r, lowerer.module, var bytes) |failed| {
+                    return report_browser_diagnostic(var r, failed, loader.sources);
+                }
+                let wasm_bytes = bytes.as_bytes();
+                unsafe emit_wasm(wasm_bytes);
+                return 0;
+            },
+        }
+    }
+}
+
+fn read_input_slot(var r: mem::Region, slot: u32) -> string::String {
+    let length = cast<i64>(unsafe input_length(slot));
+    var text = string::new(var r);
+    text.reserve(var r, length);
+    var index = 0;
+    while index < length {
+        text.append_byte(var r, 0);
+        index = index + 1;
+    }
+    fill_input_slot(slot, var text);
+    return move text;
+}
+
+fn fill_input_slot(slot: u32, var text: string::String) -> void {
+    let writable = text.as_mut_bytes();
+    let _ = unsafe read_input(slot, writable);
+    return;
+}
+
+fn report_browser_diagnostic(var r: mem::Region, failed: diagnostic::Diagnostic, sources: source::SourceMap) -> i32 {
+    let rendered = failed.cli_error_in(var r, sources);
+    let bytes = rendered.as_bytes();
+    let line = cast<u32>(failed.span.start.line);
+    let column = cast<u32>(failed.span.start.column);
+    unsafe emit_diagnostic(line, column, bytes);
+    return 1;
+}
+
+fn report_browser_text(text: []u8) -> i32 {
+    unsafe emit_diagnostic(cast<u32>(0), cast<u32>(0), text);
+    return 1;
+}
