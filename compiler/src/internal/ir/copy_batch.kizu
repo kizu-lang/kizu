@@ -35,9 +35,8 @@ fn checked_copy_batch(
         return null;
     }
     let comparison = module.block_terminator(blocks.block_at(scan.compare));
-    let test = plan.defs.get(name_id(comparison.cond.name)) orelse return null;
     var start = comparison.target;
-    if module.names.is(module.instrs.at(test.node).operand, "==") {
+    if scan.exit_on_true {
         start = comparison.else_target;
     }
     var candidate = 0;
@@ -366,8 +365,36 @@ fn copy_batch_table_literal(var r: mem::Region, batch: CopyBatch) -> string::Str
     return move out;
 }
 
+fn copy_capacity_invariant(module: Module, blocks: BlockIndex, loop: FieldLoop, capacity: LoopField) -> bool {
+    var pos = 0;
+    while pos < blocks.len() {
+        let at = pos;
+        pos = pos + 1;
+        if !loop.inside.contains(at) {
+            continue;
+        }
+        let block = blocks.block_at(at);
+        var index = 0;
+        while block_instr_at(module, block, index) |instr| {
+            index = index + 1;
+            let node = module.instrs.at(instr.node);
+            if is_c_noreturn_call(module, node) {
+                continue;
+            }
+            if capacity.access(module, instr) == FieldAccessKind::Write {
+                return false;
+            }
+            if capacity.barrier(module, instr) and node.op != Op::SliceIndex and
+                node.op != Op::SliceStore and node.op != Op::CondFail {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn (var self: VersionWriter) copy_batch(
-    var r: mem::Region, var module: Module, scan: FieldScan, batch: CopyBatch,
+    var r: mem::Region, var module: Module, blocks: BlockIndex, loop: FieldLoop, scan: FieldScan, batch: CopyBatch,
     initial: ScanEntry, fast: Name, position_phi: Instr, var ordered: array::Array<Block>
 ) -> void {
     let entry = batch_block(ordered, module, initial.predecessor) orelse return;
@@ -377,9 +404,56 @@ fn (var self: VersionWriter) copy_batch(
     add_new_instr(var r, var module, entry, source_ptr, Op::SlicePtr, empty_name(), empty_name(), 1, scan.input, empty_value());
     add_new_instr(var r, var module, entry, dest_ptr, Op::SlicePtr, empty_name(), empty_name(), 1, batch.output, empty_value());
     add_new_instr(var r, var module, entry, dest_len, Op::SliceLen, empty_name(), empty_name(), 1, batch.output, empty_value());
+    let zero_i64 = self.emit_const_i64(var r, var module, entry, "copy.zero", 0);
+    let one_i64 = self.emit_const_i64(var r, var module, entry, "copy.one", 1);
+    let extra = self.emit_const_i64(var r, var module, entry, "copy.extra", batch.reserve - 1);
+    let table = self.fresh(var r, var module, "copy.table", "[]u8");
+    region lit_r(r) {
+        let table_lit = copy_batch_table_literal(var lit_r, batch);
+        let table_bytes = table_lit.as_bytes();
+        let table_name = module.names.intern(var r, table_bytes);
+        add_new_instr(var r, var module, entry, table, Op::Const, empty_name(), table_name, 0, empty_value(), empty_value());
+    }
+    let table_ptr = self.fresh(var r, var module, "copy.table.ptr", "ptr<const u8>");
+    add_new_instr(var r, var module, entry, table_ptr, Op::SlicePtr, empty_name(), empty_name(), 1, table, empty_value());
+    let zero_u8 = self.fresh(var r, var module, "copy.zero.u8", "u8");
+    let zero_lit = module.names.intern_i64(var r, 0);
+    add_new_instr(var r, var module, entry, zero_u8, Op::Const, empty_name(), zero_lit, 0, empty_value(), empty_value());
+
+    let capacity_invariant = copy_capacity_invariant(module, blocks, loop, batch.capacity);
+    var hoisted_dst_limit = empty_value();
+    var entry_pred_name = initial.predecessor;
+    var hoist_done = entry;
+    if capacity_invariant {
+        let capacity = self.fresh(var r, var module, "copy.capacity", "i64");
+        let capacity_load = batch.capacity.load(var r, var module, capacity);
+        append_block_instr(var r, var module, entry, capacity_load);
+        let has_reserve = self.scan_binary(var r, var module, entry, "copy.capacity.reserved", ">=", "bool", capacity, extra);
+        let hoist_min = self.begin_check(var r, var module, var ordered);
+        let hoist_cap = self.begin_check(var r, var module, var ordered);
+        let hoist_len = self.begin_check(var r, var module, var ordered);
+        let hoist_zero = self.begin_check(var r, var module, var ordered);
+        hoist_done = self.begin_check(var r, var module, var ordered);
+        entry_pred_name = module.block_name(hoist_done);
+        let cap_limit = self.scan_binary(var r, var module, hoist_min, "copy.capacity.rest", "-", "i64", capacity, extra);
+        let cap_smaller = self.scan_binary(var r, var module, hoist_min, "copy.dst.min.cmp", "<", "bool", cap_limit, dest_len);
+        module.set_terminator(entry, branch_terminator(has_reserve, module.block_name(hoist_min), module.block_name(hoist_zero)));
+        module.set_terminator(hoist_min, branch_terminator(cap_smaller, module.block_name(hoist_cap), module.block_name(hoist_len)));
+        module.set_terminator(hoist_cap, jump_terminator(entry_pred_name));
+        module.set_terminator(hoist_len, jump_terminator(entry_pred_name));
+        module.set_terminator(hoist_zero, jump_terminator(entry_pred_name));
+        hoisted_dst_limit = self.fresh(var r, var module, "copy.dst.limit", "i64");
+        let dst_phi = add_copy_phi(var r, var module, hoist_done, hoisted_dst_limit);
+        module.add_incoming(var r, dst_phi, module.block_name(hoist_cap), cap_limit);
+        module.add_incoming(var r, dst_phi, module.block_name(hoist_len), dest_len);
+        module.add_incoming(var r, dst_phi, module.block_name(hoist_zero), zero_i64);
+    }
 
     let prepare = self.begin_check(var r, var module, var ordered);
     let prepare_name = module.block_name(prepare);
+    if capacity_invariant {
+        module.set_terminator(hoist_done, jump_terminator(prepare_name));
+    }
     let start_pos = self.fresh(var r, var module, "copy.start.in", "i64");
     let start_phi = add_copy_phi(var r, var module, prepare, start_pos);
 
@@ -395,6 +469,10 @@ fn (var self: VersionWriter) copy_batch(
     var ri = 0;
     while redirected.get(ri) |inc| {
         ri = ri + 1;
+        if capacity_invariant and same_name(inc.block, initial.predecessor) {
+            module.add_incoming(var r, start_phi, entry_pred_name, inc.value);
+            continue;
+        }
         module.add_incoming(var r, start_phi, inc.block, inc.value);
         if batch_block(ordered, module, inc.block) |pred_blk| {
             var pterm = module.block_terminator(pred_blk);
@@ -412,15 +490,10 @@ fn (var self: VersionWriter) copy_batch(
     }
 
     let output = self.fresh(var r, var module, "copy.written", "i64");
-    let capacity = self.fresh(var r, var module, "copy.capacity", "i64");
-    let zero_i64 = self.emit_const_i64(var r, var module, prepare, "copy.zero", 0);
-    let one_i64 = self.emit_const_i64(var r, var module, prepare, "copy.one", 1);
     let miss = self.begin_check(var r, var module, var ordered);
     let miss_name = module.block_name(miss);
     module.set_terminator(miss, jump_terminator(fast));
     let output_check = self.begin_check(var r, var module, var ordered);
-    let cap_check = self.begin_check(var r, var module, var ordered);
-    let min_dst = self.begin_check(var r, var module, var ordered);
     let min_avail = self.begin_check(var r, var module, var ordered);
     let enter_loop = self.begin_check(var r, var module, var ordered);
     let prep_stop = self.begin_check(var r, var module, var ordered);
@@ -435,25 +508,32 @@ fn (var self: VersionWriter) copy_batch(
     let output_load = batch.written.load(var r, var module, output);
     append_block_instr(var r, var module, output_check, output_load);
     let out_nonneg = self.scan_binary(var r, var module, output_check, "copy.out.nonneg", ">=", "bool", output, zero_i64);
-    module.set_terminator(output_check, branch_terminator(out_nonneg, module.block_name(cap_check), miss_name));
 
-    let capacity_load = batch.capacity.load(var r, var module, capacity);
-    append_block_instr(var r, var module, cap_check, capacity_load);
-    let extra = self.emit_const_i64(var r, var module, cap_check, "copy.extra", batch.reserve - 1);
-    let has_reserve = self.scan_binary(var r, var module, cap_check, "copy.capacity.reserved", ">=", "bool", capacity, extra);
-    module.set_terminator(cap_check, branch_terminator(has_reserve, module.block_name(min_dst), miss_name));
+    var dst_limit = hoisted_dst_limit;
+    if capacity_invariant {
+        module.set_terminator(output_check, branch_terminator(out_nonneg, module.block_name(min_avail), miss_name));
+    } else {
+        let cap_check = self.begin_check(var r, var module, var ordered);
+        let min_dst = self.begin_check(var r, var module, var ordered);
+        module.set_terminator(output_check, branch_terminator(out_nonneg, module.block_name(cap_check), miss_name));
+        let capacity = self.fresh(var r, var module, "copy.capacity", "i64");
+        let capacity_load = batch.capacity.load(var r, var module, capacity);
+        append_block_instr(var r, var module, cap_check, capacity_load);
+        let has_reserve = self.scan_binary(var r, var module, cap_check, "copy.capacity.reserved", ">=", "bool", capacity, extra);
+        module.set_terminator(cap_check, branch_terminator(has_reserve, module.block_name(min_dst), miss_name));
 
-    let cap_limit = self.scan_binary(var r, var module, min_dst, "copy.capacity.rest", "-", "i64", capacity, extra);
-    let cap_smaller = self.scan_binary(var r, var module, min_dst, "copy.dst.min.cmp", "<", "bool", cap_limit, dest_len);
-    let min_dst_left = self.begin_check(var r, var module, var ordered);
-    let min_dst_right = self.begin_check(var r, var module, var ordered);
-    module.set_terminator(min_dst, branch_terminator(cap_smaller, module.block_name(min_dst_left), module.block_name(min_dst_right)));
-    module.set_terminator(min_dst_left, jump_terminator(module.block_name(min_avail)));
-    module.set_terminator(min_dst_right, jump_terminator(module.block_name(min_avail)));
-    let dst_limit = self.fresh(var r, var module, "copy.dst.limit", "i64");
-    let dst_phi = add_copy_phi(var r, var module, min_avail, dst_limit);
-    module.add_incoming(var r, dst_phi, module.block_name(min_dst_left), cap_limit);
-    module.add_incoming(var r, dst_phi, module.block_name(min_dst_right), dest_len);
+        let cap_limit = self.scan_binary(var r, var module, min_dst, "copy.capacity.rest", "-", "i64", capacity, extra);
+        let cap_smaller = self.scan_binary(var r, var module, min_dst, "copy.dst.min.cmp", "<", "bool", cap_limit, dest_len);
+        let min_dst_left = self.begin_check(var r, var module, var ordered);
+        let min_dst_right = self.begin_check(var r, var module, var ordered);
+        module.set_terminator(min_dst, branch_terminator(cap_smaller, module.block_name(min_dst_left), module.block_name(min_dst_right)));
+        module.set_terminator(min_dst_left, jump_terminator(module.block_name(min_avail)));
+        module.set_terminator(min_dst_right, jump_terminator(module.block_name(min_avail)));
+        dst_limit = self.fresh(var r, var module, "copy.dst.limit", "i64");
+        let dst_phi = add_copy_phi(var r, var module, min_avail, dst_limit);
+        module.add_incoming(var r, dst_phi, module.block_name(min_dst_left), cap_limit);
+        module.add_incoming(var r, dst_phi, module.block_name(min_dst_right), dest_len);
+    }
 
     let dst_left = self.scan_binary(var r, var module, min_avail, "copy.dst.left", "-", "i64", dst_limit, output);
     let dst_ok = self.scan_binary(var r, var module, min_avail, "copy.dst.fits", ">", "bool", dst_left, zero_i64);
@@ -471,18 +551,6 @@ fn (var self: VersionWriter) copy_batch(
     module.add_incoming(var r, avail_phi, module.block_name(min_av_right), dst_left);
 
     let stop_in = self.scan_binary(var r, var module, prep_stop, "copy.stop.in", "+", "i64", start_pos, avail);
-    let table = self.fresh(var r, var module, "copy.table", "[]u8");
-    region lit_r(r) {
-        let table_lit = copy_batch_table_literal(var lit_r, batch);
-        let table_bytes = table_lit.as_bytes();
-        let table_name = module.names.intern(var r, table_bytes);
-        add_new_instr(var r, var module, prep_stop, table, Op::Const, empty_name(), table_name, 0, empty_value(), empty_value());
-    }
-    let table_ptr = self.fresh(var r, var module, "copy.table.ptr", "ptr<const u8>");
-    add_new_instr(var r, var module, prep_stop, table_ptr, Op::SlicePtr, empty_name(), empty_name(), 1, table, empty_value());
-    let zero_u8 = self.fresh(var r, var module, "copy.zero.u8", "u8");
-    let zero_lit = module.names.intern_i64(var r, 0);
-    add_new_instr(var r, var module, prep_stop, zero_u8, Op::Const, empty_name(), zero_lit, 0, empty_value(), empty_value());
     module.set_terminator(prep_stop, jump_terminator(module.block_name(loop_head)));
 
     let cur_in = self.fresh(var r, var module, "copy.cur.in", "i64");

@@ -77,24 +77,6 @@ fn pack_recursive_function(var r: mem::Region, var scratch: mem::Region, var mod
             if node.cleanups.len() != 0 {
                 return;
             }
-            if node.op == Op::Call and !same_name(node.operand, name) {
-                var arg_i = 0;
-                while node.args.get(arg_i) |arg| {
-                    arg_i = arg_i + 1;
-                    var pos = 0;
-                    while module.function_param(function, pos) |param| {
-                        if invariant.get_or_panic(pos) > 0 and same_value(arg, param.value()) {
-                            words = words - invariant.get_or_panic(pos);
-                            invariant[pos] = 0;
-                        }
-                        pos = pos + 1;
-                    }
-                }
-                if words < 4 {
-                    return;
-                }
-                continue;
-            }
             if node.op != Op::Call or !same_name(node.operand, name) {
                 continue;
             }
@@ -128,19 +110,51 @@ struct RecursiveParameterUse {
     count: i64,
 }
 
+fn recursive_varying_words(module: Module, param: Param) -> i64 {
+    if module.names.is_slice_type(param.type_name) {
+        return 2;
+    }
+    if param.passing == Passing::Value {
+        let text = name_text(module.names, param.type_name);
+        let bytes = text.as_bytes();
+        if module.structs.at(bytes) |declared| {
+            if declared.fields.len() == 2 {
+                var all_words = true;
+                var fi = 0;
+                while declared.fields.get(fi) |field| {
+                    fi = fi + 1;
+                    if !is_loop_scalar(module, field.type_name) and
+                        !module.names.is_reference_type(field.type_name) and
+                        !module.names.is_pointer_value(field.type_name) {
+                        all_words = false;
+                        break;
+                    }
+                }
+                if all_words {
+                    return 2;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
 fn retain_profitable_recursive_parameters(
     var scratch: mem::Region, module: Module, function: Function, calls: i64, var invariant: array::Array<i64>
 ) -> bool {
     var uses = map::new<i64, RecursiveParameterUse>(var scratch);
     var words = 0;
+    var worker_words = 1;
     for 0..invariant.len() |position| {
         let width = invariant.get_or_panic(position);
-        words = words + width;
+        let param = module.function_param(function, position) orelse continue;
         if width > 0 {
-            let param = module.function_param(function, position) orelse continue;
+            words = words + width;
             let _ = uses.put(var scratch, name_id(param.name), RecursiveParameterUse {
                 position: position, words: width, block: -1, count: 0
             });
+        } else {
+            worker_words = worker_words + recursive_varying_words(module, param);
         }
     }
     if uses.len() == 0 {
@@ -158,6 +172,16 @@ fn retain_profitable_recursive_parameters(
             if node.op == Op::Call and same_name(node.operand, name) {
                 continue;
             }
+            if node.op == Op::Call and !is_c_noreturn_call(module, node) {
+                var arg_i = 0;
+                while node.args.get(arg_i) |arg| {
+                    arg_i = arg_i + 1;
+                    if uses.at_mut(name_id(arg.name)) |use| {
+                        use.count = use.count + 2;
+                    }
+                }
+                continue;
+            }
             var slot = 0;
             while instr_read_at(module, instr, slot) |read| {
                 slot = slot + 1;
@@ -173,13 +197,36 @@ fn retain_profitable_recursive_parameters(
         count_recursive_parameter_use(var uses, block_index, term.cond);
         count_recursive_parameter_use(var uses, block_index, term.value);
     }
+    var candidates = array::new<RecursiveParameterUse>(var scratch);
     var index = 0;
     while uses.key_at(index) |key| {
         index = index + 1;
         let use = uses.get(key) orelse continue;
         if use.count > budget * (2 * use.words - 1) {
-            invariant[use.position] = 0;
-            words = words - use.words;
+            candidates.push(var scratch, use);
+        }
+    }
+    for 1..candidates.len() |ci| {
+        let cur = candidates.get_or_panic(ci);
+        var j = ci - 1;
+        while j >= 0 {
+            let prev = candidates.get_or_panic(j);
+            let lhs = prev.count * cur.words;
+            let rhs = cur.count * prev.words;
+            if lhs > rhs or (lhs == rhs and prev.position < cur.position) {
+                break;
+            }
+            candidates[j + 1] = prev;
+            j = j - 1;
+        }
+        candidates[j + 1] = cur;
+    }
+    for 0..candidates.len() |ci| {
+        let cand = candidates.get_or_panic(ci);
+        if worker_words + cand.words <= 6 and words - cand.words >= 4 {
+            invariant[cand.position] = 0;
+            words = words - cand.words;
+            worker_words = worker_words + cand.words;
         }
     }
     return words >= 4;
@@ -441,14 +488,13 @@ fn prepend_recursion_loads(
 }
 
 fn recursive_call_blocks(var r: mem::Region, module: Module, worker: Function, blocks: BlockIndex) -> array::Array<i64> {
-    let name = module.function_name(worker);
     var recursive = array::new<i64>(var r);
     for 0..blocks.len() |position| {
         var index = 0;
         while block_instr_at(module, blocks.block_at(position), index) |instr| {
             index = index + 1;
             let node = module.instrs.at(instr.node);
-            if node.op == Op::Call and same_name(node.operand, name) {
+            if (node.op == Op::Call and !is_c_noreturn_call(module, node)) or node.op == Op::CallIndirect {
                 recursive.push(var r, position);
                 break;
             }
