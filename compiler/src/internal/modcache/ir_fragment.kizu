@@ -1,0 +1,279 @@
+import compiler::internal::buildcache;
+import compiler::internal::fsutil;
+import compiler::internal::ir;
+import compiler::internal::project;
+import compiler::internal::sha256;
+import compiler::internal::stdfmt;
+import std::fs;
+import std::mem;
+import std::string;
+
+fn fragment_header() -> []u8 {
+    return "kizu-modir-v2";
+}
+
+fn fragment_key(var r: mem::Region, slot_key: []u8, module_path: []u8, var tmp: string::String, var out: string::String) -> void {
+    tmp.clear();
+    tmp.append_bytes(var r, "kizu-modir-key-v1\n");
+    tmp.append_bytes(var r, slot_key);
+    tmp.append_byte(var r, '\n');
+    tmp.append_bytes(var r, module_path);
+    tmp.append_byte(var r, '\n');
+    let bytes = tmp.as_bytes();
+    sha256::append_fast_hex_digest_in(var r, bytes, var out);
+    return;
+}
+
+fn fragment_path(
+    var r: mem::Region,
+    dir_bytes: []u8,
+    key_bytes: []u8,
+    var name: string::String,
+    var out: string::String
+) -> void {
+    name.clear();
+    name.append_bytes(var r, "modir-");
+    name.append_bytes(var r, key_bytes);
+    name.append_bytes(var r, ".v1");
+    let name_bytes = name.as_bytes();
+    let joined = fsutil::path_join(var r, dir_bytes, name_bytes);
+    let joined_bytes = joined.as_bytes();
+    out.append_bytes(var r, joined_bytes);
+    return;
+}
+
+fn read_and_install_fragment(
+    io: Io,
+    var r: mem::Region,
+    var scratch: mem::Region,
+    dir_bytes: []u8,
+    slot_key: []u8,
+    want_global: []u8,
+    module_path: []u8,
+    want_source: []u8,
+    var tmp: string::String in scratch,
+    var key: string::String in scratch,
+    var name: string::String in scratch,
+    var path: string::String in scratch,
+    var check: string::String in scratch,
+    var lowerer: ir::Lowerer in r
+) -> bool {
+    key.clear();
+    fragment_key(var scratch, slot_key, module_path, var tmp, var key);
+    let key_bytes = key.as_bytes();
+    path.clear();
+    fragment_path(var scratch, dir_bytes, key_bytes, var name, var path);
+    let path_bytes = path.as_bytes();
+    let raw = fsutil::read_file(io, var scratch, path_bytes, mem::Limit::Bytes(33554432)) catch return false;
+    let bytes = raw.as_bytes();
+    let total = mem::len(bytes);
+    if total < 66 or bytes[total - 1] != '\n' {
+        return false;
+    }
+    let footer_start = total - 65;
+    let body = bytes[0..footer_start];
+    let footer = bytes[footer_start..total - 1];
+    if !is_hex_digest(footer) {
+        return false;
+    }
+    check.clear();
+    sha256::append_fast_hex_digest_in(var scratch, body, var check);
+    let check_bytes = check.as_bytes();
+    if !mem::equal_bytes(check_bytes, footer) {
+        return false;
+    }
+    var cursor = Cursor { at: 0 };
+    let hline = next_line(body, var cursor) orelse return false;
+    if !mem::equal_bytes(body[hline.start..hline.end], fragment_header()) {
+        return false;
+    }
+    let gline = next_line(body, var cursor) orelse return false;
+    if !mem::equal_bytes(body[gline.start..gline.end], want_global) {
+        return false;
+    }
+    let sline = next_line(body, var cursor) orelse return false;
+    if !mem::equal_bytes(body[sline.start..sline.end], want_source) {
+        return false;
+    }
+    let mline = next_line(body, var cursor) orelse return false;
+    if !mem::equal_bytes(body[mline.start..mline.end], module_path) {
+        return false;
+    }
+    let lline = next_line(body, var cursor) orelse return false;
+    let payload_len = parse_count(body[lline.start..lline.end]) orelse return false;
+    if payload_len < 0 or cursor.at + payload_len + 1 != mem::len(body) {
+        return false;
+    }
+    if body[cursor.at + payload_len] != '\n' {
+        return false;
+    }
+    let payload = body[cursor.at..cursor.at + payload_len];
+    return lowerer.install_module_fragment(var r, module_path, payload);
+}
+
+pub fn load_module_ir_fragments(
+    io: Io,
+    var r: mem::Region,
+    session: CheckSession,
+    want_global: []u8,
+    loader: project::Loader,
+    var lowerer: ir::Lowerer
+) -> bool {
+    if !session.enabled or !is_hex_digest(want_global) {
+        return false;
+    }
+    region scratch(r) {
+        var dir = string::new(var scratch);
+        session.copy_slot_dir(var scratch, var dir);
+        let dir_bytes = dir.as_bytes();
+        var slot_key = string::new(var scratch);
+        session.copy_slot_key(var scratch, var slot_key);
+        let slot_key_bytes = slot_key.as_bytes();
+        var tmp = string::new(var scratch);
+        var key = string::new(var scratch);
+        var name = string::new(var scratch);
+        var path = string::new(var scratch);
+        var check = string::new(var scratch);
+        var index = 0;
+        while loader.tracking.plans.at(index) |plan| {
+            index = index + 1;
+            if !plan.stubbed {
+                continue;
+            }
+            let mod_bytes = plan.path.as_bytes();
+            let src_bytes = plan.source_digest.as_bytes();
+            if !read_and_install_fragment(
+                io, var r, var scratch, dir_bytes, slot_key_bytes, want_global, mod_bytes, src_bytes,
+                var tmp, var key, var name, var path, var check, var lowerer
+            ) {
+                return false;
+            }
+        }
+        if !read_and_install_fragment(
+            io, var r, var scratch, dir_bytes, slot_key_bytes, want_global, "_std", want_global,
+            var tmp, var key, var name, var path, var check, var lowerer
+        ) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn prepare_fragment_recording(
+    var r: mem::Region,
+    loader: project::Loader,
+    record_std: bool,
+    var lowerer: ir::Lowerer
+) -> void {
+    lowerer.track_fragments = true;
+    var index = 0;
+    while loader.tracking.plans.at(index) |plan| {
+        index = index + 1;
+        if plan.stubbed or plan.has_where or plan.has_embed {
+            continue;
+        }
+        let mod_bytes = plan.path.as_bytes();
+        let _ = lowerer.fragment_root_modules.put(var r, mod_bytes, true);
+    }
+    if record_std {
+        let _ = lowerer.fragment_root_modules.put(var r, "_std", true);
+    }
+    return;
+}
+
+fn write_one_fragment(
+    io: Io,
+    var scratch: mem::Region,
+    dir_bytes: []u8,
+    slot_key_bytes: []u8,
+    global_digest: []u8,
+    src_bytes: []u8,
+    mod_bytes: []u8,
+    lowerer: ir::Lowerer
+) -> void {
+    region one(scratch) {
+        var tmp = string::new(var one);
+        var key = string::new(var one);
+        fragment_key(var one, slot_key_bytes, mod_bytes, var tmp, var key);
+        let key_bytes = key.as_bytes();
+        var name = string::new(var one);
+        var out_path = string::new(var one);
+        fragment_path(var one, dir_bytes, key_bytes, var name, var out_path);
+        let out_path_bytes = out_path.as_bytes();
+        var payload = string::new(var one);
+        ir::encode_module_fragment_payload(
+            var one,
+            lowerer.module,
+            lowerer.recorded_fn_fragments,
+            lowerer.recorded_gen_reqs,
+            lowerer.recorded_type_insts,
+            mod_bytes,
+            var payload
+        );
+        let payload_bytes = payload.as_bytes();
+        var body = string::from_bytes(var one, fragment_header());
+        body.append_byte(var one, '\n');
+        body.append_bytes(var one, global_digest);
+        body.append_byte(var one, '\n');
+        body.append_bytes(var one, src_bytes);
+        body.append_byte(var one, '\n');
+        body.append_bytes(var one, mod_bytes);
+        body.append_byte(var one, '\n');
+        stdfmt::append_i64(var one, var body, mem::len(payload_bytes));
+        body.append_byte(var one, '\n');
+        body.append_bytes(var one, payload_bytes);
+        body.append_byte(var one, '\n');
+        let body_bytes = body.as_bytes();
+        var full = string::new(var one);
+        full.append_bytes(var one, body_bytes);
+        sha256::append_fast_hex_digest_in(var one, body_bytes, var full);
+        full.append_byte(var one, '\n');
+        let full_bytes = full.as_bytes();
+        buildcache::write_sidecar_atomic(
+            io, var one, dir_bytes, ".modir-", key_bytes, out_path_bytes, full_bytes
+        );
+    }
+    return;
+}
+
+pub fn save_module_ir_fragments(
+    io: Io,
+    var r: mem::Region,
+    session: CheckSession,
+    global_digest: []u8,
+    loader: project::Loader,
+    save_std: bool,
+    lowerer: ir::Lowerer
+) -> void {
+    if !session.enabled or !lowerer.track_fragments or !is_hex_digest(global_digest) {
+        return;
+    }
+    region scratch(r) {
+        var dir = string::new(var scratch);
+        session.copy_slot_dir(var scratch, var dir);
+        let dir_bytes = dir.as_bytes();
+        if fs::create_dir_all(io, dir_bytes) {} else |_| {
+            return;
+        }
+        var slot_key = string::new(var scratch);
+        session.copy_slot_key(var scratch, var slot_key);
+        let slot_key_bytes = slot_key.as_bytes();
+        var index = 0;
+        while loader.tracking.plans.at(index) |plan| {
+            index = index + 1;
+            if plan.stubbed or plan.has_where or plan.has_embed {
+                continue;
+            }
+            let src_bytes = plan.source_digest.as_bytes();
+            if !is_hex_digest(src_bytes) {
+                continue;
+            }
+            let mod_bytes = plan.path.as_bytes();
+            write_one_fragment(io, var scratch, dir_bytes, slot_key_bytes, global_digest, src_bytes, mod_bytes, lowerer);
+        }
+        if save_std {
+            write_one_fragment(io, var scratch, dir_bytes, slot_key_bytes, global_digest, global_digest, "_std", lowerer);
+        }
+    }
+    return;
+}

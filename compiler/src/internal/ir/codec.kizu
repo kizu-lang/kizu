@@ -1,0 +1,2124 @@
+import compiler::internal::ast;
+import compiler::internal::sha256;
+import compiler::internal::stdtarget;
+import std::arena;
+import std::array;
+import std::map;
+import std::mem;
+import std::sort;
+import std::string;
+
+pub struct GenericReqRecord {
+    pub decl_name: Name,
+    pub args_text: Name,
+}
+
+pub struct RecordedFnFragment {
+    pub fn_index: i64,
+    pub module_name: Name,
+    pub fn_name: Name,
+    pub gen_req_start: i64,
+    pub gen_req_len: i64,
+    pub type_inst_start: i64,
+    pub type_inst_len: i64,
+}
+
+pub struct DecodedFnSlice {
+    pub body_start: i64,
+    pub body_end: i64,
+    pub digest_start: i64,
+    pub gen_req_start: i64,
+    pub gen_req_len: i64,
+    pub type_inst_start: i64,
+    pub type_inst_len: i64,
+    pub call_start: i64,
+    pub call_len: i64,
+    pub addr_start: i64,
+    pub addr_len: i64,
+    pub ext_start: i64,
+    pub ext_len: i64,
+    pub err_start: i64,
+    pub err_len: i64,
+}
+
+pub struct DecodedModuleFragment {
+    pub raw: string::String,
+    pub names_start: array::Array<i64>,
+    pub names_len: array::Array<i64>,
+    pub by_name: map::Map<[]u8, i64>,
+    pub fns: array::Array<DecodedFnSlice>,
+    pub gen_decl_idx: array::Array<i64>,
+    pub gen_args_idx: array::Array<i64>,
+    pub type_inst_idx: array::Array<i64>,
+    pub call_idx: array::Array<i64>,
+    pub addr_idx: array::Array<i64>,
+    pub ext_idx: array::Array<i64>,
+    pub err_idx: array::Array<i64>,
+}
+
+pub struct LazyFnInfo {
+    pub frag_idx: i64,
+    pub blocks_start: i64,
+    pub body_end: i64,
+    pub call_start: i64,
+    pub call_len: i64,
+    pub addr_start: i64,
+    pub addr_len: i64,
+    pub ext_start: i64,
+    pub ext_len: i64,
+    pub err_start: i64,
+    pub err_len: i64,
+    pub hydrated: bool,
+}
+
+pub struct LazyFnStore {
+    pub active: bool,
+    pub frags: array::Array<DecodedModuleFragment>,
+    pub interned: array::Array<array::Array<Name>>,
+    pub by_name_id: array::Array<i64>,
+    pub infos: array::Array<LazyFnInfo>,
+    pub names: array::Array<Name>,
+}
+
+pub fn new_lazy_fn_store(var r: mem::Region) -> LazyFnStore {
+    return LazyFnStore {
+        active: false,
+        frags: array::new<DecodedModuleFragment>(var r),
+        interned: array::new<array::Array<Name>>(var r),
+        by_name_id: array::new<i64>(var r),
+        infos: array::new<LazyFnInfo>(var r),
+        names: array::new<Name>(var r)
+    };
+}
+
+pub fn (self: Module) lazy_info_of(fn_name: Name) -> ?LazyFnInfo {
+    if !self.lazy_store.active {
+        return null;
+    }
+    let id = name_id(fn_name);
+    if id < 0 or id >= self.lazy_store.by_name_id.len() {
+        return null;
+    }
+    let idx = self.lazy_store.by_name_id.get_or_panic(id);
+    if idx < 0 {
+        return null;
+    }
+    let info = self.lazy_store.infos.get_or_panic(idx);
+    if info.hydrated {
+        return null;
+    }
+    return info;
+}
+
+pub fn (var self: Module) ensure_function_hydrated(var r: mem::Region, function: Function) -> bool {
+    if !self.lazy_store.active {
+        return true;
+    }
+    let fn_name = self.function_name(function);
+    let id = name_id(fn_name);
+    if id < 0 or id >= self.lazy_store.by_name_id.len() {
+        return true;
+    }
+    let info_idx = self.lazy_store.by_name_id.get_or_panic(id);
+    if info_idx < 0 {
+        return true;
+    }
+    let info = self.lazy_store.infos.get_or_panic(info_idx);
+    if info.hydrated {
+        return true;
+    }
+    var hydrated_blocks = array::new<Block>(var r);
+    var ok = false;
+    if self.lazy_store.frags.at(info.frag_idx) |frag| {
+        let raw = frag.raw.as_bytes();
+        if self.lazy_store.interned.at_mut(info.frag_idx) |interned| {
+            var at = info.blocks_start;
+            var decode_ok = true;
+            if decode_blocks_into(
+                var r, raw, var at, info.body_end, frag.names_start, frag.names_len,
+                var interned, var self.names, var self.blocks, var self.instrs,
+                var self.cleanup_args, var self.cleanup_params, var decode_ok
+            ) |decoded| {
+                if decode_ok and at == info.body_end {
+                    hydrated_blocks = move decoded;
+                    ok = true;
+                }
+            }
+        }
+    }
+    if !ok {
+        return false;
+    }
+    if self.function_nodes.at_mut(function.node) |fnode| {
+        fnode.blocks = move hydrated_blocks;
+    }
+    self.lazy_store.infos[info_idx] = LazyFnInfo {
+        frag_idx: info.frag_idx,
+        blocks_start: info.blocks_start,
+        body_end: info.body_end,
+        call_start: info.call_start,
+        call_len: info.call_len,
+        addr_start: info.addr_start,
+        addr_len: info.addr_len,
+        ext_start: info.ext_start,
+        ext_len: info.ext_len,
+        err_start: info.err_start,
+        err_len: info.err_len,
+        hydrated: true
+    };
+    return true;
+}
+
+pub fn (var self: Module) ensure_all_hydrated(var r: mem::Region) -> bool {
+    if !self.lazy_store.active {
+        return true;
+    }
+    var i = 0;
+    while self.functions.get(i) |function| {
+        i = i + 1;
+        if !self.ensure_function_hydrated(var r, function) {
+            return false;
+        }
+    }
+    self.lazy_store.active = false;
+    return true;
+}
+
+fn put_varint(var r: mem::Region, var out: string::String, value: i64) -> void {
+    var left = (value << 1) ^ (value >> 63);
+    while true {
+        let low = left & 127;
+        left = (left >> 7) & 0x1FFFFFFFFFFFFFF;
+        if left == 0 {
+            out.append_byte(var r, cast<u8>(low));
+            return;
+        }
+        out.append_byte(var r, cast<u8>(low | 128));
+    }
+    return;
+}
+
+fn take_varint(bytes: []u8, var at: i64, var ok: bool) -> i64 {
+    let length = mem::len(bytes);
+    if !ok or at >= length {
+        ok = false;
+        return 0;
+    }
+    let first = cast<i64>(bytes[at]);
+    at = at + 1;
+    if first < 128 {
+        return (first >> 1) ^ (0 - (first & 1));
+    }
+    var value = first & 127;
+    var shift = 7;
+    while at < length and shift < 64 {
+        let byte = cast<i64>(bytes[at]);
+        at = at + 1;
+        value = value | ((byte & 127) << shift);
+        shift = shift + 7;
+        if byte < 128 {
+            return ((value >> 1) & 0x7FFFFFFFFFFFFFFF) ^ (0 - (value & 1));
+        }
+    }
+    ok = false;
+    return 0;
+}
+
+fn op_to_code(op: Op) -> i64 {
+    return match op {
+        Const => 0,
+        Phi => 1,
+        StructNew => 2,
+        CondFail => 3,
+        Id => 4,
+        Call => 5,
+        FuncAddr => 6,
+        CallIndirect => 7,
+        Field => 8,
+        FieldRef => 9,
+        FieldSet => 10,
+        FieldRefSet => 11,
+        FieldAddr => 12,
+        Unary => 13,
+        Binary => 14,
+        RefLoad => 15,
+        RefStore => 16,
+        VolatileLoad => 17,
+        VolatileStore => 18,
+        AtomicLoad => 19,
+        AtomicStore => 20,
+        AtomicRmw => 21,
+        AtomicCas => 22,
+        AtomicFence => 23,
+        LocalSlot => 24,
+        SliceLen => 25,
+        SlicePtr => 26,
+        SliceFromPtr => 27,
+        PtrOffset => 28,
+        PtrHas => 29,
+        PtrValue => 30,
+        SliceIndex => 31,
+        FloatBits => 32,
+        FloatFromBits => 33,
+        FloatSqrt => 34,
+        FloatAbs => 35,
+        FloatFloor => 36,
+        FloatCeil => 37,
+        FloatTrunc => 38,
+        FloatFma => 39,
+        TableGet => 40,
+        SliceSlice => 41,
+        SliceStore => 42,
+        SliceFill => 43,
+        SliceCompare => 44,
+        ErrorOk => 45,
+        ErrorError => 46,
+        ErrorTry => 47,
+        ErrorHas => 48,
+        ErrorValue => 49,
+        ErrorCode => 50,
+        OptNull => 51,
+        OptSome => 52,
+        OptValue => 53,
+        OptHas => 54,
+        Cast => 55,
+        BufferNew => 56,
+        BufferAsBytes => 57,
+        BufferAddr => 58,
+        VectorNew => 59,
+        VectorLane => 60,
+        VectorLoad => 61,
+        VectorStore => 62,
+        VectorTbl16 => 63,
+        VectorLookupNibble => 64,
+        VectorShr4 => 65,
+        VectorSdot => 66,
+        VectorCompare => 67,
+        VectorSelect => 68,
+        VectorAny => 69,
+        VectorAll => 70,
+        VectorConvert => 71,
+        IntPopcount => 72,
+        IntCtz => 73,
+        IntClz => 74,
+        IntBswap => 75,
+        IntMulWide => 76,
+        IntAddCarry => 77,
+        IntSubBorrow => 78,
+        GpuIndex => 79,
+        GpuBarrier => 80,
+        GpuShuffleXor => 81,
+        GpuShuffle => 82,
+        GpuSimdMax => 83,
+        GpuSimdSum => 84,
+        GpuSimdMatrixZeroF32 => 85,
+        GpuSimdMatrixLoadF16 => 86,
+        GpuSimdMatrixMmaF16 => 87,
+        GpuSimdMatrixStoreF32 => 88,
+        GpuWarpMma => 89,
+        GpuMath => 90,
+        GpuGroupArray => 91,
+        GpuLoadPacked => 92,
+        GpuStorePacked => 93,
+        GpuCpAsync => 94,
+        GpuCpAsyncSync => 95,
+        GpuPrefetch => 96,
+        GpuGridDepControl => 97,
+        GpuSimdReduceInt => 98,
+        GpuStMatrix => 99,
+        GpuLdMatrix => 100,
+        GpuMbarrier => 101,
+        Aarch64Sys => 102,
+        Aarch64Mrs => 103,
+        Aarch64Msr => 104,
+        Aarch64Call => 105,
+        TestFail => 106,
+        PanicFail => 107,
+        PrintLine => 108,
+        TestExpectEqual => 109,
+        TestBegin => 110,
+        TestMark => 111,
+        ArenaNew => 112,
+        ArenaAdd => 113,
+        ArenaAt => 114,
+        ArenaAtMut => 115,
+        ArenaDeinit => 116,
+        ArenaLen => 117,
+        ArenaPopOrPanic => 118,
+        ArrayNew => 119,
+        ArrayAppend => 120,
+        ArrayAppendBytes => 121,
+        ArrayAsBytes => 122,
+        ArrayAt => 123,
+        ArrayAtMut => 124,
+        ArrayCapacity => 125,
+        ArrayClear => 126,
+        ArrayDeinit => 127,
+        ArrayGet => 128,
+        ArrayGetOrPanic => 129,
+        ArrayLen => 130,
+        ArrayPop => 131,
+        ArrayPopOrPanic => 132,
+        ArrayReplace => 133,
+        ArrayReserve => 134,
+        ArraySet => 135,
+        ArraySwap => 136,
+        ArrayTruncate => 137,
+        MapNew => 138,
+        MapAt => 139,
+        MapAtMut => 140,
+        MapContains => 141,
+        MapDeinit => 142,
+        MapGet => 143,
+        MapInsert => 144,
+        MapKeyAt => 145,
+        MapRemove => 146,
+        MapReplace => 147,
+        MapLen => 148,
+        MapTakeValueAt => 149,
+        BoxNew => 150,
+        BoxBorrow => 151,
+        BoxBorrowMut => 152,
+        BoxDeinit => 153,
+        BoxTake => 154,
+        UnionNew => 155,
+        UnionTag => 156,
+        UnionLoad => 157,
+        UnionPayload => 158,
+        UnionPayloadRef => 159,
+        VectorPair => 160,
+        VectorBitmask => 161,
+        VectorReduceAdd => 162,
+    };
+}
+
+fn code_to_op(code: i64, var ok: bool) -> Op {
+    return match code {
+        0 => Op::Const,
+        1 => Op::Phi,
+        2 => Op::StructNew,
+        3 => Op::CondFail,
+        4 => Op::Id,
+        5 => Op::Call,
+        6 => Op::FuncAddr,
+        7 => Op::CallIndirect,
+        8 => Op::Field,
+        9 => Op::FieldRef,
+        10 => Op::FieldSet,
+        11 => Op::FieldRefSet,
+        12 => Op::FieldAddr,
+        13 => Op::Unary,
+        14 => Op::Binary,
+        15 => Op::RefLoad,
+        16 => Op::RefStore,
+        17 => Op::VolatileLoad,
+        18 => Op::VolatileStore,
+        19 => Op::AtomicLoad,
+        20 => Op::AtomicStore,
+        21 => Op::AtomicRmw,
+        22 => Op::AtomicCas,
+        23 => Op::AtomicFence,
+        24 => Op::LocalSlot,
+        25 => Op::SliceLen,
+        26 => Op::SlicePtr,
+        27 => Op::SliceFromPtr,
+        28 => Op::PtrOffset,
+        29 => Op::PtrHas,
+        30 => Op::PtrValue,
+        31 => Op::SliceIndex,
+        32 => Op::FloatBits,
+        33 => Op::FloatFromBits,
+        34 => Op::FloatSqrt,
+        35 => Op::FloatAbs,
+        36 => Op::FloatFloor,
+        37 => Op::FloatCeil,
+        38 => Op::FloatTrunc,
+        39 => Op::FloatFma,
+        40 => Op::TableGet,
+        41 => Op::SliceSlice,
+        42 => Op::SliceStore,
+        43 => Op::SliceFill,
+        44 => Op::SliceCompare,
+        45 => Op::ErrorOk,
+        46 => Op::ErrorError,
+        47 => Op::ErrorTry,
+        48 => Op::ErrorHas,
+        49 => Op::ErrorValue,
+        50 => Op::ErrorCode,
+        51 => Op::OptNull,
+        52 => Op::OptSome,
+        53 => Op::OptValue,
+        54 => Op::OptHas,
+        55 => Op::Cast,
+        56 => Op::BufferNew,
+        57 => Op::BufferAsBytes,
+        58 => Op::BufferAddr,
+        59 => Op::VectorNew,
+        60 => Op::VectorLane,
+        61 => Op::VectorLoad,
+        62 => Op::VectorStore,
+        63 => Op::VectorTbl16,
+        64 => Op::VectorLookupNibble,
+        65 => Op::VectorShr4,
+        66 => Op::VectorSdot,
+        67 => Op::VectorCompare,
+        68 => Op::VectorSelect,
+        69 => Op::VectorAny,
+        70 => Op::VectorAll,
+        71 => Op::VectorConvert,
+        72 => Op::IntPopcount,
+        73 => Op::IntCtz,
+        74 => Op::IntClz,
+        75 => Op::IntBswap,
+        76 => Op::IntMulWide,
+        77 => Op::IntAddCarry,
+        78 => Op::IntSubBorrow,
+        79 => Op::GpuIndex,
+        80 => Op::GpuBarrier,
+        81 => Op::GpuShuffleXor,
+        82 => Op::GpuShuffle,
+        83 => Op::GpuSimdMax,
+        84 => Op::GpuSimdSum,
+        85 => Op::GpuSimdMatrixZeroF32,
+        86 => Op::GpuSimdMatrixLoadF16,
+        87 => Op::GpuSimdMatrixMmaF16,
+        88 => Op::GpuSimdMatrixStoreF32,
+        89 => Op::GpuWarpMma,
+        90 => Op::GpuMath,
+        91 => Op::GpuGroupArray,
+        92 => Op::GpuLoadPacked,
+        93 => Op::GpuStorePacked,
+        94 => Op::GpuCpAsync,
+        95 => Op::GpuCpAsyncSync,
+        96 => Op::GpuPrefetch,
+        97 => Op::GpuGridDepControl,
+        98 => Op::GpuSimdReduceInt,
+        99 => Op::GpuStMatrix,
+        100 => Op::GpuLdMatrix,
+        101 => Op::GpuMbarrier,
+        102 => Op::Aarch64Sys,
+        103 => Op::Aarch64Mrs,
+        104 => Op::Aarch64Msr,
+        105 => Op::Aarch64Call,
+        106 => Op::TestFail,
+        107 => Op::PanicFail,
+        108 => Op::PrintLine,
+        109 => Op::TestExpectEqual,
+        110 => Op::TestBegin,
+        111 => Op::TestMark,
+        112 => Op::ArenaNew,
+        113 => Op::ArenaAdd,
+        114 => Op::ArenaAt,
+        115 => Op::ArenaAtMut,
+        116 => Op::ArenaDeinit,
+        117 => Op::ArenaLen,
+        118 => Op::ArenaPopOrPanic,
+        119 => Op::ArrayNew,
+        120 => Op::ArrayAppend,
+        121 => Op::ArrayAppendBytes,
+        122 => Op::ArrayAsBytes,
+        123 => Op::ArrayAt,
+        124 => Op::ArrayAtMut,
+        125 => Op::ArrayCapacity,
+        126 => Op::ArrayClear,
+        127 => Op::ArrayDeinit,
+        128 => Op::ArrayGet,
+        129 => Op::ArrayGetOrPanic,
+        130 => Op::ArrayLen,
+        131 => Op::ArrayPop,
+        132 => Op::ArrayPopOrPanic,
+        133 => Op::ArrayReplace,
+        134 => Op::ArrayReserve,
+        135 => Op::ArraySet,
+        136 => Op::ArraySwap,
+        137 => Op::ArrayTruncate,
+        138 => Op::MapNew,
+        139 => Op::MapAt,
+        140 => Op::MapAtMut,
+        141 => Op::MapContains,
+        142 => Op::MapDeinit,
+        143 => Op::MapGet,
+        144 => Op::MapInsert,
+        145 => Op::MapKeyAt,
+        146 => Op::MapRemove,
+        147 => Op::MapReplace,
+        148 => Op::MapLen,
+        149 => Op::MapTakeValueAt,
+        150 => Op::BoxNew,
+        151 => Op::BoxBorrow,
+        152 => Op::BoxBorrowMut,
+        153 => Op::BoxDeinit,
+        154 => Op::BoxTake,
+        155 => Op::UnionNew,
+        156 => Op::UnionTag,
+        157 => Op::UnionLoad,
+        158 => Op::UnionPayload,
+        159 => Op::UnionPayloadRef,
+        160 => Op::VectorPair,
+        161 => Op::VectorBitmask,
+        162 => Op::VectorReduceAdd,
+        _ => {
+            ok = false;
+            Op::Const
+        },
+    };
+}
+
+fn term_to_code(op: TermOp) -> i64 {
+    return match op {
+        None => 0,
+        Return => 1,
+        Jump => 2,
+        Branch => 3,
+        Unreachable => 4,
+    };
+}
+
+fn code_to_term(code: i64, var ok: bool) -> TermOp {
+    return match code {
+        0 => TermOp::None,
+        1 => TermOp::Return,
+        2 => TermOp::Jump,
+        3 => TermOp::Branch,
+        4 => TermOp::Unreachable,
+        _ => {
+            ok = false;
+            TermOp::None
+        },
+    };
+}
+
+fn passing_to_code(p: Passing) -> i64 {
+    return match p {
+        Value => 0,
+        CallerStorage => 1,
+        CopyAddress => 2,
+    };
+}
+
+fn code_to_passing(code: i64, var ok: bool) -> Passing {
+    return match code {
+        0 => Passing::Value,
+        1 => Passing::CallerStorage,
+        2 => Passing::CopyAddress,
+        _ => {
+            ok = false;
+            Passing::Value
+        },
+    };
+}
+
+fn cpu_to_code(cpu: stdtarget::Cpu) -> i64 {
+    return match cpu {
+        Baseline => 0,
+        X86_64V3 => 1,
+        X86_64V4 => 2,
+        X86_64V4Vnni => 3,
+        Aarch64DotProd => 4,
+    };
+}
+
+fn code_to_cpu(code: i64, var ok: bool) -> stdtarget::Cpu {
+    return match code {
+        0 => stdtarget::Cpu::Baseline,
+        1 => stdtarget::Cpu::X86_64V3,
+        2 => stdtarget::Cpu::X86_64V4,
+        3 => stdtarget::Cpu::X86_64V4Vnni,
+        4 => stdtarget::Cpu::Aarch64DotProd,
+        _ => {
+            ok = false;
+            stdtarget::Cpu::Baseline
+        },
+    };
+}
+
+pub struct NamePoolEncoder {
+    global_to_local: map::Map<i64, i64>,
+    gen_marks: array::Array<i64>,
+    slots: array::Array<i64>,
+    gen: i64,
+    pub names: array::Array<Name>,
+}
+
+pub fn new_name_pool_encoder(var r: mem::Region) -> NamePoolEncoder {
+    return NamePoolEncoder {
+        global_to_local: map::new<i64, i64>(var r),
+        gen_marks: array::new<i64>(var r),
+        slots: array::new<i64>(var r),
+        gen: 1,
+        names: array::new<Name>(var r)
+    };
+}
+
+pub fn new_name_pool_encoder_sized(var r: mem::Region, id_limit: i64) -> NamePoolEncoder {
+    var gen_marks = array::with_capacity<i64>(var r, id_limit);
+    var slots = array::with_capacity<i64>(var r, id_limit);
+    for 0..id_limit |_i| {
+        gen_marks.push(var r, 0);
+        slots.push(var r, 0);
+    }
+    return NamePoolEncoder {
+        global_to_local: map::new<i64, i64>(var r),
+        gen_marks: move gen_marks,
+        slots: move slots,
+        gen: 1,
+        names: array::new<Name>(var r)
+    };
+}
+
+pub fn (var self: NamePoolEncoder) reset() -> void {
+    self.gen = self.gen + 1;
+    while self.names.len() > 0 {
+        let _ = self.names.pop();
+    }
+    return;
+}
+
+pub fn (var self: NamePoolEncoder) intern(var r: mem::Region, name: Name) -> i64 {
+    let gid = name_id(name);
+    if gid <= 0 {
+        return 0;
+    }
+    if gid < self.gen_marks.len() {
+        if self.gen_marks.get_or_panic(gid) == self.gen {
+            return self.slots.get_or_panic(gid);
+        }
+        let idx = self.names.len() + 1;
+        self.names.push(var r, name);
+        self.gen_marks[gid] = self.gen;
+        self.slots[gid] = idx;
+        return idx;
+    }
+    if self.global_to_local.get(gid) |idx| {
+        return idx;
+    }
+    let idx = self.names.len() + 1;
+    self.names.push(var r, name);
+    let _ = self.global_to_local.put(var r, gid, idx);
+    return idx;
+}
+
+pub fn encode_name_pool(var r: mem::Region, module: Module, pool: NamePoolEncoder, var out: string::String) -> void {
+    put_varint(var r, var out, pool.names.len());
+    for 0..pool.names.len() |i| {
+        let name = pool.names.get_or_panic(i);
+        let retained = name_text(module.names, name);
+        let bytes = retained.as_bytes();
+        put_varint(var r, var out, mem::len(bytes));
+        out.append_bytes(var r, bytes);
+    }
+    return;
+}
+
+fn put_name(var r: mem::Region, var pool: NamePoolEncoder, var out: string::String, name: Name) -> void {
+    let idx = pool.intern(var r, name);
+    put_varint(var r, var out, idx);
+    return;
+}
+
+fn encode_value(var r: mem::Region, var pool: NamePoolEncoder, val: Value, var out: string::String) -> void {
+    put_name(var r, var pool, var out, val.name);
+    put_name(var r, var pool, var out, val.type_name);
+    return;
+}
+
+fn encode_param(var r: mem::Region, var pool: NamePoolEncoder, param: Param, var out: string::String) -> void {
+    put_name(var r, var pool, var out, param.name);
+    put_name(var r, var pool, var out, param.type_name);
+    put_varint(var r, var out, passing_to_code(param.passing));
+    return;
+}
+
+fn encode_span(var r: mem::Region, span: ast::Span, var out: string::String) -> void {
+    if span.start.line == 0 and span.start.column == 0 and span.end.line == 0 and span.end.column == 0 {
+        put_varint(var r, var out, 0);
+        return;
+    }
+    put_varint(var r, var out, 1);
+    put_varint(var r, var out, span.start.line);
+    put_varint(var r, var out, span.start.column);
+    put_varint(var r, var out, span.end.line);
+    put_varint(var r, var out, span.end.column);
+    return;
+}
+
+pub fn encode_function_body(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    var pool: NamePoolEncoder,
+    var out: string::String
+) -> void {
+    let fnode = module.function_nodes.at(function.node);
+    put_name(var r, var pool, var out, fnode.name);
+    put_varint(var r, var out, fnode.params.len());
+    for 0..fnode.params.len() |pi| {
+        encode_param(var r, var pool, fnode.params.get_or_panic(pi), var out);
+    }
+    put_name(var r, var pool, var out, fnode.return_type);
+    put_name(var r, var pool, var out, fnode.export_abi);
+    put_name(var r, var pool, var out, fnode.export_name);
+    put_varint(var r, var out, fnode.workgroup_x);
+    put_varint(var r, var out, fnode.workgroup_y);
+    put_varint(var r, var out, fnode.workgroup_z);
+    put_varint(var r, var out, cast<i64>(fnode.var_params));
+    put_name(var r, var pool, var out, fnode.module);
+    put_varint(var r, var out, if fnode.instance { 1 } else { 0 });
+    put_varint(var r, var out, cpu_to_code(fnode.cpu));
+    put_varint(var r, var out, fnode.blocks.len());
+    for 0..fnode.blocks.len() |bi| {
+        let block = fnode.blocks.get_or_panic(bi);
+        let bnode = module.blocks.at(block.node);
+        put_name(var r, var pool, var out, bnode.name);
+        put_varint(var r, var out, bnode.instrs.len());
+        for 0..bnode.instrs.len() |ii| {
+            let instr = bnode.instrs.get_or_panic(ii);
+            let inode = module.instrs.at(instr.node);
+            encode_value(var r, var pool, inode.result, var out);
+            put_varint(var r, var out, op_to_code(inode.op));
+            put_name(var r, var pool, var out, inode.operand);
+            var mask = 0;
+            if inode.args.len() > 0 { mask = mask | 1; }
+            if !is_empty(inode.extern_abi) or !is_empty(inode.extern_name) or inode.call_params.len() > 0 or inode.variadic_fixed != 0 { mask = mask | 2; }
+            if !is_empty(inode.immediate) { mask = mask | 4; }
+            if inode.fields.len() > 0 { mask = mask | 8; }
+            if inode.incoming.len() > 0 { mask = mask | 16; }
+            if inode.cleanups.len() > 0 { mask = mask | 32; }
+            let has_span = inode.span.start.line != 0 or inode.span.start.column != 0 or inode.span.end.line != 0 or inode.span.end.column != 0;
+            if has_span { mask = mask | 64; }
+            if inode.check_flags != 0 { mask = mask | 128; }
+            out.append_byte(var r, cast<u8>(mask));
+            if (mask & 1) != 0 {
+                put_varint(var r, var out, inode.args.len());
+                for 0..inode.args.len() |ai| {
+                    encode_value(var r, var pool, inode.args.get_or_panic(ai), var out);
+                }
+            }
+            if (mask & 2) != 0 {
+                put_name(var r, var pool, var out, inode.extern_abi);
+                put_name(var r, var pool, var out, inode.extern_name);
+                put_varint(var r, var out, inode.call_params.len());
+                for 0..inode.call_params.len() |ci| {
+                    encode_param(var r, var pool, inode.call_params.get_or_panic(ci), var out);
+                }
+                put_varint(var r, var out, inode.variadic_fixed);
+            }
+            if (mask & 4) != 0 {
+                put_name(var r, var pool, var out, inode.immediate);
+            }
+            if (mask & 8) != 0 {
+                put_varint(var r, var out, inode.fields.len());
+                for 0..inode.fields.len() |fi| {
+                    let fld = inode.fields.get_or_panic(fi);
+                    put_name(var r, var pool, var out, fld.name);
+                    encode_value(var r, var pool, fld.value, var out);
+                }
+            }
+            if (mask & 16) != 0 {
+                put_varint(var r, var out, inode.incoming.len());
+                for 0..inode.incoming.len() |ini| {
+                    let inc = inode.incoming.get_or_panic(ini);
+                    put_name(var r, var pool, var out, inc.block);
+                    encode_value(var r, var pool, inc.value, var out);
+                }
+            }
+            if (mask & 32) != 0 {
+                put_varint(var r, var out, inode.cleanups.len());
+                for 0..inode.cleanups.len() |cli| {
+                    let cl = inode.cleanups.get_or_panic(cli);
+                    put_varint(var r, var out, op_to_code(cl.op));
+                    put_name(var r, var pool, var out, cl.operand);
+                    put_varint(var r, var out, cl.args_len);
+                    for 0..cl.args_len |cai| {
+                        encode_value(var r, var pool, module.cleanup_args.get_or_panic(cl.args_start + cai), var out);
+                    }
+                    put_varint(var r, var out, cl.loads);
+                    put_name(var r, var pool, var out, cl.extern_abi);
+                    put_name(var r, var pool, var out, cl.extern_name);
+                    put_varint(var r, var out, cl.params_len);
+                    for 0..cl.params_len |cpi| {
+                        encode_param(var r, var pool, module.cleanup_params.get_or_panic(cl.params_start + cpi), var out);
+                    }
+                    put_varint(var r, var out, cl.variadic_fixed);
+                    put_varint(var r, var out, if cl.on_error { 1 } else { 0 });
+                }
+            }
+            if (mask & 64) != 0 {
+                put_varint(var r, var out, inode.span.start.line);
+                put_varint(var r, var out, inode.span.start.column);
+                put_varint(var r, var out, inode.span.end.line);
+                put_varint(var r, var out, inode.span.end.column);
+            }
+            if (mask & 128) != 0 {
+                put_varint(var r, var out, cast<i64>(inode.check_flags));
+            }
+        }
+        encode_span(var r, bnode.terminator.span, var out);
+        put_varint(var r, var out, term_to_code(bnode.terminator.op));
+        encode_value(var r, var pool, bnode.terminator.value, var out);
+        encode_value(var r, var pool, bnode.terminator.cond, var out);
+        put_name(var r, var pool, var out, bnode.terminator.target);
+        put_name(var r, var pool, var out, bnode.terminator.else_target);
+    }
+    return;
+}
+
+pub struct FnDigestScratch {
+    pool: NamePoolEncoder,
+    body: string::String,
+    full: string::String,
+}
+
+pub fn new_fn_digest_scratch(var r: mem::Region, id_limit: i64) -> FnDigestScratch {
+    return FnDigestScratch {
+        pool: new_name_pool_encoder_sized(var r, id_limit),
+        body: string::new(var r),
+        full: string::new(var r)
+    };
+}
+
+pub fn function_ir_digest_fast(
+    var r: mem::Region,
+    module: Module,
+    function: Function,
+    var sc: FnDigestScratch,
+    var out: string::String
+) -> void {
+    sc.pool.reset();
+    sc.body.clear();
+    sc.full.clear();
+    encode_function_body(var r, module, function, var sc.pool, var sc.body);
+    sc.full.append_bytes(var r, "kizu-fn-ir-v1\n");
+    encode_name_pool(var r, module, sc.pool, var sc.full);
+    let body_bytes = sc.body.as_bytes();
+    sc.full.append_bytes(var r, body_bytes);
+    let full_bytes = sc.full.as_bytes();
+    sha256::append_fast_hex_digest_in(var r, full_bytes, var out);
+    return;
+}
+
+pub fn function_ir_digest(var r: mem::Region, module: Module, function: Function, var out: string::String) -> void {
+    region scratch(r) {
+        var pool = new_name_pool_encoder(var scratch);
+        var body = string::new(var scratch);
+        encode_function_body(var scratch, module, function, var pool, var body);
+        var full = string::from_bytes(var scratch, "kizu-fn-ir-v1\n");
+        encode_name_pool(var scratch, module, pool, var full);
+        full.append_string(var scratch, body);
+        let full_bytes = full.as_bytes();
+        sha256::append_fast_hex_digest_in(var r, full_bytes, var out);
+    }
+    return;
+}
+
+fn decode_pool_name(
+    var r: mem::Region,
+    raw: []u8,
+    names_start: array::Array<i64>,
+    names_len: array::Array<i64>,
+    var interned: array::Array<Name> in _,
+    var names: NameTable,
+    idx: i64,
+    var ok: bool
+) -> Name {
+    if !ok or idx == 0 {
+        return empty_name();
+    }
+    if idx < 0 or idx >= interned.len() {
+        ok = false;
+        return empty_name();
+    }
+    let cached = interned.get_or_panic(idx);
+    if !is_empty(cached) {
+        return cached;
+    }
+    let start = names_start.get_or_panic(idx - 1);
+    let length = names_len.get_or_panic(idx - 1);
+    let mapped = names.intern(var r, raw[start..start + length]);
+    interned[idx] = mapped;
+    return mapped;
+}
+
+fn decode_value(
+    var r: mem::Region,
+    raw: []u8,
+    var at: i64,
+    names_start: array::Array<i64>,
+    names_len: array::Array<i64>,
+    var interned: array::Array<Name> in _,
+    var names: NameTable,
+    var ok: bool
+) -> Value {
+    let nidx = take_varint(raw, var at, var ok);
+    let tidx = take_varint(raw, var at, var ok);
+    let name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, nidx, var ok);
+    let type_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, tidx, var ok);
+    return Value { name: name, type_name: type_name };
+}
+
+fn decode_param(
+    var r: mem::Region,
+    raw: []u8,
+    var at: i64,
+    names_start: array::Array<i64>,
+    names_len: array::Array<i64>,
+    var interned: array::Array<Name> in _,
+    var names: NameTable,
+    var ok: bool
+) -> Param {
+    let nidx = take_varint(raw, var at, var ok);
+    let tidx = take_varint(raw, var at, var ok);
+    let pcode = take_varint(raw, var at, var ok);
+    let name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, nidx, var ok);
+    let type_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, tidx, var ok);
+    return Param { name: name, type_name: type_name, passing: code_to_passing(pcode, var ok) };
+}
+
+fn decode_span(raw: []u8, var at: i64, var ok: bool) -> ast::Span {
+    let has = take_varint(raw, var at, var ok);
+    if has == 0 {
+        return ast::zero_span();
+    }
+    let sl = take_varint(raw, var at, var ok);
+    let sc = take_varint(raw, var at, var ok);
+    let el = take_varint(raw, var at, var ok);
+    let ec = take_varint(raw, var at, var ok);
+    return ast::Span {
+        source: null,
+        start: ast::Position { line: sl, column: sc },
+        end: ast::Position { line: el, column: ec }
+    };
+}
+
+fn decode_blocks_into(
+    var r: mem::Region,
+    raw: []u8,
+    var at: i64,
+    body_end: i64,
+    names_start: array::Array<i64>,
+    names_len: array::Array<i64>,
+    var interned: array::Array<Name> in _,
+    var names: NameTable,
+    var block_arena: arena::Arena<BlockNode>,
+    var instr_arena: arena::Arena<InstrNode>,
+    var cleanup_args: array::Array<Value>,
+    var cleanup_params: array::Array<Param>,
+    var ok: bool
+) -> ?array::Array<Block> {
+    let block_count = take_varint(raw, var at, var ok);
+    if !ok or block_count < 0 {
+        return null;
+    }
+    var blocks = array::with_capacity<Block>(var r, block_count);
+    for 0..block_count |_bi| {
+        let bname_idx = take_varint(raw, var at, var ok);
+        let bname = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, bname_idx, var ok);
+        let instr_count = take_varint(raw, var at, var ok);
+        if !ok or instr_count < 0 {
+            return null;
+        }
+        var instrs = array::with_capacity<Instr>(var r, instr_count);
+        for 0..instr_count |_ii| {
+            let res = decode_value(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+            let op_code = take_varint(raw, var at, var ok);
+            let op = code_to_op(op_code, var ok);
+            let opd_idx = take_varint(raw, var at, var ok);
+            let operand = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, opd_idx, var ok);
+            if !ok or at >= body_end {
+                return null;
+            }
+            let mask = cast<i64>(raw[at]);
+            at = at + 1;
+            var args = array::new<Value>(var r);
+            if (mask & 1) != 0 {
+                let arg_count = take_varint(raw, var at, var ok);
+                if !ok or arg_count < 0 {
+                    return null;
+                }
+                args = array::with_capacity<Value>(var r, arg_count);
+                for 0..arg_count |_ai| {
+                    let dv = decode_value(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+                    args.push(var r, dv);
+                }
+            }
+            var extern_abi = empty_name();
+            var extern_name = empty_name();
+            var call_params = array::new<Param>(var r);
+            var variadic_fixed = 0;
+            if (mask & 2) != 0 {
+                let eabi_idx = take_varint(raw, var at, var ok);
+                extern_abi = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, eabi_idx, var ok);
+                let ename_idx = take_varint(raw, var at, var ok);
+                extern_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, ename_idx, var ok);
+                let cp_count = take_varint(raw, var at, var ok);
+                if !ok or cp_count < 0 {
+                    return null;
+                }
+                if cp_count > 0 {
+                    call_params = array::with_capacity<Param>(var r, cp_count);
+                    for 0..cp_count |_ci| {
+                        let dp = decode_param(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+                        call_params.push(var r, dp);
+                    }
+                }
+                variadic_fixed = take_varint(raw, var at, var ok);
+            }
+            var immediate = empty_name();
+            if (mask & 4) != 0 {
+                let imm_idx = take_varint(raw, var at, var ok);
+                immediate = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, imm_idx, var ok);
+            }
+            var fields = array::new<FieldArg>(var r);
+            if (mask & 8) != 0 {
+                let fld_count = take_varint(raw, var at, var ok);
+                if !ok or fld_count < 0 {
+                    return null;
+                }
+                fields = array::with_capacity<FieldArg>(var r, fld_count);
+                for 0..fld_count |_fi| {
+                    let fn_i = take_varint(raw, var at, var ok);
+                    let fld_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, fn_i, var ok);
+                    let fld_val = decode_value(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+                    fields.push(var r, FieldArg { name: fld_name, value: fld_val });
+                }
+            }
+            var incoming = array::new<Incoming>(var r);
+            if (mask & 16) != 0 {
+                let inc_count = take_varint(raw, var at, var ok);
+                if !ok or inc_count < 0 {
+                    return null;
+                }
+                incoming = array::with_capacity<Incoming>(var r, inc_count);
+                for 0..inc_count |_ini| {
+                    let blk_i = take_varint(raw, var at, var ok);
+                    let inc_blk = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, blk_i, var ok);
+                    let inc_val = decode_value(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+                    incoming.push(var r, Incoming { block: inc_blk, value: inc_val });
+                }
+            }
+            var cleanups = array::new<Cleanup>(var r);
+            if (mask & 32) != 0 {
+                let cl_count = take_varint(raw, var at, var ok);
+                if !ok or cl_count < 0 {
+                    return null;
+                }
+                cleanups = array::with_capacity<Cleanup>(var r, cl_count);
+                for 0..cl_count |_cli| {
+                    let cl_op_code = take_varint(raw, var at, var ok);
+                    let cl_op = code_to_op(cl_op_code, var ok);
+                    let cl_opd_i = take_varint(raw, var at, var ok);
+                    let cl_opd = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, cl_opd_i, var ok);
+                    let ca_len = take_varint(raw, var at, var ok);
+                    if !ok or ca_len < 0 {
+                        return null;
+                    }
+                    let ca_start = cleanup_args.len();
+                    for 0..ca_len |_cai| {
+                        let dv = decode_value(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+                        cleanup_args.push(var r, dv);
+                    }
+                    let loads = take_varint(raw, var at, var ok);
+                    let cl_abi_i = take_varint(raw, var at, var ok);
+                    let cl_abi = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, cl_abi_i, var ok);
+                    let cl_ext_i = take_varint(raw, var at, var ok);
+                    let cl_ext = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, cl_ext_i, var ok);
+                    let cp_len = take_varint(raw, var at, var ok);
+                    if !ok or cp_len < 0 {
+                        return null;
+                    }
+                    let cp_start = cleanup_params.len();
+                    for 0..cp_len |_cpi| {
+                        let dp = decode_param(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+                        cleanup_params.push(var r, dp);
+                    }
+                    let cl_vf = take_varint(raw, var at, var ok);
+                    let cl_err = take_varint(raw, var at, var ok) != 0;
+                    cleanups.push(var r, Cleanup {
+                        op: cl_op,
+                        operand: cl_opd,
+                        args_start: ca_start,
+                        args_len: ca_len,
+                        loads: loads,
+                        extern_abi: cl_abi,
+                        extern_name: cl_ext,
+                        params_start: cp_start,
+                        params_len: cp_len,
+                        variadic_fixed: cl_vf,
+                        on_error: cl_err,
+                        receiver: null
+                    });
+                }
+            }
+            var span = ast::zero_span();
+            if (mask & 64) != 0 {
+                let sl = take_varint(raw, var at, var ok);
+                let sc = take_varint(raw, var at, var ok);
+                let el = take_varint(raw, var at, var ok);
+                let ec = take_varint(raw, var at, var ok);
+                span = ast::Span {
+                    source: null,
+                    start: ast::Position { line: sl, column: sc },
+                    end: ast::Position { line: el, column: ec }
+                };
+            }
+            var check_flags: u8 = 0;
+            if (mask & 128) != 0 {
+                check_flags = cast<u8>(take_varint(raw, var at, var ok));
+            }
+            let inode = InstrNode {
+                result: res,
+                op: op,
+                operand: operand,
+                args: move args,
+                extern_abi: extern_abi,
+                extern_name: extern_name,
+                call_params: move call_params,
+                variadic_fixed: variadic_fixed,
+                immediate: immediate,
+                fields: move fields,
+                incoming: move incoming,
+                cleanups: move cleanups,
+                span: span,
+                check_flags: check_flags
+            };
+            let ihandle = instr_arena.add(var r, move inode);
+            instrs.push(var r, Instr { node: ihandle });
+        }
+        let tspan = decode_span(raw, var at, var ok);
+        let top_code = take_varint(raw, var at, var ok);
+        let top = code_to_term(top_code, var ok);
+        let tval = decode_value(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+        let tcond = decode_value(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+        let ttgt_i = take_varint(raw, var at, var ok);
+        let ttgt = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, ttgt_i, var ok);
+        let telse_i = take_varint(raw, var at, var ok);
+        let telse = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, telse_i, var ok);
+        let bnode = BlockNode {
+            name: bname,
+            instrs: move instrs,
+            terminator: Terminator {
+                span: tspan,
+                op: top,
+                value: tval,
+                cond: tcond,
+                target: ttgt,
+                else_target: telse
+            }
+        };
+        let bhandle = block_arena.add(var r, move bnode);
+        blocks.push(var r, Block { node: bhandle });
+    }
+    return move blocks;
+}
+
+pub fn decode_function_into(
+    var r: mem::Region,
+    raw: []u8,
+    body_start: i64,
+    body_end: i64,
+    names_start: array::Array<i64>,
+    names_len: array::Array<i64>,
+    var interned: array::Array<Name> in _,
+    var module: Module
+) -> ?Function {
+    var at = body_start;
+    var ok = true;
+    let name_idx = take_varint(raw, var at, var ok);
+    let fn_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var module.names, name_idx, var ok);
+    let param_count = take_varint(raw, var at, var ok);
+    if !ok or param_count < 0 {
+        return null;
+    }
+    var params = array::with_capacity<Param>(var r, param_count);
+    for 0..param_count |_pi| {
+        let p = decode_param(var r, raw, var at, names_start, names_len, var interned, var module.names, var ok);
+        params.push(var r, p);
+    }
+    let ret_idx = take_varint(raw, var at, var ok);
+    let ret_type = decode_pool_name(var r, raw, names_start, names_len, var interned, var module.names, ret_idx, var ok);
+    let exp_abi_idx = take_varint(raw, var at, var ok);
+    let export_abi = decode_pool_name(var r, raw, names_start, names_len, var interned, var module.names, exp_abi_idx, var ok);
+    let exp_name_idx = take_varint(raw, var at, var ok);
+    let export_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var module.names, exp_name_idx, var ok);
+    let wx = take_varint(raw, var at, var ok);
+    let wy = take_varint(raw, var at, var ok);
+    let wz = take_varint(raw, var at, var ok);
+    let vp = cast<u64>(take_varint(raw, var at, var ok));
+    let mod_idx = take_varint(raw, var at, var ok);
+    let mod_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var module.names, mod_idx, var ok);
+    let inst_flag = take_varint(raw, var at, var ok) != 0;
+    let cpu_code = take_varint(raw, var at, var ok);
+    let cpu = code_to_cpu(cpu_code, var ok);
+    let blocks = decode_blocks_into(
+        var r, raw, var at, body_end, names_start, names_len, var interned,
+        var module.names, var module.blocks, var module.instrs,
+        var module.cleanup_args, var module.cleanup_params, var ok
+    ) orelse return null;
+    if !ok or at != body_end {
+        return null;
+    }
+    let fnode = FunctionNode {
+        name: fn_name,
+        params: move params,
+        return_type: ret_type,
+        blocks: move blocks,
+        export_abi: export_abi,
+        export_name: export_name,
+        workgroup_x: wx,
+        workgroup_y: wy,
+        workgroup_z: wz,
+        var_params: vp,
+        module: mod_name,
+        instance: inst_flag,
+        cpu: cpu
+    };
+    let fhandle = module.function_nodes.add(var r, move fnode);
+    let func = Function { node: fhandle };
+    module.functions.push(var r, func);
+    return func;
+}
+
+fn decode_function_header_parts(
+    var r: mem::Region,
+    raw: []u8,
+    body_start: i64,
+    body_end: i64,
+    names_start: array::Array<i64>,
+    names_len: array::Array<i64>,
+    var interned: array::Array<Name> in _,
+    var names: NameTable,
+    var function_nodes: arena::Arena<FunctionNode>,
+    var functions: array::Array<Function>,
+    var out_blocks_start: i64
+) -> ?Function {
+    var at = body_start;
+    var ok = true;
+    let name_idx = take_varint(raw, var at, var ok);
+    let fn_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, name_idx, var ok);
+    let param_count = take_varint(raw, var at, var ok);
+    if !ok or param_count < 0 {
+        return null;
+    }
+    var params = array::with_capacity<Param>(var r, param_count);
+    for 0..param_count |_pi| {
+        let p = decode_param(var r, raw, var at, names_start, names_len, var interned, var names, var ok);
+        params.push(var r, p);
+    }
+    let ret_idx = take_varint(raw, var at, var ok);
+    let ret_type = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, ret_idx, var ok);
+    let exp_abi_idx = take_varint(raw, var at, var ok);
+    let export_abi = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, exp_abi_idx, var ok);
+    let exp_name_idx = take_varint(raw, var at, var ok);
+    let export_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, exp_name_idx, var ok);
+    let wx = take_varint(raw, var at, var ok);
+    let wy = take_varint(raw, var at, var ok);
+    let wz = take_varint(raw, var at, var ok);
+    let vp = cast<u64>(take_varint(raw, var at, var ok));
+    let mod_idx = take_varint(raw, var at, var ok);
+    let mod_name = decode_pool_name(var r, raw, names_start, names_len, var interned, var names, mod_idx, var ok);
+    let inst_flag = take_varint(raw, var at, var ok) != 0;
+    let cpu_code = take_varint(raw, var at, var ok);
+    let cpu = code_to_cpu(cpu_code, var ok);
+    if !ok or at > body_end {
+        return null;
+    }
+    out_blocks_start = at;
+    let fnode = FunctionNode {
+        name: fn_name,
+        params: move params,
+        return_type: ret_type,
+        blocks: array::new<Block>(var r),
+        export_abi: export_abi,
+        export_name: export_name,
+        workgroup_x: wx,
+        workgroup_y: wy,
+        workgroup_z: wz,
+        var_params: vp,
+        module: mod_name,
+        instance: inst_flag,
+        cpu: cpu
+    };
+    let fhandle = function_nodes.add(var r, move fnode);
+    let func = Function { node: fhandle };
+    functions.push(var r, func);
+    return func;
+}
+
+fn note_error_sets_gen(
+    var scratch: mem::Region,
+    module: Module,
+    var seen_type_gen: array::Array<i64>,
+    var seen_err_gen: array::Array<i64>,
+    cur: i64,
+    var errs: array::Array<Name>,
+    typ: Name
+) -> void {
+    if is_empty(typ) {
+        return;
+    }
+    let id = name_id(typ);
+    if id >= 0 and id < seen_type_gen.len() {
+        if seen_type_gen.get_or_panic(id) == cur {
+            return;
+        }
+        seen_type_gen[id] = cur;
+    }
+    let retained = name_text(module.names, typ);
+    let bytes = retained.as_bytes();
+    let length = mem::len(bytes);
+    var start = 0;
+    var index = 0;
+    while index <= length {
+        var boundary = index == length;
+        if !boundary {
+            boundary = !is_type_name_byte(bytes[index]);
+        }
+        if boundary {
+            if index > start {
+                let token = bytes[start..index];
+                if module.error_sets.at(token) |eset| {
+                    let eid = name_id(eset.name);
+                    if eid > 0 and eid < seen_err_gen.len() and seen_err_gen.get_or_panic(eid) != cur {
+                        seen_err_gen[eid] = cur;
+                        errs.push(var scratch, eset.name);
+                    }
+                }
+            }
+            start = index + 1;
+        }
+        index = index + 1;
+    }
+    return;
+}
+
+fn collect_fn_lazy_summary(
+    var scratch: mem::Region,
+    module: Module,
+    function: Function,
+    var seen_call_gen: array::Array<i64>,
+    var seen_addr_gen: array::Array<i64>,
+    var seen_ext_gen: array::Array<i64>,
+    var seen_type_gen: array::Array<i64>,
+    var seen_err_gen: array::Array<i64>,
+    var gen: i64,
+    var calls: array::Array<Name>,
+    var addrs: array::Array<Name>,
+    var exts: array::Array<Name>,
+    var errs: array::Array<Name>
+) -> void {
+    calls.clear(mem::page_allocator());
+    addrs.clear(mem::page_allocator());
+    exts.clear(mem::page_allocator());
+    errs.clear(mem::page_allocator());
+    gen = gen + 1;
+    let cur = gen;
+    let limit = module.names.id_limit();
+    while seen_call_gen.len() <= limit {
+        seen_call_gen.push(var scratch, 0);
+        seen_addr_gen.push(var scratch, 0);
+        seen_ext_gen.push(var scratch, 0);
+    }
+    let has_esets = module.error_sets.len() > 0;
+    if has_esets {
+        while seen_type_gen.len() <= limit {
+            seen_type_gen.push(var scratch, 0);
+            seen_err_gen.push(var scratch, 0);
+        }
+    }
+    let fnode = module.function_nodes.at(function.node);
+    var bi = 0;
+    while fnode.blocks.get(bi) |block| {
+        bi = bi + 1;
+        let bnode = module.blocks.at(block.node);
+        var ii = 0;
+        while bnode.instrs.get(ii) |instr| {
+            ii = ii + 1;
+            let inode = module.instrs.at(instr.node);
+            if is_empty(inode.extern_abi) {
+                if inode.op == Op::Call {
+                    let cid = name_id(inode.operand);
+                    if cid > 0 and cid < seen_call_gen.len() and seen_call_gen.get_or_panic(cid) != cur {
+                        seen_call_gen[cid] = cur;
+                        calls.push(var scratch, inode.operand);
+                    }
+                } else if inode.op == Op::FuncAddr {
+                    let aid = name_id(inode.operand);
+                    if aid > 0 and aid < seen_addr_gen.len() and seen_addr_gen.get_or_panic(aid) != cur {
+                        seen_addr_gen[aid] = cur;
+                        addrs.push(var scratch, inode.operand);
+                    }
+                }
+            }
+            if !is_empty(inode.extern_name) {
+                let eid = name_id(inode.extern_name);
+                if eid > 0 and eid < seen_ext_gen.len() and seen_ext_gen.get_or_panic(eid) != cur {
+                    seen_ext_gen[eid] = cur;
+                    exts.push(var scratch, inode.extern_name);
+                }
+            }
+            var ci = 0;
+            while inode.cleanups.get(ci) |cl| {
+                ci = ci + 1;
+                if is_empty(cl.extern_abi) {
+                    if cl.op == Op::Call {
+                        let cid = name_id(cl.operand);
+                        if cid > 0 and cid < seen_call_gen.len() and seen_call_gen.get_or_panic(cid) != cur {
+                            seen_call_gen[cid] = cur;
+                            calls.push(var scratch, cl.operand);
+                        }
+                    } else if cl.op == Op::FuncAddr {
+                        let aid = name_id(cl.operand);
+                        if aid > 0 and aid < seen_addr_gen.len() and seen_addr_gen.get_or_panic(aid) != cur {
+                            seen_addr_gen[aid] = cur;
+                            addrs.push(var scratch, cl.operand);
+                        }
+                    }
+                }
+                if !is_empty(cl.extern_name) {
+                    let eid = name_id(cl.extern_name);
+                    if eid > 0 and eid < seen_ext_gen.len() and seen_ext_gen.get_or_panic(eid) != cur {
+                        seen_ext_gen[eid] = cur;
+                        exts.push(var scratch, cl.extern_name);
+                    }
+                }
+            }
+            if has_esets {
+                note_error_sets_gen(var scratch, module, var seen_type_gen, var seen_err_gen, cur, var errs, inode.result.type_name);
+                var ai = 0;
+                while inode.args.get(ai) |arg| {
+                    ai = ai + 1;
+                    note_error_sets_gen(var scratch, module, var seen_type_gen, var seen_err_gen, cur, var errs, arg.type_name);
+                }
+                note_error_sets_gen(var scratch, module, var seen_type_gen, var seen_err_gen, cur, var errs, inode.immediate);
+            }
+        }
+        if has_esets {
+            note_error_sets_gen(var scratch, module, var seen_type_gen, var seen_err_gen, cur, var errs, bnode.terminator.value.type_name);
+        }
+    }
+    return;
+}
+
+pub fn encode_module_fragment_payload(
+    var r: mem::Region,
+    module: Module,
+    records: array::Array<RecordedFnFragment>,
+    gen_reqs: array::Array<GenericReqRecord>,
+    type_insts: array::Array<Name>,
+    module_path: []u8,
+    var out: string::String
+) -> void {
+    region scratch(r) {
+        var pool = new_name_pool_encoder(var scratch);
+        var entries = string::new(var scratch);
+        var count = 0;
+        for 0..records.len() |ri| {
+            let rec = records.get_or_panic(ri);
+            let mtext = name_text(module.names, rec.module_name);
+            let mbytes = mtext.as_bytes();
+            if mem::equal_bytes(mbytes, module_path) {
+                count = count + 1;
+            }
+        }
+        put_varint(var scratch, var entries, count);
+        var dig_sc = new_fn_digest_scratch(var scratch, module.names.id_limit());
+        var digest = string::new(var scratch);
+        var fn_body = string::new(var scratch);
+        var seen_call_gen = array::new<i64>(var scratch);
+        var seen_addr_gen = array::new<i64>(var scratch);
+        var seen_ext_gen = array::new<i64>(var scratch);
+        var seen_type_gen = array::new<i64>(var scratch);
+        var seen_err_gen = array::new<i64>(var scratch);
+        var sum_gen = 0;
+        var calls = array::new<Name>(var scratch);
+        var addrs = array::new<Name>(var scratch);
+        var exts = array::new<Name>(var scratch);
+        var errs = array::new<Name>(var scratch);
+        for 0..records.len() |ri| {
+            let rec = records.get_or_panic(ri);
+            let mtext = name_text(module.names, rec.module_name);
+            let mbytes = mtext.as_bytes();
+            if !mem::equal_bytes(mbytes, module_path) {
+                continue;
+            }
+            let function = module.functions.get_or_panic(rec.fn_index);
+            digest.clear();
+            function_ir_digest_fast(var scratch, module, function, var dig_sc, var digest);
+            fn_body.clear();
+            encode_function_body(var scratch, module, function, var pool, var fn_body);
+            put_name(var scratch, var pool, var entries, rec.fn_name);
+            let dig_bytes = digest.as_bytes();
+            entries.append_bytes(var scratch, dig_bytes);
+            let body_bytes = fn_body.as_bytes();
+            put_varint(var scratch, var entries, mem::len(body_bytes));
+            entries.append_bytes(var scratch, body_bytes);
+            put_varint(var scratch, var entries, rec.gen_req_len);
+            for 0..rec.gen_req_len |gi| {
+                let req = gen_reqs.get_or_panic(rec.gen_req_start + gi);
+                put_name(var scratch, var pool, var entries, req.decl_name);
+                put_name(var scratch, var pool, var entries, req.args_text);
+            }
+            put_varint(var scratch, var entries, rec.type_inst_len);
+            for 0..rec.type_inst_len |ti| {
+                let tname = type_insts.get_or_panic(rec.type_inst_start + ti);
+                put_name(var scratch, var pool, var entries, tname);
+            }
+            collect_fn_lazy_summary(
+                var scratch, module, function, var seen_call_gen, var seen_addr_gen, var seen_ext_gen,
+                var seen_type_gen, var seen_err_gen, var sum_gen, var calls, var addrs, var exts, var errs
+            );
+            put_varint(var scratch, var entries, calls.len());
+            for 0..calls.len() |ci| {
+                put_name(var scratch, var pool, var entries, calls.get_or_panic(ci));
+            }
+            put_varint(var scratch, var entries, addrs.len());
+            for 0..addrs.len() |ai| {
+                put_name(var scratch, var pool, var entries, addrs.get_or_panic(ai));
+            }
+            put_varint(var scratch, var entries, exts.len());
+            for 0..exts.len() |ei| {
+                put_name(var scratch, var pool, var entries, exts.get_or_panic(ei));
+            }
+            put_varint(var scratch, var entries, errs.len());
+            for 0..errs.len() |eri| {
+                put_name(var scratch, var pool, var entries, errs.get_or_panic(eri));
+            }
+        }
+        encode_name_pool(var r, module, pool, var out);
+        out.append_string(var r, entries);
+    }
+    return;
+}
+
+pub fn decode_module_fragment_payload(
+    var r: mem::Region,
+    payload: []u8
+) -> ?DecodedModuleFragment {
+    let raw = string::from_bytes(var r, payload);
+    let bytes = payload;
+    let total = mem::len(bytes);
+    var at = 0;
+    var ok = true;
+    let name_count = take_varint(bytes, var at, var ok);
+    if !ok or name_count < 0 {
+        return null;
+    }
+    var names_start = array::with_capacity<i64>(var r, name_count);
+    var names_len = array::with_capacity<i64>(var r, name_count);
+    for 0..name_count |_ni| {
+        let nlen = take_varint(bytes, var at, var ok);
+        if !ok or nlen < 0 or at + nlen > total {
+            return null;
+        }
+        names_start.push(var r, at);
+        names_len.push(var r, nlen);
+        at = at + nlen;
+    }
+    let fn_count = take_varint(bytes, var at, var ok);
+    if !ok or fn_count < 0 {
+        return null;
+    }
+    var by_name = map::new<[]u8, i64>(var r);
+    var fns = array::with_capacity<DecodedFnSlice>(var r, fn_count);
+    var gen_decl_idx = array::new<i64>(var r);
+    var gen_args_idx = array::new<i64>(var r);
+    var type_inst_idx = array::new<i64>(var r);
+    var call_idx = array::new<i64>(var r);
+    var addr_idx = array::new<i64>(var r);
+    var ext_idx = array::new<i64>(var r);
+    var err_idx = array::new<i64>(var r);
+    for 0..fn_count |fi| {
+        let name_idx = take_varint(bytes, var at, var ok);
+        if !ok or name_idx <= 0 or name_idx > name_count {
+            return null;
+        }
+        let digest_start = at;
+        if at + 64 > total {
+            return null;
+        }
+        at = at + 64;
+        let body_len = take_varint(bytes, var at, var ok);
+        if !ok or body_len < 0 or at + body_len > total {
+            return null;
+        }
+        let body_start = at;
+        let body_end = at + body_len;
+        at = body_end;
+        let gen_count = take_varint(bytes, var at, var ok);
+        if !ok or gen_count < 0 {
+            return null;
+        }
+        let gen_start = gen_decl_idx.len();
+        for 0..gen_count |_gi| {
+            let d_idx = take_varint(bytes, var at, var ok);
+            let a_idx = take_varint(bytes, var at, var ok);
+            if !ok or d_idx <= 0 or d_idx > name_count or a_idx < 0 or a_idx > name_count {
+                return null;
+            }
+            gen_decl_idx.push(var r, d_idx);
+            gen_args_idx.push(var r, a_idx);
+        }
+        let ti_count = take_varint(bytes, var at, var ok);
+        if !ok or ti_count < 0 {
+            return null;
+        }
+        let ti_start = type_inst_idx.len();
+        for 0..ti_count |_ti| {
+            let t_idx = take_varint(bytes, var at, var ok);
+            if !ok or t_idx <= 0 or t_idx > name_count {
+                return null;
+            }
+            type_inst_idx.push(var r, t_idx);
+        }
+        let call_count = take_varint(bytes, var at, var ok);
+        if !ok or call_count < 0 {
+            return null;
+        }
+        let call_start = call_idx.len();
+        for 0..call_count |_ci| {
+            let c_i = take_varint(bytes, var at, var ok);
+            if !ok or c_i <= 0 or c_i > name_count {
+                return null;
+            }
+            call_idx.push(var r, c_i);
+        }
+        let addr_count = take_varint(bytes, var at, var ok);
+        if !ok or addr_count < 0 {
+            return null;
+        }
+        let addr_start = addr_idx.len();
+        for 0..addr_count |_ai| {
+            let a_i = take_varint(bytes, var at, var ok);
+            if !ok or a_i <= 0 or a_i > name_count {
+                return null;
+            }
+            addr_idx.push(var r, a_i);
+        }
+        let ext_count = take_varint(bytes, var at, var ok);
+        if !ok or ext_count < 0 {
+            return null;
+        }
+        let ext_start = ext_idx.len();
+        for 0..ext_count |_ei| {
+            let e_i = take_varint(bytes, var at, var ok);
+            if !ok or e_i <= 0 or e_i > name_count {
+                return null;
+            }
+            ext_idx.push(var r, e_i);
+        }
+        let err_count = take_varint(bytes, var at, var ok);
+        if !ok or err_count < 0 {
+            return null;
+        }
+        let err_start = err_idx.len();
+        for 0..err_count |_eri| {
+            let er_i = take_varint(bytes, var at, var ok);
+            if !ok or er_i <= 0 or er_i > name_count {
+                return null;
+            }
+            err_idx.push(var r, er_i);
+        }
+        let ns = names_start.get_or_panic(name_idx - 1);
+        let nl = names_len.get_or_panic(name_idx - 1);
+        let _ = by_name.put(var r, bytes[ns..ns + nl], fi);
+        fns.push(var r, DecodedFnSlice {
+            body_start: body_start,
+            body_end: body_end,
+            digest_start: digest_start,
+            gen_req_start: gen_start,
+            gen_req_len: gen_count,
+            type_inst_start: ti_start,
+            type_inst_len: ti_count,
+            call_start: call_start,
+            call_len: call_count,
+            addr_start: addr_start,
+            addr_len: addr_count,
+            ext_start: ext_start,
+            ext_len: ext_count,
+            err_start: err_start,
+            err_len: err_count
+        });
+    }
+    if !ok or at != total {
+        return null;
+    }
+    return DecodedModuleFragment {
+        raw: move raw,
+        names_start: move names_start,
+        names_len: move names_len,
+        by_name: move by_name,
+        fns: move fns,
+        gen_decl_idx: move gen_decl_idx,
+        gen_args_idx: move gen_args_idx,
+        type_inst_idx: move type_inst_idx,
+        call_idx: move call_idx,
+        addr_idx: move addr_idx,
+        ext_idx: move ext_idx,
+        err_idx: move err_idx
+    };
+}
+
+pub fn stitch_fragment_fn_lazy(
+    var r: mem::Region,
+    frag_idx: i64,
+    fn_name: Name,
+    fn_name_bytes: []u8,
+    var module: Module,
+    var out_gen_decls: array::Array<Name>,
+    var out_gen_args: array::Array<Name>,
+    var out_type_insts: array::Array<Name>
+) -> bool {
+    if module.lazy_store.frags.at(frag_idx) |frag| {
+        let slice_idx = frag.by_name.get(fn_name_bytes) orelse return false;
+        let slice = frag.fns.get(slice_idx) orelse return false;
+        let raw = frag.raw.as_bytes();
+        if module.lazy_store.interned.at_mut(frag_idx) |interned| {
+            var blocks_start = 0;
+            if decode_function_header_parts(
+                var r,
+                raw,
+                slice.body_start,
+                slice.body_end,
+                frag.names_start,
+                frag.names_len,
+                var interned,
+                var module.names,
+                var module.function_nodes,
+                var module.functions,
+                var blocks_start
+            ) |_| {
+                let digest = string::from_bytes(var r, raw[slice.digest_start..slice.digest_start + 64]);
+                let _ = module.cached_ir_digests.put(var r, name_id(fn_name), move digest);
+                var ok = true;
+                let call_start = module.lazy_store.names.len();
+                for 0..slice.call_len |ci| {
+                    let c_i = frag.call_idx.get_or_panic(slice.call_start + ci);
+                    let cn = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, c_i, var ok
+                    );
+                    module.lazy_store.names.push(var r, cn);
+                }
+                let addr_start = module.lazy_store.names.len();
+                for 0..slice.addr_len |ai| {
+                    let a_i = frag.addr_idx.get_or_panic(slice.addr_start + ai);
+                    let an = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, a_i, var ok
+                    );
+                    module.lazy_store.names.push(var r, an);
+                }
+                let ext_start = module.lazy_store.names.len();
+                for 0..slice.ext_len |ei| {
+                    let e_i = frag.ext_idx.get_or_panic(slice.ext_start + ei);
+                    let en = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, e_i, var ok
+                    );
+                    module.lazy_store.names.push(var r, en);
+                }
+                let err_start = module.lazy_store.names.len();
+                for 0..slice.err_len |eri| {
+                    let er_i = frag.err_idx.get_or_panic(slice.err_start + eri);
+                    let ern = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, er_i, var ok
+                    );
+                    module.lazy_store.names.push(var r, ern);
+                }
+                let info_idx = module.lazy_store.infos.len();
+                module.lazy_store.infos.push(var r, LazyFnInfo {
+                    frag_idx: frag_idx,
+                    blocks_start: blocks_start,
+                    body_end: slice.body_end,
+                    call_start: call_start,
+                    call_len: slice.call_len,
+                    addr_start: addr_start,
+                    addr_len: slice.addr_len,
+                    ext_start: ext_start,
+                    ext_len: slice.ext_len,
+                    err_start: err_start,
+                    err_len: slice.err_len,
+                    hydrated: false
+                });
+                let fid = name_id(fn_name);
+                while module.lazy_store.by_name_id.len() <= fid {
+                    module.lazy_store.by_name_id.push(var r, 0 - 1);
+                }
+                module.lazy_store.by_name_id[fid] = info_idx;
+                module.lazy_store.active = true;
+                for 0..slice.gen_req_len |gi| {
+                    let d_idx = frag.gen_decl_idx.get_or_panic(slice.gen_req_start + gi);
+                    let a_idx = frag.gen_args_idx.get_or_panic(slice.gen_req_start + gi);
+                    let dname = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, d_idx, var ok
+                    );
+                    let aname = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, a_idx, var ok
+                    );
+                    if !ok {
+                        return false;
+                    }
+                    out_gen_decls.push(var r, dname);
+                    out_gen_args.push(var r, aname);
+                }
+                for 0..slice.type_inst_len |ti| {
+                    let t_idx = frag.type_inst_idx.get_or_panic(slice.type_inst_start + ti);
+                    let tname = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, t_idx, var ok
+                    );
+                    if !ok {
+                        return false;
+                    }
+                    out_type_insts.push(var r, tname);
+                }
+                return ok;
+            }
+        }
+    }
+    return false;
+}
+
+pub fn stitch_fragment_fn(
+    var r: mem::Region,
+    frag_idx: i64,
+    fn_name: Name,
+    fn_name_bytes: []u8,
+    var module: Module,
+    var out_gen_decls: array::Array<Name>,
+    var out_gen_args: array::Array<Name>,
+    var out_type_insts: array::Array<Name>
+) -> bool {
+    if module.lazy_store.frags.at(frag_idx) |frag| {
+        let slice_idx = frag.by_name.get(fn_name_bytes) orelse return false;
+        let slice = frag.fns.get(slice_idx) orelse return false;
+        let raw = frag.raw.as_bytes();
+        if module.lazy_store.interned.at_mut(frag_idx) |interned| {
+            var blocks_start = 0;
+            if decode_function_header_parts(
+                var r,
+                raw,
+                slice.body_start,
+                slice.body_end,
+                frag.names_start,
+                frag.names_len,
+                var interned,
+                var module.names,
+                var module.function_nodes,
+                var module.functions,
+                var blocks_start
+            ) |func| {
+                var at = blocks_start;
+                var ok = true;
+                let blocks = decode_blocks_into(
+                    var r, raw, var at, slice.body_end, frag.names_start, frag.names_len, var interned,
+                    var module.names, var module.blocks, var module.instrs,
+                    var module.cleanup_args, var module.cleanup_params, var ok
+                ) orelse return false;
+                if !ok or at != slice.body_end {
+                    return false;
+                }
+                if module.function_nodes.at_mut(func.node) |fnode| {
+                    fnode.blocks = move blocks;
+                }
+                let digest = string::from_bytes(var r, raw[slice.digest_start..slice.digest_start + 64]);
+                let _ = module.cached_ir_digests.put(var r, name_id(fn_name), move digest);
+                for 0..slice.gen_req_len |gi| {
+                    let d_idx = frag.gen_decl_idx.get_or_panic(slice.gen_req_start + gi);
+                    let a_idx = frag.gen_args_idx.get_or_panic(slice.gen_req_start + gi);
+                    let dname = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, d_idx, var ok
+                    );
+                    let aname = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, a_idx, var ok
+                    );
+                    if !ok {
+                        return false;
+                    }
+                    out_gen_decls.push(var r, dname);
+                    out_gen_args.push(var r, aname);
+                }
+                for 0..slice.type_inst_len |ti| {
+                    let t_idx = frag.type_inst_idx.get_or_panic(slice.type_inst_start + ti);
+                    let tname = decode_pool_name(
+                        var r, raw, frag.names_start, frag.names_len, var interned, var module.names, t_idx, var ok
+                    );
+                    if !ok {
+                        return false;
+                    }
+                    out_type_insts.push(var r, tname);
+                }
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn append_bytes_len(var r: mem::Region, var out: string::String, bytes: []u8) -> void {
+    put_varint(var r, var out, mem::len(bytes));
+    out.append_bytes(var r, bytes);
+    return;
+}
+
+fn append_name_raw(var r: mem::Region, names: NameTable, name: Name, var out: string::String) -> void {
+    let text = name_text(names, name);
+    let bytes = text.as_bytes();
+    append_bytes_len(var r, var out, bytes);
+    return;
+}
+
+fn hash_enum_map(var r: mem::Region, enums: map::Map<[]u8, Enum>, var out: string::String) -> void {
+    var keys = array::new<string::String>(var r);
+    var idx = 0;
+    while enums.key_at(idx) |key| {
+        idx = idx + 1;
+        let item = string::from_bytes(var r, key);
+        keys.push(var r, move item);
+    }
+    if sort::strings(var keys) {} else |_| {}
+    put_varint(var r, var out, keys.len());
+    for 0..keys.len() |ki| {
+        if keys.at(ki) |k| {
+            let kb = k.as_bytes();
+            append_bytes_len(var r, var out, kb);
+            if enums.at(kb) |declared| {
+                var tkeys = array::new<string::String>(var r);
+                var ti = 0;
+                while declared.tags.key_at(ti) |tk| {
+                    ti = ti + 1;
+                    let titem = string::from_bytes(var r, tk);
+                    tkeys.push(var r, move titem);
+                }
+                if sort::strings(var tkeys) {} else |_| {}
+                put_varint(var r, var out, tkeys.len());
+                for 0..tkeys.len() |tj| {
+                    if tkeys.at(tj) |tk| {
+                        let tkb = tk.as_bytes();
+                        append_bytes_len(var r, var out, tkb);
+                        let tag = declared.tags.get(tkb) orelse -1;
+                        put_varint(var r, var out, tag);
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+pub fn module_types_digest(var r: mem::Region, module: Module, var out: string::String) -> void {
+    region scratch(r) {
+        var buf = string::from_bytes(var scratch, "kizu-mod-types-v1\n");
+        put_varint(var scratch, var buf, if module.has_atomic_cells { 1 } else { 0 });
+        put_varint(var scratch, var buf, if module.has_constrained_types { 1 } else { 0 });
+        var skeys = array::new<string::String>(var scratch);
+        var idx = 0;
+        while module.structs.key_at(idx) |key| {
+            idx = idx + 1;
+            let item = string::from_bytes(var scratch, key);
+            skeys.push(var scratch, move item);
+        }
+        if sort::strings(var skeys) {} else |_| {}
+        put_varint(var scratch, var buf, skeys.len());
+        for 0..skeys.len() |si| {
+            if skeys.at(si) |k| {
+                let kb = k.as_bytes();
+                append_bytes_len(var scratch, var buf, kb);
+                if module.structs.at(kb) |declared| {
+                    put_varint(var scratch, var buf, declared.fields.len());
+                    for 0..declared.fields.len() |fi| {
+                        let fld = declared.fields.get_or_panic(fi);
+                        append_name_raw(var scratch, module.names, fld.name, var buf);
+                        append_name_raw(var scratch, module.names, fld.type_name, var buf);
+                    }
+                }
+            }
+        }
+        hash_enum_map(var scratch, module.enums, var buf);
+        hash_enum_map(var scratch, module.error_sets, var buf);
+        var ukeys = array::new<string::String>(var scratch);
+        idx = 0;
+        while module.unions.key_at(idx) |key| {
+            idx = idx + 1;
+            let item = string::from_bytes(var scratch, key);
+            ukeys.push(var scratch, move item);
+        }
+        if sort::strings(var ukeys) {} else |_| {}
+        put_varint(var scratch, var buf, ukeys.len());
+        for 0..ukeys.len() |ui| {
+            if ukeys.at(ui) |k| {
+                let kb = k.as_bytes();
+                append_bytes_len(var scratch, var buf, kb);
+                if module.unions.at(kb) |declared| {
+                    var vkeys = array::new<string::String>(var scratch);
+                    var vi = 0;
+                    while declared.variants.key_at(vi) |vk| {
+                        vi = vi + 1;
+                        let vitem = string::from_bytes(var scratch, vk);
+                        vkeys.push(var scratch, move vitem);
+                    }
+                    if sort::strings(var vkeys) {} else |_| {}
+                    put_varint(var scratch, var buf, vkeys.len());
+                    for 0..vkeys.len() |vj| {
+                        if vkeys.at(vj) |vk| {
+                            let vkb = vk.as_bytes();
+                            append_bytes_len(var scratch, var buf, vkb);
+                            if declared.variants.get(vkb) |variant| {
+                                put_varint(var scratch, var buf, variant.index);
+                                append_name_raw(var scratch, module.names, variant.payload, var buf);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        put_varint(var scratch, var buf, module.constraints.len());
+        for 0..module.constraints.len() |ci| {
+            let ct = module.constraints.get_or_panic(ci);
+            append_name_raw(var scratch, module.names, ct.name, var buf);
+            append_name_raw(var scratch, module.names, ct.direct_base, var buf);
+            append_name_raw(var scratch, module.names, ct.scalar_base, var buf);
+            let dk = match ct.domain.kind {
+                Signed => 0,
+                Unsigned => 1,
+                Float => 2,
+            };
+            put_varint(var scratch, var buf, dk);
+            put_varint(var scratch, var buf, ct.domain.width);
+            put_varint(var scratch, var buf, if ct.domain.pointer_sized { 1 } else { 0 });
+            put_varint(var scratch, var buf, ct.intervals.count);
+            for 0..ct.intervals.count |ii| {
+                let iv = ct.intervals.intervals[ii];
+                put_varint(var scratch, var buf, cast<i64>(iv.lower));
+                put_varint(var scratch, var buf, cast<i64>(iv.upper));
+            }
+            var cflags = 0;
+            if ct.has_where { cflags = cflags | 1; }
+            if ct.admits_nan { cflags = cflags | 2; }
+            if ct.has_interval { cflags = cflags | 4; }
+            if ct.has_zero_niche { cflags = cflags | 8; }
+            put_varint(var scratch, var buf, cflags);
+            append_name_raw(var scratch, module.names, ct.predicate, var buf);
+        }
+        var ext_lines = array::new<string::String>(var scratch);
+        for 0..module.externs.len() |ei| {
+            let ext = module.externs.get_or_panic(ei);
+            if !is_empty(ext.abi) or !is_empty(ext.library) or !is_empty(ext.framework) {
+                var line = string::new(var scratch);
+                let sym = Name { id: ei };
+                append_name_raw(var scratch, module.names, sym, var line);
+                append_name_raw(var scratch, module.names, ext.abi, var line);
+                append_name_raw(var scratch, module.names, ext.library, var line);
+                append_name_raw(var scratch, module.names, ext.framework, var line);
+                ext_lines.push(var scratch, move line);
+            }
+        }
+        if sort::strings(var ext_lines) {} else |_| {}
+        put_varint(var scratch, var buf, ext_lines.len());
+        for 0..ext_lines.len() |ei| {
+            if ext_lines.at(ei) |line| {
+                let lb = line.as_bytes();
+                append_bytes_len(var scratch, var buf, lb);
+            }
+        }
+        let buf_bytes = buf.as_bytes();
+        sha256::append_fast_hex_digest_in(var r, buf_bytes, var out);
+    }
+    return;
+}

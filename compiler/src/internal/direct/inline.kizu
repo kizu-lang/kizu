@@ -227,18 +227,34 @@ pub fn new_inliner(var mem_r: mem::Region) -> Inliner {
 }
 
 pub fn (var self: Inliner) remember(var mem_r: mem::Region, func: MFunction, symbol: Sym, cpu: stdtarget::Cpu) -> void {
+    let _ = self.remember_kind(var mem_r, func, symbol, cpu);
+    return;
+}
+
+pub fn (var self: Inliner) remember_kind(var mem_r: mem::Region, func: MFunction, symbol: Sym, cpu: stdtarget::Cpu) -> i64 {
     let kind = classify_inlinable(var mem_r, func, symbol);
     if kind == 0 {
-        return;
+        return 0;
     }
     var body = clone_function(var mem_r, func);
+    self.insert_hydrated(var mem_r, move body, symbol, kind == 2, cpu);
+    return kind;
+}
+
+pub fn (var self: Inliner) insert_hydrated(
+    var mem_r: mem::Region,
+    move body: MFunction,
+    symbol: Sym,
+    is_wrapper: bool,
+    cpu: stdtarget::Cpu
+) -> void {
     let sid = sym_id(symbol);
     while self.by_symbol.len() <= sid {
         self.by_symbol.push(var mem_r, 0);
     }
     self.by_symbol[sid] = self.bodies.len() + 1;
     self.bodies.push(var mem_r, move body);
-    self.has_calls.push(var mem_r, kind == 2);
+    self.has_calls.push(var mem_r, is_wrapper);
     self.cpus.push(var mem_r, cpu);
     return;
 }
@@ -253,6 +269,13 @@ pub fn callee_first(var mem_r: mem::Region, module: ir::Module, selector: Select
             index = index + 1;
             starts.push(var scratch, edges.len());
             let node = module.function_nodes.at(function.node);
+            if module.lazy_info_of(node.name) |info| {
+                for 0..info.call_len |ci| {
+                    let callee = module.lazy_store.names.get_or_panic(info.call_start + ci);
+                    add_edge(var scratch, var edges, selector.callee_index(callee));
+                }
+                continue;
+            }
             var block_index = 0;
             while node.blocks.get(block_index) |block| {
                 block_index = block_index + 1;
@@ -375,6 +398,94 @@ pub fn (self: Inliner) inline_into(var mem_r: mem::Region, var func: MFunction, 
         if self.bodies.at(callee) |source| {
             let body = clone_function(var mem_r, source);
             splice(var mem_r, var func, found_block, found_inst, body, callee_is_wrapper);
+        }
+    }
+    return;
+}
+
+fn push_observed_sym(var r: mem::Region, var observed: array::Array<Sym>, sym: Sym) -> void {
+    let target = sym_id(sym);
+    for 0..observed.len() |i| {
+        if sym_id(observed.get_or_panic(i)) == target {
+            return;
+        }
+    }
+    observed.push(var r, sym);
+    return;
+}
+
+pub fn (var self: Inliner in mem_r) inline_into_observing(
+    var batch_r: mem::Region,
+    var mem_r: mem::Region,
+    var cg_r: mem::Region,
+    var mod_r: mem::Region,
+    var func: MFunction in batch_r,
+    symbol: Sym,
+    caller_cpu: stdtarget::Cpu,
+    var module: ir::Module in mod_r,
+    arch: Arch,
+    format: Format,
+    var selector: Selector in mem_r,
+    var cg: CgCache in cg_r,
+    var observed: array::Array<Sym> in batch_r
+) -> void {
+    let own = sym_id(symbol);
+    var budget = inline_sites();
+    var wrapper_budget = wrapper_sites();
+    var start_block = 0;
+    while budget > 0 {
+        var found_block = 0 - 1;
+        var found_inst = 0 - 1;
+        var callee = 0 - 1;
+        var callee_is_wrapper = false;
+        let allow_wrapper = wrapper_budget > 0 and func.blocks.len() <= wrapper_caller_max_blocks();
+        var block_id = start_block;
+        while func.blocks.at(block_id) |block| {
+            var inst_index = 0;
+            while block.insts.at(inst_index) |inst| {
+                if inst.op == MOp::Call {
+                    let sid = sym_id(inst.sym);
+                    if sid != own {
+                        push_observed_sym(var batch_r, var observed, inst.sym);
+                        cg_hydrate_lazy_inlinable(
+                            var mem_r, var cg_r, var mod_r, var module, arch, format, var selector, var self, var cg, inst.sym
+                        );
+                        if self.by_symbol.get(sid) |slot| {
+                            if slot > 0 {
+                                let target = slot - 1;
+                                let callee_cpu = self.cpus.get_or_panic(target);
+                                if stdtarget::cpu_allows(caller_cpu, callee_cpu) {
+                                    let is_wrapper = self.has_calls.get_or_panic(target);
+                                    if !is_wrapper or (allow_wrapper and !block.cold) {
+                                        found_block = block_id;
+                                        found_inst = inst_index;
+                                        callee = target;
+                                        callee_is_wrapper = is_wrapper;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                inst_index = inst_index + 1;
+            }
+            if found_block >= 0 {
+                break;
+            }
+            block_id = block_id + 1;
+        }
+        if callee < 0 {
+            break;
+        }
+        start_block = found_block;
+        budget = budget - 1;
+        if callee_is_wrapper {
+            wrapper_budget = wrapper_budget - 1;
+        }
+        if self.bodies.at(callee) |source| {
+            let body = clone_function(var batch_r, source);
+            splice(var batch_r, var func, found_block, found_inst, body, callee_is_wrapper);
         }
     }
     return;

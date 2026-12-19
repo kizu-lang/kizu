@@ -1,3 +1,7 @@
+import compiler::internal::ast;
+import compiler::internal::buildcache;
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
 import compiler::internal::parser;
 import compiler::internal::sha256;
 import compiler::internal::source;
@@ -10,7 +14,13 @@ import std::string;
 pub struct StubHint {
     pub source_digest: string::String,
     pub iface_digest: string::String,
+    pub uses_print: bool,
+    pub has_external_methods: bool,
     pub kept: array::Array<i64>,
+    pub has_fast: bool,
+    pub file_names: array::Array<string::String>,
+    pub file_stamps: array::Array<buildcache::FileStamp>,
+    pub file_digests: array::Array<string::String>,
 }
 
 pub struct ModulePlan {
@@ -20,27 +30,42 @@ pub struct ModulePlan {
     pub stubbed: bool,
     pub has_where: bool,
     pub has_embed: bool,
+    pub uses_print: bool,
+    pub has_external_methods: bool,
     pub kept: array::Array<i64>,
     pub sources: array::Array<i64>,
     pub files: array::Array<string::String>,
+    pub file_digests: array::Array<string::String>,
+    pub file_stamps: array::Array<buildcache::FileStamp>,
+    pub has_fast: bool,
+    pub stripped_files: array::Array<string::String>,
+    pub stripped_kept: array::Array<i64>,
     iface_parts: string::String,
 }
 
 pub struct ModuleTracking {
     pub enabled: bool,
+    pub check_closure_only: bool,
+    pub closure_noop: bool,
+    pub stub_dir: string::String,
     pub hints: map::Map<[]u8, StubHint>,
     pub plans: array::Array<ModulePlan>,
     root: bool,
     current: i64,
+    current_fast: bool,
 }
 
 fn new_module_tracking(var r: mem::Region) -> ModuleTracking {
     return ModuleTracking {
         enabled: false,
+        check_closure_only: false,
+        closure_noop: false,
+        stub_dir: string::new(var r),
         hints: map::new<[]u8, StubHint>(var r),
         plans: array::new<ModulePlan>(var r),
         root: false,
-        current: 0 - 1
+        current: 0 - 1,
+        current_fast: false
     };
 }
 
@@ -63,6 +88,529 @@ pub fn module_source_digest(var r: mem::Region, files: array::Array<string::Stri
     return;
 }
 
+fn import_line_alias(line: []u8) -> []u8 {
+    let length = mem::len(line);
+    var pos = 0;
+    while pos < length and (line[pos] == ' ' or line[pos] == '\t') {
+        pos = pos + 1;
+    }
+    if pos + 7 >= length or !mem::starts_with(line[pos..length], "import ") {
+        return "";
+    }
+    var semi = pos + 7;
+    while semi < length and line[semi] != ';' {
+        semi = semi + 1;
+    }
+    if semi >= length {
+        return "";
+    }
+    let inner = line[pos + 7..semi];
+    let inner_len = mem::len(inner);
+    if mem::index_of(inner, " as ") |as_pos| {
+        var start = as_pos + 4;
+        while start < inner_len and (inner[start] == ' ' or inner[start] == '\t') {
+            start = start + 1;
+        }
+        var end = inner_len;
+        while end > start and (inner[end - 1] == ' ' or inner[end - 1] == '\t') {
+            end = end - 1;
+        }
+        return inner[start..end];
+    }
+    var last_sep = 0;
+    var scan = 0;
+    while scan + 1 < inner_len {
+        if inner[scan] == ':' and inner[scan + 1] == ':' {
+            last_sep = scan + 2;
+            scan = scan + 2;
+            continue;
+        }
+        scan = scan + 1;
+    }
+    var start = last_sep;
+    while start < inner_len and (inner[start] == ' ' or inner[start] == '\t') {
+        start = start + 1;
+    }
+    var end = inner_len;
+    while end > start and (inner[end - 1] == ' ' or inner[end - 1] == '\t') {
+        end = end - 1;
+    }
+    return inner[start..end];
+}
+
+fn prune_unused_stub_imports(
+    var r: mem::Region,
+    bytes: []u8,
+    preserve_lines: bool,
+    var kept: array::Array<i64>,
+    var out: string::String
+) -> void {
+    let total = mem::len(bytes);
+    region scratch(r) {
+        var line_starts = array::new<i64>(var scratch);
+        var line_ends = array::new<i64>(var scratch);
+        var cursor = 0;
+        while cursor < total {
+            let start = cursor;
+            var end = start;
+            while end < total and bytes[end] != '\n' {
+                end = end + 1;
+            }
+            let next_cur = if end < total { end + 1 } else { total };
+            let line = bytes[start..end];
+            let alias = import_line_alias(line);
+            if mem::len(alias) > 0 {
+                line_starts.push(var scratch, start);
+                line_ends.push(var scratch, next_cur);
+                cursor = next_cur;
+                continue;
+            }
+            var only_ws = true;
+            for start..end |i| {
+                let ch = bytes[i];
+                if ch != ' ' and ch != '\t' and ch != '\r' {
+                    only_ws = false;
+                    break;
+                }
+            }
+            if only_ws {
+                cursor = next_cur;
+                continue;
+            }
+            break;
+        }
+        if line_starts.len() == 0 {
+            out.append_bytes(var r, bytes);
+            return;
+        }
+        let rest = bytes[cursor..total];
+        var dropped_ends = array::new<i64>(var scratch);
+        var dropped_deltas = array::new<i64>(var scratch);
+        var out_cursor = 0;
+        var idx = 0;
+        while line_starts.get(idx) |ls| {
+            let le = line_ends.get_or_panic(idx);
+            idx = idx + 1;
+            let raw_end = if le > ls and bytes[le - 1] == '\n' { le - 1 } else { le };
+            let alias = import_line_alias(bytes[ls..raw_end]);
+            if mem::len(alias) > 0 and !has_bytes(rest, alias) {
+                out.append_bytes(var r, bytes[out_cursor..ls]);
+                var repl_len = 0;
+                if preserve_lines and le > ls and bytes[le - 1] == '\n' {
+                    out.append_byte(var r, '\n');
+                    repl_len = 1;
+                }
+                dropped_ends.push(var scratch, le);
+                dropped_deltas.push(var scratch, repl_len - (le - ls));
+                out_cursor = le;
+            }
+        }
+        out.append_bytes(var r, bytes[out_cursor..total]);
+        if dropped_ends.len() > 0 {
+            for 0..kept.len() |ki| {
+                let orig = kept.get_or_panic(ki);
+                var shift = 0;
+                for 0..dropped_ends.len() |di| {
+                    if dropped_ends.get_or_panic(di) <= orig {
+                        shift = shift + dropped_deltas.get_or_panic(di);
+                    }
+                }
+                kept[ki] = orig + shift;
+            }
+        }
+    }
+    return;
+}
+
+pub fn strip_skippable_bodies(
+    var r: mem::Region,
+    bytes: []u8,
+    ranges: array::Array<i64>,
+    static_bodies: array::Array<i64>,
+    for_std: bool,
+    preserve_lines: bool,
+    var out: string::String,
+    var out_kept: array::Array<i64>
+) -> void {
+    region scratch(r) {
+        var stripped_starts = array::new<i64>(var scratch);
+        var stripped_ends = array::new<i64>(var scratch);
+        var stripped_deltas = array::new<i64>(var scratch);
+        var kept_raw = array::new<i64>(var scratch);
+        var at = 0;
+        while static_bodies.get(at) |offset| {
+            kept_raw.push(var scratch, offset);
+            at = at + 1;
+        }
+        var mid = string::new(var scratch);
+        var cursor = 0;
+        at = 0;
+        let total = mem::len(bytes);
+        while ranges.get(at) |start| {
+            let end = ranges.get(at + 1) orelse total;
+            at = at + 2;
+            if start < cursor or end > total or end < start + 2 {
+                continue;
+            }
+            var keep = end < total and bytes[end] != '\n' and bytes[end] != '\r';
+            if !keep and for_std {
+                let slice = bytes[start..end];
+                if has_bytes(slice, "comptime") or has_bytes(slice, "@compile_error") or has_bytes(slice, "std::target") {
+                    keep = true;
+                }
+            }
+            if keep {
+                kept_raw.push(var scratch, start);
+                continue;
+            }
+            mid.append_bytes(var scratch, bytes[cursor..start]);
+            var newlines = 0;
+            if preserve_lines or for_std {
+                for start..end |pos| {
+                    if bytes[pos] == '\n' {
+                        newlines = newlines + 1;
+                    }
+                }
+            }
+            mid.append_byte(var scratch, '{');
+            for 0..newlines |_nl| {
+                mid.append_byte(var scratch, '\n');
+            }
+            mid.append_byte(var scratch, '}');
+            let new_len = 2 + newlines;
+            stripped_starts.push(var scratch, start);
+            stripped_ends.push(var scratch, end);
+            stripped_deltas.push(var scratch, new_len - (end - start));
+            cursor = end;
+        }
+        mid.append_bytes(var scratch, bytes[cursor..total]);
+        at = 0;
+        while kept_raw.get(at) |orig| {
+            at = at + 1;
+            var shift = 0;
+            var ri = 0;
+            while stripped_ends.get(ri) |send| {
+                if send <= orig {
+                    shift = shift + stripped_deltas.get_or_panic(ri);
+                }
+                ri = ri + 1;
+            }
+            out_kept.push(var r, orig + shift);
+        }
+        let mid_bytes = mid.as_bytes();
+        out.append_bytes(var r, mid_bytes);
+    }
+    return;
+}
+
+fn has_bytes(haystack: []u8, needle: []u8) -> bool {
+    if mem::index_of(haystack, needle) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn load_stub_sidecar(
+    io: Io,
+    var r: mem::Region,
+    stub_dir: []u8,
+    file_digest: []u8,
+    var out_text: string::String,
+    var out_kept: array::Array<i64>
+) -> bool {
+    if mem::len(stub_dir) == 0 or !buildcache::is_lower_hex_64(file_digest) {
+        return false;
+    }
+    region scratch(r) {
+        var name = string::from_bytes(var scratch, "stub-");
+        name.append_bytes(var scratch, file_digest);
+        name.append_bytes(var scratch, ".v1");
+        let name_bytes = name.as_bytes();
+        let path = fsutil::path_join(var scratch, stub_dir, name_bytes);
+        let path_bytes = path.as_bytes();
+        let raw = fsutil::read_file(io, var scratch, path_bytes, mem::Limit::Bytes(4194304)) catch return false;
+        let bytes = raw.as_bytes();
+        let total = mem::len(bytes);
+        if total < 66 or bytes[total - 1] != '\n' {
+            return false;
+        }
+        let footer_start = total - 65;
+        let body = bytes[0..footer_start];
+        let footer = bytes[footer_start..total - 1];
+        if !buildcache::is_lower_hex_64(footer) {
+            return false;
+        }
+        var check = string::new(var scratch);
+        sha256::append_fast_hex_digest_in(var scratch, body, var check);
+        let check_bytes = check.as_bytes();
+        if !mem::equal_bytes(check_bytes, footer) {
+            return false;
+        }
+        var cursor = 0;
+        let h_span = next_cache_line(body, var cursor) orelse return false;
+        if !mem::equal_bytes(body[h_span.start..h_span.end], "kizu-stub-file-v1") {
+            return false;
+        }
+        let d_span = next_cache_line(body, var cursor) orelse return false;
+        if !mem::equal_bytes(body[d_span.start..d_span.end], file_digest) {
+            return false;
+        }
+        let k_span = next_cache_line(body, var cursor) orelse return false;
+        let k_line = body[k_span.start..k_span.end];
+        var ks = 0;
+        var ki = 0;
+        let klen = mem::len(k_line);
+        while ki <= klen {
+            if ki == klen or k_line[ki] == ' ' {
+                if ki > ks {
+                    let v = parse_nonneg_decimal(k_line[ks..ki]) orelse return false;
+                    out_kept.push(var r, v);
+                } else if klen > 0 {
+                    return false;
+                }
+                ks = ki + 1;
+            }
+            ki = ki + 1;
+        }
+        let l_span = next_cache_line(body, var cursor) orelse return false;
+        let slen = parse_nonneg_decimal(body[l_span.start..l_span.end]) orelse return false;
+        if slen < 0 or cursor + slen + 1 != mem::len(body) or body[cursor + slen] != '\n' {
+            return false;
+        }
+        out_text.append_bytes(var r, body[cursor..cursor + slen]);
+        return true;
+    }
+}
+
+fn (self: Loader) try_match_fast_stub(
+    var r: mem::Region,
+    module_path: []u8,
+    files: array::Array<string::String>,
+    now_ms: i64
+) -> bool {
+    if !self.tracking.enabled or !self.tracking.root {
+        return false;
+    }
+    if self.tracking.hints.at(module_path) |hint| {
+        if !hint.has_fast or hint.file_names.len() != files.len() or
+            hint.file_stamps.len() != files.len() or
+            hint.file_digests.len() != files.len() {
+            return false;
+        }
+        var index = 0;
+        while files.at(index) |file| {
+            let file_bytes = file.as_bytes();
+            let cleaned = fsutil::path_clean(var r, file_bytes);
+            let cleaned_bytes = cleaned.as_bytes();
+            if self.source_overrides.contains(cleaned_bytes) {
+                return false;
+            }
+            if hint.file_names.at(index) |expected_name| {
+                let expected_bytes = expected_name.as_bytes();
+                if !mem::equal_bytes(file_bytes, expected_bytes) {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+            let expected_stamp = hint.file_stamps.get(index) orelse return false;
+            let current = buildcache::stamp_file(self.io, var r, file_bytes) orelse return false;
+            if !buildcache::stamps_equal(current, expected_stamp) or !buildcache::stamp_settled(current, now_ms) {
+                return false;
+            }
+            index = index + 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn (var self: Loader) record_unchanged_fast_plan(
+    var r: mem::Region,
+    module_path: []u8,
+    files: array::Array<string::String>
+) -> bool {
+    var found = false;
+    var source_digest = string::new(var r);
+    var iface_digest = string::new(var r);
+    var uses_print = false;
+    var has_external_methods = false;
+    var kept = array::new<i64>(var r);
+    var file_copies = array::new<string::String>(var r);
+    var digest_copies = array::new<string::String>(var r);
+    var stamp_copies = array::new<buildcache::FileStamp>(var r);
+    if self.tracking.hints.at(module_path) |hint| {
+        found = true;
+        let hint_src_bytes = hint.source_digest.as_bytes();
+        let hint_iface_bytes = hint.iface_digest.as_bytes();
+        source_digest.append_bytes(var r, hint_src_bytes);
+        iface_digest.append_bytes(var r, hint_iface_bytes);
+        uses_print = hint.uses_print;
+        has_external_methods = hint.has_external_methods;
+        var at = 0;
+        while hint.kept.get(at) |value| {
+            kept.push(var r, value);
+            at = at + 1;
+        }
+        var file_index = 0;
+        while files.at(file_index) |file| {
+            let file_bytes = file.as_bytes();
+            let copy = string::from_bytes(var r, file_bytes);
+            file_copies.push(var r, move copy);
+            if hint.file_digests.at(file_index) |dig| {
+                let dig_bytes = dig.as_bytes();
+                let dig_copy = string::from_bytes(var r, dig_bytes);
+                digest_copies.push(var r, move dig_copy);
+            }
+            if hint.file_stamps.get(file_index) |st| {
+                stamp_copies.push(var r, st);
+                if hint.file_digests.at(file_index) |dig| {
+                    let dig_bytes = dig.as_bytes();
+                    self.inputs.add_verified_file(var r, file_bytes, dig_bytes, st);
+                }
+            }
+            file_index = file_index + 1;
+        }
+    }
+    if !found {
+        return false;
+    }
+    let plan = ModulePlan {
+        path: string::from_bytes(var r, module_path),
+        source_digest: move source_digest,
+        iface_digest: move iface_digest,
+        stubbed: true,
+        has_where: false,
+        has_embed: false,
+        uses_print: uses_print,
+        has_external_methods: has_external_methods,
+        kept: move kept,
+        sources: array::new<i64>(var r),
+        files: move file_copies,
+        file_digests: move digest_copies,
+        file_stamps: move stamp_copies,
+        has_fast: true,
+        stripped_files: array::new<string::String>(var r),
+        stripped_kept: array::new<i64>(var r),
+        iface_parts: string::new(var r)
+    };
+    self.tracking.plans.push(var r, move plan);
+    return true;
+}
+
+fn (var self: Loader) track_module_begin_fast(
+    var r: mem::Region,
+    group: arena::Handle<ModuleGroup>,
+    module_path: []u8,
+    files: array::Array<string::String>
+) -> bool {
+    self.tracking.current = 0 - 1;
+    self.tracking.current_fast = false;
+    var found = false;
+    var source_digest = string::new(var r);
+    var iface_digest = string::new(var r);
+    var uses_print = false;
+    var has_external_methods = false;
+    var kept = array::new<i64>(var r);
+    var stripped_kept = array::new<i64>(var r);
+    var file_copies = array::new<string::String>(var r);
+    var digest_copies = array::new<string::String>(var r);
+    var stamp_copies = array::new<buildcache::FileStamp>(var r);
+    var stripped_copies = array::new<string::String>(var r);
+    let stub_dir_bytes = self.tracking.stub_dir.as_bytes();
+    if self.tracking.hints.at(module_path) |hint| {
+        found = true;
+        let hint_src_bytes = hint.source_digest.as_bytes();
+        let hint_iface_bytes = hint.iface_digest.as_bytes();
+        source_digest.append_bytes(var r, hint_src_bytes);
+        iface_digest.append_bytes(var r, hint_iface_bytes);
+        uses_print = hint.uses_print;
+        has_external_methods = hint.has_external_methods;
+        var at = 0;
+        while hint.kept.get(at) |value| {
+            kept.push(var r, value);
+            at = at + 1;
+        }
+        var file_index = 0;
+        while files.at(file_index) |file| {
+            let file_bytes = file.as_bytes();
+            let copy = string::from_bytes(var r, file_bytes);
+            file_copies.push(var r, move copy);
+            var dig_ok = false;
+            var stub_text = string::new(var r);
+            var stub_kept_local = array::new<i64>(var r);
+            if hint.file_digests.at(file_index) |dig| {
+                let dig_bytes = dig.as_bytes();
+                let dig_copy = string::from_bytes(var r, dig_bytes);
+                digest_copies.push(var r, move dig_copy);
+                dig_ok = load_stub_sidecar(self.io, var r, stub_dir_bytes, dig_bytes, var stub_text, var stub_kept_local);
+            }
+            if !dig_ok {
+                return false;
+            }
+            if self.tracking.check_closure_only {
+                var pruned = string::new(var r);
+                let raw_stub_bytes = stub_text.as_bytes();
+                let has_kept = stub_kept_local.len() > 0;
+                prune_unused_stub_imports(var r, raw_stub_bytes, has_kept, var stub_kept_local, var pruned);
+                stripped_copies.push(var r, move pruned);
+            } else {
+                stripped_copies.push(var r, move stub_text);
+            }
+            var ski = 0;
+            while stub_kept_local.get(ski) |off| {
+                ski = ski + 1;
+                stripped_kept.push(var r, file_index);
+                stripped_kept.push(var r, off);
+            }
+            if hint.file_stamps.get(file_index) |st| {
+                stamp_copies.push(var r, st);
+            }
+            file_index = file_index + 1;
+        }
+    }
+    if !found {
+        return false;
+    }
+    var fi2 = 0;
+    while file_copies.at(fi2) |fc| {
+        if digest_copies.at(fi2) |dc| {
+            if stamp_copies.get(fi2) |st| {
+                let fc_bytes = fc.as_bytes();
+                let dc_bytes = dc.as_bytes();
+                self.inputs.add_verified_file(var r, fc_bytes, dc_bytes, st);
+            }
+        }
+        fi2 = fi2 + 1;
+    }
+    if self.groups.at_mut(group) |entry| {
+        entry.stubbed = true;
+    }
+    let plan = ModulePlan {
+        path: string::from_bytes(var r, module_path),
+        source_digest: move source_digest,
+        iface_digest: move iface_digest,
+        stubbed: true,
+        has_where: false,
+        has_embed: false,
+        uses_print: uses_print,
+        has_external_methods: has_external_methods,
+        kept: move kept,
+        sources: array::new<i64>(var r),
+        files: move file_copies,
+        file_digests: move digest_copies,
+        file_stamps: move stamp_copies,
+        has_fast: true,
+        stripped_files: move stripped_copies,
+        stripped_kept: move stripped_kept,
+        iface_parts: string::new(var r)
+    };
+    self.tracking.plans.push(var r, move plan);
+    self.tracking.current = self.tracking.plans.len() - 1;
+    self.tracking.current_fast = true;
+    return true;
+}
+
 fn (var self: Loader) track_module_begin(
     var r: mem::Region,
     group: arena::Handle<ModuleGroup>,
@@ -71,6 +619,7 @@ fn (var self: Loader) track_module_begin(
     digests: array::Array<string::String>
 ) -> bool {
     self.tracking.current = 0 - 1;
+    self.tracking.current_fast = false;
     if !self.tracking.enabled {
         return false;
     }
@@ -80,6 +629,8 @@ fn (var self: Loader) track_module_begin(
     var source_digest = string::new(var r);
     module_source_digest(var r, files, digests, var source_digest);
     var stubbed = false;
+    var uses_print = false;
+    var has_external_methods = false;
     var kept = array::new<i64>(var r);
     var iface_digest = string::new(var r);
     if self.tracking.hints.at(module_path) |hint| {
@@ -87,6 +638,8 @@ fn (var self: Loader) track_module_begin(
         let have = source_digest.as_bytes();
         if mem::equal_bytes(want, have) {
             stubbed = true;
+            uses_print = hint.uses_print;
+            has_external_methods = hint.has_external_methods;
             let recorded_iface = hint.iface_digest.as_bytes();
             iface_digest.append_bytes(var r, recorded_iface);
             var at = 0;
@@ -102,12 +655,18 @@ fn (var self: Loader) track_module_begin(
         }
     }
     var file_copies = array::new<string::String>(var r);
+    var digest_copies = array::new<string::String>(var r);
     var file_index = 0;
     while files.at(file_index) |file| {
-        file_index = file_index + 1;
         let file_bytes = file.as_bytes();
         let copy = string::from_bytes(var r, file_bytes);
         file_copies.push(var r, move copy);
+        if digests.at(file_index) |dig| {
+            let dig_bytes = dig.as_bytes();
+            let dig_copy = string::from_bytes(var r, dig_bytes);
+            digest_copies.push(var r, move dig_copy);
+        }
+        file_index = file_index + 1;
     }
     let plan = ModulePlan {
         path: string::from_bytes(var r, module_path),
@@ -116,9 +675,16 @@ fn (var self: Loader) track_module_begin(
         stubbed: stubbed,
         has_where: false,
         has_embed: false,
+        uses_print: uses_print,
+        has_external_methods: has_external_methods,
         kept: move kept,
         sources: array::new<i64>(var r),
         files: move file_copies,
+        file_digests: move digest_copies,
+        file_stamps: array::new<buildcache::FileStamp>(var r),
+        has_fast: false,
+        stripped_files: array::new<string::String>(var r),
+        stripped_kept: array::new<i64>(var r),
         iface_parts: string::new(var r)
     };
     self.tracking.plans.push(var r, move plan);
@@ -133,14 +699,26 @@ fn configure_tracked_parser(var r: mem::Region, var reader: parser::Parser, trac
     if tracking.plans.at(tracking.current) |plan| {
         if plan.stubbed {
             reader.skip_non_generic_bodies = true;
-            var at = 0;
-            while plan.kept.get(at) |owner| {
-                if owner == file_index {
-                    if plan.kept.get(at + 1) |offset| {
-                        reader.kept_bodies.push(var r, offset);
+            if tracking.current_fast {
+                var at = 0;
+                while plan.stripped_kept.get(at) |owner| {
+                    if owner == file_index {
+                        if plan.stripped_kept.get(at + 1) |offset| {
+                            reader.kept_bodies.push(var r, offset);
+                        }
                     }
+                    at = at + 2;
                 }
-                at = at + 2;
+            } else {
+                var at = 0;
+                while plan.kept.get(at) |owner| {
+                    if owner == file_index {
+                        if plan.kept.get(at + 1) |offset| {
+                            reader.kept_bodies.push(var r, offset);
+                        }
+                    }
+                    at = at + 2;
+                }
             }
         } else {
             reader.record_bodies = true;
@@ -156,15 +734,19 @@ fn track_file_parsed(
     file_index: i64,
     file: []u8,
     bytes: []u8,
-    source_id: source::SourceId
+    source_id: source::SourceId,
+    used_print: bool
 ) -> void {
     if tracking.current < 0 {
         return;
     }
     let parser_where = reader.saw_where;
     let parser_embeds = reader.embeds.len() > 0;
+    let parser_ext_method = reader.saw_external_method;
     var iface = string::new(var r);
     var statics = array::new<i64>(var r);
+    var stripped = string::new(var r);
+    var stripped_kept = array::new<i64>(var r);
     var stubbed = true;
     if tracking.plans.at(tracking.current) |plan| {
         stubbed = plan.stubbed;
@@ -176,12 +758,18 @@ fn track_file_parsed(
             statics.push(var r, offset);
             at = at + 1;
         }
+        strip_skippable_bodies(
+            var r, bytes, reader.body_ranges, reader.static_bodies, false, reader.saw_kept_body,
+            var stripped, var stripped_kept
+        );
     }
     if tracking.plans.at_mut(tracking.current) |plan| {
         plan.sources.push(var r, source_id.index);
         if !stubbed {
             plan.has_where = plan.has_where or parser_where;
             plan.has_embed = plan.has_embed or parser_embeds;
+            plan.uses_print = plan.uses_print or used_print;
+            plan.has_external_methods = plan.has_external_methods or parser_ext_method;
             plan.iface_parts.append_bytes(var r, file);
             plan.iface_parts.append_byte(var r, '\n');
             plan.iface_parts.append_string(var r, iface);
@@ -192,6 +780,14 @@ fn track_file_parsed(
                 plan.kept.push(var r, offset);
                 at = at + 1;
             }
+            plan.stripped_files.push(var r, move stripped);
+            at = 0;
+            while stripped_kept.get(at) |offset| {
+                plan.stripped_kept.push(var r, file_index);
+                plan.stripped_kept.push(var r, offset);
+                at = at + 1;
+            }
+            plan.has_fast = true;
         }
     }
     return;
@@ -212,6 +808,7 @@ fn (var self: Loader) track_module_end(var r: mem::Region) -> void {
         }
     }
     self.tracking.current = 0 - 1;
+    self.tracking.current_fast = false;
     return;
 }
 
@@ -248,6 +845,12 @@ pub fn (var self: Loader) enable_module_tracking() -> void {
     return;
 }
 
+pub fn (var self: Loader) set_stub_dir(var r: mem::Region, dir: []u8) -> void {
+    self.tracking.stub_dir.clear();
+    self.tracking.stub_dir.append_bytes(var r, dir);
+    return;
+}
+
 pub fn (var self: Loader) add_stub_hint(
     var r: mem::Region,
     module_path: []u8,
@@ -264,8 +867,23 @@ pub fn (var self: Loader) add_stub_hint(
     let hint = StubHint {
         source_digest: string::from_bytes(var r, source_digest),
         iface_digest: string::from_bytes(var r, iface_digest),
-        kept: move kept_copy
+        uses_print: false,
+        has_external_methods: false,
+        kept: move kept_copy,
+        has_fast: false,
+        file_names: array::new<string::String>(var r),
+        file_stamps: array::new<buildcache::FileStamp>(var r),
+        file_digests: array::new<string::String>(var r)
     };
+    if self.tracking.hints.put(var r, module_path, move hint) |_| {}
+    return;
+}
+
+pub fn (var self: Loader) add_fast_stub_hint(
+    var r: mem::Region,
+    module_path: []u8,
+    move hint: StubHint
+) -> void {
     if self.tracking.hints.put(var r, module_path, move hint) |_| {}
     return;
 }
@@ -280,4 +898,373 @@ pub fn (self: Loader) stubbed_module_count() -> i64 {
         }
     }
     return count;
+}
+
+struct PendingClosureMod {
+    mod_index: i64,
+    fast_ok: bool,
+    dirty: bool,
+    has_ext_methods: bool,
+    files: array::Array<string::String>,
+    texts: array::Array<string::String>,
+    digests: array::Array<string::String>,
+}
+
+fn (var self: Loader) load_check_closure_package(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    graph: Graph,
+    include_tests: bool,
+    now_ms: i64
+) -> Error!?diagnostic::Diagnostic {
+    let mod_count = graph.modules.len();
+    var pending = array::with_capacity<PendingClosureMod>(var r, mod_count);
+    var by_path = map::new<[]u8, i64>(var r);
+    var dirty_count = 0;
+    var index = 0;
+    while graph.modules.at(index) |module| {
+        let mi = index;
+        index = index + 1;
+        let files = module.source_files(var r, include_tests);
+        if files.len() == 0 {
+            continue;
+        }
+        let mod_path = module.path.as_bytes();
+        let slot = pending.len();
+        if by_path.put(var r, mod_path, slot) |_| {}
+        var has_ext = false;
+        if self.tracking.hints.at(mod_path) |hint| {
+            has_ext = hint.has_external_methods;
+        }
+        let fast_ok = self.try_match_fast_stub(var r, mod_path, files, now_ms);
+        var texts = array::new<string::String>(var r);
+        var digests = array::new<string::String>(var r);
+        var dirty = false;
+        if !fast_ok {
+            var fi = 0;
+            while files.at(fi) |file| {
+                fi = fi + 1;
+                let file_bytes = file.as_bytes();
+                let text = try self.read_module_file(var r, file_bytes);
+                var digest = string::new(var r);
+                with text.as_bytes() |text_bytes| {
+                    sha256::append_hex_digest_in(var r, text_bytes, var digest);
+                }
+                texts.push(var r, move text);
+                digests.push(var r, move digest);
+            }
+            var source_digest = string::new(var r);
+            module_source_digest(var r, files, digests, var source_digest);
+            dirty = true;
+            if self.tracking.hints.at(mod_path) |hint| {
+                let want = hint.source_digest.as_bytes();
+                let have = source_digest.as_bytes();
+                if mem::equal_bytes(want, have) {
+                    dirty = false;
+                }
+            }
+            if dirty {
+                dirty_count = dirty_count + 1;
+            }
+        }
+        pending.push(var r, PendingClosureMod {
+            mod_index: mi,
+            fast_ok: fast_ok,
+            dirty: dirty,
+            has_ext_methods: has_ext,
+            files: move files,
+            texts: move texts,
+            digests: move digests
+        });
+    }
+    let count = pending.len();
+    if dirty_count == 0 {
+        for 0..count |slot| {
+            if pending.at(slot) |pm| {
+                if graph.modules.at(pm.mod_index) |module| {
+                    let mod_path = module.path.as_bytes();
+                    if pm.fast_ok {
+                        let _ = self.record_unchanged_fast_plan(var r, mod_path, pm.files);
+                    } else {
+                        let _ = self.record_unchanged_slow_plan(var r, mod_path, pm.files, pm.digests);
+                    }
+                }
+            }
+        }
+        self.tracking.closure_noop = true;
+        return null;
+    }
+    var needed = array::with_capacity<bool>(var r, count);
+    var parsed = array::with_capacity<bool>(var r, count);
+    var queue = array::new<i64>(var r);
+    for 0..count |slot| {
+        var init_need = false;
+        if pending.at(slot) |pm| {
+            init_need = pm.dirty or pm.has_ext_methods;
+        }
+        needed.push(var r, init_need);
+        parsed.push(var r, false);
+        if init_need {
+            queue.push(var r, slot);
+        }
+    }
+    let root = graph.root.as_bytes();
+    var qpos = 0;
+    while queue.get(qpos) |slot| {
+        qpos = qpos + 1;
+        if parsed.get_or_panic(slot) {
+            continue;
+        }
+        parsed[slot] = true;
+        var mi = 0;
+        var fast_ok = false;
+        var dirty = false;
+        if pending.at(slot) |pm| {
+            mi = pm.mod_index;
+            fast_ok = pm.fast_ok;
+            dirty = pm.dirty;
+        }
+        var mod_path_copy = string::new(var r);
+        var group_handle: ?arena::Handle<ModuleGroup> = null;
+        if graph.modules.at(mi) |module| {
+            let mp = module.path.as_bytes();
+            mod_path_copy.append_bytes(var r, mp);
+            group_handle = self.add_module_group(var r, graph, module);
+        }
+        let group = group_handle orelse continue;
+        let mod_path = mod_path_copy.as_bytes();
+        var used_fast = false;
+        if !dirty and fast_ok {
+            var tmp_files = array::new<string::String>(var r);
+            if pending.at(slot) |pm| {
+                var fi = 0;
+                while pm.files.at(fi) |f| {
+                    fi = fi + 1;
+                    let fb = f.as_bytes();
+                    let fc = string::from_bytes(var r, fb);
+                    tmp_files.push(var r, move fc);
+                }
+            }
+            used_fast = self.track_module_begin_fast(var r, group, mod_path, tmp_files);
+        }
+        if used_fast {
+            var fast_print = false;
+            if self.tracking.plans.at(self.tracking.current) |plan| {
+                fast_print = plan.uses_print;
+            }
+            if fast_print {
+                tree.uses_print = true;
+            }
+            var fcount = 0;
+            if pending.at(slot) |pm| {
+                fcount = pm.files.len();
+            }
+            for 0..fcount |file_index| {
+                var fpath = string::new(var r);
+                if pending.at(slot) |pm| {
+                    if pm.files.at(file_index) |f| {
+                        fpath.append_string(var r, f);
+                    }
+                }
+                var text = string::new(var r);
+                if self.tracking.plans.at(self.tracking.current) |plan| {
+                    if plan.stripped_files.at(file_index) |sf| {
+                        let sf_bytes = sf.as_bytes();
+                        text.append_bytes(var r, sf_bytes);
+                    }
+                }
+                let file_bytes = fpath.as_bytes();
+                self.pending_tracked_file = file_index;
+                let outcome = try self.parse_module_source(var r, var tree, file_bytes, move text, root, true);
+                self.pending_tracked_file = 0 - 1;
+                if self.add_module_file(var r, group, file_bytes, move outcome) |failed| {
+                    return move failed;
+                }
+            }
+            self.track_module_end(var r);
+        } else {
+            var files_copy = array::new<string::String>(var r);
+            var digests_copy = array::new<string::String>(var r);
+            var texts_copy = array::new<string::String>(var r);
+            if pending.at(slot) |pm| {
+                var fi = 0;
+                while pm.files.at(fi) |f| {
+                    let fb = f.as_bytes();
+                    let fc = string::from_bytes(var r, fb);
+                    files_copy.push(var r, move fc);
+                    if pm.digests.at(fi) |d| {
+                        let db = d.as_bytes();
+                        let dc = string::from_bytes(var r, db);
+                        digests_copy.push(var r, move dc);
+                    } else {
+                        let text = try self.read_module_file(var r, fb);
+                        var dig = string::new(var r);
+                        with text.as_bytes() |tb| {
+                            sha256::append_hex_digest_in(var r, tb, var dig);
+                        }
+                        texts_copy.push(var r, move text);
+                        digests_copy.push(var r, move dig);
+                    }
+                    if pm.texts.at(fi) |t| {
+                        let tb = t.as_bytes();
+                        let tc = string::from_bytes(var r, tb);
+                        texts_copy.push(var r, move tc);
+                    }
+                    fi = fi + 1;
+                }
+            }
+            let stubbed = self.track_module_begin(var r, group, mod_path, files_copy, digests_copy);
+            if stubbed {
+                if self.tracking.plans.at(self.tracking.current) |plan| {
+                    if plan.uses_print {
+                        tree.uses_print = true;
+                    }
+                }
+            }
+            var fi = 0;
+            while files_copy.at(fi) |f| {
+                let fb = f.as_bytes();
+                var text = string::new(var r);
+                if texts_copy.remove(0) |taken| {
+                    text = move taken;
+                } else |_| {}
+                self.pending_tracked_file = fi;
+                let outcome = try self.parse_module_source(var r, var tree, fb, move text, root, stubbed);
+                self.pending_tracked_file = 0 - 1;
+                fi = fi + 1;
+                if self.add_module_file(var r, group, fb, move outcome) |failed| {
+                    return move failed;
+                }
+            }
+            self.track_module_end(var r);
+        }
+        if graph.modules.at(mi) |module| {
+            self.order_module_group(var r, module, group, false);
+        }
+        let group_entry = self.groups.at(group);
+        var gf_idx = 0;
+        while group_entry.files.get(gf_idx) |fh| {
+            gf_idx = gf_idx + 1;
+            let fentry = self.files.at(fh);
+            var di = 0;
+            while fentry.program.declarations.at(di) |decl| {
+                di = di + 1;
+                match tree.declarations.at(decl.node) {
+                    Import(imp) => {
+                        let joined = join_import_path(var r, tree, imp);
+                        let joined_bytes = joined.as_bytes();
+                        if by_path.get(joined_bytes) |dep_slot| {
+                            if !needed.get_or_panic(dep_slot) {
+                                needed[dep_slot] = true;
+                                queue.push(var r, dep_slot);
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+    for 0..count |slot| {
+        if parsed.get_or_panic(slot) {
+            continue;
+        }
+        if pending.at(slot) |pm| {
+            if graph.modules.at(pm.mod_index) |module| {
+                let mod_path = module.path.as_bytes();
+                if pm.fast_ok {
+                    let _ = self.record_unchanged_fast_plan(var r, mod_path, pm.files);
+                } else {
+                    let _ = self.record_unchanged_slow_plan(var r, mod_path, pm.files, pm.digests);
+                }
+            }
+        }
+    }
+    var want_slot = array::with_capacity<i64>(var r, self.tracking.plans.len());
+    for 0..self.tracking.plans.len() |pi| {
+        var s = count;
+        if self.tracking.plans.at(pi) |plan| {
+            let pb = plan.path.as_bytes();
+            if by_path.get(pb) |found| {
+                s = found;
+            }
+        }
+        want_slot.push(var r, s);
+    }
+    var outer = 1;
+    while outer < want_slot.len() {
+        var inner = outer;
+        while inner > 0 and want_slot.get_or_panic(inner) < want_slot.get_or_panic(inner - 1) {
+            if want_slot.swap(inner - 1, inner) {} else |_| {}
+            if self.tracking.plans.swap(inner - 1, inner) {} else |_| {}
+            inner = inner - 1;
+        }
+        outer = outer + 1;
+    }
+    return null;
+}
+
+fn (var self: Loader) record_unchanged_slow_plan(
+    var r: mem::Region,
+    module_path: []u8,
+    files: array::Array<string::String>,
+    digests: array::Array<string::String>
+) -> bool {
+    var source_digest = string::new(var r);
+    module_source_digest(var r, files, digests, var source_digest);
+    var iface_digest = string::new(var r);
+    var uses_print = false;
+    var has_external_methods = false;
+    var kept = array::new<i64>(var r);
+    var found = false;
+    if self.tracking.hints.at(module_path) |hint| {
+        found = true;
+        let hi_bytes = hint.iface_digest.as_bytes();
+        iface_digest.append_bytes(var r, hi_bytes);
+        uses_print = hint.uses_print;
+        has_external_methods = hint.has_external_methods;
+        var at = 0;
+        while hint.kept.get(at) |value| {
+            kept.push(var r, value);
+            at = at + 1;
+        }
+    }
+    if !found {
+        return false;
+    }
+    var file_copies = array::new<string::String>(var r);
+    var digest_copies = array::new<string::String>(var r);
+    var fi = 0;
+    while files.at(fi) |file| {
+        let fb = file.as_bytes();
+        let fc = string::from_bytes(var r, fb);
+        file_copies.push(var r, move fc);
+        if digests.at(fi) |d| {
+            let db = d.as_bytes();
+            let dc = string::from_bytes(var r, db);
+            digest_copies.push(var r, move dc);
+        }
+        fi = fi + 1;
+    }
+    let plan = ModulePlan {
+        path: string::from_bytes(var r, module_path),
+        source_digest: move source_digest,
+        iface_digest: move iface_digest,
+        stubbed: true,
+        has_where: false,
+        has_embed: false,
+        uses_print: uses_print,
+        has_external_methods: has_external_methods,
+        kept: move kept,
+        sources: array::new<i64>(var r),
+        files: move file_copies,
+        file_digests: move digest_copies,
+        file_stamps: array::new<buildcache::FileStamp>(var r),
+        has_fast: false,
+        stripped_files: array::new<string::String>(var r),
+        stripped_kept: array::new<i64>(var r),
+        iface_parts: string::new(var r)
+    };
+    self.tracking.plans.push(var r, move plan);
+    return true;
 }

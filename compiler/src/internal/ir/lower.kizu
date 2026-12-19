@@ -24,7 +24,7 @@ pub fn (var self: Lowerer) lower(
     if self.lower_module(var r, var tree, program, std_errors, sources) {
         return self.take_failure();
     }
-    if verify_in_region(var r, self.module) |failed| {
+    if verify_skipping_in_region(var r, self.module, self.stitched_fn_flags) |failed| {
         return move failed;
     }
     return null;
@@ -326,6 +326,22 @@ pub struct Lowerer {
     method_call_buckets: map::Map<i64, array::Array<i64>>,
     deep_types: array::Array<Name>,
     form_texts: i64,
+    pub skip_stubbed_functions: bool,
+    pub lazy_stitch: bool,
+    loaded_fragment_by_mod: map::Map<[]u8, i64>,
+    pub fragment_stitch_failed: bool,
+    pub track_fragments: bool,
+    pub fragment_root_modules: map::Map<[]u8, bool>,
+    pub recorded_fn_fragments: array::Array<RecordedFnFragment>,
+    pub recorded_gen_reqs: array::Array<GenericReqRecord>,
+    pub recorded_type_insts: array::Array<Name>,
+    recording_fn: bool,
+    recording_gen_start: i64,
+    recording_type_start: i64,
+    stitched_fn_flags: array::Array<bool>,
+    stitch_gen_decls: array::Array<Name>,
+    stitch_gen_args: array::Array<Name>,
+    stitch_type_insts: array::Array<Name>,
 }
 
 struct ResolvedMethodCall {
@@ -535,7 +551,23 @@ pub fn new_lowerer_for_target(
         method_callees: array::new<ResolvedMethodCall>(var r),
         method_call_buckets: map::new<i64, array::Array<i64>>(var r),
         deep_types: array::new<Name>(var r),
-        form_texts: 0
+        form_texts: 0,
+        skip_stubbed_functions: false,
+        lazy_stitch: false,
+        loaded_fragment_by_mod: map::new<[]u8, i64>(var r),
+        fragment_stitch_failed: false,
+        track_fragments: false,
+        fragment_root_modules: map::new<[]u8, bool>(var r),
+        recorded_fn_fragments: array::new<RecordedFnFragment>(var r),
+        recorded_gen_reqs: array::new<GenericReqRecord>(var r),
+        recorded_type_insts: array::new<Name>(var r),
+        recording_fn: false,
+        recording_gen_start: 0,
+        recording_type_start: 0,
+        stitched_fn_flags: array::new<bool>(var r),
+        stitch_gen_decls: array::new<Name>(var r),
+        stitch_gen_args: array::new<Name>(var r),
+        stitch_type_insts: array::new<Name>(var r)
     };
     lowerer.collect_facts(var r, tree, program);
     lowerer.copy_retired(var r, checker);
@@ -828,10 +860,16 @@ fn (var self: Lowerer) lower_module(
             index = index + 1;
             var skip = false;
             var name = empty_name();
+            var module_name = empty_name();
+            var has_body = false;
             with self.decl_facts |decl_facts| {
                 let facts = decl_facts.at(handle.node);
-                skip = (!is_empty(facts.extern_abi) and !self.module.names.is(facts.extern_abi, "atomic")) or facts.static_params.len() > 0;
+                has_body = if facts.body |_| { true } else { false };
+                skip = (!is_empty(facts.extern_abi) and !self.module.names.is(facts.extern_abi, "atomic")) or
+                    facts.static_params.len() > 0 or
+                    (self.skip_stubbed_functions and !has_body);
                 name = facts.name;
+                module_name = facts.module;
             }
             if skip {
                 continue;
@@ -840,7 +878,49 @@ fn (var self: Lowerer) lower_module(
                 let _ = std.put(var tmp_r, name_id(name), handle);
                 continue;
             }
-            if self.lower_function_named(var r, var tree, handle, name) {
+            if self.module.lazy_store.frags.len() > 0 {
+                let stitched = self.try_stitch_function(var r, var tree, module_name, name, has_body);
+                if self.fragment_stitch_failed {
+                    return true;
+                }
+                if stitched {
+                    continue;
+                }
+            }
+            if !has_body {
+                self.fragment_stitch_failed = true;
+                return true;
+            }
+            var should_record = false;
+            if self.track_fragments {
+                let mod_text = name_text(self.module.names, module_name);
+                let mod_bytes = mod_text.as_bytes();
+                should_record = self.fragment_root_modules.contains(mod_bytes);
+            }
+            let fn_index = self.module.functions.len();
+            let gen_start = self.recorded_gen_reqs.len();
+            let type_start = self.recorded_type_insts.len();
+            if should_record {
+                self.recording_fn = true;
+                self.recording_gen_start = gen_start;
+                self.recording_type_start = type_start;
+            }
+            let failed = self.lower_function_named(var r, var tree, handle, name);
+            if should_record {
+                self.recording_fn = false;
+                if !failed {
+                    self.recorded_fn_fragments.push(var r, RecordedFnFragment {
+                        fn_index: fn_index,
+                        module_name: module_name,
+                        fn_name: name,
+                        gen_req_start: gen_start,
+                        gen_req_len: self.recorded_gen_reqs.len() - gen_start,
+                        type_inst_start: type_start,
+                        type_inst_len: self.recorded_type_insts.len() - type_start
+                    });
+                }
+            }
+            if failed {
                 return true;
             }
         }
@@ -875,8 +955,52 @@ fn (var self: Lowerer in tree_r) lower_reached(
         }
         if queue.get(next) |handle| {
             next = next + 1;
-            let name = self.decl_facts.at(handle.node).name;
-            if self.lower_function_named(var tree_r, var tree, handle, name) {
+            var name = empty_name();
+            var has_body = false;
+            with self.decl_facts |decl_facts| {
+                let facts = decl_facts.at(handle.node);
+                name = facts.name;
+                has_body = if facts.body |_| { true } else { false };
+            }
+            let std_mod = self.module.names.intern(var tree_r, "_std");
+            if self.module.lazy_store.frags.len() > 0 {
+                let stitched = self.try_stitch_function(var tree_r, var tree, std_mod, name, has_body);
+                if self.fragment_stitch_failed {
+                    return true;
+                }
+                if stitched {
+                    continue;
+                }
+            }
+            if !has_body {
+                self.fragment_stitch_failed = true;
+                return true;
+            }
+            let should_record = self.track_fragments and self.fragment_root_modules.contains("_std");
+            let fn_index = self.module.functions.len();
+            let gen_start = self.recorded_gen_reqs.len();
+            let type_start = self.recorded_type_insts.len();
+            if should_record {
+                self.recording_fn = true;
+                self.recording_gen_start = gen_start;
+                self.recording_type_start = type_start;
+            }
+            let failed = self.lower_function_named(var tree_r, var tree, handle, name);
+            if should_record {
+                self.recording_fn = false;
+                if !failed {
+                    self.recorded_fn_fragments.push(var tree_r, RecordedFnFragment {
+                        fn_index: fn_index,
+                        module_name: std_mod,
+                        fn_name: name,
+                        gen_req_start: gen_start,
+                        gen_req_len: self.recorded_gen_reqs.len() - gen_start,
+                        type_inst_start: type_start,
+                        type_inst_len: self.recorded_type_insts.len() - type_start
+                    });
+                }
+            }
+            if failed {
                 return true;
             }
             continue;
@@ -899,6 +1023,21 @@ fn (self: Lowerer) queue_reached_std(
     var queue: array::Array<FactsHandle>
 ) -> void {
     let node = self.module.function_nodes.at(function.node);
+    if self.module.lazy_info_of(node.name) |info| {
+        for 0..info.call_len |ci| {
+            let callee = self.module.lazy_store.names.get_or_panic(info.call_start + ci);
+            if std.remove(var r, name_id(callee)) |handle| {
+                queue.push(var r, handle);
+            }
+        }
+        for 0..info.addr_len |ai| {
+            let callee = self.module.lazy_store.names.get_or_panic(info.addr_start + ai);
+            if std.remove(var r, name_id(callee)) |handle| {
+                queue.push(var r, handle);
+            }
+        }
+        return;
+    }
     var block_index = 0;
     while node.blocks.get(block_index) |block| {
         block_index = block_index + 1;
@@ -1491,6 +1630,9 @@ fn (var self: Lowerer) ensure_struct_instance(var r: mem::Region, tree: ast::Ast
     region tmp_r(r) {
         let cur_copy = self.module.names.copy_in(var tmp_r, cur);
         let cur_bytes = cur_copy.as_bytes();
+        if self.recording_fn {
+            self.record_type_inst(var r, cur);
+        }
         if self.module.structs.contains(cur_bytes) or self.module.unions.contains(cur_bytes) {
             return;
         }
@@ -2436,4 +2578,124 @@ fn var_param_mask(facts: FunctionFacts) -> u64 {
         index = index + 1;
     }
     return mask;
+}
+
+pub fn (var self: Lowerer) install_module_fragment(
+    var r: mem::Region,
+    module_path: []u8,
+    payload: []u8
+) -> bool {
+    let decoded = decode_module_fragment_payload(var r, payload) orelse return false;
+    let count = decoded.names_start.len() + 1;
+    var interned = array::with_capacity<Name>(var r, count);
+    for 0..count |_i| {
+        interned.push(var r, empty_name());
+    }
+    let idx = self.module.lazy_store.frags.len();
+    self.module.lazy_store.frags.push(var r, move decoded);
+    self.module.lazy_store.interned.push(var r, move interned);
+    let _ = self.loaded_fragment_by_mod.put(var r, module_path, idx);
+    return true;
+}
+
+fn (var self: Lowerer) record_generic_req(var r: mem::Region, decl_name: Name, args_text: Name) -> void {
+    var i = self.recording_gen_start;
+    let total = self.recorded_gen_reqs.len();
+    while i < total {
+        let existing = self.recorded_gen_reqs.get_or_panic(i);
+        if same_name(existing.decl_name, decl_name) and same_name(existing.args_text, args_text) {
+            return;
+        }
+        i = i + 1;
+    }
+    self.recorded_gen_reqs.push(var r, GenericReqRecord { decl_name: decl_name, args_text: args_text });
+    return;
+}
+
+fn (var self: Lowerer) record_type_inst(var r: mem::Region, type_name: Name) -> void {
+    var i = self.recording_type_start;
+    let total = self.recorded_type_insts.len();
+    while i < total {
+        let existing = self.recorded_type_insts.get_or_panic(i);
+        if same_name(existing, type_name) {
+            return;
+        }
+        i = i + 1;
+    }
+    self.recorded_type_insts.push(var r, type_name);
+    return;
+}
+
+fn (var self: Lowerer) try_stitch_function(
+    var r: mem::Region,
+    var tree: ast::Ast,
+    module_name: Name,
+    fn_name: Name,
+    has_body: bool
+) -> bool {
+    var frag_idx = -1;
+    with name_text(self.module.names, module_name) |mod_text| {
+        let mod_bytes = mod_text.as_bytes();
+        if self.loaded_fragment_by_mod.get(mod_bytes) |idx| {
+            frag_idx = idx;
+        }
+    }
+    if frag_idx < 0 {
+        return false;
+    }
+    self.stitch_gen_decls.clear(mem::page_allocator());
+    self.stitch_gen_args.clear(mem::page_allocator());
+    self.stitch_type_insts.clear(mem::page_allocator());
+    let fn_index = self.module.functions.len();
+    var ok = false;
+    let fn_copy = self.module.names.copy_in(var r, fn_name);
+    with fn_copy.as_bytes() |fn_bytes| {
+        if self.lazy_stitch {
+            ok = stitch_fragment_fn_lazy(
+                var r,
+                frag_idx,
+                fn_name,
+                fn_bytes,
+                var self.module,
+                var self.stitch_gen_decls,
+                var self.stitch_gen_args,
+                var self.stitch_type_insts
+            );
+        } else {
+            ok = stitch_fragment_fn(
+                var r,
+                frag_idx,
+                fn_name,
+                fn_bytes,
+                var self.module,
+                var self.stitch_gen_decls,
+                var self.stitch_gen_args,
+                var self.stitch_type_insts
+            );
+        }
+    }
+    if !ok {
+        if !has_body {
+            self.fragment_stitch_failed = true;
+        }
+        return false;
+    }
+    while self.stitched_fn_flags.len() <= fn_index {
+        self.stitched_fn_flags.push(var r, false);
+    }
+    self.stitched_fn_flags[fn_index] = true;
+    for 0..self.stitch_type_insts.len() |ti| {
+        let tname = self.stitch_type_insts.get_or_panic(ti);
+        self.ensure_struct_instance(var r, tree, tname);
+    }
+    for 0..self.stitch_gen_decls.len() |gi| {
+        let dname = self.stitch_gen_decls.get_or_panic(gi);
+        let aname = self.stitch_gen_args.get_or_panic(gi);
+        var resolved = ResolvedInstance { symbol: empty_name(), signature: self.scratch_signature };
+        if self.request_generic_instance(var r, var tree, dname, aname, true, var resolved) {
+            self.fragment_stitch_failed = true;
+            return false;
+        }
+    }
+    return true;
 }
