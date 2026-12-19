@@ -1,9 +1,11 @@
 import compiler::internal::ast;
 import compiler::internal::diagnostic;
 import compiler::internal::ir;
+import compiler::internal::parallel;
 import compiler::internal::source;
 import compiler::internal::stdtarget;
 import std::array;
+import std::io;
 import std::mem;
 import std::string;
 
@@ -26,7 +28,27 @@ pub fn emit_object(
     known: []u8,
     var out: string::String in out_r
 ) -> ?diagnostic::Diagnostic in out_r {
-    return emit_object_in(var out_r, var reuse_r, module, sources, comp_dir, arch, format, cpu, var reuse, known, false, var out);
+    var pool = parallel::new_serial_pool();
+    defer pool.deinit();
+    return emit_object_in(io::blocking(), var out_r, var reuse_r, var pool, module, sources, comp_dir, arch, format, cpu, var reuse, known, false, var out);
+}
+
+pub fn emit_object_with_pool(
+    io: Io,
+    var out_r: mem::Region,
+    var reuse_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    module: ir::Module,
+    sources: source::SourceMap,
+    comp_dir: []u8,
+    arch: Arch,
+    format: Format,
+    cpu: stdtarget::Cpu,
+    var reuse: Reuse in reuse_r,
+    known: []u8,
+    var out: string::String in out_r
+) -> ?diagnostic::Diagnostic in out_r {
+    return emit_object_in(io, var out_r, var reuse_r, var pool, module, sources, comp_dir, arch, format, cpu, var reuse, known, false, var out);
 }
 
 pub fn emit_runtime_object(
@@ -38,15 +60,36 @@ pub fn emit_runtime_object(
     cpu: stdtarget::Cpu,
     var out: string::String
 ) -> ?diagnostic::Diagnostic {
+    var pool = parallel::new_serial_pool();
+    defer pool.deinit();
     region reuse_r(mem_r) {
         var reuse = new_reuse(var reuse_r);
-        return emit_object_in(var mem_r, var reuse_r, module, sources, "", arch, format, cpu, var reuse, "", true, var out);
+        return emit_object_in(io::blocking(), var mem_r, var reuse_r, var pool, module, sources, "", arch, format, cpu, var reuse, "", true, var out);
+    }
+}
+
+pub fn emit_runtime_object_with_pool(
+    io: Io,
+    var mem_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    module: ir::Module,
+    sources: source::SourceMap,
+    arch: Arch,
+    format: Format,
+    cpu: stdtarget::Cpu,
+    var out: string::String
+) -> ?diagnostic::Diagnostic {
+    region reuse_r(mem_r) {
+        var reuse = new_reuse(var reuse_r);
+        return emit_object_in(io, var mem_r, var reuse_r, var pool, module, sources, "", arch, format, cpu, var reuse, "", true, var out);
     }
 }
 
 fn emit_object_in(
+    io: Io,
     var out_r: mem::Region,
     var reuse_r: mem::Region,
+    var pool: parallel::BuildPool in _,
     module: ir::Module,
     sources: source::SourceMap,
     comp_dir: []u8,
@@ -66,7 +109,7 @@ fn emit_object_in(
         if (format == Format::Elf and !x86) or module.debug_info {
             reuse.enabled = false;
         }
-        if emit_into(var reuse_r, var codegen_r, module, sources, comp_dir, arch, format, cpu, var reuse, known, runtime, var sink) |failed| {
+        if emit_into(io, var reuse_r, var codegen_r, var pool, module, sources, comp_dir, arch, format, cpu, var reuse, known, runtime, var sink) |failed| {
             return failed.clone(var out_r);
         }
         if sink.obj.failure.len() > 0 {
@@ -99,7 +142,7 @@ fn (var self: Out) word(var mem_r: mem::Region, value: i64, what: []u8) -> void 
     return self.obj.word(var mem_r, value, what);
 }
 
-fn emit_into(var reuse_r: mem::Region, var mem_r: mem::Region, module: ir::Module, sources: source::SourceMap, comp_dir: []u8, arch: Arch, format: Format, cpu: stdtarget::Cpu, var reuse: Reuse in reuse_r, known: []u8, runtime: bool, var out: Out in mem_r) -> ?diagnostic::Diagnostic in mem_r {
+fn emit_into(io: Io, var reuse_r: mem::Region, var mem_r: mem::Region, var pool: parallel::BuildPool in _, module: ir::Module, sources: source::SourceMap, comp_dir: []u8, arch: Arch, format: Format, cpu: stdtarget::Cpu, var reuse: Reuse in reuse_r, known: []u8, runtime: bool, var out: Out in mem_r) -> ?diagnostic::Diagnostic in mem_r {
     out.optimized = module.optimized;
     var selector = new_selector(var mem_r, arch);
     selector.cpu = cpu;
@@ -128,93 +171,138 @@ fn emit_into(var reuse_r: mem::Region, var mem_r: mem::Region, module: ir::Modul
     out.obj.enter(var mem_r, var selector.syms, SectionKind::Text);
     var order = callee_first(var mem_r, module, selector);
     var inliner = new_inliner(var mem_r);
+    let allow_parallel = order.len() >= 24 and pool.worker_count() > 1;
+    let state_count = if allow_parallel { pool.worker_count() } else { 1 };
+    var states = new_worker_direct_states(state_count);
+    defer deinit_worker_direct_states(move states);
     var position = 0;
-    while order.get(position) |index| {
-        position = position + 1;
-        let function = module.functions.get_or_panic(index);
-        let function_node = module.function_nodes.at(function.node);
-        let fn_cpu = stdtarget::merge_cpu(is_x86(arch), !is_x86(arch), cpu, function_node.cpu);
-        selector.cpu = fn_cpu;
-        selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(fn_cpu));
-        out.cpu = fn_cpu;
-        let name = function_node.name;
-        let symbol = selector.function_symbol(var mem_r, module, name);
-        let c_symbol = selector.export_symbol(var mem_r, module, function_node);
-        let thunk = selector.export_has_thunk(module, function_node);
-        var exported = c_symbol;
-        if thunk {
-            exported = empty_sym();
+    while position < order.len() {
+        region batch_r(mem_r) {
+            var batch = array::with_capacity<BatchItem>(var batch_r, direct_batch_size());
+            while position < order.len() and batch.len() < direct_batch_size() {
+                let index = order.get_or_panic(position);
+                position = position + 1;
+                let function = module.functions.get_or_panic(index);
+                let function_node = module.function_nodes.at(function.node);
+                let fn_cpu = stdtarget::merge_cpu(is_x86(arch), !is_x86(arch), cpu, function_node.cpu);
+                selector.cpu = fn_cpu;
+                selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(fn_cpu));
+                out.cpu = fn_cpu;
+                let name = function_node.name;
+                let symbol = selector.function_symbol(var mem_r, module, name);
+                let c_symbol = selector.export_symbol(var mem_r, module, function_node);
+                let thunk = selector.export_has_thunk(module, function_node);
+                var exported = c_symbol;
+                if thunk {
+                    exported = empty_sym();
+                }
+                if selector.select_function(var mem_r, module, function) |failed| {
+                    return move failed;
+                }
+                var has_debug = false;
+                var debug_loc_id: u32 = 0;
+                if module.debug_info {
+                    if module.function_spans.get(ir::name_id(name)) |span| {
+                        let loc_id = selector.debug_location(var mem_r, span);
+                        if loc_id != 0 {
+                            has_debug = true;
+                            debug_loc_id = loc_id;
+                        }
+                    }
+                }
+                enqueue_selected(
+                    var batch_r, var mem_r, var selector, var inliner,
+                    symbol, exported, fn_cpu, has_debug, name, debug_loc_id, out.optimized, arch, var batch
+                );
+                selector.cpu = cpu;
+                selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(cpu));
+                out.cpu = cpu;
+                if thunk {
+                    selector.select_export_thunk(var mem_r, module, function_node);
+                    let thunk_symbol = selector.export_thunk_symbol(var mem_r, module, name);
+                    enqueue_selected(
+                        var batch_r, var mem_r, var selector, var inliner,
+                        thunk_symbol, c_symbol, cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+                    );
+                }
+            }
+            flush_direct_batch(
+                io, var reuse_r, var mem_r, var pool, var out, var selector.syms,
+                var reuse, known, arch, format, move batch, var states, allow_parallel
+            );
         }
-        if selector.select_function(var mem_r, module, function) |failed| {
-            return move failed;
+    }
+    region tail_r(mem_r) {
+        var batch = array::new<BatchItem>(var tail_r);
+        if selector.main_wraps {
+            if selector.select_main_wrapper(var mem_r, module, main_ret) |failed| {
+                return move failed;
+            }
+            let main_symbol = selector.syms.intern(var mem_r, "_main");
+            enqueue_selected(
+                var tail_r, var mem_r, var selector, var inliner,
+                main_symbol, empty_sym(), cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+            );
         }
-        if module.debug_info {
-            if module.function_spans.get(ir::name_id(name)) |span| {
-                let loc_id = selector.debug_location(var mem_r, span);
-                if loc_id != 0 {
-                    out.obj.begin_debug_function(var mem_r, name, symbol, loc_id);
+        if selector.invokes {
+            selector.select_thread_invoke(var mem_r, false, false, 0);
+            let invoke_symbol = selector.invoke_symbol(var mem_r, false, false, 0);
+            enqueue_selected(
+                var tail_r, var mem_r, var selector, var inliner,
+                invoke_symbol, empty_sym(), cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+            );
+        }
+        if selector.state_invokes {
+            selector.select_thread_invoke(var mem_r, false, true, 0);
+            let invoke_symbol = selector.invoke_symbol(var mem_r, false, true, 0);
+            enqueue_selected(
+                var tail_r, var mem_r, var selector, var inliner,
+                invoke_symbol, empty_sym(), cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+            );
+        }
+        if selector.shared_invoke_mask != 0 {
+            for 0..10 |kind| {
+                for 0..2 |st| {
+                    let states_flag = st == 1;
+                    if (selector.shared_invoke_mask & shared_invoke_bit(states_flag, kind)) != 0 {
+                        selector.select_thread_invoke(var mem_r, true, states_flag, kind);
+                        let invoke_symbol = selector.invoke_symbol(var mem_r, true, states_flag, kind);
+                        enqueue_selected(
+                            var tail_r, var mem_r, var selector, var inliner,
+                            invoke_symbol, empty_sym(), cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+                        );
+                    }
                 }
             }
         }
-        emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, symbol, exported, arch, format);
-        if out.obj.debug_active {
-            out.obj.end_debug_function();
-        }
-        selector.cpu = cpu;
-        selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(cpu));
-        out.cpu = cpu;
-        if thunk {
-            selector.select_export_thunk(var mem_r, module, function_node);
-            let thunk_symbol = selector.export_thunk_symbol(var mem_r, module, name);
-            emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, thunk_symbol, c_symbol, arch, format);
-        }
-    }
-    if selector.main_wraps {
-        if selector.select_main_wrapper(var mem_r, module, main_ret) |failed| {
-            return move failed;
-        }
-        let main_symbol = selector.syms.intern(var mem_r, "_main");
-        emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, main_symbol, empty_sym(), arch, format);
-    }
-    if selector.invokes {
-        selector.select_thread_invoke(var mem_r, false, false, 0);
-        let invoke_symbol = selector.invoke_symbol(var mem_r, false, false, 0);
-        emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, invoke_symbol, empty_sym(), arch, format);
-    }
-    if selector.state_invokes {
-        selector.select_thread_invoke(var mem_r, false, true, 0);
-        let invoke_symbol = selector.invoke_symbol(var mem_r, false, true, 0);
-        emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, invoke_symbol, empty_sym(), arch, format);
-    }
-    if selector.shared_invoke_mask != 0 {
-        for 0..10 |kind| {
-            for 0..2 |st| {
-                let states = st == 1;
-                if (selector.shared_invoke_mask & shared_invoke_bit(states, kind)) != 0 {
-                    selector.select_thread_invoke(var mem_r, true, states, kind);
-                    let invoke_symbol = selector.invoke_symbol(var mem_r, true, states, kind);
-                    emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, invoke_symbol, empty_sym(), arch, format);
-                }
+        var task_index = 0;
+        while selector.task_invokes.get(task_index) |state_type| {
+            task_index = task_index + 1;
+            if selector.select_task_invoke(var mem_r, module, state_type) |failed| {
+                return move failed;
             }
+            let task_symbol = selector.task_invoke_symbol(var mem_r, module, state_type);
+            enqueue_selected(
+                var tail_r, var mem_r, var selector, var inliner,
+                task_symbol, empty_sym(), cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+            );
         }
-    }
-    var task_index = 0;
-    while selector.task_invokes.get(task_index) |state_type| {
-        task_index = task_index + 1;
-        if selector.select_task_invoke(var mem_r, module, state_type) |failed| {
-            return move failed;
+        var spawn_index = 0;
+        while selector.spawn_invokes.get(spawn_index) |spec| {
+            spawn_index = spawn_index + 1;
+            if selector.select_spawn_invoke(var mem_r, module, spec) |failed| {
+                return move failed;
+            }
+            let symbol = selector.spawn_invoke_symbol(var mem_r, module, spec);
+            enqueue_selected(
+                var tail_r, var mem_r, var selector, var inliner,
+                symbol, empty_sym(), cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+            );
         }
-        let task_symbol = selector.task_invoke_symbol(var mem_r, module, state_type);
-        emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, task_symbol, empty_sym(), arch, format);
-    }
-    var spawn_index = 0;
-    while selector.spawn_invokes.get(spawn_index) |spec| {
-        spawn_index = spawn_index + 1;
-        if selector.select_spawn_invoke(var mem_r, module, spec) |failed| {
-            return move failed;
-        }
-        let symbol = selector.spawn_invoke_symbol(var mem_r, module, spec);
-        emit_selected(var reuse_r, var mem_r, var out, var selector, var inliner, var reuse, known, symbol, empty_sym(), arch, format);
+        flush_direct_batch(
+            io, var reuse_r, var mem_r, var pool, var out, var selector.syms,
+            var reuse, known, arch, format, move batch, var states, allow_parallel
+        );
     }
     if runtime {
         emit_runtime_primitives(var mem_r, var out.obj, var selector.syms, arch);
@@ -249,109 +337,65 @@ fn emit_into(var reuse_r: mem::Region, var mem_r: mem::Region, module: ir::Modul
     return null;
 }
 
-fn emit_selected(var reuse_r: mem::Region, var mem_r: mem::Region, var out: Out in mem_r, var selector: Selector in mem_r, var inliner: Inliner in mem_r, var reuse: Reuse in reuse_r, known: []u8, symbol: Sym, exported: Sym, arch: Arch, format: Format) -> void {
+fn enqueue_selected(
+    var batch_r: mem::Region,
+    var mem_r: mem::Region,
+    var selector: Selector in mem_r,
+    var inliner: Inliner in mem_r,
+    symbol: Sym,
+    exported: Sym,
+    cpu: stdtarget::Cpu,
+    has_debug: bool,
+    debug_name: ir::Name,
+    debug_loc_id: u32,
+    optimized: bool,
+    arch: Arch,
+    var batch: array::Array<BatchItem> in batch_r
+) -> void {
     selector.mark_cold_blocks();
-    region scratch(mem_r) {
-        var func = clone_function(var scratch, selector.func);
-        if !out.obj.debug_active {
-            inliner.inline_into(var scratch, var func, symbol, out.cpu);
-            inliner.remember(var mem_r, func, symbol, out.cpu);
-        }
-        let c_only = out.optimized and is_x86(arch) and !is_empty_sym(exported) and !selector.called_internally(selector.fn_name);
-        var key = string::new(var scratch);
-        if reuse.enabled {
-            with reuse.salt.as_bytes() |salt| {
-                function_key(var scratch, func, symbol, exported, selector.syms, arch, format, out.cpu, out.optimized, c_only, salt, var key);
-            }
-            let key_bytes = key.as_bytes();
-            if reuse.reusable(key_bytes, known, selector.syms) |span| {
-                begin_symbol(var mem_r, var out, func, symbol, exported, selector.syms);
-                replay_span_into(var reuse_r, var mem_r, var reuse, var out.obj, selector.syms, key_bytes, known, span);
-                return out.obj.end_function(var mem_r);
-            }
-        }
-        let can_release_frame = !func.has_live_slots() and func.out_words == 0;
-        let use_x86_bp = arch == Arch::Amd64 and amd64_omit_frame_pointer(out, format);
-        let first_spill = func.slots.len();
-        let split_frame = out.optimized and !out.obj.debug_active and (arch == Arch::Arm64 or use_x86_bp);
-        let vex = is_x86(arch) and stdtarget::is_x86_64_v3(out.cpu);
-        let evex = is_x86(arch) and stdtarget::is_x86_64_v4(out.cpu);
-        var allocation = allocate_for_frame_evex(var scratch, var func, arch, symbol, use_x86_bp, split_frame, out.optimized, vex, evex);
-        if out.optimized and !out.obj.debug_active {
-            remove_allocated_jump_stubs(var scratch, var func, var allocation.order, allocation.split_entry);
-            duplicate_tiny_latches(var scratch, var func, allocation.order, allocation.split_entry);
-            if func.slots.len() > first_spill and func.ret_words > 0 and arch != Arch::Amd64Windows {
-                reuse_return_spills(var func, allocation.order, first_spill, arch);
-            }
-        }
-        if out.optimized and can_release_frame {
-            mark_sibling_calls(var func, allocation.order, selector.syms, arch, c_only);
-        }
-        if split_frame and (allocation.saved.len() > 0 or func.has_live_slots() or func.calls) {
-            if allocation.split_entry >= 0 {
-                if defer_split_frame(var scratch, func, allocation.split_entry, allocation.order, allocation.saved, arch) |plan| {
-                    allocation.deferred = move plan;
-                }
-            }
-            if allocation.deferred.entry < 0 {
-                if defer_frame(var scratch, var func, allocation, arch) |plan| {
-                    allocation.deferred = move plan;
-                } else if arch == Arch::Arm64 or arch == Arch::Amd64 {
-                    if defer_call_frame(var scratch, var func, var allocation, arch) |plan| {
-                        allocation.deferred = move plan;
-                    }
-                }
-            }
-        }
-        if out.optimized and !out.obj.debug_active and func.calls and arch == Arch::Amd64 {
-            remove_unchanged_argument_moves(var func, allocation.order, arch);
-        }
-        begin_symbol(var mem_r, var out, func, symbol, exported, selector.syms);
-        let start = out.obj.here();
-        if out.obj.debug_active {
-            out.obj.debug_start(start);
-        }
-        let reloc_start = out.obj.reloc_count();
-        let symbol_start = out.obj.symbols.len();
-        if is_x86(arch) {
-            if func.wide_regs.len() > 0 {
-                for 0..allocation.order.len() |at| {
-                    let index = allocation.order.get_or_panic(at);
-                    if func.blocks.at_mut(index) |block| {
-                        var position = 0;
-                        while block.insts.at_mut(position) |inst| {
-                            position = position + 1;
-                            if uses_fp_literal(inst) {
-                                let bits = inst.vec;
-                                let hi = inst.disp;
-                                let width = inst.width;
-                                inst.sym = fp_literal_symbol(var mem_r, var out, var selector.syms, width, bits, hi);
-                            }
-                        }
-                    }
-                }
-            }
-            var amd = amd64_init_state(out, func, allocation, arch, format);
-            amd.plan_frame(var func);
-            amd64_print_prepared(var mem_r, var out, func, allocation, var selector.syms, arch, format, var amd);
-        } else {
-            let frame = plan_frame(var func, allocation, out.optimized and out.obj.format == Format::Elf);
-            print_function_with_frame(var mem_r, var out, func, allocation, frame, var selector.syms);
-        }
-        if out.obj.debug_active {
-            out.obj.record_debug_variables(var mem_r, func, selector.debug_slots);
-        }
-        if reuse.enabled and out.obj.failure.len() == 0 {
-            var record = string::new(var scratch);
-            if capture(var scratch, out.obj, selector.syms, start, reloc_start, symbol_start, var record) {
-                let key_bytes = key.as_bytes();
-                let record_bytes = record.as_bytes();
-                reuse.keep(var reuse_r, key_bytes, record_bytes);
-            }
-            reuse.misses = reuse.misses + 1;
-        }
-        return out.obj.end_function(var mem_r);
+    var func = clone_function(var batch_r, selector.func);
+    if !has_debug {
+        inliner.inline_into(var batch_r, var func, symbol, cpu);
+        inliner.remember(var mem_r, func, symbol, cpu);
     }
+    let c_only = optimized and is_x86(arch) and !is_empty_sym(exported) and !selector.called_internally(selector.fn_name);
+    var slots = array::new<DebugSlot>(var batch_r);
+    if has_debug {
+        slots = selector.debug_slots.clone(var batch_r);
+    }
+    let weight = count_mfunc_weight(func);
+    batch.push(var batch_r, BatchItem {
+        func: move func,
+        symbol: symbol,
+        exported: exported,
+        cpu: cpu,
+        c_only: c_only,
+        has_debug: has_debug,
+        debug_name: debug_name,
+        debug_loc_id: debug_loc_id,
+        debug_slots: move slots,
+        weight: weight
+    });
+    return;
+}
+
+fn emit_selected(var reuse_r: mem::Region, var mem_r: mem::Region, var out: Out in mem_r, var selector: Selector in mem_r, var inliner: Inliner in mem_r, var reuse: Reuse in reuse_r, known: []u8, symbol: Sym, exported: Sym, arch: Arch, format: Format) -> void {
+    var pool = parallel::new_serial_pool();
+    defer pool.deinit();
+    var states = new_worker_direct_states(1);
+    defer deinit_worker_direct_states(move states);
+    region batch_r(mem_r) {
+        var batch = array::with_capacity<BatchItem>(var batch_r, 1);
+        enqueue_selected(
+            var batch_r, var mem_r, var selector, var inliner,
+            symbol, exported, out.cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+        );
+        flush_direct_batch(
+            io::blocking(), var reuse_r, var mem_r, var pool, var out, var selector.syms,
+            var reuse, known, arch, format, move batch, var states, false
+        );
+    }
+    return;
 }
 
 fn begin_symbol(var mem_r: mem::Region, var out: Out, func: MFunction, name: Sym, exported: Sym, syms: SymTable) -> void {
@@ -387,8 +431,7 @@ fn write_literals_in(var mem_r: mem::Region, var selector: Selector, var obj: Ob
         literal_index = literal_index + 1;
         var literal_has_nul = false;
         with selector.syms |syms| {
-            let held = sym_text(syms, literal);
-            let held_bytes = held.as_bytes();
+            let held_bytes = sym_text(syms, literal);
             literal_has_nul = has_nul(held_bytes);
         }
         if literal_has_nul != holding_nul {
@@ -399,8 +442,7 @@ fn write_literals_in(var mem_r: mem::Region, var selector: Selector, var obj: Ob
             entered = true;
         }
         let label = local_label(var mem_r, var selector.syms, "Lkz_str.", index);
-        let text = sym_text(selector.syms, literal);
-        let bytes = text.as_bytes();
+        let bytes = sym_text(selector.syms, literal);
         obj.define_object(var mem_r, selector.syms, label, mem::len(bytes) + 1);
         obj.bytes(var mem_r, bytes);
         obj.datum(var mem_r, 0, 1);
@@ -762,11 +804,15 @@ fn bare(var mem_r: mem::Region, var out: Out, op: []u8, word: i64) -> void {
 }
 
 fn print_function(var mem_r: mem::Region, var out: Out, var func: MFunction, allocation: Allocation, var syms: SymTable) -> void {
+    let atom_sym = obj_atom_sym(out.obj);
+    var local_out = new_deferred_out(var mem_r, out.obj.format, false, out.optimized, out.cpu, out.obj.debug_active, atom_sym, func.blocks.len());
     let frame = plan_frame(var func, allocation, out.optimized and out.obj.format == Format::Elf);
-    return print_function_with_frame(var mem_r, var out, func, allocation, frame, var syms);
+    print_function_with_frame(var mem_r, var local_out, func, allocation, frame, syms);
+    replay_deferred_into_out(var mem_r, var out, var syms, local_out);
+    return;
 }
 
-fn print_function_with_frame(var mem_r: mem::Region, var out: Out, func: MFunction, allocation: Allocation, frame: Frame, var syms: SymTable) -> void {
+fn print_function_with_frame(var mem_r: mem::Region, var out: Out, func: MFunction, allocation: Allocation, frame: Frame, syms: SymTable) -> void {
     let fp_offset = if frame.record { frame.total - 16 } else { -1 };
     let call_block = if !out.optimized or allocation.deferred.entry >= 0 { -1 } else { isolated_call_block(func, allocation.order, allocation.saved) };
     let tables = plan_jump_tables(var mem_r, func, allocation.order, out.optimized and !out.obj.debug_active);
@@ -901,7 +947,7 @@ fn print_function_with_frame(var mem_r: mem::Region, var out: Out, func: MFuncti
                 out.obj.debug_row(var mem_r, block.loc_id);
             }
             if table |dispatch| {
-                print_jump_table(var mem_r, var out, var syms, dispatch, tables.targets);
+                print_jump_table(var mem_r, var out, syms, dispatch, tables.targets);
                 continue;
             }
             match block.term {
@@ -953,7 +999,7 @@ fn repeated_branch_compare(block: MBlock) -> bool {
     return previous.op == inst.op and previous.rn == inst.rn and previous.rm == inst.rm and previous.imm == inst.imm;
 }
 
-fn print_jump_table(var mem_r: mem::Region, var out: Out, var syms: SymTable, table: JumpTable, targets: array::Array<i64>) -> void {
+fn print_jump_table(var mem_r: mem::Region, var out: Out, syms: SymTable, table: JumpTable, targets: array::Array<i64>) -> void {
     let index = scratch0();
     let base = scratch1();
     var idx_reg = index;
@@ -966,7 +1012,7 @@ fn print_jump_table(var mem_r: mem::Region, var out: Out, var syms: SymTable, ta
     branch_if(var mem_r, var out, Cond::Hi, table.miss);
     var address = blank(MOp::SymAddr);
     address.rd = base;
-    address.sym = out.obj.begin_jump_table(var mem_r, var syms, table.count);
+    address.sym = out.obj.begin_jump_table_deferred(var mem_r, table.count);
     symbol_address(var mem_r, var out, address, false, syms);
     out.word(var mem_r, enc_mem_indexed(true, 4, true, index, base, idx_reg, true), "ldrsw");
     let anchor = out.obj.here();

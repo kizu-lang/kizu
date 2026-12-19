@@ -686,157 +686,202 @@ struct OptimizerWork {
     bounds: array::Array<Function>,
 }
 
+struct CopyPropFlags {
+    fields: bool,
+    buffers: bool,
+    byte_intervals: bool,
+    borrowed: bool,
+    indexes: bool,
+    stores: bool,
+    address_cse: bool,
+    forward: bool,
+    bounds: bool,
+}
+
+fn copy_propagate_in(
+    var mod_r: mem::Region,
+    var r: mem::Region,
+    var module: Module in mod_r,
+    function: Function,
+    collect_fields: bool,
+    at_least: Name,
+    byte_type: Name
+) -> CopyPropFlags {
+    var flags = CopyPropFlags {
+        fields: false,
+        buffers: false,
+        byte_intervals: false,
+        borrowed: false,
+        indexes: false,
+        stores: false,
+        address_cse: false,
+        forward: false,
+        bounds: false
+    };
+    region scratch(r) {
+        var copies = map::new<i64, Value>(var scratch);
+        var has_copies = false;
+        var folded_phi = false;
+        var fields = 0;
+        var borrowed = false;
+        var buffer = false;
+        var field_ref = false;
+        var byte_interval = false;
+        var indexes = false;
+        var stores = false;
+        var updates = false;
+        var ptr_offset = false;
+        var forward = false;
+        var bounds = false;
+        var block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            var instr_index = 0;
+            while block_instr_at(module, block, instr_index) |instr| {
+                instr_index = instr_index + 1;
+                let op = module.instr_op(instr);
+                if !forward and is_forwardable_read(module, instr, op) {
+                    forward = true;
+                }
+                if !bounds and is_bounds_work(op) {
+                    bounds = true;
+                }
+                if has_copies and op != Op::Const {
+                    replace_args(var module, instr, copies);
+                }
+                if op == Op::Id {
+                    has_copies = record_copy(var scratch, module, instr, var copies) or has_copies;
+                } else if op == Op::Phi {
+                    if trivial_phi_source(module, instr, copies) |source| {
+                        if module.instrs.at_mut(instr.node) |folded| {
+                            folded.op = Op::Id;
+                            folded.operand = empty_name();
+                            while folded.incoming.pop() |_| {}
+                            while folded.args.pop() |_| {}
+                            folded.args.push(var mod_r, source);
+                        }
+                        folded_phi = true;
+                        has_copies = record_copy(var scratch, module, instr, var copies) or has_copies;
+                    }
+                } else if collect_fields {
+                    if op == Op::Field and fields < 2 {
+                        fields = fields + 1;
+                    } else if op == Op::FieldRef {
+                        field_ref = true;
+                    } else if op == Op::FieldSet or op == Op::StructNew {
+                        updates = true;
+                    } else if (op == Op::SliceIndex and !indexes) or (op == Op::RefLoad and !borrowed) {
+                        let spelled = name_text(module.names, module.instr_result(instr).type_name);
+                        let bytes = spelled.as_bytes();
+                        if module.structs.at(bytes) |_| {
+                            indexes = indexes or op == Op::SliceIndex;
+                            borrowed = borrowed or op == Op::RefLoad;
+                        }
+                    } else if op == Op::BufferAddr {
+                        buffer = true;
+                    } else if !byte_interval and op == Op::Binary {
+                        let node = module.instrs.at(instr.node);
+                        if same_name(node.operand, at_least) {
+                            let left = node.args.get_or_panic(0);
+                            byte_interval = same_name(left.type_name, byte_type);
+                        }
+                    } else if op == Op::PtrOffset {
+                        ptr_offset = true;
+                    } else if op == Op::SliceStore and !stores {
+                        stores = store_scalar_layout(module, index_snapshot_arg(module, instr, 2).type_name);
+                    }
+                }
+            }
+            if has_copies {
+                replace_terminator_args(var module, block, copies);
+            }
+        }
+        if has_copies and folded_phi {
+            var sweep = 0;
+            while sweep < 4 {
+                sweep = sweep + 1;
+                var collapsed = false;
+                var bi2 = 0;
+                while function_block_at(module, function, bi2) |block| {
+                    bi2 = bi2 + 1;
+                    var ii2 = 0;
+                    while block_instr_at(module, block, ii2) |instr| {
+                        ii2 = ii2 + 1;
+                        let op2 = module.instr_op(instr);
+                        if op2 != Op::Const {
+                            replace_args(var module, instr, copies);
+                        }
+                        if op2 == Op::Phi {
+                            if trivial_phi_source(module, instr, copies) |source| {
+                                if module.instrs.at_mut(instr.node) |folded| {
+                                    folded.op = Op::Id;
+                                    folded.operand = empty_name();
+                                    while folded.incoming.pop() |_| {}
+                                    while folded.args.pop() |_| {}
+                                    folded.args.push(var mod_r, source);
+                                }
+                                if record_copy(var scratch, module, instr, var copies) {
+                                    collapsed = true;
+                                }
+                            }
+                        }
+                    }
+                    replace_terminator_args(var module, block, copies);
+                }
+                if !collapsed {
+                    break;
+                }
+            }
+        }
+        if folded_phi {
+            group_phis(var mod_r, var module, function);
+        }
+        flags.stores = stores and updates;
+        flags.indexes = fields > 0 and indexes;
+        flags.address_cse = ptr_offset or (stores and updates) or (fields > 0 and indexes);
+        flags.borrowed = fields > 0 and borrowed and has_mutable_struct_parameter(module, function);
+        flags.buffers = buffer and ((fields == 2 and borrowed) or field_ref);
+        flags.fields = fields == 2;
+        flags.forward = forward;
+        flags.bounds = bounds;
+        flags.byte_intervals = bounds and byte_interval;
+    }
+    return flags;
+}
+
 fn copy_propagate(var mod_r: mem::Region, var r: mem::Region, var module: Module in mod_r, collect_fields: bool, var work: OptimizerWork in r) -> void {
     let at_least = module.names.lookup(">=") orelse empty_name();
     let byte_type = module.names.lookup("u8") orelse empty_name();
     var index = 0;
     while module.functions.get(index) |function| {
         index = index + 1;
-        region scratch(r) {
-            var copies = map::new<i64, Value>(var scratch);
-            var has_copies = false;
-            var folded_phi = false;
-            var fields = 0;
-            var borrowed = false;
-            var buffer = false;
-            var field_ref = false;
-            var byte_interval = false;
-            var indexes = false;
-            var stores = false;
-            var updates = false;
-            var ptr_offset = false;
-            var forward = false;
-            var bounds = false;
-            var block_index = 0;
-            while function_block_at(module, function, block_index) |block| {
-                block_index = block_index + 1;
-                var instr_index = 0;
-                while block_instr_at(module, block, instr_index) |instr| {
-                    instr_index = instr_index + 1;
-                    let op = module.instr_op(instr);
-                    if !forward and is_forwardable_read(module, instr, op) {
-                        forward = true;
-                    }
-                    if !bounds and is_bounds_work(op) {
-                        bounds = true;
-                    }
-                    if has_copies and op != Op::Const {
-                        replace_args(var module, instr, copies);
-                    }
-                    if op == Op::Id {
-                        has_copies = record_copy(var scratch, module, instr, var copies) or has_copies;
-                    } else if op == Op::Phi {
-                        if trivial_phi_source(module, instr, copies) |source| {
-                            if module.instrs.at_mut(instr.node) |folded| {
-                                folded.op = Op::Id;
-                                folded.operand = empty_name();
-                                while folded.incoming.pop() |_| {}
-                                while folded.args.pop() |_| {}
-                                folded.args.push(var mod_r, source);
-                            }
-                            folded_phi = true;
-                            has_copies = record_copy(var scratch, module, instr, var copies) or has_copies;
-                        }
-                    } else if collect_fields {
-                        if op == Op::Field and fields < 2 {
-                            fields = fields + 1;
-                        } else if op == Op::FieldRef {
-                            field_ref = true;
-                        } else if op == Op::FieldSet or op == Op::StructNew {
-                            updates = true;
-                        } else if (op == Op::SliceIndex and !indexes) or (op == Op::RefLoad and !borrowed) {
-                            let spelled = name_text(module.names, module.instr_result(instr).type_name);
-                            let bytes = spelled.as_bytes();
-                            if module.structs.at(bytes) |_| {
-                                indexes = indexes or op == Op::SliceIndex;
-                                borrowed = borrowed or op == Op::RefLoad;
-                            }
-                        } else if op == Op::BufferAddr {
-                            buffer = true;
-                        } else if !byte_interval and op == Op::Binary {
-                            let node = module.instrs.at(instr.node);
-                            if same_name(node.operand, at_least) {
-                                let left = node.args.get_or_panic(0);
-                                byte_interval = same_name(left.type_name, byte_type);
-                            }
-                        } else if op == Op::PtrOffset {
-                            ptr_offset = true;
-                        } else if op == Op::SliceStore and !stores {
-                            stores = store_scalar_layout(module, index_snapshot_arg(module, instr, 2).type_name);
-                        }
-                    }
-                }
-                if has_copies {
-                    replace_terminator_args(var module, block, copies);
-                }
-            }
-            if has_copies and folded_phi {
-                var sweep = 0;
-                while sweep < 4 {
-                    sweep = sweep + 1;
-                    var collapsed = false;
-                    var bi2 = 0;
-                    while function_block_at(module, function, bi2) |block| {
-                        bi2 = bi2 + 1;
-                        var ii2 = 0;
-                        while block_instr_at(module, block, ii2) |instr| {
-                            ii2 = ii2 + 1;
-                            let op2 = module.instr_op(instr);
-                            if op2 != Op::Const {
-                                replace_args(var module, instr, copies);
-                            }
-                            if op2 == Op::Phi {
-                                if trivial_phi_source(module, instr, copies) |source| {
-                                    if module.instrs.at_mut(instr.node) |folded| {
-                                        folded.op = Op::Id;
-                                        folded.operand = empty_name();
-                                        while folded.incoming.pop() |_| {}
-                                        while folded.args.pop() |_| {}
-                                        folded.args.push(var mod_r, source);
-                                    }
-                                    if record_copy(var scratch, module, instr, var copies) {
-                                        collapsed = true;
-                                    }
-                                }
-                            }
-                        }
-                        replace_terminator_args(var module, block, copies);
-                    }
-                    if !collapsed {
-                        break;
-                    }
-                }
-            }
-            if folded_phi {
-                group_phis(var mod_r, var module, function);
-            }
-            if stores and updates {
-                work.stores.push(var r, function);
-            }
-            if fields > 0 and indexes {
-                work.indexes.push(var r, function);
-            }
-            if ptr_offset or (stores and updates) or (fields > 0 and indexes) {
-                work.address_cse.push(var r, function);
-            }
-            if fields > 0 and borrowed and has_mutable_struct_parameter(module, function) {
-                work.borrowed.push(var r, function);
-            }
-            if buffer and ((fields == 2 and borrowed) or field_ref) {
-                work.buffers.push(var r, function);
-            }
-            if fields == 2 {
-                work.fields.push(var r, function);
-            }
-            if forward {
-                work.forward.push(var r, function);
-            }
-            if bounds {
-                if byte_interval {
-                    work.byte_intervals.push(var r, function);
-                }
-                work.bounds.push(var r, function);
-            }
+        let flags = copy_propagate_in(var mod_r, var r, var module, function, collect_fields, at_least, byte_type);
+        if flags.stores {
+            work.stores.push(var r, function);
+        }
+        if flags.indexes {
+            work.indexes.push(var r, function);
+        }
+        if flags.address_cse {
+            work.address_cse.push(var r, function);
+        }
+        if flags.borrowed {
+            work.borrowed.push(var r, function);
+        }
+        if flags.buffers {
+            work.buffers.push(var r, function);
+        }
+        if flags.fields {
+            work.fields.push(var r, function);
+        }
+        if flags.forward {
+            work.forward.push(var r, function);
+        }
+        if flags.byte_intervals {
+            work.byte_intervals.push(var r, function);
+        }
+        if flags.bounds {
+            work.bounds.push(var r, function);
         }
     }
     return;
@@ -888,23 +933,168 @@ fn record_copy(var r: mem::Region, module: Module, instr: Instr, var copies: map
     return true;
 }
 
+fn dead_code_eliminate_in(var r: mem::Region, var scratch: mem::Region, var module: Module in r, function: Function, var used: LiveValues in scratch) -> void {
+    var changed = true;
+    while changed {
+        changed = false;
+        collect_live_values(var scratch, module, function, false, var used);
+        var block_index = 0;
+        while function_block_at(module, function, block_index) |block| {
+            block_index = block_index + 1;
+            if keep_live_instrs(var module, block, used) {
+                changed = true;
+            }
+        }
+    }
+    return;
+}
+
 fn dead_code_eliminate(var r: mem::Region, var module: Module) -> void {
     region scratch(r) {
         var used = empty_live_values(var scratch);
         var index = 0;
         while module.functions.get(index) |function| {
             index = index + 1;
-            var changed = true;
-            while changed {
-                changed = false;
-                collect_live_values(var scratch, module, function, false, var used);
-                var block_index = 0;
-                while function_block_at(module, function, block_index) |block| {
-                    block_index = block_index + 1;
-                    if keep_live_instrs(var module, block, used) {
-                        changed = true;
-                    }
+            dead_code_eliminate_in(var r, var scratch, var module, function, var used);
+        }
+    }
+    return;
+}
+
+fn optimize_function_stage_a(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    target: stdtarget::Target,
+    level: OptLevel,
+    arm64: bool,
+    has_f64: bool
+) -> bool {
+    let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
+    let optimize_opt = !is_gpu;
+    let speed = optimize_opt and level == OptLevel::Speed;
+    let ptr_bits = stdtarget::pointer_width(target);
+    eliminate_tail_recursion_in(var r, var module, function);
+    let const_types = constant_types_with_ptr_bits(module, ptr_bits);
+    propagate_constants_in(var r, var module, function, const_types);
+    if speed or (is_gpu and level == OptLevel::Speed) {
+        unroll_short_loops_in(var r, var module, function, ptr_bits, is_gpu);
+    }
+    fold_constant_tables_in(var r, var module, function);
+    forward_slot_reads_in(var r, var module, function, is_gpu);
+    var was_threaded = false;
+    region pass_r(r) {
+        let at_least = module.names.lookup(">=") orelse empty_name();
+        let byte_type = module.names.lookup("u8") orelse empty_name();
+        let flags = copy_propagate_in(var r, var pass_r, var module, function, optimize_opt, at_least, byte_type);
+        if optimize_opt {
+            if flags.borrowed {
+                region function_r(pass_r) {
+                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::RefLoad);
                 }
+            }
+            if flags.forward and has_mutable_struct_parameter(module, function) {
+                region function_r(pass_r) {
+                    promote_parameter_fields(var r, var function_r, var module, function);
+                }
+            }
+            if flags.bounds {
+                promote_scan_fields_in(var r, var pass_r, var module, function);
+            }
+            if flags.byte_intervals {
+                region function_r(pass_r) {
+                    fold_byte_intervals(var r, var function_r, var module, function);
+                }
+            }
+        }
+        if flags.forward {
+            forward_field_loads_in(var r, var module, function);
+        }
+        if flags.fields {
+            eliminate_common_subexpressions_in(var r, var module, function, true);
+        }
+        if flags.indexes {
+            region function_r(pass_r) {
+                narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
+            }
+        }
+        if flags.stores {
+            var live = empty_live_values(var pass_r);
+            var rewrote = false;
+            region function_r(pass_r) {
+                rewrote = scalarize_slice_store_updates(var r, var function_r, var pass_r, var module, function, var live);
+            }
+            if rewrote {
+                eliminate_common_subexpressions_in(var r, var module, function, true);
+                region function_r(pass_r) {
+                    narrow_snapshot_projections(var r, var function_r, var module, function, Op::SliceIndex);
+                }
+            }
+        }
+        if optimize_opt and flags.address_cse {
+            eliminate_address_cse_in(var r, var module, function);
+        }
+        var used = empty_live_values(var r);
+        region thread_r(pass_r) {
+            was_threaded = thread_phi_branches_in(var r, var thread_r, var module, function, var used);
+        }
+        if flags.bounds {
+            eliminate_bounds_checks_in(var r, var module, function);
+        }
+        let _ = simplify_branches_in(var r, var module, function);
+        if optimize_opt {
+            if flags.buffers {
+                region function_r(pass_r) {
+                    promote_buffer_fields(var r, var function_r, var module, function);
+                }
+            }
+            if speed and flags.bounds {
+                version_loops_in(var r, var module, function, true);
+            }
+            if speed and flags.buffers and has_f64 {
+                region function_r(pass_r) {
+                    promote_packed_loop(var r, var function_r, var module, function, arm64);
+                }
+            }
+        }
+    }
+    remove_empty_loops_in(var r, var module, function);
+    if optimize_opt {
+        scalarize_aggregate_phis_in(var r, var module, function);
+        if speed {
+            unswitch_invariant_loops_in(var r, var module, function);
+        }
+    }
+    return was_threaded;
+}
+
+fn optimize_function_stage_b(
+    var r: mem::Region,
+    var module: Module,
+    function: Function,
+    target: stdtarget::Target,
+    pure: map::Map<i64, bool>,
+    was_threaded: bool
+) -> void {
+    let is_gpu = stdtarget::evaluate(target, stdtarget::Cpu::Baseline, stdtarget::Predicate::IsGpu);
+    let optimize_opt = !is_gpu;
+    let ptr_bits = stdtarget::pointer_width(target);
+    if optimize_opt {
+        if pure.len() > 0 and function_block_count(module, function) > 0 and function_calls_pure(module, function, pure) {
+            hoist_pure_calls_in(var r, var module, function, pure);
+        }
+        let types = constant_types_with_ptr_bits(module, ptr_bits);
+        let _ = fold_constants_in_mode(var r, var module, function, types, true);
+    }
+    region dce_r(r) {
+        var used = empty_live_values(var dce_r);
+        dead_code_eliminate_in(var r, var dce_r, var module, function, var used);
+    }
+    if optimize_opt and was_threaded {
+        region scratch(r) {
+            let blocks = block_index(var scratch, module, function);
+            if fold_byte_branches(var r, var scratch, var module, function, blocks) {
+                remove_unreachable_blocks(var r, var module, function);
             }
         }
     }

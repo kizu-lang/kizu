@@ -1,0 +1,1019 @@
+import compiler::internal::ir;
+import compiler::internal::parallel;
+import compiler::internal::stdtarget;
+import std::array;
+import std::mem;
+import std::string;
+
+struct BatchItem {
+    func: MFunction,
+    symbol: Sym,
+    exported: Sym,
+    cpu: stdtarget::Cpu,
+    c_only: bool,
+    has_debug: bool,
+    debug_name: ir::Name,
+    debug_loc_id: u32,
+    debug_slots: array::Array<DebugSlot>,
+    weight: i64,
+}
+
+struct BatchMeta {
+    is_main: bool,
+    blocks_len: i64,
+    symbol: Sym,
+    exported: Sym,
+    has_debug: bool,
+    debug_name: ir::Name,
+    debug_loc_id: u32,
+}
+
+struct FnRecord {
+    batch_index: i64,
+    hit: bool,
+    hit_span: Span,
+    key_start: i64,
+    key_len: i64,
+    text_start: i64,
+    text_len: i64,
+    text_align: i64,
+    events_start: i64,
+    events_len: i64,
+    relocs_start: i64,
+    relocs_len: i64,
+    fp_start: i64,
+    fp_len: i64,
+    jt_start: i64,
+    jt_len: i64,
+    jt_entries_start: i64,
+    jt_entries_len: i64,
+    block_at_start: i64,
+    block_at_len: i64,
+    local_at_start: i64,
+    local_at_len: i64,
+    jumps_start: i64,
+    jumps_len: i64,
+    branches_start: i64,
+    branches_len: i64,
+    debug_rows_start: i64,
+    debug_rows_len: i64,
+    debug_vars_start: i64,
+    debug_vars_len: i64,
+    debug_frame_distance: i64,
+    failure_start: i64,
+    failure_len: i64,
+}
+
+struct WorkerDirectState {
+    records: array::Array<FnRecord>,
+    keys: array::Array<u8>,
+    text: array::Array<u8>,
+    events: array::Array<DeferredEvent>,
+    relocs: array::Array<DeferredReloc>,
+    fp_literals: array::Array<DeferredFpLiteral>,
+    jump_tables: array::Array<i64>,
+    jt_entries: array::Array<JumpTableEntry>,
+    block_at: array::Array<i64>,
+    local_at: array::Array<i64>,
+    jumps: array::Array<X86Jump>,
+    branches: array::Array<Branch>,
+    debug_rows: array::Array<DebugRow>,
+    debug_vars: array::Array<DebugVariable>,
+    failures: array::Array<u8>,
+}
+
+struct DirectCtx {
+    items: array::Array<BatchItem>,
+    syms: SymTable,
+    reuse_enabled: bool,
+    reuse_salt: []u8,
+    reuse_entries: []ReuseEntry,
+    known: []u8,
+    arch: Arch,
+    format: Format,
+    optimized: bool,
+}
+
+fn new_worker_direct_state(allocator: Allocator) -> WorkerDirectState {
+    return WorkerDirectState {
+        records: array::new_alloc<FnRecord>(allocator),
+        keys: array::new_alloc<u8>(allocator),
+        text: array::new_alloc<u8>(allocator),
+        events: array::new_alloc<DeferredEvent>(allocator),
+        relocs: array::new_alloc<DeferredReloc>(allocator),
+        fp_literals: array::new_alloc<DeferredFpLiteral>(allocator),
+        jump_tables: array::new_alloc<i64>(allocator),
+        jt_entries: array::new_alloc<JumpTableEntry>(allocator),
+        block_at: array::new_alloc<i64>(allocator),
+        local_at: array::new_alloc<i64>(allocator),
+        jumps: array::new_alloc<X86Jump>(allocator),
+        branches: array::new_alloc<Branch>(allocator),
+        debug_rows: array::new_alloc<DebugRow>(allocator),
+        debug_vars: array::new_alloc<DebugVariable>(allocator),
+        failures: array::new_alloc<u8>(allocator)
+    };
+}
+
+fn (var self: WorkerDirectState) clear(allocator: Allocator) -> void {
+    self.records.clear(allocator);
+    self.keys.clear(allocator);
+    self.text.clear(allocator);
+    self.events.clear(allocator);
+    self.relocs.clear(allocator);
+    self.fp_literals.clear(allocator);
+    self.jump_tables.clear(allocator);
+    self.jt_entries.clear(allocator);
+    self.block_at.clear(allocator);
+    self.local_at.clear(allocator);
+    self.jumps.clear(allocator);
+    self.branches.clear(allocator);
+    self.debug_rows.clear(allocator);
+    self.debug_vars.clear(allocator);
+    self.failures.clear(allocator);
+    return;
+}
+
+fn (move self: WorkerDirectState) free_buffers(allocator: Allocator) -> void {
+    self.records.deinit(allocator);
+    self.keys.deinit(allocator);
+    self.text.deinit(allocator);
+    self.events.deinit(allocator);
+    self.relocs.deinit(allocator);
+    self.fp_literals.deinit(allocator);
+    self.jump_tables.deinit(allocator);
+    self.jt_entries.deinit(allocator);
+    self.block_at.deinit(allocator);
+    self.local_at.deinit(allocator);
+    self.jumps.deinit(allocator);
+    self.branches.deinit(allocator);
+    self.debug_rows.deinit(allocator);
+    self.debug_vars.deinit(allocator);
+    self.failures.deinit(allocator);
+    return;
+}
+
+fn deinit_worker_direct_states(move states: array::Array<WorkerDirectState>) -> void {
+    let page = mem::page_allocator();
+    var held = move states;
+    while held.pop() |state| {
+        state.free_buffers(page);
+    }
+    held.deinit(page);
+    return;
+}
+
+fn new_worker_direct_states(count: i64) -> array::Array<WorkerDirectState> {
+    let page = mem::page_allocator();
+    var states = array::new_alloc<WorkerDirectState>(page);
+    for 0..count |_i| {
+        let state = new_worker_direct_state(page);
+        if states.push_alloc(page, move state) {} else |_| {
+            break;
+        }
+    }
+    return move states;
+}
+
+fn clear_worker_direct_states(var states: array::Array<WorkerDirectState>) -> void {
+    let page = mem::page_allocator();
+    for 0..states.len() |i| {
+        if states.at_mut(i) |state| {
+            state.clear(page);
+        }
+    }
+    return;
+}
+
+fn direct_batch_size() -> i64 {
+    return 512;
+}
+
+fn min_parallel_direct_batch() -> i64 {
+    return 4;
+}
+
+fn count_mfunc_weight(func: MFunction) -> i64 {
+    var weight = func.blocks.len();
+    var i = 0;
+    while func.blocks.at(i) |block| {
+        i = i + 1;
+        weight = weight + block.insts.len();
+    }
+    return weight;
+}
+
+fn obj_atom_sym(obj: Obj) -> Sym {
+    if obj.atom >= 0 {
+        if obj.symbols.at(obj.atom) |symbol| {
+            return symbol.name;
+        }
+    }
+    return empty_sym();
+}
+
+fn is_temp_sym(syms: SymTable, sym: Sym) -> bool {
+    if is_empty_sym(sym) {
+        return true;
+    }
+    let bytes = sym_text(syms, sym);
+    return mem::len(bytes) > 0 and bytes[0] == 'L';
+}
+
+fn function_atom_sym(syms: SymTable, symbol: Sym, exported: Sym) -> Sym {
+    if !is_temp_sym(syms, symbol) {
+        return symbol;
+    }
+    if !is_temp_sym(syms, exported) {
+        return exported;
+    }
+    return empty_sym();
+}
+
+fn new_deferred_out(
+    var mem_r: mem::Region,
+    format: Format,
+    x86: bool,
+    optimized: bool,
+    cpu: stdtarget::Cpu,
+    debug_active: bool,
+    atom_sym: Sym,
+    blocks: i64
+) -> Out {
+    var out = new_out(var mem_r, format);
+    out.optimized = optimized;
+    out.cpu = cpu;
+    out.obj.x86 = x86;
+    out.obj.deferred = true;
+    out.obj.atom_sym = atom_sym;
+    let bytes = string::new(var mem_r);
+    let relocs = array::new<Reloc>(var mem_r);
+    out.obj.sections.push(var mem_r, Section {
+        kind: SectionKind::Text,
+        bytes: move bytes,
+        align: 0,
+        relocs: move relocs,
+        start: 0 - 1,
+        mapped: SymbolKind::Code
+    });
+    out.obj.current = 0;
+    out.obj.begin_function(var mem_r, blocks);
+    out.obj.debug_active = debug_active;
+    return move out;
+}
+
+fn resolve_deferred_sym(
+    sym: Sym,
+    fp_syms: array::Array<Sym>,
+    jt_syms: array::Array<Sym>
+) -> Sym {
+    let id = sym_id(sym);
+    if id >= 0 {
+        return sym;
+    }
+    let pos = 0 - id;
+    if (pos & 1) == 1 {
+        return fp_syms.get_or_panic((pos - 1) / 2);
+    }
+    return jt_syms.get_or_panic((pos - 2) / 2);
+}
+
+fn replay_deferred_into_out(
+    var mem_r: mem::Region,
+    var out: Out,
+    var syms: SymTable,
+    local_out: Out
+) -> void {
+    let start = out.obj.here();
+    if local_out.obj.sections.at(0) |local_sec| {
+        let text_bytes = local_sec.bytes.as_bytes();
+        if mem::len(text_bytes) > 0 {
+            out.obj.mark(var mem_r, true);
+            if out.obj.sections.at_mut(out.obj.current) |section| {
+                if section.align < local_sec.align {
+                    section.align = local_sec.align;
+                }
+                section.bytes.append_bytes(var mem_r, text_bytes);
+            }
+        }
+    }
+    region scratch(mem_r) {
+        var fp_syms = array::with_capacity<Sym>(var scratch, local_out.obj.deferred_fp_literals.len());
+        for 0..local_out.obj.deferred_fp_literals.len() |_i| {
+            fp_syms.push(var scratch, empty_sym());
+        }
+        var jt_syms = array::with_capacity<Sym>(var scratch, local_out.obj.deferred_jump_tables.len());
+        for 0..local_out.obj.deferred_jump_tables.len() |_i| {
+            jt_syms.push(var scratch, empty_sym());
+        }
+        var ev_index = 0;
+        while local_out.obj.deferred_events.get(ev_index) |ev| {
+            ev_index = ev_index + 1;
+            match ev.kind {
+                FpLiteral => {
+                    let fp = local_out.obj.deferred_fp_literals.get_or_panic(ev.index);
+                    fp_syms[ev.index] = fp_literal_symbol(var mem_r, var out, var syms, fp.width, fp.low, fp.high);
+                },
+                JumpTable => {
+                    let count = local_out.obj.deferred_jump_tables.get_or_panic(ev.index);
+                    jt_syms[ev.index] = out.obj.begin_jump_table(var mem_r, var syms, count);
+                },
+                Reloc => {
+                    let reloc = local_out.obj.deferred_relocs.get_or_panic(ev.index);
+                    let real_sym = resolve_deferred_sym(reloc.sym, fp_syms, jt_syms);
+                    let sym_index = out.obj.symbol_of(var mem_r, syms, real_sym);
+                    if out.obj.sections.at_mut(out.obj.current) |section| {
+                        section.relocs.push(var mem_r, Reloc {
+                            address: start + reloc.address,
+                            symbol: sym_index,
+                            kind: reloc.kind,
+                            addend: reloc.addend
+                        });
+                    }
+                },
+            }
+        }
+    }
+    while out.obj.block_at.len() < local_out.obj.block_at.len() {
+        out.obj.block_at.push(var mem_r, 0 - 1);
+    }
+    for 0..local_out.obj.block_at.len() |i| {
+        let at = local_out.obj.block_at.get_or_panic(i);
+        out.obj.block_at[i] = absolute(at, start);
+    }
+    for 0..local_out.obj.local_at.len() |i| {
+        let at = local_out.obj.local_at.get_or_panic(i);
+        out.obj.local_at.push(var mem_r, absolute(at, start));
+    }
+    for 0..local_out.obj.jumps.len() |i| {
+        let jump = local_out.obj.jumps.get_or_panic(i);
+        out.obj.jumps.push(var mem_r, X86Jump {
+            at: jump.at + start,
+            cc: jump.cc,
+            target: jump.target,
+            local: jump.local,
+            pad: jump.pad
+        });
+    }
+    for 0..local_out.obj.branches.len() |i| {
+        let branch = local_out.obj.branches.get_or_panic(i);
+        out.obj.branches.push(var mem_r, Branch {
+            at: branch.at + start,
+            block: branch.block,
+            word: branch.word,
+            wide: branch.wide
+        });
+    }
+    for 0..local_out.obj.jump_table_entries.len() |i| {
+        let entry = local_out.obj.jump_table_entries.get_or_panic(i);
+        out.obj.jump_table_entries.push(var mem_r, JumpTableEntry {
+            anchor: entry.anchor + start,
+            target: entry.target
+        });
+    }
+    if out.obj.debug_active {
+        out.obj.debug_frame_distance = local_out.obj.debug_frame_distance;
+        for 0..local_out.obj.debug_rows.len() |i| {
+            let row = local_out.obj.debug_rows.get_or_panic(i);
+            out.obj.debug_rows.push(var mem_r, DebugRow {
+                address: row.address + start,
+                loc_id: row.loc_id
+            });
+        }
+        for 0..local_out.obj.debug_variables.len() |i| {
+            out.obj.debug_variables.push(var mem_r, local_out.obj.debug_variables.get_or_panic(i));
+        }
+    }
+    if local_out.obj.failure.len() > 0 {
+        let fail_bytes = local_out.obj.failure.as_bytes();
+        out.obj.fail_message(var mem_r, fail_bytes);
+    }
+    return;
+}
+
+fn push_bytes_page(var dst: array::Array<u8>, bytes: []u8) -> parallel::RunError!void {
+    let page = mem::page_allocator();
+    dst.push_bytes_alloc(page, bytes) catch return parallel::RunError::Failed;
+    return;
+}
+
+struct EncodeResult {
+    hit: bool,
+    hit_span: Span,
+    key: string::String,
+    local_out: Out,
+}
+
+fn encode_item_into_scratch(
+    var scratch: mem::Region,
+    ctx: DirectCtx,
+    item: BatchItem
+) -> EncodeResult {
+    var func = clone_function(var scratch, item.func);
+    var key = string::new(var scratch);
+    if ctx.reuse_enabled {
+        function_key(
+            var scratch, func, item.symbol, item.exported, ctx.syms,
+            ctx.arch, ctx.format, item.cpu, ctx.optimized, item.c_only, ctx.reuse_salt, var key
+        );
+        var hit = false;
+        var hit_span = Span { start: 0, end: 0 };
+        with key.as_bytes() |key_bytes| {
+            if find_reuse_entry(ctx.reuse_entries, ctx.known, key_bytes) |span| {
+                if record_fits(ctx.known[span.start..span.end], ctx.syms) {
+                    hit = true;
+                    hit_span = span;
+                }
+            }
+        }
+        if hit {
+            return EncodeResult {
+                hit: true,
+                hit_span: hit_span,
+                key: move key,
+                local_out: new_out(var scratch, ctx.format)
+            };
+        }
+    }
+    let can_release_frame = !func.has_live_slots() and func.out_words == 0;
+    let use_x86_bp = ctx.arch == Arch::Amd64 and ctx.format == Format::Elf and ctx.optimized and !item.has_debug;
+    let first_spill = func.slots.len();
+    let split_frame = ctx.optimized and !item.has_debug and (ctx.arch == Arch::Arm64 or use_x86_bp);
+    let vex = is_x86(ctx.arch) and stdtarget::is_x86_64_v3(item.cpu);
+    let evex = is_x86(ctx.arch) and stdtarget::is_x86_64_v4(item.cpu);
+    var allocation = allocate_for_frame_evex(
+        var scratch, var func, ctx.arch, item.symbol, use_x86_bp, split_frame, ctx.optimized, vex, evex
+    );
+    if ctx.optimized and !item.has_debug {
+        remove_allocated_jump_stubs(var scratch, var func, var allocation.order, allocation.split_entry);
+        duplicate_tiny_latches(var scratch, var func, allocation.order, allocation.split_entry);
+        if func.slots.len() > first_spill and func.ret_words > 0 and ctx.arch != Arch::Amd64Windows {
+            reuse_return_spills(var func, allocation.order, first_spill, ctx.arch);
+        }
+    }
+    if ctx.optimized and can_release_frame {
+        mark_sibling_calls(var func, allocation.order, ctx.syms, ctx.arch, item.c_only);
+    }
+    if split_frame and (allocation.saved.len() > 0 or func.has_live_slots() or func.calls) {
+        if allocation.split_entry >= 0 {
+            if defer_split_frame(var scratch, func, allocation.split_entry, allocation.order, allocation.saved, ctx.arch) |plan| {
+                allocation.deferred = move plan;
+            }
+        }
+        if allocation.deferred.entry < 0 {
+            if defer_frame(var scratch, var func, allocation, ctx.arch) |plan| {
+                allocation.deferred = move plan;
+            } else if ctx.arch == Arch::Arm64 or ctx.arch == Arch::Amd64 {
+                if defer_call_frame(var scratch, var func, var allocation, ctx.arch) |plan| {
+                    allocation.deferred = move plan;
+                }
+            }
+        }
+    }
+    if ctx.optimized and !item.has_debug and func.calls and ctx.arch == Arch::Amd64 {
+        remove_unchanged_argument_moves(var func, allocation.order, ctx.arch);
+    }
+    let atom_sym = function_atom_sym(ctx.syms, item.symbol, item.exported);
+    var local_out = new_deferred_out(
+        var scratch, ctx.format, is_x86(ctx.arch), ctx.optimized, item.cpu, item.has_debug, atom_sym, func.blocks.len()
+    );
+    if is_x86(ctx.arch) {
+        if func.wide_regs.len() > 0 {
+            bind_fp_literal_symbols_deferred(var scratch, var local_out, var func, allocation.order);
+        }
+        var amd = amd64_init_state(local_out, func, allocation, ctx.arch, ctx.format);
+        amd.plan_frame(var func);
+        amd64_print_prepared(var scratch, var local_out, func, allocation, ctx.syms, ctx.arch, ctx.format, var amd);
+    } else {
+        let frame = plan_frame(var func, allocation, ctx.optimized and ctx.format == Format::Elf);
+        print_function_with_frame(var scratch, var local_out, func, allocation, frame, ctx.syms);
+    }
+    if item.has_debug {
+        local_out.obj.record_debug_variables(var scratch, func, item.debug_slots);
+    }
+    return EncodeResult {
+        hit: false,
+        hit_span: Span { start: 0, end: 0 },
+        key: move key,
+        local_out: move local_out
+    };
+}
+
+fn append_encode_result(
+    batch_index: i64,
+    result: EncodeResult,
+    var state: WorkerDirectState
+) -> parallel::RunError!void {
+    let page = mem::page_allocator();
+    let key_start = state.keys.len();
+    let key_bytes = result.key.as_bytes();
+    let key_len = mem::len(key_bytes);
+    if key_len > 0 {
+        try push_bytes_page(var state.keys, key_bytes);
+    }
+    if result.hit {
+        let rec = FnRecord {
+            batch_index: batch_index,
+            hit: true,
+            hit_span: result.hit_span,
+            key_start: key_start,
+            key_len: key_len,
+            text_start: 0,
+            text_len: 0,
+            text_align: 0,
+            events_start: 0,
+            events_len: 0,
+            relocs_start: 0,
+            relocs_len: 0,
+            fp_start: 0,
+            fp_len: 0,
+            jt_start: 0,
+            jt_len: 0,
+            jt_entries_start: 0,
+            jt_entries_len: 0,
+            block_at_start: 0,
+            block_at_len: 0,
+            local_at_start: 0,
+            local_at_len: 0,
+            jumps_start: 0,
+            jumps_len: 0,
+            branches_start: 0,
+            branches_len: 0,
+            debug_rows_start: 0,
+            debug_rows_len: 0,
+            debug_vars_start: 0,
+            debug_vars_len: 0,
+            debug_frame_distance: 0,
+            failure_start: 0,
+            failure_len: 0
+        };
+        state.records.push_alloc(page, rec) catch return parallel::RunError::Failed;
+        return;
+    }
+    let text_start = state.text.len();
+    var text_len = 0;
+    var text_align = 0;
+    if result.local_out.obj.sections.at(0) |local_sec| {
+        let bytes = local_sec.bytes.as_bytes();
+        text_len = mem::len(bytes);
+        text_align = local_sec.align;
+        if text_len > 0 {
+            try push_bytes_page(var state.text, bytes);
+        }
+    }
+    let events_start = state.events.len();
+    let events_len = result.local_out.obj.deferred_events.len();
+    for 0..events_len |i| {
+        state.events.push_alloc(page, result.local_out.obj.deferred_events.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let relocs_start = state.relocs.len();
+    let relocs_len = result.local_out.obj.deferred_relocs.len();
+    for 0..relocs_len |i| {
+        state.relocs.push_alloc(page, result.local_out.obj.deferred_relocs.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let fp_start = state.fp_literals.len();
+    let fp_len = result.local_out.obj.deferred_fp_literals.len();
+    for 0..fp_len |i| {
+        state.fp_literals.push_alloc(page, result.local_out.obj.deferred_fp_literals.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let jt_start = state.jump_tables.len();
+    let jt_len = result.local_out.obj.deferred_jump_tables.len();
+    for 0..jt_len |i| {
+        state.jump_tables.push_alloc(page, result.local_out.obj.deferred_jump_tables.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let jt_entries_start = state.jt_entries.len();
+    let jt_entries_len = result.local_out.obj.jump_table_entries.len();
+    for 0..jt_entries_len |i| {
+        state.jt_entries.push_alloc(page, result.local_out.obj.jump_table_entries.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let block_at_start = state.block_at.len();
+    let block_at_len = result.local_out.obj.block_at.len();
+    for 0..block_at_len |i| {
+        state.block_at.push_alloc(page, result.local_out.obj.block_at.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let local_at_start = state.local_at.len();
+    let local_at_len = result.local_out.obj.local_at.len();
+    for 0..local_at_len |i| {
+        state.local_at.push_alloc(page, result.local_out.obj.local_at.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let jumps_start = state.jumps.len();
+    let jumps_len = result.local_out.obj.jumps.len();
+    for 0..jumps_len |i| {
+        state.jumps.push_alloc(page, result.local_out.obj.jumps.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let branches_start = state.branches.len();
+    let branches_len = result.local_out.obj.branches.len();
+    for 0..branches_len |i| {
+        state.branches.push_alloc(page, result.local_out.obj.branches.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let debug_rows_start = state.debug_rows.len();
+    let debug_rows_len = result.local_out.obj.debug_rows.len();
+    for 0..debug_rows_len |i| {
+        state.debug_rows.push_alloc(page, result.local_out.obj.debug_rows.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let debug_vars_start = state.debug_vars.len();
+    let debug_vars_len = result.local_out.obj.debug_variables.len();
+    for 0..debug_vars_len |i| {
+        state.debug_vars.push_alloc(page, result.local_out.obj.debug_variables.get_or_panic(i)) catch return parallel::RunError::Failed;
+    }
+    let failure_start = state.failures.len();
+    let failure_len = result.local_out.obj.failure.len();
+    if failure_len > 0 {
+        let fail_bytes = result.local_out.obj.failure.as_bytes();
+        try push_bytes_page(var state.failures, fail_bytes);
+    }
+    let rec = FnRecord {
+        batch_index: batch_index,
+        hit: false,
+        hit_span: Span { start: 0, end: 0 },
+        key_start: key_start,
+        key_len: key_len,
+        text_start: text_start,
+        text_len: text_len,
+        text_align: text_align,
+        events_start: events_start,
+        events_len: events_len,
+        relocs_start: relocs_start,
+        relocs_len: relocs_len,
+        fp_start: fp_start,
+        fp_len: fp_len,
+        jt_start: jt_start,
+        jt_len: jt_len,
+        jt_entries_start: jt_entries_start,
+        jt_entries_len: jt_entries_len,
+        block_at_start: block_at_start,
+        block_at_len: block_at_len,
+        local_at_start: local_at_start,
+        local_at_len: local_at_len,
+        jumps_start: jumps_start,
+        jumps_len: jumps_len,
+        branches_start: branches_start,
+        branches_len: branches_len,
+        debug_rows_start: debug_rows_start,
+        debug_rows_len: debug_rows_len,
+        debug_vars_start: debug_vars_start,
+        debug_vars_len: debug_vars_len,
+        debug_frame_distance: result.local_out.obj.debug_frame_distance,
+        failure_start: failure_start,
+        failure_len: failure_len
+    };
+    state.records.push_alloc(page, rec) catch return parallel::RunError::Failed;
+    return;
+}
+
+fn is_small_batch_item(items: array::Array<BatchItem>, batch_index: i64) -> bool {
+    if items.at(batch_index) |item| {
+        return item.func.blocks.len() <= 64 and item.weight <= 1024;
+    }
+    return false;
+}
+
+fn direct_worker(
+    ctx: DirectCtx,
+    var state: WorkerDirectState,
+    var chunk: []i64,
+    _chunk_index: i64
+) -> parallel::RunError!void {
+    var i = 0;
+    let count = mem::count<i64>(chunk);
+    while i < count {
+        let batch_index = chunk[i];
+        if is_small_batch_item(ctx.items, batch_index) {
+            region mini_r(mem::page_backing()) {
+                var batch_done = 0;
+                while i < count and batch_done < 32 and mini_r.bytes_reserved() <= 4194304 {
+                    let next_idx = chunk[i];
+                    if !is_small_batch_item(ctx.items, next_idx) {
+                        break;
+                    }
+                    if ctx.items.at(next_idx) |item| {
+                        let result = encode_item_into_scratch(var mini_r, ctx, item);
+                        try append_encode_result(next_idx, result, var state);
+                    }
+                    i = i + 1;
+                    batch_done = batch_done + 1;
+                }
+            }
+        } else {
+            region fn_r(mem::page_backing()) {
+                if ctx.items.at(batch_index) |item| {
+                    let result = encode_item_into_scratch(var fn_r, ctx, item);
+                    try append_encode_result(batch_index, result, var state);
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return;
+}
+
+fn begin_symbol_with_blocks(
+    var mem_r: mem::Region,
+    var out: Out,
+    is_main: bool,
+    blocks: i64,
+    name: Sym,
+    exported: Sym,
+    syms: SymTable
+) -> void {
+    if !is_empty_sym(exported) {
+        out.obj.global(var mem_r, syms, exported);
+        out.obj.align(var mem_r, 4);
+        out.obj.define(var mem_r, syms, exported);
+        if out.obj.format == Format::Elf {
+            out.obj.function_alias = out.obj.symbol_of(var mem_r, syms, exported);
+        }
+    }
+    if is_main {
+        out.obj.global(var mem_r, syms, name);
+    }
+    out.obj.align(var mem_r, 4);
+    out.obj.define(var mem_r, syms, name);
+    if out.obj.format == Format::Elf {
+        out.obj.function_symbol = out.obj.symbol_of(var mem_r, syms, name);
+    }
+    return out.obj.begin_function(var mem_r, blocks);
+}
+
+fn replay_record_into_out(
+    var reuse_r: mem::Region,
+    var mem_r: mem::Region,
+    var out: Out in mem_r,
+    var syms: SymTable in mem_r,
+    var reuse: Reuse in reuse_r,
+    known: []u8,
+    meta: BatchMeta,
+    state: WorkerDirectState,
+    rec: FnRecord
+) -> void {
+    if meta.has_debug {
+        out.obj.begin_debug_function(var mem_r, meta.debug_name, meta.symbol, meta.debug_loc_id);
+    }
+    if rec.hit {
+        begin_symbol_with_blocks(var mem_r, var out, meta.is_main, meta.blocks_len, meta.symbol, meta.exported, syms);
+        let all_keys = state.keys.as_bytes();
+        let key_bytes = all_keys[rec.key_start..rec.key_start + rec.key_len];
+        replay_span_into(var reuse_r, var mem_r, var reuse, var out.obj, syms, key_bytes, known, rec.hit_span);
+        out.obj.end_function(var mem_r);
+        if out.obj.debug_active {
+            out.obj.end_debug_function();
+        }
+        return;
+    }
+    begin_symbol_with_blocks(var mem_r, var out, meta.is_main, rec.block_at_len, meta.symbol, meta.exported, syms);
+    let start = out.obj.here();
+    if out.obj.debug_active {
+        out.obj.debug_start(start);
+    }
+    let reloc_start = out.obj.reloc_count();
+    let symbol_start = out.obj.symbols.len();
+    if rec.text_len > 0 {
+        out.obj.mark(var mem_r, true);
+        let all_text = state.text.as_bytes();
+        if out.obj.sections.at_mut(out.obj.current) |section| {
+            if section.align < rec.text_align {
+                section.align = rec.text_align;
+            }
+            section.bytes.append_bytes(var mem_r, all_text[rec.text_start..rec.text_start + rec.text_len]);
+        }
+    }
+    region scratch(mem_r) {
+        var fp_syms = array::with_capacity<Sym>(var scratch, rec.fp_len);
+        for 0..rec.fp_len |_i| {
+            fp_syms.push(var scratch, empty_sym());
+        }
+        var jt_syms = array::with_capacity<Sym>(var scratch, rec.jt_len);
+        for 0..rec.jt_len |_i| {
+            jt_syms.push(var scratch, empty_sym());
+        }
+        for 0..rec.events_len |i| {
+            let ev = state.events.get_or_panic(rec.events_start + i);
+            match ev.kind {
+                FpLiteral => {
+                    let fp = state.fp_literals.get_or_panic(rec.fp_start + ev.index);
+                    fp_syms[ev.index] = fp_literal_symbol(var mem_r, var out, var syms, fp.width, fp.low, fp.high);
+                },
+                JumpTable => {
+                    let count = state.jump_tables.get_or_panic(rec.jt_start + ev.index);
+                    jt_syms[ev.index] = out.obj.begin_jump_table(var mem_r, var syms, count);
+                },
+                Reloc => {
+                    let reloc = state.relocs.get_or_panic(rec.relocs_start + ev.index);
+                    let real_sym = resolve_deferred_sym(reloc.sym, fp_syms, jt_syms);
+                    let sym_index = out.obj.symbol_of(var mem_r, syms, real_sym);
+                    if out.obj.sections.at_mut(out.obj.current) |section| {
+                        section.relocs.push(var mem_r, Reloc {
+                            address: start + reloc.address,
+                            symbol: sym_index,
+                            kind: reloc.kind,
+                            addend: reloc.addend
+                        });
+                    }
+                },
+            }
+        }
+    }
+    for 0..rec.block_at_len |i| {
+        let at = state.block_at.get_or_panic(rec.block_at_start + i);
+        out.obj.block_at[i] = absolute(at, start);
+    }
+    for 0..rec.local_at_len |i| {
+        let at = state.local_at.get_or_panic(rec.local_at_start + i);
+        out.obj.local_at.push(var mem_r, absolute(at, start));
+    }
+    for 0..rec.jumps_len |i| {
+        let jump = state.jumps.get_or_panic(rec.jumps_start + i);
+        out.obj.jumps.push(var mem_r, X86Jump {
+            at: jump.at + start,
+            cc: jump.cc,
+            target: jump.target,
+            local: jump.local,
+            pad: jump.pad
+        });
+    }
+    for 0..rec.branches_len |i| {
+        let branch = state.branches.get_or_panic(rec.branches_start + i);
+        out.obj.branches.push(var mem_r, Branch {
+            at: branch.at + start,
+            block: branch.block,
+            word: branch.word,
+            wide: branch.wide
+        });
+    }
+    for 0..rec.jt_entries_len |i| {
+        let entry = state.jt_entries.get_or_panic(rec.jt_entries_start + i);
+        out.obj.jump_table_entries.push(var mem_r, JumpTableEntry {
+            anchor: entry.anchor + start,
+            target: entry.target
+        });
+    }
+    if out.obj.debug_active {
+        out.obj.debug_frame_distance = rec.debug_frame_distance;
+        for 0..rec.debug_rows_len |i| {
+            let row = state.debug_rows.get_or_panic(rec.debug_rows_start + i);
+            out.obj.debug_rows.push(var mem_r, DebugRow {
+                address: row.address + start,
+                loc_id: row.loc_id
+            });
+        }
+        for 0..rec.debug_vars_len |i| {
+            out.obj.debug_variables.push(var mem_r, state.debug_vars.get_or_panic(rec.debug_vars_start + i));
+        }
+    }
+    if rec.failure_len > 0 {
+        let all_fail = state.failures.as_bytes();
+        out.obj.fail_message(var mem_r, all_fail[rec.failure_start..rec.failure_start + rec.failure_len]);
+    }
+    if reuse.enabled and out.obj.failure.len() == 0 {
+        region cap_r(mem_r) {
+            var record = string::new(var cap_r);
+            if capture(var cap_r, out.obj, syms, start, reloc_start, symbol_start, var record) {
+                let all_keys = state.keys.as_bytes();
+                let key_bytes = all_keys[rec.key_start..rec.key_start + rec.key_len];
+                let record_bytes = record.as_bytes();
+                reuse.keep(var reuse_r, key_bytes, record_bytes);
+            }
+            reuse.misses = reuse.misses + 1;
+        }
+    }
+    out.obj.end_function(var mem_r);
+    if out.obj.debug_active {
+        out.obj.end_debug_function();
+    }
+    return;
+}
+
+fn run_direct_d2(
+    io: Io,
+    var pool: parallel::BuildPool,
+    move ctx_syms: SymTable,
+    reuse_enabled: bool,
+    reuse_salt: []u8,
+    reuse_entries: []ReuseEntry,
+    known: []u8,
+    arch: Arch,
+    format: Format,
+    optimized: bool,
+    move batch: array::Array<BatchItem>,
+    var states: array::Array<WorkerDirectState>,
+    allow_parallel: bool
+) -> void {
+    let count = batch.len();
+    var ran_parallel = false;
+    let ctx = DirectCtx {
+        items: move batch,
+        syms: move ctx_syms,
+        reuse_enabled: reuse_enabled,
+        reuse_salt: reuse_salt,
+        reuse_entries: reuse_entries,
+        known: known,
+        arch: arch,
+        format: format,
+        optimized: optimized
+    };
+    region sched_r(mem::page_backing()) {
+        comptime if std::target::is_native() {
+            let workers = pool.worker_count();
+            if allow_parallel and workers > 1 and count >= min_parallel_direct_batch() and states.len() == workers {
+                var weighted = array::with_capacity<parallel::WeightedItem>(var sched_r, count);
+                for 0..count |i| {
+                    var weight = 1;
+                    if ctx.items.at(i) |item| {
+                        weight = item.weight;
+                    }
+                    weighted.push(var sched_r, parallel::WeightedItem {
+                        index: i,
+                        weight: weight
+                    });
+                }
+                var schedule = parallel::schedule_lpt(var sched_r, weighted, workers);
+                let order_slice = schedule.order.as_mut_slice();
+                ran_parallel = parallel::run_with_shared<i64, DirectCtx, WorkerDirectState>(
+                    io, var pool, var order_slice, schedule.chunk, ctx, var states, direct_worker
+                );
+            }
+        }
+        if !ran_parallel {
+            clear_worker_direct_states(var states);
+            if states.at_mut(0) |state0| {
+                for 0..count |i| {
+                    region fn_r(sched_r) {
+                        if ctx.items.at(i) |item| {
+                            let result = encode_item_into_scratch(var fn_r, ctx, item);
+                            if append_encode_result(i, result, var state0) {} else |_| {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
+
+fn flush_direct_batch(
+    io: Io,
+    var reuse_r: mem::Region,
+    var mem_r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    var out: Out in mem_r,
+    var syms: SymTable in mem_r,
+    var reuse: Reuse in reuse_r,
+    known: []u8,
+    arch: Arch,
+    format: Format,
+    move batch: array::Array<BatchItem>,
+    var states: array::Array<WorkerDirectState>,
+    allow_parallel: bool
+) -> void {
+    let count = batch.len();
+    if count == 0 {
+        return;
+    }
+    clear_worker_direct_states(var states);
+    region merge_r(mem_r) {
+        var metas = array::with_capacity<BatchMeta>(var merge_r, count);
+        for 0..count |i| {
+            if batch.at(i) |item| {
+                metas.push(var merge_r, BatchMeta {
+                    is_main: item.func.is_main,
+                    blocks_len: item.func.blocks.len(),
+                    symbol: item.symbol,
+                    exported: item.exported,
+                    has_debug: item.has_debug,
+                    debug_name: item.debug_name,
+                    debug_loc_id: item.debug_loc_id
+                });
+            }
+        }
+        let with_lookup = arch == Arch::Amd64Windows or (reuse.enabled and reuse.entries.len() > 0);
+        let ctx_syms = syms.clone_read_only(var merge_r, with_lookup);
+        run_direct_d2(
+            io, var pool, move ctx_syms, reuse.enabled, reuse.salt.as_bytes(), reuse.entries.as_slice(),
+            known, arch, format, out.optimized, move batch, var states, allow_parallel
+        );
+        var slot_worker = array::with_capacity<i64>(var merge_r, count);
+        var slot_record = array::with_capacity<i64>(var merge_r, count);
+        for 0..count |_i| {
+            slot_worker.push(var merge_r, 0 - 1);
+            slot_record.push(var merge_r, 0 - 1);
+        }
+        for 0..states.len() |w| {
+            if states.at(w) |state| {
+                for 0..state.records.len() |r| {
+                    let rec = state.records.get_or_panic(r);
+                    slot_worker[rec.batch_index] = w;
+                    slot_record[rec.batch_index] = r;
+                }
+            }
+        }
+        for 0..count |i| {
+            let w = slot_worker.get_or_panic(i);
+            let r = slot_record.get_or_panic(i);
+            let meta = metas.get_or_panic(i);
+            if states.at(w) |state| {
+                let rec = state.records.get_or_panic(r);
+                replay_record_into_out(var reuse_r, var mem_r, var out, var syms, var reuse, known, meta, state, rec);
+            }
+        }
+    }
+    return;
+}

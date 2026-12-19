@@ -13,6 +13,7 @@ import compiler::internal::manifest;
 import compiler::internal::msl;
 import compiler::internal::native;
 import compiler::internal::ownership;
+import compiler::internal::parallel;
 import compiler::internal::parser;
 import compiler::internal::project;
 import compiler::internal::ptx;
@@ -2143,7 +2144,10 @@ fn lower_target(
                 keep_gpu_roots(var r, var module);
             }
             let arm64 = output == Output::Mir and stdtarget::evaluate(build_target, cpu, stdtarget::Predicate::IsArm64);
-            if ir::optimize_at_level(var r, var module, build_target, opt, arm64) |failed| {
+            let work_items = if opt == ir::OptLevel::None { 0 } else { module.functions.len() };
+            var pool = parallel::new_pool_for_work(io, work_items);
+            defer pool.deinit();
+            if ir::optimize_at_level_with_pool(io, var r, var module, build_target, opt, arm64, var pool) |failed| {
                 try report(io, var r, sources, failed);
                 return 1;
             }
@@ -3028,7 +3032,10 @@ fn build_freestanding_command(
                         try report(io, var r, loader.sources, failed);
                         return 1;
                     }
-                    if ir::optimize_at_level(var r, var lowerer.module, build_target, opt, true) |failed| {
+                    let work_items = if opt == ir::OptLevel::None { 0 } else { lowerer.module.functions.len() };
+                    var pool = parallel::new_pool_for_work(io, work_items);
+                    defer pool.deinit();
+                    if ir::optimize_at_level_with_pool(io, var r, var lowerer.module, build_target, opt, true, var pool) |failed| {
                         try report(io, var r, loader.sources, failed);
                         return 1;
                     }
@@ -3496,8 +3503,7 @@ fn append_native_output(
     return;
 }
 
-struct NativeLowered {
-    module: ir::Module,
+struct NativeMeta {
     sources: source::SourceMap,
     package_name: string::String,
     filtered_tests: array::Array<ir::Name>,
@@ -3505,7 +3511,7 @@ struct NativeLowered {
 }
 
 union NativeLowering {
-    Ready(NativeLowered),
+    Ready(ir::Module),
     Failed(i64),
 }
 
@@ -3545,16 +3551,17 @@ fn collect_filtered_test_names(
 fn lower_native(
     io: Io,
     var out_r: mem::Region,
-    var module_r: mem::Region,
+    var ir_r: mem::Region,
     libraries: project::Libraries,
     var inputs: buildplan::InputLog in out_r,
     target: []u8,
     command: NativeCommand,
     var options: native::Options in out_r,
     build_target: stdtarget::Target,
-    var std_errors_out: array::Array<project::StdErrorCodes> in out_r
-) -> CliError!NativeLowering in module_r {
-    region frontend_r(module_r) {
+    var std_errors_out: array::Array<project::StdErrorCodes> in out_r,
+    var meta_out: array::Array<NativeMeta> in out_r
+) -> CliError!NativeLowering in ir_r {
+    region frontend_r(ir_r) {
         var loader = project::loader_with_libraries(io, var frontend_r, libraries);
         loader.inputs.copy_from(var frontend_r, inputs);
         var tree = ast::new(var frontend_r);
@@ -3589,30 +3596,30 @@ fn lower_native(
                             try report(io, var frontend_r, loader.sources, failed);
                             return NativeLowering::Failed(1);
                         }
-                        var filtered_tests = array::new<ir::Name>(var module_r);
+                        var filtered_tests = array::new<ir::Name>(var out_r);
                         var filtered_total = 0;
                         if command == NativeCommand::Test and options.test_filter_set {
                             let pattern = options.test_filter.as_bytes();
-                            filtered_total = collect_filtered_test_names(var module_r, tree, program, lowerer.module, pattern, var filtered_tests);
+                            filtered_total = collect_filtered_test_names(var out_r, tree, program, lowerer.module, pattern, var filtered_tests);
                         }
                         let os = stdtarget::os_name(options.target);
                         loader.append_package_search(var out_r, os, var options.library_search, var options.framework_search);
                         inputs.copy_from(var out_r, loader.inputs);
-                        var debug_sources = source::new(var module_r);
+                        var debug_sources = source::new(var out_r);
                         if options.debug_info {
-                            debug_sources = loader.sources.clone_paths_only(var module_r);
+                            debug_sources = loader.sources.clone_paths_only(var out_r);
                         }
                         let cloned_errors = std_errors.clone(var out_r);
                         std_errors_out.push(var out_r, move cloned_errors);
-                        let pkg_copy = string::from_bytes(var module_r, package_name.as_bytes());
-                        let cloned_module = lowerer.module.clone_into(var module_r);
-                        return NativeLowering::Ready(NativeLowered {
-                            module: move cloned_module,
+                        let pkg_copy = string::from_bytes(var out_r, package_name.as_bytes());
+                        meta_out.push(var out_r, NativeMeta {
                             sources: move debug_sources,
                             package_name: move pkg_copy,
                             filtered_tests: move filtered_tests,
                             filtered_total: filtered_total
                         });
+                        let cloned_module = lowerer.module.clone_into(var ir_r);
+                        return NativeLowering::Ready(move cloned_module);
                     },
                 }
             },
@@ -3662,50 +3669,73 @@ fn native_target_with(
     var format = direct::Format::MachO;
     var object = string::new(var r);
     var std_errors_holder = array::new<project::StdErrorCodes>(var r);
+    var meta_holder = array::new<NativeMeta>(var r);
+    var pool = parallel::new_pool(io);
+    defer pool.deinit();
     region module_r(r) {
-        let lowering = try lower_native(io, var r, var module_r, libraries, var inputs, target, command, var options, build_target, var std_errors_holder);
-        match lowering {
-            Failed(code) => return code,
-            Ready(ready) => {
-                var lowered = move ready;
-                if ir::optimize_at_level(var module_r, var lowered.module, build_target, options.opt, arm64) |failed| {
+        var final_module = ir::new_module(var module_r);
+        if options.opt == ir::OptLevel::None {
+            let lowering = try lower_native(io, var r, var module_r, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
+            match lowering {
+                Failed(code) => return code,
+                Ready(ready) => {
+                    final_module = move ready;
+                },
+            }
+        } else {
+            region stage_a_r(mem::page_backing()) {
+                var stage_a_holder = array::new<ir::StageAOut>(var stage_a_r);
+                region pre_opt_r(mem::page_backing()) {
+                    let lowering = try lower_native(io, var r, var pre_opt_r, libraries, var inputs, target, command, var options, build_target, var std_errors_holder, var meta_holder);
+                    match lowering {
+                        Failed(code) => return code,
+                        Ready(ready) => {
+                            var pre_module = move ready;
+                            let sa = ir::optimize_stage_a_into(io, var pre_opt_r, var stage_a_r, var pre_module, build_target, options.opt, arm64, var pool);
+                            stage_a_holder.push(var stage_a_r, move sa);
+                        },
+                    }
+                }
+                var sa = stage_a_holder.pop_or_panic();
+                if ir::optimize_stage_b_into(io, var stage_a_r, var module_r, var sa, build_target, options.opt, arm64, var pool, var final_module) |failed| {
                     try report(io, var module_r, empty_sources, failed);
                     return 1;
                 }
-                if command != NativeCommand::Test and lowered.package_name.len() > 0 {
-                    var entry = string::new(var module_r);
-                    entry.append_string(var module_r, lowered.package_name);
-                    entry.append_bytes(var module_r, "::main");
-                    let entry_bytes = entry.as_bytes();
-                    if add_package_main(var module_r, var lowered.module, entry_bytes) |failed| {
-                        try report(io, var module_r, empty_sources, failed);
-                        return 1;
-                    }
-                }
-                if command == NativeCommand::Test {
-                    if try add_test_main(io, var module_r, var lowered.module, seed, lowered.filtered_tests, lowered.filtered_total, options.test_filter_set) |failed| {
-                        try report(io, var module_r, empty_sources, failed);
-                        return 1;
-                    }
-                }
-                with options.emit.as_bytes() |emit| {
-                    if keep_native_roots(var module_r, var lowered.module, emit) |failed| {
-                        try report(io, var module_r, empty_sources, failed);
-                        return 1;
-                    }
-                }
-                if try set_link_inputs(io, var r, lowered.module, target, var options) |failed| {
-                    try report(io, var r, empty_sources, failed);
-                    return 1;
-                }
-                if !try direct_machine(io, build_target, native::target_is_x86_64(options, host), arm64, var arch, var format) {
-                    return 1;
-                }
-                if try emit_direct_object(io, var r, lowered.module, lowered.sources, arch, format, var options, var object) |failed| {
-                    try report(io, var r, empty_sources, failed);
-                    return 1;
-                }
-            },
+            }
+        }
+        let meta = meta_holder.pop_or_panic();
+        if command != NativeCommand::Test and meta.package_name.len() > 0 {
+            var entry = string::new(var module_r);
+            entry.append_string(var module_r, meta.package_name);
+            entry.append_bytes(var module_r, "::main");
+            let entry_bytes = entry.as_bytes();
+            if add_package_main(var module_r, var final_module, entry_bytes) |failed| {
+                try report(io, var module_r, empty_sources, failed);
+                return 1;
+            }
+        }
+        if command == NativeCommand::Test {
+            if try add_test_main(io, var module_r, var final_module, seed, meta.filtered_tests, meta.filtered_total, options.test_filter_set) |failed| {
+                try report(io, var module_r, empty_sources, failed);
+                return 1;
+            }
+        }
+        with options.emit.as_bytes() |emit| {
+            if keep_native_roots(var module_r, var final_module, emit) |failed| {
+                try report(io, var module_r, empty_sources, failed);
+                return 1;
+            }
+        }
+        if try set_link_inputs(io, var r, final_module, target, var options) |failed| {
+            try report(io, var r, empty_sources, failed);
+            return 1;
+        }
+        if !try direct_machine(io, build_target, native::target_is_x86_64(options, host), arm64, var arch, var format) {
+            return 1;
+        }
+        if try emit_direct_object(io, var r, var pool, final_module, meta.sources, arch, format, var options, var object) |failed| {
+            try report(io, var r, empty_sources, failed);
+            return 1;
         }
     }
     let std_errors = std_errors_holder.pop_or_panic();
@@ -3715,7 +3745,7 @@ fn native_target_with(
     }
     let machine = native::Machine { arch: arch, format: format, cpu: options.resolved_cpu };
     if options.output.len() > 0 {
-        if try native::build(io, var r, options, machine, host, object, std_errors.sets) |failed| {
+        if try native::build(io, var r, var pool, options, machine, host, object, std_errors.sets) |failed| {
             try report(io, var r, empty_sources, failed);
             return 1;
         }
@@ -3725,7 +3755,7 @@ fn native_target_with(
     }
     var exe = string::new(var r);
     var exe_key = string::new(var r);
-    if try native::executable_with_key(io, var r, options, machine, host, object, std_errors.sets, var exe, var exe_key) |failed| {
+    if try native::executable_with_key(io, var r, var pool, options, machine, host, object, std_errors.sets, var exe, var exe_key) |failed| {
         try report(io, var r, empty_sources, failed);
         return 1;
     }
@@ -3774,6 +3804,7 @@ fn direct_machine(
 fn emit_direct_object(
     io: Io,
     var r: mem::Region,
+    var pool: parallel::BuildPool in _,
     module: ir::Module,
     sources: source::SourceMap,
     arch: direct::Arch,
@@ -3785,7 +3816,7 @@ fn emit_direct_object(
         var reuse = direct::new_reuse(var emit_r);
         if options.debug_info {
             let comp_dir = process::env("PWD") orelse "";
-            if direct::emit_object(var r, var emit_r, module, sources, comp_dir, arch, format, options.resolved_cpu, var reuse, "", var object) |failed| {
+            if direct::emit_object_with_pool(io, var r, var emit_r, var pool, module, sources, comp_dir, arch, format, options.resolved_cpu, var reuse, "", var object) |failed| {
                 return move failed;
             }
             return null;
@@ -3814,7 +3845,7 @@ fn emit_direct_object(
         }
         let known_bytes = known.as_bytes();
         reuse.index_known(var emit_r, known_bytes);
-        if direct::emit_object(var r, var emit_r, module, sources, "", arch, format, options.resolved_cpu, var reuse, known_bytes, var object) |failed| {
+        if direct::emit_object_with_pool(io, var r, var emit_r, var pool, module, sources, "", arch, format, options.resolved_cpu, var reuse, known_bytes, var object) |failed| {
             return move failed;
         }
         if !reuse.enabled or !reuse.changed(known_bytes) {
