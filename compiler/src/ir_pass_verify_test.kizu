@@ -1,0 +1,199 @@
+import compiler::internal::ast;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import std::io;
+import std::mem;
+import std::testing;
+
+fn tricky_shapes_source() -> []u8 {
+    return
+        \\import std::mem;
+        \\
+        \\pub type Slot = i64 where 0..=7;
+        \\
+        \\struct Acc {
+        \\    lo: i64,
+        \\    hi: i64,
+        \\    count: i64,
+        \\}
+        \\
+        \\pub fn scan(bytes: []u8, limit: i64) -> i64 {
+        \\    var i = 0;
+        \\    var hits = 0;
+        \\    while i < mem::len(bytes) and (hits < limit or bytes[i] == 0) {
+        \\        if bytes[i] == 32 or (bytes[i] == 9 and i > 0) {
+        \\            hits = hits + 1;
+        \\        } else if !(bytes[i] > 64 and bytes[i] < 91) or hits == 0 {
+        \\            hits = hits + 2;
+        \\        }
+        \\        i = i + 1;
+        \\    }
+        \\    return hits * 100 + i;
+        \\}
+        \\
+        \\pub fn fold(values: []i64) -> i64 {
+        \\    var acc = Acc { lo: 0, hi: 0, count: 0 };
+        \\    var prev = acc;
+        \\    var window = [4]i64{};
+        \\    var i = 0;
+        \\    while i < mem::count<i64>(values) {
+        \\        let next = Acc { lo: acc.lo + values[i], hi: acc.hi ^ values[i], count: acc.count + 1 };
+        \\        prev = acc;
+        \\        acc = next;
+        \\        if acc.lo > 100 {
+        \\            acc.lo = prev.hi;
+        \\        }
+        \\        let shifted = window;
+        \\        window[i % 4] = shifted[(i + 1) % 4] + values[i];
+        \\        i = i + 1;
+        \\    }
+        \\    return acc.lo + acc.hi * 3 + prev.count + window[0] + window[3];
+        \\}
+        \\
+        \\pub fn nest(n: i64, m: i64) -> i64 {
+        \\    var total = 0;
+        \\    var i = 0;
+        \\    while i < n {
+        \\        var j = 0;
+        \\        while j < m {
+        \\            if (i + j) % 3 == 0 {
+        \\                total = total + i;
+        \\            } else if j > i {
+        \\                break;
+        \\            } else {
+        \\                total = total - j;
+        \\            }
+        \\            if total > 1000 {
+        \\                return total;
+        \\            }
+        \\            j = j + 1;
+        \\        }
+        \\        i = i + 1;
+        \\        if j == m and i % 2 == 0 {
+        \\            continue;
+        \\        }
+        \\        total = total ^ j;
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\pub fn ranged(k: Slot, data: [8]i64, values: []i64) -> i64 {
+        \\    let at = cast<i64>(k);
+        \\    var sum = data[at];
+        \\    var i = 0;
+        \\    while i < mem::count<i64>(values) and i < 8 {
+        \\        sum = sum + values[i] * data[i];
+        \\        i = i + 1;
+        \\    }
+        \\    if k > 3 {
+        \\        sum = sum - data[at - 4];
+        \\    }
+        \\    return sum;
+        \\}
+        \\
+    ;
+}
+
+fn returned_void_call_source() -> []u8 {
+    return
+        \\import std::mem;
+        \\
+        \\fn note(var total: i64, k: i64) -> void {
+        \\    total = total + k;
+        \\    return;
+        \\}
+        \\
+        \\fn forward(var total: i64, k: i64) -> void {
+        \\    if k < 0 {
+        \\        return note(var total, 0 - k);
+        \\    }
+        \\    return note(var total, k);
+        \\}
+        \\
+        \\pub fn drive(values: []i64) -> i64 {
+        \\    var total = 0;
+        \\    var i = 0;
+        \\    while i < mem::count<i64>(values) {
+        \\        forward(var total, values[i]);
+        \\        i = i + 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\
+    ;
+}
+
+fn verify_each_pass(
+    io: Io, var r: mem::Region, source: []u8, target: stdtarget::Target, level: ir::OptLevel, arm64: bool
+) -> CliError!void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::fail("could not load the std cache"),
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", source, std_cache);
+            match loaded {
+                Error(failed) => {
+                    let text = failed.error_in(var r, loader.sources);
+                    testing::fail(text.as_bytes());
+                },
+                Program(program) => {
+                    if types::check_in_region(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var checker = ownership::new_checker(var r, tree, program);
+                    if checker.check_program(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    if ir::optimize_verifying_each_pass(var r, var lowerer.module, target, level, arm64) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                    }
+                },
+            }
+        },
+    }
+    return;
+}
+
+fn verify_each_pass_on_every_target(io: Io, var r: mem::Region, source: []u8) -> CliError!void {
+    region case_r(r) {
+        try verify_each_pass(io, var case_r, source, stdtarget::Target::NativeDarwinArm64, ir::OptLevel::Speed, true);
+    }
+    region case_r(r) {
+        try verify_each_pass(io, var case_r, source, stdtarget::Target::NativeLinux, ir::OptLevel::Size, false);
+    }
+    region case_r(r) {
+        try verify_each_pass(io, var case_r, source, stdtarget::Target::WasmWasi, ir::OptLevel::Speed, false);
+    }
+    region case_r(r) {
+        try verify_each_pass(io, var case_r, source, stdtarget::Target::WasmWasi, ir::OptLevel::Size, false);
+    }
+    return;
+}
+
+test "every optimizer pass keeps short-circuit loops, loop-carried aggregates, nested phis, and constrained indexes verified" {
+    region r(mem::page_backing()) {
+        return verify_each_pass_on_every_target(io::blocking(), var r, tricky_shapes_source());
+    }
+}
+
+test "inlining a void call that a function returns keeps every optimizer pass verified" {
+    region r(mem::page_backing()) {
+        return verify_each_pass_on_every_target(io::blocking(), var r, returned_void_call_source());
+    }
+}
