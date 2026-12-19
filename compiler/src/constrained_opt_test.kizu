@@ -1,0 +1,625 @@
+import compiler::internal::ast;
+import compiler::internal::direct;
+import compiler::internal::ir;
+import compiler::internal::ownership;
+import compiler::internal::project;
+import compiler::internal::stdtarget;
+import compiler::internal::types;
+import compiler::internal::wasm;
+import std::io;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn constrained_opt_source() -> []u8 {
+    return
+        \\import std::array;
+        \\import std::mem;
+        \\
+        \\type IdxUsize = usize where 0..16;
+        \\type IdxU8 = u8 where 0..16;
+        \\type IdxI64 = i64 where 0..=15;
+        \\type WideIdx = i64 where 0..=16;
+        \\type HalfIdx = i64 where 0..8;
+        \\type OneBased = i64 where 1..=16;
+        \\type BigU32 = u32 where 0..1024;
+        \\type Pos16 = i64 where 1..=16;
+        \\type MinLen16 = i64 where 16..=1000;
+        \\type Port = u16 where 1..=65535;
+        \\type NonZeroU64 = u64 where != 0;
+        \\type NonZeroI64 = i64 where != 0;
+        \\type Pos100 = i64 where 1..=100;
+        \\type DisjointDiv = i64 where ..=-2 or 1..;
+        \\type SafeDividend = i64 where -1000..=1000;
+        \\type Pct = i64 where 0..100;
+        \\type Gap = u8 where 1..=5 or 10..=20;
+        \\
+        \\struct Cursor {
+        \\    idx: IdxI64,
+        \\    nz_u: NonZeroU64,
+        \\    pos: Pos100,
+        \\}
+        \\
+        \\fn make_idx(x: i64) -> IdxI64 {
+        \\    return IdxI64::try_from(x & 15) orelse 0;
+        \\}
+        \\
+        \\fn make_nz_u64(x: u64) -> NonZeroU64 {
+        \\    return NonZeroU64::try_from(x | 1) orelse 1;
+        \\}
+        \\
+        \\fn bce_usize_param(arr: [16]i64, idx: IdxUsize) -> i64 {
+        \\    return arr[cast<i64>(idx.get())];
+        \\}
+        \\
+        \\fn bce_u8_param(arr: [16]i64, idx: IdxU8) -> i64 {
+        \\    return arr[cast<i64>(idx.get())];
+        \\}
+        \\
+        \\fn bce_i64_local(arr: [16]i64, idx: IdxI64) -> i64 {
+        \\    var local = idx;
+        \\    return arr[local.get()];
+        \\}
+        \\
+        \\fn bce_struct_field(arr: [16]i64, c: Cursor) -> i64 {
+        \\    return arr[c.idx.get()];
+        \\}
+        \\
+        \\fn bce_fn_return(arr: [16]i64, x: i64) -> i64 {
+        \\    return arr[make_idx(x).get()];
+        \\}
+        \\
+        \\fn bce_phi(arr: [16]i64, flag: bool, a: IdxUsize, b: IdxUsize) -> i64 {
+        \\    let i = if flag { cast<i64>(a.get()) } else { cast<i64>(b.get()) };
+        \\    return arr[i];
+        \\}
+        \\
+        \\fn bce_loop(arr: [16]i64, indices: []IdxI64) -> i64 {
+        \\    var total: i64 = 0;
+        \\    var k: i64 = 0;
+        \\    while k < mem::count<IdxI64>(indices) {
+        \\        let idx = indices[k];
+        \\        total = total + arr[idx.get()];
+        \\        k = k + 1;
+        \\    }
+        \\    return total;
+        \\}
+        \\
+        \\fn bce_add(arr: [16]i64, a: HalfIdx, b: HalfIdx) -> i64 {
+        \\    return arr[a.get() + b.get()];
+        \\}
+        \\
+        \\fn bce_sub(arr: [16]i64, idx: OneBased) -> i64 {
+        \\    return arr[idx.get() - 1];
+        \\}
+        \\
+        \\fn bce_shift(arr: [16]i64, idx: BigU32) -> i64 {
+        \\    return arr[cast<i64>(idx.get() >> 6)];
+        \\}
+        \\
+        \\fn bce_mask(arr: [16]i64, idx: BigU32) -> i64 {
+        \\    return arr[cast<i64>(idx.get() & 15)];
+        \\}
+        \\
+        \\fn bce_rem(arr: [16]i64, x: i64, m: Pos16) -> i64 {
+        \\    if x >= 0 {
+        \\        return arr[x % m.get()];
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+        \\fn bce_slice_const_len(s: []i64, idx: IdxI64) -> i64 {
+        \\    if mem::count<i64>(s) >= 16 {
+        \\        return s[idx.get()];
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+        \\fn bce_slice_constrained_len(s: []i64, min_len: MinLen16, idx: IdxI64) -> i64 {
+        \\    if mem::count<i64>(s) >= min_len.get() {
+        \\        return s[idx.get()];
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+        \\fn bce_slice_subrange(s: []i64, idx: IdxI64) -> i64 {
+        \\    if mem::count<i64>(s) >= 16 {
+        \\        let sub = s[0..16];
+        \\        return sub[idx.get()];
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+        \\fn bce_std_array_guarded(a: array::Array<i64>, idx: IdxI64) -> i64 {
+        \\    if a.len() >= 16 {
+        \\        return a[idx.get()];
+        \\    }
+        \\    return 0;
+        \\}
+        \\
+        \\fn bce_wide_keeps_check(arr: [16]i64, idx: WideIdx) -> i64 {
+        \\    return arr[idx.get()];
+        \\}
+        \\
+        \\fn div_u64_nz(x: u64, d: NonZeroU64) -> u64 {
+        \\    return x / d.get() + x % d.get();
+        \\}
+        \\
+        \\fn div_u64_field(x: u64, c: Cursor) -> u64 {
+        \\    return x / c.nz_u.get();
+        \\}
+        \\
+        \\fn div_u64_return(x: u64, y: u64) -> u64 {
+        \\    return x / make_nz_u64(y).get();
+        \\}
+        \\
+        \\fn div_u16_port(x: u64, p: Port) -> u64 {
+        \\    return x / cast<u64>(p.get());
+        \\}
+        \\
+        \\fn div_i64_pos(x: i64, d: Pos100) -> i64 {
+        \\    return x / d.get() + x % d.get();
+        \\}
+        \\
+        \\fn div_i64_disjoint(x: i64, d: DisjointDiv) -> i64 {
+        \\    return x / d.get();
+        \\}
+        \\
+        \\fn div_i64_safe_dividend(x: SafeDividend, d: NonZeroI64) -> i64 {
+        \\    return x.get() / d.get();
+        \\}
+        \\
+        \\fn div_i64_nz_only(x: i64, d: NonZeroI64) -> i64 {
+        \\    return x / d.get();
+        \\}
+        \\
+        \\fn div_i64_nz_phi(x: i64, flag: bool, a: NonZeroI64, b: NonZeroI64) -> i64 {
+        \\    let d = if flag { a.get() } else { b.get() };
+        \\    return x / d;
+        \\}
+        \\
+        \\fn div_i64_nz_neg(x: i64, d: NonZeroI64) -> i64 {
+        \\    return x / (0 - d.get());
+        \\}
+        \\
+        \\fn div_i64_unconstrained(x: i64, d: i64) -> i64 {
+        \\    return x / d;
+        \\}
+        \\
+        \\fn fold_port_zero(p: Port) -> i64 {
+        \\    if p.get() == 0 {
+        \\        return 99;
+        \\    }
+        \\    return cast<i64>(p.get());
+        \\}
+        \\
+        \\fn fold_port_var_zero(p: Port) -> i64 {
+        \\    var raw = p.get();
+        \\    if raw == 0 {
+        \\        return 99;
+        \\    }
+        \\    return cast<i64>(raw);
+        \\}
+        \\
+        \\fn fold_nz_i64_zero(d: NonZeroI64) -> i64 {
+        \\    if d.get() == 0 {
+        \\        return 99;
+        \\    }
+        \\    return d.get();
+        \\}
+        \\
+        \\fn fold_nz_u64_zero(d: NonZeroU64) -> u64 {
+        \\    if d.get() == 0 {
+        \\        return 99;
+        \\    }
+        \\    return d.get();
+        \\}
+        \\
+        \\fn fold_pct_bound(x: Pct) -> i64 {
+        \\    if x.get() < 100 {
+        \\        return x.get();
+        \\    }
+        \\    return -1;
+        \\}
+        \\
+        \\fn fold_gap_excluded(g: Gap) -> i64 {
+        \\    if g.get() == 7 {
+        \\        return -1;
+        \\    }
+        \\    return cast<i64>(g.get());
+        \\}
+        \\
+        \\fn fold_phi_range(flag: bool, a: IdxI64, b: IdxI64) -> i64 {
+        \\    let v = if flag { a.get() } else { b.get() };
+        \\    if v >= 16 {
+        \\        return -1;
+        \\    }
+        \\    return v;
+        \\}
+        \\
+        \\fn fold_add_nonzero(x: Pct) -> i64 {
+        \\    if x.get() + 1 == 0 {
+        \\        return -1;
+        \\    }
+        \\    return x.get();
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    return;
+        \\}
+    ;
+}
+
+fn find_ir_function(module: ir::Module, fn_name: []u8) -> ?ir::Function {
+    var index = 0;
+    while module.functions.get(index) |function| {
+        index = index + 1;
+        if module.names.is(module.function_name(function), fn_name) {
+            return function;
+        }
+    }
+    return null;
+}
+
+fn count_branches_in_function(module: ir::Module, fn_name: []u8) -> i64 {
+    let function = find_ir_function(module, fn_name) orelse return -1;
+    let fn_node = module.function_nodes.at(function.node);
+    var count = 0;
+    var bi = 0;
+    while fn_node.blocks.get(bi) |block| {
+        bi = bi + 1;
+        if module.block_terminator(block).op == ir::TermOp::Branch {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+struct MirDivStats {
+    traps: i64,
+    divs: i64,
+    may_trap_divs: i64,
+    no_overflow_divs: i64,
+}
+
+fn inspect_mir_function(var r: mem::Region, module: ir::Module, fn_name: []u8, arch: direct::Arch) -> MirDivStats {
+    let function = find_ir_function(module, fn_name) orelse return MirDivStats { traps: -1, divs: -1, may_trap_divs: -1, no_overflow_divs: -1 };
+    var sel = direct::new_selector(var r, arch);
+    sel.index_functions(var r, module);
+    if sel.select_function(var r, module, function) |_| {
+        return MirDivStats { traps: -2, divs: -2, may_trap_divs: -2, no_overflow_divs: -2 };
+    }
+    var stats = MirDivStats { traps: 0, divs: 0, may_trap_divs: 0, no_overflow_divs: 0 };
+    var bi = 0;
+    while sel.func.blocks.at(bi) |block| {
+        bi = bi + 1;
+        var ii = 0;
+        while block.insts.get(ii) |inst| {
+            ii = ii + 1;
+            if inst.op == direct::MOp::Trap {
+                stats.traps = stats.traps + 1;
+            }
+            if inst.op == direct::MOp::SDiv or inst.op == direct::MOp::UDiv {
+                stats.divs = stats.divs + 1;
+                if inst.division_may_trap {
+                    stats.may_trap_divs = stats.may_trap_divs + 1;
+                }
+                if inst.division_no_overflow {
+                    stats.no_overflow_divs = stats.no_overflow_divs + 1;
+                }
+            }
+        }
+    }
+    return stats;
+}
+
+fn wat_contains_bytes(haystack: []u8, needle: []u8) -> bool {
+    let hlen = mem::len(haystack);
+    let nlen = mem::len(needle);
+    if nlen == 0 or nlen > hlen {
+        return false;
+    }
+    var i = 0;
+    while i <= hlen - nlen {
+        if mem::slice(haystack, i, i + nlen) |window| {
+            if mem::equal_bytes(window, needle) {
+                return true;
+            }
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn wat_function_body(wat: []u8, fn_name: []u8) -> ?[]u8 {
+    let hlen = mem::len(wat);
+    let nlen = mem::len(fn_name);
+    var start = 0 - 1;
+    var i = 0;
+    while i + 7 + nlen <= hlen {
+        if mem::slice(wat, i, i + 7) |head| {
+            if mem::equal_bytes(head, "(func $") {
+                if mem::slice(wat, i + 7, i + 7 + nlen) |name| {
+                    if mem::equal_bytes(name, fn_name) {
+                        if mem::byte_at(wat, i + 7 + nlen) |after| {
+                            if after == ' ' or after == ')' {
+                                start = i;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    if start < 0 {
+        return null;
+    }
+    var depth = 0;
+    var j = start;
+    while j < hlen {
+        let ch = wat[j];
+        if ch == '(' {
+            depth = depth + 1;
+        } else if ch == ')' {
+            depth = depth - 1;
+            if depth == 0 {
+                return mem::slice(wat, start, j + 1);
+            }
+        }
+        j = j + 1;
+    }
+    return null;
+}
+
+fn run_constrained_opt_proof(io: Io, var r: mem::Region, level: ir::OptLevel) -> CliError!void {
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::fail("could not load std cache"),
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", constrained_opt_source(), std_cache);
+            match loaded {
+                Error(failed) => {
+                    let text = failed.error_in(var r, loader.sources);
+                    testing::fail(text.as_bytes());
+                },
+                Program(program) => {
+                    if types::check_in_region(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var checker = ownership::new_checker(var r, tree, program);
+                    if checker.check_program(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer(var r, tree, program, checker);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    if ir::optimize_verifying_each_pass(var r, var lowerer.module, stdtarget::Target::NativeDarwinArm64, level, true) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    let mod = move lowerer.module;
+
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_usize_param", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_u8_param", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_i64_local", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_struct_field", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_fn_return", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_phi", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_loop", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_add", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_sub", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_shift", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_mask", ir::Op::CondFail));
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_rem", ir::Op::CondFail));
+                    if level == ir::OptLevel::Speed {
+                        testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_slice_const_len", ir::Op::CondFail));
+                        testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_slice_constrained_len", ir::Op::CondFail));
+                        testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_slice_subrange", ir::Op::CondFail));
+                    }
+                    testing::expect_equal<i64>(0, count_op_in_function(mod, "bce_std_array_guarded", ir::Op::ArrayGetOrPanic));
+                    testing::expect(count_op_in_function(mod, "bce_wide_keeps_check", ir::Op::CondFail) > 0);
+
+                    testing::expect_equal<i64>(0, count_branches_in_function(mod, "fold_port_zero"));
+                    testing::expect_equal<i64>(0, count_branches_in_function(mod, "fold_port_var_zero"));
+                    testing::expect_equal<i64>(0, count_branches_in_function(mod, "fold_nz_i64_zero"));
+                    testing::expect_equal<i64>(0, count_branches_in_function(mod, "fold_nz_u64_zero"));
+                    testing::expect_equal<i64>(0, count_branches_in_function(mod, "fold_pct_bound"));
+                    testing::expect_equal<i64>(0, count_branches_in_function(mod, "fold_gap_excluded"));
+                    testing::expect_equal<i64>(1, count_branches_in_function(mod, "fold_phi_range"));
+                    testing::expect_equal<i64>(0, count_branches_in_function(mod, "fold_add_nonzero"));
+
+                    region mir_r(r) {
+                        testing::expect_equal<i64>(0, inspect_mir_function(var mir_r, mod, "bce_usize_param", direct::Arch::Arm64).traps);
+                        testing::expect_equal<i64>(0, inspect_mir_function(var mir_r, mod, "bce_phi", direct::Arch::Arm64).traps);
+
+                        let u64_nz_arm = inspect_mir_function(var mir_r, mod, "div_u64_nz", direct::Arch::Arm64);
+                        testing::expect_equal<i64>(0, u64_nz_arm.traps);
+                        testing::expect_equal<i64>(2, u64_nz_arm.divs);
+                        let u64_nz_x86 = inspect_mir_function(var mir_r, mod, "div_u64_nz", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(2, u64_nz_x86.divs);
+                        testing::expect_equal<i64>(0, u64_nz_x86.may_trap_divs);
+
+                        testing::expect_equal<i64>(0, inspect_mir_function(var mir_r, mod, "div_u64_field", direct::Arch::Arm64).traps);
+                        testing::expect_equal<i64>(0, inspect_mir_function(var mir_r, mod, "div_u64_return", direct::Arch::Arm64).traps);
+                        testing::expect_equal<i64>(0, inspect_mir_function(var mir_r, mod, "div_u16_port", direct::Arch::Arm64).traps);
+
+                        let pos_arm = inspect_mir_function(var mir_r, mod, "div_i64_pos", direct::Arch::Arm64);
+                        testing::expect_equal<i64>(0, pos_arm.traps);
+                        let pos_x86 = inspect_mir_function(var mir_r, mod, "div_i64_pos", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(2, pos_x86.divs);
+                        testing::expect_equal<i64>(0, pos_x86.may_trap_divs);
+                        testing::expect_equal<i64>(2, pos_x86.no_overflow_divs);
+
+                        let disj_arm = inspect_mir_function(var mir_r, mod, "div_i64_disjoint", direct::Arch::Arm64);
+                        testing::expect_equal<i64>(0, disj_arm.traps);
+                        let disj_x86 = inspect_mir_function(var mir_r, mod, "div_i64_disjoint", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(1, disj_x86.divs);
+                        testing::expect_equal<i64>(0, disj_x86.may_trap_divs);
+                        testing::expect_equal<i64>(1, disj_x86.no_overflow_divs);
+
+                        let safe_div_x86 = inspect_mir_function(var mir_r, mod, "div_i64_safe_dividend", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(1, safe_div_x86.divs);
+                        testing::expect_equal<i64>(0, safe_div_x86.may_trap_divs);
+                        testing::expect_equal<i64>(1, safe_div_x86.no_overflow_divs);
+
+                        let nz_only_arm = inspect_mir_function(var mir_r, mod, "div_i64_nz_only", direct::Arch::Arm64);
+                        testing::expect_equal<i64>(0, nz_only_arm.traps);
+                        let nz_only_x86 = inspect_mir_function(var mir_r, mod, "div_i64_nz_only", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(1, nz_only_x86.divs);
+                        testing::expect_equal<i64>(0, nz_only_x86.may_trap_divs);
+                        testing::expect_equal<i64>(0, nz_only_x86.no_overflow_divs);
+
+                        let nz_phi_arm = inspect_mir_function(var mir_r, mod, "div_i64_nz_phi", direct::Arch::Arm64);
+                        testing::expect_equal<i64>(0, nz_phi_arm.traps);
+                        let nz_phi_x86 = inspect_mir_function(var mir_r, mod, "div_i64_nz_phi", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(1, nz_phi_x86.divs);
+                        testing::expect_equal<i64>(0, nz_phi_x86.may_trap_divs);
+                        testing::expect_equal<i64>(0, nz_phi_x86.no_overflow_divs);
+
+                        let nz_neg_arm = inspect_mir_function(var mir_r, mod, "div_i64_nz_neg", direct::Arch::Arm64);
+                        testing::expect_equal<i64>(0, nz_neg_arm.traps);
+                        let nz_neg_x86 = inspect_mir_function(var mir_r, mod, "div_i64_nz_neg", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(1, nz_neg_x86.divs);
+                        testing::expect_equal<i64>(0, nz_neg_x86.may_trap_divs);
+                        testing::expect_equal<i64>(0, nz_neg_x86.no_overflow_divs);
+
+                        let unconst_arm = inspect_mir_function(var mir_r, mod, "div_i64_unconstrained", direct::Arch::Arm64);
+                        testing::expect(unconst_arm.traps > 0);
+                        let unconst_x86 = inspect_mir_function(var mir_r, mod, "div_i64_unconstrained", direct::Arch::Amd64);
+                        testing::expect_equal<i64>(1, unconst_x86.may_trap_divs);
+                        testing::expect_equal<i64>(0, unconst_x86.no_overflow_divs);
+                    }
+                },
+            }
+        },
+    }
+    return;
+}
+
+fn constrained_wasm_source() -> []u8 {
+    return
+        \\type Pos100 = i64 where 1..=100;
+        \\type DisjointDiv = i64 where ..=-2 or 1..;
+        \\type SafeDividend = i64 where -1000..=1000;
+        \\type NonZeroI64 = i64 where != 0;
+        \\
+        \\fn div_i64_pos(x: i64, d: Pos100) -> i64 {
+        \\    return x / d.get();
+        \\}
+        \\
+        \\fn div_i64_disjoint(x: i64, d: DisjointDiv) -> i64 {
+        \\    return x / d.get();
+        \\}
+        \\
+        \\fn div_i64_safe_dividend(x: SafeDividend, d: NonZeroI64) -> i64 {
+        \\    return x.get() / d.get();
+        \\}
+        \\
+        \\fn div_i64_nz_only(x: i64, d: NonZeroI64) -> i64 {
+        \\    return x / d.get();
+        \\}
+        \\
+        \\fn main() -> void {
+        \\    let p = Pos100::try_from(7) orelse return;
+        \\    let dj = DisjointDiv::try_from(-2) orelse return;
+        \\    let sd = SafeDividend::try_from(50) orelse return;
+        \\    let nz = NonZeroI64::try_from(-1) orelse return;
+        \\    let _ = div_i64_pos(100, p) + div_i64_pos(200, p);
+        \\    let _ = div_i64_disjoint(100, dj) + div_i64_disjoint(200, dj);
+        \\    let _ = div_i64_safe_dividend(sd, nz) + div_i64_safe_dividend(sd, nz);
+        \\    let _ = div_i64_nz_only(100, nz) + div_i64_nz_only(200, nz);
+        \\    return;
+        \\}
+    ;
+}
+
+fn run_constrained_wasm_proof(io: Io, var r: mem::Region) -> CliError!void {
+    let target = stdtarget::Target::WasmWasi;
+    let cached = try project::load_std_cache(io, var r, "lib/kizu");
+    match cached {
+        Error(_) => testing::fail("could not load std cache"),
+        Cache(std_cache) => {
+            var tree = ast::new(var r);
+            var loader = project::new_loader(io, var r, "lib/kizu");
+            let loaded = try loader.load_source_cached(var r, var tree, "", constrained_wasm_source(), std_cache);
+            match loaded {
+                Error(failed) => {
+                    let text = failed.error_in(var r, loader.sources);
+                    testing::fail(text.as_bytes());
+                },
+                Program(program) => {
+                    if types::check_for_target_in_region(var r, var tree, program, target, stdtarget::Cpu::Baseline) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var checker = ownership::new_checker_for_target(var r, tree, program, target, stdtarget::Cpu::Baseline);
+                    if checker.check_program(var r, var tree, program) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, target, stdtarget::Cpu::Baseline);
+                    if lowerer.lower(var r, var tree, program, std_cache.error_codes, loader.sources) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    if ir::optimize_verifying_each_pass(var r, var lowerer.module, target, ir::OptLevel::Size, false) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    var wat = string::new(var r);
+                    if wasm::emit_in_region(var r, lowerer.module, var wat) |failed| {
+                        let text = failed.error_in(var r, loader.sources);
+                        testing::fail(text.as_bytes());
+                        return;
+                    }
+                    let bytes = wat.as_bytes();
+                    if wat_function_body(bytes, "div_i64_pos") |pos_body| {
+                        testing::expect(!wat_contains_bytes(pos_body, "(i64.const -1)"));
+                    } else {
+                        return testing::fail("missing div_i64_pos");
+                    }
+                    if wat_function_body(bytes, "div_i64_disjoint") |disj_body| {
+                        testing::expect(!wat_contains_bytes(disj_body, "(i64.const -1)"));
+                    } else {
+                        return testing::fail("missing div_i64_disjoint");
+                    }
+                    if wat_function_body(bytes, "div_i64_safe_dividend") |safe_body| {
+                        testing::expect(!wat_contains_bytes(safe_body, "(i64.const -1)"));
+                    } else {
+                        return testing::fail("missing div_i64_safe_dividend");
+                    }
+                    if wat_function_body(bytes, "div_i64_nz_only") |nz_body| {
+                        testing::expect(wat_contains_bytes(nz_body, "(i64.const -1)"));
+                    } else {
+                        return testing::fail("missing div_i64_nz_only");
+                    }
+                },
+            }
+        },
+    }
+    return;
+}
+
+test "constrained types eliminate proven BCE, div/rem traps, and dead branches while preserving MIN/-1 soundness" {
+    region r(mem::page_backing()) {
+        try run_constrained_opt_proof(io::blocking(), var r, ir::OptLevel::Speed);
+        try run_constrained_opt_proof(io::blocking(), var r, ir::OptLevel::Size);
+        return run_constrained_wasm_proof(io::blocking(), var r);
+    }
+}
