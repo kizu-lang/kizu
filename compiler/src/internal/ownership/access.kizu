@@ -4,7 +4,82 @@ import compiler::internal::stdtarget;
 import std::mem;
 import std::string;
 
-fn (var self: Engine) read_field_expr(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, var out: Name) -> bool {
+fn (var self: Engine) read_field_by_name(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, receiver: ast::Expression, field_name: Name, span: ast::Span, var out: Name) -> bool {
+    if ident_expr(tree, receiver) |ident| {
+        let ns_kind = self.text_namespace_kind(tree, ident.name);
+        if ns_kind == 1 {
+            return self.fail2(var r, tree, span, "move error: enum tag `%s.%s` must use `::`", Arg::Text(ident.name), Arg::Str(field_name));
+        }
+        if ns_kind == 2 {
+            return self.fail2(var r, tree, span, "move error: error `%s.%s` must use `::`", Arg::Text(ident.name), Arg::Str(field_name));
+        }
+        if ns_kind == 3 {
+            return self.fail2(var r, tree, span, "move error: union variant `%s.%s` must use `::`", Arg::Text(ident.name), Arg::Str(field_name));
+        }
+        if self.lookup_text(tree, env, ident.name) |root| {
+            if !self.store.binding_has_field_state(root) {
+                var receiver_type = empty_name();
+                if self.read_ident_aliasing(var r, tree, env, ident, empty_name(), var receiver_type) {
+                    return true;
+                }
+                receiver_type = self.names.borrowed_value(var r, receiver_type);
+                out = self.field_type_by_name(var r, receiver_type, field_name);
+                return false;
+            }
+            if self.overlapping_field_deinit(root, field_name) |_| {
+                return self.fail2(var r, tree, span, "move error: field `%s.%s` was deinitialized", Arg::Str(self.store.binding_name(root)), Arg::Str(field_name));
+            }
+            var receiver_type = empty_name();
+            if self.read_ident_aliasing(var r, tree, env, ident, field_name, var receiver_type) {
+                return true;
+            }
+            receiver_type = self.names.borrowed_value(var r, receiver_type);
+            out = self.field_type_by_name(var r, receiver_type, field_name);
+            return false;
+        }
+    }
+    var receiver_type = empty_name();
+    if self.direct_field_root_of_named(var r, tree, env, receiver, field_name) |found| {
+        if self.overlapping_field_deinit(found.root, found.path) |_| {
+            return self.fail2(var r, tree, span, "move error: field `%s.%s` was deinitialized", Arg::Str(self.store.binding_name(found.root)), Arg::Str(found.path));
+        }
+        if self.read_field_path_receiver(var r, tree, env, receiver, found.path, var receiver_type) {
+            return true;
+        }
+    } else {
+        if self.read_expr(var r, tree, env, receiver, var receiver_type) {
+            return true;
+        }
+    }
+    receiver_type = self.names.borrowed_value(var r, receiver_type);
+    out = self.field_type_by_name(var r, receiver_type, field_name);
+    return false;
+}
+
+fn (var self: Engine) field_type_by_name(var r: mem::Region, receiver_type: Name, field: Name) -> Name {
+    if self.struct_field_type(receiver_type, field) |field_type| {
+        return self.substitute_struct_field(var r, receiver_type, field_type);
+    }
+    if self.names.is(receiver_type, "std::fs::Metadata") {
+        if self.names.is(field, "size") {
+            return self.common.i64_name;
+        }
+        if self.names.is(field, "is_dir") {
+            return self.common.bool_name;
+        }
+    }
+    if self.names.is(receiver_type, "std::fs::DirEntry") {
+        if self.names.is(field, "name") or self.names.is(field, "path") {
+            return self.common.string_name;
+        }
+        if self.names.is(field, "is_dir") {
+            return self.common.bool_name;
+        }
+    }
+    return receiver_type;
+}
+
+fn (var self: Engine) read_field_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, var out: Name) -> bool {
     if field.namespace {
         return self.read_namespace_expr(var r, tree, field, var out);
     }
@@ -47,11 +122,11 @@ fn (var self: Engine) read_field_expr(var r: mem::Region, var tree: ast::Ast, en
         if self.overlapping_field_deinit(found.root, found.path) |_| {
             return self.fail2(var r, tree, field.span, "move error: field `%s.%s` was deinitialized", Arg::Str(self.store.binding_name(found.root)), Arg::Str(found.path));
         }
-        if self.read_field_path_receiver(var r, var tree, env, field.receiver, found.path, var receiver_type) {
+        if self.read_field_path_receiver(var r, tree, env, field.receiver, found.path, var receiver_type) {
             return true;
         }
     } else {
-        if self.read_expr(var r, var tree, env, field.receiver, var receiver_type) {
+        if self.read_expr(var r, tree, env, field.receiver, var receiver_type) {
             return true;
         }
     }
@@ -60,7 +135,7 @@ fn (var self: Engine) read_field_expr(var r: mem::Region, var tree: ast::Ast, en
     return false;
 }
 
-fn (var self: Engine) read_field_path_receiver(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, receiver: ast::Expression, path: Name, var out: Name) -> bool {
+fn (var self: Engine) read_field_path_receiver(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, receiver: ast::Expression, path: Name, var out: Name) -> bool {
     if ident_expr(tree, receiver) |ident| {
         return self.read_ident_aliasing(var r, tree, env, ident, path, var out);
     }
@@ -71,14 +146,14 @@ fn (var self: Engine) read_field_path_receiver(var r: mem::Region, var tree: ast
             }
         }
         var receiver_type = empty_name();
-        if self.read_field_path_receiver(var r, var tree, env, inner.receiver, path, var receiver_type) {
+        if self.read_field_path_receiver(var r, tree, env, inner.receiver, path, var receiver_type) {
             return true;
         }
         receiver_type = self.names.borrowed_value(var r, receiver_type);
         out = self.field_type_name(var r, receiver_type, tree, inner.name);
         return false;
     }
-    return self.read_expr(var r, var tree, env, receiver, var out);
+    return self.read_expr(var r, tree, env, receiver, var out);
 }
 
 fn (var self: Engine) field_type_name(var r: mem::Region, receiver_type: Name, tree: ast::Ast, field: ast::Text) -> Name {
@@ -174,8 +249,49 @@ fn (var self: Engine) read_namespace_expr(var r: mem::Region, tree: ast::Ast, fi
     return self.fail1(var r, tree, field.span, "move error: unknown namespace `%s`", Arg::Str(name));
 }
 
-fn (var self: Engine) move_field_expr(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, var out: Name) -> bool {
-    if self.read_field_expr(var r, var tree, env, field, var out) {
+fn (var self: Engine) read_namespace_name(var r: mem::Region, tree: ast::Ast, owner: Name, member: Name, span: ast::Span, var out: Name) -> bool {
+    let name = self.namespace_key(var r, owner);
+    if self.scalar_direct_bases.len() > 0 {
+        let nominal = self.substitute_ownership_type(var r, name);
+        if self.scalar_direct_base(nominal) |_| {
+            out = nominal;
+            return false;
+        }
+    }
+    let member_copy = self.names.copy(var r, member);
+    let member_bytes = member_copy.as_bytes();
+    if self.is_enum(name) {
+        if !self.enum_has_tag(name, member_bytes) {
+            return self.fail2(var r, tree, span, "move error: unknown enum tag `%s::%s`", Arg::Str(name), Arg::Str(member));
+        }
+        out = name;
+        return false;
+    }
+    if self.is_error_set(name) {
+        if !self.error_set_has(name, member_bytes) {
+            return self.fail2(var r, tree, span, "move error: unknown error `%s::%s`", Arg::Str(name), Arg::Str(member));
+        }
+        out = name;
+        return false;
+    }
+    if self.is_union(name) {
+        var payload = empty_name();
+        if self.union_variant_payload(name, member_bytes) |found| {
+            payload = found;
+        } else {
+            return self.fail2(var r, tree, span, "move error: unknown union variant `%s::%s`", Arg::Str(name), Arg::Str(member));
+        }
+        if !is_empty(payload) {
+            return self.fail2(var r, tree, span, "move error: union variant `%s::%s` expects payload", Arg::Str(name), Arg::Str(member));
+        }
+        out = name;
+        return false;
+    }
+    return self.fail1(var r, tree, span, "move error: unknown namespace `%s`", Arg::Str(name));
+}
+
+fn (var self: Engine) move_field_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, var out: Name) -> bool {
+    if self.read_field_expr(var r, tree, env, field, var out) {
         return true;
     }
     if self.names.is_view_type(out) {
@@ -191,13 +307,13 @@ fn (var self: Engine) move_field_expr(var r: mem::Region, var tree: ast::Ast, en
         let text = self.field_expression_text(var r, tree, field);
         return self.fail2(var r, tree, field.span, "borrow error: field `%s` cannot be moved out of borrowed value `%s`", Arg::Str(text), Arg::Text(name));
     }
-    if self.contains_arena_at(var r, var tree, env, field.receiver) {
+    if self.contains_arena_at(var r, tree, env, field.receiver) {
         return self.fail0(var r, field.span, "arena error: Arena.at returns &T, so its fields cannot be moved");
     }
-    return self.consume_owner_field(var r, var tree, env, field);
+    return self.consume_owner_field(var r, tree, env, field);
 }
 
-fn (var self: Engine) consume_owner_field(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr) -> bool {
+fn (var self: Engine) consume_owner_field(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr) -> bool {
     var root = self.scratch_binding;
     var path = empty_name();
     var located = false;
@@ -242,7 +358,7 @@ fn (var self: Engine) consume_owner_field(var r: mem::Region, var tree: ast::Ast
     return false;
 }
 
-fn (var self: Engine) check_assignment_borrow_conflict(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, target: ast::Expression) -> bool {
+fn (var self: Engine) check_assignment_borrow_conflict(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, target: ast::Expression) -> bool {
     let found = self.direct_field_root(var r, tree, env, target) orelse return false;
     if is_empty(found.path) {
         if self.store.has_any_borrow(found.root) {
@@ -286,9 +402,9 @@ fn (self: Engine) borrowed_field_root(tree: ast::Ast, env: ScopeHandle, expressi
     }
 }
 
-fn (var self: Engine) read_deref_expr(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, deref: ast::DerefExpr, var out: Name) -> bool {
+fn (var self: Engine) read_deref_expr(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, deref: ast::DerefExpr, var out: Name) -> bool {
     var handled = false;
-    if self.raw_pointer_deref_expr_type(var r, var tree, env, deref, var handled, var out) {
+    if self.raw_pointer_deref_expr_type(var r, tree, env, deref, var handled, var out) {
         return true;
     }
     if handled {
@@ -300,10 +416,10 @@ fn (var self: Engine) read_deref_expr(var r: mem::Region, var tree: ast::Ast, en
     return self.fail0(var r, deref.operator_span, "borrow error: dereference expects a raw pointer; safe `.*` was removed");
 }
 
-fn (var self: Engine) raw_pointer_deref_expr_type(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, deref: ast::DerefExpr, var handled: bool, var out: Name) -> bool {
+fn (var self: Engine) raw_pointer_deref_expr_type(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, deref: ast::DerefExpr, var handled: bool, var out: Name) -> bool {
     handled = false;
     var receiver_type = empty_name();
-    if self.read_expr(var r, var tree, env, deref.receiver, var receiver_type) {
+    if self.read_expr(var r, tree, env, deref.receiver, var receiver_type) {
         return true;
     }
     let elem = self.names.raw_pointer_element(var r, receiver_type) orelse return false;
@@ -332,7 +448,7 @@ fn (self: Engine) direct_assignment_root(tree: ast::Ast, env: ScopeHandle, expre
     }
 }
 
-fn (var self: Engine) check_union_constructor(var r: mem::Region, var tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, args: ast::ExpressionList, var handled: bool, var out: Name) -> bool {
+fn (var self: Engine) check_union_constructor(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, field: ast::FieldExpr, args: ast::ExpressionList, var handled: bool, var out: Name) -> bool {
     handled = false;
     let ident = ident_expr(tree, field.receiver) orelse return false;
     let ns_kind = self.text_namespace_kind(tree, ident.name);
@@ -367,7 +483,38 @@ fn (var self: Engine) check_union_constructor(var r: mem::Region, var tree: ast:
     }
     var argument = empty_name();
     if arg_at(tree, args, 0) |payload_arg| {
-        if self.move_expr(var r, var tree, env, payload_arg, var argument) {
+        if self.move_expr(var r, tree, env, payload_arg, var argument) {
+            return true;
+        }
+    }
+    out = union_name;
+    if self.generic_union(union_name) {
+        let inferred = self.generic_union_arguments(var r, union_name, payload, argument) orelse
+            return self.fail0(var r, ast::zero_span(), "move error: cannot infer generic union arguments from its payload");
+        let instance = self.names.format(var r, "%s<%s>", union_name, inferred, empty_name());
+        self.ensure_union_instance(var r, instance);
+        out = instance;
+    }
+    return false;
+}
+
+fn (var self: Engine) check_union_constructor_named(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, union_name: Name, variant_name: Name, args: ast::ExpressionList, var out: Name) -> bool {
+    var payload = empty_name();
+    if self.union_variant_payload_name(union_name, variant_name) |found| {
+        payload = found;
+    } else {
+        return self.fail2(var r, tree, ast::zero_span(), "move error: unknown union variant `%s::%s`", Arg::Str(union_name), Arg::Str(variant_name));
+    }
+    if is_empty(payload) {
+        return self.fail2(var r, tree, ast::zero_span(), "move error: union variant `%s::%s` expects 0 args", Arg::Str(union_name), Arg::Str(variant_name));
+    }
+    let count = arg_count(tree, args);
+    if count != 1 {
+        return self.fail3(var r, tree, ast::zero_span(), "move error: union variant `%s::%s` expects 1 arg, got %d", Arg::Str(union_name), Arg::Str(variant_name), Arg::Int(count));
+    }
+    var argument = empty_name();
+    if arg_at(tree, args, 0) |payload_arg| {
+        if self.move_expr(var r, tree, env, payload_arg, var argument) {
             return true;
         }
     }
@@ -408,6 +555,24 @@ fn (var self: Engine) direct_field_root_of_field(var r: mem::Region, tree: ast::
         var path = move inner.path;
         path.append_byte(var r, '.');
         let name = tree.texts.at(field.name.node);
+        path.append_string(var r, name);
+        let interned = self.names.intern_owned(var r, move path);
+        let root = self.lookup_text(tree, env, inner.root.name) orelse return null;
+        return DirectFieldRoot { root: root, path: interned };
+    }
+    return null;
+}
+
+fn (var self: Engine) direct_field_root_of_named(var r: mem::Region, tree: ast::Ast, env: ScopeHandle, receiver: ast::Expression, field_name: Name) -> ?DirectFieldRoot {
+    if ident_expr(tree, receiver) |ident| {
+        let root = self.lookup_text(tree, env, ident.name) orelse return null;
+        return DirectFieldRoot { root: root, path: field_name };
+    }
+    if field_expr(tree, receiver) |_| {
+        let inner = ast::field_path_root(var r, tree, receiver) orelse return null;
+        var path = move inner.path;
+        path.append_byte(var r, '.');
+        let name = self.names.copy(var r, field_name);
         path.append_string(var r, name);
         let interned = self.names.intern_owned(var r, move path);
         let root = self.lookup_text(tree, env, inner.root.name) orelse return null;
