@@ -1,12 +1,15 @@
+import compiler::internal::buildcache;
 import compiler::internal::diagnostic;
 import compiler::internal::fsutil;
 import compiler::internal::ir;
+import compiler::internal::stdfmt;
 import compiler::internal::stdtarget;
 import std::array;
 import std::fs;
 import std::mem;
 import std::process;
 import std::string;
+import std::time;
 
 fn link_with_tools(
     io: Io,
@@ -59,11 +62,8 @@ fn darwin_link_command(
     var command: array::Array<string::String>
 ) -> Error!?diagnostic::Diagnostic {
     var sdk = string::new(var r);
-    if try sdk_root(io, var r, var sdk) |failed| {
-        return move failed;
-    }
     var version = string::new(var r);
-    if try sdk_version(io, var r, sdk, var version) |failed| {
+    if try darwin_sdk(io, var r, var sdk, var version) |failed| {
         return move failed;
     }
     append_copy(var r, var command, "/usr/bin/ld");
@@ -162,6 +162,299 @@ fn find_on_path(io: Io, var r: mem::Region, file: []u8, windows: bool, var out: 
         }
     }
     return false;
+}
+
+fn darwin_sdk(io: Io, var r: mem::Region, var sdk: string::String, var version: string::String) -> Error!?diagnostic::Diagnostic {
+    if process::env("SDKROOT") |root| {
+        if mem::len(root) > 0 {
+            sdk.append_bytes(var r, root);
+            return sdk_version(io, var r, sdk, var version);
+        }
+    }
+    region scratch(r) {
+        var identity = string::new(var scratch);
+        if darwin_developer_identity(io, var scratch, var identity) {
+            var cache_dir = string::new(var scratch);
+            buildcache::append_cache_dir_best_effort(io, var scratch, var cache_dir);
+            let cache_dir_bytes = cache_dir.as_bytes();
+            let identity_bytes = identity.as_bytes();
+            if mem::len(cache_dir_bytes) > 0 {
+                let sidecar = darwin_sdk_sidecar(var scratch, cache_dir_bytes, identity_bytes);
+                let sidecar_bytes = sidecar.as_bytes();
+                let now_ms = time::unix_millis(io);
+                if read_darwin_sdk(io, var r, sidecar_bytes, identity_bytes, now_ms, var sdk, var version) {
+                    return null;
+                }
+                if try sdk_root(io, var r, var sdk) |failed| {
+                    return move failed;
+                }
+                if try sdk_version(io, var r, sdk, var version) |failed| {
+                    return move failed;
+                }
+                let sdk_bytes = sdk.as_bytes();
+                let version_bytes = version.as_bytes();
+                write_darwin_sdk(io, var scratch, cache_dir_bytes, sidecar_bytes, identity_bytes, sdk_bytes, version_bytes, now_ms);
+                return null;
+            }
+        }
+    }
+    if try sdk_root(io, var r, var sdk) |failed| {
+        return move failed;
+    }
+    return sdk_version(io, var r, sdk, var version);
+}
+
+fn darwin_sdk_header() -> []u8 {
+    return "kizu-darwin-sdk-v1";
+}
+
+fn darwin_developer_identity(io: Io, var r: mem::Region, var out: string::String) -> bool {
+    out.append_bytes(var r, "developer-dir=");
+    if process::env("DEVELOPER_DIR") |given| {
+        if has_line_break(given) {
+            return false;
+        }
+        out.append_bytes(var r, given);
+    }
+    append_path_identity(io, var r, "/var/db/xcode_select_link", var out);
+    append_path_identity(io, var r, "/usr/share/xcode-select/xcode_dir_link", var out);
+    append_path_identity(io, var r, "/Applications", var out);
+    append_path_identity(io, var r, "/Applications/Xcode.app", var out);
+    append_path_identity(io, var r, "/Library/Developer/CommandLineTools", var out);
+    append_path_identity(io, var r, "/Library/Developer/CommandLineTools/SDKs", var out);
+    let bytes = out.as_bytes();
+    return !has_line_break(bytes);
+}
+
+fn append_path_identity(io: Io, var r: mem::Region, file: []u8, var out: string::String) -> void {
+    out.append_byte(var r, ' ');
+    out.append_bytes(var r, file);
+    out.append_byte(var r, '=');
+    region scratch(r) {
+        if fsutil::real_path(io, var scratch, file) |resolved| {
+            let resolved_bytes = resolved.as_bytes();
+            out.append_bytes(var r, resolved_bytes);
+            if fs::file_metadata(io, resolved_bytes) |info| {
+                out.append_byte(var r, ':');
+                stdfmt::append_i64(var r, var out, cast<i64>(info.id.device));
+                out.append_byte(var r, ':');
+                stdfmt::append_i64(var r, var out, cast<i64>(info.id.inode));
+                out.append_byte(var r, ':');
+                if info.times.modified |modified| {
+                    stdfmt::append_i64(var r, var out, modified.as_millis());
+                }
+                out.append_byte(var r, ':');
+                if info.times.created |changed| {
+                    stdfmt::append_i64(var r, var out, changed.as_millis());
+                }
+            } else |_| {
+                out.append_bytes(var r, ":-");
+            }
+        } else |_| {
+            out.append_byte(var r, '-');
+        }
+    }
+    return;
+}
+
+fn has_line_break(bytes: []u8) -> bool {
+    for 0..mem::len(bytes) |index| {
+        if bytes[index] == '\n' or bytes[index] == '\r' {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn darwin_sdk_sidecar(var r: mem::Region, cache_dir: []u8, identity: []u8) -> string::String {
+    var name = string::from_bytes(var r, "darwin-sdk-");
+    buildcache::sidecar_key(var r, identity, var name);
+    name.append_bytes(var r, ".v1");
+    let name_bytes = name.as_bytes();
+    return fsutil::path_join(var r, cache_dir, name_bytes);
+}
+
+fn sdk_settings_path(var r: mem::Region, sdk: []u8) -> string::String {
+    return fsutil::path_join(var r, sdk, "SDKSettings.json");
+}
+
+fn line_end_from(bytes: []u8, from: i64) -> i64 {
+    var at = from;
+    while at < mem::len(bytes) {
+        if bytes[at] == '\n' {
+            return at;
+        }
+        at = at + 1;
+    }
+    return 0 - 1;
+}
+
+fn read_darwin_sdk(
+    io: Io,
+    var r: mem::Region,
+    sidecar: []u8,
+    identity: []u8,
+    now_ms: i64,
+    var sdk: string::String,
+    var version: string::String
+) -> bool {
+    region scratch(r) {
+        if read_darwin_sdk_in(io, var scratch, sidecar, identity, now_ms) |found| {
+            sdk.append_string(var r, found.sdk);
+            version.append_string(var r, found.version);
+            return true;
+        }
+    }
+    return false;
+}
+
+struct DarwinSdk {
+    sdk: string::String,
+    version: string::String,
+}
+
+fn read_darwin_sdk_in(
+    io: Io,
+    var scratch: mem::Region,
+    sidecar: []u8,
+    identity: []u8,
+    now_ms: i64
+) -> ?DarwinSdk in scratch {
+    let text = fsutil::read_file(io, var scratch, sidecar, mem::Limit::Bytes(65536)) catch return null;
+    let bytes = text.as_bytes();
+    let header_end = line_end_from(bytes, 0);
+    if header_end < 0 or !mem::equal_bytes(bytes[0..header_end], darwin_sdk_header()) {
+        return null;
+    }
+    let identity_end = line_end_from(bytes, header_end + 1);
+    if identity_end < 0 or !mem::equal_bytes(bytes[header_end + 1..identity_end], identity) {
+        return null;
+    }
+    let sdk_end = line_end_from(bytes, identity_end + 1);
+    if sdk_end <= identity_end + 1 {
+        return null;
+    }
+    let stamp_end = line_end_from(bytes, sdk_end + 1);
+    if stamp_end < 0 {
+        return null;
+    }
+    let version_end = line_end_from(bytes, stamp_end + 1);
+    if version_end < 0 or version_end + 1 != mem::len(bytes) {
+        return null;
+    }
+    let stored_sdk = bytes[identity_end + 1..sdk_end];
+    let stamp_line = bytes[sdk_end + 1..stamp_end];
+    let stored_version = bytes[stamp_end + 1..version_end];
+    if darwin_packed_version(stored_version) |_| {} else {
+        return null;
+    }
+    var cursor = 0;
+    let stamp = buildcache::parse_stamp_fields(stamp_line, var cursor) orelse return null;
+    if cursor != mem::len(stamp_line) {
+        return null;
+    }
+    let settings = sdk_settings_path(var scratch, stored_sdk);
+    let settings_bytes = settings.as_bytes();
+    let current = buildcache::stamp_file(io, var scratch, settings_bytes) orelse return null;
+    if !buildcache::stamps_equal(current, stamp) or !buildcache::stamp_settled(current, now_ms) {
+        return null;
+    }
+    return DarwinSdk {
+        sdk: string::from_bytes(var scratch, stored_sdk),
+        version: string::from_bytes(var scratch, stored_version)
+    };
+}
+
+fn write_darwin_sdk(
+    io: Io,
+    var r: mem::Region,
+    cache_dir: []u8,
+    sidecar: []u8,
+    identity: []u8,
+    sdk: []u8,
+    version: []u8,
+    now_ms: i64
+) -> void {
+    if has_line_break(sdk) or has_line_break(version) or mem::len(sdk) == 0 {
+        return;
+    }
+    region scratch(r) {
+        let settings = sdk_settings_path(var scratch, sdk);
+        let settings_bytes = settings.as_bytes();
+        let stamp = buildcache::stamp_file(io, var scratch, settings_bytes) orelse return;
+        if !buildcache::stamp_settled(stamp, now_ms) {
+            return;
+        }
+        var payload = string::from_bytes(var scratch, darwin_sdk_header());
+        payload.append_byte(var scratch, '\n');
+        payload.append_bytes(var scratch, identity);
+        payload.append_byte(var scratch, '\n');
+        payload.append_bytes(var scratch, sdk);
+        payload.append_byte(var scratch, '\n');
+        buildcache::append_stamp_fields(var scratch, stamp, var payload);
+        payload.append_byte(var scratch, '\n');
+        payload.append_bytes(var scratch, version);
+        payload.append_byte(var scratch, '\n');
+        let payload_bytes = payload.as_bytes();
+        var key = string::new(var scratch);
+        buildcache::sidecar_key(var scratch, identity, var key);
+        let key_bytes = key.as_bytes();
+        buildcache::write_sidecar_atomic(io, var scratch, cache_dir, ".darwin-sdk-", key_bytes, sidecar, payload_bytes);
+    }
+    return;
+}
+
+fn darwin_host_version(io: Io, var r: mem::Region, var out: string::String) -> Error!?diagnostic::Diagnostic {
+    let compat = process::env("SYSTEM_VERSION_COMPAT") orelse "";
+    if mem::len(compat) == 0 {
+        region scratch(r) {
+            if fsutil::read_file(io, var scratch, "/System/Library/CoreServices/SystemVersion.plist", mem::Limit::Bytes(65536)) |plist| {
+                let plist_bytes = plist.as_bytes();
+                if plist_product_version(plist_bytes) |found| {
+                    out.append_bytes(var r, found);
+                    return null;
+                }
+            } else |_| {}
+        }
+    }
+    var argv = array::new<string::String>(var r);
+    let executable = string::from_bytes(var r, "/usr/bin/sw_vers");
+    argv.push(var r, move executable);
+    let version_flag = string::from_bytes(var r, "-productVersion");
+    argv.push(var r, move version_flag);
+    let output = try process::run(io, var r, argv);
+    if output.status != 0 {
+        return fail_linker(var r, "sw_vers -productVersion", output.status);
+    }
+    let text = output.stdout.as_bytes();
+    out.append_bytes(var r, mem::trim_ascii(text));
+    return null;
+}
+
+fn plist_product_version(bytes: []u8) -> ?[]u8 {
+    let key = "<key>ProductVersion</key>";
+    let at = index_of(bytes, key) orelse return null;
+    var cursor = at + mem::len(key);
+    while cursor < mem::len(bytes) and (bytes[cursor] == ' ' or bytes[cursor] == '\t' or bytes[cursor] == '\n' or bytes[cursor] == '\r') {
+        cursor = cursor + 1;
+    }
+    let open = "<string>";
+    if cursor + mem::len(open) > mem::len(bytes) or !mem::equal_bytes(bytes[cursor..cursor + mem::len(open)], open) {
+        return null;
+    }
+    let start = cursor + mem::len(open);
+    var end = start;
+    while end < mem::len(bytes) and bytes[end] != '<' {
+        end = end + 1;
+    }
+    if end >= mem::len(bytes) or end == start {
+        return null;
+    }
+    let found = bytes[start..end];
+    if darwin_packed_version(found) |_| {
+        return found;
+    }
+    return null;
 }
 
 fn sdk_root(io: Io, var r: mem::Region, var out: string::String) -> Error!?diagnostic::Diagnostic {
