@@ -175,61 +175,109 @@ fn emit_into(io: Io, var reuse_r: mem::Region, var mem_r: mem::Region, var pool:
     let state_count = if allow_parallel { pool.worker_count() } else { 1 };
     var states = new_worker_direct_states(state_count);
     defer deinit_worker_direct_states(move states);
-    var position = 0;
-    while position < order.len() {
-        region batch_r(mem_r) {
-            var batch = array::with_capacity<BatchItem>(var batch_r, direct_batch_size());
-            while position < order.len() and batch.len() < direct_batch_size() {
-                let index = order.get_or_panic(position);
-                position = position + 1;
-                let function = module.functions.get_or_panic(index);
-                let function_node = module.function_nodes.at(function.node);
-                let fn_cpu = stdtarget::merge_cpu(is_x86(arch), !is_x86(arch), cpu, function_node.cpu);
-                selector.cpu = fn_cpu;
-                selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(fn_cpu));
-                out.cpu = fn_cpu;
-                let name = function_node.name;
-                let symbol = selector.function_symbol(var mem_r, module, name);
-                let c_symbol = selector.export_symbol(var mem_r, module, function_node);
-                let thunk = selector.export_has_thunk(module, function_node);
-                var exported = c_symbol;
-                if thunk {
-                    exported = empty_sym();
+    if allow_parallel {
+        var select_states = new_worker_select_states(state_count);
+        defer deinit_worker_select_states(move select_states);
+        region select_meta_r(mem::page_backing()) {
+            let ir_meta = ir::build_direct_ir_meta(var select_meta_r, module);
+            var select_ctx = DirectSelectCtx {
+                ir_ctx: ir::new_batch_ir_ctx(move ir_meta),
+                arch: arch,
+                format: format,
+                base_cpu: cpu,
+                oom: selector.oom,
+                oob: selector.oob,
+                main_wraps: selector.main_wraps,
+                freestanding: selector.freestanding,
+                stacks_variadics: selector.stacks_variadics,
+                words_variadics: selector.words_variadics,
+                address_taken: clone_bools_page(selector.address_taken),
+                internal_calls: clone_bools_page(selector.internal_calls),
+                terminal_struct: clone_bools_page(selector.terminal_struct),
+                projects_agg: clone_bools_page(selector.projects_agg),
+                function_spans: build_flat_function_spans_page(module)
+            };
+            defer free_select_ctx(move select_ctx);
+            var position = 0;
+            while position < order.len() {
+                var end = position + direct_batch_size();
+                if end > order.len() {
+                    end = order.len();
                 }
-                if selector.select_function(var mem_r, module, function) |failed| {
-                    return move failed;
-                }
-                var has_debug = false;
-                var debug_loc_id: u32 = 0;
-                if module.debug_info {
-                    if module.function_spans.get(ir::name_id(name)) |span| {
-                        let loc_id = selector.debug_location(var mem_r, span);
-                        if loc_id != 0 {
-                            has_debug = true;
-                            debug_loc_id = loc_id;
-                        }
+                region batch_r(mem_r) {
+                    var batch = array::with_capacity<BatchItem>(var batch_r, end - position);
+                    ir::fill_batch_ir_ctx_order(module, order, position, end, var select_ctx.ir_ctx);
+                    if select_batch_parallel(
+                        io, var batch_r, var mem_r, var pool, select_ctx,
+                        var selector, var inliner, var select_states, cpu, out.optimized, arch, var batch
+                    ) |failed| {
+                        return move failed;
                     }
-                }
-                enqueue_selected(
-                    var batch_r, var mem_r, var selector, var inliner,
-                    symbol, exported, fn_cpu, has_debug, name, debug_loc_id, out.optimized, arch, var batch
-                );
-                selector.cpu = cpu;
-                selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(cpu));
-                out.cpu = cpu;
-                if thunk {
-                    selector.select_export_thunk(var mem_r, module, function_node);
-                    let thunk_symbol = selector.export_thunk_symbol(var mem_r, module, name);
-                    enqueue_selected(
-                        var batch_r, var mem_r, var selector, var inliner,
-                        thunk_symbol, c_symbol, cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+                    flush_direct_batch(
+                        io, var reuse_r, var mem_r, var pool, var out, var selector.syms,
+                        var reuse, known, arch, format, move batch, var states, allow_parallel
                     );
                 }
+                position = end;
             }
-            flush_direct_batch(
-                io, var reuse_r, var mem_r, var pool, var out, var selector.syms,
-                var reuse, known, arch, format, move batch, var states, allow_parallel
-            );
+        }
+    } else {
+        var position = 0;
+        while position < order.len() {
+            region batch_r(mem_r) {
+                var batch = array::with_capacity<BatchItem>(var batch_r, direct_batch_size());
+                while position < order.len() and batch.len() < direct_batch_size() {
+                    let index = order.get_or_panic(position);
+                    position = position + 1;
+                    let function = module.functions.get_or_panic(index);
+                    let function_node = module.function_nodes.at(function.node);
+                    let fn_cpu = stdtarget::merge_cpu(is_x86(arch), !is_x86(arch), cpu, function_node.cpu);
+                    selector.cpu = fn_cpu;
+                    selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(fn_cpu));
+                    out.cpu = fn_cpu;
+                    let name = function_node.name;
+                    let symbol = selector.function_symbol(var mem_r, module, name);
+                    let c_symbol = selector.export_symbol(var mem_r, module, function_node);
+                    let thunk = selector.export_has_thunk(module, function_node);
+                    var exported = c_symbol;
+                    if thunk {
+                        exported = empty_sym();
+                    }
+                    if selector.select_function(var mem_r, module, function) |failed| {
+                        return move failed;
+                    }
+                    var has_debug = false;
+                    var debug_loc_id: u32 = 0;
+                    if module.debug_info {
+                        if module.function_spans.get(ir::name_id(name)) |span| {
+                            let loc_id = selector.debug_location(var mem_r, span);
+                            if loc_id != 0 {
+                                has_debug = true;
+                                debug_loc_id = loc_id;
+                            }
+                        }
+                    }
+                    enqueue_selected(
+                        var batch_r, var mem_r, var selector, var inliner,
+                        symbol, exported, fn_cpu, has_debug, name, debug_loc_id, out.optimized, arch, var batch
+                    );
+                    selector.cpu = cpu;
+                    selector.dotprod = !is_x86(arch) and (format == Format::MachO or stdtarget::is_aarch64_dotprod(cpu));
+                    out.cpu = cpu;
+                    if thunk {
+                        selector.select_export_thunk(var mem_r, module, function_node);
+                        let thunk_symbol = selector.export_thunk_symbol(var mem_r, module, name);
+                        enqueue_selected(
+                            var batch_r, var mem_r, var selector, var inliner,
+                            thunk_symbol, c_symbol, cpu, false, ir::empty_name(), 0, out.optimized, arch, var batch
+                        );
+                    }
+                }
+                flush_direct_batch(
+                    io, var reuse_r, var mem_r, var pool, var out, var selector.syms,
+                    var reuse, known, arch, format, move batch, var states, allow_parallel
+                );
+            }
         }
     }
     region tail_r(mem_r) {
