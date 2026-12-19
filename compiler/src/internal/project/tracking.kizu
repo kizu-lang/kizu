@@ -1,0 +1,283 @@
+import compiler::internal::parser;
+import compiler::internal::sha256;
+import compiler::internal::source;
+import std::arena;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+
+pub struct StubHint {
+    pub source_digest: string::String,
+    pub iface_digest: string::String,
+    pub kept: array::Array<i64>,
+}
+
+pub struct ModulePlan {
+    pub path: string::String,
+    pub source_digest: string::String,
+    pub iface_digest: string::String,
+    pub stubbed: bool,
+    pub has_where: bool,
+    pub has_embed: bool,
+    pub kept: array::Array<i64>,
+    pub sources: array::Array<i64>,
+    pub files: array::Array<string::String>,
+    iface_parts: string::String,
+}
+
+pub struct ModuleTracking {
+    pub enabled: bool,
+    pub hints: map::Map<[]u8, StubHint>,
+    pub plans: array::Array<ModulePlan>,
+    root: bool,
+    current: i64,
+}
+
+fn new_module_tracking(var r: mem::Region) -> ModuleTracking {
+    return ModuleTracking {
+        enabled: false,
+        hints: map::new<[]u8, StubHint>(var r),
+        plans: array::new<ModulePlan>(var r),
+        root: false,
+        current: 0 - 1
+    };
+}
+
+pub fn module_source_digest(var r: mem::Region, files: array::Array<string::String>, digests: array::Array<string::String>, var out: string::String) -> void {
+    region scratch(r) {
+        var message = string::from_bytes(var scratch, "kizu-module-source-v1\n");
+        var index = 0;
+        while files.at(index) |file| {
+            message.append_string(var scratch, file);
+            message.append_byte(var scratch, '\n');
+            if digests.at(index) |digest| {
+                message.append_string(var scratch, digest);
+            }
+            message.append_byte(var scratch, '\n');
+            index = index + 1;
+        }
+        let bytes = message.as_bytes();
+        sha256::append_hex_digest_in(var r, bytes, var out);
+    }
+    return;
+}
+
+fn (var self: Loader) track_module_begin(
+    var r: mem::Region,
+    group: arena::Handle<ModuleGroup>,
+    module_path: []u8,
+    files: array::Array<string::String>,
+    digests: array::Array<string::String>
+) -> bool {
+    self.tracking.current = 0 - 1;
+    if !self.tracking.enabled {
+        return false;
+    }
+    if !self.tracking.root {
+        return false;
+    }
+    var source_digest = string::new(var r);
+    module_source_digest(var r, files, digests, var source_digest);
+    var stubbed = false;
+    var kept = array::new<i64>(var r);
+    var iface_digest = string::new(var r);
+    if self.tracking.hints.at(module_path) |hint| {
+        let want = hint.source_digest.as_bytes();
+        let have = source_digest.as_bytes();
+        if mem::equal_bytes(want, have) {
+            stubbed = true;
+            let recorded_iface = hint.iface_digest.as_bytes();
+            iface_digest.append_bytes(var r, recorded_iface);
+            var at = 0;
+            while hint.kept.get(at) |value| {
+                kept.push(var r, value);
+                at = at + 1;
+            }
+        }
+    }
+    if stubbed {
+        if self.groups.at_mut(group) |entry| {
+            entry.stubbed = true;
+        }
+    }
+    var file_copies = array::new<string::String>(var r);
+    var file_index = 0;
+    while files.at(file_index) |file| {
+        file_index = file_index + 1;
+        let file_bytes = file.as_bytes();
+        let copy = string::from_bytes(var r, file_bytes);
+        file_copies.push(var r, move copy);
+    }
+    let plan = ModulePlan {
+        path: string::from_bytes(var r, module_path),
+        source_digest: move source_digest,
+        iface_digest: move iface_digest,
+        stubbed: stubbed,
+        has_where: false,
+        has_embed: false,
+        kept: move kept,
+        sources: array::new<i64>(var r),
+        files: move file_copies,
+        iface_parts: string::new(var r)
+    };
+    self.tracking.plans.push(var r, move plan);
+    self.tracking.current = self.tracking.plans.len() - 1;
+    return stubbed;
+}
+
+fn configure_tracked_parser(var r: mem::Region, var reader: parser::Parser, tracking: ModuleTracking, file_index: i64) -> void {
+    if tracking.current < 0 {
+        return;
+    }
+    if tracking.plans.at(tracking.current) |plan| {
+        if plan.stubbed {
+            reader.skip_non_generic_bodies = true;
+            var at = 0;
+            while plan.kept.get(at) |owner| {
+                if owner == file_index {
+                    if plan.kept.get(at + 1) |offset| {
+                        reader.kept_bodies.push(var r, offset);
+                    }
+                }
+                at = at + 2;
+            }
+        } else {
+            reader.record_bodies = true;
+        }
+    }
+    return;
+}
+
+fn track_file_parsed(
+    var r: mem::Region,
+    var tracking: ModuleTracking,
+    reader: parser::Parser,
+    file_index: i64,
+    file: []u8,
+    bytes: []u8,
+    source_id: source::SourceId
+) -> void {
+    if tracking.current < 0 {
+        return;
+    }
+    let parser_where = reader.saw_where;
+    let parser_embeds = reader.embeds.len() > 0;
+    var iface = string::new(var r);
+    var statics = array::new<i64>(var r);
+    var stubbed = true;
+    if tracking.plans.at(tracking.current) |plan| {
+        stubbed = plan.stubbed;
+    }
+    if !stubbed {
+        file_iface_digest(var r, bytes, reader.body_ranges, var iface);
+        var at = 0;
+        while reader.static_bodies.get(at) |offset| {
+            statics.push(var r, offset);
+            at = at + 1;
+        }
+    }
+    if tracking.plans.at_mut(tracking.current) |plan| {
+        plan.sources.push(var r, source_id.index);
+        if !stubbed {
+            plan.has_where = plan.has_where or parser_where;
+            plan.has_embed = plan.has_embed or parser_embeds;
+            plan.iface_parts.append_bytes(var r, file);
+            plan.iface_parts.append_byte(var r, '\n');
+            plan.iface_parts.append_string(var r, iface);
+            plan.iface_parts.append_byte(var r, '\n');
+            var at = 0;
+            while statics.get(at) |offset| {
+                plan.kept.push(var r, file_index);
+                plan.kept.push(var r, offset);
+                at = at + 1;
+            }
+        }
+    }
+    return;
+}
+
+fn (var self: Loader) track_module_end(var r: mem::Region) -> void {
+    if self.tracking.current < 0 {
+        return;
+    }
+    if self.tracking.plans.at_mut(self.tracking.current) |plan| {
+        if !plan.stubbed {
+            region scratch(r) {
+                var message = string::from_bytes(var scratch, "kizu-module-iface-v1\n");
+                message.append_string(var scratch, plan.iface_parts);
+                let bytes = message.as_bytes();
+                sha256::append_hex_digest_in(var r, bytes, var plan.iface_digest);
+            }
+        }
+    }
+    self.tracking.current = 0 - 1;
+    return;
+}
+
+fn file_iface_digest(var r: mem::Region, bytes: []u8, ranges: array::Array<i64>, var out: string::String) -> void {
+    region scratch(r) {
+        var shaped = string::new(var scratch);
+        var cursor = 0;
+        var at = 0;
+        while ranges.get(at) |start| {
+            let end = ranges.get(at + 1) orelse mem::len(bytes);
+            at = at + 2;
+            if start < cursor or end > mem::len(bytes) or end < start {
+                continue;
+            }
+            shaped.append_bytes(var scratch, bytes[cursor..start]);
+            shaped.append_bytes(var scratch, "{}");
+            cursor = end;
+        }
+        shaped.append_bytes(var scratch, bytes[cursor..mem::len(bytes)]);
+        let shaped_bytes = shaped.as_bytes();
+        sha256::append_hex_digest_in(var r, shaped_bytes, var out);
+    }
+    return;
+}
+
+fn (self: Loader) module_is_stubbed(file: arena::Handle<ModuleFile>) -> bool {
+    let entry = self.files.at(file);
+    let group = self.groups.at(entry.group);
+    return group.stubbed;
+}
+
+pub fn (var self: Loader) enable_module_tracking() -> void {
+    self.tracking.enabled = true;
+    return;
+}
+
+pub fn (var self: Loader) add_stub_hint(
+    var r: mem::Region,
+    module_path: []u8,
+    source_digest: []u8,
+    iface_digest: []u8,
+    kept: array::Array<i64>
+) -> void {
+    var kept_copy = array::new<i64>(var r);
+    var index = 0;
+    while kept.get(index) |value| {
+        index = index + 1;
+        kept_copy.push(var r, value);
+    }
+    let hint = StubHint {
+        source_digest: string::from_bytes(var r, source_digest),
+        iface_digest: string::from_bytes(var r, iface_digest),
+        kept: move kept_copy
+    };
+    if self.tracking.hints.put(var r, module_path, move hint) |_| {}
+    return;
+}
+
+pub fn (self: Loader) stubbed_module_count() -> i64 {
+    var count = 0;
+    var index = 0;
+    while self.tracking.plans.at(index) |plan| {
+        index = index + 1;
+        if plan.stubbed {
+            count = count + 1;
+        }
+    }
+    return count;
+}

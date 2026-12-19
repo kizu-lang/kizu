@@ -10,6 +10,7 @@ import compiler::internal::ir;
 import compiler::internal::lexer;
 import compiler::internal::lint;
 import compiler::internal::manifest;
+import compiler::internal::modcache;
 import compiler::internal::msl;
 import compiler::internal::native;
 import compiler::internal::ownership;
@@ -559,6 +560,7 @@ fn check_command(
     var file = "";
     var explicit = false;
     var target = stdtarget::host();
+    var target_key = "native";
     var cpu = string::new(var r);
     while index < args.len() {
         let arg = args.get_or_panic(index);
@@ -583,6 +585,7 @@ fn check_command(
             let kind = args.get_or_panic(index);
             index = index + 1;
             explicit = true;
+            target_key = kind;
             if mem::equal_bytes(kind, "native") {
                 continue;
             }
@@ -618,7 +621,161 @@ fn check_command(
     if !try resolve_lower_cpu(io, var r, cpu, target, var resolved) {
         return 1;
     }
-    return lower_target(io, var r, libraries, file, ir::OptLevel::None, false, Output::Check, "", "", target, resolved);
+    let cpu_key = cpu.as_bytes();
+    return check_target(io, var r, libraries, file, target, resolved, target_key, cpu_key);
+}
+
+fn check_target(
+    io: Io,
+    var r: mem::Region,
+    libraries: project::Libraries,
+    file: []u8,
+    build_target: stdtarget::Target,
+    cpu: stdtarget::Cpu,
+    target_key: []u8,
+    cpu_key: []u8
+) -> CliError!i64 {
+    var pool = parallel::new_pool(io);
+    defer pool.deinit();
+    let session = try open_check_session(io, var r, libraries, file, target_key, cpu_key);
+    if session.has_hints() {
+        region attempt_r(r) {
+            let warm = try check_attempt(io, var attempt_r, var pool, libraries, file, build_target, cpu, session, true);
+            if warm >= 0 {
+                return warm;
+            }
+        }
+    }
+    return check_attempt(io, var r, var pool, libraries, file, build_target, cpu, session, false);
+}
+
+fn open_check_session(
+    io: Io,
+    var r: mem::Region,
+    libraries: project::Libraries,
+    file: []u8,
+    target_key: []u8,
+    cpu_key: []u8
+) -> CliError!modcache::CheckSession {
+    var compiler = string::new(var r);
+    if try is_package_root(io, file) {
+        if process::executable_path(var r) |executable| {
+            var cache_dir = string::new(var r);
+            buildcache::append_cache_dir_best_effort(io, var r, var cache_dir);
+            let cache_dir_bytes = cache_dir.as_bytes();
+            let executable_bytes = executable.as_bytes();
+            if !buildcache::cached_file_digest(io, var r, cache_dir_bytes, executable_bytes, var compiler) {
+                compiler.clear();
+            }
+        } else |_| {}
+    }
+    var packages = string::new(var r);
+    var package_index = 0;
+    while libraries.packages.get(package_index) |package| {
+        package_index = package_index + 1;
+        if modcache::has_line_break(package) {
+            compiler.clear();
+        }
+        packages.append_bytes(var r, package);
+        packages.append_byte(var r, '\n');
+    }
+    let compiler_bytes = compiler.as_bytes();
+    let packages_bytes = packages.as_bytes();
+    let identity = modcache::CheckIdentity {
+        compiler: compiler_bytes,
+        target: target_key,
+        cpu: cpu_key,
+        lib_dir: libraries.dir,
+        packages: packages_bytes,
+        root: file
+    };
+    return modcache::open_check_session(io, var r, identity);
+}
+
+fn check_attempt(
+    io: Io,
+    var r: mem::Region,
+    var pool: parallel::BuildPool in _,
+    libraries: project::Libraries,
+    file: []u8,
+    build_target: stdtarget::Target,
+    cpu: stdtarget::Cpu,
+    session: modcache::CheckSession,
+    use_hints: bool
+) -> CliError!i64 {
+    var tree = ast::new(var r);
+    var loader = project::loader_with_libraries(io, var r, libraries);
+    session.install(var r, var loader);
+    if use_hints {
+        session.install_hints(var r, var loader);
+    }
+    var package_name = string::new(var r);
+    let loaded = try load_target_with_pool(io, var r, var loader, var tree, var pool, file, var package_name, false);
+    let speculative = loader.stubbed_module_count() > 0;
+    match loaded {
+        Error(failed) => {
+            if speculative {
+                return 0 - 1;
+            }
+            try report(io, var r, loader.sources, failed);
+            return 1;
+        },
+        Program(program) => {
+            if types::check_for_target_in_region(var r, var tree, program, build_target, cpu) |failed| {
+                if speculative {
+                    return 0 - 1;
+                }
+                try report(io, var r, loader.sources, failed);
+                return 1;
+            }
+            var checker = ownership::new_checker_for_target(var r, tree, program, build_target, cpu);
+            if checker.check_program(var r, var tree, program) |failed| {
+                if speculative {
+                    return 0 - 1;
+                }
+                try report(io, var r, loader.sources, failed);
+                return 1;
+            }
+            let codes = try loader.std_error_codes(var r);
+            match codes {
+                Error(failed) => {
+                    if speculative {
+                        return 0 - 1;
+                    }
+                    try report(io, var r, loader.sources, failed);
+                    return 1;
+                },
+                Codes(std_errors) => {
+                    var lowerer = ir::new_lowerer_for_target(var r, tree, program, checker, build_target, cpu);
+                    if lowerer.lower(var r, var tree, program, std_errors, loader.sources) |failed| {
+                        if speculative {
+                            return 0 - 1;
+                        }
+                        try report(io, var r, loader.sources, failed);
+                        return 1;
+                    }
+                    if package_name.len() > 0 {
+                        var entry = string::new(var r);
+                        entry.append_string(var r, package_name);
+                        entry.append_bytes(var r, "::main");
+                        let entry_bytes = entry.as_bytes();
+                        if add_package_main(var r, var lowerer.module, entry_bytes) |failed| {
+                            if speculative {
+                                return 0 - 1;
+                            }
+                            try report(io, var r, loader.sources, failed);
+                            return 1;
+                        }
+                    }
+                    if !session.commit(io, var r, loader, speculative) {
+                        return 0 - 1;
+                    }
+                    try io::write_stdout_line(io, "check: ok");
+                    return 0;
+                },
+            }
+        },
+    }
 }
 
 fn build_command(io: Io, var r: mem::Region, libraries: project::Libraries, next: i64, args: array::Array<[]u8>) -> CliError!i64 {

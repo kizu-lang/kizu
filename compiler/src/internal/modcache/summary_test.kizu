@@ -1,0 +1,158 @@
+import compiler::internal::sha256;
+import std::mem;
+import std::string;
+import std::testing;
+
+fn digest_of(var r: mem::Region, text: []u8) -> string::String {
+    var out = string::new(var r);
+    sha256::append_hex_digest_in(var r, text, var out);
+    return move out;
+}
+
+fn parses(var r: mem::Region, bytes: []u8) -> bool {
+    if parse_summary(var r, bytes) |_| {
+        return true;
+    }
+    return false;
+}
+
+fn sealed(var r: mem::Region, body: []u8) -> string::String {
+    var out = string::from_bytes(var r, body);
+    sha256::append_hex_digest_in(var r, body, var out);
+    out.append_byte(var r, '\n');
+    return move out;
+}
+
+fn sample_body(var r: mem::Region, header: []u8, kept: []u8) -> string::String {
+    let context = digest_of(var r, "context");
+    let global = digest_of(var r, "global");
+    let source = digest_of(var r, "source");
+    let iface = digest_of(var r, "iface");
+    var body = string::from_bytes(var r, header);
+    body.append_byte(var r, '\n');
+    body.append_string(var r, context);
+    body.append_byte(var r, '\n');
+    body.append_string(var r, global);
+    body.append_bytes(var r, "\n1\napp::users\n");
+    body.append_string(var r, source);
+    body.append_byte(var r, '\n');
+    body.append_string(var r, iface);
+    body.append_byte(var r, '\n');
+    body.append_bytes(var r, kept);
+    body.append_byte(var r, '\n');
+    return move body;
+}
+
+test "a sealed check summary round-trips its modules and kept bodies" {
+    region r(mem::page_backing()) {
+        let body = sample_body(var r, "kizu-modcache-check-v1", "0 120 1 48");
+        let body_bytes = body.as_bytes();
+        let record = sealed(var r, body_bytes);
+        let record_bytes = record.as_bytes();
+        if parse_summary(var r, record_bytes) |summary| {
+            testing::expect(summary.modules.len() == 1);
+            if summary.modules.at(0) |module| {
+                let path = module.path.as_bytes();
+                testing::expect_equal<[]u8>("app::users", path);
+                testing::expect(module.kept.len() == 4);
+                testing::expect(module.kept.get_or_panic(1) == 120);
+                testing::expect(module.kept.get_or_panic(3) == 48);
+            }
+            let global = digest_of(var r, "global");
+            let want = global.as_bytes();
+            let have = summary.global_digest.as_bytes();
+            testing::expect_equal<[]u8>(want, have);
+        } else {
+            testing::expect(false);
+        }
+    }
+}
+
+test "truncated, corrupted, and version-mismatched summaries are ignored" {
+    region r(mem::page_backing()) {
+        let body = sample_body(var r, "kizu-modcache-check-v1", "");
+        let body_bytes = body.as_bytes();
+        let record = sealed(var r, body_bytes);
+        let record_bytes = record.as_bytes();
+        testing::expect(parses(var r, record_bytes));
+        testing::expect(!parses(var r, record_bytes[0..mem::len(record_bytes) - 1]));
+        testing::expect(!parses(var r, record_bytes[0..mem::len(record_bytes) / 2]));
+        testing::expect(!parses(var r, ""));
+
+        var flipped = string::new(var r);
+        for 0..mem::len(record_bytes) |index| {
+            let byte = record_bytes[index];
+            if index == 30 {
+                flipped.append_byte(var r, if byte == 'a' { 'b' } else { 'a' });
+            } else {
+                flipped.append_byte(var r, byte);
+            }
+        }
+        let flipped_bytes = flipped.as_bytes();
+        testing::expect(!parses(var r, flipped_bytes));
+
+        let older = sample_body(var r, "kizu-modcache-check-v0", "");
+        let older_bytes = older.as_bytes();
+        let older_record = sealed(var r, older_bytes);
+        let older_record_bytes = older_record.as_bytes();
+        testing::expect(!parses(var r, older_record_bytes));
+
+        let odd = sample_body(var r, "kizu-modcache-check-v1", "0 120 1");
+        let odd_bytes = odd.as_bytes();
+        let odd_record = sealed(var r, odd_bytes);
+        let odd_record_bytes = odd_record.as_bytes();
+        testing::expect(!parses(var r, odd_record_bytes));
+
+        var extra = string::from_bytes(var r, body_bytes);
+        extra.append_bytes(var r, "app::extra\n");
+        let extra_bytes = extra.as_bytes();
+        let extra_record = sealed(var r, extra_bytes);
+        let extra_record_bytes = extra_record.as_bytes();
+        testing::expect(!parses(var r, extra_record_bytes));
+    }
+}
+
+test "check contexts reject line breaks and separate compilers" {
+    region r(mem::page_backing()) {
+        let base = CheckIdentity {
+            compiler: "compiler-a",
+            target: "native",
+            cpu: "",
+            lib_dir: "lib",
+            packages: "",
+            root: "app"
+        };
+        var first = string::new(var r);
+        testing::expect(append_context(var r, base, var first));
+        let other = CheckIdentity {
+            compiler: "compiler-b",
+            target: "native",
+            cpu: "",
+            lib_dir: "lib",
+            packages: "",
+            root: "app"
+        };
+        var second = string::new(var r);
+        testing::expect(append_context(var r, other, var second));
+        let first_bytes = first.as_bytes();
+        let second_bytes = second.as_bytes();
+        testing::expect(!mem::equal_bytes(first_bytes, second_bytes));
+        var first_slot = string::new(var r);
+        var second_slot = string::new(var r);
+        testing::expect(append_slot(var r, base, var first_slot));
+        testing::expect(append_slot(var r, other, var second_slot));
+        let first_slot_bytes = first_slot.as_bytes();
+        let second_slot_bytes = second_slot.as_bytes();
+        testing::expect_equal<[]u8>(first_slot_bytes, second_slot_bytes);
+        let broken = CheckIdentity {
+            compiler: "compiler-a",
+            target: "native",
+            cpu: "",
+            lib_dir: "lib",
+            packages: "",
+            root: "app\nother"
+        };
+        var third = string::new(var r);
+        testing::expect(!append_context(var r, broken, var third));
+    }
+}

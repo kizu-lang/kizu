@@ -5,6 +5,7 @@ import compiler::internal::fsutil;
 import compiler::internal::lexer;
 import compiler::internal::manifest;
 import compiler::internal::parser;
+import compiler::internal::sha256;
 import compiler::internal::source;
 import compiler::internal::typ;
 import std::arena;
@@ -451,6 +452,7 @@ struct ModuleGroup {
     imports: map::Map<[]u8, string::String>,
     has_consts: bool,
     module_path_text: ?ast::Text,
+    stubbed: bool,
 }
 
 struct ModuleFile {
@@ -501,6 +503,8 @@ pub struct Loader {
     pub embedded_inputs: bool,
     pub std_signatures_only: bool,
     pub inputs: buildplan::InputLog,
+    pub tracking: ModuleTracking,
+    pending_tracked_file: i64,
 }
 
 pub fn new_loader(io: Io, var r: mem::Region, lib_dir: []u8) -> Loader {
@@ -553,7 +557,9 @@ fn loader_with_log(io: Io, var r: mem::Region, lib_dir: []u8, move inputs: build
         parse_diagnostics: array::new<diagnostic::Diagnostic>(var r),
         embedded_inputs: false,
         std_signatures_only: false,
-        inputs: move inputs
+        inputs: move inputs,
+        tracking: new_module_tracking(var r),
+        pending_tracked_file: 0 - 1
     };
 }
 
@@ -761,9 +767,12 @@ fn (var self: Loader) load_program_with_sources(
     if try self.prepare_packages(var r, graph) |failed| {
         return LoadResult::Error(move failed);
     }
+    self.tracking.root = true;
     if try self.load_package(var r, var tree, graph, include_tests, false) |failed| {
+        self.tracking.root = false;
         return LoadResult::Error(move failed);
     }
+    self.tracking.root = false;
     if try self.load_local_imports(var r, var tree) |failed| {
         return LoadResult::Error(move failed);
     }
@@ -822,18 +831,53 @@ fn (var self: Loader) load_package(
         let group = self.add_module_group(var r, graph, module);
         let skip_bodies = std and self.std_signatures_only and !tree.locate_names;
         let root = graph.root.as_bytes();
+        var texts = array::new<string::String>(var r);
+        var digests = array::new<string::String>(var r);
         var file_index = 0;
         while files.at(file_index) |file| {
             file_index = file_index + 1;
             let file_bytes = file.as_bytes();
-            let outcome = try self.parse_module_file(var r, var tree, file_bytes, root, skip_bodies);
+            let text = try self.read_module_file(var r, file_bytes);
+            var digest = string::new(var r);
+            if self.tracking.enabled and self.tracking.root {
+                let text_bytes = text.as_bytes();
+                sha256::append_hex_digest_in(var r, text_bytes, var digest);
+            }
+            texts.push(var r, move text);
+            digests.push(var r, move digest);
+        }
+        let module_path = module.path.as_bytes();
+        let stubbed = self.track_module_begin(var r, group, module_path, files, digests);
+        file_index = 0;
+        while files.at(file_index) |file| {
+            let file_bytes = file.as_bytes();
+            var text = string::new(var r);
+            if texts.remove(0) |taken| {
+                text = move taken;
+            } else |_| {}
+            self.pending_tracked_file = file_index;
+            let outcome = try self.parse_module_source(var r, var tree, file_bytes, move text, root, skip_bodies or stubbed);
+            self.pending_tracked_file = 0 - 1;
+            file_index = file_index + 1;
             if self.add_module_file(var r, group, file_bytes, move outcome) |failed| {
                 return move failed;
             }
         }
+        self.track_module_end(var r);
         self.order_module_group(var r, module, group, std);
     }
     return null;
+}
+
+fn (var self: Loader) read_module_file(var r: mem::Region, file: []u8) -> Error!string::String {
+    let cleaned = fsutil::path_clean(var r, file);
+    let cleaned_bytes = cleaned.as_bytes();
+    if self.copy_source_override(var r, cleaned_bytes) |copied| {
+        return move copied;
+    }
+    let text = try fsutil::read_file(self.io, var r, file, mem::Limit::Unlimited);
+    self.inputs.add_text(var r, file, text);
+    return move text;
 }
 
 fn (var self: Loader) load_memory_package(
@@ -878,7 +922,8 @@ fn (var self: Loader) add_module_group(
         files: array::new<arena::Handle<ModuleFile>>(var r),
         imports: map::new<[]u8, string::String>(var r),
         has_consts: false,
-        module_path_text: null
+        module_path_text: null,
+        stubbed: false
     };
     return self.groups.add(var r, move group_entry);
 }
@@ -1030,7 +1075,14 @@ fn (var self: Loader) parse_source_program(
     if self.sources.at(id) |input| {
         let bytes = input.text.as_bytes();
         self.reusable_parser.reset_source(var r, id, bytes, skip_bodies);
+        let tracked_file = self.pending_tracked_file;
+        if tracked_file >= 0 {
+            configure_tracked_parser(var r, var self.reusable_parser, self.tracking, tracked_file);
+        }
         program = self.reusable_parser.parse_program(var r, var tree);
+        if tracked_file >= 0 {
+            track_file_parsed(var r, var self.tracking, self.reusable_parser, tracked_file, file, bytes, id);
+        }
         if self.reusable_parser.diagnostic(0) |first| {
             let cloned = first.clone(var r);
             parse_errors.push(var r, move cloned);
