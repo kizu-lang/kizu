@@ -87,6 +87,7 @@ commit 前は原則 `pre-commit run --all-files` を通してください(数秒
 - 実行結果: `gh run list --workflow difftest-nightly.yml`
 - 見つかったバグ: `gh issue list --label difftest-nightly`
 - 再現: `scripts/difftest-generated-wasm.sh target/seed/stage1/bin/kizu --seed <seed>`
+- 同じ workflow の `tv-ssa` job が `--opt` / `--opt=size` の SSA を Z3 で等価性検証する。手元では `just tv-ssa --self-test`
 
 ## 形式仕様
 

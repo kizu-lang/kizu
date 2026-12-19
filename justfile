@@ -101,6 +101,10 @@ difftest-wasm: stage1
     scripts/difftest-wasm.sh {{kizu}}
     scripts/difftest-generated-wasm.sh {{kizu}}
 
+# Prove with Z3 that --opt and --opt=size keep scalar SSA functions equivalent to the unoptimized IR; dev and nightly only.
+tv-ssa *args: stage1
+    scripts/tv-ssa.sh {{kizu}} {{args}}
+
 # The gate CI and pre-push run: the pinned seed and the stage1 it builds check
 # and test compiler/, then the harness and the direct --opt and debug self-rebuilds.
 selfhost:

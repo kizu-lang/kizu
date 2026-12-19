@@ -148,9 +148,10 @@ def check_case(kizu, work, case, env, generated_cases=None, *, binary=False, opt
                                 f"\ndefault stdout: {wasi.stdout!r}\n{level} stdout: {optimized.stdout!r}"
                                 f"\ndefault stderr: {wasi.stderr!r}\n{level} stderr: {optimized.stderr!r}")
         native_env = build_env | dict(binding.split("=", 1) for binding in bindings)
-        for variant, flags in (
-            ("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])
-        ):
+        variants = [("unoptimized", []), ("opt", ["--opt"]), ("debug info", ["-g"])]
+        if generated_cases is not None:
+            variants.append(("opt=size", ["--opt=size"]))
+        for variant, flags in variants:
             build = run(
                 [kizu, "build", "--target", "native", *flags,
                  "-o", native, source],
@@ -417,13 +418,13 @@ def main():
                 env=env, check=True, timeout=60,
             )
             result, detail = check_case(
-                kizu, work / "run", (program, [], [], [], False, False), env, args.cases, binary=True, compare_wat=True
+                kizu, work / "run", (program, [], [], [], False, True), env, args.cases, binary=True, compare_wat=True
             )
             label = f"generated seed {args.seed}, {args.cases} cases"
             if result != "MATCH":
                 print(f"{result} {label}: {detail}", file=sys.stderr)
                 return 1
-            print(f"WASI difftest: {label} match (native default, --opt, and -g)")
+            print(f"WASI difftest: {label} match (WASI default, --opt, and --opt=size; native default, --opt, --opt=size, and -g)")
             return 0
 
         for verify in (verify_wasi_stdio, verify_wasm_runtime, verify_integer_traps, verify_pointer_ranges, verify_udp_capability):

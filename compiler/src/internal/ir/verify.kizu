@@ -48,6 +48,15 @@ struct AppendedVerificationWork {
 fn appended_verification_work(module: Module, function: Function) -> AppendedVerificationWork {
     var work = AppendedVerificationWork { name_limit: 1, index_calls: false };
     var direct_calls = 0;
+    let fn_node = module.function_nodes.at(function.node);
+    var param_index = 0;
+    while fn_node.params.get(param_index) |param| {
+        param_index = param_index + 1;
+        let id = name_id(param.name);
+        if id >= work.name_limit {
+            work.name_limit = id + 1;
+        }
+    }
     var at = 0;
     while function_block_at(module, function, at) |block| {
         at = at + 1;
@@ -88,6 +97,7 @@ fn new_verifier(var r: mem::Region, module: Module, limit: i64, index_calls: boo
     var defined_gen = array::with_capacity<i64>(var r, limit);
     var defined_block = array::with_capacity<i64>(var r, limit);
     var defined_step = array::with_capacity<i64>(var r, limit);
+    var param_gen = array::with_capacity<i64>(var r, limit);
     var slot = 0;
     while slot < limit {
         block_gen.push(var r, 0);
@@ -95,6 +105,7 @@ fn new_verifier(var r: mem::Region, module: Module, limit: i64, index_calls: boo
         defined_gen.push(var r, 0);
         defined_block.push(var r, 0);
         defined_step.push(var r, 0);
+        param_gen.push(var r, 0);
         slot = slot + 1;
     }
     var verifier = Verifier {
@@ -104,6 +115,7 @@ fn new_verifier(var r: mem::Region, module: Module, limit: i64, index_calls: boo
         defined_gen: move defined_gen,
         defined_block: move defined_block,
         defined_step: move defined_step,
+        param_gen: move param_gen,
         pred_head: array::new<i64>(var r),
         pred_tail: array::new<i64>(var r),
         pred_count: array::new<i64>(var r),
@@ -155,6 +167,7 @@ struct Verifier {
     defined_gen: array::Array<i64>,
     defined_block: array::Array<i64>,
     defined_step: array::Array<i64>,
+    param_gen: array::Array<i64>,
     pred_head: array::Array<i64>,
     pred_tail: array::Array<i64>,
     pred_count: array::Array<i64>,
@@ -196,7 +209,8 @@ fn (var self: Verifier) reset_function_blocks(
     node: FunctionNode,
     block_count: i64,
     gen: i64
-) -> void {
+) -> i64 {
+    var duplicate = -1;
     var index = 0;
     while index < block_count {
         self.pred_head[index] = -1;
@@ -206,11 +220,41 @@ fn (var self: Verifier) reset_function_blocks(
         self.dom_enter[index] = -1;
         self.dom_exit[index] = 0;
         let id = name_id(module.block_name(node.blocks[index]));
+        if self.block_gen[id] == gen and duplicate < 0 {
+            duplicate = index;
+        }
         self.block_gen[id] = gen;
         self.block_pos[id] = index;
         index = index + 1;
     }
-    return;
+    return duplicate;
+}
+
+fn (var self: Verifier) mark_params(node: FunctionNode, gen: i64) -> ?Name {
+    var index = 0;
+    while node.params.get(index) |param| {
+        index = index + 1;
+        let id = name_id(param.name);
+        if id <= 0 or id >= self.param_gen.len() {
+            continue;
+        }
+        if self.param_gen[id] == gen {
+            return param.name;
+        }
+        self.param_gen[id] = gen;
+    }
+    return null;
+}
+
+fn (self: Verifier) is_defined(module: Module, name: Name) -> bool {
+    let id = name_id(name);
+    if id <= 0 {
+        return true;
+    }
+    if id < self.defined_gen.len() and (self.defined_gen[id] == self.gen or self.param_gen[id] == self.gen) {
+        return true;
+    }
+    return !module.names.starts_with(name, "%");
 }
 
 fn (self: Verifier) find_missing_pred(block_index: i64, named_mark: i64) -> i64 {
@@ -259,7 +303,21 @@ fn (var self: Verifier in scratch) verify_function(var out_r: mem::Region, var s
     while self.pred_next.len() > 0 {
         let _ = self.pred_next.pop();
     }
-    self.reset_function_blocks(module, node, block_count, gen);
+    let duplicate_block = self.reset_function_blocks(module, node, block_count, gen);
+    if duplicate_block >= 0 {
+        return self.failure(
+            var out_r, var scratch, module, "block %s is declared more than once",
+            VerifyArg::Str(module.block_name(node.blocks[duplicate_block])), VerifyArg::None, VerifyArg::None,
+            VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
+        );
+    }
+    if self.mark_params(node, gen) |param| {
+        return self.failure(
+            var out_r, var scratch, module, "parameter %s is declared more than once",
+            VerifyArg::Str(param), VerifyArg::None, VerifyArg::None,
+            VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
+        );
+    }
     let blocks = node.blocks.as_slice();
     var block_index = 0;
     while block_index < block_count {
@@ -286,6 +344,21 @@ fn (var self: Verifier in scratch) verify_function(var out_r: mem::Region, var s
             }
             if !is_empty(instr_node.result.name) {
                 let def_id = name_id(instr_node.result.name);
+                if self.param_gen[def_id] == gen {
+                    return self.failure(
+                        var out_r, var scratch, module, "block %s redefines parameter %s",
+                        VerifyArg::Str(self.block_name), VerifyArg::Str(instr_node.result.name), VerifyArg::None,
+                        VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
+                    );
+                }
+                if self.defined_gen[def_id] == gen {
+                    let first = module.block_name(node.blocks[self.defined_block[def_id]]);
+                    return self.failure(
+                        var out_r, var scratch, module, "%s is defined in block %s and again in block %s",
+                        VerifyArg::Str(instr_node.result.name), VerifyArg::Str(first), VerifyArg::Str(self.block_name),
+                        VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
+                    );
+                }
                 self.defined_gen[def_id] = gen;
                 self.defined_block[def_id] = block_index;
                 self.defined_step[def_id] = step;
@@ -301,13 +374,21 @@ fn (var self: Verifier in scratch) verify_function(var out_r: mem::Region, var s
         block_index = block_index + 1;
     }
     let has_phi = self.phi_list.len() > 0;
-    if !has_phi and block_count == 1 {
-        return self.values_dominate_uses_single_block(var out_r, var scratch, module, node);
-    }
     if has_phi {
         if self.phi_incoming_matches_predecessors(var out_r, var scratch, module, node) {
             return true;
         }
+    }
+    if self.find_undefined_use(module, node) |use| {
+        let block_name = module.block_name(node.blocks[use.position]);
+        return self.failure(
+            var out_r, var scratch, module, "block %s reads %s, which is not a parameter and is never defined",
+            VerifyArg::Str(block_name), VerifyArg::Str(use.operand_name), VerifyArg::None,
+            VerifyArg::None, VerifyArg::None, VerifyArg::None, VerifyArg::None
+        );
+    }
+    if !has_phi and block_count == 1 {
+        return self.values_dominate_uses_single_block(var out_r, var scratch, module, node);
     }
     self.build_verifier_dominators(var scratch, module, node);
     if has_phi {
@@ -1043,6 +1124,62 @@ fn (var self: Verifier in scratch) values_dominate_uses(
         return self.fail_dominates_use(var out_r, var scratch, module, node, bad.position, bad.operand_name);
     }
     return false;
+}
+
+fn (self: Verifier) find_undefined_use(module: Module, node: FunctionNode) -> ?DominateFailure {
+    let blocks = node.blocks.as_slice();
+    let block_count = node.blocks.len();
+    var position = 0;
+    while position < block_count {
+        let block_node = module.blocks.at(blocks[position].node);
+        let instrs = block_node.instrs.as_slice();
+        let end = block_node.instrs.len();
+        var step = 0;
+        while step < end {
+            let instr_node = module.instrs.at(instrs[step].node);
+            step = step + 1;
+            var index = 0;
+            while instr_node.args.get(index) |arg| {
+                index = index + 1;
+                if !self.is_defined(module, arg.name) {
+                    return DominateFailure { position: position, operand_name: arg.name };
+                }
+            }
+            index = 0;
+            while instr_node.fields.get(index) |field| {
+                index = index + 1;
+                if !self.is_defined(module, field.value.name) {
+                    return DominateFailure { position: position, operand_name: field.value.name };
+                }
+            }
+            index = 0;
+            while instr_node.incoming.get(index) |incoming| {
+                index = index + 1;
+                if !self.is_defined(module, incoming.value.name) {
+                    return DominateFailure { position: position, operand_name: incoming.value.name };
+                }
+            }
+            index = 0;
+            while instr_node.cleanups.get(index) |cleanup| {
+                index = index + 1;
+                var arg_index = 0;
+                while module.cleanup_arg(cleanup, arg_index) |arg| {
+                    arg_index = arg_index + 1;
+                    if !self.is_defined(module, arg.name) {
+                        return DominateFailure { position: position, operand_name: arg.name };
+                    }
+                }
+            }
+        }
+        if !self.is_defined(module, block_node.terminator.cond.name) {
+            return DominateFailure { position: position, operand_name: block_node.terminator.cond.name };
+        }
+        if !self.is_defined(module, block_node.terminator.value.name) {
+            return DominateFailure { position: position, operand_name: block_node.terminator.value.name };
+        }
+        position = position + 1;
+    }
+    return null;
 }
 
 fn (self: Verifier) find_bad_dominate_use(
