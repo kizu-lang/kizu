@@ -1,0 +1,568 @@
+import compiler::internal::ast;
+import compiler::internal::buildcache;
+import compiler::internal::diagnostic;
+import compiler::internal::fsutil;
+import compiler::internal::lexer;
+import compiler::internal::parallel;
+import compiler::internal::sha256;
+import compiler::internal::source;
+import std::arena;
+import std::array;
+import std::map;
+import std::mem;
+import std::string;
+import std::time;
+
+fn min_parallel_lex_files() -> i64 {
+    return 8;
+}
+
+struct LexFileMeta {
+    text_start: i64,
+    text_len: i64,
+    source_id: source::SourceId,
+    needs_digest: bool,
+    should_prelex: bool,
+}
+
+struct LexBatchCtx {
+    all_bytes: array::Array<u8>,
+    files: array::Array<LexFileMeta>,
+}
+
+struct LexFileRecord {
+    file_index: i64,
+    has_digest: bool,
+    digest_start: i64,
+    digest_len: i64,
+    prelexed: bool,
+    tokens_start: i64,
+    tokens_len: i64,
+    extras_start: i64,
+    extras_len: i64,
+    owned_starts_start: i64,
+    owned_starts_len: i64,
+    docs_start: i64,
+    docs_len: i64,
+}
+
+struct WorkerLexState {
+    records: array::Array<LexFileRecord>,
+    digest_bytes: array::Array<u8>,
+    tokens: array::Array<lexer::StreamLexeme>,
+    extras: array::Array<lexer::StreamExtra>,
+    owned_bytes: array::Array<u8>,
+    owned_starts: array::Array<i64>,
+    owned_lens: array::Array<i64>,
+    doc_spans: array::Array<lexer::Span>,
+}
+
+fn new_worker_lex_state(allocator: Allocator) -> WorkerLexState {
+    return WorkerLexState {
+        records: array::new_alloc<LexFileRecord>(allocator),
+        digest_bytes: array::new_alloc<u8>(allocator),
+        tokens: array::new_alloc<lexer::StreamLexeme>(allocator),
+        extras: array::new_alloc<lexer::StreamExtra>(allocator),
+        owned_bytes: array::new_alloc<u8>(allocator),
+        owned_starts: array::new_alloc<i64>(allocator),
+        owned_lens: array::new_alloc<i64>(allocator),
+        doc_spans: array::new_alloc<lexer::Span>(allocator)
+    };
+}
+
+fn (move self: WorkerLexState) free_buffers(allocator: Allocator) -> void {
+    self.records.deinit(allocator);
+    self.digest_bytes.deinit(allocator);
+    self.tokens.deinit(allocator);
+    self.extras.deinit(allocator);
+    self.owned_bytes.deinit(allocator);
+    self.owned_starts.deinit(allocator);
+    self.owned_lens.deinit(allocator);
+    self.doc_spans.deinit(allocator);
+    return;
+}
+
+fn new_worker_lex_states(count: i64) -> array::Array<WorkerLexState> {
+    let page = mem::page_allocator();
+    var states = array::new_alloc<WorkerLexState>(page);
+    for 0..count |_i| {
+        let state = new_worker_lex_state(page);
+        if states.push_alloc(page, move state) {} else |_| {
+            break;
+        }
+    }
+    return move states;
+}
+
+fn deinit_worker_lex_states(move states: array::Array<WorkerLexState>) -> void {
+    let page = mem::page_allocator();
+    var held = move states;
+    while held.pop() |state| {
+        state.free_buffers(page);
+    }
+    held.deinit(page);
+    return;
+}
+
+fn lex_one_file_into_state(
+    var r: mem::Region,
+    ctx: LexBatchCtx,
+    file_index: i64,
+    var state: WorkerLexState in _
+) -> parallel::RunError!void {
+    let page = mem::page_allocator();
+    let meta = ctx.files.get_or_panic(file_index);
+    let all = ctx.all_bytes.as_bytes();
+    let bytes = all[meta.text_start..meta.text_start + meta.text_len];
+    let digest_start = state.digest_bytes.len();
+    var digest_len = 0;
+    if meta.needs_digest {
+        var digest = string::new(var r);
+        sha256::append_hex_digest_in(var r, bytes, var digest);
+        let dbytes = digest.as_bytes();
+        digest_len = mem::len(dbytes);
+        state.digest_bytes.push_bytes_alloc(page, dbytes) catch return parallel::RunError::Failed;
+    }
+    let tokens_start = state.tokens.len();
+    let extras_start = state.extras.len();
+    let owned_starts_start = state.owned_starts.len();
+    let docs_start = state.doc_spans.len();
+    var tokens_len = 0;
+    var extras_len = 0;
+    var owned_starts_len = 0;
+    var docs_len = 0;
+    if meta.should_prelex {
+        var scanner = lexer::new_source(var r, meta.source_id, bytes);
+        var local_tokens = array::new<lexer::StreamLexeme>(var r);
+        var local_extras = array::new<lexer::StreamExtra>(var r);
+        var local_owned = array::new<string::String>(var r);
+        var local_docs = array::new<lexer::Span>(var r);
+        scanner.lex_all_stream_in(
+            var r,
+            var local_tokens,
+            var local_extras,
+            var local_owned,
+            var local_docs
+        );
+        if local_tokens.len() > 0 {
+            let sentinel = local_tokens.get_or_panic(local_tokens.len() - 1);
+            local_tokens.push(var r, sentinel);
+        }
+        tokens_len = local_tokens.len();
+        for 0..tokens_len |i| {
+            state.tokens.push_alloc(page, local_tokens.get_or_panic(i)) catch return parallel::RunError::Failed;
+        }
+        extras_len = local_extras.len();
+        for 0..extras_len |i| {
+            state.extras.push_alloc(page, local_extras.get_or_panic(i)) catch return parallel::RunError::Failed;
+        }
+        owned_starts_len = local_owned.len();
+        for 0..owned_starts_len |i| {
+            if local_owned.at(i) |lit| {
+                let lbytes = lit.as_bytes();
+                let bstart = state.owned_bytes.len();
+                let blen = mem::len(lbytes);
+                state.owned_bytes.push_bytes_alloc(page, lbytes) catch return parallel::RunError::Failed;
+                state.owned_starts.push_alloc(page, bstart) catch return parallel::RunError::Failed;
+                state.owned_lens.push_alloc(page, blen) catch return parallel::RunError::Failed;
+            }
+        }
+        docs_len = local_docs.len();
+        for 0..docs_len |i| {
+            state.doc_spans.push_alloc(page, local_docs.get_or_panic(i)) catch return parallel::RunError::Failed;
+        }
+    }
+    state.records.push_alloc(page, LexFileRecord {
+        file_index: file_index,
+        has_digest: meta.needs_digest,
+        digest_start: digest_start,
+        digest_len: digest_len,
+        prelexed: meta.should_prelex,
+        tokens_start: tokens_start,
+        tokens_len: tokens_len,
+        extras_start: extras_start,
+        extras_len: extras_len,
+        owned_starts_start: owned_starts_start,
+        owned_starts_len: owned_starts_len,
+        docs_start: docs_start,
+        docs_len: docs_len
+    }) catch return parallel::RunError::Failed;
+    return;
+}
+
+fn lex_worker(
+    ctx: LexBatchCtx,
+    var state: WorkerLexState,
+    var chunk: []i64,
+    _chunk_index: i64
+) -> parallel::RunError!void {
+    let count = mem::count<i64>(chunk);
+    var i = 0;
+    while i < count {
+        region mini_r(mem::page_backing()) {
+            var done = 0;
+            while i < count and done < 8 and mini_r.bytes_reserved() <= 4194304 {
+                try lex_one_file_into_state(var mini_r, ctx, chunk[i], var state);
+                i = i + 1;
+                done = done + 1;
+            }
+        }
+    }
+    return;
+}
+
+struct PendingLoadFile {
+    mod_index: i64,
+    group: arena::Handle<ModuleGroup>,
+    file: string::String,
+    source_id: source::SourceId,
+    from_disk: bool,
+    needs_digest: bool,
+    should_prelex: bool,
+    text_len: i64,
+}
+
+struct PendingLoadModule {
+    mod_index: i64,
+    group: arena::Handle<ModuleGroup>,
+    file_end: i64,
+}
+
+pub fn (var self: Loader in r) load_program_with_pool(
+    var r: mem::Region,
+    var tree: ast::Ast in r,
+    graph: Graph,
+    var pool: parallel::BuildPool in _
+) -> Error!LoadResult in r {
+    return self.load_program_with_sources_pool(var r, var tree, graph, false, var pool);
+}
+
+pub fn (var self: Loader in r) load_test_program_with_pool(
+    var r: mem::Region,
+    var tree: ast::Ast in r,
+    graph: Graph,
+    var pool: parallel::BuildPool in _
+) -> Error!LoadResult in r {
+    return self.load_program_with_sources_pool(var r, var tree, graph, true, var pool);
+}
+
+pub fn (var self: Loader in r) load_std_tests_with_pool(
+    var r: mem::Region,
+    var tree: ast::Ast in r,
+    var pool: parallel::BuildPool in _
+) -> Error!LoadResult in r {
+    let resolved = try self.read_std_graph(var r);
+    return match resolved {
+        Graph(graph) => try self.load_std_package_with_pool(var r, var tree, graph, true, var pool),
+        Error(failed) => LoadResult::Error(move failed),
+    };
+}
+
+fn (var self: Loader in r) load_std_package_with_pool(
+    var r: mem::Region,
+    var tree: ast::Ast in r,
+    graph: Graph,
+    include_tests: bool,
+    var pool: parallel::BuildPool in _
+) -> Error!LoadResult in r {
+    self.remember_std_modules(var r, graph);
+    if try self.load_package_with_pool(var r, var tree, graph, include_tests, true, var pool) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if self.collect_types(var r, tree) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if self.collect_functions(var r, tree) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    return self.program(var r, var tree);
+}
+
+fn (var self: Loader in r) load_program_with_sources_pool(
+    var r: mem::Region,
+    var tree: ast::Ast in r,
+    graph: Graph,
+    include_tests: bool,
+    var pool: parallel::BuildPool in _
+) -> Error!LoadResult in r {
+    if try self.prepare_packages(var r, graph) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if try self.load_package_with_pool(var r, var tree, graph, include_tests, false, var pool) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if try self.load_local_imports(var r, var tree) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    if try self.load_std_with_pool(var r, var tree, var pool) |failed| {
+        return LoadResult::Error(move failed);
+    }
+    return self.finish_program(var r, var tree);
+}
+
+fn (var self: Loader in r) load_std_with_pool(
+    var r: mem::Region,
+    var tree: ast::Ast in r,
+    var pool: parallel::BuildPool in _
+) -> Error!?diagnostic::Diagnostic in r {
+    let outcome_2 = try self.read_std_graph(var r);
+    match outcome_2 {
+        Graph(graph) => {
+            self.remember_std_modules(var r, graph);
+            let imports = self.std_import_paths(var r, tree);
+            if imports.len() == 0 {
+                self.std_graph.push(var r, move graph);
+                return null;
+            }
+            if self.inputs.enabled and !self.inputs.has_prior() {
+                var cache_dir = string::new(var r);
+                buildcache::append_cache_dir_best_effort(self.io, var r, var cache_dir);
+                let cache_dir_bytes = cache_dir.as_bytes();
+                let lib_dir_bytes = self.lib_dir.as_bytes();
+                seed_std_prior_from_cache(
+                    self.io,
+                    var r,
+                    lib_dir_bytes,
+                    graph,
+                    self.external_overrides,
+                    cache_dir_bytes,
+                    time::unix_millis(self.io),
+                    var self.inputs
+                );
+            }
+            var std_sources = map::new<[]u8, string::String>(var r);
+            let std_graph = try self.std_modules_for(var r, graph, imports, var std_sources);
+            self.add_source_overrides(var r, std_sources);
+            self.std_graph.push(var r, move graph);
+            return self.load_package_with_pool(var r, var tree, std_graph, false, true, var pool);
+        },
+        Error(failed) => return move failed,
+    }
+}
+
+fn (var self: Loader in r) load_package_with_pool(
+    var r: mem::Region,
+    var tree: ast::Ast in r,
+    graph: Graph,
+    include_tests: bool,
+    std: bool,
+    var pool: parallel::BuildPool in _
+) -> Error!?diagnostic::Diagnostic in r {
+    comptime if !std::target::is_native() {
+        return self.load_package(var r, var tree, graph, include_tests, std);
+    } else {
+        let workers = pool.worker_count();
+        if workers <= 1 {
+            return self.load_package(var r, var tree, graph, include_tests, std);
+        }
+        var total_files = 0;
+        var mod_idx = 0;
+        while graph.modules.at(mod_idx) |module| {
+            mod_idx = mod_idx + 1;
+            total_files = total_files + module.files.len();
+            if include_tests {
+                total_files = total_files + module.test_files.len();
+            }
+        }
+        if total_files < min_parallel_lex_files() {
+            return self.load_package(var r, var tree, graph, include_tests, std);
+        }
+        let skip_bodies = std and self.std_signatures_only and !tree.locate_names;
+        let root = graph.root.as_bytes();
+        region lex_r(mem::page_backing()) {
+            var pending_files = array::with_capacity<PendingLoadFile>(var lex_r, total_files);
+            var pending_mods = array::with_capacity<PendingLoadModule>(var lex_r, graph.modules.len());
+            var all_bytes = array::new<u8>(var lex_r);
+            var metas = array::with_capacity<LexFileMeta>(var lex_r, total_files);
+            var m_idx = 0;
+            while graph.modules.at(m_idx) |module| {
+                let current_m = m_idx;
+                m_idx = m_idx + 1;
+                let files = module.source_files(var lex_r, include_tests);
+                if files.len() == 0 {
+                    continue;
+                }
+                let group = self.add_module_group(var r, graph, module);
+                var f_idx = 0;
+                while files.at(f_idx) |file| {
+                    f_idx = f_idx + 1;
+                    let file_bytes = file.as_bytes();
+                    let cleaned = fsutil::path_clean(var lex_r, file_bytes);
+                    let cleaned_bytes = cleaned.as_bytes();
+                    var from_disk = false;
+                    var text = string::new(var r);
+                    if self.copy_source_override(var r, cleaned_bytes) |copied| {
+                        text = move copied;
+                    } else {
+                        text = try fsutil::read_file(self.io, var r, file_bytes, mem::Limit::Unlimited);
+                        from_disk = true;
+                    }
+                    var text_len = 0;
+                    let text_start = all_bytes.len();
+                    with text.as_bytes() |text_bytes| {
+                        text_len = mem::len(text_bytes);
+                        all_bytes.push_bytes(var lex_r, text_bytes);
+                    }
+                    let needs_digest = from_disk and self.inputs.needs_file_digest(file_bytes, text_len);
+                    let path_copy = string::from_bytes(var r, file_bytes);
+                    let source_id = self.sources.add(var r, move path_copy, move text);
+                    let should_prelex = !skip_bodies;
+                    metas.push(var lex_r, LexFileMeta {
+                        text_start: text_start,
+                        text_len: text_len,
+                        source_id: source_id,
+                        needs_digest: needs_digest,
+                        should_prelex: should_prelex
+                    });
+                    let file_copy = string::from_bytes(var lex_r, file_bytes);
+                    pending_files.push(var lex_r, PendingLoadFile {
+                        mod_index: current_m,
+                        group: group,
+                        file: move file_copy,
+                        source_id: source_id,
+                        from_disk: from_disk,
+                        needs_digest: needs_digest,
+                        should_prelex: should_prelex,
+                        text_len: text_len
+                    });
+                }
+                pending_mods.push(var lex_r, PendingLoadModule {
+                    mod_index: current_m,
+                    group: group,
+                    file_end: pending_files.len()
+                });
+            }
+            let count = pending_files.len();
+            var states = new_worker_lex_states(workers);
+            defer deinit_worker_lex_states(move states);
+            let ctx = LexBatchCtx {
+                all_bytes: move all_bytes,
+                files: move metas
+            };
+            var weighted = array::with_capacity<parallel::WeightedItem>(var lex_r, count);
+            for 0..count |i| {
+                let w = ctx.files.get_or_panic(i).text_len;
+                weighted.push(var lex_r, parallel::WeightedItem {
+                    index: i,
+                    weight: if w < 1 { 1 } else { w }
+                });
+            }
+            var schedule = parallel::schedule_lpt(var lex_r, weighted, workers);
+            let order_slice = schedule.order.as_mut_slice();
+            let ran_parallel = parallel::run_with_shared<i64, LexBatchCtx, WorkerLexState>(
+                self.io, var pool, var order_slice, schedule.chunk, ctx, var states, lex_worker
+            );
+            if !ran_parallel {
+                if states.at_mut(0) |state0| {
+                    for 0..count |i| {
+                        region fn_r(lex_r) {
+                            if lex_one_file_into_state(var fn_r, ctx, i, var state0) {} else |_| {}
+                        }
+                    }
+                }
+            }
+            var slot_worker = array::with_capacity<i64>(var lex_r, count);
+            var slot_record = array::with_capacity<i64>(var lex_r, count);
+            for 0..count |_i| {
+                slot_worker.push(var lex_r, 0 - 1);
+                slot_record.push(var lex_r, 0 - 1);
+            }
+            for 0..states.len() |w| {
+                if states.at(w) |state| {
+                    for 0..state.records.len() |ri| {
+                        let rec = state.records.get_or_panic(ri);
+                        slot_worker[rec.file_index] = w;
+                        slot_record[rec.file_index] = ri;
+                    }
+                }
+            }
+            var mod_cursor = 0;
+            for 0..count |i| {
+                if pending_files.at(i) |pf| {
+                    let file_bytes = pf.file.as_bytes();
+                    let w = slot_worker.get_or_panic(i);
+                    let ri = slot_record.get_or_panic(i);
+                    self.last_source = pf.source_id;
+                    var embeds = array::new<ast::Expression>(var r);
+                    var program = ast::new_program(var r);
+                    var parse_errors = array::new<diagnostic::Diagnostic>(var r);
+                    if states.at(w) |state| {
+                        let rec = state.records.get_or_panic(ri);
+                        if pf.from_disk {
+                            if rec.has_digest {
+                                let all_dig = state.digest_bytes.as_bytes();
+                                let dig = all_dig[rec.digest_start..rec.digest_start + rec.digest_len];
+                                self.inputs.add_file_with_digest(var r, file_bytes, pf.text_len, dig);
+                            } else {
+                                if self.sources.at(pf.source_id) |input| {
+                                    self.inputs.add_text(var r, file_bytes, input.text);
+                                }
+                            }
+                        }
+                        if self.sources.at(pf.source_id) |input| {
+                            let bytes = input.text.as_bytes();
+                            if rec.prelexed {
+                                let all_tok = state.tokens.as_slice();
+                                let all_ext = state.extras.as_slice();
+                                let all_ob = state.owned_bytes.as_bytes();
+                                let all_os = state.owned_starts.as_slice();
+                                let all_ol = state.owned_lens.as_slice();
+                                let all_doc = state.doc_spans.as_slice();
+                                self.reusable_parser.reset_prelexed(
+                                    var r,
+                                    pf.source_id,
+                                    bytes,
+                                    all_tok[rec.tokens_start..rec.tokens_start + rec.tokens_len],
+                                    all_ext[rec.extras_start..rec.extras_start + rec.extras_len],
+                                    all_ob,
+                                    all_os[rec.owned_starts_start..rec.owned_starts_start + rec.owned_starts_len],
+                                    all_ol[rec.owned_starts_start..rec.owned_starts_start + rec.owned_starts_len],
+                                    all_doc[rec.docs_start..rec.docs_start + rec.docs_len]
+                                );
+                            } else {
+                                self.reusable_parser.reset_source(var r, pf.source_id, bytes, skip_bodies);
+                            }
+                            program = self.reusable_parser.parse_program(var r, var tree);
+                            if self.reusable_parser.diagnostic(0) |first| {
+                                let cloned = first.clone(var r);
+                                parse_errors.push(var r, move cloned);
+                            }
+                            var embed_index = 0;
+                            while self.reusable_parser.embeds.get(embed_index) |embed| {
+                                embed_index = embed_index + 1;
+                                embeds.push(var r, embed);
+                            }
+                        }
+                    }
+                    if parse_errors.pop() |copied| {
+                        if !tree.locate_names {
+                            return move copied;
+                        }
+                        self.parse_diagnostics.push(var r, move copied);
+                    } else {
+                        var embed_index = 0;
+                        while embeds.get(embed_index) |embed| {
+                            embed_index = embed_index + 1;
+                            if try self.embed_file(var r, var tree, embed, root) |failed| {
+                                return move failed;
+                            }
+                        }
+                    }
+                    if self.add_module_file(var r, pf.group, file_bytes, LoadResult::Program(move program)) |failed| {
+                        return move failed;
+                    }
+                }
+                while pending_mods.get(mod_cursor) |pm| {
+                    if pm.file_end != i + 1 {
+                        break;
+                    }
+                    mod_cursor = mod_cursor + 1;
+                    if graph.modules.at(pm.mod_index) |module| {
+                        self.order_module_group(var r, module, pm.group, std);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+}
