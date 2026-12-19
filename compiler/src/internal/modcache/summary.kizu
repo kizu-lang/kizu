@@ -1,0 +1,364 @@
+import compiler::internal::buildcache;
+import compiler::internal::fsutil;
+import compiler::internal::project;
+import compiler::internal::sha256;
+import compiler::internal::stdfmt;
+import std::array;
+import std::fs;
+import std::mem;
+import std::string;
+
+pub struct ModuleSummary {
+    pub path: string::String,
+    pub source_digest: string::String,
+    pub iface_digest: string::String,
+    pub kept: array::Array<i64>,
+}
+
+pub struct CheckSummary {
+    pub context_digest: string::String,
+    pub global_digest: string::String,
+    pub modules: array::Array<ModuleSummary>,
+}
+
+pub struct CheckSession {
+    pub enabled: bool,
+    context: string::String,
+    context_digest: string::String,
+    dir: string::String,
+    key: string::String,
+    record_path: string::String,
+    recorded: ?CheckSummary,
+    recorded_bytes: string::String,
+}
+
+fn record_header() -> []u8 {
+    return "kizu-modcache-check-v1";
+}
+
+pub fn open_check_session(io: Io, var r: mem::Region, identity: CheckIdentity) -> CheckSession {
+    var context = string::new(var r);
+    var context_digest = string::new(var r);
+    var key = string::new(var r);
+    var cache_dir = string::new(var r);
+    var enabled = mem::len(identity.compiler) > 0;
+    if enabled {
+        buildcache::append_cache_dir_best_effort(io, var r, var cache_dir);
+        enabled = cache_dir.len() > 0 and append_context(var r, identity, var context);
+    }
+    if enabled {
+        let context_bytes = context.as_bytes();
+        sha256::append_hex_digest_in(var r, context_bytes, var context_digest);
+        region scratch(r) {
+            var slot = string::new(var scratch);
+            if append_slot(var scratch, identity, var slot) {
+                let slot_bytes = slot.as_bytes();
+                sha256::append_hex_digest_in(var r, slot_bytes, var key);
+            }
+        }
+    }
+    let cache_dir_bytes = cache_dir.as_bytes();
+    let dir = fsutil::path_join(var r, cache_dir_bytes, "mod-v1");
+    var name = string::from_bytes(var r, "check-");
+    name.append_string(var r, key);
+    name.append_bytes(var r, ".v1");
+    var record_path = string::new(var r);
+    with dir.as_bytes() |dir_bytes| {
+        let name_bytes = name.as_bytes();
+        let joined = fsutil::path_join(var r, dir_bytes, name_bytes);
+        let joined_bytes = joined.as_bytes();
+        record_path.append_bytes(var r, joined_bytes);
+    }
+    var recorded_bytes = string::new(var r);
+    let recorded = read_recorded(io, var r, enabled, record_path, context_digest, var recorded_bytes);
+    return CheckSession {
+        enabled: enabled and key.len() > 0,
+        context: move context,
+        context_digest: move context_digest,
+        dir: move dir,
+        key: move key,
+        record_path: move record_path,
+        recorded: move recorded,
+        recorded_bytes: move recorded_bytes
+    };
+}
+
+fn read_recorded(
+    io: Io,
+    var r: mem::Region,
+    enabled: bool,
+    record_path: string::String,
+    context_digest: string::String,
+    var raw: string::String
+) -> ?CheckSummary {
+    if !enabled {
+        return null;
+    }
+    let path = record_path.as_bytes();
+    let want = context_digest.as_bytes();
+    let text = fsutil::read_file(io, var r, path, mem::Limit::Bytes(16777216)) catch return null;
+    let text_bytes = text.as_bytes();
+    raw.append_bytes(var r, text_bytes);
+    let summary = parse_summary(var r, text_bytes) orelse return null;
+    with summary.context_digest.as_bytes() |have| {
+        if !mem::equal_bytes(have, want) {
+            return null;
+        }
+    }
+    return move summary;
+}
+
+pub fn (self: CheckSession) has_hints() -> bool {
+    if self.recorded |summary| {
+        return summary.modules.len() > 0;
+    }
+    return false;
+}
+
+pub fn (self: CheckSession) install(var r: mem::Region, var loader: project::Loader) -> void {
+    if !self.enabled {
+        return;
+    }
+    loader.enable_module_tracking();
+    loader.inputs.enabled = true;
+    return;
+}
+
+pub fn (self: CheckSession) install_hints(var r: mem::Region, var loader: project::Loader) -> void {
+    if self.recorded |summary| {
+        var index = 0;
+        while summary.modules.at(index) |module| {
+            index = index + 1;
+            let path_bytes = module.path.as_bytes();
+            let source_bytes = module.source_digest.as_bytes();
+            let iface_bytes = module.iface_digest.as_bytes();
+            loader.add_stub_hint(var r, path_bytes, source_bytes, iface_bytes, module.kept);
+        }
+    }
+    return;
+}
+
+pub fn (self: CheckSession) commit(io: Io, var r: mem::Region, loader: project::Loader, speculative: bool) -> bool {
+    if !self.enabled {
+        return !speculative;
+    }
+    let path_bytes = self.record_path.as_bytes();
+    region scratch(r) {
+        var global = string::new(var scratch);
+        let context_bytes = self.context.as_bytes();
+        if !global_digest(var scratch, context_bytes, loader, var global) {
+            if speculative {
+                return false;
+            }
+            if self.recorded_bytes.len() > 0 {
+                if fs::remove_file(io, path_bytes) {} else |_| {}
+            }
+            return true;
+        }
+        let global_bytes = global.as_bytes();
+        if speculative and !self.recorded_global_is(global_bytes) {
+            return false;
+        }
+        var payload = string::new(var scratch);
+        let context_digest = self.context_digest.as_bytes();
+        append_summary(var scratch, context_digest, global_bytes, loader, var payload);
+        let payload_bytes = payload.as_bytes();
+        let previous = self.recorded_bytes.as_bytes();
+        if !mem::equal_bytes(payload_bytes, previous) {
+            let dir_bytes = self.dir.as_bytes();
+            let key_bytes = self.key.as_bytes();
+            buildcache::write_sidecar_atomic(io, var scratch, dir_bytes, ".check-", key_bytes, path_bytes, payload_bytes);
+        }
+    }
+    return true;
+}
+
+fn (self: CheckSession) recorded_global_is(global: []u8) -> bool {
+    if self.recorded |summary| {
+        let want = summary.global_digest.as_bytes();
+        return mem::equal_bytes(global, want);
+    }
+    return false;
+}
+
+pub fn append_summary(
+    var r: mem::Region,
+    context_digest: []u8,
+    global: []u8,
+    loader: project::Loader,
+    var out: string::String
+) -> void {
+    region scratch(r) {
+        var body = string::from_bytes(var scratch, record_header());
+        body.append_byte(var scratch, '\n');
+        body.append_bytes(var scratch, context_digest);
+        body.append_byte(var scratch, '\n');
+        body.append_bytes(var scratch, global);
+        body.append_byte(var scratch, '\n');
+        var count = 0;
+        var index = 0;
+        while loader.tracking.plans.at(index) |plan| {
+            index = index + 1;
+            if !plan.has_embed {
+                count = count + 1;
+            }
+        }
+        stdfmt::append_i64(var scratch, var body, count);
+        body.append_byte(var scratch, '\n');
+        index = 0;
+        while loader.tracking.plans.at(index) |plan| {
+            index = index + 1;
+            if plan.has_embed {
+                continue;
+            }
+            body.append_string(var scratch, plan.path);
+            body.append_byte(var scratch, '\n');
+            body.append_string(var scratch, plan.source_digest);
+            body.append_byte(var scratch, '\n');
+            body.append_string(var scratch, plan.iface_digest);
+            body.append_byte(var scratch, '\n');
+            var at = 0;
+            while plan.kept.get(at) |value| {
+                if at > 0 {
+                    body.append_byte(var scratch, ' ');
+                }
+                stdfmt::append_i64(var scratch, var body, value);
+                at = at + 1;
+            }
+            body.append_byte(var scratch, '\n');
+        }
+        let body_bytes = body.as_bytes();
+        out.append_bytes(var r, body_bytes);
+        sha256::append_hex_digest_in(var r, body_bytes, var out);
+        out.append_byte(var r, '\n');
+    }
+    return;
+}
+
+struct Cursor {
+    at: i64,
+}
+
+struct Line {
+    start: i64,
+    end: i64,
+}
+
+fn next_line(bytes: []u8, var cursor: Cursor) -> ?Line {
+    let start = cursor.at;
+    var end = start;
+    while end < mem::len(bytes) and bytes[end] != '\n' {
+        end = end + 1;
+    }
+    if end >= mem::len(bytes) {
+        return null;
+    }
+    cursor.at = end + 1;
+    return Line { start: start, end: end };
+}
+
+fn parse_count(text: []u8) -> ?i64 {
+    if mem::len(text) == 0 or mem::len(text) > 12 {
+        return null;
+    }
+    var value = 0;
+    for 0..mem::len(text) |index| {
+        let byte = text[index];
+        if byte < '0' or byte > '9' {
+            return null;
+        }
+        value = value * 10 + cast<i64>(byte - '0');
+    }
+    return value;
+}
+
+fn parse_kept(var r: mem::Region, text: []u8, var out: array::Array<i64>) -> bool {
+    var start = 0;
+    var index = 0;
+    while index <= mem::len(text) {
+        if index == mem::len(text) or text[index] == ' ' {
+            if index > start {
+                let value = parse_count(text[start..index]) orelse return false;
+                out.push(var r, value);
+            } else if mem::len(text) > 0 {
+                return false;
+            }
+            start = index + 1;
+        }
+        index = index + 1;
+    }
+    return out.len() % 2 == 0;
+}
+
+fn is_hex_digest(text: []u8) -> bool {
+    return buildcache::is_lower_hex_64(text);
+}
+
+pub fn parse_summary(var r: mem::Region, bytes: []u8) -> ?CheckSummary {
+    if mem::len(bytes) < 66 {
+        return null;
+    }
+    let footer_start = mem::len(bytes) - 65;
+    if bytes[mem::len(bytes) - 1] != '\n' {
+        return null;
+    }
+    let body = bytes[0..footer_start];
+    let footer = bytes[footer_start..mem::len(bytes) - 1];
+    if !is_hex_digest(footer) {
+        return null;
+    }
+    var check = string::new(var r);
+    sha256::append_hex_digest_in(var r, body, var check);
+    let check_bytes = check.as_bytes();
+    if !mem::equal_bytes(check_bytes, footer) {
+        return null;
+    }
+    var cursor = Cursor { at: 0 };
+    let header_line = next_line(body, var cursor) orelse return null;
+    let header = body[header_line.start..header_line.end];
+    if !mem::equal_bytes(header, record_header()) {
+        return null;
+    }
+    let context_digest_line = next_line(body, var cursor) orelse return null;
+    let context_digest = body[context_digest_line.start..context_digest_line.end];
+    let global_line = next_line(body, var cursor) orelse return null;
+    let global = body[global_line.start..global_line.end];
+    if !is_hex_digest(context_digest) or !is_hex_digest(global) {
+        return null;
+    }
+    let count_span = next_line(body, var cursor) orelse return null;
+    let count = parse_count(body[count_span.start..count_span.end]) orelse return null;
+    var modules = array::new<ModuleSummary>(var r);
+    for 0..count |_| {
+        let path_line = next_line(body, var cursor) orelse return null;
+        let path = body[path_line.start..path_line.end];
+        let source_digest_line = next_line(body, var cursor) orelse return null;
+        let source_digest = body[source_digest_line.start..source_digest_line.end];
+        let iface_digest_line = next_line(body, var cursor) orelse return null;
+        let iface_digest = body[iface_digest_line.start..iface_digest_line.end];
+        let kept_span = next_line(body, var cursor) orelse return null;
+        let kept_line = body[kept_span.start..kept_span.end];
+        if mem::len(path) == 0 or !is_hex_digest(source_digest) or !is_hex_digest(iface_digest) {
+            return null;
+        }
+        var kept = array::new<i64>(var r);
+        if !parse_kept(var r, kept_line, var kept) {
+            return null;
+        }
+        let module = ModuleSummary {
+            path: string::from_bytes(var r, path),
+            source_digest: string::from_bytes(var r, source_digest),
+            iface_digest: string::from_bytes(var r, iface_digest),
+            kept: move kept
+        };
+        modules.push(var r, move module);
+    }
+    if cursor.at != mem::len(body) {
+        return null;
+    }
+    return CheckSummary {
+        context_digest: string::from_bytes(var r, context_digest),
+        global_digest: string::from_bytes(var r, global),
+        modules: move modules
+    };
+}

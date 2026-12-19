@@ -288,9 +288,12 @@ fn (var self: Loader in r) load_program_with_sources_pool(
     if try self.prepare_packages(var r, graph) |failed| {
         return LoadResult::Error(move failed);
     }
+    self.tracking.root = true;
     if try self.load_package_with_pool(var r, var tree, graph, include_tests, false, var pool) |failed| {
+        self.tracking.root = false;
         return LoadResult::Error(move failed);
     }
+    self.tracking.root = false;
     if try self.load_local_imports(var r, var tree) |failed| {
         return LoadResult::Error(move failed);
     }
@@ -404,6 +407,7 @@ fn (var self: Loader in r) load_package_with_pool(
                         all_bytes.push_bytes(var lex_r, text_bytes);
                     }
                     let needs_digest = from_disk and self.inputs.needs_file_digest(file_bytes, text_len);
+                    let wants_digest = needs_digest or (self.tracking.enabled and self.tracking.root);
                     let path_copy = string::from_bytes(var r, file_bytes);
                     let source_id = self.sources.add(var r, move path_copy, move text);
                     let should_prelex = !skip_bodies;
@@ -411,7 +415,7 @@ fn (var self: Loader in r) load_package_with_pool(
                         text_start: text_start,
                         text_len: text_len,
                         source_id: source_id,
-                        needs_digest: needs_digest,
+                        needs_digest: wants_digest,
                         should_prelex: should_prelex
                     });
                     let file_copy = string::from_bytes(var lex_r, file_bytes);
@@ -476,90 +480,116 @@ fn (var self: Loader in r) load_package_with_pool(
                     }
                 }
             }
+            var file_cursor = 0;
             var mod_cursor = 0;
-            for 0..count |i| {
-                if pending_files.at(i) |pf| {
-                    let file_bytes = pf.file.as_bytes();
-                    let w = slot_worker.get_or_panic(i);
-                    let ri = slot_record.get_or_panic(i);
-                    self.last_source = pf.source_id;
-                    var embeds = array::new<ast::Expression>(var r);
-                    var program = ast::new_program(var r);
-                    var parse_errors = array::new<diagnostic::Diagnostic>(var r);
-                    if states.at(w) |state| {
-                        let rec = state.records.get_or_panic(ri);
-                        if pf.from_disk {
-                            if rec.has_digest {
-                                let all_dig = state.digest_bytes.as_bytes();
-                                let dig = all_dig[rec.digest_start..rec.digest_start + rec.digest_len];
-                                self.inputs.add_file_with_digest(var r, file_bytes, pf.text_len, dig);
-                            } else {
-                                if self.sources.at(pf.source_id) |input| {
-                                    self.inputs.add_text(var r, file_bytes, input.text);
+            while pending_mods.get(mod_cursor) |pm| {
+                mod_cursor = mod_cursor + 1;
+                let first_file = file_cursor;
+                var module_files = array::new<string::String>(var lex_r);
+                var module_digests = array::new<string::String>(var lex_r);
+                for first_file..pm.file_end |fi| {
+                    if pending_files.at(fi) |pf| {
+                        let pf_bytes = pf.file.as_bytes();
+                        let file_copy = string::from_bytes(var lex_r, pf_bytes);
+                        module_files.push(var lex_r, move file_copy);
+                    }
+                    var digest = string::new(var lex_r);
+                    if states.at(slot_worker.get_or_panic(fi)) |state| {
+                        let rec = state.records.get_or_panic(slot_record.get_or_panic(fi));
+                        if rec.has_digest {
+                            let all_dig = state.digest_bytes.as_bytes();
+                            digest.append_bytes(var lex_r, all_dig[rec.digest_start..rec.digest_start + rec.digest_len]);
+                        }
+                    }
+                    module_digests.push(var lex_r, move digest);
+                }
+                var stubbed = false;
+                if graph.modules.at(pm.mod_index) |module| {
+                    let module_path = module.path.as_bytes();
+                    stubbed = self.track_module_begin(var r, pm.group, module_path, module_files, module_digests);
+                }
+                for first_file..pm.file_end |i| {
+                    if pending_files.at(i) |pf| {
+                        let file_bytes = pf.file.as_bytes();
+                        let w = slot_worker.get_or_panic(i);
+                        let ri = slot_record.get_or_panic(i);
+                        self.last_source = pf.source_id;
+                        var embeds = array::new<ast::Expression>(var r);
+                        var program = ast::new_program(var r);
+                        var parse_errors = array::new<diagnostic::Diagnostic>(var r);
+                        if states.at(w) |state| {
+                            let rec = state.records.get_or_panic(ri);
+                            if pf.from_disk {
+                                if pf.needs_digest and rec.has_digest {
+                                    let all_dig = state.digest_bytes.as_bytes();
+                                    let dig = all_dig[rec.digest_start..rec.digest_start + rec.digest_len];
+                                    self.inputs.add_file_with_digest(var r, file_bytes, pf.text_len, dig);
+                                } else {
+                                    if self.sources.at(pf.source_id) |input| {
+                                        self.inputs.add_text(var r, file_bytes, input.text);
+                                    }
+                                }
+                            }
+                            if self.sources.at(pf.source_id) |input| {
+                                let bytes = input.text.as_bytes();
+                                if rec.prelexed {
+                                    let all_tok = state.tokens.as_slice();
+                                    let all_ext = state.extras.as_slice();
+                                    let all_ob = state.owned_bytes.as_bytes();
+                                    let all_os = state.owned_starts.as_slice();
+                                    let all_ol = state.owned_lens.as_slice();
+                                    let all_doc = state.doc_spans.as_slice();
+                                    self.reusable_parser.reset_prelexed(
+                                        var r,
+                                        pf.source_id,
+                                        bytes,
+                                        all_tok[rec.tokens_start..rec.tokens_start + rec.tokens_len],
+                                        all_ext[rec.extras_start..rec.extras_start + rec.extras_len],
+                                        all_ob,
+                                        all_os[rec.owned_starts_start..rec.owned_starts_start + rec.owned_starts_len],
+                                        all_ol[rec.owned_starts_start..rec.owned_starts_start + rec.owned_starts_len],
+                                        all_doc[rec.docs_start..rec.docs_start + rec.docs_len]
+                                    );
+                                } else {
+                                    self.reusable_parser.reset_source(var r, pf.source_id, bytes, skip_bodies or stubbed);
+                                }
+                                configure_tracked_parser(var r, var self.reusable_parser, self.tracking, i - first_file);
+                                program = self.reusable_parser.parse_program(var r, var tree);
+                                track_file_parsed(var r, var self.tracking, self.reusable_parser, i - first_file, file_bytes, bytes, pf.source_id);
+                                if self.reusable_parser.diagnostic(0) |first| {
+                                    let cloned = first.clone(var r);
+                                    parse_errors.push(var r, move cloned);
+                                }
+                                var embed_index = 0;
+                                while self.reusable_parser.embeds.get(embed_index) |embed| {
+                                    embed_index = embed_index + 1;
+                                    embeds.push(var r, embed);
                                 }
                             }
                         }
-                        if self.sources.at(pf.source_id) |input| {
-                            let bytes = input.text.as_bytes();
-                            if rec.prelexed {
-                                let all_tok = state.tokens.as_slice();
-                                let all_ext = state.extras.as_slice();
-                                let all_ob = state.owned_bytes.as_bytes();
-                                let all_os = state.owned_starts.as_slice();
-                                let all_ol = state.owned_lens.as_slice();
-                                let all_doc = state.doc_spans.as_slice();
-                                self.reusable_parser.reset_prelexed(
-                                    var r,
-                                    pf.source_id,
-                                    bytes,
-                                    all_tok[rec.tokens_start..rec.tokens_start + rec.tokens_len],
-                                    all_ext[rec.extras_start..rec.extras_start + rec.extras_len],
-                                    all_ob,
-                                    all_os[rec.owned_starts_start..rec.owned_starts_start + rec.owned_starts_len],
-                                    all_ol[rec.owned_starts_start..rec.owned_starts_start + rec.owned_starts_len],
-                                    all_doc[rec.docs_start..rec.docs_start + rec.docs_len]
-                                );
-                            } else {
-                                self.reusable_parser.reset_source(var r, pf.source_id, bytes, skip_bodies);
+                        if parse_errors.pop() |copied| {
+                            if !tree.locate_names {
+                                return move copied;
                             }
-                            program = self.reusable_parser.parse_program(var r, var tree);
-                            if self.reusable_parser.diagnostic(0) |first| {
-                                let cloned = first.clone(var r);
-                                parse_errors.push(var r, move cloned);
-                            }
+                            self.parse_diagnostics.push(var r, move copied);
+                        } else {
                             var embed_index = 0;
-                            while self.reusable_parser.embeds.get(embed_index) |embed| {
+                            while embeds.get(embed_index) |embed| {
                                 embed_index = embed_index + 1;
-                                embeds.push(var r, embed);
+                                if try self.embed_file(var r, var tree, embed, root) |failed| {
+                                    return move failed;
+                                }
                             }
                         }
-                    }
-                    if parse_errors.pop() |copied| {
-                        if !tree.locate_names {
-                            return move copied;
+                        if self.add_module_file(var r, pf.group, file_bytes, LoadResult::Program(move program)) |failed| {
+                            return move failed;
                         }
-                        self.parse_diagnostics.push(var r, move copied);
-                    } else {
-                        var embed_index = 0;
-                        while embeds.get(embed_index) |embed| {
-                            embed_index = embed_index + 1;
-                            if try self.embed_file(var r, var tree, embed, root) |failed| {
-                                return move failed;
-                            }
-                        }
-                    }
-                    if self.add_module_file(var r, pf.group, file_bytes, LoadResult::Program(move program)) |failed| {
-                        return move failed;
                     }
                 }
-                while pending_mods.get(mod_cursor) |pm| {
-                    if pm.file_end != i + 1 {
-                        break;
-                    }
-                    mod_cursor = mod_cursor + 1;
-                    if graph.modules.at(pm.mod_index) |module| {
-                        self.order_module_group(var r, module, pm.group, std);
-                    }
+                file_cursor = pm.file_end;
+                self.track_module_end(var r);
+                if graph.modules.at(pm.mod_index) |module| {
+                    self.order_module_group(var r, module, pm.group, std);
                 }
             }
         }
